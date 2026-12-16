@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -116,29 +115,6 @@ func requireOneOwnerInteraction(t *testing.T, view map[string]any, interactionID
 	}
 }
 
-func TestTaskReviewSchemaOffersExternalEventInteractionID(t *testing.T) {
-	var schema struct {
-		Properties struct {
-			Evidence struct {
-				Properties map[string]json.RawMessage `json:"properties"`
-			} `json:"evidence"`
-		} `json:"properties"`
-	}
-	if err := json.Unmarshal(prompts.Tool("task_review").InputSchema, &schema); err != nil {
-		t.Fatal(err)
-	}
-	raw, ok := schema.Properties.Evidence.Properties["interaction_id"]
-	if !ok {
-		t.Fatal("task_review's external-event evidence cannot name the existing pending interaction")
-	}
-	var field struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &field); err != nil || field.Type != "string" {
-		t.Fatalf("evidence.interaction_id schema = %s, %v", raw, err)
-	}
-}
-
 func TestParkEvidenceRefusesUnknownResolvedOrIneligibleInteractionIDs(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -169,11 +145,8 @@ func TestParkEvidenceRefusesUnknownResolvedOrIneligibleInteractionIDs(t *testing
 			}
 			before := parkOwnerLedger(t, s, store, todo.ID)
 			pushes, notices, sends := len(f.pushed()), len(f.notices()), len(sentToAgent(f))
-			_, err := reviewErr(s, todo.ID, parkExternalInteractionArgs(tc.kind, tc.id))
-			if err == nil {
-				t.Errorf("task_review accepted %s as a verified owner interaction", tc.id)
-			} else if !strings.Contains(err.Error(), "evidence.interaction_id") {
-				t.Errorf("refusal does not name the bad reference: %v", err)
+			if _, err := reviewErr(s, todo.ID, parkExternalInteractionArgs(tc.kind, tc.id)); err == nil || !strings.Contains(err.Error(), "evidence.interaction_id") {
+				t.Errorf("task_review did not refuse %s as an unverified owner interaction naming the bad reference: %v", tc.id, err)
 			}
 			if after := parkOwnerLedger(t, s, store, todo.ID); before != after {
 				t.Errorf("an ineligible interaction changed the park ledger or owner signals\nbefore: %s\nafter: %s", before, after)
@@ -204,6 +177,30 @@ func TestParkEvidenceRecordsTheVerifiedInteractionWithoutSendingAnotherPrompt(t 
 	}
 	if len(f.pushed()) != pushes || len(f.notices()) != notices || len(sentToAgent(f)) != sends || len(s.pendingInteractions()) != cards {
 		t.Fatal("linking the existing prompt generated a card, notification or Agent instruction")
+	}
+}
+
+func TestParkLinksSupervisorOwnerCardWithoutExternalEvidence(t *testing.T) {
+	s, _, todo, _ := newParkOwnerService(t)
+	ix := parkOwnerPrompt()
+	ix.MachineID, ix.SessionID = "server", supervisorOf(todo)
+	putPending(s, &pending{ix: ix, done: make(chan proto.Resolution, 1)}) // not told: still on its way to the owner
+	args := map[string]any{"verdict": "parked", "waiting_on": "external_event", "reason": "Waiting for your approval",
+		"evidence": map[string]any{"kind": "external_event", "interaction_id": ix.ID, "next_actor": "owner"}}
+	if _, err := reviewErr(s, todo.ID, args); err == nil || !strings.Contains(err.Error(), "next_actor must be external") {
+		t.Fatalf("a card the owner does not have yet was linked as the wait: %v", err)
+	}
+	s.markTold(ix) // the owner has it now: the call the task_review description gives (#29829) parks on it
+	if _, err := reviewErr(s, todo.ID, args); err != nil {
+		t.Fatal(err)
+	}
+	_, view := listedParkEvidence(t, s, todo.ID)
+	requireOneOwnerInteraction(t, view, ix.ID)
+	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Allow read-only"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, view = listedParkEvidence(t, s, todo.ID); view["asks"] != nil {
+		t.Fatalf("resolved card still appears on to-do: %v", view)
 	}
 }
 

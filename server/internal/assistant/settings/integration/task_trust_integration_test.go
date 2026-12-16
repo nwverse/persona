@@ -251,7 +251,8 @@ func TestTaskTrustRemoveOfflineAndOnlineBoundaries(t *testing.T) {
 	}
 }
 
-func TestModelLedLeaderAcceptancePromptDispatchedViaService(t *testing.T) {
+// The leader acceptance guidance the retired model_led tier rendered is the autonomous tier's now.
+func TestAutonomousLeaderAcceptancePromptDispatchedViaService(t *testing.T) {
 	ctx := t.Context()
 	const guidance = "Inspect merged PRs and verify CI evidence before accepting."
 	store := &platformtest.MemStore{}
@@ -260,7 +261,7 @@ func TestModelLedLeaderAcceptancePromptDispatchedViaService(t *testing.T) {
 		cfg := map[string]any{
 			"main":                     "conv1",
 			"leaders":                  []string{"lead1"},
-			"orchestration_policy":     "model_led",
+			"orchestration_policy":     "autonomous",
 			"leader_acceptance_prompt": prompt,
 		}
 		if err := store.PutSetting(ctx, "assistant", cfg); err != nil {
@@ -307,18 +308,18 @@ func TestModelLedLeaderAcceptancePromptDispatchedViaService(t *testing.T) {
 
 	s := newSvc()
 	leadPolicy := sendPolicy(s, "lead1", "msg-lead-1")
-	if !strings.Contains(leadPolicy, "## Task supervision (model-led)") || !strings.Contains(leadPolicy, guidance) {
-		t.Fatalf("model_led leader policy missing template header or LeaderAcceptance:\n%s", leadPolicy)
+	if !strings.Contains(leadPolicy, "## Task supervision (autonomous)") || !strings.Contains(leadPolicy, guidance) {
+		t.Fatalf("autonomous leader policy missing template header or LeaderAcceptance:\n%s", leadPolicy)
 	}
 	mainPolicy := sendPolicy(s, "conv1", "msg-main-1")
-	if !strings.Contains(mainPolicy, "## Task supervision (model-led)") || strings.Contains(mainPolicy, guidance) || strings.Contains(mainPolicy, "Apply the owner's guidance") {
-		t.Fatalf("model_led main policy unexpectedly rendered LeaderAcceptance:\n%s", mainPolicy)
+	if !strings.Contains(mainPolicy, "## Task supervision (autonomous)") || strings.Contains(mainPolicy, guidance) || strings.Contains(mainPolicy, "Apply the owner's guidance") {
+		t.Fatalf("autonomous main policy unexpectedly rendered LeaderAcceptance:\n%s", mainPolicy)
 	}
 
 	saveSettings("")
 	sCleared := newSvc()
 	clearedLead := sendPolicy(sCleared, "lead1", "msg-lead-2")
-	if !strings.Contains(clearedLead, "## Task supervision (model-led)") || strings.Contains(clearedLead, guidance) || strings.Contains(clearedLead, "Apply the owner's guidance") {
-		t.Fatalf("cleared model_led leader policy still rendered LeaderAcceptance:\n%s", clearedLead)
+	if !strings.Contains(clearedLead, "## Task supervision (autonomous)") || strings.Contains(clearedLead, guidance) || strings.Contains(clearedLead, "Apply the owner's guidance") {
+		t.Fatalf("cleared autonomous leader policy still rendered LeaderAcceptance:\n%s", clearedLead)
 	}
 }

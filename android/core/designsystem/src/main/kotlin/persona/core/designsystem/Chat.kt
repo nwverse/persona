@@ -438,7 +438,7 @@ fun Modifier.workDetail(otherwise: androidx.compose.ui.unit.Dp = Tokens.Space.fl
     padding(start = if (PersonaTheme.style == AppStyle.Glass) Tokens.Space.m + Tokens.Size.iconXS + Tokens.Space.l else otherwise)
 
 /** [Unknown]: an older step with no recorded result; neither a success nor a failure. */
-enum class WorkState { Done, Running, Failed, Waiting, Unknown }
+enum class WorkState { Done, Running, Failed, Denied, Waiting, Unknown }
 
 /**
  * One step of work: a tool call, a file edit, a thought. [verb] (Read / Edit / Run) is shown on the board;
@@ -471,10 +471,16 @@ fun WorkStep(
         when (state) {
             WorkState.Running -> JSpinner(Modifier.size(14.dp), stroke = 1.8.dp)
             WorkState.Failed -> JIcon(PhIcons.XCircle, stringResource(R.string.designsystem_work_failed), size = 16.dp, tint = palette.danger.dot, selected = true)
+            WorkState.Denied -> JIcon(PhIcons.Prohibit, stringResource(R.string.designsystem_work_denied), size = Tokens.Space.l, tint = palette.cautionText)
             WorkState.Waiting -> JIcon(PhIcons.Hand, stringResource(R.string.designsystem_work_waiting), size = 16.dp, tint = palette.needsYou.dot, selected = true)
             WorkState.Unknown -> JIcon(PhIcons.Question, stringResource(R.string.designsystem_work_unknown), size = 16.dp, tint = palette.ink3)
             WorkState.Done -> Unit
         }
+    }
+    val detailColor = when (state) {
+        WorkState.Waiting -> palette.needsYou.text
+        WorkState.Denied -> palette.cautionText
+        else -> if (PersonaTheme.style == AppStyle.Brief) palette.ink2 else palette.ink3
     }
     val titleStyle = if (mono) type.code else type.callout
     when (PersonaTheme.style) {
@@ -488,7 +494,7 @@ fun WorkStep(
                 Spacer(Modifier.width(Tokens.Space.l))
                 Column(Modifier.weight(1f)) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis)
-                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = detailColor, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 }
                 diff(); Spacer(Modifier.width(6.dp.dense)); mark()
                 if (state == WorkState.Done && added == 0 && removed == 0 && verb != null && verb.startsWith("运行")) JIcon(PhIcons.Check, null, size = 15.dp, tint = palette.done.dot) // i18n-ignore: matches the caller's verb for a command run
@@ -506,12 +512,12 @@ fun WorkStep(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = titleLines, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     Spacer(Modifier.weight(1f)); diff()
-                    if (state == WorkState.Failed || state == WorkState.Waiting || state == WorkState.Unknown) { Spacer(Modifier.width(6.dp.dense)); mark() }
+                    if (state == WorkState.Failed || state == WorkState.Denied || state == WorkState.Waiting || state == WorkState.Unknown) { Spacer(Modifier.width(6.dp.dense)); mark() }
                 }
                 detail?.let {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (state == WorkState.Done && verb?.startsWith("运行") == true) { JIcon(PhIcons.Check, null, size = 13.dp, tint = palette.done.dot); Spacer(Modifier.width(4.dp.dense)) } // i18n-ignore: matches the caller's verb for a command run
-                        Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = detailColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -528,7 +534,7 @@ fun WorkStep(
                 verb?.let { Text(it, style = type.caption, color = palette.ink3, maxLines = 1, modifier = Modifier.widthIn(min = 36.dp).padding(end = 6.dp.dense)) }
                 Column(Modifier.weight(1f)) {
                     Text(title, style = titleStyle, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal, fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp)), color = palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal, fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp)), color = detailColor, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 diff()
             }
@@ -619,7 +625,7 @@ fun ComposerFrame(
             Column(modifier.fillMaxWidth().then(outerPadding)
                 .then(surface).then(keepsKeyboard).then(bodyInsets)) {
                 accessory?.let { ComposerAccessorySlot(horizontal = Tokens.Space.s, top = accessoryPadding, bottom = accessoryPadding, content = it) }
-                if (toolbarAbove) GlassComposerToolbar(useShellSurface, leading, trailing != null, toolbarEnd) { movableTrailing(this) }
+                if (toolbarAbove) GlassComposerToolbar(leading, trailing != null, toolbarEnd) { movableTrailing(this) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (!expanded) leading?.invoke(this)
                     Box(Modifier.weight(1f).heightIn(min = fieldHeight)
@@ -627,7 +633,7 @@ fun ComposerFrame(
                         contentAlignment = Alignment.CenterStart, content = field)
                     if (!expanded && trailing != null) movableTrailing(this)
                 }
-                if (toolbarBelow) GlassComposerToolbar(useShellSurface, leading, trailing != null, toolbarEnd) { movableTrailing(this) }
+                if (toolbarBelow) GlassComposerToolbar(leading, trailing != null, toolbarEnd) { movableTrailing(this) }
             }
         }
         AppStyle.Brief -> Column(
@@ -697,7 +703,6 @@ fun ComposerFrame(
 
 @Composable
 private fun GlassComposerToolbar(
-    useShellSurface: Boolean,
     leading: (@Composable RowScope.() -> Unit)?,
     hasTrailing: Boolean,
     toolbarEnd: (@Composable RowScope.() -> Unit)?,
@@ -705,14 +710,11 @@ private fun GlassComposerToolbar(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         leading?.invoke(this)
-        if (useShellSurface && toolbarEnd != null) {
+        if (toolbarEnd != null) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                 Row(verticalAlignment = Alignment.CenterVertically, content = toolbarEnd)
             }
-        } else {
-            Spacer(Modifier.weight(1f))
-            toolbarEnd?.invoke(this)
-        }
+        } else Spacer(Modifier.weight(1f))
         if (hasTrailing) trailing()
     }
 }

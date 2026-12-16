@@ -23,45 +23,6 @@ import (
 // it, its cards and their answers, the switches. The hub's machine "box" is the fake's; what the hub shows of it is
 // the hub's tests' (hub/agents_link_test.go).
 
-func TestTransientErrors(t *testing.T) {
-	for text, want := range map[string]bool{
-		"API Error: 503 no eligible upstream account":                                             true,
-		"API Error: 529 {\"type\":\"overloaded_error\"}":                                          true,
-		"API Error: Connection error.":                                                            true,
-		"API Error: Request timed out.":                                                           true,
-		"API Error: 429 rate limit exceeded":                                                      true,
-		"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)":          true,
-		"API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)":          true,
-		"API Error: Can't reach the API server — check your internet or DNS (FailedToOpenSocket)": true,
-		"API Error: The API is temporarily unavailable":                                           true,
-		"API Error: No response from API (waited 5m)":                                             true,
-		"API Error: Unable to connect to API (ECONNREFUSED)":                                      true,
-		"API Error: Unable to connect to API: SSL certificate verification failed. See https://docs.claude.com/en/docs/claude-code/network-config": false,
-		"Failed to authenticate. API Error: 401 invalid x-api-key":                                                                                 false,
-		"OAuth token has expired. Please obtain a new token":                                                                                       false,
-		"Invalid API key · Please run /login":                                                                                                      false,
-		"There's an issue with the selected model (x). It may not exist":                                                                           false,
-		// #3208: what a "Continue" can fix, and what it cannot.
-		"API Error: Connection lost mid-response": true,
-		"API Error: 502 Bad Gateway":              true,
-		"API Error: 504 Gateway Timeout":          true,
-		"API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}": true,
-		"API Error: read ECONNRESET":                         true,
-		"API Error: connect ECONNREFUSED 127.0.0.1:443":      true,
-		"API Error: upstream request timed out after 4000ms": true,
-		"API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad\"}}": false,
-		"API Error: 400 upstream rejected the request":                                                           false,
-		"Prompt is too long": false,
-		"API Error: input exceeds the context window of this model": false,
-		"API Error: 403 {\"error\":\"forbidden\"} from upstream":    false,
-		"API Error: Request was aborted.":                           false,
-	} {
-		if got := transientError(text); got != want {
-			t.Errorf("transientError(%q) = %v, want %v", text, got, want)
-		}
-	}
-}
-
 func TestTriageRules(t *testing.T) {
 	ask := proto.Session{Status: proto.StatusDone, PendingInteractions: 1}
 	if _, _, skip := triageRules(ask, time.UTC, ""); !skip {
@@ -245,11 +206,6 @@ func TestExternalWaitWakes(t *testing.T) {
 	}
 	if e := entryOf(t, s, "s1"); e.Wakes != 1 || e.WakeAt != nil {
 		t.Fatalf("after the wake: %+v", e)
-	}
-
-	if wakeAfter(5, 0) != 5*time.Minute || wakeAfter(5, 2) != 20*time.Minute || wakeAfter(5, 5) != time.Hour ||
-		wakeAfter(0, 0) != 10*time.Minute || wakeAfter(120, 3) != 2*time.Hour {
-		t.Fatal("wakeAfter")
 	}
 }
 
@@ -647,7 +603,7 @@ func TestWorkComesBackAfterARestart(t *testing.T) {
 	if sw := s.triageSwitches(ctx); !sw.Enabled || !sw.Decide {
 		t.Fatalf("switches %+v", sw)
 	}
-	snap := s.snapshot(ctx)
+	snap := s.snapshotWithCards(ctx)
 	if snap.Work == nil || len(snap.Work.Sessions) != 2 || len(snap.Interactions) != 0 {
 		t.Fatalf("read back with the machine away: %+v %+v", snap.Work, snap.Interactions)
 	}
@@ -828,14 +784,14 @@ func TestAnswerThatDidNotGoPutsTheCardBack(t *testing.T) {
 }
 
 type launcherRefreshWorkHub struct {
-	*fakeHub
+	Hub      Hub
 	t        *testing.T
 	attempts int
 }
 
-func (h *launcherRefreshWorkHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *launcherRefreshWorkHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method != DeviceSessionSend {
-		return h.fakeHub.DeviceCall(ctx, p)
+		return h.Hub.DeviceCall(ctx, p)
 	}
 	h.attempts++
 	deadline, ok := ctx.Deadline()
@@ -858,8 +814,8 @@ func (h *launcherRefreshWorkHub) DeviceCall(ctx context.Context, p DeviceCall) (
 func TestWorkCardContinueWaitsForManagedLauncherRefresh(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	s := ft.s
-	h := &launcherRefreshWorkHub{fakeHub: ft.f, t: t}
-	s.hub = h
+	h := &launcherRefreshWorkHub{Hub: ft.f, t: t}
+	s.hub = &hubOver{Hub: ft.f, deviceCall: h.deviceCall}
 	now := time.Now().UTC()
 	row := proto.Session{SessionID: "s1", Agent: "claude", PaneID: "w1:p1", Launcher: "work", Status: proto.StatusDone, UpdatedAt: now}
 	ft.d.setSessions("mac", []proto.Session{row})
@@ -1148,22 +1104,21 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 		putTodo(s, todo)
 	}
 
-	question := workT("en", "model_error_ask", map[string]any{"error": testBrokenModelRouteError})
-	w := proto.WorkState{
-		Phase:  proto.WorkBlocked,
-		On:     proto.WaitUser,
-		TurnAt: turn,
-		Questions: []proto.Question{{
-			Question: question,
-			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
-		}},
+	return s, f, todo, pendingModelCard(t, s, row)
+}
+
+func pendingModelCard(t *testing.T, s *Service, row proto.Session) proto.Interaction {
+	t.Helper()
+	w, _, _ := triageRules(row, time.UTC, "en")
+	if w == nil || len(w.Questions) != 1 {
+		t.Fatalf("missing model question: %+v", w)
 	}
-	ix := workCard("mac", row, w, "work_broken_model")
+	w.TurnAt = row.UpdatedAt
+	ix := workCard("mac", row, *w, "work_broken_model")
 	w.InteractionID = wireids.InteractionID(ix.ID)
-	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
 	s.work.mu.Lock()
 	s.work.init()
-	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
+	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: w.TurnAt, InteractionID: ix.ID, Work: *w}
 	s.work.cards[ix.ID] = ix
 	s.work.loaded = true
 	s.work.mu.Unlock()
@@ -1171,7 +1126,41 @@ func brokenModelCardFixture(t *testing.T, supervised bool) (*Service, *fakeHub, 
 		_, err := s.workAnswer(ctx, ix.ID, r)
 		return err
 	}})
-	return s, f, todo, ix
+	return ix
+}
+
+func TestModelFailureTriageSupervisorReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		option  int
+		receipt bool
+	}{
+		{"defer", 1, false}, {"continue", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo, ix := brokenModelCardFixture(t, true)
+			q := ix.Questions[0]
+			if ix.ToolName != workCardTool || len(q.Options) != 2 || q.Options[1].Action != proto.QuestionOptionDefer {
+				t.Fatalf("unexpected triage: %+v", ix)
+			}
+			ok, sent, err := s.answerQuestion(t.Context(), ix.MachineID, ix.SessionID, ix.ID, map[string]string{q.Question: q.Options[tc.option].Label}, "", todo.Origin)
+			if err != nil || !ok || sent != tc.receipt || len(s.workCards()) != 0 {
+				t.Fatalf("answered=%v receipt=%v err=%v sends=%v", ok, sent, err, f.sentToAgents())
+			}
+			if !tc.receipt {
+				e, found := s.workEntry([2]string{ix.MachineID, ix.SessionID})
+				if !found || !e.Work.Deferred || e.WakeAt != nil || len(f.sentToAgents()) != 0 {
+					t.Fatalf("dismissal woke child: %+v sends=%v", e, f.sentToAgents())
+				}
+				return
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.agentSent) != 2 || !strings.HasPrefix(stringOf(f.agentSent[0]["client_msg_id"]), "work-answer:") || !strings.HasPrefix(stringOf(f.agentSent[1]["client_msg_id"]), "card-receipt-") {
+				t.Fatalf("expected answer then attribution: %v", f.agentSent)
+			}
+		})
+	}
 }
 
 func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
@@ -1288,9 +1277,7 @@ func TestModelRouteStandaloneCustomAnswerRefusedWithoutSend(t *testing.T) {
 func TestModelRouteCustomAnswerRefusedWhenSupervisionOff(t *testing.T) {
 	s, f, _, ix := brokenModelCardFixture(t, true)
 	f.settings = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
-	s.prefs.mu.Lock()
-	s.prefs.cached = &Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff}
-	s.prefs.mu.Unlock()
+	s.prefs.profile.Replace(new(storedSettings{}.With(Settings{Main: "main-conv", AutoSupervisionMode: supervisionModeOff})), time.Now())
 	question := ix.Questions[0].Question
 
 	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: "Switch to Gemini 4"}})
@@ -1316,29 +1303,8 @@ func TestModelRouteFallbackUnavailableRefusesTypedContinue(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{row})
 	f.setSessions("mac", row)
 
-	question := workT("en", "model_error_ask", map[string]any{"error": fallbackRouteError})
-	w := proto.WorkState{
-		Phase:  proto.WorkBlocked,
-		On:     proto.WaitUser,
-		TurnAt: turn,
-		Questions: []proto.Question{{
-			Question: question,
-			Options:  []proto.QuestionOption{{Label: answerLabel("en", answerSkip)}},
-		}},
-	}
-	ix := workCard("mac", row, w, "work_fallback_unavailable")
-	w.InteractionID = wireids.InteractionID(ix.ID)
-	s.work.mu.Lock()
-	s.work.init()
-	s.work.entries[[2]string{"mac", row.SessionID}] = &db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
-	s.work.cards[ix.ID] = ix
-	s.work.loaded = true
-	s.work.mu.Unlock()
-	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
-		_, err := s.workAnswer(ctx, ix.ID, r)
-		return err
-	}})
-
+	ix := pendingModelCard(t, s, row)
+	question := ix.Questions[0].Question
 	err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}})
 	var rpcErr *rpc.Error
 	if !errors.As(err, &rpcErr) || rpcErr.Code != errModelRouteUnavailable.Code {
@@ -1355,35 +1321,18 @@ func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	s := ft.s
 	turn := time.Now().UTC().Truncate(time.Second)
-	row := stopped("s1", "API Error: model unavailable")
+	row := apiErrorTurn("s1", "API Error: model unavailable")
 	row.MachineID, row.Status, row.State = "mac", proto.StatusOffline, proto.StateOffline
 	row.UpdatedAt = turn
 	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
 	row.ReadOnlyReason = "stopped"
 	ft.d.setSessions("mac", []proto.Session{row})
 
-	question := "The model service failed. What next?"
-	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: turn, Questions: []proto.Question{{
-		Question: question,
-		Options:  []proto.QuestionOption{{Label: answerLabel("en", answerHandled)}, {Label: answerLabel("en", answerSkip)}},
-	}}}
-	ix := workCard("mac", row, w, "work_stopped")
+	ix := pendingModelCard(t, s, row)
+	question := ix.Questions[0].Question
 	if ix.Questions[0].Options[0].Action != "" || ix.Questions[0].Options[1].Action != proto.QuestionOptionDefer {
 		t.Fatalf("work-card actions were not explicit: %+v", ix.Questions[0].Options)
 	}
-	w.InteractionID = wireids.InteractionID(ix.ID)
-	entry := db.SessionWork{MachineID: "mac", SessionID: row.SessionID, TurnAt: turn, InteractionID: ix.ID, Work: w}
-	s.work.mu.Lock()
-	s.work.init()
-	s.work.entries[[2]string{"mac", row.SessionID}] = &entry
-	s.work.cards[ix.ID] = ix
-	s.work.loaded = true
-	s.work.mu.Unlock()
-	putPending(s, &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
-		_, err := s.workAnswer(context.Background(), ix.ID, r)
-		return err
-	}})
-
 	before := listed(t, s, "mac", row.SessionID)
 	if before.State != proto.StateNeedsYou || before.PendingInteractions != 1 || !agentArchiveBusy(before) {
 		t.Fatalf("pending stopped session: state %s, pending %d, busy %v", before.State, before.PendingInteractions, agentArchiveBusy(before))

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -235,14 +237,22 @@ func (h viewsHost) ZoneName(ctx context.Context) string { return h.s.zoneName(ct
 
 // The root's rules the views apply as the rest of the assistant does (views/host.go).
 
-func (h viewsHost) InfoTagFailure(err error) string { return infoTagFailure(err) }
+func (h viewsHost) InfoTagFailure(err error) string { return infotag.Failure(err) }
 
 func (h viewsHost) ModelPaused(err error) (paused, quota bool) { return modelPaused(err) }
 
-func (h viewsHost) ScrubViewError(e string) string { return scrubViewError(e) }
-
 func (h viewsHost) ViewActionRetryable(l i18n.Lang, err error) (bool, string) {
 	return viewActionRetryable(l, err)
+}
+
+// viewErrors and ackViewErrors are the views' ViewErrors and AckViewErrors (views/view_errors.go): the view errors
+// Context tells a conversation's next message, and their ack once it is delivered.
+func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
+	return s.viewsComp().ViewErrors(ctx, p)
+}
+
+func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
+	s.viewsComp().AckViewErrors(ctx, p)
 }
 
 // mainChat is the main conversation and the computer it is routed to, as the settings name them.
@@ -630,7 +640,7 @@ func (s *Service) planAwaitsOwnerStart(ctx context.Context, p *TaskPlan) bool {
 	if len(active) == 0 {
 		return false
 	}
-	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	orchestrates := s.supervisionRoleOf(ctx, p.Conversation).IsLeader() || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
 	if !orchestrates {
 		return true
 	}
@@ -673,13 +683,7 @@ func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversat
 		var segIDs []string
 		rawToPublic := map[string]string{}
 		for _, id := range ids {
-			segID, itemID, ok := proto.ParseSegmentItemID(id)
-			if seg.Ordinal <= 1 {
-				if !ok {
-					segIDs = append(segIDs, id)
-					rawToPublic[id] = id
-				}
-			} else if ok && segID == seg.ID && seg.ItemID(itemID) == id {
+			if itemID, ok := seg.SourceItemID(id); ok {
 				segIDs = append(segIDs, itemID)
 				rawToPublic[itemID] = id
 			}
@@ -689,7 +693,7 @@ func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversat
 		}
 		found := loadPhysicalHighlightItemMeta(ctx, st, seg.MachineID, seg.SessionID, "", segIDs)
 		for rawID, summary := range found {
-			pubSeq, err := seg.Seq(summary.Seq)
+			pubSeq, err := logread.Seq(seg, summary.Seq)
 			if err != nil {
 				continue
 			}

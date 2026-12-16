@@ -110,8 +110,8 @@ func (h *serviceHost) GatewayPool(ctx context.Context, launcher string) (Gateway
 // one, is a fake and not the logical devices, so no machine is redirected to another.
 func (h *serviceHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
-// runDevsL3 is the root's runDevs (testkit_models): a device layer whose machine "server" answers model.run with
-// "answer to <prompt>" (or text), the model "m-run" and usage, or with err, and keeps the params it was given.
+// runDevsL3 is the root's viaDevs with run set (testkit_models): a device layer whose machine "server" answers
+// model.run with "answer to <prompt>" (or text), the model "m-run" and usage, or with err, and keeps each run's params.
 type runDevsL3 struct {
 	viaDevs
 	saw   []proto.ModelRunParams
@@ -207,11 +207,15 @@ func (u *usageStoreL3) ModelUsageByPurpose(context.Context, time.Time, int) (map
 type needTriageHostL3 struct {
 	*serviceHost
 	names []string
+	err   error
 }
 
 func (h *needTriageHostL3) AppCall(ctx context.Context, app, method string, params any, out any) error {
 	if app != assistantwire.AppPlugins || method != assistantwire.PluginsNeedTriage {
 		return h.serviceHost.AppCall(ctx, app, method, params, out)
+	}
+	if h.err != nil {
+		return h.err
 	}
 	raw, err := json.Marshal(map[string]any{"names": h.names})
 	if err != nil || out == nil {

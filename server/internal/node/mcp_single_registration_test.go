@@ -203,7 +203,7 @@ func TestAgentAllowedToolsFollowContractsSnapshot(t *testing.T) {
 // live snapshot and flips the file between single and dual registration as the snapshot changes.
 func TestWriteAgentMCPConfigFollowsSnapshot(t *testing.T) {
 	n, home := testNode(t)
-	n.dir = filepath.Join(home, ".persona")
+	n.dir = filepath.Join(home, "mcp-only") // without the settings files testNode writes on Windows (#32725)
 	n.bin = filepath.Join(home, "personad")
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -281,6 +281,9 @@ func TestAgentStartBoundaryNegotiatesSingleNamespace(t *testing.T) {
 		t.Fatal("the start typed no command into the herdr pane")
 	}
 	cmd := strings.Join(starts, "\n")
+	if !strings.Contains(cmd, "--strict-mcp-config") {
+		t.Errorf("async start bypassed MCP isolation:\n%s", cmd)
+	}
 	for _, tool := range assistantwire.AgentOwnTools {
 		if !strings.Contains(cmd, "mcp__persona__"+tool) {
 			t.Errorf("start command missing canonical rule mcp__persona__%s:\n%s", tool, cmd)

@@ -1,13 +1,31 @@
 # Kiro CLI runtime
 
 The Kiro companion connects [Kiro CLI](https://kiro.dev/docs/cli/) to the local Persona node using Persona's
-Runtime SDK and the `kiro-cli acp` stdio protocol. After the companion connects, select **Kiro CLI** as the
-launcher when creating an Agent session in a workspace. The companion starts only when you run it.
+Runtime SDK and the `kiro-cli acp` stdio protocol. Once it is connected, select **Kiro CLI** as the launcher when
+creating an Agent session in a workspace.
 
 ## Run it
 
-Use Node.js 22+ and Kiro CLI 3.8.1 or newer. Sign in with `kiro-cli login` and configure a model before
-starting the companion.
+Use Node.js 22+ and Kiro CLI 3.8.1 or newer. Sign in with `kiro-cli login` and configure a model.
+
+### Started by the node (default)
+
+When the node finds `kiro-cli` (`PERSONA_KIRO_BIN`, `KIRO_BIN`, `PATH`, `~/.local/bin`, or the standard install
+directories) and no other Kiro companion is connected, it writes out its embedded `persona-kiro-runtime` package to
+`~/.persona/runtime-packages/persona-kiro-runtime/<sha256>/` and runs `kiro/companion.mjs` itself
+(`server/internal/node/kirobridge.go`). The node passes its runtime endpoint (the named pipe on Windows), the
+`kiro-cli` path and the companion's instance, so nothing has to be configured by hand on any platform.
+
+- When the companion exits, the node starts it again after a wait that starts at 1 second and doubles, at most a
+  minute for a companion that connected. One that exits before it ever connects is logged with its exit status, and
+  its wait keeps doubling up to an hour.
+- When you start a companion yourself, the node's companion finishes its calls (up to 5 seconds) and stops; it comes
+  back after yours disconnects. While yours is connected the node starts none.
+- Set `PERSONA_BUILTIN_KIRO=0` on a computer to keep the node from starting the companion there. Like the
+  opencode and Antigravity companions, it runs only where the node supervises built-in companions (the resident
+  node service and a standalone node).
+
+### Run it yourself
 
 ```sh
 node integrations/kiro/companion.mjs [--kiro-bin <path>] [--socket <path>]
@@ -40,6 +58,53 @@ Kiro stores one writer per session; keep one companion per Kiro installation.
 - Interrupt an active turn. Persona waits for the ACP prompt to settle before confirming. Each working
   conversation has its own ACP process. An idle saved conversation releases its process and can be loaded
   again.
+- Each completed turn ends with Kiro's own credit line (turn and session credits). Reopening a conversation
+  restores those lines from Kiro's session file, and the companion reports Kiro's subscription usage windows
+  to the node while a worker is live. Reading usage never starts a worker.
+
+## Persona assistant
+
+The companion can also back Persona's own assistant conversations (the main chat, Lark `/agent` and scheduled
+tasks). It declares `caps.assistant`; the node then offers its launcher and starts assistant chats with
+`assistant: true` and the assistant directory (`~/.persona/assistant`) as the working directory. A session
+started with `assistant: true`, or whose directory is an assistant or health directory, is remembered in the
+identity file, so a companion restart still treats it as an assistant conversation.
+
+- **Persona tools.** Assistant sessions get `personad mcp` attached as the `persona` MCP server on both
+  `session/new` and every `session/load`, with `PERSONA_SESSION_ID` (the Persona session ID, which is
+  pre-generated for a new assistant chat) and `PERSONA_ASSISTANT=1` (plus their legacy names). The server is
+  started by Kiro in the worker's process tree. A missing `personad` fails the assistant conversation with
+  `unsupported` instead of running it without tools.
+- **Context.** When a send carries `context` (`<persona-context>…</persona-context>`), the prompt is one context
+  text block, then the user's text, then images, so the model reads the context first. The context is not added
+  to the chat; on replay the prompt is stripped of plain `<persona-context>` and `<persona-view-errors>` blocks
+  (the shared runtime-sdk rule: a context quoted from the phone carries attributes and stays visible), and a turn
+  left empty is dropped. The user text keeps its client message ID across a reload.
+- **Permission modes.** Assistant sessions accept Persona's `default`, `acceptEdits`, `auto`, `plan` and
+  `bypassPermissions` from `session.send.mode` or `session.modes`. Ordinary Agent sessions keep Kiro's
+  **Launcher default** and **Allow all** only. Tool kinds map as follows:
+
+  | Kind | Plan | `acceptEdits` | `auto` / `bypassPermissions` | `default` |
+  | --- | --- | --- | --- | --- |
+  | `read`, `search`, `web_extract`, `fetch`, `think` | allow | ask | allow | ask |
+  | `edit`, `write`, `patch` | deny | allow | allow unless gated | ask |
+  | `execute`, `terminal` | deny | ask | allow unless gated | ask |
+  | anything else | deny | ask | allow unless gated | ask |
+
+  Writes whose paths resolve inside the send's `memory_dir` are allowed without asking outside plan mode; the
+  check normalizes the path and refuses `..` and symlink escapes. A write that also carries a patch, a diff or a
+  path list (`patch`, `patchText`, `patch_text`, `diff`, `files`, `paths`, `locations`, `edits`) can name other
+  files and is not a memory write. Plan mode refuses writes, shell calls and every other non-read-only tool with
+  `reject_once`.
+- **Command gates.** Before the mode rules, the companion caches the tools `mcp.tools {assistant: true}` declares
+  with a `shell` list and refuses a matching command in every mode, including `bypassPermissions`. Any tool input
+  with `command` or `cmd` is checked, whatever the tool kind, so a request whose kind Kiro did not report is
+  covered too. The denial names the Persona tool to use. The cache is refreshed after a hub reconnect, after a
+  failed fetch, and on the next request that needs it. A command that cannot be checked (the gates could not be
+  loaded, or `command` and `cmd` disagree) is never auto-approved; it goes to the phone.
+- **Worker PID.** Each assistant conversation runs in its own ACP process, reported through
+  `rt.assistantPid` while it is alive and cleared when it exits or is retired. An idle assistant worker stays
+  warm for five minutes; an active turn or an unanswered permission keeps it alive.
 
 ## Limits
 

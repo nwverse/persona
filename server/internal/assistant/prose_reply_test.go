@@ -52,7 +52,7 @@ func TestAssistantProseReplyNeverAsks(t *testing.T) {
 			if asks := s.pendingQuestions(); len(asks) != 0 {
 				t.Fatalf("a reply's prose became a question: %+v", asks)
 			}
-			if snap := s.snapshot(ctx); len(snap.Interactions) != 0 {
+			if snap := s.snapshotWithCards(ctx); len(snap.Interactions) != 0 {
 				t.Fatalf("a reply's prose reached the snapshot: %+v", snap.Interactions)
 			}
 			if report := s.workReport(ctx); len(report.Sessions) != 0 {
@@ -97,7 +97,7 @@ func TestAssistantStatementLeavingTheDecisionToOthersNeverCards(t *testing.T) {
 func TestAssistantStructuredAskStillReachesTheUser(t *testing.T) {
 	s, _ := proseReplyRig(t, "Here is what I found.")
 	ctx := context.Background()
-	if _, err := s.toolAskUser(ctx, "box", "brief", json.RawMessage(`{"questions":[{"question":"Publish the update?"}],"why_owner":"irreversible","wait":false}`)); err != nil {
+	if _, err := s.toolAskUser(ctx, "box", "brief", json.RawMessage(`{"prior_decision":"none","new_context":"new case","questions":[{"recommend":"Yes","question":"Publish the update?"}],"why_owner":"irreversible","wait":false}`)); err != nil {
 		t.Fatal(err)
 	}
 	asks := s.pendingQuestions()

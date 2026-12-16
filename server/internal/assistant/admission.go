@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/runtimebusy"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -80,16 +82,18 @@ type admissionLimits struct {
 	// minMemoryExplicit is true when the hub line, the computer's static line or an active window names the memory
 	// floor, so automatic selection must not raise it to the generic recommendation floor.
 	minMemoryExplicit bool
-	// group is the launcher group of the start's launcher; grouped is false when none names it (no launcher line).
-	group   models.LauncherGroup
-	grouped bool
+	// groups are the launcher groups governing the start (global launcher_groups and/or execution pool cap).
+	groups []admissionline.GroupCap
 	// launcher is the start's launcher, for the runtime-pool line; "" when the decision is not about one start.
 	launcher string
 }
 
-// withLauncher adds the launcher line of the start's launcher (already resolved by startLauncher) to lim.
+// withLauncher resets lim.groups to launcher's global launcher group (if any); call before withPoolLimit.
 func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) admissionLimits {
-	lim.group, lim.grouped = models.LauncherGroupOf(cfg.LauncherGroups, launcher)
+	lim.groups = nil
+	if g, ok := models.LauncherGroupOf(cfg.LauncherGroups, launcher); ok && g.Cap > 0 {
+		lim.groups = []admissionline.GroupCap{admissionline.GroupCapOf(g)}
+	}
 	lim.launcher = strings.TrimSpace(launcher)
 	return lim
 }
@@ -277,7 +281,7 @@ type admissionMachineFacts struct {
 	// pools are the worker pools the computer's runtimes reported (#23413); an older node or runtime reports none,
 	// which skips the runtime-pool line
 	pools     []proto.RuntimePool
-	disks     []proto.DiskSpace // writable disks from the latest sample; empty skips min_free_disk_bytes
+	disks     []proto.DiskSpace // writable disks from the latest sample; missing/empty refuses when min_free_disk_bytes > 0
 	diskFree  *int64            // least-free writable disk or system disk free bytes; nil when unreported
 	diskTotal *int64
 	diskMount string
@@ -614,6 +618,11 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 				}
 				return s.admissionRerouteCompatible(ctx, *task, from, alt, launcher)
 			}
+		} else {
+			admCfg := s.admissionSettings(ctx)
+			suitable = func(alt Device) bool {
+				return len(admissionline.DedicatedCapabilitiesFor(admCfg, alt.ID, s.canonical)) == 0
+			}
 		}
 		if alt, ok := s.recommendMachine(ctx, machineID, suitable); ok {
 			recommended = alt.ID
@@ -678,9 +687,8 @@ func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction strin
 	if direction != "" {
 		s.admission.directionClaims[direction]++
 	}
-	group := ""
-	if lim.grouped {
-		group = lim.group.Name
+	claimedGroups := admissionline.ClaimNames(lim.groups)
+	for _, group := range claimedGroups {
 		s.admission.groupClaims[group]++
 	}
 	var done bool
@@ -697,8 +705,10 @@ func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction strin
 		if direction != "" && s.admission.directionClaims[direction] > 0 {
 			s.admission.directionClaims[direction]--
 		}
-		if group != "" && s.admission.groupClaims[group] > 0 {
-			s.admission.groupClaims[group]--
+		for _, group := range claimedGroups {
+			if s.admission.groupClaims[group] > 0 {
+				s.admission.groupClaims[group]--
+			}
 		}
 	}, nil
 }
@@ -736,7 +746,7 @@ const admissionGroupFullKey = "assistant-tasks.admission_launcher_group_full"
 
 // groupViolation is the launcher-group line against the claims held right now, WITHOUT taking a claim.
 func (s *Service) groupViolation(lim admissionLimits) *i18n.Message {
-	if !lim.grouped {
+	if len(lim.groups) == 0 {
 		return nil
 	}
 	s.admission.mu.Lock()
@@ -746,12 +756,13 @@ func (s *Service) groupViolation(lim admissionLimits) *i18n.Message {
 
 // groupViolationLocked is groupViolation for a caller holding admission.mu.
 func (s *Service) groupViolationLocked(lim admissionLimits) *i18n.Message {
-	if !lim.grouped {
-		return nil
-	}
-	if running := s.groupCountLocked(lim.group) + s.admission.groupClaims[lim.group.Name]; running >= lim.group.Cap {
-		return admissionMessage(admissionGroupFullKey, i18n.Args{
-			"group": lim.group.Name, "running": running, "limit": lim.group.Cap})
+	for _, g := range lim.groups {
+		if g.Cap() <= 0 {
+			continue
+		}
+		if running := s.groupCountLocked(g) + s.admission.groupClaims[g.Name()]; running >= g.Cap() {
+			return admissionMessage(admissionGroupFullKey, i18n.Args{"group": g.Name(), "running": running, "limit": g.Cap()})
+		}
 	}
 	return nil
 }
@@ -802,17 +813,13 @@ func (s *Service) directionCountLocked(direction string) int {
 	return n
 }
 
-// groupCountLocked is the ledger part of a launcher group's in-flight count, on every computer: open tasks, of any
-// direction, whose linked execution Agent is working a turn on one of the group's launchers in the fleet's latest
-// session snapshot. A task counts once however many agents it links, and the tasks directionIdle leaves out of a
-// direction leave the group too, so "a running task" means the same in both lines. Like directionCountLocked it takes
-// only the todo read lock, then reads the fleet snapshot after releasing it.
-func (s *Service) groupCountLocked(g models.LauncherGroup) int {
-	members := make(map[string]bool, len(g.Launchers))
-	for _, name := range g.Launchers {
-		if name = strings.TrimSpace(name); name != "" {
-			members[name] = true
-		}
+// groupCountLocked counts open non-idle tasks with a working linked Agent matching g's scope (every computer when
+// unscoped, or member computers when machine-scoped). Each task counts once; the fleet snapshot is read after
+// releasing the todo read lock.
+func (s *Service) groupCountLocked(g admissionline.GroupCap) int {
+	m := g.Matcher(s.canonical)
+	if m.Empty() {
+		return 0
 	}
 	type linkedAgent struct{ machine, session string }
 	var tasks [][]linkedAgent
@@ -835,13 +842,11 @@ func (s *Service) groupCountLocked(g models.LauncherGroup) int {
 	n := 0
 	for _, agents := range tasks {
 		for _, a := range agents {
-			machine := a.machine
-			if s.devs != nil {
-				machine = s.devs.Canonical(machine)
-			}
-			if row := s.fleetPrevious(machine)[a.session]; row.Status == proto.StatusWorking && members[row.Launcher] {
-				n++
-				break // one slot per task
+			if canon := s.canonical(a.machine); m.AllowsMachine(canon) {
+				if row := s.fleetPrevious(canon)[a.session]; row.Status == proto.StatusWorking && m.AllowsLauncher(row.Launcher) {
+					n++
+					break // one slot per task
+				}
 			}
 		}
 	}
@@ -852,7 +857,7 @@ func (s *Service) groupCountLocked(g models.LauncherGroup) int {
 func (s *Service) groupInFlight(g models.LauncherGroup) int {
 	s.admission.mu.Lock()
 	defer s.admission.mu.Unlock()
-	return s.groupCountLocked(g) + s.admission.groupClaims[g.Name]
+	return s.groupCountLocked(admissionline.GroupCapOf(g)) + s.admission.groupClaims[g.Name]
 }
 
 // directionIdle says an open task's linked agent is not consuming a direction slot: parked tasks, tasks waiting for
@@ -919,7 +924,13 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 	if bytes.Equal(before, after) {
 		return &ownChange{summary: "assistant.admission did not change"}, nil
 	}
-	hubMachine := s.settings(ctx).MachineID
+	cfg := s.settings(ctx)
+	machines := s.machineApprovalNames(ctx, append(slices.Collect(maps.Keys(was.Machines)), slices.Collect(maps.Keys(in.Machines))...))
+	directions := s.directionApprovalNames(ctx, cfg, slices.Collect(maps.Keys(was.DirectionCapByDirection)), slices.Collect(maps.Keys(in.DirectionCapByDirection)))
+	projects, _ := s.projectNames(ctx, append(slices.Collect(maps.Keys(was.DirectionCapByProject)), slices.Collect(maps.Keys(in.DirectionCapByProject))...)...)
+	cardText := func(l i18n.Lang) string {
+		return admissionline.NamedChangeCard(l, was, in, cfg.MachineID, machines, directions, projects)
+	}
 	applyFn := func(ctx context.Context) (string, error) {
 		saved, err := s.compareAdmissionSetting(ctx, was.Revision, in)
 		if err != nil {
@@ -932,13 +943,17 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 	}
 	return &ownChange{
 		preview: &settingChangePreview{
-			before: redactJSONForPreview(before),
-			after:  redactJSONForPreview(after),
+			before: settings.RedactJSONForPreview(before),
+			after:  settings.RedactJSONForPreview(after),
 		},
 		proposalDigest: settingProposalDigest(admissionSettingsKey, "set", string(before), string(after)),
-		cardText:       func(l i18n.Lang) string { return admissionline.ChangeCard(l, was, in, hubMachine) },
-		apply:          applyFn,
-		reversible:     &reversibleSetting{before: before, after: after, customSave: applyFn},
+		cardText:       cardText,
+		cardDiff: func(l i18n.Lang) *settings.CardDiff {
+			title, note, _ := strings.Cut(cardText(l), "\n")
+			return settings.NewCardDiff(l, []settings.CardDiffGroup{{Title: title, Note: note}})
+		},
+		apply:      applyFn,
+		reversible: &reversibleSetting{before: before, after: after, customSave: applyFn},
 	}, nil
 }
 
@@ -1010,15 +1025,7 @@ func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assi
 	out := assistantwire.AdmissionView{
 		Revision: cfg.Revision,
 		Settings: cfg,
-		Defaults: assistantwire.AdmissionDefaults{
-			MinMemoryBytes:       admissionline.DefaultMinMemoryBytes,
-			HubMinMemoryBytes:    admissionline.DefaultHubMinMemoryBytes,
-			DarwinMinMemoryBytes: admissionline.DefaultDarwinMinMemoryBytes,
-			MaxClaudeProcs:       admissionline.DefaultMaxClaudeProcs,
-			HubMaxClaudeProcs:    admissionline.DefaultHubMaxClaudeProcs,
-			LoadPerCore:          admissionline.DefaultLoadPerCore,
-			MaxSwapPercent:       admissionline.DefaultMaxSwapPercent,
-		},
+		Defaults: admissionline.DefaultAdmissionDefaults(),
 		Machines: []assistantwire.AdmissionMachineView{},
 	}
 	now, loc := s.placementNow(), s.location(ctx)
@@ -1032,7 +1039,8 @@ func (s *Service) admissionView(ctx context.Context, cfg AdmissionSettings) assi
 				MinMemoryBytes: lim.MinMemory(), MaxClaudeProcs: lim.MaxProcs(), LoadPerCore: lim.LoadPerCore(),
 				MaxSwapPercent: lim.MaxSwap(), MinFreeDiskBytes: lim.MinFreeDisk(),
 			},
-			ActiveWindow: eff.Window(), Timezone: eff.Timezone(), TimezoneSource: eff.TimezoneSource(),
+			DedicatedCapabilities: admissionline.DedicatedCapabilitiesFor(cfg, d.ID, s.canonical),
+			ActiveWindow:          eff.Window(), Timezone: eff.Timezone(), TimezoneSource: eff.TimezoneSource(),
 		})
 	}
 	return out

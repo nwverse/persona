@@ -212,19 +212,17 @@ func TestInboxReplyPolicyWorkbenchStaleRedraftRejectedLegacySchema(t *testing.T)
 	}
 }
 
-type replyPolicyDraftOneShotFailStore struct {
-	*inboxMemStore
-	before func()
-	fail   bool
-}
-
-func (s *replyPolicyDraftOneShotFailStore) PutInboxItem(ctx context.Context, id string, data []byte, updated time.Time, done *time.Time) error {
-	if s.fail {
-		s.fail = false
-		s.before()
-		return errors.New("controlled one-shot on-demand draft write failure")
-	}
-	return s.inboxMemStore.PutInboxItem(ctx, id, data, updated, done)
+// replyPolicyDraftOneShotFail is st whose first row write runs before, then fails.
+func replyPolicyDraftOneShotFail(st *inboxMemStore, before func()) *inboxOver {
+	fail := true
+	return &inboxOver{inboxMemStore: st, putInboxItem: func(ctx context.Context, id string, data []byte, updated time.Time, done *time.Time) error {
+		if fail {
+			fail = false
+			before()
+			return errors.New("controlled one-shot on-demand draft write failure")
+		}
+		return st.PutInboxItem(ctx, id, data, updated, done)
+	}}
 }
 
 func TestInboxReplyPolicyFailedDraftCannotSendAfterStoreRecoveryLegacySchema(t *testing.T) {
@@ -242,12 +240,11 @@ func checkFailedDraftCannotSendAfterStoreRecovery(t *testing.T, v replyPolicySch
 		v.ordinary(h, it)
 		const generated = "Draft whose only publication write fails once"
 		v.draft(t, h, generated)
-		st := &replyPolicyDraftOneShotFailStore{inboxMemStore: h.st, fail: true}
-		st.before = func() {
+		st := replyPolicyDraftOneShotFail(h.st, func() {
 			h.Service.inbox.mu.Lock()
 			h.Service.inbox.touched(it.ID)
 			h.Service.inbox.mu.Unlock()
-		}
+		})
 		h.Service.setStore(func() Store { return st })
 		text, err := h.Service.draftReply(t.Context(), it.ID, "")
 		if err == nil || text != "" {
@@ -312,12 +309,11 @@ func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorizationLegacySchema(
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
 	const generated = "Republished draft whose first publication failed"
 	h.in.model = fakeModel(t, generated)
-	st := &replyPolicyDraftOneShotFailStore{inboxMemStore: h.st, fail: true}
-	st.before = func() {
+	st := replyPolicyDraftOneShotFail(h.st, func() {
 		h.Service.inbox.mu.Lock()
 		h.Service.inbox.touched(it.ID)
 		h.Service.inbox.mu.Unlock()
-	}
+	})
 	h.Service.setStore(func() Store { return st })
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
@@ -428,14 +424,7 @@ func TestInboxReplyPolicyReplacementReclassifiesChangedText(t *testing.T) {
 	h, lark, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	it.Context = "Synthetic original conversation behind successive replacements"
-	{
-		replyPolicyTestSetCategory(it, "ordinary_coordination")
-		replyPolicyTestSetRoute(it, "owner_draft")
-	}
-	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-		replyPolicyTestSetPolicyRevision(it, "test-v1")
-	}
+	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Original draft before owner instruction"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -475,14 +464,7 @@ func TestInboxReplyPolicyUnknownAttemptOutranksPolicyFailure(t *testing.T) {
 	h.in.conns[0] = c
 	h.in.mu.Unlock()
 	h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = replyPolicyTestConfig() })
-	{
-		replyPolicyTestSetCategory(it, "ordinary_coordination")
-		replyPolicyTestSetRoute(it, "owner_draft")
-	}
-	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-		replyPolicyTestSetPolicyRevision(it, "test-v1")
-	}
+	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 	if _, err := suggestOrdinaryReplyForFixture(t, h, `{"kind":"reply","text":"Synthetic send whose outcome remains unknown"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -530,14 +512,7 @@ func TestInboxReplyPolicyWorkbenchStaleRedraftRejected(t *testing.T) {
 	h.in.conns[0] = c
 	h.in.mu.Unlock()
 	h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = replyPolicyTestConfig() })
-	{
-		replyPolicyTestSetCategory(it, "ordinary_coordination")
-		replyPolicyTestSetRoute(it, "owner_draft")
-	}
-	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-		replyPolicyTestSetPolicyRevision(it, "test-v1")
-	}
+	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 	updated := replyPolicyEnableWorkbench(h)
 	const oldText = "Draft rendered on Workbench card version one"
 	finalReviewInstallMirror(h, it, oldText)
@@ -593,22 +568,14 @@ func TestInboxReplyPolicyWorkbenchStaleRedraftRejected(t *testing.T) {
 func TestInboxReplyPolicyFailedDraftReplacementIsFreshAuthorization(t *testing.T) {
 	h, lark, it := handledHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-	{
-		replyPolicyTestSetCategory(it, "ordinary_coordination")
-		replyPolicyTestSetRoute(it, "owner_draft")
-	}
-	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-		replyPolicyTestSetPolicyRevision(it, "test-v1")
-	}
+	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 	const generated = "Republished draft whose first publication failed"
 	replyPolicyOrdinaryDraftModel(t, h, generated)
-	st := &replyPolicyDraftOneShotFailStore{inboxMemStore: h.st, fail: true}
-	st.before = func() {
+	st := replyPolicyDraftOneShotFail(h.st, func() {
 		h.Service.inbox.mu.Lock()
 		h.Service.inbox.touched(it.ID)
 		h.Service.inbox.mu.Unlock()
-	}
+	})
 	h.Service.setStore(func() Store { return st })
 	if text, err := h.Service.draftReply(t.Context(), it.ID, ""); err == nil || text != "" {
 		t.Fatalf("failed publication returned text: text=%q err=%v", text, err)
@@ -642,14 +609,7 @@ func TestInboxReplyPolicyWorkbenchRenderedCardSend(t *testing.T) {
 	h.in.conns[0] = c
 	h.in.mu.Unlock()
 	h.setConfig(func(cfg *assistantwire.InboxConfig) { cfg.ReplyPolicy = replyPolicyTestConfig() })
-	{
-		replyPolicyTestSetCategory(it, "ordinary_coordination")
-		replyPolicyTestSetRoute(it, "owner_draft")
-	}
-	{
-		replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-		replyPolicyTestSetPolicyRevision(it, "test-v1")
-	}
+	replyPolicyTestClassify(it, "ordinary_coordination", "owner_draft", "test-v1")
 	updated := replyPolicyEnableWorkbench(h)
 	const text = "Synthetic rendered Workbench draft accepted by its real callback"
 	finalReviewInstallMirror(h, it, text)
@@ -684,14 +644,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStages(t *testing.T) {
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 		it := actionItem("lark:omitted-sources-queue", time.Now())
 		it.Source = "lark"
-		{
-			replyPolicyTestSetCategory(it, "approval_permission")
-			replyPolicyTestSetRoute(it, "owner_only")
-		}
-		{
-			replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-			replyPolicyTestSetPolicyRevision(it, "test-v1")
-		}
+		replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
 		it.Agent = &InboxAgent{State: AgentQueued}
 		h.Service.inbox.items[it.ID] = it
 		before := len(conversationStarts(h.f))
@@ -704,14 +657,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStages(t *testing.T) {
 	t.Run("suggestion", func(t *testing.T) {
 		h, _, it := handledHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = policy() })
-		{
-			replyPolicyTestSetCategory(it, "approval_permission")
-			replyPolicyTestSetRoute(it, "owner_only")
-		}
-		{
-			replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-			replyPolicyTestSetPolicyRevision(it, "test-v1")
-		}
+		replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Restricted draft with omitted policy sources"}`); !replyPolicyDenied(err) {
 			t.Errorf("omitted sources disabled suggestion authorization: %v", err)
 		}
@@ -722,14 +668,7 @@ func TestInboxReplyPolicyOmittedSourcesCoverAllStages(t *testing.T) {
 	t.Run("send", func(t *testing.T) {
 		h, lark, it := handledHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = policy() })
-		{
-			replyPolicyTestSetCategory(it, "approval_permission")
-			replyPolicyTestSetRoute(it, "owner_only")
-		}
-		{
-			replyPolicyTestSetContentVersion(it, replyPolicyContentVersion(it))
-			replyPolicyTestSetPolicyRevision(it, "test-v1")
-		}
+		replyPolicyTestClassify(it, "approval_permission", "owner_only", "test-v1")
 		g := finalReviewInstallMirror(h, it, "Restricted mirror with omitted policy sources")
 		if _, err := h.Service.replyInboxChecked(t.Context(), it.ID, g.Text, recoveryFreshID, false, nil, nil); !replyPolicyDenied(err) {
 			t.Errorf("omitted sources disabled final-send authorization: %v", err)

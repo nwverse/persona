@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -148,6 +149,8 @@ type conversation struct {
 	queue            []*sentWords          // what waits for the insertion gate
 	userAt           time.Time             // the user's open caption last grew
 	connectedAt      time.Time             // the upstream session came up
+	// tagCuts cut the expression tag the model's lines open with from their words, by the words' source (avatarTagged).
+	tagCuts map[string]*avatarTagCut
 	// kept is everything said in the call for its archive (archive.go, #13249), only with archive_machine set;
 	// keptDropped counts the lines past archiveLinesMost.
 	kept                   []keptLine
@@ -175,6 +178,10 @@ type conversation struct {
 	// that were over (completed) before such a word of theirs came.
 	signals bool
 	replied []string
+	// aec: the app said it records with echo cancellation (echo_cancellation: true at start or in audio_capabilities;
+	// absent is not said, and counts as neither this nor gate.echoes): the energy rule cuts in sooner and also on an
+	// upstream that signals (gate.go "Barging in", #33179).
+	aec bool
 	// reply is the model's reply under way (evReply's id) and replyVoiced whether audio of it came; silent are its last
 	// replies that were over without any: replies that only called a tool, whose user caption the measured service
 	// holds until that call's result (#5790).
@@ -209,11 +216,28 @@ type conversation struct {
 	talkIgnored bool
 	// holdIgnored: a hold frame came on a call that takes none (protocol 1, a meeting call), and was logged (suspend.go).
 	holdIgnored bool
+	// av is the call's avatar stage when its start asked for one and the extension has one (avatar_stage.go; nil
+	// otherwise, and nothing of it then runs). typed: the call negotiated it, so every binary frame to the app starts
+	// with its type byte (writeApp); set before ready, never cleared.
+	av    *avatarStage
+	typed atomic.Bool
+	// faceTold is what the current upstream session was told of the avatar's face (avatar_instructions.go); faceTellMu
+	// keeps the updates to it one at a time, in order.
+	faceTold   avatarTold
+	faceTellMu sync.Mutex
+	// snapTold is what the current upstream session of a bound call was told as it started, for the snapshot told
+	// again after a result (snapshot_refresh.go, #33179); snapOwed: a session whose service takes nothing in quietly
+	// (the live dialect) gets the new snapshot with its next commentary.
+	snapTold snapTold
+	snapOwed bool
 }
 
 type outFrame struct {
 	text  []byte
 	audio []byte
+	// typed: audio already starts with its type byte (the avatar's Opus); otherwise it is PCM, which a call that
+	// negotiated the avatar sends after avatarFramePCM.
+	typed bool
 	close *websocket.StatusCode
 	done  bool // the conversation is over: stop after what was queued before
 }
@@ -302,7 +326,11 @@ func (c *conversation) writeApp(done chan<- struct{}) {
 				_ = c.app.Close(*f.close, "voice session ended")
 				return
 			case f.audio != nil:
-				err = c.app.Write(c.ctx, websocket.MessageBinary, f.audio)
+				b := f.audio
+				if !f.typed && c.typed.Load() {
+					b = append([]byte{avatarFramePCM}, f.audio...)
+				}
+				err = c.app.Write(c.ctx, websocket.MessageBinary, b)
 			default:
 				err = c.app.Write(c.ctx, websocket.MessageText, f.text)
 			}
@@ -391,6 +419,7 @@ func (c *conversation) begin() error {
 	c.mu.Lock()
 	c.p, c.w, c.model, c.modelID = p, w, model, p.ID+"/"+model
 	c.gate.echoes = start.EchoCancellation != nil && !*start.EchoCancellation
+	c.aec = start.EchoCancellation != nil && *start.EchoCancellation
 	// Only a full device's call turns the user-speech gate off: another extension's call is held to it (docs/assistant/voice.md "Permissions").
 	// A meeting call keeps it on and has no Send Anyway (meeting.go): what it hands the room goes as the owner's words,
 	// so only what the owner just said in Talk (or typed) does, never anything kept for a later tap.
@@ -404,6 +433,7 @@ func (c *conversation) begin() error {
 	} else if voicePattern.MatchString(start.Voice) && !gone { // a voice of the other upstream's may not exist here
 		c.voice = start.Voice
 	}
+	c.avatarBeginLocked() // in parallel with the upstream's connect (avatar_stage.go)
 	c.mu.Unlock()
 	c.logStart(&start, p)
 	if err := c.connect(false); err != nil {
@@ -447,13 +477,24 @@ func (c *conversation) negotiate(s *startFrame) error {
 		return errors.New("protocol 2 starts with the conversation to bind (target)")
 	}
 	c.version = 2
+	if !meeting && s.Avatar.takes() && c.pl.cfg.HasAvatar() {
+		// The avatar stage (avatar_stage.go): from here on every binary frame to the app is typed.
+		c.av = newAvatarStage(c.pl.cfg.Avatar().size)
+		c.typed.Store(true)
+		c.pl.avatarCalls.Store(c.av.token, c)
+		c.pl.posters.refresh() // the avatar's poster as the service has it now, in the background (avatar_poster.go)
+	}
 	machine, session, recent := s.Target.MachineID, s.Target.SessionID, appRecent(c.language(), s.Recent)
 	c.toneConv = session
 	recording := ""
 	if meeting {
 		// The snapshot is the room's own turns, read from it: the app's recent may hold lines the room must not know
 		// (the meeting page shows Just me beside the room).
-		c.meeting, recording, recent = &meetingCall{recording: s.RecordingID, continuous: s.Continuous}, s.RecordingID, nil
+		c.meeting, recording, recent = &meetingCall{
+			recording:  s.RecordingID,
+			continuous: s.Continuous,
+			wakeNames:  cleanWakeNames(s.WakeNames),
+		}, s.RecordingID, nil
 	}
 	c.prep = make(chan prepared, 1)
 	go func() { c.prep <- c.prepare(c.ctx, machine, session, recent, recording) }()
@@ -501,6 +542,9 @@ func (c *conversation) bind(ctx context.Context) func() (online bool, err error)
 			}
 			c.mu.Lock()
 			c.target, c.snap = p.target, p.snap
+			if c.meeting != nil && len(p.artifacts) > 0 && len(c.meeting.artifacts) == 0 {
+				c.meeting.artifacts = p.artifacts
+			}
 			c.mu.Unlock()
 			online := "online"
 			if !p.online {
@@ -596,6 +640,8 @@ func (c *conversation) shutdown() {
 	if tts != nil {
 		c.cancelTTSLocked(false)
 	}
+	c.avatarShutdown()
+	c.cancelMeetingHoldingLocked()
 	c.finishReplyAudio(true)
 	up, w := c.up, c.w
 	lines := callLines{user: c.userSeq, model: c.asstSeq, pauses: c.sus.pauses, holds: c.sus.holds, meeting: c.meeting.meetingLog()}
@@ -642,4 +688,22 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// originDevice returns the paired user device ID to attribute a live user-spoken delegation to,
+// or "" when the call must not be attributed to an attended user device (another extension's call,
+// dictation, master-token call without a device, pairing code, or a continuous meeting call that
+// hears non-owner participants).
+func (c *conversation) originDevice() string {
+	if c == nil || c.role == roleExtension || c.dictation {
+		return ""
+	}
+	if c.meeting != nil && c.meeting.continuous {
+		return ""
+	}
+	dev := strings.TrimSpace(c.device)
+	if dev == "" || strings.HasPrefix(dev, "pair_") || strings.HasPrefix(dev, "extension:") {
+		return ""
+	}
+	return dev
 }

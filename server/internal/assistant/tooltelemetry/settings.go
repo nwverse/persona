@@ -2,6 +2,7 @@ package tooltelemetry
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,31 @@ func (e PinEdit) Preview() (before, after string, restore assistantwire.Capabili
 	return string(b), string(a), assistantwire.CapabilityPinUpdate{Updates: undo.wire().Overrides}
 }
 
+// CardFields shows only loading choices that will change.
+func (e PinEdit) CardFields(l i18n.Lang) []assistantwire.CardDiffField {
+	const locale = "assistant-capabilities."
+	modes := func(mode assistantwire.CapabilityPinMode) string {
+		mode = cmp.Or(mode, assistantwire.CapabilityPinDefault)
+		return i18n.T(l, locale+"pin_mode_"+string(mode))
+	}
+	keys := maps.Clone(e.before)
+	maps.Copy(keys, e.after)
+	var fields []assistantwire.CardDiffField
+	for _, key := range slices.SortedFunc(maps.Keys(keys), comparePins) {
+		if e.before[key] == e.after[key] {
+			continue
+		}
+		scene := key.scene
+		if scene == "*" {
+			scene = "all"
+		}
+		label := key.name + " · " + i18n.T(l, locale+"pin_kind_"+string(key.kind)) + " · " + i18n.T(l, locale+"pin_scene_"+scene)
+		after := modes(e.after[key])
+		fields = append(fields, assistantwire.CardDiffField{Label: label, Before: modes(e.before[key]), After: &after})
+	}
+	return fields
+}
+
 func (e PinEdit) Reset() bool { return e.reset }
 
 // CommitPinEdit checks the approved before-image inside the same write lock used by the HTTP route.
@@ -101,7 +127,7 @@ func (c *Component) CommitPinEdit(ctx context.Context, edit PinEdit, sensitivity
 	return after, err
 }
 
-func (c *Component) usageReport(ctx context.Context, reply assistantwire.CapabilityUsage, scene toolfold.Scene,
+func (c *Component) usageReport(ctx context.Context, reply assistantwire.CapabilityUsage, scope capabilityScope,
 	catalog func() Catalog, sensitivity func() func(string) toolfold.Sensitivity, now time.Time) (assistantwire.CapabilityUsage, error) {
 	p, err := c.readPins(ctx)
 	if err != nil {
@@ -111,14 +137,16 @@ func (c *Component) usageReport(ctx context.Context, reply assistantwire.Capabil
 	if err != nil {
 		return reply, err
 	}
-	return summarizeUsage(reply, scene, rows, catalog(), p, sensitivity(), now), nil
+	return summarizeUsage(reply, scope, rows, catalog(), p, sensitivity(), now), nil
 }
 
-// WeeklyUsageForSettings uses the dashboard's budget and recommendations, omitting unused, unremarkable rows.
+// WeeklyUsageForSettings is the report Settings opens on, the editable Main scene's (#30305): its calls, budget,
+// loading states and pin or fold recommendations, omitting unused, unremarkable rows. The all-scenes aggregate has
+// no budget and recommends nothing, so it cannot answer what this setting is asked.
 func (c *Component) WeeklyUsageForSettings(ctx context.Context, catalog func() Catalog, sensitivity func() func(string) toolfold.Sensitivity) (string, error) {
 	now := time.Now()
-	window, scene, _ := usageWindow("7d", "all", now)
-	report, err := c.usageReport(ctx, window, scene, catalog, sensitivity, now)
+	window, scope, _ := usageWindow("7d", toolfold.SceneMain.Name(), now)
+	report, err := c.usageReport(ctx, window, scope, catalog, sensitivity, now)
 	if err != nil {
 		return "", err
 	}

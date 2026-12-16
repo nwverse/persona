@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -102,7 +103,7 @@ func (h *Manager) recordInboxDraft(ctx context.Context, d *assistantwire.InboxDr
 // as the owner, docs/extensions/channels.md): the assistant's answers only (channel.OutAnswer; the hub's own lines and
 // notes are not a model's), once each. A piece the program sent again under the same ref answers the same message id,
 // which the ledger then has already; a program that names no id gets a row for each send it reports.
-func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p channel.SendParams, out channel.SendResult) {
+func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p channel.SendParams, out channel.SendResult, card proto.ToneCardRef) {
 	if pc.item.Kind != channel.KindMention || p.Kind != channel.OutAnswer || strings.TrimSpace(p.Text) == "" {
 		return
 	}
@@ -116,7 +117,10 @@ func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p 
 	if source == "" {
 		source = pc.item.ID
 	}
-	where := map[string]string{"contribution": pc.item.ID}
+	where := map[string]string{
+		"contribution": pc.item.ID,
+		"identity":     string(connectorwire.OutboundIdentityUser),
+	}
 	if v := shortValue(p.ReplyTo); v != "" {
 		where["reply_to"] = v
 	}
@@ -129,6 +133,8 @@ func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p 
 		Text: text, Summary: cutRunes(oneLine(text), sentSummaryMost), Origin: mustJSON(origin),
 		LetThrough: mustJSON(map[string]string{"kind": string(channel.KindMention), "channel": pc.item.ID}),
 		MessageRef: ref, OriginKind: connectorwire.SentOriginAPI, Authored: proto.SentAuthoredModel}
+	kept := card.Kept() // the card the mention's message carried (#28985)
+	row.ToneCard, row.ToneCardVersion = kept.ID, kept.Version
 	h.writeSentRow(ctx, row, "mention channel "+pc.item.ID)
 }
 
@@ -141,6 +147,13 @@ func (h *Manager) writeSentRow(ctx context.Context, row db.SentAsUser, what stri
 	}
 	if strings.TrimSpace(row.Text) != "" {
 		row.Lang = voicelint.DetectLanguage(row.Text)
+		if row.Authored != proto.SentAuthoredOwner && !outboundvoice.IsBotIdentitySend(row) {
+			prefixes, autolinks := connectorVisibleMeta(h, nil, "", row.Connector)
+			row.LintHits = outboundvoice.AttachObservationsWithMeta(row.LintHits, row.Text, row.Connector, prefixes, autolinks)
+			if row.LintHits != nil && len(row.LintHits.Observations) > 0 {
+				h.logf("visiblewrite: %s", formatObservationsLog("sent_authored", row.Connector, row.Action, row.LintHits.Observations))
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()

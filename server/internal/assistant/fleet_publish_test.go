@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -41,7 +41,7 @@ func TestFleetEventsGoOutAsTheSameLine(t *testing.T) {
 	h := newLineHub(&wire, true)
 	d := newFleetDevs()
 	d.add("mac", `Mac <1> & "two"`)
-	s := New(Options{Hub: h, Logf: func(string, ...any) {}, Devices: d})
+	s := New(Options{Hub: &hubOver{Hub: h.Hub, tell: h.tell}, Logf: func(string, ...any) {}, Devices: d})
 	nasty := []proto.Session{
 		{SessionID: "s1", Agent: "claude", PaneID: "p1", Status: proto.StatusWorking, Cwd: "/code/\xff\xfe bad/\xe2\x82",
 			Title: `<b>fix</b> & "ship" \ it`, LastText: "a\u2028b\u2029c \x00\x1f\x7f </script>"},
@@ -178,7 +178,7 @@ func newLogicalIndexFleet(t *testing.T, apart bool) (*fleetTest, *logicalIndexTe
 	t.Helper()
 	backend := &logicalExecutionMemStore{convs: []db.LogicalConversation{{
 		MachineID: "mac", SessionID: "logical", Epoch: 2, Revision: 8,
-		Segments: []conversationlog.Segment{
+		Segments: []logwire.Segment{
 			placeholderSegment("old", 1, "mac", "logical", "claude", "retired"),
 			placeholderSegment("active", 2, "mac", "segment", "claude", "active"),
 		},
@@ -396,8 +396,8 @@ func TestFleetLogicalIndexRemovedMachine(t *testing.T) {
 }
 
 type unknownSessionListDevices struct {
-	*fleetDevs
-	unknown atomic.Bool
+	fleetDevs *fleetDevs
+	unknown   atomic.Bool
 }
 
 func (d *unknownSessionListDevices) Sessions(machine string) ([]proto.Session, bool) {
@@ -417,8 +417,9 @@ func (d *unknownSessionListDevices) AppendSessions(dst []proto.Session, machine 
 func TestFleetUnknownDeviceSessionList(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
-	d := &unknownSessionListDevices{fleetDevs: ft.d}
-	s.devs = d
+	d, o := &unknownSessionListDevices{fleetDevs: ft.d}, overDevs(ft.d)
+	o.sessions, o.appendSessions = d.Sessions, d.AppendSessions
+	s.devs = o
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "idle", Agent: "claude", Status: proto.StatusIdle}})
 	before := s.publishList("mac")
 	if len(before) != 1 || before[0].StateSince.IsZero() {
@@ -449,7 +450,7 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		initial := backend.convs
 		backend.convs = append(slices.Clip(initial), db.LogicalConversation{
 			MachineID: root, SessionID: session, Epoch: 1, Revision: 1,
-			Segments: []conversationlog.Segment{placeholderSegment("root-active", 1, "mac", "root-segment", "claude", "active")},
+			Segments: []logwire.Segment{placeholderSegment("root-active", 1, "mac", "root-segment", "claude", "active")},
 		})
 		s.logicalChanged()
 		if !s.devs.Has(root) || ft.d.Has(root) {

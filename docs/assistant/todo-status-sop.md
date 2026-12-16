@@ -390,9 +390,8 @@ suites, and the hub. A rule change adds or changes a case there first; copying i
 is not a substitute for replaying the fixture. The hub, web and Android replay every concern case. Until Apple's native
 concern follow-up, its fixture suite replays every non-concern case and keeps the documented compatibility behavior.
 
-A change to an existing rule changes all of them in the same PR. One exception is open: Check and close (#19378) is in
-the hub, the web and Apple, and Android follows in #21616; until then Android files a seen finished turn in Done and
-its fixture suites (`TodoTriageFixtureTest`, the entries cases) fail on the cases that moved. Native differences: iOS / Mac keep restores in the device's
+A change to an existing rule changes all of them in the same PR. Check and close (#19378) is in all four clients:
+the hub, the web, Apple and Android (#21616, #21778). Native differences: iOS / Mac keep restores in the device's
 `UserDefaults` (`todos.restored`) and Android in its local preferences, as the web keeps them per browser; the iOS list
 has no Status | Folder switch (it had no folder view), and the Mac shows a merged row's members as a disclosure under the
 lead. The iOS list draws a row's "N related" inside the lead's row, under its words (Android's card already had it). iOS and
@@ -477,9 +476,11 @@ shapes are `TodoTimeline`, `TodoResult` and `TodoRecap` in `schema/wire/todo-vie
 
 In stage 2 the manager derives it, with no migration, from the stores it already keeps: the conversation feed's items
 about the to-do (the owner's instructions, relays, receipts, answered cards, reviews, reports), its decisions, its
-supervision ledger, its brief's request and log, and its runs' links and sessions. The rules live in
-`server/internal/assistant/todo/timeline`, pure as the projection is, and the shared cases in
-`spec/fixtures/todo-rounds` pin them; its README says what each entry is read from, the round rules and every line key.
+supervision ledger, its brief's request and log, and its runs' links and sessions. The rules for pairing entries and
+grouping rounds live in `server/internal/assistant/todo/timeline`. Its `timelinewire` package describes the stored
+rows and its `history` adapter reads them and builds the client responses. The shared cases in
+`spec/fixtures/todo-rounds` pin the results. Their README describes the source of each entry, the round rules and
+every line key.
 The paper shows the latest two rounds that are not Background ones, so a day's supervision never pushes the round that
 asks the owner off it.
 Receipts and relayed messages written since #10465 name their run; an older receipt goes to the one run on its

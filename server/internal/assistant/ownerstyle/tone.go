@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -31,17 +32,18 @@ func (c *Component) SetTone(resolve func(context.Context, assistantwire.TonePlac
 	return c
 }
 
-// toneCard is the guardrailed block of the card bound at p, "" when none applies or there is no resolver. With
-// personal only a binding for p's conversation or contact counts (the chain's first position).
-func (c *Component) toneCard(ctx context.Context, p assistantwire.TonePlace, personal bool) string {
+// toneCard is the guardrailed block of the card bound at p (Card) and the card itself as the ledger names it (Tone),
+// none when none applies or there is no resolver. With personal only a binding for p's conversation or contact counts
+// (the chain's first position).
+func (c *Component) toneCard(ctx context.Context, p assistantwire.TonePlace, personal bool) Guidance {
 	if c == nil || c.tone == nil || ctx.Err() != nil {
-		return ""
+		return Guidance{}
 	}
 	r := c.tone(ctx, p)
 	if personal && r.Level != assistantwire.ToneLevelConversation && r.Level != assistantwire.ToneLevelContact {
-		return ""
+		return Guidance{}
 	}
-	return r.Block
+	return Guidance{Card: r.Block, Tone: outboundvoice.ToneCardOf(r)}
 }
 
 // ChatShape is the shape of the chat an inbox item came from, as the tone setting reads it: a direct chat, a topic
@@ -140,7 +142,7 @@ func mailDomain(addr string) string {
 }
 
 // publicMailDomains are public mail providers' domains: two people on one of them are not one organisation. It holds
-// the providers internal/modules/mail/preset.go knows (which this package cannot import) and other common ones; a
+// the providers extensions/mail/preset.go knows (which this package cannot import) and other common ones; a
 // provider missing here could read two strangers as colleagues, so add one when it is found.
 var publicMailDomains = map[string]bool{
 	"gmail.com": true, "googlemail.com": true, "qq.com": true, "foxmail.com": true, "vip.qq.com": true,

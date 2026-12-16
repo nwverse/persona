@@ -19,6 +19,12 @@ vi.mock("../../lib/store", () => ({
   onHubEvent: () => () => {},
   // the grouped list reads the computers' online state (GroupedSessions, #13522): none here
   useStore: (select: (state: { machines: [] }) => unknown) => select({ machines: [] }),
+  // since #29317 the list's imports load ui-placements-client, which subscribes to these when it loads; no test sends one
+  onUIPlacementMessage: () => () => {},
+  onAppSocket: () => () => {},
+  // lib/outbox.ts empties every outbox when the credential changes (#32670)
+  getState: () => ({ outbox: {} }),
+  setOutbox: () => {},
 }));
 const agents = vi.hoisted(() => ({
   sources: null as AgentSourceStatus[] | null,

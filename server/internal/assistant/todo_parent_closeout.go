@@ -161,7 +161,7 @@ func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, pa
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isLeaderRef(id) {
 			return false
 		}
-		if s.isLeader(ctx, id) {
+		if s.supervisionRoleOf(ctx, id).IsLeader() {
 			return true
 		}
 		if m := s.directionMachine(ctx, cfg, id); m != "" {
@@ -186,9 +186,9 @@ func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, pa
 	ambiguous := false
 	for _, c := range children {
 		lead := ""
-		if sup := supervisorOf(c); s.isLeader(ctx, sup) {
+		if sup := supervisorOf(c); s.supervisionRoleOf(ctx, sup).IsLeader() {
 			lead = sup
-		} else if s.isLeader(ctx, c.Origin) {
+		} else if s.supervisionRoleOf(ctx, c.Origin).IsLeader() {
 			lead = c.Origin
 		}
 		if lead == "" {
@@ -428,6 +428,8 @@ func (s *Service) evaluateParentCloseoutForChild(ctx context.Context, childID st
 	if childID == "" || isAskTodo(childID) || isOutsideDecisionTodo(childID) {
 		return
 	}
+	// The same terminal transition may be the covering task of a covered-by relation (#31238): emit its look-back.
+	s.evaluateCoveredByForTarget(ctx, childID)
 	child, ok := s.todoNow(childID)
 	if !ok || strings.TrimSpace(child.PartOf) == "" || child.PartOf == child.ID {
 		return
@@ -493,6 +495,6 @@ func (s *Service) parentCloseoutDigestEntry(ctx context.Context, g superviseSign
 			Children: promptChildren, MergedPRs: g.MergedPRs, Notes: clip(strings.TrimSpace(t.Notes), 1000),
 		}),
 	}
-	s.setEntryOrigin(ctx, t, web, &e)
+	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }

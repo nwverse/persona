@@ -10,13 +10,9 @@ private struct SettingsChoicePreview<Example: View>: View {
     var secondLabel = String(localized: "On")
     var selectionLabel: String? = nil
     @ViewBuilder var example: (Bool) -> Example
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.s))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: Theme.Space.s))
-        layout {
+        HStackLayout(alignment: .top, spacing: Theme.Space.s) {
             panel(firstLabel, alternative: false)
             panel(secondLabel, alternative: true)
         }
@@ -52,6 +48,35 @@ private struct SettingsChoicePreview<Example: View>: View {
     }
 }
 
+struct SidebarConversationTreeSettingsPreview: View {
+    let title: String
+    let enabled: Bool
+
+    var body: some View {
+        SettingsChoicePreview(title: title, identifier: "settings-preview-sidebar-conversation-tree", selected: enabled) { expanded in
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.xs) {
+                    PersonaFace(size: Theme.Size.iconS, design: .mochi, state: expanded ? .working : .idle)
+                    Text("Main Chat").font(Theme.Font.captionStrong)
+                    if expanded {
+                        Spacer(minLength: 0)
+                        ThemedIcon(Theme.Icon.expand)
+                    }
+                }
+                if expanded {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        Label("Pick a meetup time [Sidebar Preview]", systemImage: Theme.Icon.todo)
+                        Label("Check the forecast [Sidebar Preview]", systemImage: Theme.Icon.agents)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, Theme.Space.s)
+                }
+            }
+        }
+    }
+}
+
+#if os(iOS)
 struct AgentIconSettingsPreview: View {
     var backdrop: AgentIconPrefs.Backdrop
     var badge: Bool
@@ -245,4 +270,5 @@ struct TranslationDisplaySettingsPreview: View {
         }
     }
 }
+#endif
 #endif

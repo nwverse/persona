@@ -27,9 +27,9 @@
     <string name="chat_engine_history_retry">再試行</string>
     <string name="chat_engine_switch_skip">次回から確認しない</string>
     <string name="chat_engine_switch_ask_again">切り替え前に確認する</string>
-    <string name="chat_engine_switch_title">エージェントを切り替えますか？</string>
+    <string name="chat_engine_switch_title">Agent を切り替えますか？</string>
     <string name="chat_engine_switch_explanation">次のメッセージを送ると、別のエージェントがこの会話の要約を使って続行します。一部の推論や詳細が失われる可能性があります。切り戻すと元のセッションを再開できます。切り替え時にプロンプトキャッシュが一度クリアされ、トークンの使用量が増える場合があります。</string>
-    <string name="chat_engine_switch_confirm">切り替える</string>
+    <string name="chat_engine_switch_confirm">Agent を切り替える</string>
     <string name="chat_engine_switch_keep">現在のエージェントを維持</string>
     <string name="chat_engine_switch_cancel_pending">切り替え予約を取り消す</string>
     <string name="chat_engine_switch_resumed">セッションを再開</string>
@@ -50,4 +50,9 @@
     <string name="chat_modelpanel_switch_unconfirmed">切り替え結果を確認できません。再試行では同じリクエストを使い、新たな切り替えは開始しません。%1$s</string>
     <string name="chat_modelpanel_supervision_unavailable">この接続は独立したタスクのフォローアップ指示を受け取れません。</string>
     <string name="chat_model_changed">モデルが %1$s から %2$s に変わりました</string>
+    <string name="chat_modelpanel_pin_label">すべてのモデルを切り替えるときもこのモデルを固定</string>
+    <string name="chat_modelpanel_pin_hint">一括切り替えでほかの会話を標準に従わせても、この会話はこのモデルのままです。</string>
+    <string name="chat_modelpanel_pin_saved">「%1$s」を %2$s に固定しました</string>
+    <string name="chat_modelpanel_pin_cleared">「%1$s」の固定を解除しました</string>
+    <string name="chat_modelpanel_pin_this_chat">この会話</string>
 </resources>

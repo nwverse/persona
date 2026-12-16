@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -10,13 +11,13 @@ import (
 // These fixtures exercise AssistantReplyDelivery against the item shape a
 // rotated logical segment presents to the transcript layer: every item id and
 // every reference to a projected item carries the "segment:<segment-id>:"
-// prefix that conversationlog.Segment.Project writes for an ordinal>1 segment.
+// prefix that logread.Project writes for an ordinal>1 segment.
 // The runtime's agy_turn_end record links the round input by that same
-// projected id once Segment.Project rewrites turn_duration.user_item_id; if the
+// projected id once logread.Project rewrites turn_duration.user_item_id; if the
 // link stayed physical, supervisionRoundClosed compares mismatched ids and
 // scans past the round's own close. The projection rewrite itself (including
 // the TurnDuration link and copy-on-write) is locked in
-// internal/conversationlog/segments_test.go.
+// internal/conversationlog/logread/segments_test.go.
 func projectedSupervisionFixture(t *testing.T) (conv string, turn proto.TaskResultTurnID, items []proto.Item, wake1, reply1, dur1, wake2 proto.Item) {
 	t.Helper()
 	const segPrefix = "segment:seg-active:"
@@ -379,10 +380,10 @@ func TestAssistantReplyDeliveryOpenSiblingSupervisionRound(t *testing.T) {
 	})
 }
 
-func TestIsSupervisionToolName(t *testing.T) {
+func TestToolUseMayAffectSupervision(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		want bool
+		name, input      string
+		incomplete, want bool
 	}{
 		{name: "mcp__persona__task_review", want: true},
 		{name: "mcp__persona__supervision_finish", want: true},
@@ -393,10 +394,19 @@ func TestIsSupervisionToolName(t *testing.T) {
 		{name: "Bash", want: false},
 		{name: "Read", want: false},
 		{name: "mcp__other__task_review", want: false},
+		{name: "persona_call", input: `{"name":"task_review","arguments":{"verdict":"needs_user"}}`, want: true},
+		{name: "persona_tool_call", input: `{"name":"todo_create","arguments":{}}`, want: false},
+		{name: "mcp__persona__persona_tool_call", input: `{"name":"task_review","arguments":[] }`, want: false},
+		{name: "mcp__persona__persona_tool_call", incomplete: true, want: true},
+		{name: "mcp__other__persona_tool_call", incomplete: true, want: false},
 		{name: "", want: false},
 	} {
-		if got := IsSupervisionToolName(tc.name); got != tc.want {
-			t.Errorf("IsSupervisionToolName(%q) = %v, want %v", tc.name, got, tc.want)
+		use := proto.Item{ToolName: tc.name, ToolInput: json.RawMessage(tc.input)}
+		if tc.incomplete {
+			use.Stored = &proto.StoredItem{Complete: false}
+		}
+		if got := ToolUseMayAffectSupervision(use); got != tc.want {
+			t.Errorf("ToolUseMayAffectSupervision(%q, %q, incomplete=%t) = %v, want %v", tc.name, tc.input, tc.incomplete, got, tc.want)
 		}
 	}
 }

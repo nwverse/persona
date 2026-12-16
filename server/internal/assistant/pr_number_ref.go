@@ -90,24 +90,10 @@ func closeoutPRRef(text string) string {
 	return ref
 }
 
-func canonicalReplyPR(raw string) string {
-	if _, link, err := repository.ParseTaskLink(raw); err == nil && link.Kind == "pull_request" {
-		return link.CanonicalURL
-	}
-	return raw
-}
-
-func sameReplyPR(a, b string) bool {
-	return a == b || canonicalReplyPR(a) == canonicalReplyPR(b)
-}
+func sameReplyPR(a, b string) bool { return repository.SamePR(a, b) }
 
 // The checkout lookup uses gh. Other providers can supply native evidence without that lookup.
 func githubPROwnershipCandidate(raw string) bool {
-	host, _ := repository.RemoteHost(raw)
-	switch host {
-	case "github.com", "www.github.com", "api.github.com", "ssh.github.com":
-		return true
-	}
 	identity, link, err := repository.ParseTaskLink(raw)
 	return err == nil && identity.Provider == repository.GitHub && link.Kind == "pull_request"
 }

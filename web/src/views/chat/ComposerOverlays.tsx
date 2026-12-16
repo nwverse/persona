@@ -96,17 +96,21 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
   attachPreparing,
   cancelPreparing,
   preparingKey,
+  resolveKey,
   imageScale,
 }: {
   current: () => boolean;
   roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow;
-  startPreparing: (file: File) => { id: string } | null;
+  startPreparing: (file: File, key?: string) => { id: string } | null;
   attachPreparing: (id: string, image: DraftImage, original: File) => boolean;
   cancelPreparing: (id: string) => void;
   preparingKey: (id: string) => string | undefined;
+  resolveKey?: () => string;
   imageScale?: Promise<typeof import("../../lib/image-scale")>;
 }) {
   const { draftKey, machineId, uploadDest, limits } = target;
+  let activeKey = draftKey;
+  const currentTargetKey = () => resolveKey?.() ?? activeKey;
   const entries = picked.map((entry) => (entry instanceof File ? { file: entry } : entry));
   const spills = new Map<string, Record<ImageOverflow, File[]>>();
   const others = new Map<string, File[]>();
@@ -137,25 +141,28 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
       return;
     }
     if (!activePreparingId) {
+      const targetKey = currentTargetKey();
       if (!file.type.startsWith("image/")) {
-        if (machineId) pushOther(draftKey, file);
+        if (machineId) pushOther(targetKey, file);
         else toast(t("chat-composeroverlays.images_only"), "error");
         continue;
       }
       if (file.size > MAX_PICTURE_SOURCE) {
-        if (machineId) pushOther(draftKey, file);
+        if (machineId) pushOther(targetKey, file);
         else showImageAttachmentError(file);
         continue;
       }
-      if (roomForImage(0) === "count") {
-        pushSpill(draftKey, "count", file);
+      if (roomForImage(0, 0, targetKey) === "count") {
+        pushSpill(targetKey, "count", file);
         continue;
       }
       // A slot freed mid-batch (for example after cancelling a preparing tile): track this image too so Send stays gated.
-      activePreparingId = startPreparing(file)?.id;
+      activePreparingId = startPreparing(file, targetKey)?.id;
       if (!activePreparingId) continue;
     }
-    if (!preparingKey(activePreparingId)) continue;
+    const beforeKey = preparingKey(activePreparingId);
+    if (!beforeKey) continue;
+    activeKey = beforeKey;
     let image: DraftImage | null = null;
     try {
       image = await fitDraftImage(file, limits(), imageScale);
@@ -169,6 +176,7 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
       return;
     }
     if (!key) continue;
+    activeKey = key;
     if (!image) {
       cancelPreparing(activePreparingId);
       if (machineId) pushOther(key, file);
@@ -364,7 +372,7 @@ function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () =
   const label = t("chat-composeroverlays.pasted_chip", { count: text.length });
   return (
     <span data-pasted-chip className={cx(
-      "inline-flex h-6.5 max-w-full items-center gap-1 rounded-control border px-2 text-label transition-colors",
+      "inline-flex h-7 max-w-full items-center gap-1 rounded-control border pr-1 pl-2 text-label transition-colors",
       pop.open ? "border-accent/40 bg-accent-tint text-accent-ink" : "border-line bg-inset text-ink-2 hover:bg-hover",
     )}>
       <button ref={pop.anchorRef} type="button" aria-expanded={Boolean(pop.open)} aria-haspopup="dialog"
@@ -373,9 +381,9 @@ function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () =
         <Icon name="paste" size={12} className="shrink-0 opacity-75" />
         <span className="truncate">{label}</span>
       </button>
-      <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} onClick={onRemove}
-        className="ml-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] text-ink-3 transition-colors hover:bg-hover hover:text-ink">
-        <Icon name="x" size={10} stroke={2.4} />
+      <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} title={t("chat-composeroverlays.pasted_remove")} onClick={onRemove}
+        className="touch-hit ml-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink">
+        <Icon name="x" size={11} stroke={2.4} />
       </button>
       {pop.open && (
         <PastedPopover text={text} label={label} anchorRef={pop.anchorRef} popRef={pop.popRef} autoFocus={pop.byKeyboard}

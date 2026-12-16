@@ -44,6 +44,7 @@ class SettingsHomeGroupsTest {
         override val state: StateFlow<SidebarNavigationState> = MutableStateFlow(SidebarNavigationState())
         override suspend fun refresh() = Unit
         override suspend fun update(prefs: SidebarPrefs): Boolean = true
+        override suspend fun setOmitted(page: String, omitted: Boolean) = error("Unexpected sidebar edit")
         override suspend fun reset(): Boolean = true
         override fun clearError() = Unit
     }
@@ -163,9 +164,9 @@ class SettingsHomeGroupsTest {
         val capabilitiesOrder = listOf(
             "Capabilities",
             "Models",
-            "Agent",
+            "Agents",
             "Repositories",
-            "Skills",
+            "Skills & Tools",
             "Saved Prompts",
             "Integrations & Extensions",
         )
@@ -189,7 +190,7 @@ class SettingsHomeGroupsTest {
             .forEach { label -> assertEquals("Expected $label off Settings home", 0, rule.onAllNodesWithText(label).fetchSemanticsNodes().size) }
 
         rule.onNodeWithText("Repositories").performClick()
-        rule.onNodeWithText("Skills").performClick()
+        rule.onNodeWithText("Skills & Tools").performClick()
         rule.onNodeWithText("Saved Prompts").performClick()
         rule.onNodeWithText("Extension market").performClick()
         assertEquals(
@@ -292,12 +293,16 @@ class SettingsHomeGroupsTest {
 
     @Test fun twoPaneSelectionHighlightsParentGroupOnlyWhenNotSearching() {
         val general = SettingsPageRoute(SettingsPage.General)
+        val appearance = SettingsPageRoute(SettingsPage.Appearance)
+        val layout = SettingsPageRoute(SettingsPage.InterfaceLayout)
         val notifications = SettingsPageRoute(SettingsPage.NotificationBackground)
         val models = SettingsPageRoute(SettingsPage.ModelConfig)
         val agent = SettingsPageRoute(SettingsPage.AgentSettings)
         val advanced = SettingsPageRoute(SettingsPage.Advanced)
         val diagnostics = SettingsPageRoute(SettingsPage.Diagnostics)
 
+        assertTrue(settingsHomeEntrySelected(appearance, layout, searching = false))
+        assertFalse(settingsHomeEntrySelected(appearance, layout, searching = true))
         for (child in listOf(SettingsPage.Language, SettingsPage.SidebarPages, SettingsPage.Translation, SettingsPage.About)) {
             assertTrue(settingsHomeEntrySelected(general, SettingsPageRoute(child), searching = false))
             assertFalse(settingsHomeEntrySelected(general, SettingsPageRoute(child), searching = true))
@@ -357,12 +362,14 @@ class SettingsHomeGroupsTest {
         }
         for ((term, expectedLabel) in listOf(
             "git" to "Repositories",
-            "skills" to "Skills",
+            "skills" to "Skills & Tools",
             "slash" to "Saved Prompts",
             "triage" to "Automation",
             "sent as you" to "Records sent as you",
             "language" to "Language",
+            "interface layout" to "Interface layout",
             "sidebar" to "Organize sidebar",
+            "hidden" to "Organize sidebar",
             "translation" to "Translation",
             "update" to "About and updates",
             "assistants" to "Assistants",
@@ -400,7 +407,7 @@ class SettingsHomeGroupsTest {
         rule.onNodeWithText("Repositories").performClick()
         rule.runOnIdle { query = "skills" }
         rule.waitForIdle()
-        rule.onNodeWithText("Skills").performClick()
+        rule.onNodeWithText("Skills & Tools").performClick()
         rule.runOnIdle { query = "slash" }
         rule.waitForIdle()
         rule.onNodeWithText("Saved Prompts").performClick()

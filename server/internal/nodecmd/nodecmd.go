@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/writeboundary/ossandbox"
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/machineops"
 	"github.com/nwverse/persona/server/internal/mcpserver"
@@ -35,7 +35,15 @@ import (
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/scriptcli"
 	"github.com/nwverse/persona/server/internal/toolcli"
+	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
+
+func init() {
+	assistantskills.BindBuiltinCommands(func(name string) bool {
+		_, ok := commandport.LookupCommand(name)
+		return ok
+	})
+}
 
 // Build is what the program was built as (its -X flags).
 type Build struct {
@@ -217,8 +225,12 @@ func runNode(ctx context.Context, args []string, b Build) error {
 			return err
 		case "agy-hooks": // Persona's entries in the Antigravity CLI's hooks file (node/agyhooks.go)
 			return node.AgyHooksCommand(args[1:], os.Stdout)
+		case "agy-profile":
+			return runAgyProfile(ctx, args[1:], os.Stdin, os.Stdout)
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
 			return node.AgyDesktopMCPCommand(args[1:], os.Stdout)
+		case "cursor-hooks": // Persona's entries in the Cursor CLI's hooks file (node/cursorhooks.go)
+			return node.CursorHooksCommand(args[1:], os.Stdout)
 		case "reset-uid":
 			if err := noExtraArgs("reset-uid", args[1:]); err != nil {
 				exitNodeUsage(err)

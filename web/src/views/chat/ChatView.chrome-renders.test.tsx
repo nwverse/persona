@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Each item pushed to the open conversation renders ChatView again (its transcript changed). The header and the composer
 // around it did not change, so they stay put: counted through a leaf each one draws (the header's "Session info" dialog,
-// the composer's context chips, the composer's permission picker).
+// the composer's input field, the composer's permission picker).
 import { openAgentMore } from "../../test/agent-menu";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -14,7 +14,7 @@ vi.hoisted(() => {
 
 type SessionListener = Parameters<typeof import("../../lib/store").listenSession>[2];
 
-const renders = vi.hoisted(() => ({ info: 0, chips: 0, modes: 0 }));
+const renders = vi.hoisted(() => ({ info: 0, field: 0, modes: 0 }));
 const live = vi.hoisted(() => ({ listeners: new Set<SessionListener>() }));
 vi.mock("./SessionDialogs", async (load) => {
   const real = await load<typeof import("./SessionDialogs")>();
@@ -30,10 +30,12 @@ vi.mock("./PermissionPicker", async (load) => {
   const { createElement } = await import("react");
   return { ...real, PermissionPicker: (p: Parameters<typeof real.PermissionPicker>[0]) => (renders.modes++, createElement(real.PermissionPicker, p)) };
 });
-vi.mock("../link/ContextChips", async (load) => {
-  const real = await load<typeof import("../link/ContextChips")>();
+// The field is drawn on each of the composer's renders; the context chips counted here before are drawn only while
+// something is staged above the input (#29870).
+vi.mock("./ComposerField", async (load) => {
+  const real = await load<typeof import("./ComposerField")>();
   const { createElement } = await import("react");
-  return { ...real, ContextChips: (p: Parameters<typeof real.ContextChips>[0]) => (renders.chips++, createElement(real.ContextChips, p)) };
+  return { ...real, ComposerField: (p: Parameters<typeof real.ComposerField>[0]) => (renders.field++, createElement(real.ComposerField, p)) };
 });
 vi.mock("../../lib/store", async (load) => ({
   ...(await load<typeof import("../../lib/store")>()),
@@ -87,7 +89,7 @@ const push = (seq: number, x: Partial<Item> = {}) => act(async () => {
   // Measure the render after the normal transcript burst window has committed.
   await new Promise((resolve) => setTimeout(resolve, ITEM_COALESCE_MS));
 });
-const zero = () => Object.assign(renders, { info: 0, chips: 0, modes: 0 });
+const zero = () => Object.assign(renders, { info: 0, field: 0, modes: 0 });
 const updateNotice = () => host.querySelector<HTMLElement>("[data-assistant-update]");
 const waitForUpdateNotice = (label: string) => vi.waitFor(async () => {
   await act(async () => { await vi.dynamicImportSettled(); });
@@ -144,7 +146,7 @@ async function open(view: React.ReactElement<{ assistant?: boolean }>, session =
   await act(async () => { await vi.dynamicImportSettled(); });
   expect(live.listeners.size).toBeGreaterThan(0);
   expect(renders.info).toBeGreaterThan(0);
-  expect(renders.chips).toBeGreaterThan(0);
+  expect(renders.field).toBeGreaterThan(0);
   expect(renders.modes).toBeGreaterThan(0);
   zero();
 }
@@ -400,7 +402,7 @@ it("an agent's page: pushed items leave its header and composer alone, a session
   for (let seq = 1; seq <= 10; seq++) await push(seq);
   // Non-critical bursts share the transcript's coalescing window; the commits it makes still leave the chrome alone.
   await vi.waitFor(() => expect(host.textContent).toContain("row 10"));
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   act(() => applyCompleteSessions([row({ title: "Renamed" })]));
   await settle();
@@ -427,7 +429,7 @@ it("a pushed inline reference and its disclosure leave the header and composer a
   });
   act(() => token()!.click());
   expect(host.textContent).toContain("Look for edge cases.");
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 // the first page: this many exchanges, a question and its reply each
@@ -525,12 +527,12 @@ it("the assistant: the header draws again only when what its face reads changes"
   for (let seq = 1; seq <= 10; seq++) await push(seq);
   // Non-critical bursts share the transcript's coalescing window; the commits it makes still leave the chrome alone.
   await vi.waitFor(() => expect(host.textContent).toContain("row 10"));
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   // a message of yours last: the face thinks again (lib/persona.ts personaState)
   await push(11, { role: "user" });
   expect(renders.info).toBe(1);
-  expect(renders.chips).toBe(0);
+  expect(renders.field).toBe(0);
 });
 
 it("follows the conversation owner's computer update and pending restart without drawing the chat chrome again", async () => {
@@ -551,7 +553,7 @@ it("follows the conversation owner's computer update and pending restart without
     setRoster(roster(false));
   });
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 
   for (const phase of ["waiting_idle", "transferring"] as const) {
     await update(phase);
@@ -577,7 +579,7 @@ it("follows the conversation owner's computer update and pending restart without
   expect(updateNotice()?.textContent).toContain(t("chat-assistantupdate.restart_when_idle"));
   act(() => setRoster(roster(false)));
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 it("matches a legacy host by hostname and keeps the notice out of Agent sessions", async () => {
@@ -602,7 +604,7 @@ it("follows a conversation's own computer on a hub that predates the roster and 
   await waitForUpdateNotice(t("chat-assistantupdate.updating"));
   act(() => applyMachine({ ...node, deploying: false }));
   expect(updateNotice()).toBeNull();
-  expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
+  expect(renders).toEqual({ info: 0, field: 0, modes: 0 });
 });
 
 it("the main conversation's composer has the model pill, without an effort chip (#5032, #5033)", async () => {
@@ -781,36 +783,48 @@ it("/workflows opens the Background tasks panel at the latest run instead of goi
   act(() => openPanel(null));
 });
 
-it.each(["list", "lookup"])("does not interrupt from an open Agent header after the %s revokes permission", async (source) => {
+it("does not interrupt from an open Agent header after the list revokes permission", async () => {
   const shown = row({ capabilities: { read: true, send: true, interrupt: true }, updated_at: "2026-01-01T00:00:00.123000000Z" });
   const revoked = { ...shown, capabilities: { ...shown.capabilities, interrupt: false }, updated_at: "2026-01-01T00:00:00.123000001Z" };
-  let exact = shown;
   const page = (session: Session) => Response.json({ sessions: [session], revision: "2", has_more: false, total: 1, remove: [] });
   const fallback = fetcher.getMockImplementation()!;
   fetcher.mockImplementation((url: string, init?: RequestInit) => {
-    if (url.includes("/sessions?") && url.includes("session_id=s1")) return Promise.resolve(page(exact));
     if (url.includes("/sessions?agents_only=1")) return Promise.resolve(page({ ...revoked, waiting: false }));
     return fallback(url, init);
   });
-  if (source === "lookup") applyCompleteSessions([shown], [], { features: [SESSIONS_LOOKUP_FEATURE] });
   await open(<ChatView mid="mac" sid="s1" inPage />, shown);
   act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
   const stop = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((r) => r.textContent?.includes(t("chat-chatview.interrupt")))!;
   expect(stop).toBeDefined();
-  if (source === "list") {
-    await act(async () => { await runtimeAgents.load(); });
-    expect(runtimeAgents.getSnapshot().rows[0].capabilities?.interrupt).toBe(false);
-  } else {
-    exact = revoked;
-  }
+  await act(async () => { await runtimeAgents.load(); });
+  expect(runtimeAgents.getSnapshot().rows[0].capabilities?.interrupt).toBe(false);
+  await act(async () => stop.click());
+  await settle();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+});
+
+it("asks the hub to stop from an open Agent header after the lookup revoked permission, without re-reading the session", async () => {
+  const shown = row({ capabilities: { read: true, send: true, interrupt: true }, updated_at: "2026-01-01T00:00:00.123000000Z" });
+  const revoked = { ...shown, capabilities: { ...shown.capabilities, interrupt: false }, updated_at: "2026-01-01T00:00:00.123000001Z" };
+  const page = (session: Session) => Response.json({ sessions: [session], revision: "2", has_more: false, total: 1, remove: [] });
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((url: string, init?: RequestInit) => {
+    if (url.includes("/sessions?") && url.includes("session_id=s1")) return Promise.resolve(page(revoked));
+    return fallback(url, init);
+  });
+  applyCompleteSessions([shown], [], { features: [SESSIONS_LOOKUP_FEATURE] });
+  await open(<ChatView mid="mac" sid="s1" inPage />, shown);
+  act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
+  const stop = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((r) => r.textContent?.includes(t("chat-chatview.interrupt")))!;
+  expect(stop).toBeDefined();
   expect(getSession("mac", "s1")?.capabilities?.interrupt).toBe(true);
   const reads = () => fetcher.mock.calls.filter(([url]) => String(url).includes("session_id=s1")).length;
   const before = reads();
   await act(async () => stop.click());
   await settle();
-  if (source === "lookup") await vi.waitFor(() => expect(reads()).toBe(before + 1), { timeout: 5_000 });
-  await settle();
-  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+  // The node/hub is authoritative about a revoked stop; the header does not spend a GET /sessions first.
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(1);
+  expect(reads()).toBe(before);
 });
 
 it("after the pushes, sending and stopping still go out", async () => {

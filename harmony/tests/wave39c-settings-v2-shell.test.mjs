@@ -81,7 +81,6 @@ test('Settings v2 classifies all four connection states and parses assistant sna
     next_suggestions: false,
     default_permission_mode: 'acceptEdits'
   });
-  assert.equal(snap.todos_v2, true);
   assert.equal(snap.next_suggestions, false);
   assert.equal(snap.default_permission_mode, 'acceptEdits');
   assert.equal(modifiedSettingsV2Categories(snap, {}).has('labs'), false);
@@ -272,7 +271,6 @@ test('modified only detects customized assistant and device settings with zero d
   // Untouched default server assistant response (`profile.go` view defaults).
   const defaultAssistantRecord = assistantSnapshotFromRecord({
     settings_v2: true,
-    todos_v2: true,
     memory_dreaming: false,
     agents_highlights: false,
     timeline_highlights: false,
@@ -347,16 +345,19 @@ test('modified only detects customized assistant and device settings with zero d
   assert.ok(modifiedSettingsV2Categories({ start_requested_tasks: false }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ main_supervises_own_tasks: true }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agent_tasks: true }, {}).has('automation'));
-  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
+  assert.ok(modifiedSettingsV2Categories({ orchestration_policy: 'autonomous' }, {}).has('automation'));
+  // Two tiers (#29028): only Autonomous counts as modified; the default and a retired model_led do not.
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'guided' }, {}).has('automation'));
+  assert.ok(!modifiedSettingsV2Categories({ orchestration_policy: 'model_led' }, {}).has('automation'));
   assert.ok(modifiedSettingsV2Categories({ agents_highlights: true }, {}).has('labs'));
-  assert.ok(modifiedSettingsV2Categories({ todos_v2: false }, {}).has('labs'));
+  assert.ok(!modifiedSettingsV2Categories(assistantSnapshotFromRecord({ todos_v2: false }), {}).has('labs'));
 
   const filtered = settingsV2Sections(ctx, true, modified);
   assert.deepEqual(filtered.map((s) => s.group.id), ['preferences', 'intelligence', 'system']);
 
   // Selective lab only -> only System group appears when Modified only is active; older-Hub settings_v2: false is ignored.
   assert.equal(modifiedSettingsV2Categories(assistantSnapshotFromRecord({ settings_v2: false }), {}).size, 0);
-  const labsOnly = modifiedSettingsV2Categories({ todos_v2: false }, {});
+  const labsOnly = modifiedSettingsV2Categories({ timeline_highlights: true }, {});
   assert.deepEqual([...labsOnly], ['labs']);
   const labsOnlySections = settingsV2Sections(ctx, true, labsOnly);
   assert.equal(labsOnlySections.length, 1);
@@ -508,6 +509,8 @@ test('SettingsV2View, SettingsPage, Index, and LabsSettingsPage obey design syst
   // Labs retires settings_v2 switch and duplicate SettingsCopySheet while keeping assistant snapshot sync.
   assert.doesNotMatch(labsSrc, /settings\.labs\.settings_v2/);
   assert.doesNotMatch(labsSrc, /toggleSettingsV2/);
+  assert.doesNotMatch(labsSrc, /settings\.labs\.todos_v2|\.todosV2(?:Supported|\b)/);
+  assert.match(labsSrc, /labs_todos_v2_prefs_title/);
   assert.doesNotMatch(labsSrc, /SettingsCopySheet/);
   assert.match(labsSrc, /settingsV2StateStore\.ingestAssistantRecord\(/);
 
@@ -516,4 +519,25 @@ test('SettingsV2View, SettingsPage, Index, and LabsSettingsPage obey design syst
   assert.match(appearanceSrc, /SettingsCopySheet\(/);
   assert.doesNotMatch(appearanceSrc, /resolveSettingsV2Enabled/);
   assert.doesNotMatch(appearanceSrc, /loadSettingsV2State/);
+});
+
+test('pairing help follows the connected device settings rows in each locale', () => {
+  const context = defaultPairedContext();
+  const target = resolveSettingsV2CategoryDestination('devices', context);
+  assert.equal(target.kind, 'category');
+  const rows = settingsV2EntriesInCategory(target.category, context);
+  const pairing = rows.find(row => row.id === 'phone_pairing');
+  assert.ok(pairing, 'the pairing page must be reachable without using search');
+  assert.ok(rows.some(row => row.id === 'devices'), 'browser approval has a separate signed-in devices row');
+  const steps = ['settings', resolveSettingsLabelKey(target.page),
+    resolveSettingsLabelKey(pairing.routePage || pairing.id), 'net_pair_qr_header'];
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const catalog = loadMergedLocaleCatalog(locale);
+    const labels = steps.map(key => catalog.get(key));
+    assert.ok(labels.every(Boolean), locale);
+    const path = labels.join(' › ');
+    for (const key of ['welcome_action_hint', 'phone_pair_scan_info']) {
+      assert.ok(catalog.get(key)?.includes(path), `${locale} ${key} should point to ${path}`);
+    }
+  }
 });

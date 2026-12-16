@@ -108,6 +108,21 @@ type agyChannelSpec struct {
 // agyChannelFor resolves the isolated channel pool spec for an Antigravity launcher on demand. Native `agy` (or a
 // managed agy launcher without API-key provider settings) returns nil so the companion routes it to the native OAuth pool.
 func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelSpec, error) {
+	if n != nil && strings.HasPrefix(launcher, agyProfilePrefix) {
+		id := strings.TrimPrefix(launcher, agyProfilePrefix)
+		env, err := enabledAgyProfileEnv(n.home, id)
+		if err != nil {
+			return nil, err
+		}
+		identity, signedIn, err := readAgyProfileSignIn(n.home, id)
+		if err != nil {
+			return nil, err
+		}
+		if !signedIn {
+			return nil, errors.New("agy-profile: sign in before starting a conversation")
+		}
+		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+agyProfileBinding(identity, signedIn), env), nil
+	}
 	if n == nil || launcher == "" || shellLauncherNames()[launcher] {
 		return nil, nil
 	}
@@ -137,12 +152,15 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
 func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+	if strings.HasPrefix(launcher, agyProfilePrefix) {
+		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
+			return nil, errors.New("agy-profile: a local Antigravity companion is required")
+		}
+		return n.agyChannelFor(ctx, launcher)
+	}
 	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
 		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
 			return nil, nil
-		}
-		if strings.TrimSpace(env["GOOGLE_GEMINI_BASE_URL"]) != "" && env["PERSONA_AGY_MODEL_PROVIDER"] == "" {
-			env["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
 		}
 		return buildAgyChannelSpec(launcher, "", env), nil
 	}
@@ -151,13 +169,14 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
 	hasKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
+	hasBaseURL := strings.TrimSpace(envMap["GOOGLE_GEMINI_BASE_URL"]) != ""
 	provider := strings.TrimSpace(envMap["PERSONA_AGY_MODEL_PROVIDER"])
-	if hasKey && provider == "" {
-		envMap["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
-		provider = "gemini"
+	if (hasKey || hasBaseURL) && provider == "" {
+		envMap["PERSONA_AGY_MODEL_PROVIDER"] = agyGeminiProvider
+		provider = agyGeminiProvider
 	}
 	authMode := "oauth"
-	if strings.EqualFold(provider, "gemini") || hasKey {
+	if strings.EqualFold(provider, agyGeminiProvider) || hasKey {
 		authMode = "gemini-api-key"
 	}
 	if authMode == "oauth" && len(envMap) == 0 {
@@ -231,7 +250,7 @@ func (rh *RuntimeHost) wakeAgyBridge() {
 	}
 }
 
-// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, and
+// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, Kiro CLI, and
 // Antigravity Desktop on macOS) once Listen runs. Production nodes (`personad node --attach` and `personad node --stdio`)
 // enable this; unit test fixtures leave it off so the host machine's installed CLIs and desktop apps never join
 // synthetic runtime tests.

@@ -68,9 +68,9 @@
   "back_to": "Back to {version}",
   "roll_back_detail": "Goes from {from} back to the previous version, {to}. Only one step back; settings and secrets are kept, and permissions return to the old version's.",
   "uninstalled": "Uninstalled \"{name}\"",
-  "uninstall_detail": "Stops its program and deletes its package, settings and secrets. Connectors it provides are removed from the inbox, knowledge base and assistant. Install it again to use it.",
+  "uninstall_detail": "Uninstalling stops the extension, removes its connectors, revokes its permissions and deletes its secrets.",
   "keep_data": "Keep its data",
-  "keep_data_detail": "{path} stays, so a reinstall can pick up where it left off.",
+  "keep_data_detail": "Keep files in {path} and safe preferences for a compatible reinstall. Uncheck to permanently delete data and backups.",
   "network_title": "Network and isolation",
   "sandbox_label": "Run in a sandbox",
   "sandbox_default_on": "On by default: not from the official marketplace",
@@ -104,5 +104,13 @@
   "host_field_label": "Address to allow {name}",
   "host_allowed": "Allowed {host}",
   "host_revoked": "Revoked {host}",
-  "signature_key": "Verified with key {key}"
+  "signature_key": "Verified with key {key}",
+  "non_default_scope_note": "Installs, toggles, and sandbox or egress changes apply only to this assistant.",
+  "preview_provenance_official": "Official verified",
+  "preview_provenance_third_party": "Verified third-party",
+  "preview_provenance_unsigned": "Unsigned / Local",
+  "preview_zero_config": "Zero-config",
+  "preview_tier_web_bundle": "Rich WebUI",
+  "preview_tier_declarative": "Native UI",
+  "preview_tier_headless": "Background tool"
 }

@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
+  "description": "Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -22,7 +22,8 @@
               "type": "string"
             },
             "url": {
-              "type": "string"
+              "type": "string",
+              "description": "Public HTTP(S) or abs .md/.markdown/.txt (file://) in manager scratch/artifact root/owner .scratch"
             }
           }
         }
@@ -100,6 +101,10 @@
           "low_roi_edge"
         ]
       },
+      "quality_defect": {
+        "type": "boolean",
+        "description": "substantive_new: unmet goal/worker fault"
+      },
       "checks": {
         "type": "array",
         "items": {
@@ -110,12 +115,11 @@
           "properties": {
             "criterion": {
               "type": "string",
-              "description": "Exact text or unique prefix ending in … or ..."
+              "description": "exact/unique prefix… or index(1+)"
             },
             "index": {
               "type": "integer",
-              "minimum": 1,
-              "description": "1-based done_when index"
+              "minimum": 1
             },
             "met": {
               "type": "boolean"
@@ -168,15 +172,14 @@
       },
       "note": {
         "type": "string",
-        "description": "rework: Agent instructions (Chinese); else note"
+        "description": "Rework in Chinese, else note"
       },
       "outcome": {
         "type": "string",
         "enum": [
           "done",
           "cannot"
-        ],
-        "description": "default done"
+        ]
       },
       "headline": {
         "type": "string",
@@ -192,7 +195,6 @@
       },
       "visual_evidence": {
         "type": "object",
-        "description": "visual proof",
         "properties": {
           "screenshots": {
             "type": "array",
@@ -224,16 +226,26 @@
           "external_event",
           "date"
         ],
-        "description": "parked (req); someone_else: prefer wake_on"
+        "description": "parked req. someone_else prefers wake_on. 14d max unless date+evidence.target=RFC3339 owner decision ID"
       },
       "until": {
+        "type": "string"
+      },
+      "recheck_url_if_approval_required": {
         "type": "string",
-        "description": "duration/RFC3339"
+        "description": "job URL+until"
       },
       "link": {
         "type": "string"
       },
       "recommend": {
+        "type": "string"
+      },
+      "prior_decision": {
+        "type": "string",
+        "description": "owner decision/date or none"
+      },
+      "new_context": {
         "type": "string"
       },
       "why_owner": {
@@ -264,6 +276,9 @@
               "type": "string",
               "maxLength": 80
             },
+            "grants_execute": {
+              "type": "boolean"
+            },
             "follow_up_message": {
               "type": "object",
               "required": [
@@ -291,24 +306,21 @@
                 "text": {
                   "type": "string"
                 }
-              },
-              "description": "bot send"
+              }
             }
           }
         },
-        "description": "recommended first"
+        "description": "best first. grants_execute=writes. can_wait=briefing"
       },
       "cost_of_waiting": {
         "type": "string",
         "maxLength": 80
       },
       "question_quote": {
-        "type": "string",
-        "description": "Agent question"
+        "type": "string"
       },
       "can_wait": {
-        "type": "boolean",
-        "description": "defer to briefing"
+        "type": "boolean"
       },
       "deadline": {
         "type": "string",
@@ -323,23 +335,32 @@
       },
       "withdraw_needs_user": {
         "type": "boolean",
-        "description": "close silently"
+        "description": "silent"
       },
       "delivery_review_key": {
         "type": "string",
-        "description": "Latest changed-delivery review request key; preserves owner Pass"
+        "description": "changed delivery"
       },
       "user_check": {
-        "type": "boolean",
-        "description": "owner Pass"
+        "type": "boolean"
       },
       "deferred_scope": {
         "type": "string",
         "maxLength": 600,
-        "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+        "description": "accepted only. user_check=owner Pass"
       },
       "follow_up_todo_id": {
         "type": "string"
+      },
+      "follow_up_mode": {
+        "type": "string",
+        "enum": [
+          "done",
+          "fix_now",
+          "decide",
+          "scheduled",
+          "dropped"
+        ]
       },
       "reversible": {
         "type": "boolean"
@@ -348,8 +369,6 @@
         "type": "object",
         "required": [
           "kind",
-          "target",
-          "wake",
           "next_actor"
         ],
         "properties": {
@@ -377,8 +396,7 @@
               "external",
               "internal",
               "owner"
-            ],
-            "description": "internal date: consent; owner: needs_user"
+            ]
           },
           "url": {
             "type": "string",
@@ -394,8 +412,7 @@
               "merged",
               "terminal",
               "terminal_or_review"
-            ],
-            "description": "PR wake"
+            ]
           },
           "watch": {
             "type": "object",
@@ -423,12 +440,24 @@
                 "maximum": 120,
                 "default": 30
               },
+              "max_wait_s": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 2592000
+              },
+              "stall_after_s": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 2592000
+              },
               "trigger": {
                 "type": "string",
                 "enum": [
                   "exit_code",
                   "changed",
-                  "match"
+                  "match",
+                  "match_any",
+                  "match_regex"
                 ]
               },
               "exit_code": {
@@ -441,13 +470,20 @@
               "match": {
                 "type": "string",
                 "maxLength": 2048
+              },
+              "match_any": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "match_regex": {
+                "type": "string"
               }
-            },
-            "description": "read-only check"
+            }
           },
           "deploy_contains": {
             "type": "object",
-            "description": "wake on deploy",
             "required": [
               "environment",
               "repository",
@@ -509,15 +545,13 @@
                   "sent"
                 ]
               }
-            },
-            "description": "sent"
+            }
           },
           "ready": {
             "type": "boolean",
             "enum": [
               true
-            ],
-            "description": "PR ready"
+            ]
           },
           "wake_on": {
             "type": "object",
@@ -531,7 +565,8 @@
                 "enum": [
                   "lark",
                   "larkx",
-                  "larkcli"
+                  "larkcli",
+                  "whatsapp"
                 ]
               },
               "chat": {
@@ -546,8 +581,7 @@
                   "type": "string"
                 }
               }
-            },
-            "description": "someone_else: wake on reply (from req in groups)"
+            }
           },
           "reply": {
             "type": "object",
@@ -593,11 +627,10 @@
               "request_message_id": {
                 "type": "string"
               }
-            },
-            "description": "exact lark-cli ids"
+            }
           }
         },
-        "description": "parked: watch polls; wake_on for replies"
+        "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match=字面量子串. max_wait_s/stall_after_s(same hash): 0=4h/90m,-1=off"
       }
     }
   }

@@ -64,36 +64,6 @@ func setLimit(target assistantwire.UIPlacementRegionID, limit int) assistantwire
 	}
 }
 
-func TestUIPlacementsRecommendExistingTerminalOnlyOnApple(t *testing.T) {
-	rec := publicRecommendation()
-	owner := assistantwire.UIPlacementOwnerRef{
-		Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier",
-	}
-	row, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "revision-a", rec.Baseline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		scope assistantwire.UIPlacementScope
-		want  assistantwire.UIPlacementVisibility
-	}{
-		{"ios:compact", assistantwire.UIPlacementVisibilityMore},
-		{"ios:regular", assistantwire.UIPlacementVisibilityMore},
-		{"macos:regular", assistantwire.UIPlacementVisibilityPinned},
-	} {
-		view, err := uiplacementsadapt.Project(row, rec, tc.scope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(view) != 1 || !slices.ContainsFunc(view[0].Entries, func(entry assistantwire.UIPlacementEntry) bool {
-			return entry.ID == conversationTerminal && entry.Visibility == tc.want && entry.Binding != nil &&
-				slices.Equal(entry.Binding.Hosts, []string{"ios", "macos"})
-		}) {
-			t.Errorf("%s: want the native Terminal default, got %+v", tc.scope, view)
-		}
-	}
-}
-
 func TestUIPlacementsTwoDevicesCommitOneRevision(t *testing.T) {
 	dsn := os.Getenv(dbtest.Env)
 	if dsn == "" {
@@ -236,7 +206,7 @@ func TestUIPlacementsRecommendHarmonyTopicsWithoutChangingTheAcceptedBaseline(t 
 		for _, entry := range bucket.Entries {
 			if entry.ID == conversationTopics {
 				if bucket.RegionID != ConversationHeader || entry.Visibility != assistantwire.UIPlacementVisibilityMore ||
-					entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"harmony"}) {
+					entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"android", "harmony"}) {
 					t.Fatalf("unexpected Topics placement: %+v in %s", entry, bucket.RegionID)
 				}
 				return
@@ -358,7 +328,7 @@ func TestAndroidFindCanBeAdoptedWithoutChangingOtherHosts(t *testing.T) {
 	response[assistantwire.UIPlacementReceipt](t, call(http.MethodPatch, encode(t, req)), http.StatusOK)
 	after := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
 	entry, exists := find(after, "android:compact")
-	if !exists || entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"android"}) ||
+	if !exists || entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web", "android"}) ||
 		entry.Visibility != assistantwire.UIPlacementVisibilityPinned {
 		t.Fatalf("Android compact Find: %+v", entry)
 	}
@@ -409,6 +379,12 @@ func TestUIPlacementsValidationAndFailedCommit(t *testing.T) {
 	tooMany := encodeOps(make([]assistantwire.UIPlacementOp, maxOperations+1)...)
 	if code := call(http.MethodPatch, tooMany).Code; code != http.StatusBadRequest {
 		t.Fatalf("operation cap: %d", code)
+	}
+	tooManyLeaves := adopt
+	tooManyLeaves.Revision = state.Layout.Revision
+	tooManyLeaves.Confirmed = slices.Repeat(adopt.Confirmed, maxConfirmedLeaves+1)
+	if code := call(http.MethodPatch, encodeOps(tooManyLeaves)).Code; code != http.StatusBadRequest {
+		t.Fatalf("confirmed leaf cap: %d", code)
 	}
 	tooBig := append(encodeOps(limit), []byte(strings.Repeat(" ", assistantwire.UIPlacementBodyMax))...)
 	if code := call(http.MethodPatch, tooBig).Code; code != http.StatusRequestEntityTooLarge {

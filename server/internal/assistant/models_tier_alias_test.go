@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -118,59 +119,6 @@ func TestChatSaveMigratesProfilesAndRollbackWithTheirOwnInheritance(t *testing.T
 	}
 }
 
-func TestChatSaveTierAliasRollbackOnlyKeepsProfileRevision(t *testing.T) {
-	s, f, st := chatAliasFixture(t)
-	ctx := context.Background()
-	profiles := models.ModelProfiles{Revision: 9, Profiles: []models.ModelProfile{{ID: "one", Name: "One"}}}
-	launchers := models.LauncherModels{
-		Model: models.ProfileValue("sonnet"), SmallModel: models.ProfileValue("haiku"), SubagentModel: models.ProfileValue("sonnet"),
-		OpusModel: models.ProfileValue("haiku"), SonnetModel: models.ProfileValue("sonnet"), HaikuModel: models.ProfileValue("haiku"),
-		FableModel: models.ProfileValue("sonnet"), Effort: models.ProfileValue("high"),
-	}
-	state := models.ModelProfileState{Active: "one", Previous: &models.ModelProfileImage{
-		Purposes:  map[string]ModelBinding{"kb": {Provider: "launcher.chat", Model: "sonnet"}},
-		Launchers: map[string]models.LauncherModels{"chat": launchers},
-	}}
-	if err := st.PutSettings(ctx, map[string]any{models.ModelProfilesKey: profiles, models.ModelProfileStateKey: state}); err != nil {
-		t.Fatal(err)
-	}
-	if code, body := clearChatAliasTiers(t, s); code != 200 {
-		t.Fatalf("save: %d %s", code, body)
-	}
-	var gotProfiles models.ModelProfiles
-	if _, err := st.Setting(ctx, models.ModelProfilesKey, &gotProfiles); err != nil {
-		t.Fatal(err)
-	}
-	if gotProfiles.Revision != 9 {
-		t.Fatalf("rollback-only save changed profile revision to %d", gotProfiles.Revision)
-	}
-	gotState, err := s.models().ReadModelProfileState(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotState.Previous.Purposes["kb"].Model != "gw/sonnet" {
-		t.Fatalf("rollback purpose = %+v", gotState.Previous.Purposes["kb"])
-	}
-	modelList := gotState.Previous.Launchers["chat"]
-	for _, field := range models.LauncherModelFields(&modelList, nil) {
-		if *field.Set == nil {
-			t.Fatalf("%s was cleared", field.Name)
-		}
-		want := "gw/sonnet"
-		if field.Name == "small_model" || field.Name == "opus_model" || field.Name == "haiku_model" {
-			want = "gw/fast"
-		} else if field.Name == "effort" {
-			want = "high"
-		}
-		if **field.Set != want {
-			t.Fatalf("%s = %q, want %q", field.Name, **field.Set, want)
-		}
-	}
-	if f.eventTypes() != "model_profile" {
-		t.Fatalf("rollback-only event = %q", f.eventTypes())
-	}
-}
-
 func TestChatSaveTierAliasProfileEventOutsideModelLock(t *testing.T) {
 	s, f, st := chatAliasFixture(t)
 	profiles := models.ModelProfiles{Profiles: []models.ModelProfile{{
@@ -209,9 +157,7 @@ func TestChatSaveTierAliasFailuresWriteNothing(t *testing.T) {
 		}},
 		{name: "assistant settings", key: models.ModelRecordKey("task.t1"), bind: ModelBinding{Model: "sonnet"}, setup: func(s *Service, st *settingsFaultStore) {
 			st.FailKey(settingsKey, errors.New("settings unavailable"))
-			s.prefs.mu.Lock()
-			s.prefs.cached = nil
-			s.prefs.mu.Unlock()
+			s.prefs.profile.Replace(nil, time.Time{})
 		}},
 		{name: "profiles", key: models.ModelRecordKey("kb"), bind: ModelBinding{Provider: "launcher.chat", Model: "sonnet"}, setup: func(_ *Service, st *settingsFaultStore) {
 			st.FailKey(models.ModelProfilesKey, errors.New("profiles unavailable"))

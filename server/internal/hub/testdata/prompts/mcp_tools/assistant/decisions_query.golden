@@ -1,6 +1,6 @@
 {
   "name": "decisions_query",
-  "description": "memory[] scan: tag ranks hits; project excludes other projects and boosts matches (globals stay). by/trust/non-active omit memory; scope=ledger",
+  "description": "channel auto|work|portrait|life|people|all project默认work scope.personal优先画像 tag=space:slug",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -23,6 +23,9 @@
         "type": "string"
       },
       "project": {
+        "type": "string"
+      },
+      "channel": {
         "type": "string"
       },
       "scope": {

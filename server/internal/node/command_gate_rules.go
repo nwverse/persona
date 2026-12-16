@@ -82,10 +82,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/assistant/writeboundary"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -928,7 +928,7 @@ func (cr *compiledCommandGateRule) matchesAllow(req commandGateRuleRequest, effe
 		if isDevNullRedir(rd.target) {
 			continue
 		}
-		resolved := resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home)
+		resolved := shellcmd.ShellPath(rd.target, resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home))
 		if resolved == "" || isSensitiveAllowRedirTarget(rd.target, resolved, req) {
 			return false
 		}
@@ -1286,7 +1286,7 @@ func pathGlobMatchesAllow(pattern string, req commandGateRuleRequest, inv custom
 		if isDevNullRedir(rd.target) {
 			continue
 		}
-		resolved := resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home)
+		resolved := shellcmd.ShellPath(rd.target, resolveExplicitFilePathWithHome(rd.target, req.cwd, req.home))
 		if resolved == "" || !strictPathMatchesGlob(pattern, resolved) || isSensitiveAllowRedirTarget(rd.target, resolved, req) {
 			return false
 		}
@@ -1346,7 +1346,7 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 	// Inspect every file redirection target (literal, relative, symlinked, dangling symlink, or dynamic).
 	for _, rd := range inv.redirs {
 		if !rd.tightDynamic {
-			if candidate := resolveExplicitFilePath(rd.tightTarget, req.cwd); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
+			if candidate := shellcmd.ShellPath(rd.tightTarget, resolveExplicitFilePath(rd.tightTarget, req.cwd)); candidate != "" && loosePathMatchesGlob(pattern, candidate) {
 				return criterionExact
 			}
 			continue
@@ -1354,7 +1354,7 @@ func pathGlobMatchesTightening(pattern string, req commandGateRuleRequest, inv c
 		// Dynamic redirection target: if static prefix itself already enters pattern (e.g. `/prod/"$FILE"`),
 		// treat as exact match; otherwise conservatively require confirmation so `"$OUT"` never silently bypasses.
 		if rd.tightStaticPrefix != "" {
-			if prefCand := resolveExplicitFilePath(rd.tightStaticPrefix, req.cwd); prefCand != "" {
+			if prefCand := shellcmd.ShellPath(rd.tightStaticPrefix, resolveExplicitFilePath(rd.tightStaticPrefix, req.cwd)); prefCand != "" {
 				if loosePathMatchesGlob(pattern, prefCand) || loosePathMatchesGlob(pattern, filepath.Join(prefCand, "__dynamic__")) {
 					return criterionExact
 				}
@@ -1424,9 +1424,66 @@ func dynamicArgMayEnterPathGlob(sp string) bool {
 	return !strings.Contains(sp, "://")
 }
 
+// resolveGlobPatternPrefix resolves symlinks in the leading static directory prefix
+// of an absolute path_glob (before the first wildcard segment containing *, ?, or [),
+// so symlinked system prefixes (such as macOS /var -> /private/var and /tmp -> /private/tmp)
+// match resolved target paths without relaxing symlink-escape checks.
+func resolveGlobPatternPrefix(pattern string) string {
+	slash := strings.ReplaceAll(pattern, "\\", "/")
+	absUnix := strings.HasPrefix(slash, "/")
+	absWin := len(slash) >= 3 && ((slash[0] >= 'A' && slash[0] <= 'Z') || (slash[0] >= 'a' && slash[0] <= 'z')) && slash[1] == ':' && slash[2] == '/'
+	if !absUnix && !absWin {
+		return ""
+	}
+	parts := strings.Split(slash, "/")
+	staticEnd := 1 // skip leading "" (Unix) or "C:" (Windows)
+	for staticEnd < len(parts) {
+		seg := parts[staticEnd]
+		if seg == "" || seg == "." {
+			staticEnd++
+			continue
+		}
+		if seg == ".." || strings.ContainsAny(seg, "*?[") {
+			break
+		}
+		staticEnd++
+	}
+	staticPrefix := strings.Join(parts[:staticEnd], "/")
+	if staticPrefix == "" || staticPrefix == "/" || (absWin && len(staticPrefix) <= 2) {
+		return ""
+	}
+	resolvedPrefix, ok := resolvePathWithDanglingSymlinks(filepath.FromSlash(staticPrefix))
+	if !ok || resolvedPrefix == "" {
+		return ""
+	}
+	resolvedSlash := strings.TrimRight(filepath.ToSlash(resolvedPrefix), "/")
+	if resolvedSlash == "" {
+		resolvedSlash = "/"
+	}
+	if staticEnd >= len(parts) {
+		if resolvedSlash == slash {
+			return ""
+		}
+		return resolvedSlash
+	}
+	suffix := strings.Join(parts[staticEnd:], "/")
+	var combined string
+	if resolvedSlash == "/" {
+		combined = "/" + suffix
+	} else {
+		combined = resolvedSlash + "/" + suffix
+	}
+	if combined == slash {
+		return ""
+	}
+	return combined
+}
+
 func strictPathMatchesGlob(pattern, target string) bool {
 	clean := filepath.Clean(target)
-	if !proto.MatchCommandGatePathGlob(pattern, clean) {
+	resolvedPat := resolveGlobPatternPrefix(pattern)
+	if !proto.MatchCommandGatePathGlob(pattern, clean) &&
+		(resolvedPat == "" || !proto.MatchCommandGatePathGlob(resolvedPat, clean)) {
 		return false
 	}
 	resolved, ok := resolvePathWithDanglingSymlinks(clean)
@@ -1434,6 +1491,9 @@ func strictPathMatchesGlob(pattern, target string) bool {
 		return false
 	}
 	if resolved != "" && resolved != clean {
+		if resolvedPat != "" {
+			return proto.MatchCommandGatePathGlob(resolvedPat, resolved)
+		}
 		return proto.MatchCommandGatePathGlob(pattern, resolved)
 	}
 	return true
@@ -1441,11 +1501,17 @@ func strictPathMatchesGlob(pattern, target string) bool {
 
 func loosePathMatchesGlob(pattern, target string) bool {
 	clean := filepath.Clean(target)
-	if proto.MatchCommandGatePathGlob(pattern, clean) {
+	resolvedPat := resolveGlobPatternPrefix(pattern)
+	if proto.MatchCommandGatePathGlob(pattern, clean) ||
+		(resolvedPat != "" && proto.MatchCommandGatePathGlob(resolvedPat, clean)) {
 		return true
 	}
 	resolved, ok := resolvePathWithDanglingSymlinks(clean)
-	return ok && resolved != "" && resolved != clean && proto.MatchCommandGatePathGlob(pattern, resolved)
+	if !ok || resolved == "" || resolved == clean {
+		return false
+	}
+	return proto.MatchCommandGatePathGlob(pattern, resolved) ||
+		(resolvedPat != "" && proto.MatchCommandGatePathGlob(resolvedPat, resolved))
 }
 
 // resolvePathThroughExistingAncestors resolves symlinks even when the leaf file does not exist yet
@@ -1477,11 +1543,11 @@ func allowScriptPathOf(call customRuleInvocation, cwd string) string {
 }
 
 func isDevNullRedir(rawTarget string) bool {
-	if rawTarget == "" || filepath.Clean(rawTarget) != "/dev/null" {
+	if !shellcmd.IsDevNull(rawTarget) { // a POSIX path on every host (#32708)
 		return false
 	}
-	resolved, ok := resolvePathWithDanglingSymlinks("/dev/null")
-	return ok && (resolved == "" || resolved == "/dev/null")
+	resolved, ok := resolvePathWithDanglingSymlinks("/dev/null") // no volume (Windows): Git Bash's NUL, whatever \dev\null is
+	return !filepath.IsAbs(rawTarget) || ok && (resolved == "" || resolved == "/dev/null")
 }
 
 func isSensitiveAllowRedirTarget(rawTarget, cleanTarget string, req commandGateRuleRequest) bool {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -113,7 +114,7 @@ func (c *Component) RecordModelCapacityCooldown(ctx context.Context, machine, la
 func (c *Component) RecordModelCapacityCooldownAt(_ context.Context, machine, launcher, scope, model, sessionID, errText string, turnAt, now time.Time) (time.Time, bool) {
 	machine = strings.TrimSpace(machine)
 	launcher = strings.TrimSpace(launcher)
-	scope = strings.TrimSpace(scope)
+	scope = proto.AgyAccountScope(launcher, strings.TrimSpace(scope))
 	normModel := strings.ToLower(strings.TrimSpace(model))
 	if machine == "" || launcher == "" || normModel == "" {
 		return time.Time{}, false
@@ -203,7 +204,7 @@ func (c *Component) RecordModelCapacityCooldownAt(_ context.Context, machine, la
 func (c *Component) ClearModelCapacityCooldown(ctx context.Context, machine, launcher, scope, model string, at time.Time) {
 	machine = strings.TrimSpace(machine)
 	launcher = strings.TrimSpace(launcher)
-	scope = strings.TrimSpace(scope)
+	scope = proto.AgyAccountScope(launcher, strings.TrimSpace(scope))
 	aliases := c.capacityModelAliases(ctx, machine, launcher, model)
 	if machine == "" || launcher == "" || len(aliases) == 0 {
 		return
@@ -248,7 +249,7 @@ func (c *Component) ClearModelCapacityCooldown(ctx context.Context, machine, lau
 func (c *Component) ModelCapacityCooldown(ctx context.Context, machine, launcher, scope, model string, now time.Time) (time.Time, bool) {
 	machine = strings.TrimSpace(machine)
 	launcher = strings.TrimSpace(launcher)
-	scope = strings.TrimSpace(scope)
+	scope = proto.AgyAccountScope(launcher, strings.TrimSpace(scope))
 	aliases := c.capacityModelAliases(ctx, machine, launcher, model)
 	if machine == "" || launcher == "" || len(aliases) == 0 {
 		return time.Time{}, false
@@ -276,4 +277,18 @@ func (c *Component) ModelCapacityCooldown(ctx context.Context, machine, launcher
 		}
 	}
 	return latest, !latest.IsZero()
+}
+
+// OtherHealthyModel returns a model of launcher other than current that one turn may run on instead: not cooling down
+// after a capacity shortage and not out of quota, in turnrecovery.PickOtherModel's order, or "" when none is available.
+func (c *Component) OtherHealthyModel(ctx context.Context, machine, launcher, scope, current string, now time.Time) string {
+	rows, err := c.LauncherModelRows(ctx, machine, launcher, false)
+	if err != nil {
+		return ""
+	}
+	return turnrecovery.PickOtherModel(current, rows.Models, func(id string) bool {
+		_, cooling := c.ModelCapacityCooldown(ctx, machine, launcher, scope, id, now)
+		_, out := c.ModelQuotaUnavailable(ctx, machine, launcher, id)
+		return cooling || out
+	})
 }

@@ -13,7 +13,7 @@ import (
 
 // BuildLaunchFacts translates a wire snapshot of hub execution facts into launch.LaunchFacts.
 func BuildLaunchFacts(snap assistantwire.LaunchFactsSnapshot) outcome.Of[launch.LaunchFacts, launch.Fail] {
-	var f Facts
+	f := Facts{signedInStandIn: snap.SignedInStandIn}
 	for _, rt := range snap.Runtimes {
 		f.addRuntimeFor(rt, snap)
 	}
@@ -57,12 +57,25 @@ func BuildLaunchFacts(snap assistantwire.LaunchFactsSnapshot) outcome.Of[launch.
 	return f.Build()
 }
 
+// normalizePlanDraft translates the explicit capability=plan request into the canonical workspace level plus the
+// initial legacy plan mode. The post-approval node mode is chosen from legal permission modes at start time; the
+// capability ladder word "workspace" is not a node mode and must not be placed in PlanThen. Bare
+// permission_mode=plan keeps its historical readonly meaning.
+func normalizePlanDraft(in *assistantwire.LaunchDraftInput) {
+	if !strings.EqualFold(strings.TrimSpace(in.Capability), "plan") {
+		return
+	}
+	in.Capability = "workspace"
+	in.LegacyPermissionMode = "plan"
+}
+
 // ResolveDraft runs BuildLaunchFacts -> draftFn -> launch.Resolve -> WireResolved,
 // preserving fine-grained legacy permissions and swap notices.
 func ResolveDraft(
 	draftFn func(assistantwire.LaunchDraftInput) outcome.Of[launch.LaunchDraft, launch.Fail],
 	in assistantwire.LaunchResolveInput,
 ) (out outcome.Of[assistantwire.ResolvedLaunchWire, launch.Fail]) {
+	normalizePlanDraft(&in.Draft)
 	facts, ff := outcome.Unpack(BuildLaunchFacts(in.Facts))
 	if ff != nil {
 		return out.Err(ff)

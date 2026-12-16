@@ -281,3 +281,158 @@ func TestCommandReadOnlyFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandReadOnlyMoreFalsePositives(t *testing.T) {
+	for _, line := range []string{
+		// POSIX command lookup flag combinations.
+		"command -p -v jq",
+		"command -p -V jq",
+		"command -pv jq",
+		"command -pV jq",
+		"command -vp jq",
+		"command -Vp jq",
+		"command -v -p jq",
+		"command -V -p jq",
+		"command -v -- jq",
+		"command -p -v -- jq",
+		"command -pv -- -v",
+		// Long boolean flags before -- or rg -e/--regexp, and rg -e with dash-prefixed pattern before --/-e.
+		"rg --fixed-strings -- --pre notes.txt",
+		"rg --ignore-case -- --hostname-bin notes.txt",
+		"rg --line-number -e --pre notes.txt",
+		"rg --smart-case --regexp --pre notes.txt",
+		"rg --fixed-strings -ne --pre notes.txt",
+		"rg -e --foo -- --pre notes.txt",
+		"rg -e --foo -e --pre notes.txt",
+		"sort --reverse -- -o",
+		"sort --unique -- --output",
+		"sort --numeric-sort -- --compress-program",
+		"file --brief -- -C",
+		"file --mime -- --compile",
+		"tree --dirsfirst -- -o",
+		"tree --noreport -- -R",
+		"tree --noreport -- --output",
+		// tree attached short value options (-L, -P, -I).
+		"tree -Inode_modules",
+		"tree -PREADME",
+		"tree -aInode_modules",
+		"tree -L2 -Ivendor",
+		// Read-only GNU date --rfc-2822.
+		"date --rfc-2822",
+		"date -u --rfc-2822",
+	} {
+		if !Command(line) {
+			t.Errorf("Command(%q) = false, want read-only", line)
+		}
+	}
+
+	// Ensure write/exec/unknown forms remain rejected.
+	for _, line := range []string{
+		"command -p rm x",
+		"command -p -- rm x",
+		"command -- rm x",
+		"command -v",
+		"command -p -v",
+		"command -x -v jq",
+		"rg --glob -- --pre cat .",
+		"rg --glob -e --pre cat .",
+		"rg --fixed-strings -e -- --pre cat .",
+		"rg -e -- --pre cat .",
+		"sort --key -- --output=out.txt in.txt",
+		"sort --field-separator -- -o out.txt in.txt",
+		"file --magic-file -- -C magic",
+		"tree --sort -- -o out.txt .",
+		"tree -oI foo .",
+		"tree -RI foo .",
+		"tree -aR .",
+		"tree -ao out.txt .",
+	} {
+		if Command(line) {
+			t.Errorf("Command(%q) = true, want not proven", line)
+		}
+	}
+}
+
+func TestReadOnlySharedInspections(t *testing.T) {
+	for line, want := range map[string]bool{"gh pr checks 12": true, "gh run view 23": true, "docker ps": true, "ps -ef": true, "gh pr merge 1": false, "docker ps > output": false, "gh pr checks $ID": false, "ps e": false} {
+		if Command(line) != want {
+			t.Error(line)
+		}
+	}
+}
+
+func TestCommandReadOnlyFileQueriesAndFd(t *testing.T) {
+	for _, line := range []string{
+		// Read-only sed/awk/yq with file operands.
+		"sed -n '1,20p' README.md",
+		"sed -n '1,20p' a.txt b.txt",
+		"sed -e 's/foo/bar/g' README.md",
+		"sed -n -e '1,5p' -e '10,15p' README.md",
+		"sed -n '1,20p' -- -weird.txt",
+		"sed -n -- '1,20p' README.md",
+		"sed -n '1,20p' -",
+		"awk '{print $1}' report.txt",
+		"awk -F: '{print $1, $2}' /etc/hosts",
+		"awk -F ',' '{print $1, $NF}' a.csv b.csv",
+		"awk '{print $1}' -- -report.txt",
+		"awk -- '{print $1}' report.txt",
+		"yq '.version' config.yaml",
+		"yq eval '.items[0].name' a.yaml b.yaml",
+		"yq e '.metadata.name' deploy.yaml",
+		"yq '.version' -- -config.yaml",
+		// Read-only fd / fdfind invocations.
+		"fd -e go",
+		"fd -H -d 2 --type f README src/",
+		"fd --extension=ts --exclude node_modules src",
+		"fdfind -t f --max-depth 3 .",
+		"fd -- -x src",
+	} {
+		if !Command(line) {
+			t.Errorf("Command(%q) = false, want read-only", line)
+		}
+	}
+
+	// Ensure write, in-place, script-file, variable-assignment, and exec forms remain rejected.
+	for _, line := range []string{
+		"sed -i 's/a/b/' README.md",
+		"sed -i '' 's/a/b/' README.md",
+		"sed 's/a/b/' -i README.md",
+		"sed -e '1,5p' README.md -i",
+		"sed -f script.sed README.md",
+		"sed 's/a/b/w out.txt' README.md",
+		"awk '{print $1}' -i inplace report.txt",
+		"awk '{print $1}' -f evil.awk report.txt",
+		"awk '{print $1}' OFS=x report.txt",
+		"awk '{print $1}' -- OFS=x report.txt",
+		"awk '{system(\"id\")}' report.txt",
+		"awk '{print $1 > \"out.txt\"}' report.txt",
+		"yq -i '.version = \"2\"' config.yaml",
+		"yq '.version' -i config.yaml",
+		"yq '.version' --inplace config.yaml",
+		"fd -x rm",
+		"fd -X rm",
+		"fd --exec rm",
+		"fd --exec-batch rm",
+		"fd -H -x cat",
+		"fd --unknown src",
+		"fd -e",
+		"fd --type",
+	} {
+		if Command(line) {
+			t.Errorf("Command(%q) = true, want not proven", line)
+		}
+	}
+
+	// StreamFilter and YqQuery remain strictly stdin-only for existing callers.
+	for _, words := range [][]string{
+		{"sed", "-n", "1,20p", "README.md"},
+		{"awk", "{print $1}", "report.txt"},
+	} {
+		if StreamFilter(words) {
+			t.Errorf("StreamFilter(%q) = true, want stdin-only false", words)
+		}
+	}
+	if YqQuery([]string{"yq", ".version", "config.yaml"}) {
+		t.Error("YqQuery with file operand = true, want stdin-only false")
+	}
+}

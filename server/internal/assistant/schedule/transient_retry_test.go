@@ -34,6 +34,8 @@ func TestClassifyTransientErrorText(t *testing.T) {
 		{"permanent 401 missing api key", "API Error: 401 missing api key", ""},
 		{"permanent 401 revoked", "API Error: 401 token revoked", ""},
 		{"permanent 401 not logged in", "Not logged in (401) - Please run /login", ""},
+		{"permanent bare invalid argument", "INVALID_ARGUMENT", ""},
+		{"permanent 400 invalid argument", "400 INVALID_ARGUMENT: messages: text content blocks must be non-empty", ""},
 		{"transient 429", "API Error: 429 Too Many Requests", "429"},
 		{"transient rate limit text", "rate_limit exceeded, slow down", "429"},
 		{"permanent 429 quota exhausted", "API Error: 429 quota_exhausted", ""},
@@ -49,6 +51,15 @@ func TestClassifyTransientErrorText(t *testing.T) {
 		{"transient socket hang up", "socket hang up", "network"},
 		{"transient stream disconnected", "stream disconnected unexpectedly", "network"},
 		{"transient tls handshake timeout", "net/http: TLS handshake timeout", "network"},
+		{"transient 502 wrapping upstream connection refused", "HTTP 502 Bad Gateway: upstream connect error: connection refused", "5xx"},
+		{"local dns no such host", `Post "https://api.example.com/v1": dial tcp: lookup api.example.com: no such host`, ""},
+		{"local dns enotfound", "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", ""},
+		{"local dns localized gateway", "stream disconnected before completion: custom provider connection failed: DNS 解析失败", ""},
+		{"local connection refused", "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", ""},
+		{"local no route to host", "dial tcp 203.0.113.1:443: connect: no route to host", ""},
+		{"local network unreachable", "dial tcp: connect: network is unreachable", ""},
+		{"local proxy connect failed", `Post "https://api.example.com": proxyconnect tcp: dial tcp 127.0.0.1:7890: i/o timeout`, ""},
+		{"local failed to open socket", "API Error: Can't reach the API server — check your internet or DNS (FailedToOpenSocket)", ""},
 		{"permanent 400", "API Error: 400 invalid_request_error", ""},
 		{"permanent 403", "API Error: 403 Forbidden", ""},
 		{"permanent 404", "API Error: 404 model_not_found", ""},
@@ -160,8 +171,6 @@ type transientTestHost struct {
 	onSend      func(attempt int, params map[string]any) error
 	items       []proto.Item
 	pushes      []assistantwire.Notification
-	authCodeFn  func(proto.Session) string
-	textCodeFn  func(string) string
 	sendUnknown func(error) bool
 }
 
@@ -179,7 +188,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: runCtx,
 	}
-	c := New(h)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	return c, h, base
@@ -216,22 +225,18 @@ func (h *transientTestHost) Device(ctx context.Context, id string) (assistantwir
 	return h.base.Device(ctx, id)
 }
 func (h *transientTestHost) KnownMain(context.Context) (string, bool) { return "main-chat", true }
-func (h *transientTestHost) OwnersPresent(time.Time) map[string]time.Time {
-	return nil
-}
-func (h *transientTestHost) RunHold(map[string]time.Time, Task, time.Time, time.Time) time.Duration {
-	return 0
+func (h *transientTestHost) OwnerHold(time.Time) func(Task, time.Time) time.Duration {
+	return noOwnerHold
 }
 func (h *transientTestHost) Models() *models.Component                    { return h.models }
 func (h *transientTestHost) DefaultPermissionMode(context.Context) string { return "default" }
-func (h *transientTestHost) KbReady(context.Context) bool                 { return false }
+func (h *transientTestHost) TaskKnowledge(context.Context) (string, bool) { return "", false }
 func (h *transientTestHost) IsStopping() bool                             { return h.stopping.Load() }
 func (h *transientTestHost) StoreInstalled() bool                         { return true }
 func (h *transientTestHost) SnapshotOld()                                 {}
 func (h *transientTestHost) PublishSessions(string)                       {}
 func (h *transientTestHost) NoteReportTurn(string)                        {}
 func (h *transientTestHost) NoteAsked(string)                             {}
-func (h *transientTestHost) PageStatusChanged(string)                     {}
 func (h *transientTestHost) ClearConversationOriginDevice(string)         {}
 func (h *transientTestHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false
@@ -256,17 +261,13 @@ func (h *transientTestHost) ErrNotReady() error                                 
 func (h *transientTestHost) ScheduleFailureTarget(context.Context, Task) (string, bool) {
 	return "", false
 }
-func (h *transientTestHost) PrepareRoutineFacts(context.Context, *Task, time.Time, func() bool) bool {
-	return false
-}
 func (h *transientTestHost) GateRun(context.Context, Task) error                         { return nil }
 func (h *transientTestHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
-func (h *transientTestHost) WorkoutPromptNow(_ context.Context, t Task) (Task, string)   { return t, "" }
+func (h *transientTestHost) PrepareWorkoutRun(_ context.Context, t Task) (Task, string)  { return t, "" }
 func (h *transientTestHost) SettingsMachineID(context.Context) string                    { return "mac" }
 func (h *transientTestHost) WorkEntry([2]string) (db.SessionWork, bool) {
 	return db.SessionWork{}, false
 }
-func (h *transientTestHost) TurnErrorTransient(proto.Session) bool  { return false }
 func (h *transientTestHost) TransientTriageOn(context.Context) bool { return false }
 func (h *transientTestHost) QuietRow(proto.Session) func(proto.Session) bool {
 	return func(proto.Session) bool { return false }
@@ -275,38 +276,11 @@ func (h *transientTestHost) QuietRowAt(int64, time.Time) func(proto.Session) boo
 	return func(proto.Session) bool { return false }
 }
 func (h *transientTestHost) SameTurn(proto.Session, time.Time) bool { return false }
-func (h *transientTestHost) DecorateLimit(*proto.Session)           {}
-func (h *transientTestHost) ProviderRecoveryAt(proto.Session, proto.Session, string, time.Time, time.Time) (time.Time, bool) {
-	return time.Time{}, false
-}
 func (h *transientTestHost) StateWithBackground(_ string, c proto.Session) (string, bool) {
 	return c.State, true
 }
-func (h *transientTestHost) SignedOut(proto.Session) bool                   { return false }
 func (h *transientTestHost) AgentState(c proto.Session, _ time.Time) string { return c.State }
-func (h *transientTestHost) LogicalDeliveryState(c proto.Session) string    { return c.State }
 func (h *transientTestHost) ManagerCardsOf(string, string) (int, bool)      { return 0, false }
-func (h *transientTestHost) SessionTurnErrorCode(c proto.Session) string {
-	if h.authCodeFn != nil {
-		return h.authCodeFn(c)
-	}
-	return c.TurnErrorCode
-}
-func (h *transientTestHost) TurnErrorCode(text string) string {
-	if h.textCodeFn != nil {
-		return h.textCodeFn(text)
-	}
-	if ClassifyTransientErrorText(text) == "401" || containsAnyFold(text, []string{"invalid api key"}) {
-		return proto.TurnErrorAuthFailed
-	}
-	if containsAnyFold(text, []string{"not logged in"}) {
-		return proto.TurnErrorNotLoggedIn
-	}
-	if containsAnyFold(text, []string{"model_not_found"}) {
-		return proto.TurnErrorModelRoute
-	}
-	return ""
-}
 func (h *transientTestHost) SendUnknown(err error) bool {
 	if h.sendUnknown != nil {
 		return h.sendUnknown(err)
@@ -956,13 +930,14 @@ func TestWatchScheduledRunNonRetryableAndAlreadyNotifiedNeverRetry(t *testing.T)
 			errCode: proto.TurnErrorModelRoute,
 		},
 		{
-			name:    "transient 503 after notify_user already sent",
+			name:    "transient 503 after a folded notify_user already sent",
 			errText: "API Error: 503 Service Unavailable",
 			errKind: proto.TurnErrorTransient,
 			errCode: proto.TurnErrorUpstreamUnavailable,
 			items: []proto.Item{
 				{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Check status"},
-				{ID: "tu1", Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__notify_user", ToolUseID: "c1"},
+				{ID: "tu1", Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__persona_tool_call", ToolUseID: "c1",
+					ToolInput: json.RawMessage(`{"name":"notify_user","arguments":{}}`)},
 				{ID: "tr1", Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: "sent"},
 				{ID: "e1", Role: "assistant", Kind: proto.KindText, Text: "API Error: 503 Service Unavailable"},
 			},

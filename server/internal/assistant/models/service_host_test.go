@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
@@ -62,9 +63,12 @@ type serviceHost struct {
 	// hello is the hub's manager.hello answer.
 	hello assistantwire.Hello
 	// sessions are the machines the hub has, each with its sessions; devices, when set, is what devices.list answers
-	// instead of one online machine per key of sessions.
-	sessions map[string][]proto.Session
-	devices  []assistantwire.Device
+	// instead of one online machine per key of sessions. devicesFull: devices.list says its list is complete (a
+	// machine not in it was removed); devicesOther: its ids kept out of it (pending, leaving, absorbed).
+	sessions     map[string][]proto.Session
+	devices      []assistantwire.Device
+	devicesFull  bool
+	devicesOther []string
 	// devs is Service.devs (nil: no device layer, as the root's tests' Service has); refs is Service.refs.
 	devs DeviceLayer
 	refs LauncherSecrets
@@ -91,8 +95,11 @@ type serviceHost struct {
 	checked   []string
 	checkWait func(ctx context.Context) error
 	// The hub's plugins app: the launcher presets and the extensions granted models.
-	presets   []LauncherPreset
-	modelExts []assistantwire.ModelExtension
+	presets       []LauncherPreset
+	modelExts     []assistantwire.ModelExtension
+	modelChannels func(json.RawMessage) (any, error)
+	// quotas: plugins.quota's answer by launcher name, a report or an error (none: no extension knows it)
+	quotas map[string]any
 	// ownModels: the test sets the hello's models itself, so it gets no fake model.
 	ownModels bool
 	// prefs is the root's settingsBook for the component made last: its own settings as read last.
@@ -162,6 +169,7 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	})
 	f.c = c
 	c.SetModelsSecret(secretkey.NewWithFallback(""))
+	c.StartPresetRoutes()
 	c.ModelPickRoutes()
 	c.LastGoodRoutes()
 	c.ExecutionRoutes()
@@ -170,6 +178,7 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	c.ModelProfileRoutes()
 	c.LauncherRoutes()
 	c.MachineLauncherRoutes()
+	c.WorkSessionStartRoutes()
 	c.LauncherQuotaRoutes()
 	c.ProviderProbeRoutes()
 	c.ProviderCatalogRoutes()
@@ -255,6 +264,7 @@ func discoveredTestService(t *testing.T) (*Component, *serviceHost) {
 	boxALaunchers := []proto.Launcher{
 		{Name: "claude", Source: "builtin", Agent: "claude"},
 		{Name: "codex", Source: "zshrc", Agent: "codex"},
+		{Name: "cursor", Source: "zshrc", Agent: "cursor", DisplayName: "Cursor"},
 		{Name: "agy", Source: "agy", Agent: "agy", BuiltinCompanion: true, Assistant: true},
 		{Name: "dsh", Source: "dsh", Agent: "dsh"},
 		{Name: "provider-a", Source: "dsh", Agent: "dsh"},
@@ -420,7 +430,7 @@ func (h *serviceHost) deviceCall(ctx context.Context, p assistantwire.DeviceCall
 	defer h.mu.Unlock()
 	h.calls = append(h.calls, p)
 	if p.Device == assistantwire.DeviceAll && p.Method == assistantwire.DeviceDevicesList {
-		return json.Marshal(map[string]any{"devices": h.devicesLocked(), "complete": false, "others": []string(nil)})
+		return json.Marshal(map[string]any{"devices": h.devicesLocked(), "complete": h.devicesFull, "others": h.devicesOther})
 	}
 	if _, ok := h.sessions[p.Device]; !ok {
 		return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, p.Device)
@@ -531,14 +541,48 @@ func launcherAgent(name string) string {
 }
 
 // AppCall is the fake hub's answer to the plugins app's methods the models call (fakeHub.AppCall).
-func (h *serviceHost) AppCall(_ context.Context, app, method string, _ any, out any) error {
+func (h *serviceHost) AppCall(_ context.Context, app, method string, params any, out any) error {
 	h.mu.Lock()
 	var res any
 	switch app + " " + method {
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsQuota:
+		name, _ := params.(map[string]any)["name"].(string)
+		answer, ok := h.quotas[name]
+		h.mu.Unlock()
+		if err, isErr := answer.(error); isErr {
+			return err
+		}
+		if !ok {
+			return quota.ErrUnsupported
+		}
+		raw, err := json.Marshal(map[string]any{"report": answer})
+		if err != nil || out == nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsPresets:
 		res = map[string]any{"presets": h.presets}
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsVoice:
 		res = map[string]any{"plugins": nil}
+	case assistantwire.AppPlugins + " " + assistantwire.PluginsModelChannels:
+		answer := h.modelChannels
+		h.mu.Unlock()
+		if answer == nil {
+			return fmt.Errorf("unexpected %s %s", app, method)
+		}
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		channels, err := answer(raw)
+		if err != nil {
+			return err
+		}
+		raw, err = json.Marshal(channels)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, out)
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsModels:
 		res = map[string]any{"extensions": h.modelExts}
 	case assistantwire.AppPlugins + " " + assistantwire.PluginsNeedTriage:
@@ -556,6 +600,14 @@ func (h *serviceHost) AppCall(_ context.Context, app, method string, _ any, out 
 }
 
 // The models' own Host methods, as the root's modelsHost answers them for its tests' Service.
+
+func (*serviceHost) AgyNodeConfigureCall(context.Context, string) (devicewire.NodeCall, bool) {
+	return devicewire.NodeCall{}, false
+}
+
+func (*serviceHost) BotmuxOwnerNodeCall(context.Context, string) (devicewire.NodeCall, bool) {
+	return devicewire.NodeCall{}, false
+}
 
 func (h *serviceHost) AssistantID() string { return "" }
 
@@ -771,11 +823,9 @@ func (h *serviceHost) AdmissionLauncherGroups(ctx context.Context) ([]LauncherGr
 	return v.LauncherGroups, v.Enabled == nil || *v.Enabled
 }
 
-// OrcaChatDefault: the root's test Service is given no OrcaChats (Options{}), so no computer starts New Agents as Orca
-// chats and a default opens nowhere else (Service.orcaChatDefault).
-func (h *serviceHost) OrcaChatDefault(context.Context, assistantwire.Device, map[string]any, string) map[string]any {
-	return nil
-}
+// OrcaChatStarts: the root's test Service is given no OrcaChats (Options{}), so no computer starts New Agents as Orca
+// chats and a default opens nowhere else (modelsHost.OrcaChatStarts).
+func (h *serviceHost) OrcaChatStarts(context.Context, string) bool { return false }
 
 // TaskViews is the root's (modelsHost.TaskViews, the schedule's task views) for a schedule no test edits: the two
 // default routines its first read moves over (schedule.DefaultRoutines, in the hub's language), the evening one off.
@@ -872,14 +922,15 @@ func launcherTestService(t *testing.T) (*Component, http.Handler) {
 	return s, h
 }
 
-// modelRequest is the root's modelRequest: method on the model configuration, or on its purpose id.
+// modelRequest is the root's modelRequest: method on the model configuration, or on its purpose id (on serviceHost,
+// or on a host a test wrapped around it).
 func modelRequest(s *Component, method, id, body string) *httptest.ResponseRecorder {
 	path := "/api/v1/model-config"
 	if id != "" {
 		path += "/purposes/" + id
 	}
 	r := httptest.NewRecorder()
-	s.host.(*serviceHost).ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
+	s.host.(http.Handler).ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return r
 }
 
@@ -1515,9 +1566,10 @@ func externalPickFixture(t *testing.T) (*Component, *serviceHost, proto.Launcher
 	return s, f, l
 }
 
-// providerReadFailureStore is the root's (models_read_failure_test): only managed-provider reads fail; writes and
-// unrelated settings remain available. A selected read fails once, so an unchecked reread can appear healthy again.
-// The root's recover is in host_m8_test.go, beside the tests that call it.
+// providerReadFailureStore began as the root's store of that name (models_read_failure_test), now providerReadFaults,
+// which lacks the afterWrite mode only these tests use. Only managed-provider reads fail; writes and unrelated settings
+// remain available. A selected read fails once, so an unchecked reread can appear healthy again. Its recover is in
+// host_m8_test.go, beside the tests that call it.
 type providerReadFailureStore struct {
 	*platformtest.MemStore
 	faultMu           sync.Mutex
@@ -1563,7 +1615,7 @@ func providerPushes(f *serviceHost) []assistantwire.DeviceCall {
 
 // providerReadFixture is the root's providerReadFixture (models_read_failure_test): an API provider and a runnable
 // one seeded through the real handlers, every secret synthetic, the machine's shell aliases importAliases (the root's
-// providerReadHub; here its nodes' answer to launchers.zshrc), and the store failing as providerReadFailureStore says.
+// fixture hub answers launchers.zshrc with them; here its nodes do), and the store failing as providerReadFailureStore says.
 func providerReadFixture(t *testing.T) (*Component, *serviceHost, *providerReadFailureStore) {
 	t.Helper()
 	f := newFakeHub().withMachine()

@@ -22,6 +22,7 @@ type memOwnerDropStore struct {
 	todoStore
 	decMu     sync.Mutex
 	decisions []db.TodoDecisionRow
+	autoDone  bool // AutoDoneTodo closes the row itself once guard passes (false: todoStore's)
 }
 
 func (st *memOwnerDropStore) InsertTodoDecision(_ context.Context, row db.TodoDecisionRow) (bool, error) {
@@ -32,6 +33,18 @@ func (st *memOwnerDropStore) InsertTodoDecision(_ context.Context, row db.TodoDe
 }
 
 func (st *memOwnerDropStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
+
+func (st *memOwnerDropStore) AutoDoneTodo(ctx context.Context, id, reason string, at, workSince time.Time, guard func() error, runs ...*db.TodoRun) (*db.TodoRow, bool, error) {
+	if !st.autoDone {
+		return st.todoStore.AutoDoneTodo(ctx, id, reason, at, workSince, guard, runs...)
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return nil, false, err
+		}
+	}
+	return &db.TodoRow{ID: id, DoneAt: &at, DoneBy: db.DoneByAuto, DoneReason: reason, UpdatedAt: at}, true, nil
+}
 
 func (*memOwnerDropStore) AutoSeeTodo(context.Context, string, time.Time, *time.Time, time.Time) (*db.TodoRow, bool, error) {
 	return nil, false, nil
@@ -679,7 +692,8 @@ func validNeedsUserReviewArgs(todoID, reason string, canWait bool) map[string]an
 		"reason":          reason,
 		"recommend":       "Proceed with option A",
 		"cost_of_waiting": "Delays next release window",
-		"can_wait":        canWait,
+		"prior_decision":  "none", "new_context": "new case",
+		"can_wait": canWait,
 		"options": []map[string]string{
 			{"label": "Proceed with option A", "leads_to": "Ships fix in current milestone"},
 			{"label": "Defer to next cycle", "leads_to": "Keeps current behavior unchanged"},
@@ -692,7 +706,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("parked_triggers_backlog_hint_when_below_cap", func(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 		startsBefore := len(f.started())
 
@@ -731,7 +745,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				s, f, todo := newSupervisedService(t)
-				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 				seedModelLedBacklog(s, "conv1", todo.ID)
 				startsBefore := len(f.started())
 
@@ -763,7 +777,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
 		capOne := 1
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationModelLed
+			v.OrchestrationPolicy = orchestrationAutonomous
 		})
 		s.admission.mu.Lock()
 		s.admission.cached = &AdmissionSettings{DirectionCap: &capOne}
@@ -824,7 +838,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("unlimited_cap_emits_wait_hint_with_active_sibling", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 		now := time.Now().UTC()
 		s.todos.mu.Lock()
@@ -857,7 +871,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("deduplicates_repeated_transitions_and_allows_after_reset_or_cooldown", func(t *testing.T) {
 		s, f, todo1 := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 		seedModelLedBacklog(s, "conv1", "")
 
 		// Add a second supervised task (with an attached worker so it is not an unstarted backlog item)
@@ -998,7 +1012,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 			t.Run(verdict, func(t *testing.T) {
 				s, _, todo := newSupervisedService(t)
 				capOne := 1
-				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 				s.admission.mu.Lock()
 				s.admission.cached = &AdmissionSettings{DirectionCap: &capOne}
 				s.admission.at = time.Now()
@@ -1038,7 +1052,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("agent_send_handoff_triggers_wait_backlog_hint", func(t *testing.T) {
 		s, _, origin, _, receiving := handoffTestTodos(t, nil)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 		seedModelLedBacklog(s, "conv1", origin.ID)
 
 		args, _ := json.Marshal(map[string]any{
@@ -1071,7 +1085,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("rework_cap_escalation_to_needs_user_triggers_wait_backlog_hint", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 
 		s.todos.mu.Lock()
@@ -1338,7 +1352,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
 		five := 5
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationModelLed
+			v.OrchestrationPolicy = orchestrationAutonomous
 			v.MaxReworkRounds = &five
 		})
 
@@ -1434,12 +1448,12 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 	t.Run("leader_rework_model_led_past_rework_cap_shows_hard_safety_max", func(t *testing.T) {
 		s, f := newQuietService(t)
 		two := 2
-		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationModelLed
-			v.MaxReworkRounds = &two
-		})
+		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &two })
 		startTaskLeader(t, s, f)
 		w := planWorker(t, s, f, nil)
+		// The retired model_led's rework rules are autonomous's now. Turn it on after planning, since autonomous would
+		// start the plan on its own and planWorker starts it itself.
+		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 
 		reviewWorker := func(note string) proto.ToolResult {
 			t.Helper()

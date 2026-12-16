@@ -1,6 +1,6 @@
-Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.
+Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +17,10 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
     "supervisor": {
       "type": "string",
       "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Parent candidates + evidence"
     },
     "tasks": {
       "type": "array",
@@ -35,34 +39,35 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
         "properties": {
           "title": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}Card title in English, under 20 characters.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
+            "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
           },
-          "context": {"type": "string", "description": "extra facts"},
+          "context": {"type": "string"},
           "prompt": {
             "type": "string",
             "description": "goal, bounds, facts"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; true: no project/direction memory in prompt"
+            "description": "default false; no project/direction memory in prompt"
           },
-          "pool": {
+{{if .ExecutionPools}}          "pool": {
             "type": "string",
             "description": "id/alias"
           },
-          "machine": {
+{{end}}          "machine": {
             "type": "string",
-            "description": "machine id"
+            "description": "omit for auto placement"
           },
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "default fixed"
+            "description": "fixed (default) or flexible (overflow)"
           },
           "placement_constraints": {
             "type": "object",
             "additionalProperties": false,
-            "description": "when machine omitted",
+            "description": "if no machine",
             "properties": {
               "os": {"type": "string", "enum": ["linux", "darwin", "windows"]},
               "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
@@ -73,7 +78,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "cwd": {
             "type": "string",
-            "description": "abs or ~/ dir"
+            "description": "{{if eq .Lang "en"}}abs or ~/ dir; optional in Space{{else if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}绝对路径或 ~/；空间可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -95,8 +100,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "description": "legacy alias"
           },
 {{end}}          "host": {
-            "type": "string",
-            "description": "agy or engine"
+            "type": "string"
           },
           "model": {
             "type": "string",
@@ -118,6 +122,9 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "enum": ["worker", "leader"],
             "description": "leader starts/reviews workers"
           },
+{{if .CollaborationRoles}}
+          "role_pipeline": {"type": "object", "description": "enabled, stages[{role,prompt,kind?,parallel_roles?}] (parallel_roles: 2-4 unique read-only @roles for review/verify)"},
+{{end}}
           "ultracode": {
             "type": "boolean",
             "description": "large tasks; not in prompt"
@@ -129,8 +136,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true: no writes"
+            "type": "boolean"
           },
           "work_mode": {
             "type": "string",
@@ -140,16 +146,16 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"],
-            "description": "inherit: settings"
+            "description": "Omit by default"
           },
           "user_requested": {
             "type": "boolean",
-            "description": "only if the user's last message asked"
+            "description": "if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English reason: machine, dir, model.{{else if eq .Lang "ja"}}コンピュータ・ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: machine, dir, model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English reason: dir/model.{{else if eq .Lang "ja"}}ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: dir/model.{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -161,7 +167,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "goal": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English outcome; read-only tasks.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; read-only tasks.{{end}}"
+            "description": "{{if eq .Lang "en"}}English outcome; readonly.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; readonly.{{end}}"
           },
           "out_of_bounds": {
             "type": "array",
@@ -169,16 +175,16 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "en"}}Forbidden actions/areas (English).{{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden actions/areas (Chinese).{{end}}"
+            "description": "{{if eq .Lang "en"}}Forbidden bounds (English).{{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden bounds (Chinese).{{end}}"
           },
           "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "original todo id; needs continues_why"
+            "description": "original todo id + continues_why"
           },
           "scope_revision": {
             "type": "string",
-            "description": "exact task_scope revision"
+            "description": "task_scope revision"
           },
           "continues_why": {
             "type": "string",
@@ -228,6 +234,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "audience": {
             "type": "string",
+            "description": "autonomous: caller; human: owner",
             "enum": [
               "human",
               "autonomous"
@@ -238,18 +245,18 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "part_of": {
             "type": "string",
-            "description": "parent request todo"
+            "description": "matter root; separate acceptance"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "prerequisite pieces"
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",
-            "description": "own todo without live Agent"
+            "description": "own todo, no live Agent"
           },
           "inbox_item": {
             "type": "string",
@@ -265,8 +272,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "description": "speed: standard/fast/ultrafast"
           },
           "effort": {
-            "type": "string",
-            "description": "omit: default"
+            "type": "string"
           }
         }
       }

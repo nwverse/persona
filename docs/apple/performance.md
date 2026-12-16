@@ -283,10 +283,10 @@ value written back into state that changes the layout loops for ever and hangs t
 - Fixed before: the chat's programmatic jumps animated SwiftUI's `ScrollPosition` (`withAnimation { position.scrollTo(…) }`),
   a SwiftUI update every frame that put the content at a new fractional pixel offset and drew every text layer on screen
   again. With CoreGraphics' 1 MB glyph cache, a long Chinese answer had its glyphs rendered anew each frame (#5076,
-  docs/lessons/ios.md「Animated jumps redraw every text they pass」). Jumps to the newest end now move the
+  docs/lessons/ios.md "Animated jumps redraw every text they pass"). Jumps to the newest end now move the
   `UIScrollView` (`ChatJumpRun`); jumps to a line keep SwiftUI's (a far one measured a longer frame on the list).
 
-- Fixed before: the composer kept where its 「+」 is in the window in `@State`
+- Fixed before: the composer kept where its "+" is in the window in `@State`
   (`.onGeometryChange { $0.frame(in: .global) } action: { plusFrame = $0 }`), for the panel a tap opens. While the
   shell's strip slides, every window frame on both pages changes on every frame: the bar's body ran about 30 times a
   switch, each run building its menus and updating its text field again (`PlatformTextFieldCoordinator.update` →
@@ -358,10 +358,13 @@ a running `TimelineView(.animation)` relayouts the window every frame (`docs/les
 - `apple/PersonaWatch/PersonaWatchApp.swift:285-288`: an endless poll whose `try?` sleep swallows cancellation.
 - Fixed before: hidden chats kept their transcript subscription and read owner after a tab switch (`docs/lessons/ios.md`,
   "Retained chat visibility").
-- The other side of the same rule: `.tabActiveTask` restarts every time its page comes back, so what it does is paid on
-  every switch. `apple/Persona/Views/Chat/ChatView.swift` refetches the user-input index (`loadUserInputIndex`, #4912) each
-  time the chat is in front again, and writes it to `@State`, which redraws the chat. Work that only needs to happen when
-  its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the result is already held.
+- Fixed before: `.tabActiveTask` restarts every time its page comes back, so work in it is paid on every switch.
+  `apple/Persona/Views/Chat/ChatView.swift` used to refetch the user-input index each time the chat came back to the
+  front (#4912) and write it to `@State`, redrawing the chat; `ChatUserInputIndexLoader` (run by
+  `runUserInputIndexLoader`) now skips the request on a tab return while its settled index still covers the current
+  state (#21117, `ChatUserNavigationTests.loaderSkipsRedundantFetchOnTabReturnWhenAlreadySettled`). Work that only
+  needs to happen when its input changed is keyed by that input (`.tabActiveTask(id: revision)`) and skipped when the
+  result is already held; the loader is that example.
 
 **Do.** `.tabActiveTask { … }` for polling; `TimelineView(.animation(paused: !visible || reduceMotion))`; persistent
 animations on the Mac in Core Animation (`MacBreathingRing`).
@@ -478,6 +481,9 @@ Start from a reproduction, measure the base, change one thing, measure again.
    "Probes and assertions") expose state for UI tests. The suites in `scripts/app/perf-test.sh` (`PerfAgentsTests`,
    `PerfAssistantTests`, `PerfComposerTests`, …) do this with `XCTHitchMetric` and report through
    `scripts/app/perf_report.py`.
+
+   `scripts/app/perf-test.sh quotas` measures Resources › Subscription Quotas at rest across countdown ticks and during
+   a scroll glide with 300 mock accounts. Use `-perfCounts YES` to inspect `UsageAccountBlock` and `UsageTimelineRow` redraws.
 
    The reporter's `--compare` directory must contain a saved report or raw results with at least one test ID in common
    with the current run. A missing or unrelated baseline is an input error and leaves the output directory untouched.
@@ -605,6 +611,36 @@ a file that does not import Combine, is taken for a collection's and so for runn
 The lint is syntax-only on purpose: a SourceKit index would give the compiler's own answer for a declaration, but it
 needs a full build of every target for every platform first, and it still does not say where `nonisolated` code is
 called from, which is most of the answers above.
+
+### Editor layout and lifecycle baseline (#32102)
+
+For people maintaining Assistant and Agents on iOS, the Debug frame report includes `chat_layout`.
+Its counts cover the foreground frame window. `proposal` and `placement` count the box's two layout
+callers. `fieldFit` counts calls into its field subview. `committedWidth` counts width publications,
+`textMeasurement` samples the sizing text's geometry, and `heightPublication` counts changed measured
+heights. TextKit can reuse layout inside a fit request. Sample the main thread to attribute its actual work.
+The remaining counts cover footer and transcript measurements, transcript projection, and writes from
+entry, follow, newest-edge restoration, pin and jump code. A missing count in a collected window means
+that operation did not run. Keep the whole-line correctness probe off during timing.
+
+Run the composer suite with `scripts/app/perf-test.sh composer`. Its long-draft pair makes the same
+one-character edit in a 4,096-character unbroken draft on the starter and over the main conversation.
+Seed and validate the draft before the frame window. The quoted Agent case measures a focused edit in
+the full-page editor, then checks the folded draft after Home and return. The Assistant streaming trace
+and starter typing fixtures also keep the whole-line probe off.
+
+For lifecycle tests, start the mock with `MOCK_LONG_HISTORY=1 MOCK_AGENTS=1` and pass its loopback URL as
+`TEST_RUNNER_PERSONA_MOCK_HUB`. Select `ChatFollowTests/testLatestCheckpointAfterInactiveAndBackground`
+and `ChatFollowTests/testPersonaReopensWhereItWasLeft` in the Persona UI test target. The latest control
+visits Control Center and waits for a streamed reply to become a durable item before going Home.
+The reading case requires a saved checkpoint in the open chat
+after returning, then checks the restored position on a controlled relaunch. Both start with the same
+4,096-character unbroken draft. The relaunch checks its length without reseeding it. Neither case needs a frame
+upload. With `-composerBaseline YES`, collect the `Persona.Performance` subsystem's `ChatBaseline`
+category externally. Completed intervals report microseconds for clearing or saving the reading anchor,
+synchronous cache flush and asynchronous background drain. A termination notification has its own flush
+interval. A missing interval has no duration. Only a device trace covering system termination can
+establish the watchdog path. Use the same device and optimized build settings for follow-up comparisons.
 
 ## Review checklist
 

@@ -208,9 +208,6 @@ const { EndpointConfig, HttpFailure, HubTransport, maxRequestBytesFor } = await 
 const { buildNewAgentHandOffRawJson, combineNewAgentHandOffNotes } = await import(
   '../entry/src/main/ets/core/TasksKernel.ts'
 );
-const { countUnmetModelLedCompanions } = await import(
-  '../entry/src/main/ets/core/LabsSettings.ts'
-);
 
 function readEts(rel) {
   return readFileSync(path.join(ETS_ROOT, rel), 'utf8');
@@ -354,24 +351,6 @@ test('4. CoreTasksView assigns selectedTaskId/Manager before loadTaskDetail, ski
   assert.match(mutMatch[0], /if\s*\(this\.directDetailOnly\)\s*\{\s*await this\.loadTaskDetail\(taskId,\s*manager\);/);
 });
 
-test('5. countUnmetModelLedCompanions treats any supervision_batch_minutes !== 15 as unmet (matching server/web)', () => {
-  assert.equal(countUnmetModelLedCompanions({ supervision_batch_minutes: 15 }), 0);
-  assert.equal(countUnmetModelLedCompanions({ supervision_batch_minutes: 5 }), 1);
-  assert.equal(countUnmetModelLedCompanions({ supervision_batch_minutes: 10 }), 1);
-  assert.equal(countUnmetModelLedCompanions({ supervision_batch_minutes: 0 }), 1);
-  assert.equal(countUnmetModelLedCompanions({ supervision_batch_minutes: 30 }), 1);
-  assert.equal(
-    countUnmetModelLedCompanions({
-      agent_card_supervision: 'main_only',
-      task_lessons: false,
-      auto_supervision_mode: 'outcomes',
-      autopull_idle_directions: false,
-      supervision_batch_minutes: 5
-    }),
-    5
-  );
-});
-
 test('6. VerifyDrawerSheet hides Return when !hasLiveBriefRoute() and decisionOutcome === pending', () => {
   const verifySrc = readEts('components/VerifyDrawerSheet.ets');
   const canReturnMatch = verifySrc.match(/private canReturn\(\):\s*boolean\s*\{[\s\S]*?\n  \}/);
@@ -382,7 +361,7 @@ test('6. VerifyDrawerSheet hides Return when !hasLiveBriefRoute() and decisionOu
   );
 });
 
-test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, tasks-kernel Wave 40B note, and gap labeled-task-deliverables', () => {
+test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, Core Tasks graduation, and gap labeled-task-deliverables', () => {
   const yamlText = readRepo('spec/cross-client-tracking.yaml');
   const extractHarmonyBlock = (id) => {
     const start = yamlText.indexOf(`- id: ${id}`);
@@ -410,7 +389,9 @@ test('7. cross-client-tracking.yaml reflects promoted Wave 40 shipped entries, t
   }
 
   const tasksBlock = extractHarmonyBlock('tasks-kernel');
-  assert.match(tasksBlock, /status:\s*experiment/);
+  assert.match(tasksBlock, /status:\s*shipped/);
+  assert.match(tasksBlock, /tasks_contracts_v1/);
+  assert.match(tasksBlock, /tasks_write_routes_v1/);
   assert.match(tasksBlock, /CoreTaskIdle/);
   assert.match(tasksBlock, /directDetailOnly/);
   assert.match(tasksBlock, /#25612/);

@@ -26,6 +26,30 @@ const error = {
   } },
 }
 
+test('two consecutive ten-minute stream errors stall only the affected transcript (#31201)', () => {
+  const message = 'API error (attempt 1): request failed: stream idle timeout (10m0s): context deadline exceeded'
+  const first = { step_index: 1, type: 'ERROR_MESSAGE', status: 'DONE', error: message }
+  const next = { ...input, step_index: 3, content: '/compact' }
+  const last = nativeErrorStep({ ...error, errorMessage: { error: { modelErrorMessage: message } } }, 5)
+  const failed = { step_index: 4, type: 'PLANNER_RESPONSE', status: 'ERROR' }
+  const steps = [input, first, next, failed, last]
+  for (const summaryOnly of [true, false]) {
+    const { turnError } = stepsToItems(steps, { summaryOnly })
+    assert.equal(turnError.turn_error_code, 'context_stalled')
+    assert.equal(turnError.turn_error_kind, 'user')
+    assert.equal(turnError.turn_error, message)
+  }
+  const code = steps => stepsToItems(steps).turnError?.turn_error_code
+  assert.equal(code([input, last]), undefined)
+  assert.equal(code([input, first, first]), undefined)
+  assert.equal(code([input, { ...first, error: message.replace('10m0s', '5m0s') }, last]), undefined)
+  for (const boundary of [
+    { type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Finished.' },
+    { type: 'CHECKPOINT' },
+    { type: 'ERROR_MESSAGE', error: 'Connection lost' },
+  ]) assert.equal(code([input, first, { step_index: 2, ...boundary }, next, last]), undefined)
+})
+
 test('native errors preserve structured subscription limits and their actual timestamp', () => {
   const step = nativeErrorStep(error, 1)
   const parsed = stepsToItems([input, step])
@@ -86,6 +110,72 @@ test('a request the service refuses as it is names its cause and is the user\'s 
   // A specific message of the user's own stays as it is.
   assert.deepEqual(nativeErrorStep({ ...invalidMedia, errorMessage: { error: { userErrorMessage: 'Model not available', errorCode: 404 } } }, 0)
     .turn_error, { turn_error: 'Model not available', turn_error_kind: 'user' })
+})
+
+// The model service's bare HTTP 400, as Antigravity records it (sanitized from real turns): the generic words, a
+// provider error with no details at all, and planned tool calls none of which ran. Nothing names a cause, so it is the
+// transient upstream_invalid_argument; anything that does name one keeps the 400 the user's, as above.
+test('a bare generic 400 is a transient upstream_invalid_argument and nothing else is', () => {
+  const bare = (error, recover) => nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', status: 'CORTEX_STEP_STATUS_DONE', metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: 'Agent execution terminated due to error.', modelErrorMessage: INVALID_MEDIA_TEXT,
+      shortError: INVALID_MEDIA_TEXT, errorCode: 400, ...error } },
+  }, 4, recover)?.turn_error
+  const transient = { turn_error: INVALID_MEDIA_TEXT, turn_error_kind: 'transient', turn_error_code: 'upstream_invalid_argument' }
+  const realDetails = JSON.stringify({ error: { code: 400, message: 'Request contains an invalid argument.', status: 'INVALID_ARGUMENT' } })
+  assert.deepEqual(bare({ details: realDetails }), transient)
+  assert.deepEqual(bare({}), transient)
+  assert.deepEqual(bare({ details: JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', details: [] } }) }), transient)
+  assert.deepEqual(bare({ details: JSON.stringify({ error: { code: 400, details: [{ '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [] }] } }) }), transient)
+  assert.deepEqual(bare({ userErrorMessage: undefined, modelErrorMessage: undefined, shortError: 'Request contains an invalid argument.' }),
+    { ...transient, turn_error: 'Request contains an invalid argument.' })
+  // The planned tool steps cancelled after the refusal are named as not run, only when the caller vouches for them.
+  assert.deepEqual(bare({ details: realDetails }, { recover: true, tools: ['run_command', 'call_mcp_tool'] }),
+    { ...transient, turn_error: `${INVALID_MEDIA_TEXT} (not run: run_command, call_mcp_tool)` })
+  assert.deepEqual(bare({}, { recover: true, tools: [] }), transient)
+  assert.deepEqual(bare({}, { tools: ['run_command'] }), transient)
+  // Streamed as agy's one-line banner, the same (no details to read there).
+  assert.deepEqual(streamedErrorInfo(`\n⚠ ${INVALID_MEDIA_TEXT}\n`), transient)
+
+  const user = (text) => ({ turn_error: text, turn_error_kind: 'user' })
+  // A reason or a field violation names the cause: the user's to fix, as before.
+  for (const details of [
+    [{ reason: 'INVALID_MEDIA' }],
+    [{ '@type': 'type.googleapis.com/google.rpc.BadRequest', fieldViolations: [{ field: 'contents[3]', description: 'bad' }] }],
+    [{ fieldViolations: {} }],
+    ['not an object'],
+  ]) {
+    const got = bare({ details: JSON.stringify({ error: { code: 400, message: 'Request contains an invalid argument.', details } }) })
+    assert.equal(got.turn_error_code, undefined, JSON.stringify(details))
+    assert.equal(got.turn_error_kind, 'user', JSON.stringify(details))
+  }
+  // The provider's own message says more than the generic words.
+  assert.deepEqual(bare({ details: JSON.stringify({ error: { code: 400, message: 'The input token count exceeds the maximum.' } }) }),
+    user(INVALID_MEDIA_TEXT))
+  // Any other words, even on a 400: context, pictures, sign-in, safety, a cancel, another status name.
+  for (const text of [
+    'INVALID_ARGUMENT (code 400): Request contains an invalid argument. The input token count exceeds the maximum number of tokens allowed.',
+    'INVALID_ARGUMENT (code 400): Unable to process input image.',
+    'INVALID_ARGUMENT (code 400): Request contains an invalid argument: context window exceeded.',
+    'FAILED_PRECONDITION (code 400): Request contains an invalid argument.',
+    'INVALID_ARGUMENT (code 400): API key not valid. Please pass a valid API key.',
+    'INVALID_ARGUMENT (code 400): Request was cancelled by the user.',
+  ]) {
+    assert.deepEqual(bare({ shortError: text, modelErrorMessage: text }), user(text), text)
+    assert.equal(streamedErrorInfo(`⚠ ${text}`)?.turn_error_code, undefined, text)
+  }
+  // The generic words on any status other than 400 keep that status's own handling.
+  assert.deepEqual(bare({ errorCode: 401, shortError: TRANSIENT_401, modelErrorMessage: TRANSIENT_401 }), { turn_error: TRANSIENT_401 })
+  assert.deepEqual(bare({ errorCode: 403 }), user(INVALID_MEDIA_TEXT))
+  assert.deepEqual(bare({ errorCode: 429 }), { turn_error: INVALID_MEDIA_TEXT, turn_error_code: 'rate_limited' })
+  assert.deepEqual(bare({ errorCode: 500 }), { turn_error: INVALID_MEDIA_TEXT })
+  assert.equal(streamedErrorInfo('⚠ INVALID_ARGUMENT (code 403): Request contains an invalid argument.')?.turn_error_code, undefined)
+  // A quota refusal keeps its reset; a cancelled step is no error at all; the invalid-media shape above is untouched.
+  const quota = JSON.stringify({ error: { details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetTimeStamp: RESET } }] } })
+  assert.equal(bare({ details: quota }).turn_error_kind, 'usage_limit')
+  assert.equal(nativeErrorStep({ ...invalidMedia, status: 'CORTEX_STEP_STATUS_CANCELLED',
+    errorMessage: { error: { shortError: INVALID_MEDIA_TEXT, errorCode: 400 } } }, 0), null)
+  assert.deepEqual(nativeErrorStep(invalidMedia, 3).turn_error, { turn_error: `${INVALID_MEDIA_TEXT} (INVALID_MEDIA)`, turn_error_kind: 'user' })
 })
 
 test('HTTP 503 and No capacity errors classify as transient capacity_unavailable without overriding 429 or 4xx', () => {
@@ -422,6 +512,11 @@ test('active ticks reuse the same export after a prior turn recorded a cancellat
   await until('next prompt held', () => calls().filter(call => call.method === 'session/prompt').length === 2)
   const tick = ticks.at(-1)
   tick()
+  const query = { session_id: SESSION, turns: 2, lazy_images: true }
+  const live = await node.peer.call('session.items', query)
+  assert.equal(live.items.at(-1).text, 'Next request.')
+  assert.equal(live.items.filter(item => item.kind === 'notice').length, 1)
+  assert.deepEqual(live, await node.peer.call('session.items', { ...query, strict_read: true }))
 
   // Count projection passes over the real exported steps. Other item and ACP arrays are outside this meter.
   let projections = 0
@@ -897,4 +992,64 @@ test('session.send succeeds when the first resume fails to read the session and 
   await until('recovered reply published', () => row()?.last_text === 'Recovered.' && idle())
   assert.equal(calls().filter((call) => call.method === 'session/resume').length, 2)
   assert.equal(calls().filter((call) => call.method === 'session/prompt').length, 1)
+})
+
+const MEDIA_BUDGET_TEXT = 'resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824'
+
+test('inline media budget exceeded errors classify as non-transient user media_budget_exceeded and preserve completed tool outputs (#32515)', () => {
+  // Native error step without HTTP 400 still classifies as user / media_budget_exceeded.
+  const nativeStep = nativeErrorStep({
+    type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: AT },
+    errorMessage: { error: { userErrorMessage: MEDIA_BUDGET_TEXT } },
+  }, 4)
+  assert.deepEqual(nativeStep?.turn_error, {
+    turn_error: MEDIA_BUDGET_TEXT,
+    turn_error_kind: 'user',
+    turn_error_code: 'media_budget_exceeded',
+  })
+
+  // Streamed banner without HTTP 400 also classifies cleanly.
+  assert.deepEqual(streamedErrorInfo(`\n⚠ ${MEDIA_BUDGET_TEXT}\n`), {
+    turn_error: MEDIA_BUDGET_TEXT,
+    turn_error_kind: 'user',
+    turn_error_code: 'media_budget_exceeded',
+  })
+
+  // Exported transcript with completed tool call + result before ERROR_MESSAGE preserves tool_use & tool_result
+  // and marks turn_error_after_work: true.
+  const exported = stepsToItems([
+    input,
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: AT, tool_calls: [{ name: 'run_command', args: { CommandLine: 'ffprobe clip.mov' } }] },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: AT, content: 'duration=12.4s codec=h264' },
+    { step_index: 3, type: 'ERROR_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: AT, error: MEDIA_BUDGET_TEXT },
+  ])
+  assert.deepEqual(exported.turnError, {
+    turn_error: MEDIA_BUDGET_TEXT,
+    turn_error_kind: 'user',
+    turn_error_code: 'media_budget_exceeded',
+    turn_error_after_work: true,
+  })
+  assert.equal(exported.items.some((item) => item.kind === 'tool_use' && item.tool_name === 'Bash'), true)
+  assert.equal(exported.items.some((item) => item.kind === 'tool_result' && item.text.includes('duration=12.4s')), true)
+  assert.equal(exported.items.at(-1).text, `API Error: ${MEDIA_BUDGET_TEXT}`)
+})
+
+test('runtime preserves completed live tool outputs when session/prompt fails with inline media budget exceeded (#32515)', async (t) => {
+  const { node, row, items, idle } = await fixture(t, {
+    initialCount: 1,
+    promptPlan: [{ toolStart: true, error: MEDIA_BUDGET_TEXT }],
+  })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Inspect the video metadata.' })
+  await until('media budget turn error published', () => row()?.turn_error_code === 'media_budget_exceeded' && idle())
+  assert.equal(row().turn_error, MEDIA_BUDGET_TEXT)
+  assert.equal(row().turn_error_kind, 'user')
+  assert.equal(row().turn_error_code, 'media_budget_exceeded')
+  assert.equal(row().turn_error_after_work, true)
+
+  const page = await items()
+  assert.equal(page.items.some((item) => item.role === 'user' && item.text === 'Inspect the video metadata.'), true)
+  assert.equal(page.items.some((item) => item.kind === 'tool_use' && item.tool_name === 'Bash'), true)
+  assert.equal(page.items.some((item) => item.kind === 'tool_result'), true)
 })

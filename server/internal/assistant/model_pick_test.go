@@ -213,7 +213,7 @@ func TestModelPickRefusals(t *testing.T) {
 		status          int
 		code, words     string
 	}{
-		{"out of scope", "main", `{"launcher":"far"}`, 409, proto.CodeLauncherOutOfScope, "far stays with the hub"},
+		{"out of scope", "main", `{"launcher":"far"}`, 409, proto.CodeLauncherOutOfScope, "far stays with the Persona server"},
 		{"own sign-in", "main", `{"launcher":"own"}`, 409, proto.CodeLauncherOwnService, "own"},
 		{"missing", "main", `{"launcher":"gone"}`, 409, proto.CodeLauncherMissing, "“gone”"},
 		{"can't run the assistant", "main", `{"launcher":"cc-relay"}`, 400, "", "can’t run assistant chats"},
@@ -276,7 +276,7 @@ func TestSendRefusesAPickThatCantRun(t *testing.T) {
 	for _, c := range []struct {
 		launcher, code, words string
 	}{
-		{"far", proto.CodeLauncherOutOfScope, "far stays with the hub"},
+		{"far", proto.CodeLauncherOutOfScope, "far stays with the Persona server"},
 		{"own", proto.CodeLauncherOwnService, "own"},
 		{"gone", proto.CodeLauncherMissing, "gone"},
 		{"cc-relay", CodeBadRequest, "can’t run assistant chats, so this message wasn’t sent"},
@@ -543,7 +543,13 @@ func TestSendRefusesWhenModelPickBookCannotBeRead(t *testing.T) {
 
 	t.Run("pick book setting unreadable", func(t *testing.T) {
 		s, f := pickFixture(t)
-		again := newServiceOn(t, f, unreadablePickStore{Store: s.store()})
+		base := s.store()
+		again := newServiceOn(t, f, &storeOver{Store: base, setting: func(ctx context.Context, key string, dst any) (bool, error) {
+			if key == models.ModelPicksKey {
+				return false, errors.New("db unavailable")
+			}
+			return base.Setting(ctx, key, dst)
+		}})
 		f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "claude"})
 		_, err := send(t, again, "main", map[string]any{})
 		if err == nil {
@@ -605,15 +611,6 @@ func TestSendRefusesWhenModelPickBookCannotBeRead(t *testing.T) {
 			t.Fatalf("readModelPick err = %q (en=%q), want %q without raw DB error", err.Error(), got, wantEn)
 		}
 	})
-}
-
-type unreadablePickStore struct{ Store }
-
-func (u unreadablePickStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	if key == models.ModelPicksKey {
-		return false, errors.New("db unavailable")
-	}
-	return u.Store.Setting(ctx, key, dst)
 }
 
 type unreadableLogicalPickStore struct {
@@ -882,7 +879,7 @@ func TestACarriedPickThatCantRunIsRefusedOnce(t *testing.T) {
 		status                int
 	}{
 		{"cc-relay", "", "can’t run assistant chats", 400},
-		{"far", proto.CodeLauncherOutOfScope, "far stays with the hub", 409},
+		{"far", proto.CodeLauncherOutOfScope, "far stays with the Persona server", 409},
 		{"gone", proto.CodeLauncherMissing, "gone", 409},
 	} {
 		t.Run(c.launcher, func(t *testing.T) {

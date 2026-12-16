@@ -3,6 +3,11 @@
 
 package assistantwire
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 // UIPlacementID: A stable entry ID such as core/conversation.tasks or module/voice/open. Renaming or moving an entry
 // keeps its ID. Retired IDs are never reused.
 type UIPlacementID string
@@ -21,6 +26,18 @@ type UIPlacementVariantID string
 
 // String returns the ID as it is on the wire.
 func (v UIPlacementVariantID) String() string { return string(v) }
+
+// UIPlacementSlotID: an opaque position within a region offered for an entry.
+type UIPlacementSlotID string
+
+// String returns the ID as it is on the wire.
+func (v UIPlacementSlotID) String() string { return string(v) }
+
+// UIPlacementEntryVariantID: an opaque presentation variant for one entry, independent of the region variant.
+type UIPlacementEntryVariantID string
+
+// String returns the ID as it is on the wire.
+func (v UIPlacementEntryVariantID) String() string { return string(v) }
 
 // UIPlacementRevision: an opaque write precondition bound to the layout owner. Compare for equality.
 type UIPlacementRevision string
@@ -101,9 +118,40 @@ type UIPlacementBinding struct {
 }
 
 type UIPlacementEntry struct {
-	ID         UIPlacementID         `json:"id"`
-	Binding    *UIPlacementBinding   `json:"binding,omitempty"`
-	Visibility UIPlacementVisibility `json:"visibility,omitempty"`
+	ID         UIPlacementID             `json:"id"`
+	Binding    *UIPlacementBinding       `json:"binding,omitempty"`
+	Visibility UIPlacementVisibility     `json:"visibility,omitempty"`
+	Slot       UIPlacementSlotID         `json:"slot,omitempty"`
+	Variant    UIPlacementEntryVariantID `json:"variant,omitempty"`
+}
+
+// UIPlacementIndentAnchor is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type UIPlacementIndentAnchor string
+
+const (
+	UIPlacementIndentAnchorDisclosure UIPlacementIndentAnchor = "disclosure"
+	UIPlacementIndentAnchorDot        UIPlacementIndentAnchor = "dot"
+)
+
+// UIPlacementIndentAnchors are the values of UIPlacementIndentAnchor, in order.
+var UIPlacementIndentAnchors = []UIPlacementIndentAnchor{UIPlacementIndentAnchorDisclosure, UIPlacementIndentAnchorDot}
+
+// Valid reports whether v is one of UIPlacementIndentAnchors.
+func (v UIPlacementIndentAnchor) Valid() bool {
+	switch v {
+	case UIPlacementIndentAnchorDisclosure, UIPlacementIndentAnchorDot:
+		return true
+	}
+	return false
+}
+
+// UIPlacementIndent: region indentation in space.indentUnit steps. Each omitted field inherits independently; zero is
+// explicit.
+type UIPlacementIndent struct {
+	HeadingUnits *int                    `json:"heading_units,omitempty"`
+	RowUnits     *int                    `json:"row_units,omitempty"`
+	Anchor       UIPlacementIndentAnchor `json:"anchor,omitempty"`
 }
 
 // UIPlacementBucket: one region in one scope. Absent leaves inherit. Entries define the base order. An explicit order
@@ -115,6 +163,7 @@ type UIPlacementBucket struct {
 	Order    []UIPlacementID      `json:"order,omitempty"`
 	Limit    *int                 `json:"limit,omitempty"`
 	Variant  UIPlacementVariantID `json:"variant,omitempty"`
+	Indent   *UIPlacementIndent   `json:"indent,omitempty"`
 }
 
 // UIPlacementLayout: an owner's accepted baseline and explicitly edited leaves. Apply the baseline first and then the
@@ -134,6 +183,31 @@ type UIPlacementVariantChoices struct {
 	Variants []UIPlacementVariantID `json:"variants"`
 }
 
+// UIPlacementEntryChoices: presentation choices offered for one entry in a region and scope. These choices contribute
+// to the recommendation digest.
+type UIPlacementEntryChoices struct {
+	Scope        UIPlacementScope            `json:"scope"`
+	RegionID     UIPlacementRegionID         `json:"region_id"`
+	ID           UIPlacementID               `json:"id"`
+	Slots        []UIPlacementSlotID         `json:"slots,omitzero"`
+	Variants     []UIPlacementEntryVariantID `json:"variants,omitzero"`
+	Visibilities []UIPlacementVisibility     `json:"visibilities,omitzero"`
+}
+
+// UIPlacementIndentChoices: allowed indentation and native defaults for exactly one scope and region.
+type UIPlacementIndentChoices struct {
+	Scope               UIPlacementScope          `json:"scope"`
+	RegionID            UIPlacementRegionID       `json:"region_id"`
+	MinHeadingUnits     int                       `json:"min_heading_units"`
+	MaxHeadingUnits     int                       `json:"max_heading_units"`
+	DefaultHeadingUnits int                       `json:"default_heading_units"`
+	MinRowUnits         int                       `json:"min_row_units"`
+	MaxRowUnits         int                       `json:"max_row_units"`
+	DefaultRowUnits     int                       `json:"default_row_units"`
+	Anchors             []UIPlacementIndentAnchor `json:"anchors"`
+	DefaultAnchor       UIPlacementIndentAnchor   `json:"default_anchor"`
+}
+
 // UIPlacementRecommendation: current recommendations and registered choices for this owner. Registered entries
 // without a visible default appear as hidden. Newly available entries and implementations have no effect on an
 // accepted baseline until adopted.
@@ -142,6 +216,8 @@ type UIPlacementRecommendation struct {
 	Digest         string                      `json:"digest"`
 	Baseline       []UIPlacementBucket         `json:"baseline"`
 	VariantChoices []UIPlacementVariantChoices `json:"variant_choices,omitempty"`
+	EntryChoices   []UIPlacementEntryChoices   `json:"entry_choices,omitzero"`
+	IndentChoices  []UIPlacementIndentChoices  `json:"indent_choices,omitzero"`
 }
 
 type UIPlacementTarget struct {
@@ -152,25 +228,29 @@ type UIPlacementTarget struct {
 }
 
 // UIPlacementLeaf: A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds
-// visibility when the entry has none. Order is addressed by entry. Limit and variant are addressed by region.
+// visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent
+// are addressed by region.
 // A value this side does not know keeps its raw string and is not Valid.
 type UIPlacementLeaf string
 
 const (
-	UIPlacementLeafBinding    UIPlacementLeaf = "binding"
-	UIPlacementLeafVisibility UIPlacementLeaf = "visibility"
-	UIPlacementLeafOrder      UIPlacementLeaf = "order"
-	UIPlacementLeafLimit      UIPlacementLeaf = "limit"
-	UIPlacementLeafVariant    UIPlacementLeaf = "variant"
+	UIPlacementLeafBinding      UIPlacementLeaf = "binding"
+	UIPlacementLeafVisibility   UIPlacementLeaf = "visibility"
+	UIPlacementLeafOrder        UIPlacementLeaf = "order"
+	UIPlacementLeafLimit        UIPlacementLeaf = "limit"
+	UIPlacementLeafVariant      UIPlacementLeaf = "variant"
+	UIPlacementLeafSlot         UIPlacementLeaf = "slot"
+	UIPlacementLeafEntryVariant UIPlacementLeaf = "entry_variant"
+	UIPlacementLeafIndent       UIPlacementLeaf = "indent"
 )
 
 // UIPlacementLeafs are the values of UIPlacementLeaf, in order.
-var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant}
+var UIPlacementLeafs = []UIPlacementLeaf{UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent}
 
 // Valid reports whether v is one of UIPlacementLeafs.
 func (v UIPlacementLeaf) Valid() bool {
 	switch v {
-	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant:
+	case UIPlacementLeafBinding, UIPlacementLeafVisibility, UIPlacementLeafOrder, UIPlacementLeafLimit, UIPlacementLeafVariant, UIPlacementLeafSlot, UIPlacementLeafEntryVariant, UIPlacementLeafIndent:
 		return true
 	}
 	return false
@@ -188,13 +268,16 @@ type UIPlacementOp struct {
 	Target     *UIPlacementTarget    `json:"target,omitempty"`
 	Visibility UIPlacementVisibility `json:"visibility,omitempty"`
 	// A current entry in the target's owner, region and scope.
-	BeforeID             UIPlacementID             `json:"before_id,omitempty"`
-	Limit                *int                      `json:"limit,omitempty"`
-	Variant              UIPlacementVariantID      `json:"variant,omitempty"`
-	Leaf                 UIPlacementLeaf           `json:"leaf,omitempty"`
-	Revision             UIPlacementRevision       `json:"revision,omitempty"`
-	RecommendationDigest string                    `json:"recommendation_digest,omitempty"`
-	Confirmed            []UIPlacementConfirmation `json:"confirmed,omitempty"`
+	BeforeID             UIPlacementID              `json:"before_id,omitempty"`
+	Limit                *int                       `json:"limit,omitempty"`
+	Variant              UIPlacementVariantID       `json:"variant,omitempty"`
+	Slot                 UIPlacementSlotID          `json:"slot,omitempty"`
+	EntryVariant         *UIPlacementEntryVariantID `json:"-"`
+	Indent               *UIPlacementIndent         `json:"indent,omitempty"`
+	Leaf                 UIPlacementLeaf            `json:"leaf,omitempty"`
+	Revision             UIPlacementRevision        `json:"revision,omitempty"`
+	RecommendationDigest string                     `json:"recommendation_digest,omitempty"`
+	Confirmed            []UIPlacementConfirmation  `json:"confirmed,omitempty"`
 }
 
 // UIPlacementOpOp is which variant a UIPlacementOp is. A op this side does not know keeps its raw string and is not
@@ -207,20 +290,84 @@ const (
 	UIPlacementOpMoveBefore          UIPlacementOpOp = "move_before"
 	UIPlacementOpSetLimit            UIPlacementOpOp = "set_limit"
 	UIPlacementOpSetVariant          UIPlacementOpOp = "set_variant"
+	UIPlacementOpSetSlot             UIPlacementOpOp = "set_slot"
+	UIPlacementOpSetEntryVariant     UIPlacementOpOp = "set_entry_variant"
+	UIPlacementOpSetIndent           UIPlacementOpOp = "set_indent"
 	UIPlacementOpClearOverride       UIPlacementOpOp = "clear_override"
 	UIPlacementOpAdoptRecommendation UIPlacementOpOp = "adopt_recommendation"
 )
 
 // UIPlacementOpOps are the ops of UIPlacementOp, in order.
-var UIPlacementOpOps = []UIPlacementOpOp{UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation}
+var UIPlacementOpOps = []UIPlacementOpOp{UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation}
 
 // Valid reports whether v is one of UIPlacementOpOps.
 func (v UIPlacementOpOp) Valid() bool {
 	switch v {
-	case UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation:
+	case UIPlacementOpSetVisibility, UIPlacementOpMoveBefore, UIPlacementOpSetLimit, UIPlacementOpSetVariant, UIPlacementOpSetSlot, UIPlacementOpSetEntryVariant, UIPlacementOpSetIndent, UIPlacementOpClearOverride, UIPlacementOpAdoptRecommendation:
 		return true
 	}
 	return false
+}
+
+func (v *UIPlacementOp) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var discVal string
+	if b, ok := raw["op"]; ok {
+		_ = json.Unmarshal(b, &discVal)
+	}
+	var dispEntryVariant *UIPlacementEntryVariantID
+	if discVal == "set_entry_variant" {
+		if b, ok := raw["variant"]; ok {
+			if err := json.Unmarshal(b, &dispEntryVariant); err != nil {
+				return err
+			}
+			delete(raw, "variant")
+		}
+	}
+	rebuilt, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	type plain UIPlacementOp
+	var out plain
+	if err := json.Unmarshal(rebuilt, &out); err != nil {
+		return err
+	}
+	out.EntryVariant = dispEntryVariant
+	*v = UIPlacementOp(out)
+	return nil
+}
+
+func (v UIPlacementOp) MarshalJSON() ([]byte, error) {
+	type plain UIPlacementOp
+	if v.Op != "set_entry_variant" {
+		return json.Marshal(plain(v))
+	}
+	data, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = map[string]json.RawMessage{}
+	}
+	if v.Op == "set_entry_variant" && v.EntryVariant != nil {
+		mb, err := json.Marshal(v.EntryVariant)
+		if err != nil {
+			return nil, err
+		}
+		fields["variant"] = mb
+	}
+	return json.Marshal(fields)
 }
 
 type UIPlacementPatch struct {
@@ -278,9 +425,12 @@ var uiPlacementsDefs = map[string]func() any{
 	"UIPlacementOwnerRef":       func() any { return new(UIPlacementOwnerRef) },
 	"UIPlacementBinding":        func() any { return new(UIPlacementBinding) },
 	"UIPlacementEntry":          func() any { return new(UIPlacementEntry) },
+	"UIPlacementIndent":         func() any { return new(UIPlacementIndent) },
 	"UIPlacementBucket":         func() any { return new(UIPlacementBucket) },
 	"UIPlacementLayout":         func() any { return new(UIPlacementLayout) },
 	"UIPlacementVariantChoices": func() any { return new(UIPlacementVariantChoices) },
+	"UIPlacementEntryChoices":   func() any { return new(UIPlacementEntryChoices) },
+	"UIPlacementIndentChoices":  func() any { return new(UIPlacementIndentChoices) },
 	"UIPlacementRecommendation": func() any { return new(UIPlacementRecommendation) },
 	"UIPlacementTarget":         func() any { return new(UIPlacementTarget) },
 	"UIPlacementConfirmation":   func() any { return new(UIPlacementConfirmation) },

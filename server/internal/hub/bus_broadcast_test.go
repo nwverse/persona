@@ -25,20 +25,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// goFiles parses the Go files of dir, tests left out.
-func goFiles(t *testing.T, dir string) map[string]*ast.File {
+// goFiles parses the Go files of dirs, tests left out.
+func goFiles(t *testing.T, dirs ...string) map[string]*ast.File {
 	t.Helper()
-	names, err := filepath.Glob(filepath.Join(dir, "*.go"))
-	requireNoError(t, err)
-	fset := token.NewFileSet()
-	out := map[string]*ast.File{}
-	for _, n := range names {
-		if strings.HasSuffix(n, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, n, nil, 0)
+	fset, out := token.NewFileSet(), map[string]*ast.File{}
+	for _, dir := range dirs {
+		names, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		requireNoError(t, err)
-		out[n] = f
+		for _, n := range names {
+			if !strings.HasSuffix(n, "_test.go") {
+				f, err := parser.ParseFile(fset, n, nil, 0)
+				requireNoError(t, err)
+				out[n] = f
+			}
+		}
 	}
 	return out
 }
@@ -67,14 +67,7 @@ func hubSentTypes(t *testing.T) []string {
 	for _, typ := range proto.SendStateEventTypes {
 		add(string(typ))
 	}
-	inString := func(s string) {
-		for _, part := range strings.Split(s, `"type":"`)[1:] {
-			if end := strings.IndexByte(part, '"'); end > 0 {
-				add(part[:end])
-			}
-		}
-	}
-	for _, f := range goFiles(t, ".") {
+	for _, f := range goFiles(t, ".", "../sessionlist") {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.KeyValueExpr:
@@ -105,7 +98,11 @@ func hubSentTypes(t *testing.T) []string {
 				}
 			case *ast.BasicLit:
 				if s, ok := stringLit(n); ok {
-					inString(s)
+					for _, part := range strings.Split(s, `"type":"`)[1:] {
+						if end := strings.IndexByte(part, '"'); end > 0 {
+							add(part[:end])
+						}
+					}
 				}
 			}
 			return true
@@ -191,7 +188,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "assistant/sharedresources", "modules/recording", "modules/health", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -233,7 +230,8 @@ func managerSentTypes(t *testing.T) []string {
 						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
 						(pkg == "assistant/saved" || pkg == "assistant/knowledge" || pkg == "assistant/models" || pkg == "assistant/views" ||
-							pkg == "assistant/schedule" || pkg == "assistant/urgentcall") && sel.Sel.Name == "Event" && len(call.Args) == 2,
+							pkg == "assistant/schedule" || pkg == "assistant/urgentcall" || pkg == "assistant/sharedresources") &&
+							sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// the views and topics components send a conversation's events through their Host's
 						// ConversationEvent (#23800, #28116)
 						(pkg == "assistant/views" || pkg == "assistant/topics") && sel.Sel.Name == "ConversationEvent" && len(call.Args) == 3,

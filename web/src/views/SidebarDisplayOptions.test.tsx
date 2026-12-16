@@ -233,10 +233,15 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     // Accessible outer trigger button
     expect(trigger().getAttribute("aria-haspopup")).toBe("menu");
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
-    expect(trigger().getAttribute("aria-label")).toBe(t("sidebar.row_display_options"));
+    expect(trigger().getAttribute("aria-label")).toBe(t("sidebar.conversation_menu"));
+    const restingStyle = trigger().className;
 
     await openMenuVia(trigger());
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    act(() => menuCheckbox(t("sidebar-display.todo_tag"))!.click());
+    await flush();
+    expect(menuCheckbox(t("sidebar-display.todo_tag"))!.getAttribute("aria-checked")).toBe("false");
+    expect(JSON.parse(localStorage.getItem(ROW_DISPLAY_KEY)!)).toEqual({ todoTag: false });
 
     // 1. Toggle Machine badge off independently
     const machineItem = menuCheckbox(t("sidebar-display.machine_badge"))!;
@@ -272,6 +277,8 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(leadRow().closest(".group\\/row")?.querySelector('button[aria-haspopup="menu"]')).not.toBeNull();
 
     await closeMenu();
+    expect(trigger().className).toBe(restingStyle);
+    expect(trigger().querySelector(".bg-accent")).toBeNull();
 
     // Persists across reload (unmount + fresh render with same localStorage)
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBeTruthy();
@@ -301,6 +308,25 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     await flush();
     expect(host.querySelector("[data-execution-machine]")).toBeNull();
     expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
+  });
+
+  it("draws the Persona chats menu button as a ⌄ and shows the heading's fold chevron only on hover or when folded (#32810)", async () => {
+    await mountSidebar();
+    const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
+    // a ⌄ on a filled square, so the heading's fold chevron stays hidden until the row is hovered
+    expect(trigger().className).toContain("bg-field");
+    const heading = trigger().closest(".group\\/sec")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(heading.querySelector("svg")!.getAttribute("class")).toContain("opacity-0");
+    // folded, the chevron is the only way to see the section opens again: always drawn
+    act(() => heading.click());
+    expect(heading.getAttribute("aria-expanded")).toBe("false");
+    expect(heading.querySelector("svg")!.getAttribute("class")).not.toContain("opacity-0");
+    act(() => heading.click());
+    expect(heading.getAttribute("aria-expanded")).toBe("true");
+    // the menu itself is unchanged: the row options under their header
+    await openMenuVia(trigger());
+    expect(document.body.querySelector('[role="menu"]')!.textContent).toContain(t("sidebar-display.row_header"));
+    expect(menuCheckbox(t("sidebar-display.todo_tag"))).toBeDefined();
   });
 
   it("keeps the navigation display button out of the sidebar and the folded rail", async () => {

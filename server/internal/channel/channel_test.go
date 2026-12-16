@@ -116,6 +116,7 @@ func TestThreadModeAndIdleHoursValidation(t *testing.T) {
 		{ThreadModeChannelDefault, true},
 		{ThreadModePerGroupAndTopic, true},
 		{ThreadModePerTopic, true},
+		{ThreadModePerChatAndTopic, true},
 		{"", false},
 		{"per_group", false},
 	} {
@@ -574,6 +575,25 @@ func TestSplitKeepsCodeBlocksWhole(t *testing.T) {
 	}
 	if got := Split("短", 0); len(got) != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestCanSubmitPermissionFields(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxPermission, Fields: []proto.Field{{Key: "project", Label: "Project"}}}
+	if !CanSubmitPermissionFields(Feishu, ix) || CanSubmitPermissionFields("other", ix) {
+		t.Fatal("ordinary fields should be available only on the supported channel")
+	}
+	ix.Private = true
+	if CanSubmitPermissionFields(Feishu, ix) {
+		t.Fatal("private interaction allowed")
+	}
+	ix.Private = false
+	for _, field := range []proto.Field{{Key: "value", Secret: true}, {Key: "password"}, {Key: "value", Label: "API key"}} {
+		mixed := ix
+		mixed.Fields = append(ix.Fields, field)
+		if CanSubmitPermissionFields(Feishu, mixed) {
+			t.Errorf("credential field allowed: %+v", field)
+		}
 	}
 }
 

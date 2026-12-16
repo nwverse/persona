@@ -5,6 +5,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -429,48 +431,43 @@ func TestBriefFallbackIsRecordedWithTheDeliveryResult(t *testing.T) {
 	}
 }
 
-// slowNotifStore holds every write of the notification log until released: a Postgres write that takes long.
-type slowNotifStore struct {
-	memStore
-	mu      sync.Mutex
-	hold    chan struct{} // closed to let writes through; nil: no hold
-	started chan struct{} // receives once per write that began
-}
-
-func (s *slowNotifStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == notifylog.LogSettingKey {
-		s.mu.Lock()
-		hold := s.hold
-		s.mu.Unlock()
-		if hold != nil {
-			select {
-			case s.started <- struct{}{}:
-			default:
-			}
-			<-hold
-		}
-	}
-	return s.memStore.PutSetting(ctx, key, value)
-}
-
 // A turn reads the log's last published view: while a notification's write holds the log's lock in Postgres, the turn
 // is not held up, and sees what was recorded before the write began.
 func TestSnapshotNotifiedDoesNotWaitForAPostgresWrite(t *testing.T) {
-	st := &slowNotifStore{started: make(chan struct{}, 1)}
+	// st holds every write of the notification log until released: a Postgres write that takes long.
+	var mu sync.Mutex
+	var held chan struct{}            // closed to let writes through; nil: no hold
+	started := make(chan struct{}, 1) // receives once per write that began
+	st := &memOver{memStore: &memStore{}}
+	st.putSetting = func(ctx context.Context, key string, value any) error {
+		if key == notifylog.LogSettingKey {
+			mu.Lock()
+			hold := held
+			mu.Unlock()
+			if hold != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-hold
+			}
+		}
+		return st.memStore.PutSetting(ctx, key, value)
+	}
 	s := newServiceOn(t, newFakeHub(), st)
 	ctx := context.Background()
 	s.recordNotification(ctx, notificationEntry{id: "ntf_1", kind: assistantwire.NotificationKindNotifyUser, source: cardNotifyUser, title: "First", spaceKnown: true})
 	hold := make(chan struct{})
-	st.mu.Lock()
-	st.hold = hold
-	st.mu.Unlock()
+	mu.Lock()
+	held = hold
+	mu.Unlock()
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
 		s.recordNotification(ctx, notificationEntry{id: "ntf_2", kind: assistantwire.NotificationKindNotifyUser, source: cardNotifyUser, title: "Second", spaceKnown: true})
 	}()
 	select {
-	case <-st.started:
+	case <-started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the write never began")
 	}
@@ -491,12 +488,38 @@ func TestSnapshotNotifiedDoesNotWaitForAPostgresWrite(t *testing.T) {
 	<-written
 }
 
+// notificationsReadFail fails every read of the notifications log of its store while failRead is set, as a store that
+// cannot be reached does.
+type notificationsReadFail struct {
+	mu       sync.Mutex
+	failRead bool
+}
+
+func (s *notificationsReadFail) setFailRead(v bool) {
+	s.mu.Lock()
+	s.failRead = v
+	s.mu.Unlock()
+}
+
+func (s *notificationsReadFail) store() *memOver {
+	m := &memStore{}
+	return &memOver{memStore: m, setting: func(ctx context.Context, key string, out any) (bool, error) {
+		s.mu.Lock()
+		fail := s.failRead && key == notifylog.LogSettingKey
+		s.mu.Unlock()
+		if fail {
+			return false, errors.New("transient notifications read failure")
+		}
+		return m.Setting(ctx, key, out)
+	}}
+}
+
 // A log that has not been read yet is unavailable, not empty: the node reports a section that went missing as gone.
 // The first message starts the read; once it is in, an empty window is an empty one.
 func TestSnapshotNotifiedUnavailableIsNotEmpty(t *testing.T) {
-	st := &notificationsReadFailStore{}
-	st.setFailRead(true)
-	s := newServiceOn(t, newFakeHub(), st)
+	reads := &notificationsReadFail{}
+	reads.setFailRead(true)
+	s := newServiceOn(t, newFakeHub(), reads.store())
 	ctx := context.Background()
 	got, total, ok := s.snapshotNotified(ctx, time.Now())
 	if ok || len(got) != 0 || total != 0 {
@@ -506,7 +529,7 @@ func TestSnapshotNotifiedUnavailableIsNotEmpty(t *testing.T) {
 	if !strings.Contains(line, "暂时读不到") {
 		t.Fatalf("unavailable is silent, which the node reads as gone: %q", line)
 	}
-	st.setFailRead(false)
+	reads.setFailRead(false)
 	waitFor(t, "the log to be read", func() bool {
 		_, _, ok := s.snapshotNotified(ctx, time.Now())
 		return ok
@@ -596,110 +619,6 @@ func TestContextRevisionsOnlyGrow(t *testing.T) {
 	}
 }
 
-// The recently notified line is the first thing left out over the budget, and nothing waiting for the owner goes
-// before it.
-func TestFitSnapshotLeavesRecentlyNotifiedOutFirst(t *testing.T) {
-	notified := []prompts.SnapshotNotified{{At: notifiedNow, Level: "P1", Title: strings.Repeat("a", 60)}, {At: notifiedNow, Level: "P0", Title: strings.Repeat("b", 60)}}
-	s := prompts.Snapshot{Now: notifiedNow, Zone: "UTC",
-		Needs: []prompts.SnapshotAgent{{Label: "等你批准发布", Machine: "build-1", Session: "need-1", Line: "可以合并吗"}},
-		KB:    "知识库条目\n"}
-	without := runes(prompts.RenderSnapshot(s))
-	s.KB = strings.Repeat("知", snapshotBudget-without-120) + "\n" // just under the budget without the line, over with it
-	if n := runes(prompts.RenderSnapshot(s)); n > snapshotBudget {
-		t.Fatalf("fixture is over the budget without the line (%d)", n)
-	}
-	s.Notified, s.NotifiedTotal = notified, 2
-	if n := runes(prompts.RenderSnapshot(s)); n <= snapshotBudget {
-		t.Fatalf("fixture has to be over the budget with the line (%d)", n)
-	}
-	got := fitSnapshot(s)
-	if runes(got) > snapshotBudget {
-		t.Fatalf("not fitted: %d characters", runes(got))
-	}
-	for _, want := range []string{"- 最近通知过用户的：2 条，没列出", "  - 需要你：", "可以合并吗", "- 知识库（kb_get 看详情）：", "知知知知"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "aaaa") || strings.Contains(got, "放不下") {
-		t.Errorf("the line was kept whole, or something else was left out first:\n%s", got)
-	}
-}
-
-// At the budget's edge, to the character: the count is kept when it fits, and when even it does not, it goes and
-// nothing of higher priority is touched (no other section left out, no cut); and the count is never longer than the
-// line it stands for, whatever that line is.
-func TestRecentlyNotifiedOmissionAtTheBudgetEdge(t *testing.T) {
-	base := prompts.Snapshot{Now: notifiedNow, Zone: "UTC",
-		Needs:  []prompts.SnapshotAgent{{Label: "等你批准发布", Machine: "build-1", Session: "need-1", Line: "可以合并吗"}},
-		Missed: []prompts.SnapshotMiss{{At: notifiedNow, Label: "早报", Why: "模型不可用"}}, MissedTotal: 1,
-		Routines: []prompts.SnapshotRoutine{{Label: "早报", Rule: "每天 09:00"}}, RoutinesTotal: 1}
-	withKB := func(extra int) prompts.Snapshot {
-		s := base
-		s.KB = strings.Repeat("知", max(extra, 0)) + "\n"
-		return s
-	}
-	oneChar := []prompts.SnapshotNotified{{At: notifiedNow, Title: "x"}} // no level, the shortest line there is
-	full := withKB(0)
-	full.Notified, full.NotifiedTotal = oneChar, 1
-	omitted := full
-	omitted.Omit.Notified = true
-	if f, o := runes(prompts.RenderSnapshot(full)), runes(prompts.RenderSnapshot(omitted)); o >= f {
-		t.Fatalf("the omitted form (%d characters) is not shorter than the line it stands for (%d)", o, f)
-	}
-	for _, n := range []prompts.SnapshotNotified{{At: notifiedNow, Title: "x"}, {At: notifiedNow, Level: "P0", Title: strings.Repeat("长", 60), Held: true}} {
-		l := full
-		l.Notified, l.NotifiedTotal = []prompts.SnapshotNotified{n}, 1
-		o := l
-		o.Omit.Notified = true
-		if runes(prompts.RenderSnapshot(o)) >= runes(prompts.RenderSnapshot(l)) {
-			t.Errorf("the omitted form is not shorter for %+v", n)
-		}
-	}
-	// Room left, in characters, with the count and with nothing, for a knowledge-base filler of k characters.
-	baseSize := runes(prompts.RenderSnapshot(withKB(0)))
-	countOnly := runes(prompts.RenderSnapshot(omitted)) - baseSize // what the count adds
-	if countOnly <= 0 {
-		t.Fatalf("the count adds %d characters", countOnly)
-	}
-	fill := snapshotBudget - baseSize // filler that makes the snapshot exactly the budget, without the line
-	check := func(name string, extra int, wantCount bool) {
-		t.Helper()
-		s := withKB(extra)
-		s.Notified, s.NotifiedTotal = oneChar, 1
-		got := fitSnapshot(s)
-		if n := runes(got); n > snapshotBudget {
-			t.Errorf("%s: %d characters, over the budget", name, n)
-		}
-		if has := strings.Contains(got, "- 最近通知过用户的：1 条，没列出"); has != wantCount {
-			t.Errorf("%s: the count is there = %v, want %v:\n%s", name, has, wantCount, got)
-		}
-		if strings.Contains(got, "「x」") || strings.Contains(got, `"x"`) {
-			t.Errorf("%s: the title is listed:\n%s", name, got)
-		}
-		for _, higher := range []string{"  - 需要你：", "可以合并吗", "没成功的定时任务", "- 每天的定时任务：早报", "- 知识库（kb_get 看详情）：\n"} {
-			if !strings.Contains(got, higher) {
-				t.Errorf("%s: higher-priority %q is gone:\n%s", name, higher, got)
-			}
-		}
-		if strings.Contains(got, "放不下") || strings.Contains(got, "快照到此截断") {
-			t.Errorf("%s: something was left out or cut:\n%s", name, got)
-		}
-	}
-	// The count (countOnly characters) just fits.
-	check("count fits exactly", fill-countOnly, true)
-	// One character more of the others: the count no longer fits, so it goes whole and the rest is untouched.
-	check("count over by one", fill-countOnly+1, false)
-	// Without the line the snapshot is exactly the budget: still untouched.
-	check("no room at all", fill, false)
-	// With room to spare the line itself is not omitted.
-	s := withKB(0)
-	s.Notified, s.NotifiedTotal = oneChar, 1
-	if got := fitSnapshot(s); !strings.Contains(got, `"x"`) {
-		t.Errorf("a snapshot with room lost its line:\n%s", got)
-	}
-}
-
 // Quoting a title never makes the snapshot longer than the budget allows: a title of escapes is shortened by the
 // budget like any other, not by hard-cutting what is above it.
 func TestRecentlyNotifiedEscapedTitlesStayWithinTheBudget(t *testing.T) {
@@ -712,5 +631,33 @@ func TestRecentlyNotifiedEscapedTitlesStayWithinTheBudget(t *testing.T) {
 	got := fitSnapshot(s)
 	if n := utf8.RuneCountInString(got); n > snapshotBudget {
 		t.Fatalf("%d characters", n)
+	}
+}
+
+// The direct prompt profile's main conversation gets the exceptions: what quiet mode held back (read live, as the
+// standard snapshot reads the recently notified list), missed runs and failed starts, and nothing else of those lists.
+func TestDirectSnapshotCarriesTheExceptions(t *testing.T) {
+	s, _ := notifyHub(t)
+	ctx := context.Background()
+	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+	p := ContextParams{SessionID: "main-0000-0000", MachineID: "server"}
+	if first := s.Context(ctx, p).Text; !s.settings(ctx).directPromptOn() || strings.Contains(first, "没成功的定时任务") || strings.Contains(first, "被静音没响") {
+		t.Fatalf("not the direct profile, or an exception before anything happened:\n%s", first)
+	}
+	for _, held := range []bool{false, true} {
+		s.recordNotification(ctx, notificationEntry{id: fmt.Sprint("ntf_", held), pushLevel: assistantwire.LevelP0,
+			kind: assistantwire.NotificationKindNotifyUser, source: cardNotifyUser, title: fmt.Sprint("held=", held), body: "x",
+			machineID: "server", sessionID: "main-0000-0000", spaceKnown: true, held: held})
+	}
+	s.live.mu.Lock()
+	s.live.snap.Missed, s.live.snap.MissedTotal = []prompts.SnapshotMiss{{At: time.Now(), Label: "Nightly backup", Why: "disk full"}}, 1
+	s.live.snap.OpenTodos = append(s.live.snap.OpenTodos, prompts.SnapshotOpenTodo{ID: "todo_ok", Title: "Started fine"},
+		prompts.SnapshotOpenTodo{ID: "todo_bad", Title: "Rename the photos", Failed: true})
+	s.live.mu.Unlock()
+	got := s.Context(ctx, p).Text
+	for _, want := range []string{`P0 "held=true"`, `Nightly backup 失败了: disk full`, `"Rename the photos" (todo_bad)`} {
+		if !strings.Contains(got, want) || strings.Contains(got, "held=false") || strings.Contains(got, "Started fine") {
+			t.Fatalf("want %q and neither the rung notification nor the started to-do:\n%s", want, got)
+		}
 	}
 }

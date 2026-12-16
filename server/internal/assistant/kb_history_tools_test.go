@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,6 +56,33 @@ func storedSelection(t *testing.T, s *Service) *kb.Selection {
 		t.Fatal(err)
 	}
 	return sel
+}
+
+func TestHistoryStopNotification(t *testing.T) {
+	for _, mode := range []string{"sent", "held", "failed"} {
+		t.Run(mode, func(t *testing.T) {
+			s, hub := newQuietServiceOn(t, &memStore{})
+			switch mode {
+			case "failed":
+				hub.failNotify = 1
+			case "held":
+				hub.notifyResult = NotifyResult{OK: true, Held: true, Reason: "ln_p1_held"}
+			}
+			(knowledgeHost{s: s}).HistoryNotice(t.Context(), "Import paused", "Review the plan")
+			if pushes := hub.pushed(); mode != "failed" && (len(pushes) != 1 || pushes[0].Body != "Review the plan" || pushes[0].Link != "/kb") {
+				t.Fatal("missing push")
+			}
+			var saved struct {
+				Items []assistantwire.NotificationRecord
+			}
+			if ok, err := s.store().Setting(t.Context(), notifylog.LogSettingKey, &saved); !ok || err != nil {
+				t.Fatalf("saved notice: %v, %v", ok, err)
+			}
+			if entries := saved.Items; len(entries) != 1 || entries[0].Source != cardKBHistory || entries[0].DeliveryFailed != (mode == "failed") || (entries[0].DeliveryReason != "") != (mode == "failed") || entries[0].Held != (mode == "held") || entries[0].Body != "Review the plan" {
+				t.Errorf("unexpected history notification: %+v", entries)
+			}
+		})
+	}
 }
 
 // The tools: listing makes the plan (nothing approved, nothing run) grouped by what the selection reads; set changes
@@ -189,8 +217,12 @@ func TestHistoryTools(t *testing.T) {
 	fh.answerApp(AppConnectors, assistantwire.ConnectorsHistoryChats, func(json.RawMessage) (any, error) {
 		return assistantwire.HistoryChatsResult{Chats: append(renamed, connectorwire.HistoryChat{ID: "d2", Name: "Direct Two", Kind: "dm"})}, nil
 	})
+	pushes := len(fh.pushed())
 	out = runHistoryTool(t, s, "kb_history_plan", `{"source":"chat"}`)
 	p, _, _ = loadHistoryPlanErr(t, data, "chat")
+	if got := fh.pushed(); len(got) != pushes+1 || got[pushes].Title != i18n.T(l, "assistant-kb_history.plan_changed_title") {
+		t.Fatal("missing plan review push")
+	}
 	if p.ApprovedAt != nil || !strings.Contains(out, i18n.T(l, "assistant-kb_history.plan_changed", i18n.Args{"count": 1})) {
 		t.Fatalf("approval after new chats: %s", out)
 	}
@@ -267,41 +299,6 @@ func TestHistoryToolsOff(t *testing.T) {
 	// Stopping always works: it only writes STOP.
 	if out := runHistoryTool(t, s, "kb_history_stop", `{}`); out != i18n.T(l, "assistant-kb_history.stop_done") {
 		t.Fatalf("stop: %s", out)
-	}
-}
-
-// kb.history in manager.json: off unless enabled, sources in the order written, profiles and overrides read.
-func TestHistoryConfigFromManagerJSON(t *testing.T) {
-	var c ownConfig
-	raw := `{"kb":{"history":{"enabled":true,"sources":{"zeta":{"profile":"standard","needs_search_index":false,"interval_seconds":[4,9]},"alpha":{"page_limit":5,"quiet_hours":2}}}}}`
-	if err := json.Unmarshal([]byte(raw), &c); err != nil {
-		t.Fatal(err)
-	}
-	h := c.over(Hello{}).KB.History
-	if !h.On() || len(h.Sources) != 2 || h.Sources[0].Name != "zeta" || h.Sources[1].Name != "alpha" {
-		t.Fatalf("history %+v", h)
-	}
-	// The paces the profiles and overrides give are the knowledge-history module's (kbhistory.TestPaceFromManagerJSON).
-	if h.Sources[0].SearchIndexNeeded() || !h.Sources[1].SearchIndexNeeded() {
-		t.Fatalf("needs_search_index %+v", h.Sources)
-	}
-	back, err := json.Marshal(h)
-	if err != nil || !strings.HasPrefix(string(back), `{"enabled":true,"sources":{"zeta":`) {
-		t.Fatalf("written back %s %v", back, err)
-	}
-	for _, off := range []string{`{"kb":{}}`, `{"kb":{"history":{"sources":{"x":{}}}}}`} {
-		var c ownConfig
-		if err := json.Unmarshal([]byte(off), &c); err != nil {
-			t.Fatal(err)
-		}
-		if c.over(Hello{}).KB.History.On() {
-			t.Fatalf("%s is on", off)
-		}
-	}
-	for _, bad := range []string{`{"batch_calls":[9,3]}`, `{"interval_seconds":-5}`, `{"rest_minutes":[-1,3]}`, `{"slow_factor":-2}`} {
-		if err := json.Unmarshal([]byte(`{"kb":{"history":{"sources":{"x":`+bad+`}}}}`), &c); err == nil {
-			t.Fatalf("%s was taken", bad)
-		}
 	}
 }
 

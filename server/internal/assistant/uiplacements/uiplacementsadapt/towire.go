@@ -46,6 +46,13 @@ func (v *bucketWire) VisitStyle(limit opt.Option[uiplacements.Limit], variant op
 	variant.Match(func(value uiplacements.Label) { v.value.Variant = assistantwire.UIPlacementVariantID(value.Wire()) }, func() {})
 }
 
+func (visitor *bucketWire) VisitIndent(heading opt.Option[uiplacements.HeadingUnits], row opt.Option[uiplacements.RowUnits], anchor uiplacements.IndentAnchor) {
+	indent := &assistantwire.UIPlacementIndent{Anchor: assistantwire.UIPlacementIndentAnchor(anchor.Wire())}
+	heading.Match(func(value uiplacements.HeadingUnits) { indent.HeadingUnits = new(value.Wire()) }, func() {})
+	row.Match(func(value uiplacements.RowUnits) { indent.RowUnits = new(value.Wire()) }, func() {})
+	visitor.value.Indent = indent
+}
+
 func (v *bucketWire) VisitEntry(entry uiplacements.Entry) {
 	e := entryWire{}
 	entry.Accept(&e)
@@ -60,15 +67,22 @@ type entryWire struct {
 	value assistantwire.UIPlacementEntry
 }
 
-func (v *entryWire) VisitEntry(key uiplacements.Key, binding opt.Option[uiplacements.Binding], visibility opt.Option[uiplacements.Visibility]) {
+func (v *entryWire) VisitEntry(key uiplacements.Key, binding opt.Option[uiplacements.Binding]) {
 	v.value.ID = assistantwire.UIPlacementID(key.Wire())
 	binding.Match(func(value uiplacements.Binding) {
 		b := bindingWire{value: assistantwire.UIPlacementBinding{Hosts: []string{}}}
 		value.Accept(&b)
 		v.value.Binding = &b.value
 	}, func() {})
+}
+
+func (v *entryWire) VisitPresentation(visibility opt.Option[uiplacements.Visibility], slot opt.Option[uiplacements.Slot], variant opt.Option[uiplacements.EntryVariant]) {
 	visibility.Match(func(value uiplacements.Visibility) {
 		v.value.Visibility = assistantwire.UIPlacementVisibility(value.Wire())
+	}, func() {})
+	slot.Match(func(value uiplacements.Slot) { v.value.Slot = assistantwire.UIPlacementSlotID(value.Wire()) }, func() {})
+	variant.Match(func(value uiplacements.EntryVariant) {
+		v.value.Variant = assistantwire.UIPlacementEntryVariantID(value.Wire())
 	}, func() {})
 }
 

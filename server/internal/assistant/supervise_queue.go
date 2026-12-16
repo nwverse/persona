@@ -96,7 +96,7 @@ func (s *Service) moveOutsideDirectionDigests(ctx context.Context, from, main st
 func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prompts.SuperviseEntry, originalFresh ...bool) string {
 	here := s.settings(ctx)
 	background := to != here.Main && to == here.BackgroundSupervisor
-	leader := background || to != here.Main && s.isLeader(ctx, to)
+	leader := background || s.supervisionRoleOf(ctx, to).IsLeader()
 	fresh := background && !backgroundKeepsContext(here)
 	if len(originalFresh) > 0 {
 		fresh = originalFresh[0]
@@ -427,11 +427,27 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				}
 			}
 		}
+		if g.Kind == sigCoveredByDone {
+			// The look-back is valid as long as the covering task is terminal; the digest entry revalidates exact state.
+			if g.CoveredByDone != nil {
+				if target, ok := s.todoNow(g.CoveredByDone.TargetID); ok {
+					if !(target.DoneAt != nil || target.Cancelled() || target.StartError != "") {
+						continue
+					}
+				}
+			}
+		}
 		var e prompts.SuperviseEntry
 		var ok bool
 		if g.Kind == sigAdmissionWait {
 			var retry bool
 			e, ok, retry = s.admissionWaitDigestEntry(ctx, g, web)
+			if retry {
+				return msg, false, true, false
+			}
+		} else if g.matterWake() || g.BgJob != nil {
+			var retry bool
+			e, ok, retry = s.digestEntryForCurrentSignal(ctx, g, web)
 			if retry {
 				return msg, false, true, false
 			}

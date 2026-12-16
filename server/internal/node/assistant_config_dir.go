@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -371,10 +370,6 @@ func (n *Node) claudeItself(id, launcher string) bool {
 	return startedOnAgentSDK(n.transcriptPath(id))
 }
 
-// firstEntrypointReach bounds how far into a transcript startedOnAgentSDK looks for its first entrypoint: a first
-// message with images or a long snapshot runs to a few hundred KB.
-const firstEntrypointReach = 8 << 20
-
 // startedOnAgentSDK says whether the first entrypoint on the transcript at path is the Agent SDK's.
 func startedOnAgentSDK(path string) bool {
 	if path == "" {
@@ -385,29 +380,7 @@ func startedOnAgentSDK(path string) bool {
 		return false
 	}
 	defer f.Close()
-	key := []byte(`"entrypoint":"`)
-	var head []byte
-	buf := make([]byte, 64<<10)
-	at := -1 // where the first entrypoint's value starts, once read
-	for len(head) < firstEntrypointReach {
-		got, err := f.Read(buf)
-		from := max(0, len(head)-len(key)+1) // a key cut by the last read is whole now
-		head = append(head, buf[:got]...)
-		if at < 0 {
-			if i := bytes.Index(head[from:], key); i >= 0 {
-				at = from + i + len(key)
-			}
-		}
-		if at >= 0 {
-			if j := bytes.IndexByte(head[at:], '"'); j >= 0 {
-				return string(head[at:at+j]) == "sdk-ts"
-			}
-		}
-		if err != nil {
-			return false
-		}
-	}
-	return false
+	return readFirstEntrypoint(f, firstEntrypointReach) == "sdk-ts"
 }
 
 // holdsNewestCopy reports whether copy exists and is no older than newest: the same file reached through a symlink, or
@@ -473,16 +446,26 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 	defer cancel()
 	cmd := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_LEGACY_PROFILE__"))
 	if out, err := cmd.Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			if value, ok := strings.CutPrefix(line, "__PERSONA_LEGACY_PROFILE__"); ok {
-				dir = value
-			}
+		if value, ok := markedLine(string(out), "__PERSONA_LEGACY_PROFILE__"); ok {
+			dir = value
 		}
 	}
 	if dir == "" {
 		return "default", nil
 	}
 	return proto.ExpandHome(dir, n.home), nil
+}
+
+// markedLine is the value after marker on the last line of out that starts with it. PowerShell's WriteLine ends lines
+// with CRLF, so the CR is not part of the value: kept, an unset variable would read as "\r", a relative path.
+func markedLine(out, marker string) (string, bool) {
+	value, found := "", false
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), marker); ok {
+			value, found = v, true
+		}
+	}
+	return value, found
 }
 
 func (n *Node) assistantConfigDir(launcher, selected string) string {

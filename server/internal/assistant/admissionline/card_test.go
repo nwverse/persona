@@ -44,7 +44,7 @@ func TestAdmissionChangeCardLines(t *testing.T) {
 			`{"hub_max_claude_procs":6}`,
 			[]string{
 				"- Free memory an Agent’s start needs, hub: 1.0 GiB → 2.5 GiB (default)",
-				"- Agents working at once, hub: 3 → 6 (the hub computer’s line)",
+				"- Agents working at once, hub: 3 → 6 (the line for the computer running the Persona server)",
 			}},
 		{"the general lines, the hub lines and the switch",
 			`{"load_per_core":6,"hub_min_memory_bytes":3221225472}`,
@@ -54,8 +54,8 @@ func TestAdmissionChangeCardLines(t *testing.T) {
 				"- Load per core, every computer: 6 → 4 (default)",
 				"- Free memory an Agent’s start needs, every computer: 2.0 GiB (default) → 1.0 GiB",
 				"- Agents working at once, every computer: 20 (default) → 12",
-				"- Free memory an Agent’s start needs, the hub’s computer: 3.0 GiB → 2.5 GiB (default)",
-				"- Agents working at once, the hub’s computer: 20 (default) → 4",
+				"- Free memory an Agent’s start needs, the computer running the Persona server: 3.0 GiB → 2.5 GiB (default)",
+				"- Agents working at once, the computer running the Persona server: 20 (default) → 4",
 			}},
 		{"direction caps: general, by direction and by project, names in order",
 			`{"direction_cap_by_direction":{"dir-9":2,"alpha":5},"direction_cap_by_project":{"docs":1}}`,
@@ -121,10 +121,28 @@ func TestAdmissionChangeCardLines(t *testing.T) {
 			[]string{"- Free memory an Agent’s start needs, laptop: 1.0 GiB (1073741825 B) → 1.0 GiB (1073741824 B) (the line for every computer)"}},
 		{"a memory line written out at its built-in size shows no byte counts",
 			`{}`, `{"hub_min_memory_bytes":2684354560}`,
-			[]string{"- Free memory an Agent’s start needs, the hub’s computer: 2.5 GiB (default) → 2.5 GiB"}},
+			[]string{"- Free memory an Agent’s start needs, the computer running the Persona server: 2.5 GiB (default) → 2.5 GiB"}},
 		{"a line written out at its built-in value still reads as a change of where it comes from",
 			`{}`, `{"max_claude_procs":20}`,
 			[]string{"- Agents working at once, every computer: 20 (default) → 20"}},
+		{"per-computer free-disk 0 opt-out and dedicated capabilities",
+			`{"min_free_disk_bytes":53687091200}`,
+			`{"min_free_disk_bytes":53687091200,"machines":{"gpu-box":{"min_free_disk_bytes":0,"dedicated_capabilities":["GPU","release-signing"]}}}`,
+			[]string{
+				"- Free disk space an Agent’s start needs, gpu-box: 50.0 GiB (the line for every computer) → no line (exempt)",
+				"- Dedicated capabilities, gpu-box: shared (any task) → gpu, release-signing",
+			}},
+		{"removing per-computer free-disk 0 opt-out and dedicated capabilities",
+			`{"min_free_disk_bytes":53687091200,"machines":{"gpu-box":{"min_free_disk_bytes":0,"dedicated_capabilities":["gpu"]}}}`,
+			`{"min_free_disk_bytes":53687091200}`,
+			[]string{
+				"- Free disk space an Agent’s start needs, gpu-box: no line (exempt) → 50.0 GiB (the line for every computer)",
+				"- Dedicated capabilities, gpu-box: gpu → shared (any task)",
+			}},
+		{"global free-disk returns to no line via 0",
+			`{"min_free_disk_bytes":53687091200}`,
+			`{"min_free_disk_bytes":0}`,
+			[]string{"- Free disk space an Agent’s start needs, every computer: 50.0 GiB → no line"}},
 		{"only the way the setting is written changes",
 			`{}`, `{"machines":{"laptop":{}}}`,
 			[]string{"- No line changes its value; only the way the setting is written does"}},
@@ -181,8 +199,8 @@ func TestAdmissionChangeCardInEveryLanguage(t *testing.T) {
 	before := `{"machines":{"old":{"load_per_core":2}},"direction_cap_by_project":{"docs":1},` +
 		`"launcher_groups":[{"name":"night","launchers":["codex"],"cap":1}]}`
 	after := `{"enabled":false,"load_per_core":6,"min_memory_bytes":1073741824,"max_claude_procs":12,` +
-		`"hub_min_memory_bytes":3221225472,"hub_max_claude_procs":4,"direction_cap":3,` +
-		`"direction_cap_by_direction":{"dir-9":4},"machines":{"hub":{"max_claude_procs":3},"laptop":{"min_memory_bytes":4294967296}},` +
+		`"hub_min_memory_bytes":3221225472,"hub_max_claude_procs":4,"direction_cap":3,"min_free_disk_bytes":53687091200,` +
+		`"direction_cap_by_direction":{"dir-9":4},"machines":{"hub":{"max_claude_procs":3},"laptop":{"min_memory_bytes":4294967296,"min_free_disk_bytes":0,"dedicated_capabilities":["gpu","signing"]}},` +
 		`"launcher_groups":[{"name":"shared","launchers":["claude"],"cap":2,"quota_pool":{"source":"team-pool","provider":"claude"}}]}`
 	want := len(admissionCardFor(t, i18n.En, before, after, "hub"))
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {

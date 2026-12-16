@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -37,6 +38,8 @@ type todosList struct {
 	assistantwire.TodoClosedWindow
 	Todos  []listedTodo             `json:"todos"`
 	Counts assistantwire.TodoCounts `json:"counts"`
+	// TodoWriteSeq is the write high-water mark this list was read at; clients use it before calling a missing task gone.
+	TodoWriteSeq uint64 `json:"todo_write_seq,omitempty"`
 	// Partial: an extension's list left out a to-do it cannot be told about yet (todoUntold), which is not one that
 	// was deleted: read the list again later (#12216). Never on a device's list.
 	Partial bool `json:"partial,omitempty"`
@@ -104,6 +107,13 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
+	if reader, ok := s.store().(overviewdigest.LifecycleReader); ok {
+		sinks := make(map[string]overviewdigest.LifecycleSink, len(list))
+		for i := range list {
+			sinks[list[i].ID] = &list[i].TodoLifecycle
+		}
+		overviewdigest.ApplyLifecycleRows(ctx, reader, sinks)
+	}
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -115,7 +125,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if err != nil {
 		return nil, err
 	}
-	_, cacheBuild := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
 	var reports []*taskResultReport
 	for i := range list {
@@ -172,6 +182,9 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	slices.SortFunc(list, func(a, b listedTodo) int {
 		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), strings.Compare(a.ID, b.ID))
 	})
+	// The collaboration-role projection is one book read and at most one batch row read (zero while its Labs switch is
+	// off) and never one request per row.
+	s.hydrateTodoRolePipelines(ctx, list)
 	return list, nil
 }
 
@@ -463,7 +476,6 @@ func (s *Service) todoViewRoutes() {
 }
 
 func (s *Service) todoReconcileRoutes() {
-	store, _ := s.store().(reconcile.Store)
 	record := func(ctx context.Context, decision db.TodoDecisionRow) error {
 		todoStore, _ := s.store().(todoStore)
 		if todoStore == nil {
@@ -472,8 +484,7 @@ func (s *Service) todoReconcileRoutes() {
 		_, err := s.saveTodoDecision(ctx, todoStore, decision)
 		return err
 	}
-	s.handle(assistantwire.RouteTodoReconcileConfirm, reconcile.ConfirmHandler(store, fullRole, record, s.ownerDoneTodo))
-	s.handle(assistantwire.RouteTodoReconcileDismiss, reconcile.DismissHandler(store, fullRole))
+	reconcile.RegisterRoutes(s.handle, s.reconciler(), fullRole, record, s.ownerDoneTodo)
 }
 
 // overviewDigestRoutes registers the Overview's manager-owned read pair. Scoring/clustering and
@@ -497,10 +508,6 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 		for _, c := range cats.Categories {
 			categoryNames[string(c.ID)] = c.Name
 		}
-	}
-	life := map[string]overviewdigest.LifecycleSignals{}
-	if reader, ok := s.store().(overviewdigest.LifecycleReader); ok {
-		life = overviewdigest.LifecycleRows(ctx, reader)
 	}
 	in := assistantwire.OverviewDigestInput{
 		Now:            s.todoViewNow().UTC(),
@@ -529,11 +536,7 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			ConversationID: wireids.ConversationID(t.ConversationID),
 			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
 		}
-		if lr, ok := life[t.ID]; ok {
-			item.LifecycleState = assistantwire.OverviewLifecycleState(lr.State())
-			item.ExpiresAt = overviewdigest.TimeValue(lr.ExpiresAt())
-			item.ReviewAt = overviewdigest.TimeValue(lr.ReviewAt())
-		}
+		item.LifecycleState, item.ExpiresAt, item.ReviewAt = assistantwire.OverviewLifecycleState(t.LifecycleState), t.ExpiresAt, t.ReviewAt
 		if t.Ask != nil {
 			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
 		} else if strings.HasPrefix(t.ID, "todo_od_") && s.outsideBackingPending(t.ID) {

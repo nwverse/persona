@@ -89,13 +89,13 @@ func TestDeviceRegistrationSaysWhichWay(t *testing.T) {
 func TestDirectHubRoutesDirect(t *testing.T) {
 	h := newTestHub(t)
 	h.push.direct = &apns.Client{}
-	h.push.register(Device{DeviceID: "phone", APNSToken: "aa", RelayError: "403 topic not served"})
-	if r, _ := h.push.routeOfID("phone"); r.Route != "direct" || r.Reason != "" {
-		t.Fatalf("route %+v", r)
-	}
 	h.push.register(Device{DeviceID: "mac"})
-	if r, _ := h.push.routeOfID("mac"); r.Route != "none" || r.Reason != "no_token" {
-		t.Fatalf("no token %+v", r)
+	if r, _ := h.push.routeOfID("mac"); r.Route != "none" || r.Reason != "no_token" || h.pushReady() {
+		t.Fatalf("no token %+v ready=%v", r, h.pushReady())
+	}
+	h.push.register(Device{DeviceID: "phone", APNSToken: "aa", RelayError: "403 topic not served"})
+	if r, _ := h.push.routeOfID("phone"); r.Route != "direct" || r.Reason != "" || !h.pushReady() {
+		t.Fatalf("route %+v ready=%v", r, h.pushReady())
 	}
 }
 
@@ -264,7 +264,7 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 	}
 	en := &doctorReport{l: i18n.En}
 	en.pushRoutes(context.Background(), get)
-	if text := reportText(en); !strings.Contains(text, "Problem | Push: The hub has no apns.json") || !strings.Contains(text, "; 1 device can’t get pushes") ||
+	if text := reportText(en); !strings.Contains(text, "Problem | Push: The Persona server has no apns.json") || !strings.Contains(text, "; 1 device can’t get pushes") ||
 		!strings.Contains(text, "  我的 iPhone (iphone): Can’t get background pushes: registering with the push relay failed (403 topic not served)") {
 		t.Fatalf("en:\n%s", text)
 	}
@@ -320,7 +320,7 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 		route pushRoute
 		want  string
 	}{
-		{pushRoute{Route: pushNone, Reason: pushNoRelay}, "Can’t get background pushes: the hub has no apns.json and the device reported no relay (the build has no relay configured, or the app is too old)"},
+		{pushRoute{Route: pushNone, Reason: pushNoRelay}, "Can’t get background pushes: the Persona server has no apns.json and the device reported no relay (the build has no relay configured, or the app is too old)"},
 		{pushRoute{Route: pushDirect}, "Straight to APNs"},
 		{pushRoute{Route: pushRelay}, "Through the push relay"},
 	} {

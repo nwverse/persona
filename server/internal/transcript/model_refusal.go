@@ -6,6 +6,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// ModelRefusalMarkers are the byte substrings ObserveModelFallback looks for when no fallback is active.
+var ModelRefusalMarkers = [][]byte{[]byte("model_refusal_")}
+
 // ObserveModelFallback follows only refusal fallback state in a transcript scan that otherwise skips ordinary
 // conversation lines. Once a fallback is active, prompts and replies can clear it, so marker-only scans must read
 // those lines too. The scratch parser keeps the same command, sidechain and turn rules without changing the scan's
@@ -82,7 +85,7 @@ func refusalWords(line []byte) string {
 }
 
 // refusalNoticeText is a refusal notice's text: its words, else its explanation, else its subtype. Clients draw the
-// fields; the hub writes the text again in the reader's language (hub/transcript_text.go).
+// fields; the hub writes the text again in the reader's language (hub/transcripttext/text.go).
 func refusalNoticeText(r *proto.ModelRefusal) string {
 	switch {
 	case r.Text != "":

@@ -33,6 +33,8 @@ export const WORKBENCH_TREE_KEY = "persona.files.workbenchTree";
 const gone = (e: unknown) => e instanceof ApiError && e.status === 404 && e.code === "not_found";
 import { hubHas, useStore } from "../../lib/store";
 import { useFsLive } from "../../lib/use-fs-live";
+import { useBackStack } from "../../lib/back-stack";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Button, copyText, cx, EASE, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
@@ -43,6 +45,17 @@ import { prefersReducedMotion, scrollBehavior } from "../../ui/stream/motion";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { TreePaneSplitter, useResizableTreeWidth } from "../../ui/TreePaneSplitter";
 import { HeaderActions, type HeaderAction } from "../../ui/HeaderActions";
+import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_HIDDEN_FILES,
+  FILE_BROWSER_NEW_FOLDER,
+  FILE_BROWSER_NEW_TEXT,
+  FILE_BROWSER_TREE,
+  FILE_BROWSER_UPLOAD,
+  projectFileBrowserToolbar,
+  type FileBrowserToolbarEntryID,
+} from "./files/file-browser-toolbar-placements";
+import { projectWorkspaceTabs, WORKSPACE_GIT } from "./files/workspace-tabs-placements";
 import { FileInfoDialog } from "./files/FileInfo";
 import { FILE_CHMOD_FEATURE, PermissionsDialog } from "./files/Permissions";
 import { NewItemDialog, type NewKind } from "./files/NewItem";
@@ -172,6 +185,15 @@ export function FilesPanel({
   // Opening a picture starts with the tree hidden. Expanding it for that picture leaves the regular file preference intact.
   const [imageWithTree, setImageWithTree] = useState<OpenFile | null>(null);
   const [headerPopoverOpen, setHeaderPopoverOpen] = useState(false);
+  const backBase = file && !kept ? 1 : 0;
+  useBackStack(
+    Math.max(0, open.length - backBase),
+    (n) => {
+      setHeaderPopoverOpen(false);
+      setOpen((files) => files.slice(0, backBase + n));
+    },
+    narrow,
+  );
   const headerPopoverId = useId();
   const headerTriggerRef = useRef<HTMLButtonElement>(null);
   const headerPopoverRef = useRef<HTMLDivElement>(null);
@@ -432,14 +454,53 @@ export function FilesPanel({
   // where an upload goes when no folder row is meant: the folder shown (the tree's root)
   const here_dir = writable ? dir : "";
   const finding = query.trim() !== "";
-  const newItems: MenuItem[] = here_dir ? [
-    ...(hubHas(features, FILE_MKDIR_FEATURE) ? [{ key: "folder", label: t("files-new.new_folder"), icon: "folder" as const, onSelect: () => setNewKind("folder") }] : []),
-    ...(hubHas(features, FILE_WRITE_FEATURE) ? [{ key: "text", label: t("files-new.new_text"), icon: "file" as const, onSelect: () => setNewKind("text") }] : []),
-  ] : [];
-  const uploadItem: MenuItem | undefined = ops.canUpload && here_dir
-    ? { key: "upload", label: t("files-ops.upload"), icon: "upload", onSelect: () => ops.choose(here_dir) }
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = narrow ? "compact" : "regular";
+  const browserPlacement = useMemo(
+    () => projectFileBrowserToolbar(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
+  );
+  const workspacePlacement = useMemo(
+    () => projectWorkspaceTabs(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
+  );
+  const newFolderVis = browserPlacement.visibility[FILE_BROWSER_NEW_FOLDER];
+  const newTextVis = browserPlacement.visibility[FILE_BROWSER_NEW_TEXT];
+  const uploadVis = browserPlacement.visibility[FILE_BROWSER_UPLOAD];
+  const treeVis = browserPlacement.visibility[FILE_BROWSER_TREE];
+  const hiddenVis = browserPlacement.visibility[FILE_BROWSER_HIDDEN_FILES];
+  const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
+  const gitVis = workspacePlacement.visibility[WORKSPACE_GIT];
+  const newFolderItem: MenuItem | undefined = here_dir && hubHas(features, FILE_MKDIR_FEATURE) && newFolderVis !== "hidden"
+    ? (
+        // projected core/files.new-folder menu row
+        { key: "folder", label: t("files-new.new_folder"), icon: "folder" as const, onSelect: () => setNewKind("folder") }
+      )
     : undefined;
-  const fileActions = [...(showWorkbenchTree ? newItems : []), ...(uploadItem ? [uploadItem] : [])];
+  const newTextItem: MenuItem | undefined = here_dir && hubHas(features, FILE_WRITE_FEATURE) && newTextVis !== "hidden"
+    ? (
+        // projected core/files.new-text menu row
+        { key: "text", label: t("files-new.new_text"), icon: "file" as const, onSelect: () => setNewKind("text") }
+      )
+    : undefined;
+  const newItemById: Partial<Record<FileBrowserToolbarEntryID, MenuItem>> = {
+    ...(newFolderItem ? { [FILE_BROWSER_NEW_FOLDER]: newFolderItem } : {}),
+    ...(newTextItem ? { [FILE_BROWSER_NEW_TEXT]: newTextItem } : {}),
+  };
+  const newMenuItems: MenuItem[] = browserPlacement.order
+    .filter((id) => (id === FILE_BROWSER_NEW_FOLDER || id === FILE_BROWSER_NEW_TEXT) && browserPlacement.visibility[id] === "more")
+    .map((id) => newItemById[id])
+    .filter((item): item is MenuItem => Boolean(item));
+  const uploadItem: MenuItem | undefined = ops.canUpload && here_dir && uploadVis !== "hidden"
+    ? (
+        // projected core/files.upload menu row
+        { key: "upload", label: t("files-ops.upload"), icon: "upload", onSelect: () => ops.choose(here_dir) }
+      )
+    : undefined;
+  const fileActions = [
+    ...(showWorkbenchTree ? newMenuItems : []),
+    ...(uploadItem && (showWorkbenchTree || uploadVis === "more") ? [uploadItem] : []),
+  ];
   const gitLabel = (changes ? t("session-filespanel.git_changes", { count: changes }) : "Git") + (sync ? ` ${sync}` : "");
   const gitDetails = showWorkbenchTree && "hidden @3xs/file-tree:inline-block";
   const openGit = () => openPanel({ kind: "git", mid, sid, cwd });
@@ -447,8 +508,10 @@ export function FilesPanel({
   const gitAction: HeaderAction = {
     key: "git",
     node: (
+      // projected core/files.workspace-git switcher
       <button
         type="button"
+        data-ui-placement={WORKSPACE_GIT}
         title={showWorkbenchTree ? gitLabel : "Git"}
         aria-label={gitLabel}
         onClick={openGit}
@@ -460,19 +523,129 @@ export function FilesPanel({
         {changes > 0 && <span className={cx("rounded-full bg-field px-1.5 text-xs text-ink-2 tabular-nums", gitDetails)}>{changes}</span>}
       </button>
     ),
-    menu: [{ key: "git", label: "Git", icon: "git", hint: [sync, changes > 0 ? String(changes) : ""].filter(Boolean).join(" ") || undefined, onSelect: openGit }],
+    menu: [
+      // overflow row for projected core/files.workspace-git switcher
+      { key: "git", label: "Git", icon: "git", hint: [sync, changes > 0 ? String(changes) : ""].filter(Boolean).join(" ") || undefined, onSelect: openGit },
+    ],
   };
+  const headerActionById: Partial<Record<FileBrowserToolbarEntryID, HeaderAction>> = {
+    [FILE_BROWSER_TREE]: {
+      key: "tree",
+      node: (
+        <span data-ui-placement={FILE_BROWSER_TREE} className="inline-flex shrink-0 items-center">
+          {/* projected core/files.tree toggle */}
+          <IconButton icon="sidebar" label={t("files-tree.treeView")} active={tree} onClick={() => chooseView(tree ? "drill" : "tree")} />
+        </span>
+      ),
+      menu: [
+        // overflow row for projected core/files.tree toggle
+        { key: "tree", label: t("files-tree.treeView"), checked: tree, onSelect: () => chooseView(tree ? "drill" : "tree") },
+      ],
+    },
+    [FILE_BROWSER_HIDDEN_FILES]: {
+      key: "hidden",
+      node: (
+        <span data-ui-placement={FILE_BROWSER_HIDDEN_FILES} className="inline-flex shrink-0 items-center">
+          {/* projected core/files.hidden-files toggle */}
+          <IconButton icon="eye" label={t("session-filespanel.show_hidden")} active={showHidden} onClick={() => setShowHidden(!showHidden)} />
+        </span>
+      ),
+      menu: [
+        // overflow row for projected core/files.hidden-files toggle
+        { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
+      ],
+    },
+    ...(newFolderItem ? {
+      [FILE_BROWSER_NEW_FOLDER]: {
+        key: "new-folder",
+        node: (
+          <span data-ui-placement={FILE_BROWSER_NEW_FOLDER} className="inline-flex shrink-0 items-center">
+            {/* projected core/files.new-folder action */}
+            <IconButton icon="folder" label={newFolderItem.label} onClick={() => setNewKind("folder")} />
+          </span>
+        ),
+        menu: [newFolderItem],
+      },
+    } : {}),
+    ...(newTextItem ? {
+      [FILE_BROWSER_NEW_TEXT]: {
+        key: "new-text",
+        node: (
+          <span data-ui-placement={FILE_BROWSER_NEW_TEXT} className="inline-flex shrink-0 items-center">
+            {/* projected core/files.new-text action */}
+            <IconButton icon="file" label={newTextItem.label} onClick={() => setNewKind("text")} />
+          </span>
+        ),
+        menu: [newTextItem],
+      },
+    } : {}),
+    ...(uploadItem ? {
+      [FILE_BROWSER_UPLOAD]: {
+        key: "upload",
+        node: (
+          <span data-ui-placement={FILE_BROWSER_UPLOAD} className="inline-flex shrink-0 items-center">
+            {/* projected core/files.upload action */}
+            <IconButton icon="upload" label={uploadItem.label} onClick={() => ops.choose(here_dir)} />
+          </span>
+        ),
+        menu: [uploadItem],
+      },
+    } : {}),
+  };
+  const pinnedBrowserHeaderActions: HeaderAction[] = browserPlacement.order
+    .filter((id) => browserPlacement.visibility[id] === "pinned")
+    .filter((id) => !(showWorkbenchTree && id === FILE_BROWSER_UPLOAD))
+    .map((id) => headerActionById[id])
+    .filter((action): action is HeaderAction => Boolean(action));
   const moreItems: MenuItem[] = [
-    ...(showWorkbenchTree && canGoBackInViewer && backToPanel ? [{ key: "back", label: t("sidepanel.back"), icon: "arrowLeft" as const, onSelect: backToPanel }] : []),
-    { key: "tree", label: t("files-tree.treeView"), checked: tree, onSelect: () => chooseView(tree ? "drill" : "tree") },
-    { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
-    ...(canTerminal ? [{ key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(shown) }] : []),
+    ...(gitVis === "more" ? gitAction.menu : []),
+    ...(showWorkbenchTree && canGoBackInViewer && backToPanel ? [
+      // side-panel stack back navigation in narrow tree header
+      { key: "back", label: t("sidepanel.back"), icon: "arrowLeft" as const, onSelect: backToPanel },
+    ] : []),
+    ...(treeVis === "more" ? [
+      // projected core/files.tree overflow row
+      { key: "tree", label: t("files-tree.treeView"), checked: tree, onSelect: () => chooseView(tree ? "drill" : "tree") },
+    ] : []),
+    ...(hiddenVis === "more" ? [
+      // projected core/files.hidden-files overflow row
+      { key: "hidden", label: t("session-filespanel.show_hidden"), checked: showHidden, onSelect: () => setShowHidden(!showHidden) },
+    ] : []),
+    ...(canTerminal ? [
+      // host-owned open terminal in folder shortcut
+      { key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(shown) },
+    ] : []),
+    // host-owned folder info dialog trigger
     { key: "info", label: t("files-info.info"), icon: "info", onSelect: () => setInfo({ path: shown }) },
-    { key: "copy", label: t("session-filespanel.copy_path"), icon: "copy", onSelect: () => copyText(shown) },
-    ...(sessionFolder && shown !== sessionFolder ? [{ key: "session", label: t("files-nav.session_folder"), icon: "folder" as const, onSelect: () => go(sessionFolder) }] : []),
+    ...(copyPathVis !== "hidden" ? [
+      // projected core/files.copy-path overflow row
+      { key: "copy", label: t("session-filespanel.copy_path"), icon: "copy" as const, onSelect: () => copyText(shown) },
+    ] : []),
+    ...(sessionFolder && shown !== sessionFolder ? [
+      // host-owned jump to session root folder
+      { key: "session", label: t("files-nav.session_folder"), icon: "folder" as const, onSelect: () => go(sessionFolder) },
+    ] : []),
+    // host-owned directory reload action
     { key: "reload", label: t("session-filespanel.reload"), icon: "retry", onSelect: () => setReloads((n) => n + 1) },
     ...fileActions.map((item, index) => ({ ...item, divider: index === 0 })),
+    // host-owned multi-select mode toggle
     { key: "select", label: t("files-ops.select"), checked: selecting, divider: fileActions.length === 0, onSelect: () => (selecting ? endSelect() : setSelection({ scope: ops.scope, items: new Map() })) },
+  ];
+  const workbenchHeaderItems: HeaderAction[] = [
+    ...(gitVis === "pinned" ? [gitAction] : []),
+    ...pinnedBrowserHeaderActions,
+  ];
+  const fullHeaderItems: HeaderAction[] = [
+    ...(gitVis === "pinned" ? [gitAction] : []),
+    ...(newMenuItems.length > 0 ? [{
+      key: "new",
+      node: (
+        // opens the governed new-folder/new-text menu
+        <IconButton icon="plus" label={t("files-new.new")} onClick={newMenu.open} active={Boolean(newMenu.anchor)} />
+      ),
+      menu: newMenuItems,
+    }] : []),
+    ...pinnedBrowserHeaderActions,
   ];
   const sharedBrowserProps = {
     mid,
@@ -549,8 +722,11 @@ export function FilesPanel({
         {showWorkbenchTree ? (
           <header className="flex h-14 shrink-0 items-center gap-1 border-b border-line px-3">
             <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink" data-header-title>{t("session-filespanel.title")}</span>
-            <HeaderActions items={[gitAction]} menu={moreItems} label={t("session-filespanel.more")} />
-            {overlayTree && <IconButton icon="x" label={t("files-tree.hideTree")} onClick={() => setWorkbenchTree(false)} />}
+            <HeaderActions items={workbenchHeaderItems} menu={moreItems} label={t("session-filespanel.more")} />
+            {overlayTree && (
+              // closes the compact file-tree overlay drawer
+              <IconButton icon="x" label={t("files-tree.hideTree")} onClick={() => setWorkbenchTree(false)} />
+            )}
           </header>
         ) : (
           <PanelHeader
@@ -560,11 +736,7 @@ export function FilesPanel({
             onClose={onClose}
             actions={
               <HeaderActions
-                items={[
-                  gitAction,
-                  ...(newItems.length > 0 ? [{ key: "new", node: <IconButton icon="plus" label={t("files-new.new")} onClick={newMenu.open} active={Boolean(newMenu.anchor)} />, menu: newItems }] : []),
-                  ...(uploadItem ? [{ key: "upload", node: <IconButton icon="upload" label={uploadItem.label} onClick={() => ops.choose(here_dir)} />, menu: [uploadItem] }] : []),
-                ]}
+                items={fullHeaderItems}
                 menu={moreItems}
                 label={t("session-filespanel.more")}
               />
@@ -572,12 +744,13 @@ export function FilesPanel({
           />
         )}
         {newMenu.anchor && (
+          // dropdown container for governed new-item actions
           <Menu
             anchor={newMenu.anchor}
             onClose={newMenu.close}
             align="right"
             items={[
-              ...newItems,
+              ...newMenuItems,
               ...(uploadItem ? [{ ...uploadItem, divider: true }] : []),
             ]}
           />
@@ -587,11 +760,19 @@ export function FilesPanel({
       </div>
       )}
       {rowMenu?.scope === ops.scope && (
+        // row context menu backed by projected FileOps.rowItems
         <Menu
           items={beforeTrash(ops.rowItems(rowMenu.x, rowMenu.open), [
+            // host-owned item info inspection dialog
             { key: "info", label: t("files-info.info"), icon: "info", divider: true, onSelect: () => setInfo({ path: rowMenu.x.path }) },
-            ...(canChmod ? [{ key: "perm", label: t("files-perm.menu"), icon: "shield" as const, onSelect: () => setPerm({ path: rowMenu.x.path }) }] : []),
-            ...(canTerminal && rowMenu.x.dir ? [{ key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(rowMenu.x.path) }] : []),
+            ...(canChmod ? [
+              // host-owned permissions dialog
+              { key: "perm", label: t("files-perm.menu"), icon: "shield" as const, onSelect: () => setPerm({ path: rowMenu.x.path }) },
+            ] : []),
+            ...(canTerminal && rowMenu.x.dir ? [
+              // host-owned open terminal in folder shortcut
+              { key: "terminal", label: t("files-nav.open_terminal"), icon: "terminal" as const, onSelect: () => void openTerminal(rowMenu.x.path) },
+            ] : []),
           ])}
           anchor={rowMenu.at.anchor ?? null}
           point={rowMenu.at.point}
@@ -654,6 +835,7 @@ export function FilesPanel({
             readOnly={readOnly}
             leading={
               canShowTree ? (
+                // workbench tree pane visibility toggle
                 <IconButton
                   icon="sidebar"
                   label={showWorkbenchTree ? t("files-tree.hideTree") : t("files-tree.showTree")}
@@ -711,7 +893,11 @@ export function FilesPanel({
         >
           <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-3">
             <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink">{t("session-filespanel.title")}</span>
-            {!compact && !wantsWorkbenchTree && <IconButton icon="sidebar" label={t("files-tree.pinToSide")} onClick={pinPopoverToSide} />}
+            {!compact && !wantsWorkbenchTree && (
+              // pins the header tree popover beside the viewer
+              <IconButton icon="sidebar" label={t("files-tree.pinToSide")} onClick={pinPopoverToSide} />
+            )}
+            {/* closes the header tree popover */}
             <IconButton icon="x" label={t("common.close")} onClick={closeHeaderPopover} />
           </div>
           <FilesBrowserContent {...sharedBrowserProps} stacked treeMode />
@@ -865,7 +1051,10 @@ function FilesBrowserContent({
                 <Empty
                   icon="folder"
                   title={here.listing.entries.length ? t("session-filespanel.only_hidden") : t("session-filespanel.empty_folder")}
-                  action={here.listing.entries.length ? <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button> : undefined}
+                  action={here.listing.entries.length ? (
+                    // empty-state recovery to reveal hidden files
+                    <Button onClick={onShowHidden}>{t("session-filespanel.show_hidden")}</Button>
+                  ) : undefined}
                 />
               )}
               {entries.map((e) => (
@@ -874,7 +1063,10 @@ function FilesBrowserContent({
               {here.listing.truncated && <p className="px-4 py-2 text-submeta text-ink-3">{t("session-filespanel.truncated")}</p>}
             </div>
           ) : here?.error ? (
-            <Empty icon="folder" title={t("session-filespanel.open_failed")} detail={here.error} action={<Button icon="retry" onClick={onReload}>{t("session-filespanel.retry")}</Button>} />
+            <Empty icon="folder" title={t("session-filespanel.open_failed")} detail={here.error} action={
+              // retries failed directory listing
+              <Button icon="retry" onClick={onReload}>{t("session-filespanel.retry")}</Button>
+            } />
           ) : !dir ? (
             <Empty icon="folder" title={t("session-filespanel.no_dir")} />
           ) : (
@@ -932,8 +1124,11 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
   return (
     <div className={cx("flex shrink-0 border-b border-line px-2", stacked ? "flex-col pb-2" : "h-10 items-center gap-1.5")}>
       <div className={cx("flex shrink-0 items-center gap-0.5", stacked && "min-h-9 flex-wrap")}>
+        {/* path history back navigation */}
         <IconButton icon="chevronLeft" label={t("files-nav.back")} onClick={onBack} disabled={!history.back.length} iconSize={16} />
+        {/* path history forward navigation */}
         <IconButton icon="chevronRight" label={t("files-nav.forward")} onClick={onForward} disabled={!history.forward.length} iconSize={16} />
+        {/* parent folder navigation */}
         <IconButton icon="up" label={t("session-filespanel.up")} onClick={() => up && go(up)} disabled={!up} iconSize={16} />
         {stacked && readOnlyChip}
       </div>
@@ -943,6 +1138,7 @@ function PathBar({ shown, home, session, writable, stacked, history, onBack, onF
           return (
             <span key={s.path} className={cx("flex shrink-0 items-center gap-0.5", stacked && current && "max-w-full")}>
               {i > 0 && <Icon name="chevronRight" size={11} stroke={2.2} className="shrink-0 text-ink-3" />}
+              {/* breadcrumb folder navigation */}
               <button
                 type="button"
                 onClick={() => !current && go(s.path)}
@@ -1041,12 +1237,16 @@ function FindResults({ mid, dir, query, reloads, onOpen }: { mid: string; dir: s
   const list = scoped?.list;
   const error = scoped?.error ?? "";
   const hits = useMemo(() => (list ? searchNames(list.hits, query) : []), [list, query]);
-  if (error) return <Empty icon="search" title={t("files-nav.find_failed")} detail={error} action={<Button icon="retry" onClick={() => setRetry((n) => n + 1)}>{t("session-filespanel.retry")}</Button>} />;
+  if (error) return <Empty icon="search" title={t("files-nav.find_failed")} detail={error} action={
+    // retries failed filename search
+    <Button icon="retry" onClick={() => setRetry((n) => n + 1)}>{t("session-filespanel.retry")}</Button>
+  } />;
   if (!list) return <div className="flex h-40 items-center justify-center"><Loading label={t("files-nav.finding")} /></div>;
   return (
     <div className="py-1" data-testid="files-find">
       <p className="px-4 py-1.5 text-[11.5px] text-ink-3">{t("files-nav.found", { name: fileName(dir) || dir, count: hits.length })}</p>
       {hits.map((h) => (
+        // opens a file search result row
         <button key={h.path} type="button" onClick={() => onOpen(h)} title={h.path} className="flex w-full items-center gap-3 px-4 py-2 text-left transition-colors hover:bg-hover">
           <FileGlyph name={hitName(h)} dir={h.dir} />
           <span className="min-w-0 flex-1">
@@ -1082,6 +1282,7 @@ function EntryRow({ mid, e, full, mark, marked, onOpen, ops }: { mid: string; e:
       }}
     >
       <RowCheck ops={ops} x={x} />
+      {/* primary file or folder row activation */}
       <button type="button" onClick={rowClick(ops, x, onOpen)} className={cx("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", ops?.selecting ? "pl-3" : "pl-4")} title={full}>
         <FileGlyph name={e.name} dir={e.dir} />
         <span className="min-w-0 flex-1">

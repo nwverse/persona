@@ -48,7 +48,7 @@ func TestModelUsageCountedAndListedByPurpose(t *testing.T) {
 		t.Fatal("a stopped call answered")
 	}
 	s.waitWorkEvents()
-	wantTriage := db.ModelCall{Purpose: "inbox.triage", Route: "api", Provider: "legacy.triage",
+	wantTriage := db.ModelCall{Purpose: "inbox.triage", Route: "api", Provider: "legacy.kb",
 		Model: "relay-model", InputTokens: 14, OutputTokens: 7, CacheReadInputTokens: 95, CacheCreationInputTokens: 83}
 	if len(st.calls) != 2 || !slices.Contains(st.calls, wantTriage) ||
 		!slices.ContainsFunc(st.calls, func(c db.ModelCall) bool { return c.Purpose == "inbox.judge" }) {
@@ -92,10 +92,10 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	if err := s.models().SaveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-best-effort"}); err != nil {
 		t.Fatal(err)
 	}
-	devs := &runDevs{viaDevs: viaDevs{err: &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "timed out"}}}
+	devs := &viaDevs{run: true, err: &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "timed out"}}
 	s.devs = devs
 
-	// 5 consecutive short-budget (3s) timeouts must not record failures or trip purpose_circuit.
+	// 5 consecutive short-budget (the outbound budget, 3s by default and compressed in tests) timeouts must not record failures or trip purpose_circuit.
 	for range 5 {
 		shortCtx, cancel := context.WithTimeout(ctx, infoTagExitTimeout)
 		_, err := s.models().PurposeModel(models.PurposeInfoTag).Complete(shortCtx, "", "x", 16)
@@ -146,7 +146,7 @@ func TestBestEffortShortBudgetTimeoutExemptFromFailuresAndCircuit(t *testing.T) 
 	s.models().PurposeHealthState().Mu.Lock()
 	delete(s.models().PurposeHealthState().Entries, key)
 	s.models().PurposeHealthState().Mu.Unlock()
-	normalCtx, cancel := context.WithTimeout(ctx, infoTagTurnTimeout)
+	normalCtx, cancel := context.WithTimeout(ctx, *infoTagTurnTimeout)
 	_, err = s.models().PurposeModel(models.PurposeInfoTag).Complete(normalCtx, "", "normal", 16)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {

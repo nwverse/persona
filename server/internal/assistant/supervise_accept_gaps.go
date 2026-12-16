@@ -2,82 +2,95 @@ package assistant
 
 import (
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Evidence must explicitly name unfinished verification; ordinary negative research findings
-// and quoted historical prose are not completion signals.
-var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+(?:(?:is|are|was|were)[[:space:]]+)?(?:still[[:space:]]+)?)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+var acceptanceEvidenceHasGap = acceptlanding.EvidenceHasGap
 
-// Any explicit "<noun> pending" / "<noun> is still pending" report is an
-// unfinished signal, beyond the ci/checks/verification nouns above. It is
-// evaluated separately so a directly negated tail ("it is not pending") can be
-// excluded; RE2 has no negative lookahead to put that in one expression.
-var genericPendingEvidence = lazyre.New(`(?i)[a-z][a-z-]*(?:[[:space:]]+[a-z][a-z-]*){0,2}[[:space:]]+(?:(?:is|are|was|were|been)[[:space:]]+)?(?:still[[:space:]]+)?pending[[:space:]]*$`)
-var negatedPendingTail = lazyre.New(`(?i)\bnot\b(?:[[:space:]]+(?:is|are|was|were|been|still|yet|actually|currently|now))*[[:space:]]+pending[[:space:]]*$`)
+var acceptanceReportLabels = acceptlanding.ReportLabels
 
-// A pending-item description can report completion rather than an unfinished status.
-// Match the complete statement, so later unfinished work cannot be exempted with it.
-// The be verb is optional: "Pending checks complete" is as completed as "are complete".
-var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:(?:are|is|were|was)[[:space:]]+)?\b(?:complete|completed|done|finished|resolved)$`)
+const (
+	acceptanceGapCriterionSource = "unmet criterion"
+	acceptanceGapEvidenceSource  = "check evidence"
+	acceptanceGapMissingSource   = "Closeout Missing"
+	acceptanceGapWaitingSource   = "Closeout Waiting"
+)
 
-// A conjunction can join a negated clause to a later, un-negated gap claim with
-// no punctuation. Split it first so the negation exempts only its own clause and
-// the joined clause is still evaluated (ARK reviews #21629). "yet" is not split:
-// it would break the "not yet" gap phrase; a comma before "yet" already splits.
-var contrastClauseBoundary = lazyre.New(`(?i)[[:space:]]+(?:but|however|and|while)\b[,:]?[[:space:]]+`)
-
-// Evaluate each statement separately: an explicit negation such as "No tests pending"
-// must not hide a real pending status in the next statement.
-func acceptanceEvidenceHasGap(text string) bool {
-	text = contrastClauseBoundary.ReplaceAllString(text, "; ")
-	// i18n-ignore: CJK punctuation are statement separators, not user copy.
-	for _, statement := range strings.FieldsFunc(text, func(r rune) bool {
-		return strings.ContainsRune(";；\n.,，。!?！？", r) // i18n-ignore: statement separators
-	}) {
-		statement = strings.TrimSpace(statement)
-		lower := strings.ToLower(statement)
-		if strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "nothing ") || strings.HasPrefix(lower, "there is no ") || strings.HasPrefix(lower, "there are no ") {
-			continue
-		}
-		if completedPendingEvidence.MatchString(statement) {
-			continue
-		}
-		if acceptanceGapEvidence.MatchString(statement) {
-			return true
-		}
-		if genericPendingEvidence.MatchString(statement) && !negatedPendingTail.MatchString(statement) {
-			return true
-		}
-	}
-	return false
+// acceptanceGap keeps the unstable report text together with the check and, when
+// available, the current done_when criterion that gives it a stable identity.
+type acceptanceGap struct {
+	Text       string
+	Criterion  string
+	Evidence   string
+	CheckIndex int
+	Source     string
 }
 
-// Older agents used a translated Missing label. Normalize only whole field prefixes;
-// deliveryCloseout still enforces a complete, final, unquoted report.
-var acceptanceReportLabels = strings.NewReplacer("\n- 还缺：", "\n- Missing: ", "\n- 还缺:", "\n- Missing:") // i18n-ignore: legacy report field
+// acceptanceGapDisposition is the supervisor's deferred-scope hand-off. Follow-up
+// existence and linkage are enforced again by the review write boundary.
+type acceptanceGapDisposition struct {
+	scope         string
+	followUpID    string
+	followUp      Todo
+	followUpKnown bool
+	// coveredBy is the open task the supervisor registered as carrying the remaining work (#31238). It is an
+	// explicit disposition at the same trust level as a bound follow-up, but does not require a deferred_scope line.
+	coveredBy      Todo
+	coveredByKnown bool
+	doneWhen       []string
+}
+
+func (s *Service) acceptanceGapDisposition(doneWhen []string, scope, followUpID string) acceptanceGapDisposition {
+	d := acceptanceGapDisposition{scope: scope, followUpID: followUpID, doneWhen: doneWhen}
+	if followUpID != "" {
+		d.followUp, d.followUpKnown = s.todoNow(followUpID)
+	}
+	return d
+}
+
+// withCoveredBy attaches the validated covered-by target to the gap disposition.
+func (d acceptanceGapDisposition) withCoveredBy(t Todo) acceptanceGapDisposition {
+	d.coveredBy, d.coveredByKnown = t, true
+	return d
+}
+
+func checkAcceptanceGap(check assistantwire.ReviewCheck, index int, doneWhen []string) (acceptanceGap, bool) {
+	criterion := acceptgap.StableCriterion(check.Criterion, doneWhen)
+	switch {
+	case !check.Met:
+		return acceptanceGap{Text: check.Criterion, Criterion: criterion, Evidence: check.Evidence, CheckIndex: index + 1, Source: acceptanceGapCriterionSource}, true
+	case acceptanceEvidenceHasGap(check.Evidence):
+		return acceptanceGap{Text: check.Evidence, Criterion: criterion, Evidence: check.Evidence, CheckIndex: index + 1, Source: acceptanceGapEvidenceSource}, true
+	default:
+		return acceptanceGap{}, false
+	}
+}
 
 // acceptedGapError guards concrete unfinished-work signals even when model-led review
 // accepts a short note. Dispositions are recorded in the review, not inferred from optimism.
-func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assistantwire.ReviewCheck, note, reason, scope, followUpID string) error {
-	var gaps []string
-	for _, check := range checks {
-		if !check.Met {
-			gaps = append(gaps, check.Criterion)
-		} else if acceptanceEvidenceHasGap(check.Evidence) {
-			gaps = append(gaps, check.Evidence)
+func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assistantwire.ReviewCheck, note, reason string, disposition acceptanceGapDisposition) error {
+	declineText := note + "\n" + reason
+	var coveredCheckTexts []string
+	for i, check := range checks {
+		gap, ok := checkAcceptanceGap(check, i, disposition.doneWhen)
+		if !ok {
+			continue
 		}
+		if !disposition.covers(gap) && !acceptgap.Declines(declineText, gap.Text, gap.Criterion, acceptlanding.DeclinesGap) {
+			return acceptgap.RefusalError(gap.Source, gap.CheckIndex, gap.Text, gap.Criterion)
+		}
+		coveredCheckTexts = append(coveredCheckTexts, gap.Text, gap.Criterion, gap.Evidence)
 	}
+	var closeoutGaps []acceptanceGap
 	for _, agent := range t.Agents {
 		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
 			continue
@@ -103,72 +116,52 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 				// An outstanding Closeout Waiting line is the same hand-off signal as
 				// Missing: bare acceptance must name a disposition for it too (#21629).
 				if c.Missing != "" {
-					gaps = append(gaps, c.Missing)
+					closeoutGaps = append(closeoutGaps, acceptanceGap{Text: c.Missing, Source: acceptanceGapMissingSource})
 				}
 				if c.Waiting != "" {
-					gaps = append(gaps, c.Waiting)
+					closeoutGaps = append(closeoutGaps, acceptanceGap{Text: c.Waiting, Source: acceptanceGapWaitingSource})
 				}
 			}
 		}
 	}
 	// The existing write-boundary guard validates that this follow-up is open and linked.
-	for _, gap := range gaps {
-		if followUpID != "" && strings.Contains(strings.ToLower(oneLine(scope)), strings.ToLower(oneLine(gap))) {
+	for _, gap := range closeoutGaps {
+		if disposition.covers(gap) || acceptgap.BridgesCoveredGap(gap.Text, coveredCheckTexts) || acceptgap.Declines(declineText, gap.Text, gap.Criterion, acceptlanding.DeclinesGap) {
 			continue
 		}
-		if !reviewDeclinesGap(note+"\n"+reason, gap) {
-			return fmt.Errorf("bare accepted refused: outstanding acceptance gap %q (criterion not met or evidence missing). Use rework, needs_user, deferred_scope with an open linked follow_up_todo_id, or record No follow-up: <exact gap>. <reason> in note. nothing was written", clip(gap, 300))
-		}
+		return acceptgap.RefusalError(gap.Source, gap.CheckIndex, gap.Text, gap.Criterion)
 	}
 	return nil
 }
 
-// Require the named gap on the disposition line: a generic no-follow-up statement
-// must not erase a different missing check. Text after the named gap must give the rationale.
-func reviewDeclinesGap(text, gap string) bool {
-	gap = strings.ToLower(oneLine(gap))
-	if gap == "" {
-		return false
+// covers reports whether the supervisor named this gap through the deferred scope (acceptgap.CoversWithTitle), or explicitly
+// registered an open task that carries the remaining work (#31238). A valid covered-by target is itself the disposition:
+// the relation is audited on the task and the target's terminal state wakes the supervisor for a look-back, so the gap
+// is not silently dropped.
+func (d acceptanceGapDisposition) covers(gap acceptanceGap) bool {
+	if d.coveredByKnown && d.coveredBy.ID != "" {
+		return true
 	}
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.ToLower(strings.TrimLeft(strings.TrimSpace(line), "-* "))
-		for _, prefix := range []string{"no follow-up:", "不做：", "不做:"} { // i18n-ignore: existing explicit supervisor disposition labels
-			if disposition, ok := strings.CutPrefix(line, prefix); ok {
-				rationale, namesGap := strings.CutPrefix(strings.TrimSpace(disposition), gap)
-				if !namesGap || rationale == "" {
-					continue
-				}
-				first := []rune(rationale)[0]
-				if !unicode.IsSpace(first) && !unicode.IsPunct(first) {
-					continue
-				}
-				rationale = strings.TrimLeftFunc(rationale, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) })
-				for _, label := range []string{"reason:", "reason：", "理由:", "理由：", "原因:", "原因："} { // i18n-ignore: supervisor rationale labels
-					if rest, ok := strings.CutPrefix(rationale, label); ok {
-						rationale = rest
-						break
-					}
-				}
-				if strings.IndexFunc(rationale, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0 {
-					return true
-				}
-			}
+	var title string
+	var parts []string
+	if d.followUpKnown {
+		title = d.followUp.Title
+		if d.followUp.Supervision != nil {
+			parts = d.followUp.Supervision.DoneWhen
 		}
+		parts = acceptgap.FollowUpParts(title, d.followUp.Notes, parts...)
 	}
-	return false
+	return acceptgap.CoversWithTitle(d.scope, d.followUpID, title, parts, gap.Text, gap.Criterion)
 }
 
 // Deferred or explicitly declined checks remain unmet in the persisted review. Only
 // their acceptance-proof requirement is settled; unrelated criteria still need proof.
-func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.ReviewCheck, note, reason, scope, followUpID string) error {
+func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.ReviewCheck, note, reason string, disposition acceptanceGapDisposition) error {
 	proof := slices.Clone(checks)
+	declineText := note + "\n" + reason
 	for i, check := range proof {
-		gap := check.Criterion
-		unfinished := !check.Met
-		if check.Met && acceptanceEvidenceHasGap(check.Evidence) {
-			gap, unfinished = check.Evidence, true
-		}
-		if unfinished && (followUpID != "" && strings.Contains(strings.ToLower(oneLine(scope)), strings.ToLower(oneLine(gap))) || reviewDeclinesGap(note+"\n"+reason, gap)) {
+		gap, unfinished := checkAcceptanceGap(check, i, doneWhen)
+		if unfinished && (disposition.covers(gap) || acceptgap.Declines(declineText, gap.Text, gap.Criterion, acceptlanding.DeclinesGap)) {
 			// Validate shape/coverage with the disposition as proof. Never persist this copy:
 			// the original unmet check and its evidence remain in the review audit.
 			proof[i].Met = true
@@ -176,4 +169,65 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 		}
 	}
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
+}
+
+func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck, readonly bool) error {
+	cfg := s.settings(ctx)
+	on := func(p *bool) bool { return p != nil && *p }
+	brief, _ := s.committedBriefOfTodo(t.ID)
+	links := make([]string, len(a.Links))
+	for i, l := range a.Links {
+		links[i] = l.URL
+	}
+	facts := func(rep string, items []proto.Item, code bool) acceptlanding.ReviewFacts {
+		return acceptlanding.NewReviewFacts(t.ID, brief.Goal, brief.CompletionModeNow).Delivery(t.PRURL, a.Link, links, checks).Review(a.Note, a.Reason, a.DeferredScope, a.FollowUpTodoID).Turn(rep, items, code, ciPRURL.MatchString, otherReviewLink, clip)
+	}
+	if !readonly && on(cfg.AcceptGoalLandingCheck) {
+		if err := acceptlanding.G1Refusal(facts("", nil, false), true); err != nil {
+			return err
+		}
+	}
+	checkLanding := !readonly && on(cfg.AcceptUnlandedFollowupRequired)
+	if checkLanding || on(cfg.HandoffRequiresStructure) {
+		rep, items := s.landingReportItems(ctx, t)
+		if checkLanding {
+			criteria := []string{}
+			if t.Supervision != nil {
+				for _, c := range t.Supervision.Criteria {
+					criteria = append(criteria, c.Criterion)
+				}
+			}
+			rp, _, _, _, _ := s.todoLinkedDeliveryRefs(context.Background(), t.ID, t.PRURL)
+			code := acceptlanding.CodeContext(brief.Goal, criteria, t.PRURL, t.PRs, len(rp))
+			if err := acceptlanding.G2Refusal(facts(rep, nil, code), true); err != nil {
+				return err
+			}
+		}
+		if on(cfg.HandoffRequiresStructure) {
+			if err := acceptlanding.G3Refusal(facts(rep, items, false), true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) landingReportItems(ctx context.Context, t Todo) (string, []proto.Item) {
+	for _, ag := range t.Agents {
+		if ag.ReleasedAt != nil || ag.DismissedAt != nil {
+			continue
+		}
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		items, _, _, ok := s.attributedTaskTurn(c, t, ag)
+		ans := ""
+		if ok {
+			_, prev := turnread.Exchange(items)
+			ans = s.taskAnswer(c, ag.MachineID, ag.SessionID, items, prev)
+		}
+		cancel()
+		if ok {
+			return deliveryCloseout(acceptanceReportLabels.Replace(ans)), items
+		}
+	}
+	return "", nil
 }

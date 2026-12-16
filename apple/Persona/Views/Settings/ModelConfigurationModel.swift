@@ -42,6 +42,8 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
 
     private(set) var purposes: [ModelPurpose] = []
     private(set) var providers: [ModelProvider] = []
+    private(set) var switchAllSupported = false
+    private(set) var overridesRevision: String? = nil
     private(set) var purpose: ModelPurpose?
     private(set) var loaded = false
     private(set) var loading = false
@@ -166,8 +168,12 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
             modes = listed.map(SessionModes.listedOption)
         } else {
             let agent = provider?.agent ?? Self.providerAgent(provider)
-            if ["omp", "traex", "pi", "cursor"].contains(agent) { return [] }
-            modes = SessionModes.assistantModes
+            if ["omp", "traex", "pi"].contains(agent) { return [] }
+            if agent == "cursor" {
+                modes = SessionModes.assistantModes.filter { $0.id != "auto" }
+            } else {
+                modes = SessionModes.assistantModes
+            }
         }
         return isInboxAgent ? modes.filter { $0.id != "plan" } : modes
     }
@@ -176,6 +182,7 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
         switch provider?.id ?? "" {
         case "launcher.codex": "codex"
         case "launcher.agy": "agy"
+        case "launcher.cursor": "cursor"
         case "launcher.omp": "omp"
         case "launcher.traex": "traex"
         default: "claude"
@@ -442,16 +449,26 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
     ) -> [String] {
         var base: [String]? = nil
         let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let models = list?.models, !models.isEmpty {
+        if list?.effortRule == "none" {
+            base = []
+        } else if let models = list?.models, !models.isEmpty {
             let target = !trimmed.isEmpty ? trimmed : (resolved?.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
             let row: AgentModel? = if !target.isEmpty {
-                models.first(where: { $0.id == target }) ?? models.first(where: { $0.resolved == target })
+                models.first(where: { $0.id == target })
+                    ?? models.first(where: { ($0.aliases ?? []).contains(target) })
+                    ?? models.first(where: { $0.resolved == target })
             } else {
                 models.first(where: \.isDefault)
             }
-            if let efforts = row?.efforts, !efforts.isEmpty {
+            if let opts = row?.effortOptions {
+                base = opts.map(\.id)
+            } else if let efforts = row?.efforts, !efforts.isEmpty {
                 base = efforts
+            } else if list?.effortRule == "listed" {
+                base = []
             }
+        } else if list?.effortRule == "listed" {
+            base = []
         }
         if base == nil, let fallback = resolved?.modelEfforts, !fallback.isEmpty {
             base = fallback
@@ -571,13 +588,16 @@ nonisolated enum ModelSettingsOwner: Equatable, Sendable {
                 accept(result)
                 loadedPurposeID = purposeID
             } else {
-                let result = try await api.modelConfiguration()
+                let result = try await api.modelConfiguration(view: "inheritance")
                 // A hub that lists the background supervisor's use is not asked for it again (#5806); one from before
                 // answers for it by its id only, and its row goes after the catalog as before.
                 var apart: ModelPurposeDetail?
                 if Self.asksApart(result.purposes) { apart = try? await api.modelPurpose(Self.supervise) }
                 purposes = Self.listing(result.purposes, apart: apart?.purpose)
                 providers = result.providers
+                let rev = Self.trim(result.overridesRevision)
+                overridesRevision = rev
+                switchAllSupported = result.switchAll == true && rev != nil
                 if !purposes.isEmpty && categories.isEmpty {
                     error = String(localized: "This hub doesn't support model configuration by category yet. Update the server first.")
                     return

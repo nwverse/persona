@@ -2,7 +2,7 @@ import { machineLocation, machinePath, type MachineLocation } from "./machine-ro
 import { assistantPath } from "./compatibility";
 // A tiny history router: the hub serves index.html for every path that isn't a file.
 import { useSyncExternalStore } from "react";
-import { takeOverlayEntry } from "./back-close";
+import { navigateOverlay } from "./back-close";
 import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
@@ -59,6 +59,8 @@ export type Route =
   | { name: "artifact-sign-in"; returnTo?: string }
   // tokenless file open / download handoff (/file?machine=...&path=... or /file?target=...)
   | { name: "file-open"; mid?: string; path?: string; cwd?: string; inline?: boolean; target?: string; download?: boolean; fileName?: string }
+  // task-private Markdown report rendered full-page from a decision/acceptance card link (/report/<todo>/<id>)
+  | { name: "report"; todoId: string; reportId: string; manager?: string }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -181,6 +183,11 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
   if (p[0] === "review-center") return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  if (p[0] === "report" && p[1] && p[2]) {
+    const q = new URLSearchParams(search);
+    const manager = q.get("manager")?.trim() || undefined;
+    return { name: "report", todoId: p[1], reportId: p[2], ...(manager && { manager }) };
+  }
   // External Review Center owns `/review-center/...` plus legacy `/reviews` and `/reviews/<snapshot_id>`, while the
   // weekly-review module owns ISO-week paths (`/reviews/YYYY-WNN/...`). Handled via helper so `reviews` stays out of CORE_PATHS.
   const legacyReview = legacyReviewCenterRoute(p);
@@ -312,6 +319,12 @@ export function href(r: Route, base = BASE): string {
   return base + routePath(r);
 }
 
+/** The main chat's address for a link a browser may open itself (⌘-click, a middle click, a new tab): `/` opens the
+ *  Start page in a new tab (lib/start-page.ts), `/persona` always the main chat. */
+export function mainChatHref(base = BASE): string {
+  return `${base}/persona`;
+}
+
 /** A route's path in the app, without the sub-path (what parse reads). */
 export function routePath(r: Route): string {
   switch (r.name) {
@@ -367,6 +380,12 @@ export function routePath(r: Route): string {
       if (r.fileName) q.set("name", r.fileName);
       const query = q.toString();
       return query ? `/file?${query}` : "/file";
+    }
+    case "report": {
+      const q = new URLSearchParams();
+      if (r.manager) q.set("manager", r.manager);
+      const query = q.toString();
+      return `/report/${encodeURIComponent(r.todoId)}/${encodeURIComponent(r.reportId)}${query ? `?${query}` : ""}`;
     }
     case "routines":
       return "/routines";
@@ -525,11 +544,9 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
     state = { ...state, extensionBack: location.pathname + location.search };
   }
   returnedTo = "";
-  // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back
-  // from it goes to the page under the overlay, not to a dead copy of it (#1996). A replace keeps the entry's state:
-  // an overlay open over the page keeps its marker.
+  // From inside an open overlay stack: unwind the overlay entries and navigate, or carry a replace down to the base (#1996, #11643).
+  if (navigateOverlay(to, state, replace, routeChanged)) return;
   if (replace) history.replaceState(state ?? history.state, "", to);
-  else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
   routeChanged();
 }

@@ -43,7 +43,7 @@ func workdirCatalog(m Device, tracks []trackEntry) spaceprofileadapt.Catalog {
 	}
 	cat.SetDataDir(identity.NodePath(dataDir))
 	for _, e := range tracks {
-		cat.Add(spaceprofileadapt.Record{Slug: e.Slug, DirName: e.DirName, Supervision: e.Config.Supervision, WorkDirRoot: e.Config.WorkDirRoot})
+		cat.Add(spaceprofileadapt.Record{Slug: e.Slug, DirName: e.DirName, WorkDirRoot: e.Config.WorkDirRoot})
 	}
 	return cat
 }
@@ -57,6 +57,12 @@ func (s *Service) agentWorkdirBlocked(ctx context.Context, m Device, cwd string)
 func assistantWorkspace(m Device, cwd string) bool {
 	cat := workdirCatalog(m, nil)
 	return cat.JudgeWorkdir(identity.NodePath(cwd)).Rejected()
+}
+
+// spaceSlugAt identifies the Space owning cwd, including a registered custom directory under this machine's data dir.
+func (s *Service) spaceSlugAt(ctx context.Context, m Device, cwd string) string {
+	cat := workdirCatalog(m, s.tracks(ctx))
+	return cat.OwnerSpaceSlug(identity.NodePath(cwd)).Slug
 }
 
 // checkPlanDirectory checks the submitted directory before saving a plan. An

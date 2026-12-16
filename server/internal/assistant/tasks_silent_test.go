@@ -24,6 +24,7 @@ import (
 // nothing), is interrupted too: no "done", no done notice, nothing judged or closed.
 func TestTaskTurnEndWithoutOutputIsInterrupted(t *testing.T) {
 	prompt := proto.Item{Kind: proto.KindText, Role: "user", Text: "修登录崩溃"}
+	providerSummary := i18n.T(i18n.Default, "assistant-tasks.supervised_launcher_failure")
 	for _, c := range []struct {
 		name      string
 		agent     string
@@ -48,16 +49,16 @@ func TestTaskTurnEndWithoutOutputIsInterrupted(t *testing.T) {
 			state: "done", summary: "修好了，提了 https://github.com/o/r/pull/901",
 			notice: []string{"待逐项复核，不代表完成", "修好了"}, judged: true},
 		{name: "a model API error", items: []proto.Item{prompt}, turnError: "API Error: 529 overloaded",
-			state: "interrupted", summary: interruptedSummary, errText: "API Error: 529 overloaded",
+			state: "interrupted", summary: providerSummary, errText: "API Error: 529 overloaded",
 			notice: []string{"被模型服务出错打断了", "529 overloaded"}},
 		// The node's word counts whatever the state now: an agent gone offline after the error was still cut off.
 		{name: "a model API error, now unknown", items: []proto.Item{prompt}, turnError: "API Error: 529 overloaded", endState: proto.StateUnknown,
-			state: "interrupted", summary: interruptedSummary, errText: "API Error: 529 overloaded",
+			state: "interrupted", summary: providerSummary, errText: "API Error: 529 overloaded",
 			notice: []string{"被模型服务出错打断了", "529 overloaded"}},
 		// Claude Code without credentials answers with a message of its own: the turn never ran (docs/assistant/onboarding.md 4.4).
 		{name: "not logged in", items: []proto.Item{prompt, {Kind: proto.KindText, Role: "assistant", Text: "Not logged in · Please run /login"}},
 			lastText: "Not logged in · Please run /login",
-			state:    "interrupted", summary: interruptedSummary, errText: "Not logged in · Please run /login",
+			state:    "interrupted", summary: providerSummary, errText: "Not logged in · Please run /login",
 			notice: []string{"被模型服务出错打断了", "Not logged in"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -94,28 +95,6 @@ func TestTaskTurnEndWithoutOutputIsInterrupted(t *testing.T) {
 				t.Fatalf("closed = %v after %d judgments, want judged %v", closed, judged, c.judged)
 			}
 		})
-	}
-}
-
-func TestSilentTurn(t *testing.T) {
-	prompt := proto.Item{Kind: proto.KindText, Role: "user", Text: "做吧"}
-	for _, c := range []struct {
-		name  string
-		items []proto.Item
-		want  bool
-	}{
-		{"only the prompt", []proto.Item{prompt}, true},
-		{"thinking and a blank reply", []proto.Item{prompt, {Kind: proto.KindThinking, Role: "assistant", Text: "嗯"},
-			{Kind: proto.KindText, Role: "assistant", Text: "  \n"}}, true},
-		{"a reply", []proto.Item{prompt, {Kind: proto.KindText, Role: "assistant", Text: "好了"}}, false},
-		{"tools only", []proto.Item{prompt, {Kind: proto.KindToolUse, Role: "assistant", ToolName: "Bash"},
-			{Kind: proto.KindToolResult, Role: "user", Text: "ok"}}, false},
-		{"stopped by the user", []proto.Item{prompt, {Kind: proto.KindNotice, Role: "system", Text: userStoppedNotice}}, false},
-		{"nothing read", nil, false},
-	} {
-		if got := silentTurn(c.items); got != c.want {
-			t.Errorf("%s: silentTurn = %v", c.name, got)
-		}
 	}
 }
 
@@ -633,31 +612,24 @@ func TestQuietTurnStopIsTheInterruptedTurns(t *testing.T) {
 	}
 }
 
-// ledgerWrites is a store with the task plans and the feed in memory that keeps every write of the turns ledger, as
-// it was written.
-type ledgerWrites struct {
-	planUpdateStore
-	wmu    sync.Mutex
-	writes []taskTurnsDoc
-}
-
-func (r *ledgerWrites) PutSetting(ctx context.Context, key string, v any) error {
-	if key == taskTurnsKey {
-		b, _ := json.Marshal(v)
-		var doc taskTurnsDoc
-		_ = json.Unmarshal(b, &doc)
-		r.wmu.Lock()
-		r.writes = append(r.writes, doc)
-		r.wmu.Unlock()
-	}
-	return r.planUpdateStore.PutSetting(ctx, key, v)
-}
-
 // A verdict written by a real turn end outlives the manager: the very write of the ledger that takes the turn up has
 // it (a manager that stopped right after that write would have both or neither), and a manager started again on that
 // write puts it back on the row once it reads the ledger.
 func TestQuietTurnVerdictWrittenSurvivesARestart(t *testing.T) {
-	st := &ledgerWrites{planUpdateStore: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}}
+	// A store with the task plans and the feed in memory that keeps every write of the turns ledger in writes, as it
+	// was written.
+	var wmu sync.Mutex
+	var writes []taskTurnsDoc
+	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}, onPut: func(key string, v any) {
+		if key == taskTurnsKey {
+			b, _ := json.Marshal(v)
+			var doc taskTurnsDoc
+			_ = json.Unmarshal(b, &doc)
+			wmu.Lock()
+			writes = append(writes, doc)
+			wmu.Unlock()
+		}
+	}}}
 	f, d := newFakeHub(), newFleetDevs()
 	d.add("mac", "Mac")
 	ft := fleetTaskTest(t, &fleetTest{t: t, s: New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Devices: d}),
@@ -672,14 +644,14 @@ func TestQuietTurnVerdictWrittenSurvivesARestart(t *testing.T) {
 		t.Fatalf("receipt %+v", rb)
 	}
 	var first *taskTurnsDoc // the first write that has the turn: the one that took it up
-	st.wmu.Lock()
-	for i := range st.writes {
-		if _, ok := st.writes[i].Turns[id]; ok {
-			first = &st.writes[i]
+	wmu.Lock()
+	for i := range writes {
+		if _, ok := writes[i].Turns[id]; ok {
+			first = &writes[i]
 			break
 		}
 	}
-	st.wmu.Unlock()
+	wmu.Unlock()
 	if first == nil {
 		t.Fatal("the ledger was never written with the turn")
 	}

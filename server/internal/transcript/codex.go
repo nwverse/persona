@@ -300,14 +300,26 @@ type historyMutation struct {
 	} `json:"display_completions"`
 }
 
+func isCodexResponseItemLine(line []byte) bool {
+	idx := bytes.Index(line, []byte(`"type":"response_item"`))
+	if idx <= 0 || idx > 160 {
+		return false
+	}
+	prefix := line[:idx]
+	return !bytes.Contains(prefix, []byte(`"payload"`)) && !bytes.Contains(prefix, []byte(`"text"`)) && !bytes.Contains(prefix, []byte(`"content"`))
+}
+
 func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
+	if len(meta.codexPlanCalls) == 0 && isCodexResponseItemLine(line) && !bytes.Contains(line, []byte("update_plan")) {
+		return nil
+	}
 	var l codexLine
-	if json.Unmarshal(line, &l) != nil {
+	if unmarshalLine(line, &l) != nil {
 		return nil
 	}
 	if l.Type == "history_mutation" {
 		var h historyMutation
-		if json.Unmarshal(l.Payload, &h) != nil {
+		if unmarshalLine(l.Payload, &h) != nil {
 			return nil
 		}
 		var out []proto.Item
@@ -323,7 +335,7 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return meta.codexPlanResponse(seq, l)
 	}
 	var p codexChatPayload
-	if json.Unmarshal(l.Payload, &p) != nil {
+	if unmarshalLine(l.Payload, &p) != nil {
 		return nil
 	}
 	switch l.Type {
@@ -363,9 +375,7 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		if p.ThreadSettings == nil {
 			return nil
 		}
-		previous := meta.Model
-		meta.observeCodexSettings(*p.ThreadSettings, l.Timestamp)
-		if previous != "" && p.ThreadSettings.Model != "" && previous != meta.Model {
+		if previous := meta.applyCodexSettings(*p.ThreadSettings, l.Timestamp); previous != "" {
 			it := mk(0, "", "system", "model_change")
 			it.Text, it.Model = previous, meta.Model
 			return []proto.Item{it}
@@ -591,10 +601,10 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 				quoted = replies
 			}
 		}
-		text := strings.TrimSpace(strings.Join(parts, "\n"))
-		items, paseo := paseoInput(func(n int, role, kind string) proto.Item { return mk(n, it.ID, role, kind) }, 0, text)
+		rawText := strings.TrimSpace(strings.Join(parts, "\n"))
+		meta.observeUserText(rawText, false)
+		items, paseo := paseoInput(func(n int, role, kind string) proto.Item { return mk(n, it.ID, role, kind) }, 0, rawText)
 		if paseo && (len(images) == 0 || attachImages(items, images)) {
-			meta.observeUserText(text, false)
 			if len(images) > 0 {
 				meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 			}
@@ -614,11 +624,10 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			}
 			return items
 		}
-		fullText := strings.TrimSpace(text + imagesNote(images))
+		fullText := strings.TrimSpace(StripAutomaticPromptContext(rawText) + imagesNote(images))
 		if fullText == "" {
 			return nil
 		}
-		meta.observeUserText(text, false)
 		if len(images) > 0 {
 			meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 		}

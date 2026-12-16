@@ -48,8 +48,9 @@ var startRolloutVersion = "0.169.0"
 
 // ran is the launcher's words the last start's file held, ranAgent its HERDR_AGENT.
 var (
-	ran      []string
-	ranAgent string
+	ran            []string
+	ranAgent       string
+	ranReportToken string
 )
 
 // codexStartHerdr is a node on a fake herdr whose new tab's launcher "runs" Codex: once the command comes in, a rollout
@@ -64,7 +65,7 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 	f.setScreen("w1:p2", "")
 	var mu sync.Mutex
 	var cmds []string
-	ran, ranAgent = nil, ""
+	ran, ranAgent, ranReportToken = nil, "", ""
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p2" {
 			return
@@ -82,7 +83,7 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 			return
 		}
 		mu.Lock()
-		ran, ranAgent = file.Argv, file.Agent
+		ran, ranAgent, ranReportToken = file.Argv, file.Agent, file.ReadonlyReportToken
 		mu.Unlock()
 		prompt := file.Prompt
 		go func() {
@@ -276,6 +277,23 @@ func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 	}
 }
 
+func TestCodexStartPreservesLauncherConfig(t *testing.T) {
+	for _, argv := range [][]string{
+		{"codex", "-c", `model="custom"`, "-c", "model_provider=local"},
+		{"codex", "--config=model=custom", "--config", "model_provider=local"},
+	} {
+		if !codexArgvHasModelOrProfile(argv) || codexOwnProcess(argv) == "" {
+			t.Fatalf("launcher configuration not detected: %q", argv)
+		}
+		if params, _ := codexStartParams(argv, "/workspace", modelExecution{}); params != nil {
+			t.Fatalf("provider override must stay with the launcher: %v", params)
+		}
+		if got := codexExecutionArgs(argv, modelExecution{}); !slices.Equal(got, argv) {
+			t.Fatalf("terminal arguments = %q, want %q", got, argv)
+		}
+	}
+}
+
 func TestCodexPromptOnlyTaskKeepsLauncherPermissions(t *testing.T) {
 	args := []string{"codex", "-c", `sandbox_mode="danger-full-access"`, "--ask-for-approval", "on-request"}
 	withCodexLaunchers(t, map[string][]string{"task-codex": args})
@@ -331,6 +349,9 @@ func TestCodexStartPermissionModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := append(base, tc.want...)
+			if tc.mode == "plan" {
+				want = wantReadonlyReports(want, n.bin)
+			}
 			if !slices.Equal(ran, want) {
 				t.Fatalf("started with %q, want %q", ran, want)
 			}

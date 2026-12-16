@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/server/internal/extension/negotiation"
 )
 
 // Protocol is the version of the process plugin protocol: the hub sends it with initialize, the program answers with
@@ -49,6 +51,12 @@ const (
 	// (remote: installs). A program the hub starts from its package need not answer it.
 	MManifest = "manifest"
 )
+
+// EventBusy is the event a program sends with {"sessions": n} while it serves long-lived work the host cannot see (a
+// media session in another service, for example): until it reports zero, its run ends or the report expires
+// (host.BusyExpiry after the last one), the host counts it as in use, so automatic upgrades and idle stops wait
+// (docs/extensions/extensions.md "Process extension protocol (extension protocol 1)").
+const EventBusy = "host.busy"
 
 // Error codes (rpc.Error.Code), for callers that act on the kind of failure.
 const (
@@ -172,13 +180,20 @@ const (
 	HubAssistantSessionPlaces = "assistant_session_places"
 	// HubStyleCards answers style.resolve, style.current, style.propose and style.proposal (tone cards, scopes
 	// style.read and style.write; docs/extensions/extensions.md "Tone cards (style.*)").
-	HubStyleCards = "style_cards"
+	HubStyleCards   = "style_cards"
+	HubAppointments = "appointments"
+	// HubModelCandidateEffort accepts an ordered candidates list whose entries may carry their own reasoning effort
+	// on model.complete and reports the effective effort in the result and failed attempts.
+	HubModelCandidateEffort = "model_candidate_effort"
+	HubAppointmentCalls     = "appointment_calls"
+	// HubModelCacheSystem accepts cache_system on model.complete.
+	HubModelCacheSystem = "model_cache_system"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
 	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
-		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards}
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubModelCandidateEffort, HubAppointmentCalls, HubModelCacheSystem}
 }
 
 // ExtensionInfo is the plugin as the hub installed it.
@@ -197,6 +212,9 @@ type InitializeResult struct {
 	ID          string                     `json:"id"`
 	Version     string                     `json:"version"`
 	Contributes map[string]json.RawMessage `json:"contributes,omitempty"`
+	// HostCapabilities is the extension's explicit declaration of host features it supports. Nil means an older peer
+	// with no declaration; a non-nil empty list opts into negotiation without claiming any capability.
+	HostCapabilities negotiation.Set `json:"host_capabilities,omitempty"`
 	// UIPageCancellation negotiates request-ID scoped rpc.cancel for page lifecycle calls only.
 	UIPageCancellation int `json:"ui_page_cancellation,omitempty"`
 }

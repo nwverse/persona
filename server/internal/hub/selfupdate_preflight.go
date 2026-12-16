@@ -8,13 +8,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,83 +25,104 @@ import (
 
 var errUpgradePreflight = i18n.Err("hub-selfupdate.upgrade_checks_blocked")
 
+const updatePreflightLimit = 30 * time.Second
+
 // hubMigrationContractCheck inspects embedded SQL migrations for destructive contract DDL (overridable in tests).
 var hubMigrationContractCheck = db.CheckEmbeddedMigrations
 
-func migrationContractFindings(check func(db.Sets) ([]db.MigrationContractViolation, error)) ([]proto.HubUpgradeCheck, error) {
-	if check == nil {
-		check = db.CheckEmbeddedMigrations
-	}
-	violations, err := check(db.AllSets)
-	if err != nil {
-		return nil, err
-	}
-	if len(violations) == 0 {
-		return nil, nil
-	}
-	var checks []proto.HubUpgradeCheck
-	seen := map[proto.HubUpgradeAffected]bool{}
-	for _, v := range violations {
-		affected := proto.HubUpgradeAffectedHubDatabase
-		if v.Part == "manager" {
-			affected = proto.HubUpgradeAffectedManagerDatabase
-		}
-		if seen[affected] {
-			continue
-		}
-		seen[affected] = true
-		checks = append(checks, proto.HubUpgradeCheck{
-			Category: proto.HubUpgradeCategoryDb,
-			Severity: proto.HubUpgradeSeverityBlocking,
-			Code:     proto.HubUpgradeCodeDatabaseIncompatible,
-			Affected: []proto.HubUpgradeAffected{affected},
-			NextStep: proto.HubUpgradeNextStepReviewUpdate,
-		})
-	}
-	return checks, nil
-}
+var migrationContractFindings = installupgrade.MigrationContractFindings
 
-func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
-	return slices.ContainsFunc(checks, func(c proto.HubUpgradeCheck) bool { return c.Severity == proto.HubUpgradeSeverityBlocking })
+func (u *updater) candidateRiskLocked(r *update.Published) proto.HubUpgradeRisk {
+	if r != nil && r == u.upgradeFor && u.upgradeStatus != nil {
+		return u.upgradeStatus.Risk
+	}
+	return ""
 }
 
 func (u *updater) candidateBlockedLocked(r *update.Published) bool {
-	return r != nil && r == u.upgradeFor && u.upgradeStatus != nil && preflightBlocked(u.upgradeStatus.Checks)
+	return u.candidateRiskLocked(r) != ""
 }
 
-func (u *updater) setPreflightLocked(r *update.Published, checks []proto.HubUpgradeCheck, problem string) {
+type preflightResult struct {
+	checks  []proto.HubUpgradeCheck
+	clients []proto.HubUpgradeClient
+	impact  map[clientImpact]struct{}
+	problem string
+	bridge  *string
+	plan    installupgrade.CutoverPlan
+}
+
+type clientImpact struct {
+	id, platform, version, build string
+	protocol, minimumHub         int
+}
+
+type clientConfirmation struct {
+	impact  map[clientImpact]struct{}
+	token   string
+	expires time.Time
+}
+
+func (u *updater) confirmationTokenLocked() string {
+	confirmation := u.clientConfirmation
+	if confirmation == nil || u.updateActiveLocked() || u.candidateRiskLocked(u.release) != proto.HubUpgradeRiskClientCompatWarning {
+		return ""
+	}
+	if confirmation.token == "" || !time.Now().Before(confirmation.expires) {
+		confirmation.token = randomHex(16)
+		confirmation.expires = time.Now().Add(15 * time.Minute)
+	}
+	return confirmation.token
+}
+
+func (u *updater) setPreflightLocked(r *update.Published, result preflightResult) proto.HubUpgradeRisk {
 	old := u.upgradeStatus
 	if old != nil && old.Attempt != nil {
-		return // an on-disk attempt owns the status while it requires recovery
+		return proto.HubUpgradeRiskHardBlock
 	}
 	var id proto.HubUpgradeCandidateID
-	if len(checks) != 0 {
-		if old != nil && samePreflightCandidate(u.upgradeFor, r) {
+	same := samePreflightCandidate(u.upgradeFor, r)
+	if len(result.checks) != 0 || len(result.clients) != 0 {
+		if old != nil && same {
 			id = old.CandidateID
 		}
 		if id == "" {
 			id = proto.HubUpgradeCandidateID(installupgrade.NewCandidateID().String())
 		}
-	} else if old == nil || len(old.Checks) == 0 {
-		return
-	}
-	if len(checks) == 0 {
+	} else if old == nil || old.CandidateID == "" {
+		return ""
+	} else {
 		r = nil
 	}
-	u.upgradeFor, u.upgradeProblem = r, problem
-	u.setUpgradeStatusLocked(id, checks, nil)
+	u.upgradeFor, u.upgradeProblem, u.upgradeBridge = r, result.problem, result.bridge
+	u.setUpgradeStatusLocked(id, result.checks, nil)
+	if u.upgradeStatus.Risk == proto.HubUpgradeRiskClientCompatWarning &&
+		(!same || u.clientConfirmation == nil || !maps.Equal(u.clientConfirmation.impact, result.impact)) {
+		u.clientConfirmation = &clientConfirmation{impact: result.impact}
+	}
+	u.upgradeStatus.AffectedClients = slices.Clone(result.clients)
+	for _, app := range result.clients {
+		if app.PreviouslyIncompatible {
+			u.upgradeStatus.PreviouslyIncompatibleCount++
+		} else {
+			u.upgradeStatus.NewlyIncompatibleCount++
+		}
+	}
+	return u.upgradeStatus.Risk
 }
 
 // A checksum refresh may replace the pointer without changing what the operator selected.
 func samePreflightCandidate(a, b *update.Published) bool {
-	if a == nil || b == nil || a.Source != b.Source {
+	if a == nil || b == nil || a.Source != b.Source || (a.Development == nil) != (b.Development == nil) ||
+		a.Development != nil && a.Development.BackupID != b.Development.BackupID {
 		return false
 	}
 	am, bm := a.Manifest, b.Manifest
+	equalFiles := func(left, right map[string]update.File) bool { return maps.Equal(left, right) }
 	return am.Build == bm.Build && am.Commit == bm.Commit && am.Version == bm.Version &&
 		am.MinAppBuild == bm.MinAppBuild && am.MinClientProtocol == bm.MinClientProtocol && am.Protocol == bm.Protocol &&
 		bytes.Equal(am.HubPreflight, bm.HubPreflight) && maps.Equal(am.Files, bm.Files) &&
-		maps.EqualFunc(am.Programs, bm.Programs, func(a, b map[string]update.File) bool { return maps.Equal(a, b) })
+		maps.EqualFunc(am.Programs, bm.Programs, equalFiles) && maps.EqualFunc(am.Nodes, bm.Nodes, equalFiles)
 }
 
 func (u *updater) carryPreflightLocked(r *update.Published) {
@@ -110,52 +132,81 @@ func (u *updater) carryPreflightLocked(r *update.Published) {
 	if samePreflightCandidate(u.upgradeFor, r) {
 		u.upgradeFor = r
 	} else {
-		u.setPreflightLocked(r, nil, "")
+		u.setPreflightLocked(r, preflightResult{})
 	}
 }
 
 // candidatePreflight checks the active database generations independently of the install journal. A release check
 // can temporarily stage the verified Hub program. Development preview has no pinned program to test yet.
-func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, bin string) ([]proto.HubUpgradeCheck, string) {
-	checks, problem, _ := u.preflightCandidate(ctx, r, bin)
-	return checks, problem
-}
-
-func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, bin string) (findings []proto.HubUpgradeCheck, problem string, plan installupgrade.CutoverPlan) {
-	unavailable := func(err error) ([]proto.HubUpgradeCheck, string, installupgrade.CutoverPlan) {
-		findings, reason := u.preflightUnavailable(err)
-		return findings, reason, installupgrade.CutoverPlan{}
-	}
+func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, bin string) (result preflightResult) {
 	m := r.Manifest
-	appFloor := m.MinAppBuild
-	if appFloor <= proto.MinAppBuild {
-		appFloor = 0
+	started := time.Now()
+	var failed error
+	defer func() {
+		blocked := installupgrade.DecideHubUpgrade(result.checks, nil) == proto.HubUpgradeRiskHardBlock
+		if !started.IsZero() && (failed != nil || result.problem != "" || result.bridge != nil || blocked) {
+			updateprogram.LogStage(u.h.logf, m.Version, updateprogram.Preflight(), started, failed)
+		}
+	}()
+	unavailable := func(err error) preflightResult {
+		failed = err
+		if !started.IsZero() {
+			u.h.logf("update: candidate %q preflight input or command failed: %v", m.Version, err)
+		}
+		return preflightResult{problem: "upgrade_check_unavailable", clients: result.clients, checks: []proto.HubUpgradeCheck{{
+			Category: proto.HubUpgradeCategoryConfig, Severity: proto.HubUpgradeSeverityBlocking,
+			Code: proto.HubUpgradeCodeCheckRequired, NextStep: proto.HubUpgradeNextStepReviewUpdate,
+		}}}
+	}
+	topology := func(reason string) preflightResult {
+		return preflightResult{checks: []proto.HubUpgradeCheck{topologyFinding(reason)}, problem: reason, plan: result.plan}
 	}
 	var activeHub *db.DB
-	if u.h != nil && (bin != "" || r.Development == nil) {
+	if u.h != nil {
 		// A running Hub already has its active pool. Use its actual database for the generation check.
 		activeHub, _ = u.h.store.(*db.DB)
 	}
-	if activeHub == nil && len(m.HubPreflight) == 0 && appFloor == 0 && m.MinClientProtocol <= 0 {
-		return nil, "", plan
+	if activeHub == nil && len(m.HubPreflight) == 0 && m.MinAppBuild <= 0 && m.MinClientProtocol <= 0 {
+		return result
 	}
 	policy, err := installupgrade.ParseHubPolicy(m.HubPreflight)
 	if err != nil {
 		return unavailable(err)
 	}
-	candidateCommand := !policy.Empty()
-	policy = policy.WithClientFloors(appFloor, m.MinClientProtocol)
-	ctx, cancel := context.WithTimeout(ctx, updateRequestLimit)
-	defer cancel()
+	candidateCommand := policy.Declared()
+	policy = policy.WithClientFloors(m.MinAppBuild, m.MinClientProtocol)
+	if candidateCommand && bin == "" {
+		dir, err := os.MkdirTemp("", "persona-hub-preflight-")
+		if err != nil {
+			return unavailable(err)
+		}
+		defer os.RemoveAll(dir)
+		started = time.Time{}
+		bin, err = u.stageHubPreflight(ctx, r, dir)
+		if err != nil {
+			return unavailable(err)
+		}
+	}
+	u.setCheckStage(ctx, updateprogram.Preflight(), m.Version)
+	started = time.Now()
+	// Read the live state after staging so a slow download neither consumes
+	// the preflight deadline nor ages the compatibility snapshot.
+	ctx, cancel := context.WithTimeout(ctx, updatePreflightLimit)
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			failed = err
+		}
+		cancel()
+	}()
 	snapshot := policy.NewSnapshot(m.Build, m.Protocol)
 	hubFrom, managerFrom := policy.MigrationGenerations()
 	if activeHub == nil && (hubFrom != 0 || managerFrom != 0) {
 		if u.h.cfg == nil {
-			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+			return topology("upgrade_database")
 		}
 		activeHub, err = db.Attach(ctx, u.h.cfg.DatabaseURL, db.HubSet)
 		if err != nil {
-			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+			return topology("upgrade_database")
 		}
 		defer activeHub.Close()
 	}
@@ -163,37 +214,39 @@ func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, b
 		databases, err := inspectHubDatabases(ctx, u.h.cfg, activeHub, policy)
 		if err != nil {
 			u.h.logf("update: cannot select active databases: %v", err)
-			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+			return topology("upgrade_database")
 		}
-		plan = databases.plan
-		if reason := u.breakingTopology(ctx, plan, databases.split); reason != "" {
-			return []proto.HubUpgradeCheck{topologyFinding(reason)}, reason, plan
+		result.plan = databases.plan
+		if reason := u.breakingTopology(ctx, result.plan, databases.split); reason != "" {
+			return topology(reason)
 		}
 		for _, active := range databases.startupTracks() {
-			snapshot.RequireDatabaseStartup(active.track, active.generation, active.ledger.CompatibilitySnapshot(active.track))
+			if err := snapshot.RecordStartup(active.track, active.generation, active.ledger); err != nil {
+				return topology("upgrade_database")
+			}
 		}
 		// Undeclared releases retain the baseline contract. A candidate declaring preflight must attest
 		// to its write windows even on a generation-one installation.
 		if !policy.Declared() {
 			if checks := snapshot.BaselineDatabaseWriteChecks(); len(checks) != 0 {
-				return checks, "upgrade_database", plan
+				return preflightResult{checks: checks, problem: "upgrade_database", plan: result.plan}
 			}
 			contractChecks, err := migrationContractFindings(hubMigrationContractCheck)
 			if err != nil {
 				return unavailable(err)
 			}
 			if len(contractChecks) != 0 {
-				return contractChecks, "upgrade_database", plan
+				return preflightResult{checks: contractChecks, problem: "upgrade_database", plan: result.plan}
 			}
-		} else {
-			candidateCommand = true
 		}
 	}
 	if policy.Empty() && !candidateCommand {
-		return nil, "", plan
+		return result
 	}
 	if policy.ReadsClients() {
-		if err := u.collectUpgradeClients(ctx, &snapshot); err != nil {
+		result.impact = make(map[clientImpact]struct{})
+		result.clients, err = u.collectUpgradeClients(ctx, &snapshot, policy, m.Protocol, result.impact)
+		if err != nil {
 			return unavailable(err)
 		}
 	}
@@ -209,61 +262,27 @@ func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, b
 			return unavailable(err)
 		}
 	}
-	var checks []proto.HubUpgradeCheck
-	if candidateCommand && (bin != "" || r.Development == nil) {
-		if bin == "" {
-			dir, err := os.MkdirTemp("", "persona-hub-preflight-")
-			if err != nil {
-				return unavailable(err)
-			}
-			defer os.RemoveAll(dir)
-			bin, err = u.stageHubPreflight(ctx, r, dir)
-			if err != nil {
-				return unavailable(err)
-			}
+	if candidateCommand {
+		result.checks, err = installupgrade.RunHubPreflight(ctx, bin, policy, snapshot)
+		if bridge := installupgrade.BridgeRecommendation(err); bridge != nil {
+			result.bridge, result.checks = bridge, []proto.HubUpgradeCheck{topologyFinding("upgrade_controlled_runner")}
+			return result
 		}
-		checks, err = installupgrade.RunHubPreflight(ctx, bin, policy, snapshot)
 	} else {
-		// A release may raise a client floor without opting in to the command. Development
-		// preview can only evaluate known requirements until the pinned programs are built.
-		checks = policy.Evaluate(snapshot)
+		// A release may raise a client floor without opting in to the command.
+		result.checks = policy.Evaluate(snapshot)
 	}
 	if err != nil {
 		return unavailable(err)
 	}
-	return checks, "", plan
-}
-
-func (u *updater) preflightUnavailable(err error) ([]proto.HubUpgradeCheck, string) {
-	u.h.logf("update: candidate preflight did not complete: %v", err)
-	return []proto.HubUpgradeCheck{{Category: proto.HubUpgradeCategoryConfig, Severity: proto.HubUpgradeSeverityBlocking,
-		Code: proto.HubUpgradeCodeCheckRequired, NextStep: proto.HubUpgradeNextStepReviewUpdate}}, "upgrade_check_unavailable"
+	return result
 }
 
 func (u *updater) stageHubPreflight(ctx context.Context, r *update.Published, dir string) (string, error) {
-	platform := runtime.GOOS + "-" + runtime.GOARCH
-	file := r.Manifest.Files[platform]
-	if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
-		file = r.Manifest.Programs["persona-hub"][platform]
-	}
-	if file.Name == "" {
-		return "", errors.New("release has no candidate Hub program for this installation")
-	}
-	var bin string
-	var err error
-	if r.Source != "" {
-		bin, err = update.Download(ctx, u.client, r.Source, file, dir)
-	} else {
-		var source updateSource
-		source, err = u.installSource(r.Manifest)
-		if err == nil {
-			bin, err = update.DownloadRelease(ctx, u.client, source.url, r.Manifest, file, dir)
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-	return bin, update.CheckBinary(ctx, bin, r.Manifest)
+	self, err := u.self()
+	return updateprogram.StageCandidate(ctx, u.client, r, err == nil && isProgram(self, "persona-hub"), dir, updateDownloadLimit,
+		func() (string, error) { source, err := u.installSource(r.Manifest); return source.url, err },
+		func(stage updateprogram.Stage) { u.setCheckStage(ctx, stage, r.Manifest.Version) }, u.h.logf)
 }
 
 func (u *updater) collectUpgradeExtensions(ctx context.Context, policy installupgrade.HubPolicy, snapshot *installupgrade.HubSnapshot) error {
@@ -296,84 +315,165 @@ func (u *updater) collectUpgradeExtensions(ctx context.Context, policy installup
 	return nil
 }
 
-func (u *updater) collectUpgradeClients(ctx context.Context, s *installupgrade.HubSnapshot) error {
-	h := u.h
+func (h *Hub) upgradeDeviceNames(ctx context.Context, now time.Time) (map[string]string, error) {
+	if h.store == nil {
+		return nil, nil
+	}
+	tokens, err := h.store.DeviceTokens(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(tokens))
+	for _, token := range tokens {
+		if token.RevokedAt == nil && (token.ExpiresAt == nil || token.ExpiresAt.After(now)) {
+			names[token.ID] = token.Name
+		}
+	}
+	return names, nil
+}
+
+func (u *updater) collectUpgradeClients(ctx context.Context, snapshot *installupgrade.HubSnapshot, policy installupgrade.HubPolicy, protocol int, impact map[clientImpact]struct{}) ([]proto.HubUpgradeClient, error) {
+	now := time.Now()
+	apps, ok := u.h.clientAppSnapshot(ctx, now)
+	if !ok {
+		return nil, errors.New("cannot read client version inventory")
+	}
+	names, err := u.h.upgradeDeviceNames(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	current := installupgrade.HubPolicy{}.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol)
+	var affected []proto.HubUpgradeClient
+	byID := make(map[string]int)
+	u.visitUpgradeClients(ctx, apps, func(id string, app assistantwire.ClientApp, active, requesting bool) {
+		name, registered := names[id]
+		if u.h.isDeviceRevoked(id) || names != nil && !registered && id != "" && !strings.HasPrefix(id, "pair_") {
+			return
+		}
+		build, _ := strconv.Atoi(app.Build)
+		previous := current.CheckClient(proto.Protocol, build, app.ClientProtocol, app.MinHubProtocol, true) != installupgrade.ClientCompatible()
+		if !previous {
+			snapshot.AddClient(build, app.ClientProtocol, app.MinHubProtocol, active, requesting)
+		}
+		if policy.CheckClient(protocol, build, app.ClientProtocol, app.MinHubProtocol, true) == installupgrade.ClientCompatible() {
+			return
+		}
+		if !previous {
+			impact[clientImpact{id, app.Platform, app.Version, app.Build, app.ClientProtocol, app.MinHubProtocol}] = struct{}{}
+		}
+		row := proto.HubUpgradeClient{Name: name, Platform: app.Platform, Version: app.Version, Build: app.Build, Online: active, PreviouslyIncompatible: previous}
+		if !active {
+			row.LastSeen = app.SeenAt.UTC().Format(time.RFC3339)
+			row.Collapsed = now.Sub(app.SeenAt) >= clientAppsLongOffline
+		}
+		if id != "" {
+			if index, exists := byID[id]; exists {
+				if affected[index].PreviouslyIncompatible && !previous {
+					affected[index] = row
+				}
+				return
+			}
+			byID[id] = len(affected)
+		}
+		affected = append(affected, row)
+	})
+	slices.SortFunc(affected, func(left, right proto.HubUpgradeClient) int {
+		if left.Online != right.Online {
+			if left.Online {
+				return -1
+			}
+			return 1
+		}
+		if left.LastSeen != right.LastSeen {
+			return strings.Compare(right.LastSeen, left.LastSeen)
+		}
+		return strings.Compare(left.Name, right.Name)
+	})
+	return affected, nil
+}
+
+func (u *updater) visitUpgradeClients(ctx context.Context, apps map[string]assistantwire.ClientApp, add func(string, assistantwire.ClientApp, bool, bool)) {
 	requests := []upgradeRequester{upgradeRequestedBy(ctx)}
 	u.mu.Lock()
-	if u.nowBy != (upgradeRequester{}) && u.nowBy != requests[0] {
+	if job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun); job != nil {
+		requests = slices.Clone(job.requesters)
+	}
+	if u.nowBy != (upgradeRequester{}) && !slices.Contains(requests, u.nowBy) {
 		requests = append(requests, u.nowBy)
 	}
 	u.mu.Unlock()
+	h := u.h
 	h.mu.Lock()
 	clients := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
-		if c.role == roleFull {
+		if c.role == roleFull || c.role == roleAnswer {
 			clients = append(clients, c)
 		}
 	}
 	h.mu.Unlock()
-	seen := make(map[string]bool, len(clients))
-	add := func(app assistantwire.ClientApp, active, requesting bool) {
-		build, _ := strconv.Atoi(app.Build)
-		s.AddClient(build, app.ClientProtocol, app.MinHubProtocol, active, requesting)
-	}
 	initiatorSeen := make([]bool, len(requests))
 	for _, c := range clients {
 		c.mu.Lock()
 		meta := c.meta
 		c.mu.Unlock()
-		platform := strings.TrimSuffix(strings.ToLower(meta.Platform), "-app")
-		if meta.Platform != "" && !clientAppPlatforms[platform] {
+		platform := clientAppPlatform(meta.Platform)
+		if !clientAppPlatforms[platform] && (meta.Platform != "" || c.role != roleFull) {
 			continue // the Hub serves its Web client with the selected build
 		}
 		app, _ := clientAppOf(meta)
 		app.ClientProtocol, app.MinHubProtocol = max(0, meta.ClientProtocol), max(0, meta.MinHubProtocol)
 		requesting := false
 		for i, request := range requests {
-			if request.id != "" && c.device == request.id &&
-				(request.app.Platform == "" || (request.app.Platform == meta.Platform && request.app.Version == meta.Version)) {
+			if request.id == "" || c.device != request.id {
+				continue
+			}
+			current := request.app
+			if current == (assistantwire.ClientApp{}) || sameClientBuild(current, app) {
 				initiatorSeen[i], requesting = true, true
+				if current.ClientProtocol != 0 || current.MinHubProtocol != 0 {
+					app.ClientProtocol, app.MinHubProtocol = current.ClientProtocol, current.MinHubProtocol
+				}
 			}
 		}
-		seen[c.device] = true
-		add(app, true, requesting)
-	}
-	a := &h.apps
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !h.loadClientAppsLocked(ctx) {
-		return errors.New("cannot read client version inventory")
+		add(c.device, app, true, requesting)
+		delete(apps, c.device)
 	}
 	for i, request := range requests {
-		app, ok := a.byCred[request.id]
-		requestPlatform := strings.TrimSuffix(strings.ToLower(request.app.Platform), "-app")
-		if initiatorSeen[i] || (!clientAppPlatforms[requestPlatform] && (request.app.Platform != "" || app.Platform == "")) {
+		app := request.app
+		if initiatorSeen[i] || !clientAppPlatforms[app.Platform] {
 			continue
 		}
-		// Keep the observed protocol only for the same app build; a request can precede its new hello.
-		if !ok || request.app.Platform != "" && (app.Platform != requestPlatform || !requestVersionMatches(request.app.Version, app)) {
-			app, _ = clientAppOf(clientMeta{Platform: request.app.Platform, Version: request.app.Version})
+		// A request may precede its hello. Only reuse a whole pair from this exact build.
+		if previous := apps[request.id]; request.id != "" && app.ClientProtocol == 0 && app.MinHubProtocol == 0 && sameClientBuild(app, previous) {
+			app = previous
 		}
-		add(app, true, true)
-		seen[request.id] = true
+		add(request.id, app, true, true)
+		delete(apps, request.id)
 	}
-	for id, app := range a.byCred {
-		if !seen[id] && !h.isDeviceRevoked(id) {
-			add(app, false, false)
+	for id, app := range apps {
+		if clientAppPlatforms[app.Platform] {
+			add(id, app, false, false)
 		}
 	}
-	return nil
 }
 
 type upgradeRequester struct {
 	id  string
-	app requestClient
+	app assistantwire.ClientApp
 }
 
 func upgradeRequestedBy(ctx context.Context) upgradeRequester {
-	return upgradeRequester{principalOf(ctx).ID, requestClientOf(ctx)}
+	c := requestClientOf(ctx)
+	version, build, _ := strings.Cut(c.Version, "+")
+	if c.Build > 0 {
+		build = strconv.Itoa(c.Build)
+	}
+	return upgradeRequester{principalOf(ctx).ID, assistantwire.ClientApp{
+		Platform: clientAppPlatform(c.Platform), Version: versionToken(version), Build: versionToken(build),
+		ClientProtocol: c.ClientProtocol, MinHubProtocol: c.MinHubProtocol,
+	}}
 }
 
-func requestVersionMatches(version string, app assistantwire.ClientApp) bool {
-	return version == app.Version || app.Build != "" && version == app.Version+"+"+app.Build
+func sameClientBuild(a, b assistantwire.ClientApp) bool {
+	return a.Platform == b.Platform && a.Version != "" && a.Version == b.Version && a.Build != "" && a.Build == b.Build
 }

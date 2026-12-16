@@ -11,11 +11,12 @@
 // words as a label, except Codex: its panel explains why. A Persona chat (and the new-chat page) has `AssistantModelPill`
 // (#5033): the same pill over what the assistant's computer can run Persona chats on, its panel saying whether the chat
 // follows the default.
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { ComposerLayout } from "./composer-layout/host";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
-import { onModelPicker, requestModelPicker, sessionLauncher } from "../../lib/model-switch";
-import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-models";
+import { onModelPicker, requestModelPicker, sessionLauncher, type ModelPickerIntent } from "../../lib/model-switch";
+import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-model-reads";
 import { effortTitle } from "../../lib/session-actions";
 import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier, usePickedStartMachine } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
@@ -32,7 +33,7 @@ import { turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { launchModelForSession } from "../../lib/new-agent";
 import { speedId, startSpeedTier } from "../../lib/session-speed";
 import { getSession, hubHas, useStore } from "../../lib/store";
-import { CODEX_ULTRA, ultracodeOn } from "../../lib/ultracode";
+import { CODEX_ULTRA, ultracodeOn } from "../../lib/ultracode-reads";
 import type { AssistantInfo, Session } from "../../lib/types";
 import { cx, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -79,6 +80,7 @@ export function pillShortName(name: string): string {
 
 export function ModelPill({
   current,
+  variant: previewVariant,
   pending,
   loading,
   failed,
@@ -90,6 +92,7 @@ export function ModelPill({
   buttonRef,
 }: {
   current: PillSetup;
+  variant?: string;
   /** A switch accepted for the next message (#5035): a clock first, the launcher it moves to named (the engine, when
    *  that changes, #5054: Cindy's "clock · agent · model") and drawn, the tooltip both setups. */
   pending?: PillSetup | null;
@@ -111,6 +114,10 @@ export function ModelPill({
   // Late early/rest catalogs merge without a store revision; redraw read-time labels when they arrive.
   useSyncExternalStore(subscribeCatalogs, catalogSnapshot, catalogSnapshot);
   const shown = pending ?? current;
+  const layout = useContext(ComposerLayout);
+  const variant = previewVariant ?? layout?.variants["core/composer.model"];
+  const compact = variant === "compact";
+  const full = variant === "full";
   const launcher = shown.launcherName;
   const speedLabel = pillSpeedLabel(shown.speed);
   const unknown = !shown.model;
@@ -143,7 +150,7 @@ export function ModelPill({
       <span aria-hidden data-pill-engine={shown.engine} className="mr-1 flex shrink-0 items-center @max-[520px]/composer:scale-[0.933]">
         <ProviderMark engine={shown.engine} label={shown.engineLabel} className={failed && !unknown ? "text-red" : "text-ink-2"} />
       </span>
-      {(launcher || pending) && (
+      {!compact && (launcher || pending) && (
         <>
           <span data-pill-target title={target} className={cx("max-w-[96px] truncate text-ink-3", launcher ? "min-w-[3ch] shrink" : "shrink-0 @max-[600px]/composer:hidden")}>{target}</span>
           <span aria-hidden className={cx("shrink-0 text-ink-3", !launcher && "@max-[600px]/composer:hidden")}>·</span>
@@ -151,15 +158,15 @@ export function ModelPill({
       )}
       {/* the name gives way first (a far larger shrink than the effort's): narrow, the effort truncates only once the
           name has no room left */}
-      <span title={name} className={cx("shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", launcher ? "min-w-[3ch]" : "min-w-0", !launcher && ULTRA_HIDDEN)}>
+      {!compact && <span title={name} className={cx("shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", launcher ? "min-w-[3ch]" : "min-w-0", !launcher && !full && ULTRA_HIDDEN)}>
         {short === name ? name : (
           <>
             <span className="@max-[600px]/composer:hidden">{name}</span>
             <span data-pill-short className="hidden @max-[600px]/composer:inline">{short}</span>
           </>
         )}
-      </span>
-      {shown.effort && (
+      </span>}
+      {!compact && shown.effort && (
         <span title={effort} data-pill-effort className={cx("ml-1 shrink-0 whitespace-nowrap text-ink @max-[600px]/composer:min-w-0 @max-[600px]/composer:shrink @max-[600px]/composer:truncate", ULTRA_HIDDEN)}>
           {effort}
         </span>
@@ -182,13 +189,14 @@ export function ModelPill({
     // shrinks, the name first, only when the row is short of room
     "@max-[520px]/composer:text-[12px] @max-[420px]/composer:min-w-[64px]",
     // Under 420 px the fixed width fits the engine and chevron. A launcher or speed mark needs its own width.
-    (pending || launcher || speedLabel) ? "@max-[420px]/composer:w-auto" : "@max-[420px]/composer:w-[64px]",
+    compact ? "min-w-0! w-auto px-1.5" : full ? "@max-[420px]/composer:min-w-28! @max-[420px]/composer:px-1.5" :
+      (pending || launcher || speedLabel) ? "@max-[420px]/composer:w-auto" : "@max-[420px]/composer:w-[64px]",
   );
   // the clip is inside, so the touch target (touch-hit) can reach past the pill's 30 px
   const inner = "flex min-w-0 flex-1 items-center gap-1 overflow-hidden";
   if (!onOpen) {
     return (
-      <span data-model-pill="label" title={title} className={shell}>
+      <span data-model-pill="label" title={title} data-ui-placement="core/composer.model" className={shell}>
         <span className="sr-only">{accessibleLabel}</span>
         <span aria-hidden className={inner}>{body}</span>
       </span>
@@ -202,6 +210,7 @@ export function ModelPill({
       aria-haspopup="listbox"
       aria-expanded={Boolean(open) && !disabled}
       aria-label={accessibleLabel}
+      data-ui-placement="core/composer.model"
       title={title}
       disabled={disabled}
       // the caret stays in the message box (Tab still focuses the pill)
@@ -307,11 +316,12 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
   if (!fix || !session || fix.action !== "pick_model") return fix;
   const { machine_id: mid, session_id: sid } = session;
   fix.onPickModel = () => requestModelPicker(assistantPickerKey(mid, sid));
+  if (fix.retry) return fix; // a refusal that may pass (upstream_invalid_argument): Switch model and Retry, nothing to undo
   if (kept) {
     // the four dimensions' last working setup (#17368); the hub says when it keeps none
     fix.restore = {
       label: t("chat-modelpill.restore_last_good"),
-      run: () => void import("../../lib/execution-restore").then((m) => m.restoreLastGood(getSession(mid, sid) ?? session)),
+      run: () => void import("../../lib/execution-restore").then((m) => m.restoreLastGood(getSession(mid, sid) ?? session, assistantPickerKey(mid, sid))),
     };
   }
   if (kept && session.model_pick) {
@@ -427,6 +437,13 @@ export const AssistantModelPill = memo(function AssistantModelPill({
     toast(t("chat-modelpill.pick_dropped", { launcher: picked }), "info");
   }, [key, picked, info, session, kept]);
   const setup = assistantSetup(chat, info);
+  // The panel unmounts on acceptance. Keep the request beside the confirmed setup until the conversation updates.
+  const source = JSON.stringify([key, setup.provider, setup.runtime, setup.channel, setup.model, setup.effort]);
+  const [request, setRequest] = useState<{ source: string; target: PillSetup }>();
+  const pendingSwitch = request?.source === source ? request.target : undefined;
+  useEffect(() => {
+    if (request && request.source !== source) setRequest(undefined);
+  }, [request, source]);
   const catalogLauncher = findAssistantLauncher(info, setup.provider)?.name ?? canonicalLauncher(setup.provider);
   const realCatalogLauncher = Boolean(catalogLauncher) && !isExecutionProviderId(catalogLauncher);
   const modelHost = realCatalogLauncher ? assistantModelHost(session, catalogLauncher) : undefined;
@@ -450,12 +467,16 @@ export const AssistantModelPill = memo(function AssistantModelPill({
     });
   }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost, useDefaultManager]);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [intent, setIntent] = useState<ModelPickerIntent>();
   const button = useRef<HTMLButtonElement>(null);
-  const close = useCallback(() => setAnchor(null), []);
+  const close = useCallback(() => { setAnchor(null); setIntent(undefined); }, []);
   useEffect(close, [close, scope]);
   // a model error's "Fix it" opens it (useAssistantTurnFix): the chat's own pick, not a new provider
   const sid = session?.session_id;
-  useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), () => setAnchor(button.current)) : undefined), [logicalMid, sid]);
+  useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), request => {
+    setIntent(request);
+    setAnchor(button.current);
+  }) : undefined), [logicalMid, sid]);
   const shown = Boolean(anchor) && Boolean(mid);
   // every list again behind the one shown, once per opening
   useEffect(() => {
@@ -484,10 +505,14 @@ export const AssistantModelPill = memo(function AssistantModelPill({
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
-      <ModelPill current={view} loading={view.loading} failed={view.failed} open={Boolean(anchor)} onOpen={(el) => setAnchor((a) => (a ? null : el))} onPreload={preloadPanel} workflow={workflow} buttonRef={button} />
+      <ModelPill current={view} pending={pendingSwitch} loading={view.loading} failed={view.failed} open={Boolean(anchor)} onOpen={(el) => setAnchor((a) => (a ? null : el))} onPreload={preloadPanel} workflow={workflow} buttonRef={button} />
       {shown && anchor && (
         <AssistantModelPanel
+          key={`${mid}:${intent?.launcher ?? ""}`}
+          intent={intent}
           chat={chat}
+          pendingSwitch={pendingSwitch}
+          onSwitchRequested={(target) => setRequest({ source, target })}
           mid={mid}
           defaultMachineId={machineId ?? assistant?.machine_id}
           fixedMachine={fixedMachine}

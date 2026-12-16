@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -235,82 +234,6 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 				} else if oc == nil || oc["effort"] != tc.wantEffortSent {
 					t.Fatalf("request %d output_config = %v, want effort=%q", i+1, oc, tc.wantEffortSent)
 				}
-			}
-		})
-	}
-}
-
-func TestModelProbeReportsRuntimeEffortEncodingWhileKeepingDiagnosticOff(t *testing.T) {
-	var body map[string]any
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body = nil
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		_, _ = w.Write([]byte(`{"type":"message","content":[{"type":"text","text":"ok"}]}`))
-	}))
-	defer gateway.Close()
-
-	s, mux := launcherTestService(t)
-	saved, _ := json.Marshal(map[string]any{
-		"name": "managed", "kind": "api", "api": "messages", "base_url": gateway.URL, "model": "gpt-6-astra", "api_key": fakeKey,
-		"models": []proto.ProviderModel{
-			{ID: "gpt-6-astra", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
-			{ID: "gpt-no-effort", NoEffort: true},
-			{ID: "acme/chat-off", Efforts: []string{"low", "high"}, AllEfforts: []string{"none", "low", "high"}},
-		},
-	})
-	if code, raw := launcherCall(t, mux, http.MethodPost, "/api/v1/launchers", string(saved)); code != http.StatusOK {
-		t.Fatal(raw)
-	}
-
-	for _, tc := range []struct {
-		model               string
-		wantRuntimeEncoding string
-	}{
-		{"gpt-6-astra", "output_config.effort=low"},
-		{"gpt-no-effort", "omitted"},
-		{"acme/chat-off", "thinking.type=disabled"},
-		{"gpt-unlisted", "thinking.type=disabled"},
-		{"claude-haiku-5-5", "thinking.type=disabled"},
-		{"claude-sonnet-5-5", "thinking.type=between_tools,output_config.effort=low"},
-		{"claude-opus-5-5", "output_config.effort=low"},
-	} {
-		t.Run(tc.model, func(t *testing.T) {
-			args := fmt.Sprintf(`{"provider":"managed","model":%q,"effort":"off","samples":[{"user":"ping"}]}`, tc.model)
-			out, _ := runModelProbeTest(t, s, args)
-			if len(out.Results) != 1 || !out.Results[0].OK {
-				t.Fatalf("model_probe result = %+v", out)
-			}
-			// Diagnostic semantics preserved: Messages effort="off" always sends thinking.type=disabled on the wire.
-			if thinking, _ := body["thinking"].(map[string]any); thinking["type"] != "disabled" {
-				t.Fatalf("model_probe wire body did not send thinking.disabled: %v", body)
-			}
-			if out.RuntimeEffortEncoding != tc.wantRuntimeEncoding {
-				t.Fatalf("RuntimeEffortEncoding = %q, want %q", out.RuntimeEffortEncoding, tc.wantRuntimeEncoding)
-			}
-		})
-	}
-}
-
-func TestMessagesEffortForModelWhitespaceAndCase(t *testing.T) {
-	models := []proto.ProviderModel{
-		{ID: "acme/off-list", Efforts: []string{" Low ", " High "}, AllEfforts: []string{" Off ", " Low "}},
-		{ID: "acme/none-list", Efforts: []string{" High "}, AllEfforts: []string{" NONE ", " HIGH "}},
-		{ID: "acme/low-only", Efforts: []string{" Low ", " High "}},
-	}
-	for _, tc := range []struct {
-		name, model, effort, want string
-	}{
-		{"whitespace-only effort returns empty", "acme/off-list", "   ", ""},
-		{"mixed-case Off in AllEfforts preserves off", "acme/off-list", " Off ", "Off"},
-		{"mixed-case NONE in AllEfforts preserves off", "acme/none-list", " OFF ", "OFF"},
-		{"non-off catalog degrades whitespace off to low", "acme/low-only", " off ", "low"},
-		{"trimmed explicit high matches folded catalog", "acme/low-only", " HIGH ", "HIGH"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ai.MessagesEffortForModel(models, tc.model, tc.effort); got != tc.want {
-				t.Fatalf("ai.MessagesEffortForModel(%q, %q) = %q, want %q", tc.model, tc.effort, got, tc.want)
 			}
 		})
 	}

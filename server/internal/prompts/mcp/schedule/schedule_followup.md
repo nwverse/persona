@@ -1,4 +1,4 @@
-{{if .Sota}}Schedule one wake; matching replies wake early. Discover schedule_routine for repetition or overrides.
+{{if .Sota}}Schedule one wake without a task; matching replies wake early. On tasks prefer model-free hub watches. Discover schedule_routine for repetition or overrides.
 
 ```json
 {
@@ -12,7 +12,7 @@
       "type": "object",
       "required": ["source", "chat"],
       "properties": {
-        "source": {"type": "string", "enum": ["lark", "larkx", "larkcli"]},
+        "source": {"type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"]},
         "chat": {"type": "string"},
         "thread": {"type": "string"},
         "from": {"type": "array", "items": {"type": "string"}, "description": "Senders; required for groups."}
@@ -23,11 +23,11 @@
   },
   "additionalProperties": false
 }
-```{{else}}Wake later with `prompt` (`new_conversation: true` opens own chat). Wakes reset hops <=1/10m. `at`: RFC3339 or 30m/2h/1d. Repeat: `every` (5m-7d, once, never chain) or 5-field `cron` in user's zone (>=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: never bare clock time.
+```{{else}}`at` wakes once; prefer task_review on tasks. Wakes reset hops ≤1/10m. `at`: RFC3339/30m/2h/1d. Repeat via `every` (5m-7d) or 5-field `cron` (user zone, ≥5m; aliases, 0/7=Sun, day OR); never chain. `until`: no bare clock time.
 
-Inherits Main launcher/model/effort (overrides need own chat); keeps permission mode. `fresh_each_run: true` uses new chat per run with state note.
+Main model/permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run + state note.
 
-Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds only while `waiting_kind=external` (quota/stock/remote build, <=72h). Recurring (`every`/`cron`/promoting one-off/recurring edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`; one-offs: no card.{{template "shared/mcp_language" .}}
+Link with `todo_id` (omit=keep, ""=clear); recurring runs track its progress and ask on stalls. `stall_policy: keep_waiting` needs external `waiting_kind` (≤72h). Recurring changes need a phone card unless `user_requested` (verified) or `autonomous`; one-offs need none.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -38,7 +38,7 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
     "stall_policy": {
       "type": "string",
       "enum": ["ask", "keep_waiting"],
-      "description": "ask (default)/keep_waiting; needs todo_id"
+      "description": "default ask; needs todo_id"
     },
     "fresh_each_run": { "type": "boolean" },
     "user_requested": {
@@ -47,19 +47,20 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
     },
     "at": {
       "type": "string",
-      "description": "when; every first run after one interval"
+      "description": "every starts after one interval"
     },
     "every": {
       "type": "string",
-      "description": "repeat interval, e.g. 30m"
+      "description": "e.g. 30m"
     },
     "cron": {
       "type": "string",
-      "description": "5-field cron, e.g. */30 9-18 * * 1-5"
+      "description": "e.g. */30 9-18 * * 1-5"
     },
     "prompt": {
       "type": "string"
     },
+    "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 16, "description": "Trim; dedupe in order; omit=keep, []=clear." },
     "title": {
       "type": "string"
     },
@@ -69,7 +70,7 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
       "description": "one-off: wake on a chat reply, else at `at`",
       "required": ["source", "chat"],
       "properties": {
-        "source": { "type": "string", "enum": ["lark", "larkx", "larkcli"] },
+        "source": { "type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"] },
         "chat": { "type": "string" },
         "thread": { "type": "string", "description": "larkcli topic id" },
         "from": {
@@ -82,12 +83,12 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "asked = watches only (recurring default); every = push each run (one-shot default); omit keeps"
+      "description": "asked=watches only (recurring default); every=push/run (one-shot default); omit=keep"
     },
     "inbox": {
       "type": "string",
       "enum": ["off", "worthy", "every"],
-      "description": "off (default)/worthy/every"
+      "description": "default off"
     },
     "inbox_source": {
       "type": "string",
@@ -96,11 +97,11 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
     },
     "inbox_folder": {
       "type": "string",
-      "description": "folder, e.g. Work/Briefs (\"\"=default; omit=keep)"
+      "description": "folder (\"\"=default; omit=keep)"
     },
     "delivery": {
       "type": "object",
-      "description": "Feishu thread anchor for result (ids from context); omit=DM",
+      "description": "Feishu result thread (ids from context); omit=DM",
       "required": ["channel", "chat_id", "thread_id"],
       "properties": {
         "channel": { "type": "string", "enum": ["feishu"] },
@@ -112,6 +113,12 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
       "type": ["string", "null"],
       "description": "RFC3339 or 30m/2h/1d; null clears"
     },
+    "catch_up_window_minutes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1440,
+      "description": "daily/cron: max late minutes (0=30m; 30-1440); one latest run only; omit=keep"
+    },
     "tier": { "type": "string", "description": "role; replaces launcher/model/effort" },
     "launcher": {
       "type": "string",
@@ -119,12 +126,11 @@ Recurring supervised work takes `todo_id` (omit keeps, "" clears; one-shots refu
     },
     "model": {
       "type": "string",
-      "description": "model id; \"\"=default, omit=keep"
+      "description": "\"\"=default; omit=keep"
     },
     "effort": {
       "type": "string",
-      "enum": ["low", "medium", "high", "xhigh", "max"],
-      "description": "thinking effort"
+      "enum": ["low", "medium", "high", "xhigh", "max"]
     }
   }
 }

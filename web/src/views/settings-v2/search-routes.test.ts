@@ -22,16 +22,20 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
-    "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "tray-height", "font",
-    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "phone-nav", "turn-loading",
-    "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
+    "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
+    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "directions-max-visible", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
+    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
   ]],
   ["persona", { category: "automation" }, [
-    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
+    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
     "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
-    "supervision-digest", "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
+    "supervision-digest", "delivery-gate", "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
+    "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
+    // Landing guards sit on their own line a few stable lines below the prompt/schedule line
+    // where upstream keeps appending anchors, so those appends merge without touching this block.
+    "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
   ]],
   ["persona", { category: "models" }, ["main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release"]],
@@ -44,7 +48,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
-    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-update", "hub-auto-update", "hub-dev-backup", "hub-sharing-site", "workflow-board",
+    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-update", "hub-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site", "workflow-board",
   ]],
   ["models", { category: "models" }, [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels", "settings-model-groups", "model-profiles",
@@ -60,17 +64,24 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents"]],
   ["notifications", { category: "notifications" }, [
     "system", "notify-system", "notify-system-always", "notify-sound", "notify-urgent-computers", "notify-input",
-    "done", "notify-quiet", "low-distraction", "extension-alerts",
+    "done", "notify-quiet", "low-distraction", "attention-decay", "extension-alerts",
   ]],
   ["shortcuts", { category: "shortcuts" }, [
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
-    "labs", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab",
+    "labs", "health-workspace-lab", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "leader-timeline-lab",
+    "health-dashboard-lab",
+    "task-detail-tabs-lab",
+    "collaboration-workspace-lab",
+    "configuration-assistant-main-context-menu-main_context_menu",
+    "configuration-hide-leader-view-bar-hide_leader_view_bar",
     "configuration-assistant-timeline-highlights-timeline_highlights",
-    "configuration-assistant-collaboration-roles-collaboration_roles",
     "configuration-assistant-agents-highlights-agents_highlights",
-    "configuration-assistant-worktree-build-cache-worktree_build_cache", "configuration-terminal-renderer",
+    "configuration-kb-topic-tree-topic_tree",
+    "configuration-assistant-health-strength-atlas-health_strength_atlas",
+    "configuration-terminal-renderer",
     "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",
   ]],
@@ -132,6 +143,7 @@ describe("Settings v2 search destinations", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
       // AppearanceCustomization + AppearancePage (and its Show in sidebar & More group)
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance", "sidebar-visibility": "appearance",
+      "interface-layout": "interface-layout",
       // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
       knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
     };

@@ -44,3 +44,28 @@ func TestCodexRateLimitPickerIsOwnersChoice(t *testing.T) {
 		t.Fatalf("class = %q", class)
 	}
 }
+
+// Claude Code's usage-limit question is a dialog the supervisor reads and decides (its spending choice is kept from it
+// by cardpolicy.ScreenPick), so its card is no owner decision and never rings the owner's phone as one. The wait that
+// follows it ("Continuing automatically at …", "Continuing shortly" at the reset) parses as no dialog: a card made of
+// it is a raw screen, the owner's in person (P0). That is why no card is made of it (screen.LimitAutoContinue).
+func TestUsageLimitScreensOwnership(t *testing.T) {
+	read := func(name string) string {
+		b, err := os.ReadFile("../../screen/testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	q := proto.Interaction{Kind: proto.IxScreen, Dialog: screen.ParseDialog(read("claude-limit-question.txt"))}
+	if !SupervisedScreen(q) || Screen(q) != "" || ScreenClass(q) != "" {
+		t.Fatalf("limit question: supervised %v, owner reason %q, class %q", SupervisedScreen(q), Screen(q), ScreenClass(q))
+	}
+	for _, name := range []string{"claude-limit-auto-continue-56.txt", "claude-limit-continuing-shortly-56.txt"} {
+		text := read(name)
+		wait := proto.Interaction{Kind: proto.IxScreen, Screen: text, Dialog: screen.ParseDialog(text)}
+		if !screen.LimitAutoContinue(text) || wait.Dialog != nil || ScreenClass(wait) != proto.DecisionInPerson {
+			t.Errorf("%s: wait %v, dialog %+v, class %q", name, screen.LimitAutoContinue(text), wait.Dialog, ScreenClass(wait))
+		}
+	}
+}

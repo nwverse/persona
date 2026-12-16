@@ -701,15 +701,10 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		s.superviseTimes.gather = time.Hour
 		forwardInbox(t, s, f, nil)
 		todo := supervisedTodo(t, s, "No agent PR task")
-		setTodoPRURL(s, "https://github.com/example/repo/pull/405", todo)
-		it := &InboxItem{
-			ID: "github:pr405", Source: "github", Kind: KindMention, Title: "PR #405", Sender: "reviewer",
-			Preview: "Needs changes", Last: "c1", UpdatedAt: time.Now(),
-			Connector: &InboxConnector{URL: "https://github.com/example/repo/pull/405"},
-		}
-		s.inbox.mu.Lock()
-		s.inbox.items[it.ID] = it
-		s.inbox.mu.Unlock()
+		const url = "https://github.com/example/repo/pull/405"
+		setTodoPRURL(s, url, todo)
+		it := artifactInboxItem(s, "github:pr405", url)
+		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 		s.forwardInboxToTodos(ctx)
 		if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || !strings.Contains(it.TodoForward.Reason, "no bound agent") {
 			t.Fatalf("expected no-agent fallback, got %+v", it.TodoForward)
@@ -717,8 +712,9 @@ func TestInboxTodoForwardDeliveryStatesAndFallbacks(t *testing.T) {
 		if !it.open() {
 			t.Fatal("no-agent fallback must keep Inbox item open")
 		}
-		if !hasFallbackDelivery(s, f, "conv1", it.ID) {
-			t.Fatal("expected supervisor fallback delivery for no bound agent")
+		if q := queuedRelays(s, "conv1"); len(q) != 1 || q[0].Tool != noticeTool ||
+			q[0].FromTitle != "任务「No agent PR task」" || !strings.Contains(q[0].Text, it.ID) { // i18n-ignore: expected localized title
+			t.Fatalf("expected a localized fallback notice in the supervisor's queue, got %+v", q)
 		}
 	})
 }
@@ -755,50 +751,48 @@ func hasFallbackDelivery(s *Service, f *fakeHub, convID, itemID string) bool {
 	return false
 }
 
-type flakyLedgerStore struct {
-	*memStore
-	mu          sync.Mutex
-	failGet     bool
-	failPut     bool
-	failRelay   bool
-	putHook     func(key string)
-	putAttempts int
+// flakyLedger fails its store's inbox forward ledger reads or writes, or relay queue writes; putHook runs before a write.
+type flakyLedger struct {
+	mu        sync.Mutex
+	failGet   bool
+	failPut   bool
+	failRelay bool
+	putHook   func(key string)
 }
 
-func (f *flakyLedgerStore) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	f.mu.Lock()
-	fail := f.failGet && key == inboxTodoForwardLedgerKey
-	f.mu.Unlock()
-	if fail {
-		return false, errors.New("ledger read failed")
-	}
-	return f.memStore.Setting(ctx, key, dst)
-}
-
-func (f *flakyLedgerStore) PutSetting(ctx context.Context, key string, val any) error {
-	f.mu.Lock()
-	hook := f.putHook
-	if key == inboxTodoForwardLedgerKey {
-		f.putAttempts++
-		if f.failPut {
+func (f *flakyLedger) store() *memOver {
+	m := &memStore{}
+	return &memOver{memStore: m, setting: func(ctx context.Context, key string, dst any) (bool, error) {
+		f.mu.Lock()
+		fail := f.failGet && key == inboxTodoForwardLedgerKey
+		f.mu.Unlock()
+		if fail {
+			return false, errors.New("ledger read failed")
+		}
+		return m.Setting(ctx, key, dst)
+	}, putSetting: func(ctx context.Context, key string, val any) error {
+		f.mu.Lock()
+		hook := f.putHook
+		if key == inboxTodoForwardLedgerKey && f.failPut {
 			f.mu.Unlock()
 			return errors.New("ledger write failed")
 		}
-	}
-	if key == relayKey && f.failRelay {
+		if key == relayKey && f.failRelay {
+			f.mu.Unlock()
+			return errors.New("relay queue write failed")
+		}
 		f.mu.Unlock()
-		return errors.New("relay queue write failed")
-	}
-	f.mu.Unlock()
-	if hook != nil {
-		hook(key)
-	}
-	return f.memStore.PutSetting(ctx, key, val)
+		if hook != nil {
+			hook(key)
+		}
+		return m.PutSetting(ctx, key, val)
+	}}
 }
 
 func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}, failPut: true}
+	ledger := &flakyLedger{failPut: true}
+	st := ledger.store()
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
@@ -833,9 +827,9 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 	}
 
 	// Pass 2: PutSetting succeeds; retry must reuse the same client_msg_id, persist durably, and deduplicate Pass 3.
-	st.mu.Lock()
-	st.failPut = false
-	st.mu.Unlock()
+	ledger.mu.Lock()
+	ledger.failPut = false
+	ledger.mu.Unlock()
 	s.forwardInboxToTodos(ctx)
 	if it.TodoForward == nil || it.TodoForward.Status != TodoForwardSent {
 		t.Fatalf("expected retry after ledger recovery to succeed, got %+v", it.TodoForward)
@@ -868,7 +862,7 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 
 func TestInboxTodoForwardSendUnknownRetriesSameClientIDWithoutFallback(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}}
+	st := (&flakyLedger{}).store()
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Main = "conv1"; return nil }); err != nil {
@@ -945,6 +939,7 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 
 	t.Run("default config (inbox_signals=false) and owner-waiting task still deliver fallback", func(t *testing.T) {
 		f := newFakeHub().withMachine()
+		f.hello.Locale = "en"
 		f.settings = &Settings{MachineID: "server", Main: "conv1"}
 		f.known["conv1"] = true
 		s := newServiceOn(t, f, &memStore{})
@@ -1026,7 +1021,7 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 	})
 
 	t.Run("unaccepted fallback persists a supervisor signal", func(t *testing.T) {
-		st := &flakyLedgerStore{memStore: &memStore{}, failRelay: true}
+		st := (&flakyLedger{failRelay: true}).store()
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
 		s.superviseTimes.gather = time.Hour
@@ -1070,7 +1065,8 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 
 func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.T) {
 	ctx := context.Background()
-	st := &flakyLedgerStore{memStore: &memStore{}, failGet: true}
+	ledger := &flakyLedger{failGet: true}
+	st := ledger.store()
 	// Pre-seed a persisted record in the underlying memStore.
 	existingKey := inboxTodoForwardKey("github:existing", "todo_existing")
 	if err := st.memStore.PutSetting(ctx, inboxTodoForwardLedgerKey, map[string]inboxTodoForwardRecord{
@@ -1100,9 +1096,9 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	}
 
 	// Once load succeeds, the pre-seeded record must be intact.
-	st.mu.Lock()
-	st.failGet = false
-	st.mu.Unlock()
+	ledger.mu.Lock()
+	ledger.failGet = false
+	ledger.mu.Unlock()
 	if err := s.loadTodoForwardLedger(ctx); err != nil {
 		t.Fatalf("loadTodoForwardLedger after recovery: %v", err)
 	}
@@ -1115,8 +1111,8 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	enteredFirst := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var hookOnce sync.Once
-	st.mu.Lock()
-	st.putHook = func(key string) {
+	ledger.mu.Lock()
+	ledger.putHook = func(key string) {
 		if key == inboxTodoForwardLedgerKey {
 			hookOnce.Do(func() {
 				close(enteredFirst)
@@ -1124,7 +1120,7 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 			})
 		}
 	}
-	st.mu.Unlock()
+	ledger.mu.Unlock()
 
 	var wg sync.WaitGroup
 	recA := inboxTodoForwardRecord{InboxItemID: "github:a", TodoID: "todo_a", Last: "1", Status: TodoForwardSent, ForwardedAt: time.Now().UTC()}

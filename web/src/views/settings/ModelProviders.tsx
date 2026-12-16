@@ -3,12 +3,13 @@ import { formatTokens } from "../../lib/tokens";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText } from "../../lib/api";
 import { agentName, isTraeCli } from "../../lib/agent-kind";
+import { modeTitle } from "../../lib/session-actions";
 import { useStore } from "../../lib/store";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Group, Pill } from "./SettingsParts";
 import { MODELS_VIEW_PARAM } from "./models-pages";
-import { ChannelAliasNote, ChannelAliasPill, launcherWriteFailed } from "./ChannelAliasNote";
+import { ChannelAliasNote, ChannelAliasPill, editInChannels, launcherWriteFailed } from "./ChannelAliasNote";
 import { LauncherQuota } from "./LauncherQuota";
 import { hubHasExt } from "../../lib/extension-api";
 import { hostOf, type ProviderView } from "../../lib/providers";
@@ -22,6 +23,9 @@ import { ProviderLinkCopy } from "./ProviderLinkCopy";
 import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type LauncherSync } from "../../lib/launcher-list";
 import { lazyDialog, lazyOverlay, useOpened } from "../LazyOverlay";
 import { lazyPage } from "../../lib/lazy-page";
+import { AgyProfilesSection } from "../machines/AgyProfilesSection";
+import { isAgyAccount } from "../../lib/agy-account-group";
+import { href, navigate, routePath } from "../../lib/router";
 import { formatDate, formatList, t } from "../../i18n";
 
 // ── types (docs/integrations/launchers.md) ───────────────────────────
@@ -57,6 +61,8 @@ interface LauncherView extends ProviderView {
   stale?: string[];
   /** builtin: Claude Code's version per machine. */
   versions?: Record<string, string>;
+  /** Cursor launcher: default permission mode for new sessions (default: bypassPermissions). */
+  default_permission_mode?: string;
   definitions?: Record<string, string>;
   details?: Record<string, LauncherDetail>;
 }
@@ -159,6 +165,8 @@ export function Models() {
     }
     if (!l) return toast(t("settings-providerpaste.provider_missing", { name }), "error");
     setLink(null);
+    // a channel's alias is edited on its channel: the wizard would only be refused (err_alias_read_only)
+    if (l.channel) return (closeWizard(), editInChannels(l.channel));
     setEditDraft(draft);
     setEditing(l);
   };
@@ -289,7 +297,8 @@ export function Models() {
         onChanged={() => void load()}
         onEdit={(l) => {
           setOpen(null);
-          setEditing(l);
+          if (l.channel) editInChannels(l.channel);
+          else setEditing(l);
         }}
         onCopyLink={(l) => {
           setOpen(null);
@@ -324,6 +333,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
   const [showDef, setShowDef] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [modelRefreshFailed, setModelRefreshFailed] = useState(false);
+  const [savingDefaultMode, setSavingDefaultMode] = useState(false);
   const modelRefresh = useRef<AbortController | null>(null);
   const mname = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   // extensions draw a section here (docs/extensions/extensions.md "Declarative UI" launcher_section)
@@ -342,6 +352,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
     setShowDef(false);
     setRefreshingModels(false);
     setModelRefreshFailed(false);
+    setSavingDefaultMode(false);
     more.close();
     if (!name) return;
     let live = true;
@@ -375,6 +386,27 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
         modelRefresh.current = null;
         setRefreshingModels(false);
       }
+    }
+  };
+
+  const saveCursorDefaultMode = async (next: string) => {
+    if (!l || savingDefaultMode) return;
+    const asked = l.name;
+    setSavingDefaultMode(true);
+    setError("");
+    try {
+      const { launcher } = await api<{ launcher: LauncherView }>(enLauncher(l.name), {
+        method: "PUT",
+        json: { default_permission_mode: next },
+      });
+      if (shown.current !== asked) return;
+      setL((prev) => (prev ? { ...prev, ...launcher, default_permission_mode: launcher.default_permission_mode ?? next } : launcher));
+      toast(t("settings.cursor_default_permission_mode_saved"));
+      onChanged();
+    } catch (e) {
+      if (shown.current === asked) setError(errorText(e));
+    } finally {
+      if (shown.current === asked) setSavingDefaultMode(false);
     }
   };
 
@@ -495,7 +527,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       }
     >
       {!l && !error && <Loading />}
-      {error && <p className="text-[13px] text-red">{error}</p>}
+      {error && <p className="text-meta text-red">{error}</p>}
       {l && (
         <div className="flex max-h-[62vh] flex-col gap-4 overflow-y-auto pr-1">
           {l.channel && <ChannelAliasNote channel={l.channel} onLeave={onClose} />}
@@ -506,6 +538,30 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
             ))}
             {l.hidden && <Pill>{t("settings.hidden")}</Pill>}
           </div>
+
+          {l.agent === "cursor" && (
+            <KV title={t("settings.cursor_default_permission_mode_title")}>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                <label htmlFor="cursor-default-permission-mode" className="text-submeta text-ink-2">
+                  {t("settings.cursor_default_permission_mode_label")}
+                </label>
+                <select
+                  id="cursor-default-permission-mode"
+                  value={l.default_permission_mode ?? "bypassPermissions"}
+                  disabled={savingDefaultMode}
+                  onChange={(e) => void saveCursorDefaultMode(e.target.value)}
+                  className="rounded-control border border-hairline bg-surface px-2.5 py-1.5 text-submeta text-ink"
+                >
+                  {(["bypassPermissions", "acceptEdits", "plan", "default"] as const).map((m) => (
+                    <option key={m} value={m}>{modeTitle(m)}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
+                {t("settings.cursor_default_permission_mode_hint")}
+              </p>
+            </KV>
+          )}
 
           {l.model_sync && (
             <KV title={t("settings.model_list")}>
@@ -550,14 +606,14 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
                 <div key={id} className="flex items-start gap-2.5 py-1.5">
                   <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">{c === null ? <Spinner /> : <Icon name={c.ok ? "check" : "x"} size={13} stroke={2.6} className={c.ok ? "text-green" : "text-red"} />}</span>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-baseline gap-2 text-[12.5px]">
+                    <div className="flex items-baseline gap-2 text-meta">
                       <span className="font-medium text-ink">{id ? mname(id) : t("settings.hub_machine_title")}</span>
                       {c && <span className="text-ink-3 tabular-nums">{t("settings.elapsed_seconds", { seconds: (c.millis / 1000).toFixed(c.millis >= 10_000 ? 0 : 1) })}</span>}
                     </div>
                     {c === null ? (
-                      <div className="text-[11.5px] text-ink-3">{t("settings.requesting")}</div>
+                      <div className="text-submeta text-ink-3">{t("settings.requesting")}</div>
                     ) : c.ok ? (
-                      <div className="truncate text-[11.5px] text-ink-3">{[c.model, c.answer && t("settings.answered", { answer: c.answer })].filter(Boolean).join(" · ")}</div>
+                      <div className="truncate text-submeta text-ink-3">{[c.model, c.answer && t("settings.answered", { answer: c.answer })].filter(Boolean).join(" · ")}</div>
                     ) : (
                       <pre className="mt-0.5 whitespace-pre-wrap break-all font-mono text-[11px] text-red">{c.error}</pre>
                     )}
@@ -609,7 +665,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
 
           {l.definitions && Object.keys(l.definitions).length > 0 && (
             <div>
-              <button type="button" onClick={() => setShowDef((x) => !x)} className="flex items-center gap-1.5 text-[12px] font-medium text-ink-2 hover:text-ink">
+              <button type="button" onClick={() => setShowDef((x) => !x)} className="flex items-center gap-1.5 text-label font-medium text-ink-2 hover:text-ink">
                 <Icon name="chevron" size={10} stroke={2.4} style={{ transform: showDef ? "none" : "rotate(-90deg)", transition: "transform 150ms" }} />
                 {l.source === "path" ? t("settings.script_source") : t("settings.function_source")}
                 <span className="font-normal text-ink-3">{t("settings.function_source_note")}</span>
@@ -617,15 +673,44 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
               {showDef &&
                 Object.entries(l.definitions).map(([id, def]) => (
                   <div key={id} className="mt-2">
-                    {Object.keys(l.definitions!).length > 1 && <div className="mb-1 text-[11px] text-ink-3">{mname(id)}</div>}
+                    {Object.keys(l.definitions!).length > 1 && <div className="mb-1 text-submeta text-ink-3">{mname(id)}</div>}
                     <pre className="overflow-x-auto rounded-control bg-inset p-3 font-mono text-[11px] leading-relaxed text-ink-2 shadow-hairline">{def}</pre>
                   </div>
                 ))}
             </div>
           )}
+          {isAgyAccount(l.name) && !managedProvider(l.source) && Boolean(l.machines?.length) && (
+            <AgyProfilesOnMachine machines={l.machines!} machineName={mname} onClose={onClose} />
+          )}
         </div>
       )}
     </Dialog>
+  );
+}
+
+function AgyProfilesOnMachine({ machines, machineName, onClose }: { machines: string[]; machineName: (id: string) => string; onClose: () => void }) {
+  const [selected, setSelected] = useState("");
+  const machine = machines.includes(selected) ? selected : machines[0];
+  const online = useStore(state => state.machines.find(item => item.id === machine)?.online);
+  const management = { name: "machine", mid: machine, subview: "management" } as const;
+  return (
+    <div>
+      {machines.length > 1 && (
+        <label className="flex items-center justify-between gap-2 px-1 py-2 text-submeta text-ink-2">
+          {t("machines.computer_label")}
+          <select value={machine} onChange={(event) => setSelected(event.target.value)} className="rounded-control bg-inset px-2 py-1">
+            {machines.map((id) => <option value={id} key={id}>{machineName(id)}</option>)}
+          </select>
+        </label>
+      )}
+      <AgyProfilesSection key={machine} mid={machine} online={online} machineName={machineName(machine)} heading={
+        <h3 id="agy-profiles-heading" className="mb-2 text-meta font-medium text-ink">{t("machines-machinedetail.agy_profiles")}</h3>
+      } />
+      <a href={`${href(management)}#agy-accounts`} className="mt-3 inline-block text-meta text-accent-ink hover:underline"
+        onClick={event => { event.preventDefault(); onClose(); navigate(`${routePath(management)}#agy-accounts`); }}>
+        {t("agy-profiles.on_machine", { machine: machineName(machine) })}
+      </a>
+    </div>
   );
 }
 
@@ -638,7 +723,7 @@ function ManagedRows({ list, row }: { list: LauncherView[]; row: (l: LauncherVie
     <>
       {groups.map((g) => (
         <div key={g.harness} role="group" aria-label={harnessLabel(g.harness)} className="divide-y divide-line">
-          <div className="bg-inset px-4 py-1.5 text-[11px] font-medium text-ink-3">{harnessLabel(g.harness)}</div>
+          <div className="bg-inset px-4 py-1.5 text-submeta font-medium text-ink-3">{harnessLabel(g.harness)}</div>
           {g.items.map(row)}
         </div>
       ))}
@@ -649,7 +734,7 @@ function ManagedRows({ list, row }: { list: LauncherView[]; row: (l: LauncherVie
 function KV({ title, children }: { title: React.ReactNode; children: React.ReactNode }) {
   return (
     <div>
-      <div className="mb-1 text-[11.5px] font-medium text-ink-3">{title}</div>
+      <div className="mb-1 text-submeta font-medium text-ink-3">{title}</div>
       <div className="divide-y divide-line rounded-control bg-inset px-3 shadow-hairline">{children}</div>
     </div>
   );
@@ -659,17 +744,17 @@ function KVRow({ k, v, mono, sub }: { k: React.ReactNode; v?: React.ReactNode; m
   return (
     <div className="flex items-baseline gap-3 py-1.5">
       <div className={cx("shrink-0", sub ? "w-[220px]" : "w-[104px]")}>
-        <div className="text-[12px] text-ink-2">{k}</div>
-        {sub && <div className="font-mono text-[10px] break-all text-ink-3">{sub}</div>}
+        <div className="text-label text-ink-2">{k}</div>
+        {sub && <div className="font-mono text-submeta break-all text-ink-3">{sub}</div>}
       </div>
-      <div className={cx("min-w-0 flex-1 break-all text-[12.5px] text-ink", mono && "font-mono")}>{v || "—"}</div>
+      <div className={cx("min-w-0 flex-1 break-all text-meta text-ink", mono && "font-mono")}>{v || "—"}</div>
     </div>
   );
 }
 
 function DetailBlock({ d, place }: { d: LauncherDetail; place?: string }) {
   const titled = (s: string) => (place ? `${s} · ${place}` : s);
-  if (d.error) return <KV title={titled(t("settings.run"))}><p className="py-2 text-[12px] text-ink-3">{d.error}</p></KV>;
+  if (d.error) return <KV title={titled(t("settings.run"))}><p className="py-2 text-meta text-ink-3">{d.error}</p></KV>;
   const agent = d.agent === "codex" || isTraeCli(d.agent) ? agentName(d.agent) : d.agent === "agy" ? "Antigravity" : "Claude Code";
   return (
     <>
@@ -701,7 +786,7 @@ function DetailBlock({ d, place }: { d: LauncherDetail; place?: string }) {
       {d.env?.length ? (
         <KV title={titled(t("settings.other_settings", { count: d.env.length }))}>
           {d.env.map((e) => (
-            <KVRow key={e.key} k={<span className="font-mono text-[11px]">{e.key}</span>} v={e.value} mono />
+            <KVRow key={e.key} k={<span className="font-mono text-submeta">{e.key}</span>} v={e.value} mono />
           ))}
         </KV>
       ) : null}

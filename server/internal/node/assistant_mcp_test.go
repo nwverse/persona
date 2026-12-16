@@ -11,16 +11,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func writeFakeMCPBin(t *testing.T, dir, name, helpOut string) string {
 	t.Helper()
-	bin := filepath.Join(dir, name)
-	script := "#!/bin/sh\necho " + shellQuote(helpOut) + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return bin
+	return fakeexe.Write(t, filepath.Join(dir, name), "#!/bin/sh\necho "+shellQuote(helpOut)+"\n") // <name>.exe on Windows (#32726)
 }
 
 // exampleMCP is an extension's MCP server as the hub hands it over (mcp_servers).
@@ -57,7 +53,7 @@ func TestPreparedCustomMCPUsesPrivateLaunchConfig(t *testing.T) {
 	}
 	cwd := out.(map[string]any)["cwd"].(string)
 	installed := n.preparedMCPMounts(cwd)
-	flags, private := n.claudeAssistantMCPFlags("fixture", cwd, false, "", false, installed)
+	flags, private := n.claudeAssistantMCPFlags("fixture", cwd, false, "", false, installed, false)
 	if !private {
 		t.Fatal("credential-bearing MCP flags must use a private config")
 	}
@@ -92,7 +88,7 @@ func TestPreparedCustomMCPUsesPrivateLaunchConfig(t *testing.T) {
 		toolSet string
 		inbox   bool
 	}{{toolSet: "supervise"}, {inbox: true}} {
-		flags, private := n.claudeAssistantMCPFlags("fixture", cwd, false, restrictions.toolSet, restrictions.inbox, installed)
+		flags, private := n.claudeAssistantMCPFlags("fixture", cwd, false, restrictions.toolSet, restrictions.inbox, installed, false)
 		if private || strings.Contains(strings.Join(flags, " "), "custom-stdio") {
 			t.Fatal("a restricted conversation received custom mounts")
 		}

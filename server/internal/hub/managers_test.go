@@ -624,9 +624,7 @@ func TestHubSaysWhichSectionsAreTheManagers(t *testing.T) {
 		t.Fatalf("said %q", got)
 	}
 	logs.Reset()
-	if err := os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"token":"t","assistant":{"external":true}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"token":"t","assistant":{"external":true}}`), 0o600))
 	if h.sayMovedSections(); logs.Len() != 0 {
 		t.Fatalf("said %q for a hub.json without them", logs.String())
 	}
@@ -911,4 +909,46 @@ func TestManagersRosterMainConversation(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestManagersRosterConversationFeatures(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = newMemManagerStore()
+	srv := httptest.NewServer(h.routes())
+	t.Cleanup(srv.Close)
+	tok := busToken(t, h, assistantwire.AssistantID, "Assistant")
+	check := func(enabled bool) {
+		t.Helper()
+		var roster struct {
+			Managers []struct {
+				ID       string `json:"id"`
+				Segments *bool  `json:"assistant_segments"`
+				Clear    *bool  `json:"assistant_direction_clear"`
+			} `json:"managers"`
+		}
+		if code := managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &roster); code != http.StatusOK {
+			t.Fatalf("roster HTTP %d", code)
+		}
+		for _, m := range roster.Managers {
+			if m.ID == assistantwire.AssistantID {
+				if m.Segments == nil || *m.Segments != enabled || m.Clear == nil || *m.Clear != enabled {
+					t.Fatalf("expected both live conversation flags to be %t", enabled)
+				}
+				return
+			}
+		}
+		t.Fatal("missing default manager")
+	}
+	check(false)
+	for _, enabled := range []bool{true, false} {
+		peer := dialRawBus(t, srv, tok)
+		caps := []string{assistantwire.CapabilityConfigOwn}
+		if enabled {
+			caps = append(caps, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear)
+		}
+		if err := peer.call(assistantwire.MethodHello, busManagerHello{ID: assistantwire.AssistantID, Capabilities: caps}, nil); err != nil {
+			t.Fatal(err)
+		}
+		check(enabled)
+	}
 }

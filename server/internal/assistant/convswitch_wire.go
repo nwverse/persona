@@ -19,7 +19,7 @@ import (
 // use and its Host. The automatic batches reach the book through its exported steps: the usage-limit fallback
 // (limit_fallback.go), the cross-machine failover (machine_fallback.go), the idle fresh_segment rotation
 // (internal/assistant/autofresh) and an existing Lark /agent conversation's runtime change
-// (models_lark_agent_existing.go). The logical switch every item runs stays in logical_switch.go.
+// (internal/assistant/larkagentmodel). The logical switch every item runs stays in logical_switch.go.
 
 // convswitch is the Service's conversation switch book (internal/assistant/convswitch). A Service gets it at its
 // first use, a Service a test builds as a literal too.
@@ -65,8 +65,8 @@ func (h convswitchHost) ConfirmOutbound(ctx context.Context, machine string, sel
 	return h.s.confirmOutbound(ctx, machine, self, tool, text, summary, input)
 }
 
-func (h convswitchHost) ConversationSwitchBusy(machine string, id string, row proto.Session) bool {
-	return h.s.conversationSwitchBusy(machine, id, row)
+func (h convswitchHost) ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) bool {
+	return h.s.conversationSwitchBlocked(machine, id, row) || fresh && h.s.autoCompact().HasPendingInteraction(machine, id)
 }
 
 func (h convswitchHost) DirectionMachine(ctx context.Context, id string) string {

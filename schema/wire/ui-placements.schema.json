@@ -8,7 +8,7 @@
     "ts": "web/src/lib/ui-placements-wire.ts",
     "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/UIPlacementsWire.swift",
     "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/UIPlacementsWire.kt",
-    "arkts": "harmony/entry/src/main/ets/models/UIPlacementsWire.ets"
+    "arkts": "harmony/entry/src/main/ets/models/UIPlacementsWire.ts"
   },
   "$defs": {
     "UIPlacementID": {
@@ -28,6 +28,18 @@
       "x-id": "UIPlacementVariantID",
       "minLength": 1,
       "description": "An opaque native variant ID declared by the region."
+    },
+    "UIPlacementSlotID": {
+      "type": "string",
+      "x-id": "UIPlacementSlotID",
+      "minLength": 1,
+      "description": "An opaque position within a region offered for an entry."
+    },
+    "UIPlacementEntryVariantID": {
+      "type": "string",
+      "x-id": "UIPlacementEntryVariantID",
+      "minLength": 1,
+      "description": "An opaque presentation variant for one entry, independent of the region variant."
     },
     "UIPlacementRevision": {
       "type": "string",
@@ -82,7 +94,23 @@
       "properties": {
         "id": {"$ref": "#/$defs/UIPlacementID"},
         "binding": {"$ref": "#/$defs/UIPlacementBinding"},
-        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"}
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID"}
+      }
+    },
+    "UIPlacementIndentAnchor": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["disclosure", "dot"]
+    },
+    "UIPlacementIndent": {
+      "type": "object",
+      "description": "Region indentation in space.indentUnit steps. Each omitted field inherits independently; zero is explicit.",
+      "properties": {
+        "heading_units": {"type": "integer", "minimum": 0, "maximum": 12, "x-go-pointer": true},
+        "row_units": {"type": "integer", "minimum": 0, "maximum": 16, "x-go-pointer": true},
+        "anchor": {"$ref": "#/$defs/UIPlacementIndentAnchor"}
       }
     },
     "UIPlacementBucket": {
@@ -95,7 +123,8 @@
         "entries": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementEntry"}},
         "order": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementID"}},
         "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true},
-        "variant": {"$ref": "#/$defs/UIPlacementVariantID"}
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID"},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
       }
     },
     "UIPlacementLayout": {
@@ -119,6 +148,37 @@
         "variants": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantID"}}
       }
     },
+    "UIPlacementEntryChoices": {
+      "type": "object",
+      "description": "Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation digest.",
+      "required": ["scope", "region_id", "id"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "id": {"$ref": "#/$defs/UIPlacementID"},
+        "slots": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementSlotID"}},
+        "variants": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryVariantID"}},
+        "visibilities": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementVisibility"}}
+      }
+    },
+    "UIPlacementIndentChoices": {
+      "type": "object",
+      "x-decode": "strict",
+      "description": "Allowed indentation and native defaults for exactly one scope and region.",
+      "required": ["scope", "region_id", "min_heading_units", "max_heading_units", "default_heading_units", "min_row_units", "max_row_units", "default_row_units", "anchors", "default_anchor"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "min_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "max_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "default_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "min_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "max_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "default_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "anchors": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementIndentAnchor"}},
+        "default_anchor": {"$ref": "#/$defs/UIPlacementIndentAnchor"}
+      }
+    },
     "UIPlacementRecommendation": {
       "type": "object",
       "description": "Current recommendations and registered choices for this owner. Registered entries without a visible default appear as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.",
@@ -126,7 +186,9 @@
       "properties": {
         "digest": {"type": "string", "minLength": 1, "description": "An opaque digest of the current recommendation, compared for equality."},
         "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}},
-        "variant_choices": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantChoices"}}
+        "variant_choices": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantChoices"}},
+        "entry_choices": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryChoices"}},
+        "indent_choices": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementIndentChoices"}}
       }
     },
     "UIPlacementTarget": {
@@ -141,8 +203,8 @@
     "UIPlacementLeaf": {
       "type": "string",
       "x-enum": "closed",
-      "enum": ["binding", "visibility", "order", "limit", "variant"],
-      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order is addressed by entry. Limit and variant are addressed by region."
+      "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"],
+      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region."
     },
     "UIPlacementConfirmation": {
       "type": "object",
@@ -158,6 +220,9 @@
         {"$ref": "#/$defs/UIPlacementMoveBefore"},
         {"$ref": "#/$defs/UIPlacementSetLimit"},
         {"$ref": "#/$defs/UIPlacementSetVariant"},
+        {"$ref": "#/$defs/UIPlacementSetSlot"},
+        {"$ref": "#/$defs/UIPlacementSetEntryVariant"},
+        {"$ref": "#/$defs/UIPlacementSetIndent"},
         {"$ref": "#/$defs/UIPlacementClearOverride"},
         {"$ref": "#/$defs/UIPlacementAdoptRecommendation"}
       ],
@@ -195,11 +260,40 @@
     },
     "UIPlacementSetVariant": {
       "type": "object",
+      "description": "Set the variant of a region, not an individual entry.",
       "required": ["op", "target", "variant"],
       "properties": {
         "op": {"const": "set_variant"},
         "target": {"$ref": "#/$defs/UIPlacementTarget"},
         "variant": {"$ref": "#/$defs/UIPlacementVariantID"}
+      }
+    },
+    "UIPlacementSetSlot": {
+      "type": "object",
+      "required": ["op", "target", "slot"],
+      "properties": {
+        "op": {"const": "set_slot"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"}
+      }
+    },
+    "UIPlacementSetEntryVariant": {
+      "type": "object",
+      "required": ["op", "target", "variant"],
+      "properties": {
+        "op": {"const": "set_entry_variant"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID", "x-go-field": "EntryVariant", "x-go-pointer": true}
+      }
+    },
+    "UIPlacementSetIndent": {
+      "type": "object",
+      "description": "Set the supplied indentation fields for a region. The target must omit the entry ID.",
+      "required": ["op", "target", "indent"],
+      "properties": {
+        "op": {"const": "set_indent"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
       }
     },
     "UIPlacementClearOverride": {

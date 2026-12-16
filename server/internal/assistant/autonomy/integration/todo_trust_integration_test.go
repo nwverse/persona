@@ -108,7 +108,7 @@ func TestAutonomousTodoManageCardlessAuditedOnlyForTrustedCallers(t *testing.T) 
 	ctx := context.Background()
 
 	// 1. guided and model_led: todo_delete from the main conversation still asks on the phone, nothing is audited.
-	for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed} {
+	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
 		t.Run("card_in_"+tier, func(t *testing.T) {
 			svc, hub, st := seedTrustedService(t, tier)
 			seedOwnerConversations(t, hub, st)

@@ -17,13 +17,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/writeboundary"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 // runtimeEvent takes a runtime's push for the hub (its list is the host's: RuntimeHost.event).
@@ -137,11 +137,11 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 
 // normalizeRuntimeSessions prepares a live row update, using the preceding snapshot from this connection.
 func normalizeRuntimeSessions(h *runtimeConn, list []proto.Session) []proto.Session {
-	return normalizeRuntimeRowsWithForkDenied(h, list, h.runtimePreviews(), nil)
+	return normalizeRuntimeRows(h, list, h.runtimePreviews())
 }
 
-func normalizeRuntimeSessionsWithForkDenied(h *runtimeConn, list []proto.Session, forkDenied map[string]bool) []proto.Session {
-	return normalizeRuntimeRowsWithForkDenied(h, list, h.runtimePreviews(), forkDenied)
+func (n *Node) normalizeRuntimeSessionsWithForkDenied(h *runtimeConn, list []proto.Session, forkDenied map[string]bool) []proto.Session {
+	return n.normalizeRuntimeRowsWithForkDenied(h, list, h.runtimePreviews(), forkDenied)
 }
 
 // runtimeForkDenied extracts session IDs whose runtime row explicitly set capabilities.fork=false.
@@ -178,12 +178,22 @@ func runtimeForkDenied(raw json.RawMessage) map[string]bool {
 // the agent and its label, the space kind (the runtime's id). It works in place: the rows kept are list's first ones,
 // in list's own array, the rest cleared, so list is the caller's to give up. Rows share read-only capabilities when equal.
 func normalizeRuntimeRows(h *runtimeConn, list []proto.Session, preview func(id, text string) string) []proto.Session {
-	return normalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
+	return (*Node)(nil).normalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
 }
 
-func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) []proto.Session {
+func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) []proto.Session {
+	var prevUpdated map[string]time.Time
+	hasZeroUpdated := slices.ContainsFunc(list, func(s proto.Session) bool { return s.UpdatedAt.IsZero() })
 	h.mu.Lock()
 	rt, agent, label, caps, daemon := h.hello.Runtime, h.hello.Agent, h.hello.Name, h.hello.Caps, h.daemon != ""
+	if hasZeroUpdated && len(h.sessions) > 0 {
+		prevUpdated = make(map[string]time.Time, len(h.sessions))
+		for _, prev := range h.sessions {
+			if !prev.UpdatedAt.IsZero() {
+				prevUpdated[prev.SessionID] = prev.UpdatedAt
+			}
+		}
+	}
 	h.mu.Unlock()
 	if agent == "" {
 		agent = rt
@@ -227,6 +237,11 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			continue
 		}
 		seen[s.SessionID] = true
+		// Preserve a runtime's wait as a blocked turn before clearing the
+		// manager-owned state and count. A follow-up must not cancel its card.
+		if s.Status == proto.StatusWorking && (s.State == proto.StateNeedsYou || s.PendingInteractions > 0) {
+			s.Status = proto.StatusBlocked
+		}
 		s.MachineID, s.State, s.PendingInteractions = "", "", 0 // the hub's to fill
 		// Started from Persona is the runtime's word for a session the hub started through it (Paseo keeps it on the
 		// agent's label, #8130): it outlives a node restart in the middle of a start, which the manager then adopts
@@ -268,9 +283,15 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 		// What a runtime declared, never more: no terminal, no attach, cards always answerable (they are its own asks).
 		s.SourceKind, s.SourceInstanceID, s.SourceThreadID, s.ParentThreadID = proto.SourceRuntime, rt, "", ""
 		s.SetQuotaScope("") // this node owns the scope it publishes
-		if s.TurnErrorKind == proto.TurnErrorUsageLimit && !daemon && s.Launcher != "" {
-			scope := runtimeQuotaScope(rt, s.Launcher)
-			s.SetQuotaScope(scope)
+		if agy && n != nil && n.state != nil {
+			if state, ok := n.state.personaStart(s.SessionID); ok && state.Launcher != "" {
+				s.Launcher = state.Launcher
+			}
+		}
+		if agy && strings.HasPrefix(s.Launcher, agyProfilePrefix) {
+			s.SetQuotaScope(proto.AgyAccountScope(s.Launcher, ""))
+		} else if s.TurnErrorKind == proto.TurnErrorUsageLimit && !daemon && s.Launcher != "" {
+			s.SetQuotaScope(runtimeQuotaScope(rt, s.Launcher))
 		}
 		if rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3codeRuntimeID || rt == orcaRuntimeID && !daemon {
 			// An engine host, though no terminal (#2576). Orca's chats (orcabridge.go) are its engine's too: the apps ask
@@ -307,11 +328,12 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			s.Efforts = nil
 		}
 		// The permission modes it lists for an agent that is not Claude Code (#8261) go with its modes too, and only where
-		// the apps' Claude Code chips do not stand (claudeModes) — except Antigravity (agy), which keeps capabilities.modes
-		// true while advertising a narrower permission_modes subset when a native mode (such as auto) is unavailable.
+		// the apps' Claude Code chips do not stand (claudeModes) — except Antigravity (agy) and Cursor (cursor), which keep
+		// capabilities.modes true while advertising a narrower permission_modes subset when a native mode (such as auto) is
+		// unavailable.
 		claudeModes := modes && runtimeModes(caps.Modes, rt, agent, s)
 		permissionModes := own.PermissionModes
-		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent) {
+		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent && s.Agent != cursorAgent && agent != cursorAgent) {
 			permissionModes = 0
 		}
 		rowCaps := proto.SessionCapabilities{Read: true, Send: canSend, Interrupt: caps.Interrupt, Approve: true,
@@ -321,7 +343,13 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
 			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
 			Model:           capBool(caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)),
-			PermissionModes: permissionModes}
+			PermissionModes: permissionModes,
+			StopCause:       own.StopCause}
+		if own.StopCause != "" {
+			h.setStopCause(s.SessionID, own.StopCause)
+		} else if s.Status == proto.StatusWorking {
+			h.clearStopCause(s.SessionID)
+		}
 		if s.Capabilities = capsByValue[rowCaps]; s.Capabilities == nil {
 			s.Capabilities = new(proto.SessionCapabilities)
 			*s.Capabilities = rowCaps
@@ -360,7 +388,11 @@ func normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.Session, pr
 			s.Title = filepath.Base(s.Cwd)
 		}
 		if s.UpdatedAt.IsZero() {
-			s.UpdatedAt = time.Now().UTC()
+			if prev := prevUpdated[s.SessionID]; !prev.IsZero() {
+				s.UpdatedAt = prev
+			} else {
+				s.UpdatedAt = time.Now().UTC()
+			}
 		}
 		s.UpdatedAt = s.UpdatedAt.UTC()
 		if bd := s.ContextBreakdown().Sanitized(); bd != nil {
@@ -609,7 +641,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	now := time.Now().UTC()
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
-	ix.GatedCommand, ix.ReadOnlyCommand = nil, false
+	ix.GatedCommand, ix.ReadOnlyCommand, ix.MessagePreview = nil, false, nil
 	ix.ContextView = nil
 	ix = ix.WithoutQuestionBodies()
 	if isAsstSession {
@@ -930,6 +962,9 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 	}
 	if strings.TrimSpace(ix.AlwaysLabel) == "" || toolName == "" || len(ix.Fields) > 0 || inSpace {
 		return nil
+	}
+	if rt == cursorACPRuntimeID {
+		return cursorACPAlwaysKeys(toolName, ix.ToolInput, ix.Cwd, n.home, n.assistantOrigin(assistantSid))
 	}
 	if strings.EqualFold(toolName, "Bash") && n.assistantOrigin(assistantSid) == originInbox {
 		return nil

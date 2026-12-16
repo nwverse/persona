@@ -2,6 +2,8 @@ import { Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import { t } from "../../i18n";
 import { collaborationAgentName } from "../../lib/agent-kind";
 import { ApiError, credentialOwner, errorText, getToken, invalidateInFlightGets, subscribeCredentialOwner } from "../../lib/api";
+import { roleDelegationMode, roleFallbackPolicy } from "../../lib/collaboration-roles";
+import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
 import { lazyPage } from "../../lib/lazy-page";
 import type { ModelProvider } from "../../lib/model-config";
 import { resolvedModelDisplay, resolvedProviderDisplay } from "../../lib/model-config-execution";
@@ -13,15 +15,34 @@ import { Icon } from "../../ui/icons";
 
 const RoleEditor = lazyPage(() => import("./CollaborationRoleEditor").then((module) => module.CollaborationRoleEditor));
 
+export interface DefaultRoleSummary {
+  id: string;
+  label: string;
+}
+
 type EditorSession = { id: string; role?: ModelRole; revision: number; handles: string[]; configuredDefault?: boolean };
-type Props = { manager: string; providers: ModelProvider[]; refresh: number; onChanged: () => void; onDispatchSupport: (supported: boolean) => void };
+type Props = {
+  manager: string;
+  providers: ModelProvider[];
+  refresh: number;
+  onChanged: () => void;
+  onDispatchSupport: (supported: boolean) => void;
+  onDefaultRoleChange?: (role: DefaultRoleSummary | null) => void;
+};
+
+function defaultRoleFromCatalog(catalog: ModelRoles | null | undefined): DefaultRoleSummary | null {
+  const id = catalog?.effective_default_role;
+  if (!id) return null;
+  const role = catalog.roles?.[id];
+  return { id, label: `@${role?.display_name || id}` };
+}
 
 export function CollaborationRoles(props: Props) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   return <RolesForOwner key={owner} owner={owner} {...props} />;
 }
 
-function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispatchSupport }: Props & { owner: string }) {
+function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispatchSupport, onDefaultRoleChange }: Props & { owner: string }) {
   const [catalog, setCatalog] = useState<ModelRoles | null>();
   const [editor, setEditor] = useState<EditorSession>();
   const [readError, setReadError] = useState("");
@@ -54,11 +75,12 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
         if (!isCurrent()) return;
         setCatalog(result);
         onDispatchSupport(result?.effective_default_role !== undefined);
+        onDefaultRoleChange?.(defaultRoleFromCatalog(result));
         setReadError("");
       })
       .catch((error: unknown) => { if (isCurrent()) setReadError(errorText(error)); });
     return () => controller.abort();
-  }, [manager, refresh, retry, onDispatchSupport]);
+  }, [manager, refresh, retry, onDispatchSupport, onDefaultRoleChange]);
 
   const open = (id: string, role?: ModelRole) => {
     if (!catalog || writing.current) return;
@@ -80,6 +102,7 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
       read.current?.abort();
       setCatalog((previous) => (previous && previous.revision > result.revision ? previous : result));
       onDispatchSupport(result.effective_default_role !== undefined);
+      onDefaultRoleChange?.(defaultRoleFromCatalog(result));
       setReadError("");
       setEditor(undefined);
       toast(t("settings-collaborationroles.saved"), "ok");
@@ -119,7 +142,7 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
   }
 
   return (
-    <section data-testid="collaboration-roles-card" aria-label={t("settings-collaborationroles.title")} className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
+    <section id={COLLABORATION_ROLES_SETTINGS_ANCHOR} data-testid="collaboration-roles-card" aria-label={t("settings-collaborationroles.title")} className="mb-4 scroll-mt-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-label font-semibold text-ink">{t("settings-collaborationroles.title")}</h3>
       </div>
@@ -150,6 +173,10 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
               const fallback = !role.inherited && backups?.length ? t("settings-collaborationroles.fallback_summary", { chain: backups.join(" → ") }) : "";
               const name = `@${role.display_name || id}`;
               const distinct = role.display_name && role.display_name !== id;
+              const readonly = Boolean(role.readonly);
+              const always = roleDelegationMode(role) === "always";
+              const ordered = (role.candidates?.length ?? 0) > 1 && roleFallbackPolicy(role) === "ordered";
+              const pipelineKind = kind === "worker" ? role.pipeline_kind : undefined;
               const nameId = `${rowId}-${id}-name`;
               const descriptionId = `${rowId}-${id}-description`;
               const detailId = `${rowId}-${id}-detail`;
@@ -165,11 +192,25 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
                         {kind === "system" && <Pill size="sm" wrap>{t("settings-collaborationroles.system_badge")}</Pill>}
                         {kind === "worker" && catalog.effective_default_role === id && <Pill size="sm">{t("settings-collaborationroles.default_badge")}</Pill>}
                       </span>
+                      {kind === "worker" && (readonly || always || ordered || pipelineKind) && (
+                        <span className="mt-0.5 flex flex-wrap gap-1">
+                          {readonly && <Pill size="sm" title={t("settings-collaborationroles.readonly_hint")}>{t("settings-collaborationroles.readonly_badge")}</Pill>}
+                          {always && <Pill size="sm" title={t("settings-collaborationroles.delegation_always_hint")}>{t("settings-collaborationroles.always_badge")}</Pill>}
+                          {ordered && <Pill size="sm" title={t("settings-collaborationroles.fallback_strategy_ordered_hint")}>{t("settings-collaborationroles.ordered_badge")}</Pill>}
+                          {pipelineKind && <Pill size="sm" title={t("settings-collaborationroles.pipeline_badge_hint")}>{t(`role-pipeline.kind_${pipelineKind}`)}</Pill>}
+                        </span>
+                      )}
                       {role.description && <span id={descriptionId} className="line-clamp-2 break-words text-meta leading-snug text-ink-2 @md/roles:line-clamp-1" title={role.description}>{role.description}</span>}
                     </span>
                     <span id={detailId} className="min-w-0 text-label leading-snug text-ink-2 @md/roles:text-right">
-                      {setup && <span className="block break-words" title={rawModel && !role.inherited ? `${setup} (${rawModel})` : setup}>{setup}</span>}
-                      {pace && <span className="block truncate text-ink-3" title={pace}>{pace}</span>}
+                      {(setup || pace) && (
+                        // Effort and speed follow the model on the same line, as in Everyday models, instead of a line of their own.
+                        <span data-testid="collaboration-role-summary" className="block break-words" title={[rawModel && !role.inherited ? `${setup} (${rawModel})` : setup, pace].filter(Boolean).join(" · ")}>
+                          {setup}
+                          {setup && pace && <span className="text-ink-3"> · </span>}
+                          {pace && <span className="whitespace-nowrap text-ink-3">{pace}</span>}
+                        </span>
+                      )}
                       {fallback && <span className="block break-words text-ink-3" title={fallback}>{fallback}</span>}
                       {!setup && !pace && <span className="text-ink-3">{t("settings-modelconfiguration.not_configured")}</span>}
                     </span>

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
-	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -46,7 +46,7 @@ type larkLayer struct {
 func (s *Service) larkModule() larkhost.Layer {
 	s.lark.once.Do(func() {
 		s.lark.layer = larkhost.None{}
-		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }), LarkPort: secondopinionadapt.NewLarkPort(func() secondopinionadapt.LarkModules { return s.moduleRuntime.Current().Kernel() })}); ok { // nothing when built out or switched off
+		if l, ok := larkhost.New(s.moduleSwitch, larkHost{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })}); ok { // nothing when built out or switched off
 			s.lark.layer = l
 		}
 	})
@@ -151,8 +151,9 @@ func (s *Service) answerCards(l i18n.Lang, name func(*url.URL) string, answer st
 type larkHost struct {
 	s *Service
 	overviewdigest.CardPort
-	secondopinionadapt.LarkPort
 }
+
+func (h larkHost) SecondOpinion() assistantwire.CardReview { return h.s.sessionReviews.scoped }
 
 func (h larkHost) AnswerDefinitelyRejected(err error) bool { return outboundDefinitelyRejected(err) }
 func (h larkHost) Post(ctx context.Context, to larkhost.Target, replyTo string, card *botcard.Card, fallback, key string) (string, error) {
@@ -224,7 +225,9 @@ func (h larkHost) Unreachable(err error) bool { return unreachable(err) }
 func (h larkHost) Offline(err error) bool     { return errors.Is(err, bus.ErrOffline) }
 func (h larkHost) Answered(err error) bool    { return answered(err) }
 
-func (h larkHost) StepParts(l i18n.Lang, it proto.Item) (string, string) { return botStepParts(l, it) }
+func (h larkHost) StepParts(l i18n.Lang, it proto.Item) (string, string) {
+	return turnread.BotStepParts(l, it)
+}
 
 func (h larkHost) RunProgress(r *channel.Run) assistantwire.RunProgress { return h.s.runProgress(r) }
 

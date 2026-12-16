@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/node/displays"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -314,7 +315,7 @@ func browserStatus(ctx context.Context) proto.Browser {
 		b.Note = browserNote(b, b.Note)
 	}
 	b.ScreenSharing = screenSharing(ctx)
-	b.Displays = screenDisplays(ctx, b.ScreenSharing)
+	b.Displays = displays.ScreenDisplays(ctx, b.ScreenSharing)
 	b.ScreenVideo = screenVideoStatus(ctx) // #3954: nil until advertiseScreenVideo
 	b.ScreenInput = screenInputStatus(ctx) // #7775: nil without Persona Input
 	b.PhoneScreen = phoneScreenStatus(ctx) // #9314: nil without a Persona Input that has it
@@ -554,8 +555,9 @@ func openEgo(ctx context.Context, step func(string)) error {
 const browserMost = 60000
 
 // browserCall runs the assistant's script in ego (browser.call): in the conversation's own task space (its name is
-// the hub's session label, so tabs and snapshot refs carry from one call to the next), with `task` and `page` (its
-// tab p1) at hand; look takes the page's snapshot instead. A screenshot of the page comes back beside the output.
+// the hub's session label, so its tabs carry from one call to the next; ego's snapshot refs may not, staleRefHint),
+// with `task` and `page` (its tab p1) at hand; look takes the page's snapshot instead. A screenshot of the page comes
+// back beside the output.
 func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error) {
 	var p struct {
 		Session    string `json:"session"`
@@ -632,7 +634,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		} else {
 			clearNote = "fields a secret was filled into by an earlier call could not be cleared yet (" + err.Error() + ")"
 			if !p.Look && !p.Probe {
-				mode.secret = secretModeJS("", nil)
+				mode.secret = secretModeJS("", nil, false)
 			}
 		}
 	}
@@ -652,7 +654,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		for _, it := range p.Secrets.Items {
 			refs = append(refs, it.Ref)
 		}
-		mode.secret = secretModeJS(fill.sock, refs)
+		mode.secret = secretModeJS(fill.sock, refs, len(fill.frameSites) > 0)
 	}
 	// With secrets, the node takes the screenshot itself once the fields are emptied (clearScript).
 	wrapped := browserScriptMode(p.Session, p.Script, p.Look, p.Full, (p.Screenshot || p.Look) && fill == nil && !p.Probe, shot, dlDir,
@@ -685,7 +687,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 			return nil, errors.New(why)
 		}
 		if detail := oneLine(text, 4); detail != "" {
-			return nil, fmt.Errorf("ego-browser：%s", detail)
+			return nil, fmt.Errorf("ego-browser：%s", withStaleRefHint(detail))
 		}
 		if runErr != nil {
 			return nil, fmt.Errorf("ego-browser：%v", runErr)
@@ -694,6 +696,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	if text != "" {
 		result["console"] = clipOutput(text, browserMost/4)
+	}
+	if msg, ok := result["error"].(string); ok {
+		result["error"] = withStaleRefHint(msg)
 	}
 	if fill != nil {
 		result["secret_fills"], result["secret_fields_cleared"] = fill.count(), cleared
@@ -716,6 +721,17 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
 	res.Image = screenshotImage(shot)
 	return res, nil
+}
+
+// staleRefHint follows an ego error about a stale ref: ego's snapshot refs need not outlive the call that took them.
+const staleRefHint = "refs from an earlier browser_run call may be stale: call page.snapshot() in this call and use its refs, or CSS / text targets"
+
+// withStaleRefHint is msg with staleRefHint after it when it names a stale ref.
+func withStaleRefHint(msg string) string {
+	if strings.Contains(msg, "Stale ref") {
+		return msg + " (" + staleRefHint + ")"
+	}
+	return msg
 }
 
 // shotIf is path when a screenshot was asked for.

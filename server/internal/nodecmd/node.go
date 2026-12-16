@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/tailcatnode"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -49,7 +50,8 @@ const NodeUsage = `  personad node --stdio     run the node protocol on stdin/st
                            --fix rewrites Persona's own generated files, and on a Mac writes ProcessType=Interactive
                            into the LaunchAgent and reloads it (docs/integrations/claude-integration.md "Self-check")
   personad node reset-uid   give this computer a new machine uid (~/.persona/machine-uid): for a virtual machine cloned
-                           with another's home directory, which hubs would take for that one (docs/server/mesh.md)`
+                           with another's home directory, which hubs would take for that one (docs/server/mesh.md)
+` + agyProfileUsage
 
 // checkNodeStdioArgs accepts what runs the node protocol on stdin/stdout: no argument (as before) or --stdio. Anything
 // else is a mistyped subcommand, which would otherwise wait on stdin without a word.
@@ -206,7 +208,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	node.StartClaudePlugin(ctx, logger) // keeps the Persona plugin for Claude Code installed (node/claudeplugin.go)
 	tctx, tstop := context.WithCancel(context.Background())
 	defer tstop()
-	conns, stopped, err := node.ServeTailcat(tctx, logger, askTailcatRestart)
+	conns, stopped, err := tailcatnode.ServeTailcat(tctx, logger, askTailcatRestart)
 	if err != nil {
 		logger.Printf("tailcat: %v (serving relays over ssh only)", err)
 	}
@@ -409,7 +411,7 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 		if files, err = prepareExecFn(*check); err != nil {
 			p.reload.Resume()
 			abortKeepCurrent(err)
-			p.logger.Printf("resident reload: cannot retain the attach listener; keeping the current node")
+			p.logger.Printf("resident reload: cannot retain the attach listener; keeping the current node: %v", err)
 			return nil, false, false, nil
 		}
 	}
@@ -455,7 +457,7 @@ func runNodeTailcat(ctx context.Context, args []string) error {
 		if err := noExtraArgs("tailcat addr", args[1:]); err != nil {
 			exitNodeUsage(err)
 		}
-		addr, err := node.TailcatAddr()
+		addr, err := tailcatnode.TailcatAddr()
 		if err != nil {
 			return err
 		}

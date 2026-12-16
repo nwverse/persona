@@ -1,10 +1,7 @@
 package node
 
 import (
-	"encoding/base64"
-
 	"os"
-
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -66,29 +63,6 @@ func herdrTakes(argv []string) bool {
 		}) < 0
 }
 
-func decodedResume(t *testing.T, argv []string) string {
-	t.Helper()
-	if len(argv) != 4 || argv[0] != "." || argv[1] != powerShellTestBash || argv[2] != "-ic" {
-		t.Fatalf("resume_argv = %q, want . <Git Bash> -ic <source>", argv)
-	}
-	b64, ok := strings.CutPrefix(argv[3], ". <(base64 -d <<< ")
-	b64, ok2 := strings.CutSuffix(b64, ")")
-	if !ok || !ok2 {
-		t.Fatalf("source = %q", argv[3])
-	}
-	cmd, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		t.Fatalf("base64 %q: %v", b64, err)
-	}
-	return string(cmd)
-}
-
-func windowsResumeCmd() string {
-	direct := strings.Replace(r3MainDirect, shellQuote(`C:\node dir`+"/mcp.json"), shellQuote(filepath.Join(`C:\node dir`, "mcp.json")), 1)
-	return "unset " + strings.Join(agentUnsetNames(), " ") + ` && PERSONA_HOME='C:'\\'node dir' ` + agentMarkEnv + " " +
-		strings.Replace(direct, "--session-id ", "--resume ", 1)
-}
-
 func TestHerdrRestoreOutsideWindowsIgnoresDefaultShell(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the restore shell on Windows is herdr's default_shell")
@@ -107,5 +81,21 @@ func TestHerdrRestoreOutsideWindowsIgnoresDefaultShell(t *testing.T) {
 		" --allowedTools "+ownToolsRule, dquote)
 	if !ok || !reflect.DeepEqual(argv, []string{"eval", want}) {
 		t.Fatalf("resume_argv = %q, %v, want eval %q", argv, ok, want)
+	}
+}
+
+func TestWindowsHerdrRestorePowerShellCursor(t *testing.T) {
+	withWindowsRestore(t, "pwsh.exe")
+	n := &Node{dir: t.TempDir(), home: t.TempDir()}
+	argv, ok := n.agentResumeArgv(agentLaunch{Agent: cursorAgent, Model: "gpt 5"}, startID)
+	if !ok || len(argv) != 2 || argv[0] != "." {
+		t.Fatalf("resume_argv = %q, %v", argv, ok)
+	}
+	script, err := os.ReadFile(argv[1])
+	if err != nil {
+		t.Fatalf("read resume script: %v", err)
+	}
+	if !strings.Contains(string(script), "cursor-agent --model 'gpt 5' --trust") {
+		t.Fatalf("resume script = %q, want cursor-agent --model 'gpt 5' --trust", string(script))
 	}
 }

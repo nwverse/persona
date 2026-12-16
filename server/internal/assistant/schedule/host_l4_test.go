@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +48,9 @@ type hubL4 struct {
 	// sessions are each machine's sessions; its keys are the hub's machines, each named by its ID, online and reachable
 	// (the root fake's devices.list with no machine down).
 	sessions map[string][]proto.Session
+	// devices, when set, are what the hub lists of its machines instead (the root fake's devices), to every Service on
+	// it from then on; the machines' sessions and calls stay those of sessions.
+	devices []assistantwire.Device
 	// items are what session.items answers; with pageTurns, only the last turns the node pages; page, when set, pages
 	// a real transcript instead.
 	items     []proto.Item
@@ -56,9 +61,15 @@ type hubL4 struct {
 	pushes     []assistantwire.Notification
 	// runRetry is the Service's runRetry, which a test sets on it.
 	runRetry time.Duration
+	// conclusionRelay is assistant.schedule_conclusion_relay in effect; kept are the notices kept for a conversation.
+	conclusionRelay bool
+	kept            []keptL4
 	// bases are the platform bases of the Services made on the hub, each told what the hub says now.
 	bases []*platformtest.FakeBase
 }
+
+// keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
+type keptL4 struct{ to, src, title, text string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.
 func newFakeHubL4() *hubL4 { return &hubL4{sessions: map[string][]proto.Session{}} }
@@ -114,6 +125,9 @@ func (f *hubL4) applyLocked(b *platformtest.FakeBase) {
 	for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
 		devices = append(devices, assistantwire.Device{ID: id, Name: id, Online: true, Reachable: true})
 		b.SetSessions(id, f.sessions[id]...)
+	}
+	if f.devices != nil {
+		devices = f.devices
 	}
 	b.SetDevices(devices...)
 }
@@ -178,7 +192,8 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.applyLocked(b)
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
-	return New(&hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})})
+	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
+	return NewWithFeatures(host, nil, nil, host.PushRoutine)
 }
 
 // newStorelessL4 is the root's newStorelessService (and New on a hub with no settings): no database.
@@ -237,7 +252,7 @@ func (h *hostL4) ListScopeIncludes(scope spaceprofile.ListScope, raw string) boo
 	return f == nil && scope.Includes(slug)
 }
 
-// KeepWorkoutReceipt is the root's keepWorkoutReceipt (workouts.go).
+// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts).
 func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 	if t.WorkoutID == "" {
 		return nil
@@ -255,6 +270,28 @@ func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 // default); no session has work recorded or a transient turn error. Each is fixed: a test moved here later that saves
 // or sets what the root method reads must give this host the root's logic for it.
 
+// ScheduleConclusionRelay is the root's guided tier with assistant.schedule_conclusion_relay stored on when a test turns
+// it on, else unset.
+func (h *hostL4) ScheduleConclusionRelay(context.Context) (string, *bool) {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	if !h.f.conclusionRelay {
+		return "", nil
+	}
+	return "", new(true)
+}
+
+// ConversationLink is the root's openLink: the hub here has no web address, so there is none.
+func (h *hostL4) ConversationLink(context.Context, string, string) (string, string) { return "", "" }
+
+// KeepNoticeLater is the root's keepNoticeLater: the notice is kept for conversation to, which never refuses here.
+func (h *hostL4) KeepNoticeLater(to, src, title, text string) (int, bool) {
+	h.f.mu.Lock()
+	defer h.f.mu.Unlock()
+	h.f.kept = append(h.f.kept, keptL4{to: to, src: src, title: title, text: text})
+	return len(h.f.kept), true
+}
+
 // ExitRedact is the root's exitRedact (the exit policy of the conversation's track); no track is set.
 func (h *hostL4) ExitRedact(context.Context, string, string, string) bool { return false }
 
@@ -268,23 +305,15 @@ func (h *hostL4) CrossSpaceDenied(context.Context, string, string) bool { return
 // to-do of the task's conversation); none is set.
 func (h *hostL4) ScheduleFailureTarget(context.Context, Task) (string, bool) { return "", false }
 
-// OwnersPresent is the root's ownersPresent (the relay's owners); the relay is empty.
-func (h *hostL4) OwnersPresent(time.Time) map[string]time.Time { return map[string]time.Time{} }
+func (h *hostL4) OwnerHold(time.Time) func(Task, time.Time) time.Duration { return noOwnerHold }
+
+func noOwnerHold(Task, time.Time) time.Duration { return 0 }
 
 // TransientTriageOn is the root's transientTriageOn (the triage switches); none is saved, so its default.
 func (h *hostL4) TransientTriageOn(context.Context) bool { return true }
 
 // WorkEntry is the root's workEntry (the Service's session work); none is recorded.
 func (h *hostL4) WorkEntry([2]string) (db.SessionWork, bool) { return db.SessionWork{}, false }
-
-// TurnErrorTransient is the root's turnErrorTransient, which answers false for a session with no turn error. It reads
-// only the session, so a session with a turn error panics here instead of getting an answer the root might not give.
-func (h *hostL4) TurnErrorTransient(c proto.Session) bool {
-	if c.TurnError != "" || c.TurnErrorKind != "" || c.TurnErrorCode != "" {
-		panic(fmt.Sprintf("hostL4: no answer for the turn error of %s (the root's turnErrorTransient)", c.SessionID))
-	}
-	return false
-}
 
 // IsStopping is the root's isStopping; no Service here is stopped.
 func (h *hostL4) IsStopping() bool { return false }
@@ -449,4 +478,27 @@ func (c *transcriptChat) page(turns int) []proto.Item {
 	defer c.mu.Unlock()
 	items, _, _ := c.file.PageTurns(0, turns, 2000)
 	return items
+}
+
+// routesL4 is the schedule on hub f with st as its database (nil: none) and its task routes, as the root's Service
+// served them (tagsTestHost answers the route-only Host methods, briefingOwnerHost the owner's requests), and a request
+// to one of them.
+func routesL4(t *testing.T, f *hubL4, st platform.Store) (*Component, func(method, path, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	c := newServiceOnL4(t, f, st)
+	base := c.host.(*hostL4).FakeBase
+	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: base}})
+	c.host = &briefingOwnerHost{&tagsTestHost{c.host.(*hostL4)}}
+	c.ScheduleRoutes()
+	return c, func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		pattern := method + " " + path
+		if id, ok := strings.CutPrefix(path, "/api/v1/assistant/tasks/"); ok {
+			r.SetPathValue("id", id)
+			pattern = method + " /api/v1/assistant/tasks/{id}"
+		}
+		rec := httptest.NewRecorder()
+		base.Route(pattern)(rec, r)
+		return rec
+	}
 }

@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/activityread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -39,9 +41,9 @@ var slashCommandRe = conversationhistory.SlashCommandRe // a slash-only instruct
 func (s *Service) conversationsRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	decode := func(out any) error { return strictParams(method, params, out) }
 	switch method {
-	case assistantwire.MethodExtensionTrustForget: // an extension was removed (extension_trust.go)
+	case assistantwire.MethodExtensionTrustForget: // an extension was removed (internal/assistant/infoaccess)
 		return models.HandleAssistantRequest(ctx, assistantwire.ExtensionTrustForgetMethod, decode, func(ctx context.Context, p assistantwire.ExtensionTrustForget) (buswire.None, error) {
-			return buswire.None{}, s.forgetExtensionTrust(ctx, p.Extension)
+			return buswire.None{}, s.infoAccess().ForgetExtensionTrust(ctx, p.Extension)
 		})
 	case assistantwire.MethodAssistantExtensionRead: // one of them for an extension the extension manager names
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
@@ -52,9 +54,9 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 	case assistantwire.MethodAssistantSessionPlaces:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantSessionPlacesMethod, decode, s.extensionSessionPlaces)
 	case assistantwire.MethodAssistantEntriesList:
-		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.extensionEntries)
+		return models.HandleAssistantRequest(ctx, assistantwire.AssistantEntriesListMethod, decode, s.entries().ExtensionEntries)
 	case assistantwire.MethodAssistantMemoryDeliveriesList:
-		out, err := s.listMemoryDeliveries(ctx, params)
+		out, err := s.entries().MemoryDeliveries(ctx, params)
 		return out, true, err
 	case assistantwire.MethodAssistantMemory:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantMemoryMethod, decode, s.extensionMemory)
@@ -64,6 +66,16 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 
 func (s *Service) extensionRead(ctx context.Context, p assistantwire.AssistantExtensionRead) (json.RawMessage, error) {
 	switch p.Method {
+	case assistantwire.MethodActivityRead:
+		var request wire.ActivityReadParams
+		if p.Extension == "" || strictParams(p.Method, p.Params, &request) != nil {
+			return nil, conversationsInvalid(p.Method, "invalid activity request")
+		}
+		result, err := activityread.Read(s.withExtensionReader(ctx, p.Extension), ownerWordsHost{s, s}, request)
+		if err != nil {
+			return nil, err
+		}
+		return rpc.Marshal(result)
 	case assistantwire.MethodAssistantConversations, assistantwire.MethodAssistantMessages, assistantwire.MethodAssistantSessionPlaces, assistantwire.MethodAssistantMemory:
 	default:
 		return nil, conversationsInvalid(assistantwire.MethodAssistantExtensionRead, "method must be an assistant read")
@@ -76,17 +88,6 @@ func (s *Service) extensionRead(ctx context.Context, p assistantwire.AssistantEx
 		return nil, err
 	}
 	return rpc.Marshal(out)
-}
-
-func (s *Service) extensionEntries(ctx context.Context, p assistantwire.AssistantEntriesParams) (assistantwire.AssistantEntriesResult, error) {
-	personal, err := s.extensionEntriesPersonal(ctx)
-	if err != nil {
-		return assistantwire.AssistantEntriesResult{}, err
-	}
-	if extID := assistantwire.EntriesReader(ctx); extID != "" {
-		ctx = s.withExtensionReader(ctx, extID)
-	}
-	return s.listEntriesForExtension(ctx, p, personal)
 }
 
 func strictParams(method string, raw json.RawMessage, out any) error {
@@ -107,6 +108,11 @@ func conversationsInvalid(method, message string) error {
 
 // ownConversations lists the assistant's non-guest conversations the reader's grant and category visibility allow.
 func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.Session, string, error) {
+	return conversationReader{service: s}.list(ctx, archived)
+}
+
+func (reader conversationReader) list(ctx context.Context, archived bool) ([]proto.Session, string, error) {
+	s := reader.service
 	here := s.settings(ctx)
 	if here.MachineID == "" {
 		return nil, "", nil
@@ -120,7 +126,7 @@ func (s *Service) ownConversations(ctx context.Context, archived bool) ([]proto.
 		for _, c := range list {
 			mid := cmp.Or(c.MachineID, machine)
 			if !c.Assistant || c.IsAssistantSubagent() || c.IsDeleted() || c.Archived && !archived || s.isGuest(ctx, mid, c.SessionID) ||
-				s.extensionHidesConversation(ctx, c) {
+				reader.hides(ctx, c) {
 				continue
 			}
 			c.MachineID = mid
@@ -218,7 +224,7 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		}
 		leaders := map[string]string{}
 		for _, id := range ids {
-			if s.isLeader(ctx, id) {
+			if s.supervisionRoleOf(ctx, id).IsLeader() {
 				leaders[id], _ = s.leaderBoundProject(ctx, id)
 			}
 		}

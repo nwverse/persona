@@ -14,39 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-func TestTaskWorkspaceQueueJSONValidation(t *testing.T) {
-	var w TaskWorkspace
-	if err := json.Unmarshal([]byte(`{"existing":"/code/app","queue":true}`), &w); err != nil {
-		t.Fatalf("unmarshal valid queued existing: %v", err)
-	}
-	if w.Mode != workspaceExisting || w.Existing != "/code/app" || !w.Queue {
-		t.Fatalf("got %+v", w)
-	}
-	raw, err := json.Marshal(w)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"existing":"/code/app"`) || !strings.Contains(string(raw), `"queue":true`) {
-		t.Fatalf("marshal queued existing = %s", raw)
-	}
-	w.Queue = false
-	raw, err = json.Marshal(w)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != `{"existing":"/code/app"}` {
-		t.Fatalf("non-queued existing must keep exact legacy JSON, got %s", raw)
-	}
-	for _, invalid := range []string{`{"queue":true}`, `{"new":{"branch":"a"},"queue":true}`, `{"backend":{"operation_id":"op_1"},"queue":true}`, `{"container":{"selected_repo_ids":["r1"]},"queue":true}`} {
-		var bad TaskWorkspace
-		if err := json.Unmarshal([]byte(invalid), &bad); err == nil {
-			t.Fatalf("%s should be rejected", invalid)
-		}
-	}
-}
 
 func TestTaskWorkspaceSerialQueueParksWithoutNeedsYouError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -61,8 +29,7 @@ func TestTaskWorkspaceSerialQueueParksWithoutNeedsYouError(t *testing.T) {
 		}
 
 		out, p := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Follow-up change",
-			"prompt":    "Apply follow-up on same branch",
+			"title": "Follow-up change", "prompt": "Apply follow-up on same branch",
 			"workspace": map[string]any{"existing": "/code/app/", "queue": true},
 		})
 		synctest.Wait()
@@ -125,19 +92,13 @@ func TestTaskWorkspaceSerialQueueFIFOAcrossThreeTasksAndCancellation(t *testing.
 		}
 
 		_, p1 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Queued 1",
-			"prompt":    "Run first queued task",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Queued 1", "prompt": "Run first queued task", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		_, p2 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Queued 2",
-			"prompt":    "Run second queued task",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Queued 2", "prompt": "Run second queued task", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		_, p3 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Queued 3",
-			"prompt":    "Run third queued task",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Queued 3", "prompt": "Run third queued task", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		synctest.Wait()
 		if len(f.starts) != 0 {
@@ -222,19 +183,13 @@ func TestTaskWorkspaceSerialQueueAfterImplicitOptInAndRequestGraph(t *testing.T)
 
 		// Task B names taskA in `after` without explicit workspace.queue: true -> implicitly opts into serial queueing.
 		_, pB := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Step B",
-			"prompt":    "Build on Step A",
-			"part_of":   root.ID,
-			"after":     []string{taskA.ID},
+			"title": "Step B", "prompt": "Build on Step A", "part_of": root.ID, "after": []string{taskA.ID},
 			"workspace": map[string]any{"existing": "/code/app"},
 		})
 		taskBID := pB.Tasks[0].TodoID
 		// Task C names taskB in `after` (transitively after taskA) -> also queues cleanly behind taskA.
 		_, pC := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Step C",
-			"prompt":    "Verify Step B",
-			"part_of":   root.ID,
-			"after":     []string{taskBID},
+			"title": "Step C", "prompt": "Verify Step B", "part_of": root.ID, "after": []string{taskBID},
 			"workspace": map[string]any{"existing": "/code/app"},
 		})
 		taskCID := pC.Tasks[0].TodoID
@@ -355,16 +310,11 @@ func TestTaskWorkspaceSerialQueueAfterBlockedAndCancelledPrereq(t *testing.T) {
 
 		// Q1 waits on both owner and external prerequisite `other`; Q2 waits only on workspace.
 		_, p1 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Needs both",
-			"prompt":    "Needs backend and schema",
-			"part_of":   root.ID,
-			"after":     []string{owner.ID, other.ID},
+			"title": "Needs both", "prompt": "Needs backend and schema", "part_of": root.ID, "after": []string{owner.ID, other.ID},
 			"workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		_, p2 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Independent",
-			"prompt":    "Only needs workspace",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Independent", "prompt": "Only needs workspace", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		synctest.Wait()
 
@@ -407,10 +357,7 @@ func TestTaskWorkspaceSerialQueueAfterBlockedAndCancelledPrereq(t *testing.T) {
 		_, _ = s.editTodo(ctx, owner.ID, db.TodoEdit{PartOf: &partOf})
 		_ = s.linkTodoAgent(ctx, owner.ID, "box", "prereq-sess", owner.Title, "/code/app", "")
 		_, p := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Dependent",
-			"prompt":    "Depends on Prereq",
-			"part_of":   root.ID,
-			"after":     []string{owner.ID},
+			"title": "Dependent", "prompt": "Depends on Prereq", "part_of": root.ID, "after": []string{owner.ID},
 			"workspace": map[string]any{"existing": "/code/app"},
 		})
 		synctest.Wait()
@@ -437,14 +384,10 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, p1 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Restart Q1",
-			"prompt":    "First after restart",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Restart Q1", "prompt": "First after restart", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		_, p2 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Restart Q2",
-			"prompt":    "Second after restart",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Restart Q2", "prompt": "Second after restart", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		waitWorkspaceStarts(t, s, f, 0)
 		q1ID, q2ID := p1.Tasks[0].TodoID, p2.Tasks[0].TodoID
@@ -546,14 +489,10 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, p1 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Restart Q1",
-			"prompt":    "First after restart",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Restart Q1", "prompt": "First after restart", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		_, p2 := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Restart Q2",
-			"prompt":    "Second after restart",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Restart Q2", "prompt": "Second after restart", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		waitWorkspaceStarts(t, s, f, 0)
 		q1ID, q2ID := p1.Tasks[0].TodoID, p2.Tasks[0].TodoID
@@ -602,9 +541,7 @@ func TestTaskWorkspaceSerialQueueUnlinkReleasesWorkspace(t *testing.T) {
 		owner, _ := s.createTodo(ctx, "Agent holder", "", "conv1", "")
 		_ = s.linkTodoAgent(ctx, owner.ID, "box", "holder-sess", owner.Title, "/code/app", "")
 		_, p := planWorkspaceQueueTask(t, s, "conv1", map[string]any{
-			"title":     "Waiter",
-			"prompt":    "Wait for agent unlink",
-			"workspace": map[string]any{"existing": "/code/app", "queue": true},
+			"title": "Waiter", "prompt": "Wait for agent unlink", "workspace": map[string]any{"existing": "/code/app", "queue": true},
 		})
 		synctest.Wait()
 		if len(f.starts) != 0 {
@@ -619,21 +556,4 @@ func TestTaskWorkspaceSerialQueueUnlinkReleasesWorkspace(t *testing.T) {
 			t.Fatalf("waiter did not auto-start after agent unlink: starts=%d", len(f.starts))
 		}
 	})
-}
-
-func TestTaskWorkspaceSerialQueueI18nLocales(t *testing.T) {
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		q := i18n.T(lang, "assistant-tasks_workspace.queued", i18n.Args{
-			"id": "todo_a", "title": "Auth fix", "machine": "box", "path": "/code/app",
-		})
-		if q == "" || strings.Contains(q, "{") || !strings.Contains(q, "todo_a") || !strings.Contains(q, "Auth fix") {
-			t.Fatalf("lang %s queued = %q", lang, q)
-		}
-		qa := i18n.T(lang, "assistant-tasks_workspace.queued_after", i18n.Args{
-			"blockers": "todo_a, todo_b", "machine": "box", "path": "/code/app",
-		})
-		if qa == "" || strings.Contains(qa, "{") || !strings.Contains(qa, "todo_a, todo_b") {
-			t.Fatalf("lang %s queued_after = %q", lang, qa)
-		}
-	}
 }

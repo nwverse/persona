@@ -3,14 +3,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { initI18n, t } from "../i18n";
 import { chooseManager } from "../lib/manager-choice";
 import { onDraftEvent, type DraftEvent } from "../lib/drafts";
 import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { closePanel } from "../lib/panel";
-import { timelinePosition } from "../lib/usage-popover";
+import { remainingText, timelinePosition } from "../lib/usage-popover";
 import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
 import { PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
 import { SidePanel } from "./SidePanel";
@@ -197,6 +197,12 @@ describe("the sidebar's usage strip", () => {
       host.remove();
     }
   });
+  it.each(["compact", "summary"] as const)("fades only the stale quota ring in %s mode", (mode) => {
+    const html = renderToStaticMarkup(<UsageBars variant={mode} accounts={[account("a", 68, 20, { stale: true })]} now={NOW} />);
+    expect(html).not.toMatch(/data-usage-item="quota"[^>]*opacity-60/);
+    expect(html).toMatch(/data-usage-ring[^>]*opacity-60/);
+  });
+
   it("marks a stale account", () => {
     expect(renderToStaticMarkup(<UsageBars accounts={[account("a", 10, 20, { stale: true })]} now={NOW} />)).toContain("数据已过期");
   });
@@ -735,6 +741,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(stripBtn().textContent).toContain("7d");
       expect(stripBtn().textContent).toContain("75%");
       expect(stripBtn().textContent).not.toContain("12%");
+      expect(stripBtn().querySelector('[role="progressbar"] [data-agent-mark="gemini"]')).not.toBeNull();
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("75");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("Antigravity · Gemini Models 7d");
       expect(stripBtn().querySelector('[role="progressbar"]')?.getAttribute("aria-label")).toContain("剩余 75%");
@@ -923,7 +930,7 @@ describe("user-selected pinned usage accounts (#12418)", () => {
 });
 
 describe("provider cards and single unified reset timeline (V2)", () => {
-  it("renders a single unified timeline at the bottom across all provider cards with provider dividers, stripped prefixes, and multi-model merging", () => {
+  it("renders a single unified timeline at the bottom across all provider cards with provider dividers, stripped prefixes, and separate model pools", () => {
     const claude = (id: string, name: string, h7: number, paused = false): UsageAccount => ({
       ...account(id, 10, paused ? 96 : 20, { provider: "claude", name, plan: "Max" }),
       windows: [
@@ -938,8 +945,10 @@ describe("provider cards and single unified reset timeline (V2)", () => {
       plan: "Ultra",
       sampled_at: iso(-12_000),
       windows: [
-        { label: "5h", window_minutes: 300, used_percent: 25, resets_at: iso(4 * H), model: "Claude" },
-        { label: "5h", window_minutes: 300, used_percent: 40, resets_at: iso(2 * H), model: "Gemini Pro" },
+        { label: "5h", window_minutes: 300, used_percent: 25, resets_at: iso(4 * H), model: "Claude and GPT models" },
+        { label: "7d", window_minutes: 10080, used_percent: 25, resets_at: iso(143.6 * H), model: "Claude and GPT models" },
+        { label: "5h", window_minutes: 300, used_percent: 40, resets_at: iso(2 * H), group: "Gemini Models" },
+        { label: "7d", window_minutes: 10080, used_percent: 40, resets_at: iso(167.9 * H), group: "Gemini Models" },
       ],
     };
     const codex = account("c1", 10, 20, { provider: "codex", name: "Codex #alpha", plan: "Plus" });
@@ -961,31 +970,36 @@ describe("provider cards and single unified reset timeline (V2)", () => {
     const timelines = [...host.querySelectorAll("[data-usage-timeline]")];
     expect(timelines).toHaveLength(1);
 
-    // Row order: claude(2 sooner), claude(1 later), agy(ag1), codex(c1)
+    // Two pools share the Antigravity account label and timeline axis.
     const rows = [...timelines[0].querySelectorAll("[data-timeline-row]")];
-    expect(rows.map((r) => r.getAttribute("data-timeline-row"))).toEqual(["2", "1", "ag1", "c1"]);
+    expect(rows.map((r) => r.getAttribute("data-timeline-row"))).toEqual(["2", "1", "ag1", "ag1", "c1"]);
 
-    // Hairline provider dividers ONLY when provider changes (indices 2 and 3, not 0 or 1)
+    // Provider dividers appear between providers and keep the account's two pools together.
     expect(rows[0].querySelector("[data-timeline-provider-divider]")).toBeNull();
     expect(rows[1].querySelector("[data-timeline-provider-divider]")).toBeNull();
     expect(rows[2].querySelector("[data-timeline-provider-divider]")).not.toBeNull();
-    expect(rows[3].querySelector("[data-timeline-provider-divider]")).not.toBeNull();
+    expect(rows[3].querySelector("[data-timeline-provider-divider]")).toBeNull();
+    expect(rows[4].querySelector("[data-timeline-provider-divider]")).not.toBeNull();
 
     // Name column: 6px provider dot + stripped prefix + plan subtitle
     expect(rows[0].querySelector("[data-timeline-account-name]")?.textContent).toBe("#sooner");
     expect(rows[1].querySelector("[data-timeline-account-name]")?.textContent).toBe("#later");
     expect(rows[2].querySelector("[data-timeline-account-name]")?.textContent).toBe("Main");
-    expect(rows[3].querySelector("[data-timeline-account-name]")?.textContent).toBe("#alpha");
-    expect(rows[3].querySelector<HTMLElement>('[data-timeline-provider-dot="codex"]')?.classList.contains("size-1.5")).toBe(true);
-    expect(rows[3].querySelector<HTMLElement>('[data-timeline-provider-dot="codex"]')?.style.background).toBe("var(--hue-green)");
+    expect(rows[3].querySelector("[data-timeline-account-name]")).toBeNull();
+    expect(rows[4].querySelector("[data-timeline-account-name]")?.textContent).toBe("#alpha");
+    expect(rows[4].querySelector<HTMLElement>('[data-timeline-provider-dot="codex"]')?.classList.contains("size-1.5")).toBe(true);
+    expect(rows[4].querySelector<HTMLElement>('[data-timeline-provider-dot="codex"]')?.style.background).toBe("var(--hue-green)");
 
-    // Multi-model Antigravity row: merged into 1 5h lane taking earliest reset (2h) and listing both models in tooltip
-    const agyLanes = [...rows[2].querySelectorAll("[data-timeline-lane]")];
-    expect(agyLanes).toHaveLength(1);
-    expect(agyLanes[0].getAttribute("data-timeline-lane")).toBe("5h");
-    expect(agyLanes[0].querySelector("[data-timeline-remaining]")?.textContent).toBe("2 小时");
-    expect(rows[2].getAttribute("title")).toContain("Gemini Pro");
-    expect(rows[2].getAttribute("title")).toContain("Claude");
+    for (const [row, pool, fullName, countdowns] of [
+      [rows[2], "Gemini", "Gemini Models", ["2 小时", "7 天"]],
+      [rows[3], "Claude & GPT", "Claude and GPT models", ["4 小时", "6 天"]],
+    ] as const) {
+      expect(row.querySelector("[data-timeline-pool]")?.textContent).toBe(pool);
+      expect(row.getAttribute("aria-label")).toContain(fullName);
+      expect([...row.querySelectorAll("[data-timeline-lane]")].map((lane) => lane.getAttribute("data-timeline-lane"))).toEqual(["5h", "7d"]);
+      expect([...row.querySelectorAll("[data-timeline-remaining]")].map((el) => el.textContent)).toEqual(countdowns);
+    }
+    expect(rows[4].querySelector("[data-timeline-pool]")).toBeNull();
 
     // Paused end dot is per lane: account "2" has its 7d at the protection line, its 5h is healthy (teal)
     const lanes0 = [...rows[0].querySelectorAll<HTMLElement>("[data-timeline-lane]")];
@@ -1002,9 +1016,9 @@ describe("provider cards and single unified reset timeline (V2)", () => {
   });
 
   it.each([
-    ["zh-Hans", "剩余额度（按 7d 重置时间由近到远）", ["现在", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4 小时", "4 天 16 小时", "6 天 24 小时"], ["5h 窗口恢复", "7d 窗口恢复", "30d 窗口恢复", "现在", "保护线"], "达到此阈值时将自动暂停调度"],
-    ["en", "Remaining (by 7d reset, soonest first)", ["Now", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4h", "4d 16h", "6d 24h"], ["5h window resets", "7d window resets", "30d window resets", "Now", "Protection line"], "Scheduling pauses automatically at this limit"],
-    ["ja", "残り（7d リセットが早い順）", ["今", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4時間", "4日16時間", "6日24時間"], ["5h 枠リセット", "7d 枠リセット", "30d 枠リセット", "今", "保護ライン"], "この上限に達すると自動で一時停止します"],
+    ["zh-Hans", "剩余额度（按 7d 重置时间由近到远）", ["现在", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4 小时", "4 天 16 小时", "7 天"], ["5h 窗口恢复", "7d 窗口恢复", "30d 窗口恢复", "现在", "保护线"], "达到此阈值时将自动暂停调度"],
+    ["en", "Remaining (by 7d reset, soonest first)", ["Now", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4h", "4d 16h", "7d"], ["5h window resets", "7d window resets", "30d window resets", "Now", "Protection line"], "Scheduling pauses automatically at this limit"],
+    ["ja", "残り（7d リセットが早い順）", ["今", "6h", "12h", "1d", "3d", "5d", "7d"], ["4.4時間", "4日16時間", "7日"], ["5h 枠リセット", "7d 枠リセット", "30d 枠リセット", "今", "保護ライン"], "この上限に達すると自動で一時停止します"],
   ])("renders card header dot, remaining sort subtitle, short-unit ticks and dynamic legend in %s", async (lang, subtitle, ticks, countdowns, legendLabels, protectTitle) => {
     await initI18n(lang);
     try {
@@ -1131,6 +1145,21 @@ describe("provider cards and single unified reset timeline (V2)", () => {
     host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={[dayOnly]} now={NOW} defaultTimelineOpen />);
     const items = [...host.querySelectorAll<HTMLElement>("[data-legend-item]")].map((el) => el.textContent);
     expect(items).toEqual(["1d 窗口恢复", "现在", "保护线"]);
+  });
+
+  it.each([
+    ["en", ["59m", "23.9h", "1d", "1d", "1d 7h", "6d", "7d"]],
+    ["zh-Hans", ["59 分钟", "23.9 小时", "1 天", "1 天", "1 天 7 小时", "6 天", "7 天"]],
+    ["ja", ["59分", "23.9時間", "1日", "1日", "1日7時間", "6日", "7日"]],
+  ])("rounds card and timeline countdowns consistently in %s", async (lang, countdowns) => {
+    await initI18n(lang);
+    try {
+      const durations = [59 * 60_000, ...[23.9, 23.96, 24, 30.6, 143.6, 167.9].map((h) => h * H)];
+      expect(durations.map((ms) => remainingText(ms))).toEqual(countdowns);
+      expect(durations.map((ms) => compactResetText(iso(ms), NOW))).toEqual(["59m", "23.9h", "1d", "1d", "1d 7h", "6d", "7d"]);
+    } finally {
+      await initI18n("zh-Hans");
+    }
   });
 
   it("adapts reset copy for narrow (<300px) container cards while letting the meter shrink before short countdowns", () => {
@@ -1775,7 +1804,7 @@ describe("grouped windows, extension metadata, compact views, and collapsible ti
       const timeline = host.querySelector("[data-usage-timeline]")!;
       expect(timeline).not.toBeNull();
       expect(timeline.querySelector(".usage-timeline-grid")).not.toBeNull();
-      expect(timeline.querySelectorAll("[data-timeline-row]")).toHaveLength(3);
+      expect(timeline.querySelectorAll("[data-timeline-row]")).toHaveLength(5);
       // Normalized plan in timeline row subtitle
       expect(timeline.textContent).toContain("Max");
       expect(timeline.textContent).not.toContain(">max<");
@@ -2840,27 +2869,32 @@ describe("UsagePanel in the right-hand SidePanel (#19348)", () => {
   });
 });
 
-it("offers immediate AGY quota checks in subscription settings even without readings", () => {
+it("merges AGY quota checks into the single header refresh button even without readings", () => {
   const withAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "agy", title: "Antigravity CLI", agent: "agy" }]} now={NOW} onClose={() => {}} />);
-  expect(withAGY).toContain("data-quota-recheck");
+  expect(withAGY).toContain("data-usage-refresh");
+  expect(withAGY).not.toContain("data-quota-recheck");
   const withoutAGY = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[]} now={NOW} onClose={() => {}} />);
+  expect(withoutAGY).not.toContain("data-usage-refresh");
   expect(withoutAGY).not.toContain("data-quota-recheck");
 });
 
 
-it.each(["antigravity", "agy"])("keeps immediate quota checking visible for a connected %s account", (provider) => {
+it.each(["antigravity", "agy"])("shows a single refresh button without QuotaRecheckButton for a connected %s account", (provider) => {
   const connected: UsageAccount = { id: "native-quota", provider, name: "Native subscription", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW).toISOString() };
-  const markup = renderToStaticMarkup(<UsagePanel accounts={[connected]} unconnected={[]} now={NOW} onClose={() => {}} />);
-  expect(markup).toContain("data-quota-recheck");
+  const markup = renderToStaticMarkup(<UsagePanel accounts={[connected]} unconnected={[]} now={NOW} refreshable onClose={() => {}} />);
+  expect(markup).toContain("data-usage-refresh");
+  expect(markup).not.toContain("data-quota-recheck");
+  expect(markup.match(/data-usage-refresh/g)).toHaveLength(1);
 });
 
-it.each(["antigravity", "agy"])("offers quota checking for the unconnected %s runtime alias", (agent) => {
+it.each(["antigravity", "agy"])("offers unified refresh for the unconnected %s runtime alias", (agent) => {
   const markup = renderToStaticMarkup(<UsagePanel accounts={[]} unconnected={[{ id: "native-launcher", title: "Native subscription", agent }]} now={NOW} onClose={() => {}} />);
-  expect(markup).toContain("data-quota-recheck");
+  expect(markup).toContain("data-usage-refresh");
+  expect(markup).not.toContain("data-quota-recheck");
 });
 
 
-it.each([false, true])("rechecks only AGY, re-reads its windows, and reports readback failure=%s", async (failReadback) => {
+it.each([false, true])("triggers AGY quota check from the unified refresh button, re-reads windows, and reports readback failure=%s in the top-left status bar", async (failReadback) => {
   openFirstScreenGateForRoute({ name: "settings" });
   let checked = false;
   const calls: { path: string; method: string }[] = [];
@@ -2877,14 +2911,69 @@ it.each([false, true])("rechecks only AGY, re-reads its windows, and reports rea
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
-    await act(async () => root.render(<UsagePanel unconnected={[]} now={NOW} onClose={() => {}} />));
+    await act(async () => root.render(<UsagePanel unconnected={[]} now={NOW} refreshable={false} onClose={() => {}} />));
+    expect(host.querySelectorAll("[data-usage-refresh]")).toHaveLength(1);
+    expect(host.querySelector("[data-quota-recheck]")).toBeNull();
     expect(host.textContent).toContain("80%");
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-refresh] button")!.click());
     expect(calls.filter((c) => c.path.startsWith("/launchers/health/quota/check"))).toHaveLength(1);
     expect(calls.some((c) => c.path === "/usage/windows/refresh")).toBe(false);
-    expect(host.textContent).toContain(t(failReadback ? "ui-modelpanel.quota_check_failed" : "ui-modelpanel.quota_check_done"));
+    expect(host.querySelector("[data-usage-refresh-status]")?.textContent).toBe(t(failReadback ? "usage.refresh_error" : "usage.refresh_success"));
     expect(host.textContent).toContain(failReadback ? "80%" : "35%");
   } finally { await act(async () => root.unmount()); fetcher.mockRestore(); }
+});
+
+it("refreshes general windows and AGY quota together, respects 30s AGY cooldown, and degrades gracefully when AGY check fails", async () => {
+  openFirstScreenGateForRoute({ name: "settings" });
+  const calls: { path: string; method: string }[] = [];
+  let agyFails = false;
+  const claudeAcct: UsageAccount = { id: "claude-a", provider: "claude", name: "Claude", windows: [{ label: "5h", window_minutes: 300, used_percent: 10 }], sampled_at: new Date(NOW - 30 * 60_000).toISOString() };
+  const agyAcct: UsageAccount = { id: "agy-a", provider: "antigravity", name: "Antigravity", windows: [{ label: "5h", window_minutes: 300, used_percent: 20 }], sampled_at: new Date(NOW - 30 * 60_000).toISOString() };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const path = String(url).split("/api/v1")[1] ?? String(url);
+    calls.push({ path, method: init?.method ?? "GET" });
+    if (path.startsWith("/launchers/health/quota/check")) {
+      return agyFails ? Response.json({ error: "agy unreachable" }, { status: 503 }) : Response.json({ records: [] });
+    }
+    if (path === "/usage/windows/refresh") {
+      return Response.json({ accounts: [claudeAcct, agyAcct], can_refresh: true });
+    }
+    if (path === "/usage/windows") {
+      return Response.json({ accounts: [claudeAcct, agyAcct], can_refresh: true });
+    }
+    return Response.json({ accounts: [] });
+  });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<UsagePanel accounts={[claudeAcct, agyAcct]} unconnected={[]} now={NOW} refreshable onClose={() => {}} />));
+    calls.length = 0; // ignore initial mount poll
+    const btn = () => host.querySelector<HTMLButtonElement>("[data-usage-refresh] button")!;
+
+    // First click: AGY fails, general refresh succeeds -> overall refresh succeeds without blocking non-AGY accounts.
+    agyFails = true;
+    await act(async () => btn().click());
+    expect(calls.filter((c) => c.path === "/usage/windows/refresh")).toHaveLength(1);
+    expect(calls.filter((c) => c.path.startsWith("/launchers/health/quota/check"))).toHaveLength(1);
+    expect(host.querySelector("[data-usage-refresh-status]")?.textContent).toBe(t("usage.refresh_success"));
+
+    // Second click after failure: AGY retries and succeeds -> triggers readback and enters 30s cooldown.
+    agyFails = false;
+    await act(async () => btn().click());
+    expect(calls.filter((c) => c.path === "/usage/windows/refresh")).toHaveLength(2);
+    expect(calls.filter((c) => c.path.startsWith("/launchers/health/quota/check"))).toHaveLength(2);
+    expect(calls.filter((c) => c.path === "/usage/windows")).toHaveLength(1);
+    expect(host.querySelector("[data-usage-refresh-status]")?.textContent).toBe(t("usage.refresh_success"));
+
+    // Third click within 30s cooldown: refreshes general windows without re-calling AGY quota check.
+    await act(async () => btn().click());
+    expect(calls.filter((c) => c.path === "/usage/windows/refresh")).toHaveLength(3);
+    expect(calls.filter((c) => c.path.startsWith("/launchers/health/quota/check"))).toHaveLength(2);
+    expect(host.querySelector("[data-usage-refresh-status]")?.textContent).toBe(t("usage.refresh_success"));
+  } finally {
+    await act(async () => root.unmount());
+    fetcher.mockRestore();
+  }
 });
 
 describe("Remaining / Used display toggle and Claude tier display (#26051)", () => {
@@ -3047,5 +3136,38 @@ describe("Remaining / Used display toggle and Claude tier display (#26051)", () 
       host.remove();
       await initI18n("zh-Hans");
     }
+  });
+});
+
+
+describe("subscription account hierarchy", () => {
+  beforeEach(() => {
+    localStorage.removeItem(USAGE_VIEW_MODE_KEY);
+    resetUsageViewMode();
+  });
+  it("keeps product titles above readable account labels without duplicate plan pills", () => {
+    const accounts = [
+      account("google", 25, 30, { provider: "agy", name: "Google AI Ultra", plan: "Google AI Ultra", account_label: "google@example.com" }),
+      account("claude", 25, 30, { provider: "claude", name: "Claude Max", plan: "max", account_label: "claude@example.com" }),
+      account("codex", 25, 30, { name: "Codex Prolite", plan: "prolite", account_label: "codex@example.com" }),
+    ];
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={accounts} now={NOW} />);
+    expect(host.querySelectorAll("[data-usage-account-label]")).toHaveLength(3);
+    expect(host.querySelectorAll("[data-usage-plan]")).toHaveLength(0);
+    for (const a of accounts) {
+      const section = host.querySelector('section[aria-label="' + a.name + '"]')!;
+      const label = section.querySelector("[data-usage-account-label]")!;
+      expect(label.textContent).toBe(a.account_label);
+      expect(section.textContent!.indexOf(a.name)).toBeLessThan(section.textContent!.indexOf(a.account_label!));
+    }
+  });
+
+  it("keeps older accounts readable and escapes labels", () => {
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<UsagePopover accounts={[account("old", 25, 30, { name: "Codex Pro" }), account("new", 25, 30, { name: "Codex Pro", account_label: "<script>label</script>" })]} now={NOW} />);
+    expect(host.querySelectorAll("[data-usage-account-label]")).toHaveLength(1);
+    expect(host.querySelector("[data-usage-account-label]")?.textContent).toBe("<script>label</script>");
+    expect(host.querySelector("script")).toBeNull();
   });
 });

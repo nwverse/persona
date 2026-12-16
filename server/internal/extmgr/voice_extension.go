@@ -38,10 +38,25 @@ const voiceExtensionID = "voice"
 // voiceSecretKey is the secret holding the settings' upstream's key, sent to it as Authorization: Bearer.
 const voiceSecretKey = "key"
 
+// voiceSTTSecretKey is the optional secret holding the pipeline STT endpoint's key, sent only to stt_url as Authorization: Bearer.
+const voiceSTTSecretKey = "stt_key"
+
 // voiceTTSSecretKey is the optional secret holding the streaming TTS endpoint's key, sent only to tts_url as Authorization: Bearer.
-// Neither key goes with its address: changing or clearing url or tts_url keeps it until the owner clears it (#28946);
+// Neither key goes with its address: changing or clearing url, stt_url or tts_url keeps it until the owner clears it (#28946);
 // with no address the key is unused.
 const voiceTTSSecretKey = "tts_key"
+
+// The avatar stage's secrets (#29340, docs/assistant/voice.md "Avatar"): the avatar service's optional key, sent only
+// to avatar_url, and the LiveKit server's API key and secret, which only sign tokens on the hub's machine and are never
+// sent anywhere.
+const (
+	voiceAvatarSecretKey       = "avatar_key"
+	voiceAvatarRoomKeySecret   = "avatar_room_api_key"
+	voiceAvatarRoomSecretValue = "avatar_room_api_secret"
+)
+
+// voiceAvatarSecrets are the avatar's secrets, in the order the settings page lists them.
+var voiceAvatarSecrets = []string{voiceAvatarSecretKey, voiceAvatarRoomKeySecret, voiceAvatarRoomSecretValue}
 
 // voiceBasePropertiesSchema are the settings form's upstream and archive fields (kept in order before the TTS
 // fields) as the canonical English schema; voiceTranslations supplies zh-Hans/ja text. One upstream (models
@@ -51,9 +66,9 @@ const voiceTTSSecretKey = "tts_key"
 func voiceBasePropertiesSchema() string {
 	ct := func(key string) string { return i18n.T(i18n.En, "hub-voice_extension.cfg_"+key) }
 	q := jsonString
-	return `"url": {"type": "string", "title": ` + q(ct("url_title")) + `, "description": ` + q(ct("url_description")) + `, "pattern": "^wss?://[^/?#\\s]+"},` +
+	return `"url": {"type": "string", "title": ` + q(ct("url_title")) + `, "description": ` + q(ct("url_description")) + `, "pattern": "^(?:wss?|https?)://[^/?#\\s]+"},` +
 		`"name": {"type": "string", "title": ` + q(ct("name_title")) + `, "description": ` + q(ct("name_description")) + `, "default": "GPT-Live"},` +
-		`"dialect": {"type": "string", "title": ` + q(ct("dialect_title")) + `, "oneOf": [{"const": "live", "title": ` + q(ct("dialect_choice_live")) + `}, {"const": "codex", "title": ` + q(ct("dialect_choice_codex")) + `}, {"const": "realtime", "title": ` + q(ct("dialect_choice_realtime")) + `}], "default": "live"},` +
+		`"dialect": {"type": "string", "title": ` + q(ct("dialect_title")) + `, "oneOf": [{"const": "live", "title": ` + q(ct("dialect_choice_live")) + `}, {"const": "codex", "title": ` + q(ct("dialect_choice_codex")) + `}, {"const": "realtime", "title": ` + q(ct("dialect_choice_realtime")) + `}, {"const": "pipeline", "title": ` + q(ct("dialect_choice_pipeline")) + `}], "default": "live"},` +
 		`"models": {"type": "array", "title": ` + q(ct("models_title")) + `, "description": ` + q(ct("models_description")) + `, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}, "uniqueItems": true},` +
 		`"default_model": {"type": "string", "title": ` + q(ct("default_model_title")) + `, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},` +
 		`"input_rate": {"type": "integer", "title": ` + q(ct("input_rate_title")) + `, "description": ` + q(ct("input_rate_description")) + `, "enum": [16000, 24000]},` +
@@ -63,11 +78,24 @@ func voiceBasePropertiesSchema() string {
 		`"archive_dir": {"type": "string", "title": ` + q(ct("archive_dir_title")) + `, "description": ` + q(ct("archive_dir_description")) + `, "pattern": "^(~/|/)"}`
 }
 
-// voiceConfigSchema builds the built-in voice extension's settings form schema, appending the localized TTS endpoint
-// properties in fixed order (#17843).
+// voiceConfigSchema builds the built-in voice extension's settings form schema, appending the localized STT and TTS
+// endpoint properties in fixed order (#17843, #32085).
 func voiceConfigSchema() json.RawMessage {
 	t := func(key string) string { return i18n.T(i18n.En, "hub-voice_extension.manifest_"+key) }
 	type field = map[string]any
+	sttURL, _ := json.Marshal(field{
+		"type":        "string",
+		"title":       t("stt_url_title"),
+		"description": t("stt_url_description"),
+		"pattern":     `^https?://[^/?#@\s]+(/[^?#\s]*)?$`,
+	})
+	sttModel, _ := json.Marshal(field{
+		"type":        "string",
+		"title":       t("stt_model_title"),
+		"description": t("stt_model_description"),
+		"maxLength":   128,
+		"pattern":     `^\S+$`,
+	})
 	ttsURL, _ := json.Marshal(field{
 		"type":        "string",
 		"title":       t("tts_url_title"),
@@ -94,11 +122,48 @@ func voiceConfigSchema() json.RawMessage {
 		"minimum":     8000,
 		"maximum":     48000,
 	})
+	ttsSendLanguage, _ := json.Marshal(field{
+		"type":        "boolean",
+		"title":       t("tts_send_language_title"),
+		"description": t("tts_send_language_description"),
+		"default":     true,
+	})
 	return json.RawMessage(`{"type":"object","properties":{` + voiceBasePropertiesSchema() +
+		`,"stt_url":` + string(sttURL) +
+		`,"stt_model":` + string(sttModel) +
 		`,"tts_url":` + string(ttsURL) +
 		`,"tts_model":` + string(ttsModel) +
 		`,"tts_default_voice":` + string(ttsDefaultVoice) +
-		`,"tts_sample_rate":` + string(ttsSampleRate) + `}}`)
+		`,"tts_sample_rate":` + string(ttsSampleRate) +
+		`,"tts_send_language":` + string(ttsSendLanguage) +
+		voiceAvatarPropertiesSchema() + `}}`)
+}
+
+// voiceAvatarPropertiesSchema are the avatar stage's form fields (#29340), after the TTS fields, as the canonical
+// English schema (voiceTranslations has zh-Hans and ja). Each is optional: without avatar_url a call has no avatar.
+func voiceAvatarPropertiesSchema() string {
+	t := func(key string) string { return i18n.T(i18n.En, "hub-voice_extension.manifest_avatar_"+key) }
+	type field = map[string]any
+	out := ""
+	for _, f := range []struct {
+		name string
+		spec field
+	}{
+		{"avatar_url", field{"type": "string", "title": t("url_title"), "description": t("url_description"),
+			"pattern": `^https?://[^/?#@\s]+(/[^?#\s]*)?$`}},
+		{"avatar_dialect", field{"type": "string", "title": t("dialect_title"), "description": t("dialect_description"),
+			"oneOf": []field{{"const": "generic", "title": t("dialect_choice_generic")}}, "default": "generic"}},
+		{"avatar_id", field{"type": "string", "title": t("id_title"), "description": t("id_description"),
+			"pattern": `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`}},
+		{"avatar_room_url", field{"type": "string", "title": t("room_url_title"), "description": t("room_url_description"),
+			"pattern": `^wss?://[^/?#@\s]+(/[^?#\s]*)?$`}},
+		{"avatar_video", field{"type": "string", "title": t("video_title"), "description": t("video_description"),
+			"pattern": `^[0-9]{3,4}(x[0-9]{3,4})?@[0-9]{1,2}$`}},
+	} {
+		b, _ := json.Marshal(f.spec)
+		out += `,"` + f.name + `":` + string(b)
+	}
+	return out
 }
 
 // voiceTranslations translates the manifest's name and description and the localized manifest fields (TTS settings
@@ -116,7 +181,7 @@ func voiceTranslations() extension.Translations {
 			Configuration: map[string]*extension.FieldText{
 				"url":               {Title: ct("url_title"), Description: ct("url_description")},
 				"name":              {Title: ct("name_title"), Description: ct("name_description")},
-				"dialect":           {Title: ct("dialect_title"), Choices: map[string]string{"live": ct("dialect_choice_live"), "codex": ct("dialect_choice_codex"), "realtime": ct("dialect_choice_realtime")}},
+				"dialect":           {Title: ct("dialect_title"), Choices: map[string]string{"live": ct("dialect_choice_live"), "codex": ct("dialect_choice_codex"), "realtime": ct("dialect_choice_realtime"), "pipeline": ct("dialect_choice_pipeline")}},
 				"models":            {Title: ct("models_title"), Description: ct("models_description")},
 				"default_model":     {Title: ct("default_model_title")},
 				"input_rate":        {Title: ct("input_rate_title"), Description: ct("input_rate_description")},
@@ -124,14 +189,26 @@ func voiceTranslations() extension.Translations {
 				"notes":             {Title: ct("notes_title")},
 				"archive_machine":   {Title: ct("archive_machine_title"), Description: ct("archive_machine_description")},
 				"archive_dir":       {Title: ct("archive_dir_title"), Description: ct("archive_dir_description")},
+				"stt_url":           {Title: t("stt_url_title"), Description: t("stt_url_description")},
+				"stt_model":         {Title: t("stt_model_title"), Description: t("stt_model_description")},
 				"tts_url":           {Title: t("tts_url_title"), Description: t("tts_url_description")},
 				"tts_model":         {Title: t("tts_model_title"), Description: t("tts_model_description")},
 				"tts_default_voice": {Title: t("tts_default_voice_title"), Description: t("tts_default_voice_description")},
 				"tts_sample_rate":   {Title: t("tts_sample_rate_title"), Description: t("tts_sample_rate_description")},
+				"tts_send_language": {Title: t("tts_send_language_title"), Description: t("tts_send_language_description")},
+				"avatar_url":        {Title: t("avatar_url_title"), Description: t("avatar_url_description")},
+				"avatar_dialect":    {Title: t("avatar_dialect_title"), Description: t("avatar_dialect_description"), Choices: map[string]string{"generic": t("avatar_dialect_choice_generic")}},
+				"avatar_id":         {Title: t("avatar_id_title"), Description: t("avatar_id_description")},
+				"avatar_room_url":   {Title: t("avatar_room_url_title"), Description: t("avatar_room_url_description")},
+				"avatar_video":      {Title: t("avatar_video_title"), Description: t("avatar_video_description")},
 			},
 			Secrets: map[string]*extension.SecretText{
-				voiceSecretKey:    {Title: "API Key", Description: ct("key_description")},
-				voiceTTSSecretKey: {Title: t("tts_key_title"), Description: t("tts_key_description")},
+				voiceSecretKey:             {Title: "API Key", Description: ct("key_description")},
+				voiceSTTSecretKey:          {Title: t("stt_key_title"), Description: t("stt_key_description")},
+				voiceTTSSecretKey:          {Title: t("tts_key_title"), Description: t("tts_key_description")},
+				voiceAvatarSecretKey:       {Title: t("avatar_key_title"), Description: t("avatar_key_description")},
+				voiceAvatarRoomKeySecret:   {Title: t("avatar_room_api_key_title"), Description: t("avatar_room_api_key_description")},
+				voiceAvatarRoomSecretValue: {Title: t("avatar_room_api_secret_title"), Description: t("avatar_room_api_secret_description")},
 			},
 		}
 	}
@@ -163,10 +240,20 @@ func voiceManifest(h *Manager, voice builtinext.Voice, id, name string) *extensi
 		ActivationEvents: []string{extension.OnStartup}, Permissions: extension.Permissions{HubAPI: true},
 		Contributes:   map[string]json.RawMessage{"voice": items, transcriptionPoint: transcription},
 		Configuration: voiceConfigSchema(),
-		Secrets: []extension.SecretSpec{
+		Secrets: append([]extension.SecretSpec{
 			{Name: voiceSecretKey, Title: "API Key", Description: i18n.T(i18n.En, "hub-voice_extension.cfg_key_description")},
+			{Name: voiceSTTSecretKey, Title: t("stt_key_title"), Description: t("stt_key_description")},
 			{Name: voiceTTSSecretKey, Title: t("tts_key_title"), Description: t("tts_key_description")},
-		}}
+		}, voiceAvatarSecretSpecs(t)...)}
+}
+
+// voiceAvatarSecretSpecs are the avatar's secrets as the manifest declares them (t: the English text of a key).
+func voiceAvatarSecretSpecs(t func(string) string) []extension.SecretSpec {
+	out := make([]extension.SecretSpec, 0, len(voiceAvatarSecrets))
+	for _, name := range voiceAvatarSecrets {
+		out = append(out, extension.SecretSpec{Name: name, Title: t(name + "_title"), Description: t(name + "_description")})
+	}
+	return out
 }
 
 // takesOverVoice says whether a hub.json entry runs `personad voice`: its first such entry becomes the built-in
@@ -349,20 +436,23 @@ func (ps *extensions) voiceVolcSpec(ctx context.Context, withKey bool) json.RawM
 	if ps == nil || ps.reg == nil || !ok || voice.VolcProvider == nil {
 		return nil
 	}
-	p := ps.reg.Get(volcID(ps.modules()))
-	name := volcSecretKey(ps.modules())
-	if !isVolc(ps.modules(), p) || !p.Record.Enabled || !ps.reg.SecretsSet(ctx, p)[name] || volcOldConsole(ps.reg.Config(p)) {
+	provider, epoch := ps.reg.SnapshotExactWithSettingsEpoch(volcSpeechID)
+	if !trustedVolcSpeech(provider) || !provider.SpeechAllowed() || volcOldConsole(ps.reg.Config(provider)) {
+		return nil
+	}
+	name := provider.SpeechProvider().Credential
+	if !ps.reg.SecretsSet(ctx, provider)[name] {
 		return nil
 	}
 	key := "set"
 	if withKey {
-		secrets, err := ps.programSecrets(ctx, p.Record.ID)
-		if err != nil {
+		secrets, err := ps.programSecrets(ctx, provider.Record.ID)
+		if err != nil || ps.reg.SettingsMoved(provider.Record.ID, epoch) {
 			return nil
 		}
 		key = secrets[name]
 	}
-	b, _ := voice.VolcProvider(p.Full.Name, key)
+	b, _ := voice.VolcProvider(provider.Full.Name, key)
 	return b
 }
 
@@ -427,18 +517,30 @@ func (ps *extensions) voiceHubJSON() json.RawMessage {
 // it has an upstream. Only whether the key is set is read: its value stays sealed.
 func (ps *extensions) voiceState(ctx context.Context, p *extension.Extension) (setup string, warnings []string) {
 	secretsSet := ps.reg.SecretsSet(ctx, p)
-	key, ttsKey := "", ""
+	key, sttKey, ttsKey := "", "", ""
 	if secretsSet[voiceSecretKey] {
 		key = "set"
 	}
+	if secretsSet[voiceSTTSecretKey] {
+		sttKey = "set"
+	}
 	if secretsSet[voiceTTSSecretKey] {
 		ttsKey = "set"
+	}
+	avatar := map[string]string{}
+	for _, name := range voiceAvatarSecrets {
+		if secretsSet[name] {
+			avatar[name] = "set"
+		}
 	}
 	voice, ok := builtinext.VoiceExtension(ps.modules())
 	if !ok {
 		return "", nil
 	}
-	setup, warnings, err := voice.State(builtinext.VoiceSources{Form: ps.reg.Config(p), Key: key, TTSKey: ttsKey, HubJSON: ps.voiceHubJSON(), Gateway: ps.voiceGatewayState(ctx), Volc: ps.voiceVolcSpec(ctx, false)})
+	setup, warnings, err := voice.State(builtinext.VoiceSources{Form: ps.reg.Config(p), Key: key, STTKey: sttKey, TTSKey: ttsKey,
+		AvatarKey: avatar[voiceAvatarSecretKey], AvatarRoomAPIKey: avatar[voiceAvatarRoomKeySecret],
+		AvatarRoomAPISecret: avatar[voiceAvatarRoomSecretValue],
+		HubJSON:             ps.voiceHubJSON(), Gateway: ps.voiceGatewayState(ctx), Volc: ps.voiceVolcSpec(ctx, false)})
 	if err != nil {
 		return "", nil // the extension does not start and says why itself
 	}

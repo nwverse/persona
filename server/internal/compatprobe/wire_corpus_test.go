@@ -13,7 +13,8 @@ package main
 //	(cd /tmp/persona-<tag>/server && PERSONA_WIRE_CORPUS_OUT=$out go test -count=1 -run '^TestRecordWireCorpus$' ./internal/compatprobe)
 //	rm -rf /tmp/persona-<tag>
 //
-// then remove the corpus of the release before it.
+// For a release with app captures, also set PERSONA_WIRE_APP_IN to the scrubbed JSON object from the
+// release's Web client_hello, Hub WS hello, PUT read-settings and POST hub/update (409 with no candidate).
 
 import (
 	"encoding/json"
@@ -98,10 +99,9 @@ func wireFill(v reflect.Value, path string, depth int) {
 		v.SetString(path)
 	case reflect.Bool:
 		v.SetBool(true)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		v.SetInt(int64(len(path)))
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		v.SetUint(uint64(len(path)))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		wireNumber(v, len(path))
 	case reflect.Float32, reflect.Float64:
 		v.SetFloat(float64(len(path)) + 0.5)
 	case reflect.Pointer:
@@ -142,6 +142,21 @@ func wireFill(v reflect.Value, path string, depth int) {
 	}
 }
 
+// wireNumber sets the number v to n. A closed set over a number (wire.SectionFoldFlag) writes only its own values, so
+// where its MarshalJSON refuses n, v is the largest value below n it writes; a plain number takes n as it is.
+func wireNumber(v reflect.Value, n int) {
+	for ; ; n-- {
+		if v.CanInt() {
+			v.SetInt(int64(n))
+		} else {
+			v.SetUint(uint64(n))
+		}
+		if _, err := json.Marshal(v.Addr().Interface()); err == nil || n == 0 {
+			return
+		}
+	}
+}
+
 // wireMessage is value's type filled by wireFill, as this build writes it.
 func wireMessage(value any) ([]byte, error) {
 	v := reflect.New(reflect.TypeOf(value))
@@ -169,6 +184,22 @@ func recordWireCorpus() ([]byte, error) {
 		return nil, err
 	}
 	entries[wireHandshakeName] = handshake
+	if path := os.Getenv("PERSONA_WIRE_APP_IN"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var frames map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &frames); err != nil {
+			return nil, err
+		}
+		for _, name := range []string{"app.client_hello", "app.hello", "app.read_settings", "app.update_conflict"} {
+			if len(frames[name]) == 0 {
+				return nil, fmt.Errorf("missing capture: %s", name)
+			}
+			entries[name] = frames[name]
+		}
+	}
 	names := make([]string, 0, len(entries))
 	for name := range entries {
 		names = append(names, name)

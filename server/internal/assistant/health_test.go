@@ -64,9 +64,11 @@ func TestHealthSpaceIsolation(t *testing.T) {
 		t.Fatal("main sent to a health conversation")
 	}
 	// From the health space: default lists own space only; explicit scope=all reaches main, and cross-space sends confirm.
-	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{}`)
-	if strings.Contains(out, "main-0000") || strings.Contains(out, "work-0000") || !strings.Contains(out, "steps-000-0000") {
-		t.Fatalf("health's conversations_list: %s", out)
+	for _, args := range []string{`{}`, `{"scope":"space","space":"health"}`} {
+		out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", args)
+		if strings.Contains(out, "main-0000") || strings.Contains(out, "work-0000") || !strings.Contains(out, "steps-000-0000") {
+			t.Fatalf("health's conversations_list: %s", out)
+		}
 	}
 	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{"scope":"all"}`)
 	if !strings.Contains(out, "work-0000-0000") || !strings.Contains(out, "space:main") || !strings.Contains(out, "steps-000-0000") {
@@ -124,7 +126,7 @@ func TestGoldenHealthClaudeMD(t *testing.T) {
 	if !s.healthOn() {
 		name += ".without_module"
 	}
-	golden(t, name, s.healthClaudeMD(context.Background(), "server"))
+	golden(t, name, s.healthPrompt(context.Background(), "server").Render())
 }
 
 func TestGoldenHealthClaudeMDLanguage(t *testing.T) {
@@ -137,7 +139,7 @@ func TestGoldenHealthClaudeMDLanguage(t *testing.T) {
 			if !s.healthOn() {
 				name += ".without_module"
 			}
-			golden(t, name, s.healthClaudeMD(context.Background(), "server"))
+			golden(t, name, s.healthPrompt(context.Background(), "server").Render())
 		})
 	}
 }
@@ -182,16 +184,21 @@ func TestHealthSpaceTasksAndRefusals(t *testing.T) {
 	}
 }
 
-// What leaves the health space leaves with the user knowing (docs/assistant/health.md "Outbound", #3194): notify_user says there is
-// news, not the news; a hand-off to a coding agent is confirmed on the phone each time; the schedule tools see only
-// the space's own tasks. The assistant's own conversations are as before.
+// Health confirms outward handoffs but a verified request can start in its own work directory.
 func TestHealthSpaceOutbound(t *testing.T) {
 	ctx := context.Background()
 	f := healthHub()
-	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/src/app", Agent: "claude",
-		Status: proto.StatusIdle, Title: "app"})
-	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "health-agent", Cwd: "/home/me/.persona/health/work", Agent: "claude",
-		Status: proto.StatusIdle, Title: "health Agent"})
+	home := t.TempDir()
+	f.devices[0].DataDir = home + "/" + compat.StateDir
+	if err := os.MkdirAll(f.devices[0].DataDir+"/health/work", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.devices[0].DataDir, home+"/.persona"); err != nil {
+		t.Fatal(err)
+	}
+	alias := home + "/.persona/health/work"
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "code-0000-0000", Cwd: "/home/me/src/app", Agent: "claude", Status: proto.StatusIdle, Title: "app"})
+	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "health-agent", Cwd: "/home/me/.persona/health/work", Agent: "claude", Status: proto.StatusIdle, Title: "health Agent"})
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
 
@@ -224,6 +231,10 @@ func TestHealthSpaceOutbound(t *testing.T) {
 		t.Fatalf("declined agent_start: %s, starts %v", out, f.starts)
 	}
 
+	attestScheduleOwnerTurn(t, s, f, "server", "sleep-000-0000", "Start an agent in this space")
+	if out, failed := spaceTool(t, s, "sleep-000-0000", "agent_start", fmt.Sprintf(`{"machine":"server","cwd":%q,"prompt":"Read the report"}`, alias)); failed || len(f.starts) != 1 || f.starts[0]["cwd"] != alias {
+		t.Fatalf("expected an in-place start without a second confirmation: %s, starts %v", out, f.starts)
+	}
 	attestScheduleOwner(t, s, "server", "sleep-000-0000")
 	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatal("health routine")
@@ -241,8 +252,10 @@ func TestHealthSpaceOutbound(t *testing.T) {
 			ownID = task.ID
 		}
 	}
-	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{}`); !strings.Contains(out, healthID) || strings.Contains(out, ownID) {
-		t.Fatalf("health's list_followups: %s", out)
+	for _, args := range []string{`{}`, `{"scope":"space","space":"health"}`} {
+		if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", args); !strings.Contains(out, healthID) || strings.Contains(out, ownID) {
+			t.Fatalf("health's list_followups: %s", out)
+		}
 	}
 	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{"scope":"all"}`); !strings.Contains(out, healthID) || !strings.Contains(out, ownID) {
 		t.Fatalf("health's scope=all list_followups: %s", out)
@@ -337,32 +350,23 @@ func testHealthPhoneNotify(t *testing.T) {
 	}
 }
 
-// The health space's CLAUDE.md says which chart goes with which numbers (#3140): line for the last days' steps and
-// sleep, bar for each meal's calories, ring for how the day's calories are split (#3069, not stacked_bar), stat for one number, a table
-// for the details, the conclusion in the text. Each example it gives is a card every app draws.
+// The health space's CLAUDE.md teaches native persona-view charts (#3140, #30024): line for daily trends, bar for each
+// meal's calories, donut for how the day's calories split, progress toward a goal, stat_grid and matrix_grid / cell_strip,
+// a table for the details, the conclusion in the text, no legacy persona-card shape. Its one example is a valid View.
 func TestHealthClaudeMDTeachesCharts(t *testing.T) {
-	md := newTestService(t, healthHub()).healthClaudeMD(context.Background(), "server")
-	examples := regexp.MustCompile("`(\\{\"type\":[^`]*\\})`").FindAllStringSubmatch(md, -1)
-	kinds := map[string]bool{}
-	for _, m := range examples {
-		var c wire.PersonaCard
-		if err := json.Unmarshal([]byte(m[1]), &c); err != nil {
-			t.Fatalf("example %s: %v", m[1], err)
-		}
-		if c.View() == nil {
-			t.Errorf("an example the apps cannot draw: %s", m[1])
-		}
-		kinds[c.Type] = true
+	md := newTestService(t, healthHub()).healthPrompt(context.Background(), "server").Render()
+	examples := regexp.MustCompile("(?s)```persona-view\n(.*?)\n```").FindAllStringSubmatch(md, -1)
+	if len(examples) != 1 {
+		t.Fatalf("want one persona-view example, got %d", len(examples))
 	}
-	for _, k := range []string{"line", "bar", "ring", "stat"} {
-		if !kinds[k] {
-			t.Errorf("no %s example", k)
-		}
+	if _, err := wire.ParseAssistantView(json.RawMessage(examples[0][1])); err != nil {
+		t.Fatalf("an example the apps cannot draw: %v", err)
 	}
-	if kinds["stacked_bar"] {
-		t.Error("a stacked_bar example: one day's split is a ring")
+	if strings.Contains(md, "persona-card") || strings.Contains(md, "`ring`") || strings.Contains(md, "`stacked_bar`") {
+		t.Error("still teaches a legacy persona-card shape")
 	}
-	for _, want := range []string{"近 7 天", "每餐", "全天", "单个", "表格", "正文", "飞书"} {
+	for _, want := range []string{`kind: "line"`, `kind: "bar"`, `kind: "donut"`, "`progress`", "`stat_grid`", "`matrix_grid`",
+		"`cell_strip`", "`pages`", "每餐", "全天", "表格", "正文", "飞书", "不放进 `html`"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("CLAUDE.md does not say %q", want)
 		}

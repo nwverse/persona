@@ -276,12 +276,21 @@ func (w *Writers) ArtifactsRev(rawID string) int64 {
 func (w *Writers) ArtifactTexts(rawID string) []ArtifactText {
 	return w.engine().ArtifactTexts(rawID)
 }
+func (w *Writers) ArtifactsForRoom(rawID string) []recordingwire.RoomArtifact {
+	return w.engine().ArtifactsForRoom(rawID)
+}
+func (w *Writers) ArtifactForwarded(rawID string, n, version int) error {
+	return w.engine().ArtifactForwarded(rawID, n, version)
+}
 func (w *Writers) MeetingMaterial(rawID, question string) (MeetingMaterial, error) {
 	return w.engine().MeetingMaterial(rawID, question)
 }
 func (w *Writers) EarlierMaterial(rawID, query string) ([]EarlierMeeting, error) {
 	return w.engine().EarlierMaterial(rawID, query)
 }
+
+// ReadOnly reports whether the store behind these writers was opened read-only.
+func (w *Writers) ReadOnly() bool { return w.core.ReadOnly() }
 
 // HasMinutes: recording id has minutes that can be read.
 func (w *Writers) HasMinutes(id string) bool { return w.store().HasMinutes(id) }

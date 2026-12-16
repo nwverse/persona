@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -18,8 +19,7 @@ import (
 
 const (
 	maxInvestigationFindings   = 30
-	findingDropQuestionPrefix  = "Drop investigation finding "
-	findingOwnerDecisionPrefix = "owner-finding-drop:"
+	findingOwnerDecisionPrefix = taskapp.FindingOwnerDecisionPrefix
 )
 
 type investigationFinding struct {
@@ -91,7 +91,7 @@ func cleanInvestigationFindings(in []investigationFinding) ([]investigationFindi
 	return out, nil
 }
 
-func findingDropID(question string) (string, bool) { return taskapp.FindingDropID(question) }
+func findingDropID(question string) (string, bool) { return taskapp.FindingDropNames(question) }
 
 func (d findingDisposition) followUpIDs() []string {
 	if len(d.FollowUps) > 0 {
@@ -125,6 +125,10 @@ func (r *investigationFindings) current(t Todo, v *Supervision) bool {
 func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worker SessionRef, in []investigationFinding, now time.Time) (uint64, error) {
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
+	readonly, readErr := s.readonlyStage(ctx, t.ID)
+	if readErr != nil {
+		return 0, readErr
+	}
 	var version uint64
 	var blocked error
 	_, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, now, func(cur Todo) bool {
@@ -134,6 +138,9 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 		}
 		return true
 	}, func(v *Supervision) bool {
+		if v.Investigation == nil && readonly {
+			v.Investigation = &investigationFindings{}
+		}
 		if v.Investigation == nil {
 			if len(in) == 0 {
 				return false
@@ -171,6 +178,11 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 		}
 		version++
 		r.Version, r.Round, r.ReportedAt, r.Worker, r.Stale = version, v.Round, now.UTC(), worker, false
+		// A later empty array cannot erase or confirm an earlier finding.
+		if len(r.Items) == 0 {
+			r.Confirmed = version
+			r.Items = []recordedFinding{}
+		}
 		v.Investigation = r
 		return true
 	})
@@ -575,10 +587,7 @@ func (s *Service) investigationDropRecorded(ctx context.Context, id string, f re
 		return false
 	}
 	return slices.ContainsFunc(decisions, func(d db.TodoDecisionRow) bool {
-		return d.ID == f.Disposition.Drop && d.Source == db.DecisionManual &&
-			d.SourceMessage == findingOwnerDecisionPrefix+d.ID && d.SourceMachine == "" && d.SourceSession == "" &&
-			d.Question == findingDropQuestionPrefix+f.ID+"?" && d.Choice == "Drop" &&
-			strings.TrimSpace(d.Reason) != "" && !d.CreatedAt.Before(f.ReportedAt.Truncate(time.Microsecond))
+		return taskapp.OwnerFindingDrop(d, f.Disposition.Drop, f.ID, f.ReportedAt)
 	})
 }
 
@@ -677,7 +686,7 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 			missing = append(missing, f.ID+" ("+f.Summary+")")
 		}
 	}
-	if len(missing) == 0 {
+	if gate.Disposed(len(r.Items), len(missing)) {
 		return nil
 	}
 	findings := strings.Join(missing, ", ")
@@ -703,8 +712,11 @@ func (s *Service) investigationSupervisorName(ctx context.Context, v *Supervisio
 	if id == cfg.Main || cfg.Main != "" && isFormerMain(cfg, id) {
 		return i18n.ErrEnglish("assistant-feishu_cards.main_chat")
 	}
-	d, _, _ := s.directionSnapshot(ctx, id)
-	leader := slices.Contains(cfg.Leaders, id)
+	leader := s.supervisionRoleOf(ctx, id).IsLeader()
+	var d direction
+	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() {
+		d, _, _ = s.directionSnapshot(ctx, id)
+	}
 	// Match the main-chat fallback in canReviewLedger for legacy assignments.
 	if leader && d.Outside != nil || !leader && !v.assigned() {
 		if cfg.Main != "" {
@@ -713,11 +725,7 @@ func (s *Service) investigationSupervisorName(ctx context.Context, v *Supervisio
 		return nil
 	}
 	titles, _ := s.conversationTitles()
-	title := titles[id].title
-	if label := s.directionNames(ctx, cfg, titles, true)[id]; label != "" {
-		title = label
-	}
-	name := oneLine(title)
+	name := oneLine(cmp.Or(s.directionNames(ctx, cfg, titles, true)[id], titles[id].title))
 	if name == "" || name == id {
 		if c, ok := s.session(ctx, cmp.Or(d.MachineID, cfg.MachineID), id); ok && c.Assistant && !c.IsDeleted() {
 			name = oneLine(searchTitleOf(c, cfg.Main))
@@ -745,8 +753,11 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 		return "", false
 	}
 	archived, archErr := s.archiveSnapshot(ctx)
-	d, hasDir, dirLoaded := s.directionSnapshot(ctx, sup)
-	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived[sup] != nil, dirLoaded && hasDir && d.Outside != nil, false, false, false); decided {
+	var d direction
+	if seat, _ := s.activeSupervisor(ctx, sup); seat.IsDirection() {
+		d, _, _ = s.directionSnapshot(ctx, sup)
+	}
+	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived[sup] != nil, d.Outside != nil, false, false, false); decided {
 		return origSup, allowed
 	}
 	machine := s.directionMachine(ctx, cfg, sup)
@@ -798,7 +809,7 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 			listed, rowLive, ready = taskapp.FindingsTakeoverInventoryCheck(sup, invID, invRuntime, list)
 		}
 	}
-	return origSup, taskapp.FindingsTakeoverSessionUnavailable(false, false, false, online, readOK, listed, rowLive, s.isLeader(ctx, sup), ready)
+	return origSup, taskapp.FindingsTakeoverSessionUnavailable(false, false, false, online, readOK, listed, rowLive, s.supervisionRoleOf(ctx, sup).IsLeader(), ready)
 }
 
 const reviewFindings = "findings"

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // setUpgradeStatusLocked publishes a snapshot from the installer for the current candidate or recovery.
@@ -27,7 +28,11 @@ func (u *updater) setUpgradeStatusLocked(candidate proto.HubUpgradeCandidateID, 
 	}
 	u.upgradeStatus = publicUpgradeStatus(&proto.HubUpgradeStatus{
 		Epoch: epoch, Revision: revision, CandidateID: candidate, Checks: checks, Attempt: attempt,
+		Risk: installupgrade.DecideHubUpgrade(checks, attempt),
 	})
+	if u.upgradeStatus.Risk != proto.HubUpgradeRiskClientCompatWarning {
+		u.clientConfirmation = nil
+	}
 }
 
 // publicUpgradeStatus copies only declared wire vocabulary. A producer may report recovery even if corruption
@@ -37,8 +42,13 @@ func publicUpgradeStatus(s *proto.HubUpgradeStatus) *proto.HubUpgradeStatus {
 		return nil
 	}
 	out := &proto.HubUpgradeStatus{Epoch: s.Epoch, Revision: s.Revision}
+	if s.Risk.Valid() {
+		out.Risk = s.Risk
+	}
 	if upgradeOpaqueID.MatchString(s.CandidateID.String()) {
 		out.CandidateID = s.CandidateID
+		out.NewlyIncompatibleCount = max(0, s.NewlyIncompatibleCount)
+		out.PreviouslyIncompatibleCount = max(0, s.PreviouslyIncompatibleCount)
 		for _, c := range s.Checks {
 			if !c.Category.Valid() || !c.Severity.Valid() {
 				continue
@@ -51,6 +61,9 @@ func publicUpgradeStatus(s *proto.HubUpgradeStatus) *proto.HubUpgradeStatus {
 				next = proto.HubUpgradeNextStepReviewUpdate
 			}
 			check := proto.HubUpgradeCheck{Category: c.Category, Severity: c.Severity, Code: code, NextStep: next}
+			if installupgrade.IsClientIncompatibility(check) {
+				check.Severity = proto.HubUpgradeSeverityWarning
+			}
 			for _, affected := range c.Affected {
 				if affected.Valid() {
 					check.Affected = append(check.Affected, affected)
@@ -140,7 +153,7 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 	out := updateView{
 		Version: publicUpdateVersion(v.Version), Build: v.Build, CanUpdate: v.CanUpdate,
 		CanCancel: v.CanCancel, Cancelling: v.Cancelling, SupportsPreview: v.SupportsPreview,
-		Auto: v.Auto, AutoUpdateNodes: v.AutoUpdateNodes, AutoNotice: v.AutoNotice, Confirmed: v.Confirmed,
+		Auto: v.Auto, AutoUpdateNodes: v.AutoUpdateNodes, AutoNotice: v.AutoNotice, HideUpdateNotice: v.HideUpdateNotice, Confirmed: v.Confirmed,
 		LastCheck: v.LastCheck, SourceBehind: v.SourceBehind, Process: v.Process,
 		Busy: make([]busyItem, len(v.Busy)), Upgrade: publicUpgradeStatus(v.Upgrade),
 	}
@@ -177,12 +190,27 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 	if v.Error != "" {
 		out.Error = su(lang, "broadcast_error")
 	}
-	if out.Upgrade != nil && out.Upgrade.Attempt != nil && out.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked {
-		out.Error = su(lang, "broadcast_recovery")
+	if out.Upgrade != nil {
+		switch {
+		case out.Upgrade.Attempt == nil && out.Upgrade.Risk == proto.HubUpgradeRiskHardBlock:
+			out.Error = su(lang, "upgrade_checks_blocked")
+			if v.BridgeVersion != nil {
+				out.BridgeVersion = installupgrade.PublicBridgeVersion(*v.BridgeVersion)
+				out.Error = i18n.Localize(installupgrade.BridgeMessage(*out.BridgeVersion), lang)
+			}
+			out.Why = out.Error
+		case out.Upgrade.Attempt != nil && out.Upgrade.Attempt.Phase == proto.HubUpgradePhaseRecoveryBlocked:
+			out.Error = su(lang, "broadcast_recovery")
+			out.Why = out.Error
+		}
 	}
 	for i := range out.Busy {
 		// Only the count and a row identity are needed in the shared event. The authorized read can name the work.
-		out.Busy[i] = busyItem{SessionID: strconv.Itoa(i + 1), Title: su(lang, "broadcast_busy"), Code: v.Busy[i].Code}
+		out.Busy[i] = busyItem{SessionID: strconv.Itoa(i + 1), Title: su(lang, "broadcast_busy")}
+		switch code := v.Busy[i].Code; code {
+		case busyConversationTurn, busyConversationNeedsYou, busyMachineRedeploying:
+			out.Busy[i].Code = code
+		}
 	}
 	if l := v.Latest; l != nil {
 		out.Latest = &latestView{Version: publicUpdateVersion(l.Version), Build: l.Build, Released: l.Released,
@@ -220,7 +248,7 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 		}
 	}
 	out.DevelopmentProgress = publicDevelopmentProgress(v.DevelopmentProgress)
-	// The layers are redacted by type (updatelayers.RedactedLayers has no title or ref field).
+	// The layers are redacted by type (assistantwire.RedactedUpdateLayers has no title or ref field).
 	out.Layers = v.Layers
 	return out
 }

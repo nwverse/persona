@@ -6,15 +6,29 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.UIPlacementSnapshot
+import persona.core.contracts.generated.UIPlacementAdoptRecommendation
+import persona.core.contracts.generated.UIPlacementBinding
 import persona.core.contracts.generated.UIPlacementBucket
+import persona.core.contracts.generated.UIPlacementClearOverride
+import persona.core.contracts.generated.UIPlacementEntry
+import persona.core.contracts.generated.UIPlacementEntryChoices
+import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementLayout
+import persona.core.contracts.generated.UIPlacementLeaf
+import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetEntryVariant
+import persona.core.contracts.generated.UIPlacementSetVisibility
+import persona.core.contracts.generated.UIPlacementSlotID
+import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementVariantID
 import persona.core.contracts.generated.UIPlacementVisibility
 
@@ -100,4 +114,129 @@ class UIPlacementProjectionTest {
         assertEquals(listOf(links, find), projection.entries.map { it.id })
         assertEquals(UIPlacementVariantID("dense"), projection.variant)
     }
+
+    @Test fun presentationLeavesInheritIndependentlyAndUnknownValuesSurviveVisibilityChanges() {
+        val form = UIPlacementFormFactor.Compact
+        val slot = UIPlacementSlotID("future-dock")
+        val variant = UIPlacementEntryVariantID("future-style")
+        val global = UIPlacementBucket(UIPlacementScope("global"), region.id, listOf(
+            UIPlacementEntry(find, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.Pinned, slot),
+        ))
+        val choice = UIPlacementEntryChoices(form.clientScope, region.id, find, slots = listOf(slot), variants = listOf(variant))
+        val input = UIPlacementSnapshot(
+            UIPlacementLayout(baseline = listOf(global), overrides = listOf(
+                UIPlacementBucket(UIPlacementScope("compact"), region.id, listOf(UIPlacementEntry(find, variant = variant))),
+                UIPlacementBucket(form.clientScope, region.id, listOf(UIPlacementEntry(find, visibility = UIPlacementVisibility.More))),
+            )),
+            UIPlacementRecommendation("catalog", listOf(global), entryChoices = listOf(choice, choice.copy(scope = UIPlacementScope("web:compact")))),
+            entryPresentation = true,
+        )
+        val roundTrip = JsonCodec.decodeFromString<UIPlacementSnapshot>(JsonCodec.encodeToString(input))
+        assertFalse(roundTrip.entryPresentation)
+        val projection = roundTrip.copy(entryPresentation = true).project(region, form)
+        val entry = projection.entries.single()
+        assertEquals(slot, entry.slot)
+        assertEquals(variant, entry.variant)
+        assertEquals(UIPlacementVisibility.More, entry.visibility)
+        assertEquals(choice, projection.entryChoices[find])
+        assertTrue(input.project(region, UIPlacementFormFactor.Regular).entryChoices.isEmpty())
+        assertTrue(roundTrip.project(region, form).entryChoices.isEmpty())
+        val reset = input.restoreRegion(region, form)!!.patch(input).operations.single() as UIPlacementClearOverride
+        assertEquals(UIPlacementLeaf.Visibility, reset.leaf)
+    }
+
+    @Test fun entryVariantEditsUseOnlyAdvertisedNativeChoicesAndResetOnlyKnownOverrides() {
+        val form = UIPlacementFormFactor.Compact
+        val full = UIPlacementEntryVariantID("full")
+        val compact = UIPlacementEntryVariantID("compact")
+        val future = UIPlacementEntryVariantID("future")
+        val native = region.copy(entryVariants = mapOf(find to setOf(full, compact)))
+        val choice = UIPlacementEntryChoices(form.clientScope, region.id, find, variants = listOf(compact, future))
+        val base = snapshot(androidCase, "before")
+        val input = base.copy(entryPresentation = true, recommendation = base.recommendation.copy(entryChoices = listOf(choice)),
+            layout = base.layout.copy(overrides = listOf(UIPlacementBucket(form.clientScope, region.id, listOf(UIPlacementEntry(find, variant = compact))))))
+        val target = UIPlacementTarget(form.clientScope, region.id, find)
+        val edit = requireNotNull(input.entryVariantTarget(native, form, find))
+        assertEquals(listOf(compact), edit.variants)
+        assertEquals(null, edit.change(full))
+        assertEquals(null, edit.change(future))
+        assertEquals(null, input.entryVariantTarget(native, UIPlacementFormFactor.Regular, find))
+        assertEquals(null, input.copy(entryPresentation = false).entryVariantTarget(native, form, find))
+        val clear = UIPlacementClearOverride(target = target, leaf = UIPlacementLeaf.EntryVariant)
+        assertEquals(clear, edit.change(null)!!.patch(input).operations.single())
+        assertEquals(clear, input.restoreRegion(native, form)!!.patch(input).operations.single())
+        val legacy = input.copy(layout = input.layout.copy(baseline = emptyList(), overrides = emptyList()))
+        val operations = legacy.entryVariantTarget(native, form, find)!!.change(compact)!!.patch(legacy).operations
+        val adopt = operations.first() as UIPlacementAdoptRecommendation
+        assertEquals(UIPlacementLeaf.Binding, adopt.confirmed.single().leaf)
+        assertEquals(target, adopt.confirmed.single().target)
+        assertEquals(UIPlacementSetEntryVariant(target = target, variant = compact), operations.last())
+        val unknown = input.copy(layout = input.layout.copy(overrides = listOf(
+            UIPlacementBucket(form.clientScope, region.id, listOf(UIPlacementEntry(find, variant = future))),
+        )))
+        assertEquals(null, unknown.restoreRegion(native, form))
+    }
+
+    @Test fun visibilityEditsAndResetAddressOnlyTheirOwnAndroidScope() {
+        val input = snapshot(androidCase, "before")
+        val phone = requireNotNull(input.visibilityTarget(region, UIPlacementFormFactor.Compact, find))
+        val tablet = requireNotNull(input.visibilityTarget(region, UIPlacementFormFactor.Regular, find))
+        val compactScope = UIPlacementScope("android:compact")
+        val regularScope = UIPlacementScope("android:regular")
+        assertEquals(compactScope, (phone.change(UIPlacementVisibility.Hidden).patch(input).operations.single() as UIPlacementSetVisibility).target.scope)
+        assertEquals(regularScope, (tablet.change(UIPlacementVisibility.More).patch(input).operations.single() as UIPlacementSetVisibility).target.scope)
+        assertTrue(phone.hasOverride)
+        val reset = phone.change(null).patch(input).operations.single() as UIPlacementClearOverride
+        assertEquals(compactScope, reset.target.scope)
+        assertEquals(UIPlacementLeaf.Visibility, reset.leaf)
+        val iosOnly = input.copy(layout = input.layout.copy(overrides = input.layout.overrides.filter { it.scope.raw == "ios:compact" }))
+        assertFalse(requireNotNull(iosOnly.visibilityTarget(region, UIPlacementFormFactor.Compact, find)).hasOverride)
+    }
+
+    @Test fun missingAndroidBindingConfirmsOnlyTheDestinationLayerBeforeSettingVisibility() {
+        val input = snapshot(androidCase, "before")
+        val legacy = input.copy(layout = input.layout.copy(baseline = emptyList(), overrides = emptyList()))
+        val phone = requireNotNull(legacy.visibilityTarget(region, UIPlacementFormFactor.Compact, find))
+        val operations = phone.change(UIPlacementVisibility.Pinned).patch(legacy).operations
+        val adoption = operations[0] as UIPlacementAdoptRecommendation
+        val visibility = operations[1] as UIPlacementSetVisibility
+        assertEquals(visibility.target, adoption.confirmed.single().target)
+        assertEquals(UIPlacementScope("android:compact"), visibility.target.scope)
+        assertEquals(UIPlacementLeaf.Binding, adoption.confirmed.single().leaf)
+    }
+    @Test fun aFirstMoveAdoptsOnlyItsTwoAndroidBindingsAndKeepsNativeUnrankedPositions() {
+        val input = snapshot(androidCase, "before")
+        val empty = input.copy(layout = input.layout.copy(baseline = emptyList(), overrides = emptyList()))
+        val operations = requireNotNull(empty.moveBefore(region, UIPlacementFormFactor.Compact, links, find))
+            .patch(empty).operations
+        val adoption = operations.first() as UIPlacementAdoptRecommendation
+        val move = operations.last() as UIPlacementMoveBefore
+        assertEquals(input.layout.revision, adoption.revision)
+        assertEquals(input.recommendation.digest, adoption.recommendationDigest)
+        assertEquals(listOf(links, find), adoption.confirmed.map { it.target.id })
+        assertTrue(adoption.confirmed.all { it.leaf == UIPlacementLeaf.Binding && it.target.scope.raw == "android:compact" })
+        assertEquals(links, move.target.id)
+        assertEquals(find, move.beforeId)
+
+        val compact = UIPlacementFormFactor.Compact
+        val ordered = input.copy(layout = input.layout.copy(overrides = input.layout.overrides.filter { it.scope != compact.clientScope } +
+            UIPlacementBucket(compact.clientScope, region.id, order = listOf(links, find))))
+        val notRegistered = UIPlacementID("core/conversation.back")
+        assertEquals(listOf(links, notRegistered, find),
+            ordered.project(region, compact).order(listOf(find, notRegistered, links)) { it })
+    }
+
+    @Test fun resettingARegionClearsOnlyItsOwnedPlacementLeaves() {
+        val input = snapshot(androidCase, "before")
+        val form = UIPlacementFormFactor.Compact
+        val original = input.layout.overrides.first { it.scope == form.clientScope }
+        val other = original.copy(regionId = UIPlacementRegionID("core/message.footer"))
+        val custom = original.copy(order = listOf(links, find))
+        val preview = input.copy(layout = input.layout.copy(overrides = input.layout.overrides - original + custom + other))
+        val clears = requireNotNull(preview.restoreRegion(region, form)).patch(preview).operations.map { it as UIPlacementClearOverride }
+        assertTrue(clears.all { it.target.scope == form.clientScope && it.target.regionId == region.id })
+        assertEquals(setOf(links, find), clears.filter { it.leaf == UIPlacementLeaf.Order }.mapNotNull { it.target.id }.toSet())
+        assertEquals(setOf(find), clears.filter { it.leaf == UIPlacementLeaf.Visibility }.mapNotNull { it.target.id }.toSet())
+    }
+
 }

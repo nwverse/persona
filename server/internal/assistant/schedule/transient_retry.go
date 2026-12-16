@@ -166,28 +166,6 @@ func transientBackoffDelayWithHint(base, maxDelay time.Duration, retryNumber int
 	return modelretry.DelayWithHintRand(exp, exp, capDelay, 0, retryAfter, jitter, int64n)
 }
 
-// waitTransientBackoff waits for delay unless ctx is cancelled first. It returns true when the delay elapsed.
-func waitTransientBackoff(ctx context.Context, delay time.Duration) bool {
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if delay <= 0 {
-		return true
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	if ctx == nil {
-		<-timer.C
-		return true
-	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
 func transientCancelErr(ctx context.Context, fallback error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return cmp.Or(context.Cause(ctx), ctx.Err())
@@ -210,7 +188,7 @@ var (
 		"verification required", "account suspended", "account disabled",
 		"token revoked", "key revoked", "revoked",
 		"permission denied", "access denied", "forbidden", "permission_error",
-		"invalid_request", "invalid request",
+		"invalid_request", "invalid request", "invalid_argument",
 		"model_not_found", "model not found", "model does not exist",
 		"there's an issue with the selected model",
 		"context length", "context window", "context_length", "prompt is too long", "too many tokens",
@@ -282,9 +260,11 @@ func ClassifyTransientErrorText(text string) string {
 		return ""
 	}
 	if proto.UnrecoverableTurnErrorCode(t) != "" ||
+		assistantwire.InlineMediaBudgetErrorText(t) ||
 		assistantwire.ImageLimitErrorText(t) ||
 		assistantwire.ContextTooLongErrorText(t) ||
-		assistantwire.ToolSearchRefused(t) {
+		assistantwire.ToolSearchRefused(t) ||
+		modelretry.LocalNetworkFailure(t) {
 		return ""
 	}
 	if hasBoundedHTTPStatus(t, transientPermanentStatusCodes) || containsAnyFold(t, transientPermanentMarkers) {
@@ -303,6 +283,22 @@ func ClassifyTransientErrorText(text string) string {
 		return "network"
 	}
 	return ""
+}
+
+// permanentPreDeliveryRefusal reports whether a confirmed-unsent pre-delivery failure is one the same request cannot
+// get past: the model service refused it as it is (a bare 400 / INVALID_ARGUMENT, a context or token overflow, an
+// image it cannot take, an authentication or sign-in refusal, a cancel). A one-off follow-up is then not replayed:
+// it would send the unchanged request again and be refused again, which is how a high-context scheduled follow-up
+// looped on a bare 400 (#32334).
+func permanentPreDeliveryRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	return proto.UnrecoverableTurnErrorCode(text) != "" || assistantwire.InlineMediaBudgetErrorText(text) ||
+		assistantwire.ContextTooLongErrorText(text) ||
+		assistantwire.ImageLimitErrorText(text) || modelretry.Permanent(text) ||
+		containsAnyFold(text, []string{"invalid argument", "invalid_argument", "invalid media", "invalid_media"})
 }
 
 // isTransientPreDeliveryError reports whether a confirmed-unsent pre-delivery error should be retried with bounded
@@ -329,6 +325,7 @@ func isPermanentTurnCode(code string) bool {
 		proto.TurnErrorModelRoute,
 		proto.TurnErrorModelFallbackUnavailable,
 		proto.TurnErrorImagesTooLarge,
+		proto.TurnErrorMediaBudgetExceeded,
 		proto.TurnErrorContextTooLong,
 		proto.TurnErrorToolSearchUnsupported:
 		return true
@@ -378,6 +375,7 @@ func isNonRetryableTurnFailure(sess proto.Session, sessionCode, textCode, text s
 		return true
 	}
 	return proto.UnrecoverableTurnErrorCode(text) != "" ||
+		assistantwire.InlineMediaBudgetErrorText(text) ||
 		assistantwire.ImageLimitErrorText(text) ||
 		assistantwire.ContextTooLongErrorText(text) ||
 		assistantwire.ToolSearchRefused(text) ||
@@ -407,7 +405,7 @@ func turnItemsHaveNotification(turn []proto.Item) bool {
 		if it.Kind != proto.KindToolUse {
 			continue
 		}
-		name := personaTool(it.ToolName)
+		name := personaTool(it)
 		if name == "" {
 			name = strings.ToLower(strings.TrimSpace(it.ToolName))
 		}
@@ -416,38 +414,4 @@ func turnItemsHaveNotification(turn []proto.Item) bool {
 		}
 	}
 	return false
-}
-
-// transientPreDeliveryStillDue verifies before a pre-delivery retry that the task still exists, remains eligible,
-// and has not already been superseded by a newer run (such as a concurrent manual Run now).
-func (c *Component) transientPreDeliveryStillDue(taskID string, startedAt time.Time) (Task, bool) {
-	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	sc, err := c.LockedSchedule(rctx)
-	if err != nil {
-		return Task{}, false
-	}
-	defer sc.Mu.Unlock()
-	i := sc.IndexLocked(taskID)
-	if i < 0 {
-		return Task{}, false
-	}
-	cur := sc.Tasks[i]
-	if cur.Repeat == RepeatOnce {
-		if cur.Enabled && (!cur.LastRun.IsZero() || (!startedAt.IsZero() && cur.At.After(startedAt))) {
-			return Task{}, false // re-armed one-off now belongs to RunDue
-		}
-	} else if !cur.Enabled {
-		return Task{}, false
-	}
-	if !startedAt.IsZero() && cur.LastRun.After(startedAt) {
-		return Task{}, false
-	}
-	for _, r := range slices.Backward(sc.Runs) {
-		if r.RefID == cur.ID && !startedAt.IsZero() && r.At.After(startedAt) &&
-			r.Status != RunSkipped && (r.SessionID != "" || r.DeliveryUnknown) {
-			return Task{}, false
-		}
-	}
-	return cur, true
 }

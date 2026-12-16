@@ -317,6 +317,12 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- The Assistant token report lost a whole rollout when an empty or damaged line preceded its session metadata.
+  Use the same first typed record for discovery and accounting. Stop there even if the directory does not match,
+  so later metadata cannot pull an unrelated session into the report (#31656).
+- A JSON escape can decode to a lone surrogate even when every input byte is valid UTF-8. Strictly encoding that
+  prompt again stopped the whole token report. Count the six bytes of its escape in round and supervision sizes,
+  as the request inventory does, so later usage still counts (#33356).
 - `ParseLine` switches a file to the Codex parser for good on the first rollout line. A substring test for
   `"type":"event_msg"` and `"payload"` also matched a Claude line whose tool input had that shape (an MCP call is
   enough), and every later line of the session then parsed to nothing. `isCodexLine` keeps the substring test as a cheap
@@ -377,6 +383,19 @@ A view that fetches once per id cannot recover when the store puts the same id b
   when the call was not read; it only takes a result that starts with those words and names a run.
 - Before blaming the line limit, measure the lines: in the same session the earlier runs' calls were 2–27 KB and listed
   fine; the 69–115 KB lines near them were request blobs and attachments.
+
+## A quoted marker slows the cold line scan; a window needs the plan before it (2026-12-11, #29553)
+
+- A big transcript opened cold is parsed from a window at its end (`transcript/window.go`), so anything a result carries
+  that depends on earlier lines has to be seeded from them. Each plan call's result carries the whole plan
+  (`Item.PlanSnapshot`): without a seed, the window's first results counted only the tasks made inside the window. The
+  line scan now notes the plan calls' lines and `planSeed` parses them, and the results that answer them, before the
+  window.
+- The scan searches each marker with `bytes.Index`, which stops at every byte that starts the marker. Nearly every few
+  bytes of a transcript are a quote: five quoted markers (`"name":"TaskCreate"` …) made the cold scan of the 96 MB
+  benchmark transcript 55–95% slower. Markers that start with a rarer byte (`Task`, then a check of the rest and of the
+  quote before it; `TodoWrite"`; `__update_plan"`) add a few percent. Measure a new marker's scan with and without it
+  before adding it.
 
 ## A per-row lookup slower than its cache's life is never cached (2026-11-12)
 

@@ -47,10 +47,32 @@ func readPolicyHTTP(t *testing.T, svc *assistant.Service, manager string) string
 	return view.OrchestrationPolicy
 }
 
-func TestOrchestrationPolicyThreeTierHTTPGuardrailsAndDowngrade(t *testing.T) {
+// newTwoTierService is a manager over store as the hub hub sees it, as each test here needs it.
+func newTwoTierService(t *testing.T, hub *batchTestHub, store assistant.Store) *assistant.Service {
+	t.Helper()
+	return assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}, Logf: t.Logf})
+}
+
+// putPolicyHTTP writes body to PUT /api/v1/assistant and returns the status, the policy and the notice it answered.
+func putPolicyHTTP(t *testing.T, svc *assistant.Service, body string) (int, string, string) {
+	t.Helper()
+	rec := assistantHTTPRequest(t, svc, http.MethodPut, "/api/v1/assistant", "assistant", "full", body)
+	var view struct {
+		OrchestrationPolicy       string `json:"orchestration_policy"`
+		OrchestrationPolicyNotice string `json:"orchestration_policy_notice"`
+	}
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rec.Code, view.OrchestrationPolicy, view.OrchestrationPolicyNotice
+}
+
+func TestOrchestrationPolicyTwoTierHTTPGuardrailsAndDowngrade(t *testing.T) {
 	hub := newBatchTestHub("en", true, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
-	store := newBundleIntegrationStore()
-	svc := newBundleIntegrationService(t, hub, store, "")
+	store := newDurableBatchMemStore()
+	svc := newTwoTierService(t, hub, store)
 
 	// Default is conservative guided.
 	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
@@ -113,7 +135,7 @@ func TestOrchestrationPolicyThreeTierHTTPGuardrailsAndDowngrade(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("confirmed autonomous PUT: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	svc = newBundleIntegrationService(t, hub, store, "")
+	svc = newTwoTierService(t, hub, store)
 	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationAutonomous {
 		t.Fatalf("reloaded policy = %q, want autonomous", got)
 	}
@@ -128,30 +150,43 @@ func TestOrchestrationPolicyThreeTierHTTPGuardrailsAndDowngrade(t *testing.T) {
 		t.Fatalf("policy drifted after unrelated PATCH: %q", got)
 	}
 
-	// One-click downgrade to model_led and guided succeeds WITHOUT confirm_autonomous.
-	for _, target := range []string{settings.OrchestrationModelLed, settings.OrchestrationGuided} {
-		// Re-enable autonomous before testing each downgrade path directly from autonomous.
-		rec = assistantHTTPRequest(t, svc, http.MethodPut, "/api/v1/assistant", "assistant", "full",
-			`{"orchestration_policy":"autonomous","confirm_autonomous":true}`)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("re-enable autonomous: status=%d", rec.Code)
+	// One-click downgrade to guided succeeds WITHOUT confirm_autonomous. The retired model_led, in any case or spacing,
+	// is accepted the same way: 200, saved as guided, with orchestration_policy_notice model_led_retired; guided carries
+	// no notice.
+	for _, target := range []string{settings.OrchestrationGuided, "model_led", "MODEL_LED", " Model_Led "} {
+		if code, _, _ := putPolicyHTTP(t, svc, `{"orchestration_policy":"autonomous","confirm_autonomous":true}`); code != http.StatusOK {
+			t.Fatalf("re-enable autonomous: status=%d", code)
 		}
-		rec = assistantHTTPRequest(t, svc, http.MethodPut, "/api/v1/assistant", "assistant", "full",
-			`{"orchestration_policy":"`+target+`"}`)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("downgrade autonomous -> %s: status=%d body=%s", target, rec.Code, rec.Body.String())
+		code, policy, notice := putPolicyHTTP(t, svc, `{"orchestration_policy":"`+target+`"}`)
+		wantNotice := ""
+		if target != settings.OrchestrationGuided {
+			wantNotice = settings.NoticeModelLedRetired
 		}
-		if got := readPolicyHTTP(t, svc, "assistant"); got != target {
-			t.Fatalf("after downgrade: policy = %q, want %q", got, target)
+		if code != http.StatusOK || policy != settings.OrchestrationGuided || notice != wantNotice {
+			t.Fatalf("downgrade autonomous -> %q = %d %q notice %q", target, code, policy, notice)
 		}
+		if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
+			t.Fatalf("after downgrade to %q: policy = %q, want guided", target, got)
+		}
+	}
+	// From guided a model_led write is a 200 no-op with the notice, and an unrelated write carries none.
+	if code, policy, notice := putPolicyHTTP(t, svc, `{"orchestration_policy":"model_led"}`); code != http.StatusOK || policy != settings.OrchestrationGuided || notice != settings.NoticeModelLedRetired {
+		t.Fatalf("guided -> model_led = %d %q notice %q", code, policy, notice)
+	}
+	if code, _, notice := putPolicyHTTP(t, svc, `{"notes":"two tiers"}`); code != http.StatusOK || notice != "" {
+		t.Fatalf("unrelated PUT = %d notice %q", code, notice)
+	}
+	var stored map[string]any
+	if _, err := store.Setting(context.Background(), "assistant", &stored); err != nil || stored["orchestration_policy"] != settings.OrchestrationGuided {
+		t.Fatalf("stored orchestration_policy = %v (%v), want guided", stored["orchestration_policy"], err)
 	}
 }
 
 func TestOrchestrationPolicyMCPToolCannotEscalateToAutonomous(t *testing.T) {
 	ctx := context.Background()
 	hub := newBatchTestHub("en", true, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
-	store := newBundleIntegrationStore()
-	svc := newBundleIntegrationService(t, hub, store, "")
+	store := newDurableBatchMemStore()
+	svc := newTwoTierService(t, hub, store)
 
 	callTool := func(args map[string]any) proto.ToolResult {
 		raw, _ := json.Marshal(args)
@@ -219,22 +254,24 @@ func TestOrchestrationPolicyMCPToolCannotEscalateToAutonomous(t *testing.T) {
 		t.Fatalf("autonomous assistant self-setting autonomous must fail without cards, got res=%+v cards=%d", selfRes, hub.pendingCardCount())
 	}
 
-	// 4. Downgrading autonomous -> model_led via persona_settings still goes through explicit owner approval card (no unaudited card bypass in PR-1).
+	// 4. Downgrading autonomous -> model_led via persona_settings is not a hard error: model_led is retired and saved as
+	// guided, through the owner's approval card as any downgrade, and the card and the result say so.
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- callTool(map[string]any{
 			"action": "set",
 			"key":    settings.OrchestrationPolicyKey,
-			"value":  settings.OrchestrationModelLed,
+			"value":  "model_led",
 		})
 	}()
 	var card proto.Interaction
 	select {
 	case card = <-hub.cards:
 	case <-time.After(5 * time.Second):
-		t.Fatal("expected owner approval card when downgrading via persona_settings in PR-1")
+		t.Fatal("expected owner approval card when downgrading via persona_settings")
 	}
-	if !strings.Contains(card.Summary, settings.OrchestrationAutonomous) || !strings.Contains(card.Summary, settings.OrchestrationModelLed) {
+	if !strings.Contains(card.Summary, settings.OrchestrationAutonomous+" -> "+settings.OrchestrationGuided) ||
+		!strings.Contains(card.Summary, i18n.T(i18n.En, "assistant-settings_tool.model_led_retired_note")) {
 		t.Fatalf("unexpected downgrade card summary: %q", card.Summary)
 	}
 	yes := true
@@ -244,21 +281,36 @@ func TestOrchestrationPolicyMCPToolCannotEscalateToAutonomous(t *testing.T) {
 	}
 	select {
 	case r := <-done:
-		if r.IsError {
-			t.Fatalf("approved downgrade via persona_settings failed: %+v", r)
+		if r.IsError || !strings.Contains(r.Content[0].Text, "model_led was retired") {
+			t.Fatalf("approved downgrade via persona_settings = %+v", r)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("persona_settings downgrade did not return after approval")
 	}
-	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationModelLed {
-		t.Fatalf("after approved downgrade: policy = %q, want model_led", got)
+	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
+		t.Fatalf("after approved downgrade: policy = %q, want guided", got)
+	}
+
+	// 5. From guided a model_led write is a no-op that says why, with no card; so is a batch naming it.
+	for _, args := range []map[string]any{
+		{"action": "set", "key": settings.OrchestrationPolicyKey, "value": " MODEL_LED "},
+		{"action": "batch", "changes": []map[string]any{{"action": "set", "key": settings.OrchestrationPolicyKey, "value": "model_led"}}},
+	} {
+		if r := callTool(args); r.IsError || hub.pendingCardCount() != 0 || !strings.Contains(r.Content[0].Text, "model_led was retired") {
+			t.Fatalf("model_led write under guided %v = %+v cards=%d", args, r, hub.pendingCardCount())
+		}
+	}
+	if got := readPolicyHTTP(t, svc, "assistant"); got != settings.OrchestrationGuided {
+		t.Fatalf("model_led no-op changed the policy: %q", got)
 	}
 }
 
-func TestOrchestrationPolicyIndependentManagersAndBundleNeverEscalates(t *testing.T) {
+// The model_led bundle is retired: GET is 404 and POST 410, both model_led_retired and neither changes a setting, and
+// persona_settings answers its key with the retirement. Two managers keep their own tiers.
+func TestOrchestrationPolicyIndependentManagersAndBundleRetired(t *testing.T) {
 	hub := newBatchTestHub("en", false, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
-	storeA := newBundleIntegrationStore()
-	storeB := newBundleIntegrationStore()
+	storeA := newDurableBatchMemStore()
+	storeB := newDurableBatchMemStore()
 	svcA := assistant.New(assistant.Options{ID: "assistant", Hub: hub, Store: func() assistant.Store { return storeA }, Modules: []modapi.Module{}, Logf: t.Logf})
 	svcB := assistant.New(assistant.Options{ID: "work", Hub: hub, Store: func() assistant.Store { return storeB }, Modules: []modapi.Module{}, Logf: t.Logf})
 
@@ -267,32 +319,38 @@ func TestOrchestrationPolicyIndependentManagersAndBundleNeverEscalates(t *testin
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable autonomous on assistant: status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := readPolicyHTTP(t, svcA, "assistant"); got != settings.OrchestrationAutonomous {
-		t.Fatalf("assistant policy = %q, want autonomous", got)
+	for _, tc := range []struct {
+		svc              *assistant.Service
+		method, manager  string
+		status           int
+		wantPolicyBefore string
+	}{
+		{svcA, http.MethodGet, "assistant", http.StatusNotFound, settings.OrchestrationAutonomous},
+		{svcA, http.MethodPost, "assistant", http.StatusGone, settings.OrchestrationAutonomous},
+		{svcB, http.MethodGet, "work", http.StatusNotFound, settings.OrchestrationGuided},
+		{svcB, http.MethodPost, "work", http.StatusGone, settings.OrchestrationGuided},
+	} {
+		got := assistantHTTPRequest(t, tc.svc, tc.method, "/api/v1/assistant/settings/model-led-bundle", tc.manager, "full", `{}`)
+		var body struct {
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(got.Body.Bytes(), &body); err != nil || got.Code != tc.status ||
+			body.Code != settings.NoticeModelLedRetired || strings.TrimSpace(body.Error) == "" {
+			t.Fatalf("%s bundle on %s = %d %s", tc.method, tc.manager, got.Code, got.Body.String())
+		}
+		if p := readPolicyHTTP(t, tc.svc, tc.manager); p != tc.wantPolicyBefore {
+			t.Fatalf("%s bundle changed %s's policy to %q", tc.method, tc.manager, p)
+		}
 	}
-	if got := readPolicyHTTP(t, svcB, "work"); got != settings.OrchestrationGuided {
-		t.Fatalf("work policy = %q, want guided", got)
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		if msg := i18n.Localize(settings.ErrModelLedBundleRetired, lang); strings.TrimSpace(msg) == "" || msg == "assistant-profile.model_led_bundle_retired" {
+			t.Fatalf("bundle retirement message missing for %s", lang)
+		}
 	}
-
-	// model_led_bundle preview on autonomous manager reports autonomous current_policy and model_led target_policy.
-	previewRec := assistantHTTPRequest(t, svcA, http.MethodGet, "/api/v1/assistant/settings/model-led-bundle", "assistant", "full", "")
-	if previewRec.Code != http.StatusOK {
-		t.Fatalf("GET bundle status=%d body=%s", previewRec.Code, previewRec.Body.String())
-	}
-	var preview assistantwire.ModelLedBundlePreview
-	if err := json.Unmarshal(previewRec.Body.Bytes(), &preview); err != nil {
-		t.Fatal(err)
-	}
-	if preview.CurrentPolicy != settings.OrchestrationAutonomous || preview.TargetPolicy != settings.ModelLedTargetPolicy || preview.PolicyAlreadyMet {
-		t.Fatalf("unexpected bundle preview under autonomous: %+v", preview)
-	}
-
-	// Applying model_led_bundle on a guided manager switches only to model_led, never autonomous.
-	applyRec := assistantHTTPRequest(t, svcB, http.MethodPost, "/api/v1/assistant/settings/model-led-bundle", "work", "full", `{}`)
-	if applyRec.Code != http.StatusOK {
-		t.Fatalf("POST bundle status=%d body=%s", applyRec.Code, applyRec.Body.String())
-	}
-	if got := readPolicyHTTP(t, svcB, "work"); got != settings.OrchestrationModelLed {
-		t.Fatalf("work policy after bundle apply = %q, want model_led", got)
+	res := svcB.Tool(context.Background(), assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-session",
+		Arguments: json.RawMessage(`{"action":"get","key":"assistant.model_led_bundle"}`)})
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "retired") {
+		t.Fatalf("persona_settings get assistant.model_led_bundle = %+v", res)
 	}
 }

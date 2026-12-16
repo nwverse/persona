@@ -24,15 +24,7 @@ import (
 const taskWorkspaceID = "task-workspace"
 const taskWorkspacePrefix = "/api/v1/modules/task-workspace"
 
-func taskWorkspaceEnv(t *testing.T, st Store) *todoEnv {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{
-		Hub: f, Store: func() Store { return st }, Logf: testLogf(t),
-		ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf),
-	}))
-	return &todoEnv{t: t, s: s, f: f}
-}
+func taskWorkspaceEnv(t *testing.T, st Store) *todoEnv { return personalTodoEnv(t, st) }
 
 func taskWorkspaceCompiled() bool {
 	return slices.ContainsFunc(kernel.Builtin(), func(m modapi.Module) bool { return m.Info().ID == taskWorkspaceID })
@@ -141,14 +133,11 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 		MachineID: "server", SessionID: "agent-1", Status: proto.StatusWorking, Activity: "Running tests", ActivityAt: &activity, UpdatedAt: now,
 	})
 	e.s.tview.now = func() time.Time { return now }
-	const boardPath = taskWorkspacePrefix + "/board"
 	read := func(t *testing.T, params string) assistantwire.TodoBoardProjection {
 		t.Helper()
-		w := e.must(http.MethodGet, boardPath+params, "")
+		response := e.must(http.MethodGet, taskWorkspacePrefix+"/board"+params, "")
 		var board assistantwire.TodoBoardProjection
-		if err := json.Unmarshal(w.Body.Bytes(), &board); err != nil {
-			t.Fatalf("decode board: %v", err)
-		}
+		mustDo(t, json.Unmarshal(response.Body.Bytes(), &board))
 		return board
 	}
 	const legacyPath = "/api/v1/todos?closed_limit=1"
@@ -206,12 +195,15 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 		legacy.Header().Get(assistantwire.TodoRevisionHeader) != got.Header().Get(assistantwire.TodoRevisionHeader) {
 		t.Fatal("board reads changed the legacy list or its revision")
 	}
-	stale := read(t, "?stale=true")
-	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = new(false) })
-	if got := read(t, "?stale=true"); !reflect.DeepEqual(got, stale) {
-		t.Fatalf("module board changed with a saved To-dos v2 opt-out: got %+v, want %+v", got, stale)
+	projections := map[string]assistantwire.TodoBoardProjection{"": board, "?stale=true": read(t, "?stale=true")}
+	for _, enabled := range []bool{false, true} {
+		setSettings(t, e.s, func(settings *Settings) { settings.TodosV2 = &enabled })
+		for query, want := range projections {
+			if got := read(t, query); !reflect.DeepEqual(got, want) {
+				t.Errorf("board%s with saved todos_v2=%t: got %+v, want %+v", query, enabled, got, want)
+			}
+		}
 	}
-
 }
 
 func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {

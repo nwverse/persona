@@ -1,3 +1,4 @@
+import PersonaWire
 import AppKit
 import Foundation
 import LoomCore
@@ -24,6 +25,12 @@ final class HostLibraries {
         }
         // a new id on every call: the hub and node treat a repeated client_msg_id as a retry of the same send
         libs.implement("hub.clientID") { _ in .string(HubClient.newClientID()) }
+        libs.implement("hub.followUpSteer") { [weak controller] args in
+            guard let controller, args.count == 4, let machine = args[0].asString, let session = args[1].asString,
+                  let text = args[2].asString else { return .null }
+            return controller.sidebarAssistant?.followUpSteer(machine: machine, session: session, text: text,
+                                                              sessions: controller.sessions, cardWaits: args[3] == .bool(true)) ?? .null
+        }
         libs.implement("hub.query") { args in .string(HubClient.queryValue(args.first?.asString ?? "")) }
         libs.implementAction("hub.watch") { [weak self] args, _ in
             self?.controller?.watchSession(machineID: args.first?.asString ?? "", sessionID: args.count > 1 ? args[1].asString ?? "" : "")
@@ -33,6 +40,9 @@ final class HostLibraries {
         }
         libs.implementAction("app.openWeb") { [weak self] args, _ in
             if let path = args.first?.asString { self?.controller?.openWeb(path: path) }
+        }
+        libs.implementAction("app.openTerminalMenu") { [weak self] args, _ in
+            if let path = args.first?.asString { self?.controller?.window.openTerminalMenu(path: path) }
         }
         libs.implementAction("app.openURL") { args, _ in
             guard let raw = args.first?.asString, let url = URL(string: raw),
@@ -70,6 +80,49 @@ final class HostLibraries {
                 call.reply(controller.settingsValue())
             } catch {
                 call.fail(.string("http"))
+            }
+        }
+        libs.implementAsync("app.editTerminalPlacement") { [weak self] args, call in
+            guard let controller = self?.controller, let choice = args.first?.asString else { return call.fail(.string("http")) }
+            Task { @MainActor in
+                await controller.editTerminalPlacement(choice)
+                call.reply(.null)
+            }
+        }
+        libs.implementAsync("app.editSecondaryPlacement") { [weak self] args, call in
+            guard let controller = self?.controller, args.count == 3,
+                  let region = args[0].asString, let id = args[1].asString, let choice = args[2].asString else {
+                return call.fail(.string("http"))
+            }
+            Task { @MainActor in
+                await controller.editSecondaryPlacement(region: region, id: id, choice: choice)
+                call.reply(.null)
+            }
+        }
+        libs.implementAction("app.selectPromptConversation") { [weak self] args, _ in
+            guard let self, let controller = self.controller, args.count == 3,
+                  let machine = args[0].asString, let session = args[1].asString else { return }
+            let manager = args[2].asString.flatMap { $0.isEmpty ? nil : $0 }
+            controller.window.selectPromptConversation(machine: machine, session: session, manager: manager, from: self)
+        }
+        libs.implement("app.savedPromptDraft") { [weak self] args in
+            guard let self, let choice = args.first else { return .null }
+            return self.controller?.window.savedPromptDraft(choice, from: self) ?? .null
+        }
+        libs.implementAsync("app.editSavedPromptPlacement") { [weak self] args, call in
+            guard let controller = self?.controller, args.count == 3,
+                  let id = args[0].asString, let choice = args[1].asString, let generation = args[2].asInt else {
+                return call.fail(.string("http"))
+            }
+            Task { @MainActor in
+                if generation == controller.savedPrompts.generation {
+                    switch choice {
+                    case "retry": controller.savedPrompts.retry()
+                    case "restoreAll": await controller.savedPrompts.placements.restoreDefaults(in: SavedPromptPlacement.region.id)
+                    default: await controller.savedPrompts.edit(id, choice: choice, generation: generation)
+                    }
+                }
+                call.reply(.null)
             }
         }
         libs.implementAsync("app.dictationPermissions") { _, call in

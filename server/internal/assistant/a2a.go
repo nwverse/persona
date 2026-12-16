@@ -10,11 +10,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
+	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,10 +29,10 @@ const (
 	a2aComplete  = "completed"
 	a2aFailed    = "failed"
 	a2aCanceled  = "canceled"
-	a2aQueued    = "queued"
-	a2aSending   = "sending"
-	a2aDelivered = "delivered"
-	a2aUncertain = "uncertain"
+	a2aQueued    = relaypriority.A2AQueued
+	a2aSending   = relaypriority.A2ASending
+	a2aDelivered = relaypriority.A2ADelivered
+	a2aUncertain = relaypriority.A2AUncertain
 	a2aExpired   = "unconfirmed"
 	a2aDiscarded = "discarded"
 	a2aMaxText   = 12000
@@ -37,13 +40,14 @@ const (
 )
 
 var (
-	errA2AUnavailable = errors.New("A2A is unavailable for this session")
-	errA2ANotFound    = errors.New("A2A task not found")
-	errA2AConflict    = errors.New("A2A task changed, retry with the same message_id")
-	errA2ACancel      = errors.New("the A2A task cannot be canceled while its turn may be running")
-	errA2AInvalid     = errors.New("invalid A2A request")
-	errA2ADuplicate   = errors.New("message_id already identifies a different A2A message")
-	errA2ATrackDir    = fmt.Errorf("%w: an assistant or space root folder cannot host an A2A Agent; choose a project folder or a subdirectory under the space's work directory for cwd", errA2AUnavailable)
+	errA2AUnavailable    = errors.New("A2A is unavailable for this session")
+	errA2ANotFound       = errors.New("A2A task not found")
+	errA2AConflict       = errors.New("A2A task changed, retry with the same message_id")
+	errA2ACancel         = errors.New("the A2A task cannot be canceled while its turn may be running")
+	errA2AInvalid        = errors.New("invalid A2A request")
+	errA2ADuplicate      = errors.New("message_id already identifies a different A2A message")
+	errA2ATrackDir       = fmt.Errorf("%w: an assistant or space root folder cannot host an A2A Agent; choose a project folder or a subdirectory under the space's work directory for cwd", errA2AUnavailable)
+	errA2ALaunchDisabled = fmt.Errorf("%w: starting new A2A subagent sessions is disabled by configuration", errA2AUnavailable)
 )
 
 type a2aStore interface {
@@ -52,7 +56,7 @@ type a2aStore interface {
 	A2AGet(context.Context, string) (*db.A2ARow, error)
 	A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error)
 	A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error)
-	A2AUpdate(context.Context, db.A2ARow, time.Time, *time.Time) (bool, error)
+	A2AUpdate(context.Context, *db.A2ARow, time.Time, *time.Time) (bool, error)
 	A2AClaim(context.Context, int) ([]db.A2ARow, error)
 	A2AReady(context.Context, string, string) error
 	A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error)
@@ -112,6 +116,15 @@ type a2aBody struct {
 	QueueAlerted      bool       `json:"queue_alerted,omitempty"`
 	QueueAlertSeq     int        `json:"queue_alert_seq,omitempty"`
 	PreemptedAt       time.Time  `json:"preempted_at,omitzero"`
+	// AuthStale fingerprints the turn end and reply seen before an approval; that reply must not complete the task.
+	AuthStale string `json:"auth_stale,omitempty"`
+	// AuthClearAt is when the stale reply was first observed without the card, allowing resume before explicit failure.
+	AuthClearAt time.Time `json:"auth_clear_at,omitzero"`
+	// AuthInteractions are the permission/question cards whose resolution may resume this task. Empty means legacy or
+	// unattributed cards: their pending state is conservatively followed at session scope.
+	AuthInteractions []string `json:"auth_interactions,omitempty"`
+	// AuthCardsCaptured prevents later unrelated-turn cards from joining this auth episode.
+	AuthCardsCaptured bool `json:"auth_cards_captured,omitempty"`
 }
 
 type a2aLaunch struct {
@@ -127,12 +140,16 @@ type a2aLaunch struct {
 	Tier           string                            `json:"tier,omitempty"` // the Agent preset the caller named; a retry by message_id names it too
 	Resolved       *assistantwire.ResolvedLaunchWire `json:"resolved,omitempty"`
 	PermissionMode string                            `json:"permission_mode,omitempty"`
-	Pending        bool                              `json:"pending"`
-	Dispatch       bool                              `json:"dispatch,omitempty"`
-	Subagent       bool                              `json:"subagent,omitempty"`
-	Branch         string                            `json:"branch,omitempty"`
-	Title          string                            `json:"title,omitempty"`
-	PromptHash     string                            `json:"prompt_hash,omitempty"`
+	// CallerCeiling/Source capture the authority resolved in the originating request, including its live source
+	// permission, before asynchronous delivery runs without that request context.
+	CallerCeiling       string `json:"caller_ceiling,omitempty"`
+	CallerCeilingSource string `json:"caller_ceiling_source,omitempty"`
+	Pending             bool   `json:"pending"`
+	Dispatch            bool   `json:"dispatch,omitempty"`
+	Subagent            bool   `json:"subagent,omitempty"`
+	Branch              string `json:"branch,omitempty"`
+	Title               string `json:"title,omitempty"`
+	PromptHash          string `json:"prompt_hash,omitempty"`
 }
 
 type a2aTask struct {
@@ -149,10 +166,12 @@ func (t a2aTask) participant(c a2aCaller) bool {
 
 func (t *a2aTask) append(e a2aEvent) {
 	e.Seq, e.At = len(t.Events)+1, time.Now().UTC()
-	if relaypriority.A2ATerminal(e.State) {
+	// A question replaces the waiting/resumed notices from the same exchange.
+	// Otherwise a busy sender can answer it while those notices block the answer in the FIFO.
+	if relaypriority.A2ATerminal(e.State) || e.State == a2aInput || e.Kind == "message" {
 		for i := range t.Events {
 			old := &t.Events[i]
-			if old.Kind != "message" && old.Delivery == a2aQueued {
+			if old.Delivery == a2aQueued && old.supersededBy(e) {
 				old.Delivery = a2aDiscarded
 			}
 		}
@@ -200,6 +219,20 @@ func (s *Service) a2aMachineAllowed(ctx context.Context, cfg assistantwire.A2ACo
 	}
 	dev, ok := s.machineByName(ctx, machine)
 	return ok && dev.ID == machine
+}
+
+// dispatchRetry: messageID names a dispatch this Agent asked for already (admitDispatchA2A answers it and matches the
+// tier it named then), so its tier is not resolved again.
+func (s *Service) dispatchRetry(ctx context.Context, from a2aRef, messageID string) bool {
+	if messageID == "" {
+		return false
+	}
+	st, err := s.a2aStore()
+	if err != nil {
+		return false
+	}
+	row, err := st.A2ARequest(ctx, a2aSessionCaller(from).Owner, messageID)
+	return err == nil && row != nil
 }
 
 // Persona binds callers to Node-attested sessions and keeps discovery and delivery
@@ -356,15 +389,14 @@ func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 			break
 		}
 	}
-	ok, err := st.A2AUpdate(ctx, t.A2ARow, status, next)
+	ok, err := st.A2AUpdate(ctx, &t.A2ARow, status, next)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errA2AConflict
 	}
-	t.Revision++
-	if relaypriority.A2ATerminal(t.State) {
+	if relaypriority.A2ATerminal(t.State) || t.State == a2aInput || t.State == a2aAuth {
 		s.a2aSignal()
 	}
 	return nil
@@ -395,6 +427,22 @@ func (s *Service) a2aValidateSendOpts(ctx context.Context, c a2aCaller, opts a2a
 	return opts, nil
 }
 
+func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) (Device, error) {
+	if caller.Session == "" || to.Session != "" || contextID != "" {
+		return Device{}, errA2AInvalid
+	}
+	dev, ok := s.machineByName(ctx, to.Machine)
+	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, ok && s.a2aMachineAllowed(ctx, cfg, to.Machine), errA2AInvalid, errA2AUnavailable)
+	if err != nil {
+		return Device{}, err
+	}
+	launch.CWD, launch.PermissionMode, launch.Subagent = cwd, perm, true
+	if s.agentWorkdirBlocked(ctx, dev, launch.CWD) {
+		return Device{}, errA2ATrackDir
+	}
+	return dev, nil
+}
+
 func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || contextID != "" && !relaypriority.ValidA2AID(contextID) {
 		return nil, errA2AInvalid
@@ -402,26 +450,13 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	var opts a2aSendOpts
 	if len(sendOpts) > 0 {
 		var err error
-		opts, err = s.a2aValidateSendOpts(ctx, c, sendOpts[0])
-		if err != nil {
+		if opts, err = s.a2aValidateSendOpts(ctx, c, sendOpts[0]); err != nil {
 			return nil, err
 		}
 	}
 	if launch != nil {
-		if c.Ref.Session == "" || to.Session != "" || contextID != "" {
-			return nil, errA2AInvalid
-		}
-		dev, ok := s.machineByName(ctx, to.Machine)
-		if !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) || !relaypriority.ValidA2AText(launch.CWD) {
-			return nil, errA2AUnavailable
-		}
-		launch.PermissionMode = strings.TrimSpace(launch.PermissionMode)
-		launch.Subagent = true
-		launch.CWD = proto.ExpandHome(launch.CWD, dev.Home)
-		if s.agentWorkdirBlocked(ctx, dev, launch.CWD) {
-			// Assistant home and space root directories host assistant conversations, not agents;
-			// subdirectories under a space's configured WorkDirRoot (default "<space>/work/") are allowed.
-			return nil, errA2ATrackDir
+		if _, err := validateA2ALaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
+			return nil, err
 		}
 		// Check for an idempotent retry BEFORE validating current launch toggle or caller permission,
 		// so a caller recovering from a lost launch reply is never blocked by later policy/mode changes.
@@ -429,14 +464,16 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 			return a2aCheckRetry(old, err, to, contextID, text, wake, launch, opts)
 		}
 		if !cfg.LaunchAllowed() {
-			return nil, fmt.Errorf("%w: starting new A2A subagent sessions is disabled by configuration", errA2AUnavailable)
+			return nil, errA2ALaunchDisabled
 		}
 		if launch.PermissionMode != "" {
-			mode, err := s.a2aLaunchPermissionMode(ctx, c.Ref, launch.PermissionMode)
-			if err != nil {
+			var err error
+			if launch.PermissionMode, err = s.a2aLaunchPermissionMode(ctx, c.Ref, launch.PermissionMode); err != nil {
 				return nil, err
 			}
-			launch.PermissionMode = mode
+		}
+		if launch.CallerCeiling == "" {
+			launch.CallerCeiling, launch.CallerCeilingSource = s.callerCapabilityCeiling(ctx, c.Ref.Machine, c.Ref.Session)
 		}
 		to.Session = newStartSessionID()
 		s.dispatch.admit.Lock()
@@ -463,8 +500,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 			return nil, errA2AUnavailable
 		}
 		var err error
-		targetSess, err = s.a2aSession(ctx, cfg, to)
-		if err != nil {
+		if targetSess, err = s.a2aSession(ctx, cfg, to); err != nil {
 			if errors.Is(err, errA2ANotFound) && s.a2aTargetMachineOffline(ctx, to) {
 				return nil, fmt.Errorf("%w: the receiving computer is offline", errA2AUnavailable)
 			}
@@ -475,19 +511,14 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	}
 	if contextID == "" {
 		contextID = randomHex(16)
-	} else {
-		rows, err := st.A2AList(ctx, c.Owner, to.Machine, to.Session, contextID, "", "", false, nil, 1)
-		if err != nil {
-			return nil, err
-		}
-		if len(rows) == 0 {
-			return nil, errA2ANotFound
-		}
+	} else if rows, err := st.A2AList(ctx, c.Owner, to.Machine, to.Session, contextID, "", "", false, nil, 1); err != nil {
+		return nil, err
+	} else if len(rows) == 0 {
+		return nil, errA2ANotFound
 	}
 	var initialReason string
-	var disconnected bool
+	var disconnected, hopAnswer bool
 	var hop int
-	var hopAnswer bool
 	if launch == nil {
 		now := s.a2aWakes.clock()
 		var err error
@@ -498,8 +529,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 			A2ARow:  db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
 			a2aBody: a2aBody{Wake: wake, Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt, UrgentInterrupt: cfg.UrgentInterruptEnabled()},
 		}
-		initialReason, disconnected, err = s.a2aPlanDelivery(ctx, &probe, targetSess, now)
-		if err != nil {
+		if initialReason, disconnected, err = s.a2aPlanDelivery(ctx, &probe, targetSess, now); err != nil {
 			return nil, err
 		}
 	}
@@ -519,8 +549,15 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	if err == nil && out != nil {
 		if out.Launch != nil {
 			s.recordA2ASubagent(out)
-		} else if out.ID == t.ID && hopAnswer {
-			s.a2aConsumeHopAnswer(ctx, c.Ref.Session)
+		} else if out.ID == t.ID {
+			if hopAnswer {
+				s.a2aConsumeHopAnswer(ctx, c.Ref.Session)
+			}
+			if out.Wake && c.Ref.Machine != "" && c.Ref.Session != "" && to.Session != "" {
+				// Retiring the sender's pending agent_send wait avoids a duplicate turn-end wake
+				// when an outside session replies directly through a2a_send (#16407).
+				s.dismissAgentSendReplyTarget(to.Session, SessionRef{MachineID: c.Ref.Machine, SessionID: c.Ref.Session}, s.a2aWakes.clock())
+			}
 		}
 	}
 	return out, err
@@ -530,7 +567,15 @@ func a2aPermissionRank(mode string) (int, bool) { return relaypriority.Permissio
 
 func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
 	proof := devicewire.SourcePermissionFrom(ctx)
-	return relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
+	mode, err := relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
+	if err != nil || mode == "plan" {
+		return mode, err
+	}
+	if ceiling, source := s.callerCapabilityCeiling(ctx, caller.Machine, caller.Session); !dispatchcap.Covers(ceiling, dispatchcap.ModeRequiredCeiling(mode)) {
+		why := launchadapt.CeilingSourceText(string(s.lang(ctx)), source).Text
+		return "", fmt.Errorf("%w: %s", errA2AInvalid, i18n.T(s.lang(ctx), "assistant-execution.refusal_mode_exceeds_ceiling", i18n.Args{"requested": requested, "ceiling": ceiling, "source": why}))
+	}
+	return mode, nil
 }
 
 func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
@@ -672,18 +717,7 @@ func a2aContinue(t *a2aTask, id, text string) (bool, error) {
 		}
 		return false, fmt.Errorf("%w: task is %s and not waiting for an answer", errA2AInvalid, t.State)
 	}
-	changed, err := a2aAppendOnce(t, ev)
-	if changed {
-		for i := len(t.Events) - 2; i >= 0; i-- {
-			if t.Events[i].State == a2aInput {
-				if t.Events[i].Delivery == a2aQueued {
-					t.Events[i].Delivery = a2aDiscarded
-				}
-				break
-			}
-		}
-	}
-	return changed, err
+	return a2aAppendOnce(t, ev)
 }
 
 func a2aCancel(t *a2aTask) (bool, error) {

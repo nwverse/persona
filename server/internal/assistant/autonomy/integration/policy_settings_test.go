@@ -66,7 +66,7 @@ func TestOrchestrationPolicySettingsHTTP(t *testing.T) {
 		t.Fatalf("default: %d %+v", code, view)
 	}
 
-	for _, bad := range []string{`""`, `null`, `true`, `17`, `{}`, `"unknown"`, `"MODEL_LED"`, `"balanced"`} {
+	for _, bad := range []string{`""`, `null`, `true`, `17`, `{}`, `"unknown"`, `"model-led"`, `"balanced"`} {
 		code, _, _ := doPolicyHTTP(t, svc, "PUT", "/api/v1/assistant", "assistant", "full",
 			`{"orchestration_policy":`+bad+`,"notes":"must not be saved"}`)
 		if code != http.StatusBadRequest {
@@ -90,14 +90,14 @@ func TestOrchestrationPolicySettingsHTTP(t *testing.T) {
 		}
 	}
 
-	for _, policy := range []string{settings.OrchestrationModelLed, settings.OrchestrationGuided} {
+	for _, policy := range []string{settings.LegacyOrchestrationModelLed, settings.OrchestrationGuided} {
 		code, _, view := doPolicyHTTP(t, svc, "PUT", "/api/v1/assistant", "assistant", "full",
 			`{"orchestration_policy":"`+policy+`"}`)
-		if code != http.StatusOK || view.OrchestrationPolicy != policy {
+		if code != http.StatusOK || view.OrchestrationPolicy != settings.OrchestrationGuided { // model_led is retired: saved as guided
 			t.Fatalf("save %s: %d %+v", policy, code, view)
 		}
 		reloaded := newPolicyService(t, "assistant", st, hub)
-		if _, _, v := doPolicyHTTP(t, reloaded, "GET", "/api/v1/assistant", "assistant", "full", ""); v.OrchestrationPolicy != policy {
+		if _, _, v := doPolicyHTTP(t, reloaded, "GET", "/api/v1/assistant", "assistant", "full", ""); v.OrchestrationPolicy != settings.OrchestrationGuided {
 			t.Fatalf("reload = %q, want %q", v.OrchestrationPolicy, policy)
 		}
 	}
@@ -120,17 +120,48 @@ func TestOrchestrationPolicyManagersKeepIndependentSettings(t *testing.T) {
 		for i, id := range ids {
 			svc := newPolicyService(t, id, stores[i], hub)
 			if pass == 0 && i == 0 {
-				if code, body, _ := doPolicyHTTP(t, svc, "PUT", "/api/v1/assistant", id, "full", `{"orchestration_policy":"model_led"}`); code != http.StatusOK {
+				if code, body, _ := doPolicyHTTP(t, svc, "PUT", "/api/v1/assistant", id, "full", `{"orchestration_policy":"autonomous","confirm_autonomous":true}`); code != http.StatusOK {
 					t.Fatalf("save: %d %s", code, body)
 				}
 			}
 			want := settings.OrchestrationGuided
 			if i == 0 {
-				want = settings.OrchestrationModelLed
+				want = settings.OrchestrationAutonomous
 			}
 			if _, _, view := doPolicyHTTP(t, svc, "GET", "/api/v1/assistant", id, "full", ""); view.OrchestrationPolicy != want {
 				t.Fatalf("pass %d manager %s: %q, want %q", pass, id, view.OrchestrationPolicy, want)
 			}
+		}
+	}
+}
+
+func TestDeliveryGateWritesKeepOwnerCard(t *testing.T) {
+	for _, item := range []string{
+		`{"action":"set","key":"assistant.delivery_gate","value":"off"}`,
+		`{"action":"set","key":"assistant.delivery_gate","value":"live"}`,
+		`{"action":"set","key":"assistant.delivery_gate","value":"merged"}`,
+		`{"action":"set","key":"assistant.done_needs_delivery","value":false}`,
+	} {
+		for _, payload := range []string{item, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},` + item + `]}`} {
+			t.Run(payload, func(t *testing.T) {
+				svc, hub, _ := seedTrustedService(t, settings.OrchestrationAutonomous)
+				before := "merged"
+				if strings.Contains(item, `"merged"`) {
+					before = "live"
+					if rec := doHTTPWithManager(t, svc, "PUT", "/api/v1/assistant", "assistant", "full", `{"delivery_gate":"live"}`); rec.Code != http.StatusOK {
+						t.Fatal(rec.Body.String())
+					}
+				}
+				call := assistant.ToolCall{Name: settings.ToolName, MachineID: "server", SessionID: "main-sess", Arguments: json.RawMessage(payload)}
+				card := toolWantsCard(t, svc, hub, call)
+				if card.DecisionClass != proto.DecisionInPerson || !strings.Contains(string(card.ToolInput), "delivery") {
+					t.Fatalf("expected owner-only delivery confirmation: %+v", card)
+				}
+				call.Arguments = json.RawMessage(`{"action":"get","key":"assistant.delivery_gate"}`)
+				if result := svc.Tool(t.Context(), call); result.IsError || result.Content[0].Text != before {
+					t.Fatalf("unconfirmed change affected the gate: %+v", result)
+				}
+			})
 		}
 	}
 }
@@ -166,6 +197,10 @@ func TestOrchestrationPolicyMCPToolConfirmationAndNotAutoApproved(t *testing.T) 
 					t.Fatalf("invalid value %s: %+v", value, r)
 				}
 			}
+			// Only a downgrade has a card now: from autonomous, a model_led write is one to guided.
+			if code, body, _ := doPolicyHTTP(t, svc, "PUT", "/api/v1/assistant", "assistant", "full", `{"orchestration_policy":"autonomous","confirm_autonomous":true}`); code != http.StatusOK {
+				t.Fatalf("enable autonomous: %d %s", code, body)
+			}
 			done := make(chan proto.ToolResult, 1)
 			go func() {
 				done <- toolCall(`{"action":"set","key":"assistant.orchestration_policy","value":"model_led"}`)
@@ -176,7 +211,7 @@ func TestOrchestrationPolicyMCPToolConfirmationAndNotAutoApproved(t *testing.T) 
 			case <-time.After(3 * time.Second):
 				t.Fatal("no owner confirmation card")
 			}
-			if !strings.Contains(card.Summary, settings.OrchestrationGuided) || !strings.Contains(card.Summary, settings.OrchestrationModelLed) || card.ToolName != "persona_settings" {
+			if !strings.Contains(card.Summary, settings.OrchestrationAutonomous+" -> "+settings.OrchestrationGuided) || card.ToolName != "persona_settings" {
 				t.Fatalf("unexpected card: %+v", card)
 			}
 			raw, _ := json.Marshal(tc.answer)
@@ -191,9 +226,9 @@ func TestOrchestrationPolicyMCPToolConfirmationAndNotAutoApproved(t *testing.T) 
 			case <-time.After(5 * time.Second):
 				t.Fatal("settings tool did not return")
 			}
-			want := settings.OrchestrationGuided
+			want := settings.OrchestrationAutonomous
 			if tc.applied {
-				want = settings.OrchestrationModelLed
+				want = settings.OrchestrationGuided
 			}
 			if r := toolCall(`{"action":"get","key":"assistant.orchestration_policy"}`); r.IsError || r.Content[0].Text != want {
 				t.Fatalf("confirmed setting = %+v, want %q", r, want)
@@ -225,10 +260,12 @@ func TestOrchestrationPolicyPromptBudgetAndZeroGuidedDriftPrompts(t *testing.T) 
 		}
 	}
 	fullGuided := prompts.RenderSupervisionInstructions()
+	// The retired model_led template's slim policy lives on as autonomous's (ModelLed alone renders guided now).
 	fullModelLed := prompts.RenderSupervisionInstructionsFor(prompts.SupervisionParts{
-		Main: true, Leader: true, Background: true, StartRemedies: true, ModelLed: true,
+		Main: true, Leader: true, Background: true, StartRemedies: true, ModelLed: true, Autonomous: true,
 	})
-	if len(fullModelLed) == 0 || len(fullModelLed) > 4500 {
+	// 4500 bytes held the retired model_led template; autonomous adds its own trusted-caller rules on top.
+	if len(fullModelLed) == 0 || len(fullModelLed) > 5000 {
 		t.Fatalf("model_led supervision instructions out of budget: %d bytes (guided=%d bytes)", len(fullModelLed), len(fullGuided))
 	}
 	if len(fullModelLed)*3 >= len(fullGuided) {

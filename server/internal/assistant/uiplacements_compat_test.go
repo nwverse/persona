@@ -21,18 +21,18 @@ import (
 
 // navigationHub keeps what the service broadcasts, whole.
 type navigationHub struct {
-	*fakeHub
+	Hub  Hub
 	mu   sync.Mutex
 	sent []map[string]any
 }
 
-func (h *navigationHub) Broadcast(ctx context.Context, b Broadcast) {
+func (h *navigationHub) broadcast(ctx context.Context, b Broadcast) {
 	var m map[string]any
 	_ = json.Unmarshal(b.Message, &m)
 	h.mu.Lock()
 	h.sent = append(h.sent, m)
 	h.mu.Unlock()
-	h.fakeHub.Broadcast(ctx, b)
+	h.Hub.Broadcast(ctx, b)
 }
 
 func (h *navigationHub) take() []map[string]any {
@@ -45,8 +45,8 @@ func (h *navigationHub) take() []map[string]any {
 
 func navigationService(t *testing.T, st Store) (*Service, *navigationHub) {
 	t.Helper()
-	h := &navigationHub{fakeHub: &fakeHub{}}
-	o := Options{Hub: h, Logf: testLogf(t)}
+	h := &navigationHub{Hub: &fakeHub{}}
+	o := Options{Hub: &hubOver{Hub: h.Hub, broadcast: h.broadcast}, Logf: testLogf(t)}
 	if st != nil {
 		o.Store = func() Store { return st }
 	}
@@ -184,9 +184,9 @@ func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
 		Dir: t.TempDir(), Pages: legacyPlaceSource{}, LegacyUIPlaces: legacyUIPlacementFeed,
 		Config: &extmgr.Config{}, Logf: testLogf(t),
 	})
-	ctx, cancel := context.WithCancel(t.Context())
+	runCtx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
-	go func() { stopped <- ext.Run(ctx) }()
+	go func() { stopped <- ext.Run(runCtx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -195,11 +195,11 @@ func TestUIPlacementsLegacyFeedsFilterAtExport(t *testing.T) {
 			t.Error("extensions Manager did not stop")
 		}
 	})
-	ctx, timeout := context.WithTimeout(ctx, 5*time.Second)
+	ctx, timeout := context.WithTimeout(runCtx, 5*time.Second)
 	defer timeout()
 	for _, path := range []string{"/api/v1/extensions/-/ui", "/api/v1/plugins/-/ui"} {
-		r := httptest.NewRequest(http.MethodGet, path+"?pages_overview=1", nil).WithContext(ctx)
-		w := httptest.NewRecorder()
+		r, w := httptest.NewRequest(http.MethodGet, path+"?pages_overview=1", nil).WithContext(ctx), httptest.NewRecorder()
+		r.Header.Set(assistantwire.RoleHeader, "full") // as the hub relays a full device: no role is no authority (#32077)
 		ext.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
 			t.Fatalf("legacy feed %s: %d %s", path, w.Code, w.Body)

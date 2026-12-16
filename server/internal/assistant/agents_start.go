@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
-	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -121,7 +120,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 				}
 			}
 			if own.Tier != "" {
-				if err := checkHostLauncher(params, agent); err != nil {
+				if err := models.CheckHostLauncher(params, agent); err != nil {
 					return nil, badRequest(err, s.appLang(ctx, p.Lang))
 				}
 			}
@@ -146,7 +145,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		}
 	}
 	delete(params, "launcher_default_effort")
-	s.setPlanThen(ctx, p.MachineID, params)
+	s.setPlanThen(ctx, p.MachineID, params, "")
 	// A session in Claude's desktop app has no tab: its manager names it from its first message with the model once the
 	// start has ended, off the start's path (agentnaming/desktop_start_naming.go).
 	if name, _ := params["tab_name"].(string); strings.TrimSpace(name) == "" && p.NameFrom != "" && !inDesktopApp {
@@ -160,7 +159,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 // machine says its launcher) goes on Model Settings › Agents' launcher and model rather than plain claude, which may not be
 // signed in there (node/sendsafe.go resumeLauncher). When that cannot run as a launcher the message goes as it was.
 func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (map[string]any, error) {
-	if err := webbundlereview.CheckSessions(p.SessionID); err != nil {
+	if err := checkReservedWebBundleSessions(p.SessionID); err != nil {
 		return nil, badRequest(err, s.models().RequestCtxLang(ctx))
 	}
 	params := p.Params
@@ -269,8 +268,6 @@ func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.
 }
 
 func localTabName(prompt string) string { return titlelang.LocalTabName(prompt) }
-
-func tabSlug(s string) string { return titlelang.TabSlug(s) }
 
 // orcaDefaultTabName is the name Orca gives every tab it opens without one (Orca 1.4.277): a name nobody chose too.
 const orcaDefaultTabName = "Terminal"

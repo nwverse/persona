@@ -219,20 +219,19 @@ func TestResolveHandoffTaskIDAndEdgeDetectors(t *testing.T) {
 	})
 }
 
-func TestSelectRuntimePREmptyPrimaryURL(t *testing.T) {
+func TestRuntimeFactsWithoutPrimaryURL(t *testing.T) {
 	for _, state := range []string{"open", "merged", "closed"} {
-		url, isPrimary, ok := taskapp.SelectRuntimePR("", state, true, false, nil, nil, nil)
-		if !ok || !isPrimary || url != "" {
-			t.Fatalf("empty primaryURL state=%q: got (%q, %t, %t), want (\"\", true, true)", state, url, isPrimary, ok)
+		facts := taskapp.NewRuntimeFacts(taskapp.DeliveryGateMerged, false)
+		if phase, _ := facts.ResolveProviderRuntimeTransition(""); phase != "" {
+			t.Fatalf("absent primary changed phase to %q", phase)
 		}
-	}
-	if _, _, ok := taskapp.SelectRuntimePR("", "", false, false, nil, nil, nil); ok {
-		t.Fatalf("absent primary with no earlier PRs must return ok=false")
-	}
-	// Primary merged with empty URL must beat earlier merged PR.
-	url, isPrimary, ok := taskapp.SelectRuntimePR("", "merged", true, false, []string{"https://github.com/o/r/pull/1"}, nil, func(string) string { return "merged" })
-	if !ok || !isPrimary || url != "" {
-		t.Fatalf("primary empty-URL merged lost to earlier merged: got (%q, %t, %t)", url, isPrimary, ok)
+		facts.Observe("", state, "", false, "", "", "", false)
+		facts.Observe("https://github.com/o/r/pull/1", "merged", "", false, "", "", "", false)
+		phase, _ := facts.ResolveProviderRuntimeTransition("")
+		delivery, _, _ := facts.ResolveRuntimeDelivery()
+		if phase == "" || (phase == w.TaskPhaseWorking) != (state == "closed") || (delivery == "merged") != (state == "merged") {
+			t.Fatalf("empty primary URL with %q: phase=%q, delivery=%q", state, phase, delivery)
+		}
 	}
 }
 
@@ -742,8 +741,8 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 	}
 	loopAfterRecap := loadPersistedInboxRow(t, database, "item:loop")
 	if loopAfterRecap.Handling == nil || loopAfterRecap.Handling.State != assistant.HandlingWaiting ||
-		loopAfterRecap.Follow == nil || loopAfterRecap.Follow.CheckAt == nil || loopAfterRecap.Follow.Checks != 1 {
-		t.Fatalf("recap after blocked did not return to HandlingWaiting with CheckAt intact: handling=%+v follow=%+v", loopAfterRecap.Handling, loopAfterRecap.Follow)
+		loopAfterRecap.Follow == nil || loopAfterRecap.Follow.CheckAt == nil || loopAfterRecap.Follow.Checks != 0 {
+		t.Fatalf("recap after blocked did not return to HandlingWaiting with CheckAt intact and Checks==0: handling=%+v follow=%+v", loopAfterRecap.Handling, loopAfterRecap.Follow)
 	}
 
 	// Repeat identical blocked report -> 0 secondary wake!
@@ -773,7 +772,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{
 			"todo_id": todoID, "verdict": "parked", "waiting_on": "date", "until": parkUntil, "reason": reason,
-			"evidence": map[string]any{"kind": "date", "next_actor": "external", "target": "external vendor", "wake": "Vendor maintenance window opens"},
+			"evidence": map[string]any{"kind": "date", "next_actor": "external", "target": "external vendor", "url": "https://example.org/vendor/maintenance", "wake": "Vendor maintenance window opens"},
 		})
 		if res := svc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: supervisor, Name: "task_review", Arguments: raw}); res.IsError {
 			t.Fatalf("task_review(parked) for %s failed: %+v", todoID, res.Content)
@@ -788,7 +787,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 	// 4) needs_user on t_needs: anti-double-reminder matrix!
 	needsArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_needs", "verdict": "needs_user",
-		"why_owner": "priority", "reason": "Choose pricing tier for customer",
+		"why_owner": "priority", "reason": "Choose pricing tier for customer", "prior_decision": "none", "new_context": "a new customer",
 		"recommend": "Standard tier", "cost_of_waiting": "Quote delayed",
 		"options": []map[string]string{
 			{"label": "Standard tier", "leads_to": "Send standard quote"},
@@ -891,7 +890,7 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 	_ = request[map[string]any](t, defSvc, "GET", "/api/v1/inbox", "full", nil, 200)
 	parkDefArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_prog_def", "verdict": "parked", "waiting_on": "date", "until": parkUntil, "reason": "Blocked at cap",
-		"evidence": map[string]any{"kind": "date", "next_actor": "external", "target": "external vendor", "wake": "Vendor maintenance window opens"},
+		"evidence": map[string]any{"kind": "date", "next_actor": "external", "target": "external vendor", "url": "https://example.org/vendor/maintenance", "wake": "Vendor maintenance window opens"},
 	})
 	if res := defSvc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: "chat-def", Name: "task_review", Arguments: parkDefArgs}); res.IsError {
 		t.Fatalf("park t_prog_def failed: %+v", res.Content)
@@ -1146,7 +1145,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		t.Fatalf("t_obs_ci wait_state was not recorded as observed PR wait: ok=%t err=%v stage=%+v", ok, err, stages["t_obs_ci"])
 	}
 
-	// P1-2 (coalesce): Two distinct blocked reports on t_coalesce while concurrency=1 -> coalesce in-place; when admitted, Checks==1 (not 2)!
+	// P1-2 (coalesce): Two distinct blocked reports on t_coalesce while concurrency=1 -> coalesce in-place; when admitted, Checks stays 0 and WakeAt is stamped!
 	b1Args, _ := json.Marshal(map[string]any{"kind": "blocked", "text": "Blocker reason one"})
 	if res := callAgentTool(t, svc, "dev-box", "worker-coalesce", "report_to_supervisor", b1Args); res.IsError {
 		t.Fatalf("blocked #1 failed: %+v", res.Content)
@@ -1186,7 +1185,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 	})
 	needsArgs, _ := json.Marshal(map[string]any{
 		"todo_id": "t_drop_chain", "verdict": "needs_user",
-		"why_owner": "priority", "reason": "Pick option", "recommend": "A", "cost_of_waiting": "Delayed",
+		"why_owner": "priority", "reason": "Pick option", "recommend": "A", "cost_of_waiting": "Delayed", "prior_decision": "none", "new_context": "a new case",
 		"options": []map[string]string{{"label": "A", "leads_to": "Do A"}, {"label": "B", "leads_to": "Do B"}},
 	})
 	if res := svc.Tool(ctx, assistant.ToolCall{MachineID: "dev-box", SessionID: "chat-drop", Name: "task_review", Arguments: needsArgs}); res.IsError {
@@ -1197,7 +1196,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		return r.Agent != nil && r.Agent.DeferredAt == nil && len(r.Chain) >= 2
 	})
 
-	// Free concurrency cap (bump to 4) and run handPass -> item:coalesce admitted ONCE with Checks==1 and latest summary; item:drop_chain stays unwoken!
+	// Free concurrency cap (bump to 4) and run handPass -> item:coalesce admitted ONCE with Checks==0 and latest summary; item:drop_chain stays unwoken!
 	hub.setInboxConfig(json.RawMessage(`{"agent":{"enabled":true,"concurrency":4}}`), nil)
 	if err := svc.InboxCollected(ctx, w.InboxRound{Epoch: "ep-admit-coalesced", Seq: 1}); err != nil {
 		t.Fatal(err)
@@ -1206,8 +1205,8 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		return len(hub.sendsFor("sess_coalesce")) == 1
 	})
 	admitted := loadPersistedInboxRow(t, database, "item:coalesce")
-	if admitted.Follow == nil || admitted.Follow.Checks != 1 {
-		t.Fatalf("coalesced deferred progress wake burned multiple checks: checks=%d, want 1", admitted.Follow.Checks)
+	if admitted.Follow == nil || admitted.Follow.Checks != 0 {
+		t.Fatalf("coalesced deferred progress wake burned follow-up checks: checks=%d, want 0", admitted.Follow.Checks)
 	}
 	if !strings.Contains(hub.sendsFor("sess_coalesce")[0], "Blocker reason two") {
 		t.Fatalf("coalesced wake delivered stale reason:\n%s", hub.sendsFor("sess_coalesce")[0])

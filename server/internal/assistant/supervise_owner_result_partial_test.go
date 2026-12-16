@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -160,15 +160,15 @@ func (s *durableLogicalTestStore) PutConversationPage(ctx context.Context, p db.
 	return s.hist.PutConversationPage(ctx, p)
 }
 
-func (s *durableLogicalTestStore) ConversationItems(ctx context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (s *durableLogicalTestStore) ConversationItems(ctx context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]logwire.Item, error) {
 	return s.hist.ConversationItems(ctx, machine, sid, history, from, through, limit, newest)
 }
 
-func (s *durableLogicalTestStore) ConversationItemsContaining(ctx context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+func (s *durableLogicalTestStore) ConversationItemsContaining(ctx context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]logwire.Item, error) {
 	return s.hist.ConversationItemsContaining(ctx, machine, sid, history, after, through, needle, limit)
 }
 
-func (s *durableLogicalTestStore) ConversationItem(ctx context.Context, machine, sid, history, id string) (*conversationlog.Item, error) {
+func (s *durableLogicalTestStore) ConversationItem(ctx context.Context, machine, sid, history, id string) (*logwire.Item, error) {
 	return s.hist.ConversationItem(ctx, machine, sid, history, id)
 }
 
@@ -376,11 +376,11 @@ func TestOwnerResultDurableHistoryPartialSeparation(t *testing.T) {
 			},
 		},
 		{
-			name: "truncated supervision_finish tool_result refuses",
+			name: "truncated wrapped supervision_finish tool_result refuses",
 			items: func(at, after time.Time) []proto.Item {
 				return []proto.Item{
 					{ID: "u1", Seq: 1, TS: after, Role: "user", Kind: proto.KindText, Text: "supervision wake", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
-					{ID: "tu1", Seq: 2, TS: after.Add(time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call-finish", ToolName: "mcp__persona__supervision_finish"},
+					{ID: "tu1", Seq: 2, TS: after.Add(time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call-finish", ToolName: "mcp__persona__persona_call", ToolInput: json.RawMessage(`{"name":"supervision_finish","arguments":{}}`)},
 					{ID: "tr1", Seq: 3, TS: after.Add(2 * time.Second), Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-finish", Text: `{"visibility":"silent"}`, FullSize: 9000},
 				}
 			},
@@ -420,7 +420,7 @@ func TestOwnerResultRetiredFrozenSegmentWithTruncatedToolResult(t *testing.T) {
 		SessionID: "conv1",
 		History:   "logical-h2",
 		Epoch:     2,
-		Segments:  []conversationlog.Segment{retired, active},
+		Segments:  []logwire.Segment{retired, active},
 	}
 	st := &durableLogicalTestStore{
 		memLogicalStore: &memLogicalStore{

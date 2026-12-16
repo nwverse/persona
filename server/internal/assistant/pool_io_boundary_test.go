@@ -24,7 +24,7 @@ import (
 // transaction, connection, or pgx.Rows across the I/O boundary, the single-connection probe
 // deterministically fails with ErrPoolSaturated / context.DeadlineExceeded.
 type poolFreeIOBoundaryHub struct {
-	*fakeHub
+	Hub      Hub
 	db       *db.DB
 	probes   atomic.Int64
 	failures atomic.Int64
@@ -44,7 +44,7 @@ func (h *poolFreeIOBoundaryHub) assertPoolFree(ctx context.Context, op string) e
 	return nil
 }
 
-func (h *poolFreeIOBoundaryHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *poolFreeIOBoundaryHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if err := h.assertPoolFree(ctx, p.Method); err != nil {
 		return nil, err
 	}
@@ -53,7 +53,7 @@ func (h *poolFreeIOBoundaryHub) DeviceCall(ctx context.Context, p DeviceCall) (j
 			return out, err
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 // TestPoolFreeAtIOBoundary verifies both halves of the I/O-boundary fixture (#18578):
@@ -69,8 +69,8 @@ func TestPoolFreeAtIOBoundary(t *testing.T) {
 	fh.setSessions("server", proto.Session{SessionID: "s-phys-1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusIdle, Rev: 100})
 
 	ioHub := &poolFreeIOBoundaryHub{
-		fakeHub: fh,
-		db:      database,
+		Hub: fh,
+		db:  database,
 		onCall: func(_ context.Context, p DeviceCall) (json.RawMessage, bool, error) {
 			if p.Method == DeviceAssistantSend {
 				return json.RawMessage(`{"ok":true}`), true, nil
@@ -82,7 +82,7 @@ func TestPoolFreeAtIOBoundary(t *testing.T) {
 	// 1. Negative self-check: calling DeviceCall while holding a transaction MUST fail deterministically.
 	var negErr error
 	_ = database.Transaction(ctx, func(_ pgx.Tx) error {
-		_, negErr = ioHub.DeviceCall(ctx, DeviceCall{Device: "server", Method: "planted.io_under_tx"})
+		_, negErr = ioHub.deviceCall(ctx, DeviceCall{Device: "server", Method: "planted.io_under_tx"})
 		return nil
 	})
 	if negErr == nil {
@@ -99,7 +99,7 @@ func TestPoolFreeAtIOBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := withSettings(t, fh, New(Options{
-		Hub:   ioHub,
+		Hub:   &hubOver{Hub: fh, deviceCall: ioHub.deviceCall},
 		Store: func() Store { return database },
 		Logf:  t.Logf,
 	}))

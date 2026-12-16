@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -404,6 +405,18 @@ func (h *fleetTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 		h.started = append(h.started, call.Device+":"+p.Cwd)
 		h.mu.Unlock()
 		return json.RawMessage(`{"session_id":"agent_started_1"}`), nil
+	case "session.items":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(call.Params, &p)
+		h.mu.Lock()
+		known := slices.ContainsFunc(h.sessions[call.Device], func(s proto.Session) bool { return s.SessionID == p.SessionID })
+		h.mu.Unlock()
+		if !known {
+			return json.RawMessage(`{"items":[]}`), nil
+		}
+		return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Run the tests"}]}`), nil
 	default:
 		return h.batchTestHub.DeviceCall(ctx, call)
 	}
@@ -462,19 +475,28 @@ func (d *fleetTestDevices) MachineResources(string) (*proto.Machine, *proto.Metr
 }
 
 func (d *fleetTestDevices) Sessions(id string) ([]proto.Session, bool) {
-	return slices.Clone(d.hub.sessions[id]), d.Has(id)
+	d.hub.mu.Lock()
+	out := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
-	return append(dst, d.hub.sessions[id]...), d.Has(id)
+	d.hub.mu.Lock()
+	out := append(dst, d.hub.sessions[id]...)
+	d.hub.mu.Unlock()
+	return out, d.Has(id)
 }
 
 func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
 	}
+	d.hub.mu.Lock()
+	sessions := slices.Clone(d.hub.sessions[id])
+	d.hub.mu.Unlock()
 	var out []proto.Session
-	for _, s := range d.hub.sessions[id] {
+	for _, s := range sessions {
 		cp := s
 		if keep(&cp) {
 			out = append(out, cp)
@@ -484,6 +506,8 @@ func (d *fleetTestDevices) SessionsWhere(id string, keep func(*proto.Session) bo
 }
 
 func (d *fleetTestDevices) Session(id, session string) (proto.Session, bool) {
+	d.hub.mu.Lock()
+	defer d.hub.mu.Unlock()
 	for _, s := range d.hub.sessions[id] {
 		if s.SessionID == session {
 			return s, true
@@ -650,17 +674,25 @@ func toolText(r proto.ToolResult) string {
 	return strings.Join(parts, "\n")
 }
 
-func TestFleetAutonomyDefaultOffZeroRegression(t *testing.T) {
-	s, hub, _, _, _, _ := newFleetHarness(t, false)
-	// Setting edit still requires card.
-	_, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+func seedGuidedOwner(t *testing.T, store interface {
+	PutSetting(context.Context, string, any) error
+}, session string) {
+	t.Helper()
+	if err := store.PutSetting(t.Context(), "assistant.origins", map[string]any{session: map[string]any{"machine_id": "server", "origin": "user", "by": "start", "at": time.Now().UTC()}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGuidedTier1WithoutFleetSwitch(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, false)
+	res, card, gotCard := runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"action":"set","key":"assistant.notes","value":"Updated note"}`),
 	})
-	if !gotCard || card.ToolName != "persona_settings" {
-		t.Fatalf("default-off assistant.notes must require card, got card=%v (%+v)", gotCard, card)
+	if res.IsError || gotCard || store.auditCount() != 1 {
+		t.Fatalf("expected audited internal note, got %v %v", res, card)
 	}
 	// Non-chain idle agent close still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -672,15 +704,15 @@ func TestFleetAutonomyDefaultOffZeroRegression(t *testing.T) {
 	if !gotCard {
 		t.Fatal("default-off non-chain agent_archive(close=true) must require card")
 	}
-	// Recurring schedule without explicit user request still requires card.
-	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
+	// Internal schedules are also eligible without the legacy switch.
+	res, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
 		Name:      "schedule_routine",
 		MachineID: "server",
 		SessionID: "main-1",
 		Arguments: json.RawMessage(`{"title":"Status check","prompt":"Check status","cron":"*/30 * * * *","push":"asked"}`),
 	})
-	if !gotCard {
-		t.Fatal("default-off schedule_routine must require card")
+	if res.IsError || gotCard || store.auditCount() != 2 {
+		t.Fatalf("expected audited internal schedule, got %v %v", res, card)
 	}
 	// Watch source without explicit user request still requires card.
 	_, card, gotCard = runToolWithCardDeny(t, s, hub, assistant.ToolCall{
@@ -820,6 +852,48 @@ func TestFleetAutonomyModelProfileClearCaptureDeactivate(t *testing.T) {
 	audit, ok = store.lastAudit()
 	if !ok || audit.outcome != "saved" || audit.ix.DecisionClass != proto.DecisionDirection {
 		t.Fatalf("model_profile_capture audit = %+v", audit)
+	}
+}
+
+func TestModelTierEffortSettingRoundTrip(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
+		Name: "gateway", Kind: "launcher", Agent: "claude", Model: "example-no-thinking", BaseURL: "https://api.example.com",
+		Models: []proto.ProviderModel{{ID: "example-no-thinking", NoEffort: true}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	profiles := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{
+		{ID: "economy", Name: "Economy", Tiers: map[string]models.ModelTier{"core": {Launcher: "gateway", Model: "example-no-thinking"}}},
+		{ID: "performance", Name: "Performance", Tiers: map[string]models.ModelTier{"core": {Launcher: "claude", Effort: "legacy-invalid"}}},
+	}}
+	if err := store.PutSetting(ctx, models.ModelProfilesKey, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "economy"}); err != nil {
+		t.Fatal(err)
+	}
+	call := assistant.ToolCall{MachineID: "server", SessionID: "main-1", Name: "persona_settings"}
+	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"low","profiles":["economy"]}}`)
+	if res, _, card := runToolWithCardDeny(t, s, hub, call); !res.IsError || card {
+		t.Fatalf("unsupported effort reached approval: %+v", res)
+	}
+	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"none","profiles":["economy"]}}`)
+	if res, _, card := runToolWithCardDeny(t, s, hub, call); res.IsError || card {
+		t.Fatalf("persona_settings refused none: %+v", res)
+	}
+	var saved models.ModelProfiles
+	if ok, err := store.Setting(ctx, models.ModelProfilesKey, &saved); err != nil || !ok {
+		t.Fatalf("read saved profiles: found %v, error %v", ok, err)
+	}
+	if len(saved.Profiles) != 2 || saved.Profiles[0].ID != "economy" || saved.Profiles[0].Tiers["core"].Effort != "none" ||
+		saved.Profiles[1].ID != "performance" || saved.Profiles[1].Tiers["core"].Effort != "legacy-invalid" {
+		t.Fatalf("saved profiles = %+v", saved)
+	}
+	call.Arguments = json.RawMessage(`{"action":"get","key":"model_profiles.tiers"}`)
+	if res := s.Tool(ctx, call); res.IsError || !strings.Contains(toolText(res), "example-no-thinking · none") {
+		t.Fatalf("get omitted the saved effort: %+v", res)
 	}
 }
 
@@ -1163,7 +1237,9 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 		{"set", "assistant.agent_card_supervision", `"all"`},
 		{"set", "assistant.agent_cards_to_owner", `true`},
 		{"set", "assistant.question_timeout_minutes", `10`},
-		{"set", "assistant.orchestration_policy", `"model_led"`},
+		// From the default tier the only change left is autonomous, which a tool may never make; a model_led write is
+		// now guided, so here it would change nothing.
+		{"set", "assistant.orchestration_policy", `"autonomous"`},
 		{"set", "assistant.autopull_idle_directions", `true`},
 		{"set", "assistant.autopull_replenish_idle_directions", `true`},
 	}
@@ -1184,7 +1260,8 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 }
 
 func TestFleetAutonomyTaskPlanPillarB(t *testing.T) {
-	s, hub, _, trust, _, _ := newFleetHarness(t, true)
+	s, hub, store, trust, _, _ := newFleetHarness(t, true)
+	seedGuidedOwner(t, store, "chat-1")
 
 	// 1. Ordinary non-supervisor conversation dispatches writable task on confirmed box (not in tasks.trust).
 	res := s.Tool(t.Context(), assistant.ToolCall{
@@ -1493,5 +1570,35 @@ func TestFleetAutonomyAdmissionTimeWindowsAndCAS(t *testing.T) {
 	var afterStale assistantwire.AdmissionSettings
 	if _, err := store.Setting(t.Context(), "assistant.admission", &afterStale); err != nil || afterStale.DirectionCap == nil || *afterStale.DirectionCap != 9 {
 		t.Fatalf("concurrent admission value was overwritten: err=%v got=%+v", err, afterStale)
+	}
+}
+
+func TestGuidedTier1AutonomousSettingKeepsEngineRollback(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	if err := store.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main-1", "orchestration_policy": "autonomous", "auto_approve_reversible_settings": true, "recent_task_chats": false}); err != nil {
+		t.Fatal(err)
+	}
+	res, _, card := runToolWithCardDeny(t, s, hub, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1", Arguments: json.RawMessage(`{"action":"set","key":"assistant.recent_task_chats","value":true}`)})
+	if res.IsError || card || store.auditCount() != 0 {
+		t.Fatalf("autonomous setting took the wrong path: %+v card=%v", res, card)
+	}
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, "/api/v1/assistant/autonomy/audit"+path, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	var list assistantwire.AutonomousAuditList
+	rec := request("GET", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || len(list.Entries) != 1 || !list.Entries[0].Reversible || list.Entries[0].Tier != "autonomous" {
+		t.Fatalf("missing reversible audit: %s", rec.Body)
+	}
+	if rb := request("POST", "/"+string(list.Entries[0].ID)+"/rollback"); rb.Code != 200 {
+		t.Fatalf("rollback failed: %s", rb.Body)
+	}
+	var restored assistant.Settings
+	if ok, err := store.Setting(t.Context(), "assistant", &restored); err != nil || !ok || restored.RecentTaskChats == nil || *restored.RecentTaskChats {
+		t.Fatalf("setting not restored: %v", err)
 	}
 }

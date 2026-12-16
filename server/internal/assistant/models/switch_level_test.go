@@ -7,6 +7,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestAgyAccountSwitchRequiresHandoff(t *testing.T) {
+	d := switchDecl()
+	account := proto.ShellChannel("agy@work")
+	d.Channels[account] = proto.ChannelSupply{Name: account, Kind: proto.ChannelExternalShell, Runtime: "agy"}
+	d.Aliases = append(d.Aliases, ExecAlias{Name: "agy@work", Spec: proto.ExecutionSpec{Runtime: "agy", Channel: account}})
+	from := ConversationExecution{Machine: "m1", Runtime: "agy", Channel: "gem", Model: "x"}
+	to := ConversationExecution{Machine: "m1", Runtime: "agy", Channel: account, Model: "x"}
+	if got := d.ClassifySwitch(from, to); got != SwitchHandoff {
+		t.Fatalf("cross-account switch = %s, want handoff", got)
+	}
+}
+
 // Hub classifySwitch must agree with the node's private-profile boundary for Claude Code: managed API-key channels
 // resume across channels, while leaving a managed private profile for native/shell or touching an OAuth-only managed
 // profile hands off cleanly instead of saving a pick that later fails with HTTP 409 on send.
@@ -121,5 +133,32 @@ func TestProcRevIgnoresTheModelList(t *testing.T) {
 	moved.BaseURL = "https://other.example.com"
 	if rotated.ProcRevFor(rotated.KeySealed) == base || moved.ProcRevFor(moved.KeySealed) == base {
 		t.Fatal("a key or address change kept the process revision")
+	}
+}
+
+func TestClassifySwitchAgyLaunchers(t *testing.T) {
+	d := switchDecl()
+	shell := proto.ShellChannel("agy-work")
+	d.Channels[shell] = proto.ChannelSupply{Name: shell, Kind: proto.ChannelExternalShell, Runtime: "agy"}
+	d.Aliases = append(d.Aliases, ExecAlias{Name: "agy-work", Spec: proto.ExecutionSpec{Runtime: "agy", Channel: shell}})
+	from := ConversationExecution{Machine: "m1", Runtime: "agy", Channel: "gem", Launcher: "gem-agy", Model: "x"}
+	to := ConversationExecution{Machine: "m1", Runtime: "agy", Channel: shell, Launcher: "agy-work", Model: "x"}
+	for _, pair := range [][2]ConversationExecution{{from, to}, {to, from}} {
+		if got := d.ClassifySwitch(pair[0], pair[1]); got != SwitchResume {
+			t.Fatalf("%v: got %s, want resume", pair, got)
+		}
+	}
+	alias := from
+	alias.Launcher = "other-agy"
+	if d.ClassifySwitch(from, alias) != SwitchResume {
+		t.Fatal("a launcher change on the same channel must restart the worker")
+	}
+	to.Machine = "m2"
+	if d.ClassifySwitch(from, to) != SwitchHandoff {
+		t.Fatal("cross-machine resume")
+	}
+	to.Machine, to.PermissionMode = "m1", "plan"
+	if d.ClassifySwitch(from, to) != SwitchHandoff {
+		t.Fatal("permission change resumed")
 	}
 }

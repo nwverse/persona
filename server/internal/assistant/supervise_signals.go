@@ -10,10 +10,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,6 +27,8 @@ import (
 // ---- signals ----
 
 const (
+	sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted = bgjob.Alert, bgjob.Escalated, bgjob.Completed
+
 	sigReview        = "review"         // the work looks finished: review it
 	sigIdle          = "idle"           // its agents stopped, and the work is not finished
 	sigUnjudged      = "unjudged"       // its agents stopped, and the judge could not say whether the work is finished
@@ -46,7 +53,7 @@ const (
 	sigDecide        = "decide"         // a task leader's worker needs a decision its leader cannot make: told the conversation above the leader (task_leader.go)
 	sigDecisionReply = "decision_reply" // the owner wrote in a task's Agent chat; its pending decision needs confirmation
 	// sigStuck: the stuck watch found it stuck (did not start, stopped, or no progress for long) and wakes its own
-	// supervisor; sigStuckEscalated: that supervisor did not act within stuckEscalateAfter, told the main one (stuck_watch.go).
+	// supervisor; sigStuckEscalated tells main when the incident remains open past stuckEscalateAfter.
 	sigStuck          = "stuck"
 	sigStuckEscalated = "stuck_escalated"
 	// sigAgentSendReplies: all targets of a conversation's non-handoff agent_send batch have settled.
@@ -71,6 +78,9 @@ const (
 	sigPRMerged = "pr_merged"
 	// sigParentCloseout: an open parent to-do with no active Agent has all part_of children done (todo_parent_closeout.go, #13100).
 	sigParentCloseout = "parent_closeout"
+	// sigCoveredByDone: the task another to-do covered by (#31238) reached a terminal state; the registering supervisor
+	// gets one look-back reminder (todo_covered_by.go).
+	sigCoveredByDone = "covered_by_done"
 	// sigOutageRecovery: coalesced per-task recovery digest emitted once a provider-wide outage recovers after holding
 	// outage-caused interrupted and unjudged signals (supervise_outage.go, #13158).
 	sigOutageRecovery = "outage_recovery"
@@ -133,7 +143,11 @@ type agentSendWakeTarget struct {
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
-	WorkerSet       string `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
+	BgJob           *bgjobwire.Wake    `json:"bg_job,omitempty"`
+	RaisedBy        string             `json:"raised_by,omitempty"`
+	SpaceSlug       string             `json:"space_slug,omitempty"`
+	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
+	WorkerSet       string             `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
 	TaskResultID    string `json:"task_result_id,omitempty"`
 	// Handoff is an idle-shaped report that an owner's decision or review rework did not reach the agent.
@@ -155,11 +169,13 @@ type superviseSignal struct {
 	// Closeout evidence is captured with the signal so retries render and acknowledge the same facts.
 	MergedPRs      []string               `json:"merged_prs,omitzero"`
 	ClosedChildren *concernClosedChildren `json:"closed_children,omitempty"`
-	PREventID      string                 `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
-	Deliveries     []todoruntime.Key      `json:"todo_deliveries,omitempty"`
-	BlockerPRs     []string               `json:"blocker_prs,omitempty"`
-	MergeTrainTurn *mergeTrainTurnWake    `json:"merge_train_turn,omitempty"`
-	WriteConflict  *writeConflictWake     `json:"write_conflict,omitempty"`
+	// CoveredByDone carries the covering task id/outcome for a sigCoveredByDone look-back wake (#31238).
+	CoveredByDone  *coveredByDoneSignal `json:"covered_by_done,omitempty"`
+	PREventID      string               `json:"pr_event_id,omitempty"` // names a review or comment, including during owner decisions
+	Deliveries     []todoruntime.Key    `json:"todo_deliveries,omitempty"`
+	BlockerPRs     []string             `json:"blocker_prs,omitempty"`
+	MergeTrainTurn *mergeTrainTurnWake  `json:"merge_train_turn,omitempty"`
+	WriteConflict  *writeConflictWake   `json:"write_conflict,omitempty"`
 	// Unreachable: this decision exists because its assigned task leader Agent or Assistant supervisor could not be
 	// reached, not because the worker waits for the user. It stays a decision even when the worker is not needs_user.
 	// Recipient distinguishes an unreachable Assistant supervisor from the existing task-leader-Agent escalation.
@@ -263,6 +279,10 @@ const (
 	supervisionUser   = "user"
 )
 
+func (g superviseSignal) matterWake() bool {
+	return g.Kind == truth.Unattended || g.Kind == truth.Escalated
+}
+
 func (g superviseSignal) level() string {
 	if g.Kind == sigParkedSummary {
 		return supervisionInfo
@@ -280,7 +300,7 @@ func (g superviseSignal) userLevel() bool {
 		return false
 	}
 	switch g.Kind {
-	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout,
+	case sigAcceptanceRecheck, sigReview, sigHandoffResult, sigAgentSendReplies, sigCardlessWait, sigPRMerged, sigParentCloseout, sigCoveredByDone,
 		sigNeedsYou, sigAsk, sigDecide, sigEscalated, sigDecisionReply, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigNeedsUserExternalInfo, sigStaleTodo,
 		sigParkDecided, sigParkedDue, sigFailed, sigInterrupted, sigOrphaned, sigTimedOut, sigAllStopped, sigStuck, sigStuckEscalated:
@@ -310,6 +330,9 @@ func (g superviseSignal) prConflictURL() string {
 // id names what a newer signal replaces while it waits: the task's signal of that kind (a report: of that kind of
 // report, so a progress report does not push out a question).
 func (g superviseSignal) id() string {
+	if g.Kind == truth.Escalated {
+		return g.Kind + "@" + g.Key
+	}
 	if g.Kind == sigForegroundStalled {
 		return g.Todo + "|" + g.Kind + "@" + g.Machine + "/" + g.Session
 	}
@@ -328,7 +351,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
-	if g.Kind == sigRecovered && hasTodoDelivery(g) {
+	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigPRMerged {
@@ -396,13 +419,13 @@ func (g superviseSignal) custodyClass() custody.Class {
 		return custody.ClassDecision()
 	}
 	switch g.Kind {
-	case sigAcceptanceRecheck, sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
-		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent:
+	case truth.Unattended, truth.Escalated, sigAcceptanceRecheck, sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
+		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigCoveredByDone, sigPREvent:
 		return custody.ClassReturn()
 	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigAdmissionWait, sigCardlessWait, sigStuck, sigStuckEscalated, sigParkedDue,
 		sigParkContactDue, sigParkPRReviewDue, sigTodoReady, sigNeedsUserExternalInfo, sigOutageRecovery, sigOwnerPresent,
-		sigTopicFollowup, sigPRConflict, sigEstimateDue:
+		sigTopicFollowup, sigPRConflict, sigEstimateDue, sigOwnerWords, sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted:
 		return custody.ClassDecision()
 	}
 	switch {
@@ -426,10 +449,12 @@ func (g superviseSignal) digestAtOnce() bool {
 }
 
 type superviseBook struct {
-	routingMu  sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
-	mu         sync.Mutex
-	writeMu    sync.Mutex // one ledger write at a time (updateSupervision)
-	sentinelMu sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
+	parkWatchAsking sync.Mutex   // serialize watch approval cards across reviews
+	progress        progressBook // progress watches have their own lock (supervise_progress.go)
+	routingMu       sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
+	mu              sync.Mutex
+	writeMu         sync.Mutex // one ledger write at a time (updateSupervision)
+	sentinelMu      sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
 	// sentinelMem is the process-memory fallback for the sentinel budget when the Service has no Store
 	// (storeless build). The published map is treated as immutable after publication: loadSentinelRecovery
 	// copies it under the atomic pointer and mutateSentinelDoc builds a new map and publishes it via save, so a
@@ -671,7 +696,7 @@ func (s *Service) supervisePendingDurably(list []superviseSignal) bool {
 		return false
 	}
 	for _, g := range list {
-		if cur, ok := r.st.SupervisePending[g.id()]; !ok || cur.Key != g.Key {
+		if cur, ok := r.st.SupervisePending[g.id()]; !ok || cur.Key != g.Key || !sameJobWake(cur, g) {
 			return false
 		}
 	}
@@ -682,7 +707,7 @@ func (s *Service) supervisePendingDurably(list []superviseSignal) bool {
 func ackSupervisePendingLocked(pending map[string]superviseSignal, list []superviseSignal) {
 	for _, g := range list {
 		if cur, ok := pending[g.id()]; ok {
-			if cur.Key == g.Key {
+			if cur.Key == g.Key && sameJobWake(cur, g) {
 				delete(pending, g.id())
 				continue
 			}
@@ -1144,32 +1169,16 @@ func digestWait(now, last time.Time, pending []superviseSignal, p superviseTimin
 // digestWaitWithUrgency keeps the saved urgency verdicts out of the legacy scheduler. The enabled digest passes true;
 // switching it off therefore restores the exact custody-class timing even when a verdict is still in memory.
 func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p superviseTimings, digestEnabled bool) (time.Duration, bool) {
-	var due time.Time
+	var due supervisequeue.DigestDue
+	var cooldown time.Time
+	if !last.IsZero() {
+		cooldown = last.Add(p.every)
+	}
 	for _, g := range pending {
-		at := superviseGatherAt(g, p.gather)
-		if g.NotBefore.After(at) {
-			at = g.NotBefore
-		}
-		atOnce := g.immediate()
-		if digestEnabled {
-			atOnce = g.digestAtOnce()
-		}
-		if !last.IsZero() && !atOnce {
-			if next := last.Add(p.every); next.After(at) {
-				at = next
-			}
-		}
-		if !atOnce && g.batchUntil.After(at) {
-			at = g.batchUntil // held for its recipient's routine cooldown (gateDigestBatches)
-		}
-		if due.IsZero() || at.Before(due) {
-			due = at
-		}
+		atOnce := g.immediate() || (digestEnabled && g.digestAtOnce())
+		due.Add(superviseGatherAt(g, p.gather), g.NotBefore, cooldown, g.batchUntil, atOnce)
 	}
-	if due.IsZero() {
-		return 0, false
-	}
-	return max(0, due.Sub(now)), true
+	return due.Wait(now)
 }
 
 // signal records g for the supervisor, unless the same stretch of state was told already, and sees that the message
@@ -1353,7 +1362,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	}
 	// Source-backed events need a durable receipt. Their fingerprints deduplicate delivery even
 	// after the digest has dequeued the signal and the source retries its cursor write.
-	sourceBacked := g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
+	sourceBacked := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
 	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
 		return false // told, or being told by the digest that took it (#17838)
@@ -1704,7 +1713,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.handOverFormerMainTasks(ctx) // what a replaced main conversation still holds goes to the main one (main_handover.go)
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
-		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_presence.go)
+		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_drain.go)
 		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (keptwatch)
 	}
 }
@@ -1717,6 +1726,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.sweepAcceptanceRechecks(ctx)
 	s.watchOutboundCommitments(ctx, now)
 	s.checkInboxReplyApprovals(ctx, now)
+	checkInboxAutoAgents(ctx, s, now)
 	s.autoReviewTick(ctx, now)
 	s.sessionReviewTick(ctx, now)
 	s.pruneCodeReviewBudgets(ctx)
@@ -1740,6 +1750,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.startAgentWaitSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
+	s.sweepCoveredByLookbacks(ctx)
 	s.sweepStaleTodos(ctx, now)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
 		s.logf("PR status: replay observations: %v", err)
@@ -1758,6 +1769,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	backfilled := 0
 	for _, t := range tasks {
+		if undispatchedExternalWait(t) || t.Supervision.parking() != nil && t.Supervision.parking().By == todoWaitReviewBy {
+			t = s.reconcileUndispatchedWait(ctx, t, now)
+		}
 		if t.Supervision == nil && t.DoneAt == nil {
 			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
 			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
@@ -1880,6 +1894,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.watchTurn(ctx, t, agents)                                         // a turn that ended with no working heard, or was left half handled (task_turns.go)
 		s.maybeSentinelRecoveryDoc(ctx, t, agents, lists, now, sentinelDoc) // #18675 bounded resume for the sentinel
 	}
+	s.sweepMatters(ctx, now, lists)
 	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
 	if s.expireSupervisionHolds(ctx, now) {
 		s.publish(ctx)
@@ -1924,4 +1939,107 @@ func SetSuperviseTimings(gather, every, urgent time.Duration) (restore func()) {
 	g, e, u := superviseGather, superviseEvery, superviseUrgentEvery
 	superviseGather, superviseEvery, superviseUrgentEvery = gather, every, urgent
 	return func() { superviseGather, superviseEvery, superviseUrgentEvery = g, e, u }
+}
+
+// The outbox slot is stable across reminders. An older in-flight digest
+// must never acknowledge a replacement in that slot.
+func sameJobWake(a, b superviseSignal) bool {
+	return a.BgJob == b.BgJob || a.BgJob != nil && b.BgJob != nil && *a.BgJob == *b.BgJob
+}
+
+func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machineSessions) {
+	st, ok := s.store().(truth.MatterWriter)
+	if !ok || !s.autoSupervisionOn(ctx) || !s.todosLoaded() {
+		return
+	}
+	cfg := s.settings(ctx)
+	var tasks []Todo
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t.DoneAt == nil && !t.Cancelled() && !t.isConcern() && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) && t.ItemType != db.ItemTypePersonal && (t.PartOf != "" || supervisorOf(*t) != "") {
+			tasks = append(tasks, copyTodoLocked(t))
+		}
+	}
+	s.todos.mu.RUnlock()
+	if len(tasks) == 0 {
+		return
+	}
+	lists = maps.Clone(lists)
+	if lists == nil {
+		lists = machineSessions{}
+	}
+	waits := truth.Read(ctx, waitHost{s, tasks, cfg.mainRouteMachine(), cfg.Main, nil, nil, lists})
+	scheduled, _, _, err := s.schedule().PeekSchedule(ctx)
+	if err != nil {
+		waits.Missing("schedule")
+	}
+	sweep := truth.NewSweep(waits, now)
+	for _, f := range scheduled {
+		if f.Repeat == schedule.RepeatOnce && f.Enabled && f.LastRun.IsZero() {
+			sweep.Follow(f.TodoID, f.At)
+		}
+	}
+taskLoop:
+	for _, t := range tasks {
+		var until time.Time
+		if p := t.Supervision.parking(); p != nil && slices.Contains(parkWaitingOn, p.WaitingOn) && p.Reason != "" {
+			until = p.Until
+		}
+		working := s.matterReviewActive(t, now)
+		if !waits.Complete() { // A timed-out scan must not start new unbounded node reads.
+			for _, a := range t.Agents {
+				if _, ok := lists[a.MachineID]; !ok && a.active() {
+					sweep.Observe(t.ID, working, until, t.WaitState)
+					continue taskLoop
+				}
+			}
+		}
+		for _, c := range s.taskAgentsIn(ctx, t, lists) {
+			c.State = c.FoldedState()
+			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) || cleanlyStoppedAgent(c) {
+				continue
+			}
+			_, spin := s.noProgressSignal(t, c, now)
+			moved := taskprojection.LastSessionProgress(c)
+			fresh := !moved.IsZero() && now.Sub(moved) < stallAfter(0)
+			if v := t.Supervision; v != nil {
+				fresh = !moved.IsZero() && v.activeTimeSince(moved, now) < stallAfter(v.ExpectMinutes)
+			}
+			if todoruntime.CarriesWork(c, fresh || taskprojection.AliveBackgroundWork(c, now), spin) {
+				working = true
+				break
+			}
+		}
+		sweep.Observe(t.ID, working, until, t.WaitState)
+	}
+	if err := sweep.Apply(ctx, st, cfg.Main, func(id, kind, key, to string) {
+		s.signal(superviseSignal{Todo: id, Kind: kind, Key: key, To: to, At: now})
+	}); err != nil {
+		s.logf("matter watch: %v", err)
+	}
+}
+
+func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
+	v := t.Supervision
+	if v == nil {
+		return false
+	}
+	if v.AutoReviewRunning {
+		return true
+	}
+	if w := v.Waits; w != nil && w.CardlessToldAt == nil && (w.InteractionID != "" || now.Sub(w.At) < cardlessSettle) {
+		return true
+	}
+	switch v.state(t) {
+	case reviewPending:
+		return now.Sub(cardlessSince(t)) < cardlessSettle
+	case reviewRework:
+		return now.Sub(v.UpdatedAt) < superviseAllStoppedAfter
+	case reviewParked:
+		if p := v.parking(); p != nil && p.WaitingOn == parkCoveredBy {
+			_, err := s.validateCoveredByTarget(t.ID, t.CoveredBy)
+			return err == nil
+		}
+	}
+	return false
 }

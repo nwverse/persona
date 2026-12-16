@@ -24,13 +24,13 @@ async function seedSession(storage, cwd, extra = {}, updates = []) {
   return { session_id: 'kiro-native-seeded' }
 }
 
-async function setup(t) {
+async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'kiro-test-'))
   const storage = join(root, 'state')
   const cwd = join(root, 'workspace')
   await Promise.all([mkdir(storage), mkdir(cwd)])
-  const node = await startFakeNode(t, { strict: true })
-  const env = { ...process.env, KIRO_PERSONA_STATE: storage, KIRO_TEST_STATE: storage }
+  const node = await startFakeNode(t, { strict: true, ...(options.features ? { features: options.features } : {}) })
+  const env = { ...process.env, KIRO_PERSONA_STATE: storage, KIRO_TEST_STATE: storage, ...options.env }
   let runtime
   t.after(async () => {
     await runtime?.stop()
@@ -40,7 +40,7 @@ async function setup(t) {
     await runtime?.stop()
     const previous = node.hellos
     runtime = createKiroRuntime({
-      bin: fixture, socketPath: node.path, env, retryMs: 20, scanMs: 25, idleMs: 140,
+      bin: fixture, socketPath: node.path, env, retryMs: 20, scanMs: 25, idleMs: 140, sessionsDir: storage,
     })
     await runtime.start()
     await until('runtime hello', () => node.hellos > previous && node.peer)
@@ -307,7 +307,7 @@ test('an asynchronous pipe write failure rejects a call before worker exit', {
     await removeRoot(root)
   })
   await worker.initialize()
-  await assert.rejects(worker.call('session/list', {}), /Kiro ACP session\/list failed \(32601\)/)
+  await assert.rejects(worker.call('session/list', {}), /Kiro ACP session\/list failed \(-32601\)/)
   assert.equal(worker.child.stdin.writable, true)
   await assert.rejects(worker.call('session/list', {}, 0), /Kiro ACP disconnected/)
   assert.equal(worker.pending.size, 0)
@@ -634,6 +634,71 @@ test('KiroAcp handles repeated stdin errors and stdout/stderr stream errors with
   await worker.stop()
 })
 
+test('KiroAcp retires worker and fails pending calls when stdin.write throws synchronously', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-sync-write-'))
+  const worker = new KiroAcp({ bin: fixture, cwd: root, env: { ...process.env, KIRO_TEST_STATE: root } })
+  t.after(async () => {
+    await worker.stop()
+    await removeRoot(root)
+  })
+  await worker.initialize()
+
+  let writes = 0
+  worker.child.stdin.write = () => {
+    if (++writes === 1) return true
+    throw new Error('sync EPIPE')
+  }
+  const pending = worker.call('test/pending', {}, 10_000)
+  const failing = worker.call('test/failing', {}, 10_000)
+
+  await assert.rejects(failing, /Kiro ACP disconnected/)
+  await assert.rejects(pending, /Kiro ACP disconnected/)
+  assert.equal(worker.writable, false)
+  await worker.drained
+})
+
+test('KiroAcp retires worker and fails pending calls when stdin.write callback reports an error', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-cb-write-'))
+  const worker = new KiroAcp({ bin: fixture, cwd: root, env: { ...process.env, KIRO_TEST_STATE: root } })
+  t.after(async () => {
+    await worker.stop()
+    await removeRoot(root)
+  })
+  await worker.initialize()
+
+  let writes = 0
+  worker.child.stdin.write = (_line, cb) => {
+    if (++writes === 1) return true
+    queueMicrotask(() => cb?.(new Error('async EPIPE')))
+    return false
+  }
+  const pending = worker.call('test/pending', {}, 10_000)
+  const failing = worker.call('test/failing', {}, 10_000)
+
+  await assert.rejects(failing, /Kiro ACP disconnected/)
+  await assert.rejects(pending, /Kiro ACP disconnected/)
+  assert.equal(worker.writable, false)
+  await worker.drained
+})
+
+test('KiroAcp retires worker and fails pending calls on stdout error event', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'kiro-stdout-err-'))
+  const worker = new KiroAcp({ bin: fixture, cwd: root, env: { ...process.env, KIRO_TEST_STATE: root } })
+  t.after(async () => {
+    await worker.stop()
+    await removeRoot(root)
+  })
+  await worker.initialize()
+
+  worker.child.stdin.write = () => true
+  const pending = worker.call('test/pending', {}, 10_000)
+  worker.child.stdout.emit('error', Object.assign(new Error('stdout EIO'), { code: 'EIO' }))
+
+  assert.equal(worker.writable, false)
+  await assert.rejects(pending, /Kiro ACP disconnected/)
+  await worker.drained
+})
+
 test('failed initial prompt during session.start does not poison client_msg_id in startClients', async (t) => {
   const origCall = KiroAcp.prototype.call
   let failFirstNew = true
@@ -658,9 +723,11 @@ test('failed initial prompt during session.start does not poison client_msg_id i
   const { cwd, storage, call } = await setup(t)
   storageDir = storage
 
+  // Ending stdin races the start's own disconnect check: the start fails either there or when
+  // begin() has to reload. Both fail before the client ID is recorded, which is what this checks.
   await assert.rejects(
     call('session.start', { cwd, prompt: 'initial prompt', client_msg_id: 'start-retry-msg' }),
-    /Kiro ACP session\/load failed/,
+    /Kiro ACP (session\/load failed|disconnected during startup)/,
   )
 
   // Rediscover the unprompted native session via scan.
@@ -797,7 +864,9 @@ test('v3 sessions are not discovered and never appear in runtime sessions', asyn
       updates: [sessionText('user_message_chunk', sessionId)],
     }))
   }
-  const { rows } = await call('sessions.history', { since: new Date(0).toISOString() })
+  // The SDK's default until is now, exclusive, which leaves out a session updated in this very millisecond: pass an
+  // until just past now (the node always passes one).
+  const { rows } = await call('sessions.history', { since: new Date(0).toISOString(), until: new Date(Date.now() + 1).toISOString() })
   assert.deepEqual(rows.map((row) => row.session_id), ['kiro-native-v2'])
   await until('runtime sessions push', () =>
     (node.last('runtime.sessions')?.sessions ?? []).some((row) => row.session_id === 'kiro-native-v2'))
@@ -866,7 +935,7 @@ test('a failed CLI listing rejects startup without leaving a worker behind', asy
 test('the launcher lists Kiro models and offers Launcher default and Allow all', async (t) => {
   const { node } = await setup(t)
   assert.deepEqual(node.hello.launchers, [{
-    name: 'kiro', agent: 'kiro', display_name: 'Kiro CLI', prompt_optional: true,
+    name: 'kiro', agent: 'kiro', display_name: 'Kiro CLI', prompt_optional: true, assistant: true,
     permission_modes: ['default', 'bypassPermissions'],
     models: [
       { id: 'auto', name: 'auto', default: true },
@@ -1219,4 +1288,87 @@ test('a saved text failure after an unsaved image-only turn keeps its native pos
   assert.equal(images[0].client_msg_id, 'image-only-lost')
   assert.ok(items.indexOf(images[0]) < items.indexOf(inputs[1]), 'the image must stay before the saved text turn')
   assert.ok(items.indexOf(inputs[1]) < items.indexOf(inputs[2]), 'the saved text turn must stay before the next turn')
+})
+
+test('each completed turn ends with its own credit notice and a growing session total', async (t) => {
+  const { cwd, call } = await setup(t, { env: { KIRO_TEST_METERING: '1' } })
+  const { session } = await call('session.start', { cwd, prompt: 'first' })
+  const session_id = session.session_id
+  const read = async () => (await call('session.items', { session_id })).items
+  await until('first credit notice', async () =>
+    (await read()).some((item) => item.text === 'Credits: turn 0.50 · session 0.50'))
+  await call('session.send', { session_id, text: 'second' })
+  await until('second credit notice', async () =>
+    (await read()).some((item) => item.text === 'Credits: turn 0.50 · session 1.00'))
+  assert.deepEqual((await read()).map((item) => item.text), [
+    'first', 'echo: first', 'Credits: turn 0.50 · session 0.50',
+    'second', 'echo: second', 'Credits: turn 0.50 · session 1.00',
+  ])
+})
+
+test('credit notices survive a reload once per turn, in the same place and with the same IDs', async (t) => {
+  const { cwd, call, restart } = await setup(t, { env: { KIRO_TEST_METERING: '1' } })
+  const { session } = await call('session.start', { cwd, prompt: 'first' })
+  const session_id = session.session_id
+  const read = async () => (await call('session.items', { session_id })).items
+  await until('first credit notice', async () => (await read()).at(-1)?.text === 'Credits: turn 0.50 · session 0.50')
+  await call('session.send', { session_id, text: 'second' })
+  await until('second credit notice', async () => (await read()).at(-1)?.text === 'Credits: turn 0.50 · session 1.00')
+  const live = await read()
+  await restart()
+  const reloaded = await read()
+  const shape = (items) => items.map(({ id, seq, role, kind, text }) => ({ id, seq, role, kind, text }))
+  assert.deepEqual(shape(reloaded), shape(live))
+  assert.deepEqual(reloaded.filter((item) => item.kind === 'notice').map((item) => item.text), [
+    'Credits: turn 0.50 · session 0.50', 'Credits: turn 0.50 · session 1.00',
+  ])
+})
+
+test('a disconnected turn has no credit notice and later turns keep their place', async (t) => {
+  const { cwd, call, restart } = await setup(t, { env: { KIRO_TEST_METERING: '1' } })
+  const { session } = await call('session.start', { cwd, prompt: 'first' })
+  const session_id = session.session_id
+  const read = async () => (await call('session.items', { session_id })).items
+  await until('first credit notice', async () => (await read()).at(-1)?.text === 'Credits: turn 0.50 · session 0.50')
+  await call('session.send', { session_id, text: 'disconnect', client_msg_id: 'lost-turn' })
+  await until('crash notice', async () => (await read()).at(-1)?.text === '出错了')
+  await call('session.send', { session_id, text: 'recovered' })
+  await until('recovered credit notice', async () => (await read()).at(-1)?.text === 'Credits: turn 0.50 · session 1.00')
+  const live = await read()
+  assert.deepEqual(live.map((item) => item.text), [
+    'first', 'echo: first', 'Credits: turn 0.50 · session 0.50',
+    'disconnect', '出错了',
+    'recovered', 'echo: recovered', 'Credits: turn 0.50 · session 1.00',
+  ])
+  await restart()
+  const reloaded = await read()
+  // A turn Kiro never saved cannot survive a companion restart; its credits never existed.
+  assert.deepEqual(reloaded.map((item) => item.text), [
+    'first', 'echo: first', 'Credits: turn 0.50 · session 0.50',
+    'recovered', 'echo: recovered', 'Credits: turn 0.50 · session 1.00',
+  ])
+  assert.equal(reloaded.filter((item) => item.text.startsWith('Credits:')).length, 2)
+})
+
+test('a completed turn reports Kiro usage windows to the node', async (t) => {
+  const features = ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live', 'keep_sessions', 'usage_windows']
+  const { node, cwd, call } = await setup(t, { env: { KIRO_TEST_METERING: '1' }, features })
+  const { session } = await call('session.start', { cwd, prompt: 'first' })
+  const session_id = session.session_id
+  await until('reply', async () => (await call('session.items', { session_id })).items.at(-1)?.text.startsWith('Credits:'))
+  const report = await until('usage windows', () => node.last('usage.windows'))
+  assert.equal(report.provider, 'kiro')
+  assert.equal(report.name, 'KIRO PRO')
+  assert.equal(report.plan, 'KIRO PRO')
+  assert.equal(report.windows.length, 3)
+  const [monthly, bonus, trial] = report.windows
+  assert.deepEqual(monthly, {
+    label: 'Monthly 1000', window_minutes: 44_640, used_percent: 25, resets_at: '2027-01-01T00:00:00.000Z',
+  })
+  assert.equal(bonus.label, 'Promotional bonus credits f 2000')
+  assert.equal(bonus.window_minutes, 30 * 1_440)
+  assert.equal(bonus.used_percent, 0)
+  assert.equal(trial.label, 'Trial credits 500')
+  assert.equal(trial.window_minutes, 120 * 1_440)
+  assert.ok(!JSON.stringify(report).includes('me@example.com'), 'the command message must never be reported')
 })

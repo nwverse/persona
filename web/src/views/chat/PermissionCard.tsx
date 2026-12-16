@@ -4,16 +4,17 @@ import { Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRe
 import { formatList, t } from "../../i18n";
 import { useApprovalReview } from "./ApprovalReview";
 import { offersHandBack } from "../../lib/card-actions";
-import { approvalAction, approvalCommand, sentenceCaseActions } from "../../lib/approval-action";
+import { approvalAction, approvalCommand, isDangerousConfirmImpact, sentenceCaseActions } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
+import { autoAllowChoice, autoAllowDetail, autoAllowLabel } from "../../lib/auto-allow";
 import { gatedCommandRiskLabel } from "../../lib/inbox";
 import { lazyPage } from "../../lib/lazy-page";
 import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approval";
-import type { PermissionContext } from "../../lib/permission-context";
+import { stripPermissionProtocol, type PermissionContext } from "../../lib/permission-context";
 import { draftSha256 } from "../../lib/sha256";
 import { cardToolName } from "../../lib/turns";
-import type { Interaction } from "../../lib/types";
-import { Button, cx, Kbd, SECRET_INPUT, toast } from "../../ui/atoms";
+import type { AutoAllowOption, Interaction } from "../../lib/types";
+import { Button, cx, Kbd, Menu, SECRET_INPUT, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Disclosure } from "../../ui/Disclosure";
 import { ErrorDetailsText } from "../../ui/ErrorNotice";
@@ -26,6 +27,7 @@ import { CommandInputCard } from "./CommandInputCard";
 import { RowConfirm } from "../settings/SettingsParts";
 import { Card, permissionFrom, resolve, useCardKeys } from "./Interactions";
 import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
+import { SettingsApprovalDiff, settingsApprovalDiff } from "./SettingsApprovalDiff";
 import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
 import { usePermissionText } from "./permission-text";
@@ -47,6 +49,8 @@ type SourceLink = { sourceLabel?: string; sourceHref?: string; onOpenSource?: ()
 function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
   const [busy, setBusy] = useState<"allow" | "always" | "deny" | "deny-inline" | "dismiss" | null>(null);
   const [replyBusy, setReplyBusy] = useState(false);
+  const [autoMenu, setAutoMenu] = useState<HTMLElement | null>(null);
+  const autoPick = useRef<AutoAllowOption | null>(null);
   const [ackHardBlocks, setAckHardBlocks] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   const fieldInputs = useRef(new Map<string, HTMLInputElement>());
@@ -161,10 +165,19 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     void goAllow(body, "allow");
   };
   const allowAlways = () => {
-    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks) return;
-    if (review.request("allow")) return;
+    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks || ix.fields?.length) return;
+    if (review.request("always")) return;
     const body = allowResolution();
     if (body) void goAllow({ ...body, always: true }, "always");
+  };
+  // An auto-allow choice (#30587): the hub offered it (auto_allow_options) and checks the pick against the card again.
+  const allowAuto = (option: AutoAllowOption) => {
+    setAutoMenu(null);
+    if (anyBusy || sending.current || !canAllow || editable.changed || sender.hasOptions || hasHardBlocks || ix.fields?.length) return;
+    autoPick.current = option;
+    if (review.request("auto")) return;
+    const body = allowResolution();
+    if (body) void goAllow({ ...body, always_allow: autoAllowChoice(option) }, "always");
   };
   const confirm = () => {
     if (!confirming || anyBusy || sending.current || !canAllow) return;
@@ -177,6 +190,14 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     }
     const body = allowResolution();
     if (!body) return;
+    if (choice === "always") {
+      void goAllow({ ...body, always: true }, "always");
+      return;
+    }
+    if (choice === "auto") {
+      if (autoPick.current) void goAllow({ ...body, always_allow: autoAllowChoice(autoPick.current) }, "always");
+      return;
+    }
     void goAllow(body, "allow");
   };
   // Enter allows (the Allow button), except while the independent question
@@ -190,13 +211,24 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
   // Opening confirmation is deliberate. Keep the guard for the incoming request, so its first confirmation tap lands.
   const tapGuard = useChatCardTapGuard(ix);
   const gated = ix.gated_command;
-  const title = action.verbs[0] === "unknown" && !gated && (!ix.tool_input || impactLine === "local_change")
-    ? t("chat-interactions.permission_title", { tool: cardToolName(ix) })
-    : t("approval-action.sentence", { actions: formatList(sentenceCaseActions(action.verbs.map(verb => t(`approval-action.action_${verb}`)))) });
-  const subtitleParts = [impactLine === "local_read" || impactLine === "local_change"
-    ? t(`approval-action.${impactLine}`) : t(`approval-impact.${impactLine}`)];
+  const settings = ix.tool_name === "persona_settings";
+  const title = settings && action.verbs.length === 1
+    ? t("approval-action.action_settings")
+    : action.verbs[0] === "unknown" && !gated && (!ix.tool_input || impactLine === "local_change")
+      ? t("chat-interactions.permission_title", { tool: cardToolName(ix) })
+      : t("approval-action.sentence", { actions: formatList(sentenceCaseActions(action.verbs.map(verb => t(`approval-action.action_${verb}`)))) });
+  const subtitleParts = settings && impactLine === "local_change" ? [] : [
+    impactLine === "local_read" || impactLine === "local_change"
+      ? t(`approval-action.${impactLine}`) : t(`approval-impact.${impactLine}`),
+  ];
   if (gated?.risk === "unknown" && impactLine !== "unknown") subtitleParts.push(t("chat-interactions.gated_script_unknown"));
   if (gated?.local_files) subtitleParts.push(t("chat-interactions.gated_local_files"));
+  const dangerousConfirm = isDangerousConfirmImpact(review.impact);
+  const canOfferAlways = !dangerousConfirm && !hasHardBlocks && !ix.fields?.length && !sender.hasOptions && offersAlways(ix) && !editable.changed;
+  // The hub's own choices: offered also for outward actions, since each one is scoped, expires or is revocable, and
+  // money, credentials and deletions never get any (server-side).
+  const autoOptions = ix.auto_allow_options ?? [];
+  const canOfferAuto = autoOptions.length > 0 && !hasHardBlocks && !ix.fields?.length && !sender.hasOptions && !editable.changed;
   const dotTone = impactLine === "local_read" || impactLine === "local_change" && !review.impact ? "needs" : "warm";
   return (
     <Card
@@ -237,10 +269,16 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
             </Button>
             <RowConfirm open={confirming && canAllow} onCancel={review.cancel} onConfirm={confirm} alignEnd
               confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap items-center justify-end gap-2">
-              {/* Only where an Always is kept (offersAlways): never on the manager's own cards or sender-option cards. */}
-              {!review.impact && !sender.hasOptions && offersAlways(ix) && !editable.changed && (
+              {/* Only where an Always is kept (offersAlways): never on the manager's own cards, fields, sender-option cards, or dangerous outward actions while confirmation is on. */}
+              {canOfferAlways && (
                 <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
                   {t("chat-interactions.always_allow")}
+                </Button>
+              )}
+              {canOfferAuto && (
+                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} aria-haspopup="menu" aria-expanded={autoMenu !== null}
+                  onClick={(event) => setAutoMenu(autoMenu ? null : event.currentTarget)} className="rounded-control">
+                  {t("chat-interactions.auto_allow")}
                 </Button>
               )}
               {replyPhrase && (
@@ -289,7 +327,17 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       ))}
       {editable.editor}
       {questionOpen && <Suspense fallback={null}><ApprovalQuestion ix={ix} busy={anyBusy} onClose={closeQuestion} editor={question} /></Suspense>}
-      {!review.impact && !sender.hasOptions && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
+      {canOfferAlways && alwaysScope(ix) && <p className="mt-2 text-label leading-relaxed text-ink-3">{alwaysScope(ix)}</p>}
+      {canOfferAuto && <p className="mt-2 text-label leading-relaxed text-ink-3">{t("chat-interactions.auto_allow_footer")}</p>}
+      {canOfferAuto && autoMenu && (
+        <Menu anchor={autoMenu} onClose={() => setAutoMenu(null)} align="right" side="top" width={300} header={t("chat-interactions.auto_allow_menu")}
+          items={autoOptions.map((option) => ({
+            key: `${option.scope}:${option.duration}`,
+            label: autoAllowLabel(option),
+            detail: autoAllowDetail(option, cardToolName(ix)),
+            onSelect: () => allowAuto(option),
+          }))} />
+      )}
     </Card>
   );
 }
@@ -355,9 +403,48 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, comp
         ) : (
           <p data-permission-from title={from} className="truncate text-[12px] leading-snug text-ink-3">{from}</p>
         ))}
+      <MessagePreviewBlock ix={ix} />
       {ix.gated_command || (ix.tool_name !== "persona_settings" && ix.tool_input && Object.keys(ix.tool_input).length > 0)
         ? <ApprovalDetails ix={ix} complex={complex} />
         : <ToolPermissionDetails ix={ix} />}
+    </div>
+  );
+}
+
+/** The outgoing message of a single send/reply, up front: who or which chat it goes to, who it @-mentions, and its
+ *  text with its line breaks. A long one folds to its first lines like every card text, and its own Details open the
+ *  whole of it (#24195: nothing scrolls inside a waiting card); the node flags a body it cut as `truncated`. The raw
+ *  command and technical parameters stay in the card's Details. Display only; Allow and Deny are unchanged, and a card
+ *  without `message_preview` draws exactly as before. */
+function MessagePreviewBlock({ ix }: { ix: Interaction }) {
+  const preview = ix.message_preview;
+  if (!preview) return null;
+  const target = preview.target_name?.trim() || preview.target_id?.trim() || "";
+  const body = preview.body ?? "";
+  if (!target && !body.trim()) return null;
+  const mentions = (preview.mentions ?? []).filter((m) => m.trim());
+  return (
+    <div data-message-preview="" className="flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
+      {target && (
+        <p data-message-preview-target={preview.target_kind || ""} className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_to")}</span>
+          <span className="min-w-0 break-words font-medium text-ink">{target}</span>
+        </p>
+      )}
+      {mentions.length > 0 && (
+        <p data-message-preview-mentions="" className="flex min-w-0 flex-wrap items-center gap-1 text-label text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_mentions")}</span>
+          {mentions.map((m) => (
+            <span key={m} className="rounded-control bg-surface px-1.5 py-0.5 text-submeta text-ink shadow-hairline">@{m}</span>
+          ))}
+        </p>
+      )}
+      {body.trim() && (
+        <div role="group" aria-label={t("approval-action.message_preview_body")}>
+          <CardText id={`${ix.id}:message-preview`} title={t("approval-action.message_preview_body")} text={body} lines={6} outward data-message-preview-body="" />
+        </div>
+      )}
+      {preview.truncated === true && <p data-message-preview-truncated="" className="text-submeta text-ink-3">{t("approval-action.message_preview_truncated")}</p>}
     </div>
   );
 }
@@ -368,7 +455,7 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, comp
 function PermissionContextBlock({ ix, context, onJump }: { ix: Interaction; context?: PermissionContext; onJump?: () => void }) {
   const rationale = context?.rationale?.text?.trim() ?? "";
   const request = context?.request?.text?.trim() ?? "";
-  const serverText = ix.context_text?.trim() ?? "";
+  const serverText = stripPermissionProtocol(ix.context_text ?? "");
   // Prefer the transcript-derived text (it anchors a real message); the hook's context_text covers surfaces without items.
   const text = rationale || serverText || request;
   if (!text) return null;
@@ -561,7 +648,8 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const input = ix.tool_input ?? {};
   const hasInput = Object.keys(input).length > 0;
   const detail = permissionDetail(ix.tool_name, input);
-  const settingsChange = settingsTextChange(ix);
+  const approvalDiff = settingsApprovalDiff(ix);
+  const settingsChange = approvalDiff ? null : settingsTextChange(ix);
   const settingsDiffs = useMemo(
     () => (settingsChange ? [lineDiff(settingsChange.before, settingsChange.after)] : null),
     [settingsChange?.before, settingsChange?.after],
@@ -571,14 +659,19 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const summary = summaryForPermissionBody(ix);
   const extra = detail ? summaryExtra(summary, detail.fields) : "";
   const extraShown = extra && extra !== detail?.note && extra !== reason && !detail?.fields.some((f) => f.value === extra);
-  const lead = detail || settingsChange ? undefined : summary?.trim();
-  const hasPreview = Boolean(detail || settingsChange || lead);
+  const lead = detail || approvalDiff || settingsChange ? undefined : summary?.trim();
+  const hasPreview = Boolean(detail || approvalDiff || settingsChange || lead);
   const look = ix.format === "markdown" ? "markdown" : "text";
   const outward = ix.outward_write === true;
   const title = detailsTitle(ix);
-  const inputText = hasInput ? JSON.stringify(input, null, 2) : "";
+  // The optional presentation never falls through into Original for an unreadable or redacted card.
+  const originalInput = ix.tool_name === "persona_settings" && Object.hasOwn(input, "settings_diff")
+    ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "settings_diff"))
+    : input;
+  const inputText = hasInput ? JSON.stringify(originalInput, null, 2) : "";
   // the card's Details hold the whole lead with the raw input: the lead offers none of its own then
   const leadInDetails = Boolean(lead) && (hasInput || look === "markdown");
+  const structuredPreview = approvalDiff && <SettingsApprovalDiff diff={approvalDiff} />;
   return (
     <>
       {reason && <p className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{reason}</p>}
@@ -589,6 +682,16 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
           <CardText id={`${ix.id}:field:${f.label}`} title={title} text={f.value} look="code" lines={4} />
         </div>
       ))}
+      {structuredPreview && (
+        <CardFold id={`${ix.id}:structured-settings`} title={title} always whole={
+          <>
+            {structuredPreview}
+            <Original text={inputText} testId="permission-input-original" />
+          </>
+        }>
+          {structuredPreview}
+        </CardFold>
+      )}
       {settingsChange && settingsDiffs && (
         <div className="flex flex-col gap-2" data-settings-change>
           {(settingsChange.setting || (settingsStats && (settingsStats.add > 0 || settingsStats.del > 0))) && (
@@ -633,7 +736,7 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
       {/* nothing else says what it asks: its parameters, a few lines of them */}
       {!hasPreview && hasInput && <CardText id={`${ix.id}:input`} title={title} text={inputText} look="code" lines={4} data-permission-input="" />}
       {/* the raw parameters (and a Markdown text's source) under Details, where there is something to say beside them */}
-      {hasPreview && !settingsChange && (hasInput || (lead && look === "markdown")) && (
+      {hasPreview && !approvalDiff && !settingsChange && (hasInput || (lead && look === "markdown")) && (
         <CardDetails id={`${ix.id}:details`} title={title} testId="permission-details-toggle">
           {lead && <WholeText text={lead} look={look} outward={outward} />}
           {hasInput && <Original text={inputText} testId="permission-input-original" />}

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 const (
@@ -151,7 +152,9 @@ type inboxSecretEntry struct {
 // agySecretNames are the credential/configuration files inside an Antigravity CLI data directory that must never be
 // read or modified by an Inbox conversation.
 var agySecretNames = []string{
-	"antigravity-oauth-token",
+	agyLegacyTokenFile,
+	agyUnifiedTokenFile,
+	agyUnifiedSessionFile,
 	"settings.json",
 	"mcp_config.json",
 	"hooks.json",
@@ -200,6 +203,10 @@ func (n *Node) inboxSecretDenyEntries(includeAgy bool) []inboxSecretEntry {
 		for _, name := range secretFiles {
 			add(filepath.Join(n.home, name), false)
 		}
+		// Managed Antigravity profiles keep their OAuth token files in private HOMEs under ~/.persona/agy-profiles,
+		// including profiles disabled or deregistered without a purge: close the whole folder regardless of registry
+		// state, so both the Claude Read denies and the companion deny_read_paths carry the same fixed rule.
+		add(filepath.Join(n.home, identity.AgyManagedProfileDir), true)
 	}
 	claude, codex := n.knownAgentDirs()
 	for _, dir := range claude {
@@ -534,7 +541,7 @@ func (n *Node) inboxRuntimePermissionMemoryDenied(toolName string, toolInput jso
 		return false
 	}
 	var paths, cwds, patterns []string
-	if collectInboxToolPaths(v, 0, &paths, &cwds, &patterns, false) {
+	if collectInboxToolPaths(v, 0, &paths, &cwds, &patterns, false, isInboxTextEditTool(toolName)) {
 		return false
 	}
 	bases := []string{}
@@ -687,14 +694,14 @@ func inboxUncleanedCandidates(rawPath, baseCwd, home string) ([]string, bool) {
 			}
 			continue
 		}
-		if resolveBase == "" {
+		if resolveBase == "" && !shellcmd.HostMisreads(exp) {
 			if wd, err := os.Getwd(); err == nil && filepath.IsAbs(wd) {
 				resolveBase = wd
 			} else {
 				anyBad = true
 				continue
 			}
-		} else if !filepath.IsAbs(resolveBase) {
+		} else if !filepath.IsAbs(resolveBase) || shellcmd.HostMisreads(exp) { // Windows: /proc, /c/Users are not under it
 			anyBad = true
 			continue
 		}
@@ -810,6 +817,14 @@ func inboxDenyPatternMatches(candidate, pattern string) bool {
 func isInboxContentSearchTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "grep", "grep_search", "ripgrep":
+		return true
+	}
+	return false
+}
+
+func isInboxTextEditTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content":
 		return true
 	}
 	return false
@@ -979,7 +994,7 @@ func (n *Node) inboxRuntimePermissionSecretDeniedFor(own inboxOwnSteps, toolName
 		return true // fail closed on malformed tool input in inbox mode
 	}
 	var paths, cwds, patterns []string
-	if overflow := collectInboxToolPaths(v, 0, &paths, &cwds, &patterns, isInboxContentSearchTool(toolName)); overflow {
+	if overflow := collectInboxToolPaths(v, 0, &paths, &cwds, &patterns, isInboxContentSearchTool(toolName), isInboxTextEditTool(toolName)); overflow {
 		return true // fail closed on deeply nested payloads
 	}
 	if !fileOrSearch && len(paths) == 0 && len(cwds) == 0 && len(patterns) == 0 {
@@ -1084,7 +1099,7 @@ func appendInboxStringOrSlice(val any, out *[]string) bool {
 	return false
 }
 
-func collectInboxToolPaths(v any, depth int, paths, cwds, patterns *[]string, skipPatternKey bool) bool {
+func collectInboxToolPaths(v any, depth int, paths, cwds, patterns *[]string, skipPatternKey, skipTargetKey bool) bool {
 	if depth > 8 {
 		return true
 	}
@@ -1097,45 +1112,55 @@ func collectInboxToolPaths(v any, depth int, paths, cwds, patterns *[]string, sk
 			switch strings.ReplaceAll(strings.ToLower(k), "_", "") {
 			case "filepath", "filepaths", "notebookpath", "path", "paths", "absolutepath", "targetfile",
 				"directorypath", "directories", "searchpath", "searchpaths", "searchdirectory",
-				"source", "destination", "target", "targets",
+				"source", "destination", "targets",
 				"filename", "file", "files", "dir", "directory", "uri", "fileuri",
 				"root", "rootdir", "rootpath":
 				if !appendInboxStringOrSlice(val, paths) {
-					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 						return true
 					}
 				}
+			case "target":
+				if !skipTargetKey {
+					if !appendInboxStringOrSlice(val, paths) {
+						if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
+							return true
+						}
+					}
+				} else if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
+					return true
+				}
 			case "cwd", "workdir", "workingdirectory":
 				if !appendInboxStringOrSlice(val, cwds) {
-					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 						return true
 					}
 				}
 			case "pattern":
 				if !skipPatternKey {
 					if !appendInboxStringOrSlice(val, patterns) {
-						if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+						if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 							return true
 						}
 					}
-				} else if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+				} else if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 					return true
 				}
 			case "glob", "include":
 				if !appendInboxStringOrSlice(val, patterns) {
-					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+					if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 						return true
 					}
 				}
 			default:
-				if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey) {
+				if collectInboxToolPaths(val, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 					return true
 				}
 			}
 		}
 	case []any:
 		for _, item := range x {
-			if collectInboxToolPaths(item, depth+1, paths, cwds, patterns, skipPatternKey) {
+			if collectInboxToolPaths(item, depth+1, paths, cwds, patterns, skipPatternKey, skipTargetKey) {
 				return true
 			}
 		}

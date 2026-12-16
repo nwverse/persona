@@ -222,7 +222,19 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	var batchClass proto.DecisionClass
 	anySensitive := false
 
-	for _, c := range req.Changes() {
+	changes := req.Changes()
+	tierSetCount := 0
+	for _, c := range changes {
+		if c.key == modelTiersSettingKey && c.action == "set" {
+			tierSetCount++
+		}
+	}
+	tiersMerged := false
+
+	for idx, c := range changes {
+		if tiersMerged && c.key == modelTiersSettingKey && c.action == "set" {
+			continue
+		}
 		if hooks.checkLocation != nil {
 			if err := hooks.checkLocation(planCtx, c.action, c.key, c.value); err != nil {
 				return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
@@ -264,9 +276,54 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			return nil, fmt.Errorf("change #%d (%s): conflicts with an earlier change to %s in the same batch", c.index, c.key, prev.key)
 		}
 		seenNonTrust[group] = struct{ key, action, value string }{c.key, c.action, c.canonicalValue}
-		prep, err := hooks.prepareSetting(planCtx, c.action, c.key, c.value, l)
+
+		prepCtx := planCtx
+		prepVal := c.value
+		var tierState *batchTierState
+		if c.key == modelTiersSettingKey && c.action == "set" && tierSetCount > 1 {
+			tiersMerged = true
+			seenCanon := map[string]bool{c.canonicalValue: true}
+			uniqueTiers := []batchTierItem{{index: c.index, raw: c.value}}
+			for _, later := range changes[idx+1:] {
+				if later.key != modelTiersSettingKey || later.action != "set" {
+					continue
+				}
+				if hooks.checkLocation != nil {
+					if err := hooks.checkLocation(planCtx, later.action, later.key, later.value); err != nil {
+						return nil, fmt.Errorf("change #%d (%s): %w", later.index, later.key, err)
+					}
+				}
+				if seenCanon[later.canonicalValue] {
+					skipped = append(skipped, fmt.Sprintf("%s: duplicate change skipped", later.key))
+					continue
+				}
+				seenCanon[later.canonicalValue] = true
+				uniqueTiers = append(uniqueTiers, batchTierItem{index: later.index, raw: later.value})
+			}
+			if len(uniqueTiers) > 1 {
+				if err := checkStaticBatchTierEdits(uniqueTiers); err != nil {
+					var itemErr batchItemError
+					if errors.As(err, &itemErr) {
+						return nil, fmt.Errorf("change #%d (%s): %w", itemErr.index, itemErr.key, itemErr.err)
+					}
+					return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
+				}
+				tierState = &batchTierState{items: uniqueTiers}
+				prepCtx = withBatchTierState(planCtx, tierState)
+				prepVal = marshalBatchTierValues(uniqueTiers)
+			}
+		}
+
+		prep, err := hooks.prepareSetting(prepCtx, c.action, c.key, prepVal, l)
 		if err != nil {
+			var itemErr batchItemError
+			if errors.As(err, &itemErr) {
+				return nil, fmt.Errorf("change #%d (%s): %w", itemErr.index, itemErr.key, itemErr.err)
+			}
 			return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
+		}
+		if tierState != nil && len(tierState.skipped) > 0 {
+			skipped = append(skipped, tierState.skipped...)
 		}
 		if !prep.changed {
 			msg := strings.TrimSpace(prep.noopSummary)
@@ -393,14 +450,15 @@ func RunBatch(
 	}
 	now := time.Now().UTC()
 	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + plan.ReplacementKey()
+	footer := settingcard.Text(ctx, l, plan.FooterTitle(l), plan.FooterKeys(), plan.DecisionClass(), plan.Sensitive())
 	card := proto.Interaction{
 		ID:            cardID,
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
 		Kind:          proto.IxPermission,
 		ToolName:      ToolName,
-		Summary:       plan.Summary() + settingcard.Text(ctx, l, plan.FooterTitle(l), plan.FooterKeys(), plan.DecisionClass(), plan.Sensitive()),
-		ToolInput:     plan.ToolInput(),
+		Summary:       plan.Summary() + footer,
+		ToolInput:     batchCardToolInput(plan.entries, footer),
 		SessionTitle:  "Persona",
 		DecisionClass: plan.DecisionClass(),
 		CreatedAt:     now,
@@ -623,8 +681,8 @@ func BatchConflictGroup(key string) string {
 		return "assistant.auto_supervision_mode"
 	case "assistant.agent_cards_to_owner", "assistant.agent_card_supervision":
 		return "assistant.agent_card_supervision"
-	case "assistant.delivery_gate", "assistant.done_needs_delivery":
-		return "assistant.delivery_gate"
+	case DeliveryGateKey, DoneNeedsDeliveryKey:
+		return DeliveryGateKey
 	default:
 		return key
 	}
@@ -697,19 +755,45 @@ func BatchDigest(entries []BatchCardEntry, extraDigest string) string {
 
 // BatchCardToolInput builds the structured, redacted ToolInput payload for a batch persona_settings card.
 func BatchCardToolInput(entries []BatchCardEntry) json.RawMessage {
+	return batchCardToolInput(entries, "")
+}
+
+func batchCardToolInput(entries []BatchCardEntry, footer string) json.RawMessage {
 	if len(entries) == 1 {
 		e := entries[0]
-		return CardToolInput(ToolName, e.key, e.title, e.action, e.value, e.preview, e.sensitive)
+		p := e.preview
+		if p != nil && p.diff != nil && !e.sensitive {
+			p = WithCardDiff(p, p.diff, footer)
+		}
+		return CardToolInput(ToolName, e.key, e.title, e.action, e.value, p, e.sensitive)
 	}
+	var diff CardDiff
+	var sensitive bool
 	items := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
-		items = append(items, cardToolInputPayload(e.key, e.title, e.action, e.value, e.preview, e.sensitive))
+		sensitive = sensitive || e.sensitive
+		item := cardToolInputPayload(e.key, e.title, e.action, e.value, e.preview, e.sensitive)
+		delete(item, "settings_diff") // The preview covers the complete batch at the top level.
+		items = append(items, item)
+		if e.preview != nil && e.preview.diff != nil && !e.sensitive {
+			diff.Version, diff.Labels = e.preview.diff.Version, e.preview.diff.Labels
+			diff.Groups = append(diff.Groups, e.preview.diff.Groups...)
+		} else {
+			diff.Groups = append(diff.Groups, CardDiffGroup{Title: e.title, Note: e.summary})
+		}
 	}
-	shown, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"action":  BatchAction,
 		"count":   len(items),
 		"changes": items,
-	})
+	}
+	if !sensitive && diff.Version != 0 {
+		diff.Context = strings.TrimSpace(footer)
+		if data := cardDiffJSON(&diff); data != nil {
+			payload["settings_diff"] = data
+		}
+	}
+	shown, _ := json.Marshal(payload)
 	return shown
 }
 

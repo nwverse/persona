@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -136,6 +137,13 @@ func TestExtensionViewStatusFollowsNodeProgram(t *testing.T) {
 		if view.Status != host.StateStopped || view.NodeStatus == nil || view.NodeStatus.Stopped != 1 {
 			t.Fatalf("all stopped: %+v", view)
 		}
+		if row := capabilityExtensionAt(t, h, "example-helper"); row.Blocker != "" {
+			t.Fatalf("idle is not offline: %+v", row)
+		}
+		h.NodeEvent("box", "plugin.node.state", json.RawMessage(`{"id":"example-helper","version":"1.0.0","state":"offline"}`))
+		if row := capabilityExtensionAt(t, h, "example-helper"); row.Blocker != "device_offline" || row.Availability != integrationAvailable() {
+			t.Fatalf("missing node fact or changed legacy availability: %+v", row)
+		}
 	})
 
 	// Only abnormal machines left: the extension itself is in error.
@@ -224,5 +232,24 @@ func TestLiveHubProcessKeepsItsStatusWithoutNodeSummary(t *testing.T) {
 	}
 	if len(view.Nodes) != 1 {
 		t.Fatalf("the per-machine rows still ship: %+v", view.Nodes)
+	}
+}
+
+func TestMachineHasLeaseExpiredUnit(t *testing.T) {
+	var ps extensions
+	if ps.machineHasLeaseExpired("nas", []string{"example-helper"}) {
+		t.Fatal("empty states should not report lease_expired")
+	}
+	ps.nodes.states = map[string]map[string]proto.PluginNodeState{
+		"example-helper": {
+			"nas": {ID: "example-helper", State: "lease_expired"},
+			"m1":  {ID: "example-helper", State: "running"},
+		},
+	}
+	if !ps.machineHasLeaseExpired("nas", []string{"example-helper"}) {
+		t.Fatal("expected nas lease_expired to be detected")
+	}
+	if ps.machineHasLeaseExpired("m1", []string{"example-helper"}) {
+		t.Fatal("m1 running state should not report lease_expired")
 	}
 }

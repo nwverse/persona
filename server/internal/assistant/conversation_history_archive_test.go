@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -116,7 +116,7 @@ func TestArchivedAntigravityFullItemHonorsFrozenSegment(t *testing.T) {
 	retired.SourceHistory, retired.FrozenEnd = "old", &end
 	active := reloadSegment("segment-two", 2, "successor", "codex", "codex", "active")
 	active.Offset = end
-	conv := &db.LogicalConversation{MachineID: "server", SessionID: sid, History: "public", Segments: []conversationlog.Segment{retired, active}}
+	conv := &db.LogicalConversation{MachineID: "server", SessionID: sid, History: "public", Segments: []logwire.Segment{retired, active}}
 	store := &durableLogicalMemStore{
 		memLogicalStore: &memLogicalStore{Store: hist, convs: map[[2]string]*db.LogicalConversation{{"server", sid}: conv}},
 		memHistoryStore: hist,
@@ -162,7 +162,7 @@ func TestArchivedHistoryRepairFencesSourcePages(t *testing.T) {
 			return nil, errors.New("unexpected cursor")
 		}
 	})
-	if err := s.retainArchivedHistory(t.Context(), st, h, "new"); !errors.Is(err, db.ErrConversationHistoryChanged) {
+	if err := s.durableHistory().RetainArchived(t.Context(), st, h, "new"); !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("repair error=%v", err)
 	}
 	h, err = st.ConversationHistory(t.Context(), "server", sid)

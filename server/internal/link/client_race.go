@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -478,6 +479,7 @@ type savedIndex struct {
 
 var savedCatalog = sync.OnceValue(func() *savedIndex {
 	index := &savedIndex{exact: make(map[string]*fixedLabel), kinds: make(map[string]string)}
+	retired := i18n.Retired(i18n.Default)
 	for _, kind := range textKinds {
 		index.kinds[kindText(i18n.Default, kind)+" "] = kind
 	}
@@ -499,20 +501,10 @@ ssh_error_target_unreachable ssh_error_ssh_unreachable ssh_error_invalid`},
 	} {
 		for name := range strings.FieldsSeq(group.names) {
 			key := group.prefix + name
-			canonical := defaultText(key)
-			prefix, tail, hasArgs := strings.Cut(canonical, "{")
-			if !hasArgs {
-				index.exact[canonical] = &fixedLabel{key: key}
-				continue
+			// The current wording, then the earlier ones an older persona-link may have stored or sent (#29207).
+			for _, canonical := range append([]string{defaultText(key)}, retired[key]...) {
+				index.add(key, canonical)
 			}
-			first, tail, _ := strings.Cut(tail, "}")
-			middle, tail, two := strings.Cut(tail, "{")
-			f := savedForm{key: key, prefix: prefix, first: first, suffix: middle}
-			if two {
-				f.middle = middle
-				f.second, f.suffix, _ = strings.Cut(tail, "}")
-			}
-			index.forms = append(index.forms, f)
 		}
 	}
 	// A specific wrapper precedes a more open-ended one.
@@ -520,6 +512,24 @@ ssh_error_target_unreachable ssh_error_ssh_unreachable ssh_error_invalid`},
 	slices.SortStableFunc(index.forms, func(a, b savedForm) int { return fixed(b) - fixed(a) })
 	return index
 })
+
+// add indexes one canonical wording of key: a fixed text as is, a template by its fixed parts around one or two
+// placeholders.
+func (index *savedIndex) add(key, canonical string) {
+	prefix, tail, hasArgs := strings.Cut(canonical, "{")
+	if !hasArgs {
+		index.exact[canonical] = &fixedLabel{key: key}
+		return
+	}
+	first, tail, _ := strings.Cut(tail, "}")
+	middle, tail, two := strings.Cut(tail, "{")
+	f := savedForm{key: key, prefix: prefix, first: first, suffix: middle}
+	if two {
+		f.middle = middle
+		f.second, f.suffix, _ = strings.Cut(tail, "}")
+	}
+	index.forms = append(index.forms, f)
+}
 
 // StatusErrorText renders old canonical status text too. Unknown peer and operating-system text is opaque.
 func StatusErrorText(l i18n.Lang, text string) string { return statusErrorText(l, text, 0) }
@@ -687,6 +697,8 @@ var errProxyOnlyNone = &proxyError{key: "link-errors.proxy_only_none"}
 // Why SetProxyAlways refuses to turn proxy-only mode on.
 var (
 	ErrProxyAlwaysNeedsURL  = NewTextError("link-errors.proxy_always_needs_url", nil)
+	ErrProxyFirstNeedsURL   = NewTextError("link-errors.proxy_first_needs_url", nil)
+	ErrProxyFirstSSHAlways  = NewTextError("link-errors.proxy_first_ssh_always", nil)
 	ErrProxyAlwaysSSHAlways = NewTextError("link-errors.proxy_always_ssh_always", nil)
 	ErrSSHAlwaysProxyAlways = NewTextError("link-errors.ssh_always_proxy_always", nil)
 )
@@ -895,7 +907,27 @@ func (t *sshTunnel) dialBudget(ctx context.Context) (context.Context, context.Ca
 	return context.WithTimeout(ctx, dialTimeout)
 }
 
+const (
+	sshForwardPortMin    = 49152
+	sshForwardPortMax    = 65535
+	sshForwardPortProbes = 16
+)
+
+// freeLoopbackAddr picks a free loopback TCP address for the local forward.
+// Probing random dynamic ports avoids OS bind(0) allocators (such as Linux's
+// first-free odd-port scan) handing the just-closed port right back to a
+// concurrent listener while the tunnel starts and authenticates.
 func freeLoopbackAddr() (string, error) {
+	for range sshForwardPortProbes {
+		port := sshForwardPortMin + rand.N(sshForwardPortMax-sshForwardPortMin+1)
+		ln, err := osproc.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr, nil
+	}
 	ln, err := osproc.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", err
@@ -987,7 +1019,7 @@ func (t *sshTunnel) close() {
 
 func (t *sshTunnel) localBindBusy() bool {
 	low := strings.ToLower(t.stderr.String())
-	return strings.Contains(low, "address already in use")
+	return strings.Contains(low, "address already in use") || strings.Contains(low, "only one usage of each socket address")
 }
 
 // dialTCP connects to ssh's local -L listener, waiting briefly while ssh finishes authenticating and binds the port.
@@ -1147,7 +1179,7 @@ func withSSHTunnel[T any](c *Config, cfg SSH, bin string, keep bool, run func(*s
 		if keep && err == nil {
 			return result, nil
 		}
-		retry := err != nil && attempt == 1 && channelClosed(t.done) && t.localBindBusy()
+		retry := err != nil && attempt == 1 && t.localBindBusy()
 		client.CloseIdleConnections()
 		t.close()
 		if !retry {
@@ -1293,6 +1325,12 @@ func routeOrder(c *Config, proxy bool, last string) []string {
 	}
 	if c.ProxyAlways {
 		return []string{KindProxy}
+	}
+	if c.ProxyFirst && proxy {
+		if c.SSH != nil {
+			return []string{KindProxy, "", KindSSH}
+		}
+		return []string{KindProxy, ""}
 	}
 	if c.SSH != nil && len(c.Endpoints) == 0 {
 		return []string{KindSSH}

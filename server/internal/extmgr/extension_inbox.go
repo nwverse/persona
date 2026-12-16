@@ -31,24 +31,20 @@ func needsTriageModelSetup(l i18n.Lang) string {
 // no triage model either. Untrusted sources, private markets, wrong-shape imessage manifests, and any other inbox
 // connector without a fallback still require the model.
 func (h *Manager) needsTriageModel(rec extension.Record, m *extension.Manifest) bool {
-	if rec.Source == extension.SourceBuiltin {
+	if rec.Source == extension.SourceBuiltin && !rec.UsesPublicRuntime() {
 		return false
 	}
 	_, needs := extension.InboxConnectors(m)
 	if len(needs) == 0 {
 		return false
 	}
-	if h.imessageInboxTriageExempt(rec, m) {
+	if h.trustedGitHub(rec, m) {
+		return false
+	}
+	if h.approvedIMessageReader(rec, m) {
 		return slices.ContainsFunc(needs, func(id string) bool { return id != imessagewire.ID })
 	}
 	return true
-}
-
-// imessageInboxTriageExempt reports whether rec/m is the verified official Messages package matching the hand-off
-// shape: installed from the official market, verified with the official signing key (or a retired one), with the
-// Messages hand-off manifest shape.
-func (h *Manager) imessageInboxTriageExempt(rec extension.Record, m *extension.Manifest) bool {
-	return m != nil && approvedIMessageProvider(rec, h.marketSpec) && builtinHandoffShape(imessagewire.ID, m)
 }
 
 // canEnableExtension is the registry's CanEnable: a plugin with an inbox connector without a fallback needs the triage
@@ -77,7 +73,7 @@ func (h *Manager) extensionsNeedingTriage() []string {
 	}
 	var names []string
 	for _, p := range h.extensions.reg.Snapshots() {
-		if !p.Record.Enabled || p.Record.Source != extension.SourceInstalled {
+		if !p.Record.Enabled || !p.Record.UsesPublicRuntime() {
 			continue
 		}
 		if h.needsTriageModel(p.Record, p.Manifest) {

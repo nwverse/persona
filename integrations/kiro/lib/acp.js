@@ -19,7 +19,7 @@ export function launch(bin, args) {
 export const ACP_ARGS = Object.freeze(['acp', '--agent-engine', 'v2'])
 
 export class KiroAcp {
-  constructor({ bin, args = ACP_ARGS, cwd, env, onUpdate, onPermission, onExit }) {
+  constructor({ bin, args = ACP_ARGS, cwd, env, onUpdate, onNotify, onPermission, onExit }) {
     this.processGroup = process.platform !== 'win32'
     const { command, args: commandArgs } = launch(bin, args)
     const child = spawn(command, commandArgs, {
@@ -69,19 +69,22 @@ export class KiroAcp {
         disconnect()
       }
     })
-    child.stdin.on('error', () => {
+    this.fail = () => {
       this.writeFailed = true
       void this.stop().catch(disconnect)
-    })
-    child.stdout.on('error', () => {})
+    }
+    child.stdin.on('error', this.fail)
+    child.stdout.on('error', this.fail)
     child.stderr.on('error', () => {})
     lines.on('error', () => {})
     lines.on('line', (line) => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
       if (this.closed || !msg || typeof msg !== 'object') return
-      if (msg.method === 'session/update' && msg.id == null) onUpdate?.(msg.params)
-      else if (msg.method && msg.id != null) void this.answer(msg, onPermission)
+      if (msg.method && msg.id == null) {
+        if (msg.method === 'session/update') onUpdate?.(msg.params)
+        else onNotify?.(msg.method, msg.params)
+      } else if (msg.method && msg.id != null) void this.answer(msg, onPermission)
       else if (msg.id != null) this.pending.get(msg.id)?.reply(msg)
     })
   }
@@ -115,13 +118,17 @@ export class KiroAcp {
 
   write(message, onFailure) {
     if (!this.writable) return false
-    const line = JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'
-    this.child.stdin.write(line, (error) => {
-      if (!error) return
-      this.writeFailed = true
-      onFailure?.(new Error('Kiro ACP disconnected'))
-    })
-    return true
+    try {
+      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', (error) => {
+        if (!error) return
+        this.fail()
+        onFailure?.(new Error('Kiro ACP disconnected'))
+      })
+      return true
+    } catch {
+      this.fail()
+      return false
+    }
   }
 
   notify(method, params) {
@@ -145,11 +152,7 @@ export class KiroAcp {
           ? fail(Object.assign(new Error(`Kiro ACP ${method} failed (${Number(msg.error.code) || 'unknown'})`), { rpc: msg.error }))
           : finish(resolve, msg.result),
       })
-      try {
-        if (!this.write({ id, method, params }, fail)) fail(new Error('Kiro ACP disconnected'))
-      } catch (error) {
-        fail(error)
-      }
+      if (!this.write({ id, method, params }, fail)) fail(new Error('Kiro ACP disconnected'))
     })
   }
 

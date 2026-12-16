@@ -43,6 +43,7 @@ import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCapabilities
+import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.api.ChatAction
 import persona.core.contracts.api.ChatActionResult
@@ -59,14 +60,14 @@ import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.SessionRenamer
-import persona.core.moduleapi.LocalUIPlacementSnapshots
+import persona.core.moduleapi.LocalUIPlacementState
 import java.io.File
 
 /**
  * The Agent chat's ⋯ sheet for an agent runtime's session (#6294, a Paseo row): no terminal, yet Rename and Close agent,
  * since its node says it can; then Close agent's confirmation (the session ends, no tab or pane). The rename dialog's
  * note is `ChatChromeTest`'s: a dialog with a text field never lets Compose idle under Robolectric. Every style, light
- * and dark. PNGs in `build/runtime-session-actions-shots/` (or `-Dpersona.shots=<dir>`).
+ * and dark. PNGs go in the test reports or the directory set by `PERSONA_PLACEMENT_SHOTS`.
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -74,7 +75,8 @@ import java.io.File
 class RuntimeSessionActionsShotsTest {
     @get:Rule val rule = createComposeRule()
 
-    private fun out(): File = File(System.getProperty("persona.shots") ?: "build/runtime-session-actions-shots").also { it.mkdirs() }
+    private fun out(): File = File(System.getenv("PERSONA_PLACEMENT_SHOTS")
+        ?: System.getProperty("persona.shots") ?: "build/reports/tests/runtime-session-actions-shots").also { it.mkdirs() }
 
     private val session = Session(
         machineId = "macbook",
@@ -161,11 +163,71 @@ class RuntimeSessionActionsShotsTest {
 
     @Test fun nativeSearchUsesTheExistingMenuAndCallbackUntilAnAndroidPlacementIsAccepted() = verifySearchPlacement(1)
 
+    @Test fun toolbarAndMoreShareTheNativeCallbacksAfterMultipleEdits() {
+        val find = ConversationHeaderAction.Find
+        val files = ConversationHeaderAction.Files
+        val terminal = ConversationHeaderAction.Terminal
+        val bound = listOf(find, files, terminal).map {
+            UIPlacementEntry(it.id, UIPlacementBinding(hosts = listOf("android")), UIPlacementVisibility.More)
+        }
+        val region = UIPlacementRegionID("core/conversation.header")
+        val baseline = listOf(UIPlacementBucket(UIPlacementScope("global"), region, bound))
+        val overrides = listOf(UIPlacementBucket(UIPlacementScope("android:compact"), region, listOf(
+            UIPlacementEntry(files.id, visibility = UIPlacementVisibility.Pinned),
+            UIPlacementEntry(find.id, visibility = UIPlacementVisibility.Hidden),
+            UIPlacementEntry(terminal.id, visibility = UIPlacementVisibility.More),
+        )))
+        val snapshot = UIPlacementSnapshot(UIPlacementLayout(baseline = baseline, overrides = overrides),
+            UIPlacementRecommendation(baseline = baseline))
+        val placements = MutableStateFlow(UIPlacementEditorState(snapshot))
+        var style by mutableStateOf(AppStyle.Glass)
+        var dark by mutableStateOf(false)
+        var round by mutableIntStateOf(0)
+        var openedFiles = 0
+        var openedTerminal = 0
+        rule.setContent {
+            PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                val scope = rememberCoroutineScope()
+                val resources = androidx.compose.ui.platform.LocalResources.current
+                val chrome = remember { ChatChromeState(resources, actions, scope, {}, {}, renamer) }
+                CompositionLocalProvider(LocalUIPlacementState provides placements) {
+                    key(round) {
+                        Box(Modifier.fillMaxWidth().height(100.dp).background(PersonaTheme.palette.background).testTag("header")) {
+                            ChatHeader(session, machine, listOf(session), chrome, null, false,
+                                onBack = {}, onOpenSession = {}, onConnectionDetails = {}, onOverlay = {},
+                                onFiles = { openedFiles++ }, onSearch = { error("Hidden") }, onTerminal = { openedTerminal++ })
+                        }
+                    }
+                }
+            }
+        }
+        for (s in AppStyle.entries) for (d in listOf(false, true)) {
+            rule.runOnIdle { style = s; dark = d; round++ }
+            settle()
+            val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}"
+            rule.onNodeWithContentDescription("Search").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Open terminal").assertDoesNotExist()
+            save(rule.onNodeWithTag("header").captureToImage().asAndroidBitmap(), "placements-header-$look")
+            rule.onNodeWithContentDescription("Files").performClick()
+            openMenu()
+            rule.onNodeWithText("Files").assertDoesNotExist()
+            rule.onNodeWithText("Search").assertDoesNotExist()
+            rule.onNodeWithText("Session overview").assertHasClickAction()
+            save(rule.onNode(isDialog()).captureToImage().asAndroidBitmap(), "placements-more-$look")
+            rule.onNodeWithText("Terminal").performClick()
+            settle()
+        }
+        rule.runOnIdle {
+            assertEquals(6, openedFiles)
+            assertEquals(6, openedTerminal)
+        }
+    }
+
     @Config(fontScale = 2f)
     @Test fun searchUsesTheSamePlacementsAtLargeTextSize() = verifySearchPlacement(2)
 
     private fun verifySearchPlacement(scale: Int) {
-        val placements = MutableStateFlow<UIPlacementSnapshot?>(null)
+        val placements = MutableStateFlow(UIPlacementEditorState())
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)
         var round by mutableIntStateOf(0)
@@ -175,7 +237,7 @@ class RuntimeSessionActionsShotsTest {
                 val scope = rememberCoroutineScope()
                 val resources = androidx.compose.ui.platform.LocalResources.current
                 val chrome = remember { ChatChromeState(resources, actions, scope, {}, {}, renamer) }
-                CompositionLocalProvider(LocalUIPlacementSnapshots provides placements) {
+                CompositionLocalProvider(LocalUIPlacementState provides placements) {
                     key(round) {
                         Box(Modifier.fillMaxWidth().height(100.dp).background(PersonaTheme.palette.background).testTag("header")) {
                             ChatHeader(session, machine, listOf(session), chrome, null, false,
@@ -202,7 +264,7 @@ class RuntimeSessionActionsShotsTest {
             val before = searched
             rule.runOnIdle {
                 style = s; dark = d; round++
-                placements.value = if (scale == 1) null else UIPlacementSnapshot(UIPlacementLayout(), recommendation)
+                placements.value = UIPlacementEditorState(if (scale == 1) null else UIPlacementSnapshot(UIPlacementLayout(), recommendation))
             }
             settle()
             val look = "${s.name.lowercase()}-${if (d) "dark" else "light"}-${scale}x"
@@ -212,21 +274,21 @@ class RuntimeSessionActionsShotsTest {
             rule.onNodeWithText("Search").performClick()
             settle()
 
-            rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Pinned) }
+            rule.runOnIdle { placements.value = UIPlacementEditorState(accepted(UIPlacementVisibility.Pinned)) }
             settle()
             save(rule.onNodeWithTag("header").captureToImage().asAndroidBitmap(), "search-pinned-$look")
             rule.onNodeWithContentDescription("Search").performClick()
             rule.runOnIdle { assertEquals(before + 2, searched) }
         }
 
-        rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Pinned, limit = 0) }
+        rule.runOnIdle { placements.value = UIPlacementEditorState(accepted(UIPlacementVisibility.Pinned, limit = 0)) }
         settle()
         rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
         openMenu()
         rule.onNodeWithText("Search").performClick()
         settle()
 
-        rule.runOnIdle { placements.value = accepted(UIPlacementVisibility.Hidden) }
+        rule.runOnIdle { placements.value = UIPlacementEditorState(accepted(UIPlacementVisibility.Hidden)) }
         settle()
         rule.onAllNodesWithContentDescription("Search").assertCountEquals(0)
         openMenu()

@@ -8,7 +8,7 @@ import type { ExternalOrigin } from "../../lib/conversation-origins";
 import { sameManager } from "../../lib/manager-choice";
 import { emptyTaskIndex, type TaskIndex } from "../../lib/tasks";
 import type { AssistantInfo, Subagent } from "../../lib/types";
-import { NO_WORKFLOW_CALLS, type WorkflowCalls } from "../../lib/workflows";
+import { NO_WORKFLOW_CALLS, type WorkflowCalls } from "../../lib/workflow-reads";
 import type { WorkLineStyle } from "../../lib/work-groups";
 
 /** The chat displaying an approval, including embedded chats. A standalone request has no host chat. */
@@ -29,6 +29,8 @@ export interface ChatContextValue {
   /** Conversation identity; both styles share the collapsed work-line default (#2602). */
   lineStyle?: WorkLineStyle;
   collaborationRoles?: boolean;
+  /** The Assistant whose role settings apply to this conversation. */
+  manager?: string;
   /** What runs the chat's subagents, as its agent is called ("Claude Code", "Codex", a Paseo provider's label, #8142);
    *  unset: Claude Code. */
   harness?: string;

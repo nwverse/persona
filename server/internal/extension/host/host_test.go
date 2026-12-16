@@ -166,6 +166,8 @@ func demo() serve.Program {
 				var out string
 				err := hub.Call(ctx, "demo.secret", map[string]any{}, &out)
 				return out, err
+			case "busy": // reports its params as host.busy (busy_test.go)
+				return nil, hub.Notify(extension.EventBusy, params)
 			}
 			return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: method}
 		}},
@@ -947,5 +949,33 @@ func TestAProgramStoppedBeforeInitializeIsSignalledAtOnce(t *testing.T) {
 	p.Stop()
 	if took := time.Since(start); took >= StopGrace {
 		t.Fatalf("Stop took %v: it waited the stdin grace (%v) for a program that was sent nothing", took, StopGrace)
+	}
+}
+
+func TestJobsStatusCallerDeadlineDoesNotStrike(t *testing.T) {
+	s := spec(t, "rpc")
+	s.Startup = true
+	p := Start(t.Context(), s)
+	defer p.Stop()
+	if err := p.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	first := pid(t, p)
+	for range StrikesToKill {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		err := p.Call(WithCallTimeout(ctx, 15*time.Second), "demo.sleep", struct{}{}, nil)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		p.mu.Lock()
+		n := p.strikes
+		p.mu.Unlock()
+		if n != 0 {
+			t.Fatal(n)
+		}
+	}
+	if pid(t, p) != first {
+		t.Fatal("restarted")
 	}
 }

@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -23,6 +24,32 @@ def load(name):
 
 server = load("server-shards")
 python = load("python-tests")
+
+
+def forbidden_init_or_test_main(source):
+    """init and TestMain run once per test binary. A shard-tagged file is excluded from most groups, so declaring
+    either there would make setup differ between groups (or run only in one). Return the forbidden function name for
+    a tagged file, otherwise None. Methods such as (x T) init(...) do not match because a receiver follows func."""
+    build = ""
+    for line in source.splitlines():
+        if line.startswith("package "):
+            break
+        if line.startswith("//go:build "):
+            build = line[len("//go:build "):]
+    if not re.search(r"\bassistant_shard\b", build):
+        return None
+    match = re.search(r"(?m)^func\s+(init|TestMain)\s*\(", source)
+    return match.group(1) if match else None
+
+
+def tagged_assistant_files_with_init_or_test_main():
+    root = ROOT / "server/internal/assistant"
+    problems = []
+    for path in sorted(root.glob("*_test.go")):
+        function = forbidden_init_or_test_main(path.read_text(encoding="utf-8"))
+        if function:
+            problems.append(f"{path.name}: func {function}(")
+    return problems
 
 
 class ServerShardCommandTests(unittest.TestCase):
@@ -118,6 +145,52 @@ class ServerShardCommandTests(unittest.TestCase):
         self.assertEqual(captured.call_args.kwargs["cwd"], ROOT / "server")
         self.assertEqual(captured.call_args.kwargs["timeout"], server.LISTING_TIMEOUT_SECONDS)
 
+    def test_assistant_group_commands_merge_goflags_tags(self):
+        groups = [
+            server.go_partitions.TagGroupPartitions(
+                "0", ("assistant_shard",), ("TestUntagged",), ("^(TestUntagged)$",)),
+            server.go_partitions.TagGroupPartitions(
+                "1", ("assistant_shard", "assistant_inbox"), ("TestInbox",), ("^(TestInbox)$",)),
+        ]
+        with mock.patch.dict(os.environ, {"GOFLAGS": "-trimpath -tags=persona_core_only"}):
+            runs = server.commands(["./internal/assistant"], "managers", "/tmp/db.json",
+                                   {"./internal/assistant": groups})
+        self.assertEqual(len(runs), 2)
+        for run, group in zip(runs, groups):
+            tags = run[run.index("-tags") + 1].split(",")
+            self.assertIn("persona_core_only", tags)
+            for tag in group.tags:
+                self.assertIn(tag, tags)
+            self.assertEqual(run[-3:], ["-run", group.patterns[0], "./internal/assistant"])
+
+    def test_managers_warmup_uses_two_package_workers_but_test_runs_keep_their_workers(self):
+        with mock.patch.object(server, "run_grouped", return_value=0) as warm:
+            server.warm_packages(["example/server/internal/pkg"], "managers", "/tmp/db.json")
+        command = warm.call_args.args[0]
+        self.assertEqual(command[command.index("-p") + 1], "2")
+        self.assertEqual(server.go_test("managers", "/tmp/db.json")[
+            server.go_test("managers", "/tmp/db.json").index("-p") + 1], "3")
+
+    def test_phase_markers_are_utc_and_listing_phases_have_stable_names(self):
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output):
+            with server.phase_span("list-hub"):
+                pass
+        text = output.getvalue()
+        self.assertRegex(text, r"phase=list-hub event=start utc=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+        self.assertRegex(text, r"phase=list-hub event=end utc=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z "
+                               r"status=ok elapsed_s=\d+\.\d{3}")
+        self.assertEqual(server.listing_phase("./internal/hub"), "list-hub")
+        self.assertEqual(server.listing_phase("./internal/modules/voice"), "list-voice")
+        self.assertEqual(server.listing_phase("./internal/assistant", "3"), "list-assistant-group-3")
+        self.assertEqual(server.listing_order([
+            "./internal/modules/voice", "./internal/db", "./internal/hub", "./internal/assistant"]),
+            ["./internal/assistant", "./internal/hub", "./internal/modules/voice", "./internal/db"])
+        source = (ROOT / "scripts/ci/server-shards.py").read_text()
+        run_main = source.split("def run_main():", 1)[1].split("def main():", 1)[0]
+        self.assertNotIn("ThreadPoolExecutor", run_main,
+                         "giant-package listings must be serial; only test execution may use a pool")
+
     def test_main_lists_partitions_through_server_test_env_before_spawning_workers(self):
         db = "/tmp/db.json"
         events = []
@@ -141,19 +214,71 @@ class ServerShardCommandTests(unittest.TestCase):
                 return self.returncode
 
         with mock.patch.object(sys, "argv", ["server-shards.py", "managers", "--database-file", db]), \
+                mock.patch.dict(os.environ, {"GOFLAGS": ""}), \
                 mock.patch.object(server, "capture_grouped", side_effect=fake_capture), \
                 mock.patch.object(server.subprocess, "Popen", side_effect=FakeProcess), \
                 mock.patch.object(sys, "stdout", io.StringIO()):
             self.assertEqual(server.main(), 0)
         list_calls = [cmd for kind, cmd in events if kind == "list"]
         run_calls = [cmd for kind, cmd in events if kind == "run"]
-        self.assertEqual(len(list_calls), 1)
-        self.assertEqual(len(run_calls), 3)  # fleet + 2 assistant partitions
+        self.assertEqual(len(list_calls), 6)  # group 0 plus the five configured cluster groups
+        self.assertEqual(len(run_calls), 3)  # fleet + group 0's two assistant partitions
         self.assertEqual(events[0][0], "list")
         prefix = server.server_test_env(db)
-        self.assertEqual(list_calls[0], [*prefix, "go", "test", "-list", ".*", "./internal/assistant"])
+        specs = server.go_partitions.assistant_tag_group_specs()
+        self.assertEqual(list_calls[0], [*prefix, "go", "test", "-tags", "assistant_shard",
+                                         "-list", ".*", "./internal/assistant"])
+        for command, (_, tags) in zip(list_calls, specs):
+            self.assertEqual(command[-1], "./internal/assistant")
+            self.assertEqual(command[command.index("-tags") + 1].split(","), list(tags))
         for command in run_calls:
             self.assertEqual(command[:len(prefix)], prefix)
+
+    def test_main_race_assistant_groups_expand_a_low_budget_and_run_with_max_procs(self):
+        db = "/tmp/db.json"
+        specs = server.go_partitions.assistant_tag_group_specs()
+        listed_labels = []
+        run_calls = []
+
+        def fake_capture(command, **kwargs):
+            if command[:2] == ["go", "list"]:
+                return "example/server/internal/assistant\n"
+            tags = command[command.index("-tags") + 1].split(",")
+            label = next(label for label, expected in specs if list(expected) == tags)
+            listed_labels.append(label)
+            extra = "" if label == "0" else f"TestGroup{label}\n"
+            return "TestBase\n" + extra + "ok  \texample/server/internal/assistant\t0.1s\n"
+
+        class FakeProcess:
+            def __init__(self, command, **kwargs):
+                run_calls.append(command)
+                self.stdout = io.StringIO("")
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["server-shards.py", "managers", "--database-file", db,
+                                              "--race", "--max-procs", "2"]), \
+                mock.patch.dict(os.environ, {"GOFLAGS": ""}), \
+                mock.patch.object(server, "capture_grouped", side_effect=fake_capture), \
+                mock.patch.object(server.go_partitions, "partition_count", return_value=4), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=FakeProcess), \
+                mock.patch.object(sys, "stdout", output):
+            self.assertEqual(server.main(), 0)
+        self.assertEqual(listed_labels, ["0", "1", "2", "3", "4", "5"])
+        self.assertEqual(len(run_calls), 6)
+        for command, (label, tags) in zip(run_calls, specs):
+            self.assertIn("-race", command)
+            self.assertEqual(command[-1], "./internal/assistant")
+            self.assertEqual(command[command.index("-tags") + 1].split(","), list(tags))
+            self.assertIn(f"TestGroup{label}" if label != "0" else "TestBase",
+                          command[command.index("-run") + 1])
+        self.assertIn("phase=run-tests event=start", output.getvalue())
 
     def test_main_warms_large_rest_lists_before_spawning_workers(self):
         db = "/tmp/db.json"
@@ -243,6 +368,7 @@ class ServerShardCommandTests(unittest.TestCase):
                 return self.returncode
 
         with mock.patch.object(sys, "argv", ["server-shards.py", "managers", "--database-file", db]), \
+                mock.patch.dict(os.environ, {"GOFLAGS": ""}), \
                 mock.patch.object(server, "capture_grouped", side_effect=fake_capture), \
                 mock.patch.object(server, "run_grouped", side_effect=fake_warm), \
                 mock.patch.object(server.subprocess, "Popen", side_effect=FakeProcess), \
@@ -258,9 +384,9 @@ class ServerShardCommandTests(unittest.TestCase):
         warm_package_args = warm_command[list_index + 2:]  # skip "-list" and the "^$" selector
         self.assertEqual(warm_package_args, rest_pkgs)
         self.assertNotIn("example/server/internal/assistant", warm_package_args)
-        # The partitioned giant is listed (and therefore warmed) under its canonical ./internal/... name.
-        self.assertEqual(len(list_calls), 1)
-        self.assertEqual(list_calls[0][-1], "./internal/assistant")
+        # The assistant giant is listed under its canonical ./internal/... name, once per tag group.
+        self.assertEqual(len(list_calls), 6)
+        self.assertTrue(all(cmd[-1] == "./internal/assistant" for cmd in list_calls))
         # 4 rest batches plus the two partitions produced from the two listed test names.
         self.assertEqual(len(run_calls), server.REST_BATCHES + 2)
         partition_runs = [cmd for cmd in run_calls if "-run" in cmd]
@@ -361,6 +487,100 @@ class ServerShardCommandTests(unittest.TestCase):
         self.assertLessEqual(peak, 2)
         if server.os.name == "posix":
             self.assertTrue(all(kw.get("start_new_session") is True for kw in popen_kwargs))
+
+
+class ServerShardVetTests(unittest.TestCase):
+    """--vetted (scripts/ci/affected.sh; scripts/ci/server.sh with every lane): the caller's job runs a full go vet over
+    the packages, so their go test commands pass -vet=off; --race and PERSONA_GO_TEST_VET keep go test's vet."""
+
+    db = "/tmp/db.json"
+    # Enough packages besides the root to be warmed; under internal/assistant/, so that they are the managers shard's.
+    rest = [f"example/server/internal/assistant/sub{i:02d}" for i in range(server.REST_BATCH_MIN)]
+
+    def run_shard(self, *flags, env=None):
+        """main() over a managers shard of internal/assistant, internal/hub and the packages above: the warm, listing
+        and test commands it started, by kind."""
+        events = {"warm": [], "list": [], "run": []}
+
+        def fake_capture(command, **kwargs):
+            if command[:2] == ["go", "list"]:
+                listed = ["example/server/internal/assistant", "example/server/internal/hub", *self.rest]
+                return "\n".join(listed) + "\n"
+            events["list"].append(command)
+            return "TestOne\nTestTwo\nok  \texample/server/internal/assistant\t0.1s\n"
+
+        def fake_warm(command, **kwargs):
+            events["warm"].append(command)
+            return 0
+
+        class FakeProcess:
+            def __init__(self, command, **kwargs):
+                events["run"].append(command)
+                self.stdout = io.StringIO("")
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        with mock.patch.object(sys, "argv", ["server-shards.py", "managers", "--database-file", self.db, *flags]), \
+                mock.patch.dict(os.environ, {"GOFLAGS": ""}), \
+                mock.patch.object(server, "capture_grouped", side_effect=fake_capture), \
+                mock.patch.object(server, "run_grouped", side_effect=fake_warm), \
+                mock.patch.object(server.go_partitions, "usable_cpus", return_value=8), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=FakeProcess), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            os.environ.pop(server.GO_TEST_VET_ENV, None)  # the switch only as the case sets it
+            os.environ.update(env or {})
+            self.assertEqual(server.main(), 0)
+        # One warm of the other packages, the root's six tag-group listings and the hub's, then the test processes.
+        self.assertEqual([len(events["warm"]), len(events["list"])], [1, 7])
+        self.assertEqual(events["list"][-1][-1], "./internal/hub")
+        self.assertTrue(events["run"])
+        return events
+
+    def test_a_vetted_shard_passes_vet_off_to_its_warm_listing_and_test_commands(self):
+        events = self.run_shard("--vetted")
+        for kind, commands in events.items():
+            for command in commands:
+                with self.subTest(kind=kind, command=command):
+                    self.assertEqual(command.count("-vet=off"), 1)
+                    # A go test flag: after "go test", before the first package.
+                    packages = [i for i, word in enumerate(command) if word.startswith(("example/", "./internal/"))]
+                    self.assertLess(command.index("test"), command.index("-vet=off"))
+                    self.assertLess(command.index("-vet=off"), min(packages))
+        self.assertTrue([command for command in events["run"] if "-tags" in command])  # the root's tag groups too
+        self.assertTrue([command for command in events["run"] if command[-1] == "./internal/hub"])
+
+    def test_go_tests_vet_stays_without_vetted_with_the_switch_or_under_race(self):
+        cases = {"no --vetted": ((), {}),
+                 "PERSONA_GO_TEST_VET=1": (("--vetted",), {"PERSONA_GO_TEST_VET": "1"}),
+                 "PERSONA_GO_TEST_VET=yes": (("--vetted",), {"PERSONA_GO_TEST_VET": "yes"}),
+                 "--race": (("--vetted", "--race"), {})}
+        for name, (flags, env) in cases.items():
+            with self.subTest(name):
+                events = self.run_shard(*flags, env=env)
+                for commands in events.values():
+                    for command in commands:
+                        self.assertNotIn("-vet=off", command)
+
+    def test_an_empty_or_zero_switch_leaves_vet_off(self):
+        for value in ("", "0"):
+            with self.subTest(value=value):
+                events = self.run_shard("--vetted", env={"PERSONA_GO_TEST_VET": value})
+                self.assertTrue(all("-vet=off" in command for commands in events.values() for command in commands))
+
+    def test_the_command_helpers_add_vet_off_only_when_asked(self):
+        self.assertNotIn("-vet=off", server.go_test("managers", self.db))
+        self.assertEqual(server.go_test("managers", self.db, vet_off=True)[-1], "-vet=off")
+        self.assertEqual(server.go_test("other", self.db, race=True, vet_off=True)[-2:], ["-race", "-vet=off"])
+        with mock.patch.dict(os.environ):
+            os.environ.pop(server.GO_TEST_VET_ENV, None)
+            self.assertTrue(server.go_test_vet_off(True))
+            self.assertFalse(server.go_test_vet_off(False))
+            self.assertFalse(server.go_test_vet_off(True, race=True))
 
 
 def output(test, *lines, package="example/server/internal/node"):
@@ -482,6 +702,21 @@ class ServerShardResultsTests(unittest.TestCase):
 
 
 class ShardTests(unittest.TestCase):
+    def test_tagged_assistant_test_files_declare_no_init_or_test_main(self):
+        problems = tagged_assistant_files_with_init_or_test_main()
+        self.assertEqual(problems, [], "shard-tagged files cannot carry per-binary setup that other groups miss")
+
+    def test_the_init_test_main_guard_recognizes_only_tagged_top_level_functions(self):
+        tagged = "//go:build !assistant_shard || assistant_todo\n\npackage assistant\n\n%s"
+        combined = "//go:build unix && (!assistant_shard || assistant_todo)\n\npackage assistant\n\n%s"
+        self.assertEqual(forbidden_init_or_test_main(tagged % "func init() {}\n"), "init")
+        self.assertEqual(forbidden_init_or_test_main(tagged % "func TestMain(m *testing.M) {}\n"), "TestMain")
+        self.assertEqual(forbidden_init_or_test_main(combined % "func TestMain(m *testing.M) {}\n"), "TestMain")
+        self.assertIsNone(forbidden_init_or_test_main(tagged % "func (e *env) init() {}\n"))
+        self.assertIsNone(forbidden_init_or_test_main("package assistant\n\nfunc init() {}\n"))
+        self.assertIsNone(forbidden_init_or_test_main("//go:build !assistant_shard || assistant_todo\n\n"
+                                                      "package assistant\n\n// func init() {} in a comment\n"))
+
     def test_every_server_package_is_selected_once(self):
         packages = ["example/server/internal/" + name for name in
                     ("node", "hub", "voice", "assistant", "devices", "extmgr", "newpackage", "nodecmd", "hubedge")]

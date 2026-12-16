@@ -78,6 +78,12 @@ func (c A2AConfig) QueueAlertAfter() time.Duration {
 
 const ScopeA2A = "agents.a2a"
 
+const ReadonlyReportsToolSet = "readonly_reports"
+
+func IsReadonlyReportTool(name string) bool {
+	return name == "a2a_report" || name == "report_to_supervisor"
+}
+
 // A2AToolNames are the A2A tools every session in scope gets, whatever its harness: the node binds their caller
 // (node.callerTools) and the A2A-only catalogs (session MCP tickets, daemons, `personad tool`) keep exactly these.
 // a2a_read reads another session's recent conversation (#13831).
@@ -225,6 +231,8 @@ type TriageConfig struct {
 	// JustFinishedHours: how long after its turn ended a done turn nobody has seen stays Just finished on the lists
 	// (proto.WorkState.JustFinished, #9751). Default 3.
 	JustFinishedHours int `json:"just_finished_hours,omitempty"`
+	// Channel429 overrides defaults for shared channel HTTP 429 pacing, cooldown, and half-open probe recovery.
+	Channel429 *ChannelPacePolicy `json:"channel_429,omitempty"`
 }
 
 // WorkReport is the snapshot's work (Snapshot.Work): where each agent stands after its latest turn, as the manager

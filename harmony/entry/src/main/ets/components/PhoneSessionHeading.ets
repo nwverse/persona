@@ -1,3 +1,4 @@
+import { sessionModelFacts } from '../core/ModelDisplay';
 import { i18n } from '@kit.LocalizationKit';
 import { Colors } from '../design/Colors';
 import { IconActions } from '../design/IconActions';
@@ -15,6 +16,7 @@ import { computeContextUsage } from '../core/ContextUsage';
 import type { UnifiedContextUsage } from '../core/ContextUsage';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
+import { AgentCommunicationScopesCard } from './AgentCommunicationScopesCard';
 import { ContextUsageDetailRow } from './ContextUsageGauge';
 import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
 
@@ -72,10 +74,6 @@ export struct PhoneSessionHeading {
     const host = this.model.machines.find((machine) => machine.id === this.model.selected.machine);
     return sessionInfoPath(this.raw('cwd'),host ? Wire.text(host.data(),'home') : '');
   }
-  private effort(): string {
-    const value = this.raw('effort');
-    return value === 'xhigh' ? tr('phone_session_extra_high') : ['low','medium','high','max'].includes(value) ? tr(value) : value;
-  }
   private permission(): string {
     const value = this.raw('permission_mode');
     return ['default','plan','auto'].includes(value) ? tr('assistant_feed_permission_'+value) : value;
@@ -102,13 +100,16 @@ export struct PhoneSessionHeading {
     else SymbolGlyph(Symbols.agent).fontSize(Tokens.cappedFontVp('badge',this.env.fontScale,this.env.isCompactSlab)).fontColor([Colors.secondary])
   }
   private runtimeRows(): InfoLine[] {
+    const facts = sessionModelFacts(this.model.revisionSessionRow().data(), this.info.detail, tr);
     const agent = this.mark().includes('claude') ? 'Claude Code' : this.mark().includes('codex') ? 'Codex' : tr('version');
     return [
-      new InfoLine('model',tr('model'),this.raw('model').split('/').pop() || ''),
-      new InfoLine('launcher',tr('launcher'),this.raw('launcher'),$r('sys.symbol.bolt')),
+      new InfoLine('model',tr('rm_reply_model_picked'),facts.picked),
+      new InfoLine('answered',tr('rm_reply_model_answered'),facts.answered),
+      new InfoLine('launcher',tr('launcher'),facts.launcher,$r('sys.symbol.bolt')),
       new InfoLine('version',agent,this.raw('version')),
       new InfoLine('permissions',tr('phone_session_permissions'),this.permission(),$r('sys.symbol.lock_open')),
-      new InfoLine('effort',tr('phone_session_effort'),this.effort(),Symbols.health),
+      new InfoLine('effort',tr('phone_session_effort'),facts.effort,Symbols.health),
+      new InfoLine('window',tr('rm_window'),facts.window,Symbols.health),
     ];
   }
   private usageRows(): InfoLine[] {
@@ -144,20 +145,31 @@ export struct PhoneSessionHeading {
           PhoneOutlineIcon({name:line.id === 'version' ? 'package' : 'cube',iconScale:this.infoScale})
         }
       }.width(this.iconColumn()).accessibilityLevel('no').id('session.info.icon.'+line.id)
-      Text(line.label)
-        .fontSize(Tokens.typeSize('bodyUi',this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .fontColor(Colors.ink)
-        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-      Text(line.value)
-        .fontSize(Tokens.typeSize('secondary',this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontFeature(Tokens.tabularNumerals)
-        .fontColor(Colors.secondary)
-        .fontFamily(line.id === 'folder' || line.id === 'branch' ? 'monospace' : 'sans-serif').textAlign(TextAlign.End)
-        .constraintSize({maxWidth:'59%'}).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(EllipsisMode.CENTER)
+      if (line.id === 'model' || line.id === 'answered') {
+        Column({ space: Tokens.spaceXs }) {
+          Text(line.label).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontColor(Colors.ink)
+          Text(line.value).fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontFamily('monospace').wordBreak(WordBreak.BREAK_ALL).fontColor(Colors.secondary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      } else {
+        Text(line.label)
+          .fontSize(Tokens.typeSize('bodyUi',this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.ink)
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
+        Text(line.value)
+          .fontSize(Tokens.typeSize('secondary',this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(Colors.secondary)
+          .fontFamily(line.id === 'folder' || line.id === 'branch' ? 'monospace' : 'sans-serif').textAlign(TextAlign.End)
+          .constraintSize({maxWidth:'59%'}).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).ellipsisMode(EllipsisMode.CENTER)
+      }
     }.width('100%').constraintSize({minHeight:30+20*this.infoScale}).padding({left:16,right:18,top:7,bottom:7})
       .accessibilityGroup(true).id('session.info.'+line.id)
   }
@@ -264,6 +276,12 @@ export struct PhoneSessionHeading {
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary).width('100%').margin({top:12})
+          if (this.info.owns(this.model) && this.model.selected.machine && (this.model.selected.session || this.model.selected.id)) {
+            AgentCommunicationScopesCard({
+              model: this.model, showSwitch: false, collapsible: true, machineId: this.model.selected.machine,
+              sessionId: this.model.selected.session || this.model.selected.id, managerOverride: this.model.selected.manager
+            })
+          }
           if (Object.keys(this.info.detail).length) {
             this.sectionTitle('phone_session_runtime')
             this.rows(this.runtimeRows())

@@ -6,7 +6,7 @@ import {
 } from "../../lib/inline-mentions";
 import { composing } from "../../lib/send-history";
 import { COMPOSITION_TAIL_MS } from "../../lib/ime";
-import type { ContextRef } from "../../lib/links";
+import { contextTextLabel, type ContextRef } from "../../lib/links";
 import { Icon } from "../../ui/icons";
 import { referenceIcon } from "./reference-icon";
 import "./inline-reference.css";
@@ -22,9 +22,12 @@ export interface InlineMentionInputHandle {
 }
 
 export interface InlineMentionInputProps extends Pick<HTMLAttributes<HTMLElement>,
-  "className" | "style" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"> {
+  "className" | "style" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"
+  | "aria-controls" | "aria-haspopup" | "aria-autocomplete" | "aria-activedescendant"> {
   inputRef: Ref<InlineMentionInputHandle>;
   value: InlineDocument;
+  /** Changes when the field switches to another conversation: cancels any in-flight IME state and repaints cleanly. */
+  resetKey?: string;
   label: string;
   placeholder: string;
   disabled?: boolean;
@@ -106,15 +109,18 @@ function preview(ref: ContextRef): string {
   if (ref.kind === "file" && path) return cwd && !/^(?:[~/\\]|[A-Za-z]:)/.test(path) ? `${cwd.replace(/[\\/]$/, "")}/${path}` : path;
   if (ref.kind === "workspace") return [cwd, branch].filter(Boolean).join(" · ");
   if (ref.kind === "repository") return ref.url || path || ref.title;
-  return ref.text.split("\n").slice(0, ref.kind === "skill" ? 1 : 2).join(" · ") || ref.title;
+  return contextTextLabel(ref.text).split("\n").slice(0, ref.kind === "skill" ? 1 : 2).join(" · ") || ref.title;
 }
 
 /** The browser owns draft text and composition nodes. React only renders icons in the atomic spans we create. */
-export function InlineMentionInput({ inputRef, label, placeholder, value, onChange, onSelectionChange, onFocus, onBlur,
+export function InlineMentionInput({ inputRef, label, placeholder, value, resetKey, onChange, onSelectionChange, onFocus, onBlur,
   onKeyDown, onPaste, onCompositionStart, onCompositionEnd, disabled, readOnly, composerInput, className, style,
+  "aria-controls": ariaControls, "aria-haspopup": ariaHasPopup,
+  "aria-autocomplete": ariaAutocomplete, "aria-activedescendant": ariaActiveDescendant,
 }: InlineMentionInputProps) {
   const root = useRef<HTMLDivElement>(null);
   const current = useRef<InlineDocument>([]);
+  const lastResetKey = useRef(resetKey);
   const composingNow = useRef(false);
   const composedAt = useRef(-Infinity);
   const deferred = useRef<InlineDocument | null>(null);
@@ -180,18 +186,35 @@ export function InlineMentionInput({ inputRef, label, placeholder, value, onChan
     setPortals(marks);
   };
   const sync = (doc: InlineDocument) => {
+    const max = editorText(doc).length;
     const [start, end] = selection();
     paint(doc);
-    setSelectionRange(start, end);
+    setSelectionRange(Math.min(start, max), Math.min(end, max));
   };
   useLayoutEffect(() => {
+    const switched = resetKey !== undefined && lastResetKey.current !== resetKey;
+    lastResetKey.current = resetKey;
+    if (switched) {
+      composingNow.current = false;
+      setInComposition(false);
+      composedAt.current = -Infinity;
+      deferred.current = null;
+      paint(value);
+      const end = editorText(value).length;
+      selected.current = [end, end];
+      if (root.current && root.current.ownerDocument.activeElement === root.current) {
+        placeSelection(root.current, selected.current);
+        showCaret();
+      }
+      return;
+    }
     if (current.current === value || writeInlineDraft(current.current) === writeInlineDraft(value)) {
       deferred.current = null;
       return;
     }
     if (composingNow.current) deferred.current = value;
     else sync(value);
-  }, [value]);
+  }, [value, resetKey]);
   useLayoutEffect(() => {
     const el = root.current!;
     const changed = () => {
@@ -274,6 +297,10 @@ export function InlineMentionInput({ inputRef, label, placeholder, value, onChan
       aria-disabled={disabled || undefined}
       aria-readonly={readOnly || undefined}
       aria-busy={readOnly || undefined}
+      aria-controls={ariaControls}
+      aria-haspopup={ariaHasPopup}
+      aria-autocomplete={ariaAutocomplete}
+      aria-activedescendant={ariaActiveDescendant}
       tabIndex={disabled ? -1 : 0}
       contentEditable={editable}
       data-composer-input={composerInput ? "" : undefined}

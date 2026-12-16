@@ -19,6 +19,7 @@ import (
 
 type strengthPageState struct {
 	Page            string     `json:"page"`
+	HomeLayout      string     `json:"home_layout,omitempty"`
 	Exercise        string     `json:"exercise,omitempty"`
 	Metric          string     `json:"metric,omitempty"`
 	Days            int        `json:"days,omitempty"`
@@ -29,9 +30,24 @@ type strengthPageState struct {
 	Manage          bool       `json:"manage,omitempty"`
 	Field           string     `json:"field,omitempty"`
 	EditValue       *string    `json:"edit_value,omitempty"`
+	OfflineSteps    bool       `json:"offline_steps,omitempty"`
+	CatalogEdit     *string    `json:"catalog_edit,omitempty"`
 	Draft           string     `json:"draft,omitempty"`
 	Rev             int64      `json:"rev,omitempty"`
 	Work            []draftSet `json:"work,omitempty"`
+}
+
+const (
+	strengthDashboardLayout = "dashboard"
+	strengthDashboardUI     = 7 // stable section keys
+)
+
+func (p strengthPageState) dashboard(version int) bool {
+	return p.HomeLayout == strengthDashboardLayout && version >= strengthDashboardUI
+}
+
+func (p strengthPageState) canPushStrengthPage() bool {
+	return p.Page == "strength.overview" || p.Page == "strength.home"
 }
 
 func readStrengthPage(raw string) (strengthPageState, bool) {
@@ -51,8 +67,15 @@ func readStrengthPage(raw string) (strengthPageState, bool) {
 	if p.EditValue != nil && (p.Field == "" || utf8.RuneCountInString(*p.EditValue) > 500) {
 		return p, false
 	}
+	if p.CatalogEdit != nil && (!p.canEditCatalog() || !intakeUUIDPattern.MatchString(p.Exercise) || p.Field != "" || len(*p.CatalogEdit) > 120) {
+		return p, false
+	}
 	p.Exercise, p.Draft = strings.ToLower(p.Exercise), strings.ToLower(p.Draft)
 	return p, true
+}
+
+func (p strengthPageState) canEditCatalog() bool {
+	return p.Page == "strength.exercise" || p.Page == "strength.overview" && p.Manage
 }
 
 func strengthText(l i18n.Lang, key string, args ...i18n.Args) string {
@@ -72,6 +95,18 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 		return
 	}
 	ctx := r.Context()
+	atlas := s.h.StrengthAtlasEnabled(ctx)
+	if !atlas {
+		if strings.HasPrefix(req.Action, "catalog_") {
+			bad()
+			return
+		}
+		p.CatalogEdit = nil
+	}
+	offline := atlas && s.catalog != nil && catalogAccess(r)
+	if !offline || p.Page != "strength.exercise" {
+		p.OfflineSteps = false
+	}
 	l := i18n.FromRequest(r).Or(s.lang(ctx))
 	version := s.h.UIVersion()
 	if req.Context != nil {
@@ -79,6 +114,10 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 		if req.Context.UIVersion > 0 {
 			version = min(version, req.Context.UIVersion)
 		}
+	}
+	if req.Context == nil || req.Context.UIVersion < strengthDashboardUI ||
+		!p.dashboard(version) || !p.canPushStrengthPage() {
+		p.HomeLayout = ""
 	}
 	es, err := st.HealthStrengthExercises(ctx, false)
 	if err != nil {
@@ -131,16 +170,42 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 	}
 	switch action {
 	case "":
+	case "offline_install", "offline_cancel", "offline_remove", "offline_overview", "offline_steps_show", "offline_steps_hide":
+		if !offline || id != "" || len(req.Values) != 0 {
+			bad()
+			return
+		}
+		switch {
+		case p.Page == "strength.overview" && action == "offline_install":
+			s.catalog.start(s.h.RunCtx(), s.h.StrengthAtlasEnabled, func() { s.strengthChanged(s.h.RunCtx()) })
+		case p.Page == "strength.overview" && action == "offline_cancel":
+			s.catalog.cancelTransfer()
+		case p.Page == "strength.overview" && action == "offline_remove":
+			if s.catalog.uninstall() {
+				s.strengthChanged(ctx)
+			} else {
+				res.Toast = strengthText(l, "offline_remove_failed")
+			}
+		case p.Page == "strength.exercise" && action == "offline_overview":
+			p = strengthPageState{Page: "strength.overview", Days: 30, Metric: "weight"}
+		case p.Page == "strength.exercise" && (action == "offline_steps_show" || action == "offline_steps_hide"):
+			p.OfflineSteps = action == "offline_steps_show"
+		default:
+			bad()
+			return
+		}
 	case "overview":
-		p = strengthPageState{Page: "strength.overview", Days: 30, Metric: "weight"}
+		p = strengthPageState{Page: "strength.overview", HomeLayout: p.HomeLayout, Days: 30, Metric: "weight"}
 	case "exercise":
-		if p.Page != "strength.overview" || findExercise(id) < 0 {
+		if !p.canPushStrengthPage() || findExercise(id) < 0 {
 			bad()
 			return
 		}
 		p = strengthPageState{Page: "strength.exercise", Exercise: id, Days: 30, Metric: "weight"}
 	case "draft":
-		if p.Page != "strength.overview" || !slices.ContainsFunc(drafts, func(d assistantwire.StrengthDraft) bool { return d.ID == id }) {
+		if !p.canPushStrengthPage() || !slices.ContainsFunc(drafts, func(d assistantwire.StrengthDraft) bool {
+			return d.ID == id && d.Status == "open"
+		}) {
 			bad()
 			return
 		}
@@ -155,7 +220,7 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			return
 		}
 		p.Manage = action == "manage"
-		p.Field, p.EditValue = "", nil
+		p.Field, p.EditValue, p.CatalogEdit = "", nil, nil
 	case "more_exercises", "first_exercises", "more_drafts", "first_drafts", "more_muscles", "first_muscles":
 		if p.Page != "strength.overview" {
 			bad()
@@ -164,8 +229,10 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 		switch action {
 		case "more_exercises":
 			p.ExercisesOffset = min(p.ExercisesOffset, len(es)) + 30
+			p.CatalogEdit = nil
 		case "first_exercises":
 			p.ExercisesOffset = 0
+			p.CatalogEdit = nil
 		case "more_drafts":
 			p.DraftsOffset = min(p.DraftsOffset, len(drafts)) + 40
 		case "first_drafts":
@@ -176,7 +243,7 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			p.MusclesOffset = 0
 		}
 	case "rename", "setting", "rule", "delete":
-		p.EditValue = nil
+		p.EditValue, p.CatalogEdit = nil, nil
 		i := findExercise(id)
 		if p.Page != "strength.overview" || !p.Manage || i < 0 {
 			bad()
@@ -256,6 +323,51 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			res.Toast = strengthText(l, "name_exists")
 		} else if err == nil {
 			p.Field, p.EditValue = "", nil
+		}
+	case "catalog_edit":
+		i := findExercise(id)
+		if !p.canEditCatalog() || i < 0 || p.Page == "strength.exercise" && p.Exercise != id {
+			bad()
+			return
+		}
+		p.Exercise, p.Field, p.EditValue = id, "", nil
+		p.CatalogEdit = &es[i].CatalogKey
+	case "catalog_cancel", "catalog_save", "catalog_unlink":
+		if p.CatalogEdit == nil || findExercise(p.Exercise) < 0 {
+			bad()
+			return
+		}
+		if action == "catalog_cancel" {
+			p.CatalogEdit = nil
+			break
+		}
+		key := ""
+		if action == "catalog_save" {
+			key = req.Values["catalog_key"]
+			if _, ok := strengthCatalogByKey(key); !ok {
+				res.Toast = strengthText(l, "catalog_choose")
+				break
+			}
+		} else if *p.CatalogEdit == "" {
+			bad()
+			return
+		}
+		var changed bool
+		changed, err = st.HealthStrengthExerciseLink(ctx, p.Exercise, *p.CatalogEdit, key)
+		p.CatalogEdit = nil
+		switch {
+		case !changed:
+			res.Toast = strengthText(l, "catalog_changed")
+		case key == "":
+			res.Toast = strengthText(l, "catalog_unlinked")
+		default:
+			res.Toast = strengthText(l, "catalog_linked")
+		}
+		if err == nil {
+			if changed {
+				s.strengthChanged(ctx)
+			}
+			es, err = st.HealthStrengthExercises(ctx, false)
 		}
 	case "metric", "range":
 		if p.Page != "strength.exercise" {
@@ -382,11 +494,33 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			return
 		}
 	}
-	view := drawStrengthPage(p, es, rows, drafts, d, now, loc, l, version)
+	var pack *installedCatalog
+	view := drawStrengthPage(p, es, rows, drafts, d, now, loc, l, version, atlas)
+	if offline {
+		switch p.Page {
+		case "strength.overview":
+			var phase string
+			var lowDisk bool
+			pack, phase, lowDisk = s.catalog.state()
+			library := s.catalog.controls(l, pack, phase, lowDisk)
+			if p.dashboard(version) {
+				library.Key = "offline_library"
+			}
+			view.Sections = append(view.Sections, library)
+		case "strength.exercise":
+			if i := findExercise(p.Exercise); i >= 0 {
+				pack, _, _ = s.catalog.state()
+				s.catalog.addDetail(&view, p, l, version, pack, es[i].CatalogKey)
+			}
+		}
+	}
 	if err = s.h.FitPage(&view, version, l); err != nil {
 		s.logf("strength page: %v", err)
 		intakeUnavailable(w)
 		return
+	}
+	if pack != nil && p.Page == "strength.exercise" {
+		s.catalog.resolveMedia(&view, pack)
 	}
 	res.View = &view
 	intakeJSON(w, res)

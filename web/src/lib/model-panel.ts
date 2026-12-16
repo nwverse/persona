@@ -13,6 +13,7 @@ import { familyBlocks, type PanelBlock } from "./model-families";
 import type { ModelGroupRule } from "./model-group-rules";
 import type { SpeedOption } from "./session-speed";
 import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { isAgyAccount, modelKey } from "./agy-account-group";
 
 export function speedLabel({ id, name }: SpeedOption): string {
   if (id === "standard") return t("ui-modelpanel.speed_standard");
@@ -37,7 +38,7 @@ export interface PanelModel {
   unavailable?: string;
   /** What a pick sends (Claude Code's aliases too: opus, sonnet…). */
   id: string;
-  /** Display name (lib/launcher-models.ts modelName). */
+  /** Display name (lib/launcher-model-reads.ts modelName). */
   name: string;
   description?: string;
   /** The concrete model an alias stands for under this provider. */
@@ -82,7 +83,7 @@ export interface EffortVariants {
   /** The ID without its level: what the row's key and its override go by, whichever level it stands for. */
   base: string;
   /** Each level and the model ID that runs it, weakest first. */
-  levels: { effort: string; id: string }[];
+  levels: { effort: string; id: string; unavailable?: string }[];
   /** The level a pick takes when none was chosen: Medium where listed, else the one the list names first. */
   first: string;
 }
@@ -130,6 +131,7 @@ export interface PanelProvider {
 
 /** A setup: what a pick applies, what a favorite or a recent entry keeps. */
 export interface PanelConfig {
+  machineId?: string;
   /** Explicit execution dimensions supplied by the hub, retained across picker edits. */
   runtime?: string;
   channel?: string;
@@ -184,12 +186,13 @@ export const overrideKey = (provider: string, model: string) => `${provider}\n${
 
 /** A setup without empty effort or speed values. */
 export function cleanSetup(c: PanelConfig): PanelConfig {
-  return { provider: c.provider, model: c.model, ...(c.runtime ? { runtime: c.runtime } : {}), ...(c.channel ? { channel: c.channel } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.speed ? { speed: c.speed } : {}) };
+  return { provider: c.provider, model: c.model, ...(c.machineId ? { machineId: c.machineId } : {}), ...(c.runtime ? { runtime: c.runtime } : {}), ...(c.channel ? { channel: c.channel } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.speed ? { speed: c.speed } : {}) };
 }
 
 /** The same setup: provider, model, effort and speed all alike. Legacy saved setups without speed are Standard. */
 export function sameSetup(a: PanelConfig | null | undefined, b: PanelConfig | null | undefined): boolean {
   if (!a || !b) return false;
+  if (a.machineId !== b.machineId) return false;
   return (a.runtime || "") === (b.runtime || "") && (a.channel || "") === (b.channel || "") && a.provider === b.provider && a.model === b.model && (a.effort || "") === (b.effort || "") && (a.speed || "standard") === (b.speed || "standard");
 }
 
@@ -334,15 +337,31 @@ export function rowBlock(provider: PanelProvider, state: Pick<PanelState, "busy"
  *  effort and Fast); any other row only while it can be picked. */
 export function rowCustomizable(row: Pick<PanelRow, "kind" | "current" | "provider" | "model">, state: Pick<PanelState, "busy" | "pending">, live: boolean): boolean {
   if (row.kind === "recent" || row.kind === "typed" || row.kind === "preset") return false;
-  if (row.model.unavailable) return false;
+  if (row.model.unavailable) {
+    // A blocked current ID cannot be picked again, but its healthy siblings can.
+    return Boolean(row.model.variants?.levels.some((level) => !level.unavailable)) && !rowBlock(row.provider, state);
+  }
   if (row.kind === "model" && row.current && live) return true;
   return !rowBlock(row.provider, state, row.current, row.model);
 }
 
 /** The search (every word, any case): the model's name, id, the model it stands for, the spellings folded into it, its
  *  description, the provider's name. */
-export function matchesQuery(provider: Pick<PanelProvider, "name">, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description">, query: string): boolean {
-  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, provider.name], query);
+export function matchesQuery(provider: Pick<PanelProvider, "name"> & { id?: string }, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description">, query: string): boolean {
+  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, provider.name,
+    isAgyAccount(provider.id) ? provider.id : undefined], query);
+}
+
+function matchingAccountModels(providers: PanelProvider[], query: string) {
+  const keys = new Set<string>();
+  if (!query) return keys;
+  for (const provider of providers) {
+    if (!isAgyAccount(provider.id)) continue;
+    for (const model of provider.models ?? []) {
+      if (!model.providerDefault && matchesQuery(provider, model, query)) keys.add(modelKey({ model }));
+    }
+  }
+  return keys;
 }
 
 // ── thinking levels listed as models ─────────────────────────────────────────
@@ -358,7 +377,7 @@ function variantBase(m: PanelModel): string | undefined {
  *  other model alone. Only levels the node told apart (`default_effort` naming the ID's suffix, server agyModelList)
  *  group; a model with one level listed stays as it is. */
 export function variantGroups(models: PanelModel[]): PanelModel[][] {
-  return groupVariants(models, (model) => model.unavailable ? undefined : variantBase(model));
+  return groupVariants(models, variantBase);
 }
 
 /** How many models a list has, each model's levels counted once (a launcher's "N models"). */
@@ -369,7 +388,10 @@ const levelRank = (effort: string) => {
   return i < 0 ? EFFORT_TONES.length : i;
 };
 
-const defaultLevel = (levels: PanelModel[]) => defaultVariant(levels, (m) => m.defaultEffort);
+function defaultLevel(levels: PanelModel[]): PanelModel {
+  const available = levels.filter((m) => !m.unavailable);
+  return defaultVariant(available.length ? available : levels, (m) => m.defaultEffort);
+}
 
 /** One row's model for the levels of one model (two or more, from variantGroups), standing for `chosen`: the model's
  *  name without the level ("Gemini 4 Neon (High)" → "Gemini 4 Neon"; the base ID when the names disagree), the levels
@@ -377,7 +399,7 @@ const defaultLevel = (levels: PanelModel[]) => defaultVariant(levels, (m) => m.d
 export function foldVariants(levels: PanelModel[], chosen: PanelModel): PanelModel {
   const base = variantBase(levels[0]) ?? chosen.id;
   const name = variantName(levels.map((m) => m.name), base);
-  const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
+  const sorted = levels.map((m) => ({ effort: m.defaultEffort ?? "", id: m.id, unavailable: m.unavailable })).sort((a, b) => levelRank(a.effort) - levelRank(b.effort));
   return {
     ...chosen,
     ...(levels.some((m) => m.currentDefault) ? { currentDefault: true } : {}),
@@ -401,16 +423,16 @@ function chosenLevel(provider: PanelProvider, levels: PanelModel[], state: Pick<
   }
   const pending = state.pending;
   const waiting = pending && pending.provider === provider.id ? levels.find((m) => isCurrentModel(m, pending.model)) : undefined;
-  if (waiting) {
+  if (waiting && !waiting.unavailable) {
     const eff = pending?.effort;
     if (eff && eff !== waiting.defaultEffort) {
       const matched = levels.find((m) => m.defaultEffort === eff);
-      if (matched) return matched;
+      if (matched && !matched.unavailable) return matched;
     }
     return waiting;
   }
   const picked = override?.effort ? levels.find((m) => m.defaultEffort === override.effort) : undefined;
-  return picked ?? defaultLevel(levels);
+  return picked && !picked.unavailable ? picked : defaultLevel(levels);
 }
 
 /** A provider's model rows (the search applied): one row per model, a model's levels folded into one (#12315). A
@@ -436,7 +458,7 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
 /** What a folded row's effort control applies for `effort`: that level's model, nothing else (Fast as the row has it). */
 export function levelSetup(row: Pick<PanelRow, "provider" | "model" | "setup">, effort: string): PanelConfig | undefined {
   const level = row.model.variants?.levels.find((l) => l.effort === effort);
-  if (!level) return undefined;
+  if (!level || level.unavailable) return undefined;
   return cleanSetup({ ...row.setup, provider: row.provider.id, model: level.id, effort: undefined, speed: row.setup.speed });
 }
 
@@ -455,6 +477,7 @@ export interface PanelPreset {
 }
 
 export interface PanelRow {
+  accounts?: PanelRow[];
   /** Unique in the list. */
   key: string;
   /** A model of a provider's list (also in Recommended), a favorite's copy, a recent setup, "Use “…”" for a typed ID, or
@@ -589,10 +612,13 @@ export function panelSections({ providers, state, view: chosen, query, favorites
   if (presetRows.length) out.push({ key: "presets", kind: "presets", rows: presetRows });
 
   const shown = providers.filter(inView);
+  const accountMatches = matchingAccountModels(shown, q);
   const groups = new Map<string, PanelRow[]>();
   for (const p of shown) {
     if (p.models === null) continue;
-    groups.set(p.id, modelRows(p, p.models.filter((m) => matchesQuery(p, m, q)), state, overrides));
+    const models = p.models.filter(model => matchesQuery(p, model, q)
+      || (isAgyAccount(p.id) && !model.providerDefault && accountMatches.has(modelKey({ model }))));
+    groups.set(p.id, modelRows(p, models, state, overrides));
   }
 
   if (view.kind === "all" && !state.starting && promote) {
@@ -624,7 +650,8 @@ export function panelSections({ providers, state, view: chosen, query, favorites
     // only in a provider that takes a pick here (an Agent's other launchers too, with the in-session switch, #5035), and
     // only when none of its models answers the search (by the model's own words, not the provider's name): a word that
     // names a listed model is a search, not an ID
-    if (typed && p.typable && !p.unavailable && !p.locked && validModelId(typed) && !p.models.some((m) => matchesQuery({ name: "" }, m, q))) {
+    if (typed && p.typable && !p.unavailable && !p.locked && validModelId(typed)
+        && !(isAgyAccount(p.id) && accountMatches.size) && !p.models.some((m) => matchesQuery({ name: "" }, m, q))) {
       const model: PanelModel = { id: typed, name: typed, efforts: [], custom: true };
       rows.push({ key: `typed:${p.id}\n${typed}`, kind: "typed", provider: p, model, setup: { provider: p.id, runtime: p.runtime, channel: p.channel, model: typed }, current: false, customized: false });
     }
@@ -671,7 +698,7 @@ export function engineChoices(providers: PanelProvider[], row: Pick<PanelRow, "k
     if (p.id === row.provider.id || p.engine === row.provider.engine || !p.models) continue;
     const m = p.models.find((x) => !x.custom && !x.providerDefault && [x.id, x.resolved].some((v) => v && ids.includes(v.toLowerCase())));
     if (!m) continue;
-    const blocked = rowBlock(p, state)?.reason;
+    const blocked = rowBlock(p, state, false, m)?.reason;
     const had = byEngine.get(p.engine);
     if (!had || (had.blocked !== undefined && blocked === undefined)) byEngine.set(p.engine, { engine: p.engine, provider: p, model: m, own: false, ...(blocked !== undefined ? { blocked } : {}) });
   }
@@ -682,7 +709,7 @@ export function engineChoices(providers: PanelProvider[], row: Pick<PanelRow, "k
  *  model takes it (Cindy keeps the effort in use when only the engine changes). */
 export function engineSetup(choice: Pick<EngineChoice, "provider" | "model">, from: PanelConfig): PanelConfig {
   if (choice.model.variants) {
-    const level = from.effort ? choice.model.variants.levels.find((l) => l.effort === from.effort) : undefined;
+    const level = from.effort ? choice.model.variants.levels.find((l) => l.effort === from.effort && !l.unavailable) : undefined;
     return cleanSetup({ provider: choice.provider.id, model: level?.id ?? choice.model.id });
   }
   return cleanSetup({ provider: choice.provider.id, model: choice.model.id, effort: takes(choice.model, from.effort) });

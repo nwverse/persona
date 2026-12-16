@@ -15,6 +15,32 @@ const (
 	guardDoc   = `see docs/server/architecture.md "Contract packages"`
 )
 
+// Keep RULE and its counts on one line for merge_assistant_root.py. The domain
+// and Assistant rules already carry a specific fix and a working example.
+func guardDiagnostic(test, finding, fix string) string {
+	if rule, advice, ok := strings.Cut(finding, ". FIX "); ok {
+		finding, _, _ = strings.Cut(rule, ". WHY ")
+		fix = advice
+	}
+	name, _, _ := strings.Cut(test, "/")
+	return "Violated: " + finding + "\nFix: " + fix + ". Never raise baselines." +
+		"\nVerify: cd server && CI_BASE_SHA=origin/main go test -count=1 ./internal/archguard -run '^" + name + "$'"
+}
+
+func TestGuardDiagnostic(t *testing.T) {
+	rule := assistantRootMessage(assistantRootKeys[0], "internal/assistant gained example.go")
+	got := guardDiagnostic("TestAssistantRootOnlyShrinks", rule, "")
+	if !strings.HasPrefix(got, "Violated: RULE assistant-root-files internal/assistant gained example.go\nFix: ") ||
+		!strings.Contains(got, "internal/assistant/<component>") ||
+		!strings.HasSuffix(got, "Never raise baselines.\nVerify: cd server && CI_BASE_SHA=origin/main go test -count=1 ./internal/archguard -run '^TestAssistantRootOnlyShrinks$'") {
+		t.Error(got)
+	}
+	got = guardDiagnostic("TestRootPackageSizeOnlyShrinks/hub", "internal/hub grew", "Move the handler")
+	if !strings.Contains(got, "Fix: Move the handler.") || !strings.HasSuffix(got, "'^TestRootPackageSizeOnlyShrinks$'") {
+		t.Error(got)
+	}
+}
+
 // readList reads a testdata list: one entry per line, `#` starts a comment, blank lines skipped.
 func readList(t *testing.T, name string) []string {
 	t.Helper()
@@ -45,6 +71,16 @@ func listLines(text string) []string {
 		}
 	}
 	return out
+}
+
+func testdataAtBase(t *testing.T, base, name string) (string, bool) {
+	t.Helper()
+	if base == "" {
+		return "", false
+	}
+	path := "server/internal/archguard/testdata/" + name
+	text, found := gitBlobs(t, base, []string{path})[path]
+	return text, found
 }
 
 // listLine is a list's line without its comment, its fields joined by one space; "" when nothing is left.
@@ -123,9 +159,10 @@ func TestContractsArePure(t *testing.T) {
 
 // The parts and the packages they are made of (their roots; everything those import counts too).
 var (
-	hubPart     = []string{"internal/hub", "internal/hubedge"}
-	managerPart = []string{"internal/assistant", "internal/devices", "internal/extmgr", "internal/manager"}
-	nodePart    = []string{"internal/node"}
+	hubPart          = []string{"internal/hub", "internal/hubedge"}
+	managerPart      = []string{"internal/assistant", "internal/devices", "internal/extmgr", "internal/manager"}
+	executionDomains = []string{"internal/agentexec", "internal/sessionexec", "internal/hooks", "internal/execpolicy"}
+	nodePart         = slices.Concat([]string{"internal/node"}, executionDomains)
 )
 
 // The parts import each other only through the contract packages: the hub imports no manager or node package, a
@@ -148,7 +185,12 @@ func TestPartsStayApart(t *testing.T) {
 	used := map[string]bool{}
 	for _, r := range rules {
 		for _, root := range r.roots {
-			for _, dep := range goList(t, "{{.ImportPath}}", true, root) {
+			// Include adapters even before the composition root wires them in.
+			pattern := root
+			if slices.Contains(executionDomains, root) {
+				pattern += "/..."
+			}
+			for _, dep := range goList(t, "{{.ImportPath}}", true, pattern) {
 				rel, ok := strings.CutPrefix(dep, modulePath)
 				if !ok || slices.ContainsFunc(r.roots, func(own string) bool { return under(rel, own) }) {
 					continue

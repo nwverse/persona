@@ -44,6 +44,15 @@ describe("the default layout", () => {
 });
 
 describe("an extension's group", () => {
+  it("omits entries after placement, without promoting other extensions out of More or hiding Settings", () => {
+    const pages = [...PAGES, { k: "p:x/a", group: WORK }, { k: "p:x/b", group: WORK }];
+    const omitted = new Set(["p:console/today", "p:notes/notes", "settings"]);
+    const { sections, more, keys } = arrangeSections(pages, NONE, omitted);
+    expect(sections[1].pages.map((page) => page.k)).toEqual(["p:console/calendar", "p:x/a"]);
+    expect(more.map((page) => page.k)).toEqual(["routines", "settings", "p:x/b"]);
+    expect(keys).toEqual(pages.map((page) => page.k).filter((key) => key === "settings" || !omitted.has(key)));
+  });
+
   it("places its pages in a group after Pages, titled as the manifest says", () => {
     expect(drawn(NONE)).toEqual([
       ["", "Pages", ["home", "inbox"]],
@@ -94,7 +103,7 @@ describe("the user's arrangement", () => {
 
     expect(saved).toHaveBeenCalledExactlyOnceWith({
       ...NONE, shown: ["routines", "p:console/today"], groups: [{ id: "" }, { id: WORK.id }], assign: { inbox: WORK.id },
-    });
+    }, expect.any(Function));
     expect(drawn(getSidebarPrefs())).toEqual([
       ["", "Pages", ["home", "routines"]],
       [WORK.id, WORK.title, ["inbox", "p:console/today", "p:console/calendar"]],
@@ -104,7 +113,7 @@ describe("the user's arrangement", () => {
   it("removing an extension's group returns its unplaced pages to More without losing any, and Undo brings it back", () => {
     const before = getSidebarPrefs();
     removePageGroup("workbench");
-    expect(saved).toHaveBeenCalledExactlyOnceWith({ ...NONE, groups: [], assign: {}, removed: ["workbench"] });
+    expect(saved).toHaveBeenCalledExactlyOnceWith({ ...NONE, groups: [], assign: {}, removed: ["workbench"] }, expect.any(Function));
     const after = arrangeSections(PAGES, getSidebarPrefs());
     expect(drawn(getSidebarPrefs())).toEqual([["", "Pages", ["home", "inbox"]]]);
     expect(after.more.map((p) => p.k)).toEqual(["routines", "p:console/today", "p:console/calendar", "p:notes/notes", "settings"]);
@@ -149,7 +158,7 @@ describe("editing groups from an assistant that cannot see every extension", () 
 
     expect(saved).toHaveBeenCalledExactlyOnceWith({
       ...original, groups: [...original.groups, { id, title: "New" }],
-    });
+    }, expect.any(Function));
     expect(drawn(getSidebarPrefs())).toEqual([
       [work.id, work.title, ["p:console/today"]],
       ["", "Pages", ["home", "inbox"]],
@@ -161,7 +170,7 @@ describe("editing groups from an assistant that cannot see every extension", () 
   it("reorders visible groups through their saved positions and keeps unseen groups in order", () => {
     movePageGroup(visibleIds(), shared.id, -1);
 
-    expect(saved).toHaveBeenCalledExactlyOnceWith({ ...original, groups: [work, shared, library, { id: "" }] });
+    expect(saved).toHaveBeenCalledExactlyOnceWith({ ...original, groups: [work, shared, library, { id: "" }] }, expect.any(Function));
     expect(visibleIds()).toEqual([shared.id, ""]);
   });
 
@@ -171,6 +180,6 @@ describe("editing groups from an assistant that cannot see every extension", () 
 
     expect(saved).toHaveBeenCalledExactlyOnceWith({
       ...original, groups: [{ id: "" }, work, library, { id: shared.id, title: "Renamed" }],
-    });
+    }, expect.any(Function));
   });
 });

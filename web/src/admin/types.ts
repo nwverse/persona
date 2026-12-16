@@ -114,6 +114,13 @@ export interface AddedMachine {
   restart: Restart;
 }
 
+// What DELETE /admin/machines/{id} answers. member_restart: the member hubs that had the computer in their hub.json
+// and run it until they restart.
+export interface RemovedMachine {
+  restart?: Restart;
+  member_restart?: string[];
+}
+
 // POST machines/{id}/connector: a service computer's connector paired again.
 export interface ConnectorRepair {
   ok: boolean;
@@ -450,6 +457,24 @@ export interface PeerProbe {
   tls_port: number;
   fp: string;
   version?: string;
+}
+
+// ── assistants (docs/operations/admin.md "API": GET /api/v1/admin/managers) ──
+
+export interface AdminManager {
+  id: string;
+  name: string;
+  online: boolean;
+  default?: boolean;
+  builtin?: boolean;
+  host?: string;
+  version?: string;
+  last_seen?: string;
+}
+
+export interface AdminManagersView {
+  managers: AdminManager[];
+  default: string;
 }
 
 // ── extensions (docs/extensions/extensions.md "The hub's API", docs/operations/admin.md "Extensions") ──

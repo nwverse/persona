@@ -245,7 +245,10 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 
 // No workspace for the directory: one is made there, not focused; a resume (session.start with resume_session_id,
 // answered when ready) runs the launcher with --resume and prompts no first message, and herdr's restore resumes it
-// through the same launcher (#1879).
+// through the same launcher (#1879). The transcript is one Persona did not start, so the resumed session keeps that
+// attribution (StartedByPersona false) while its launcher names the process Persona runs: a same-ID resume keeps the
+// original session's attribution (#29071's open choice, made by #29959 and kept by the owner on 2026-12-12 at 19:54
+// UTC+8, #30316).
 func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 	knownProbes(t, "work_claude")
 	n, f, home := herdrNode(t)
@@ -264,7 +267,7 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s := decodeSessions(t, []any{res["session"]})[0]; s.SessionID != startID || s.PaneID != "w7:p1" || s.Status != proto.StatusDone ||
-		s.SpaceKind != "herdr" || !s.StartedByPersona || s.Launcher != "work_claude" {
+		s.SpaceKind != "herdr" || s.StartedByPersona || s.Launcher != "work_claude" {
 		t.Errorf("session %+v", s)
 	}
 	if spaces := callsOf(f, "workspace.create"); len(spaces) != 1 || spaces[0].Params["cwd"] != cwd || spaces[0].Params["focus"] != false {
@@ -1068,11 +1071,11 @@ func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
 	}
 }
 
-// session.keys: pre_keys first (their own send_keys), then the text, then the keys; session.interrupt is esc.
+// session.keys: pre_keys first (their own send_keys), then the text, then the keys; session.interrupt is esc while running.
 // A session herdr does not have is refused with nothing pressed.
 func TestHerdrKeysWithPreKeys(t *testing.T) {
 	n, f, _ := herdrNode(t)
-	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/k", ""))
+	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/k", ""))
 	if _, err := request(t, n, "session.keys", map[string]any{"session_id": sidA, "pre_keys": []string{"down", "down"},
 		"text": "other answer", "keys": []string{"enter"}}); err != nil {
 		t.Fatal(err)

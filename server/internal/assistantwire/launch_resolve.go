@@ -62,6 +62,7 @@ type LaunchPresetInput struct {
 // LaunchCallerInput carries the caller's authority boundary into launchadapt.Facts.
 type LaunchCallerInput struct {
 	Ceiling        string `json:"ceiling"`
+	CeilingSource  string `json:"ceiling_source,omitempty"`
 	ParentMachine  string `json:"parent_machine,omitempty"`
 	ParentSession  string `json:"parent_session,omitempty"`
 	Outbound       string `json:"outbound,omitempty"`
@@ -91,6 +92,7 @@ const (
 	LaunchNoticeCapabilityClamped      LaunchNoticeKind = "capability_clamped"
 	LaunchNoticeBridgedExperimental    LaunchNoticeKind = "bridged_experimental"
 	LaunchNoticePairSwitchedReadonly   LaunchNoticeKind = "pair_switched_readonly"
+	LaunchNoticePairSwitchedSignedOut  LaunchNoticeKind = "pair_switched_signed_out"
 	LaunchNoticePairSwitchedUnhealthy  LaunchNoticeKind = "pair_switched_unhealthy"
 	LaunchNoticeLauncherSwapped        LaunchNoticeKind = "launcher_swapped"
 	LaunchNoticeNote                   LaunchNoticeKind = "note"
@@ -173,7 +175,7 @@ func (r ResolvedLaunchWire) TaskCardBody() TaskCardBody {
 func (r ResolvedLaunchWire) SwappedLauncher() bool {
 	return slices.ContainsFunc(r.Notices, func(n LaunchNoticeWire) bool {
 		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote ||
-			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy
+			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy || n.Kind == LaunchNoticePairSwitchedSignedOut
 	})
 }
 
@@ -265,6 +267,15 @@ func (r ResolvedLaunchWire) DefaultsInput() LaunchDefaultsInput {
 
 // SameExplicitChoices reports whether r and other agree on every dimension explicitly requested by the caller.
 func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
+	if proto.IsAgyAccountLauncher(r.LegacyLauncher) && (r.Machine != other.Machine || r.LegacyLauncher != other.LegacyLauncher) {
+		return false
+	}
+	if r.Machine != other.Machine {
+		name, _ := proto.ShellChannelLauncher(r.Channel)
+		if proto.IsAgyAccountLauncher(name) || r.Channel == proto.NativeChannel("agy") {
+			return false
+		}
+	}
 	sameLegacy := r.LegacyLauncher != "" && r.LegacyLauncher == other.LegacyLauncher
 	if r.Sources.Runtime == "explicit" && r.Runtime != other.Runtime && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
@@ -327,6 +338,14 @@ func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported b
 			params["permission_mode"] = r.LegacyMode
 		}
 	}
+	// The legacy permission mode does not express the capability: a readonly Claude task may deliberately start in
+	// bypassPermissions while the hub still holds a readonly ceiling. This independent boolean reaches the node's
+	// pre-execution hook and is never inferred from the mode (Y1).
+	if r.Capability == "readonly" {
+		params["enforce_readonly"] = true
+	} else {
+		delete(params, "enforce_readonly")
+	}
 	if r.Workdir != "" {
 		if _, set := params["cwd"]; !set {
 			params["cwd"] = r.Workdir
@@ -384,11 +403,15 @@ type LaunchSwapNoteInput struct {
 
 // LaunchFailureContext provides caller context for formatting a launch.Fail into a wire/RPC error.
 type LaunchFailureContext struct {
-	Lang              string   `json:"lang,omitempty"`
-	Asked             string   `json:"asked,omitempty"`
-	RawModel          string   `json:"raw_model,omitempty"`
-	AgentLabel        string   `json:"agent_label,omitempty"`
-	ReadonlyLaunchers []string `json:"readonly_launchers,omitempty"`
+	CollaborationRoles   bool     `json:"collaboration_roles,omitempty"`
+	ReadonlyAliasBlocked bool     `json:"readonly_alias_blocked,omitempty"`
+	Lang                 string   `json:"lang,omitempty"`
+	Asked                string   `json:"asked,omitempty"`
+	RawModel             string   `json:"raw_model,omitempty"`
+	AgentLabel           string   `json:"agent_label,omitempty"`
+	ReadonlyLaunchers    []string `json:"readonly_launchers,omitempty"`
+	CallerCeilingSource  string   `json:"caller_ceiling_source,omitempty"`
+	EntryPoint           string   `json:"entry_point,omitempty"`
 }
 
 // LaunchPairCatalogInput carries one machine's hydrated (runtime, channel) supply into launchadapt.
@@ -414,6 +437,7 @@ type LaunchMachineFlagInput struct {
 
 // LaunchFactsSnapshot carries all hub-gathered execution declarations and health facts into launchadapt.
 type LaunchFactsSnapshot struct {
+	SignedInStandIn           *LaunchMachineFlagInput   `json:"-"`
 	Runtimes                  []proto.RuntimeCapability `json:"runtimes,omitempty"`
 	Channels                  []proto.ChannelSupply     `json:"channels,omitempty"`
 	Aliases                   []proto.LauncherAlias     `json:"aliases,omitempty"`

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +36,7 @@ type boardRow struct {
 	link     string
 	nudged   bool // the bot nudged under its card in the chat (the lark module's nudge.go, #6084)
 	// machine and session are the chat a card or a question that can wait came from, empty when it came from none; the
-	// apps open it from the brief item (modules/briefing/feed.go).
+	// apps open it from the brief item (briefingadapt/feed.go).
 	machine, session string
 	// asked is when the "Please verify" ask of a to-do waiting to be verified was made (its card, if it has one, went out then) (zero: the row is not one); id is the to-do.
 	asked time.Time
@@ -96,9 +97,9 @@ func boardSummary(l i18n.Lang, ix proto.Interaction) string {
 	case proto.IxPermission:
 		return i18n.T(l, "assistant-feishu_cards.board_needs_approval")
 	case proto.IxScreen:
-		return answeredT(l, "needs_you")
+		return cardanswer.Text(l, "needs_you")
 	}
-	return clip(oneLine(interactionQuestion(l, ix)), boardSummaryRunes)
+	return clip(oneLine(cardanswer.Question(l, ix)), boardSummaryRunes)
 }
 
 // boardFrom says who asked: Persona (a conversation of its own) or the Agent, by its title.
@@ -184,10 +185,11 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 		}
 	}
 	b.mu.Unlock()
+	policy := s.settings(ctx).OrchestrationPolicy
 	var out []awaitingAccept
 	for id, a := range asks {
 		t, ok := s.todoNow(id)
-		if !ok || !acceptRoundWaits(&a, t, includeReturned) && !(answerBlocked(&a) && t.DoneAt == nil && !acceptAskStale(&a, t)) {
+		if !ok || !acceptRoundWaits(&a, t, includeReturned, policy) && !(answerBlocked(&a) && t.DoneAt == nil && !acceptAskStale(&a, t)) {
 			continue
 		}
 		var review *TaskReview
@@ -206,8 +208,8 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 }
 
 // acceptRoundWaits applies the same lifecycle rules to current lists and historical brief actions.
-func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool) bool {
-	return !acceptAskEnded(a, t) && !acceptAskStale(a, t) &&
+func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool, policy string) bool {
+	return !acceptAskEndedForPolicy(a, t, policy) && !acceptAskStale(a, t) &&
 		(includeReturned || a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision))
 }
 

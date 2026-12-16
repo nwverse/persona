@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -75,6 +76,62 @@ func TestConfigDefaultsOverridesAndValidation(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected validation error for %s", s)
 		}
+	}
+}
+
+func TestWithSettingsEnabledOverride(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		file    bool
+		setting assistantwire.AutoFreshSegmentEnabled
+		want    bool
+	}{
+		{"inherit off", false, assistantwire.AutoFreshSegmentEnabledUnset, false},
+		{"inherit on", true, assistantwire.AutoFreshSegmentEnabledUnset, true},
+		{"turn off", true, assistantwire.AutoFreshSegmentEnabledOff, false},
+		{"turn on", false, assistantwire.AutoFreshSegmentEnabledOn, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := Config{enabled: tt.file, maxItems: new(700)}
+			got := file.WithSettings(assistantwire.AutoFreshSegmentPatch{Enabled: tt.setting}).Resolve()
+			if got.Enabled() != tt.want || got.MaxItems() != 700 || file.Resolve().Enabled() != tt.file {
+				t.Fatalf("unexpected effective or file policy: got %+v, file %+v", got, file.Resolve())
+			}
+		})
+	}
+}
+
+func TestDefaultHistoryThresholdAndLegacyOverrides(t *testing.T) {
+	for _, tt := range []struct {
+		name, config string
+		items        int
+		tokens       int64
+	}{
+		{"missing thresholds", `{"enabled":true}`, 1000, 0},
+		{"explicit old default", `{"enabled":true,"max_items":400,"max_tokens":0}`, 400, 0},
+		{"token only", `{"enabled":true,"min_compactions":0,"max_items":0,"max_tokens":250000}`, 0, 250000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte(tt.config), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			p := cfg.Resolve()
+			if p.MaxItems() != tt.items || p.MaxTokens() != tt.tokens {
+				t.Fatalf("thresholds = %d items and %d tokens, want %d and %d", p.MaxItems(), p.MaxTokens(), tt.items, tt.tokens)
+			}
+			if tt.items > 0 {
+				if reason := p.TriggerReason(0, tt.items-1); reason != "" {
+					t.Fatalf("rotation below the threshold: %q", reason)
+				}
+				if reason := p.TriggerReason(0, tt.items); reason == "" {
+					t.Fatal("no rotation at the threshold")
+				}
+			}
+		})
 	}
 }
 
@@ -262,6 +319,29 @@ func TestBookSweepThresholdsCacheCooldownBackoffAndRace(t *testing.T) {
 	wg.Wait()
 	if starts != 1 {
 		t.Fatalf("expected exactly 1 rotation start under concurrent sweeps, got %d", starts)
+	}
+}
+
+func TestBookProbesAgainWhenCompactionCheckIsEnabled(t *testing.T) {
+	now := time.Now()
+	ref := NewRef("server", "main")
+	host := &fakeHost{
+		ready:    true,
+		policy:   NewPolicy(true, 30, 0, 1000, 60, 30, true, false),
+		targets:  []Ref{ref},
+		eligible: map[Ref]ActiveSegment{ref: NewActiveSegment(ref, 1, now.Add(-time.Hour))},
+		metrics:  map[Ref][2]int{ref: {0, 900}},
+	}
+	var book Book
+	if got := book.Sweep(t.Context(), host, now); got != 0 {
+		t.Fatalf("rotation with only the item check enabled: %d", got)
+	}
+
+	// The first probe skipped compactions. Saving settings need not change the idle segment's revision.
+	host.policy = NewPolicy(true, 30, 3, 1000, 60, 30, true, false)
+	host.metrics[ref] = [2]int{3, 900}
+	if got := book.Sweep(t.Context(), host, now.Add(time.Minute)); got != 1 || host.probeCalls[ref] != 2 {
+		t.Fatalf("after enabling the check: %d rotations from %d probes, want 1 from 2", got, host.probeCalls[ref])
 	}
 }
 
@@ -718,5 +798,64 @@ func TestWorkflowProtocolsHandoffBoundedAndAntiSnowball(t *testing.T) {
 	prefix := strings.TrimSuffix(rendered, "continue")
 	if len(prefix) > BlockMaxBytes || strings.Count(prefix, "<persona-context") != 1 || !strings.Contains(prefix, "persona-work loaded") {
 		t.Fatalf("rendered handoff with protocols violated invariants:\n%s", rendered)
+	}
+}
+
+func TestTrailingCompletedToolTurnsAndMediaBudgetHandoffFiltering(t *testing.T) {
+	const mediaErr = "resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"
+	if !NeedsTrailingToolHandoff(proto.Session{TurnErrorCode: proto.TurnErrorMediaBudgetExceeded}) ||
+		!NeedsTrailingToolHandoff(proto.Session{TurnErrorAfterWork: true}) ||
+		!NeedsTrailingToolHandoff(proto.Session{TurnError: mediaErr}) ||
+		NeedsTrailingToolHandoff(proto.Session{}) {
+		t.Fatal("NeedsTrailingToolHandoff mismatch")
+	}
+
+	items := []proto.Item{
+		{ID: "i1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Inspect clips"},
+		{ID: "i2", Seq: 2, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/jpeg", Data: "BASE64_OVERSIZED_IMAGE_MUST_NOT_APPEAR"}},
+		{ID: "i3", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ffprobe clip1.mov"}`)},
+		{ID: "i4", Seq: 4, Role: "assistant", Kind: proto.KindToolResult, ToolName: "Bash", Text: "duration=14.2s h264 1920x1080"},
+		{ID: "i5", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "API Error: " + mediaErr},
+	}
+	tail, _ := TrailingCompletedToolTurns(items)
+	if len(tail) != 2 || tail[0].Role != "tool_use" || !strings.Contains(tail[0].Text, "ffprobe clip1.mov") ||
+		tail[1].Role != "tool_result" || !strings.Contains(tail[1].Text, "duration=14.2s") {
+		t.Fatalf("TrailingCompletedToolTurns = %+v", tail)
+	}
+
+	summaryTurns, _ := SummaryTurns(items, 120000)
+	if len(summaryTurns) != 3 {
+		t.Fatalf("SummaryTurns should keep user + tool_use + tool_result while dropping image & mediaresolve error, got %+v", summaryTurns)
+	}
+
+	recent := append([]prompts.HandoffTurn{
+		{Role: "user", Text: "Inspect clips"},
+		{Role: "assistant", Text: "API Error: " + mediaErr},
+	}, tail...)
+	rendered := RenderBoundedHandoff("en", "gem-agy", "test-model", "Earlier summary.", recent, "", false, "What did ffprobe show?")
+	for _, want := range []string{"Earlier summary.", "ffprobe clip1.mov", "duration=14.2s h264 1920x1080", "What did ffprobe show?"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered handoff missing %q:\n%s", want, rendered)
+		}
+	}
+	for _, forbid := range []string{"BASE64_OVERSIZED_IMAGE_MUST_NOT_APPEAR", "mediaresolve: request inline media budget exceeded"} {
+		if strings.Contains(rendered, forbid) {
+			t.Errorf("rendered handoff leaked %q:\n%s", forbid, rendered)
+		}
+	}
+}
+
+func TestStalledContextHandoffKeepsWorkWithoutTimeoutNoise(t *testing.T) {
+	const timeout = "API Error: API error (attempt 1): request failed: stream idle timeout (10m0s): context deadline exceeded"
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Check the report"},
+		{Role: "assistant", Kind: proto.KindToolResult, Text: "Report saved"},
+		{Role: "assistant", Kind: proto.KindText, Text: timeout},
+	}
+	tail, _ := TrailingCompletedToolTurns(items)
+	summary, _ := SummaryTurns(items, 4096)
+	if !NeedsTrailingToolHandoff(proto.Session{TurnErrorCode: proto.TurnErrorContextStalled}) ||
+		len(tail) != 1 || tail[0].Text != "Report saved" || len(summary) != 2 {
+		t.Fatalf("tail = %+v, summary = %+v", tail, summary)
 	}
 }

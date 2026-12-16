@@ -1,5 +1,6 @@
 import {
   parseUIPlacementVisibility,
+  uIPlacementScope,
   type UIPlacementBucket,
   type UIPlacementEntry,
   type UIPlacementID,
@@ -11,7 +12,11 @@ import {
 
 export type UIPlacementFormFactor = "compact" | "regular";
 
-function scopeLayers(scope: UIPlacementScope): readonly string[] {
+export function webUIPlacementScope(formFactor: UIPlacementFormFactor): UIPlacementScope {
+  return uIPlacementScope(`web:${formFactor}`);
+}
+
+export function scopeLayers(scope: UIPlacementScope): readonly string[] {
   if (scope === "global") return [scope];
   if (scope === "compact" || scope === "regular") return ["global", scope];
   const clientScope = /^[a-z][a-z0-9_-]*:(compact|regular)$/.exec(scope);
@@ -32,9 +37,9 @@ function byRegion(sheet: readonly UIPlacementBucket[], scopes: readonly string[]
   return regions;
 }
 
-function acceptedOrder(entries: ReadonlyMap<UIPlacementID, UIPlacementEntry>, layers: readonly UIPlacementBucket[]) {
+export function acceptedPlacementOrder(ids: Iterable<UIPlacementID>, layers: readonly UIPlacementBucket[]) {
   // Resolve membership first. Each order permutes the positions named by its IDs, including dormant anchors.
-  let positions = [...new Set([...entries.keys(), ...layers.flatMap(({ order }) => order ?? [])])];
+  let positions = [...new Set([...ids, ...layers.flatMap(({ order }) => order ?? [])])];
   for (const { order } of layers) {
     if (!order?.length) continue;
     const ranked = new Set(order);
@@ -62,9 +67,11 @@ export function projectUIPlacements(
     const activeHosts = new Map<UIPlacementID, string[]>();
     let limit: number | undefined;
     let variant: UIPlacementBucket["variant"];
+    let indent: UIPlacementBucket["indent"];
     for (const bucket of layers) {
       limit = bucket.limit ?? limit;
       variant = bucket.variant ?? variant;
+      if (bucket.indent) indent = { ...indent, ...bucket.indent };
       for (const entry of bucket.entries ?? []) entries.set(entry.id, { ...entries.get(entry.id), ...entry });
     }
     for (const bucket of available.get(region_id) ?? []) {
@@ -72,14 +79,14 @@ export function projectUIPlacements(
         if (binding) activeHosts.set(id, binding.hosts);
       }
     }
-    const effective = acceptedOrder(entries, layers).flatMap((id): UIPlacementEntry[] => {
+    const effective = acceptedPlacementOrder(entries.keys(), layers).flatMap((id): UIPlacementEntry[] => {
       const entry = entries.get(id);
       const hosts = activeHosts.get(id);
       if (!entry?.binding || !entry.visibility || !hosts) return [];
       const visibility = parseUIPlacementVisibility(entry.visibility);
       if (typeof visibility !== "string") return [];
-      return [{ id, visibility, binding: { ...entry.binding, hosts: entry.binding.hosts.filter((host) => hosts.includes(host)) } }];
+      return [{ ...entry, visibility, binding: { ...entry.binding, hosts: entry.binding.hosts.filter((host) => hosts.includes(host)) } }];
     });
-    return { scope, region_id, entries: effective.length ? effective : undefined, limit, variant };
+    return { scope, region_id, entries: effective.length ? effective : undefined, limit, variant, indent };
   });
 }

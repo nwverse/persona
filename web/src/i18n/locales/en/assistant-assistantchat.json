@@ -29,6 +29,7 @@
   "direction_clear_pending": "Answer the waiting question or permission request before clearing.",
   "direction_clear_check": "The clear could not be confirmed yet. Use Clear context to check again.",
   "direction_show_earlier": "Show earlier history",
+  "direction_handoff_ellipsis": "New direction chat…",
   "close": "Close",
   "new_main_done_carried": "Started a new main chat with a summary of the old one",
   "new_main_done": "Started a new main chat",
@@ -38,5 +39,7 @@
   "new_main": "New main chat",
   "new_main_body": "Archives the current chat as \"{title}\" under Archived. Your next message starts the new main chat.",
   "carry_summary": "Bring a summary of the old chat",
-  "carry_summary_hint": "Carries only recent messages unless you compact the context first."
+  "carry_summary_hint": "Carries only recent messages unless you compact the context first.",
+  "context_menu": "Context",
+  "previous_main_chats": "Previous main chats"
 }

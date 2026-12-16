@@ -1,6 +1,22 @@
-// An extension chart's line shape and its hover read-out's order and place (views/extensions/ExtensionChart.tsx, #27942).
+// An extension chart's shapes and hover read-out (views/extensions/ExtensionChart.tsx, #27942).
 // Only the chart engine imports this, so it travels in the engine's own lazy chunk.
+import type { CSSProperties } from "react";
+import { EASE } from "../ui/atoms";
+import { GLIDE_MS, reducedMotion } from "../ui/motion";
 import { labelWidth } from "./extension-ui-presentation";
+
+/** A bar from its base to its end, with a square base and an optionally rounded free end. */
+export function barPath(x: number, w: number, base: number, end: number, r: number, round: boolean): string {
+  const h = Math.abs(end - base);
+  const rr = round ? Math.min(r, w / 2, h) : 0;
+  const shoulder = end <= base ? end + rr : end - rr;
+  return `M${x},${base}V${shoulder}Q${x},${end} ${x + rr},${end}H${x + w - rr}Q${x + w},${end} ${x + w},${shoulder}V${base}Z`;
+}
+
+/** Moves the read-out between labels, at once with reduced motion. */
+export function glide(transform: string): CSSProperties {
+  return { transform, transition: reducedMotion() ? undefined : `transform ${GLIDE_MS}ms ${EASE}` };
+}
 
 /**
  * Each point's slope for a monotone cubic (Fritsch–Carlson, as d3's curveMonotoneX and the Swift Charts `.monotone`
@@ -80,3 +96,24 @@ export function tipTransform(x: number, width: number, tipW: number): string {
   const left = x > width / 2 ? x - TIP_GAP - tipW : x + TIP_GAP;
   return `translate3d(${num(Math.max(0, Math.min(width - tipW, left)))}px,0,0)`;
 }
+
+/**
+ * A donut's words in the hole as two lines when they are a number and its unit ("2,250 kcal" → "2,250" over "kcal"):
+ * the hole of a phone's donut is about 74px wide, too narrow for both on one line at the number's size. Words with no
+ * number first, or with no space, stay one line.
+ */
+export function centerLines(text: string): [string, string] {
+  const s = text.trim();
+  const at = s.lastIndexOf(" ");
+  if (at <= 0) return [s, ""];
+  const head = s.slice(0, at).trim();
+  const tail = s.slice(at + 1).trim();
+  return /\d/.test(head) && !/\d/.test(tail) ? [head, tail] : [s, ""];
+}
+
+/** The least room between two points of a line, px, for each point to be marked with a dot: fewer, wider-apart points
+ *  (a week of weigh-ins) show which days have a value; a dense line (a day by the minute) keeps only its latest. */
+export const DOT_ROOM = 14;
+
+/** Whether every point of a line `n` points across `width` px gets a dot. */
+export const dotsFit = (n: number, width: number): boolean => n >= 2 && width / (n - 1) >= DOT_ROOM;

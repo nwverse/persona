@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,7 +84,8 @@ func (d ExecDecl) ClassifySwitch(before, after ConversationExecution) proto.Swit
 	if !okTo {
 		return SwitchHandoff // the target does not run: nothing to resume on
 	}
-	if from.Channel != to.Channel {
+	agyLauncherChange := to.Runtime == "agy" && before.Launcher != "" && after.Launcher != "" && before.Launcher != after.Launcher
+	if from.Channel != to.Channel || agyLauncherChange {
 		if rc.ResumeAcrossChannel && d.canResumeAcrossChannels(to.Runtime, from.Channel, to.Channel) {
 			return SwitchResume
 		}
@@ -113,6 +115,12 @@ func (d ExecDecl) ClassifySwitch(before, after ConversationExecution) proto.Swit
 // managed private profile to a non-managed launcher or switching across profile-bound OAuth managed profiles requires
 // a handoff rather than failing later on send with assistant_launcher_profile_switch.
 func (d ExecDecl) canResumeAcrossChannels(runtime, fromChannel, toChannel string) bool {
+	if runtime == "agy" {
+		// Managed OAuth profiles bind each transcript to its signed-in owner.
+		from, _ := proto.ShellChannelLauncher(fromChannel)
+		to, _ := proto.ShellChannelLauncher(toChannel)
+		return !strings.HasPrefix(from, "agy@") && !strings.HasPrefix(to, "agy@")
+	}
 	if runtime != "claude" {
 		return true
 	}

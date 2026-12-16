@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -17,10 +18,27 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/modapi"
+	_ "github.com/nwverse/persona/server/internal/modules/all" // link the built-in manifests and providers for the catalog
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// The Manager re-executes this binary for its registered built-ins.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 {
+		for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+			if program.Subcommand == os.Args[1] {
+				if program.Run(context.Background(), "1.0.0") != nil {
+					os.Exit(1)
+				}
+				return
+			}
+		}
+	}
+	os.Exit(m.Run())
+}
 
 type statusModule struct{}
 
@@ -134,11 +152,37 @@ func TestCapabilityCatalogFollowsPublishedModuleSwitch(t *testing.T) {
 	check(true, assistantwire.CapabilityStateAvailable)
 }
 
-func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
-	id := builtinext.CacheMonitorID
-	if _, compiled := builtinext.CacheMonitorExtension(moduleswitch.Set{}); !compiled {
-		t.Skip("cache monitor not linked in this build")
+// An empty connector credential store lets the real program distinguish a
+// signed-out account from a storage failure.
+type catalogStore struct{ *platformtest.MemStore }
+
+func (s catalogStore) ConnectorSecret(ctx context.Context, id string) (string, bool, error) {
+	var sealed string
+	ok, err := s.Setting(ctx, "secret/"+id, &sealed)
+	return sealed, ok, err
+}
+
+func (s catalogStore) PutConnectorSecret(ctx context.Context, id, sealed string) error {
+	return s.PutSetting(ctx, "secret/"+id, sealed)
+}
+
+func (s catalogStore) DeleteConnectorSecret(ctx context.Context, id string) error {
+	var sealed string
+	_, err := s.TakeSetting(ctx, "secret/"+id, &sealed)
+	return err
+}
+
+func TestGitHubCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("GitHub not linked in this build")
 	}
+	id := githubwire.ID
+	checkHostedCapabilityLifecycle(t, id, "connector", assistant.ModuleSwitch{},
+		assistant.ModuleSwitch{}, true, assistantwire.CapabilityStateNeedsSetup)
+}
+
+func checkHostedCapabilityLifecycle(t *testing.T, id, kind string, firstSaved, secondSaved assistant.ModuleSwitch, secondOn bool, onState assistantwire.CapabilityState) {
+	t.Helper()
 	start := func(manager string, saved assistant.ModuleSwitch) *assistant.Service {
 		t.Helper()
 		st := &platformtest.MemStore{}
@@ -146,7 +190,7 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 		off := assistant.ReadModuleSwitch(t.Context(), st, t.Logf)
-		ext := extmgr.New(extmgr.Options{ManagerID: manager, Dir: t.TempDir(), Modules: moduleswitch.Off(off...)})
+		ext := extmgr.New(extmgr.Options{ManagerID: manager, Store: catalogStore{st}, Dir: t.TempDir(), Modules: moduleswitch.Off(off...)})
 		svc := assistant.New(assistant.Options{ID: manager, Store: func() assistant.Store { return st }, ModulesOff: off})
 		svc.SetExtensions(ext)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -166,8 +210,8 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 		return svc
 	}
 	const first, second = "first-manager", "second-manager"
-	a := start(first, assistant.ModuleSwitch{Enabled: []string{id}})
-	b := start(second, assistant.ModuleSwitch{})
+	a := start(first, firstSaved)
+	b := start(second, secondSaved)
 
 	request := func(svc *assistant.Service, manager, method, path, body string, out any) {
 		t.Helper()
@@ -184,7 +228,23 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 		var mods assistantwire.ModuleSwitchView
 		request(svc, manager, http.MethodGet, assistantwire.ModulesPath, "", &mods)
 		var detail assistantwire.CapabilityDetail
-		request(svc, manager, http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/extension/"+id, "", &detail)
+		// Registration precedes the program's first status update.
+		deadline := time.NewTimer(10 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			detail = assistantwire.CapabilityDetail{}
+			request(svc, manager, http.MethodGet, assistantwire.CapabilitiesCatalogPath+"/"+kind+"/"+id, "", &detail)
+			if !on || detail.Item.Availability.State == state {
+				break
+			}
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				t.Fatalf("%s never reached %s: %+v", manager, state, detail.Item.Availability)
+			}
+		}
 		got := detail.Item.ModuleLifecycle
 		if got == nil || got.ModuleID.String() != id || !got.Compiled || got.Enabled != on || got.Loaded != on ||
 			got.Loaded != slices.Contains(mods.Loaded, id) || !got.HotReload || got.HotReload != slices.Contains(mods.HotReload, id) ||
@@ -193,25 +253,32 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 		}
 		var catalog assistantwire.CapabilityCatalog
 		request(svc, manager, http.MethodGet, assistantwire.CapabilitiesCatalogPath, "", &catalog)
-		count := 0
+		var matches []assistantwire.CapabilityCatalogItem
 		for _, item := range catalog.Items {
-			if lifecycle := item.ModuleLifecycle; lifecycle != nil && lifecycle.ModuleID == got.ModuleID {
-				count++
-				if item.Ref != detail.Item.Ref || *lifecycle != *got || item.Availability.State != state {
-					t.Fatalf("catalog and detail disagree on %s: %+v, %+v", manager, item, detail.Item)
-				}
+			// A duplicate extension card has the same resource ID but no lifecycle.
+			if item.Ref.ID.String() == id || item.ModuleLifecycle != nil && item.ModuleLifecycle.ModuleID == got.ModuleID {
+				matches = append(matches, item)
 			}
 		}
-		if count != 1 {
-			t.Fatalf("catalog contains %d entries for %s on %s", count, id, manager)
+		if len(matches) != 1 {
+			t.Fatalf("catalog contains %d entries for %s on %s: %+v", len(matches), id, manager, matches)
+		}
+		item := matches[0]
+		if string(item.Ref.Kind) != kind || item.Ref != detail.Item.Ref || item.ModuleLifecycle == nil ||
+			*item.ModuleLifecycle != *got || item.Availability.State != state {
+			t.Fatalf("catalog and detail disagree on %s: %+v, %+v", manager, item, detail.Item)
 		}
 	}
-	assertLifecycle(a, first, true, assistantwire.CapabilityStateAvailable)
-	assertLifecycle(b, second, false, assistantwire.CapabilityStateModuleOff)
+	assertLifecycle(a, first, true, onState)
+	secondState := assistantwire.CapabilityStateModuleOff
+	if secondOn {
+		secondState = onState
+	}
+	assertLifecycle(b, second, secondOn, secondState)
 	for _, on := range []bool{false, true} {
 		state, expected := "disabled", assistantwire.CapabilityStateModuleOff
 		if on {
-			state, expected = "enabled", assistantwire.CapabilityStateAvailable
+			state, expected = "enabled", onState
 		}
 		var receipt assistantwire.ModuleSwitchView
 		request(a, first, http.MethodPut, assistantwire.ModulesPath, `{"module":"`+id+`","state":"`+state+`"}`, &receipt)
@@ -219,6 +286,6 @@ func TestCacheMonitorCapabilityLifecycleFollowsTheManagerSwitch(t *testing.T) {
 			t.Fatalf("%s receipt = %+v", state, receipt)
 		}
 		assertLifecycle(a, first, on, expected)
-		assertLifecycle(b, second, false, assistantwire.CapabilityStateModuleOff)
+		assertLifecycle(b, second, secondOn, secondState)
 	}
 }

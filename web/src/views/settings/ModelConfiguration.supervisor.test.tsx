@@ -17,10 +17,12 @@ const { flags } = vi.hoisted(() => ({ flags: {
 } }));
 vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged, rolesSupported }: { onChanged: () => void; rolesSupported: boolean }) =>
   <button data-testid="profiles" data-roles-enabled={rolesSupported} onClick={onChanged} /> }));
-vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags) => unknown) => select(flags) }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags) => unknown) => select(flags), onHubEvent: () => () => {} }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
+import { COLLABORATION_ROLES_SETTINGS_ANCHOR } from "../../lib/settings-href";
+import { collaborationRolesSettingsHref } from "../../lib/labs-collaboration-workspace";
 import type { ModelRole, ModelRoles } from "../../lib/model-profiles";
 import { ModelConfiguration } from "./ModelConfiguration";
 
@@ -173,6 +175,8 @@ describe("the background supervisor's model purpose (#5082)", () => {
     mode = "listed";
     await render();
     const card = host.querySelector('[data-testid="collaboration-roles-card"]')!;
+    expect(card.id).toBe(COLLABORATION_ROLES_SETTINGS_ANCHOR);
+    expect(new URL(collaborationRolesSettingsHref("assistant"), "https://example.invalid").hash).toBe(`#${card.id}`);
     expect(card.previousElementSibling?.getAttribute("data-testid")).toBe("model-effective-overview");
     expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
     expect(card.nextElementSibling?.getAttribute("data-roles-enabled")).toBe("true");
@@ -188,6 +192,10 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(description.textContent).toBe("Review critical tasks");
     expect(execution.textContent).toContain("Claude Code · Default launcher · Review model");
     expect(execution.textContent).toContain("High · Fast");
+    // Effort and speed share the model's line instead of wrapping onto one of their own.
+    const summary = execution.querySelector('[data-testid="collaboration-role-summary"]')!;
+    expect(summary.textContent).toBe("Claude Code · Default launcher · Review model · High · Fast");
+    expect(execution.querySelectorAll(":scope > span.block")).toHaveLength(1);
     expect(execution.querySelector("[title]")?.getAttribute("title")).toContain("review-model");
 
     await act(async () => [...rows()[1].querySelectorAll("button")].find((b) => b.textContent?.includes("Background supervisor"))!.click());
@@ -299,7 +307,8 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
     expect(roleWrites).toEqual([{
-      revision: 5, default: true, launcher: "codex", candidate_policy: "ordered",
+      revision: 5, default: true, launcher: "codex", candidate_policy: "pace",
+      delegation_mode: "prefer", readonly: false,
       candidates: [{ launcher: "codex" }, { launcher: "gateway-codex" }],
     }]);
     expect(role("dev").textContent).toContain("@devDefault");
@@ -344,7 +353,7 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await act(async () => checkbox.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
-    expect(roleWrites).toEqual([{ revision: 5, default: false, launcher: "codex" }]);
+    expect(roleWrites).toEqual([{ revision: 5, default: false, launcher: "codex", delegation_mode: "prefer", readonly: false }]);
     expect(host.querySelector('[data-testid="collaboration-role-review"]')?.textContent).toContain("@reviewDefault");
   });
 
@@ -413,6 +422,155 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await render();
     expect(rows()).toEqual([]);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("hub busy");
+  });
+});
+
+describe("collaboration role policy controls", () => {
+  const enableRoles = () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+  };
+  const openRole = async (id: string) => {
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>(`[data-testid="collaboration-role-${id}"]`)!.click();
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+    return document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
+  };
+  const selectByLabel = (editor: HTMLElement, label: string) =>
+    [...editor.querySelectorAll<HTMLSelectElement>("select")].find((field) => field.labels?.[0].textContent?.includes(label));
+
+  it("shows read-only, always-delegate and ordered tags on the role rows", async () => {
+    enableRoles();
+    additionalRoles = {
+      guarded: {
+        launcher: "default", readonly: true, delegation_mode: "always", candidate_policy: "ordered",
+        candidates: [{ launcher: "default" }, { launcher: "codex" }],
+      },
+    };
+    await render();
+    const row = host.querySelector('[data-testid="collaboration-role-guarded"]')!;
+    expect(row.textContent).toContain("Read-only");
+    expect(row.textContent).toContain("Always hands off");
+    expect(row.textContent).toContain("In order");
+  });
+
+  it("saves the fallback policy, delegation mode and read-only permission", async () => {
+    enableRoles();
+    additionalRoles = {
+      dev: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "default", model: "backup-model" }] },
+    };
+    await render();
+    const editor = await openRole("dev");
+    expect(editor.querySelector("[data-role-fallback-diversity]")?.textContent).toContain("same source");
+
+    const strategy = selectByLabel(editor, "Fallback strategy")!;
+    expect(strategy.value).toBe("pace");
+    await act(async () => {
+      strategy.value = "ordered";
+      strategy.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const delegation = selectByLabel(editor, "Hand-off")!;
+    expect(delegation.value).toBe("prefer");
+    await act(async () => {
+      delegation.value = "always";
+      delegation.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const readonlySwitch = editor.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => readonlySwitch.click());
+    expect(editor.textContent).toContain("Read-only roles run with Plan permission");
+    const permission = selectByLabel(editor, "Permission")!;
+    expect(permission.disabled).toBe(true);
+    expect(permission.value).toBe("plan");
+
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toEqual({
+      revision: 5, launcher: "default", permission_mode: "plan",
+      delegation_mode: "always", readonly: true, candidate_policy: "ordered",
+      candidates: [{ launcher: "default", permission_mode: "plan" }, { launcher: "default", model: "backup-model" }],
+    });
+  });
+
+  it("edits pipeline stage defaults in a folded section, disabling the worktree for review stages", async () => {
+    enableRoles();
+    additionalRoles = {
+      dev: { launcher: "default", pipeline_kind: "design", pipeline_worktree: true, pipeline_contract: { artifact: true } },
+    };
+    await render();
+    const editor = await openRole("dev");
+    const toggle = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes(t("settings-collaborationroles.pipeline_defaults")));
+    expect(toggle).toBeDefined();
+    await act(async () => toggle!.click());
+    const kind = selectByLabel(editor, t("settings-collaborationroles.pipeline_kind"))!;
+    expect(kind.value).toBe("design");
+    const worktree = editor.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-collaborationroles.pipeline_worktree")}"]`)!;
+    expect(worktree.getAttribute("aria-checked")).toBe("true");
+    await act(async () => {
+      kind.value = "review";
+      kind.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(worktree.disabled).toBe(true);
+    const verdict = [...editor.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === t("role-pipeline.contract_verdict"))!;
+    await act(async () => verdict.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toMatchObject({
+      pipeline_kind: "review",
+      pipeline_contract: { artifact: true, verdict: true },
+    });
+    expect(roleWrites.at(-1)).not.toHaveProperty("pipeline_worktree");
+  });
+
+  it("shows the effective implement worktree and saves turning it off", async () => {
+    enableRoles();
+    additionalRoles = { dev: { launcher: "default" } };
+    await render();
+    const editor = await openRole("dev");
+    const toggle = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes(t("settings-collaborationroles.pipeline_defaults")));
+    await act(async () => toggle!.click());
+    const worktree = editor.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-collaborationroles.pipeline_worktree")}"]`)!;
+    expect(worktree.getAttribute("aria-checked")).toBe("true");
+    expect(worktree.disabled).toBe(false);
+    await act(async () => worktree.click());
+    expect(worktree.getAttribute("aria-checked")).toBe("false");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toMatchObject({ pipeline_worktree: false });
+  });
+
+  it("shows an opted-out implement worktree as off and locks it for review", async () => {
+    enableRoles();
+    additionalRoles = { dev: { launcher: "default", pipeline_kind: "implement", pipeline_worktree: false } };
+    await render();
+    const editor = await openRole("dev");
+    const toggle = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes(t("settings-collaborationroles.pipeline_defaults")));
+    await act(async () => toggle!.click());
+    const worktree = editor.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t("settings-collaborationroles.pipeline_worktree")}"]`)!;
+    expect(worktree.getAttribute("aria-checked")).toBe("false");
+    expect(worktree.disabled).toBe(false);
+    const kind = selectByLabel(editor, t("settings-collaborationroles.pipeline_kind"))!;
+    await act(async () => {
+      kind.value = "review";
+      kind.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(worktree.getAttribute("aria-checked")).toBe("false");
+    expect(worktree.disabled).toBe(true);
+  });
+
+  it("keeps pace explicit when a multi-candidate role is saved unchanged", async () => {
+    enableRoles();
+    additionalRoles = {
+      dev: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "codex" }] },
+    };
+    await render();
+    await openRole("dev");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toMatchObject({
+      candidate_policy: "pace", delegation_mode: "prefer", readonly: false,
+    });
   });
 });
 

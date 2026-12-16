@@ -18,6 +18,7 @@ const fixture = JSON.parse(readFileSync(new URL('../../spec/fixtures/ui-placemen
 const { layout, recommendation } = fixture.input;
 const { owner } = layout;
 const feature = 'ui_placements_v1';
+const presentation = 'ui_placements_entry_presentation_v1';
 const hello = (identity = owner, features = [feature]) => ({
   hub_id: identity.hub_scope, ui_placements_owner: identity, features,
 });
@@ -26,6 +27,12 @@ const response = (identity = owner, revision = layout.revision) => ({
 });
 const unavailable = async () => { throw Object.assign(new Error('offline'), { status: 503 }); };
 const event = { type: 'ui_placements_changed', ...fixture.expected.invalidation };
+const patch = (revision = layout.revision, identity = owner) => ({
+  owner: identity, revision, operations: [{
+    op: 'set_visibility', target: { scope: 'harmony:compact', region_id: 'core/conversation.header', id: 'core/conversation.topics' },
+    visibility: 'hidden',
+  }],
+});
 
 test('first paint uses bundled defaults while the first read is pending', async () => {
   let current, resolveRead;
@@ -35,6 +42,33 @@ test('first paint uses bundled defaults while the first read is pending', async 
   resolveRead(response());
   await reading;
   assert.deepEqual(current, response());
+});
+
+test('the negotiated view follows reads and receipts, and never leaks into a downgraded connection', async () => {
+  let current;
+  const requests = [];
+  const reads = new UIPlacementReads(value => { current = value; });
+  const get = async view => { requests.push(['GET', view]); return response(); };
+  const write = async (request, view) => { requests.push(['PATCH', view]); return response(owner, 'saved'); };
+  const target = { scope: 'harmony:compact', region_id: 'core/composer.actions', id: 'core/composer.model' };
+  const set = { op: 'set_entry_variant', target, variant: 'compact' };
+  await reads.connect(hello(owner, [presentation]), owner.hub_scope, get, write);
+  assert.deepEqual(requests, []);
+  await reads.connect(hello(owner, [feature, presentation]), owner.hub_scope, get, write);
+  assert.equal(current.entryPresentation, true);
+  assert.ok(await reads.patch({ ...patch(), operations: [set] }));
+  assert.equal(current.entryPresentation, true);
+  assert.equal(current.layout.revision, 'saved');
+  await reads.invalidate(event);
+  await reads.connect(hello(), owner.hub_scope, unavailable, write);
+  assert.ok(!current?.entryPresentation);
+  await reads.connect(hello(), owner.hub_scope, get, write);
+  for (const operation of [set, { op: 'set_slot', target, slot: 'in-composer' },
+    { op: 'clear_override', target, leaf: 'entry_variant' }, { op: 'clear_override', target, leaf: 'slot' }]) {
+    assert.equal(await reads.patch({ ...patch(), operations: [...patch().operations, operation] }), false);
+  }
+  assert.ok(await reads.patch(patch()));
+  assert.deepEqual(requests, [['GET', presentation], ['PATCH', presentation], ['GET', presentation], ['GET', ''], ['PATCH', '']]);
 });
 
 test('older and unverified Hubs do not probe the route or reuse a snapshot', async () => {
@@ -133,4 +167,109 @@ test('a late completion after a Hub switch neither publishes nor populates the c
   assert.deepEqual(current, response(otherHub));
   await reads.connect(hello(owner, []), owner.hub_scope, unavailable);
   assert.equal(current, undefined);
+});
+
+test('a pending PATCH leaves the last canonical layout visible and publishes only the matching new receipt', async () => {
+  let current, status, finishPatch, writes = 0, gets = 0;
+  const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
+  const get = async () => { gets++; return response(); };
+  const write = request => {
+    writes++;
+    assert.deepEqual(request, patch());
+    return new Promise(resolve => { finishPatch = resolve; });
+  };
+  const starting = reads.connect(hello(), owner.hub_scope, get, write);
+  await reads.patch(patch());
+  assert.equal(writes, 0, 'a greeting alone cannot authorize a write');
+  await starting;
+  await reads.patch(patch('stale'));
+  await reads.patch(patch(layout.revision, { ...owner, manager_id: 'displayed-assistant' }));
+  assert.equal(writes, 0, 'only the current public owner and its fresh revision can be edited');
+  const saving = reads.patch(patch());
+  assert.equal(status, 'saving');
+  assert.deepEqual(current, response());
+  await reads.patch(patch());
+  assert.equal(writes, 1);
+  finishPatch({ layout: response(owner, 'committed').layout });
+  await saving;
+  assert.equal(status, 'ready');
+  assert.deepEqual(current, response(owner, 'committed'));
+  assert.equal(gets, 1, 'a complete receipt can update the projection directly');
+});
+
+test('409 and placement conflict codes reread once and require a fresh user action', async () => {
+  for (const error of [{ status: 409 }, { code: 'revision_conflict' }, { code: 'recommendation_conflict' },
+    { code: 'anchor_unavailable' }, { status: 403, code: 'owner_mismatch' }]) {
+    let current, status, gets = 0;
+    const sent = [];
+    const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
+    await reads.connect(hello(), owner.hub_scope, async () => response(owner, gets++ === 0 ? layout.revision : 'latest'),
+      async request => {
+        sent.push(request.revision);
+        if (sent.length === 1) throw error;
+        return { layout: response(owner, 'committed').layout };
+      });
+    await reads.patch(patch());
+    assert.equal(status, 'conflict');
+    assert.deepEqual(current, response(owner, 'latest'));
+    assert.equal(gets, 2);
+    await reads.patch(patch());
+    assert.deepEqual(sent, [layout.revision]);
+    await reads.patch(patch(current.layout.revision));
+    assert.deepEqual(sent, [layout.revision, 'latest']);
+    assert.equal(status, 'ready');
+  }
+});
+
+test('503 and older Hubs block writes even when an old snapshot was editable', async () => {
+  let current, status, gets = 0, writes = 0;
+  const reads = new UIPlacementReads(value => { current = value; }, value => { status = value; });
+  const get = async () => response(owner, gets++ === 0 ? layout.revision : 'recovered');
+  const write = async () => { writes++; return unavailable(); };
+  await reads.connect(hello(), owner.hub_scope, get, write);
+  await reads.patch(patch());
+  assert.equal(status, 'unavailable');
+  assert.deepEqual(current, response());
+  await reads.patch(patch());
+  assert.equal(writes, 1);
+  assert.equal(gets, 1);
+  await reads.retry();
+  assert.equal(status, 'ready');
+  assert.deepEqual(current, response(owner, 'recovered'));
+  await reads.connect(hello(owner, []), owner.hub_scope, get, write);
+  assert.equal(status, 'offline');
+  await reads.retry();
+  await reads.patch(patch('recovered'));
+  assert.equal(writes, 1);
+  assert.equal(gets, 2);
+  await reads.connect({ hub_id: owner.hub_scope, features: [] }, owner.hub_scope, get, write);
+  assert.equal(status, 'legacy');
+  assert.equal(current, undefined);
+  await reads.patch(patch('recovered'));
+  assert.equal(writes, 1);
+  assert.equal(gets, 2);
+});
+
+test('an invalidation during a write reads after settlement, and a receipt from a retired connection is ignored', async () => {
+  let current, finishPatch, gets = 0;
+  const reads = new UIPlacementReads(value => { current = value; });
+  const get = async () => response(owner, gets++ === 0 ? layout.revision : 'remote-after-save');
+  const write = () => new Promise(resolve => { finishPatch = resolve; });
+  await reads.connect(hello(), owner.hub_scope, get, write);
+  const saving = reads.patch(patch());
+  await reads.invalidate(event);
+  assert.equal(gets, 1);
+  finishPatch({ layout: response(owner, 'committed').layout });
+  await saving;
+  assert.equal(gets, 2);
+  assert.equal(current.layout.revision, 'remote-after-save');
+
+  const late = reads.patch(patch(current.layout.revision));
+  const otherHub = { ...owner, hub_scope: 'other-hub' };
+  await reads.connect(hello(otherHub), otherHub.hub_scope, async () => response(otherHub));
+  finishPatch({ layout: response(owner, 'late').layout });
+  await late;
+  assert.deepEqual(current, response(otherHub));
+  await reads.connect(hello(owner, []), owner.hub_scope, get, write);
+  assert.equal(current.layout.revision, 'remote-after-save', 'late receipt must not poison the reconnect cache');
 });

@@ -180,13 +180,7 @@ func TestA2AWakeDoesNotInterruptActiveOwnerTurn(t *testing.T) {
 func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 	t.Run("in-flight wake coalesces a second task targeting the same offline assistant", func(t *testing.T) {
 		s, baseHub, st, cfg, caller, target := a2aAssistantWakeFixture(t)
-		bh := &blockingA2AHub{
-			a2aTestHub: baseHub,
-			entered:    make(chan struct{}),
-			release:    make(chan struct{}),
-			blockOn:    1,
-		}
-		s.hub = bh
+		baseHub.entered, baseHub.release, baseHub.blockOn = make(chan struct{}), make(chan struct{}), 1
 		ctx := t.Context()
 
 		// Task 1: new request from caller to idle-released target.
@@ -225,7 +219,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 			t.Fatal(err)
 		}
 		select {
-		case <-bh.entered:
+		case <-baseHub.entered:
 		case <-time.After(3 * time.Second):
 			t.Fatal("first wake did not reach node")
 		}
@@ -233,7 +227,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 		if got2.Events[1].Delivery != a2aQueued || got2.Events[1].DeliveryReason != a2aWakeCoalescedWaitingReason || len(baseHub.sentCalls()) != 0 {
 			t.Fatalf("second concurrent wake was not coalesced: calls=%d ev=%+v", len(baseHub.sentCalls()), got2.Events[1])
 		}
-		close(bh.release)
+		close(baseHub.release)
 		waitFor(t, "first wake completes", func() bool {
 			cur, err := decodeA2A(st.A2AGet(ctx, t1.ID))
 			return err == nil && cur != nil && cur.State == a2aWorking && len(baseHub.sentCalls()) == 1
@@ -808,35 +802,6 @@ func TestA2AUrgentPriorityInterruptAndQueueAlert(t *testing.T) {
 	}
 }
 
-type blockingA2AHub struct {
-	*a2aTestHub
-	mu      sync.Mutex
-	entered chan struct{}
-	release chan struct{}
-	blockOn int
-}
-
-func (h *blockingA2AHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
-	if call.Method == "session.a2a.send" {
-		h.mu.Lock()
-		shouldBlock := h.blockOn > 0
-		if shouldBlock {
-			h.blockOn--
-		}
-		entered, release := h.entered, h.release
-		h.mu.Unlock()
-		if shouldBlock {
-			close(entered)
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-	}
-	return h.a2aTestHub.DeviceCall(ctx, call)
-}
-
 func mustA2A(t *testing.T, ctx context.Context, st a2aStore, id string) *a2aTask {
 	cur, err := decodeA2A(st.A2AGet(ctx, id))
 	a2aMust(t, err)
@@ -850,13 +815,6 @@ func a2aMust(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-}
-
-func a2aSendArgs(machine, session, messageID, text string) []byte {
-	raw, _ := json.Marshal(map[string]any{
-		"machine_id": machine, "session_id": session, "message_id": messageID, "text": text,
-	})
-	return raw
 }
 
 func TestA2AColdHopCheckVerifiesLocalTerminalTurns(t *testing.T) {

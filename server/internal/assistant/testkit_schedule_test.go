@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -334,13 +334,13 @@ func (s *Service) briefBodyOf(f *briefFacts, title string) briefBody {
 }
 
 func (s *Service) briefSetSessionRun(session string, run *briefRun) {
-	if r, ok := s.briefingRunner(context.Background()); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetSessionRun(session, run)
 	}
 }
 
 func (s *Service) briefSetTaskRun(taskID string, run *briefRun) {
-	if r, ok := s.briefingRunner(context.Background()); ok {
+	if r := s.retainedBriefingRunner(); r != nil {
 		r.SetTaskRun(taskID, run)
 	}
 }
@@ -353,15 +353,10 @@ func (s *Service) briefTaskRunCount() int {
 	return r.TaskRunCount()
 }
 
-func briefRunnerForTest(t *testing.T) modapi.ScheduleFactsRunner {
+func briefRunnerForTest(t *testing.T) *briefingadapt.Runner {
 	t.Helper()
 	needsBriefingModule(t)
-	k := kernel.NewWithPorts(kernel.Builtin(), nil, modapi.Ports{Prompts: briefPromptPort{}}, t.Logf)
-	f, ok := k.ScheduleFacts()
-	if !ok || f.Runner == nil {
-		t.Fatal("briefing module runner not registered")
-	}
-	return f.Runner
+	return newTestService(t, newFakeHub().withMachine()).backgroundComponents.briefing
 }
 
 func briefFollowing(t *testing.T, items []InboxItem, now time.Time, loc *time.Location) (waiting, due []prompts.BriefFollow) {
@@ -436,6 +431,8 @@ func (f *fakeHealthLayer) WorkoutReport(_ context.Context, id, _ string) (assist
 	f.reportIDs = append(f.reportIDs, id)
 	return f.report, f.reportOK, f.reportErr
 }
+
+func (f *fakeHealthLayer) StrengthAtlasChanged(context.Context) {}
 
 func (f *fakeHealthLayer) Routes(func(string, http.HandlerFunc)) {}
 
@@ -1319,4 +1316,24 @@ func retried(h *Service) bool {
 	sc.Mu.Lock()
 	defer sc.Mu.Unlock()
 	return slices.ContainsFunc(sc.Runs, func(r schedule.ScheduleRun) bool { return r.RefID == "p" && r.Retried })
+}
+
+func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfig string) *Service {
+	t.Helper()
+	if assistantConfig != "" {
+		file := filepath.Join(t.TempDir(), ManagerFile)
+		raw := `{"assistant":` + assistantConfig + `}`
+		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := readOwnConfig(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.hello = c.Over(f.hello)
+		f.mu.Unlock()
+	}
+	st := &memStore{}
+	return withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
 }

@@ -48,6 +48,24 @@ value class UIPlacementVariantID(val raw: String) {
 }
 
 /**
+ * An opaque position within a region offered for an entry. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class UIPlacementSlotID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * An opaque presentation variant for one entry, independent of the region variant. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class UIPlacementEntryVariantID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * An opaque write precondition bound to the layout owner. Compare for equality. It encodes as the bare string.
  */
 @Serializable
@@ -181,6 +199,57 @@ data class UIPlacementEntry(
     val id: UIPlacementID = UIPlacementID(""),
     val binding: UIPlacementBinding? = null,
     val visibility: UIPlacementVisibility? = null,
+    val slot: UIPlacementSlotID? = null,
+    val variant: UIPlacementEntryVariantID? = null,
+)
+
+/**
+ * UIPlacementIndentAnchor: a closed set of values. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = UIPlacementIndentAnchorSerializer::class)
+sealed interface UIPlacementIndentAnchor {
+    val raw: String
+
+    data object Disclosure : UIPlacementIndentAnchor { override val raw: String = "disclosure" }
+    data object Dot : UIPlacementIndentAnchor { override val raw: String = "dot" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : UIPlacementIndentAnchor
+
+    companion object {
+        val ALL: List<UIPlacementIndentAnchor> = listOf(UIPlacementIndentAnchor.Disclosure, UIPlacementIndentAnchor.Dot)
+
+        fun of(raw: String): UIPlacementIndentAnchor = when (raw) {
+            "disclosure" -> UIPlacementIndentAnchor.Disclosure
+            "dot" -> UIPlacementIndentAnchor.Dot
+            else -> UIPlacementIndentAnchor.Unknown(raw)
+        }
+    }
+}
+
+object UIPlacementIndentAnchorSerializer : KSerializer<UIPlacementIndentAnchor> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.UIPlacementIndentAnchor", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): UIPlacementIndentAnchor {
+        val raw = decoder.decodeString()
+        val value = UIPlacementIndentAnchor.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: UIPlacementIndentAnchor) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Region indentation in space.indentUnit steps. Each omitted field inherits independently; zero is explicit.
+ */
+@Serializable
+data class UIPlacementIndent(
+    @SerialName("heading_units") val headingUnits: Int? = null,
+    @SerialName("row_units") val rowUnits: Int? = null,
+    val anchor: UIPlacementIndentAnchor? = null,
 )
 
 /**
@@ -195,6 +264,7 @@ data class UIPlacementBucket(
     val order: List<UIPlacementID>? = null,
     val limit: Int? = null,
     val variant: UIPlacementVariantID? = null,
+    val indent: UIPlacementIndent? = null,
 )
 
 /**
@@ -220,6 +290,37 @@ data class UIPlacementVariantChoices(
 )
 
 /**
+ * Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation
+ * digest.
+ */
+@Serializable
+data class UIPlacementEntryChoices(
+    val scope: UIPlacementScope = UIPlacementScope(""),
+    @SerialName("region_id") val regionId: UIPlacementRegionID = UIPlacementRegionID(""),
+    val id: UIPlacementID = UIPlacementID(""),
+    val slots: List<UIPlacementSlotID>? = null,
+    val variants: List<UIPlacementEntryVariantID>? = null,
+    val visibilities: List<UIPlacementVisibility>? = null,
+)
+
+/**
+ * Allowed indentation and native defaults for exactly one scope and region.
+ */
+@Serializable
+data class UIPlacementIndentChoices(
+    val scope: UIPlacementScope,
+    @SerialName("region_id") val regionId: UIPlacementRegionID,
+    @SerialName("min_heading_units") val minHeadingUnits: Int,
+    @SerialName("max_heading_units") val maxHeadingUnits: Int,
+    @SerialName("default_heading_units") val defaultHeadingUnits: Int,
+    @SerialName("min_row_units") val minRowUnits: Int,
+    @SerialName("max_row_units") val maxRowUnits: Int,
+    @SerialName("default_row_units") val defaultRowUnits: Int,
+    val anchors: List<UIPlacementIndentAnchor>,
+    @SerialName("default_anchor") val defaultAnchor: UIPlacementIndentAnchor,
+)
+
+/**
  * Current recommendations and registered choices for this owner. Registered entries without a visible default appear
  * as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.
  */
@@ -231,6 +332,8 @@ data class UIPlacementRecommendation(
     val digest: String = "",
     val baseline: List<UIPlacementBucket> = emptyList(),
     @SerialName("variant_choices") val variantChoices: List<UIPlacementVariantChoices>? = null,
+    @SerialName("entry_choices") val entryChoices: List<UIPlacementEntryChoices>? = null,
+    @SerialName("indent_choices") val indentChoices: List<UIPlacementIndentChoices>? = null,
 )
 
 @Serializable
@@ -245,8 +348,8 @@ data class UIPlacementTarget(
 
 /**
  * A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry
- * has none. Order is addressed by entry. Limit and variant are addressed by region. A value this app does not know
- * decodes to Unknown with the raw value, and encodes back as it came.
+ * has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region.
+ * A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = UIPlacementLeafSerializer::class)
 sealed interface UIPlacementLeaf {
@@ -257,12 +360,15 @@ sealed interface UIPlacementLeaf {
     data object Order : UIPlacementLeaf { override val raw: String = "order" }
     data object Limit : UIPlacementLeaf { override val raw: String = "limit" }
     data object Variant : UIPlacementLeaf { override val raw: String = "variant" }
+    data object Slot : UIPlacementLeaf { override val raw: String = "slot" }
+    data object EntryVariant : UIPlacementLeaf { override val raw: String = "entry_variant" }
+    data object Indent : UIPlacementLeaf { override val raw: String = "indent" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : UIPlacementLeaf
 
     companion object {
-        val ALL: List<UIPlacementLeaf> = listOf(UIPlacementLeaf.Binding, UIPlacementLeaf.Visibility, UIPlacementLeaf.Order, UIPlacementLeaf.Limit, UIPlacementLeaf.Variant)
+        val ALL: List<UIPlacementLeaf> = listOf(UIPlacementLeaf.Binding, UIPlacementLeaf.Visibility, UIPlacementLeaf.Order, UIPlacementLeaf.Limit, UIPlacementLeaf.Variant, UIPlacementLeaf.Slot, UIPlacementLeaf.EntryVariant, UIPlacementLeaf.Indent)
 
         fun of(raw: String): UIPlacementLeaf = when (raw) {
             "binding" -> UIPlacementLeaf.Binding
@@ -270,6 +376,9 @@ sealed interface UIPlacementLeaf {
             "order" -> UIPlacementLeaf.Order
             "limit" -> UIPlacementLeaf.Limit
             "variant" -> UIPlacementLeaf.Variant
+            "slot" -> UIPlacementLeaf.Slot
+            "entry_variant" -> UIPlacementLeaf.EntryVariant
+            "indent" -> UIPlacementLeaf.Indent
             else -> UIPlacementLeaf.Unknown(raw)
         }
     }
@@ -306,7 +415,7 @@ sealed interface UIPlacementOp {
     data class Unknown(override val op: String, val raw: JsonObject = JsonObject(emptyMap())) : UIPlacementOp
 
     companion object {
-        val OPS = listOf("set_visibility", "move_before", "set_limit", "set_variant", "clear_override", "adopt_recommendation")
+        val OPS = listOf("set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation")
     }
 }
 
@@ -324,6 +433,9 @@ object UIPlacementOpSerializer : KSerializer<UIPlacementOp> {
                 "move_before" -> input.json.decodeFromJsonElement(UIPlacementMoveBefore.serializer(), obj)
                 "set_limit" -> input.json.decodeFromJsonElement(UIPlacementSetLimit.serializer(), obj)
                 "set_variant" -> input.json.decodeFromJsonElement(UIPlacementSetVariant.serializer(), obj)
+                "set_slot" -> input.json.decodeFromJsonElement(UIPlacementSetSlot.serializer(), obj)
+                "set_entry_variant" -> input.json.decodeFromJsonElement(UIPlacementSetEntryVariant.serializer(), obj)
+                "set_indent" -> input.json.decodeFromJsonElement(UIPlacementSetIndent.serializer(), obj)
                 "clear_override" -> input.json.decodeFromJsonElement(UIPlacementClearOverride.serializer(), obj)
                 "adopt_recommendation" -> input.json.decodeFromJsonElement(UIPlacementAdoptRecommendation.serializer(), obj)
                 else -> UIPlacementOp.Unknown(tag, obj)
@@ -342,6 +454,9 @@ object UIPlacementOpSerializer : KSerializer<UIPlacementOp> {
             is UIPlacementMoveBefore -> output.json.encodeToJsonElement(UIPlacementMoveBefore.serializer(), value) as JsonObject
             is UIPlacementSetLimit -> output.json.encodeToJsonElement(UIPlacementSetLimit.serializer(), value) as JsonObject
             is UIPlacementSetVariant -> output.json.encodeToJsonElement(UIPlacementSetVariant.serializer(), value) as JsonObject
+            is UIPlacementSetSlot -> output.json.encodeToJsonElement(UIPlacementSetSlot.serializer(), value) as JsonObject
+            is UIPlacementSetEntryVariant -> output.json.encodeToJsonElement(UIPlacementSetEntryVariant.serializer(), value) as JsonObject
+            is UIPlacementSetIndent -> output.json.encodeToJsonElement(UIPlacementSetIndent.serializer(), value) as JsonObject
             is UIPlacementClearOverride -> output.json.encodeToJsonElement(UIPlacementClearOverride.serializer(), value) as JsonObject
             is UIPlacementAdoptRecommendation -> output.json.encodeToJsonElement(UIPlacementAdoptRecommendation.serializer(), value) as JsonObject
             is UIPlacementOp.Unknown -> value.raw
@@ -377,11 +492,38 @@ data class UIPlacementSetLimit(
     val limit: Int = 0,
 ) : UIPlacementOp
 
+/**
+ * Set the variant of a region, not an individual entry.
+ */
 @Serializable
 data class UIPlacementSetVariant(
     override val op: String = "set_variant",
     val target: UIPlacementTarget = UIPlacementTarget(),
     val variant: UIPlacementVariantID = UIPlacementVariantID(""),
+) : UIPlacementOp
+
+@Serializable
+data class UIPlacementSetSlot(
+    override val op: String = "set_slot",
+    val target: UIPlacementTarget = UIPlacementTarget(),
+    val slot: UIPlacementSlotID = UIPlacementSlotID(""),
+) : UIPlacementOp
+
+@Serializable
+data class UIPlacementSetEntryVariant(
+    override val op: String = "set_entry_variant",
+    val target: UIPlacementTarget = UIPlacementTarget(),
+    val variant: UIPlacementEntryVariantID = UIPlacementEntryVariantID(""),
+) : UIPlacementOp
+
+/**
+ * Set the supplied indentation fields for a region. The target must omit the entry ID.
+ */
+@Serializable
+data class UIPlacementSetIndent(
+    override val op: String = "set_indent",
+    val target: UIPlacementTarget = UIPlacementTarget(),
+    val indent: UIPlacementIndent = UIPlacementIndent(),
 ) : UIPlacementOp
 
 /**

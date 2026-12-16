@@ -113,13 +113,16 @@ cat >/dev/null
 		for _, want := range []string{
 			"KEY=" + gwSecret,
 			"BASE=" + gwBaseURL,
-			"[--tools] []",
+			"[--tools] [WebSearch]",
 			"[--strict-mcp-config]",
 			"[--session-id] [" + roomID + "]",
 		} {
 			if !strings.Contains(captured, want) {
 				t.Fatalf("started meeting room missing %q:\n%s", want, captured)
 			}
+		}
+		if strings.Contains(captured, "WebFetch") {
+			t.Fatalf("started meeting room exposed WebFetch without web_read=true:\n%s", captured)
 		}
 
 		n.mu.Lock()
@@ -334,6 +337,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 		"direction.progress",
 		"conversation.quiet_send",
 		nodeclient.DirectionFileKind,
+		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,
 		assistantwire.MethodDecisionGet,
 		assistantwire.MethodDecisionWithdraw,
@@ -503,6 +507,7 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		"direction.progress",
 		"conversation.quiet_send",
 		nodeclient.DirectionFileKind,
+		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,
 		assistantwire.MethodDecisionWithdraw,
 		nodeclient.KBPutDocKind,

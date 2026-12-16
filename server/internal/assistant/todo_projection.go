@@ -10,11 +10,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,9 +65,9 @@ func (s *Service) projectTodoRows(ctx context.Context, list []listedTodo, now ti
 // the flat summaries for Core reads and their revision.
 func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now time.Time, superseded map[string][2]string, cfg Settings, bounded, legacy bool) todoProjection {
 	ctx = roundread.With(ctx)
-	inputs, _ := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	inputs, _ := todolist.InputsFromContext(ctx)
 	if inputs != nil {
-		inputs.at = now
+		inputs.MarkRead(now)
 	}
 	states, err := s.readTodoDisplays(ctx, list, now)
 	if err != nil {
@@ -86,7 +88,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	b.mu.Lock()
 	for i := range facts {
 		f := &facts[i]
-		applyTodosV2FactsConfig(f, cfg)
+		applyTodoProjectionSettings(f, cfg)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical
 			if target, ok := targets[projection.WaitTodoTarget(canonical)]; ok {
@@ -105,26 +107,29 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		row := &list[i]
 		p.tasks[i].listed = row.hasChildren || workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0) ||
 			!checklist && !row.isConcern() && !isAskTodo(row.ID)
+		var mode assistantwire.CompletionMode
 		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
 			contract := brief.contract()
-			f.WorkModeNow, f.CompletionModeNow = contract.WorkMode, contract.CompletionMode
+			f.WorkModeNow, mode = contract.WorkMode, contract.CompletionMode
 			if len(brief.rec.DoneWhen) > 0 {
 				p.tasks[i].listed = true
 			}
 		}
+		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}
 	b.mu.Unlock()
 	manager := s.taskManagerID()
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 		task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
+		task.RolePipeline = list[i].RolePipeline
 		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
-		p.tasks[i].summary, p.tasks[i].nextChangeAt = task, view.NextChangeAt
+		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, view.NextChangeAt
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
 		if inputs != nil {
-			inputs.deadline(view.NextChangeAt)
-			inputs.deadline(projection.NextReadBoundary(&facts[i], now))
+			inputs.Deadline(view.NextChangeAt)
+			inputs.Deadline(projection.NextReadBoundary(&facts[i], now))
 		}
 		p.primaryWaits[i] = boardview.PrimaryWait(wait, blocker, reposByTodo[list[i].ID])
 	}, visitTask)
@@ -208,10 +213,10 @@ func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now t
 	if err != nil {
 		return nil, err
 	}
-	inputs, _ := ctx.Value(todoListInputsKey{}).(*todoListInputs)
+	inputs, _ := todolist.InputsFromContext(ctx)
 	return statestore.DisplayStates(states, now, func(row db.TodoStateRow) {
 		if inputs != nil && row.Legacy.SomedayUntil != nil {
-			inputs.deadline(*row.Legacy.SomedayUntil)
+			inputs.Deadline(*row.Legacy.SomedayUntil)
 		}
 	})
 }
@@ -650,9 +655,7 @@ func normalizeRepoGateURL(raw string) string {
 	return strings.ToLower(strings.TrimRight(raw, "/"))
 }
 
-// applyTodosV2FactsConfig copies resolved todos_v2 projection SLA preferences onto f.
-func applyTodosV2FactsConfig(f *projection.Facts, cfg Settings) {
-	f.TodosV2 = true
+func applyTodoProjectionSettings(f *projection.Facts, cfg Settings) {
 	f.PrioritizeOwnerRequests = prioritizeOwnerRequestsOf(cfg)
 	if h := cfg.todosV2PendingReviewSLAHours(); h == 0 {
 		f.PendingReviewSLADisabled = true
@@ -711,6 +714,15 @@ func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo, loc *time.
 			// mark.
 			facts[i].Unreached = facts[i].Unreached || runs.failed[a.MachineID]
 			facts[i].Interactions = append(facts[i].Interactions, runs.cards[[2]string{a.MachineID, a.SessionID}]...)
+		}
+		if linked {
+			e := t.Supervision.Parked.Evidence
+			if e.NextActor == "owner" && !slices.ContainsFunc(facts[i].Interactions, func(ix proto.Interaction) bool { return ix.ID == e.InteractionID }) {
+				if ix, ok := s.pendingIx(e.InteractionID); ok && !ix.Delegating && !s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
+					ix.Private = ix.Private || identity.InSpace(ix.Cwd)
+					facts[i].Interactions = append(facts[i].Interactions, ix)
+				}
+			}
 		}
 	}
 	return facts
@@ -877,7 +889,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 	f := projection.Facts{ID: t.ID, Title: t.Title, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, ReopenedAt: t.ReopenedAt,
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
-		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedWait: t.runtimeObservedWait,
+		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
 		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), Loc: loc, WaitingOn: t.WaitingOn}
 	f.RepoGate = repoGateProjection(t.RepoGate)
@@ -920,9 +932,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			if p.Evidence != nil {
 				ev := &projection.ParkEvidence{Kind: p.Evidence.Kind, Target: p.Evidence.Target, URL: p.Evidence.URL, Wake: p.Evidence.Wake, InteractionID: p.Evidence.InteractionID}
 				if watch := p.Evidence.Watch; watch != nil {
-					projected := &assistantwire.TodoWaitWatch{Machine: watch.Machine, Command: watch.Command,
-						IntervalS: watch.Interval, TimeoutS: watch.Timeout, Trigger: assistantwire.TodoWaitWatchTrigger(watch.Trigger),
-						ExitCode: watch.ExitCode, Match: watch.Match, Risk: assistantwire.TodoWaitWatchRisk(watch.Risk)}
+					projected := &assistantwire.TodoWaitWatch{Machine: watch.Machine, Command: watch.Command, IntervalS: watch.Interval, TimeoutS: watch.Timeout, Trigger: assistantwire.TodoWaitWatchTrigger(watch.Trigger), ExitCode: watch.ExitCode, Match: watch.Match, Risk: assistantwire.TodoWaitWatchRisk(watch.Risk), MaxWaitS: watch.MaxWaitS, StallAfterS: watch.StallAfterS}
 					if o := p.WatchObservation; o != nil {
 						parked.WatchObservation = &assistantwire.TodoWaitWatchObservation{CheckedAt: o.CheckedAt.UTC(),
 							Failure: o.Failure, Failures: o.Failures, Hit: o.Hit,

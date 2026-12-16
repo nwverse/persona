@@ -26,15 +26,15 @@ import (
 // taskExecutionUpgradeHub models the node's pre-write capability gate. An upgrade makes strict calls acceptable;
 // an attested inherited ordinary task can use the old protocol until then.
 type taskExecutionUpgradeHub struct {
-	*fakeHub
+	Hub        Hub
 	compatible atomic.Bool
 	mu         sync.Mutex
 	strict     []DeviceCall
 }
 
-func (h *taskExecutionUpgradeHub) DeviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+func (h *taskExecutionUpgradeHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 	if call.Method != DeviceAssistantSend && call.Method != assistantwire.DeviceAssistantDirectory {
-		return h.fakeHub.DeviceCall(ctx, call)
+		return h.Hub.DeviceCall(ctx, call)
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(call.Params, &fields); err != nil {
@@ -69,33 +69,13 @@ func (h *taskExecutionUpgradeHub) DeviceCall(ctx context.Context, call DeviceCal
 		delete(fields, devicewire.LegacyTaskExecution)
 		call.Params, _ = json.Marshal(fields)
 	}
-	return h.fakeHub.DeviceCall(ctx, call)
+	return h.Hub.DeviceCall(ctx, call)
 }
 
 func (h *taskExecutionUpgradeHub) strictCalls() []DeviceCall {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]DeviceCall(nil), h.strict...)
-}
-
-func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfig string) *Service {
-	t.Helper()
-	if assistantConfig != "" {
-		file := filepath.Join(t.TempDir(), ManagerFile)
-		raw := `{"assistant":` + assistantConfig + `}`
-		if err := os.WriteFile(file, []byte(raw), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		c, err := readOwnConfig(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.mu.Lock()
-		f.hello = c.over(f.hello)
-		f.mu.Unlock()
-	}
-	st := &memStore{}
-	return withSettings(t, f, New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)}))
 }
 
 type taskExecutionWaitFixture struct {
@@ -109,9 +89,9 @@ type taskExecutionWaitFixture struct {
 func newTaskExecutionWaitFixture(t *testing.T, path, assistantConfig string) *taskExecutionWaitFixture {
 	t.Helper()
 	f := readyHub()
-	h := &taskExecutionUpgradeHub{fakeHub: f}
+	h := &taskExecutionUpgradeHub{Hub: f}
 	h.compatible.Store(true)
-	s := newTaskExecutionWaitService(t, f, h, assistantConfig)
+	s := newTaskExecutionWaitService(t, f, &hubOver{Hub: f, deviceCall: h.deviceCall}, assistantConfig)
 	task := schedule.Task{ID: "job", Title: "Check", Prompt: "Check files", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute), Enabled: true}
 	want := map[string]any{"task_execution": true}
 	switch path {
@@ -422,9 +402,9 @@ func TestTaskExecutionActualLegacyFallbackRunHistory(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := readyHub()
-			h := &taskExecutionUpgradeHub{fakeHub: f}
+			h := &taskExecutionUpgradeHub{Hub: f}
 			h.compatible.Store(resumed)
-			s := newTaskExecutionWaitService(t, f, h, "")
+			s := newTaskExecutionWaitService(t, f, &hubOver{Hub: f, deviceCall: h.deviceCall}, "")
 			setTasks(s, schedule.Task{ID: "job", Title: "Default task", Prompt: "Check files", Repeat: schedule.RepeatOnce, At: time.Now(), Enabled: true})
 			if resumed {
 				first, err := runNow(t, s, "job")
@@ -479,7 +459,7 @@ func TestTaskExecutionCompatibilityManagerConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := json.Marshal(c.over(Hello{}).Assistant)
+		encoded, err := json.Marshal(c.Over(Hello{}).Assistant)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +515,7 @@ func TestNodeUpdateHandoffManagerConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := c.over(Hello{}).Assistant.NodeUpdateHandoffGraceSeconds; got == nil || time.Duration(*got)*time.Second != tc.want {
+			if got := c.Over(Hello{}).Assistant.NodeUpdateHandoffGraceSeconds; got == nil || time.Duration(*got)*time.Second != tc.want {
 				t.Fatalf("node_update_handoff_grace_seconds %s did not reach the hello as %s", tc.value, tc.want) // bounds, default: nodeupdate's test
 			}
 		})
@@ -567,10 +547,14 @@ func taskExecutionRunHistory(t *testing.T, s *Service) []map[string]any {
 		t.Fatalf("run history: %d %s", r.Code, r.Body.String())
 	}
 	var body struct {
-		Runs []map[string]any `json:"runs"`
+		Runs   []map[string]any `json:"runs"`
+		States []map[string]any `json:"run_states"`
 	}
 	if err := json.Unmarshal(r.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
+	}
+	if body.States != nil {
+		return body.States
 	}
 	return body.Runs
 }

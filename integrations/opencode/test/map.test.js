@@ -1,13 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  COMPACTED_NOTICE,
+  COMPACT_NOTICE,
   acpPermissionCard,
+  compactionNotice,
   contextTokens,
   fromRow,
   hydrateSessionParts,
   imageOf,
+  isCompactCommand,
   lastText,
   liveText,
+  loadBackgroundShells,
   messageItems,
   permissionCard,
   promptWithContext,
@@ -71,8 +76,15 @@ test('failures, interruptions, compactions and user shell commands', () => {
   assert.deepEqual(messageItems({ type: 'assistant', content: [{ type: 'text', text: 'done' }], finish: 'stop' }, 3).map((i) => i.text), ['done'])
   assert.deepEqual(messageItems({ type: 'idle', outcome: 'interrupted' }, 4).map((i) => i.text), ['已中断'])
   assert.deepEqual(messageItems({ type: 'idle', outcome: 'succeeded' }, 4), [])
-  assert.deepEqual(messageItems({ type: 'compaction', status: 'completed' }, 5).map((i) => i.text), ['已压缩上下文'])
+  const cmp = messageItems({ type: 'compaction', status: 'completed' }, 5)
+  assert.deepEqual(cmp.map((i) => [i.role, i.kind, i.text, i.compact]), [['system', 'notice', COMPACTED_NOTICE, {}]])
+  const cmpManual = messageItems({ type: 'compaction', status: 'completed', reason: 'manual' }, 5)
+  assert.deepEqual(cmpManual.map((i) => [i.role, i.kind, i.text, i.compact]), [['system', 'notice', COMPACTED_NOTICE, { trigger: 'manual' }]])
+  const cmpAuto = messageItems({ type: 'compaction', status: 'completed', reason: 'auto' }, 5)
+  assert.deepEqual(cmpAuto.map((i) => [i.role, i.kind, i.text, i.compact]), [['system', 'notice', COMPACTED_NOTICE, { trigger: 'auto' }]])
   assert.deepEqual(messageItems({ type: 'compaction', status: 'pending' }, 5), [])
+  const cmpFailed = messageItems({ type: 'compaction', status: 'failed', error: { message: 'template mismatch' } }, 5)
+  assert.deepEqual(cmpFailed.map((i) => [i.role, i.kind, i.text, i.compact]), [['system', 'notice', '出错了：template mismatch', undefined]])
   const sh = messageItems({ id: 'msg_x', type: 'shell', command: 'echo hi', status: 'completed', exit: 1, output: { output: 'hi\n' } }, 6)
   assert.deepEqual(sh.map((i) => [i.kind, i.tool_name ?? i.text, i.is_error]), [['tool_use', 'Bash', undefined], ['tool_result', 'hi\n', true]])
   for (const type of ['system', 'synthetic', 'model-switched', 'agent-switched', 'location-switched']) assert.deepEqual(messageItems({ type, text: 'x' }, 1), [])
@@ -212,4 +224,224 @@ test('hydrateSessionParts fills empty assistant content from session_part in ord
   await hydrateSessionParts(async (sql, ...params) => { wholeCalls.push({ sql, params }); return [] }, 'ses_big', many, async () => true, { wholeSession: true })
   assert.equal(wholeCalls.length, 1)
   assert.deepEqual(wholeCalls[0].params, ['ses_big'])
+})
+
+test('loadBackgroundShells maps OpenCode 2.x job rows, enforces 24h cutoff and caps, and skips missing tables', async () => {
+  const nowMs = Date.parse('2026-12-14T12:00:00.000Z')
+  const h = 60 * 60 * 1000
+  let skippedCalls = 0
+  const absent = await loadBackgroundShells(async () => { skippedCalls++; return [] }, ['ses_1'], async () => false, nowMs)
+  assert.equal(skippedCalls, 0)
+  assert.equal(absent.size, 0)
+
+  const queries = []
+  const rows = [
+    {
+      id: 'sh_run_titled',
+      notification_id: 'msg_1',
+      session_id: 'ses_1',
+      title: 'Run test suite',
+      status: 'running',
+      recovery: JSON.stringify({ kind: 'shell', sessionID: 'ses_1', shellID: 'sh_run_titled', command: 'npm test' }),
+      time_created: nowMs - 2 * h,
+      time_updated: nowMs - 2 * h,
+    },
+    {
+      id: 'sh_run_same_title',
+      notification_id: 'msg_2',
+      session_id: 'ses_1',
+      title: 'make watch',
+      status: 'running',
+      recovery: JSON.stringify({ kind: 'shell', sessionID: 'ses_1', shellID: 'sh_run_same_title', command: 'make watch' }),
+      time_created: nowMs - 30 * h, // >24h old but still running
+      time_updated: nowMs - 30 * h,
+    },
+    {
+      id: 'sh_done',
+      notification_id: 'msg_3',
+      session_id: 'ses_1',
+      title: 'Build',
+      status: 'completed',
+      recovery: JSON.stringify({ kind: 'shell', command: 'npm run build' }),
+      time_created: nowMs - 3 * h,
+      time_updated: nowMs - 2 * h,
+    },
+    {
+      id: 'sh_err',
+      notification_id: 'msg_4',
+      session_id: 'ses_1',
+      title: 'Lint',
+      status: 'error',
+      recovery: '{invalid json',
+      time_created: nowMs - 4 * h,
+      time_updated: nowMs - 1 * h,
+    },
+    {
+      id: 'sh_cancel',
+      notification_id: 'msg_5',
+      session_id: 'ses_1',
+      title: null,
+      status: 'cancelled',
+      recovery: JSON.stringify({ kind: 'shell', command: 'sleep 300' }),
+      time_created: nowMs - 5 * h,
+      time_updated: nowMs - 30 * 60 * 1000,
+    },
+    {
+      id: 'sh_stale',
+      notification_id: 'msg_6',
+      session_id: 'ses_1',
+      title: 'Old job',
+      status: 'completed',
+      recovery: JSON.stringify({ kind: 'shell', command: 'echo old' }),
+      time_created: nowMs - 30 * h,
+      time_updated: nowMs - 25 * h,
+    },
+  ]
+  const map = await loadBackgroundShells(
+    async (sql, ...params) => { queries.push({ sql, params }); return rows },
+    ['ses_1', 'ses_1'],
+    async () => true,
+    nowMs,
+  )
+  assert.equal(queries.length, 1)
+  assert.deepEqual(queries[0].params, ['ses_1', nowMs - 24 * h])
+
+  const entry = map.get('ses_1')
+  assert.deepEqual(entry.running, [
+    {
+      id: 'sh_run_titled',
+      kind: 'shell',
+      description: 'Run test suite',
+      command: 'npm test',
+      started_at: new Date(nowMs - 2 * h).toISOString(),
+    },
+    {
+      id: 'sh_run_same_title',
+      kind: 'shell',
+      command: 'make watch',
+      started_at: new Date(nowMs - 30 * h).toISOString(),
+    },
+  ])
+  assert.deepEqual(entry.ended, [
+    {
+      id: 'sh_done',
+      kind: 'shell',
+      description: 'Build',
+      command: 'npm run build',
+      started_at: new Date(nowMs - 3 * h).toISOString(),
+      status: 'completed',
+      ended_at: new Date(nowMs - 2 * h).toISOString(),
+    },
+    {
+      id: 'sh_err',
+      kind: 'shell',
+      description: 'Lint',
+      started_at: new Date(nowMs - 4 * h).toISOString(),
+      status: 'failed',
+      ended_at: new Date(nowMs - 1 * h).toISOString(),
+    },
+    {
+      id: 'sh_cancel',
+      kind: 'shell',
+      command: 'sleep 300',
+      started_at: new Date(nowMs - 5 * h).toISOString(),
+      status: 'killed',
+      ended_at: new Date(nowMs - 30 * 60 * 1000).toISOString(),
+    },
+  ])
+
+  // Caps running at 50 and ended at the newest 20 (oldest first).
+  const manyRows = []
+  for (let i = 0; i < 60; i++) {
+    manyRows.push({
+      id: `sh_r_${i}`,
+      notification_id: `n_r_${i}`,
+      session_id: 'ses_cap',
+      title: `run ${i}`,
+      status: 'running',
+      recovery: JSON.stringify({ kind: 'shell', command: `cmd ${i}` }),
+      time_created: nowMs - (60 - i) * 1000,
+      time_updated: nowMs - (60 - i) * 1000,
+    })
+  }
+  for (let i = 0; i < 25; i++) {
+    manyRows.push({
+      id: `sh_e_${i}`,
+      notification_id: `n_e_${i}`,
+      session_id: 'ses_cap',
+      title: `end ${i}`,
+      status: 'done',
+      recovery: JSON.stringify({ kind: 'shell', command: `done ${i}` }),
+      time_created: nowMs - (100 - i) * 1000,
+      time_updated: nowMs - (25 - i) * 1000,
+    })
+  }
+  const capped = await loadBackgroundShells(async () => manyRows, ['ses_cap'], async () => true, nowMs)
+  assert.equal(capped.get('ses_cap').running.length, 50)
+  assert.equal(capped.get('ses_cap').running[0].id, 'sh_r_0')
+  assert.equal(capped.get('ses_cap').running[49].id, 'sh_r_49')
+  assert.equal(capped.get('ses_cap').ended.length, 20)
+  assert.equal(capped.get('ses_cap').ended[0].id, 'sh_e_5')
+  assert.equal(capped.get('ses_cap').ended[19].id, 'sh_e_24')
+})
+
+test('isCompactCommand and v1/v2 compaction mapping follow the cross-client divider contract', () => {
+  for (const cmd of ['/compact', '  /compact  ', '/COMPACT focus on tests', '/compact\nkeep open tasks']) {
+    assert.equal(isCompactCommand(cmd), true, `expected compact command: ${JSON.stringify(cmd)}`)
+  }
+  for (const plain of ['', ' ', '/compactfoo', '/compaction', '/compact-other', 'please run /compact']) {
+    assert.equal(isCompactCommand(plain), false, `must not match as compact command: ${JSON.stringify(plain)}`)
+  }
+  assert.deepEqual(compactionNotice({ auto: true }), { role: 'system', kind: 'notice', text: COMPACTED_NOTICE, compact: { trigger: 'auto' } })
+  assert.deepEqual(compactionNotice({ auto: false }), { role: 'system', kind: 'notice', text: COMPACTED_NOTICE, compact: { trigger: 'manual' } })
+  assert.deepEqual(compactionNotice({ reason: 'unknown' }), { role: 'system', kind: 'notice', text: COMPACTED_NOTICE, compact: {} })
+
+  // v2 user rows containing raw /compact without files become COMPACT_NOTICE; context-wrapped /compact and /compactfoo stay user text bubbles.
+  const v2Cmd = messageItems({ type: 'user', time: { created: T }, text: '/compact preserve tasks' }, 10)
+  assert.deepEqual(v2Cmd.map((i) => [i.role, i.kind, i.text]), [['system', 'notice', COMPACT_NOTICE]])
+  const v2Wrapped = messageItems({ type: 'user', time: { created: T }, text: promptWithContext('/compact preserve tasks', 'ctx') }, 11)
+  assert.deepEqual(v2Wrapped.map((i) => [i.role, i.kind, i.text]), [['user', 'text', '/compact preserve tasks']])
+  const v2Foo = messageItems({ type: 'user', time: { created: T }, text: '/compactfoo' }, 12)
+  assert.deepEqual(v2Foo.map((i) => [i.role, i.kind, i.text]), [['user', 'text', '/compactfoo']])
+
+  // v1 compaction parts on both assistant and user rows map to the standard compaction divider without incrementing userCount,
+  // while context-wrapped /compact user rows remain ordinary user messages and keep userOrdinal aligned.
+  const messages = [
+    { id: 'u1', time_created: T, data: JSON.stringify({ role: 'user', time: { created: T } }) },
+    { id: 'c1', time_created: T + 1, data: JSON.stringify({ role: 'user', time: { created: T + 1 } }) },
+    { id: 'a1', time_created: T + 2, data: JSON.stringify({ role: 'assistant', time: { created: T + 2 } }) },
+    { id: 'u2', time_created: T + 3, data: JSON.stringify({ role: 'user', time: { created: T + 3 } }) },
+    { id: 'u3', time_created: T + 4, data: JSON.stringify({ role: 'user', time: { created: T + 4 } }) },
+  ]
+  const parts = new Map([
+    ['u1', [{ data: JSON.stringify({ type: 'text', text: 'first' }) }]],
+    ['c1', [{ data: JSON.stringify({ type: 'compaction', auto: false }) }]],
+    ['a1', [
+      { data: JSON.stringify({ type: 'compaction', auto: true }) },
+      { data: JSON.stringify({ type: 'compaction' }) },
+      { data: JSON.stringify({ type: 'text', text: 'summary done' }) },
+    ]],
+    ['u2', [{ data: JSON.stringify({ type: 'text', text: promptWithContext('/compact\nmultiline', 'ctx') }) }]],
+    ['u3', [{ data: JSON.stringify({ type: 'text', text: 'third' }) }]],
+  ])
+  const v1 = v1SessionItems(messages, parts, {
+    clientMsgIdFor: (ordinal, txt) => (
+      ordinal === 2 && txt === '/compact\nmultiline' ? 'cm_v1_2'
+        : ordinal === 3 && txt === 'third' ? 'cm_v1_3'
+          : undefined
+    ),
+  })
+  assert.equal(v1.userCount, 3)
+  assert.deepEqual(
+    v1.items.map((i) => [i.role, i.kind, i.text, i.compact, i.client_msg_id]),
+    [
+      ['user', 'text', 'first', undefined, undefined],
+      ['system', 'notice', COMPACTED_NOTICE, { trigger: 'manual' }, undefined],
+      ['system', 'notice', COMPACTED_NOTICE, { trigger: 'auto' }, undefined],
+      ['system', 'notice', COMPACTED_NOTICE, {}, undefined],
+      ['assistant', 'text', 'summary done', undefined, undefined],
+      ['user', 'text', '/compact\nmultiline', undefined, 'cm_v1_2'],
+      ['user', 'text', 'third', undefined, 'cm_v1_3'],
+    ],
+  )
 })

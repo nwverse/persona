@@ -56,8 +56,8 @@ func TestOutboundVoiceGateCatalogAndLocalization(t *testing.T) {
 
 func TestOutboundVoiceGateHTTPPrecedenceAndSettingsTool(t *testing.T) {
 	hub := newBatchTestHub("en", true, assistant.Device{ID: "server", Name: "Server", Home: "/home/dev", Online: true})
-	store := newBundleIntegrationStore()
-	svc := newBundleIntegrationService(t, hub, store, "")
+	store := newBoardIntegrationStore()
+	svc := newBoardIntegrationService(t, hub, store)
 
 	// 1. Default is off when both saved setting and manager.json (Hello) omit outbound_voice_gate.
 	if got := readOutboundVoiceGateHTTP(t, svc); got != proto.OutboundVoiceGateModeOff {

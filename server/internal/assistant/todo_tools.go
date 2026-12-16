@@ -10,12 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,10 +62,6 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 }
 
 // ---- reading ----
-
-func (s *Service) toolTodoList(ctx context.Context, args json.RawMessage) (string, error) {
-	return s.toolTodoListFor(ctx, "", args)
-}
 
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
@@ -219,6 +217,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
+	if t.Audience != "" {
+		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
+	}
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}
@@ -347,7 +348,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	}
 	if t.Responsible != nil {
 		fmt.Fprintf(&b, "responsible: %s %q", t.Responsible.Kind, clip(oneLine(t.Responsible.Name), 120))
-		if hints := formatResponsibleHints(t.Responsible); hints != "" {
+		if hints := todolist.FormatResponsibleHints(t.Responsible); hints != "" {
 			fmt.Fprintf(&b, " (%s)", hints)
 		}
 		b.WriteString("\n")
@@ -526,6 +527,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		plan.ItemType = &it
 	}
+	a.Project = s.archived.projects.Inherited(ctx, convProjectHost{s}, self, a.Project) // #31854
 	if err := s.setTodoProject(ctx, &a.Project, &plan); err != nil {
 		return "", err
 	}
@@ -556,13 +558,20 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		row.Origin = s.settings(ctx).Main
 	} else {
-		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
+		target := ""
+		if aud == "" && plan.DirectionID == nil && (plan.ConversationID == nil || *plan.ConversationID == self) {
+			target = machine
+		}
+		if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, "todo_create", "", title, args); err != nil || !ok {
 			return todoNotAllowed(outcome, err)
 		}
-		leader = s.isLeader(ctx, self)
+		leader = s.supervisionRoleOf(ctx, self).IsLeader()
 		piece = !leader && row.PartOf != "" && self != "" && s.workerRefusal(ctx, machine, self) == nil
 		if leader || piece {
 			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
+		}
+		if row.WaitingKind == db.WaitingKindExternal && row.WaitingOn != "" && row.ConversationID == "" {
+			row.ConversationID = self
 		}
 		sameDir := strings.TrimSpace(row.DirectionID) == "" || strings.TrimSpace(row.DirectionID) == self
 		if leader && sameDir && s.autopullReplenishTurnActive(machine, self) {
@@ -578,6 +587,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
+	if !leader && !duplicate {
+		t = s.reconcileUndispatchedWait(ctx, t, now)
+	}
 	switch {
 	case duplicate:
 		return "Already there, not created again: " + saved(t, ""), nil
@@ -591,6 +603,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if replenishTurn {
 			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)
 		}
+		t = s.reconcileUndispatchedWait(ctx, t, now)
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
 			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
@@ -628,6 +641,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
+	if seat, _ := s.activeSupervisor(ctx, self); seat.IsSpace() && supervisorOf(t) != "" && supervisorOf(t) != self && !s.governsSpaceTask(ctx, self, t) {
+		return "", errors.New("the task is supervised by another conversation")
+	}
 	now, loc := time.Now(), s.location(ctx)
 	var outward outboundReply
 	if a.OutwardReply != nil {
@@ -661,6 +677,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		{"direction_id", a.DirectionID, func(v string) error {
 			dir := strings.TrimSpace(v)
 			e.DirectionID = &dir
+			if seat, _ := s.activeSupervisor(ctx, dir); a.TransferSupervision && (seat.IsSpace() || s.isMain(ctx, dir)) {
+				return nil
+			}
 			return s.checkTodoDirectionLabel(ctx, dir)
 		}},
 		{"conversation_id", a.ConversationID, func(v string) error {
@@ -706,10 +725,18 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err := validateTodoWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
 		return "", err
 	}
+	if e.WaitingOn != nil && *e.WaitingOn != "" && (e.WaitingKind != nil && *e.WaitingKind == db.WaitingKindExternal || e.WaitingKind == nil && t.WaitingKind == db.WaitingKindExternal) && len(t.Agents) == 0 && t.Origin == "" && t.ConversationID == "" && e.ConversationID == nil {
+		e.ConversationID = &self
+	}
 	var move tododir.MovePlan
 	if a.TransferSupervision {
 		if move, err = s.planTodoSupervisionMove(ctx, self, t, e.DirectionID); err != nil {
 			return "", err
+		}
+	}
+	if e.DirectionID != nil {
+		if seat, _ := s.activeSupervisor(ctx, *e.DirectionID); seat.IsSpace() || s.isMain(ctx, *e.DirectionID) {
+			*e.DirectionID = ""
 		}
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
@@ -741,6 +768,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 		out, _ = s.todoNow(t.ID)
 	}
+	out = s.reconcileUndispatchedWait(ctx, out, now)
 	receipt := "Updated: " + todoLine(out, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, out.ID), tododir.UnknownArgs(args, a))
 	if notMoved != "" {
 		receipt += "\n" + notMoved
@@ -763,9 +791,9 @@ func (s *Service) checkTodoDirectionLabel(ctx context.Context, dir string) error
 
 func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t Todo, label *string) (tododir.MovePlan, error) {
 	cfg := s.settings(ctx)
-	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t), label,
+	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t).WithinScope(s.governsSpaceTask(ctx, self, t)), label,
 		func(id string) bool { return s.isMain(ctx, id) },
-		func(id string) bool { return s.isLeader(ctx, id) },
+		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
 		func(id string) string { return s.conversationPhrase(ctx, id) },
 		func(target string) error { return s.transferTarget(ctx, cfg, target) })
 }
@@ -831,17 +859,42 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	}
 	approvalTool := "todo_reopen"
 	needsConfirm := todoHasWork(t)
+	// A question's to-do (#18759): the conversation that asked closes it itself when the user answered in the chat or
+	// later work overtook it, and is not told it was dropped; one asked as irreversible is the owner's to confirm. A
+	// record that can't be read changes nothing rather than skip that (askround.PlanAskerClose; this is its adapter).
+	askerClose, questionCard := false, false
+	var askerDecide *db.TodoDecisionRow
 	if complete {
 		approvalTool = "todo_complete"
+		if t.Supervision != nil && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) {
+			brief, _ := s.committedBriefOfTodo(t.ID)
+			links, issues, excluded, _, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
+			if err != nil {
+				return "", err
+			}
+			if taskapp.RequiresDeliveryPR(brief.CompletionModeNow) || len(issues) > 0 || len(deliveryPRURLs(t, links, excluded)) > 0 {
+				return "", fmt.Errorf("task %s has a supervised delivery; use task_review to verify it before closing", t.ID)
+			}
+		}
 		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
 			return "", s.taskCloseToolError(ctx, err, taskCloseGuideComplete)
 		}
 		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self)
+		var decide *db.TodoDecisionRow
+		askerClose, questionCard, decide, err = askround.PlanFromHost(ctx, askerCloseHost{s: s}, machine, self, t.ID)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", askround.AskerCloseUnreadable, err)
+		}
+		askerClose, askerDecide = askerClose || decide != nil, decide // a decision waiting goes instead (FinishAskerClose relays it)
+		needsConfirm = needsConfirm || questionCard
 	}
 	if needsConfirm {
 		key := "assistant-todos.reopen_card"
 		if complete {
 			key = "assistant-todos.complete_card"
+			if questionCard && !todoHasWork(t) {
+				key = "assistant-todos.question_close_card"
+			}
 		}
 		said, err := s.confirmTodoCard(ctx, machine, self, approvalTool, i18n.T(s.lang(ctx), key, i18n.Args{"title": clip(t.Title, 80)}), args, t.ID)
 		if err != nil || said != "" {
@@ -850,7 +903,28 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 	} else if ok, outcome, err := s.confirmOutbound(ctx, machine, self, approvalTool, "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
-	out, err := s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &complete}, complete)
+	var out Todo
+	askerNote := ""
+	if askerClose {
+		// Both the asker's close and the owner's waiting decision go through one claim; askround.FinishAskerClose runs
+		// the whole sequence (claim, edit under the close mark, then the asker's close, the owner's decision, or the
+		// claim given back) and this stays its root adapter.
+		note, claimed, finishErr := askround.FinishAskerClose(ctx, askerCloseHost{s: s}, t.ID, t.Title, askerDecide,
+			func(ectx context.Context) (bool, error) {
+				edited, err := s.editTodoWithCloseActivity(ectx, t.ID, db.TodoEdit{Done: &complete}, complete)
+				if err == nil {
+					out = edited
+				}
+				return err == nil, err
+			})
+		if !claimed {
+			// the record can't be read (an error) or the question is claimed or over (nothing changed: note says so)
+			return note, finishErr
+		}
+		askerNote, err = note, finishErr
+	} else {
+		out, err = s.editTodoWithCloseActivity(ctx, t.ID, db.TodoEdit{Done: &complete}, complete)
+	}
 	if err != nil {
 		return "", fmt.Errorf("the change could not be saved, nothing changed: %w", s.taskCloseToolError(ctx, err, taskCloseGuideComplete))
 	}
@@ -860,7 +934,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 		}
 	}
 	if complete {
-		return "Completed: " + todoLine(out, now, loc) + s.supervisorBacklogHint(ctx, self, out.ID), nil
+		return "Completed: " + todoLine(out, now, loc) + askerNote + s.supervisorBacklogHint(ctx, self, out.ID), nil
 	}
 	return "Reopened: " + todoLine(out, now, loc), nil
 }

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -67,13 +68,103 @@ import PersonaWire
     @Test func aHeaderPlacementOnlyRemovesTheTerminalShortcut() throws {
         let s = try session()
         let normal = AgentActionFacts(session: s, terminalResume: .available)
-        let hidden = AgentActionFacts(session: s, terminalResume: .available, showsTerminal: false)
+        let hidden = AgentActionFacts(session: s, terminalResume: .available, terminalPlacement: .hidden)
         let normalIDs = normal.items.map(\.id)
         let hiddenIDs = hidden.items.map(\.id)
         let expected = normalIDs.filter { $0 != .terminal }
         #expect(hiddenIDs == expected)
         #expect(hidden.layout.more.contains { $0.id == .resume })
         #expect(hidden != normal)
+    }
+
+    @Test func rowChoicesKeepProtectedActionsAndRespectTheDeviceScope() throws {
+        let session = try session()
+        let region = try #require(SecondaryPlacementRegion.registrations(on: .iPhone).first { $0.id == AgentRowPlacement.region.id })
+        let recommended = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: region.id, entries: [
+            UIPlacementEntry(id: AgentRowPlacement.pin.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.attach.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.close.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.mute.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.copyFolder.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.copyResume.id, binding: .init(hosts: ["ios"]), visibility: .more),
+        ])
+        let phone = UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: region.id, entries: [
+            UIPlacementEntry(id: AgentRowPlacement.pin.id, visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.attach.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.close.id, visibility: .hidden),
+            UIPlacementEntry(id: AgentRowPlacement.mute.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.copyFolder.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.copyResume.id, visibility: .pinned),
+        ])
+        let layout = UIPlacementLayout(baseline: [recommended], overrides: [phone])
+        let recommendation = UIPlacementRecommendation(baseline: [recommended])
+        let compact = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPhone, region: region)
+        let regular = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPad, region: region)
+        let changed = AgentActionFacts(session: session, currentPane: .files, rowProjection: compact).layout
+        #expect(changed.top.map(\.id).contains(.attach))
+        #expect(changed.top.map(\.id).contains(.mute))
+        #expect(changed.top.map(\.id).contains(.copyDirectory))
+        #expect(changed.top.map(\.id).contains(.copyResume))
+        #expect(changed.more.map(\.id).contains(.pin))
+        #expect(changed.top.map(\.id).contains(.backToChat))
+        #expect(changed.top.map(\.id).contains(.interrupt))
+        #expect(!changed.more.map(\.id).contains(.close))
+        #expect(changed.last?.id != .close)
+        #expect(AgentActionFacts(session: session, rowProjection: regular).layout == AgentActionFacts(session: session).layout)
+    }
+
+    @Test func conversationPlacementsHideOnlyTheRegisteredMenuActions() throws {
+        let s = try session()
+        let region = ConversationHeaderPlacement.region
+        let placements: [ConversationHeaderPlacement] = [.files, .share, .rename, .terminal]
+        let baseline = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: region.id, entries: placements.map {
+            UIPlacementEntry(id: $0.id, binding: .init(hosts: ["ios"]), visibility: .more)
+        })
+        let hidden = UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: region.id, entries: placements.map {
+            UIPlacementEntry(id: $0.id, visibility: .hidden)
+        })
+        let projection = UIPlacementProjection(layout: .init(baseline: [baseline], overrides: [hidden]),
+                                               recommendation: .init(baseline: [baseline]), scope: .iPhone, region: region)
+        let original = AgentActionFacts(session: s, terminalResume: .available, canShare: true)
+        let edited = AgentActionFacts(session: s, terminalResume: .available, terminalPlacement: .hidden,
+                                      headerProjection: projection, canShare: true)
+        let removed: Set<AgentActionItem.ID> = [.files, .share, .rename, .terminal]
+        #expect(removed.isSubset(of: Set(original.items.map(\.id))))
+        #expect(edited.items.map(\.id) == original.items.map(\.id).filter { !removed.contains($0) })
+    }
+
+    @Test func shareAppearsFirstInMoreMenuForAgentSessionsOnly() throws {
+        let agent = try session()
+        let withShare = AgentActionFacts(session: agent, canShare: true)
+        #expect(withShare.items.contains { $0.id == .share })
+        #expect(!withShare.layout.top.contains { $0.id == .share })
+        #expect(withShare.layout.more.first?.id == .share)
+
+        let demo = AgentActionFacts(session: agent, canShare: false)
+        #expect(!demo.items.contains { $0.id == .share })
+
+        var assistantSession = try session()
+        assistantSession.assistant = true
+        let assistantFacts = AgentActionFacts(session: assistantSession, canShare: true)
+        #expect(!assistantFacts.items.contains { $0.id == .share })
+    }
+
+    @Test func publicLayoutNegotiatesTheSameViewForReadsAndWrites() async throws {
+        let base = UIPlacementHello.feature
+        let view = UIPlacementHello.entryPresentationFeature
+        for features in [[base], [base, view]] {
+            let hello = UIPlacementHello(features: features, owner: nil)
+            let api = APIClient(config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "t"), transport: { request in
+                let expected = request.path == UIPlacementHello.path && features.contains(view) ? ["view": view] : [:]
+                #expect(request.query == expected)
+                #expect(request.method == (request.body == nil ? "GET" : "PATCH"))
+                return Data()
+            })
+            for patch in [nil, UIPlacementPatch()] {
+                _ = try await api.requestUIPlacements(patch, hello: hello)
+                _ = try await api.requestUIPlacements(patch, hello: hello, privateManager: UIPlacementManagerID("private"))
+            }
+        }
     }
 
     @Test func placementsHelloAndInvalidationKeepThePublicOwnerIndependentOfTheShownAssistant() throws {
@@ -183,6 +274,19 @@ import PersonaWire
         #expect(!ended.top.contains { $0.id == .interrupt }, "an ended Agent has nothing to interrupt")
         #expect(ended.last?.id == .delete)
         #expect(!ended.more.contains { $0.id == .delete || $0.id == .close })
+    }
+
+    @Test func pinningTerminalUsesRoomWithoutMovingProtectedActions() throws {
+        let s = try session("unread", status: "idle")
+        let chat = AgentActionFacts(session: s, terminalPlacement: .pinned, autoRename: true).layout
+        #expect(chat.top.contains { $0.id == .terminal })
+        #expect(chat.more.contains { $0.id == .autoRename })
+        #expect(chat.last?.id == .close)
+
+        let full = AgentActionFacts(session: s, currentPane: .files, terminalPlacement: .pinned).layout
+        #expect(full.top.map(\.id) == [.backToChat, .interrupt, .markSeen, .rename, .pin])
+        #expect(full.more.contains { $0.id == .terminal })
+        #expect(full.topLevelCount == AgentActionLayout.topLimit)
     }
 
     @Test func bothEntryPointsConstructTheIdenticalView() throws {

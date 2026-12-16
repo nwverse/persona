@@ -157,6 +157,7 @@ var readCallMethodList = []string{
 	"session.items",
 	"session.get",
 	"sessions.list",
+	"sessions.search",
 	"session.transcript",
 	"file.list",
 	"file.read",
@@ -165,6 +166,8 @@ var readCallMethodList = []string{
 	"git.status",
 	"git.diff",
 	"git.log",
+	"delivery.gate_status",
+	"delivery.commit_exists",
 	"worktree.status",
 	"worktree.read_tracked",
 	"node.info",
@@ -610,6 +613,10 @@ var Routes = []string{
 	"POST /api/v1/machines/{mid}/storage/trash/undo",
 	"POST /api/v1/machines/{mid}/storage/trash/purge",
 	"GET /api/v1/machines/{mid}/claude-dirs",
+	"GET /api/v1/machines/{mid}/agy-profiles",
+	"POST /api/v1/machines/{mid}/agy-profiles",
+	"PATCH /api/v1/machines/{mid}/agy-profiles",
+	"DELETE /api/v1/machines/{mid}/agy-profiles",
 	"PUT /api/v1/machines/{mid}/claude-dirs/blocked",
 	// Blocked Codex home folders (#24650, internal/devices codexdirs.go).
 	"GET /api/v1/machines/{mid}/codex-dirs",
@@ -659,6 +666,7 @@ var MetricsRoutes = []string{
 	"GET /api/v1/usage/days",
 	"GET /api/v1/usage/day", // one day by machine and by model (usage_day.go)
 	"GET /api/v1/usage/hours",
+	"GET /api/v1/usage/directions",
 	"GET /api/v1/usage/projects",
 	"GET /api/v1/usage/projects/detail",
 }
@@ -677,6 +685,23 @@ var UsageRoutes = []string{
 	UsageDetailsRoute,
 	UsageRefreshRoute,
 }
+
+// ContentSearchRoute is GET /api/v1/sessions/content-search: ask the manager the request names, else the default,
+// to search the content of the Agent sessions its own computers carry (#757 step 2 PR D, internal/devices
+// content_search.go, docs/plans/plan-session-search.md). It fans sessions.search out to its computers and merges
+// their already-redacted snippets, exactly as UsageRoutes merges usage.windows; asking more than one manager at
+// once is PR D2's.
+const ContentSearchRoute = "GET /api/v1/sessions/content-search"
+
+// ContentSearchRoutes is the one content-search route, kept as its own slice (like UsageRoutes) so the hub's
+// architecture guard (architecture_guard_test.go) can range it as a relayed table.
+var ContentSearchRoutes = []string{ContentSearchRoute}
+
+// ContentSearchCapability: the manager answers GET /api/v1/sessions/content-search (#757 step 2 PR D). Announced in
+// manager.hello; GET /api/v1/managers lists it per manager as sessions_content_search, so an app can tell whether a
+// given manager (named, or the default) carries it before asking — a manager from before it answers the route 404,
+// which the apps take the same way.
+const ContentSearchCapability = "sessions_content_search"
 
 // AdminUsageRoutes are the admin UI's usage sources page (internal/devices admin_usage.go): the hub relays them from
 // its admin routes only (a signed-in admin session, assistantwire.AdminHeader), never from the apps' API.
@@ -703,3 +728,7 @@ const (
 	// is a HeldAnswer. Nothing was written to the node.
 	CodeHeld = "held"
 )
+
+// RefusalOtherManager is the "reason" in the data of a CodeNoDevice refusal of a machine the hub knows another manager
+// owns (not one it only assumes is the carrier's): asking again changes nothing until the machine changes hands.
+const RefusalOtherManager = "another_managers_machine"

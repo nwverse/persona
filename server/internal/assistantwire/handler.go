@@ -3,7 +3,9 @@ package assistantwire
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +15,7 @@ import (
 // ---- what the hub sends the assistant (Handler) ----
 
 // RoleHeader carries the role of the device a relayed request came from (the hub's auth decides it and sets the
-// header, replacing any the client sent). Absent (a test's own request) means a full device.
+// header, replacing any the client sent). An absent header conveys no authority.
 const RoleHeader = "X-Persona-Role"
 
 // ExtensionHeader carries the extension a relayed request came from when RoleHeader is "extension" (set by the hub
@@ -179,6 +181,16 @@ func ConversationParamIDs(params any) [3]string {
 	return [3]string{string(p.SessionID), string(p.Resume), string(p.New)}
 }
 
+// IsListNodeEvent reports whether event is a list- or host-level node event
+// that never carries a single conversation identifier.
+func IsListNodeEvent(event string) bool {
+	switch event {
+	case "sessions.changed", "sessions.revs", "metrics", "usage", "claude.dirs", "codex.inventory":
+		return true
+	}
+	return false
+}
+
 // UserSpokeSender classifies the input that caused a session.user_spoke event.
 type UserSpokeSender string
 
@@ -254,9 +266,11 @@ type ContextParams struct {
 // Receipts also carry what else the hub wants confirmed as delivered with the message (the background supervisor's
 // announcement, item_id "background_supervisor"): the node sends them all back as they are.
 type ContextResult struct {
-	RecoveryID          string             `json:"recovery_id,omitempty"`
-	Recovery            string             `json:"recovery,omitempty"`
-	CompactInstructions string             `json:"compact_instructions,omitempty"`
+	RecoveryID string `json:"recovery_id,omitempty"`
+	Recovery   string `json:"recovery,omitempty"`
+	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
+	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
+	CompactInstructions *string            `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`
 	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
 	ViewErrors          string             `json:"view_errors,omitempty"`
@@ -349,6 +363,10 @@ var APIErrorMarkers = []string{"API Error:", "There's an issue with the selected
 // list. Only as the start of the answer, never inside one (a reply may quote them).
 var refusalMarkers = []string{"Please run /login", "Login expired ·", "OAuth token revoked ·", "Login reached its time limit ·"}
 
+var unsupportedAccountModel = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^The '[^'\r\n]+' model is not supported when using [^\r\n]+$`)
+})
+
 // InterruptedSummary is what is said of a turn the model service cut off, instead of its last words (the error is no
 // conclusion, #1516): an interrupted task's receipt, the push.
 const InterruptedSummary = "模型服务出错，中断了"
@@ -364,7 +382,8 @@ func CutOff(answer string) bool {
 		return true
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
-		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer)
+		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
+		unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {

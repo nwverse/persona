@@ -89,23 +89,25 @@ nonisolated enum ToolStep: Identifiable, Hashable, Sendable {
     case call(ToolCall)
     case thought(Item)
     case folded(Item)
+    /// A plan result whose tool call is outside the loaded work. It has no visible tool row.
+    case planResult(Item)
 
     var id: String {
         switch self {
         case .call(let c): c.id
-        case .thought(let i), .folded(let i): i.id
+        case .thought(let i), .folded(let i), .planResult(let i): i.id
         }
     }
     var firstTS: Date? {
         switch self {
         case .call(let c): c.use.ts
-        case .thought(let i), .folded(let i): i.ts
+        case .thought(let i), .folded(let i), .planResult(let i): i.ts
         }
     }
     var lastTS: Date? {
         switch self {
         case .call(let c): c.result?.ts ?? c.use.ts
-        case .thought(let i): i.ts
+        case .thought(let i), .planResult(let i): i.ts
         case .folded(let i): i.fold?.until ?? i.ts
         }
     }
@@ -113,13 +115,13 @@ nonisolated enum ToolStep: Identifiable, Hashable, Sendable {
     var tools: Int {
         switch self {
         case .call: 1
-        case .thought: 0
+        case .thought, .planResult: 0
         case .folded(let i): i.fold?.tools ?? 0
         }
     }
     var thoughts: Int {
         switch self {
-        case .call: 0
+        case .call, .planResult: 0
         case .thought: 1
         case .folded(let i): i.fold?.thoughts ?? 0
         }
@@ -322,9 +324,12 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
                 close()
                 blocks.append(.row(row))
             case .notice(let item):
-                // Inside a turn: "interrupted" closes it visibly; compaction / API errors are part of the process
-                // (auto-compaction happens mid-turn and must not split it).
-                if item.modelRefusal != nil {
+                // A model switch (#26534) closes the prior exchange so it never folds into the previous turn's work;
+                // it draws nothing of its own and marks the next reply (`ModelChanges.markReplyModels`).
+                if item.isModelSwitch {
+                    close()
+                    blocks.append(.row(row))
+                } else if item.modelRefusal != nil {
                     // An upstream refusal (#4489): a line of its own after the exchange, never folded into the work row.
                     if current == nil { current = Turn(id: row.id) }
                     current!.trailing.append(row)
@@ -394,11 +399,18 @@ nonisolated extension Item {
         }
     }
 
+    var foldStartSeq: Int { fold?.retainedFromSeq ?? seq }
+    var foldRequestID: String { "\(foldStartSeq)/\(fold?.throughID ?? "")" }
+
     /// This fold's range holds `other` (by line, then block).
     func folds(_ other: Item) -> Bool {
         guard let f = fold else { return false }
         return (other.seq, other.part) >= (seq, part) && (other.seq, other.part) <= (f.throughSeq, Self.part(of: f.throughID))
     }
+}
+
+nonisolated extension Fold {
+    var endPosition: (Int, Int) { (throughSeq, Item.part(of: throughID)) }
 }
 
 /// Transcript items and live state of one session, shared by every view showing it.
@@ -482,6 +494,8 @@ final class ChatStore {
     /// against the exact transcript generation currently rendered rather than live `items` / `hasMore` mutated ahead
     /// of an asynchronous rebuild.
     nonisolated struct BlocksWindowSnapshot: Equatable, Sendable {
+        var history: String?
+        var firstSequence: Int?
         var hasItems: Bool = false
         var earliestTimestamp: Date? = nil
         var hasMore: Bool = false
@@ -519,7 +533,7 @@ final class ChatStore {
         return pageErrorKind != nil || historyNotFound || blocksWindow.partial
     }
 
-    private static func makeBlocksWindow(
+    private func makeBlocksWindow(
         items: [Item],
         hasMore: Bool,
         loadedOnce: Bool,
@@ -527,6 +541,7 @@ final class ChatStore {
         partial: Bool
     ) -> BlocksWindowSnapshot {
         BlocksWindowSnapshot(
+            history: history, firstSequence: items.first?.seq,
             hasItems: !items.isEmpty,
             earliestTimestamp: items.lazy.compactMap(\.ts).first(where: \.isMeaningful),
             hasMore: hasMore,
@@ -621,7 +636,20 @@ final class ChatStore {
     /// off the screen for a pass, the first one of a new conversation with it (#1911).
     private(set) var arriving: [PendingMessage] = []
 
-    @ObservationIgnored private var ids = Set<String>()
+    /// Membership and the rebuild that first sees each new or replaced item. A warm pass can
+    /// skip unchanged rows using just their IDs, without reading or hashing message bodies.
+    @ObservationIgnored private var itemRevisions: [String: Int] = [:]
+
+    private func reindexItems() {
+        var next: [String: Int] = [:]
+        for item in items { next[item.id] = itemRevisions[item.id] ?? rebuildRevision }
+        itemRevisions = next
+    }
+
+    func itemsToPrewarm(after revision: Int) -> [Item] {
+        items.filter { !$0.isWithdrawn && itemRevisions[$0.id, default: 0] > revision }
+    }
+
     /// The version of the transcript the items come from (`ItemSpan.history`). Another one means the file was replaced
     /// and its seqs started over: everything here is stale.
     @ObservationIgnored private(set) var history: String?
@@ -707,7 +735,7 @@ final class ChatStore {
             // Refs again: a cache written before they named a chat's group of hubs (#1555) sent its pictures to the
             // current group's hub.
             items = Self.withImageRefs(cached.items, key)
-            ids = Set(items.map(\.id))
+            reindexItems()
             for it in items {
                 if let bg = it.branchGroup { branchGroupsByItemID[it.id] = bg }
             }
@@ -716,7 +744,7 @@ final class ChatStore {
             covered = cached.covered ?? (cached.items.last?.seq ?? 0)
             rows = ChatStore.buildRows(items)
             blocks = ChatBlock.build(rows)
-            blocksWindow = Self.makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
+            blocksWindow = makeBlocksWindow(items: items, hasMore: hasMore, loadedOnce: loadedOnce, anchored: anchored, partial: partial)
             tasks = TaskIndex.build(items)
             syncPromptMarkers()
             version += 1
@@ -823,7 +851,6 @@ final class ChatStore {
         blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
-        settled = nil
         dropLive()
         sendFeedback = nil
         cacheSaver.cancel()
@@ -854,10 +881,12 @@ final class ChatStore {
         earlierBefore = nil
         let removed = Set(items.lazy.filter { $0.seq <= floor }.map(\.id))
         items.removeAll { $0.seq <= floor }
-        ids.subtract(removed)
+        for id in removed {
+            itemRevisions[id] = nil
+            branchGroupsByItemID[id] = nil
+        }
         opened = opened.filter { $0.value.seq > floor }
-        for id in removed { branchGroupsByItemID[id] = nil }
-        settled = nil
+        invalidateSettled()
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1015,8 +1044,9 @@ final class ChatStore {
         clearPendingReload()
         prefixReplay = nil
         resets += 1
+        invalidateSettled()
         items = []
-        ids = []
+        itemRevisions = [:]
         opened = [:]
         branchGroupsByItemID = [:]
         tailBranches = []
@@ -1062,13 +1092,13 @@ final class ChatStore {
             historyNotFound = false
         }
         // A replayed disk cache can hold an id twice. Keep the newest copy before indexing, but only after collecting
-        // promotion evidence; ids is already a Set, so a count mismatch finds this without scanning every ordinary merge.
+        // promotion evidence; the index has unique keys, so a count mismatch finds this without scanning every ordinary merge.
         func newestCopies(_ list: [Item]) -> [Item] {
             guard list.count > 1 else { return list }
             var seen = Set<String>()
             return Array(list.reversed().filter { seen.insert($0.id).inserted }.reversed())
         }
-        let deduplicated = items.count != ids.count
+        let deduplicated = items.count != itemRevisions.count
         // Promotion is monotone, including when deduplication or overlapping real work takes a promoted fold's place.
         // Retain it on the replacement items before either kind of overlap removes evidence. Opened folds count too: a repeated
         // folded page can bring authoritative promotion while the UI keeps that work expanded.
@@ -1090,21 +1120,58 @@ final class ChatStore {
         }
         if deduplicated {
             items = newestCopies(items)
-            ids = Set(items.map(\.id))
+            reindexItems()
         }
         let retained = retainingPromotion(items)
         var changed = deduplicated || retained != items
-        if changed { items = retained; settled = nil }
-        let promoted = newestCopies(retainingPromotion(new))
+        if changed { items = retained; invalidateSettled() }
+        var promoted = newestCopies(retainingPromotion(new))
+        let incomingFolds = promoted.filter { $0.fold != nil }
+        if !incomingFolds.isEmpty {
+            let folds = items.filter { $0.fold != nil } + incomingFolds
+            let plans = folds.filter { $0.fold?.planSnapshot != nil }
+            if !plans.isEmpty {
+                func merged(_ item: Item) -> Item? {
+                    guard let fold = item.fold else { return item }
+                    if plans.contains(where: { Self.earlierFold(item, overlaps: $0) }) { return nil }
+                    let matching = plans.filter { $0.fold?.throughID == fold.throughID }
+                        .min { $0.foldStartSeq < $1.foldStartSeq }
+                    guard let snapshot = fold.planSnapshot ?? matching?.fold?.planSnapshot else { return item }
+                    var retained = fold
+                    retained.planSnapshot = snapshot
+                    let starts = folds.lazy.filter { Self.earlierFold($0, overlaps: item) }.map(\.foldStartSeq)
+                    let first = min(starts.min() ?? item.foldStartSeq, matching?.foldStartSeq ?? item.foldStartSeq, item.foldStartSeq)
+                    retained.retainedFromSeq = first < item.seq ? first : nil
+                    var merged = item
+                    merged.fold = retained
+                    return merged
+                }
+                let existing = items.compactMap(merged)
+                if existing != items {
+                    items = existing
+                    reindexItems()
+                    invalidateSettled()
+                    changed = true
+                }
+                promoted = promoted.compactMap(merged)
+            }
+        }
         let batchWork = promoted.filter { $0.isWork && $0.kind != .fold }
+        // A partial overlap cannot replace the last plan in a fold. Keep the fold (and its open action) until its
+        // complete work arrives. A complete range fetched by unfoldNative removes the fold before merging it.
+        let retainedPlanFolds = partialPlanFolds(in: items, incoming: promoted, overlappedBy: batchWork)
         let fresh = promoted.filter { it in
-            !stillOpen(it) && !(it.kind == .fold && batchWork.contains { it.folds($0) })
+            guard !stillOpen(it) else { return false }
+            if it.kind == .fold {
+                return retainedPlanFolds.contains(where: { $0.id == it.id }) || !batchWork.contains { it.folds($0) }
+            }
+            return !it.isWork || !retainedPlanFolds.contains { $0.folds(it) }
         }
         if dropFolded(by: fresh) { changed = true }
         if dropOverlappingFolds(by: fresh) { changed = true }
         // Pages can repeat an id with new metadata or a completed receipt. The new copy wins, but never erases the
         // evidence above. Append-only pushes keep the fast path without building an index.
-        let indices = fresh.contains { ids.contains($0.id) } ? Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) }) : [:]
+        let indices = fresh.contains { itemRevisions[$0.id] != nil } ? Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) }) : [:]
         var inOrder = !deduplicated // Keeping the last cached copies can move an older line behind a newer one.
         var added: [Item] = []
         var withdrawn: [String] = [] // client ids of messages withdrawn in this batch (#24231)
@@ -1118,14 +1185,15 @@ final class ChatStore {
                     if (items[i].seq, items[i].part) != (it.seq, it.part) { inOrder = false }
                     if it.isWithdrawn, !items[i].isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
                     items[i] = it
-                    settled = nil
+                    itemRevisions[it.id] = rebuildRevision + 1
+                    invalidateSettled()
                     changed = true
                 }
                 continue
             }
-            guard !ids.contains(it.id) else { continue }
+            guard itemRevisions[it.id] == nil else { continue }
             if let last = items.last, (it.seq, it.part) < (last.seq, last.part) { inOrder = false }
-            ids.insert(it.id)
+            itemRevisions[it.id] = rebuildRevision + 1
             items.append(it)
             added.append(it)
             if it.isWithdrawn, let id = it.clientMsgID { withdrawn.append(id) }
@@ -1151,7 +1219,7 @@ final class ChatStore {
         guard changed else {
             if backlog, !fallback, !rebuildScheduled, !backlogBuilt { backlogBuilt = true } // nothing new: the built lines have it all
             if publishUnchangedWindow, !rebuildScheduled {
-                blocksWindow = Self.makeBlocksWindow(
+                blocksWindow = makeBlocksWindow(
                     items: self.items,
                     hasMore: self.hasMore,
                     loadedOnce: self.loadedOnce,
@@ -1205,10 +1273,33 @@ final class ChatStore {
         }
         if !withdrawn.isEmpty { onWithdrawn?(withdrawn) }
         // Streamed items arrive in order: only older pages / reconnect backlogs need the sort.
-        if !inOrder { items = Self.ordered(items) }
+        if !inOrder { items = Self.ordered(items); invalidateSettled() }
         syncPromptMarkers()
         scheduleRebuild()
         if !fallback { scheduleSave() }
+    }
+
+    /// An overlap can carry an older end of a known plan-bearing fold and a start that was previously unloaded.
+    private static func earlierFold(_ older: Item, overlaps newer: Item) -> Bool {
+        guard let olderEnd = older.fold?.endPosition, let newerEnd = newer.fold?.endPosition else { return false }
+        guard (newer.foldStartSeq, newer.part) <= olderEnd, (older.foldStartSeq, older.part) <= newerEnd else { return false }
+        return olderEnd < newerEnd || (olderEnd == newerEnd && (newer.seq, newer.part) < (older.seq, older.part))
+    }
+
+    private func partialPlanFolds(in items: [Item], incoming: [Item], overlappedBy work: [Item]) -> [Item] {
+        guard !work.isEmpty else { return [] }
+        let candidates = items.filter { $0.fold?.planSnapshot != nil } + incoming.filter { $0.fold?.planSnapshot != nil }
+        guard !candidates.isEmpty else { return [] }
+        let positions = work.lazy.map { ($0.seq, $0.part) }
+        guard let start = positions.min(by: { $0 < $1 }), let end = positions.max(by: { $0 < $1 }) else { return [] }
+        return candidates.filter { item in
+            guard let fold = item.fold else { return false }
+            let first = (item.foldStartSeq, item.part)
+            let last = fold.endPosition
+            guard start <= last, first <= end else { return false }
+            let overlapping = work.count(where: item.folds)
+            return overlapping > 0 && (first < start || end < last || overlapping < fold.items)
+        }
     }
 
     /// A fold stands for the work in its range: what is here of that work (steps, or the same fold over a shorter
@@ -1219,8 +1310,8 @@ final class ChatStore {
         let before = items.count
         items.removeAll { it in it.isWork && folds.contains { $0.folds(it) } }
         guard items.count != before else { return false }
-        ids = Set(items.map(\.id))
-        settled = nil
+        reindexItems()
+        invalidateSettled()
         return true
     }
 
@@ -1232,8 +1323,8 @@ final class ChatStore {
         let before = items.count
         items.removeAll { it in it.kind == .fold && work.contains { it.folds($0) } }
         guard items.count != before else { return false }
-        ids = Set(items.map(\.id))
-        settled = nil
+        reindexItems()
+        invalidateSettled()
         return true
     }
 
@@ -1250,10 +1341,15 @@ final class ChatStore {
 
     func unfoldNative(_ fold: Item, into work: [Item]) {
         guard let i = items.firstIndex(where: { $0.id == fold.id }) else { return }
+        let current = items[i]
+        if let request = fold.fold, let latest = current.fold, latest.planSnapshot != nil,
+           request.endPosition < latest.endPosition || current.foldStartSeq < fold.foldStartSeq {
+            return // The work row now requests the longer fold.
+        }
         let retained = items.remove(at: i)
-        ids.remove(fold.id)
+        itemRevisions[fold.id] = nil
         opened[fold.id] = retained // the caller may hold an older copy without the latest promotion
-        settled = nil
+        invalidateSettled()
         mergeNative(work.filter { $0.kind != .fold })
         scheduleRebuild()
     }
@@ -1261,7 +1357,15 @@ final class ChatStore {
     @ObservationIgnored private var rebuildScheduled = false
     /// A rebuild is on its way: `blocks` do not hold every item yet (not observed: asked, not watched).
     var isRebuilding: Bool { rebuildScheduled }
-    @ObservationIgnored private var rebuildRevision = 0
+    @ObservationIgnored private(set) var rebuildRevision = 0
+    /// Appending after a frozen cut leaves its projection reusable. Editing the prefix does not.
+    @ObservationIgnored private(set) var prefixRevision = 0
+
+    private func invalidateSettled() {
+        settled = nil
+        prefixRevision = rebuildRevision + 1
+    }
+
     @ObservationIgnored private var settled: SettledRows?
 
     /// The rows and blocks of everything before the last exchange, reused while items only grow at the end (a live
@@ -1343,7 +1447,7 @@ final class ChatStore {
     /// live copy goes once its row comes (`endLive`). True when it did: what was kept back is stale now.
     func landed(_ new: [Item], pending: String?) -> Bool {
         let live = pending ?? liveText
-        guard let candidate = new.last(where: { ids.contains($0.id) && Self.isLiveCopy($0, of: live, after: liveSince) }),
+        guard let candidate = new.last(where: { itemRevisions[$0.id] != nil && Self.isLiveCopy($0, of: live, after: liveSince) }),
               let accepted = items.last(where: { $0.id == candidate.id }),
               Self.isLiveCopy(accepted, of: live, after: liveSince) else { return false }
         endLive(accepted)
@@ -1538,7 +1642,7 @@ final class ChatStore {
                 }
                 // No item changed since the snapshot (same revision): these blocks hold everything loaded so far.
                 if self.backlogBuilt != self.loadedOnce { self.backlogBuilt = self.loadedOnce }
-                self.blocksWindow = Self.makeBlocksWindow(items: items, hasMore: self.hasMore, loadedOnce: self.loadedOnce, anchored: self.anchored, partial: self.partial)
+                self.blocksWindow = self.makeBlocksWindow(items: items, hasMore: self.hasMore, loadedOnce: self.loadedOnce, anchored: self.anchored, partial: self.partial)
                 self.settled = built.settled
                 if images.map(\.identity) != self.images.map(\.identity) { self.images = images }
                 if tasks != self.tasks { self.tasks = tasks }
@@ -1610,11 +1714,13 @@ final class ChatStore {
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
         // between, if any). Not after another history: those seqs belong to the old file.
         let keep = span.history == nil || span.history == history ? items.filter {
-            $0.seq > (span.to ?? .max) || (showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0))
+            let through = $0.fold?.planSnapshot != nil ? $0.fold?.throughSeq ?? $0.seq : $0.seq
+            return through > (span.to ?? .max) || (showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0))
         } : []
         resets += 1
+        invalidateSettled()
         items = []
-        ids = []
+        itemRevisions = [:]
         opened = [:]
         branchGroupsByItemID = [:]
         newestFrom = latest.first.map { ($0.seq, $0.part) }
@@ -1765,10 +1871,17 @@ final class ChatStore {
         let items = compactions(picturesAfterTheirText(items.contains(where: \.isWithdrawn) ? items.filter { !$0.isWithdrawn } : items))
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
+        var unpairedPlans: Set<String> = []
         for it in items {
             guard let tid = it.toolUseID else { continue }
-            if it.kind == .toolResult { results[tid, default: []].append(it) }
+            if it.kind == .toolResult {
+                results[tid, default: []].append(it)
+                if it.planSnapshot != nil { unpairedPlans.insert(tid) }
+            }
             if it.kind == .image, let img = it.image { images[tid, default: []].append(img) }
+        }
+        if !unpairedPlans.isEmpty {
+            unpairedPlans.subtract(items.lazy.filter { $0.kind == .toolUse }.compactMap(\.toolUseID))
         }
         var rows: [ChatRow] = []
         var run: [ToolStep] = []
@@ -1800,6 +1913,9 @@ final class ChatStore {
                 flushThoughts(asRows: run.isEmpty)
                 run.append(.folded(it))
             case .toolResult:
+                if it.planSnapshot != nil, (it.toolUseID.map(unpairedPlans.contains) ?? true) {
+                    run.append(.planResult(it))
+                }
                 if it.task?.kind == "agent", it.wake == true {
                     flushThoughts(asRows: run.isEmpty)
                     flushRun()
@@ -2107,8 +2223,10 @@ nonisolated enum ChatCache {
     /// v23: Codex image generation completions are Read items; older copies keep their notices without the image strip.
     /// v24: tool_result and fold items carry out-of-band tool_views (interactive maps, etc.); older copies omit them.
     /// v25: folds retain `changes` for completed Agent turn Changed Files cards (#12016); older copies lacked `changes`.
+    /// v26: tool results and folds retain the plan snapshots that came with them.
     /// Bump it whenever the item structure or the text the hub gives an item changes.
-    static let folder = "chats-v25"
+    // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
+    static let folder = "chats-v27"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {
@@ -2265,10 +2383,17 @@ nonisolated enum ChatCache {
     static func save(_ key: SessionKey, items: [Item], hasMore: Bool, history: String? = nil, covered: Int? = nil,
                      clearFloorSeq: Int? = nil, in root: URL? = nil) {
         guard let url = url(key, in: root), !items.isEmpty || clearFloorSeq != nil else { return }
-        var entry = Entry(items: items, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
+        let safe = items.map { item in
+            var copy = item
+            if item.role == "assistant", let text = item.text { copy.text = AssistantCardText.forPersistentCache(text) }
+            if let views = item.toolViews { copy.toolViews = views.filter(\.allowsPersistentCache) }
+            if let views = item.fold?.toolViews { copy.fold?.toolViews = views.filter { $0.view.allowsPersistentCache } }
+            return copy
+        }
+        var entry = Entry(items: safe, hasMore: hasMore, history: history, covered: covered, clearFloorSeq: clearFloorSeq)
         guard var data = try? CacheWrites.encoder.encode(entry) else { return }
         if data.count > maxBytes { // screenshots make turns huge: keep the words, drop the pictures
-            entry.items = items.filter { $0.kind != .image }
+            entry.items = safe.filter { $0.kind != .image }
             guard let slim = try? CacheWrites.encoder.encode(entry) else { return }
             data = slim
         }
@@ -2308,6 +2433,13 @@ nonisolated enum ChatCache {
     }
 }
 
+/// The live choices that affect follow-up delivery. Even an omitted steer is part of the hub's receipt.
+nonisolated struct FollowUpDelivery: Hashable, Codable, Sendable {
+    let steer: Bool?
+    let launcher: String?
+    let model: String?
+}
+
 /// A message on its way: shown at once, the request runs in the background.
 nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// waiting: no network or no hub; it goes by itself once the app is connected and caught up (AppModel.flushOutbox).
@@ -2321,7 +2453,9 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
         var sourcePairing: String? = nil
         var filed = false
     }
-    var id = UUID()
+    var id = UUID() {
+        didSet { if id != oldValue { delivery = nil } }
+    }
     var text: String
     var images: [ImagePayload]
     var state: State = .sending
@@ -2348,6 +2482,10 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// It was written while the agent worked (the composer's queue mode): the queue strip draws it, not the chat
     /// (`QueuePlacement`, #1461). nil for one written while the agent was idle, and in outboxes saved before this.
     var queuedMode: Bool?
+    /// The composer's choice, subject to live guards until the first dispatch.
+    var steer: Bool?
+    /// Absent until dispatch. A new ID after refusal gets its own decision.
+    var delivery: FollowUpDelivery?
     /// The latest effort choice seen while this message waited. Kept across app and node restarts.
     var requiredEffort: String?
     /// In-place edit branch group returned by Phase-1 rewind (`edit_group_id`, #18238). Preserved across retries.
@@ -2364,7 +2502,7 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var switchDispatched: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, requiredEffort
+        case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
         case switchIntent, waitsForSwitch, switchDispatched
     }

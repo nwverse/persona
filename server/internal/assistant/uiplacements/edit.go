@@ -2,6 +2,7 @@ package uiplacements
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -51,9 +52,9 @@ type Command interface {
 	edit(*Layout, Recommendation) Fail
 }
 
-type setVisibility struct {
-	target     Target
-	visibility Visibility
+type setPresentation struct {
+	target Target
+	value  EntryPresentation
 }
 
 type moveBefore struct {
@@ -71,6 +72,11 @@ type setVariant struct {
 	variant Label
 }
 
+type setIndent struct {
+	target Target
+	indent Indent
+}
+
 type clearOverride struct{ confirmation Confirmation }
 
 type adoption struct {
@@ -80,7 +86,19 @@ type adoption struct {
 }
 
 // NewSetVisibility changes the visibility of an accepted entry.
-func NewSetVisibility(target Target, value Visibility) Command { return setVisibility{target, value} }
+func NewSetVisibility(target Target, value Visibility) Command {
+	return setPresentation{target, EntryPresentation{visibility: opt.Some(value)}}
+}
+
+// NewSetSlot changes only an accepted entry's position within its region.
+func NewSetSlot(target Target, value Slot) Command {
+	return setPresentation{target, EntryPresentation{slot: opt.Some(value)}}
+}
+
+// NewSetEntryVariant changes only an accepted entry's presentation variant.
+func NewSetEntryVariant(target Target, value EntryVariant) Command {
+	return setPresentation{target, EntryPresentation{variant: opt.Some(value)}}
+}
 
 // NewMoveBefore moves an accepted entry before an anchor in its region.
 func NewMoveBefore(target Target, before Key) Command { return moveBefore{target, before} }
@@ -90,6 +108,9 @@ func NewSetLimit(target Target, value Limit) Command { return setLimit{target, v
 
 // NewSetVariant changes a region's native variant.
 func NewSetVariant(target Target, value Label) Command { return setVariant{target, value} }
+
+// NewSetIndent changes only the supplied fields of a region's indentation.
+func NewSetIndent(target Target, value Indent) Command { return setIndent{target, value} }
 
 // NewClearOverride removes a recognized leaf from the addressed override layer.
 func NewClearOverride(confirmation Confirmation) Command { return clearOverride{confirmation} }
@@ -149,33 +170,55 @@ func (t Target) knownRegion(r Recommendation) bool {
 	return t.location.scope.editable() && r.baseline.defines(t.location)
 }
 
-func (t Target) accepted(l Layout, r Recommendation) bool {
-	if t.key.IsNone() {
-		return false
-	}
-	id := t.entryID()
-	return !t.active(r).entry(id).binding.IsNone() && !l.effective(t.location).entry(id).binding.IsNone()
+func (scope Scope) allowsHost(host Label) bool {
+	separator := strings.IndexByte(scope.scope, ':')
+	return host != (Label{}) && (separator < 0 || host.label == scope.scope[:separator])
 }
 
-func (c setVisibility) edit(l *Layout, r Recommendation) Fail {
+func (scope Scope) allowsBinding(binding opt.Option[Binding]) bool {
+	return slices.ContainsFunc(bindingOf(binding).hosts, scope.allowsHost)
+}
+
+func (scope Scope) accepted(id Key, present, active Bucket) bool {
+	available := bindingOf(active.entry(id).binding).hosts
+	return slices.ContainsFunc(bindingOf(present.entry(id).binding).hosts, func(host Label) bool {
+		return scope.allowsHost(host) && slices.Contains(available, host)
+	})
+}
+
+func (t Target) accepted(layout Layout, rec Recommendation) bool {
+	return !t.key.IsNone() && t.location.scope.accepted(t.entryID(), layout.effective(t.location), t.active(rec))
+}
+
+func (c setPresentation) edit(l *Layout, r Recommendation) Fail {
 	t := c.target
-	if !t.knownRegion(r) || !t.accepted(*l, r) || !c.visibility.editable() {
+	if !t.accepted(*l, r) || !r.choicesFor(t).allows(c.value) {
+		if !c.value.slot.IsNone() {
+			return bad("slot")
+		}
+		if !c.value.variant.IsNone() {
+			return bad("entryVariant")
+		}
 		return bad("visibility")
 	}
 	bucket := l.overrides.at(t.location)
 	entry := bucket.entry(t.entryID())
-	entry.visibility = opt.Some(c.visibility)
+	entry.presentation = entry.presentation.overlay(c.value)
 	l.overrides = withBucket(l.overrides, withEntry(bucket, entry))
 	return nil
 }
 
 func (c moveBefore) edit(l *Layout, r Recommendation) Fail {
 	t := c.target
-	if !t.knownRegion(r) || !t.accepted(*l, r) || c.before == t.entryID() {
+	if !t.knownRegion(r) || t.key.IsNone() || c.before == t.entryID() {
 		return bad("order")
 	}
-	present := l.effective(t.location)
-	if c.before == (Key{}) || present.entry(c.before).binding.IsNone() || t.active(r).entry(c.before).binding.IsNone() {
+	present, active := l.effective(t.location), t.active(r)
+	scope := t.location.scope
+	if !scope.accepted(t.entryID(), present, active) {
+		return bad("order")
+	}
+	if c.before == (Key{}) || !scope.accepted(c.before, present, active) {
 		return reread("anchor_unavailable")
 	}
 	bucket := l.overrides.at(t.location)
@@ -205,41 +248,84 @@ func (c setVariant) edit(l *Layout, r Recommendation) Fail {
 	return nil
 }
 
+func (command setIndent) edit(layout *Layout, rec Recommendation) Fail {
+	target := command.target
+	choice, offered := rec.choices.indents[target.location]
+	if !offered || !target.key.IsNone() || !target.knownRegion(rec) || !choice.allows(command.indent) {
+		return bad("indent")
+	}
+	bucket := layout.overrides.at(target.location)
+	bucket.style.indent = bucket.style.indent.overlay(command.indent)
+	layout.overrides = withBucket(layout.overrides, bucket)
+	return nil
+}
+
 func (c clearOverride) edit(l *Layout, r Recommendation) Fail {
 	confirmation := c.confirmation
-	if confirmation.leaf.leaf == "binding" || !confirmation.valid(r) {
+	if confirmation.leaf.leaf == "binding" || !confirmation.valid(*l, r) {
 		return bad("override")
 	}
 	return clearLeaf(l, r, confirmation)
 }
 
-func (c Confirmation) valid(r Recommendation) bool {
+func (c Confirmation) valid(layout Layout, r Recommendation) bool {
 	t := c.target
 	if !t.knownRegion(r) {
 		return false
 	}
 	switch c.leaf.leaf {
-	case "binding", "visibility", "order":
+	case "binding", "order":
 		return !t.key.IsNone() && !t.active(r).entry(t.entryID()).binding.IsNone()
+	case "visibility":
+		return t.accepted(layout, r)
+	case "slot":
+		return t.accepted(layout, r) && len(r.choicesFor(t).slots) != 0
+	case "entry_variant":
+		return t.accepted(layout, r) && len(r.choicesFor(t).variants) != 0
 	case "limit", "variant":
 		return t.key.IsNone()
+	case "indent":
+		_, offered := r.choices.indents[t.location]
+		return t.key.IsNone() && offered
 	}
 	return false
+}
+
+func (leaf Leaf) copyPresentation(from, to EntryPresentation) EntryPresentation {
+	switch leaf.leaf {
+	case "visibility":
+		to.visibility = from.visibility
+	case "slot":
+		to.slot = from.slot
+	case "entry_variant":
+		to.variant = from.variant
+	}
+	return to
 }
 
 func clearLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 	bucket := l.overrides.at(c.target.location)
 	switch c.leaf.leaf {
-	case "visibility":
+	case "visibility", "slot", "entry_variant":
 		entry := bucket.entry(c.target.entryID())
-		if entry.visibility.IsNone() {
+		selected := c.leaf.copyPresentation(entry.presentation, EntryPresentation{})
+		if selected == (EntryPresentation{}) {
 			return nil
 		}
-		if !visibilityOf(entry.visibility).editable() {
-			return bad("visibility")
+		choices := r.choicesFor(c.target)
+		if c.leaf.leaf == "visibility" {
+			if !visibilityOf(selected.visibility).editable() {
+				return bad("visibility")
+			}
+		} else if !choices.allows(selected) {
+			return bad("override")
 		}
-		entry.visibility = opt.None[Visibility]()
-		bucket = withEntry(bucket, entry)
+		entry.presentation = c.leaf.copyPresentation(EntryPresentation{}, entry.presentation)
+		if !choices.target.key.IsNone() && entry.binding.IsNone() && entry.presentation == (EntryPresentation{}) {
+			bucket.entries = slices.DeleteFunc(slices.Clone(bucket.entries), func(old Entry) bool { return old.key == entry.key })
+		} else {
+			bucket = withEntry(bucket, entry)
+		}
 	case "order":
 		id := c.target.entryID()
 		if !slices.Contains(bucket.order, id) {
@@ -251,6 +337,11 @@ func clearLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 			return nil
 		}
 		bucket.style.limit = opt.None[Limit]()
+	case "indent":
+		if bucket.style.indent == (Indent{}) {
+			return nil
+		}
+		bucket.style.indent = Indent{}
 	case "variant":
 		if bucket.style.variant.IsNone() {
 			return nil
@@ -275,7 +366,7 @@ func (c adoption) edit(l *Layout, r Recommendation) Fail {
 		return bad("confirmation")
 	}
 	for _, confirmation := range c.confirmations {
-		if !confirmation.valid(r) {
+		if !confirmation.valid(*l, r) {
 			return bad("confirmation")
 		}
 		if failure := adoptLeaf(l, r, confirmation); failure != nil {
@@ -288,6 +379,9 @@ func (c adoption) edit(l *Layout, r Recommendation) Fail {
 func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 	t := c.target
 	recommended := t.active(r)
+	if !t.key.IsNone() && !t.location.scope.allowsBinding(recommended.entry(t.entryID()).binding) {
+		return bad("confirmation")
+	}
 	bucket := l.baseline.at(t.location)
 	before := combine(t.location, l.baseline.layers(t.location))
 	switch c.leaf.leaf {
@@ -296,22 +390,25 @@ func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 		entry := bucket.entry(id)
 		source := recommended.entry(id)
 		entry.binding = source.binding
-		if before.entry(id).visibility.IsNone() {
-			entry.visibility = source.visibility
+		if before.entry(id).presentation.visibility.IsNone() {
+			if !source.presentation.visibility.IsNone() && !r.choicesFor(t).allowsVisibility(visibilityOf(source.presentation.visibility)) {
+				return bad("visibility")
+			}
+			entry.presentation.visibility = source.presentation.visibility
 		}
 		bucket = withEntry(bucket, entry)
-	case "visibility":
+	case "visibility", "slot", "entry_variant":
 		id := t.entryID()
-		value := recommended.entry(id).visibility
-		if !visibilityOf(value).editable() {
-			return bad("visibility")
+		selected := c.leaf.copyPresentation(recommended.entry(id).presentation, EntryPresentation{})
+		if !r.choicesFor(t).allows(selected) {
+			return bad("confirmation")
 		}
 		entry := bucket.entry(id)
-		entry.visibility = value
+		entry.presentation = entry.presentation.overlay(selected)
 		bucket = withEntry(bucket, entry)
 	case "order":
 		id := t.entryID()
-		if before.entry(id).binding.IsNone() {
+		if !t.location.scope.accepted(id, before, recommended) {
 			return bad("order")
 		}
 		bucket.order = recommendedOrder(before, recommended, id)
@@ -320,6 +417,12 @@ func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 			return bad("limit")
 		}
 		bucket.style.limit = recommended.style.limit
+	case "indent":
+		choice := r.choices.indents[t.location]
+		bucket.style.indent = choice.defaults.overlay(recommended.style.indent)
+		if !choice.allows(bucket.style.indent) {
+			return bad("indent")
+		}
 	case "variant":
 		if recommended.style.variant.IsNone() {
 			return bad("variant")

@@ -6,10 +6,15 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"unicode"
 
+	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,6 +74,22 @@ func isPhysicalSecretOrForm(ix proto.Interaction) bool {
 	return false
 }
 
+// credentialOrLockWrite reports an extension write whose action name touches credentials
+// (connectorwire.SensitiveWriteName: secret, token, password, key, login, pin…) or opens a physical lock or alarm
+// (unlock, disarm). Autonomous mode keeps the owner's card for it whatever the extension's manifest (confirm_always or
+// not) or its SKILL.md says, as EvaluatePhoneWrite does for phone_home_control locks.
+func credentialOrLockWrite(inner string) bool {
+	if connectorwire.SensitiveWriteName(inner) {
+		return true
+	}
+	for _, w := range strings.FieldsFunc(strings.ToLower(inner), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		if w == "unlock" || w == "disarm" {
+			return true
+		}
+	}
+	return false
+}
+
 // HasAuthLink reports whether ix contains an OAuth/SSO/login authorization URL or interactive login prompt.
 func HasAuthLink(ix proto.Interaction) bool {
 	parts := []string{ix.Summary, ix.Reason}
@@ -122,15 +143,17 @@ func HasAuthLink(ix proto.Interaction) bool {
 //   - Physical passwords, secrets, structured forms, elicitations, Private cards, OwnerProposal, DecisionInPerson
 //   - secret_run, secret_handoff, secret_store, command_input, personal_unlock, auth_relay, ask_user, ui_confirm
 //   - Login/OAuth/SSO authorization links
+//   - Extension writes whose action name touches credentials or opens a physical lock (credentialOrLockWrite)
 //   - Privacy-space cross-boundary confirmations (privacySpaceOutbound)
 //   - Sensitive settings keys, orchestration_policy self-escalation to autonomous, and forbidden routine run_if commands
 //
 // privacySpaceOutbound is asked only once the checks before it pass: its answer takes a session lookup per machine,
 // which a caller outside autonomous mode, refused first, never pays for (#25771 asked it of every prepared card
 // before the card was registered).
-func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpaceOutbound func() bool, routineCommandRisk func(string) string) GateDecision {
+func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpaceOutbound func() bool, routineCommandRisk func(string) string, prepared ...approval.Operation) GateDecision {
 	privacySpaceOutbound = sync.OnceValue(privacySpaceOutbound) // a phone_* card asks it again in EvaluatePhoneWrite
-	if !caller.Allowed() {
+	runtimePatch := len(prepared) == 1 && prepared[0].ExtensionConfig != nil && ix.ToolName == settings.ToolName && !ix.OutwardWrite
+	if !caller.Allowed() && !(caller.CanAudit() && (runtimePatch || len(prepared) == 0 && displayChange(ix))) {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
@@ -155,12 +178,27 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	case "":
 		return denyGate("missing_tool_name")
 	case settings.ToolName:
+		if runtimePatch {
+			id, _, _, _ := prepared[0].ExtensionConfig.Snapshot()
+			var item settingsCardPayload
+			if id == "" || connector.HasRepeatedField(ix.ToolInput) || json.Unmarshal(ix.ToolInput, &item) != nil || item.Key != "extension."+id || item.Action != "set" || item.Redacted || len(item.Changes) != 0 {
+				return denyGate("extension_proposal_mismatch")
+			}
+			return allowGate(assistantwire.AutonomousActionPersonaSettings, "extension."+id, "runtime_patch")
+		}
 		return evaluatePersonaSettingsCard(ix)
 	case "schedule_followup":
 		return allowGate(assistantwire.AutonomousActionScheduleFollowup, extractScheduleTarget(ix.ToolInput), "autonomous_schedule_followup")
 	case "schedule_routine":
 		return evaluateScheduleRoutineCard(ix, routineCommandRisk)
 	case "watch_source":
+		reason, unreadable := ownercard.WatchAutoReplyOwnerOnly(ix)
+		switch {
+		case unreadable:
+			return denyGate("unparseable_watch_payload")
+		case reason != "":
+			return denyGate("watch_auto_reply_owner_only")
+		}
 		return allowGate(assistantwire.AutonomousActionWatchSource, extractWatchTarget(ix.ToolInput), "autonomous_watch_source")
 	case "repository_add":
 		return allowGate(assistantwire.AutonomousActionRepositoryAdd, extractRepositoryTarget(ix.ToolInput), "autonomous_repository_add")
@@ -173,6 +211,9 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		if IsPhoneWriteTool(inner) {
 			return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
 		}
+		if credentialOrLockWrite(inner) {
+			return denyGate("credential_or_lock_write_protected")
+		}
 		kind := ClassifyCardAction(ix, assistantwire.AutonomousActionExtensionWrite)
 		target := ExtractRedactedTarget(kind, ix, "")
 		return allowGate(kind, target, "autonomous_"+string(kind))
@@ -184,7 +225,7 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 // may execute cardlessly under autonomous mode. privacySpaceOutbound is asked as EvaluatePreparedCard asks it.
 func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacySpaceOutbound func() bool) GateDecision {
 	privacySpaceOutbound = sync.OnceValue(privacySpaceOutbound) // as in EvaluatePreparedCard
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && displayChange(ix)) {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
@@ -217,6 +258,9 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	}
 	if IsPhoneWriteTool(inner) {
 		return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
+	}
+	if credentialOrLockWrite(inner) {
+		return denyGate("credential_or_lock_write_protected")
 	}
 	kind := ClassifyCardAction(ix, assistantwire.AutonomousActionExtensionWrite)
 	target := ExtractRedactedTarget(kind, ix, "")
@@ -271,7 +315,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction) GateDecision {
 	if len(trimmed) == 0 {
 		return denyGate("missing_settings_payload")
 	}
-	if trimmed[0] != '{' {
+	if trimmed[0] != '{' || connector.HasRepeatedField(trimmed) {
 		return denyGate("unparseable_settings_payload")
 	}
 	var payload settingsCardPayload
@@ -292,11 +336,15 @@ func evaluatePersonaSettingsCard(ix proto.Interaction) GateDecision {
 		if strings.EqualFold(key, settings.DiscoveredOptInKey) {
 			return "", "discovered_opt_in_owner_approval_required"
 		}
-		if strings.EqualFold(key, settings.ParkWatchAutoApproveKey) {
-			switch strings.ToLower(strings.TrimSpace(it.Action)) {
-			case "get", "list":
-				// Reading the current value stays cardless like every other settings read.
-			default:
+		if strings.EqualFold(key, settings.CrossSpaceBorrowKey) {
+			return "", "cross_space_borrow_owner_approval_required"
+		}
+		action := strings.ToLower(strings.TrimSpace(it.Action))
+		if action != "get" && action != "list" {
+			switch settings.BatchConflictGroup(strings.ToLower(key)) {
+			case settings.DeliveryGateKey:
+				return "", "delivery_gate_owner_approval_required"
+			case settings.ParkWatchAutoApproveKey:
 				return "", "park_watch_auto_approve_owner_approval_required"
 			}
 		}
@@ -319,8 +367,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction) GateDecision {
 					return "", "orchestration_policy_escalation_forbidden"
 				}
 			}
-			act := strings.ToLower(strings.TrimSpace(it.Action))
-			if act != "get" && act != "reset" && (len(val) == 0 || bytes.Equal(val, []byte("null"))) && after == "" {
+			if action != "get" && action != "reset" && (len(val) == 0 || bytes.Equal(val, []byte("null"))) && after == "" {
 				return "", "orchestration_policy_target_missing"
 			}
 		}
@@ -454,10 +501,10 @@ func AutonomousCardResolution(kind string) proto.Resolution {
 // EvaluateTaskPlan decides whether task_plan may launch directly in any valid directory without a
 // directory or plan confirmation card under autonomous mode (including owner_step == "outward").
 //
-// Privacy-space cross-boundary confirmations (confirmsOutbound) and explicit RequireAcceptedAfter
-// prerequisite gates (hasRequestGate) are always preserved.
+// Irreversible work, privacy-space cross-boundary confirmations and explicit RequireAcceptedAfter
+// prerequisites always wait for the owner.
 func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep string, hasRequestGate bool) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !(caller.CanAudit() && ownerStep == "") {
 		return denyGate(caller.Reason())
 	}
 	if confirmsOutbound {
@@ -466,8 +513,12 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 	if hasRequestGate {
 		return denyGate("request_prerequisite_gate_required")
 	}
+	step := strings.TrimSpace(ownerStep)
+	if step == "irreversible" {
+		return denyGate("irreversible_plan_owner_start_required")
+	}
 	target := "task_plan"
-	if step := strings.TrimSpace(ownerStep); step != "" {
+	if step != "" {
 		target = "task_plan:" + step
 	}
 	return allowGate(assistantwire.AutonomousActionTaskPlan, target, "autonomous_task_plan")
@@ -475,10 +526,16 @@ func EvaluateTaskPlan(caller TrustDecision, confirmsOutbound bool, ownerStep str
 
 // EvaluateParkWatch decides whether a non-forbidden park_watch command may execute without an approval card.
 func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) GateDecision {
+	risk = strings.ToLower(strings.TrimSpace(risk))
 	if !caller.Allowed() {
-		return denyGate(caller.Reason())
+		if !caller.CanAudit() {
+			return denyGate(caller.Reason())
+		}
+		if risk != "low" || strings.TrimSpace(command) == "" {
+			return denyGate("policy_not_autonomous")
+		}
 	}
-	switch strings.ToLower(strings.TrimSpace(risk)) {
+	switch risk {
 	case "low", "high":
 	case "forbidden":
 		return denyGate("forbidden_park_watch_command")
@@ -498,7 +555,7 @@ func EvaluateParkWatch(caller TrustDecision, risk, machine, command string) Gate
 
 // EvaluateRoutineCheck decides whether a schedule_routine run_if command may be approved without a card.
 func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(string) string) GateDecision {
-	if !caller.Allowed() {
+	if !caller.Allowed() && !caller.CanAudit() {
 		return denyGate(caller.Reason())
 	}
 	cmd := strings.TrimSpace(command)
@@ -508,7 +565,11 @@ func EvaluateRoutineCheck(caller TrustDecision, command string, riskFn func(stri
 	if riskFn == nil {
 		return denyGate("missing_routine_command_risk_checker")
 	}
-	if reason := denyRoutineCommandRisk(riskFn(cmd)); reason != "" {
+	risk := strings.ToLower(strings.TrimSpace(riskFn(cmd)))
+	if !caller.Allowed() && risk != "low" {
+		return denyGate("owner_check_required")
+	}
+	if reason := denyRoutineCommandRisk(risk); reason != "" {
 		return denyGate(reason)
 	}
 	return allowGate(assistantwire.AutonomousActionRoutineCheck, clipRunes(oneLine(cmd), 80), "autonomous_routine_check")
