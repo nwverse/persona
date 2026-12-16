@@ -35,7 +35,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceProgressTools...)
 	newTools = append(newTools, "resource_lane", "resource_lane_control")
 	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "wait_until")
-	newTools = append(newTools, "extension_discover")
+	newTools = append(newTools, "extension_discover", "propose_external_actions")
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
@@ -531,4 +531,8 @@ func TestTaskReviewSchemaContract(t *testing.T) {
 			t.Errorf("task_review/%s: schema changed beyond descriptions: %x", lang, got)
 		}
 	}
+}
+
+func TestMCPDelegatedReadGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_delegated_reads.json", "agent_start", "task_plan", "leader_task_plan", "a2a_send", "task_spawn")
 }

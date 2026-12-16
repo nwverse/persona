@@ -28,6 +28,7 @@ import { DisclosureSection } from "../../ui/DisclosureSection";
 import { pickerInputClass } from "./ModelBindingPickers";
 
 interface Options {
+  includeBackground: boolean;
   includeOverrides: boolean;
   includeTiers: boolean;
   replaceBalancedTiers: boolean;
@@ -35,10 +36,12 @@ interface Options {
   followDefaults: boolean;
 }
 
-const NO_OPTIONS: Options = { includeOverrides: false, includeTiers: false, replaceBalancedTiers: false, clearRoutines: false, followDefaults: false };
+const NO_OPTIONS: Options = { includeBackground: false, includeOverrides: false, includeTiers: false, replaceBalancedTiers: false, clearRoutines: false, followDefaults: false };
 
 /** A pinned skip: a direction lead's own pin, or a conversation whose own model is pinned. */
 const isPinnedSkip = (s: ModelSwitchSkipped) => s.code === "pinned_direction" || s.code === "pinned_conversation";
+/** Background processing (kb and its overrides) kept unchanged by default unless opted in. */
+const isBackgroundKeptSkip = (s: ModelSwitchSkipped) => s.code === "background_kept";
 
 interface PinDraft {
   direction: string;
@@ -91,6 +94,7 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
   const [open, setOpen] = useState(false);
   const [sources, setSources] = useState<ModelSwitchSource[] | null>(null);
   const [balancedSupported, setBalancedSupported] = useState(false);
+  const [backgroundOptInSupported, setBackgroundOptInSupported] = useState(false);
   const [mode, setMode] = useState<"single" | "balanced">("single");
   const [balancedPicks, setBalancedPicks] = useState<BalancedPick[]>([]);
   const [provider, setProvider] = useState("");
@@ -146,13 +150,37 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
   }
 
   useEffect(() => {
+    // Switching Assistant Managers invalidates cached sources, advertised capabilities, options, and results.
+    setSources(null);
+    setBalancedSupported(false);
+    setBackgroundOptInSupported(false);
+    setMode("single");
+    setBalancedPicks([]);
+    setProvider("");
+    setModel("");
+    setEffort("");
+    setOptions(NO_OPTIONS);
+    setPreview(null);
+    setPreviewReplacesBalanced(false);
+    setApplied(null);
+    setError("");
+    setUndoError("");
+    setPinDraft(null);
+  }, [manager]);
+
+  useEffect(() => {
     if (!open || sources) return;
     let live = true;
     modelSwitchSources(manager).then(
       (body) => {
         if (!live) return;
+        const balanced = body.balanced === true;
+        const backgroundOptIn = body.background_opt_in === true;
         setSources(body.sources ?? []);
-        setBalancedSupported(body.balanced === true);
+        setBalancedSupported(balanced);
+        setBackgroundOptInSupported(backgroundOptIn);
+        if (!balanced) setMode("single");
+        if (!backgroundOptIn) setOptions((o) => (o.includeBackground ? { ...o, includeBackground: false } : o));
       },
       (e) => live && setError(errorText(e)),
     );
@@ -179,10 +207,14 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
   const setBalancedModel = (prov: string, nextModel: string) => choose(() =>
     setBalancedPicks((prev) => prev.map((p) => (p.provider === prov ? { ...p, model: nextModel } : p))));
 
+  // Omit include_background unless the selected Manager advertises background_opt_in and the user explicitly opted in.
+  // Older Managers decode ModelSwitchAllRequest strictly (RejectUnknownMembers) and reject unknown keys with HTTP 400.
+  const includeBackground = backgroundOptInSupported && options.includeBackground ? true : undefined;
   const request = (dry: boolean, rev: string): ModelSwitchAllRequest => (isBalanced
     ? {
       provider: balancedPicks[0]?.provider ?? "",
       sources: balancedPicks.map((p) => ({ provider: p.provider, model: p.model || undefined })),
+      include_background: includeBackground,
       include_overrides: options.includeOverrides,
       include_tiers: true,
       clear_routine_overrides: options.clearRoutines,
@@ -191,7 +223,8 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
       expected_revision: rev,
     }
     : {
-      provider, model: model || undefined, effort: effort || undefined, include_overrides: options.includeOverrides,
+      provider, model: model || undefined, effort: effort || undefined,
+      include_background: includeBackground, include_overrides: options.includeOverrides,
       include_tiers: options.includeTiers,
       tiers_mode: options.includeTiers ? (options.replaceBalancedTiers ? "all" : "keep_balanced") : undefined,
       clear_routine_overrides: options.clearRoutines, follow_defaults: options.followDefaults,
@@ -219,6 +252,22 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
       setPreviewReplacesBalanced(!isBalanced && req.tiers_mode === "all");
     } catch (e) { await fail(e); } finally { setBusy(""); }
   }
+
+  useEffect(() => {
+    if (open) return;
+    setSources(null);
+    setBalancedSupported(false);
+    setBackgroundOptInSupported(false);
+    setMode("single");
+    setBalancedPicks([]);
+    setProvider("");
+    setModel("");
+    setEffort("");
+    setOptions(NO_OPTIONS);
+    setPreview(null);
+    setPreviewReplacesBalanced(false);
+    setError("");
+  }, [open]);
 
   async function runApply() {
     setBusy("apply"); setError(""); setUndoError("");
@@ -418,6 +467,7 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
         </p>
       )}
       <div className="mt-2">
+        {sources && backgroundOptInSupported && check("includeBackground", t("settings-modelconfiguration.switch_all_include_background"), t("settings-modelconfiguration.switch_all_include_background_hint"))}
         {check("includeOverrides", t("settings-modelconfiguration.switch_all_include_overrides"))}
         {isBalanced ? (
           <label className="flex items-start gap-2 py-1 text-meta text-ink-3">
@@ -479,7 +529,9 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
 
 function PreviewList({ result, replacesBalanced }: { result: ModelSwitchAllResult; replacesBalanced: boolean }) {
   const pinned = result.skipped.filter(isPinnedSkip);
-  const rest = result.skipped.filter((s) => !isPinnedSkip(s));
+  const nonPinned = result.skipped.filter((s) => !isPinnedSkip(s));
+  const background = nonPinned.filter(isBackgroundKeptSkip);
+  const rest = nonPinned.filter((s) => !isBackgroundKeptSkip(s));
   const showsReplaceBalanced = replacesBalanced && result.changes.some((c) => c.kind === "preset" && !c.balanced);
   return (
     <div data-testid="switch-all-preview-list" className="mt-3 rounded-control bg-inset px-3 py-2">
@@ -530,6 +582,26 @@ function PreviewList({ result, replacesBalanced }: { result: ModelSwitchAllResul
             {result.conversations.map((c) => <ConversationRow key={`${c.machine_id}:${c.session_id}`} pick={c} />)}
           </ul>
         </DisclosureSection>
+      )}
+      {background.length > 0 && (
+        <div data-testid="switch-all-background-skipped" className="mt-1.5 border-t border-line pt-1.5">
+          <p className="text-submeta font-medium text-ink-2">
+            {t("settings-modelconfiguration.switch_all_background_skipped", { count: formatNumber(background.length) })}
+          </p>
+          <ul className="divide-y divide-line">
+            {background.map((s) => (
+              <li key={`${s.kind}:${s.id}`} data-testid={`switch-all-background-skip-${s.id}`} className="py-1 text-submeta">
+                <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                  <span className="min-w-0 text-ink">{s.name}</span>
+                  <span className="shrink-0 rounded-control bg-surface px-1.5 text-ink-3">
+                    {t("settings-modelconfiguration.switch_all_background_kept_badge")}
+                  </span>
+                </div>
+                <span className="block break-words text-ink-3">{s.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {pinned.length > 0 && (
         <div data-testid="switch-all-pinned-skipped" className="mt-1">

@@ -57,6 +57,7 @@ import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
 import { backgroundSource, chatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { collectBlockedReviewIds } from "../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
@@ -80,10 +81,9 @@ import { Icon } from "../../ui/icons";
 import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
+import { workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
-const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
@@ -110,9 +110,7 @@ import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
 import { AWAIT_MS, awaitingTurn, cardLine, dockMaxHeight, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
-// The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
-// they load with a chat's first card, drawn the moment their chunk is in.
-const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
+import { messageStream, preloadInteractiveCards } from "./MessageStream";
 import { FoldRow } from "./FoldRow";
 import { ChatHeaderActions, ChatHeaderContribution, type HeaderContribution } from "./ChatHeaderActions";
 import {
@@ -264,7 +262,7 @@ import { currentLanguage, t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import type { ReviewDraftInput } from "../../sharing/ReviewShareDialog";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
-import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
+import { ConversationFrame, type LeaderView } from "./ConversationFrame";
 import { BackgroundFoldGroup } from "./BackgroundFoldGroup";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
 import type { ReturnPosition } from "./PinnedAnchorBar";
@@ -329,7 +327,6 @@ const AutoClassifierBanner = lazyPage(() => import("./AutoClassifierBanner").the
 const BackgroundActivity = lazyDialog(() => import("./BackgroundActivity").then((m) => m.default));
 // In-place editing and read-only history branch viewer load lazily off the first screen (#18238).
 const RewindEditController = lazy(() => import("./RewindEditController"));
-const LeaderTimelineBar = lazy(() => import("./LeaderTimelineBar"));
 const leaderTimelineModule = onDemand(() => import("./LeaderTimelineBar"));
 // Candidate checkpoint fork bar loads lazily only while the workspace_checkpoint_rewind Labs switch is on.
 const CheckpointForkBar = lazy(() => import("./CheckpointForkBar").then((m) => ({ default: m.CheckpointForkBar })));
@@ -594,7 +591,7 @@ export function ChatView(props: Parameters<typeof ActiveChatView>[0]) {
   return <ApprovalHostChat.Provider value={props}><ActiveChatView {...props} /></ApprovalHostChat.Provider>;
 }
 
-function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, panel: chrome, terminalAvailable, banner, offline, mainCache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
+function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
   mid: string;
   sid: string;
   assistant?: boolean;
@@ -623,6 +620,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   offline?: string;
   /** Only the main conversation keeps its latest page across browser loads. */
   mainCache?: { scope: string; manager?: string };
+  /** Unified multi-session page cache; main conversations also mirror to `mainCache`'s localStorage page. */
+  cache?: { scope: string; manager?: string; main?: boolean };
   onNewestItemsRequested?: () => void;
   onFirstItemsRead?: () => void;
   refreshError?: string;
@@ -683,12 +682,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const decisionDeferred = useFeed((s) => decisionTodo ? Boolean(s.later[decisionLaterKey(decisionTodo)]) : false);
   // The main conversation is always Persona (#1313): not its first message, the node's title for it.
   const assistantInfo = useStore((s) => s.assistant);
-  const derivedNav = useSidebarDerivedNav();
   const readOnlySession = useStore((s) => s.readOnlySession);
   // a card waiting anywhere: its chunk comes now, so the chat it is in draws it at once
   const anyCard = useStore((s) => s.interactions.length > 0);
   useEffect(() => {
-    if (anyCard) void PendingCards.preload().catch(() => {});
+    if (anyCard) void preloadInteractiveCards().catch(() => {});
   }, [anyCard]);
   const mainConversation = assistantInfo?.main;
   const isMain = Boolean(assistant && (mainCache || sid === mainConversation));
@@ -791,7 +789,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     warmMarkdown();
   }, [onNewestItemsRequested]);
   const live = useTranscript(mid, sid, {
-    starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant,
+    starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
+    cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
   });
@@ -2843,17 +2842,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // main chat folds every category lib/main-chat-fold.ts names. Off, only supervision and relayed rounds fold.
   const pushGrading = useStore((s) => s.pushGrading);
   const credOwner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, () => "");
-  const leaderBarHidden = useLeaderTimelineBarHidden();
+  const barHidden = useLeaderTimelineBarHidden();
   const leaderModeKey = leaderTimelineModeKey(sessionKey);
   const [leaderPreferredFullLog, setLeaderPreferredFullLog] = useExpanded(`${credOwner}:${sessionKey}:leader-view`, leaderTimelineFullLog(sessionKey));
-  const setLeaderTimeline = useCallback((full: boolean) => {
-    setLeaderPreferredFullLog(full);
-    try { localStorage.setItem(leaderModeKey, full ? "full" : "focused"); } catch { /* ignore storage errors */ }
-  }, [leaderModeKey, setLeaderPreferredFullLog]);
-  const collapseLeaderTimeline = useCallback(() => setLeaderTimeline(false), [setLeaderTimeline]);
-  const expandLeaderTimeline = useCallback(() => setLeaderTimeline(true), [setLeaderTimeline]);
-  const dismissLeaderBar = useCallback(() => setLeaderTimelineBarHidden(true), []);
-  const restoreLeaderBar = useCallback(() => setLeaderTimelineBarHidden(false), []);
   // Hiding the switcher keeps an opted-in timeline focused without changing the saved view (#33228).
   const hideLeaderViewBar = assistantInfo?.hide_leader_view_bar === true;
   const leaderTimelineMode = resolveLeaderTimelineMode({
@@ -2861,19 +2852,21 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     isDirectionLeader,
     preferredFullLog: leaderPreferredFullLog && !hideLeaderViewBar,
   });
-  const leaderView = useMemo(
-    () => leaderTimelineMode !== "legacy" && foldBackground && !notFound && !embedded && !hideLeaderViewBar
-      ? {
-          expanded: leaderTimelineMode === "full",
-          barHidden: leaderBarHidden,
-          collapse: collapseLeaderTimeline,
-          expand: expandLeaderTimeline,
-          dismiss: dismissLeaderBar,
-          restore: restoreLeaderBar,
-        }
-      : undefined,
-    [leaderTimelineMode, foldBackground, notFound, embedded, hideLeaderViewBar, leaderBarHidden, collapseLeaderTimeline, expandLeaderTimeline, dismissLeaderBar, restoreLeaderBar],
-  );
+  const leaderView = useMemo(() => {
+    if (leaderTimelineMode === "legacy" || !foldBackground || notFound || hideLeaderViewBar) return;
+    const setLeaderTimeline = (full: boolean) => {
+      setLeaderPreferredFullLog(full);
+      try { localStorage.setItem(leaderModeKey, full ? "full" : "focused"); } catch { /* ignore storage errors */ }
+    };
+    return {
+      expanded: leaderTimelineMode === "full",
+      barHidden,
+      collapse: () => setLeaderTimeline(false),
+      expand: () => setLeaderTimeline(true),
+      dismiss: () => setLeaderTimelineBarHidden(true),
+      restore: () => setLeaderTimelineBarHidden(false),
+    };
+  }, [leaderTimelineMode, foldBackground, notFound, hideLeaderViewBar, barHidden, leaderModeKey, setLeaderPreferredFullLog]);
   const leaderFold = foldsLeaderChatBackground({ mode: leaderTimelineMode, foldBackground });
   const inlineBackgroundFold = foldsMainChatBackground({ isMain, foldBackground, pushGrading }) || leaderFold;
   const latestReplyNeedsAttention = Boolean(turnFailure || relayNeedsAttention(session));
@@ -3028,6 +3021,44 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const unconfirmed = withoutEmptyResponses(rawTimeline, new Set(unconfirmedEmpty ? unconfirmedEmpty.split("\n") : []));
     return confirmingEmpty ? withoutTrailingEmptyResponse(unconfirmed) : unconfirmed;
   }, [confirmingEmpty, rawTimeline, unconfirmedEmpty]);
+
+  // --- Derivations shared by grouping and the render-time failed-bubble placement -----------------------------
+  // Moved above groupAssistantLines so grouping breaks at the exact same `placed.before` anchors the render uses
+  // (no loading-window drift). All inputs (lines, outbox, pending sends, session) are available here.
+  const liveSeg = useMemo(() => {
+    const live = lines.flatMap((l) => l.kind === "supervision" ? l.lines : [l]).findLast((l) => l.kind === "segment" && l.live);
+    return live?.kind === "segment" ? live.seg : undefined;
+  }, [lines]);
+  const waitingPending = shownPending.some((p) => p.waits);
+  const postingPending = shownPending.some((p) => p.posting);
+  const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
+  const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
+  const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
+  const feedbackOwnedByLive = Boolean(liveSeg);
+  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
+  const hasFeedback = Boolean(
+    (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
+    (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
+  );
+  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
+  const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
+  // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
+  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
+  // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
+  // and failures from this page stay visible for immediate feedback.
+  const outboxInWindow = useMemo(
+    () => (loadingChat || holdUnanchoredFeed || unanchoredTranscript ? outboxWhileLoading(visibleOutbox) : visibleOutbox),
+    [loadingChat, holdUnanchoredFeed, unanchoredTranscript, visibleOutbox],
+  );
+  // failed messages where they were sent: before the first message written after them, scoped to the loaded history
+  // window (lib/outbox.ts placeFailed)
+  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom), [lines, outboxInWindow, historyFrom]);
+  const failedAnchorIds = useMemo(() => new Set(placed.before.keys()), [placed]);
+  // Review turns that lack positive closure (answer or successful terminal tool) or sit by an error, computed on the
+  // error-aware raw projection before emptyResponse is cleared. This is state-independent so stale / needs_you /
+  // pending / stateUnknown / compactingTail / idle-no-receipt are all covered by the same root criterion.
+  const blockedReviewIds = useMemo(() => collectBlockedReviewIds(rawTimeline), [rawTimeline]);
+
   const liveRefreshRef = useRef(live.refresh);
   liveRefreshRef.current = live.refresh;
   const latestPageEpochRef = useRef(pageEpoch);
@@ -3115,7 +3146,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
     return section ? section.insertDivider(rows, oldestSectionSeq, section) : rows;
   }, [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom, section, oldestSectionSeq]);
-  const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
+  const groupedAssistantLines = useMemo(
+    () => (assistant
+      ? groupAssistantLines(assistantLines, {
+        internalReviews: inlineBackgroundFold,
+        failedAnchorIds,
+        blockedReviewIds,
+      })
+      : NO_DISPLAY_LINES),
+    [assistant, assistantLines, inlineBackgroundFold, failedAnchorIds, blockedReviewIds],
+  );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
   // must not lock older-page paging in that case (#25188).
@@ -3994,41 +4034,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   });
   // the run's time counts from the turn's start, as its "Working…" does (not from the session's last state change)
   const stateSince = session?.state_since;
-  const liveSeg = useMemo(() => {
-    const live = lines.flatMap((l) => l.kind === "supervision" ? l.lines : [l]).findLast((l) => l.kind === "segment" && l.live);
-    return live?.kind === "segment" ? live.seg : undefined;
-  }, [lines]);
-  const waitingPending = shownPending.some((p) => p.waits);
-  const postingPending = shownPending.some((p) => p.posting);
-  const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
-  const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
-  const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
-  const feedbackOwnedByLive = Boolean(liveSeg);
-  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
-  const hasFeedback = Boolean(
-    (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
-    (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
-  );
-  // Newest-page /items load failure when transcript is empty or not yet anchored to the latest tail page.
-  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
-  const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
   const itemsRetrying = Boolean(tr.reloading || tr.retrying || tr.loading);
   const retryItems = () => {
     if (tr.reloading || tr.retrying || tr.loading) return;
     tr.reload();
     onRefresh?.();
   };
-  // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
-  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
-  // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
-  // and failures from this page stay visible for immediate feedback.
-  const outboxInWindow = useMemo(
-    () => (loadingChat || holdUnanchoredFeed || unanchoredTranscript ? outboxWhileLoading(visibleOutbox) : visibleOutbox),
-    [loadingChat, holdUnanchoredFeed, unanchoredTranscript, visibleOutbox],
-  );
-  // failed messages where they were sent: before the first message written after them, scoped to the loaded history
-  // window (lib/outbox.ts placeFailed)
-  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom), [lines, outboxInWindow, historyFrom]);
   const failedBefore = (id: string) => {
     const list = placed.before.get(id);
     return list ? [<OutboxBubbles key={`failed:${id}`} mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />] : [];
@@ -4308,20 +4319,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const answeredHere = teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered;
   const delegatedHere = teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated;
   const [pendingCardOpen, setPendingCardOpen] = useState(false);
-  const pendingCards = (stacked.length > 0 || answeredHere.length > 0 || delegatedHere.length > 0) && (
-    <Suspense fallback={null}><PendingCards
-      interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId)}
-      answered={answeredHere}
-      delegated={delegatedHere}
-      offerNext={inPage && !assistant ? { mid, sid } : undefined}
-      narrow={compactDock}
-      short={short && !cardField}
-      keyboard={keyboard}
-      reveal={commandInSlot && commandReveal?.pending === true}
-      onDismissKeyboard={() => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur()}
-      onOpenChange={setPendingCardOpen}
-    /></Suspense>
-  );
+  const pendingCards = messageStream["core/conversation.interactive-cards"]({
+    interactions: focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId),
+    answered: answeredHere,
+    delegated: delegatedHere,
+    offerNext: inPage && !assistant ? { mid, sid } : undefined,
+    narrow: compactDock,
+    short: short && !cardField,
+    keyboard,
+    reveal: commandInSlot && commandReveal?.pending === true,
+    onDismissKeyboard: () => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur(),
+    onOpenChange: setPendingCardOpen,
+  });
 
   // One card slot (#23417): the Agent's own cards block it from going on, so they lead; the task decision its linked
   // task waits on opens from a row under them that says what it is. With only one of the two, no row and no extra press.
@@ -4662,42 +4671,24 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         takeoverBusy={takeoverPending}
         leaderView={leaderView}
       />}
-      {chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
-        <Suspense fallback={null}>
-          <SessionRelationBar session={session} assistant={assistantInfo} />
-        </Suspense>
-      )}
-      {workspaceCheckpointFork && !embedded && !notFound && session && (
-        <Suspense fallback={null}>
-          <CheckpointForkBar key={`${mid}/${sid}`} mid={mid} sid={sid} />
-        </Suspense>
-      )}
-      {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
-      {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {(!topicsLayout || chromePlacements.showTopicsBar) && isAssistant && !embedded && !notFound && (
-        <ConversationTopicsSlot
-          layout={topicsLayout}
-          key={`${mid}/${sid}`}
-          sid={sid}
-          mid={mid}
-          manager={session?.manager ?? assistantManager}
-          persistentFallback={isMain || directionName !== undefined}
-          onJumpToItem={jumpToTopicItem}
-          onOpenTodo={openTask}
-        />
-      )}
-      {leaderTimelineMode !== "legacy" && foldBackground && !hideLeaderViewBar && !notFound && (embedded || !leaderBarHidden) && displayItems.some((it) => !it.withdrawn) && (
-        <Suspense fallback={null}>
-          <LeaderTimelineBar
-            lines={allLines}
-            expanded={leaderTimelineMode === "full"}
-            collapse={collapseLeaderTimeline}
-            expand={expandLeaderTimeline}
-            onDismiss={embedded ? undefined : dismissLeaderBar}
-          />
-        </Suspense>
-      )}
+      <ConversationFrame
+        chromePlacements={chromePlacements} session={session} assistantInfo={assistantInfo}
+        embedded={embedded} isMain={isMain} notFound={notFound}
+        topics={isAssistant && !embedded && !notFound && {
+          mid, sid, layout: topicsLayout, manager: session?.manager ?? assistantManager,
+          persistentFallback: isMain || directionName !== undefined, onJumpToItem: jumpToTopicItem, onOpenTodo: openTask,
+        }}
+        leaderView={leaderView} lines={allLines} displayItems={displayItems}
+      >
+        {workspaceCheckpointFork && !embedded && !notFound && session && (
+          <Suspense fallback={null}>
+            <CheckpointForkBar key={`${mid}/${sid}`} mid={mid} sid={sid} />
+          </Suspense>
+        )}
+        {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
+        {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
+        {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
+      </ConversationFrame>
       {!embedded && banner}
       {showAutoClassifierBanner && session && autoClassifierFailure && (
         <Suspense fallback={null}>
@@ -5016,6 +5007,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             }}
             lower={Boolean(picked && !search.open)}
           />
+        )}
+        {live.cacheRefreshing && !viewingHistory && !embedded && (
+          <div role="status" data-testid="chat-cache-updating"
+            className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-1 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
+            {t("chat-chatview.updating")}
+          </div>
         )}
       </div>
 
@@ -5546,7 +5543,7 @@ export const Header = memo(function Header({
   /** Disables top-bar ⋯ takeover items while a takeover request or confirmation dialog is active. */
   takeoverBusy?: boolean;
   /** Existing direction view controls, available only after the leader-timeline placement is explicitly enabled. */
-  leaderView?: { expanded: boolean; barHidden: boolean; collapse: () => void; expand: () => void; dismiss: () => void; restore: () => void };
+  leaderView?: LeaderView;
 }) {
   const preferTab = useHerdrTabName();
   const rpgIcons = useRpgRoleIcons();

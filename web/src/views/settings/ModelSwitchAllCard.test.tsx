@@ -674,4 +674,111 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
       "Claude Code · claude-old → Follows defaults · Codex · Source's default model",
     );
   });
+
+  it("keeps background processing off by default, omits include_background when false, shows the kept-by-default preview section, and sends include_background: true when opted in", async () => {
+    const calls: { url: string; body?: unknown }[] = [];
+    const base = structuredClone(switchAll.ModelSwitchAllResult[0]) as {
+      skipped: { kind: string; id: string; name: string; code: string; reason: string }[];
+    };
+    await render(catalog(true), calls, {
+      switchAll: (sent) => {
+        const req = sent as { dry_run: boolean; include_background?: boolean };
+        const skipped = req.include_background ? base.skipped.filter((s) => s.code !== "background_kept") : base.skipped;
+        return json({ ...base, skipped, dry_run: req.dry_run, applied: !req.dry_run, undo_receipt: req.dry_run ? undefined : "receipt-bg" });
+      },
+    });
+    await click("switch-all-open");
+    const box = q<HTMLInputElement>("switch-all-includeBackground")!;
+    expect(box.checked).toBe(false);
+    expect(box.closest("label")?.textContent).toContain("rate limits or risk controls");
+
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-preview");
+    const defaultBody = calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>;
+    expect(defaultBody).toMatchObject({ dry_run: true });
+    expect(Object.prototype.hasOwnProperty.call(defaultBody, "include_background")).toBe(false);
+    expect(q("switch-all-background-skipped")?.textContent).toContain("Background processing kept unchanged (1)");
+    expect(q("switch-all-background-skip-kb")?.textContent).toContain("Kept by default");
+    expect(q("switch-all-background-skip-kb")?.textContent).toContain("rate limits or risk controls");
+
+    // Balanced mode with includeBackground off also omits include_background.
+    await click("switch-all-mode-balanced");
+    await click("switch-all-balanced-source-launcher.claude");
+    await click("switch-all-balanced-source-launcher.channel");
+    await click("switch-all-preview");
+    const defaultBalancedBody = calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>;
+    expect(defaultBalancedBody).toMatchObject({ dry_run: true });
+    expect(Object.prototype.hasOwnProperty.call(defaultBalancedBody, "include_background")).toBe(false);
+
+    // Turning on includeBackground clears the preview and sends include_background: true in both modes.
+    await click("switch-all-mode-single");
+    await click("switch-all-includeBackground");
+    expect(box.checked).toBe(true);
+    expect(q("switch-all-preview-list")).toBeNull();
+    await click("switch-all-preview");
+    expect(calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body).toMatchObject({
+      include_background: true,
+      dry_run: true,
+    });
+    expect(q("switch-all-background-skipped")).toBeNull();
+
+    await click("switch-all-mode-balanced");
+    await click("switch-all-preview");
+    expect(calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body).toMatchObject({
+      include_background: true,
+      dry_run: true,
+    });
+  });
+
+  it("hides the background toggle and omits include_background when an older Manager does not advertise background_opt_in", async () => {
+    const calls: { url: string; body?: unknown }[] = [];
+    const older = structuredClone(switchAll.ModelSwitchSources[0]) as { background_opt_in?: boolean; balanced?: boolean; sources: unknown[] };
+    delete older.background_opt_in;
+    await render(catalog(true), calls, {
+      other: (url) => (url.includes("/switch-sources") ? json(older) : undefined),
+    });
+    await click("switch-all-open");
+    expect(q("switch-all-includeBackground")).toBeNull();
+
+    // Single-source request JSON must not contain include_background.
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-preview");
+    const singleBody = calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(singleBody, "include_background")).toBe(false);
+
+    // Balanced-pool request JSON must not contain include_background either.
+    await click("switch-all-mode-balanced");
+    await click("switch-all-balanced-source-launcher.claude");
+    await click("switch-all-balanced-source-launcher.channel");
+    await click("switch-all-preview");
+    const balancedBody = calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(balancedBody, "include_background")).toBe(false);
+  });
+
+  it("resets background_opt_in capability and option state cleanly when reopening or switching managers", async () => {
+    const calls: { url: string; body?: unknown; headers?: Headers }[] = [];
+    const newer = structuredClone(switchAll.ModelSwitchSources[0]) as { background_opt_in?: boolean; sources: unknown[] };
+    const older = structuredClone(switchAll.ModelSwitchSources[0]) as { background_opt_in?: boolean; sources: unknown[] };
+    delete older.background_opt_in;
+    let serveOlder = false;
+    await render(catalog(true), calls, {
+      other: (url) => (url.includes("/switch-sources") ? json(serveOlder ? older : newer) : undefined),
+    });
+    await click("switch-all-open");
+    await click("switch-all-includeBackground");
+    expect(q<HTMLInputElement>("switch-all-includeBackground")?.checked).toBe(true);
+
+    // Closing and reopening against an older Manager resets includeBackground and hides the toggle.
+    serveOlder = true;
+    const closeBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Close");
+    await act(async () => closeBtn!.click());
+    await flush();
+    await click("switch-all-open");
+    expect(q("switch-all-includeBackground")).toBeNull();
+
+    await pick("switch-all-source", "launcher.claude");
+    await click("switch-all-preview");
+    const body = calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(body, "include_background")).toBe(false);
+  });
 });
