@@ -8269,7 +8269,8 @@ same layer (`meetings.Booking`).
   generation, kept by the provider, is what revokes, never a write here or a clock. Their waits are stopped, a provider
   that is off now is still asked to stop them, and turning joining on again revives none. A meeting the assistant is
   in goes on. A revocation not written yet stays pending: nothing of that provider is booked, handed over, joined now
-  or told until it is, and what it revokes (the hold, the notices) only it drops. A sweep tries it again after 30
+  or told until it is, and what it revokes (the hold, the notices) only it drops: a join now that finds such a hold
+  holding the assistant answers `busy` and writes nothing. A sweep tries it again after 30
   seconds and writes nothing else of that provider meanwhile, so a store that cannot be written is not written to over
   and over. Of two revocations of one provider at once, only the last one begun ends its pending. A provider
   left out of the build keeps its bookings untouched until it returns.
@@ -8478,10 +8479,23 @@ dropping the kept waits fails, the request that asked for it is cut off, a resta
 set back. Dropping waits takes only what the joining at that moment revokes: a wait asked for after joining was
 turned on again, or the owner paired again, is never ended or dropped, however late a switch-off's clean-up runs. A
 restart that cannot read the bot's settings yet neither drops nor revives the waits: it restores them once it can,
-none of them if Join online meetings was turned off meanwhile. The kept waits are read once, one read at a time: a
-pick made while they are read waits for that read, and one that fails is made again the next time they are needed.
+none of them if Join online meetings was turned off meanwhile. So does a restart that finds the bot paired, with Join
+online meetings on, but not connected yet (its app secret cannot be opened): whose the waits are cannot be told, so
+none is read, dropped or resumed until it connects. The meetings the bot was in before a restart are joined again
+only once the kept waits are read, as a meeting's password is kept with them. The kept waits are read once, one read
+at a time: a pick made while they are read waits for that read, and one that fails is made again the next time they
+are needed.
 Nothing is written over them until a read succeeded. While Feishu is still asked to let the bot in, its join counts
 as waiting, so the meetings layer never takes the bot for free meanwhile.
+
+A meeting the bot records is for one owner: the one paired when the bot joined it. The recording's capture keeps them
+(`capture.owner`, never changed after) once the meeting is theirs for good: an invite's at once, a pick's once Feishu
+let the bot in for it. A meeting the bot joins again after a restart, or a recording a later join goes on with, stays
+that owner's. Everything the bot tells about the meeting (its card, the minutes card, an answer to a caption, the card
+asking to authorize its audio) and every use of the owner's authorization for it (its live audio, a document shared in
+it) goes to that owner only while they are the one paired, Join online meetings is on and the pick that joined it
+still holds, asked right before each. A recording whose owner is not known (kept by a version before this one, or a
+pick revoked before the bot was let in) is told to nobody.
 
 A wait that ends `failed` in the background is also told to the owner in the bot's chat.
 

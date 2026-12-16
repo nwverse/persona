@@ -611,13 +611,8 @@ func TestCancelDoesNotWaitForASweep(t *testing.T) {
 		_, err := r.svc.Cancel(context.Background(), b.ID, meetingwire.MeetingBookingRepeatOnce)
 		done <- err
 	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("a cancel waited for a slow sweep")
+	if err := <-done; err != nil { // the sweep is still stuck: a cancel that waited for it never answers
+		t.Fatal(err)
 	}
 	r.p.set(func(p *fakeProvider) { p.blockCal = nil })
 	close(block)
