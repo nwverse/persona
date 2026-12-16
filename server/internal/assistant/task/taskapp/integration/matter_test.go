@@ -21,7 +21,8 @@ func matterReview(t *testing.T, svc *assistant.Service, args string, want string
 	return res.Content[0].Text
 }
 
-func TestMatterLastStepAndSibling(t *testing.T) {
+func matterSiblings(t *testing.T) (*assistant.Service, *db.DB) {
+	t.Helper()
 	database, store := openTerminalTestDB(t)
 	ctx, now := t.Context(), time.Now().UTC()
 	mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "dev-box", "main": "owner", "tasks_kernel": true}))
@@ -34,6 +35,12 @@ func TestMatterLastStepAndSibling(t *testing.T) {
 		mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: id, Supervisor: "owner", State: "pending_review", UpdatedAt: now}))
 	}
 	svc := assistant.New(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
+	return svc, database
+}
+
+func TestMatterLastStepAndSibling(t *testing.T) {
+	svc, database := matterSiblings(t)
+	ctx := t.Context()
 	matterReview(t, svc, `{"todo_id":"first","verdict":"accepted","note":"Reviewed the first step","deferred_scope":"Verify the release","follow_up_todo_id":"second"}`, "")
 	result := matterReview(t, svc, `{"todo_id":"second","verdict":"accepted","note":"Reviewed the second step"}`, "continuation_required")
 	if !json.Valid([]byte(result)) || strings.Contains(result, "covered_by_todo_id") {
@@ -44,6 +51,35 @@ func TestMatterLastStepAndSibling(t *testing.T) {
 		if err != nil || (row.DoneAt != nil) != (id == "first") {
 			t.Fatalf("after review %s: %+v %v", id, row, err)
 		}
+	}
+}
+
+func TestMatterConcurrentLastSteps(t *testing.T) {
+	svc, database := matterSiblings(t)
+	ctx := t.Context()
+	start := make(chan struct{})
+	replies := make(chan proto.ToolResult, 2)
+	for _, step := range []string{"first", "second"} {
+		go func() {
+			<-start
+			replies <- svc.Tool(ctx, assistant.ToolCall{Name: "task_review", MachineID: "dev-box", SessionID: "owner", Arguments: json.RawMessage(`{"todo_id":"` + step + `","verdict":"accepted","note":"Checked delivery"}`)})
+		}()
+	}
+	close(start)
+	refused := 0
+	for range 2 {
+		res := <-replies
+		if res.IsError {
+			if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "continuation_required") {
+				t.Fatalf("unexpected refusal: %+v", res)
+			}
+			refused++
+		}
+	}
+	var open int
+	err := database.QueryRow(ctx, "SELECT count(*) FROM todos WHERE part_of='root' AND done_at IS NULL").Scan(&open)
+	if err != nil || open != 1 || refused != 1 {
+		t.Fatalf("open=%d refused=%d err=%v", open, refused, err)
 	}
 }
 
@@ -87,6 +123,7 @@ func TestMatterReadonlyReport(t *testing.T) {
 		report := func(fields string) proto.ToolResult {
 			return callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Sample size zero. No discrepancies."`+fields+`}`))
 		}
+		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"No issues found"}`, "findings_required")
 		if r := report(""); !r.IsError || !strings.Contains(r.Content[0].Text, "findings_required") {
 			t.Fatalf("missing: %+v", r)
 		}

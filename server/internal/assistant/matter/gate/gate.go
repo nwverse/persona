@@ -16,9 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
-// Host reads the durable root while the caller holds the task writer.
+// Host reconciles the durable root while the caller holds the task writer.
 type Host interface {
 	MatterContract(context.Context, string) (string, bool, error)
+	BindMatterSteps(context.Context, string) error
 }
 
 // Linked preserves the existing child and prerequisite forms. Two unrelated
@@ -36,10 +37,10 @@ func Accept(ctx context.Context, h Host, root string, carried, leader bool) erro
 		if err != nil {
 			return err
 		}
-		if single {
-			// A persisted single-step root cannot own the child we just read.
-			// Fail closed on a concurrent split or an older writer's stale row.
-			state = contract.InvariantStateViolation()
+		if single || raw == "" {
+			if err := h.BindMatterSteps(ctx, root); err != nil {
+				return err
+			}
 		}
 		switch raw {
 		case "", "ok":
@@ -66,7 +67,7 @@ func Accept(ctx context.Context, h Host, root string, carried, leader bool) erro
 	return autonomy.Refuse("continuation_required", false,
 		"Retry verdict=accepted with deferred_scope and follow_up_todo_id naming an open linked step.",
 		"Use verdict=parked with reason, waiting_on, evidence and until for a bounded wait.",
-		"Use verdict=needs_user with why_owner, reason, recommend, options and cost_of_waiting for an owner decision.")
+		"Use verdict=needs_user with why_owner, reason, recommend, options, cost_of_waiting, prior_decision and new_context for an owner decision.")
 }
 
 // RequireReport distinguishes an omitted field (also JSON null) from [].

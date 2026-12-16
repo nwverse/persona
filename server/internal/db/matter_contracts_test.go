@@ -70,6 +70,13 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	check("ok", true)
 	create("step", "root")
 	check("ok", false)
+	if _, err := d.pool.Exec(ctx, "UPDATE matter_contracts SET self_contained=true WHERE todo_id='root'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BindMatterSteps(ctx, "root"); err != nil {
+		t.Fatal(err)
+	}
+	check("ok", false)
 	if err := d.RegisterMatterHandoff(ctx, "step", "lead", "receiver"); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +105,9 @@ func TestMatterContractLifecycleAndWriterEpoch(t *testing.T) {
 	fresh, err := other.TakeoverManagerWriterLease(ctx, "replacement", time.Minute)
 	if err != nil || fresh == nil || fresh.Epoch <= lease.Epoch {
 		t.Fatal(err)
+	}
+	if err := d.BindMatterSteps(ctx, "root"); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("stale contract repair: %v", err)
 	}
 	for _, scoped := range []bool{false, true} {
 		create := func(tx pgx.Tx) error {

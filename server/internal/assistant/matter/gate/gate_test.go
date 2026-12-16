@@ -21,6 +21,7 @@ type fixture struct {
 func (f fixture) MatterContract(context.Context, string) (string, bool, error) {
 	return f.state, false, f.err
 }
+func (f fixture) BindMatterSteps(context.Context, string) error { return f.err }
 func (f fixture) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
 	return f.decisions, f.err
 }
