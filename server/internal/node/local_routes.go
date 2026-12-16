@@ -94,7 +94,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if hookPID <= 0 {
 				return false
 			}
-			id, ok := n.assistantOf(hookPID, parentPID)
+			parent := hookParentPID()
+			if parent == nil {
+				return false
+			}
+			id, ok := n.assistantOf(hookPID, parent)
 			if !ok || id != session {
 				return false
 			}

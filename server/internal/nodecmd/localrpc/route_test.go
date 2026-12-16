@@ -2,8 +2,14 @@ package localrpc
 
 import (
 	"context"
+	"debug/pe"
 	"encoding/json"
+	"flag"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/hooks"
@@ -74,4 +80,31 @@ func TestHookIdentityRequiresKernelPeer(t *testing.T) {
 	if peer != 0 {
 		t.Fatal("unresolved namespace authorized a hook")
 	}
+}
+
+// Cross-compiling the node is expensive. Opt in with -run '^TestWindowsHookSocketBuild$'.
+// Verify that build constraints also keep the real child-process regression in the Windows suite.
+func TestWindowsHookSocketBuild(t *testing.T) {
+	if flag.Lookup("test.run").Value.String() != "^"+t.Name()+"$" {
+		t.Skip("select this cross-build explicitly")
+	}
+	binary := filepath.Join(t.TempDir(), "node.test.exe")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", binary, "./internal/node")
+	cmd.Dir = filepath.Join("..", "..", "..")
+	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Windows node test build: %v\n%s", err, output)
+	}
+	file, err := pe.Open(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for _, symbol := range file.Symbols {
+		if file.Machine == pe.IMAGE_FILE_MACHINE_AMD64 && strings.HasSuffix(symbol.Name, "/node.TestCompactDiscussionSocketOwnership") {
+			t.Log("Windows amd64 node test executable includes the hook socket ownership test")
+			return
+		}
+	}
+	t.Fatal("missing Windows amd64 hook socket ownership test")
 }
