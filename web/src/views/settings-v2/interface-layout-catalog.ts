@@ -405,6 +405,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "info",
         defaultVisibility: "pinned",
       },
+      {
+        id: "core/navigation.conversation-row-direction-badge",
+        titleKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge",
+        descKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge_desc",
+        icon: "target",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {
@@ -876,6 +883,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         descKey: "settings-ui-layout.item_header_rename_desc",
         icon: "pencil",
         defaultVisibility: "more",
+      },
+      {
+        id: "core/conversation.auto-rename",
+        titleKey: "settings-ui-layout.item_header_auto_rename",
+        descKey: "settings-ui-layout.item_header_auto_rename_desc",
+        icon: "sparkles",
+        defaultVisibility: "hidden",
       },
       {
         id: "core/conversation.export",

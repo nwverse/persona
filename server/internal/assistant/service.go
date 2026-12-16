@@ -16,8 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
@@ -25,7 +23,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
@@ -94,6 +94,7 @@ import (
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
+	"golang.org/x/sync/singleflight"
 )
 
 // Options are what a Service runs with.
@@ -164,8 +165,7 @@ type Service struct {
 	parkWatchSweep        sync.Mutex
 	agentWaitSweep        sync.Mutex
 	agentWaitWg           sync.WaitGroup
-	agentWaitWakeLocks    sync.Map   // todoID + NUL + review time: one delivery attempt per wait round
-	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
+	agentWaitWakeLocks    sync.Map // todoID + NUL + review time: one delivery attempt per wait round
 	criterionObservations criterionObservationBook
 
 	toolVisibility        toolVisibilityBook
@@ -247,7 +247,7 @@ type Service struct {
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
 	// clubAgents follows personal Agent sessions tracked as to-do external runs (club_agent_runs.go).
-	clubAgents clubAgentRuns
+	clubAgents clubagentread.Follower
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (internal/assistant/infoaccess).
@@ -425,7 +425,6 @@ type Service struct {
 	avail            availBook                     // availability_wire.go: the rounds the manager saw, and the component
 	quiet            quietBook                     // quiet.go
 	supervise        superviseBook                 // supervise_signals.go
-	progress         progressBook                  // supervise_progress.go
 	stuck            stuckBook                     // stuck_watch.go
 	preempt          preemptBook                   // owner_preempt.go
 	tbriefs          taskBriefBook                 // task_brief.go
@@ -780,7 +779,8 @@ func New(o Options) *Service {
 	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
-	s.knowledge.LoadUI()                           // the knowledge history import's module (knowledge/knowledge_ui.go)
+	s.knowledge.LoadUI() // the knowledge history import's module (knowledge/knowledge_ui.go)
+	reg.Register(bgjob.WithExtensions(s, s.knowledge, &s.extEvents.jobs))
 	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's entries, through its own Kernel
 	s.searchIndex().Routes()
 	s.durableHistory().Routes()

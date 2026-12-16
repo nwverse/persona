@@ -41,7 +41,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.tasks=pinned core/conversation.locate-in-sidebar=pinned core/conversation.session-overview=pinned
 			core/conversation.files=pinned core/conversation.new-chat=pinned core/conversation.share=more core/conversation.find=more
 			core/conversation.knowledge=more core/conversation.ask-on-side=more core/conversation.rename=more
-			core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
+			core/conversation.auto-rename=hidden core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
 			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
@@ -85,7 +85,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-direction-todos=pinned core/navigation.conversation-direction-details=pinned
 			core/navigation.conversation-row-todo-tag=pinned core/navigation.conversation-row-machine=pinned
 			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
-			core/navigation.conversation-row-secondary-hints=pinned`},
+			core/navigation.conversation-row-secondary-hints=pinned
+			core/navigation.conversation-row-direction-badge=hidden`},
 		{"core/navigation.sidebar-hover-card", `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=pinned
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned

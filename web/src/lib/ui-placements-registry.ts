@@ -219,6 +219,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         managed("core/conversation.knowledge", "settings-v2.cat_knowledge", { category: "knowledge" }, "source_manager"),
         "core/conversation.ask-on-side",
         "core/conversation.rename",
+        "core/conversation.auto-rename",
         "core/conversation.export",
         "core/conversation.archive",
         "core/conversation.terminal",
@@ -470,6 +471,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-origin",
         "core/navigation.conversation-row-timestamp",
         "core/navigation.conversation-row-secondary-hints",
+        "core/navigation.conversation-row-direction-badge",
       ],
       migratedHosts: [
         "web/src/views/Sidebar.tsx",
