@@ -197,7 +197,8 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		return bindSpace(t.Workspace)
 	}
 	cat := workdirCatalog(m, s.tracks(ctx))
-	owner, verdict := cat.JudgeWorkdirForCaller(identity.NodePath(cwd), caller)
+	decision := cat.JudgeWorkdirForCaller(identity.NodePath(cwd), caller)
+	owner, verdict := decision.OwnerSlug, decision.Verdict
 	if caller != "" && spaceDir == "" && (t.Cwd == "" || owner == caller) {
 		return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
 	}

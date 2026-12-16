@@ -62,7 +62,7 @@ func assistantWorkspace(m Device, cwd string) bool {
 // spaceSlugAt identifies the Space owning cwd, including a registered custom directory under this machine's data dir.
 func (s *Service) spaceSlugAt(ctx context.Context, m Device, cwd string) string {
 	cat := workdirCatalog(m, s.tracks(ctx))
-	return cat.OwnerSpaceSlug(identity.NodePath(cwd))
+	return cat.OwnerSpaceSlug(identity.NodePath(cwd)).Slug
 }
 
 // checkPlanDirectory checks the submitted directory before saving a plan. An

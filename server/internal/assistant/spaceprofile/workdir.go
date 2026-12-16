@@ -93,43 +93,57 @@ func (x WorkdirVerdict) known(where string) {
 //     (defaulting to "work", i.e. "<space dir>/work" or "<space dir>/work/...").
 //   - Any directory outside assistant and space directories is permitted.
 func JudgeAgentWorkdir(cwd DirPath, layout HostLayout) WorkdirVerdict {
-	_, verdict := classifyWorkdir(cwd, layout)
-	return verdict
+	return classifyWorkdir(cwd, layout).verdict
 }
 
-// JudgeAgentWorkdirForCaller compares logical space identities, independent of
-// which state directory alias the caller or destination used.
-func JudgeAgentWorkdirForCaller(cwd DirPath, caller Slug, layout HostLayout) (Slug, WorkdirVerdict) {
-	owner, verdict := classifyWorkdir(cwd, layout)
-	if !owner.IsMain() && !owner.IsSame(caller) {
-		return owner, WorkdirVerdictRejectCrossSpace()
+// WorkdirDecision pairs directory ownership with the admission verdict.
+type WorkdirDecision struct {
+	owner   Slug
+	verdict WorkdirVerdict
+}
+
+// WorkdirDecisionVisitor consumes both facts from the same classification.
+type WorkdirDecisionVisitor interface {
+	VisitWorkdir(Slug, WorkdirVerdict)
+}
+
+func (d WorkdirDecision) Accept(v WorkdirDecisionVisitor) {
+	d.verdict.known("spaceprofile.WorkdirDecision.Accept")
+	v.VisitWorkdir(d.owner, d.verdict)
+}
+
+// JudgeAgentWorkdirForCaller compares logical space identities across state directory aliases.
+func JudgeAgentWorkdirForCaller(cwd DirPath, caller Slug, layout HostLayout) WorkdirDecision {
+	d := classifyWorkdir(cwd, layout)
+	if !d.owner.IsMain() && !d.owner.IsSame(caller) {
+		d.verdict = WorkdirVerdictRejectCrossSpace()
 	}
-	return owner, verdict
+	return d
 }
 
-func classifyWorkdir(cwd DirPath, layout HostLayout) (Slug, WorkdirVerdict) {
+func classifyWorkdir(cwd DirPath, layout HostLayout) WorkdirDecision {
 	cwd.known("spaceprofile.JudgeAgentWorkdir")
 	clean := cwd.dirPath
 	data := opt.Fold(layout.dataDir, func(p DirPath) string { return p.dirPath }, func() string { return "" })
 	if isAssistantRootDir(clean, data, layout.stateDirs) {
-		return SlugMain(), WorkdirVerdictRejectAssistant()
+		return WorkdirDecision{SlugMain(), WorkdirVerdictRejectAssistant()}
 	}
 	for _, prof := range layout.profiles {
 		rel := prof.dir.relDir
 		if data != "" {
 			dir := pathJoin(data, rel)
 			if isSameOrDescendant(clean, dir) {
-				return prof.slug, judgeInsideSpace(clean, dir, prof.workdirRoot)
+				return WorkdirDecision{prof.slug, judgeInsideSpace(clean, dir, prof.workdirRoot)}
 			}
 		}
 		if dir, ok := matchUnderStateDir(clean, layout.stateDirs, rel); ok {
-			return prof.slug, judgeInsideSpace(clean, dir, prof.workdirRoot)
+			return WorkdirDecision{prof.slug, judgeInsideSpace(clean, dir, prof.workdirRoot)}
 		}
 	}
 	if dir, slug, ok := findDefaultSpaceDir(clean, data, layout.stateDirs); ok {
-		return Slug{slug: slug}, judgeInsideSpace(clean, dir, workdirRootForSlug(layout.profiles, slug))
+		return WorkdirDecision{Slug{slug: slug}, judgeInsideSpace(clean, dir, workdirRootForSlug(layout.profiles, slug))}
 	}
-	return SlugMain(), WorkdirVerdictAllow()
+	return WorkdirDecision{SlugMain(), WorkdirVerdictAllow()}
 }
 
 func judgeInsideSpace(clean, spaceDir string, root WorkdirRoot) WorkdirVerdict {

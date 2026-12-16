@@ -139,9 +139,7 @@ func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcom
 		if rel == "" {
 			return out.Err(reject("dispatchworkspace.subpath.control", "cwd"))
 		}
-		if _, f := outcome.Unpack(ParseSubpath(rel)); f != nil {
-			return out.Err(f)
-		}
+		return outcome.Map(ParseSubpath(rel), func(Subpath) Resolution { return Resolution{mode: ModeProject()} })
 	}
 	return out.Ok(Resolution{mode: ModeProject()})
 }
