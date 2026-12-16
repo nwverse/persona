@@ -31,9 +31,9 @@ and controlled GOFLAGS):
      without named tests) always refuse immediately with a clear diagnostic; named Go test failures (including full
      subtest names) are checked against a lazy detached base worktree (2/2 consecutive failures required to confirm
      and cache with normalized failure signatures, and cache hits still confirm once on base), merged-only failures
-     (including new failing subtests inside a base-red top-level test) are rerun once on merged to filter single-run
-     flakes, and every failed package is unconditionally rerun on merged with `-skip '^(base_and_flaky_tests)$'`
-     requiring exit 0.
+     (including new failing subtests inside a base-red top-level test) are rechecked in the full-package context
+     (skipping only confirmed base-owned tests) so order-dependent regressions are never misclassified as flakes, and
+     every failed package requires a clean full-package `-skip '^(base_owned)$'` run exiting 0.
 - Touched web files (`web/`, non-Markdown): verifies local `file:` tarball integrity against `package-lock.json`,
   restores `web/node_modules` from a read-only, manifest-verified cache keyed by `package-lock.json`,
   dependency-relevant `package.json` fields and install-lifecycle scripts, `web/.npmrc`, and `file:` tarball content
@@ -1784,14 +1784,46 @@ def _compare_light_failures_on_base(
         pattern = "^(" + "|".join(re.escape(t) for t in tests_list) + ")$"
         return _run_focused_pattern(cwd, pkg, pattern, label)
 
-    def _run_focused_subtest(cwd, pkg, full_name, label):
-        pattern = "/".join("^" + re.escape(part) + "$" for part in full_name.split("/"))
-        return _run_focused_pattern(cwd, pkg, pattern, label)
+    def _run_full_package(cwd, pkg, skip_tests, label):
+        budget = _budget()
+        if budget <= 0:
+            raise VerifyError(
+                f"merge verify: {label} timed out (base comparison budget exhausted); merge refused "
+                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+            )
+        go_timeout_s = max(1, int(budget) - 5) if budget > 10 else max(1, int(budget))
+        cmd = ["go", "test", "-count=1", f"-timeout={go_timeout_s}s"]
+        if skip_tests:
+            skip_pattern = "^(" + "|".join(re.escape(t) for t in sorted(skip_tests)) + ")$"
+            cmd.extend(["-skip", skip_pattern])
+        cmd.append(pkg)
+        try:
+            code, run_out, _ = run_bounded(
+                cmd,
+                cwd=cwd,
+                timeout=budget,
+                env=go_env,
+                label=label,
+            )
+        except TimeoutError:
+            raise VerifyError(
+                f"merge verify: {label} timed out after {budget:.0f}s; merge refused "
+                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+            ) from None
+        if code != 0 and gfc.is_timeout_panic(run_out):
+            raise VerifyError(
+                f"merge verify: {label} hit internal -timeout panic; merge refused "
+                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+            )
+        return code, run_out
 
     def _extra_merged_subtests(pkg_key, top_name, base_full_names):
         merged_names = merged_full.get(pkg_key, {}).get(top_name, ())
         merged_subs = {name for name in merged_names if "/" in name}
         return sorted(merged_subs - set(base_full_names))
+
+    full_rerun_satisfied = set()
+    rerun_unattributed_all = set()
 
     for rel_pkg, tests in sorted(grouped.items()):
         cache_key = f"{mod_dir}:{rel_pkg}"
@@ -1857,14 +1889,16 @@ def _compare_light_failures_on_base(
                             if base_failed_2:
                                 base_sigs_1 = gfc.extract_test_failure_signatures(base_out_1)
                                 base_sigs_2 = gfc.extract_test_failure_signatures(base_out_2)
-                                base_full_both = (
+                                # P3-a (F2): use the union of failing subtests across both base runs so a flaky
+                                # pre-existing subtest on base is not misattributed as a new PR subtest.
+                                base_full_any = (
                                     set(gfc.failed_full_test_names(base_out_1))
-                                    & set(gfc.failed_full_test_names(base_out_2))
+                                    | set(gfc.failed_full_test_names(base_out_2))
                                 )
                                 reproduced.update(base_failed_2)
                                 for t in sorted(base_failed_2):
-                                    # P2-2 (M1): any subtest failing on merged but not 2/2 on base must be checked.
-                                    unconfirmed_subtests.update(_extra_merged_subtests(rel_pkg, t, base_full_both))
+                                    # P2-2 (M1): any subtest failing on merged but absent from base runs must be checked.
+                                    unconfirmed_subtests.update(_extra_merged_subtests(rel_pkg, t, base_full_any))
                                     cached_pkg[t] = base_sigs_2.get(t, base_sigs_1.get(t, ""))
                                 cached[cache_key] = dict(cached_pkg)
                                 cache_dirty = True
@@ -1873,39 +1907,52 @@ def _compare_light_failures_on_base(
         confirmed_new = []
         confirmed_flaky = []
         if unconfirmed:
-            # S-1: rerun merged-only failures once on merged; only 2/2 failures on merged count as new failures.
-            code_m, rerun_m_out = _run_focused(
-                mod_root, rel_pkg, unconfirmed,
-                f"merged flake-check go test in {mod_dir} ({rel_pkg})",
+            # MF-1 / P2-1 (O1, O1b, N3b): recheck unconfirmed tests in the SAME full-package context as the first
+            # failure (skipping only confirmed base-owned tests). Order-dependent tests that fail every full package
+            # run fail again here; if the full run exits 0, unconfirmed tests count as flaky AND this run already
+            # satisfies the unconditional full-package rerun (so N3b passes in 3 runs without skipping flaky_passed).
+            code_m, rerun_m_out = _run_full_package(
+                mod_root, rel_pkg, reproduced,
+                f"merged full-package flake-check go test in {mod_dir} ({rel_pkg})",
             )
             if code_m == 0:
                 confirmed_flaky.extend(unconfirmed)
+                full_rerun_satisfied.add(rel_pkg)
             elif gfc.is_hard_compile_or_setup_failure(rerun_m_out):
                 confirmed_new.extend(unconfirmed)
             else:
-                failed_twice = set(gfc.failed_test_names(rerun_m_out)) & set(unconfirmed)
-                if not failed_twice:
-                    confirmed_new.extend(unconfirmed)
-                else:
-                    confirmed_new.extend(sorted(failed_twice))
+                rerun_failed_top = set(gfc.failed_test_names(rerun_m_out))
+                failed_twice = rerun_failed_top & set(unconfirmed)
+                other_failed = rerun_failed_top - set(unconfirmed) - reproduced
+                rerun_pkgs = gfc.failed_go_packages(rerun_m_out, mod_dir=mod_dir, import_to_rel=import_to_rel)
+                rerun_grp = gfc.failed_go_tests(tree, rerun_m_out, mod_dir=mod_dir, import_to_rel=import_to_rel)
+                rerun_unattributed_all.update(set(rerun_pkgs) - set(rerun_grp))
+                if failed_twice or other_failed:
+                    confirmed_new.extend(sorted(failed_twice | other_failed))
                     confirmed_flaky.extend(sorted(set(unconfirmed) - failed_twice))
+                else:
+                    confirmed_new.extend(unconfirmed)
 
         if unconfirmed_subtests:
-            # P2-2 (M1): check leaf subtests that failed on merged inside a base-red top-level test.
+            # MF-1 / P2-2 (M1): recheck new failing subtests in full-package context (skipping only other base-owned
+            # top-level tests so both earlier package tests and earlier sibling subtests execute in the same order).
             sorted_subs = sorted(unconfirmed_subtests)
             leaf_subs = [s for s in sorted_subs if not any(o.startswith(s + "/") for o in sorted_subs)]
-            for sub in leaf_subs[:MAX_BASE_COMPARE_TESTS]:
-                code_s, rerun_s_out = _run_focused_subtest(
-                    mod_root, rel_pkg, sub,
-                    f"merged subtest flake-check go test in {mod_dir} ({rel_pkg} {sub})",
-                )
-                if code_s != 0 and (
-                    gfc.is_hard_compile_or_setup_failure(rerun_s_out)
-                    or sub in gfc.failed_full_test_names(rerun_s_out)
-                ):
-                    confirmed_new.append(sub)
-                else:
-                    confirmed_flaky.append(sub)
+            subtest_parents = {s.split("/")[0] for s in leaf_subs}
+            skip_other_base = sorted(reproduced - subtest_parents)
+            code_s, rerun_s_out = _run_full_package(
+                mod_root, rel_pkg, skip_other_base,
+                f"merged full-package subtest flake-check go test in {mod_dir} ({rel_pkg})",
+            )
+            if code_s != 0 and gfc.is_hard_compile_or_setup_failure(rerun_s_out):
+                confirmed_new.extend(leaf_subs[:MAX_BASE_COMPARE_TESTS])
+            else:
+                rerun_s_full = set(gfc.failed_full_test_names(rerun_s_out)) if code_s != 0 else set()
+                for sub in leaf_subs[:MAX_BASE_COMPARE_TESTS]:
+                    if sub in rerun_s_full:
+                        confirmed_new.append(sub)
+                    else:
+                        confirmed_flaky.append(sub)
 
         if reproduced:
             base_owned[rel_pkg] = sorted(reproduced)
@@ -1918,47 +1965,20 @@ def _compare_light_failures_on_base(
         gfc.save_base_failures_cache(cache_dir, base_sha, cached)
 
     if new_failures:
-        return False, base_owned, new_failures, flaky_passed, []
+        return False, base_owned, new_failures, flaky_passed, sorted(rerun_unattributed_all)
 
-    # MF-1 / P2-1 (N3b): Unconditionally rerun every failed package on merged skipping confirmed base-owned tests
-    # and tests that just passed their merged flake rerun, requiring exit 0. Catches log.Fatal/os.Exit, TestMain
-    # non-zero, goroutine panics, and masked failures without re-exposing flaky_passed tests.
+    # MF-1: Unconditionally verify every failed package on merged with a full-package run skipping ONLY confirmed
+    # base-owned tests (never flaky_passed), requiring exit 0. Packages that already exited 0 during the full-package
+    # flake check above (with `-skip base_owned`) are already verified.
     for rel_pkg in sorted(grouped.keys()):
-        budget = _budget()
-        if budget <= 0:
-            raise VerifyError(
-                f"merge verify: go test -skip base failures in {mod_dir} ({rel_pkg}) timed out "
-                f"(base comparison budget exhausted); merge refused (adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
-            )
-        go_timeout_s = max(1, int(budget) - 5) if budget > 10 else max(1, int(budget))
-        skip_tests = sorted(
-            set(base_owned.get(rel_pkg, []))
-            | {t.split("/")[0] for t in flaky_passed.get(rel_pkg, [])}
+        if rel_pkg in full_rerun_satisfied:
+            continue
+        base_tests = base_owned.get(rel_pkg, [])
+        code, rerun_out = _run_full_package(
+            mod_root, rel_pkg, base_tests,
+            f"go test -skip base failures in {mod_dir} ({rel_pkg})",
         )
-        cmd = ["go", "test", "-count=1", f"-timeout={go_timeout_s}s"]
-        if skip_tests:
-            skip_pattern = "^(" + "|".join(re.escape(t) for t in skip_tests) + ")$"
-            cmd.extend(["-skip", skip_pattern])
-        cmd.append(rel_pkg)
-        try:
-            code, rerun_out, _ = run_bounded(
-                cmd,
-                cwd=mod_root,
-                timeout=budget,
-                env=go_env,
-                label=f"go test -skip base failures in {mod_dir} ({rel_pkg})",
-            )
-        except TimeoutError:
-            raise VerifyError(
-                f"merge verify: go test -skip base failures in {mod_dir} ({rel_pkg}) timed out; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
-            ) from None
         if code != 0:
-            if gfc.is_timeout_panic(rerun_out):
-                raise VerifyError(
-                    f"merge verify: go test -skip base failures in {mod_dir} ({rel_pkg}) hit internal -timeout panic; "
-                    f"merge refused (adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
-                )
             log_path = save_failure_log(root, head_sha, f"go-test-skip-{mod_dir}", rerun_out)
             rerun_failed_pkgs = gfc.failed_go_packages(rerun_out, mod_dir=mod_dir, import_to_rel=import_to_rel)
             rerun_grouped = gfc.failed_go_tests(tree, rerun_out, mod_dir=mod_dir, import_to_rel=import_to_rel)
@@ -2150,7 +2170,8 @@ def verify_go(
                                               label=f"GOOS={target_goos} go vet in {mod_dir}")
             except TimeoutError:
                 raise VerifyError(
-                    f"merge verify: GOOS={target_goos} go vet in {mod_dir} timed out after {budget:.0f}s; merge refused"
+                    f"merge verify: GOOS={target_goos} go vet in {mod_dir} timed out after {budget:.0f}s; "
+                    f"merge refused (adjust {BUILD_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
                 ) from None
             if code != 0:
                 log_path = save_failure_log(root, head_sha, f"go-vet-{target_goos}-{mod_dir}", output)
@@ -2192,7 +2213,8 @@ def verify_go(
                     )
                 except TimeoutError:
                     raise VerifyError(
-                        f"merge verify: GOOS=windows go vet in {mod_dir} timed out after {budget:.0f}s; merge refused"
+                        f"merge verify: GOOS=windows go vet in {mod_dir} timed out after {budget:.0f}s; "
+                        f"merge refused (adjust {BUILD_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
                     ) from None
                 if code != 0:
                     log_path = save_failure_log(root, head_sha, f"go-vet-windows-{mod_dir}", output)

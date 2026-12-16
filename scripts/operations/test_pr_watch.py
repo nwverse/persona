@@ -4587,7 +4587,8 @@ class PrepareWorktreeTests(unittest.TestCase):
             self.assertEqual(current["merge_infra_attempts"], 5)
             self.assertEqual(len(comments), 2)
 
-            # After > 1 hour passes, old timestamps expire and bases[5] starts a fresh window (count=1, non-blocking).
+            # After > 1 hour passes, old timestamps expire and bases[5] starts a fresh window (count=1, non-blocking),
+            # resetting the per-window pause notice budget (nit-a).
             clock[0] += pr_watch.MERGE_VERIFY_INFRA_WINDOW_SECONDS + 10.0
             self.watcher.finish_merge(config, pr(number=12, head=head, baseRefOid=bases[5]), current)
             current = self.watcher.state.get(repo, 12)
@@ -4595,6 +4596,51 @@ class PrepareWorktreeTests(unittest.TestCase):
             self.assertFalse(current["merge_verify_blocked"])
             self.assertEqual(current["merge_infra_attempts"], 1)
             self.assertEqual(len(comments), 2)
+
+            # Reaching 3 attempts again in the new window pauses and posts a fresh notice (nit-a).
+            for _ in range(2):
+                clock[0] += 120.0
+                self.watcher.finish_merge(config, pr(number=12, head=head, baseRefOid=bases[5]), current)
+                current = self.watcher.state.get(repo, 12)
+            self.assertTrue(current["blocking"])
+            self.assertEqual(current["merge_infra_attempts"], 3)
+            self.assertEqual(len(comments), 3)
+
+    def test_merge_verify_wrapper_timeout_counted_as_infra_p3_c(self):
+        """P3-c: an outer merge-pr.sh wrapper timeout (`command timed out`) is classified as MergeVerifyInfraError
+        so it enters the per-head 1-hour sliding window, escalates backoff across base moves, and pauses at 3."""
+        head = "4" * 40
+        bases = [f"{i:x}" * 40 for i in range(10, 14)]
+        repo = "nwverse/persona"
+        self.watcher.repositories[repo] = dict(self.watcher.repositories["example/one"], name=repo, merge=True)
+        config = self.watcher.repositories[repo]
+        comments = []
+        clock = [1_700_000_000.0]
+
+        def fake_run(argv, **kw):
+            if any("merge-pr.sh" in str(x) for x in argv):
+                self.assertEqual(kw.get("timeout"), 1380)
+                raise pr_watch.WatchError("command timed out after %ss: bash" % kw.get("timeout"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        current = self.watcher.state.put(repo, 13, head, evidence_key=f"{repo}#13@{bases[0]}..{head}",
+                                         base=bases[0], format=pr_watch.FORMAT_VERSION, merge_attempts=0)
+        delays = []
+        with patch.object(pr_watch, "require_local_gate", return_value=None), \
+             patch.object(pr_watch, "run", side_effect=fake_run), \
+             patch.object(self.watcher, "comment", side_effect=lambda r, n, b: comments.append(b)), \
+             patch.object(pr_watch.time, "time", side_effect=lambda: clock[0]):
+            for idx in range(3):
+                clock[0] += 180.0
+                self.watcher.finish_merge(config, pr(number=13, head=head, baseRefOid=bases[idx]), current)
+                current = self.watcher.state.get(repo, 13)
+                delays.append(round(current["retry_after"] - clock[0]) if current["retry_after"] else 0)
+        self.assertEqual(delays, [60, 120, 0])
+        self.assertTrue(current["blocking"])
+        self.assertTrue(current["merge_verify_blocked"])
+        self.assertEqual(current["merge_infra_attempts"], 3)
+        self.assertEqual(len(comments), 1)
+        self.assertIn("command timed out after 1380s", comments[0])
 
 
 if __name__ == "__main__":

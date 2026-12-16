@@ -1198,8 +1198,134 @@ class MergeVerifyRepoTests(unittest.TestCase):
         res = self.run_verify(base, head)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("FLAKY TEST(S) PASSED ON RERUN", res.stdout)
-        # Run 1 (merged fail) -> Run 2 (base pass) -> Run 3 (merged flake-check pass); Run 4 must be skipped!
-        self.assertEqual(counter.read_text(encoding="utf-8").strip(), "3")
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_mf1_order_dependent_new_failure_refused_o1_o1b_and_subtest(self):
+        """MF-1 (O1, O1b, and subtest): order-dependent new tests that fail every full package run but pass alone
+        with `-run` are rechecked in full-package context and refused (exit 1)."""
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "server/internal/o1/o1.go": "package o1\n\nfunc V() int { return 1 }\n",
+            "server/internal/o1/o1_test.go": "package o1\n\nimport \"testing\"\n\nfunc TestBaseO1(t *testing.T) {}\n",
+            "server/internal/o1b/o1b.go": "package o1b\n\nfunc V() int { return 1 }\n",
+            "server/internal/o1b/red_test.go": (
+                "package o1b\n\nimport \"testing\"\n\n"
+                "func TestRed(t *testing.T) { t.Fatal(\"base red\") }\n"
+            ),
+            "server/internal/o1sub/o1sub.go": "package o1sub\n\nfunc V() int { return 1 }\n",
+            "server/internal/o1sub/red_test.go": (
+                "package o1sub\n\nimport \"testing\"\n\n"
+                "func TestRed(t *testing.T) {\n"
+                "\tvar polluted bool\n"
+                "\tt.Run(\"A_pollute\", func(t *testing.T) { polluted = true })\n"
+                "\t_ = polluted\n"
+                "\tt.Fatal(\"base red\")\n"
+                "}\n"
+            ),
+        })
+        base = self.commit("MF-1 base for O1, O1b, and subtest order tests")
+
+        # O1: order-dependent new test fails every full package run, passes alone with `-run ^(TestZOrder)$`.
+        self.git("checkout", "-q", "-b", "pr-o1", base)
+        self.write_files({
+            "server/internal/o1/order_test.go": (
+                "package o1\n\nimport \"testing\"\n\n"
+                "var polluted bool\n\n"
+                "func TestAPollute(t *testing.T) { polluted = true }\n\n"
+                "func TestZOrder(t *testing.T) {\n"
+                "\tif polluted {\n"
+                "\t\tt.Fatal(\"PR test depends on clean package state\")\n"
+                "\t}\n"
+                "}\n"
+            ),
+        })
+        head_o1 = self.commit("O1 order-dependent new test")
+        res_o1 = self.run_verify(base, head_o1)
+        self.assertEqual(res_o1.returncode, 1, res_o1.stdout + res_o1.stderr)
+        self.assertIn("new failures (attributed to PR): ./internal/o1: TestZOrder", res_o1.stderr)
+        self.assert_cleaned_up()
+
+        # O1b: same order-dependent new test in a package that also has a base-red TestRed.
+        self.git("checkout", "-q", "-b", "pr-o1b", base)
+        self.write_files({
+            "server/internal/o1b/order_test.go": (
+                "package o1b\n\nimport \"testing\"\n\n"
+                "var polluted bool\n\n"
+                "func TestAPollute(t *testing.T) { polluted = true }\n\n"
+                "func TestZOrder(t *testing.T) {\n"
+                "\tif polluted {\n"
+                "\t\tt.Fatal(\"PR test depends on clean package state\")\n"
+                "\t}\n"
+                "}\n"
+            ),
+        })
+        head_o1b = self.commit("O1b order-dependent new test next to base-red TestRed")
+        res_o1b = self.run_verify(base, head_o1b)
+        self.assertEqual(res_o1b.returncode, 1, res_o1b.stdout + res_o1b.stderr)
+        self.assertIn("new failures (attributed to PR): ./internal/o1b: TestZOrder", res_o1b.stderr)
+        self.assertIn("TestRed", res_o1b.stderr)
+        self.assert_cleaned_up()
+
+        # Order-dependent new subtest inside base-red TestRed (fails in full run, passes alone with `-run ^TestRed$/^Z_order$`).
+        self.git("checkout", "-q", "-b", "pr-o1sub", base)
+        self.write_files({
+            "server/internal/o1sub/red_test.go": (
+                "package o1sub\n\nimport \"testing\"\n\n"
+                "func TestRed(t *testing.T) {\n"
+                "\tvar polluted bool\n"
+                "\tt.Run(\"A_pollute\", func(t *testing.T) { polluted = true })\n"
+                "\tt.Run(\"Z_order\", func(t *testing.T) {\n"
+                "\t\tif polluted {\n"
+                "\t\t\tt.Fatal(\"PR subtest depends on clean sibling state\")\n"
+                "\t\t}\n"
+                "\t})\n"
+                "\tt.Fatal(\"base red\")\n"
+                "}\n"
+            ),
+        })
+        head_o1sub = self.commit("O1 subtest order-dependent failure under base-red TestRed")
+        res_o1sub = self.run_verify(base, head_o1sub)
+        self.assertEqual(res_o1sub.returncode, 1, res_o1sub.stdout + res_o1sub.stderr)
+        self.assertIn("new failures (attributed to PR): ./internal/o1sub: TestRed/Z_order", res_o1sub.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_p3_a_flaky_preexisting_subtest_union_across_base_runs_f2(self):
+        """P3-a (F2): a pre-existing flaky subtest inside a base-red test observed in either base run (union,
+        not intersection) is not misattributed as a new PR subtest on a no-op PR."""
+        counter = self.root_tmp / "f2-counter.txt"
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "server/internal/f2/f2.go": "package f2\n\nfunc V() int { return 1 }\n",
+            "server/internal/f2/f2_test.go": (
+                "package f2\n\nimport (\n\t\"os\"\n\t\"strconv\"\n\t\"strings\"\n\t\"testing\"\n)\n\n"
+                "func bump(path string) int {\n"
+                "\tb, _ := os.ReadFile(path)\n"
+                "\tn, _ := strconv.Atoi(strings.TrimSpace(string(b)))\n"
+                "\tn++\n"
+                "\t_ = os.WriteFile(path, []byte(strconv.Itoa(n)), 0o600)\n"
+                "\treturn n\n"
+                "}\n\n"
+                "func TestRed(t *testing.T) {\n"
+                "\tt.Run(\"Det\", func(t *testing.T) { t.Fatal(\"base red\") })\n"
+                f"\tn := bump({json.dumps(str(counter))})\n"
+                "\tt.Run(\"Flaky\", func(t *testing.T) {\n"
+                "\t\tif n == 1 || n == 3 || n == 4 {\n"
+                "\t\t\tt.Fatal(\"flaky base subtest\")\n"
+                "\t\t}\n"
+                "\t})\n"
+                "}\n"
+            ),
+        })
+        base = self.commit("F2 base with flaky pre-existing subtest")
+        counter.write_text("0", encoding="utf-8")
+        self.git("checkout", "-q", "-b", "pr-f2", base)
+        self.write_files({"server/internal/f2/f2.go": "// noop\npackage f2\n\nfunc V() int { return 1 }\n"})
+        head = self.commit("F2 noop")
+        res = self.run_verify(base, head)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("BASE-EXISTING FAILURES", res.stdout)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")

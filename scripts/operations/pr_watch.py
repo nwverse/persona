@@ -612,15 +612,21 @@ class Watcher:
             atomic_json(self.state.path, self.state.data)
 
     def record_merge_infra_attempt(self, repo, number, head, now=None):
-        """Record a pre-merge exit-2 attempt for `head` and return attempts within the sliding time window (P3-3)."""
+        """Record a pre-merge exit-2/timeout attempt for `head` and return attempts within the sliding window (P3-3)."""
         ts = time.time() if now is None else float(now)
         cutoff = ts - MERGE_VERIFY_INFRA_WINDOW_SECONDS
         key = repo + "#" + str(number)
         with self.state.lock:
             item = self.state.data.setdefault("finding_publications", {}).setdefault(key, {})
             entry = item.setdefault(head, {})
-            stamps = [float(t) for t in (entry.get("merge_infra_attempt_timestamps") or [])
-                      if isinstance(t, (int, float)) and float(t) >= cutoff]
+            prev_stamps = [float(t) for t in (entry.get("merge_infra_attempt_timestamps") or [])
+                           if isinstance(t, (int, float))]
+            stamps = [t for t in prev_stamps if t >= cutoff]
+            if prev_stamps and not stamps:
+                # nit-a: when every prior timestamp expired out of the window, reset the per-window pause notice count.
+                entry.pop("merge_verify_infra_pause_count", None)
+                entry.pop("merge_verify_infra_notice_posted", None)
+                entry.pop("merge_verify_infra_notice_base", None)
             stamps.append(ts)
             entry["merge_infra_attempt_timestamps"] = stamps
             entry["updated_at"] = int(ts)
@@ -773,12 +779,17 @@ class Watcher:
             # merge-pr.sh owns the shared lock for this path. Acquiring it in
             # another process while self.merging() holds it would deadlock.
             wrapper = str(Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "merge-pr.sh")
-            # merge-pr.sh holds persona-pr-merge.lock while running static gates and merge_verify.py (up to 600s);
-            # 1260s covers lock wait behind one in-flight merge plus this PR's verification and squash merge, and
-            # stop_grace=60 gives merge_verify.py time to remove its temporary worktree before SIGKILL.
-            result = run([host_bash.bash(), wrapper, "--expect-head", pr["headRefOid"],
-                          "--expect-base", pr["baseRefOid"], str(number)], cwd=root, timeout=1260,
-                         stop_grace=60, wait_for_group=True)
+            # merge-pr.sh holds persona-pr-merge.lock while running static gates and merge_verify.py (up to ~640s);
+            # 1380s covers lock wait behind one full in-flight merge plus this PR's verification and squash merge,
+            # and stop_grace=60 gives merge_verify.py time to remove its temporary worktree before SIGKILL.
+            try:
+                result = run([host_bash.bash(), wrapper, "--expect-head", pr["headRefOid"],
+                              "--expect-base", pr["baseRefOid"], str(number)], cwd=root, timeout=1380,
+                             stop_grace=60, wait_for_group=True)
+            except WatchError as error:
+                if "command timed out" in str(error).lower():
+                    raise MergeVerifyInfraError("pre-merge verification infrastructure/timeout error: " + str(error)) from None
+                raise
             if result.returncode == MERGE_VERIFY_REFUSAL_EXIT:
                 raise MergeVerifyRefusalError("pre-merge verification refused: " + bounded(result.stderr or result.stdout, 2000))
             if result.returncode == MERGE_VERIFY_INFRA_EXIT:
