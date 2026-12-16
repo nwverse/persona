@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -19,13 +18,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agyfilelinks"
+	"github.com/nwverse/persona/server/internal/node/agyfulltext"
 	"github.com/nwverse/persona/server/internal/node/agyplan"
+	"github.com/nwverse/persona/server/internal/node/agypromptnotice"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
-const agyTranscriptPath = ".system_generated/logs/transcript.jsonl"
-const agyFullTranscriptPath = ".system_generated/logs/transcript_full.jsonl"
+const agyTranscriptPath = usagemeterlocal.AgyTranscriptPath
+const agyFullTranscriptPath = usagemeterlocal.AgyFullTranscriptPath
 const agyWakeReceipts = ".persona-observed-wakes"
 
 type agyStepUsage struct {
@@ -55,31 +58,32 @@ type agyStepTurnError struct {
 }
 
 type agyStep struct {
-	Index                    *int              `json:"step_index"`
-	Type                     string            `json:"type"`
-	Source                   string            `json:"source"`
-	Status                   string            `json:"status"`
-	CreatedAt                string            `json:"created_at"`
-	UpdatedAt                string            `json:"updated_at"`
-	Content                  string            `json:"content"`
-	ClientMsgID              string            `json:"client_msg_id"`
-	Thinking                 string            `json:"thinking"`
-	Error                    string            `json:"error"`
-	TurnError                *agyStepTurnError `json:"turn_error,omitempty"`
-	Model                    string            `json:"model"`
-	InputTokens              int64             `json:"input_tokens"`
-	OutputTokens             int64             `json:"output_tokens"`
-	CacheReadTokens          int64             `json:"cache_read_tokens"`
-	CacheReadInputTokens     int64             `json:"cache_read_input_tokens"`
-	CacheWriteTokens         int64             `json:"cache_write_tokens"`
-	CacheCreationInputTokens int64             `json:"cache_creation_input_tokens"`
-	CacheWrite1hTokens       int64             `json:"cache_write_1h_tokens"`
-	ContextWindow            int               `json:"context_window"`
-	ModelContextWindow       int               `json:"model_context_window"`
-	Usage                    *agyStepUsage     `json:"usage"`
-	TruncatedFields          []string          `json:"truncated_fields"`
-	Media                    json.RawMessage   `json:"media"`
-	ToolCalls                []*agyToolCall    `json:"tool_calls"`
+	Index                    *int                    `json:"step_index"`
+	Type                     string                  `json:"type"`
+	Source                   string                  `json:"source"`
+	Status                   string                  `json:"status"`
+	CreatedAt                string                  `json:"created_at"`
+	UpdatedAt                string                  `json:"updated_at"`
+	Content                  string                  `json:"content"`
+	ClientMsgID              string                  `json:"client_msg_id"`
+	Thinking                 string                  `json:"thinking"`
+	Error                    string                  `json:"error"`
+	TurnError                *agyStepTurnError       `json:"turn_error,omitempty"`
+	PromptNotice             *agypromptnotice.Notice `json:"prompt_notice,omitempty"`
+	Model                    string                  `json:"model"`
+	InputTokens              int64                   `json:"input_tokens"`
+	OutputTokens             int64                   `json:"output_tokens"`
+	CacheReadTokens          int64                   `json:"cache_read_tokens"`
+	CacheReadInputTokens     int64                   `json:"cache_read_input_tokens"`
+	CacheWriteTokens         int64                   `json:"cache_write_tokens"`
+	CacheCreationInputTokens int64                   `json:"cache_creation_input_tokens"`
+	CacheWrite1hTokens       int64                   `json:"cache_write_1h_tokens"`
+	ContextWindow            int                     `json:"context_window"`
+	ModelContextWindow       int                     `json:"model_context_window"`
+	Usage                    *agyStepUsage           `json:"usage"`
+	TruncatedFields          []string                `json:"truncated_fields"`
+	Media                    json.RawMessage         `json:"media"`
+	ToolCalls                []*agyToolCall          `json:"tool_calls"`
 	seq                      int
 	key                      string
 	branch                   string
@@ -423,44 +427,16 @@ func trimAgySpace(s string) string {
 	return strings.TrimFunc(s, isAgyJSSpace)
 }
 
-func containsFileScheme(s string) bool {
-	for off := 0; off < len(s); {
-		idx := strings.Index(s[off:], "://")
-		if idx < 0 {
-			return false
-		}
-		pos := off + idx
-		if pos >= 4 && (s[pos-4]|0x20) == 'f' && (s[pos-3]|0x20) == 'i' && (s[pos-2]|0x20) == 'l' && (s[pos-1]|0x20) == 'e' {
-			return true
-		}
-		off = pos + 3
-	}
-	return false
-}
-
-var agyInterruptedError = lazyre.New(`(?is)^(?:api error:\s*)?the stream was interrupted\.?(?:\s+please continue\b.*)?$`)
+func containsFileScheme(s string) bool         { return agyfilelinks.ContainsFileScheme(s) }
+func agyImagePath(ref string) string           { return agytext.ImagePath(ref) }
+func agyLocalFileURLToPath(dest string) string { return agyfilelinks.LocalFileURLToPath(dest) }
 
 func isAgyInterruptedStep(step agyStep) bool {
-	if step.Type != "ERROR_MESSAGE" {
-		return false
-	}
-	text := step.Error
-	if text == "" {
-		text = step.Content
-	}
-	return agyInterruptedError.MatchString(strings.TrimSpace(text))
+	return agypromptnotice.InterruptedErrorStep(step.Type, step.Status, step.Error, step.Content)
 }
 
 func isAgyCancelledErrorStep(step agyStep) bool {
-	if step.Type != "ERROR_MESSAGE" {
-		return false
-	}
-	switch strings.ToUpper(strings.TrimSpace(step.Status)) {
-	case "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED":
-		return true
-	default:
-		return false
-	}
+	return agypromptnotice.CancelledErrorStep(step.Type, step.Status)
 }
 
 func isAgyCompactCommand(text string) bool {
@@ -579,264 +555,7 @@ func agyToolOutput(text string) string {
 	return text
 }
 
-var (
-	agyFenceRe    = lazyre.New(`^((?:[ \t]*>[ \t]?)*)[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?[ \t]*(` + "`{3,}" + `|~{3,})(.*)$`)
-	agyListItemRe = lazyre.New(`^(?:[ \t]*>)*[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]`)
-	agyQuotePreRe = lazyre.New(`^(?:[ \t]*>[ \t]?)+`)
-	agyRefDefRe   = lazyre.New(`^([ ]{0,3}\[[^\]\n]+\]:[ \t]+)(<([^>\r\n]+)>|(\S+))(.*)$`)
-	agyLinkTailRe = lazyre.New(`^[ \t]*(?:(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\((?:\\[\s\S]|[^)\\])*\))[ \t]*)?\)`)
-	agyWinDriveRe = lazyre.New(`^/([A-Za-z])(?::|%3[Aa])/(.+)$`)
-)
-
-func agyHexNibble(b byte) (byte, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return b - '0', true
-	case b >= 'a' && b <= 'f':
-		return b - 'a' + 10, true
-	case b >= 'A' && b <= 'F':
-		return b - 'A' + 10, true
-	default:
-		return 0, false
-	}
-}
-
-// agyDecodeSafe decodes every valid %XX escape piecewise without failing open on unrelated invalid % sequences,
-// matching decodeSafe in integrations/antigravity/src/file-links.ts.
-func agyDecodeSafe(s string) string {
-	if !strings.ContainsRune(s, '%') {
-		return s
-	}
-	var out strings.Builder
-	out.Grow(len(s))
-	for i := 0; i < len(s); {
-		if s[i] == '%' && i+2 < len(s) {
-			if hi, ok1 := agyHexNibble(s[i+1]); ok1 {
-				if lo, ok2 := agyHexNibble(s[i+2]); ok2 {
-					out.WriteByte((hi << 4) | lo)
-					i += 3
-					continue
-				}
-			}
-		}
-		out.WriteByte(s[i])
-		i++
-	}
-	return out.String()
-}
-
-func agyLocalFileURLToPath(dest string) string {
-	if len(dest) <= 8 || !strings.EqualFold(dest[:7], "file://") {
-		return ""
-	}
-	for i := 0; i < len(dest); i++ {
-		if dest[i] < 0x20 || dest[i] == 0x7f {
-			return ""
-		}
-	}
-	if strings.Contains(strings.ToLower(dest), "%00") {
-		return ""
-	}
-	raw, frag := dest[7:], ""
-	if hash := strings.IndexByte(raw, '#'); hash >= 0 {
-		raw, frag = raw[:hash], raw[hash:]
-	}
-	if strings.ContainsRune(raw, '?') {
-		return ""
-	}
-	var p string
-	switch {
-	case strings.HasPrefix(raw, "/"):
-		p = raw
-	case len(raw) >= 10 && strings.EqualFold(raw[:10], "localhost/"):
-		p = raw[9:]
-	default:
-		return ""
-	}
-	decoded := agyDecodeSafe(p)
-	if p == "/" || strings.HasPrefix(p, "//") || decoded == "/" || strings.HasPrefix(decoded, "//") {
-		return ""
-	}
-	for i := 0; i < len(decoded); i++ {
-		if decoded[i] < 0x20 || decoded[i] == 0x7f {
-			return ""
-		}
-	}
-	norm := strings.ToLower(path.Clean(decoded))
-	if norm == "/api/v1" || strings.HasPrefix(norm, "/api/v1/") {
-		return ""
-	}
-	if m := agyWinDriveRe.FindStringSubmatch(p); m != nil {
-		return m[1] + ":/" + m[2] + frag
-	}
-	return p + frag
-}
-
-func agyUnescapedBracket(line string, idx int) bool {
-	slashes := 0
-	for i := idx - 1; i >= 0 && line[i] == '\\'; i-- {
-		slashes++
-	}
-	return slashes%2 == 0
-}
-
-func agyRewriteFileLinksLine(line string) string {
-	if !containsFileScheme(line) {
-		return line
-	}
-	if def := agyRefDefRe.FindStringSubmatch(line); def != nil {
-		dest, angled := def[4], false
-		if def[3] != "" {
-			dest, angled = def[3], true
-		}
-		if next := agyLocalFileURLToPath(dest); next != "" {
-			if angled {
-				return def[1] + "<" + next + ">" + def[5]
-			}
-			return def[1] + next + def[5]
-		}
-	}
-	var out strings.Builder
-	for i := 0; i < len(line); {
-		if line[i] == '`' {
-			n := 0
-			for i+n < len(line) && line[i+n] == '`' {
-				n++
-			}
-			j, closed := i+n, -1
-			for j < len(line) {
-				if line[j] == '`' {
-					m := 0
-					for j+m < len(line) && line[j+m] == '`' {
-						m++
-					}
-					if m == n {
-						closed = j + m
-						break
-					}
-					j += m
-				} else {
-					j++
-				}
-			}
-			end := i + n
-			if closed >= 0 {
-				end = closed
-			}
-			out.WriteString(line[i:end])
-			i = end
-			continue
-		}
-		if line[i] == ']' && i+1 < len(line) && line[i+1] == '(' && agyUnescapedBracket(line, i) {
-			j := i + 2
-			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
-				j++
-			}
-			if j < len(line) && line[j] == '<' {
-				k := j + 1
-				for k < len(line) && line[k] != '>' && line[k] != '<' {
-					if line[k] == '\\' && k+1 < len(line) {
-						k += 2
-					} else {
-						k++
-					}
-				}
-				if k < len(line) && line[k] == '>' && agyLinkTailRe.MatchString(line[k+1:]) {
-					if next := agyLocalFileURLToPath(line[j+1 : k]); next != "" {
-						out.WriteString(line[i:j])
-						out.WriteByte('<')
-						out.WriteString(next)
-						out.WriteByte('>')
-						i = k + 1
-						continue
-					}
-				}
-			} else {
-				k, depth := j, 0
-				for k < len(line) {
-					ch := line[k]
-					if ch == '\\' && k+1 < len(line) {
-						k += 2
-						continue
-					}
-					if ch == ' ' || ch == '\t' || ch == '\r' {
-						break
-					}
-					if ch == '(' {
-						depth++
-						k++
-					} else if ch == ')' {
-						if depth == 0 {
-							break
-						}
-						depth--
-						k++
-					} else {
-						k++
-					}
-				}
-				if k > j && depth == 0 && agyLinkTailRe.MatchString(line[k:]) {
-					if next := agyLocalFileURLToPath(line[j:k]); next != "" {
-						out.WriteString(line[i:j])
-						out.WriteString(next)
-						i = k
-						continue
-					}
-				}
-			}
-		}
-		out.WriteByte(line[i])
-		i++
-	}
-	return out.String()
-}
-
-// agyAssistantText mirrors cleanAssistantText in integrations/antigravity/lib/file-links.js:
-// Antigravity assistant replies emit local file:// links and images, which Persona clients
-// exclude at the generic Markdown boundary (#12102, #12296). Normalize local file:// links
-// outside code blocks and inline code spans into plain machine paths.
-func agyAssistantText(raw string) string {
-	if !containsFileScheme(raw) {
-		return raw
-	}
-	lines := strings.Split(raw, "\n")
-	var fenceCh byte
-	fenceLen := 0
-	blank, inList, inIndented := true, false, false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		indented := strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")
-		if fenceLen > 0 {
-			rest := strings.TrimSpace(agyQuotePreRe.ReplaceAllString(line, ""))
-			if len(rest) >= fenceLen && rest[0] == fenceCh && strings.Trim(rest, string(fenceCh)) == "" {
-				fenceLen = 0
-			}
-			blank = false
-			continue
-		}
-		if inIndented {
-			if trimmed == "" || indented {
-				continue
-			}
-			inIndented = false
-		}
-		if trimmed != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-			inList = agyListItemRe.MatchString(line) || (inList && !blank)
-		}
-		if open := agyFenceRe.FindStringSubmatch(line); open != nil && !(open[2][0] == '`' && strings.ContainsRune(open[3], '`')) {
-			fenceCh, fenceLen = open[2][0], len(open[2])
-			blank = false
-			continue
-		}
-		if blank && !inList && trimmed != "" && indented {
-			inIndented = true
-			continue
-		}
-		blank = trimmed == ""
-		lines[i] = agyRewriteFileLinksLine(line)
-	}
-	return strings.Join(lines, "\n")
-}
+func agyAssistantText(raw string) string { return agytext.AssistantText(raw) }
 
 // Match the opaque, branch-specific native step identities written by the AGY companion.
 func (s agyStep) wakeKey() string {
@@ -866,6 +585,21 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 	var delivered, priorWakeKey string
 	var matchedWakes []string
 	var notified bool
+	var pendingNoticeKey string
+	var pendingNotice *agypromptnotice.Notice
+	var lastSeq int
+	flushPendingNotice := func(seq int) {
+		if pendingNotice == nil {
+			return
+		}
+		ts := fallback
+		if parsed, err := time.Parse(time.RFC3339Nano, pendingNotice.TS()); err == nil && !parsed.IsZero() {
+			ts = parsed
+		}
+		history.items = append(history.items, proto.Item{ID: pendingNoticeKey + "#1", Seq: seq, TS: ts,
+			Role: "system", Kind: proto.KindNotice, Text: pendingNotice.Text()})
+		pendingNotice = nil
+	}
 	for _, step := range steps {
 		history.seq = step.seq
 		history.stepHashes[step.seq] = step.rendered
@@ -930,6 +664,7 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 			notified = delivered != ""
 		case "USER_INPUT":
 			if step.Source == "" || step.Source == "USER_EXPLICIT" {
+				flushPendingNotice(lastSeq)
 				delivered, notified = "", false
 				text := agyUserText(step.Content)
 				if isAgyCompactCommand(text) {
@@ -944,6 +679,9 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 					add("0", "user", proto.KindText, text).ClientMsgID = step.ClientMsgID
 				}
 				addMedia("user", "", step.ClientMsgID, agyAttachedImagePaths(text))
+				if step.PromptNotice != nil {
+					pendingNoticeKey, pendingNotice = step.key, step.PromptNotice
+				}
 			}
 		case "CHECKPOINT":
 			pre := history.usage.contextTokens
@@ -963,13 +701,33 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 				it.Compact = &proto.Compact{PreTokens: pre}
 			}
 		case "PLANNER_RESPONSE":
+			if failure := agypromptnotice.PlannerFailure(step.Status, step.Error, step.Content); failure.Kind() != "" {
+				if failure.Kind() == agypromptnotice.FailureError {
+					text := failure.Text()
+					if !strings.HasPrefix(text, "API Error:") {
+						text = "API Error: " + text
+					}
+					add("0", "assistant", proto.KindText, text)
+				}
+				break
+			}
 			stepModel := step.normalizedModel()
 			stepUsage, hasUsage := history.usage.observePlanner(step)
 			firstIdx := len(history.items)
 			for _, part := range []struct{ kind, text string }{{proto.KindThinking, step.Thinking}, {proto.KindText, step.Content}} {
 				if text := strings.TrimSpace(part.text); text != "" {
 					if part.kind == proto.KindText {
-						text = agyAssistantText(text)
+						clean, vizRefs := transcript.SplitVisualizations(agyAssistantText(text))
+						if clean != "" || len(vizRefs) == 0 {
+							it := add(part.kind, "assistant", part.kind, clean)
+							it.Model = stepModel
+						}
+						for k, ref := range vizRefs {
+							v := add("viz"+strconv.Itoa(k), "assistant", proto.KindVisualization, "")
+							v.Model = stepModel
+							v.Visualization = &proto.Visualization{Path: ref.Path, Mode: ref.Mode, Title: ref.Title}
+						}
+						continue
 					}
 					it := add(part.kind, "assistant", part.kind, text)
 					it.Model = stepModel
@@ -1022,7 +780,9 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 			}
 			add("0", "assistant", proto.KindText, text)
 		}
+		lastSeq = step.seq
 	}
+	flushPendingNotice(lastSeq)
 	history.usage.plan = pairing.Plan()
 	if len(matchedWakes) > 0 {
 		history.observedWakeRevision = agyDigest(strings.Join(matchedWakes, "\n"))
@@ -1030,25 +790,7 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 	return history
 }
 
-func agyAttachedImagePaths(text string) map[string]bool {
-	var paths map[string]bool
-	for {
-		_, rest, open := strings.Cut(text, "<attached_images>")
-		block, tail, closed := strings.Cut(rest, "</attached_images>")
-		if !open || !closed {
-			return paths
-		}
-		for line := range strings.SplitSeq(block, "\n") {
-			if path := agyImagePath(strings.TrimSpace(line)); path != "" {
-				if paths == nil {
-					paths = make(map[string]bool)
-				}
-				paths[path] = true
-			}
-		}
-		text = tail
-	}
-}
+func agyAttachedImagePaths(text string) map[string]bool { return agytext.AttachedImagePaths(text) }
 
 var agyToolNames = map[string]string{
 	"exit_plan_mode": "ExitPlanMode",
@@ -1057,21 +799,6 @@ var agyToolNames = map[string]string{
 	"search_web": "WebSearch", "read_url_content": "WebFetch", "ask_question": "AskUserQuestion", "invoke_subagent": "Agent",
 	"bash": "Bash", "read": "Read", "write": "Write", "edit": "Edit", "multi_edit": "MultiEdit", "ls": "LS", "grep": "Grep", "glob": "Glob",
 	"web_fetch": "WebFetch", "web_search": "WebSearch", "todo_write": "TodoWrite",
-}
-
-// agyArgPreview splits a clipped argument at the exporter's marker. A zero
-// omitted count means the value has no valid marker.
-func agyArgPreview(value string) (head, tail string, omitted int) {
-	match := agyTailTruncation.FindStringSubmatchIndex(value)
-	if match == nil {
-		match = agyTruncation.FindStringSubmatchIndex(value)
-	}
-	if match != nil {
-		if n, err := strconv.Atoi(value[match[2]:match[3]]); err == nil && n > 0 {
-			return value[:match[0]], value[match[1]:], n
-		}
-	}
-	return value, "", 0
 }
 
 // agyDecodeArgString decodes one JSON string, closing a clipped prefix after
@@ -1107,7 +834,7 @@ func agyNormalizeArgValue(v any, truncated, encoded bool) (any, bool) {
 	case string:
 		head, tail, omitted := v, "", 0
 		if truncated {
-			head, tail, omitted = agyArgPreview(v)
+			head, tail, omitted = agytext.ArgPreview(v)
 		}
 		if encoded {
 			if decoded, ok := agyDecodeArgString(head, omitted > 0); ok {
@@ -1173,7 +900,7 @@ func agyToolInput(name string, raw json.RawMessage, truncated bool) (string, jso
 		}
 		return appName, raw
 	}
-	args, ok := agyDecodeToolArgs(raw)
+	args, ok := agytext.DecodeToolArgs(raw)
 	if !ok {
 		return appName, json.RawMessage("{}")
 	}

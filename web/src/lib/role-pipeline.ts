@@ -13,7 +13,28 @@ export interface RoleStageContract {
   summary?: boolean;
 }
 
+export interface RolePersonalAgent {
+  account_id: string;
+  session_key?: string;
+  name: string;
+  background?: boolean;
+}
+
+export type RolePipelineSeatState = "pending" | "running" | "passed" | "changes" | "failed";
+
+export interface RolePipelineVerifySeat {
+  role: string;
+  state: RolePipelineSeatState;
+  session_id?: string;
+  machine_id?: string;
+  head?: string;
+  summary?: string;
+  findings?: string[];
+  started_at?: string;
+}
+
 export interface RolePipelineStage {
+  personal_agent?: RolePersonalAgent;
   id: string;
   kind: RoleStageKind;
   role: string;
@@ -24,6 +45,10 @@ export interface RolePipelineStage {
   readonly?: boolean;
   prompt?: string;
   contract: RoleStageContract;
+  /** Optional read-only parallel verification seats (2-4 unique @roles) on a review or verify stage. */
+  parallel_roles?: string[];
+  /** Persisted per-seat state while the stage runs its verification group. */
+  verify_seats?: RolePipelineVerifySeat[];
 }
 
 export interface RolePipelineAttempt {
@@ -66,6 +91,7 @@ export interface RolePipelineHotSwap {
 }
 
 export interface RolePipeline {
+  personal_turn?: { id: string; session_key?: string; waiting?: boolean };
   todo_id: string;
   title?: string;
   stages: RolePipelineStage[];
@@ -165,6 +191,19 @@ export async function cancelRolePipeline(todoId: string, manager?: string): Prom
 export async function readCollaborationRoles(manager?: string, signal?: AbortSignal): Promise<CollaborationRole[]> {
   const res = await api<{ roles: CollaborationRole[] }>("/assistant/collaboration-roles", { headers: headers(manager), signal });
   return res.roles ?? [];
+}
+
+export async function readRoleAgents(manager?: string, signal?: AbortSignal): Promise<RolePersonalAgent[]> {
+  const res = await api<{ personal_agents?: RolePersonalAgent[] }>("/assistant/collaboration-roles?personal_agents=1", { headers: headers(manager), signal });
+  return res.personal_agents ?? [];
+}
+
+export async function dispatchRoleAgent(todoId: string, manager: string | undefined, revision: number): Promise<RolePipeline> {
+  const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline/dispatch`, {
+    method: "POST", headers: headers(manager), json: { expected_revision: revision },
+  });
+  if (!res.pipeline) throw new Error("no pipeline");
+  return res.pipeline;
 }
 
 export function shortHead(head?: string): string {

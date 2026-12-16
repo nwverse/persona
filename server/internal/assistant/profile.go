@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -479,6 +480,7 @@ type Settings struct {
 	// subscription's 5-hour window lasts longer in interactive use; driving the interactive program from Persona may also
 	// be read as a different kind of use than it is, so it is the owner's opt-in.
 	ClaudeInteractive *bool `json:"claude_interactive,omitempty"`
+	TUISubmitConfirm  *bool `json:"tui_submit_confirm,omitempty"` // nil = dual-evidence submit confirmation on
 	// FollowDefaultsAcrossAgents: a conversation that follows the defaults is handed off to their launcher when they run
 	// another kind of agent (follow_handoff.go). nil is off (the default): it keeps its own agent.
 	FollowDefaultsAcrossAgents *bool `json:"follow_defaults_across_agents,omitempty"`
@@ -550,6 +552,7 @@ type Settings struct {
 	// ParkWatchAutoApprove admits every non-forbidden command watch without an approval card while true. Nil is off.
 	// It never changes forbidden-command refusal and never writes the exact-command approval ledger.
 	ParkWatchAutoApprove *bool `json:"park_watch_auto_approve,omitempty"`
+	watchstall.Settings        // watch-stall keys stay flat in the profile JSON
 	// BackgroundSupervisorKeepsContext: the background supervisor is one long conversation again from its next round,
 	// keeping each later round in context, as before #7315 (rounds already run from the first turn stay on their own
 	// branches). nil is off (the default): each round starts from its first turn with only that round's facts and tools
@@ -637,25 +640,20 @@ func (s *Service) cachedSettingsRead() (Settings, bool) {
 	return p.Value(), true
 }
 
-// updateSettings changes the saved settings with fn (which may refuse) and saves them.
 func (s *Service) updateSettings(ctx context.Context, fn func(*Settings) error) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{})
 }
 
-// updateSettingsChecked also checks the freshly read saved state while holding the settings write lock. The automatic
-// reversible-setting path uses it to reject a concurrent edit instead of rebasing its recorded before-image.
+// Check the automatic edit's recorded before-image under the write lock.
 func (s *Service) updateSettingsChecked(ctx context.Context, fn func(*Settings) error, check func(Settings) error) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{check: check})
 }
 
-// updateSettingsSave is updateSettings with an optional atomic writer for state that must change with the settings.
-// The ordinary path still writes only the assistant setting; a custom writer receives the store and complete value.
+// A custom writer saves side rows atomically with the complete profile.
 func (s *Service) updateSettingsSave(ctx context.Context, fn func(*Settings) error, save profileSave) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{save: save})
 }
 
-// Read and compare the durable profile, carrying through members from newer managers.
-// The cache is the source of a mutation only when there is no database.
 func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settings) error, edit profileEditOptions) (Settings, error) {
 	return s.updateProfile(ctx, func(value *Settings, _ settings.ProfileEdit) error { return fn(value) }, edit)
 }
@@ -688,11 +686,10 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	if edit.changed != nil {
 		edit.save = convpins.Save[storedSettings](edit.changed, &migrated)
 	}
-	change := func(v *Settings, write settings.ProfileEdit) error {
+	change := func(v *Settings, write settings.ProfileEdit, changes *settings.ChangeSet) error {
 		previous = *v
 		before, floor = mcpSettings(*v), deliveryGateOf(*v)
-		// Seed the previous leaders before applying the edit so even the first unpin wins.
-		// A side-row writer can skip saving the profile, so it must also defer the migration.
+		// Seed leaders before the first unpin. Side-row writers defer migration.
 		if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
 			if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
 				return s.directionMachine(ctx, s.effective(ctx, *v), id)
@@ -700,6 +697,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 				return err
 			}
 			migrated, v.PinnedDirectionsMigrated = true, true
+			changes.RequireMigration()
 		}
 		if err := fn(v, write); err != nil {
 			return err
@@ -715,11 +713,11 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		}
 		return nil
 	}
-	v, collided, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
-	if err != nil {
-		return Settings{}, err
+	v, result, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
+	if err != nil || result.NoOp() {
+		return v, err
 	}
-	if collided {
+	if result.Unpair() {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
 	priorLeads, currentLeads := previous.Leaders, v.Leaders
@@ -991,10 +989,6 @@ func ownerApprovalPhrase(v Settings, text string) bool {
 	}
 	phrases, err := ownerApprovalPhrases(v)
 	return err == nil && settings.OwnerApprovalPhrase(phrases, text)
-}
-
-func ownerApprovalPhrasesForView(v Settings) []string {
-	return settings.OwnerApprovalPhrasesForView(v.OwnerApprovalPhrases, defaultOwnerApprovalPhrases)
 }
 
 func (s *Service) interjectBackground(ctx context.Context) bool {
@@ -1335,6 +1329,7 @@ type assistantView struct {
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
 	Cwd                        string             `json:"cwd"`
 	Conversations              []proto.Session    `json:"conversations"`
+	MainSessionID              string             `json:"main_session_id,omitempty"`
 	NotesEffective             string             `json:"notes_effective"`  // what the assistant is told about the user
 	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
@@ -1513,6 +1508,7 @@ type assistantView struct {
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// ParkWatchAutoApprove is in effect (false by default), so older clients can show the switch.
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
+	watchstall.View           // effective values flattened into the view JSON
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
 	UrgentRelay            bool `json:"urgent_relay"`
 	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
@@ -1652,7 +1648,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		FollowDefaultsAcrossAgents:     v.FollowDefaultsAcrossAgents != nil && *v.FollowDefaultsAcrossAgents,
 		OwnerReplyApproval:             ownerReplyApprovalOn(v),
 		PersistentOwnerActionCards:     persistentOwnerActionCardsOn(v),
-		OwnerApprovalPhrases:           ownerApprovalPhrasesForView(v),
+		OwnerApprovalPhrases:           settings.OwnerApprovalPhrasesForView(v.OwnerApprovalPhrases, defaultOwnerApprovalPhrases),
 		AgentTasks:                     v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                    v.TaskLessons != nil && *v.TaskLessons,
 		WaitUntil:                      v.WaitUntil != nil && *v.WaitUntil,
@@ -1681,6 +1677,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
+		View:                           watchstall.Projection(v.Settings),
 		UrgentRelay:                    v.UrgentRelay,
 		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
@@ -1832,6 +1829,9 @@ func (s *Service) profileRoutes() {
 		}
 		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
 		out.ConversationPinCapabilities = caps
+		if !isExt && fullRole(r) && space == SpaceHealth && out.HealthMainChat == assistantwire.LabOn {
+			out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
+		}
 		membership.Apply(out.Conversations, out.Manager, s.sameMachine)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {
