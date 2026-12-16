@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
@@ -66,8 +65,10 @@ func (h convswitchHost) FailoverEligibleOffline(ctx context.Context, machine str
 	return h.s.isFailoverEligibleOffline(ctx, machine, sid)
 }
 
-func (h convswitchHost) GatewayFallbackStillStopped(ctx context.Context, machine string, sid string, c proto.Session, failedAt time.Time) bool {
-	return h.s.gatewayFallbackStillStopped(ctx, machine, sid, c, failedAt)
+func (h convswitchHost) LimitFallbackStatus(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session, fb convswitch.ConversationSwitchFallback) (valid, held bool) {
+	valid = h.s.limitFallbackStillStopped(ctx, item.Machine, item.ConversationID, row, fb) &&
+		h.s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
+	return valid, fb.FailedTurnAt.IsZero() && h.s.meetingTurnNow(item.Machine, item.ConversationID)
 }
 
 func (h convswitchHost) HistoryWake() { h.s.historyWake() }
