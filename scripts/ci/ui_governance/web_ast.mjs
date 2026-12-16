@@ -7,7 +7,7 @@ const ts = createRequire(import.meta.url)(compiler);
 const functionNode = node => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node);
 const jsx = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node);
 const opening = node => node.openingElement ?? node;
-const independent = name => /(?:Dialog|Modal|Form|Page)$|^(form|dialog)$/.test(name);
+const independent = name => /(?:Dialog|Modal|Form)$|^(form|dialog)$/.test(name);
 const controls = new Set(["Button", "IconButton", "button", "MenuItem", "DropdownMenu.Item", "DropdownMenuItem"]);
 const branch = node => ts.isBinaryExpression(node) &&
   [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind);
@@ -391,17 +391,21 @@ function analyze(path, text, config, optional) {
       } else if (jsx(node)) {
         const name = tag(node), fields = props(node);
         const local = ref(opening(node).tagName);
-        if (!slots && (name === "ChatView" || name === "Header") && (imports[local] || host)) {
-          const embedded = fields.embedded;
-          if (name === "ChatView" && embedded && (ts.isJsxAttribute(embedded.parent) || embedded.kind === ts.SyntaxKind.TrueKeyword)) return;
+        const knownHost = name === "ChatView" || name === container.component;
+        const suppliedProps = fields.headerActions || fields.actions || fields.panel;
+        const embedded = fields.embedded;
+        const hidden = (name === "ChatView" || fields.headerActions) && embedded &&
+          (ts.isJsxAttribute(embedded.parent) || embedded.kind === ts.SyntaxKind.TrueKeyword);
+        if (!slots && !hidden && (knownHost ? imports[local] || host : imports[local] && suppliedProps)) {
           const start = entries.length;
           if (!fields.panel || !ts.isObjectLiteralExpression(fields.panel)) {
-            walk(name === "ChatView" ? fields.headerActions : fields.actions);
+            walk(fields.headerActions ?? fields.actions);
           }
           walk(fields.panel, false, "panel");
           if (entries.length > start) supplied.push({ local, mounts: entries.splice(start) });
-          return;
         }
+        // The host guard resolves supplied props by import path. Keep unrelated components as mounts.
+        if (!slots && knownHost && (imports[local] || host)) return;
         if (independent(name) && surface !== "panel launcher") return;
         const interactive = controls.has(name) || /^(a|input|select|textarea)$/.test(name) || !!fields.onClick;
         const children = node.children ?? [];

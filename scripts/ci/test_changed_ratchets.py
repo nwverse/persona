@@ -24,7 +24,7 @@ import sleep_ratchet  # noqa: E402
 import ui_placement_ratchet as placement
 import web_font_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
-from ui_governance import discovery, native_host_guard as native, registry, slots, web_host_guard as web
+from ui_governance import discovery, native_host_guard as native, pages, registry, slots, web_host_guard as web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
@@ -68,7 +68,7 @@ class RepositoryCase(unittest.TestCase):
         self.write(WEB, tsx(2))
         self.write(placement.BASELINE_REL, "{}")
         self.write(slots.PATH, (ROOT / slots.PATH).read_text(encoding="utf-8"))
-        for path in (discovery.CLASSIFICATION, web.LOCK):
+        for path in (discovery.CLASSIFICATION, web.LOCK, pages.PATH):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
         self.baselines(sleeps={GO: 1}, fonts={WEB: 2})
         self.commit("main")
@@ -990,7 +990,8 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1, error)
         self.assertIn("Panel", error)
 
-    def test_ownership_and_test_sources_are_not_blanket_core(self):
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_modules_settings_and_page_suffixes_are_governed_but_tests_are_not(self):
         modules = sorted(p.name for p in (ROOT / "web/src/modules").iterdir() if p.is_dir())
         self.assertGreaterEqual(len(modules), 11)
         for name in modules:
@@ -1003,8 +1004,17 @@ class CoreUIGovernanceTests(CommandCase):
         self.write("apple/PersonaTests/Test.swift", 'Button(action: inspect) {}')
         self.write("android/module/voice/src/main/kotlin/Controls.kt", 'IconButton(onClick = inspect) {}')
         self.write("integrations/guacamole-rdp/viewer/index.html", '<button id="viewer">View</button>')
-        self.commit("Keep module and settings internals private to their owners")
-        self.assertEqual(self.ui()[0], 0)
+        self.commit("Expose controls under module and settings paths")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for name in modules:
+            self.assertIn(f"web/src/modules/{name}/pages/Panel.tsx", error)
+        for directory in ("Views/Knowledge", "Glasses", "Recording", "Voice"):
+            self.assertIn(f"apple/Persona/{directory}/Detail/View.swift", error)
+        for name in ("General.tsx", "AutomationPage.tsx", "Labs.tsx", "Controls.kt"):
+            self.assertIn(name, error)
+        for name in ("Composer.test.tsx", "Test.swift", "integrations/"):
+            self.assertNotIn(name, error)
 
     def test_extension_popup_and_manifest_entry_changes(self):
         popup = "browser-extension/popup.html"
@@ -1309,10 +1319,19 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(self.ui()[0], 0)
         self.assertEqual(self.run_main("--head", "change")[0], 1)
 
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_settings_experiment_copy_does_not_add_a_control(self):
+        path = "web/src/views/settings/Labs.tsx"
+        source = (ROOT / path).read_text(encoding="utf-8")
+        self.on_main(lambda: self.write(path, source))
+        self.git("merge", "-q", "main")
+        self.edit(path, "badge(TERMINAL_LABS_ID,", 'badge("new_trial",')
+        self.commit("Edit the experiment identifier on an existing page")
+        self.assertEqual(self.ui()[0], 0)
+
     def test_content_and_experiment_changes_need_no_slot_registration(self):
         for path, old, new in (
             ("web/src/lib/labs-catalog.ts", "ASSISTANT_LABS = [", 'ASSISTANT_LABS = ["new_trial", '),
-            ("web/src/views/settings/Labs.tsx", "badge(TERMINAL_LABS_ID,", 'badge("new_trial",'),
             ("server/internal/assistantwire/ui_labs.go", "return LabUnset", "return LabOn"),
             ("web/src/lib/labs-review-report.ts", "default: false", "default: true"),
         ):

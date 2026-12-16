@@ -193,11 +193,11 @@ def relevant(before, changed, config):
     host = config["container"]["path"]
     for files in (before, changed):
         for path, data in files.items():
-            if not data or not caller_path(path) or b"ChatView" not in data:
+            if not data or not caller_path(path):
                 continue
             source = source_without_comments(data.decode("utf-8"))
             if re.search(r"\b(?:headerActions|panel|actions)\s*=", source):
-                imports = re.findall(r'''["'](\.[^"'\n]*ChatView(?:\.[jt]sx?)?)["']''', source)
+                imports = re.findall(r'''["'](\.[^"'\n]*)["']''', source)
                 if any(host in candidates(path, specifier) for specifier in imports):
                     return True
     return False
@@ -262,7 +262,7 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
             row = mount.get("surface")
             primitive = mount.get("primitive")
             component = not row and name[0].isupper() and not primitive
-            boundaries = ("Dialog", "Modal", "Form") if mount.get("bucket") == "panel launcher" else ("Dialog", "Modal", "Form", "Page")
+            boundaries = ("Dialog", "Modal", "Form")
             child = None
             if component and not name.endswith(boundaries) and len(seen) < MAX_DEPTH:
                 child = resolve(path, module, mount["local"])
@@ -319,7 +319,9 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
                 visit(*renderer, components[name], owner=name)
     for path in sorted(callers | {host}):
         text = modules[path]
-        if not text or (path != host and "ChatView" not in text):
+        # Resolve each supplied JSX binding in its own tree. Neither the filename
+        # nor the local import alias has to survive a host move.
+        if not text:
             continue
         module = parse(path, text)
         for supplied in module["supplied"]:
@@ -368,7 +370,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *, loc
                 specifier, _ = module["imports"][local]
                 paths = locate(path, specifier)
                 child = next((p for p in paths if p in summaries), None)
-                if child and child != path:
+                if child and child != path and not owners.internal(child):
                     mounts.setdefault(child, []).append((path, item))
 
     extracted = {child: refs[0] for child, refs in mounts.items()
@@ -390,7 +392,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *, loc
                 if any(p in extracted and extracted[p][1] is item for p in paths):
                     continue
                 if kind == "mount":
-                    if any(owners.internal(p) for p in paths):
+                    if any(p in owners.pages or owners.internal(p) for p in paths):
                         kind = "external " + local
                     elif any(p in catalog.roles for p in paths):
                         kind = "slot " + local
