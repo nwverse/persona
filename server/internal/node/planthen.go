@@ -6,13 +6,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
-
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 )
 
 func planThenOf(mode, then string) string {
 	return readonlyguard.PlanThenOf(mode, then, permissionModes)
 }
+
 func planThenFlags(mode, then string) string {
 	return readonlyguard.PlanThenFlags(mode, then, permissionModes)
 }

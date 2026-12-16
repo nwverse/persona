@@ -50,10 +50,8 @@ func TestAssistantLarkInvalidateDropsOldAllowAndRefreshes(t *testing.T) {
 	if err := h.peer.Call(context.Background(), "assistant.lark.invalidate", struct{}{}, nil); err != nil {
 		t.Fatalf("invalidate: %v", err)
 	}
-	h.n.mu.Lock()
 	at := h.n.policy.Snapshot().FetchedAt()
 	cached := h.n.policyConfig()
-	h.n.mu.Unlock()
 	if !at.IsZero() {
 		t.Fatalf("invalidated cache time = %v, want zero", at)
 	}
@@ -96,9 +94,7 @@ func TestAssistantLarkOrdinaryTTLFailureKeepsLastGood(t *testing.T) {
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
 	_ = h.n.assistantLark(context.Background())
-	h.n.mu.Lock()
 	h.n.setPolicy(h.n.policyConfig(), time.Now().Add(-2*time.Minute))
-	h.n.mu.Unlock()
 	setScriptLark(h, proto.AssistantLark{}, func(context.Context, proto.AssistantLark) (proto.AssistantLark, error) {
 		return proto.AssistantLark{}, errors.New("ordinary refresh unavailable")
 	})
@@ -114,9 +110,7 @@ func TestAssistantLarkInvalidationDiscardsInFlightResponse(t *testing.T) {
 	}, notifyOK)
 	setScriptLark(h, gateRefreshConfig("/old", "allow"), nil)
 	_ = h.n.assistantLark(context.Background())
-	h.n.mu.Lock()
 	h.n.setPolicy(h.n.policyConfig(), time.Now().Add(-2*time.Minute))
-	h.n.mu.Unlock()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -441,6 +435,7 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 func (n *Node) setPolicy(cfg proto.AssistantLark, at time.Time) {
 	n.policy.Publish(n.policy.Snapshot(), cfg, at)
 }
+
 func (n *Node) policyConfig() proto.AssistantLark { return n.policy.Snapshot().Config() }
 func (n *Node) editPolicy(edit func(*proto.AssistantLark)) {
 	snapshot := n.policy.Snapshot()

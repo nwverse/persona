@@ -1275,9 +1275,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		g.Env = map[string]string{"RELAY_SOCKET": "/run/fake.sock"}
 		cfg := proto.AssistantLark{Gates: []proto.CommandGate{g}}
 		relayGates(&cfg)
-		n.mu.Lock()
 		n.setPolicy(cfg, time.Now().Add(time.Hour))
-		n.mu.Unlock()
 
 		hello := assistantRuntimeHello()
 		hello["caps"].(map[string]any)["assistant_environment"] = true

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -370,19 +371,20 @@ func validCCPluginReqID(id string) bool {
 // (session_id, pid, req_id) and holds the HTTP request up to wait_ms (<= 25 s), returning decide, passthrough, or renew.
 func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudeProc, body []byte, event string) (int, any) {
 	var req ccPluginPermRequest
-	if json.Unmarshal(body, &req) != nil || !validID(req.SessionID) || !validCCPluginReqID(req.ReqID) ||
+	if json.Unmarshal(body, &req) != nil || !validID(string(req.SessionID)) || !validCCPluginReqID(req.ReqID) ||
 		(event == "PermissionRequest" && req.ToolName == "") {
 		return http.StatusBadRequest, map[string]any{"error": "invalid"}
 	}
-	if !n.ccPluginServesPermissions(claude) || n.peer == nil || n.ccPlugins.classicPassedOver(req.SessionID, pid) {
+	sid := string(req.SessionID)
+	if !n.ccPluginServesPermissions(claude) || n.peer == nil || n.ccPlugins.classicPassedOver(sid, pid) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
-	if sess := n.claudeProcHerdrSession(claude); n.herdrSessionBlocked(sess) && !n.isAssistantSession(req.SessionID) && !n.keptSessions()[req.SessionID] {
-		n.noteHerdrSessionID(req.SessionID, sess)
+	if sess := n.claudeProcHerdrSession(claude); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+		n.noteHerdrSessionID(sid, sess)
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	cwd := cmp.Or(req.Cwd, claude.Cwd)
-	if n.sessionBlocked(req.SessionID, cwd) {
+	if n.sessionBlocked(sid, cwd) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	wait := time.Duration(req.WaitMS) * time.Millisecond
@@ -432,8 +434,9 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 }
 
 func (r *ccPluginRegistry) getOrCreatePerm(req ccPluginPermRequest, pid int, permKey string) (entry *ccPluginPerm, isNew, alreadyDone bool) {
+	sid := string(req.SessionID)
 	now := time.Now()
-	id := ccPluginPermID{sessionID: req.SessionID, pid: pid, reqID: req.ReqID}
+	id := ccPluginPermID{sessionID: sid, pid: pid, reqID: req.ReqID}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.prunePermsLocked(now)
@@ -444,7 +447,7 @@ func (r *ccPluginRegistry) getOrCreatePerm(req ccPluginPermRequest, pid int, per
 		return nil, false, true
 	}
 	if req.ToolUseID != "" {
-		if at, ok := r.completedTools[req.SessionID+"\x00"+req.ToolUseID]; ok && now.Sub(at) <= ccPluginPermDoneTTL {
+		if at, ok := r.completedTools[sid+"\x00"+string(req.ToolUseID)]; ok && now.Sub(at) <= ccPluginPermDoneTTL {
 			return nil, false, true
 		}
 	}
@@ -454,11 +457,11 @@ func (r *ccPluginRegistry) getOrCreatePerm(req ccPluginPermRequest, pid int, per
 	entry = &ccPluginPerm{
 		id:        id,
 		reqID:     req.ReqID,
-		sessionID: req.SessionID,
+		sessionID: sid,
 		pid:       pid,
-		toolUseID: req.ToolUseID,
+		toolUseID: string(req.ToolUseID),
 		toolName:  req.ToolName,
-		agentID:   req.AgentID,
+		agentID:   string(req.AgentID),
 		permKey:   permKey,
 		createdAt: now,
 		decided:   &terminalDecided{},
@@ -497,7 +500,8 @@ func ccPluginPermAttempt(pid int, reqID string) string {
 }
 
 func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in hookInput) {
-	defer n.hookFlights.enter(in.SessionID)()
+	sid := string(in.SessionID)
+	defer n.hookFlights.enter(sid)()
 
 	baseCtx := context.WithValue(context.Background(), terminalDecidedKey{}, entry.decided)
 	askCtx, cancel := context.WithTimeout(baseCtx, ccPluginPermTTL)
@@ -513,16 +517,16 @@ func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in 
 
 	ix := proto.Interaction{
 		ID:              hooks.InteractionID(in, ccPluginPermAttempt(entry.pid, entry.reqID)),
-		SessionID:       in.SessionID,
+		SessionID:       sid,
 		Agent:           "claude",
 		Cwd:             in.Cwd,
 		CreatedAt:       time.Now().UTC(),
 		ExpiresAt:       time.Now().Add(ccPluginPermTTL).UTC(),
 		ToolName:        in.ToolName,
-		ToolUseID:       in.ToolUseID,
+		ToolUseID:       string(in.ToolUseID),
 		ToolInput:       in.ToolInput,
 		Resumable:       true,
-		AgentID:         in.AgentID,
+		AgentID:         string(in.AgentID),
 		AgentType:       in.AgentType,
 		MCPServerName:   in.MCPServerName,
 		MCPConfigSource: in.MCPConfigSource,
@@ -531,7 +535,7 @@ func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in 
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
 	}
-	if p := n.transcriptPath(in.SessionID); p != "" {
+	if p := n.transcriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			m := n.meta(p, st)
 			ix.SessionTitle = m.title
@@ -560,6 +564,7 @@ func (n *Node) runCCPluginPermission(entry *ccPluginPerm, claude claudeProc, in 
 }
 
 func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in hookInput, ix proto.Interaction) (decision map[string]any, retry bool) {
+	sid := string(in.SessionID)
 	if in.HookEventName == "Elicitation" {
 		if !elicitationInteraction(in, &ix) {
 			return nil, false
@@ -577,7 +582,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 			Plan string `json:"plan"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(in.SessionID)
+		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(sid)
 		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
 		if n.decided.Grace(ctx, answered) {
@@ -606,7 +611,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 			mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
 		}
 		if n.peer != nil && res.ModeActor != nil {
-			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: in.SessionID, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
+			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
@@ -633,7 +638,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		}
 		// If a fallback clq_ card is already published for this session, withdraw it synchronously before
 		// publishing the replacement ix_ card so each pending question has only one home on the hub.
-		if n.cx.hasOutsideAsk(in.SessionID) {
+		if n.cx.hasOutsideAsk(sid) {
 			n.syncCodexCards(ctx)
 		}
 		res, ok, err := n.ask(ctx, ix)
@@ -646,17 +651,17 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		if res.Dismiss {
 			// Remember the owner's hand-back so subsequent scans do not resurrect a fallback clq_ card
 			// while the computer still displays the same question.
-			n.dismissOutsideAskFor(in.SessionID, in.ToolUseID)
+			n.dismissOutsideAskFor(sid, string(in.ToolUseID))
 			return nil, false
 		}
 		if err == nil && ok && res.Cancel {
-			n.holdOutsideAskFor(in.SessionID, in.ToolUseID)
+			n.holdOutsideAskFor(sid, string(in.ToolUseID))
 			return map[string]any{"behavior": "deny", "message": prompts.RenderQuestionCancelled()}, false
 		}
 		if err != nil || !ok || len(res.Answers) == 0 {
 			return nil, false
 		}
-		n.holdOutsideAskFor(in.SessionID, in.ToolUseID)
+		n.holdOutsideAskFor(sid, string(in.ToolUseID))
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
 		if input == nil {
@@ -770,7 +775,7 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 		if r.completedTools == nil {
 			r.completedTools = map[string]time.Time{}
 		}
-		r.completedTools[req.SessionID+"\x00"+req.ToolUseID] = now
+		r.completedTools[string(req.SessionID)+"\x00"+string(req.ToolUseID)] = now
 	}
 	if req.ReqID != "" {
 		if p := r.perms[ccPluginPermID{sessionID: req.SessionID, pid: pid, reqID: req.ReqID}]; p != nil {
@@ -798,8 +803,8 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 	}
 	if len(matched) == 0 && req.ToolName != "" && req.ReqID == "" && len(req.ReqIDs) == 0 {
 		key := hooks.PermissionKey(hookInput{
-			SessionID: req.SessionID,
-			AgentID:   req.AgentID,
+			SessionID: hookwire.SessionID(req.SessionID),
+			AgentID:   hookwire.AgentID(req.AgentID),
 			ToolName:  req.ToolName,
 			ToolInput: req.ToolInput,
 		})

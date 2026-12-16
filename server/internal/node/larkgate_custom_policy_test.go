@@ -804,9 +804,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		// 5. P0 regression: dynamic command attack MUST fail closed and open a card in default mode.
 		cfgAllow := olCfg()
 		cfgAllow.Policy = allowOnlyPolicy
-		n.mu.Lock()
 		n.setPolicy(cfgAllow, n.policy.Snapshot().FetchedAt())
-		n.mu.Unlock()
 		fh.answer = func(proto.Interaction) proto.Resolution {
 			no := false
 			return proto.Resolution{Allow: &no}

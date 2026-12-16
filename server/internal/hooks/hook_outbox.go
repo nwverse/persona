@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
-
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -109,6 +108,9 @@ type hookCallKey struct{}
 
 // WithCall carries sent, a hook's request as it came, through its handling.
 func WithCall(ctx context.Context, sent nodeclient.Request) context.Context {
+	if hookCallOf(ctx) != nil {
+		return ctx
+	}
 	return context.WithValue(ctx, hookCallKey{}, &hookCall{sent: sent})
 }
 
@@ -164,7 +166,6 @@ func (o *Observer) Observe(ctx context.Context, peer *rpc.Peer, sp *Spool, resid
 	}
 }
 
-func HasCall(ctx context.Context) bool { return hookCallOf(ctx) != nil }
 func Protected(ctx context.Context) bool {
 	hc := hookCallOf(ctx)
 	return hc != nil && hc.sent.WriteBoundary

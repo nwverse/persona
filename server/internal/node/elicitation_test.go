@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
-
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -80,7 +79,7 @@ func TestElicitationHook(t *testing.T) {
 				defer callCancel()
 				out, err := n.handleHook(callCtx, sockRequest{Input: raw, Attempt: "attempt-example"})
 				if got.Kind != proto.IxElicitation || got.Elicitation.Mode != mode || got.MCPServerName != in.MCPServerName ||
-					got.AgentID != in.AgentID || got.ToolUseID != "" || !got.Resumable {
+					got.AgentID != string(in.AgentID) || got.ToolUseID != "" || !got.Resumable {
 					t.Fatalf("lost hook fields or invented a tool association: %+v", got)
 				}
 				if action == "disconnect" {

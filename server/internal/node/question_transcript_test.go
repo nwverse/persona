@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,7 +51,7 @@ func writeQuestionTranscript(t *testing.T, input json.RawMessage, id string, ans
 
 func questionHookInput(event string, input json.RawMessage, id, transcriptPath string) json.RawMessage {
 	raw, _ := json.Marshal(hookInput{HookEventName: event, SessionID: decidedSession, ToolName: "AskUserQuestion",
-		ToolUseID: id, ToolInput: input, TranscriptPath: transcriptPath})
+		ToolUseID: hookwire.ToolUseID(id), ToolInput: input, TranscriptPath: transcriptPath})
 	return raw
 }
 

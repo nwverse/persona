@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/execpolicy"
-
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -73,9 +72,7 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 	if _, ok := readWriteBoundaryRecord(t, n.dir); ok {
 		t.Fatal("an unowned node recorded a policy")
 	}
-	n.mu.Lock()
 	n.policy.Invalidate() // invalidated before the manager is known: still this Node's fetch
-	n.mu.Unlock()
 	manager := "m-1"
 	n.assistantManagerID.Store(&manager)
 	n.recordHeldWriteBoundary() // node.configure, after the fetch
@@ -104,9 +101,7 @@ func TestWriteBoundaryRecordedOnFetch(t *testing.T) {
 	if !ok || seed.ManagerID != "m-1" || !seed.WriteBoundary.IsZero() {
 		t.Fatalf("recorded %+v (%v), want the boundary off", seed, ok)
 	}
-	n.mu.Lock()
 	seq := n.policy.Snapshot().Sequence()
-	n.mu.Unlock()
 	n.recordWriteBoundary(proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}, seq-1) // an earlier fetch landing late
 	if seed, _ := readWriteBoundaryRecord(t, n.dir); !seed.WriteBoundary.IsZero() {
 		t.Fatalf("an older record replaced the newer one: %+v", seed)
@@ -167,9 +162,7 @@ func TestWriteBoundarySeed(t *testing.T) {
 				}
 			}
 			if tc.fetched {
-				n.mu.Lock()
 				n.setPolicy(n.policyConfig(), time.Now()) // fetched, with the boundary off
-				n.mu.Unlock()
 			}
 			policy := func() proto.AssistantWriteBoundary {
 				n.mu.Lock()
@@ -233,16 +226,12 @@ func TestWriteBoundarySeedLeavesTheKeptSandbox(t *testing.T) {
 	}
 	n.seedWriteBoundaryPolicy()
 	own := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true, WritableRoots: []string{"/srv/notes"}}
-	n.mu.Lock()
 	n.policy.Keep("conv", own)
-	n.mu.Unlock()
 	main := modelExecution{IsMain: true}
 	if got := n.launchWritePolicy(context.Background(), "conv", main); !got.Equal(own) {
 		t.Fatalf("the replacement starts with %+v, want its predecessor's sandboxed %+v", got, own)
 	}
-	n.mu.Lock()
 	stillKept := n.policy.HasLaunch("conv")
-	n.mu.Unlock()
 	if !stillKept {
 		t.Fatal("a start under a policy that cannot be verified forgot what was kept")
 	}
@@ -257,9 +246,7 @@ func TestWriteBoundarySeedLeavesTheKeptSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	sandboxed.seedWriteBoundaryPolicy()
-	sandboxed.mu.Lock()
 	sandboxed.policy.Keep("conv", proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce})
-	sandboxed.mu.Unlock()
 	if got := sandboxed.launchWritePolicy(context.Background(), "conv", main); !got.OSSandbox {
 		t.Fatalf("the replacement starts with %+v, want the recorded OS sandbox", got)
 	}
@@ -279,9 +266,7 @@ func TestWriteBoundarySeedKeptThroughAnEmptyHandOver(t *testing.T) {
 	k.policy = &empty
 	k.mu.Unlock()
 	k.adopt(n)
-	n.mu.Lock()
 	got, seeded := n.policyConfig().WriteBoundary, n.policy.Snapshot().Seeded()
-	n.mu.Unlock()
 	if got.IsZero() || !seeded {
 		t.Fatalf("after an empty hand-over the policy is %+v (from the record: %v), want the recorded boundary", got, seeded)
 	}
@@ -303,9 +288,7 @@ func TestWriteBoundarySeedCheckedAfterAHandOver(t *testing.T) {
 	after, _ := runtimeNode(t)
 	k.adopt(after)
 	after.confirmWriteBoundarySeed("m-2")
-	after.mu.Lock()
 	got := after.policyConfig().WriteBoundary
-	after.mu.Unlock()
 	if !got.IsZero() {
 		t.Fatalf("another manager's record went through the hand-over: %+v", got)
 	}
@@ -331,9 +314,7 @@ func TestWriteBoundarySeedUnreadableOverAHandOver(t *testing.T) {
 	after.seedWriteBoundaryPolicy()
 	k.adopt(after)
 	after.confirmWriteBoundarySeed("m-2")
-	after.mu.Lock()
 	got, invalid := after.policyConfig().WriteBoundary, after.policy.Snapshot().Invalid()
-	after.mu.Unlock()
 	if got.IsZero() || invalid {
 		t.Fatalf("after the hand-over the policy is %+v (invalidated: %v), want the unreadable record's boundary, not invalidated", got, invalid)
 	}
@@ -355,10 +336,8 @@ func TestWriteBoundarySeedThroughATransportLoss(t *testing.T) {
 	n.setPolicy(n.policyConfig(), time.Time{})
 	n.mu.Unlock()
 	n.seedWriteBoundaryPolicy()
-	n.mu.Lock()
 	n.policy.Invalidate()
 	invalid, held := n.policy.Snapshot().Invalid(), n.policyConfig().WriteBoundary
-	n.mu.Unlock()
 	if invalid || held.IsZero() {
 		t.Fatalf("after a transport loss: invalid %v, policy %+v; want the record's boundary, not invalidated", invalid, held)
 	}
@@ -389,11 +368,9 @@ func TestWriteBoundarySeedKeepsAFetchedConfigInvalid(t *testing.T) {
 	}
 	third.seedWriteBoundaryPolicy()
 	k.adopt(third)
-	third.mu.Lock()
 	invalid := third.policy.Snapshot().Invalid()
 	third.policy.Invalidate()
 	invalidAfterLoss := third.policy.Snapshot().Invalid()
-	third.mu.Unlock()
 	if !invalid || !invalidAfterLoss {
 		t.Fatalf("a fetched configuration two hand-overs on: invalid %v, after a transport loss %v; want both invalid", invalid, invalidAfterLoss)
 	}

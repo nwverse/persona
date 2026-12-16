@@ -30,7 +30,7 @@ func elicitationInteraction(in hookInput, ix *proto.Interaction) bool {
 		return false
 	}
 	ix.Kind, ix.Summary = proto.IxElicitation, in.Message
-	ix.Elicitation = &proto.Elicitation{Mode: mode, Message: in.Message, ID: in.ElicitationID}
+	ix.Elicitation = &proto.Elicitation{Mode: mode, Message: in.Message, ID: string(in.ElicitationID)}
 	if mode == "form" {
 		ix.Elicitation.RequestedSchema = in.RequestedSchema
 	} else {

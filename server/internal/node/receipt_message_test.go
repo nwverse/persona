@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -68,7 +69,7 @@ func TestDelegatedResultContext(t *testing.T) {
 				}{
 					{"Stop", "", true}, {"SessionStart", "", true}, {"Stop", "child", false}, {"UserPromptSubmit", "", false},
 				} {
-					raw, _ := json.Marshal(hookInput{SessionID: decidedSession, AgentID: boundary.agent, HookEventName: boundary.event})
+					raw, _ := json.Marshal(hookInput{SessionID: decidedSession, AgentID: hookwire.AgentID(boundary.agent), HookEventName: boundary.event})
 					if _, err := n.handleHook(t.Context(), sockRequest{Input: raw, Resume: boundary.resume}); err != nil {
 						t.Fatal(err)
 					}

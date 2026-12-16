@@ -28,12 +28,13 @@ type event struct {
 }
 
 func hookEventParams(in hookwire.Input, stopSig string, reportOnly bool) event {
-	p := event{SessionID: in.SessionID, Event: in.HookEventName, ToolName: in.ToolName, Message: in.Message, LastAssistantMessage: Snippet(in.LastAssistantMessage, 200), Cwd: in.Cwd, StopSig: stopSig, ReportOnly: reportOnly}
+	p := event{SessionID: string(in.SessionID), Event: in.HookEventName, ToolName: in.ToolName, Message: in.Message, LastAssistantMessage: Snippet(in.LastAssistantMessage, 200), Cwd: in.Cwd, StopSig: stopSig, ReportOnly: reportOnly}
 	if in.HookEventName == "UserPromptSubmit" {
 		p.PromptSource = HookPromptSource(in.Prompt)
 	}
 	return p
 }
+
 func ReportedEvent(in hookwire.Input) bool {
 	return ReportedHookEvent(in.HookEventName, in.ToolName)
 }
@@ -51,7 +52,7 @@ func HoldsForPhone(in hookwire.Input, req nodeclient.Request) bool {
 // Spooled says whether standby keeps a hook's event: what the node reports to the manager (notifyHookEvent). A
 // resumed hook was reported by the node it first reached; a global report-only one only for the events it reports.
 func Spooled(in hookwire.Input, req nodeclient.Request) bool {
-	if req.Resume || !nodeclient.ValidSessionID(in.SessionID) {
+	if req.Resume || !nodeclient.ValidSessionID(string(in.SessionID)) {
 		return false
 	}
 	return !req.ReportOnly || ReportedEvent(in)

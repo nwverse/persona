@@ -12,7 +12,7 @@ import (
 const decidedSession = "33333333-3333-4333-8333-333333333333"
 
 func decidedInput(cmd string) hookwire.Input {
-	b, _ := json.Marshal(map[string]any{"command": cmd, "description": "remove the views"})
+	b, _ := json.Marshal(map[string]string{"command": cmd, "description": "remove the views"})
 	return hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "Bash", ToolInput: b,
 		PermissionMode: "bypassPermissions"}
 }

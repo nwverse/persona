@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -606,14 +607,14 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 
 	// Only an active AskUserQuestion hook covering the same tool_use_id suppresses the duplicate clq_ card, while a
 	// different tool_use_id stays visible.
-	_, leaveOtherAsk := n.activeAsks.enter(proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_other_ask"})
+	_, leaveOtherAsk := n.activeAsks.Enter(proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_other_ask"})
 	if cards := n.outsideAskCards(); len(cards) != 1 || cards[0].ToolUseID != "toolu_hook_ask" {
 		leaveOtherAsk()
 		t.Fatalf("AskUserQuestion hook for a different tool_use_id hid clq_ card: %+v", cards)
 	}
 	leaveOtherAsk()
 
-	_, leaveSameAsk := n.activeAsks.enter(proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_hook_ask"})
+	_, leaveSameAsk := n.activeAsks.Enter(proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_hook_ask"})
 	if cards := n.outsideAskCards(); len(cards) != 0 {
 		leaveSameAsk()
 		t.Fatalf("AskUserQuestion hook for the same tool_use_id emitted duplicate clq_ card: %+v", cards)
@@ -687,7 +688,7 @@ func TestHookSessionFallingBackMidHookKeepsApproveUntilAllAsksFinish(t *testing.
 			SessionID:     sidA,
 			Cwd:           home,
 			ToolName:      "Bash",
-			ToolUseID:     toolID,
+			ToolUseID:     hookwire.ToolUseID(toolID),
 			ToolInput:     json.RawMessage(`{"command":"echo hi"}`),
 		})
 		go func(input json.RawMessage) {

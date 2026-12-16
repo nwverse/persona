@@ -24,9 +24,7 @@ func TestGateBindsALiteralDollarBodyButNotAnExpandedOne(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
 	n := h.n
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
-	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	base, release, err := n.gates().open("ex", "")
 	if err != nil {

@@ -6,9 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
-
 	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 )
 
 // Another PermissionRequest hook's answer (#2648). Claude Code runs every PermissionRequest hook at once and goes
@@ -47,7 +46,7 @@ type decisionWaiter struct {
 }
 
 func PermissionScope(in hookwire.Input) string {
-	return in.SessionID + "\x00" + in.AgentID + "\x00" + in.ToolName + "\x00"
+	return string(in.SessionID) + "\x00" + string(in.AgentID) + "\x00" + in.ToolName + "\x00"
 }
 
 // PermissionKey groups tool calls by scope and canonical input. For AskUserQuestion, only the questions identify
@@ -64,7 +63,7 @@ func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
 	defer d.mu.Unlock()
 	d.seen = true
 	for _, w := range d.waiting[key] {
-		if !w.answered && (in.ToolUseID == "" || w.call == "" || in.ToolUseID == w.call) {
+		if !w.answered && (string(in.ToolUseID) == "" || w.call == "" || string(in.ToolUseID) == w.call) {
 			w.answered = true
 			w.cancel()
 			return
@@ -74,7 +73,7 @@ func (d *Authorizer) Decide(in hookwire.Input, now time.Time) {
 	if d.unused == nil {
 		d.unused = map[string][]decisionReceipt{}
 	}
-	d.unused[key] = append(d.unused[key], decisionReceipt{in.ToolUseID, now})
+	d.unused[key] = append(d.unused[key], decisionReceipt{string(in.ToolUseID), now})
 }
 
 // forget drops answers kept longer than decidedKeep. d.mu is held.
@@ -97,7 +96,7 @@ func (d *Authorizer) forget(now time.Time) {
 func (d *Authorizer) Watch(ctx context.Context, in hookwire.Input) (context.Context, func() bool, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	key := PermissionKey(in)
-	w := &decisionWaiter{cancel: cancel, call: in.ToolUseID}
+	w := &decisionWaiter{cancel: cancel, call: string(in.ToolUseID)}
 	d.mu.Lock()
 	// Socket and plugin can overlap during handover. Only a tool-use
 	// identity proves these are the same call. Identical inputs alone

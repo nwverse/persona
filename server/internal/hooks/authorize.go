@@ -46,16 +46,16 @@ func Unavailable(err error) bool {
 // InteractionID is the same for every attempt of one hook call, so a hook that reconnects after a restart finds
 // its interaction again: the tool call it is about, else the hook process's own id.
 func InteractionID(in hookwire.Input, attempt string) string {
-	key := in.SessionID + "\x00" + in.HookEventName + "\x00" + in.ToolName + "\x00"
+	key := string(in.SessionID) + "\x00" + in.HookEventName + "\x00" + in.ToolName + "\x00"
 	switch {
 	case in.HookEventName == "Elicitation":
 		// One tool can ask multiple questions; only this hook attempt identifies a form request.
 		if attempt == "" {
 			return "ix_" + uuid.NewString()[:12]
 		}
-		key += in.MCPServerName + "\x00" + in.ElicitationID + "\x00attempt:" + attempt
+		key += in.MCPServerName + "\x00" + string(in.ElicitationID) + "\x00attempt:" + attempt
 	case in.ToolUseID != "":
-		key += in.ToolUseID
+		key += string(in.ToolUseID)
 	case attempt != "":
 		key += "attempt:" + attempt
 	default: // an older hook that does not reconnect
@@ -65,7 +65,7 @@ func InteractionID(in hookwire.Input, attempt string) string {
 	return "ix_" + hex.EncodeToString(sum[:])[:16]
 }
 
-type TerminalDecision struct{ atomic.Bool }
+type TerminalDecision = atomic.Bool
 type TerminalKey struct{}
 
 type occurrence struct {

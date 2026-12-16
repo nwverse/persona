@@ -186,7 +186,7 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 		return proto.Interaction{}, false
 	}
 	call := n.pendingOutsideAsk(c)
-	if call == nil || n.activeAsks.coversAsk(id, call.ToolUseID) || n.ccPlugins.coversAsk(id, call.ToolUseID) {
+	if call == nil || n.activeAsks.CoversAsk(id, call.ToolUseID) || n.ccPlugins.coversAsk(id, call.ToolUseID) {
 		return proto.Interaction{}, false
 	}
 	var ix proto.Interaction

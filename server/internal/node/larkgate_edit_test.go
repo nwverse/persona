@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -84,7 +85,7 @@ func runLarkEditHookForToolUse(t *testing.T, r *spaceRig, cwd, command, toolUseI
 		input[key] = value
 	}
 	raw, err := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash",
-		ToolUseID: toolUseID, Cwd: cwd, ToolInput: mustRaw(input)})
+		ToolUseID: hookwire.ToolUseID(toolUseID), Cwd: cwd, ToolInput: mustRaw(input)})
 	if err != nil {
 		t.Fatal(err)
 	}

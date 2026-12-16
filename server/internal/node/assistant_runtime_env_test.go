@@ -47,9 +47,7 @@ func prepareRuntimeAssistantEnvironment(t *testing.T, n *Node, proxied bool) str
 		g.Env["EXAMPLE_BASE"] = "https://upstream.example.test"
 		g.Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
 	}
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 	return cwd
 }
 
@@ -262,9 +260,7 @@ func TestRuntimeAssistantEnvironmentRelaySocketEnvProxy(t *testing.T) {
 	}
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{g}}
 	relayGates(&cfg)
-	n.mu.Lock()
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 
 	hello := assistantRuntimeHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true
@@ -363,9 +359,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 		Title:   "Plain",
 		Env:     map[string]string{"PLAIN_VALUE": "direct-value"},
 	}
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g1, g2, g3}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 
 	hello := assistantRuntimeHello()
 	hello["instance"] = "inst-stable"
@@ -596,9 +590,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	}
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{g1, gRelay}}
 	relayGates(&cfg)
-	n.mu.Lock()
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 
 	const sid = "agy-persistent-1"
 	const inst1 = "agy-inst-1"
@@ -928,9 +920,7 @@ func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	healthCwd := prepareAssistantForTest(t, n, filepath.Join(".persona", identity.SpaceHealth), nil, nil)
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, sendAllowed)}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 
 	hello := assistantRuntimeHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true

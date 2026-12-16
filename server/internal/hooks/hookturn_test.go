@@ -23,7 +23,7 @@ func TestJudgeHookTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		s    hookSignals
-		want hookVerdict
+		want int
 	}{
 		{"nothing counted: the heuristics decide", hookSignals{turn: hookTurn{}}, hookSilent},
 		{"only a pid known", hookSignals{turn: hookTurn{pid: 4}, spinner: true}, hookSilent},

@@ -17,10 +17,8 @@ import (
 // tightens. A conversation whose hook does not say so is left as before.
 func TestWriteBoundaryAppliesToAProtectedConversationWithoutItsState(t *testing.T) {
 	n, _ := runtimeNode(t)
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}, n.policy.Snapshot().FetchedAt())
 	n.setPolicy(n.policyConfig(), time.Now())
-	n.mu.Unlock()
 	assistantDir := n.assistantDirOf(".persona/assistant")
 	cwd := t.TempDir()
 	hook := func(tool string, input map[string]any) json.RawMessage {

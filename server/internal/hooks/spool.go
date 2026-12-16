@@ -11,9 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/nodeclient"
-
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // While a resident node has no manager connection (the manager restarting, crashed, or not installed yet), it answers

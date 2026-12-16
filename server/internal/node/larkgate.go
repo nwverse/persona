@@ -95,12 +95,12 @@ func (n *Node) larkGate(ctx context.Context, in hookInput, ix proto.Interaction)
 	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
 		return nil, nil
 	}
-	out, err := n.larkCheckOutcome(ctx, in.SessionID, in.Cwd, a.Command, ix)
+	out, err := n.larkCheckOutcome(ctx, string(in.SessionID), in.Cwd, a.Command, ix)
 	if err != nil || out.decision == "" {
 		return nil, err
 	}
 	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
-		if guest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); guest {
+		if guest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd); guest {
 			return nil, nil
 		}
 	}

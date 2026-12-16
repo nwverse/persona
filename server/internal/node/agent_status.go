@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/hooks"
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -211,7 +210,7 @@ func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string
 	if latest.IsZero() || !latest.After(blockedSince.Add(claudeBlockedStaleGrace)) || now.Sub(latest) >= claudeFreshWorking {
 		return false
 	}
-	if n.activeAsks.active(id) || n.ccPlugins.hasActivePermission(id) || n.allowDialog(id) != "" {
+	if n.activeAsks.Active(id) || n.ccPlugins.hasActivePermission(id) || n.allowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {

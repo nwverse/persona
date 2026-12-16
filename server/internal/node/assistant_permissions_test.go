@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,7 +34,7 @@ func TestAssistantAlwaysRechecksHub(t *testing.T) {
 		allowed = i == 0
 		fh.mu.Unlock()
 		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: session,
-			ToolName: "Bash", ToolUseID: command, ToolInput: json.RawMessage(`{"command":"` + command + `"}`)})
+			ToolName: "Bash", ToolUseID: hookwire.ToolUseID(command), ToolInput: json.RawMessage(`{"command":"` + command + `"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
 		cancel()

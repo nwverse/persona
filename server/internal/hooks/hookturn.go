@@ -191,13 +191,10 @@ type hookSignals struct {
 	now        time.Time
 }
 
-// hookVerdict is what the hooks make of the session.
-type hookVerdict = int
-
 const (
-	hookSilent hookVerdict = iota // the hooks have no say: the heuristics decide
-	Working                       // a turn is running
-	Resting                       // no turn is running: the host's word stands, nothing upgrades it to working
+	hookSilent = iota // the hooks have no say: the heuristics decide
+	Working           // a turn is running
+	Resting           // no turn is running: the host's word stands, nothing upgrades it to working
 )
 
 // judgeHookTurn decides from the hooks' counters, with the transcript and title only to catch what the hooks cannot
@@ -212,7 +209,7 @@ const (
 //     did not announce (a background task or a /loop waking Claude, a Stop hook that sent it on): the transcript has an
 //     open turn written after the Stop, then the heuristics of claudeStatus apply to it.
 //   - nothing counted yet: silent.
-func judgeHookTurn(s hookSignals) hookVerdict {
+func judgeHookTurn(s hookSignals) int {
 	t := s.turn
 	if !t.seen() {
 		return hookSilent
@@ -251,15 +248,16 @@ func judgeHookTurn(s hookSignals) hookVerdict {
 // reply a Stop ended the turn with. A subagent's events and a reconnecting hook's repeat do not count: they are not
 // the main agent's turns.
 func (h *Turns) Record(req nodeclient.Request, in hookwire.Input, now time.Time) (stopSig string) {
-	if req.Resume || in.AgentID != "" || !nodeclient.ValidSessionID(in.SessionID) {
+	sid := string(in.SessionID)
+	if req.Resume || in.AgentID != "" || !nodeclient.ValidSessionID(sid) {
 		return ""
 	}
-	h.Agent(in.SessionID, req.AgentPID, req.AgentStart, now) // before counting: a new process starts from zero
+	h.Agent(sid, req.AgentPID, req.AgentStart, now) // before counting: a new process starts from zero
 	switch in.HookEventName {
 	case "UserPromptSubmit":
-		h.Prompt(in.SessionID, now)
+		h.Prompt(sid, now)
 	case "Stop":
-		h.Stop(in.SessionID, now)
+		h.Stop(sid, now)
 		return StopSignature(in.LastAssistantMessage)
 	}
 	return ""
@@ -267,6 +265,6 @@ func (h *Turns) Record(req nodeclient.Request, in hookwire.Input, now time.Time)
 
 func (t hookTurn) Gone(alive func(int, string) bool) bool { return t.pid > 0 && !alive(t.pid, t.start) }
 func (t hookTurn) Stopped() bool                          { return t.stopped }
-func (t hookTurn) Judge(spinner, waiting, hasFile bool, fileMod time.Time, turnOpen, turnClosed bool, now time.Time) hookVerdict {
+func (t hookTurn) Judge(spinner, waiting, hasFile bool, fileMod time.Time, turnOpen, turnClosed bool, now time.Time) int {
 	return judgeHookTurn(hookSignals{t, spinner, waiting, hasFile, fileMod, turnOpen, turnClosed, now})
 }

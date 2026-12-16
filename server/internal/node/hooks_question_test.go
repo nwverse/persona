@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -152,7 +153,7 @@ func TestClaudeQuestionResumeKeepsOriginalToolUseID(t *testing.T) {
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	pre := func(id string) {
 		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: "s1", ToolName: "AskUserQuestion",
-			ToolUseID: id, ToolInput: input})
+			ToolUseID: hookwire.ToolUseID(id), ToolInput: input})
 		if _, err := n.handleHook(context.Background(), sockRequest{Input: raw}); err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +231,7 @@ func TestClaudeQuestionOutOfOrderPermissionRequestsKeepTheirIDs(t *testing.T) {
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	hook := func(event, id string, raw json.RawMessage) {
 		t.Helper()
-		in, _ := json.Marshal(hookInput{HookEventName: event, SessionID: "s1", ToolName: "AskUserQuestion", ToolUseID: id, ToolInput: raw})
+		in, _ := json.Marshal(hookInput{HookEventName: event, SessionID: "s1", ToolName: "AskUserQuestion", ToolUseID: hookwire.ToolUseID(id), ToolInput: raw})
 		if _, err := n.handleHook(context.Background(), sockRequest{Input: in}); err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +405,7 @@ func TestClaudeQuestionLateReceiptDoesNotCancelNextIdenticalQuestion(t *testing.
 	input, _ := json.Marshal(map[string]any{"questions": questions})
 	for _, id := range []string{"toolu_first", "toolu_second"} {
 		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: "s1", ToolName: "AskUserQuestion",
-			ToolUseID: id, ToolInput: input})
+			ToolUseID: hookwire.ToolUseID(id), ToolInput: input})
 		if _, err := n.handleHook(context.Background(), sockRequest{Input: raw}); err != nil {
 			t.Fatal(err)
 		}

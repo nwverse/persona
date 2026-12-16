@@ -67,7 +67,7 @@ func RouteHook(ctx context.Context, req nodeclient.Request, live func(context.Co
 		return reply{Output: &out}, true
 	case "hook.decided":
 		var in hookwire.Input
-		if json.Unmarshal(req.Input, &in) == nil && in.HookEventName == "PermissionRequest" && nodeclient.ValidSessionID(in.SessionID) {
+		if json.Unmarshal(req.Input, &in) == nil && in.HookEventName == "PermissionRequest" && nodeclient.ValidSessionID(string(in.SessionID)) {
 			auth.Decide(in, time.Now())
 		}
 		return reply{OK: true}, true

@@ -24,9 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/execpolicy"
-
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -333,9 +332,7 @@ func TestGateLetsThroughWhatThePhoneConfirmed(t *testing.T) {
 		return answer, nil
 	}, notifyOK)
 	n := h.n
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
-	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	base, release, err := n.gates().open("ex", "")
 	if err != nil {
@@ -466,9 +463,7 @@ fi
 	prepareAssistantForTest(t, n, ".persona/assistant", nil, nil)
 	g := proxiedGate(api.URL)
 	g.Tool = &proto.GateTool{Name: "example_api", Description: "Run ex."}
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
@@ -764,9 +759,7 @@ func TestGateReportNamesTheCardAndTheConversation(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true), Always: true, AnsweredBy: proto.AnsweredByAssistant}, nil
 	}, notifyOK)
 	n := h.n
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
-	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	base, release, err := n.gates().open("ex", "s1")
 	if err != nil {
@@ -959,9 +952,7 @@ func TestGateReportRememberedAlwaysIsNotACard(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true), Always: true, Remembered: true}, nil
 	}, notifyOK)
 	n := h.n
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
-	n.mu.Unlock()
 	t.Cleanup(func() { n.gates().close() })
 	base, release, err := n.gates().open("ex", "s1")
 	if err != nil {
@@ -1595,9 +1586,7 @@ func TestAssistantLarkForGateRefreshes(t *testing.T) {
 	hub.mu.Lock()
 	hub.lark = proto.AssistantLark{Gates: []proto.CommandGate{fresh}}
 	hub.mu.Unlock()
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{stale}}, time.Now().Add(-5*time.Second))
-	n.mu.Unlock()
 	cfg := n.gatePolicy(t.Context(), "ex").Config()
 	if len(cfg.Gates) != 1 || cfg.Gates[0].Env["EX_BASE"] != "http://127.0.0.1:1" {
 		t.Fatalf("refreshed: %+v", cfg)
@@ -1617,16 +1606,12 @@ func TestAssistantLarkForGateThrottlesAnAttempt(t *testing.T) {
 	hub.mu.Lock()
 	hub.lark = proto.AssistantLark{Gates: []proto.CommandGate{fresh}}
 	hub.mu.Unlock()
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{stale}}, time.Now().Add(-5*time.Second))
 	n.policy.BeginRefresh(time.Now(), gateRefreshInterval)
-	n.mu.Unlock()
 	if cfg := n.gatePolicy(t.Context(), "ex").Config(); cfg.Gates[0].Env["EX_BASE"] != "" {
 		t.Fatalf("a recent attempt still called the hub: %+v", cfg)
 	}
-	n.mu.Lock()
 	n.setPolicy(n.policyConfig(), time.Now().Add(-5*time.Second))
-	n.mu.Unlock()
 	if cfg := n.gatePolicy(t.Context(), "ex").Config(); cfg.Gates[0].Env["EX_BASE"] != "http://127.0.0.1:1" {
 		t.Fatalf("a later request refreshed: %+v", cfg)
 	}

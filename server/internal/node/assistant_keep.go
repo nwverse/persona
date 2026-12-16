@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/execpolicy"
-
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 

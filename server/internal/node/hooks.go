@@ -8,14 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -59,15 +57,14 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if json.Unmarshal(req.Input, &in) != nil {
 		return nil, nil
 	}
-	if !hooks.HasCall(ctx) { // not from node.sock (serveSock): as it is
-		ctx = hooks.WithCall(ctx, req)
-	}
-	defer n.hookFlights.enter(in.SessionID)() // its process waits on this call: not idle (model_restore.go)
-	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(in.SessionID) && !n.keptSessions()[in.SessionID] {
-		n.noteHerdrSessionID(in.SessionID, sess)
+	sid := string(in.SessionID)
+	ctx = hooks.WithCall(ctx, req)
+	defer n.hookFlights.enter(sid)() // its process waits on this call: not idle (model_restore.go)
+	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+		n.noteHerdrSessionID(sid, sess)
 		return nil, nil // a blocked named herdr session (herdrsessions.go): nothing reported, no card; Claude Code asks itself
 	}
-	if n.sessionBlocked(in.SessionID, in.Cwd) {
+	if n.sessionBlocked(sid, in.Cwd) {
 		return nil, nil // a blocked Agent folder (agentdirs.go): nothing reported, no card; Claude Code asks itself
 	}
 	if req.ReportOnly && !n.takesReport(in) {
@@ -90,7 +87,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if !req.ReportOnly {
 		switch in.HookEventName {
 		case "Stop", "SessionStart":
-			n.receipts.Boundary(in.HookEventName, in.SessionID, in.AgentID, req.Resume)
+			n.receipts.Boundary(in.HookEventName, sid, string(in.AgentID), req.Resume)
 		case "PostToolUse", "PostToolUseFailure":
 			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
 				n.questions.Complete(in, time.Now())
@@ -99,7 +96,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 				n.rememberTranscript(in)
 				n.notifyHookEvent(ctx, req, in, stopSig)
 			}
-			return n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), in.ToolUseID, hooks.PermissionKey(in)), nil
+			return n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in)), nil
 		}
 	}
 	if n.peer == nil {
@@ -110,22 +107,22 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 		return nil, nil
 	}
-	if validID(in.SessionID) {
-		n.ccPlugins.notePersonaHook(in.SessionID, req.AgentPID)
+	if validID(sid) {
+		n.ccPlugins.notePersonaHook(sid, req.AgentPID)
 	}
 	// An Orca pane is bound only on a machine that enables Orca: elsewhere nothing could drive it, and the hook
 	// reported no pane for it before Orca was a host (a herdr machine behaves as it did).
 	if paneKindOK(n, req.Pane) {
-		n.bindPane(req.Pane, in.SessionID)
+		n.bindPane(req.Pane, sid)
 		if in.HookEventName == "SessionStart" {
-			n.noteSessionStart(req.Pane, in.SessionID) // rule 2 of a session's owner (ownership.go)
+			n.noteSessionStart(req.Pane, sid) // rule 2 of a session's owner (ownership.go)
 		}
 	}
 	if in.HookEventName == "SessionStart" {
-		n.resumeOnSessionStart(req.Pane, in.SessionID) // herdr's restore follows it to the new session (herdrresume.go)
+		n.resumeOnSessionStart(req.Pane, sid) // herdr's restore follows it to the new session (herdrresume.go)
 	}
 	if !req.ReportOnly && in.PermissionMode != "" {
-		n.followClaudeResumeMode(in.SessionID, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
+		n.followClaudeResumeMode(sid, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
 	}
 	n.rememberTranscript(in)
 	if !req.Resume { // the event was reported on the first attempt
@@ -133,7 +130,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	}
 	if in.HookEventName == "PreToolUse" {
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
-			session := n.canonicalAssistantSession(in.SessionID)
+			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
 				return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
 			}
@@ -143,8 +140,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	// needs only the cua-driver and op checks below: one that names neither goes on here, before the card's title is
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
-	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(in.SessionID, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(in.ToolInput) && !bashNamesOp(in.ToolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(in.SessionID) && !req.WriteBoundary {
+	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(in.ToolInput) && !bashNamesOp(in.ToolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary {
 		return nil, nil // not a conversation started with the write boundary either: that one is checked below
 	}
 
@@ -153,10 +150,10 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		createdAt = *req.CreatedAt
 	}
 	ix := proto.Interaction{
-		ID: hooks.InteractionID(in, req.Attempt), SessionID: in.SessionID, Cwd: in.Cwd, CreatedAt: createdAt,
-		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: in.ToolUseID, ToolInput: in.ToolInput,
+		ID: hooks.InteractionID(in, req.Attempt), SessionID: sid, Cwd: in.Cwd, CreatedAt: createdAt,
+		ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: string(in.ToolUseID), ToolInput: in.ToolInput,
 		Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest",
-		AgentID: in.AgentID, AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
+		AgentID: string(in.AgentID), AgentType: in.AgentType, MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource,
 		ContextText: approvalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
@@ -165,12 +162,12 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	// A card of a headless conversation is placed in its directory, where it started, not where the model's last
 	// `cd` left the hook: a health conversation's card in health/reports or /tmp is still the health space's (#2368).
 	n.mu.Lock()
-	proc := n.procs[in.SessionID]
+	proc := n.procs[sid]
 	n.mu.Unlock()
 	if proc != nil {
 		ix.Cwd = identity.CardCwd(proc.cwd, in.Cwd)
 	}
-	if p := n.transcriptPath(in.SessionID); p != "" {
+	if p := n.transcriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
 			ix.SessionTitle = n.meta(p, st).title
 		}
@@ -220,7 +217,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if req.WriteBoundary {
 			_ = n.awaitStateLoaded(ctx)
 		}
-		decision := n.fileBoundaryDecision(ctx, in.SessionID, in.Cwd, in.ToolName, in.ToolInput, nil)
+		decision := n.fileBoundaryDecision(ctx, sid, in.Cwd, in.ToolName, in.ToolInput, nil)
 		if res, handled, _ := n.resolveWriteBoundary(ctx, ix, decision); handled {
 			if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
 				return preToolDecision("allow", ""), nil
@@ -252,10 +249,10 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return preToolDecision("deny", "Session state unavailable."), nil
 		}
-		if isGuest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); isGuest {
+		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
 			return preToolDecision("deny", "Bash is not available in guest sessions."), nil
 		}
-		if !n.isAssistantSession(in.SessionID) {
+		if !n.isAssistantSession(sid) {
 			if !req.WriteBoundary {
 				return nil, nil
 			}
@@ -279,14 +276,14 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Session state unavailable."}), nil
 		}
-		if isGuest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); isGuest {
+		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Guest sessions cannot change permission mode."}), nil
 		}
 		var p struct {
 			Plan string `json:"plan"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(in.SessionID)
+		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(sid)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)
@@ -297,7 +294,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		decided := &terminalDecided{}
 		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, terminalDecidedKey{}, decided))
 		defer endAsk()
-		stopWatch := n.planAfterTerminal(in.SessionID, func() {
+		stopWatch := n.planAfterTerminal(sid, func() {
 			decided.Store(true) // the card is withdrawn as decided on the computer, not as a hook that went away
 			endAsk()
 		})
@@ -320,7 +317,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		mode := cmp.Or(proto.PlanAfterMode(ix.PlanThen), res.Mode, proto.ModeBypass)
 		if n.peer != nil && res.ModeActor != nil {
-			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: in.SessionID, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
+			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
@@ -391,32 +388,32 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Session state unavailable."}), nil
 		}
-		assistant := n.isAssistantSession(in.SessionID)
-		if assistant && n.assistantOrigin(in.SessionID) == originInbox {
-			_, originCwd := n.assistantOriginCwd(in.SessionID)
+		assistant := n.isAssistantSession(sid)
+		if assistant && n.assistantOrigin(sid) == originInbox {
+			_, originCwd := n.assistantOriginCwd(sid)
 			if n.isInboxSharedMemoryWrite(in.ToolName, in.ToolInput, firstNonEmpty(in.Cwd, originCwd), originCwd) {
-				n.logf("assistant %s: %s to shared auto-memory denied in Inbox conversation", short(in.SessionID), in.ToolName)
+				n.logf("assistant %s: %s to shared auto-memory denied in Inbox conversation", short(sid), in.ToolName)
 				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
 			}
 		}
 		if assistant && n.ownWorkspaceCall(in) { // its own directory, however the path spells it (assistant_workspace_allow.go)
-			n.logf("assistant %s: %s in its own directory allowed without a card", short(in.SessionID), in.ToolName)
+			n.logf("assistant %s: %s in its own directory allowed without a card", short(sid), in.ToolName)
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 		}
 		if assistant && n.readOutsideCall(in) { // a read elsewhere, not of a space or a credential (assistant_read_outside.go)
-			n.logf("assistant %s: %s outside its directory allowed without a card", short(in.SessionID), in.ToolName)
+			n.logf("assistant %s: %s outside its directory allowed without a card", short(sid), in.ToolName)
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 		}
 		rule := map[string]any{"toolName": in.ToolName}
-		isGuest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd)
+		isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd)
 		// Inbox handling conversations process untrusted external input, so never offer a whole-tool
 		// Bash session grant that would auto-approve arbitrary later shell mutations (#15267).
 		// Guests never receive hub-remembered Always allow grants.
-		if assistant && !isGuest && !(in.ToolName == "Bash" && n.assistantOrigin(in.SessionID) == originInbox) {
+		if assistant && !isGuest && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
 			alwaysKey := "tool:" + in.ToolName
 			if scope := fileRuleScope(in.ToolName, in.ToolInput); scope != "" {
 				// Claude Code matches path rules on Read and Edit only; Edit(path) covers every file-editing tool,
@@ -441,8 +438,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		// is the node's in-memory session × name table (fold_grants.go); it never
 		// becomes a Claude addRules rule for the meta-tool. Assistant sessions keep
 		// their hub-remembered AlwaysKeys path above and are not granted here.
-		if foldOK && !assistant && n.foldGrants.Allow(in.SessionID, foldInner) {
-			n.logf("fold grant allows %s through %s in session %s", foldInner, in.ToolName, short(in.SessionID))
+		if foldOK && !assistant && n.foldGrants.Allow(sid, foldInner) {
+			n.logf("fold grant allows %s through %s in session %s", foldInner, in.ToolName, short(sid))
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -470,8 +467,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			// rejects the call anyway, and the one-shot allow still lets the chain
 			// return its validation error.
 			if res.Always && foldOK {
-				n.foldGrants.Grant(in.SessionID, foldInner)
-				n.logf("fold always-grant %s for session %s", foldInner, short(in.SessionID))
+				n.foldGrants.Grant(sid, foldInner)
+				n.logf("fold always-grant %s for session %s", foldInner, short(sid))
 			}
 		case res.Always && !assistant && !isGuest:
 			d["updatedPermissions"] = []any{map[string]any{
@@ -480,7 +477,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 			}}
 		}
 		if !assistant { // Claude may not take it: its safety checks keep their dialog (allowwatch.go, #3752)
-			n.watchAllow(in.SessionID, n.allowPane(req, in.SessionID))
+			n.watchAllow(sid, n.allowPane(req, sid))
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		return permissionDecision(d), nil
@@ -490,10 +487,10 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 
 // rememberTranscript keeps the transcript path a hook names for its session.
 func (n *Node) rememberTranscript(in hookInput) {
-	if in.TranscriptPath == "" || !validID(in.SessionID) {
+	if in.TranscriptPath == "" || !validID(string(in.SessionID)) {
 		return
 	}
-	n.setPath(in.SessionID, in.TranscriptPath)
+	n.setPath(string(in.SessionID), in.TranscriptPath)
 }
 
 func (n *Node) notifyHookEvent(ctx context.Context, req sockRequest, in hookInput, stopSig string) {
@@ -515,10 +512,11 @@ func paneKindOK(n *Node, pane string) bool {
 }
 
 func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any, bool) {
+	sid := string(in.SessionID)
 	if in.HookEventName != "PreToolUse" || in.SessionID == "" {
 		return nil, false
 	}
-	st, ok := n.state.get(in.SessionID)
+	st, ok := n.state.get(sid)
 	if !ok || !st.DispatchReadonly {
 		return nil, false
 	}
@@ -534,7 +532,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 		if i := gateOf(cfg.Gates, cmd); i >= 0 {
 			gate := cfg.Gates[i]
 			if gateUsageRequested(args) {
-				_, launch := n.assistantOriginCwd(in.SessionID)
+				_, launch := n.assistantOriginCwd(sid)
 				return true, readonlyguard.GateUsageAllowed(valid, larkgateport.LocalQuery(gate.Command, args, nil, literal), launch, st.Cwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, gate) })
 			}
 			return true, valid && proveGateReadOnlyArgs(cfg, i, args, cwd, literal)
@@ -545,7 +543,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 		if !valid {
 			return true, false
 		}
-		remote := n.isRemoteRuntimeSession(in.SessionID)
+		remote := n.isRemoteRuntimeSession(sid)
 		risk := n.larkCLIRiskIn(ctx, cfg, true)
 		return true, proveLarkCLIReadOnlyArgs(cfg, args, risk, remote, false) == ""
 	}
@@ -561,11 +559,12 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, in hookInput) (any,
 // event never binds a pane (a claude that a tmux server started inherits the pane's variable without being in it, and
 // would take the pane from the claude that is; the node finds the session of a pane by itself, panes_bind.go).
 func (n *Node) takesReport(in hookInput) bool {
-	if !validID(in.SessionID) || !hooks.ReportedEvent(in) {
+	sid := string(in.SessionID)
+	if !validID(sid) || !hooks.ReportedEvent(in) {
 		return false
 	}
-	_, ours := n.state.get(in.SessionID)
-	return !ours && !n.isAssistantSession(in.SessionID)
+	_, ours := n.state.get(sid)
+	return !ours && !n.isAssistantSession(sid)
 }
 
 func permissionDecision(d map[string]any) any {
@@ -644,7 +643,6 @@ func (n *Node) watchAgent(ctx context.Context, req sockRequest) (_ context.Conte
 // ask forwards an interaction to the hub and blocks until the phone answers, it expires, or the hook is cancelled.
 // It fails with errNodeGone when the hub connection ends first: a resumable hook then asks the next node.
 func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
-
 	hooks.AfterEvent(ctx)
 	if c, ok := ctx.Value(codexApprovalOwner{}).(*codexConn); ok {
 		return c.askResumable(ctx, ix)
@@ -666,94 +664,13 @@ func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolut
 	return n.decided.Authorize(ctx, n.peer, ix, origin)
 }
 
-type activeAskKey struct {
-	session, toolUseID string
-}
-
-// activeAskTracker counts in-flight interaction.create RPCs per session (so fallback claudeSessions rows keep
-// Capabilities.Approve = true for any active hook card) and per AskUserQuestion call (so outsideAskCards suppresses
-// only a duplicate transcript card for that same question, never hiding an open question behind an unrelated tool
-// permission hook).
-type activeAskTracker struct {
-	mu           sync.Mutex
-	bySession    map[string]int
-	askByCall    map[activeAskKey]int
-	askWithoutID map[string]int
-}
-
-func (a *activeAskTracker) enter(ix proto.Interaction) (firstForSession bool, leave func() bool) {
-	sid := ix.SessionID
-	isAsk := ix.Kind == proto.IxQuestion || ix.ToolName == askTool
-	a.mu.Lock()
-	if a.bySession == nil {
-		a.bySession = map[string]int{}
-	}
-	a.bySession[sid]++
-	firstForSession = a.bySession[sid] == 1
-	if isAsk {
-		if ix.ToolUseID != "" {
-			if a.askByCall == nil {
-				a.askByCall = map[activeAskKey]int{}
-			}
-			a.askByCall[activeAskKey{session: sid, toolUseID: ix.ToolUseID}]++
-		} else {
-			if a.askWithoutID == nil {
-				a.askWithoutID = map[string]int{}
-			}
-			a.askWithoutID[sid]++
-		}
-	}
-	a.mu.Unlock()
-	var once sync.Once
-	return firstForSession, func() bool {
-		lastForSession := false
-		once.Do(func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if a.bySession[sid]--; a.bySession[sid] <= 0 {
-				delete(a.bySession, sid)
-				lastForSession = true
-			}
-			if isAsk {
-				if ix.ToolUseID != "" {
-					k := activeAskKey{session: sid, toolUseID: ix.ToolUseID}
-					if a.askByCall[k]--; a.askByCall[k] <= 0 {
-						delete(a.askByCall, k)
-					}
-				} else {
-					if a.askWithoutID[sid]--; a.askWithoutID[sid] <= 0 {
-						delete(a.askWithoutID, sid)
-					}
-				}
-			}
-		})
-		return lastForSession
-	}
-}
-
-func (a *activeAskTracker) active(session string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.bySession[session] > 0
-}
-
-// coversAsk reports whether an active AskUserQuestion hook interaction already covers (session, toolUseID).
-func (a *activeAskTracker) coversAsk(session, toolUseID string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.askWithoutID[session] > 0 {
-		return true
-	}
-	return toolUseID != "" && a.askByCall[activeAskKey{session: session, toolUseID: toolUseID}] > 0
-}
-
 // enterActiveAsk marks ix's session as holding an in-flight interaction.create RPC. When the session is currently
 // listed via claudeSessions (outside Persona's managed panes), entering flushes sessions.changed (Capabilities.Approve
 // = true) to the wire before interaction.create reaches the hub so clients do not lock the card, and leaving pokes a
 // refresh once the last active interaction for that session finishes.
 func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() {
 	id := ix.SessionID
-	first, leave := n.activeAsks.enter(ix)
+	first, leave := n.activeAsks.Enter(ix)
 	if first && n.isOutsideListed(id) {
 		n.outsideListGen.Add(1)
 		n.flushOutsideSessions(ctx)

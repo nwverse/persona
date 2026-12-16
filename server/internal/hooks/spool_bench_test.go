@@ -2,10 +2,13 @@ package hooks
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 
 	"github.com/google/uuid"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -15,7 +18,7 @@ import (
 func benchSpoolEntries() []spoolEntry {
 	out := make([]spoolEntry, spoolMost)
 	for i := range out {
-		in, _ := json.Marshal(map[string]any{"hook_event_name": "PostToolUse", "session_id": "33333333-3333-4333-8333-333333333333", "tool_name": "Read",
+		in, _ := json.Marshal(map[string]string{"hook_event_name": "PostToolUse", "session_id": decidedSession, "tool_name": "Read",
 			"cwd": "/work/project", "tool_response": strings.Repeat("x", 1900)})
 		out[i] = spoolEntry{ID: uuid.NewString(), At: time.Now(), Kind: "hook", Request: nodeclient.Request{Kind: "hook", Input: in}}
 	}
@@ -51,6 +54,33 @@ func BenchmarkSpoolAddFull(b *testing.B) {
 		e.ID = uuid.NewString()
 		if dropped, err := sp.Add(e); err != nil || dropped == 0 {
 			b.Fatal(dropped, err)
+		}
+	}
+}
+
+// A connection replaying a full spool.
+func BenchmarkSpoolReplay(b *testing.B) {
+	entries := benchSpoolEntries()
+	var file []byte
+	for _, e := range entries {
+		line, _ := json.Marshal(e)
+		file = append(append(file, line...), '\n')
+	}
+	ready := make(chan struct{})
+	close(ready)
+	r := Replay{ownPane: func(s string) string { return s }, observe: func(nodeclient.Request, hookwire.Input, time.Time) (string, bool) { return "", true }, send: func(event) error { return nil }, logf: b.Logf}
+	for b.Loop() {
+		b.StopTimer()
+		path := filepath.Join(b.TempDir(), SpoolFile)
+		if err := os.WriteFile(path, file, 0o600); err != nil {
+			b.Fatal(err)
+		}
+		sp := OpenSpool(path)
+		r.ahead = &ReplayAhead{}
+		b.StartTimer()
+		r.Run(b.Context(), sp, make(chan struct{}), ready, nil)
+		if left := sp.Load(); len(left) != 0 {
+			b.Fatalf("%d left", len(left))
 		}
 	}
 }

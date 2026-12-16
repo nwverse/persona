@@ -100,9 +100,7 @@ func TestCodexWriteBoundaryWithoutAPolicy(t *testing.T) {
 		t.Fatalf("a process started without the boundary was checked: %+v", got)
 	}
 	p.writeLaunchPolicy = proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
-	n.mu.Lock()
 	n.setPolicy(n.policyConfig(), time.Now()) // a policy fetched with the boundary off
-	n.mu.Unlock()
 	if got := call("Bash", "off", "git clone https://example.com/repo"); !got.Known() || !got.Allowed() {
 		t.Fatalf("a fetched policy with the boundary off still refused: %+v", got)
 	}

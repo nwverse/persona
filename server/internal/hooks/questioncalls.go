@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
-
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -108,20 +107,20 @@ func (q *Questions) Before(in hookwire.Input, now time.Time) {
 	defer q.mu.Unlock()
 	q.forget(now)
 	for _, id := range q.pending[key] {
-		if id.id == in.ToolUseID {
+		if id.id == string(in.ToolUseID) {
 			return
 		}
 	}
 	scope := PermissionScope(in)
 	for attemptKey, id := range q.attempts {
-		if id.id == in.ToolUseID && strings.HasPrefix(attemptKey, scope) {
+		if id.id == string(in.ToolUseID) && strings.HasPrefix(attemptKey, scope) {
 			return
 		}
 	}
 	if q.pending == nil {
 		q.pending = map[string][]questionID{}
 	}
-	q.pending[key] = append(q.pending[key], questionID{id: in.ToolUseID, at: now})
+	q.pending[key] = append(q.pending[key], questionID{id: string(in.ToolUseID), at: now})
 	// A delayed replay carries the event's original time: it belongs before a live PreToolUse that arrived first.
 	sort.SliceStable(q.pending[key], func(i, j int) bool { return q.pending[key][i].at.Before(q.pending[key][j].at) })
 }
@@ -340,7 +339,7 @@ func (q *Questions) Complete(in hookwire.Input, now time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.forget(now)
-	q.completeLocked(questionCallID{PermissionScope(in), in.ToolUseID}, now)
+	q.completeLocked(questionCallID{PermissionScope(in), string(in.ToolUseID)}, now)
 }
 
 // completeLocked records one exact completion and releases all of its overlapping waiters. q.mu is held.

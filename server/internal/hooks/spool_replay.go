@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
-
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -135,11 +134,11 @@ func (a *ReplayAhead) Note(req nodeclient.Request) {
 	if a.done {
 		return
 	}
-	if nodeclient.ValidSessionID(in.SessionID) {
+	if nodeclient.ValidSessionID(string(in.SessionID)) {
 		if a.sessions == nil {
 			a.sessions = map[string]bool{}
 		}
-		a.sessions[in.SessionID] = true
+		a.sessions[string(in.SessionID)] = true
 	}
 	if req.Pane != "" && !req.ReportOnly {
 		if a.panes == nil {
@@ -157,7 +156,7 @@ func (a *ReplayAhead) Behind(e spoolEntry) bool {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.sessions[in.SessionID]
+	return a.sessions[string(in.SessionID)]
 }
 
 // paneTaken: a live hook bound pane since.
@@ -174,21 +173,19 @@ func (a *ReplayAhead) finish() {
 }
 
 // What became of one replayed notification.
-type notifyOutcome int
-
 const (
-	notifySent     notifyOutcome = iota // handed over: it leaves the spool
-	NotifyGone                          // the connection is gone: kept, no try counted
-	notifyBusy                          // the manager still has an earlier try (nodeproto.ErrSpoolBusy): kept, no try counted
-	notifyHubAway                       // the manager cannot reach the hub now (nodeproto.ErrHubAway): kept, no try counted
-	notifyRefused                       // refused: kept, a try counted
-	notifyTimedOut                      // not answered in ReplayNotifyTimeout: kept, a try counted
-	notifyDropped                       // refused for good, or once too often: gone from the spool
+	notifySent     = iota // handed over: it leaves the spool
+	NotifyGone            // the connection is gone: kept, no try counted
+	notifyBusy            // the manager still has an earlier try (nodeproto.ErrSpoolBusy): kept, no try counted
+	notifyHubAway         // the manager cannot reach the hub now (nodeproto.ErrHubAway): kept, no try counted
+	notifyRefused         // refused: kept, a try counted
+	notifyTimedOut        // not answered in ReplayNotifyTimeout: kept, a try counted
+	notifyDropped         // refused for good, or once too often: gone from the spool
 )
 
 // ReplayNotify hands the manager one kept notification. It counts a failed try (sp.failed) when it was refused or not
 // answered, and drops one that can never be sent; it does not remove a sent one.
-func (n *Replay) ReplayNotify(ctx context.Context, sp *Spool, e spoolEntry) notifyOutcome {
+func (n *Replay) ReplayNotify(ctx context.Context, sp *Spool, e spoolEntry) int {
 	cctx, cancel := context.WithTimeout(ctx, ReplayNotifyTimeout)
 	req := e.Request
 	req.Pane = n.ownPane(req.Pane) // kept as the client sent it (serveSock translates live ones)
@@ -203,7 +200,7 @@ func (n *Replay) ReplayNotify(ctx context.Context, sp *Spool, e spoolEntry) noti
 		return notifyDropped
 	}
 	var refused *rpc.Error
-	var r notifyOutcome
+	var r int
 	switch {
 	case err == nil:
 		return notifySent

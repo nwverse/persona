@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/execpolicy"
-
 	"github.com/nwverse/persona/server/internal/hooks"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -444,7 +443,7 @@ func (n *Node) writeBoundaryBashOnly(ctx context.Context, in hookInput, ix proto
 	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
 		return nil, nil
 	}
-	decision := n.writeBoundaryBash(ctx, n.policySnapshot(ctx), in.SessionID, in.Cwd, a.Command)
+	decision := n.writeBoundaryBash(ctx, n.policySnapshot(ctx), string(in.SessionID), in.Cwd, a.Command)
 	res, handled, err := n.resolveWriteBoundary(ctx, ix, decision)
 	if !handled {
 		return nil, err

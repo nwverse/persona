@@ -32,12 +32,12 @@ func (n *Node) larkGateWithEdit(ctx context.Context, in hookInput, ix proto.Inte
 		return n.larkGate(ctx, in, ix)
 	}
 	ix.EditableText = original
-	out, err := n.larkCheckOutcome(ctx, in.SessionID, in.Cwd, a.Command, ix)
+	out, err := n.larkCheckOutcome(ctx, string(in.SessionID), in.Cwd, a.Command, ix)
 	if err != nil || out.decision == "" {
 		return nil, err
 	}
 	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
-		if guest, _, _, _, _ := n.guestSessionInfo(in.SessionID, in.Cwd); guest {
+		if guest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd); guest {
 			return nil, nil
 		}
 	}
@@ -48,7 +48,7 @@ func (n *Node) larkGateWithEdit(ctx context.Context, in hookInput, ix proto.Inte
 	if card.InteractionID == "" {
 		card.InteractionID = ix.ID
 	}
-	updated, err := n.applyLarkEdit(ctx, cfg, in.SessionID, card, a.Command, in.Cwd, call, span, out.editedText)
+	updated, err := n.applyLarkEdit(ctx, cfg, string(in.SessionID), card, a.Command, in.Cwd, call, span, out.editedText)
 	if err != nil {
 		return preToolDecision("deny", err.Error()), nil
 	}

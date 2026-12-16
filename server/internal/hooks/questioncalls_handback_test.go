@@ -10,7 +10,7 @@ import (
 )
 
 func handBackInput() hookwire.Input {
-	input, _ := json.Marshal(map[string]any{"questions": []map[string]any{{"question": "Which?"}}})
+	input := json.RawMessage(`{"questions":[{"question":"Which?"}]}`)
 	return hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession, ToolName: "AskUserQuestion", ToolInput: input}
 }
 
@@ -37,7 +37,7 @@ func TestQuestionHandBackDoesNotLeakPendingIntoNextQuestion(t *testing.T) {
 	now := time.Now()
 	for _, id := range []string{"toolu_first", "toolu_second"} {
 		pre := in
-		pre.HookEventName, pre.ToolUseID = "PreToolUse", id
+		pre.HookEventName, pre.ToolUseID = "PreToolUse", hookwire.ToolUseID(id)
 		q.Before(pre, now)
 	}
 	if !q.HandBack(in, "a1", nil, now) {
@@ -48,7 +48,7 @@ func TestQuestionHandBackDoesNotLeakPendingIntoNextQuestion(t *testing.T) {
 	}
 	for _, id := range []string{"toolu_first", "toolu_second"} {
 		post := in
-		post.HookEventName, post.ToolUseID = "PostToolUse", id
+		post.HookEventName, post.ToolUseID = "PostToolUse", hookwire.ToolUseID(id)
 		post.ToolInput = nil
 		q.Complete(post, now)
 	}
@@ -67,7 +67,7 @@ func TestQuestionHandBackSkipsAlreadyCompletedPending(t *testing.T) {
 	now := time.Now()
 	for _, id := range []string{"toolu_first", "toolu_second"} {
 		pre := in
-		pre.HookEventName, pre.ToolUseID = "PreToolUse", id
+		pre.HookEventName, pre.ToolUseID = "PreToolUse", hookwire.ToolUseID(id)
 		q.Before(pre, now)
 	}
 	firstPost := in

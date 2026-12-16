@@ -120,9 +120,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 	const gated = "chat_api"
 	g := exampleGate("")
 	g.Tool = &proto.GateTool{Name: gated, Description: "Run ex."}
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
 	n.noteModes(sid, proto.ModeDefault, "") // the card is the point: Full access would let the write through (#25228)
@@ -394,9 +392,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	g := proxiedGate(api.URL, rules...)
 	g.PathPrefix = pathPrefix
 	g.Tool = &proto.GateTool{Name: rig.toolName, Description: "Run ex."}
-	n.mu.Lock()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{g}}, time.Now().Add(time.Hour))
-	n.mu.Unlock()
 
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)

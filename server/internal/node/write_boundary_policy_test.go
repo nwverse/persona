@@ -76,9 +76,7 @@ func TestWriteBoundaryWithoutAPolicy(t *testing.T) {
 	}
 
 	t.Run("a policy fetched with the boundary off", func(t *testing.T) {
-		n.mu.Lock()
 		n.setPolicy(proto.AssistantLark{}, time.Now())
-		n.mu.Unlock()
 		if got := decision(t, edit, true); got == "deny" {
 			t.Fatal("a protected Edit was refused under a fetched policy with the boundary off")
 		}
@@ -125,15 +123,11 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 	if got := n.launchWritePolicy(ctx, "crashed", main); !got.Equal(enforced) {
 		t.Fatalf("replacement of a crashed protected process starts with %+v, want %+v", got, enforced)
 	}
-	n.mu.Lock()
 	n.setPolicy(n.policyConfig(), time.Now()) // a policy fetched, with the boundary off
-	n.mu.Unlock()
 	if got := n.launchWritePolicy(ctx, "conv", main); !got.IsZero() {
 		t.Fatalf("a known policy with the boundary off started with %+v", got)
 	}
-	n.mu.Lock()
 	n.setPolicy(n.policyConfig(), time.Time{}) // unknown again: what was kept is gone
-	n.mu.Unlock()
 	if got := n.launchWritePolicy(ctx, "conv", main); !got.IsZero() {
 		t.Fatalf("a start after a known policy still used the kept boundary %+v", got)
 	}
@@ -180,9 +174,7 @@ func TestWriteLaunchPolicyKeptAcrossConnections(t *testing.T) {
 // the manager's word that it is not the main conversation forgets that.
 func TestCompactStartsMainWithoutTheStoredMark(t *testing.T) {
 	n, _ := testNode(t)
-	n.mu.Lock()
 	n.policy.Keep("kept", proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce})
-	n.mu.Unlock()
 	for _, tc := range []struct {
 		name     string
 		id       string

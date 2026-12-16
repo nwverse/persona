@@ -14,13 +14,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hooks"
-
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func hookReq(event, tool string, mod func(*sockRequest)) sockRequest {
-	b, _ := json.Marshal(map[string]any{"hook_event_name": event, "session_id": reportSession, "tool_name": tool, "cwd": "/work/project"})
+	b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: reportSession, ToolName: tool, Cwd: "/work/project"})
 	r := sockRequest{Kind: "hook", Input: b, Pane: "w1:p1", Attempt: "att-" + event + tool}
 	if mod != nil {
 		mod(&r)

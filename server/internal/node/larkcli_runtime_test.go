@@ -187,10 +187,8 @@ func TestLarkCLIReadonlyStaleProof(t *testing.T) {
 	if !allowed() {
 		t.Fatal("current proof rejected")
 	}
-	n.mu.Lock()
 	n.policy.Invalidate()
 	n.setPolicy(n.policyConfig(), time.Now())
-	n.mu.Unlock()
 	if allowed() {
 		t.Fatal("old generation accepted after refresh")
 	}
