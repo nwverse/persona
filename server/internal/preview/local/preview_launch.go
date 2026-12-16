@@ -268,7 +268,7 @@ func Servers(ctx context.Context, params json.RawMessage) (any, error) {
 		go func(s *previewServer) {
 			defer wg.Done()
 			pr := localport.Probe(pctx, s.Port, "")
-			s.Listening, s.Title = pr.HTTP || pr.Title != "", pr.Title
+			s.Listening, s.Title = pr.HTTP() || pr.Title() != "", pr.Title()
 			if !s.Listening { // something that is not HTTP (yet): it listens all the same
 				if c, err := localport.Dial(pctx, s.Port, ""); err == nil {
 					c.Close()

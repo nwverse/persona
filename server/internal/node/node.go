@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/osproc"
 	previewlocal "github.com/nwverse/persona/server/internal/preview/local"
+	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"io"
 	"log"
 	"os"
@@ -74,16 +75,15 @@ type Node struct {
 	usageDirs usageDirsOn
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
-	managerInfoOnce           sync.Once
-	sourceSend                atomic.Bool
-	managerToolVisibility     atomic.Bool
-	managerNetTunnel          atomic.Bool
-	managerRouteLeases        atomic.Bool
-	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
-	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
-	worktreeCacheSweepRunning atomic.Bool
-	routeFences               routeFenceState
-	netTunnels                netTunnelState
+	managerInfoOnce       sync.Once
+	sourceSend            atomic.Bool
+	managerToolVisibility atomic.Bool
+	managerNetTunnel      atomic.Bool
+	managerRouteLeases    atomic.Bool
+	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
+	managerGoalWait       atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
+	routeFences           routeFenceState
+	netTunnels            netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
 	// already merged, and when a merge that failed is tried again.
@@ -145,11 +145,8 @@ type Node struct {
 	// networkDiagAt replaces machine.network dependencies in tests (machine_network.go).
 	networkDiagAt func() machineNetworkOptions
 	// fileReadDeps replaces file.read's filesystem operations in tests.
-	fileReadDeps *fileReadDependencies
-	// repoMirrors coordinates managed bare mirrors under ~/.persona/repos/ (repo_mirror.go).
-	repoMirrors repoMirrorManager
-	// remoteFetches is shared by workspace preparation and mirror synchronization.
-	remoteFetches remoteFetchCoordinator
+	fileReadDeps   *fileReadDependencies
+	workspaceState localws.State
 	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
 	usageMap usageMapState
 
@@ -168,7 +165,6 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
-	worktreeBuildCache         atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -928,7 +924,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.watchPorts(ctx)
 	go n.modelRecoveryLoop(ctx)
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
-	go n.runWorktreeCacheSweepLoop(ctx)
+	go n.localWorkspace().RunWorktreeCacheSweepLoop(ctx)
 	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
@@ -1200,7 +1196,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if verb, ok := strings.CutPrefix(method, methodGitBackendPrefix); ok {
-		return n.backendGit(ctx, verb, params)
+		return n.localWorkspace().BackendGit(ctx, verb, params)
 	}
 	if method == devicewire.MethodStartBackendSession {
 		var envelope struct {
@@ -1209,7 +1205,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &envelope); err != nil {
 			return nil, err
 		}
-		return n.taskWorkspace(ctx, method, envelope.Workspace, params)
+		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
 	if strings.HasPrefix(method, "node.update.") {
 		return n.handleUpdate(ctx, method, params)
@@ -1220,12 +1216,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			Start:             true,
 			EmptyRepositories: true,
 			LocalGit:          true,
-			SafeReclaim:       n.safeWorkspaceReclaim(),
+			SafeReclaim:       n.localWorkspace().SafeWorkspaceReclaim(),
 			MirrorCacheOnly:   true,
 		}, nil
 	}
 	if strings.HasPrefix(method, "task.workspace.") {
-		return n.taskWorkspace(ctx, strings.TrimPrefix(method, "task.workspace."), params, nil)
+		return n.localWorkspace().Execute(ctx, strings.TrimPrefix(method, "task.workspace."), params, nil)
 	}
 	switch method {
 	case nodeproto.SourceSend:
@@ -1517,19 +1513,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return nil, resumeUnknown()
 	}
 	sessionSend := method == "session.send" || method == proto.MethodSessionSendUnseen
-	if backendLaunchFrom(ctx) == nil && (sessionSend || method == "session.start" && p.ResumeSessionID != "") {
+	if localws.LaunchFrom(ctx) == nil && (sessionSend || method == "session.start" && p.ResumeSessionID != "") {
 		id := p.ResumeSessionID
 		if sessionSend {
 			id = p.SessionID
 		}
-		b, lock, err := n.pinBackendSession(ctx, id, p.Cwd, !sessionSend)
+		b, lock, err := n.localWorkspace().PinBackendSession(ctx, id, p.Cwd, !sessionSend)
 		if err != nil {
 			return nil, err
 		}
 		if b != nil {
 			defer lock.Close()
-			ctx = context.WithValue(ctx, backendLaunchKey{}, b)
-			p.Cwd = b.executor.journal.Plan.RootPath
+			ctx = b.Context(ctx)
+			p.Cwd = b.Root()
 		}
 	}
 	hasSelectedSkills := false
@@ -2227,9 +2223,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
 		}
 		if c.WorktreeBuildCache != nil {
-			n.worktreeBuildCache.Store(*c.WorktreeBuildCache)
+			n.workspaceState.EnableBuildCache(*c.WorktreeBuildCache)
 			if !*c.WorktreeBuildCache {
-				go n.sweepWorktreeCaches(context.Background(), time.Now())
+				go n.localWorkspace().SweepWorktreeCaches(context.Background(), time.Now())
 			}
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
@@ -2494,7 +2490,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				finishOp(sess)
 			}()
 		}
-		if p.ResumeSessionID == "" && (p.ExclusiveWorkspace || backendLaunchFrom(ctx) != nil) && strings.TrimSpace(p.Cwd) != "" {
+		if p.ResumeSessionID == "" && (p.ExclusiveWorkspace || localws.LaunchFrom(ctx) != nil) && strings.TrimSpace(p.Cwd) != "" {
 			releaseWS, ok := n.beginWorkspaceStart(p.Cwd)
 			if !ok {
 				return nil, refusal(proto.CodeWorkspaceStartInFlight, "Another task session is already starting in this workspace.", map[string]any{"retryable": true})

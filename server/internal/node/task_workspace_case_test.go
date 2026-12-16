@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -151,14 +152,14 @@ func TestBackendWorkspacePreparesUnderCaseVariantBase(t *testing.T) {
 	t.Run("node plans with the stored spelling", func(t *testing.T) {
 		n, home := newHome(t)
 		source := workspacePlan(t, home, repository.LayoutRoot, workspaceRemote(t, "trunk")).Source
-		preview := n.resolveWorkspacePlan(source)
+		preview := n.localWorkspace().ResolveWorkspacePlan(source)
 		if preview.Plan == nil {
 			t.Fatal(preview)
 		}
 		if want := filepath.Join(home, "Workspace", "task-todo_example"); preview.Plan.RootPath != want {
 			t.Fatalf("root = %q, want %q", preview.Plan.RootPath, want)
 		}
-		rpc, err := n.resolveWorkspaceNaming(t.Context(), mustJSON(source))
+		rpc, err := n.localWorkspace().ResolveWorkspaceNaming(t.Context(), mustJSON(source))
 		if err != nil || rpc.(workspacenaming.Preview).Plan == nil || rpc.(workspacenaming.Preview).Plan.Digest != preview.Plan.Digest {
 			t.Fatal("the naming RPC and preparation resolve different plans", rpc, err)
 		}
@@ -210,7 +211,7 @@ func TestBackendWorkspacePreparesUnderCaseVariantBase(t *testing.T) {
 		journal.State = "failed"
 		journal.Repositories[0].State = "materializing"
 		journal.Error = taskworkspace.Failure("git_layout_mismatch", "worktree", req.OperationID, instance.RepoID, instance.Path)
-		if err := workspaceWrite(path, &journal); err != nil {
+		if err := localws.WriteReceipt(path, &journal); err != nil {
 			t.Fatal(err)
 		}
 		if got := workspaceCall(t, n, "cancel", req); got.State != "cancelled" {
@@ -220,7 +221,7 @@ func TestBackendWorkspacePreparesUnderCaseVariantBase(t *testing.T) {
 		// its root is the stored spelling of the same directory.
 		source := legacy.Source
 		source.TaskBranch = "chore/renamed"
-		corrected := n.resolveWorkspacePlan(source)
+		corrected := n.localWorkspace().ResolveWorkspacePlan(source)
 		if corrected.Plan == nil || corrected.Plan.RootPath == legacy.RootPath {
 			t.Fatal(corrected)
 		}
@@ -247,7 +248,7 @@ func TestBackendWorkspacePreparesUnderCaseVariantBase(t *testing.T) {
 			t.Fatal(err)
 		}
 		workspaceCall(t, n, "cancel", req)
-		corrected := n.resolveWorkspacePlan(legacy.Source)
+		corrected := n.localWorkspace().ResolveWorkspacePlan(legacy.Source)
 		next := taskworkspace.Request{WorkspaceID: req.WorkspaceID, OperationID: "op_second", PreviousOperationID: req.OperationID, Plan: *corrected.Plan}
 		r := workspaceCall(t, n, "prepare", next)
 		if r.State != "ready" || r.Error != nil || r.Repositories[0].Path != corrected.Plan.RootPath || !r.Repositories[0].Dirty {
@@ -267,7 +268,7 @@ func TestBackendWorkspaceRollsBackWorktreeThatFailsVerification(t *testing.T) {
 	req := taskworkspace.Request{WorkspaceID: "ws_verify", OperationID: "op_verify", Plan: workspacePlan(t, home, repository.LayoutContainer, workspaceRemote(t, "trunk"))}
 	objects := workspaceTemp(t)
 	var alternates string
-	workspaceWorktreeAdded = func(r *taskworkspace.Instance) {
+	localws.WorkspaceWorktreeAdded = func(r *taskworkspace.Instance) {
 		// A borrowed object store fails the private-store check after checkout.
 		alternates = filepath.Join(r.CommonDir, "objects", "info", "alternates")
 		if err := os.MkdirAll(filepath.Dir(alternates), 0700); err != nil {
@@ -277,7 +278,7 @@ func TestBackendWorkspaceRollsBackWorktreeThatFailsVerification(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	t.Cleanup(func() { workspaceWorktreeAdded = func(*taskworkspace.Instance) {} })
+	t.Cleanup(func() { localws.WorkspaceWorktreeAdded = func(*taskworkspace.Instance) {} })
 	r := workspaceCall(t, n, "prepare", req)
 	if r.State != "failed" || r.Error == nil || r.Error.Code != "git_layout_mismatch" {
 		t.Fatalf("prepare = %+v, want git_layout_mismatch", r)
@@ -292,7 +293,7 @@ func TestBackendWorkspaceRollsBackWorktreeThatFailsVerification(t *testing.T) {
 	if workspaceBranchExists(t, instance.CommonDir, instance.TaskBranch) {
 		t.Fatal("the branch created for the refused worktree was kept")
 	}
-	workspaceWorktreeAdded = func(*taskworkspace.Instance) {}
+	localws.WorkspaceWorktreeAdded = func(*taskworkspace.Instance) {}
 	if err := os.Remove(alternates); err != nil {
 		t.Fatal(err)
 	}

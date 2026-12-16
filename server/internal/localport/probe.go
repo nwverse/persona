@@ -32,9 +32,9 @@ const (
 )
 
 type Result struct {
-	HTTP    bool // it answered HTTP, or accepted the connection and has not answered yet (pending)
-	Pending bool
-	Title   string
+	http    bool // it answered HTTP, or accepted the connection and has not answered yet (pending)
+	pending bool
+	title   string
 }
 
 // dialTargets are the addresses to reach a listener bound to addr, from this machine.
@@ -81,7 +81,7 @@ func Probe(ctx context.Context, port int, addr string) Result {
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() && len(head) == 0 {
-			return Result{HTTP: true, Pending: true} // accepted, still working on it
+			return Result{http: true, pending: true} // accepted, still working on it
 		}
 		return Result{}
 	}
@@ -90,14 +90,14 @@ func Probe(ctx context.Context, port int, addr string) Result {
 	}
 	res, err := http.ReadResponse(br, nil)
 	if err != nil {
-		return Result{HTTP: true}
+		return Result{http: true}
 	}
 	defer res.Body.Close()
 	if !strings.Contains(res.Header.Get("Content-Type"), "html") {
-		return Result{HTTP: true}
+		return Result{http: true}
 	}
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-	return Result{HTTP: true, Title: PageTitle(string(body))}
+	return Result{http: true, title: PageTitle(string(body))}
 }
 
 func PageTitle(page string) string {
@@ -111,3 +111,7 @@ func PageTitle(page string) string {
 	}
 	return t
 }
+
+func (r Result) HTTP() bool    { return r.http }
+func (r Result) Pending() bool { return r.pending }
+func (r Result) Title() string { return r.title }

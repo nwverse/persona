@@ -512,7 +512,7 @@ func runFillScript(ctx context.Context, bin string, script []byte) (map[string]a
 	cmd := exec.CommandContext(ctx, bin, "nodejs")
 	cmd.Stdin = bytes.NewReader(script) // not in the process list, no length limit
 	cmd.Dir = os.TempDir()
-	out := &osproc.BoundedOutput{HeadMost: 16 << 10, TailMost: 64 << 10}
+	out := osproc.NewBoundedOutput(16<<10, 64<<10)
 	cmd.Stdout, cmd.Stderr = out, out
 	runErr := cmd.Run()
 	text := out.String()

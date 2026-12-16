@@ -84,7 +84,7 @@ func TestScanListenersFindsAChildsServer(t *testing.T) {
 			if ls[i].pid != cmd.Process.Pid || ls[i].cmd == "" {
 				t.Fatalf("listener = %+v, want pid %d", ls[i], cmd.Process.Pid)
 			}
-			if got := localport.Probe(context.Background(), port, ls[i].addr); !got.HTTP || got.Title != "Child" {
+			if got := localport.Probe(context.Background(), port, ls[i].addr); !got.HTTP() || got.Title() != "Child" {
 				t.Fatalf("probe %+v", got)
 			}
 			// Another pane, rooted at a sibling of the helper (not its ancestor), does not get it.

@@ -103,7 +103,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 // runs the agents, the node probes the tests' servers too, and a count of the API's requests saw one more.
 func TestFakeAPIIgnoresPortProbes(t *testing.T) {
 	api := newFakeAPI(t)
-	if got := localport.Probe(context.Background(), portOf(t, api.URL), "127.0.0.1"); !got.HTTP {
+	if got := localport.Probe(context.Background(), portOf(t, api.URL), "127.0.0.1"); !got.HTTP() {
 		t.Fatalf("the probe did not reach the API: %+v", got)
 	}
 	// A node installed before the rename probes the same way under its old name.

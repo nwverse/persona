@@ -5,23 +5,23 @@ import (
 	"strings"
 )
 
-// BoundedOutput keeps the first HeadMost bytes written to it and the last TailMost; what is between is counted, not
+// BoundedOutput keeps the first headMost bytes written to it and the last tailMost; what is between is counted, not
 // kept.
 type BoundedOutput struct {
-	HeadMost, TailMost int
+	headMost, tailMost int
 	head, tail         []byte
 	dropped            int64
 }
 
 func (k *BoundedOutput) Write(p []byte) (int, error) {
 	n := len(p)
-	if room := k.HeadMost - len(k.head); room > 0 {
+	if room := k.headMost - len(k.head); room > 0 {
 		take := min(room, len(p))
 		k.head = append(k.head, p[:take]...)
 		p = p[take:]
 	}
-	if len(k.tail)+len(p) > 2*k.TailMost { // slide now and then, not on every write
-		cut := max(0, len(k.tail)+len(p)-k.TailMost)
+	if len(k.tail)+len(p) > 2*k.tailMost { // slide now and then, not on every write
+		cut := max(0, len(k.tail)+len(p)-k.tailMost)
 		if cut >= len(k.tail) {
 			k.dropped += int64(len(k.tail))
 			cut -= len(k.tail)
@@ -34,7 +34,7 @@ func (k *BoundedOutput) Write(p []byte) (int, error) {
 		}
 	}
 	if need := len(k.tail) + len(p); need > cap(k.tail) { // doubling, up to what the tail ever holds
-		grown := make([]byte, len(k.tail), min(max(need, 2*cap(k.tail), 4<<10), 2*k.TailMost))
+		grown := make([]byte, len(k.tail), min(max(need, 2*cap(k.tail), 4<<10), 2*k.tailMost))
 		copy(grown, k.tail)
 		k.tail = grown
 	}
@@ -45,9 +45,9 @@ func (k *BoundedOutput) Write(p []byte) (int, error) {
 // String is what was kept, with a line saying how much was left out between the start and the end.
 func (k *BoundedOutput) String() string {
 	tail, dropped := k.tail, k.dropped
-	if len(tail) > k.TailMost {
-		dropped += int64(len(tail) - k.TailMost)
-		tail = tail[len(tail)-k.TailMost:]
+	if len(tail) > k.tailMost {
+		dropped += int64(len(tail) - k.tailMost)
+		tail = tail[len(tail)-k.tailMost:]
 	}
 	gap := ""
 	if dropped > 0 {
@@ -59,4 +59,8 @@ func (k *BoundedOutput) String() string {
 	b.WriteString(gap)
 	b.Write(tail)
 	return b.String()
+}
+
+func NewBoundedOutput(head, tail int) *BoundedOutput {
+	return &BoundedOutput{headMost: head, tailMost: tail}
 }

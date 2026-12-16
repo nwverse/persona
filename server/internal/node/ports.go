@@ -369,7 +369,7 @@ func (n *Node) httpPorts(ctx context.Context, ls []listener, live map[string]boo
 		}
 		pr, ok := n.ports.probes[key]
 		n.ports.mu.Unlock()
-		if !ok || (pr.Pending && pr.tries < 5) {
+		if !ok || (pr.Pending() && pr.tries < 5) {
 			got := portProbe{Result: localport.Probe(ctx, l.port, l.addr)}
 			got.tries = pr.tries + 1
 			pr = got
@@ -377,11 +377,11 @@ func (n *Node) httpPorts(ctx context.Context, ls []listener, live map[string]boo
 			n.ports.probes[key] = pr
 			n.ports.mu.Unlock()
 		}
-		if !pr.HTTP {
+		if !pr.HTTP() {
 			continue
 		}
 		seen[l.port] = true
-		out = append(out, proto.Port{Port: l.port, Addr: l.addr, PID: l.pid, Process: l.cmd, Title: pr.Title})
+		out = append(out, proto.Port{Port: l.port, Addr: l.addr, PID: l.pid, Process: l.cmd, Title: pr.Title()})
 	}
 	slices.SortFunc(out, func(a, b proto.Port) int { return a.Port - b.Port })
 	return out
@@ -751,7 +751,7 @@ func (n *Node) portProbeRPC(ctx context.Context, params json.RawMessage) (any, e
 		addr = l.Addr
 	}
 	pr := localport.Probe(ctx, p.Port, addr)
-	if !pr.HTTP && pr.Title == "" {
+	if !pr.HTTP() && pr.Title() == "" {
 		// Not HTTP, or nothing there: tell them apart by connecting.
 		dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		c, err := localport.Dial(dctx, p.Port, addr)
@@ -761,5 +761,5 @@ func (n *Node) portProbeRPC(ctx context.Context, params json.RawMessage) (any, e
 		}
 		_ = c.Close()
 	}
-	return map[string]any{"port": p.Port, "listening": true, "http": pr.HTTP, "title": pr.Title}, nil
+	return map[string]any{"port": p.Port, "listening": true, "http": pr.HTTP(), "title": pr.Title()}, nil
 }

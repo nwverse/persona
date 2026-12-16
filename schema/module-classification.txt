@@ -850,6 +850,7 @@ go server/internal/subscriptionsui core
 go server/internal/supervise core
 go server/internal/sysmon core
 go server/internal/taskworkspace core
+go server/internal/taskworkspace/local core
 go server/internal/taskworkspace/local/managedworkspace core
 go server/internal/teamdocs core
 go server/internal/terminalmaintenance core

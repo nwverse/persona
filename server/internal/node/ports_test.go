@@ -236,22 +236,22 @@ func TestProbePort(t *testing.T) {
 	silent := rawServer(t, func(c net.Conn) { time.Sleep(localport.Wait + time.Second) })
 
 	ctx := context.Background()
-	if got := localport.Probe(ctx, portOf(t, page.URL), "127.0.0.1"); !got.HTTP || got.Title != "Dev page" {
+	if got := localport.Probe(ctx, portOf(t, page.URL), "127.0.0.1"); !got.HTTP() || got.Title() != "Dev page" {
 		t.Errorf("page: %+v", got)
 	}
-	if got := localport.Probe(ctx, portOf(t, api.URL), "127.0.0.1"); !got.HTTP || got.Title != "" {
+	if got := localport.Probe(ctx, portOf(t, api.URL), "127.0.0.1"); !got.HTTP() || got.Title() != "" {
 		t.Errorf("api: %+v", got)
 	}
-	if got := localport.Probe(ctx, other, "0.0.0.0"); got.HTTP {
+	if got := localport.Probe(ctx, other, "0.0.0.0"); got.HTTP() {
 		t.Errorf("ssh: %+v", got)
 	}
-	if got := localport.Probe(ctx, silent, "127.0.0.1"); !got.HTTP || !got.Pending {
+	if got := localport.Probe(ctx, silent, "127.0.0.1"); !got.HTTP() || !got.Pending() {
 		t.Errorf("silent: %+v", got)
 	}
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	closed := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	if got := localport.Probe(ctx, closed, ""); got.HTTP {
+	if got := localport.Probe(ctx, closed, ""); got.HTTP() {
 		t.Errorf("closed: %+v", got)
 	}
 }

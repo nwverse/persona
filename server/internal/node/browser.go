@@ -669,7 +669,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	cmd := exec.CommandContext(cctx, bin, "nodejs")
 	cmd.Stdin = strings.NewReader(wrapped) // not in the process list, no length limit
 	cmd.Dir = dir
-	out := &osproc.BoundedOutput{HeadMost: browserHeadMost, TailMost: browserTailMost}
+	out := osproc.NewBoundedOutput(browserHeadMost, browserTailMost)
 	cmd.Stdout, cmd.Stderr = out, out // the same writer: exec calls its Write from one goroutine at a time
 	runErr := cmd.Run()
 	var cleared int
