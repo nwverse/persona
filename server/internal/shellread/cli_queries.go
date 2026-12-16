@@ -392,6 +392,11 @@ func safeSince(s string) bool {
 	return err == nil
 }
 
+func dockerFilter(v string) bool {
+	k, val, ok := strings.Cut(v, "=")
+	return ok && BareName(k) && val != ""
+}
+
 var dockerProjection = lazyre.New("^[{][{][.][A-Za-z0-9_.]+[}][}]([\\t :|-]+[{][{][.][A-Za-z0-9_.]+[}][}])*$")
 
 func ContainerQuery(w []string) bool {
@@ -431,6 +436,10 @@ func ContainerQuery(w []string) bool {
 			if cmd != "ps" && cmd != "images" && cmd != "stats" {
 				return false
 			}
+		case "-l", "--latest", "-s", "--size":
+			if cmd != "ps" {
+				return false
+			}
 		case "-t", "--timestamps":
 			if cmd != "logs" {
 				return false
@@ -443,7 +452,7 @@ func ContainerQuery(w []string) bool {
 				operands++
 				continue
 			}
-			if cmd == "logs" {
+			if cmd == "logs" || cmd == "ps" {
 				if v, ok := strings.CutPrefix(w[i], "-n"); ok && v != "" && !strings.HasPrefix(v, "=") {
 					if !digits(v) {
 						return false
@@ -456,15 +465,36 @@ func ContainerQuery(w []string) bool {
 				return false
 			}
 			switch k {
-			case "--tail", "-n":
+			case "--tail":
 				if cmd != "logs" || !digits(v) {
 					return false
 				}
-			case "--since":
+			case "--last":
+				if cmd != "ps" || !digits(v) {
+					return false
+				}
+			case "-n":
+				if (cmd != "logs" && cmd != "ps") || !digits(v) {
+					return false
+				}
+			case "--since", "--until":
 				if cmd != "logs" || !safeSince(v) {
 					return false
 				}
-			case "--format":
+			case "--filter":
+				if (cmd != "ps" && cmd != "images") || !dockerFilter(v) {
+					return false
+				}
+			case "--format", "-f":
+				if k == "-f" && (cmd == "ps" || cmd == "images") {
+					if !dockerFilter(v) {
+						return false
+					}
+					continue
+				}
+				if k == "-f" && cmd != "inspect" {
+					return false
+				}
 				if formatted || cmd == "logs" {
 					return false
 				}
@@ -501,12 +531,7 @@ func KubeQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "kubectl" {
 		return false
 	}
-	switch w[1] {
-	case "get", "describe", "logs", "explain", "version", "top", "api-resources":
-	default:
-		return false
-	}
-	for _, arg := range w[2:] {
+	for _, arg := range w[1:] {
 		lower := strings.ToLower(arg)
 		if strings.Contains(lower, "secret") || strings.Contains(lower, "template") || strings.Contains(lower, "file") || strings.Contains(arg, "..") {
 			return false
@@ -517,7 +542,23 @@ func KubeQuery(w []string) bool {
 			}
 		}
 	}
-	for i := 2; i < len(w); i++ {
+	subIdx := 1
+	for subIdx < len(w) && strings.HasPrefix(w[subIdx], "-") {
+		k, v, ok := optionValue(w, &subIdx)
+		if !ok || (k != "-n" && k != "--namespace") || !BareName(v) {
+			return false
+		}
+		subIdx++
+	}
+	if subIdx >= len(w) {
+		return false
+	}
+	switch w[subIdx] {
+	case "get", "describe", "logs", "explain", "version", "top", "api-resources":
+	default:
+		return false
+	}
+	for i := subIdx + 1; i < len(w); i++ {
 		if !strings.HasPrefix(w[i], "-") {
 			continue
 		}

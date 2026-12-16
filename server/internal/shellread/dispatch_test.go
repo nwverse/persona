@@ -18,7 +18,19 @@ func TestStaticDispatch(t *testing.T) {
 	}
 }
 func TestMetadataShapes(t *testing.T) {
-	for want, lines := range map[bool][]string{true: {"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help"}, false: {"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version", "kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout", "tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h"}} {
+	for want, lines := range map[bool][]string{
+		true: {
+			"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help",
+			"go version", "helm version", "terraform version", "gh version", "cargo version", "gcloud version",
+		},
+		false: {
+			"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version",
+			"kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout",
+			"tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h",
+			"go version /bin/ls", "go version -m /bin/ls", "helm version --kubeconfig /tmp/prod",
+			"npm version", "npm version patch", "tool version", "aws version", "brew version",
+		},
+	} {
 		for _, line := range lines {
 			w, ok := SplitStatic(line)
 			if !ok || MetadataQuery(w[0]) != want {
@@ -50,6 +62,8 @@ func TestContainerAndKubeOptions(t *testing.T) {
 			"docker stats --no-stream", "docker logs --since 10m --tail=20 app", "docker logs --since=2025-01-01T12:00:00Z app",
 			"docker ps --format '{{.ID}} | {{.Names}}'", "docker inspect --format '{{.State.Status}}' app", "docker inspect --format='{{.Name}}' app",
 			"kubectl get pods -n demo -o wide", "kubectl logs app --since=5m --tail 10", "kubectl get pods,services -A",
+			"kubectl -n demo get pods", "kubectl -n=demo get pods -o wide",
+			"kubectl --namespace prod logs app --tail 20", "kubectl --namespace=kube-system describe pod coredns",
 		},
 		false: {
 			"docker stats", "docker stats --no-stream=false", "docker logs --since", "docker logs --since bad app", "docker logs --tail app", "docker logs --tail -1 app",
@@ -57,6 +71,10 @@ func TestContainerAndKubeOptions(t *testing.T) {
 			"docker inspect --format '{{.Mounts}}' app", "docker inspect --format '{{json .}}' app", "docker inspect --format '{{.Name}}' --format '{{.Env}}' app",
 			"kubectl get externalsecrets -o yaml", "kubectl get sealedsecrets -A", "kubectl get vaultsecrets", "kubectl get pods,SealedSecrets", "kubectl get sec/x",
 			"kubectl logs app --tail bad", "kubectl logs app --since", "kubectl get pods -n", "kubectl get pods -o", "kubectl get pods -o --raw", "kubectl get pods -o GoTemplateFile=x",
+			"kubectl -n demo get secrets", "kubectl -n secret get pods", "kubectl -n sec get pods", "kubectl -n ../etc get pods",
+			"kubectl -n demo delete pod x", "kubectl -n -A get pods", "kubectl -A get pods",
+			"kubectl --kubeconfig /tmp/prod get pods", "kubectl -n demo", "kubectl -n get pods", "kubectl -- get pods",
+			"kubectl --namespace= get pods",
 		},
 	} {
 		for _, line := range lines {
@@ -471,5 +489,78 @@ func TestReadOnlyCommandLookup(t *testing.T) {
 				t.Errorf("%q: lookup = %v, want %v", cmd, got, want)
 			}
 		}
+	}
+}
+
+func TestDockerAndGitMetadataReadOnlyFalsePositives(t *testing.T) {
+	for want, lines := range map[bool][]string{
+		true: {
+			"docker logs --until 5m app",
+			"docker logs --until=2025-01-01T12:00:00Z app",
+			"docker logs --since 10m --until 5m --tail 20 app",
+			"docker ps -l",
+			"docker ps --latest",
+			"docker ps -s",
+			"docker ps --size",
+			"docker ps -n 5",
+			"docker ps -n=5",
+			"docker ps -n5",
+			"docker ps --last 5",
+			"docker ps --last=5",
+			"docker ps -f status=running",
+			"docker ps -f=status=running",
+			"docker ps --filter name=web",
+			"docker ps --filter=label=app=web",
+			"docker ps -f status=running --format '{{.ID}} | {{.Names}}'",
+			"docker images -f dangling=true",
+			"docker images --filter=reference=alpine:3.19",
+			"docker inspect -f '{{.State.Status}}' app",
+			"docker inspect -f='{{.Name}}' app",
+		},
+		false: {
+			"docker logs -f app",
+			"docker logs -f=true app",
+			"docker logs --filter status=running app",
+			"docker logs --until bad app",
+			"docker logs --until -5m app",
+			"docker logs --last 5 app",
+			"docker logs -l app",
+			"docker logs -s app",
+			"docker ps --tail 5",
+			"docker ps -n bad",
+			"docker ps -nbad",
+			"docker ps -n -1",
+			"docker ps --last bad",
+			"docker ps --filter bad",
+			"docker ps --filter =running",
+			"docker ps --filter status=",
+			"docker ps -f --format '{{.Names}}'",
+			"docker ps --until 5m",
+			"docker images -l",
+			"docker images -s",
+			"docker images -n 5",
+			"docker inspect -f '{{.Config.Env}}' app",
+			"docker inspect -f '{{.Name}}' --format '{{.Image}}' app",
+			"docker inspect --format '{{.Name}}' -f '{{.Image}}' app",
+			"docker inspect --filter status=running --format '{{.Name}}' app",
+			"docker stats --no-stream -f status=running",
+		},
+	} {
+		for _, line := range lines {
+			w, ok := SplitStatic(line)
+			if !ok {
+				t.Fatalf("SplitStatic(%q) = false", line)
+			}
+			if got := ContainerQuery(w[0]); got != want {
+				t.Errorf("ContainerQuery(%q) = %t, want %t", line, got, want)
+			}
+		}
+	}
+
+	if !GitMetadata([]string{"-v"}) {
+		t.Error("GitMetadata([-v]) = false, want true")
+	}
+	if GitMetadata([]string{"-v", "extra"}) {
+		t.Error("GitMetadata([-v extra]) = true, want false")
 	}
 }

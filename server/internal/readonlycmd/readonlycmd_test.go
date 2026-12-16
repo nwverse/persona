@@ -1133,3 +1133,98 @@ func TestReadonlyCmdTreeBundledFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestReadonlyCmdPipedChecksumsKubeAndVersion(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git show HEAD:go.sum | sha256sum`,
+		`cat src/main.go | sha1sum`,
+		`cat src/main.go | sha512sum`,
+		`cat src/main.go | md5sum`,
+		`cat src/main.go | shasum -a 256`,
+		`cat src/main.go | shasum --algorithm=256`,
+		`cat src/main.go | sha256sum -`,
+		`cat src/main.go | sha256sum -b -`,
+		`kubectl -n demo get pods`,
+		`kubectl --namespace=demo logs app --tail 10`,
+		`go version`,
+		`helm version`,
+		`terraform version`,
+		`gh version`,
+		`cargo version`,
+		`gcloud version`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+	for _, cmd := range []string{
+		`cat src/main.go | sha256sum .env`,
+		`cat src/main.go | sha256sum src/other.go`,
+		`cat src/main.go | sha256sum -c checksums.txt`,
+		`cat src/main.go | sha256sum -c`,
+		`cat src/main.go | shasum -c checksums.txt`,
+		`cat src/main.go | shasum --check`,
+		`cat src/main.go | shasum -a 256 -- -`,
+		`cat src/main.go | md5sum --check checksums.txt`,
+		`kubectl -n demo get secrets`,
+		`kubectl -n secret get pods`,
+		`kubectl --kubeconfig /tmp/prod get pods`,
+		`kubectl --kubeconfig ~/.kube/prod get pods`,
+		`kubectl -n demo delete pod web`,
+		`go version /bin/ls`,
+		`npm version`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdDockerAndGitFlagsFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git --no-replace-objects status`,
+		`git --no-literal-pathspecs diff`,
+		`git --no-lazy-fetch log -n 5`,
+		`git --no-advice status -sb`,
+		`git -v`,
+		`git --no-pager version`,
+		`git version --build-options`,
+		`docker ps -f status=running -l -s`,
+		`docker ps -n 5`,
+		`docker ps --last=5 --filter name=web`,
+		`docker images -f dangling=true`,
+		`docker logs --until 5m app`,
+		`docker inspect -f '{{.State.Status}}' app`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+	for _, cmd := range []string{
+		`git --no-replace-objects push`,
+		`git --no-advice -c core.pager=sh status`,
+		`git -Cserver status`,
+		`git version --unknown`,
+		`git version extra`,
+		`docker logs -f app`,
+		`docker logs --until bad app`,
+		`docker ps --filter bad`,
+		`docker inspect -f '{{.Config.Env}}' app`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}

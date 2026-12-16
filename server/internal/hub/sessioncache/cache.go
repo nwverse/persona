@@ -278,6 +278,8 @@ type entry struct {
 	folded         bool // items came from a node fold_work response
 	foldTurns      int  // the folded request's turn count (0 for a limit page)
 	foldLimit      int  // the folded request's normalized limit
+	rereadThrough  *int // end of the last capped page of a safe projected-tail reread
+	rereadFloor    int  // original watermark lower bound of the capped reread in progress
 	tailBranches   []proto.BranchSummary
 	committedToSeq *int
 	bytes          int
@@ -482,18 +484,21 @@ func trimLocked(e *entry) {
 	}
 }
 
-// insertLocked puts e into the cache, evicting least recently used conversations to stay within bounds.
+// insertLocked puts e into the cache (handling both new inserts and in-place updates of an
+// existing entry pointer), trimming e, updating total byte accounting, and evicting least
+// recently used conversations to stay within bounds.
 func (c *Cache) insertLocked(e *entry) {
 	if c.entries == nil {
 		c.entries = map[Key]*entry{}
+	}
+	if old, ok := c.entries[e.key]; ok {
+		c.total -= old.bytes
+		delete(c.entries, e.key)
 	}
 	trimLocked(e)
 	e.imagesLazy = !imagesComplete(e.items)
 	if e.bytes > MaxBytes {
 		return
-	}
-	if old, ok := c.entries[e.key]; ok {
-		c.total -= old.bytes
 	}
 	e.lastUsed = c.stampLocked()
 	c.entries[e.key] = e
@@ -638,6 +643,9 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 			}
 			c.deleteLocked(key)
 		} else if e.coveredTo > next.coveredTo {
+			if e.folded {
+				return
+			}
 			// A push advanced the cache while this read was in flight: keep the newer tail and refresh
 			// the items this page covers.
 			if p.hasMore && next.coveredFrom > e.coveredTo {
@@ -649,12 +657,13 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 			}
 			e.older = e.older || older
 			sortItems(e.items)
-			trimLocked(e)
-			c.replaceLocked(e)
+			c.insertLocked(e)
 			return
 		} else if e.coveredTo >= next.coveredFrom {
 			// Overlapping coverage: keep the older cached items the new page did not carry and extend.
-			if e.coveredFrom < next.coveredFrom {
+			// Folded responses are authoritative for their exact window; replacing them avoids mixing
+			// windows folded for different pages.
+			if !e.folded && e.coveredFrom < next.coveredFrom {
 				olderItems := make([]proto.Item, 0)
 				for _, it := range e.items {
 					if it.Seq <= next.coveredFrom {
@@ -668,6 +677,60 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 		}
 	}
 	c.insertLocked(next)
+}
+
+// startAfterReread decides whether a nonempty after_seq response safely rereads the projected tail from the
+// previous committed watermark (or continues such a capped reread). It returns the floor above which superseded
+// projected items must be dropped and the original reread base retained across capped pages. stop reports a
+// complete answer that ends below the cached tip, which cannot settle the watermark. An empty answer or a read
+// starting above the watermark changes nothing.
+func startAfterReread(e *entry, p Page, from, to int) (reread bool, floor, base int, stop bool) {
+	if e.committedToSeq == nil {
+		return false, 0, 0, false
+	}
+	committed := *e.committedToSeq
+	continuation := e.rereadThrough != nil && *e.rereadThrough == from
+	tip := max(e.coveredTo, committed)
+	if (from <= committed || continuation) && !p.moreAfter && to < tip {
+		return false, 0, 0, true
+	}
+	if len(p.items) == 0 {
+		return false, 0, 0, false
+	}
+	switch {
+	case continuation:
+		base = e.rereadFloor
+	case from <= committed:
+		base = committed
+	default:
+		return false, 0, 0, false
+	}
+	return true, max(base, from), base, false
+}
+
+func dropProjectedTail(items []proto.Item, floor, through int) []proto.Item {
+	return slices.DeleteFunc(items, func(it proto.Item) bool { return it.Seq > floor && it.Seq <= through })
+}
+
+func finishAfterReread(e *entry, p Page, reread bool, to, oldCoveredTo, base int) {
+	if reread {
+		if p.moreAfter {
+			e.rereadThrough = &to
+			e.rereadFloor = base
+		} else {
+			e.rereadThrough = nil
+			e.rereadFloor = 0
+		}
+	}
+	if p.committedToSeq != nil {
+		e.committedToSeq = cloneInt(p.committedToSeq)
+	} else if reread && !p.moreAfter && to >= oldCoveredTo && (e.committedToSeq == nil || to >= *e.committedToSeq) {
+		e.committedToSeq = nil
+	}
+	if e.committedToSeq == nil {
+		e.rereadThrough = nil
+		e.rereadFloor = 0
+	}
 }
 
 func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, items []proto.Item, to int, clear clearFloor) {
@@ -684,6 +747,14 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			// Raw after_seq rows facing a folded entry replace it as an unfolded entry.
 			c.deleteLocked(key)
 		} else if from >= e.coveredFrom && from <= e.coveredTo {
+			oldCoveredTo := e.coveredTo
+			reread, floor, base, stop := startAfterReread(e, p, from, to)
+			if stop {
+				return
+			}
+			if reread {
+				e.items = dropProjectedTail(e.items, floor, to)
+			}
 			e.items = mergeItems(e.items, items, intOf(p.span.toSeq))
 			if to >= e.coveredTo {
 				e.coveredTo = to
@@ -696,19 +767,34 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if p.tailBranches != nil {
 				e.tailBranches = cloneBranches(p.tailBranches)
 			}
-			if p.committedToSeq != nil {
-				e.committedToSeq = cloneInt(p.committedToSeq)
-			}
+			finishAfterReread(e, p, reread, to, oldCoveredTo, base)
 			sortItems(e.items)
-			trimLocked(e)
-			c.replaceLocked(e)
+			c.insertLocked(e)
 			return
 		} else if from > e.coveredTo {
 			c.deleteLocked(key)
 		} else if to < e.coveredFrom {
+			// A capped reread page before the cached window still advances the continuation cursor so the page
+			// that later reaches the cached tail can prune superseded projections and settle the watermark.
+			oldCoveredTo := e.coveredTo
+			reread, _, base, stop := startAfterReread(e, p, from, to)
+			if stop {
+				return
+			}
+			if reread {
+				finishAfterReread(e, p, true, to, oldCoveredTo, base)
+			}
 			return
 		} else {
 			// The read starts before the cached window and reaches into it: absorb the newer tail.
+			oldCoveredTo := e.coveredTo
+			reread, floor, base, stop := startAfterReread(e, p, from, to)
+			if stop {
+				return
+			}
+			if reread {
+				e.items = dropProjectedTail(e.items, floor, to)
+			}
 			e.items = mergeItems(e.items, items, e.coveredTo)
 			e.coveredFrom = from
 			e.older = e.older || older
@@ -719,12 +805,9 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 			if p.tailBranches != nil {
 				e.tailBranches = cloneBranches(p.tailBranches)
 			}
-			if p.committedToSeq != nil {
-				e.committedToSeq = cloneInt(p.committedToSeq)
-			}
+			finishAfterReread(e, p, reread, to, oldCoveredTo, base)
 			sortItems(e.items)
-			trimLocked(e)
-			c.replaceLocked(e)
+			c.insertLocked(e)
 			return
 		}
 	}
@@ -734,19 +817,6 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 		tailBranches: cloneBranches(p.tailBranches), committedToSeq: cloneInt(p.committedToSeq),
 		imagesLazy: !imagesComplete(items),
 	})
-}
-
-func (c *Cache) replaceLocked(e *entry) {
-	old, ok := c.entries[e.key]
-	if ok {
-		c.total -= old.bytes
-		e.bytes = sumItems(e.items) + 256
-		e.imagesLazy = !imagesComplete(e.items)
-		c.total += e.bytes
-		c.entries[e.key] = e
-		return
-	}
-	c.insertLocked(e)
 }
 
 // ApplyPush writes a live session.items push frame through to the cache. A changed history or clear floor, a
@@ -820,8 +890,7 @@ func (c *Cache) ApplyPush(key Key, session Session, span Span, moreAfter bool, i
 	}
 	e.older = e.older || e.coveredFrom > 0
 	sortItems(e.items)
-	trimLocked(e)
-	c.replaceLocked(e)
+	c.insertLocked(e)
 }
 
 func sliceItems(items []proto.Item) []proto.Item {
@@ -877,24 +946,29 @@ func filterBefore(items []proto.Item, before int) []proto.Item {
 }
 
 func serveAfterLocked(e *entry, q Query) (Page, bool) {
+	n := q.afterSeq
+	if e.committedToSeq != nil && n <= *e.committedToSeq || e.rereadThrough != nil && n == *e.rereadThrough {
+		// A projected-tail reread or its capped continuation must reach the authoritative source so Store can
+		// prune superseded projected items and settle the watermark.
+		return Page{}, false
+	}
 	if !e.atEnd {
 		return Page{}, false
 	}
-	n := q.afterSeq
 	if n < e.coveredFrom || n > e.coveredTo {
 		return Page{}, false
+	}
+	if e.folded {
+		for _, it := range e.items {
+			if it.Kind == proto.KindFold && (it.Seq > n || it.Fold != nil && it.Fold.ThroughSeq > n) {
+				return Page{}, false
+			}
+		}
 	}
 	all := make([]proto.Item, 0, len(e.items))
 	for _, it := range e.items {
 		if it.Seq > n {
 			all = append(all, it)
-		}
-	}
-	if e.folded {
-		for _, it := range all {
-			if it.Kind == proto.KindFold && it.Fold != nil && it.Fold.ThroughSeq > n {
-				return Page{}, false
-			}
 		}
 	}
 	moreAfter := false
@@ -930,10 +1004,35 @@ func servePageLocked(e *entry, q Query) (Page, bool) {
 			if e.foldTurns != q.turns {
 				return Page{}, false
 			}
-		} else if e.foldTurns > 0 || e.foldLimit != limitOf(q) {
+			all := e.items
+			turns := min(q.turns, maxTurns)
+			end := len(all)
+			start, seen := end, 0
+			for start > 0 && seen < turns && end-start < maxTurnsItems {
+				start--
+				if transcript.IsPagePrompt(all[start]) {
+					seen++
+				}
+			}
+			for start > 0 && start < len(all) && all[start].Seq == all[start-1].Seq {
+				start--
+			}
+			if seen < turns && start == 0 && (e.older || e.coveredFrom > 0) {
+				return Page{}, false
+			}
+			pageItems := cloneItems(all[start:end])
+			hasMore := start > 0 || e.older || e.coveredFrom > 0
+			return entryPage(e, pageItems, hasMore, e.coveredTo), true
+		}
+		if e.foldTurns > 0 || e.foldLimit != limitOf(q) {
 			return Page{}, false
 		}
-		return entryPage(e, cloneItems(e.items), e.older || e.coveredFrom > 0, e.coveredTo), true
+		limit := limitOf(q)
+		start := max(len(e.items)-limit, 0)
+		for start > 0 && start < len(e.items) && e.items[start].Seq == e.items[start-1].Seq {
+			start--
+		}
+		return entryPage(e, cloneItems(e.items[start:]), start > 0 || e.older || e.coveredFrom > 0, e.coveredTo), true
 	}
 	if e.folded {
 		return Page{}, false
