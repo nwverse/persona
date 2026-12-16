@@ -353,7 +353,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Effort = caller.Effort
 		}
 		t.Speed = caller.Speed
-		t.Permission, t.Ultracode, t.AgyMode = caller.Permission, models.CopyBool(caller.Ultracode), models.CopyString(caller.AgyMode)
+		if !t.preservePermission {
+			t.Permission = caller.Permission
+		}
+		t.Ultracode, t.AgyMode = models.CopyBool(caller.Ultracode), models.CopyString(caller.AgyMode)
 		t.Resolved = nil
 	}
 	t.startFilled, t.startNamed = models.StartFill{}, models.StartNamed{}
@@ -515,25 +518,15 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 		}
 	}
+	if mode := dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly); mode != "" && !t.preservePermission {
+		t.Permission, t.preservePermission = mode, true
+	}
 	t.preservePermission = t.preservePermission || (t.CallerPermission != nil && strings.TrimSpace(*t.CallerPermission) != "" && !t.Readonly) // X3/G20: explicit writable caller mode survives allow-all absorption; readonly keeps the ceiling settlement below
 	t.Model = resolved.EffectiveModel()
 	configuredMode := resolved.ConfiguredLegacyMode()
 	delete(params, "permission_mode")
 	if !t.preservePermission {
-		switch {
-		case t.Readonly:
-			// Allow all and the first message's constraint, as for Claude Code: agy's ACP plan mode prompts on every
-			// Bash call (including read-only inspection commands), stalling autonomous tasks. Codex keeps plan.
-			if fit.AllowAll() {
-				t.Permission = "bypassPermissions"
-			}
-		case configuredMode != "" && fit.SupportsPermissionMode(configuredMode):
-			if t.Permission == "" {
-				t.Permission = configuredMode
-			}
-		case fit.AllowAllOver(t.Permission):
-			t.Permission = "bypassPermissions"
-		}
+		t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, nil)
 	}
 	modes := models.StartTakesModes(fit.Agent)
 	if !t.preservePermission && t.CallerPermission != nil && t.Permission == "" && modes {
@@ -840,6 +833,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			mode = "plan"
 		}
 		if mode == "" {
+			mode = dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly)
+		}
+		if mode == "" {
 			if fit.AllowAll() {
 				mode = "bypassPermissions"
 			} else {
@@ -1019,20 +1015,30 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		break
 	}
-	if err == nil && res.Session.SessionID != "" {
-		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
+	finish := func(mid string, sess proto.Session) (string, string, error) {
+		resolved.DelegatedReadScopes = t.DelegatedReadScopes
+		resolved.Agent, resolved.ActualModel = cmp.Or(sess.Agent, resolved.Agent), sess.Model
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {
 			dispatch.RequestedTier = resolved.RequestedPreset
 			dispatch.Effort, dispatch.Speed, dispatch.ActualModel = resolved.Effort, resolved.Speed, resolved.ActualModel
 		}
-		meta := launchCustodyMeta{
-			ParentKind: db.CustodyParentConversation, ParentSession: t.Supervisor, Origin: "task_plan", TodoID: t.TodoID,
-		}
+		meta := launchCustodyMeta{Origin: "task_plan", TodoID: t.TodoID}
 		if spawn, ok := ctx.Value(taskSpawnLaunchKey{}).(assistantwire.LaunchCallerInput); ok {
 			meta.ParentKind, meta.ParentMachine, meta.ParentSession, meta.Origin = db.CustodyParentAgent, spawn.ParentMachine, spawn.ParentSession, proto.SubagentOriginSpawned
+		} else {
+			parent := t.Supervisor
+			if parent == "" {
+				todo, _ := s.todoNow(t.TodoID)
+				parent = cmp.Or(supervisorOf(todo), todo.Origin)
+			}
+			meta.ParentKind, meta.ParentMachine, meta.ParentSession = todoCustodyParent(parent)
 		}
-		s.recordCustodyResolvedLaunch(ctx, m.ID, res.Session.SessionID, resolved, meta)
+		s.recordCustodyResolvedLaunch(ctx, mid, sess.SessionID, resolved, meta)
+		t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
+		noteDeferredStart(sess)
+		s.nameAgentTabLater(agentTabNameStart(mid, sess, params["tab_name"].(string), t.Title))
+		return mid, sess.SessionID, nil
 	}
 	if err != nil {
 		var stateErr *gatewayQueueStateError
@@ -1052,10 +1058,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			if found && rsid != "" {
 				s.logf("task %s: workspace already holds late session %s/%s; adopting instead of failing", t.TodoID, rm, rsid)
 				sess, _ := s.session(context.WithoutCancel(ctx), rm, rsid)
-				t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-				noteDeferredStart(sess)
-				s.nameAgentTabLater(agentTabNameStart(rm, sess, params["tab_name"].(string), t.Title))
-				return rm, rsid, nil
+				sess.SessionID = rsid
+				return finish(rm, sess)
 			}
 		}
 		if startResultUnknown(err) {
@@ -1072,10 +1076,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 								sess.SessionID = rsid
 								if !startfailure.SessionBelongsToOtherTodo(sess, t.TodoID, linked) {
 									s.logf("task %s: start.status(%s) confirmed session %s/%s; adopting", t.TodoID, opID, m.ID, rsid)
-									t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-									noteDeferredStart(sess)
-									s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
-									return m.ID, rsid, nil
+									return finish(m.ID, sess)
 								}
 							}
 						}
@@ -1094,10 +1095,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 					session, found := s.adoptStartedSession(lookup, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, nil)
 					cancel()
 					if found {
-						t.startedAgent = cmp.Or(session.Agent, fit.Snapshot)
-						noteDeferredStart(session)
-						s.nameAgentTabLater(agentTabNameStart(m.ID, session, params["tab_name"].(string), t.Title))
-						return m.ID, session.SessionID, nil
+						return finish(m.ID, session)
 					}
 				}
 				return "", "", err
@@ -1107,10 +1105,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			// once, with no failure receipt, retry or reroute (and no duplicate agent on another computer, #6540).
 			if sess, ok := s.adoptTaskStartSession(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, t.TodoID); ok {
 				s.logf("task %s: start answered late on %s; adopted session %s from the machine's own list", t.TodoID, m.ID, sess.SessionID)
-				t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-				noteDeferredStart(sess)
-				s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
-				return m.ID, sess.SessionID, nil
+				return finish(m.ID, sess)
 			}
 			// Nothing found, and the link took the answer (it closed, or the machine is not reachable now): the
 			// node may not have had the start at all. Wait for the link to come back and look once more; still
@@ -1122,10 +1117,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 					// of time, so a retry never opens a second agent beside one still being built (#6540).
 					if sess, ok := s.adoptTaskStartSessionUntil(ctx, m, s.models().StartLauncher(ctx, picked), t.Cwd, expectID, knownIDs, startMayHaveArrived(err, sentAt), t.TodoID); ok {
 						s.logf("task %s: start's link dropped; adopted session %s on %s after it reconnected", t.TodoID, sess.SessionID, m.ID)
-						t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-						noteDeferredStart(sess)
-						s.nameAgentTabLater(agentTabNameStart(m.ID, sess, params["tab_name"].(string), t.Title))
-						return m.ID, sess.SessionID, nil
+						return finish(m.ID, sess)
 					}
 				}
 				return "", "", startLinkLost{err: err, machine: m.Name, back: back}
@@ -1185,10 +1177,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
 	}
-	t.startedAgent = cmp.Or(res.Session.Agent, fit.Snapshot)
-	noteDeferredStart(res.Session)
-	s.nameAgentTabLater(agentTabNameStart(m.ID, res.Session, params["tab_name"].(string), t.Title))
-	return m.ID, res.Session.SessionID, nil
+	return finish(m.ID, res.Session)
 }
 
 // taskStartAdoptWait bounds how long after an unanswered task start the hub asks the machine for the session its
