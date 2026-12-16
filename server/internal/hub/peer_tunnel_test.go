@@ -1672,12 +1672,18 @@ func entryHubGroup(t *testing.T, pg *db.DB, centerReachable bool) (center, entry
 	if pg != nil {
 		store = pg
 	}
-	center = startRealTunnelHub(t, realTunnelHubOpts{id: hubB, name: "Primary", store: store, unreachable: !centerReachable})
+	center = startRealTunnelHub(t, realTunnelHubOpts{id: hubB, name: "Primary", store: store, unreachable: true})
 	entry = startRealTunnelHub(t, realTunnelHubOpts{id: hubA, name: "Entry", store: newMeshStore()})
 	if pg != nil {
 		startPostgresDevicesManager(t, center, pg)
 	}
-	pairPrimaryToEntry(t, center, entry)
+	pairPrimaryToEntry(t, center, entry) // the center dials: the entry hub cannot reach it
+	if centerReachable { // then its own address is the one it says, for the computer
+		port, _ := center.h.tlsPin()
+		center.h.public.mu.Lock()
+		center.h.public.endpoints = []Endpoint{{URL: "https://" + center.tlsAddr, Kind: "lan", Port: port, Scheme: "https"}}
+		center.h.public.mu.Unlock()
+	}
 	entryURL = advertiseEntryName(t, center, entry, entryHubName)
 	_, port, _ := net.SplitHostPort(entry.tlsAddr)
 	n = tunneltest.NewNetwork(t, net.JoinHostPort(entryHubName, port), entry.tlsAddr, center.plainAddr, center.tlsAddr, "127.0.0.1:1")
