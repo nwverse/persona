@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -398,6 +399,46 @@ func directionFileNodeReply(out directionFilingResult, refusal *directionRefusal
 	}
 	return convpins.DirectionFileNodeReply(out.Direction, out.Previous, out.Changed,
 		refusal != nil, status, code, rErr, rCall, err, func(e error) bool { return errors.Is(e, errDirectionInvalid) })
+}
+
+// readDirectionFiling is the direction.filing read (#33333): the live entry the book holds for one session, keyed the
+// way writes key it (the canonical computer id; the newest entry when an absorbed id left a second one), and the
+// direction's project when it is filed under one that has a project. A session with no entry, or whose entry was taken
+// out, reads as not filed (null). It reads a copy of the book and asks no computer, so it changes nothing.
+func (s *Service) readDirectionFiling(ctx context.Context, machine, sid string) assistantwire.DirectionFilingReply {
+	machine, sid = s.canonical(strings.TrimSpace(machine)), strings.TrimSpace(sid)
+	if machine == "" || !validSessionID(sid) {
+		return assistantwire.DirectionFilingReply{Status: assistantwire.DirectionFileInvalid, Message: "a valid session_id is required"}
+	}
+	records, err := s.directionSessionRecords(ctx)
+	if err != nil {
+		return assistantwire.DirectionFilingReply{Status: assistantwire.DirectionFileUnavailable, Message: err.Error()}
+	}
+	out := assistantwire.DirectionFilingReply{Status: assistantwire.DirectionFileOK}
+	e, ok := s.directionEntries(records)[[2]string{machine, sid}]
+	if !ok || !e.live() {
+		return out
+	}
+	dir := e.Direction
+	out.Direction = &dir
+	if dir != "" {
+		if rec, known, ok := s.directionSnapshot(ctx, dir); ok && known {
+			out.Project = rec.Project
+		}
+	}
+	return out
+}
+
+// directionFilingNodeReply is a direction.filing answer as the node relays it: direction is always present on ok.
+func directionFilingNodeReply(rep assistantwire.DirectionFilingReply) map[string]any {
+	if rep.Status != assistantwire.DirectionFileOK {
+		return map[string]any{"status": rep.Status, "error": rep.Message}
+	}
+	out := map[string]any{"status": rep.Status, "direction": rep.Direction}
+	if rep.Project != "" {
+		out["project"] = rep.Project
+	}
+	return out
 }
 
 // decideDirectionFiling decides ask against records at now: refused, or how the book changes. The Undo of the

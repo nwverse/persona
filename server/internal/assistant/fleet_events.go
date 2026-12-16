@@ -362,6 +362,22 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{Machine: mid, Session: in.SessionID, Target: target})
 		return directionFileNodeReply(out, refusal, err), true, nil
+	case assistantwire.MethodDirectionFiling:
+		if !s.fleetOn() {
+			return nil, false, nil
+		}
+		var in struct {
+			MachineID string `json:"machine_id"`
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(params, &in); err != nil {
+			return directionFilingNodeReply(assistantwire.DirectionFilingReply{Status: assistantwire.DirectionFileInvalid, Message: "arguments: " + err.Error()}), true, nil
+		}
+		mid := strings.TrimSpace(in.MachineID)
+		if mid == "" {
+			mid = machine
+		}
+		return directionFilingNodeReply(s.readDirectionFiling(ctx, mid, in.SessionID)), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
 		return nil, true, err
