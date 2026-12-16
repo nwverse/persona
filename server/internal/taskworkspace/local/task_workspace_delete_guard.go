@@ -13,7 +13,7 @@ import (
 )
 
 // Engine workspace deletion resolves native IDs first. Check those physical
-// targets against Service receipts even when an old client knows only a native ID.
+// targets against node receipts even when an old client knows only a native ID.
 func (n *Service) GuardBackendDeletion(path string) error {
 	if n.dir == "" {
 		return nil

@@ -1,14 +1,14 @@
 package local
 
 import (
-	"github.com/nwverse/persona/server/internal/localpath"
-
 	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // git links a linked worktree and its repository both ways with absolute paths it resolves first: <worktree>/.git says

@@ -2,7 +2,6 @@ package local
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
@@ -25,6 +25,7 @@ func workspaceGit(t *testing.T, dir string, args ...string) string {
 	}
 	return string(out)
 }
+
 func workspaceRemote(t *testing.T, branch string) string {
 	t.Helper()
 	dir := workspaceTemp(t)
@@ -38,6 +39,7 @@ func workspaceRemote(t *testing.T, branch string) string {
 	workspaceGit(t, dir, "commit", "-m", "Initial")
 	return dir
 }
+
 func workspacePlan(t *testing.T, home string, layout repository.Layout, urls ...string) workspacenaming.Plan {
 	t.Helper()
 	rows := []repository.PreparationRepository{}
@@ -53,6 +55,7 @@ func workspacePlan(t *testing.T, home string, layout repository.Layout, urls ...
 	}
 	return *preview.Plan
 }
+
 func workspaceTemp(t *testing.T) string {
 	t.Helper()
 	path, err := filepath.EvalSymlinks(t.TempDir())
@@ -61,6 +64,7 @@ func workspaceTemp(t *testing.T) string {
 	}
 	return path
 }
+
 func runPullGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	out, err := Git(context.Background(), dir, args...)
@@ -69,6 +73,7 @@ func runPullGit(t *testing.T, dir string, args ...string) string {
 	}
 	return strings.TrimSpace(out)
 }
+
 func resolved(t *testing.T, dir string) string {
 	t.Helper()
 	r, err := filepath.EvalSymlinks(dir)
@@ -77,6 +82,7 @@ func resolved(t *testing.T, dir string) string {
 	}
 	return r
 }
+
 func testRepoIdentity(t *testing.T, name string) repository.Identity {
 	t.Helper()
 	id, err := repository.Parse("https://github.com/example/"+name, "")
@@ -101,6 +107,7 @@ func testService(s *Service) *Service {
 	s.host = testHost{}
 	return s
 }
+
 func removeTestTree(t *testing.T, n *Service, dir string, deleteBranch, force bool) (proto.WorktreeRemoved, error) {
 	t.Helper()
 	repo, err := RepoAt(t.Context(), dir)
@@ -111,6 +118,7 @@ func removeTestTree(t *testing.T, n *Service, dir string, deleteBranch, force bo
 	ReadStatus(t.Context(), &st, true)
 	return n.RemoveCheckout(t.Context(), st, deleteBranch, force, nil)
 }
+
 func mkdir(t *testing.T, path string) string {
 	t.Helper()
 	if err := os.MkdirAll(path, 0755); err != nil {

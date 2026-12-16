@@ -75,7 +75,7 @@ func (n *Service) AddAgentWorktree(ctx context.Context, h host.Host, repo Repo, 
 			args = []string{"worktree", "add", "--", dest, b}
 		}
 		if err := n.AddWorktree(ctx, repo.root, dest, args...); err != nil {
-			return res, worktreeRefusal("worktree_failed", GitFailure(err), nil)
+			return res, worktreeRefusal("worktree_failed", GitFailure(err), refusalData{})
 		}
 		n.WorktreeLocalFiles(ctx, repo.root, dest)
 		return proto.WorktreeAdded{Path: dest, Branch: b, Root: repo.root}, nil
@@ -85,7 +85,7 @@ func (n *Service) AddAgentWorktree(ctx context.Context, h host.Host, repo Repo, 
 
 // NoAgentBranch is the refusal when the agent's own branch name and the next 49 are all taken.
 func NoAgentBranch(ctx context.Context) error {
-	return worktreeRefusal("worktree_failed", ComposerError(ctx, "agent_branch_exhausted").Error(), nil)
+	return worktreeRefusal("worktree_failed", ComposerError(ctx, "agent_branch_exhausted").Error(), refusalData{})
 }
 
 func BranchExists(ctx context.Context, root, branch string) bool {
@@ -174,10 +174,10 @@ func (n *Service) RemoveCheckout(ctx context.Context, st proto.WorktreeStatus, d
 	}
 	if err := runRemove(); err != nil {
 		if !RemoveSeededPaths(seeded) {
-			return res, worktreeRefusal("worktree_failed", GitFailure(err), nil)
+			return res, worktreeRefusal("worktree_failed", GitFailure(err), refusalData{})
 		}
 		if retryErr := runRemove(); retryErr != nil {
-			return res, worktreeRefusal("worktree_failed", GitFailure(retryErr), nil)
+			return res, worktreeRefusal("worktree_failed", GitFailure(retryErr), refusalData{})
 		}
 	}
 	res.Removed = true
@@ -191,7 +191,7 @@ func (n *Service) RemoveCheckout(ctx context.Context, st proto.WorktreeStatus, d
 			flag = "-D"
 		}
 		if _, err := Git(ctx, st.Root, "branch", flag, st.Branch); err != nil {
-			return res, worktreeRefusal("worktree_failed", GitFailure(err), map[string]any{"removed": true})
+			return res, worktreeRefusal("worktree_failed", GitFailure(err), refusalData{Removed: true})
 		}
 		res.BranchDeleted = true
 	}

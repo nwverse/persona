@@ -3,11 +3,11 @@ package local
 // Cached folders in a new worktree (#23207, docs/integrations/terminal.md "Cached folders in a new worktree"): a
 // checkout has no dependency or build caches (node_modules, .venv, target), so the first install or build in every new
 // worktree starts from nothing, and each finished one leaves another full copy on the disk. .worktreeinclude
-// (worktree_include.go) is for small files and copies them byte for byte, Within 64 MiB. The repository's
+// (worktree_include.go) is for small files and copies them byte for byte, within 64 MiB. The repository's
 // .worktreeclone names folders (or files) to bring along as copy-on-write clones instead, an idea taken from
 // Worktrunk's copy-ignored step:
 //
-//   - one path per line, relative to the top of the main checkout; `*`, `?` and `[…]` match Within one component
+//   - one path per line, relative to the top of the main checkout; `*`, `?` and `[…]` match within one component
 //     (`packages/*/node_modules`), `**` is not supported; `#` starts a comment;
 //   - an entry is cloned only when it is a real folder or regular file in the main checkout, no component of its path
 //     is a symbolic link on either side, it is untracked and ignored there and ignored in the new checkout too, and the

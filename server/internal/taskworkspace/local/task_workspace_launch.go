@@ -15,6 +15,11 @@ import (
 )
 
 type backendLaunchKey struct{}
+
+type sessionReply struct {
+	Session *proto.Session `json:"session"`
+}
+
 type Launch struct {
 	executor     *Executor
 	use          string
@@ -33,7 +38,7 @@ func (b *Launch) CwdMismatch() error {
 }
 
 // Persist the intent before the first command can reach the terminal or runtime.
-// A lost response or a crashed Service cannot authorize a second command.
+// A lost response or a crashed node cannot authorize a second command.
 func (b *Launch) BeforeDispatch(expectedID string) error {
 	if b.executor.journal.Launch != nil {
 		return nil // A resume keeps the original session and use.
@@ -97,9 +102,7 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 	if j.Launch != nil {
 		if j.Launch.UseID == req.UseID {
 			if observed := e.ObservedLaunch(ctx); observed != nil {
-				return struct {
-					Session *proto.Session `json:"session"`
-				}{observed}, nil
+				return sessionReply{observed}, nil
 			}
 			if e.launchStopped(ctx) {
 				j.Launch = nil
@@ -121,12 +124,12 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 			return taskworkspace.Record{Error: taskworkspace.Failure(code, "start", j.OperationID, repo.RepoID, repo.Path)}, nil
 		}
 	}
-	if !req.TaskDispatch && (e.n.host.DesktopLauncher(in.Launcher)) {
+	if !req.TaskDispatch && e.n.host.DesktopLauncher(in.Launcher) {
 		return problem("unsupported")
 	}
 	b := &Launch{executor: e, use: req.UseID, taskDispatch: req.TaskDispatch}
 	ctx = b.Context(ctx)
-	out, err := e.n.host.HandleMethod(ctx, "session.start", params)
+	s, out, err := e.n.host.StartSession(ctx, params)
 	if err != nil {
 		if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
 			return taskworkspace.Record{Error: p}, nil
@@ -149,16 +152,12 @@ func (e *Executor) startSession(ctx context.Context, req taskworkspace.Request, 
 		}
 		if j.Launch != nil {
 			if observed := e.ObservedLaunch(ctx); observed != nil {
-				return struct {
-					Session *proto.Session `json:"session"`
-				}{observed}, nil
+				return sessionReply{observed}, nil
 			}
 			return problem("operation_unknown", err)
 		}
 		return nil, err
 	}
-	reply, _ := out.(map[string]any)
-	s, _ := reply["session"].(*proto.Session)
 	if s == nil || s.SessionID == "" {
 		return problem("operation_unknown")
 	}

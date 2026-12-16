@@ -4,9 +4,10 @@ package local
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"os/exec"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 func TestWorkspaceGitFailedFetchTracksSurvivingChild(t *testing.T) {

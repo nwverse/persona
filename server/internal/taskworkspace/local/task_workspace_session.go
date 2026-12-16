@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
-	"os"
-	"path/filepath"
-	"slices"
 )
 
 // Both native resume and Git requests share the physical workspace lock with cleanup.

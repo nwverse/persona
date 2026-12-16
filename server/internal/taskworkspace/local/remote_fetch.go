@@ -10,7 +10,7 @@ import (
 
 const remoteFetchLimit = 2
 
-// remoteFetchCoordinator limits network Git commands on one Service. Its zero
+// remoteFetchCoordinator limits network Git commands on one node. Its zero
 // value uses the default limit.
 type remoteFetchCoordinator struct {
 	mu    sync.Mutex

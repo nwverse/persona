@@ -56,7 +56,7 @@ func (n *Service) BackendGit(ctx context.Context, verb string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		return n.host.HandleMethod(ctx, "git."+verb, raw)
+		return n.host.GitCall(ctx, verb, raw)
 	}
 	return nil, taskworkspace.Failure("not_found", "git", j.OperationID, in.Repo, "")
 }

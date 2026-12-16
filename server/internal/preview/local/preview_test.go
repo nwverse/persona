@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/preview"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +21,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/preview"
 )
 
 func writeLaunch(t *testing.T, dir, body string) string {

@@ -131,8 +131,8 @@ func (e *Executor) claimDir(path string) error {
 }
 
 // Each command is bounded, noninteractive, and stores no raw stderr or URL in an
-// error; bounded, credential-scrubbed stderr is written only to the Service log on
-// failure. The inherited locks outlive a crashed Service while Git is still running.
+// error; bounded, credential-scrubbed stderr is written only to the node log on
+// failure. The inherited locks outlive a crashed node while Git is still running.
 func (e *Executor) git(ctx context.Context, dir string, args ...string) (string, error) {
 	return e.gitWithTimeout(ctx, taskworkspace.GitTimeout, dir, args...)
 }
@@ -566,7 +566,7 @@ func (n *Service) Execute(ctx context.Context, method string, raw, start json.Ra
 		if j.Cleanup != nil {
 			return e.fail("resource_conflict", "prepare", "", j.Plan.RootPath), nil
 		}
-		// The Service RPC context may have no deadline. Bound preparation,
+		// The node RPC context may have no deadline. Bound preparation,
 		// including time queued for network Git, with the shared RPC budget.
 		prepareCtx, cancel := context.WithTimeout(ctx, req.PrepareTimeout())
 		defer cancel()

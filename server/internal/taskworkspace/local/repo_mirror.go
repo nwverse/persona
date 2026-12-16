@@ -36,7 +36,7 @@ type repoMirrorFlight struct {
 	err     error
 }
 
-// mirrorManager holds per-Service single-flight and per-repo coordination for ~/.persona/repos/.
+// mirrorManager holds per-node single-flight and per-repo coordination for ~/.persona/repos/.
 // Its zero value is ready to use.
 type mirrorManager struct {
 	mu      sync.Mutex
@@ -152,7 +152,7 @@ func (n *Service) RepoMirrorRemoveConfirmedRPC(ctx context.Context, target repos
 	return n.removeRepoMirror(ctx, repository.MirrorRemoveRequest{RepoID: target.RepoID}, target)
 }
 
-// ensureRepoMirror ensures ~/.persona/repos/<repo_id>.git exists and is synced Within TTL.
+// ensureRepoMirror ensures ~/.persona/repos/<repo_id>.git exists and is synced within TTL.
 // Concurrent requests for the same repo_id coalesce via single-flight locking.
 func (n *Service) ensureRepoMirror(ctx context.Context, req repository.MirrorEnsureRequest) (repository.MirrorInfo, error) {
 	repoID := string(req.RepoID)
@@ -277,7 +277,7 @@ func (n *Service) runRepoMirrorEnsure(ctx context.Context, req repository.Mirror
 		hasMeta = false
 	}
 
-	// Short-circuit Within TTL when the mirror is already initialized for the same CloneURL.
+	// Short-circuit within TTL when the mirror is already initialized for the same CloneURL.
 	if exists && hasMeta && !req.Force && meta.CloneURL == req.CloneURL && !meta.LastSyncedAt.IsZero() && now.Sub(meta.LastSyncedAt) < ttl {
 		return repository.MirrorInfo{
 			RepoID:        req.RepoID,

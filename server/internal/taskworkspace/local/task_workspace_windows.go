@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// A Service interrupted during a Git command keeps an unknown receipt on Windows;
+// A node interrupted during a Git command keeps an unknown receipt on Windows;
 // it never infers that the child ended merely because a lock was released.
 const workspaceLockSurvivesCommand = false
 

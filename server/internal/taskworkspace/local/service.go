@@ -47,7 +47,8 @@ type Host interface {
 	DesktopLauncher(string) bool
 	StartFailed(error) bool
 	LaunchStopped(context.Context, string, string, bool) bool
-	HandleMethod(context.Context, string, json.RawMessage) (any, error)
+	StartSession(context.Context, json.RawMessage) (*proto.Session, any, error)
+	GitCall(context.Context, string, json.RawMessage) (any, error)
 	LocalStatus(context.Context, string) (proto.WorktreeStatus, error)
 	RemoveWorktree(context.Context, string) (proto.WorktreeRemoved, error)
 	WorktreeOpened(context.Context, host.Host, *host.Created)
@@ -74,6 +75,7 @@ func (s *State) BuildCacheEnabled() bool  { return s.buildCache.Load() }
 func MirrorState(now func() time.Time, before func(context.Context, string) error) State {
 	return State{mirrors: mirrorManager{now: now, beforeFetch: before}}
 }
+
 func (s *State) SetMirrorFetchTimeout(timeout time.Duration) { s.mirrors.fetchTimeout = timeout }
 
 func (n *Service) logf(format string, args ...any) {
@@ -81,19 +83,27 @@ func (n *Service) logf(format string, args ...any) {
 		n.logger.Printf(format, args...)
 	}
 }
+
 func (n *Service) agentRunsIn(dir string) bool { _, _, ok := n.host.AgentRunningIn(dir); return ok }
 func realPath(p string) string                 { return localpath.ResolveExisting(p, filepath.EvalSymlinks) }
 func writeFileAtomic(path string, data []byte) error {
 	return localpath.WriteAtomic(path, bytes.NewReader(data))
 }
+
 func branchCheckedOutAt(ctx context.Context, dir, branch string) (string, error) {
 	return managedworkspace.BranchCheckedOutAt(ctx, dir, branch, Git)
 }
-func worktreeRefusal(code, message string, data map[string]any) error {
-	if data == nil {
-		data = map[string]any{}
-	}
-	data["delivered"] = "none"
+
+type refusalData struct {
+	Delivered string  `json:"delivered"`
+	Branch    *string `json:"branch,omitempty"`
+	Want      string  `json:"want,omitempty"`
+	Removed   bool    `json:"removed,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}
+
+func worktreeRefusal(code, message string, data refusalData) error {
+	data.Delivered = "none"
 	b, _ := json.Marshal(data)
 	return &rpc.Error{Code: code, Message: message, Data: b}
 }

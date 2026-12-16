@@ -12,7 +12,7 @@ package local
 //     nothing copied can be committed there;
 //   - only regular files, inside the repository on both sides: no symbolic link, no path through one, nothing in .git;
 //   - a file the checkout already has is kept as it is;
-//   - at most worktreeIncludeMaxFiles files and worktreeIncludeMaxBytes bytes in all, Within worktreeIncludeTimeout;
+//   - at most worktreeIncludeMaxFiles files and worktreeIncludeMaxBytes bytes in all, within worktreeIncludeTimeout;
 //     the rest is left out and counted.
 //
 // Nothing here fails the worktree: what could not be copied is logged and the Agent starts without it.

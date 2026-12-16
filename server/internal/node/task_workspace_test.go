@@ -31,6 +31,7 @@ func workspaceGit(t *testing.T, dir string, args ...string) string {
 	}
 	return string(out)
 }
+
 func workspaceRemote(t *testing.T, branch string) string {
 	t.Helper()
 	dir := workspaceTemp(t)
@@ -44,6 +45,7 @@ func workspaceRemote(t *testing.T, branch string) string {
 	workspaceGit(t, dir, "commit", "-m", "Initial")
 	return dir
 }
+
 func workspacePlan(t *testing.T, home string, layout repository.Layout, urls ...string) workspacenaming.Plan {
 	t.Helper()
 	rows := []repository.PreparationRepository{}
@@ -59,6 +61,7 @@ func workspacePlan(t *testing.T, home string, layout repository.Layout, urls ...
 	}
 	return *preview.Plan
 }
+
 func workspaceCall(t *testing.T, n *Node, method string, req taskworkspace.Request) taskworkspace.Record {
 	t.Helper()
 	raw, _ := json.Marshal(req)
@@ -232,6 +235,7 @@ func TestBackendWorkspaceRealLayoutsAndRecovery(t *testing.T) {
 		})
 	}
 }
+
 func TestBackendWorkspaceConcurrentAndCorrectedInput(t *testing.T) {
 	home := workspaceTemp(t)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
