@@ -104,6 +104,7 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 		} else if !started {
 			err = errors.New("interactive Claude Code has not started yet")
 		} else {
+			b.markInterruptSent()
 			err = b.tm.Keys(ctx, tuiPane, "escape")
 		}
 	case "background_tasks":

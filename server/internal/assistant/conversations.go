@@ -300,6 +300,10 @@ type relayMsg struct {
 	// Interject: this supervision message contains a validated decision_reply for a pending round; the node may bring
 	// it into a running assistant turn and move foreground work to the background. It is never persisted in the relay queue.
 	Interject bool `json:"interject,omitempty"`
+	// InterruptAttempted persists that an Esc/interrupt for this delivery already timed out unsettled
+	// (steer_timeout). Both direct and dequeued sends read it so a retry never presses Escape a second time, even
+	// with the guard off and the legacy interject switch on (#33624 R2-Q6).
+	InterruptAttempted bool `json:"interrupt_attempted,omitempty"`
 	// QueuedAt and Depth are when it was first queued and how long the queue was with it then (the queue wait,
 	// availability/availability.go): kept by a message that takes its place (queuedAs).
 	QueuedAt time.Time `json:"queued_at,omitzero"`
@@ -1142,7 +1146,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
-	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()), relaypriority.DigestSignalsInterruptAttempted(msg.Signals)); set {
+	interruptAttempted := msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals)
+	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()), interruptAttempted); set {
 		params["interject_background"] = iv
 	}
 	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
@@ -1218,7 +1223,13 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	} else {
 		s.clearDeliveryFollowupTurn(to)
 	}
+	steerIssuedAt := time.Now().UTC()
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
+		if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
+			// One bounded recovery per conversation, bound to the input active when
+			// this interrupt was issued; covers both direct and dequeued sends (#33624 R2-Q5).
+			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
+		}
 		if !relayInDoubt(err) {
 			rollbackFollowup()
 		}
@@ -2090,7 +2101,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	f := relayFailureOf(err)
 	if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
-		go s.missingReply().WatchSteerTimeout(s.runCtx(), c.MachineID, c.SessionID) // recover the cancelled owner turn (#33624 P1-3)
+		msg.InterruptAttempted = true // queueRelay persists it for the dequeue retry; the watcher is armed in sendRelay (#33624 R2-Q5/Q6)
 	}
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
 		return "", err

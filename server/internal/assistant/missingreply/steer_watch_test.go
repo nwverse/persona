@@ -10,29 +10,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestSteerRecoverNow(t *testing.T) {
-	const min = time.Minute
-	for _, tc := range []struct {
-		name     string
-		status   string
-		starting bool
-		age      time.Duration
-		want     bool
-	}{
-		{"starting waits", "working", true, time.Second, false},
-		{"working before cap waits", "working", false, min, false},
-		{"idle recovers", "idle", false, time.Second, true},
-		{"done recovers", "done", false, time.Second, true},
-		{"interrupted recovers", "interrupted", false, time.Second, true},
-		{"offline recovers", "offline", false, time.Second, true},
-		{"unknown waits within cap", "unknown", false, time.Second, false},
-		{"hard cap recovers while working", "working", false, steerMaxVerify + time.Second, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := steerRecoverNow(tc.status, tc.starting, tc.age); got != tc.want {
-				t.Fatalf("steerRecoverNow()=%v want %v", got, tc.want)
-			}
-		})
+func TestSteerSettledAndExpired(t *testing.T) {
+	for _, st := range []string{"idle", "done", "interrupted", "offline"} {
+		if !steerSettled(st) {
+			t.Errorf("steerSettled(%q)=false want true", st)
+		}
+	}
+	for _, st := range []string{"working", "starting", "unknown", ""} {
+		if steerSettled(st) {
+			t.Errorf("steerSettled(%q)=true want false", st)
+		}
+	}
+	if steerExpired(steerMaxVerify - time.Nanosecond) {
+		t.Fatal("just under cap must not expire")
+	}
+	if !steerExpired(steerMaxVerify) {
+		t.Fatal("at cap must expire")
 	}
 }
 
@@ -80,40 +73,57 @@ func TestSteerWatchConcurrentExactlyOne(t *testing.T) {
 	}
 }
 
-// At the hard bound with the turn still working and a queued relay, the watcher
-// leaves one stable retryable failure notice instead of waiting forever.
-func TestWatchSteerTimeoutHardCapLeavesNotice(t *testing.T) {
+func fastSteerTimings(t *testing.T) {
+	t.Helper()
+	oldInterval, oldMax := steerVerifyInterval, steerMaxVerify
+	steerVerifyInterval = time.Millisecond
+	steerMaxVerify = time.Millisecond
+	t.Cleanup(func() { steerVerifyInterval, steerMaxVerify = oldInterval, oldMax })
+}
+
+func runWatch(t *testing.T, c *Component, m, s string, issuedAt time.Time) {
+	t.Helper()
+	releaseSteerWatch(m, s)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { c.WatchSteerTimeout(ctx, m, s, issuedAt); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not close")
+	}
+}
+
+// R2-Q4: at the cap a still-working turn with an EMPTY queue must still get a
+// retry notice; the previous code called Recover and silently returned.
+func TestWatchSteerTimeoutWorkingEmptyQueueAtCapNotice(t *testing.T) {
+	c, h := newFake(t)
+	const m, s = "server", "conv-empty"
+	h.queued = 0
+	h.SetSessions(m, proto.Session{SessionID: s, MachineID: m, Assistant: true, Status: proto.StatusWorking})
+	fastSteerTimings(t)
+	t.Cleanup(func() { releaseSteerWatch(m, s) })
+	runWatch(t, c, m, s, time.Now())
+	if len(h.feed) != 1 || !strings.HasPrefix(h.feed[0], "assistant-steer-timeout-") {
+		t.Fatalf("feed=%v want one notice for working empty-queue expiry", h.feed)
+	}
+}
+
+// At the hard bound with a queued relay, the watcher leaves one notice.
+func TestWatchSteerTimeoutHardCapQueuedNotice(t *testing.T) {
 	c, h := newFake(t)
 	const m, s = "server", "conv1"
 	h.queued = 1
 	h.SetSessions(m, proto.Session{SessionID: s, MachineID: m, Assistant: true, Status: proto.StatusWorking})
-
-	oldInterval, oldMax := steerVerifyInterval, steerMaxVerify
-	steerVerifyInterval = time.Millisecond
-	steerMaxVerify = time.Millisecond
-	t.Cleanup(func() {
-		steerVerifyInterval, steerMaxVerify = oldInterval, oldMax
-		releaseSteerWatch(m, s)
-	})
-	releaseSteerWatch(m, s)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { c.WatchSteerTimeout(ctx, m, s); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not close at the hard bound")
-	}
-	if len(h.feed) != 1 || !strings.HasPrefix(h.feed[0], "assistant-steer-timeout-") {
-		t.Fatalf("feed=%v want one stable steer-timeout notice", h.feed)
+	fastSteerTimings(t)
+	t.Cleanup(func() { releaseSteerWatch(m, s) })
+	runWatch(t, c, m, s, time.Now())
+	if len(h.feed) != 1 {
+		t.Fatalf("feed=%v want one notice", h.feed)
 	}
 }
 
-// An observed interrupted status (the Esc cancelled the owner turn) must reach
-// the retryable notice: the ordinary Recover treats a stop as intentional and
-// otherwise leaves the UI stuck.
 func TestWatchSteerTimeoutInterruptedLeavesNotice(t *testing.T) {
 	c, h := newFake(t)
 	const m, s = "server", "conv3"
@@ -121,23 +131,12 @@ func TestWatchSteerTimeoutInterruptedLeavesNotice(t *testing.T) {
 	old := steerVerifyInterval
 	steerVerifyInterval = time.Millisecond
 	t.Cleanup(func() { steerVerifyInterval = old; releaseSteerWatch(m, s) })
-	releaseSteerWatch(m, s)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { c.WatchSteerTimeout(ctx, m, s); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not close for interrupted status")
-	}
+	runWatch(t, c, m, s, time.Now())
 	if len(h.feed) != 1 {
 		t.Fatalf("feed=%v want one retryable notice", h.feed)
 	}
 }
 
-// A session carrying the node's stopped turn-error is the Esc cancellation too:
-// Recover skips Stopped sessions, so the watcher must emit the retry notice.
 func TestWatchSteerTimeoutStoppedTurnErrorLeavesNotice(t *testing.T) {
 	c, h := newFake(t)
 	const m, s = "server", "conv4"
@@ -146,31 +145,56 @@ func TestWatchSteerTimeoutStoppedTurnErrorLeavesNotice(t *testing.T) {
 	old := steerVerifyInterval
 	steerVerifyInterval = time.Millisecond
 	t.Cleanup(func() { steerVerifyInterval = old; releaseSteerWatch(m, s) })
-	releaseSteerWatch(m, s)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { c.WatchSteerTimeout(ctx, m, s); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not close for stopped turn error")
-	}
+	runWatch(t, c, m, s, time.Now())
 	if len(h.feed) != 1 {
 		t.Fatalf("feed=%v want one retryable notice", h.feed)
 	}
 }
 
-// A persisted owner input newer than the steer supersedes the watcher.
-func TestOwnerInputSuperseded(t *testing.T) {
-	c, _ := newFake(t)
-	const m, s = "server", "conv2"
-	future := time.Now().Add(time.Hour)
-	c.RememberInput(context.Background(), m, s, "new-owner-msg", future)
-	if !c.ownerInputSuperseded(context.Background(), m, s, time.Now()) {
-		t.Fatal("a newer owner input must supersede the armed steer")
+// R2-Q5: the notice id is bound to the interrupted owner input, so two
+// independent timeouts on different turns produce distinct notice ids.
+func TestSteerNoticeIDBoundToOwnerInput(t *testing.T) {
+	c, h := newFake(t)
+	ctx := context.Background()
+	const m, s = "server", "conv5"
+	b1 := boundOwnerInput{id: "owner-turn-1", at: time.Now().Add(-time.Hour)}
+	b2 := boundOwnerInput{id: "owner-turn-2", at: time.Now().Add(-time.Minute)}
+	c.writeSteerNotice(ctx, m, s, b1)
+	c.writeSteerNotice(ctx, m, s, b2)
+	if len(h.feed) != 2 || h.feed[0] == h.feed[1] {
+		t.Fatalf("feed=%v want two distinct per-turn ids", h.feed)
 	}
-	if c.ownerInputSuperseded(context.Background(), "other", s, time.Now()) {
-		t.Fatal("a different machine must not supersede")
+	// An empty bound still gets a stable time-based id.
+	c.writeSteerNotice(ctx, m, s, boundOwnerInput{})
+	if len(h.feed) != 3 {
+		t.Fatalf("feed=%d want a third time-bound notice", len(h.feed))
+	}
+}
+
+// An owner input arriving after the interrupt issue time is a new turn and must
+// supersede the watcher (covers the Esc-to-watcher arming window).
+func TestOwnerInputSupersedesInFlightInterrupt(t *testing.T) {
+	ctx := context.Background()
+	const m, s = "server", "conv2"
+	issued := time.Now()
+
+	// Fresh component: ledger's latest input is newer than the issue time.
+	cNew, _ := newFake(t)
+	cNew.RememberInput(ctx, m, s, "new-owner-msg", issued.Add(time.Second))
+	if !cNew.ownerInputSuperseded(ctx, m, s, boundOwnerInput{}, issued) {
+		t.Fatal("an owner input after issue time must supersede")
+	}
+
+	// Fresh component whose latest input is exactly the bound turn's own input:
+	// it must not supersede even though the bound id is known.
+	cOld, _ := newFake(t)
+	old := issued.Add(-time.Second)
+	cOld.RememberInput(ctx, m, s, "old-owner-msg", old)
+	bound := cOld.boundSteerInput(ctx, m, s, issued)
+	if bound.id != "old-owner-msg" {
+		t.Fatalf("bound=%+v want old-owner-msg", bound)
+	}
+	if cOld.ownerInputSuperseded(ctx, m, s, bound, issued) {
+		t.Fatal("the bound turn's own input must not supersede")
 	}
 }

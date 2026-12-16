@@ -800,7 +800,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			for i := range kept {
 				kept[i].InterruptAttempted = kept[i].InterruptAttempted || kept[i].Kind == sigDecisionReply
 			}
-			go s.missingReply().WatchSteerTimeout(s.runCtx(), toMachine, to)
+			// The bound recovery watcher is armed once inside sendRelay with the
+			// interrupt issue time (covers direct and dequeued sends).
 		}
 		if s.queueDigest(to, msg, kept, now, prev) {
 			accepted = true

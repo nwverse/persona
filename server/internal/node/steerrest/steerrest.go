@@ -7,10 +7,62 @@ package steerrest
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// InterruptWindow is interruptForSteer's settlement wait.
+const InterruptWindow = 3 * time.Second
+
+// ScreenSettleQuiet is the short transcript-quiet window the interactive TUI
+// bridge uses for a screen-only settle right after an explicit Esc, so it lands
+// inside InterruptWindow instead of the normal 15 s idle quiet.
+const ScreenSettleQuiet = 300 * time.Millisecond
+
+// ScreenQuietForInterrupt returns the quiet threshold to use given the age of
+// the last interrupt attempt.
+func ScreenQuietForInterrupt(age time.Duration) time.Duration {
+	if age > 0 && age < InterruptWindow {
+		return ScreenSettleQuiet
+	}
+	return 0 // caller keeps its default idle quiet
+}
+
+// InterruptMarker binds TUI screen/transcript settle evidence to the latest Esc
+// attempt. It is a leaf helper so the node root package keeps its size ratchet.
+type InterruptMarker struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+// Mark records an interrupt attempt at now.
+func (m *InterruptMarker) Mark(now time.Time) {
+	m.mu.Lock()
+	m.at = now
+	m.mu.Unlock()
+}
+
+// Age returns how long ago the last attempt was; zero when none.
+func (m *InterruptMarker) Age(now time.Time) time.Duration {
+	m.mu.Lock()
+	at := m.at
+	m.mu.Unlock()
+	if at.IsZero() {
+		return 0
+	}
+	return now.Sub(at)
+}
+
+// Take returns the attempt time and clears it once consumed by a matching settle.
+func (m *InterruptMarker) Take() time.Time {
+	m.mu.Lock()
+	at := m.at
+	m.at = time.Time{}
+	m.mu.Unlock()
+	return at
+}
 
 // AtRest reports whether a runtime status is a settled state after an
 // interrupt: idle, done, explicitly interrupted, or offline. An interrupted
@@ -44,6 +96,74 @@ func InterruptedResult(result string) bool {
 // an older result from a previous turn does not count).
 func InterruptEvidenceFresh(evidenceAt, issuedAt time.Time) bool {
 	return !evidenceAt.IsZero() && !evidenceAt.Before(issuedAt)
+}
+
+// AnswerAgainExecutionTool reports whether a tool is an execution or write tool
+// that the guarded missing-reply answer-again follow-up must not run: the
+// follow-up only asks the model to supply the omitted answer text, so it must
+// not re-run (or newly run) commands or mutate files (#33624 R2-Q5). Read-only
+// tools (Read/Grep/Glob) stay available.
+func AnswerAgainExecutionTool(name string) bool {
+	switch name {
+	case "Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit",
+		"Shell", "Exec", "Command", "Task":
+		return true
+	}
+	return false
+}
+
+// AnswerOnlyTTL bounds a guard if the turn result is lost (a crashed hook
+// process); a normal result disarms the guard immediately.
+const AnswerOnlyTTL = 10 * time.Minute
+
+// AnswerOnlyGuards is the turn-scoped execution block for answer-again
+// follow-ups. It is a leaf type so the node root package keeps its size
+// ratchet; the Node owns one instance.
+type AnswerOnlyGuards struct {
+	mu     sync.Mutex
+	active map[string]time.Time // session -> expiry
+}
+
+// Arm marks session's next turn as answer-only until disarmed or ttl.
+func (g *AnswerOnlyGuards) Arm(session string, now time.Time) {
+	if g == nil || session == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active == nil {
+		g.active = map[string]time.Time{}
+	}
+	g.active[session] = now.Add(AnswerOnlyTTL)
+}
+
+// Disarm clears the guard for session.
+func (g *AnswerOnlyGuards) Disarm(session string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	delete(g.active, session)
+	g.mu.Unlock()
+}
+
+// Blocked reports whether toolName is an execution/write tool while session is
+// in an armed answer-only turn at now. Expired guards are cleared lazily.
+func (g *AnswerOnlyGuards) Blocked(session, toolName string, now time.Time) bool {
+	if g == nil || !AnswerAgainExecutionTool(toolName) {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	expiry, ok := g.active[session]
+	if !ok {
+		return false
+	}
+	if now.After(expiry) {
+		delete(g.active, session)
+		return false
+	}
+	return true
 }
 
 // Settled is the steer settlement predicate. busy is the process busy flag;

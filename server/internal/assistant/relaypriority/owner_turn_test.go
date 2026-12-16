@@ -124,6 +124,64 @@ func TestApplyLegacyInterject(t *testing.T) {
 	})
 }
 
+// R2-Q1: a scheduled resume callback may already carry interject_background=true
+// stamped by sendModel from the legacy switch; the guard must overwrite it at
+// the send boundary while an owner page tap (resume_only but no machine marker)
+// keeps its explicit value.
+func TestEnforceMachineCallbackInterject(t *testing.T) {
+	t.Run("scheduled task with both switches on active turn pinned false", func(t *testing.T) {
+		p := map[string]any{"resume_only": true, "task_execution": true, "interject_background": true}
+		EnforceMachineCallbackInterject(p, true, true, true)
+		if p["interject_background"] != false {
+			t.Fatalf("got %v want false", p["interject_background"])
+		}
+	})
+	t.Run("message_source callback overwritten", func(t *testing.T) {
+		p := map[string]any{"resume_only": true, "message_source": &struct{}{}, "interject_background": true}
+		EnforceMachineCallbackInterject(p, true, true, true)
+		if p["interject_background"] != false {
+			t.Fatalf("got %v want false", p["interject_background"])
+		}
+	})
+	t.Run("guard off leaves legacy true", func(t *testing.T) {
+		p := map[string]any{"resume_only": true, "task_execution": true, "interject_background": true}
+		EnforceMachineCallbackInterject(p, true, false, true)
+		if p["interject_background"] != true {
+			t.Fatalf("got %v want true", p["interject_background"])
+		}
+	})
+	t.Run("inactive turn leaves value", func(t *testing.T) {
+		p := map[string]any{"resume_only": true, "task_execution": true, "interject_background": true}
+		EnforceMachineCallbackInterject(p, true, true, false)
+		if p["interject_background"] != true {
+			t.Fatalf("got %v want true", p["interject_background"])
+		}
+	})
+	t.Run("owner page tap resume_only without machine marker keeps explicit true", func(t *testing.T) {
+		p := map[string]any{"resume_only": true, "interject_background": true}
+		EnforceMachineCallbackInterject(p, true, true, true)
+		if p["interject_background"] != true {
+			t.Fatalf("owner tap must keep explicit true, got %v", p["interject_background"])
+		}
+	})
+	t.Run("owner fresh send gets legacy default", func(t *testing.T) {
+		p := map[string]any{}
+		EnforceMachineCallbackInterject(p, true, true, true)
+		if p["interject_background"] != true {
+			t.Fatalf("owner send legacy default=%v want true", p["interject_background"])
+		}
+	})
+}
+
+func TestMachineResumeCallback(t *testing.T) {
+	if !MachineResumeCallback(map[string]any{"resume_only": true, "task_execution": true}) {
+		t.Fatal("task_execution should classify as machine callback")
+	}
+	if MachineResumeCallback(map[string]any{"resume_only": true}) {
+		t.Fatal("bare resume_only (owner tap) is not a machine callback")
+	}
+}
+
 func TestDigestSignalsInterruptAttempted(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -130,6 +130,12 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	if in.HookEventName == "PreToolUse" {
+		// A guarded answer-again follow-up only restates the missing answer:
+		// refuse execution/write tools so it cannot re-run anything (#33624 R2-Q5).
+		if n.answerOnly.Blocked(sid, in.ToolName, time.Now()) {
+			n.logf("answer-only turn blocked tool %s for %s", in.ToolName, short(sid))
+			return preToolDecision("deny", "This recovery only asks for the missing reply; tools are disabled for it."), nil
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {

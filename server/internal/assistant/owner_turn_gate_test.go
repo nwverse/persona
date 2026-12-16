@@ -136,3 +136,50 @@ func TestOwnerTurnGateScopedToConversation(t *testing.T) {
 		t.Fatalf("the spoken conversation sent %d and the other %d, want 0 and 1", a, b)
 	}
 }
+
+// R2-Q1: when both the legacy interject_background switch and the new owner-turn
+// guard are on, a scheduled/machine callback that sendModel already stamped with
+// interject_background=true must be forced back to false at the final call
+// boundary. An owner send must keep the legacy true.
+func TestCallBoundaryForcesMachineCallbackInterject(t *testing.T) {
+	ctx := context.Background()
+	s, f := newQuietService(t)
+	on := true
+	setSettings(t, s, func(v *Settings) {
+		v.InterjectBackground = &on
+		v.RelayNoInterruptOwnerTurn = &on
+	})
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
+
+	// Machine scheduled resume: sendModel pre-stamped the legacy true.
+	machineParams := map[string]any{
+		"session_id": "conv1", "text": "scheduled follow-up", "resume_only": true,
+		"task_execution": true, "interject_background": true,
+	}
+	if err := s.call(ctx, "server", DeviceAssistantSend, machineParams, nil); err != nil {
+		t.Fatal(err)
+	}
+	if machineParams["interject_background"] != false {
+		t.Fatalf("machine callback must be forced false, got %v", machineParams["interject_background"])
+	}
+
+	// Owner fresh send without a machine marker keeps the legacy default.
+	ownerParams := map[string]any{"session_id": "conv1", "text": "my message"}
+	if err := s.call(ctx, "server", DeviceAssistantSend, ownerParams, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ownerParams["interject_background"] != true {
+		t.Fatalf("owner send must keep legacy true, got %v", ownerParams["interject_background"])
+	}
+
+	// Owner page/view tap carries resume_only but no machine marker; its explicit
+	// value is never overwritten.
+	tapParams := map[string]any{"session_id": "conv1", "text": "tap", "resume_only": true, "interject_background": true}
+	if err := s.call(ctx, "server", DeviceSessionSendOnce, tapParams, nil); err != nil {
+		t.Fatal(err)
+	}
+	if tapParams["interject_background"] != true {
+		t.Fatalf("owner tap must keep explicit true, got %v", tapParams["interject_background"])
+	}
+}

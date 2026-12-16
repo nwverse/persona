@@ -68,3 +68,42 @@ func TestSettled(t *testing.T) {
 		})
 	}
 }
+
+func TestAnswerAgainExecutionTool(t *testing.T) {
+	for _, name := range []string{"Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "Shell", "Exec", "Command", "Task"} {
+		if !AnswerAgainExecutionTool(name) {
+			t.Errorf("%s must be blocked in an answer-only turn", name)
+		}
+	}
+	for _, name := range []string{"Read", "Grep", "Glob", "WebFetch", "mcp__persona__x"} {
+		if AnswerAgainExecutionTool(name) {
+			t.Errorf("%s must remain available for the answer-again recovery", name)
+		}
+	}
+}
+
+func TestAnswerOnlyGuards(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var g AnswerOnlyGuards
+	if g.Blocked("s1", "Bash", now) {
+		t.Fatal("nil/zero guard must not block")
+	}
+	g.Arm("s1", now)
+	if !g.Blocked("s1", "Bash", now.Add(time.Second)) {
+		t.Fatal("armed Bash must be blocked")
+	}
+	if g.Blocked("s1", "Read", now.Add(time.Second)) {
+		t.Fatal("read-only tool must not be blocked")
+	}
+	if g.Blocked("s2", "Bash", now.Add(time.Second)) {
+		t.Fatal("other session must not be blocked")
+	}
+	if g.Blocked("s1", "Bash", now.Add(AnswerOnlyTTL+time.Second)) {
+		t.Fatal("expired guard must not block")
+	}
+	g.Arm("s1", now)
+	g.Disarm("s1")
+	if g.Blocked("s1", "Bash", now.Add(time.Second)) {
+		t.Fatal("disarmed guard must not block")
+	}
+}

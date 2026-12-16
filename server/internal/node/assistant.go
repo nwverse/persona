@@ -2255,6 +2255,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			ParentToolUseID *string                     `json:"parent_tool_use_id"`
 			IsError         bool                        `json:"is_error"`
 			Result          string                      `json:"result"`
+			InterruptAt     string                      `json:"interrupt_at"`
 			Errors          json.RawMessage             `json:"errors"`
 			LocalCommand    string                      `json:"local_command_source"`
 			Reason          string                      `json:"reason"` // tuiFallbackSubtype: why interactive did not start
@@ -2475,6 +2476,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			}
 		case "result":
 			n.ttft.clearPending(p.id)
+			n.answerOnly.Disarm(p.id) // the answer-only recovery turn ended
 			var kinds []string
 			if ev.IsError {
 				kinds = n.claudeResultKinds(p.id)
@@ -2497,7 +2499,15 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			compactLang, compactCanceled := p.compactLang, p.compactCanceled
 			contextTokens := p.context
 			if steerrest.InterruptedResult(ev.Result) {
-				p.interruptedAt = time.Now() // authoritative for the TUI bridge's private pane (#33624)
+				// Prefer the transcript row time the TUI bridge attached; the read
+				// time can misattribute a late previous-turn result (#33624 R2-Q3).
+				at := time.Now()
+				if ev.InterruptAt != "" {
+					if parsed, err := time.Parse(time.RFC3339Nano, ev.InterruptAt); err == nil {
+						at = parsed
+					}
+				}
+				p.interruptedAt = at
 			}
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false

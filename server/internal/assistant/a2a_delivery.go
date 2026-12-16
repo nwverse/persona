@@ -389,17 +389,24 @@ func (s *Service) a2aProcessQueued(ctx context.Context, st a2aStore, cfg assista
 	if !canPreempt {
 		return nil
 	}
-	t.PreemptedAt = now.UTC()
+	// Final same-turn check immediately before issuing the interrupt: an owner
+	// message may have armed the gate while the working rows were read or saved.
+	// PreemptedAt is deliberately NOT set yet, so a blocked interrupt leaves the
+	// task eligible for a later evaluation instead of burning the one-shot mark
+	// (#33624 R2-Q2).
+	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, s.a2aWakes.clock()) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
+		return nil
+	}
+	if err := s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": t.TargetSession}, nil); err != nil {
+		return err
+	}
+	t.PreemptedAt = s.a2aWakes.clock().UTC()
 	if len(t.Events) > 0 && t.Events[0].Kind == "message" {
 		t.Events[0].DeliveryReason = a2aTurnInterruptedWaitingReason
 	}
 	if err := s.a2aSave(ctx, st, t); err != nil {
 		return err
 	}
-	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, s.a2aWakes.clock()) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
-		return nil
-	}
-	_ = s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": t.TargetSession}, nil)
 	s.a2aSignal()
 	return nil
 }
@@ -562,6 +569,13 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 	method, params := relaypriority.A2AParams(to.Session, text, id, a2aMessageSource(from), resume, sess.Capabilities != nil && sess.Capabilities.A2AWakeOnSend)
 	if e.Kind == "message" && urgent && (cfg.PriorityQueueEnabled() || cfg.UrgentInterruptEnabled()) {
 		params["a2a_priority"] = cmp.Or(t.Priority, relaypriority.Urgent)
+	}
+	// Re-check the same owner-turn gate at parameter construction: canInterrupt
+	// was computed from the earlier session read and the owner may have spoken
+	// while the row was saved (#33624 R2-Q2).
+	if canInterrupt && sess.Assistant && s.a2aOwnerTurnActive(to.Session, s.a2aWakes.clock()) &&
+		!relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
+		canInterrupt = false
 	}
 	if canInterrupt {
 		params["a2a_interrupt"] = true

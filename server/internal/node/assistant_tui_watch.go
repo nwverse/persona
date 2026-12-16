@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -121,6 +122,17 @@ func (b *tuiBridge) readTranscript() {
 // ends the turn without a line that says so (a local command such as /compact writes none).
 var tuiIdleQuiet = 15 * time.Second
 
+// markInterruptSent records that an Esc/interrupt was just sent, binding the
+// forthcoming settle evidence to this attempt.
+func (b *tuiBridge) markInterruptSent() {
+	b.interruptMark.Mark(time.Now())
+}
+
+// interruptSettleAge reports how long ago the last interrupt was sent; zero when none.
+func (b *tuiBridge) interruptSettleAge(now time.Time) time.Duration {
+	return b.interruptMark.Age(now)
+}
+
 // watch follows the transcript and the screen until Claude Code exits; it returns its exit status.
 func (b *tuiBridge) watch(ctx context.Context) int {
 	tick := time.NewTicker(250 * time.Millisecond)
@@ -152,9 +164,24 @@ func (b *tuiBridge) screenState(plain string) {
 	// The translator is also touched by readTranscript and the undelivered path, so its idle
 	// predicate and state transition must stay under b.mu; only the emits happen outside it.
 	var idleEvents []map[string]any
-	if b.tr.busy && time.Since(b.rowAt) > tuiIdleQuiet && inputBoxVisible(plain) && !screen.Choosing(plain) &&
+	quiet := tuiIdleQuiet
+	if short := steerrest.ScreenQuietForInterrupt(b.interruptSettleAge(time.Now())); short > 0 {
+		quiet = short // a just-sent Esc settles on screen evidence within the 3s steer window
+	}
+	if b.tr.busy && time.Since(b.rowAt) > quiet && inputBoxVisible(plain) && !screen.Choosing(plain) &&
 		!screen.ClaudeSpinnerRunning.MatchString(plain) {
 		idleEvents = b.tr.idle()
+		if len(idleEvents) > 0 {
+			if at := b.interruptMark.Take(); !at.IsZero() {
+				// Bind the screen-only settle to the interrupt attempt so the node
+				// accepts it only as the matching turn's settlement (#33624 R2-Q3).
+				for _, ev := range idleEvents {
+					if ev["type"] == "result" {
+						ev["interrupt_at"] = at.UTC().Format(time.RFC3339Nano)
+					}
+				}
+			}
+		}
 	}
 	b.mu.Unlock()
 	if emitTasks {

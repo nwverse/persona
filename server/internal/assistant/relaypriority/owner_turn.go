@@ -35,6 +35,49 @@ func ApplyLegacyInterject(params map[string]any, legacyOn, guardOn, ownerTurnAct
 	}
 }
 
+// MachineResumeCallback reports whether params are a manager-generated machine
+// resume/follow-up (scheduled task, external watch, meeting or A2A) rather than
+// the owner's own send or an owner page/view tap. resume_only alone is not
+// enough: owner taps also set it, but they never carry the manager-attested
+// task/message-source markers that machine dispatches attach.
+func MachineResumeCallback(params map[string]any) bool {
+	resume, _ := params["resume_only"].(bool)
+	if !resume {
+		return false
+	}
+	if task, _ := params["task_execution"].(bool); task {
+		return true
+	}
+	if src, ok := params["message_source"]; ok && src != nil {
+		return true
+	}
+	if _, ok := params["a2a_interrupt"]; ok {
+		return true
+	}
+	return false
+}
+
+// EnforceMachineCallbackInterject is the send-boundary verdict for a machine
+// callback. Unlike ApplyLegacyInterject it OVERWRITES a pre-filled value:
+// sendModel may already have stamped interject_background=true from the
+// unrelated legacy switch before the guard runs, and the owner-turn guard must
+// win at the actual boundary when the owner's turn is active (#33624 R2-Q1).
+// Non-machine (owner) params keep their explicit value and otherwise get the
+// legacy default.
+func EnforceMachineCallbackInterject(params map[string]any, legacyOn, guardOn, ownerTurnActive bool) {
+	if MachineResumeCallback(params) {
+		if guardOn && ownerTurnActive {
+			params["interject_background"] = false
+			return
+		}
+		if _, exists := params["interject_background"]; !exists && legacyOn {
+			params["interject_background"] = true
+		}
+		return
+	}
+	ApplyLegacyInterject(params, legacyOn, guardOn, ownerTurnActive)
+}
+
 // DigestSignalsInterruptAttempted reports whether any encoded digest signal already had its interrupt time out
 // unsettled. The signal marker is persisted with the pending outbox and travels in msg.Signals, so the relay send
 // chokepoint can pin interject_background=false on the retry even when the guard is off (#33624 review P1-4).

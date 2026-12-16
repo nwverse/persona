@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/tailcatnode"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -57,6 +58,7 @@ import (
 
 type Node struct {
 	readonlyReports          map[string]readonlyReportGrant
+	answerOnly               steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
 	pollDirNames             pollDirNamesCache
@@ -2861,6 +2863,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, errors.New("assistant.answer_again needs a guarded send to an existing Assistant conversation")
 			}
 			sctx = context.WithValue(sctx, answerAgainAfterKey{}, guard.After)
+			// The answer-again follow-up must only supply omitted text: block
+			// execution/write tools for this turn at the hook layer (#33624 R2-Q5).
+			n.answerOnly.Arm(p.SessionID, time.Now())
 		}
 		if p.NewSessionID != "" {
 			// A start under a given id (a meeting's room, its follow-up: made once, also across a restart). One the

@@ -818,6 +818,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			var permBackoff time.Duration
 			if err != nil && !keep {
 				failure = relayFailureOf(err)
+				if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
+					msg.InterruptAttempted = true // persist for the next dequeue: no second Esc (#33624 R2-Q6)
+				}
 				if failure == relayFailedRefused {
 					refused = true
 					stays, then = s.relayRefused(machine, id, msg, err)
