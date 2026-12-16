@@ -87,7 +87,7 @@ func (s *Service) Register(ctx context.Context, req RegisterRequest) (*RegisterR
 		Condition: req.Condition, Baseline: req.BaselineCursor + "\x00" + req.BaselineValue,
 	}
 	key := Key(mat)
-	id := WaitID(mat)
+	id := WaitIDOf(mat)
 
 	if existing, err := s.store.Load(ctx, key); err == nil {
 		return s.existingRegisterResult(existing, now), nil
@@ -157,7 +157,7 @@ func (s *Service) Resume(ctx context.Context, ev Event) (*ResumeResult, error) {
 	}
 	key := strings.TrimSpace(ev.Key)
 	if key == "" {
-		key = strings.TrimSpace(ev.WaitID)
+		key = strings.TrimSpace(string(ev.WaitID))
 	}
 	if key == "" {
 		return nil, fmt.Errorf("%w: event requires key or wait_id", ErrRejected)
@@ -200,7 +200,7 @@ func (s *Service) Resume(ctx context.Context, ev Event) (*ResumeResult, error) {
 			obs.Condition = rec.Condition
 		}
 	}
-	eventID := firstNonEmpty(ev.SourceEventID, wakeEventID(rec, obs))
+	eventID := firstNonEmpty(string(ev.SourceEventID), wakeEventID(rec, obs))
 	res, err := s.applyObservation(ctx, rec, obs, eventID, now, false)
 	if err != nil {
 		return nil, err
@@ -211,7 +211,7 @@ func (s *Service) Resume(ctx context.Context, ev Event) (*ResumeResult, error) {
 	}, nil
 }
 
-func mapWakeEventID(r *RegisterResult) string {
+func mapWakeEventID(r *RegisterResult) EventID {
 	if r.Wake != nil {
 		return r.Wake.EventID
 	}
@@ -266,22 +266,31 @@ func (s *Service) applyObservation(ctx context.Context, rec *Record, obs Observa
 		if establishBaseline {
 			cur.BaselineValue = obs.Value
 		}
-		cur.WakeEventID = eventID
+		cur.WakeEventID = EventID(eventID)
 		cur.WakeAt = now
 		cur.UpdatedAt = now
-		cur.ConsumedEvents = appendEvent(cur.ConsumedEvents, eventID, s.maxConsumedEvents)
+		cur.ConsumedEvents = appendEventIDs(cur.ConsumedEvents, EventID(eventID), s.maxConsumedEvents)
 		return true, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if !changed {
-		// Lost the race: another transition owns the wake. Reload to report the stable outcome.
+		// Lost the race: another call owns the unique open→hit transition. Reload for the stable outcome but
+		// do NOT attach a Wake: only the winning call may report Woke=true for this transition. A later
+		// Register still reads the durable wake through existingRegisterResult for idempotent replay.
 		cur, lerr := s.store.Load(ctx, rec.Key)
 		if lerr != nil {
 			return nil, lerr
 		}
-		return s.existingRegisterResult(cur, now), nil
+		state, code := "waiting", CodeWaiting
+		if cur.Outcome == OutcomeHit {
+			state, code = "satisfied", CodeSatisfied
+		} else if Terminal(cur.Outcome) {
+			state, code = "already_waiting", CodeAlreadyWaiting
+		}
+		return &RegisterResult{WaitID: cur.WaitID, Key: cur.Key, Generation: cur.Generation,
+			State: state, Code: code, Record: cur}, nil
 	}
 	wake = &Wake{Key: updated.Key, WaitID: updated.WaitID, EventID: updated.WakeEventID, At: updated.WakeAt, Outcome: OutcomeHit}
 	return &RegisterResult{WaitID: updated.WaitID, Key: updated.Key, Generation: updated.Generation,
@@ -409,7 +418,7 @@ func wakeEventID(rec *Record, obs Observation) string {
 	return rec.Key + ":value:" + hashValue(obs.Value)
 }
 
-func appendEvent(events []string, id string, max int) []string {
+func appendEventIDs(events []EventID, id EventID, max int) []EventID {
 	if id == "" {
 		return events
 	}

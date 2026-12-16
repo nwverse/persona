@@ -13,6 +13,7 @@ extensions/mail/internal/wire
 internal/agentviewwire
 internal/aiwire
 internal/assistant/askround/askroundwire
+internal/assistant/dispatchwaitwire
 internal/assistant/todo/timeline/timelinewire
 internal/assistantwire
 internal/bgjobwire

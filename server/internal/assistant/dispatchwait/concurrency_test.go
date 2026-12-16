@@ -30,7 +30,7 @@ func TestConcurrentResumesExactlyOneWake(t *testing.T) {
 			defer wg.Done()
 			<-start
 			ev := Event{
-				Key: reg.Key, Generation: 1, SourceEventID: "cb-" + itoa(i),
+				Key: reg.Key, Generation: 1, SourceEventID: EventID("cb-" + itoa(i)),
 				Observation: Observation{Cursor: "c", Value: "merged"},
 			}
 			rr, err := s.Resume(context.Background(), ev)
