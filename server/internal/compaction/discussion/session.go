@@ -50,7 +50,7 @@ func Read(id, saved string) string {
 // Open questions describe the latest branch when the transcript supplies one.
 func Update(id, saved string, scan Ledger) string {
 	fresh := scan.entries
-	if id == "" || len(fresh.Question) == 0 || strings.TrimSpace(fresh.Question[0]) == "" {
+	if id == "" || id != scan.session || scan.profile != assistantwire.DiscussionProfile() || len(fresh.Question) == 0 || strings.TrimSpace(fresh.Question[0]) == "" {
 		return ""
 	}
 	prior, ok := decode(id, saved)
@@ -84,7 +84,7 @@ func Cached(id, raw string, p assistantwire.CompactionProfile) string {
 	var header struct {
 		Version int `json:"version"`
 	}
-	if raw == "" || json.Unmarshal([]byte(raw), &header) != nil {
+	if raw == "" || len(raw) > assistantwire.DiscussionProfile().Budget() || json.Unmarshal([]byte(raw), &header) != nil {
 		return ""
 	}
 	if header.Version == 0 {
@@ -109,6 +109,14 @@ func merge(older, newer []string) []string {
 		}
 	}
 	return append(out, newer...)
+}
+
+// HookOutput returns nil when the hook should emit nothing.
+func HookOutput(id, saved string) any {
+	if block := PreCompact(Read(id, saved)); block != "" {
+		return block
+	}
+	return nil
 }
 
 // PreCompact returns plain text, never a hook decision. Keep quoted

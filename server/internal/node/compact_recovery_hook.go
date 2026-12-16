@@ -69,11 +69,8 @@ func (n *Node) captureCompactEvidence(ctx context.Context, id string, st session
 	save := func(record string) bool {
 		accepted := false
 		n.state.update(id, func(v *sessionState) bool {
-			if v.CompactProfile != compaction.Discussion() || v.Guest != nil || v.SegmentRetired || v.Incarnation != st.Incarnation {
-				return false
-			}
-			accepted = true
-			if v.DiscussionLedger == record {
+			accepted = v.CompactProfile == compaction.Discussion() && v.Guest == nil && !v.SegmentRetired && v.Incarnation == st.Incarnation
+			if !accepted || v.DiscussionLedger == record {
 				return false
 			}
 			v.DiscussionLedger = record
@@ -88,13 +85,9 @@ func (n *Node) preCompact(ctx context.Context, id string, st sessionState) any {
 	if !n.captureCompactEvidence(ctx, id, st) {
 		n.logger.Printf("pre-compaction checkpoint unavailable")
 	}
-	if st.CompactProfile == compaction.Discussion() && st.CompactInstructions != "" {
-		current, ok := n.state.get(id)
-		if ok && current.CompactProfile == st.CompactProfile && current.Guest == nil && !current.SegmentRetired && current.Incarnation == st.Incarnation {
-			if text := discussion.PreCompact(discussion.Read(id, current.DiscussionLedger)); text != "" {
-				return text
-			}
-		}
+	current, ok := n.state.get(id)
+	if ok && st.CompactProfile == compaction.Discussion() && current.CompactProfile == st.CompactProfile && current.CompactInstructions != "" && current.Guest == nil && !current.SegmentRetired && current.Incarnation == st.Incarnation {
+		return discussion.HookOutput(id, current.DiscussionLedger)
 	}
 	return nil
 }

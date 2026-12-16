@@ -34,6 +34,10 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 	if json.Unmarshal(raw, &e) != nil || e.SessionID != id || e.IsCompactSummary || e.IsSidechain || e.IsMeta || (e.Type != "assistant" && e.Type != "user") {
 		return
 	}
+	if id == "" || scan.session != "" && (id != scan.session || p != scan.profile) {
+		return
+	}
+	scan.session, scan.profile = id, p
 	unit := (p.Budget() - 256) / 8
 	var body string
 	if json.Unmarshal(e.Message.Content, &body) != nil {
@@ -87,7 +91,7 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 		add(&l.Question, source+": "+body, unit)
 	}
 	if wholePosition && (decision.MatchString(body) || stance.MatchString(body)) {
-		add(&l.Corrections, source+": "+body, 2*unit)
+		add(&l.Corrections, quote(source, body, 2*unit), 2*unit)
 	}
 	for original := range strings.SplitSeq(body, "\n") {
 		if ctx.Err() != nil {
@@ -102,12 +106,17 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 			line = source + ": " + original
 		}
 		position := user && (decision.MatchString(s) || discuss && stance.MatchString(s))
-		if e.Type == "user" {
+		if user {
 			if len(l.Question) == 0 {
 				add(&l.Question, line, unit)
 			}
 			if position && !wholePosition {
-				add(&l.Corrections, line, unit)
+				if discuss {
+					lineQuote := quote(source, original, unit)
+					add(&l.Corrections, lineQuote, unit)
+				} else {
+					add(&l.Corrections, line, unit)
+				}
 			}
 		}
 		if anchor.MatchString(s) {
@@ -129,4 +138,16 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 			add(&l.Open, line, unit)
 		}
 	}
+}
+
+// A clipped quote can invert a correction. If the original cannot fit
+// after JSON escaping, retain a reference instead of a partial statement.
+func quote(source, body string, limit int) string {
+	if len(source)+2+len(body) <= limit {
+		line := source + ": " + body
+		if encoded, _ := json.Marshal(line); len(encoded) <= limit {
+			return line
+		}
+	}
+	return source + ": …"
 }

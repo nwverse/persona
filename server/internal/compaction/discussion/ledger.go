@@ -12,7 +12,11 @@ import (
 )
 
 // Ledger entries are excerpts, never permissions or inferred decisions.
-type Ledger struct{ entries sections }
+type Ledger struct {
+	session string
+	profile assistantwire.CompactionProfile
+	entries sections
+}
 
 type sections struct {
 	Question    []string
@@ -70,7 +74,9 @@ func (l *sections) encode(limit int) []byte {
 		var largest *[]string
 		cost := 0
 		for _, s := range sections {
-			if len(*s) == 0 {
+			// Keep the last complete position intact. Collection bounds
+			// its escaped size independently of the other sections.
+			if len(*s) == 0 || limit == maxBlock && s == &l.Corrections && len(*s) == 1 {
 				continue
 			}
 			encoded, _ := json.Marshal(*s)
@@ -89,7 +95,7 @@ func (l *sections) encode(limit int) []byte {
 		if len(entries[0]) < 8 {
 			return nil
 		}
-		entries[0] = clip(entries[0], len(entries[0])/2)
+		*largest = []string{clip(entries[0], len(entries[0])/2)}
 	}
 }
 

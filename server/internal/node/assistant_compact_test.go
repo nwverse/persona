@@ -268,7 +268,11 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	n.dir = t.TempDir()
 	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
 	req := sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)}
-	out, err := n.handleHook(t.Context(), req)
+	owns := func(session string) bool { return session == id }
+	if leaked, _ := n.handleHookWithResult(t.Context(), req, func(string) bool { return false }, nil); leaked != nil || compaction.Load(n.dir, id) != "" {
+		t.Fatal("foreign hook accessed discussion")
+	}
+	out, err := n.handleHookWithResult(t.Context(), req, owns, nil)
 	if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") {
 		t.Fatal("missing hook output", out, err)
 	}
@@ -298,7 +302,7 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		t.Fatal(got)
 	}
 	n.setPath(id, file)
-	out, err = n.handleHook(t.Context(), req)
+	out, err = n.handleHookWithResult(t.Context(), req, owns, nil)
 	merged, ok := out.(string)
 	if !ok || err != nil || strings.Count(merged, "guide.md:42") != 2 || !strings.Contains(merged, "next.md:10") {
 		t.Fatal("missing merged discussion", out, err)
@@ -313,7 +317,7 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		t.Fatal("cache exposed discussion to task")
 	}
 	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
-	if out, err = n.handleHook(t.Context(), req); err != nil || out != nil {
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
 		t.Fatal("disabled instructions emitted text")
 	}
 	n.state.update(id, func(v *sessionState) bool {
@@ -321,7 +325,7 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		v.CompactInstructions = "delivery"
 		return true
 	})
-	if out, err = n.handleHook(t.Context(), req); err != nil || out != nil {
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
 		t.Fatal("delivery emitted discussion data", out, err)
 	}
 }

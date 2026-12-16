@@ -100,7 +100,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			p := n.processes.Session(id)
 			return p != nil && p.agent == "claude" && !p.guest && p.origin != originInbox && p.attributable()
 		}
-		return n.handleHookWithResult(ctx, req, func(id, tool string, out any) any {
+		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
 			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
 			return out
 		})

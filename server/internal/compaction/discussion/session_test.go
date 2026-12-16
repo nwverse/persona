@@ -28,7 +28,7 @@ func TestDiscussionRepeatedCompaction(t *testing.T) {
 	input(t, &first, 2, "assistant", "Verified 18 MB at plan.md:42 including headers\nRejected A because it loses the index\nVerify B?")
 	input(t, &first, 3, "user", correction)
 	saved := Update("room", "", first)
-	if saved == "" || Update("room", saved, first) != saved {
+	if saved == "" || Update("room", saved, first) != saved || Update("another", "", first) != "" {
 		t.Fatal("unstable checkpoint")
 	}
 	for i := range 15 {
@@ -79,6 +79,10 @@ func TestDiscussionCompatibilityAndBounds(t *testing.T) {
 	}
 	saved := Update("room", "", l)
 	raw := Read("room", saved)
+	got, ok := decode("room", saved)
+	if !ok || len(got.Corrections) == 0 || strings.Contains(got.Corrections[0], "must keep") {
+		t.Fatal("presented a clipped correction")
+	}
 	hook := PreCompact(raw)
 	if saved == "" || len(saved) > assistantwire.DiscussionProfile().Budget() || hook == "" || len(hook) >= 10000 || !utf8.ValidString(hook) || strings.Contains(hook, "�") {
 		t.Fatal(len(saved), len(hook))
