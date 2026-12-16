@@ -43,10 +43,11 @@ function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidence
   const parsed = new URL(safe);
   const target = hubLinkTarget(safe);
   // Task-private report links are minted with the hub's configured base, which may differ from
-  // the address this page was opened on (loopback vs LAN/public). Open them as an in-app route
-  // on the current origin so the authenticated API fetch keeps the session; do not hand the
-  // absolute URL to a new tab that would lack the token.
-  const reportRoute = reportLinkRoute(parsed.pathname, parsed.search);
+  // the address this page was opened on (loopback vs LAN/public). Only rewrite a report-shaped
+  // URL that hubLinkTarget recognizes as this hub's own address; the same path on an external
+  // host is a real external link and must keep its new-tab behavior (#33237). Open the recognized
+  // one as an in-app route on the current origin so the authenticated API fetch keeps the session.
+  const reportRoute = target ? reportLinkRoute(target.pathname, target.search) : undefined;
 
   let label: string;
   let icon: IconName = "link";
