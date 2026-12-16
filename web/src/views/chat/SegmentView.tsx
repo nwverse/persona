@@ -26,7 +26,7 @@ import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins"
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
-import { cardReply } from "../../lib/assistant-blocks";
+import { cardReply } from "../../lib/assistant-card-actions";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
 import { CardReplyNote } from "./CardReplyNote";
 import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
