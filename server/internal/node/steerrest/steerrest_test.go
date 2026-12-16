@@ -82,6 +82,101 @@ func TestAnswerAgainExecutionTool(t *testing.T) {
 	}
 }
 
+func TestInterruptMarkerBindsAndConsumes(t *testing.T) {
+	issued := time.Unix(1_700_000_000, 0)
+	var m InterruptMarker
+	if m.Age(issued) != 0 {
+		t.Fatal("zero marker must report no age")
+	}
+	m.Mark(issued)
+	if got := m.Age(issued.Add(100 * time.Millisecond)); got != 100*time.Millisecond {
+		t.Fatalf("age=%v want 100ms", got)
+	}
+	if got := m.Take(); !got.Equal(issued) {
+		t.Fatalf("Take=%v want %v", got, issued)
+	}
+	if got := m.Take(); !got.IsZero() {
+		t.Fatalf("second Take must be zero/consumed, got %v", got)
+	}
+}
+
+func TestScreenQuietShortensOnlyInsideWindow(t *testing.T) {
+	issued := time.Unix(1_700_000_000, 0)
+	var m InterruptMarker
+	m.Mark(issued)
+	if got := m.ScreenQuiet(15*time.Second, issued.Add(100*time.Millisecond)); got != ScreenSettleQuiet {
+		t.Fatalf("inside window quiet=%v want %v", got, ScreenSettleQuiet)
+	}
+	if got := m.ScreenQuiet(15*time.Second, issued.Add(4*time.Second)); got != 15*time.Second {
+		t.Fatalf("outside window quiet=%v want default 15s", got)
+	}
+}
+
+func TestTranscriptInterruptBindsResultTime(t *testing.T) {
+	var tr TranscriptInterrupt
+	if ev := tr.Result("success", false, "ok"); ev == nil {
+		t.Fatal("Result must return a result map")
+	} else if _, ok := ev["interrupt_at"]; ok {
+		t.Fatal("no interrupt observed yet: must not stamp interrupt_at")
+	}
+	rowTime := "2023-11-14T22:13:20.123456789Z"
+	tr.Observe(rowTime)
+	ev := tr.Result("success", false, "Request interrupted by user")
+	raw, _ := ev["interrupt_at"].(string)
+	got, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		t.Fatalf("stamped interrupt_at %q not RFC3339Nano: %v", raw, err)
+	}
+	want, _ := time.Parse(time.RFC3339Nano, rowTime)
+	if !got.Equal(want) {
+		t.Fatalf("interrupt_at=%v want transcript time %v", got, want)
+	}
+	// The marker is consumed by Apply: a later result must not carry the old time.
+	if ev2 := tr.Result("success", false, "next"); ev2 != nil {
+		if _, ok := ev2["interrupt_at"]; ok {
+			t.Fatal("stale interrupt time must not bind a later result")
+		}
+	}
+	if _, ok := ParseInterruptAt("not-a-time"); ok {
+		t.Fatal("malformed timestamp must report false")
+	}
+	if _, ok := ParseInterruptAt(""); ok {
+		t.Fatal("empty timestamp must report false")
+	}
+}
+
+func TestBindSettleEventsOnlyResultMaps(t *testing.T) {
+	issued := time.Unix(1_700_000_000, 0)
+	events := []map[string]any{
+		{"type": "result", "result": "interrupted"},
+		{"type": "system", "subtype": "other"},
+	}
+	BindSettleEvents(events, issued)
+	if _, ok := events[0]["interrupt_at"]; !ok {
+		t.Fatal("result event must be bound")
+	}
+	if _, ok := events[1]["interrupt_at"]; ok {
+		t.Fatal("non-result event must not be bound")
+	}
+	var nilEvent map[string]any
+	BindResultInterrupt(nilEvent, issued) // must not panic
+}
+
+func TestAnswerOnlyDenyReason(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var g AnswerOnlyGuards
+	g.Arm("s1", now)
+	if reason, deny := g.Deny("s1", "Bash", now); !deny || reason == "" {
+		t.Fatalf("Deny Bash=(%q,%v) want reason+true", reason, deny)
+	}
+	if _, deny := g.Deny("s1", "Read", now); deny {
+		t.Fatal("Deny Read must be false")
+	}
+	if _, deny := g.Deny("other", "Bash", now); deny {
+		t.Fatal("Deny other session must be false")
+	}
+}
+
 func TestAnswerOnlyGuards(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	var g AnswerOnlyGuards
