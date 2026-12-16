@@ -354,7 +354,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
 			if blocked {
 				if from == planOpen {
-					s.persistOpenPlanStandingConfirmedScopes(ctx, id, p.Tasks)
+					persistOpenPlanStandingConfirmedScopes(ctx, s, id, p.Tasks)
 				}
 				return nil, planInvalid{errStandingRequiresCard}
 			}

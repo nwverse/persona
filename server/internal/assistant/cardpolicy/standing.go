@@ -390,6 +390,92 @@ func UnverifiedWorktreeKey(machine, sourceDir, branch string) string {
 	return "utw_" + base64.RawURLEncoding.EncodeToString(sum[:12])
 }
 
+// WorktreeUnverifiedAliases maps an engine-created new-worktree checkout path to its UnverifiedWorktreeKey.
+func WorktreeUnverifiedAliases(machine, sourceDir, checkout, branch string) map[string]string {
+	if machine == "" || sourceDir == "" || checkout == "" || checkout == sourceDir || branch == "" {
+		return nil
+	}
+	return map[string]string{checkout: UnverifiedWorktreeKey(machine, sourceDir, branch)}
+}
+
+// CaptureVerifiedIdentity reads and validates a target directory's repository identity when online.
+func CaptureVerifiedIdentity(read func(machine, dir string) (proto.RepositoryIdentity, bool), machine, dir string) *proto.RepositoryIdentity {
+	if read == nil {
+		return nil
+	}
+	if id, ok := read(machine, dir); ok && ValidCapturedIdentity(id) {
+		cp := id
+		return &cp
+	}
+	return nil
+}
+
+// PrepareStandingRevokedBase applies explicit clear or selective removal to beforeRevoked.
+func PrepareStandingRevokedBase(before []RevokedScope, clearRevoked bool, removeRevoked []RevokedScopeSelector) ([]RevokedScope, []RevokedScope) {
+	if clearRevoked {
+		return nil, nil
+	}
+	if len(removeRevoked) > 0 {
+		return RemoveRevokedScopes(before, removeRevoked)
+	}
+	return before, nil
+}
+
+// RevokedHistoryRemovalDescriptions returns the approval-card lines for cleared or selectively removed revocations.
+func RevokedHistoryRemovalDescriptions(clearedRevoked bool, beforeCount int, removedSelected []RevokedScope) []string {
+	var out []string
+	if clearedRevoked {
+		out = append(out, fmt.Sprintf("revoked history (%d)", beforeCount))
+	}
+	for _, sc := range removedSelected {
+		out = append(out, "revoked scope "+sc.Label())
+	}
+	return out
+}
+
+// StandingGrantDiff partitions before and after grants by ID and collects all non-empty machine IDs.
+func StandingGrantDiff[T any](before, after []T, idOf, machineOf func(T) string) (removed, added []T, machines []string) {
+	has := func(gs []T, id string) bool {
+		return slices.ContainsFunc(gs, func(g T) bool { return idOf(g) == id })
+	}
+	for _, g := range before {
+		if m := machineOf(g); m != "" {
+			machines = append(machines, m)
+		}
+		if !has(after, idOf(g)) {
+			removed = append(removed, g)
+		}
+	}
+	for _, g := range after {
+		if m := machineOf(g); m != "" {
+			machines = append(machines, m)
+		}
+		if !has(before, idOf(g)) {
+			added = append(added, g)
+		}
+	}
+	return removed, added, machines
+}
+
+// RetryOpenPlanStandingKeyWrite retries version-checked persistence of late-admission confirmed scope
+// keys onto an open plan up to 3 attempts, logging read, write, and conflict failures.
+func RetryOpenPlanStandingKeyWrite(planID string, attemptWrite func() (done, conflict bool, err error), logf func(string, ...any)) {
+	const maxAttempts = 3
+	for attempt := range maxAttempts {
+		done, conflict, err := attemptWrite()
+		if err != nil {
+			logf("plan %s: persist standing confirmation keys: %v", planID, err)
+			return
+		}
+		if done || !conflict {
+			return
+		}
+		if attempt == maxAttempts-1 {
+			logf("plan %s: persist standing confirmation keys: version conflict after %d attempts", planID, maxAttempts)
+		}
+	}
+}
+
 // FilterRevokedScopes returns scopes excluding any entry whose Key appears in confirmedKeys.
 func FilterRevokedScopes(scopes []RevokedScope, confirmedKeys []string) []RevokedScope {
 	if len(scopes) == 0 || len(confirmedKeys) == 0 {
