@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/phonetools"
@@ -354,7 +355,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
 	}
-	ctx, _ = readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
+	ctx, delegated := readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
+	if delegated {
+		mcpdedup.PrivateReceipt(ctx)
+	}
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
 	}

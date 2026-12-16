@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -240,5 +241,36 @@ func TestExtensionToolsChangedMovesCursor(t *testing.T) {
 	next, _ := s.mcpChanges.Snapshot()
 	if next == cursor {
 		t.Fatal("extensionToolsChanged must rotate the mcpChanges cursor")
+	}
+}
+
+type readExtension struct{ *extToolsBoundaryExt }
+
+func (e readExtension) ReadOffers(context.Context) map[string]assistantwire.ReadOffer {
+	return map[string]assistantwire.ReadOffer{"extx_find": {Tool: proto.Tool{Name: "extx_find"}, Source: "ext:example"}}
+}
+func (e readExtension) ToolAccess(name string) (bool, bool) {
+	return name == "extx_find", name == "extx_find"
+}
+func (e readExtension) CallTool(ctx context.Context, _, _, name string, _ json.RawMessage, assistant bool) (proto.ToolResult, bool) {
+	source, _, _, ok := connector.DelegatedReadOf(ctx, name)
+	return proto.TextResult("worker read", !ok || source != "ext:example" || assistant || connector.OwnerCallerOf(ctx)), true
+}
+
+func TestFleetDelegatedReads(t *testing.T) {
+	s, _ := newQuietServiceOn(t, todoTestDB(t))
+	s.SetExtensions(readExtension{&extToolsBoundaryExt{guestExt: &guestExt{}}})
+	ctx := t.Context()
+	if _, err := s.runTool(ctx, "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Review the notes","read_scopes":{"tools":["extx_find"]}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !toolListed(s.sessionMCPTools(ctx, "box", "s1", false, false), "extx_find") {
+		t.Fatal("missing delegated read")
+	}
+	if got := s.mcpCall(ctx, "box", "s1", "extx_find", json.RawMessage(`{}`), false); got.IsError {
+		t.Fatal(got)
+	}
+	if got := s.mcpCall(ctx, "box", "other", "extx_find", json.RawMessage(`{}`), false); !got.IsError {
+		t.Fatal("grant crossed sessions")
 	}
 }

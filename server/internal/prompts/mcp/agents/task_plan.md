@@ -48,19 +48,20 @@ wait_seconds observes one immediate start ≤50s. Returns IDs and completed(repl
           "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "omit project/direction memory"
+            "description": "default false; no project/direction memory in prompt"
           },
 {{if .ExecutionPools}}          "pool": {
-            "type": "string"
+            "type": "string",
+            "description": "id/alias"
           },
 {{end}}          "machine": {
             "type": "string",
-            "description": "omit for auto"
+            "description": "omit for auto placement"
           },
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed or flexible"
+            "description": "fixed (default) or flexible (overflow)"
           },
           "placement_constraints": {
             "type": "object",

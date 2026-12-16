@@ -11,58 +11,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-type jsonSchemaNode struct {
-	Type       any                       `json:"type"`
-	Const      any                       `json:"const"`
-	Enum       []string                  `json:"enum"`
-	Required   []string                  `json:"required"`
-	Properties map[string]jsonSchemaNode `json:"properties"`
-	Items      *jsonSchemaNode           `json:"items"`
-	OneOf      []jsonSchemaNode          `json:"oneOf"`
-}
-
-// collectJSONStructFields returns every JSON field name accepted when unmarshaling into t,
-// flattening anonymous embedded structs with the same shallow-field precedence as encoding/json.
-func collectJSONStructFields(t reflect.Type) map[string]bool {
-	out := map[string]bool{}
-	var walk func(rt reflect.Type)
-	walk = func(rt reflect.Type) {
-		for rt.Kind() == reflect.Pointer {
-			rt = rt.Elem()
-		}
-		if rt.Kind() != reflect.Struct {
-			return
-		}
-		for i := range rt.NumField() {
-			f := rt.Field(i)
-			tag := f.Tag.Get("json")
-			if tag == "-" {
-				continue
-			}
-			name, _, _ := strings.Cut(tag, ",")
-			if f.Anonymous && name == "" {
-				walk(f.Type)
-				continue
-			}
-			if !f.IsExported() {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			out[name] = true
-		}
-	}
-	walk(t)
-	return out
-}
 
 // TestTaskPlanSchemaStructAndDocParity holds the task_plan schema to this package's types and validators. Its doc
 // (task-plan.md) and the enums other packages own are assistantskills' TestTaskPlanSchemaMatchesItsDoc.
 func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
-	var schema jsonSchemaNode
+	var schema testkit.JSONSchemaNode
 	if err := json.Unmarshal(prompts.Tool("task_plan").InputSchema, &schema); err != nil {
 		t.Fatalf("unmarshal task_plan schema: %v", err)
 	}
@@ -79,7 +34,7 @@ func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
 	// the default schema (blocked_by_pr, changed_files, force_parallel, write_prefixes: behind todos_v2; force_machine,
 	// force_reason: the audited blocked-verdict override; unlock_contracts, unlock_stage: saved-plan history;
 	// role_pipeline and pool: only with collaboration roles and execution pools, respectively).
-	structFields := collectJSONStructFields(reflect.TypeFor[planTaskIn]())
+	structFields := testkit.CollectJSONStructFields(reflect.TypeFor[planTaskIn]())
 	hubOwned := map[string]bool{}
 	for _, f := range strings.Fields(`attach_from backend_start_digest delegated_read_scopes brief caller_permission close_tab_on_accept
 		confirm_outbound covered_by dispatch due_source error error_args error_code estimate_calibration estimate_evidence
@@ -115,9 +70,9 @@ func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
 	}
 
 	// Nested struct field parity.
-	assertSubStructParity := func(name string, rt reflect.Type, props map[string]jsonSchemaNode) {
+	assertSubStructParity := func(name string, rt reflect.Type, props map[string]testkit.JSONSchemaNode) {
 		t.Helper()
-		want := collectJSONStructFields(rt)
+		want := testkit.CollectJSONStructFields(rt)
 		for f := range want {
 			if _, ok := props[f]; !ok {
 				t.Errorf("%s Go field %q missing from task_plan.md schema", name, f)
@@ -163,7 +118,7 @@ func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
 		t.Fatal("task_plan.md workspace missing oneOf variants")
 	}
 	var stringModes []string
-	objectVariants := map[string]jsonSchemaNode{}
+	objectVariants := map[string]testkit.JSONSchemaNode{}
 	for _, alt := range wsSchema.OneOf {
 		switch {
 		case alt.Type == "string":
