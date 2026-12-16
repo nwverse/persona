@@ -1142,7 +1142,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
-	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now())); set {
+	if iv, set := relaypriority.RelayInterjectParam(msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()), relaypriority.DigestSignalsInterruptAttempted(msg.Signals)); set {
 		params["interject_background"] = iv
 	}
 	pick, kept, err := s.models().ReadModelPick(ctx, machine, to)
@@ -2089,6 +2089,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Sent to 「%s」 (%s).%s", name, c.SessionID, back), nil
 	}
 	f := relayFailureOf(err)
+	if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
+		go s.missingReply().WatchSteerTimeout(s.runCtx(), c.MachineID, c.SessionID) // recover the cancelled owner turn (#33624 P1-3)
+	}
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
 		return "", err
 	}

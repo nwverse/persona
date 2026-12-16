@@ -796,6 +796,12 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			return true
 		}
 		s.logf("supervise: %v; queued", err)
+		if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
+			for i := range kept {
+				kept[i].InterruptAttempted = kept[i].InterruptAttempted || kept[i].Kind == sigDecisionReply
+			}
+			go s.missingReply().WatchSteerTimeout(s.runCtx(), toMachine, to)
+		}
 		if s.queueDigest(to, msg, kept, now, prev) {
 			accepted = true
 			s.publish(ctx)
@@ -835,7 +841,7 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 	return relayMsg{
 		From: superviseTool, FromTitle: "督办", Tool: superviseTool, At: now.UTC(), Urgent: anyDecision(kept),
 		Signals:   encodeDigestSignals(kept),
-		Interject: slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply }),
+		Interject: slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply && !g.InterruptAttempted }),
 	}
 }
 

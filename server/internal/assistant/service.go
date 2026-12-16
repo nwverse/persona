@@ -57,6 +57,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/remoteimagehttp"
 	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -1073,8 +1074,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			cfg := s.settings(ctx)
 			p["is_main"] = id != "" && cfg.Main == id && cfg.mainRouteMachine() == device
 		}
-		if _, set := p["interject_background"]; !set && s.interjectBackground(ctx) {
-			p["interject_background"] = true // what the node does with a message that comes while it answers
+		if _, set := p["interject_background"]; !set {
+			sid, _ := p["session_id"].(string)
+			relaypriority.ApplyLegacyInterject(p, s.interjectBackground(ctx), relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(sid, time.Now()))
 		}
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {

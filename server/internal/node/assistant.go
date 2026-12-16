@@ -155,7 +155,8 @@ type assistantProc struct {
 	noAskSkills, noAsk string
 	canBypass          bool // started with --permission-mode bypassPermissions: only then can it switch there (needsRestartFor)
 	busy               bool
-	turnInterrupted    bool // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
+	turnInterrupted    bool      // user-initiated Codex turn/interrupt for the active turn; cleared on turn start/completion
+	interruptedAt      time.Time // latest result proving a turn was interrupted; matches the steer issued time (#33624)
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
 	finalMessage bool
@@ -2017,17 +2018,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", externalAdapterError(ctx, ctx.Err())
 		}
 		if attempt == 1 && interject && !background && p.midTurn() {
+			issuedAt := time.Now()
 			if err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
 				return false, p.control(ctx, map[string]any{"subtype": "interrupt"})
 			}, func(context.Context) bool {
 				p.mu.Lock()
-				busy := p.busy
+				busy, interruptedAt := p.busy, p.interruptedAt
 				p.mu.Unlock()
-				if !busy {
-					return true
-				}
+				// The interactive TUI bridge runs Claude in its own private tmux pane and is absent from n.agents;
+				// its translated "[Request interrupted by user]" result is the matching settlement evidence (#33624).
 				a, live := n.agent(id) // an interrupted/rest pane state settles before busy clears (#33479)
-				return live && steerrest.AtRest(n.liveStatus(id, a, time.Now()))
+				return steerrest.Settled(busy, interruptedAt, issuedAt, live, n.liveStatus(id, a, time.Now()))
 			}); err != nil {
 				return "", err
 			}
@@ -2495,6 +2496,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			reportCompaction := p.manual || p.releaseCompaction
 			compactLang, compactCanceled := p.compactLang, p.compactCanceled
 			contextTokens := p.context
+			if steerrest.InterruptedResult(ev.Result) {
+				p.interruptedAt = time.Now() // authoritative for the TUI bridge's private pane (#33624)
+			}
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false
 			window := reportedWindow(ev.ModelUsage, p.replyModel)

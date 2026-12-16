@@ -396,6 +396,9 @@ func (s *Service) a2aProcessQueued(ctx context.Context, st a2aStore, cfg assista
 	if err := s.a2aSave(ctx, st, t); err != nil {
 		return err
 	}
+	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, s.a2aWakes.clock()) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
+		return nil
+	}
 	_ = s.call(ctx, t.TargetMachine, "session.interrupt", map[string]any{"session_id": t.TargetSession}, nil)
 	s.a2aSignal()
 	return nil

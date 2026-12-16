@@ -47,23 +47,99 @@ func TestSuppressInterject(t *testing.T) {
 
 func TestRelayInterjectParam(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		interject, owner   bool
-		guardOn, active    bool
-		wantValue, wantSet bool
+		name                    string
+		interject, owner, tried bool
+		guardOn, active         bool
+		wantValue, wantSet      bool
 	}{
-		{"interject with guard off set true", true, false, false, true, true, true},
-		{"suppressed relay gets explicit false under guard", true, false, true, true, false, true},
-		{"ordinary relay under guard gets explicit false to block legacy fallback", false, false, true, true, false, true},
-		{"guard off leaves param unset for legacy fallback", false, false, false, true, false, false},
-		{"inactive turn leaves param unset", false, false, true, false, false, false},
-		{"owner answer keeps explicit interject", true, true, true, true, true, true},
-		{"owner non-interject answer stays unset", false, true, true, true, false, false},
+		{"interject with guard off set true", true, false, false, false, true, true, true},
+		{"suppressed relay gets explicit false under guard", true, false, false, true, true, false, true},
+		{"ordinary relay under guard explicit false blocks legacy fallback", false, false, false, true, true, false, true},
+		{"guard off leaves param unset for legacy fallback", false, false, false, false, true, false, false},
+		{"inactive turn leaves param unset", false, false, false, true, false, false, false},
+		{"owner answer keeps explicit interject", true, true, false, true, true, true, true},
+		{"owner non-interject answer stays unset", false, true, false, true, true, false, false},
+		{"interrupt already timed out pins false even guard off", true, false, true, false, true, false, true},
+		{"interrupt already timed out beats owner flag", true, true, true, true, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v, set := RelayInterjectParam(tc.interject, tc.owner, tc.guardOn, tc.active)
+			v, set := RelayInterjectParam(tc.interject, tc.owner, tc.guardOn, tc.active, tc.tried)
 			if v != tc.wantValue || set != tc.wantSet {
 				t.Fatalf("RelayInterjectParam()=(%v,%v) want (%v,%v)", v, set, tc.wantValue, tc.wantSet)
+			}
+		})
+	}
+}
+
+func TestLegacyInterjectInjection(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		legacy, guard, active, callback bool
+		wantValue, wantSet              bool
+	}{
+		{"legacy off guarded machine callback still pins false", false, true, true, true, false, true},
+		{"legacy off owner send leaves unset", false, true, true, false, false, false},
+		{"legacy on owner send keeps true", true, true, true, false, true, true},
+		{"legacy on machine callback guarded active pins false", true, true, true, true, false, true},
+		{"legacy on machine callback guard off keeps true", true, false, true, true, true, true},
+		{"legacy on machine callback inactive turn keeps true", true, true, false, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, set := LegacyInterjectInjection(tc.legacy, tc.guard, tc.active, tc.callback)
+			if v != tc.wantValue || set != tc.wantSet {
+				t.Fatalf("LegacyInterjectInjection()=(%v,%v) want (%v,%v)", v, set, tc.wantValue, tc.wantSet)
+			}
+		})
+	}
+}
+
+func TestApplyLegacyInterject(t *testing.T) {
+	t.Run("machine callback guarded active pins false", func(t *testing.T) {
+		p := map[string]any{"resume_only": true}
+		ApplyLegacyInterject(p, true, true, true)
+		if p["interject_background"] != false {
+			t.Fatalf("params=%v want explicit false", p)
+		}
+	})
+	t.Run("owner send legacy on stays true", func(t *testing.T) {
+		p := map[string]any{}
+		ApplyLegacyInterject(p, true, true, true)
+		if p["interject_background"] != true {
+			t.Fatalf("params=%v want true", p)
+		}
+	})
+	t.Run("legacy off leaves key absent", func(t *testing.T) {
+		p := map[string]any{"resume_only": true}
+		ApplyLegacyInterject(p, false, false, false)
+		if _, ok := p["interject_background"]; ok {
+			t.Fatalf("params=%v want no key", p)
+		}
+	})
+	t.Run("explicit key is never overwritten", func(t *testing.T) {
+		p := map[string]any{"interject_background": true, "resume_only": true}
+		ApplyLegacyInterject(p, true, true, true)
+		if p["interject_background"] != true {
+			t.Fatalf("explicit value changed: %v", p)
+		}
+	})
+}
+
+func TestDigestSignalsInterruptAttempted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"empty", "", false},
+		{"invalid", "{not json", false},
+		{"no marker", `[{"kind":"sigDecisionReply"}]`, false},
+		{"marker false", `[{"interrupt_attempted":false}]`, false},
+		{"marker true", `[{"interrupt_attempted":true}]`, true},
+		{"one of several", `[{"interrupt_attempted":false},{"interrupt_attempted":true}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DigestSignalsInterruptAttempted(tc.raw); got != tc.want {
+				t.Fatalf("DigestSignalsInterruptAttempted()=%v want %v", got, tc.want)
 			}
 		})
 	}
