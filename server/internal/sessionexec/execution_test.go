@@ -177,3 +177,39 @@ func TestReplacementWhileWaitingForStartup(t *testing.T) {
 		t.Fatalf("replaced startup committed or retained the input slot: %v", err)
 	}
 }
+
+// A queued send leaves the line only once it owns the input slot.
+func TestInputTurnLeavesTheLineOnlyWithTheLock(t *testing.T) {
+	var d Directory
+	release, err := d.Begin(t.Context(), "session", Admission{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	next := make(chan func(), 1)
+	go func() {
+		unlock, err := d.Begin(t.Context(), "session", Admission{}, func() error { close(ready); return nil })
+		if err != nil {
+			t.Error(err)
+		}
+		next <- unlock
+	}()
+	<-ready
+	tail := d.Waiting("session")
+	if tail == nil {
+		t.Fatal("second operation left the line before receiving the input slot")
+	}
+	select {
+	case <-tail:
+		t.Fatal("queued operation overtook the first input")
+	default:
+	}
+	release()
+	unlock := <-next
+	defer unlock()
+	select {
+	case <-tail:
+	default:
+		t.Fatal("operation did not leave the line when it received the input slot")
+	}
+}

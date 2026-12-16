@@ -1104,47 +1104,6 @@ func TestUltracodeRetryDecidesAgainOnceItHasTheInput(t *testing.T) {
 	}
 }
 
-// One in line for the input leaves the line only once it has the input lock, so the next one cannot race it for the
-// lock and go first.
-func TestInputTurnLeavesTheLineOnlyWithTheLock(t *testing.T) {
-	n, _ := testNode(t)
-	tail := func() <-chan struct{} {
-		return n.execution().Waiting(sidA)
-	}
-	unlock0, err := n.inputTurn(context.Background(), sidA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got1 := make(chan func(), 1)
-	go func() {
-		unlock, err := n.inputTurn(context.Background(), sidA)
-		if err != nil {
-			t.Error(err)
-		}
-		got1 <- unlock
-	}()
-	var second <-chan struct{}
-	for wait := time.Now().Add(2 * time.Second); second == nil && time.Now().Before(wait); time.Sleep(time.Millisecond) {
-		second = tail()
-	}
-	if second == nil {
-		t.Fatal("the second is not in line while the first has the input: it left before it had the lock")
-	}
-	select {
-	case <-second:
-		t.Fatal("the second left the line while the first still had the input")
-	case <-time.After(100 * time.Millisecond):
-	}
-	unlock0()
-	unlock1 := <-got1
-	select {
-	case <-second:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the second did not leave the line with the input")
-	}
-	unlock1()
-}
-
 // Messages sent while a start runs in the background go in after its first prompt, in the order they were sent.
 func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 	withSubmitGrace(t, 50*time.Millisecond)
