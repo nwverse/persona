@@ -257,7 +257,7 @@ func (c *Connector) checkReplyChat(ctx context.Context, chatID string) error {
 	_, listed := c.inboxExcludeChats[chatID]
 	_, managedListed := c.managedInboxExcludeChats[chatID]
 	listed = listed || managedListed
-	allDirect := c.inboxExcludeDirectChats || c.managedInboxExcludeDirectChats
+	allDirect := c.inboxExcludeDirectChats || c.managedInboxExcludeDirectChats || connectorwire.GroupRead(ctx)
 	invalid := c.managedInboxVisibilityInvalid
 	enabled := invalid || allDirect || len(c.inboxExcludeChats) > 0 || len(c.managedInboxExcludeChats) > 0
 	c.inboxMu.Unlock()

@@ -1016,6 +1016,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		break
 	}
 	if err == nil && res.Session.SessionID != "" {
+		resolved.DelegatedReadScopes = t.DelegatedReadScopes
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {

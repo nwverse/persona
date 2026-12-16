@@ -259,7 +259,7 @@ func (c *Connector) messages(ctx context.Context, args json.RawMessage) (string,
 	if a.ChatID == "" && a.Thread == "" {
 		return "", fmt.Errorf("chat_id is required")
 	}
-	if a.Thread != "" && c.replyVisibilityEnabled() {
+	if a.Thread != "" && (c.replyVisibilityEnabled() || connectorwire.GroupRead(ctx)) {
 		// The CLI reads a thread instead of chat_id whenever both are present. A chat_id therefore cannot authorize
 		// a mixed request, and the thread's own chat cannot be verified before its bodies are returned.
 		return "", errReplyVisibilityDenied
@@ -268,6 +268,19 @@ func (c *Connector) messages(ctx context.Context, args json.RawMessage) (string,
 		return "", err
 	}
 	page, err := c.runner.ListMessages(ctx, a.ChatID, a.Thread, a.Before, a.Limit)
+	if err == nil && connectorwire.GroupRead(ctx) {
+		// checkReplyChat positively verified the exact group. History pages can omit
+		// redundant chat fields. Never overwrite conflicting provider metadata.
+		for i := range page.Messages {
+			m := &page.Messages[i]
+			if m.ChatID == "" {
+				m.ChatID = a.ChatID
+			}
+			if m.ChatID == a.ChatID && m.ChatType == "" && m.ChatMode == "" && m.IsGroup == adapter.ChatGroupUnspecified {
+				m.ChatType = "group"
+			}
+		}
+	}
 	return marshal(page, err)
 }
 

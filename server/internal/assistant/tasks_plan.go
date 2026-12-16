@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -176,6 +177,20 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", fmt.Errorf("todos are unavailable: %v", err)
+	}
+	caller := sessionID
+	if scope != nil {
+		caller = scope.agent.SessionID
+	}
+	for i := range a.Tasks {
+		raw, err := toolscope.PlanRequest(args, i)
+		if err != nil {
+			return "", err
+		}
+		a.Tasks[i].DelegatedReadScopes, err = readAccess(s).Grant(ctx, s.canonical(machine), caller, scope == nil, raw)
+		if err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 	}
 	if previewParents {
 		return s.previewPlanParents(ctx, machine, sessionID, a.Tasks)
@@ -1035,7 +1050,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Supervisor == release.Supervisor && pending.Role == release.Role && pending.PartOf == release.PartOf &&
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
-		reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
+		reflect.DeepEqual(pending.DelegatedReadScopes, release.DelegatedReadScopes) && reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }

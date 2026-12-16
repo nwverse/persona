@@ -271,6 +271,7 @@ type leaderScope struct {
 // leaderTaskIn is a worker task as a task leader may plan it: nothing else (no todo_id, attachments, project,
 // user_requested…) is read, an unknown field is refused. Every new worker declares role "worker".
 type leaderTaskIn struct {
+	ReadScopes       json.RawMessage    `json:"read_scopes"`
 	Title            string             `json:"title"`
 	Prompt           string             `json:"prompt"`
 	AgentNotes       []string           `json:"agent_notes,omitempty"`
@@ -297,7 +298,8 @@ type leaderTaskIn struct {
 // workerTasks reads a leader's task_plan arguments as worker tasks beneath its task.
 func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	var in struct {
-		Tasks []leaderTaskIn `json:"tasks"`
+		Tasks      []leaderTaskIn  `json:"tasks"`
+		ReadScopes json.RawMessage `json:"read_scopes"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(args))
 	dec.DisallowUnknownFields()

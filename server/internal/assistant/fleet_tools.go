@@ -6,7 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -91,61 +92,22 @@ var (
 	phoneToolRetry = 500 * time.Millisecond
 )
 
-// keptPhoneTools is the phone's tools as the hub last listed them (ok: it has answered since the manager started).
-type keptPhoneTools struct {
-	mu    sync.Mutex
-	tools []proto.Tool
-	ok    bool
-}
-
-func (k *keptPhoneTools) recognizes(name string) bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return slices.ContainsFunc(k.tools, func(tool proto.Tool) bool { return tool.Name == name })
-}
-
-// phoneTools are the phone's tools for a tool list, as the hub lists them now. Tool refresh is driven by task links,
-// not phone connectivity, and older MCP clients list only once. A list made while the hub can't answer (restarting,
-// its link coming back) must not leave the model thinking the phone has no tools (#6422):
-// the hub is asked again briefly, then the list it last gave is used. A call is still the phone's to refuse (a source
-// turned off since). Only a manager the hub never answered lists none, as before.
 func (s *Service) phoneTools(ctx context.Context) []proto.Tool {
-	var err error
-	for try := 1; ; try++ {
-		var phone struct {
-			Tools []proto.Tool `json:"tools"`
-		}
-		if err = s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneTools, map[string]any{}, &phone); err == nil {
-			tools := augmentPhoneNotifyTools(phone.Tools)
-			k := &s.phoneKept
-			k.mu.Lock()
-			k.tools, k.ok = slices.Clone(tools), true
-			k.mu.Unlock()
-			return tools
-		}
-		if try >= phoneToolTries || ctx.Err() != nil {
-			break
-		}
-		t := time.NewTimer(phoneToolRetry)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-		case <-t.C:
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	k := &s.phoneKept
-	k.mu.Lock()
-	tools, ok := slices.Clone(k.tools), k.ok
-	k.mu.Unlock()
-	if !ok {
-		s.logf("mcp tools: the phone's: %v; none listed yet, so none", err)
-		return nil
-	}
-	s.logf("mcp tools: the phone's: %v; the %d the hub last listed", err, len(tools))
-	return tools
+	return s.phoneKept.List(ctx, phoneToolTries, phoneToolRetry, func(ctx context.Context, out any) error {
+		return s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneTools, map[string]any{}, out)
+	}, augmentPhoneNotifyTools, s.logf)
+}
+
+func readAccess(s *Service) toolscope.Access {
+	return toolscope.New(s.ext, s.custodyStore(), s.sessionMCPToolsChecked, func(ctx context.Context, machine, session, source string) bool {
+		space := s.agentCallerSpace(ctx, machine, session)
+		policy := s.trackPolicy(ctx, space)
+		_, guest, err := s.guestOf(ctx, machine, session)
+		return err == nil && !guest && toolscope.InSpace(source, space, policy.HideFromExtensions, policy.DenyMainRead)
+	}, func(ctx context.Context, machine, session, id string) bool {
+		task, ok := s.taskOf(ctx, machine, session)
+		return ok && task.ID == id
+	})
 }
 
 // sessionMCPTools are machine's conversation session's tools: a guest conversation's only its own (guest.go; the
@@ -255,6 +217,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		tools := s.mcpTools(ctx, assistant)
 		if !assistant {
+			tools = readAccess(s).Append(ctx, s.canonical(machine), session, tools)
 			if s.waitUntilAvailable(ctx, machine, session) {
 				tools = append(tools, toolsNamed([]string{assistantwire.WaitUntilTool})...)
 			}
@@ -391,6 +354,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
 	}
+	ctx, _ = readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
 	}
@@ -535,7 +499,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	case name == runtimeCLITool:
 		return proto.TextResult("unknown tool "+name, true)
 	case strings.HasPrefix(name, "phone_"):
-		if s.phoneKept.recognizes(name) {
+		if s.phoneKept.Recognizes(name) {
 			s.live.phone.Note(machine, session, time.Now())
 			tooltelemetry.RecognizeTool(ctx, name)
 		}

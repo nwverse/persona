@@ -332,3 +332,16 @@ func TestReplyVisibilityRequiresPositiveGroupMetadata(t *testing.T) {
 		t.Error("explicit positive group metadata was rejected")
 	}
 }
+
+func TestDelegatedGroupReadWithDefaultSettings(t *testing.T) {
+	log := t.TempDir() + "/calls.log"
+	t.Setenv("LARKCLI_FAKE_LOG", log)
+	c := testConnector(t, "success")
+	ctx := connectorwire.WithGroupRead(t.Context())
+	if _, err := c.Call(ctx, "larkcli_messages", json.RawMessage(`{"chat_id":"oc_example_dm"}`)); err == nil || strings.Contains(fakeReplyCalls(t, log), "+chat-messages-list") {
+		t.Fatal("direct chat reached body read")
+	}
+	if _, err := c.Call(ctx, "larkcli_messages", json.RawMessage(`{"chat_id":"oc_example_group"}`)); err != nil {
+		t.Fatal(err)
+	}
+}

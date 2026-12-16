@@ -525,6 +525,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
+					if !p.Assistant && !guest && session != "" {
+						out["read_hints"] = readAccess(s).Hints(ctx, tools, visibility)
+					}
 				}
 			} else {
 				out["tools"] = s.withToolLoading(listCtx, listed, tools, deferring)
