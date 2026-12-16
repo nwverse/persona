@@ -72,7 +72,7 @@ func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) strin
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
 
-func (s *Service) autoCompact(ctx context.Context, language string) prompts.AutoCompact {
+func (s *Service) automaticCompactPolicy(ctx context.Context, language string) prompts.AutoCompact {
 	c := assistantsettings.ReadCompact(ctx, s.store())
 	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom, CompactSizeClause: prompts.CompactSizeClause(language, c.MaxBytes)}
 }
