@@ -1715,12 +1715,54 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 	}
 }
 
-func TestDispatchQualityBindingPostgres(t *testing.T) {
+func qualityHandoffFixture(t *testing.T) (*db.DB, *threadEnv, Todo, TaskBrief, func(context.Context) (*TodoContextHandoff, error)) {
+	t.Helper()
 	database := taskRecoveryDatabase(t)
-	e, todo, _ := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
+	e, todo, brief := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})
 	setCollaborationRoles(t, e.s, true)
-	plancheck.QualityBinding(t, database, todo.ID, func(on bool) { setSettings(t, e.s, func(v *Settings) { v.UsageTaskOutcomes = &on }) }, func(ctx context.Context) (*TodoContextHandoff, error) {
+	return database, e, todo, brief, func(ctx context.Context) (*TodoContextHandoff, error) {
 		err := e.s.ReworkHandoff(ctx, todo.ID, "", "codex", "gpt-5", "", "", "continue", "next", 1, 2)
 		return e.s.latestTodoContextHandoff(ctx, todo.ID), err
+	}
+}
+
+func TestDispatchQualityBindingPostgres(t *testing.T) {
+	database, e, todo, _, replace := qualityHandoffFixture(t)
+	plancheck.QualityBinding(t, database, todo.ID, func(on bool) {
+		setSettings(t, e.s, func(v *Settings) { v.UsageTaskOutcomes = &on })
+	}, replace)
+}
+
+func TestQualityHandoffCarriesAppendedCriteriaOnce(t *testing.T) {
+	database, e, todo, brief, replace := qualityHandoffFixture(t)
+	on := true
+	setSettings(t, e.s, func(v *Settings) { v.UsageTaskOutcomes = &on })
+	ctx := t.Context()
+	amend := func(criteria []string) []string {
+		_, err := e.s.applyScope(ctx, todoNow(e.s, todo.ID), scopeChange{
+			By: "owner", Change: "Append gamma requirement", Why: "Owner added it before the second handoff", DoneWhen: criteria,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest, ok := e.s.briefOfTodo(todo.ID)
+		if !ok {
+			t.Fatal("missing amended brief")
+		}
+		return latest.Criteria
+	}
+	replay := func(op string) (*TodoContextHandoff, int, error) {
+		h, code, _, err := e.s.executeOwnerTodoHandoff(ctx, todo.ID, todoHandoffPostRequest{
+			OperationID: op, Launcher: "codex", Model: "gpt-5", Prompt: "continue",
+		})
+		return h, code, err
+	}
+	plancheck.QualityHandoff(t, database, todo.ID, brief.Criteria, amend, replace, e.f.started, replay, func() ([]TodoContextHandoff, error) {
+		return e.s.listTodoContextHandoffs(ctx, todo.ID)
 	})
+}
+
+func TestQualityObservationDisabledKeepsLadderButWritesNothing(t *testing.T) {
+	database, e, todo, _, replace := qualityHandoffFixture(t)
+	plancheck.ObservationDisabled(t, database, todo.ID, replace, e.f.started)
 }

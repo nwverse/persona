@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -56,16 +57,7 @@ func QualityBinding(t *testing.T, database *db.DB, todo string, enable func(bool
 	}
 	must(initial("private-op", key))
 	must(initial("private-op", key))
-	read := func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
-		return "rework", "quality_defect", i + 1, time.Unix(int64(i+1), 0), []assistantwire.ReviewCheck{{Criterion: "test", Evidence: []string{"one", "two"}[i]}}
-	}
-	first, _, err := dc.Quality(ctx, database, todo, "", 1, read)
-	must(err)
-	second, _, err := dc.Quality(ctx, database, todo, "", 2, read)
-	must(err)
-	if dc.QualityNext(ctx, todo, "next", 1, 2) || dc.QualityNext(first, todo, "next", 1, 2) || dc.QualityNext(second, todo, "retry", 1, 2) || !dc.QualityNext(second, todo, "next", 1, 2) {
-		t.Fatal("wrong quality marker")
-	}
+	second := secondQuality(t, database, todo, nil)
 	h, err := replace(second)
 	must(err)
 	if h == nil || h.DeliveryStatus != "accepted" {
@@ -89,6 +81,11 @@ func QualityBinding(t *testing.T, database *db.DB, todo string, enable func(bool
 	if a["action_key"] != key || b["action_kind"] != "quality_next" || b["action_key"] != dc.Digest("quality_next", todo, string(h.OperationID)) || b["attempt_id"] == a["attempt_id"] || b["requested_model"] != "gpt-5" || rows[1].SessionID != string(h.TargetSession) {
 		t.Fatal("wrong target binding", a, b)
 	}
+	checkUnknown(t, rows)
+}
+
+func checkUnknown(t *testing.T, rows []db.WorkEvent) {
+	t.Helper()
 	for _, r := range rows {
 		d := r.Detail
 		if d["match"] != "unknown" || d["request_id"] != nil || d["served_model"] != nil || d["served_effort"] != nil {
@@ -150,4 +147,97 @@ func OwnerReplay(t *testing.T, database *db.DB, todo string, request func(string
 	if len(bindings(t, database)) != 0 {
 		t.Fatal("ordinary handoff marked")
 	}
+}
+
+func secondQuality(t *testing.T, database *db.DB, todo string, between func()) context.Context {
+	t.Helper()
+	ctx := t.Context()
+	read := func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
+		return "rework", "quality_defect", i + 1, time.Unix(int64(i+1), 0), []assistantwire.ReviewCheck{{Criterion: "test", Evidence: []string{"one", "two"}[i]}}
+	}
+	first, _, err := dc.Quality(ctx, database, todo, "", 1, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if between != nil {
+		between()
+	}
+	second, _, err := dc.Quality(ctx, database, todo, "", 2, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dc.QualityNext(ctx, todo, "next", 1, 2) || dc.QualityNext(first, todo, "next", 1, 2) || dc.QualityNext(second, todo, "retry", 1, 2) || !dc.QualityNext(second, todo, "next", 1, 2) {
+		t.Fatal("wrong quality marker")
+	}
+	return second
+}
+
+func replacementStart(t *testing.T, second context.Context, replace func(context.Context) (*assistantwire.TodoContextHandoff, error), starts func() []map[string]any) (*assistantwire.TodoContextHandoff, map[string]any, int) {
+	t.Helper()
+	before := len(starts())
+	h, err := replace(second)
+	if err != nil || h == nil || h.DeliveryStatus != "accepted" || h.OperationID == "" || h.ID == "" {
+		t.Fatalf("replacement not accepted: %+v err=%v", h, err)
+	}
+	sent := starts()
+	if len(sent) != before+1 {
+		t.Fatalf("replacement starts: %d", len(sent)-before)
+	}
+	return h, sent[before], len(sent)
+}
+
+func ObservationDisabled(t *testing.T, database *db.DB, todo string, replace func(context.Context) (*assistantwire.TodoContextHandoff, error), starts func() []map[string]any) {
+	t.Helper()
+	replacementStart(t, secondQuality(t, database, todo, nil), replace, starts)
+	if rows := bindings(t, database); len(rows) != 0 {
+		t.Fatalf("disabled collection wrote %d bindings", len(rows))
+	}
+	raw, err := dc.Samples(t.Context(), database)
+	if err != nil || !strings.Contains(raw, `"total":0`) || !strings.Contains(raw, `"first_stall_at":null`) {
+		t.Fatalf("disabled observation: %s err=%v", raw, err)
+	}
+}
+
+// QualityHandoff amends the brief between the two reviews and replays the accepted operation.
+func QualityHandoff(t *testing.T, database *db.DB, todo string, original []string,
+	amend func([]string) []string, replace func(context.Context) (*assistantwire.TodoContextHandoff, error),
+	starts func() []map[string]any, replay func(string) (*assistantwire.TodoContextHandoff, int, error),
+	audits func() ([]assistantwire.TodoContextHandoff, error)) {
+	t.Helper()
+	const added = "Gamma white-list requirement survives the second handoff"
+	if len(original) != 2 {
+		t.Fatalf("original criteria: %v", original)
+	}
+	want := append(slices.Clone(original), added)
+	second := secondQuality(t, database, todo, func() {
+		if got := amend(slices.Clone(want)); !slices.Equal(got, want) {
+			t.Fatalf("effective criteria %v, want %v", got, want)
+		}
+	})
+	h, payload, count := replacementStart(t, second, replace, starts)
+	goal, _ := payload["goal"].(string)
+	for _, criterion := range want {
+		if !strings.Contains(goal, criterion) {
+			t.Fatalf("replacement goal missing %q", criterion)
+		}
+	}
+	if prompt, _ := payload["prompt"].(string); !strings.Contains(prompt, "continue") {
+		t.Fatal("missing rework instruction")
+	}
+	again, code, err := replay(string(h.OperationID))
+	if err != nil || code != http.StatusOK || again == nil || again.ID != h.ID {
+		t.Fatalf("replay: %+v status=%d err=%v", again, code, err)
+	}
+	history, err := audits()
+	if err != nil || len(history) != 1 || history[0].ID != h.ID {
+		t.Fatalf("handoff audits: %d err=%v", len(history), err)
+	}
+	if len(starts()) != count {
+		t.Fatal("operation replay launched a second replacement")
+	}
+	rows := bindings(t, database)
+	if len(rows) != 1 || rows[0].Detail["action_kind"] != "quality_next" || rows[0].SessionID != string(h.TargetSession) {
+		t.Fatalf("expected one replacement binding, got %v", rows)
+	}
+	checkUnknown(t, rows)
 }
