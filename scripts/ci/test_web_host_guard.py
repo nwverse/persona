@@ -379,6 +379,28 @@ export function List({{ tasks, onOpen }}) {{
                                         entry="core/usage.task-outcomes.open-detail"))
         self.assertTrue(guard.violations([], new))
 
+    def test_component_with_only_atomic_actions_is_not_a_new_control(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        # Same-file component whose only non-mount action is the atomic retry target:
+        # the imported-child path already ignored this; the direct mount path must agree.
+        path = "web/src/views/assistant/DetailBody.tsx"
+        source = '''export function DetailBody({ failed, retry }) {
+  if (!failed) return <div>ok</div>;
+  return <Button icon="retry" onClick={retry}>Retry</Button>;
+}
+export function DetailDialog({ taskId }) {
+  return <Dialog open={!!taskId}>{taskId && <DetailBody taskId={taskId} />}</Dialog>;
+}
+'''
+        old, _ = guard.page_entries({}, self.parse, owners, catalog)
+        new, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        self.assertEqual(guard.violations(old, new), [])
+        # A non-atomic action inside the same component still counts.
+        source_action = source.replace("onClick={retry}", "onClick={() => publish()}")
+        new, _ = guard.page_entries({path: source_action}, self.parse, owners, catalog)
+        self.assertTrue(guard.violations(old, new))
+
     def test_projection_facts_correlate_registry_with_go_defaults(self):
         registry = '''export const WEB_UI_PLACEMENT_REGISTRY = {
   "shell.usage": [

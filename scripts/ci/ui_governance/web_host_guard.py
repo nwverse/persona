@@ -589,7 +589,12 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 if symbol == "default":
                     kind = binding(path, module, local, locate)[0]
             elif kind == "mount":
-                if not any(e["owner"] == local and e["kind"] != "mount" for e in module["entries"]):
+                # Same atomic-operation rule as the imported-child path: a component
+                # whose only non-mount entries are atomic actions (retry/close/…) owns
+                # no new governed control. A component with any other action still counts.
+                if not any(e["owner"] == local and e["kind"] != "mount"
+                           and not discovery.atomic(e["target"] or e["kind"])
+                           for e in module["entries"]):
                     continue
                 kind = "control " + local
             # A stable-key .map() instance of a component whose own definition carries
