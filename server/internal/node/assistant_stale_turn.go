@@ -283,7 +283,7 @@ func (n *Node) maybeProbeStaleCodexTurn(p *assistantProc) {
 }
 
 func (n *Node) canReconcileCodexTurnLocked(p *assistantProc) bool {
-	return n.procs[p.id] == p && n.recoveries[p.id] == nil && p.alive() && !p.stopped.Load() &&
+	return n.processes.BySession[p.id] == p && n.recoveries[p.id] == nil && p.alive() && !p.stopped.Load() &&
 		p.busy && !p.compacting && !p.manual && len(p.cx.asks) == 0 &&
 		p.reading.Load() == 0 && !slices.ContainsFunc(p.written, p.holdsLocked)
 }

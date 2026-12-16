@@ -87,7 +87,7 @@ func runtimeRowSubagentRunning(row proto.Session) bool {
 func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 	state := segmentTurnState{Status: proto.StatusUnknown, Reason: segmentTurnUnverified()}
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.BySession[id]
 	recovering := n.recoveries[id] != nil
 	n.mu.Unlock()
 	var conn *codexConn
@@ -159,7 +159,7 @@ func (n *Node) segmentTurn(id string) (*codexConn, segmentTurnState) {
 		} else {
 			switch {
 			case p != nil:
-				// A local process still registered in n.procs but not attributable (e.g. exiting) fails closed.
+				// A local process still registered in n.processes.BySession but not attributable (e.g. exiting) fails closed.
 			case recovering:
 				state.Status, state.Reason = proto.StatusWorking, segmentTurnUnverified()
 			case !n.execution().Input.Idle(id, 0):

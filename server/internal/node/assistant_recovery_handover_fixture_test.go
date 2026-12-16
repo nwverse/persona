@@ -87,7 +87,7 @@ func TestAssistantCarriedFailureWithoutFallbackEndsTurn(t *testing.T) {
 			b.resumeAdoptedFailures(true)
 			waitHandoverRecovery(t, b, r)
 			b.mu.Lock()
-			recovery, current := b.recoveries[id], b.procs[id]
+			recovery, current := b.recoveries[id], b.processes.BySession[id]
 			b.mu.Unlock()
 			p.mu.Lock()
 			busy := p.busy

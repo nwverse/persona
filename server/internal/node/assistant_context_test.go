@@ -105,7 +105,7 @@ func TestAssistantIdleCompaction(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	in := &stdinBuf{}
 	p := &assistantProc{id: id, agent: "claude", stdin: in}
-	n.procs[id] = p
+	n.processes.BySession[id] = p
 	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
 	_, commit := n.turnContext(id, contextAnswer{Text: snapA})
 	commit()

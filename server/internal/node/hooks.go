@@ -163,7 +163,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	// A card of a headless conversation is placed in its directory, where it started, not where the model's last
 	// `cd` left the hook: a health conversation's card in health/reports or /tmp is still the health space's (#2368).
 	n.mu.Lock()
-	proc := n.procs[sid]
+	proc := n.processes.BySession[sid]
 	n.mu.Unlock()
 	if proc != nil {
 		ix.Cwd = identity.CardCwd(proc.cwd, in.Cwd)

@@ -94,7 +94,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 		return proto.SourcePermission{}
 	}
 	n.mu.Lock()
-	p := n.procs[session]
+	p := n.processes.BySession[session]
 	managed := p != nil && p.agent == "claude" && p.cmd != nil && p.cmd.Process != nil && slices.Contains(pids, p.cmd.Process.Pid) && !p.born.IsZero()
 	n.mu.Unlock()
 	if managed && p.settingsMu.TryLock() {

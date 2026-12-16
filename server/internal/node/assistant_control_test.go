@@ -273,7 +273,7 @@ func TestAssistantControlStartupRefusal(t *testing.T) {
 			}
 			f.n.mu.Lock()
 			var id string
-			for key := range f.n.procs {
+			for key := range f.n.processes.BySession {
 				id = key
 			}
 			f.n.mu.Unlock()

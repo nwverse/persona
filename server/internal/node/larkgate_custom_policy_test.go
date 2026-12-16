@@ -483,7 +483,7 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 
 		// Inbox
 		nInbox, fhInbox, _, workInbox := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
-		nInbox.procs[testThread].origin = originInbox
+		nInbox.processes.BySession[testThread].origin = originInbox
 		assertClampedDefault(t, "inbox", nInbox, fhInbox, workInbox)
 
 		// Invalidated gate cache fails closed
@@ -758,7 +758,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		p, c, f := newFakeCodex(t, n, cwd)
 		p.id = testThread
 		c.threadID = testThread
-		n.procs[testThread] = p
+		n.processes.BySession[testThread] = p
 		cfg := olCfg()
 		cfg.Policy = rulesPolicy
 		n.setPolicy(cfg, time.Now().Add(time.Hour))

@@ -28,7 +28,7 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	}, false, false, false)
 
 	n.mu.Lock()
-	n.procs[id] = &assistantProc{
+	n.processes.BySession[id] = &assistantProc{
 		id:         id,
 		cwd:        cwd,
 		launcher:   "gw",

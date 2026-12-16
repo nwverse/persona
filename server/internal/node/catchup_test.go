@@ -204,7 +204,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// has stopped, whatever directory a test hands its conversations later.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, processes: newAssistantProcesses(),
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
@@ -236,7 +236,7 @@ func (n *Node) stopHostedAssistants() {
 		}
 	}
 	n.mu.Lock()
-	for _, p := range n.procs {
+	for _, p := range n.processes.BySession {
 		add(p)
 	}
 	add(n.spare)

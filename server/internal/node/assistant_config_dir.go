@@ -70,7 +70,7 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 		st, _ := n.state.get(id)
 		selected = st.ConfigDir
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.BySession[id]
 		n.mu.Unlock()
 		running := false
 		if p != nil {
@@ -294,7 +294,7 @@ func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation,
 			selected = st.ConfigDir
 		}
 		n.mu.Lock()
-		p := n.procs[conversation]
+		p := n.processes.BySession[conversation]
 		n.mu.Unlock()
 		running := false
 		if p != nil {

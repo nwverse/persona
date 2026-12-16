@@ -338,7 +338,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 //
 // The process may exit at any point of adopt. Its exit (detachReaped) marks it reaped before it reads its owner, and
 // this reads reaped after storing the owner: either this sees it reaped and leaves it out, or the exit sees n and takes
-// it out of n's tables once n.mu is free. A dead process never stays in n.procs or n.akeys, where its pid, once the
+// it out of n's tables once n.mu is free. A dead process never stays in n.processes.BySession or n.processes.ByKey, where its pid, once the
 // system gives it to another process, would name the conversation (localAssistantRoots).
 func (n *Node) installAdoptedLocked(id string, p *assistantProc, r *assistantTurnRecovery) bool {
 	p.mu.Lock()
@@ -347,10 +347,11 @@ func (n *Node) installAdoptedLocked(id string, p *assistantProc, r *assistantTur
 	if !p.attributable() {
 		return false
 	}
-	n.procs[id] = p
+	var key string
 	if p.cx != nil {
-		n.akeys[p.cx.key] = p
+		key = p.cx.key
 	}
+	n.processes.Register(id, key, p)
 	if r != nil {
 		if n.recoveries == nil {
 			n.recoveries = map[string]*assistantTurnRecovery{}
@@ -476,7 +477,7 @@ func (n *Node) clearKeptStopTaskInventories() {
 	stopped := k.stoppedTasks
 	k.stoppedTasks = nil
 	for id, p := range stopped {
-		if n.procs[id] != nil && n.procs[id] != p {
+		if n.processes.BySession[id] != nil && n.processes.BySession[id] != p {
 			delete(stopped, id)
 		}
 	}
@@ -516,11 +517,10 @@ func (n *Node) handOverAssistants() {
 		unlock()
 	}
 	n.mu.Lock()
-	stop := n.keeper.keep(n, n.procs)
+	stop := n.keeper.keep(n, n.processes.Drain())
 	n.keeper.keepFallbacks(n.fallbacks, n.unavailable)
 	n.fallbacks, n.unavailable = nil, nil
-	n.procs = map[string]*assistantProc{}
-	n.akeys = map[string]*assistantProc{}
+
 	n.mu.Unlock()
 	for _, p := range stop {
 		p.stop()

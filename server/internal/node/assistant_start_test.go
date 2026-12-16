@@ -111,7 +111,7 @@ func TestAssistantSendFailsWhenTheLauncherDoesNotStart(t *testing.T) {
 		t.Fatalf("error: %q", msg)
 	}
 	n.mu.Lock()
-	left := len(n.procs)
+	left := len(n.processes.BySession)
 	n.mu.Unlock()
 	if left != 0 {
 		t.Fatal("the dead process is still kept")
@@ -158,7 +158,7 @@ func TestAssistantSendRestartsForNewInstructions(t *testing.T) {
 	proc := func() *assistantProc {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.procs[id]
+		return n.processes.BySession[id]
 	}
 	idle := func(p *assistantProc) {
 		t.Helper()

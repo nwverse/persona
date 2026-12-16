@@ -77,13 +77,13 @@ func recoveryChoiceSwitch(t *testing.T, n *Node, sent chan modelExecution, from 
 		triedOrder: []string{from.Model},
 	}
 	n.mu.Lock()
-	if n.procs == nil {
-		n.procs = map[string]*assistantProc{}
+	if n.processes.BySession == nil {
+		n.processes.BySession = map[string]*assistantProc{}
 	}
 	if n.recoveries == nil {
 		n.recoveries = map[string]*assistantTurnRecovery{}
 	}
-	n.procs[recoveryChoiceProvenanceID] = p
+	n.processes.BySession[recoveryChoiceProvenanceID] = p
 	n.recoveries[recoveryChoiceProvenanceID] = r
 	n.mu.Unlock()
 	next := from
@@ -325,7 +325,7 @@ func TestWorkerRecoveryChoiceProvenanceRetries(t *testing.T) {
 		recoveryChoiceHold(n, from, to, now, now.Add(assistantFallbackHold))
 		picked := workerRecoveryChoiceExecution("last-model", "low", "fp-new-pick")
 		p := &assistantProc{id: recoveryChoiceProvenanceID, agent: "claude", launcher: "claude", model: picked}
-		n.procs[recoveryChoiceProvenanceID] = p
+		n.processes.BySession[recoveryChoiceProvenanceID] = p
 		if got := recoveryChoiceFail(t, n, sent, p); !sameModelChoice(got, picked) {
 			t.Fatalf("explicit pick's first failure selected %+v, want one same-choice retry %+v", got, picked)
 		}
@@ -346,7 +346,7 @@ func TestWorkerRecoveryChoiceProvenanceRetries(t *testing.T) {
 			t.Fatalf("old-fallback pick was rewritten before its turn: %+v", got)
 		}
 		p := &assistantProc{id: recoveryChoiceProvenanceID, agent: "claude", launcher: "claude", model: picked}
-		n.procs[recoveryChoiceProvenanceID] = p
+		n.processes.BySession[recoveryChoiceProvenanceID] = p
 		if got := recoveryChoiceFail(t, n, sent, p); !sameModelChoice(got, picked) {
 			t.Fatalf("explicit old-fallback pick did not get its own first retry: got %+v, want %+v", got, picked)
 		}
@@ -447,7 +447,7 @@ done
 		n, sent := recoveryTestNode(t, recoveryChoiceProvenanceID, false, false)
 		recoveryChoiceHold(n, from, to, now, now.Add(-time.Minute))
 		p := &assistantProc{id: recoveryChoiceProvenanceID, agent: "claude", launcher: "claude", model: from}
-		n.procs[recoveryChoiceProvenanceID] = p
+		n.processes.BySession[recoveryChoiceProvenanceID] = p
 		if got := recoveryChoiceFail(t, n, sent, p); got.Model != "fallback-model" {
 			t.Fatalf("unchanged request inside sticky window used %q, want direct bounded fallback", got.Model)
 		}
@@ -457,7 +457,7 @@ done
 		n, sent := recoveryTestNode(t, recoveryChoiceProvenanceID, false, false)
 		recoveryChoiceHold(n, from, to, now.Add(-assistantRefusalSticky-time.Minute), now.Add(-assistantRefusalSticky))
 		p := &assistantProc{id: recoveryChoiceProvenanceID, agent: "claude", launcher: "claude", model: from}
-		n.procs[recoveryChoiceProvenanceID] = p
+		n.processes.BySession[recoveryChoiceProvenanceID] = p
 		if got := recoveryChoiceFail(t, n, sent, p); !sameModelChoice(got, from) {
 			t.Fatalf("aged request used %+v, want a fresh same-choice retry", got)
 		}
@@ -597,7 +597,7 @@ done
 				retried: tc.retried, used: tc.used, launcher: "claude", from: from, switched: tc.switched,
 				proc: p, triedOrder: []string{"primary-model"},
 			}
-			n.procs[recoveryChoiceProvenanceID] = p
+			n.processes.BySession[recoveryChoiceProvenanceID] = p
 			n.recoveries = map[string]*assistantTurnRecovery{recoveryChoiceProvenanceID: old}
 
 			n.cancelAssistantRecovery(recoveryChoiceProvenanceID) // the ordinary newer send's takeover

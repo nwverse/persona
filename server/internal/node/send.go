@@ -118,7 +118,7 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 
 func (n *Node) isLiveHeadlessClaudeAssistant(id string) bool {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.BySession[id]
 	n.mu.Unlock()
 	return p != nil && p.alive() && p.agent == "claude"
 }

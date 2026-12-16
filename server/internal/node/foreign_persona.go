@@ -172,7 +172,7 @@ func (n *Node) ownsSessionRecord(id string) bool {
 		return false
 	}
 	n.mu.Lock()
-	_, running := n.procs[id]
+	_, running := n.processes.BySession[id]
 	n.mu.Unlock()
 	if running || n.keptSessions()[id] {
 		return true

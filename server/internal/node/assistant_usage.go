@@ -297,7 +297,7 @@ func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
 		return
 	}
 	n.mu.Lock()
-	mine := n.procs[p.id] == p
+	mine := n.processes.BySession[p.id] == p
 	retry := mine && time.Since(n.usageRetried[p.id]) > usageRetryEvery
 	if retry {
 		if n.usageRetried == nil {

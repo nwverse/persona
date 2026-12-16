@@ -108,8 +108,9 @@ func TestShareProjectionRefusesAssistantSessions(t *testing.T) {
 			assistantDirSID:   dirPath,
 			assistantStateSID: statePath,
 		},
-		procs: map[string]*assistantProc{
+		processes: assistantProcesses{BySession: map[string]*assistantProc{
 			assistantProcSID: {},
+		},
 		},
 	}
 	n.state.put(assistantStateSID, sessionState{RuntimeAssistant: true, Cwd: filepath.Join(home, ".persona", "assistant")})

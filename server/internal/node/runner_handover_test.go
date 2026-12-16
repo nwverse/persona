@@ -63,8 +63,8 @@ func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 func exitHot(t *testing.T, f *cliFixture, updateID string) {
 	t.Helper()
 	f.n.mu.Lock()
-	stop := f.n.keeper.keep(f.n, f.n.procs)
-	f.n.procs = map[string]*assistantProc{}
+	stop := f.n.keeper.keep(f.n, f.n.processes.BySession)
+	f.n.processes.BySession = map[string]*assistantProc{}
 	f.n.mu.Unlock()
 	if len(stop) > 0 {
 		t.Fatalf("keeper refused %d conversations", len(stop))
@@ -109,7 +109,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatal("not runner-hosted")
 	}
 	a.n.mu.Lock()
-	a.n.procs[id] = p
+	a.n.processes.BySession[id] = p
 	a.n.mu.Unlock()
 	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)
@@ -323,7 +323,7 @@ func killNodeOf(f *cliFixture, q *assistantProc) {
 	q.runner.streams.halt()
 	liveAssistants.Delete(q)
 	f.n.mu.Lock()
-	delete(f.n.procs, q.id)
+	delete(f.n.processes.BySession, q.id)
 	f.n.mu.Unlock()
 	runnerRecords.Lock()
 	clear(runnerRecords.written)
@@ -559,7 +559,7 @@ func TestRunnerHandoverNodeProcessA(t *testing.T) {
 		t.Fatalf("spawn: %v", err)
 	}
 	a.n.mu.Lock()
-	a.n.procs[id] = p
+	a.n.processes.BySession[id] = p
 	a.n.mu.Unlock()
 	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)
@@ -706,7 +706,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 		t.Fatal("expected the conversation to run in a runner with unconditional session hosting")
 	}
 	a.n.mu.Lock()
-	a.n.procs[id] = p
+	a.n.processes.BySession[id] = p
 	a.n.mu.Unlock()
 	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)
@@ -766,7 +766,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.n.mu.Lock()
-	b.n.procs[id2] = q
+	b.n.processes.BySession[id2] = q
 	b.n.mu.Unlock()
 	if err := q.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)

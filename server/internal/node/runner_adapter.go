@@ -61,7 +61,7 @@ func (p *assistantProc) registered() bool {
 		return false
 	}
 	o.mu.Lock()
-	in := o.procs[p.id] == p
+	in := o.processes.BySession[p.id] == p
 	o.mu.Unlock()
 	if in || o.keeper == nil {
 		return in

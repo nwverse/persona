@@ -22,7 +22,7 @@ func connectionEndProcs(t *testing.T, n *Node) (stubborn, polite, spare *assista
 	polite = keptShell(t, k, "11111111-2222-3333-4444-000000000032", `echo ready; exec cat`)
 	spare = keptShell(t, k, "11111111-2222-3333-4444-000000000033", `echo ready; exec cat`)
 	n.mu.Lock()
-	n.procs[stubborn.id], n.procs[polite.id] = stubborn, polite
+	n.processes.BySession[stubborn.id], n.processes.BySession[polite.id] = stubborn, polite
 	n.spare = spare
 	n.mu.Unlock()
 	return stubborn, polite, spare
@@ -61,8 +61,8 @@ func TestConnectionEndStopsConversationsWithoutResidentKeeper(t *testing.T) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.procs) != 0 || n.spare != nil {
-		t.Fatalf("still listed: %d conversations, spare %v", len(n.procs), n.spare != nil)
+	if len(n.processes.BySession) != 0 || n.spare != nil {
+		t.Fatalf("still listed: %d conversations, spare %v", len(n.processes.BySession), n.spare != nil)
 	}
 }
 

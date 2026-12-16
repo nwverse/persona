@@ -226,7 +226,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	p.cx = c
 	trackCodexProtocol(c)
 	n.mu.Lock()
-	n.akeys[key] = p
+	n.processes.Register("", key, p)
 	n.mu.Unlock()
 	go n.watchCodexStderr(p, agent, key, stderr)
 	p.owner.Bind(n)
@@ -249,7 +249,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	if !spare {
 		n.mu.Lock()
-		n.procs[p.id] = p
+		n.processes.Register(p.id, "", p)
 		n.mu.Unlock()
 		if agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
 			n.recordWriteBoundaryStart(p.id, execution.IsMain, procOrigin == originInbox, writePolicy)

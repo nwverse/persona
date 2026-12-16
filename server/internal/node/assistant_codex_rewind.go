@@ -27,7 +27,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	defer n.execution().Life.Take(id)()
 
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.BySession[id]
 	_, recovering := n.recoveries[id]
 	n.mu.Unlock()
 	if recovering {

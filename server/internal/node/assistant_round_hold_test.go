@@ -147,7 +147,7 @@ func TestALineNotReadYetKeepsTheProcess(t *testing.T) {
 		t.Fatal("the turn Claude Code started is not under way")
 	}
 	n.mu.Lock()
-	current := n.procs[queueTestID] == p
+	current := n.processes.BySession[queueTestID] == p
 	n.mu.Unlock()
 	if !current {
 		t.Fatal("the process was let go")
@@ -203,7 +203,7 @@ func TestARetiringRoundProcessWaitsForAQueueEdit(t *testing.T) {
 	}
 	<-looked
 	n.mu.Lock()
-	current := n.procs[queueTestID] == p
+	current := n.processes.BySession[queueTestID] == p
 	n.mu.Unlock()
 	if !current {
 		t.Fatal("the round's process was let go in the middle of the queue edit")
@@ -253,7 +253,7 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 			inShellInitCalled = p.inShellInit()
 		}}
 		n.mu.Lock()
-		n.procs[sid] = p
+		n.processes.BySession[sid] = p
 		n.mu.Unlock()
 
 		if !stoppedNow(n, p) {
@@ -299,7 +299,7 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 			}
 			quietNow(p)
 			n.mu.Lock()
-			n.procs[sid] = p
+			n.processes.BySession[sid] = p
 			n.mu.Unlock()
 			cleanup := tc.set(n, p)
 			defer cleanup()
@@ -311,17 +311,17 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 				t.Fatalf("stdin closed during %s", tc.name)
 			}
 			n.mu.Lock()
-			kept := n.procs[sid] == p
+			kept := n.processes.BySession[sid] == p
 			n.mu.Unlock()
 			if !kept {
-				t.Fatalf("process removed from n.procs during %s", tc.name)
+				t.Fatalf("process removed from n.processes.BySession during %s", tc.name)
 			}
 		})
 	}
 
 	t.Run("clears Codex akeys and invalidates observed tasks", func(t *testing.T) {
 		n := assistantNode(t)
-		n.akeys = map[string]*assistantProc{}
+		n.processes.ByKey = map[string]*assistantProc{}
 		const sid = "77777777-7777-4777-8777-777777777777"
 		p := &assistantProc{
 			id:            sid,
@@ -335,16 +335,16 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 		p.cx = &codexConn{p: p, key: "codex-settled-key"}
 		quietNow(p)
 		n.mu.Lock()
-		n.procs[sid] = p
-		n.akeys["codex-settled-key"] = p
+		n.processes.BySession[sid] = p
+		n.processes.ByKey["codex-settled-key"] = p
 		n.mu.Unlock()
 
 		if !stoppedNow(n, p) {
 			t.Fatal("settled Codex process was not stopped")
 		}
 		n.mu.Lock()
-		procLeft := n.procs[sid]
-		keyLeft := n.akeys["codex-settled-key"]
+		procLeft := n.processes.BySession[sid]
+		keyLeft := n.processes.ByKey["codex-settled-key"]
 		n.mu.Unlock()
 		if procLeft != nil || keyLeft != nil {
 			t.Fatalf("stale entries left after stopSettled: proc=%v key=%v", procLeft != nil, keyLeft != nil)

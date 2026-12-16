@@ -92,7 +92,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 
 	n.mu.Lock()
 	// A newer process or recovery started while stderr drained: don't attach this stale exit error to it.
-	if current := n.procs[id]; (current != nil && current != retiring) || n.recoveries[id] != nil {
+	if current := n.processes.BySession[id]; (current != nil && current != retiring) || n.recoveries[id] != nil {
 		n.mu.Unlock()
 		return
 	}
