@@ -21,7 +21,9 @@ PARTITIONED_FAIL_RE = re.compile(r"^--- FAIL:\s+([^\s]+)\s+\(([^,]+),")
 FAIL_PKG_RE = re.compile(r"^FAIL\t(\S+)")
 PANIC_LINE_RE = re.compile(r"^panic:\s+", re.M)
 # Worktrees, the shared sandbox tmp/home, and merge_verify's per-run `t<N>`/`h<N>` TMPDIR/HOME directories.
-TEMP_WORKTREE_RE = re.compile(r"merge-verify-[A-Za-z0-9_-]+/(?:base-tree|tree|tmp|home|[th]\d+)")
+# Either separator (and the doubled backslash of a %q-quoted Windows path), so a path a test prints compares equal
+# between the merged and base trees on Windows hosts too.
+TEMP_WORKTREE_RE = re.compile(r"merge-verify-[A-Za-z0-9_-]+[\\/]+(?:base-tree|tree|tmp|home|[th]\d+)")
 TEST_DURATION_RE = re.compile(r"\s+\(\d+(?:\.\d+)?s\)\s*$")
 HEX_NUMBER_RE = re.compile(r"0x[0-9a-fA-F]+")
 DIGITS_RE = re.compile(r"\d+")

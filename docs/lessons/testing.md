@@ -1751,7 +1751,8 @@ that comparison lie:
   `go test -json` and require the test's own `pass` event; a test with a `run` event and no `pass`/`fail`/`skip` never
   finished.
 - **Reruns that share `TMPDIR` or `HOME` pass tests that fail in every fresh CI job**: the first run leaves the file
-  the second one needs. Give each run its own empty directories.
+  the second one needs. Give each run its own empty directories, and point `GOTMPDIR` at the new `TMPDIR` too:
+  `t.TempDir()` creates its directories under `GOTMPDIR` when it is set, so a fresh `TMPDIR` alone still shares them.
 - **`go vet` replays cached results by content**, with paths relative to the tree that produced them: base's vet of a
   file identical to the merged tree's can report `../../tree/server/x.go`. Compare diagnostics by path relative to
   each tree's module root.

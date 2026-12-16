@@ -39,7 +39,7 @@ and controlled GOFLAGS):
      only on positive evidence (its own `pass` event); failing again, being skipped or not running, any other test
      failing, a test that never finishes, or a nameless package failure refuses, with the recheck log cited. Every
      failed package then requires a recheck exiting 0 or (always when base-owned tests exist) a clean full-package
-     `-skip '^(base_owned)$'` run exiting 0. Every `go test` run gets a fresh, empty TMPDIR and HOME.
+     `-skip '^(base_owned)$'` run exiting 0. Every `go test` run gets a fresh, empty TMPDIR, GOTMPDIR and HOME.
 - Touched web files (`web/`, non-Markdown): verifies local `file:` tarball integrity against `package-lock.json`,
   restores `web/node_modules` from a read-only, manifest-verified cache keyed by `package-lock.json`,
   dependency-relevant `package.json` fields and install-lifecycle scripts, `web/.npmrc`, and `file:` tarball content
@@ -956,12 +956,14 @@ def build_sandbox_env(base_env, temp_dir, gocache_dir, go_paths, *, allow_proxy=
 
 
 def fresh_test_env(env, temp_dir):
-    """Copy of a sandbox env with a new, empty HOME and TMPDIR for one `go test` run (P3-L1 / L1).
+    """Copy of a sandbox env with a new, empty HOME and TMPDIR/GOTMPDIR for one `go test` run (P3-L1 / L1).
 
     Every test execution (the merged run, base comparisons, rechecks, and the `-skip` backstop) starts from clean
-    directories like a fresh CI job, so files a test leaves in os.TempDir() or HOME during one run cannot make a later
-    run pass. Directories are `<temp_dir>/t<N>` and `<temp_dir>/h<N>` (short, for the unix-socket path limit) and are
-    removed with the rest of the temporary directory.
+    directories like a fresh CI job, so files a test leaves in os.TempDir(), under t.TempDir() or in HOME during one
+    run cannot make a later run pass. GOTMPDIR points at the same directory as TMPDIR because `testing.T.TempDir()`
+    creates its directories under GOTMPDIR when it is set (the go command's build work directory lands there too).
+    Directories are `<temp_dir>/t<N>` and `<temp_dir>/h<N>` (short, for the unix-socket path limit) and are removed
+    with the rest of the temporary directory.
     """
     temp_dir = Path(temp_dir)
     index = 1
@@ -974,7 +976,7 @@ def fresh_test_env(env, temp_dir):
             index += 1
     home = temp_dir / f"h{index}"
     home.mkdir(exist_ok=True)
-    fresh = dict(env, HOME=str(home), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
+    fresh = dict(env, HOME=str(home), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp), GOTMPDIR=str(tmp))
     if WINDOWS:
         fresh["USERPROFILE"] = str(home)
         fresh["APPDATA"] = str(home / "AppData/Roaming")
@@ -1882,12 +1884,12 @@ def _compare_light_failures_on_base(
     - Inside a base-owned test, failing subtests never seen failing on base (P2-2 / M1) and failure lines printed more
       often than on base (P2-2b / M1b) are candidates for new failures.
     - Merged-only failures and those candidates are rechecked ONCE in the same context as the first run: the full
-      package with no `-skip` (P2-H1 / H1, H1sub), as `go test -json` with a fresh TMPDIR/HOME (P3-L1 / L1). A test or
-      subtest counts as a one-off flake only on positive evidence: its own `pass` event. It is a new failure when it
-      fails again, is skipped, or does not run (P3-SUBABORT); any other test or unseen base subtest failing only in
-      the recheck, any test that never finishes (panic in another goroutine, os.Exit), or a package failure without a
-      failing test refuses too. Candidate lines are new when the recheck repeats them and a base full-package run
-      does not print them as often. The recheck output is saved and cited in the refusal (nit-g).
+      package with no `-skip` (P2-H1 / H1, H1sub), as `go test -json` with a fresh TMPDIR/GOTMPDIR/HOME (P3-L1 / L1).
+      A test or subtest counts as a one-off flake only on positive evidence: its own `pass` event. It is a new failure
+      when it fails again, is skipped, or does not run (P3-SUBABORT); any other test or unseen base subtest failing
+      only in the recheck, any test that never finishes (panic in another goroutine, os.Exit), or a package failure
+      without a failing test refuses too. Candidate lines are new when the recheck repeats them and a base
+      full-package run does not print them as often. The recheck output is saved and cited in the refusal (nit-g).
     - Every failed package then needs a passing run: a recheck that exited 0, or else (always when base-owned tests
       exist) a full-package `go test -count=1 -skip '^(base_owned)$'` run that must exit 0, which catches log.Fatal,
       os.Exit, TestMain exits, and goroutine panics hidden behind base-red tests.
@@ -1937,7 +1939,7 @@ def _compare_light_failures_on_base(
         return bt
 
     def _go_test(cwd, pkg, label, run=None, skip=None, json_output=False):
-        """One bounded `go test -count=1` run in a fresh TMPDIR/HOME; returns (code, text output, GoTestJSONRun|None)."""
+        """One bounded `go test -count=1` run in fresh TMPDIR/GOTMPDIR/HOME; returns (code, output, JSON run|None)."""
         budget = _budget()
         if budget <= 0:
             raise VerifyError(
@@ -2826,9 +2828,30 @@ def _web_dep_cache_key(web_dir, lock_file):
     return hasher.hexdigest()[:16]
 
 
-def _web_install_inputs_changed(web_dir, web_paths):
-    """True when the PR changed web/package.json, web/package-lock.json, web/.npmrc, or a `file:` dependency."""
-    changed = set(web_paths or ())
+def _lock_link_targets(lock_data):
+    """Relative targets of local directory dependencies (`"link": true` entries) in a v2/v3 package-lock.json.
+
+    npm records a `file:<directory>` dependency as a link whose `resolved` is the bare relative path (no `file:`
+    prefix), so _collect_lock_file_entries does not see it.
+    """
+    packages = lock_data.get("packages") if isinstance(lock_data, dict) else None
+    if not isinstance(packages, dict):
+        return []
+    targets = set()
+    for meta in packages.values():
+        if isinstance(meta, dict) and meta.get("link") is True and isinstance(meta.get("resolved"), str):
+            resolved = meta["resolved"]
+            targets.add(resolved[len("file:"):] if resolved.startswith("file:") else resolved)
+    return sorted(targets)
+
+
+def _web_install_inputs_changed(web_dir, changed_paths):
+    """True when the PR changed web/package.json, web/package-lock.json, web/.npmrc, or a local dependency.
+
+    Local dependencies are `file:` tarballs and linked `file:` directories. changed_paths is every repository path the
+    PR changed, not only those under web/, because a local dependency can live anywhere in the repository.
+    """
+    changed = set(changed_paths or ())
     if changed & WEB_INSTALL_INPUT_FILES:
         return True
     lock_file = Path(web_dir) / "package-lock.json"
@@ -2837,7 +2860,9 @@ def _web_install_inputs_changed(web_dir, web_paths):
     except (OSError, ValueError):
         return False
     repo_root = Path(web_dir).resolve().parent
-    for rel_target, _ in _collect_lock_file_entries(lock_data):
+    rel_targets = {rel_target for rel_target, _ in _collect_lock_file_entries(lock_data)}
+    rel_targets.update(_lock_link_targets(lock_data))
+    for rel_target in sorted(rel_targets):
         target = _resolve_lock_file_target(web_dir, rel_target)
         if target is None:
             continue
@@ -2848,7 +2873,7 @@ def _web_install_inputs_changed(web_dir, web_paths):
 
 
 def _install_web_deps(root, head_sha, web_dir, web_cache_root, install_env, deadline, web_timeout, out,
-                      web_paths=()):
+                      changed_paths=()):
     """Install or restore web/node_modules; returns (cached_nm, manifest_path) if a shared cache was used."""
     lock_file = web_dir / "package-lock.json"
     nm_dir = web_dir / "node_modules"
@@ -2902,7 +2927,7 @@ def _install_web_deps(root, head_sha, web_dir, web_cache_root, install_env, dead
         if NPM_LOCK_ERROR_RE.search(output):
             raise Refusal(msg)
         if NPM_LIFECYCLE_ERROR_RE.search(output):
-            if _web_install_inputs_changed(web_dir, web_paths):
+            if _web_install_inputs_changed(web_dir, changed_paths):
                 raise Refusal(msg)
             raise VerifyError(
                 msg + "\nnote: a dependency install script failed although the PR did not change web/package.json, "
@@ -2968,8 +2993,12 @@ def _is_typecheck_step(argv):
 
 
 def verify_web(root, head_sha, tree, web_paths, base_env, temp_dir, gocache_dir, go_paths_env,
-               deadline, web_timeout, out):
-    """Run web dependency install, prebuild (minus check:privacy), typecheck, build, and postbuild."""
+               deadline, web_timeout, out, changed_paths=None):
+    """Run web dependency install, prebuild (minus check:privacy), typecheck, build, and postbuild.
+
+    changed_paths (every path the PR changed; defaults to web_paths) decides whether an install-script failure is the
+    PR's (it changed an install input, possibly a `file:` dependency outside web/) or the host's.
+    """
     if not web_paths:
         return False
     web_dir = Path(tree) / "web"
@@ -2996,7 +3025,8 @@ def verify_web(root, head_sha, tree, web_paths, base_env, temp_dir, gocache_dir,
                                 npm_cache=npm_cache)
     web_cache_root = resolve_web_cache_root(root, base_env)
     cached_nm, manifest_path = _install_web_deps(
-        root, head_sha, web_dir, web_cache_root, install_env, deadline, web_timeout, out, web_paths=web_paths,
+        root, head_sha, web_dir, web_cache_root, install_env, deadline, web_timeout, out,
+        changed_paths=web_paths if changed_paths is None else changed_paths,
     )
 
     bin_dir = web_dir / "node_modules/.bin"
@@ -3231,7 +3261,7 @@ def check(root, base, head, out=print):
         )
         ran_web = verify_web(
             root, head_sha, tree, web_paths, base_env, temp_dir, gocache_dir, go_paths_env,
-            deadline, web_timeout, out,
+            deadline, web_timeout, out, changed_paths=paths,
         )
         if not ran_go and not ran_web:
             out("merge verify: no Go module or web package found for changed files; skipped")

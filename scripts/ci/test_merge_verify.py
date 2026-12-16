@@ -248,6 +248,24 @@ class SelectionRuleTests(unittest.TestCase):
         self.assertEqual(gfc.normalize_failure_line("--- FAIL: TestRed/sub (0.00s)"), "")
         self.assertEqual(gfc.max_line_counts({"a": 1, "b": 2}, {"a": 3}), {"a": 3, "b": 2})
 
+    def test_failure_lines_normalize_windows_worktree_paths(self):
+        """P2-2b on Windows hosts: the same path printed from the merged tree and from the base tree compares equal
+        with backslash separators, mixed separators, and the doubled backslashes of a %q-quoted path."""
+        pairs = (
+            (r"    a_test.go:5: open C:\Users\u\AppData\Local\Temp\merge-verify-k2j_xq\tree\server\x.txt",
+             r"    a_test.go:7: open C:\Users\u\AppData\Local\Temp\merge-verify-pw8_ab\base-tree\server\x.txt"),
+            ('    a_test.go:5: dir "C:\\\\T\\\\merge-verify-k2j_xq\\\\t3\\\\TestA1\\\\001"',
+             '    a_test.go:5: dir "C:\\\\T\\\\merge-verify-pw8_ab\\\\t8\\\\TestA2\\\\001"'),
+            (r"    a_test.go:5: home C:\T\merge-verify-k2j_xq/h2\cfg",
+             r"    a_test.go:5: home C:\T\merge-verify-pw8_ab\h5\cfg"),
+        )
+        for merged, base in pairs:
+            self.assertEqual(gfc.normalize_failure_line(merged), gfc.normalize_failure_line(base), merged)
+        self.assertNotEqual(
+            gfc.normalize_failure_line(r"    a_test.go:5: open C:\T\merge-verify-k2j_xq\tree\server\x.txt"),
+            gfc.normalize_failure_line(r"    a_test.go:5: open C:\T\merge-verify-pw8_ab\base-tree\server\y.txt"),
+        )
+
     def test_base_failure_cache_v3_round_trip_and_ignores_v2(self):
         """P3-a (F2c): cache entries keep the signature, base subtests and failure-line counts; v2 files are ignored."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1930,6 +1948,39 @@ class MergeVerifyRepoTests(unittest.TestCase):
             self.assertEqual(env["HOME"], "/h")
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_p3_l1_t_tempdir_root_is_fresh_per_go_test_run_gotmpdir(self):
+        """P3-L1 (L1): t.TempDir() creates its directories under GOTMPDIR when it is set, so each `go test` run also
+        gets a fresh GOTMPDIR; a new test that only passes when an earlier run left a file beside its t.TempDir()
+        directory is refused."""
+        self.git("checkout", "-q", "-b", "pr-l1-gotmp", self.base)
+        self.write_files({
+            "server/pkg/api/gotmp_test.go": (
+                "package api\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\n"
+                "func TestMarkerGoTmp(t *testing.T) {\n"
+                "\tp := filepath.Join(filepath.Dir(filepath.Dir(t.TempDir())), \"l1-gotmp-marker\")\n"
+                "\t_, err := os.Stat(p)\n"
+                "\t_ = os.WriteFile(p, nil, 0o600)\n"
+                "\tif err != nil {\n"
+                "\t\tt.Fatalf(\"marker missing beside t.TempDir(): depends on a previous run\")\n"
+                "\t}\n"
+                "}\n"
+            ),
+        })
+        head = self.commit("L1 test depending on a file left beside t.TempDir() by an earlier run")
+        res = self.run_verify(self.base, head)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("new failures (attributed to PR): ./pkg/api: TestMarkerGoTmp", res.stderr)
+        self.assert_cleaned_up()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GOTMPDIR": "/shared/gotmp", "TMPDIR": "/t", "PATH": "/bin"}
+            first = mv.fresh_test_env(env, tmp)
+            second = mv.fresh_test_env(env, tmp)
+            self.assertEqual(first["GOTMPDIR"], first["TMPDIR"])
+            self.assertNotEqual(first["GOTMPDIR"], second["GOTMPDIR"])
+            self.assertEqual(env["GOTMPDIR"], "/shared/gotmp")
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
     def test_p2_2b_new_failure_lines_inside_base_red_test_refused_m1b(self):
         """P2-2b (M1b): a new failing assertion printed in the body of a test already red on base (no new subtest) is
         refused, while moved lines, changed counters, and timestamps in the same base failure still pass."""
@@ -2176,6 +2227,62 @@ class MergeVerifyRepoTests(unittest.TestCase):
         res_pkg = self.run_verify(base, head_pkg, extra_env=extra_env)
         self.assertEqual(res_pkg.returncode, 1, res_pkg.stdout + res_pkg.stderr)
         self.assertIn("npm ci in web failed", res_pkg.stderr)
+        self.assert_cleaned_up()
+
+    def test_nit_b_npm_lifecycle_failure_with_changed_local_dependency_outside_web_refuses(self):
+        """nit-b: a local `file:` directory dependency can live outside web/ (npm locks it as a link). A PR that
+        changes it owns an install-script failure and is refused (exit 1); a source-only web change still exits 2."""
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "web/package.json": json.dumps({
+                "name": "demo-web-nitb-link",
+                "dependencies": {"demo-dep": "file:../libs/demo-dep"},
+                "scripts": {"typecheck": "node -e ''", "build": "node -e ''"},
+            }) + "\n",
+            "web/package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {
+                "": {"dependencies": {"demo-dep": "file:../libs/demo-dep"}},
+                "../libs/demo-dep": {"version": "1.0.0"},
+                "node_modules/demo-dep": {"resolved": "../libs/demo-dep", "link": True},
+            }}) + "\n",
+            "web/src/app.ts": "export const w = 1;\n",
+            "libs/demo-dep/package.json": json.dumps({
+                "name": "demo-dep", "version": "1.0.0", "scripts": {"postinstall": "node setup.js"},
+            }) + "\n",
+            "libs/demo-dep/setup.js": "process.exit(0);\n",
+        })
+        base = self.commit("Add web package with a local directory dependency outside web/")
+        fake_npm = fake_exe.write(
+            self.bin_dir / "npm",
+            fake_exe.PYTHON + (
+                "import sys\n"
+                "if sys.argv[1:2] == ['ci']:\n"
+                "    print('npm error code ELIFECYCLE\\nnpm error path ../libs/demo-dep\\nnpm error command failed')\n"
+                "    raise SystemExit(1)\n"
+            ),
+        )
+        fake_node = fake_exe.write(self.bin_dir / "node", fake_exe.PYTHON + "raise SystemExit(0)\n")
+        self.addCleanup(lambda: fake_npm.unlink(missing_ok=True))
+        self.addCleanup(lambda: fake_node.unlink(missing_ok=True))
+        extra_env = {"PATH": str(self.bin_dir) + os.pathsep + self.env["PATH"]}
+
+        self.git("checkout", "-q", "-b", "pr-nitb-link", base)
+        self.write_files({
+            "libs/demo-dep/setup.js": "process.exit(1);\n",
+            "web/src/app.ts": "export const w = 2;\n",
+        })
+        head_dep = self.commit("Change the local dependency's install script and a web source file")
+        res_dep = self.run_verify(base, head_dep, extra_env=extra_env)
+        self.assertEqual(res_dep.returncode, 1, res_dep.stdout + res_dep.stderr)
+        self.assertIn("npm ci in web failed", res_dep.stderr)
+        self.assertNotIn("treated as an infrastructure failure", res_dep.stderr)
+        self.assert_cleaned_up()
+
+        self.git("checkout", "-q", "-b", "pr-nitb-link-src", base)
+        self.write_files({"web/src/app.ts": "export const w = 3;\n"})
+        head_src = self.commit("Source-only web change next to a local dependency")
+        res_src = self.run_verify(base, head_src, extra_env=extra_env)
+        self.assertEqual(res_src.returncode, 2, res_src.stdout + res_src.stderr)
+        self.assertIn("treated as an infrastructure failure", res_src.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go") and mv._host_goos() != "windows", "requires go on non-Windows host")
