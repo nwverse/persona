@@ -336,6 +336,9 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		// due once the chat is quiet: CompressRaced, not the pacing's interval).
 		settleCompression(cur, &started, w)
 		cur.CompressedAt = now
+		if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&cur.Tagging, "summary") {
+			cur.SummaryOrigin = OriginAgent
+		}
 		cur.CompressFailures, cur.CompressRetryAt, cur.CompressFailReason = 0, time.Time{}, ""
 		cur.CompressBackoffRev = compressBackoffRev
 	})

@@ -61,11 +61,12 @@ type Topic struct {
 	Parent string `json:"parent,omitempty"`
 	Points int    `json:"points"` // how many points points.json holds
 	// Projects and Chats: the entries the points came from (most points first), shown as the topic's links.
-	Projects []string  `json:"projects,omitempty"`
-	Chats    []string  `json:"chats,omitempty"`
-	Dirty    bool      `json:"dirty,omitempty"` // has candidates not merged yet
-	Created  time.Time `json:"created"`
-	Updated  time.Time `json:"updated"`
+	Projects      []string  `json:"projects,omitempty"`
+	Chats         []string  `json:"chats,omitempty"`
+	Dirty         bool      `json:"dirty,omitempty"` // has candidates not merged yet
+	SummaryOrigin string    `json:"summary_origin,omitempty"`
+	Created       time.Time `json:"created"`
+	Updated       time.Time `json:"updated"`
 	// Waiting and WaitingSince: how many candidates wait for the merge, and since when the oldest of them has (the
 	// merge's batch rule, pacing.go). Zero on a topic written before them: its candidates are merged as before.
 	Waiting      int       `json:"waiting,omitempty"`
@@ -148,6 +149,7 @@ func (s *Store) writeTopic(t *Topic, f topicFile, now time.Time) error {
 	case t.WaitingSince.IsZero():
 		t.WaitingSince = now
 	}
+	t.SummaryOrigin = OriginAgent
 	t.Updated = now
 	if t.Created.IsZero() {
 		t.Created = now
