@@ -93,7 +93,37 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	if !found || proof != receipt(r) {
 		t.Fatal("missing receipt")
 	}
+	// A second owner cannot claim the row while the first lease is valid.
+	claim := func(wantAttempts int, delivered bool) string {
+		t.Helper()
+		var owner string
+		var attempts int
+		var active, acked bool
+		must(database.Transaction(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT lease_owner, attempts, lease_until > now(), delivered_at IS NOT NULL FROM dispatch_wait_wake_outbox WHERE event_id=$1`, string(r.WakeEventID)).Scan(&owner, &attempts, &active, &acked)
+		}))
+		if owner == "" || !active || attempts != wantAttempts || acked != delivered {
+			t.Fatalf("attempts=%d active=%v acked=%v", attempts, active, acked)
+		}
+		return owner
+	}
+	first := claim(1, false)
 	must(RecoverBackground(ctx, database))
+	if claim(1, false) != first {
+		t.Fatal("live lease stolen")
+	}
+	// Move both timestamps back in this private database. Preserve the
+	// original duration, owner, attempt count, and durable receipt.
+	exec(`UPDATE dispatch_wait_wake_outbox SET leased_at=leased_at-interval '1 day',lease_until=lease_until-interval '1 day' WHERE delivered_at IS NULL`)
+	must(RecoverBackground(ctx, database))
+	if claim(2, true) == first {
+		t.Fatal("expired lease was not reclaimed by a new owner")
+	}
+	won, err := st.MarkDelivered(ctx, string(r.WakeEventID))
+	must(err)
+	if won {
+		t.Fatal("stale owner acknowledged")
+	}
 	must(CompleteBackground(ctx, database, "job"))
 	must(RecoverBackground(ctx, database))
 	pending, err = st.PendingOutboxCount(ctx)
@@ -103,5 +133,5 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	if pending != 0 || !found || after != before || proof != receipt(r) {
 		t.Fatal(pending, before, after)
 	}
-	t.Logf("closed admission, callback hit, pending 1 -> %d, receiver revision %d -> %d", pending, before, after)
+	t.Logf("closed admission, callback hit, lease attempts 1 -> 1 -> 2, pending 1 -> %d, receiver revision %d -> %d", pending, before, after)
 }
