@@ -655,7 +655,10 @@ func TestDistBudget(t *testing.T) {
 	// (`lib/{live-tps,prompt-session,queued-inputs}.js`, #33696) adds 58 B packed (508,121 B -> 508,179 B, exact measured size with Go 1.27.4).
 	// Scanning column-0 multi-line JSON objects in `integrations/antigravity/src/usage.ts` (`lib/usage.js`, #33722)
 	// adds 235 B packed (508,179 B -> 508,414 B, exact measured size with Go 1.27.4).
-	const budget = 508_414
+	// Keeping Antigravity segment history tokens stable across equivalent handoffs, appends and transient probes,
+	// with structured rotation logging and structural rewrite tracking (`integrations/antigravity/lib/{runtime,map}.js`,
+	// #33784) adds 1,812 B packed (508,414 B -> 510,226 B, exact measured size with Go 1.27.4).
+	const budget = 510_226
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
