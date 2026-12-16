@@ -104,6 +104,22 @@ func normalizeGatePathPrefix(raw string) string {
 	return "/" + trimmed
 }
 
+// Commands and proxy requests must match the same rules. Only strip whole
+// path segments so that a prefix ending in /v1 never consumes part of /v10.
+func gateRelativePath(path, prefix string) string {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	prefix = normalizeGatePathPrefix(prefix)
+	if path == prefix {
+		return "/"
+	}
+	if rest, ok := strings.CutPrefix(path, prefix); ok && strings.HasPrefix(rest, "/") {
+		return rest
+	}
+	return path
+}
+
 func gateContextRead(ctx context.Context, n *Node, g proto.CommandGate, resource, id string) ([]byte, bool) {
 	prefix := normalizeGatePathPrefix(g.PathPrefix)
 	escapedSeg := "/" + resource + "/" + url.PathEscape(id)

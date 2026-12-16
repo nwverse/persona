@@ -37,6 +37,33 @@ func sendRawHTTP(t *testing.T, baseURL, method, rawTarget string) int {
 	return resp.StatusCode
 }
 
+func TestGateProxyAndCommandSharePrefixBoundaries(t *testing.T) {
+	api := newFakeAPI(t)
+	n, cwd := gateNode(t, api.URL, proto.LarkRule{Method: "GET", Path: "/private", Action: "deny"})
+	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].PathPrefix = "agent/v1" })
+	base, release, err := n.gates().open("ex", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	g := n.policyConfig().Gates[0]
+	for _, tc := range []struct {
+		path, logical string
+		status        int
+	}{
+		{"/agent/v1/private", "/private", http.StatusForbidden},
+		{"/agent/v10/private", "/agent/v10/private", http.StatusOK},
+	} {
+		call, _, ok := parseGateCall(g, []string{"GET", tc.path + "?a=1"}, nil, nil, cwd, nil)
+		if !ok || call.Path != tc.logical || call.Query != "a=1" {
+			t.Errorf("command %s yielded %q with query %q", tc.path, call.Path, call.Query)
+		}
+		if code, _ := send(t, "GET", base+tc.path+"?a=1", ""); code != tc.status {
+			t.Errorf("proxy %s returned %d, want %d", tc.path, code, tc.status)
+		}
+	}
+}
+
 func TestGateProxyRejectsTraversalAndAmbiguousPaths(t *testing.T) {
 	api := newFakeAPI(t)
 	n, _, _ := ledgerNode(t, api.URL)

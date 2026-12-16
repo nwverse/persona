@@ -239,9 +239,16 @@ func TestGateProxyUsesTheConfiguredAgentAccountBaseline(t *testing.T) {
 }
 
 func TestGateProxyBindsItsGrantToTheAgentAccount(t *testing.T) {
+	for _, prefix := range []string{"/agent/v1", "agent/v1", "/agent/v1/"} {
+		t.Run(prefix, func(t *testing.T) { checkGateGrantAccount(t, prefix) })
+	}
+}
+
+func checkGateGrantAccount(t *testing.T, prefix string) {
+	t.Helper()
 	api := newFakeAPI(t)
 	n, _, _ := ledgerNode(t, api.URL)
-	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].PathPrefix = "/agent/v1" })
+	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].PathPrefix = prefix })
 	p := n.gates()
 	base, release, err := p.open("ex", "session-1")
 	if err != nil {
