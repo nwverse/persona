@@ -1,10 +1,10 @@
 // Package taskapp: side-conversation gone confirmation and false-handover restore (#33509).
 //
 // A single stale or incomplete session inventory must never prove a live side conversation
-// gone. The manager confirms absence from two independent fresh-and-complete samples: the
-// assembled sessions list, which must be complete enough for the runtime, and the node's
-// authoritative sessions.exists probe, which answers only from an inventory younger than its
-// freshness bound (a stale or failed probe is unknown and fails closed). A scan-gap/degraded
+// gone. A missing-list verdict needs repeated fresh-and-complete samples: two consecutive
+// sessions.list reads, each complete enough for the runtime and each omitting the id, plus the
+// node's authoritative sessions.exists probe, which answers only from an inventory younger than
+// its freshness bound (a stale or failed probe is unknown and fails closed). A scan-gap/degraded
 // row whose Assistant identity is unconfirmed is unknown, never gone. The restore decision for
 // a false handover is pure here; the root package owns the guarded ledger move.
 package taskapp
