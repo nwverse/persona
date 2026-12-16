@@ -433,7 +433,6 @@ func TestCompactRecoveryExpiredPrewarm(t *testing.T) {
 	st := &recoveryPlanStore{memA2AStore: newMemA2AStore()}
 	e := newTodoEnv(t, st)
 	setSettings(t, e.s, func(v *Settings) { v.Main, v.MachineID = "main", "server" })
-	e.f.beforeNodeCall(DeviceSessionItems, func(ctx context.Context, _ DeviceCall) error { <-ctx.Done(); return ctx.Err() })
 	e.s.prepareCompactRecovery(context.WithValue(t.Context(), st, true), ContextParams{MachineID: "server", SessionID: "main"})
 	c := &e.s.compactRecovery
 	waitFor(t, "expired recovery prewarm", func() bool {

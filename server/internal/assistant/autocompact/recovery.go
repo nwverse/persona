@@ -2,6 +2,7 @@ package autocompact
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,9 +40,14 @@ func (c *Cache) Prepare(ctx context.Context, key [2]string, epoch int64, read fu
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.busy, key)
-		if ctx.Err() == nil {
-			c.save(key, epoch, data)
+		// A scoped wait lookup has a shorter deadline than the enclosing prewarm.
+		if ctx.Err() != nil || strings.Contains(data.Unknown, "timeout") {
+			if c.entries[key].epoch == epoch {
+				delete(c.entries, key)
+			}
+			return
 		}
+		c.save(key, epoch, data)
 	}()
 }
 func (c *Cache) save(key [2]string, epoch int64, data prompts.CompactRecovery) {
