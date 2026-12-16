@@ -336,6 +336,10 @@ func (c *conversation) holdFrame(on bool) {
 		// meanwhile go as a wake's do, once that session is up (this flush, or the reconnect's after connect).
 		s.state, s.at = linkWaking, now
 		go c.flushRing()
+	} else if s.state == "" {
+		// Not paused and nothing to flush (its session may have come up while on hold): the listener the hold closed
+		// opens again now, if the call may have one (avatar_listen.go).
+		c.listenMaybeOpenLocked("the call is off hold")
 	}
 	c.mu.Unlock()
 	select { // not paused: what waits goes now

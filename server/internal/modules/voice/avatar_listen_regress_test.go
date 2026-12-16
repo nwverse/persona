@@ -396,3 +396,68 @@ func TestListenRegressReopenedListenerIsNotLate(t *testing.T) {
 		t.Fatalf("the first motion of a reopened listener was dropped: %v", dropped)
 	}
 }
+
+// A hold that came and went while the call reconnected, its session up meanwhile, leaves the call live and not paused:
+// the listener the hold closed opens again at hold-off.
+func TestListenRegressBriefHoldWhileReconnecting(t *testing.T) {
+	c := listenConv(t, listenCfg(), nil)
+	first := listening(c)
+	c.mu.Lock()
+	c.ready, c.up = false, nil // as lost leaves it while it reconnects
+	c.mu.Unlock()
+	c.holdFrame(true)
+	select {
+	case <-first.done:
+	default:
+		t.Fatal("the hold left the listener open")
+	}
+	c.mu.Lock()
+	c.ready, c.up = true, newFakeLink() // its session comes up on hold
+	c.listenMaybeOpenLocked("the call's own session is up")
+	held := c.ls.cur != nil
+	c.mu.Unlock()
+	if held {
+		t.Fatal("a listener opened on hold")
+	}
+	c.holdFrame(false) // before the speaker would pause the call
+	c.mu.Lock()
+	n, open, state := c.ls.n, c.ls.cur != nil, c.sus.state
+	c.listenEndLocked()
+	c.mu.Unlock()
+	if !open || n != 2 || state != "" {
+		t.Fatalf("off hold with the call live: listener open %v (session %d), state %q", open, n, state)
+	}
+}
+
+// A listener opened again starts its own count of motions per utterance: the last one's two do not hold back its
+// first, even when the utterance it answers was too quiet to count as voice.
+func TestListenRegressReopenedListenerCountsItsOwnMotions(t *testing.T) {
+	const nod = `{"channel":"head","action":"nod","intensity":0.4,"duration_ms":800}`
+	c := listenConv(t, listenCfg(), nil)
+	listening(c)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for range listenMotionsPerUtterance {
+		c.listenMotionLocked(now, nod)
+	}
+	c.listenCloseLocked("the call paused")
+	c.listenMaybeOpenLocked("the call woke")
+	c.listenMotionLocked(now.Add(2*time.Second), nod)
+	sent, dropped := c.ls.sent, c.ls.dropped
+	c.listenEndLocked()
+	if sent != listenMotionsPerUtterance+1 {
+		t.Fatalf("the reopened listener's first motion was dropped: %v", dropped)
+	}
+}
+
+// The log keeps at most listenSafeListMost items of a service's list, and counts the rest.
+func TestListenRegressSafeListIsCapped(t *testing.T) {
+	list := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	if got, want := listenSafeList(list), "a b c d e f g h +2"; got != want {
+		t.Fatalf("listenSafeList(%d items) = %q, want %q", len(list), got, want)
+	}
+	if got := listenSafeList([]string{"text", "Audio"}); got != "text -" {
+		t.Fatalf("listenSafeList kept %q", got)
+	}
+}

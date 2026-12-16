@@ -1712,7 +1712,8 @@ session is ever opened.
   for (`avatar_expression`), not once the model's reply has begun (a reply open, the avatar speaking, its speech
   playing, or any of it sent since the user's last voice that this listener heard: the reply's own expression is the
   tag's or the rule's), not while the user is still speaking (their voice in the last 200 ms), and at most two after
-  one utterance. Nods while the user speaks are not its: it reacts after an utterance, never inside one.
+  one utterance (a listener opened again counts its own). Nods while the user speaks are not its: it reacts after an
+  utterance, never inside one.
 - **Controls**: a service that declares `"extensions": ["listen.v1"]` in its controls (version 1) gets each motion as
   `persona.avatar.motion` `{"channel", "action", "intensity", "duration_ms", "source": "listener"}`: channel `face`,
   `head`, `gaze`, `blink` or `gesture`; an action of its vocabulary (mcp/voice/avatar_motion; the service corrects one on
@@ -1728,8 +1729,8 @@ session is ever opened.
   `listen: off for the rest of the call (why)`, and at the call's end `listen: S sessions, T of listening (billed by
   wall-clock time), motions sent N, dropped N (by why), audio leaked B bytes, text leaked N times, slow starts N, drops N`.
   Of what its service says the log keeps identifiers only (a tool's name, an error's code or field, an output modality:
-  `^[a-z][a-z0-9_.]{0,47}$`, else `-`), and a loss by its kind (`closed by its service (code)`, `timed out`,
-  `connection failed`), never a close reason's words.
+  `^[a-z][a-z0-9_.]{0,47}$`, else `-`; of a list the first 8 and a count of the rest), and a loss by its kind
+  (`closed by its service (code)`, `timed out`, `connection failed`), never a close reason's words.
 - **End to end**: `TestListenRealServiceE2E` (opt-in, `PERSONA_VOICE_LISTEN_E2E_URL` and the rest of its variables)
   runs whole calls against a real service with an in-memory avatar and writes one event log per call.
 

@@ -352,6 +352,7 @@ func (c *conversation) listenMaybeOpenLocked(why string) {
 		opened: time.Now()}
 	c.ls.cur = s
 	c.ls.beats = listenBeats{beat: c.ls.beats.beat}
+	c.ls.sinceVoice = 0 // the last listener's motions are not this one's
 	p, model := c.p, c.model
 	dial, most := c.pl.listenDial, cmp.Or(c.pl.listenStart, listenStartMost)
 	if dial == nil {
@@ -520,10 +521,17 @@ func listenSafe(s string) string {
 	return "-"
 }
 
+// listenSafeListMost is how many items of a service's list the log keeps; the rest are counted.
+const listenSafeListMost = 8
+
 func listenSafeList(list []string) string {
-	out := make([]string, 0, len(list))
-	for _, s := range list {
+	kept := list[:min(len(list), listenSafeListMost)]
+	out := make([]string, 0, len(kept)+1)
+	for _, s := range kept {
 		out = append(out, listenSafe(s))
+	}
+	if more := len(list) - len(kept); more > 0 {
+		out = append(out, fmt.Sprintf("+%d", more))
 	}
 	return strings.Join(out, " ")
 }
