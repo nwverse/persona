@@ -577,6 +577,13 @@ func optionalField(f Field) Field {
 // allowance only to entry lists and plain object lists it cannot edit. Their saved values are still type-, identity-
 // and bounds-checked.
 func (s *Schema) CheckPreservingEntries(raw json.RawMessage) error {
+	if s.HasMeetingSwitch() {
+		var err error
+		raw, _, err = meetingDraft(raw)
+		if err != nil {
+			return err
+		}
+	}
 	return s.CheckPreservingLists(raw, true, true)
 }
 
@@ -600,13 +607,6 @@ func (s *Schema) preservedLists(entries, objects bool) map[string]bool {
 
 // CheckPreservingFields relaxes missing required values only on lists restored by the registry.
 func (s *Schema) CheckPreservingFields(raw json.RawMessage, preserved map[string]bool) error {
-	if s.HasMeetingSwitch() {
-		var err error
-		raw, _, err = meetingDraft(raw)
-		if err != nil {
-			return err
-		}
-	}
 	if s == nil {
 		return s.Check(raw)
 	}

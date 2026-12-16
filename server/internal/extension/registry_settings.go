@@ -429,7 +429,7 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	}
 	id = p.Record.ID
 	current, currentRevision := r.savedSnapshot(p)
-	if (expected != nil && *expected != currentRevision) || !sameJSON(compactConfig(current), prepared.base) {
+	if (expected != nil && *expected != currentRevision) || !bytes.Equal(compactConfig(current), prepared.base) {
 		return nil, ErrSettingsMoved
 	}
 	if err := r.stillChecked(p, checked); err != nil {
@@ -438,7 +438,7 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 	if committed != nil && (p.Schema.HasMeetingSwitch() || len(prepared.deleted) > 0 || (r.BoundSecrets != nil && len(r.BoundSecrets(p, r.Config(p), p.Schema.Effective(prepared.raw))) > 0)) {
 		return nil, ErrSettingsMoved
 	}
-	if expected != nil && sameJSON(prepared.raw, prepared.base) {
+	if expected != nil && bytes.Equal(compactConfig(prepared.raw), prepared.base) {
 		return nil, nil
 	}
 	var had map[string]string
@@ -834,7 +834,7 @@ var ErrSettingsMoved = i18n.Err("extension-status.settings_moved")
 // address is changing is given to the extension together with the proposed configuration.
 func (r *Registry) checkConfigSettings(ctx context.Context, p *Extension, prepared preparedConfig) (*settingsChecked, error) {
 	checked := &settingsChecked{config: r.Config(p), manifest: slices.Clone(p.Record.Manifest), provider: p}
-	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.HasMeetingSwitch() && sameJSON(prepared.raw, prepared.base) {
+	if !p.Manifest.SettingsCheck || r.SettingsCheck == nil || p.Schema.HasMeetingSwitch() && bytes.Equal(compactConfig(prepared.raw), prepared.base) {
 		return checked, nil
 	}
 	secrets, err := r.Secrets(ctx, p.Record.ID)

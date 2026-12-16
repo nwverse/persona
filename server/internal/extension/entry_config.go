@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -24,7 +25,10 @@ func compactConfig(raw json.RawMessage) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	var value any
-	if json.Unmarshal(raw, &value) != nil {
+	// Keep integer columns exact when restoring lists and comparing legacy drafts.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if !json.Valid(raw) || decoder.Decode(&value) != nil {
 		return slices.Clone(raw)
 	}
 	out, _ := json.Marshal(value)

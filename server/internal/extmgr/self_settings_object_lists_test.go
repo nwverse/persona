@@ -309,3 +309,27 @@ func TestAssistantListDuplicateKeys(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestAssistantListExactInteger(t *testing.T) {
+	const before = `{"rows":[{"name":"a","size":9007199254740992}]}`
+	const after = `[{"name":"a","size":9007199254740993}]`
+	h := listManager(t, before)
+	c := proposeRows(t, h, after)
+	if _, err := c.apply(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.extensionSettingsText("example-chat")
+	if err != nil || !strings.Contains(got, "9007199254740993") {
+		t.Fatalf("%s %v", got, err)
+	}
+}
+
+func TestAssistantListUndeclaredColumn(t *testing.T) {
+	h := listManager(t, `{"rows":[{"name":"a","token":"hidden-value"}]}`)
+	if got, err := h.extensionSettingsText("example-chat"); err == nil || got != "" || strings.Contains(err.Error(), "hidden-value") {
+		t.Fatal("undeclared data exposed")
+	}
+	if c, err := h.setExtensionSettings("example-chat", "Settings", json.RawMessage(`{"rows":[]}`)); err == nil || c != nil {
+		t.Fatal("undeclared column reached approval")
+	}
+}

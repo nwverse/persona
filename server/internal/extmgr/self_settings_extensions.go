@@ -514,10 +514,18 @@ func fieldNamed(fields []extension.Field, name string) *extension.Field {
 // sameValue says whether two values (either maybe missing) are the same JSON.
 func sameValue(a, b json.RawMessage) bool {
 	var x, y any
-	if len(a) > 0 && json.Unmarshal(a, &x) != nil {
+	decode := func(raw json.RawMessage, out *any) error {
+		if !json.Valid(raw) {
+			return errors.New("invalid JSON")
+		}
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		return d.Decode(out)
+	}
+	if len(a) > 0 && decode(a, &x) != nil {
 		return false
 	}
-	if len(b) > 0 && json.Unmarshal(b, &y) != nil {
+	if len(b) > 0 && decode(b, &y) != nil {
 		return false
 	}
 	ab, _ := json.Marshal(x)
@@ -588,8 +596,10 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 			if p == nil {
 				return "", fmt.Errorf("no extension %s", id)
 			}
-			saved, revision := reg.ConfigSnapshot(p)
-			now, err := normalizeSavedConfig(p.Schema, saved)
+			// The form projection can include a separate meeting consent switch.
+			// Only patch the stored configuration from this same immutable snapshot.
+			_, revision := reg.ConfigSnapshot(p)
+			now, err := normalizeSavedConfig(p.Schema, p.Record.Config)
 			if err != nil {
 				return "", err
 			}
