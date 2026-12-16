@@ -64,7 +64,7 @@ func (s *Service) trackSpaceNode(machine string) bool {
 // the node uses once that skill is in the track's directory (prepareSpaceIf's work_guide_md).
 func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry, workGuide bool) string {
 	hello := s.hello(ctx)
-	d := prompts.AssistantSpaceClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
+	d := prompts.AssistantSpaceClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx, answerLanguage(hello.Locale)), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
 		Language: answerLanguage(hello.Locale), WorkGuide: workGuide, CollaborationRoles: s.collaborationRolesEnabled(ctx)}
 	if e.contextProfile("").Domain == "general" {
 		d.Notes = s.notes(ctx)
