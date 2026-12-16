@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
-	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -422,13 +421,6 @@ func latestAgentWaitReview(t Todo) *TaskReview {
 		return nil
 	}
 	return r
-}
-
-func taskHasActiveBoundWake(t Todo, now time.Time) bool { // durable wake owns the next step (#33716)
-	r := latestAgentWaitReview(t)
-	aw := r != nil && taskapp.AgentWaitActive(r.AgentWait.Outcome, r.AgentWait.WakeSentAt, r.Until, now, r.AgentWait.Fallback, r.WatchStopped)
-	p := t.Supervision.parking()
-	return parkwaitguard.ActiveBoundWake(t.RemindAt != nil && t.RemindAt.After(now), aw, p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" && !p.WatchStopped)
 }
 
 // pendingAgentWaitReview finds a wait that still needs its outcome recorded or its wake delivered. Cancellation and

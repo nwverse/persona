@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -82,6 +83,15 @@ func internalParkDelay(p Parked) bool {
 		actor = p.Evidence.NextActor
 	}
 	return parkwaitguard.InternalDateDelay(p.WaitingOn, actor, p.Reason, parkEvidenceHasExternalObject(p.Evidence))
+}
+
+// taskHasActiveBoundWake reports a durable wake owning the next step (#33716). It lives outside wait_until.go so
+// the external-wait guard does not textually collide with the dispatch-control wait changes in #33452.
+func taskHasActiveBoundWake(t Todo, now time.Time) bool {
+	r := latestAgentWaitReview(t)
+	aw := r != nil && taskapp.AgentWaitActive(r.AgentWait.Outcome, r.AgentWait.WakeSentAt, r.Until, now, r.AgentWait.Fallback, r.WatchStopped)
+	p := t.Supervision.parking()
+	return parkwaitguard.ActiveBoundWake(t.RemindAt != nil && t.RemindAt.After(now), aw, p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" && !p.WatchStopped)
 }
 
 // parkMisrouteRefusal guides a misrouted external-job wait to watch; "" for a genuine internal delay or bound wait.
