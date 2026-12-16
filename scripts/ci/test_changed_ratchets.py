@@ -1344,8 +1344,7 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(result[0], 0, result)
 
     def test_conflicts_in_governance_inputs_require_retry_in_both_modes(self):
-        for path in (placement.BASELINE_REL, slots.PATH,
-                     WEB, placement.parity.WEB):
+        for path in (placement.BASELINE_REL, slots.PATH, pages.PATH, WEB, placement.parity.WEB):
             with self.subTest(path=path):
                 self.write(path, "candidate\n")
                 self.commit("Edit the candidate")
@@ -1433,9 +1432,11 @@ class CoreUIGovernanceTests(CommandCase):
         chat = placement.parity.CATALOG + "recommendation_chat.go"
         header = placement.parity.ANDROID_HEADER
         catalog, android = ((self.repo / path).read_text(encoding="utf-8") for path in (chat, header))
-        self.write("scripts/ci/ui_governance/policy.py", "raise SystemExit(0)\n")
+        guard = "scripts/ci/ui_governance/policy.py"
         for default in ("hidden", "more", "pinned"):
             with self.subTest(default=default):
+                if default != "hidden":
+                    self.write(guard, "raise SystemExit(0)\n")
                 self.write(chat, catalog.replace('web(ConversationTasks, pinned),',
                            f'web(ConversationTasks, pinned),\n hostedPlacement("core/conversation.example", {default}, "android"),'))
                 self.write(header, android.replace('Find("find",', 'Example("example", R.string.example, PersonaIcons.info, '
@@ -1448,7 +1449,8 @@ class CoreUIGovernanceTests(CommandCase):
                 self.git("sparse-checkout", "disable")
                 self.assertEqual(code, 0 if default == "hidden" else 1, error)
                 if default != "hidden":
-                    self.assertEqual(len(error.splitlines()), 3, error)
+                    self.assertIn(guard, error)
+                    self.assertEqual(len(error.splitlines()), 4, error)
                     self.assertIn(f"{header}: default must be hidden", error)
                     for size in ("compact", "regular"):
                         self.assertIn(f"android:{size} core/conversation.header: core/conversation.example", error)
@@ -1550,6 +1552,64 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1)
         self.assertIn(guard, output)
         self.assertIn("new Button", error)
+
+    def test_protect_the_entire_guard_package_and_future_placement_checks(self):
+        nested = "scripts/ci/ui_governance/adapters/next.py"
+        future = "scripts/ci/ui_placement_next.py"
+        paths = [nested, future, "scripts/ci/ui_governance/__init__.py", "scripts/ci/ui_governance/pages.py",
+                 "scripts/ci/ui_governance/web_ast.mjs", ".github/workflows/ui-governance.yml"]
+
+        def seed():
+            self.seed_parity()
+            for path in paths:
+                self.write(path, "def check(): return True" if path in (nested, future)
+                           else (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        for path in paths:
+            (self.repo / path).unlink()
+        self.commit("Remove old and newly introduced guards")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in paths:
+            self.assertIn(path, error)
+
+    def test_removing_an_enforcement_step_fails_even_without_a_client_edit(self):
+        self.on_main(self.seed_parity)
+        self.git("merge", "-q", "main")
+        checker = "scripts/ci/changed_ratchets.py"
+        workflow = ".github/workflows/ui-governance.yml"
+        for path, old, new in (
+            (checker, '"scripts/ci/ui_governance/"', '"scripts/ci/unrelated/"'),
+            (checker, '"spec/ui-governance/page-exemptions.json"', '"unrelated.json"'),
+            (checker, "exempt = ui_pages(change, inputs, catalogs, failures)", "exempt = set()"),
+            (checker, "native_host_guard.check(", "unrelated.check("),
+            ("scripts/ci/ui_governance/integrity.py", '"policy.failures"', '"irrelevant"'),
+            (workflow, '"$base:scripts/ci"', '"HEAD:scripts/ci"'),
+            (workflow, '--base "$base" --head HEAD', '--base HEAD --head HEAD'),
+        ):
+            with self.subTest(path=path, old=old):
+                original = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIn(old, original)
+                self.write(path, original.replace(old, new))
+                self.commit("Drop a trusted check")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                self.assertIn(path, error)
+                self.git("reset", "-q", "--hard", "HEAD^")
+
+    def test_syntax_valid_no_op_and_symlink_are_not_guard_replacements(self):
+        self.on_main(self.seed_parity)
+        self.git("merge", "-q", "main")
+        guard = "scripts/ci/ui_placement_ratchet.py"
+        self.write(guard, "raise SystemExit(0)\n")
+        self.commit("Replace a guard without changing production code")
+        self.assertIn(guard, self.ui()[2])
+        (self.repo / guard).unlink()
+        (self.repo / guard).symlink_to("other.py")
+        self.commit("Redirect a guard")
+        self.assertIn(guard, self.ui()[2])
 
     def seed_workflow_guards(self):
         for script in (ROOT / "scripts/ci").rglob("*.py"):
@@ -1675,6 +1735,12 @@ class CoreUIGovernanceTests(CommandCase):
                                     encoding="utf-8", timeout=30)
             self.assertFalse((checkout / "web").exists())
             self.assertFalse((checkout / slots.PATH).exists())
+            self.assertFalse((checkout / pages.PATH).exists())
+            if result.returncode in (0, 1):
+                for path in (slots.PATH, pages.PATH, "scripts/ci/ui_governance/pages.py",
+                             "scripts/ci/ui_governance/integrity.py"):
+                    self.assertEqual((Path(runner) / path).read_text(encoding="utf-8").strip(),
+                                     self.git("show", "HEAD^1:" + path))
             objects = self.git("-C", str(checkout), "rev-list", "--objects", "--missing=print", "HEAD")
             for oid in unrelated:
                 self.assertIn("?" + oid, objects.splitlines(), "the gate downloaded an unrelated blob")

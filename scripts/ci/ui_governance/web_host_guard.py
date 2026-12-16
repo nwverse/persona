@@ -326,7 +326,7 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
         module = parse(path, text)
         for supplied in module["supplied"]:
             binding = module["imports"].get(supplied["local"])
-            if path == host or (binding and host in locate(path, binding[0])):
+            if (path == host and not binding) or (binding and host in locate(path, binding[0])):
                 visit(path, module, supplied["mounts"], caller=path, via=(host,))
     return entries
 

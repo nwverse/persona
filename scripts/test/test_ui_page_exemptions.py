@@ -1,6 +1,7 @@
 """Only audited, exact business page paths can opt out of page-local discovery."""
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -15,6 +16,14 @@ SOURCE = "export function AudioPage() { return <section /> }"
 
 def record(path=PAGE, **fields):
     return {"client": "web", "path": path, "rationale": "Isolated audio editor body", **fields}
+
+
+class PageContractTests(unittest.TestCase):
+    def test_documented_example_is_a_valid_single_page_record(self):
+        guide = (ROOT / "docs/architecture/core-ui-governance.md").read_text(encoding="utf-8")
+        example = next(json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", guide, re.S)
+                       if '"rationale"' in block)
+        self.assertEqual(pages.parse(json.dumps({"pages": [example]}), slots.local().source_paths), {example["path"]})
 
 
 class PageTests(CommandCase):
@@ -41,6 +50,15 @@ class PageTests(CommandCase):
         self.assertEqual(self.ui()[0], 0)
         self.on_main(lambda: self.git("rm", "--sparse", PAGE))
         self.assertIn(PAGE, self.ui()[2])
+
+    def test_manifest_cannot_be_removed_or_redirected(self):
+        manifest = self.repo / pages.PATH
+        manifest.unlink()
+        self.commit("Remove the page policy")
+        self.assertIn(pages.PATH, self.ui()[2])
+        manifest.symlink_to("slots.json")
+        self.commit("Redirect the page policy")
+        self.assertIn(pages.PATH, self.ui()[2])
 
     def test_rejects_bad_structure_and_nonspecific_paths(self):
         self.seed()
