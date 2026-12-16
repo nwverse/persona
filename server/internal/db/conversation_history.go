@@ -251,30 +251,61 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 			tail = &end
 		}
 		if !generationChanged && p.Tail && p.FromSeq == 0 {
-			// A full tail rewrite proves the current end: retract stored item rows and projection
-			// rows beyond it or whose items were removed by the rewrite (rewind or truncation),
-			// and stop claiming coverage past the new end. Both tables and both coverage ranges
-			// must stay consistent so complete reads, projection reads and backfill agree.
+			// A full tail rewrite proves the current end and may retract stored rows. A page can
+			// still be a partial suffix (one that omits older stored items), so only treat the
+			// omitted in-range rows as retracted when the page starts at the earliest stored item.
+			// Stored items, projection rows and both coverage ranges move together so full and
+			// projected reads agree and backfill cannot resurrect removed rows.
 			itemIDs := make([]string, 0, len(prepared))
+			minSeq := 0
 			for _, row := range prepared {
 				itemIDs = append(itemIDs, row.id)
+				if minSeq == 0 || row.seq < minSeq {
+					minSeq = row.seq
+				}
 			}
-			deletedItems, err := tx.Exec(ctx, `DELETE FROM conversation_items
-				WHERE machine_id=$1 AND session_id=$2
-				AND (seq > $3 OR (seq <= $3 AND NOT (item_id = ANY($4::text[]))))`,
-				p.MachineID, p.SessionID, p.ThroughSeq, itemIDs)
-			if err != nil {
+			var earliest int
+			if err := tx.QueryRow(ctx, `SELECT coalesce(min(seq),0) FROM conversation_items
+				WHERE machine_id=$1 AND session_id=$2`, p.MachineID, p.SessionID).Scan(&earliest); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `DELETE FROM conversation_navigation_items
-				WHERE machine_id=$1 AND session_id=$2 AND history=$3
-				AND (seq > $4 OR (seq <= $4 AND NOT (item_id = ANY($5::text[]))))`,
-				p.MachineID, p.SessionID, p.History, p.ThroughSeq, itemIDs); err != nil {
-				return err
+			fullSnapshot := len(prepared) > 0 && (earliest == 0 || minSeq <= earliest)
+			var deletedItems int64
+			if fullSnapshot {
+				tag, err := tx.Exec(ctx, `DELETE FROM conversation_items
+					WHERE machine_id=$1 AND session_id=$2
+					AND (seq > $3 OR (seq <= $3 AND NOT (item_id = ANY($4::text[]))))`,
+					p.MachineID, p.SessionID, p.ThroughSeq, itemIDs)
+				if err != nil {
+					return err
+				}
+				deletedItems = tag.RowsAffected()
+			} else {
+				tag, err := tx.Exec(ctx, `DELETE FROM conversation_items
+					WHERE machine_id=$1 AND session_id=$2 AND seq > $3`,
+					p.MachineID, p.SessionID, p.ThroughSeq)
+				if err != nil {
+					return err
+				}
+				deletedItems = tag.RowsAffected()
+			}
+			if fullSnapshot {
+				if _, err := tx.Exec(ctx, `DELETE FROM conversation_navigation_items
+					WHERE machine_id=$1 AND session_id=$2 AND history=$3
+					AND (seq > $4 OR (seq <= $4 AND NOT (item_id = ANY($5::text[]))))`,
+					p.MachineID, p.SessionID, p.History, p.ThroughSeq, itemIDs); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `DELETE FROM conversation_navigation_items
+					WHERE machine_id=$1 AND session_id=$2 AND history=$3 AND seq > $4`,
+					p.MachineID, p.SessionID, p.History, p.ThroughSeq); err != nil {
+					return err
+				}
 			}
 			ranges = trimNavigationRanges(ranges, p.ThroughSeq)
 			navCoverage = trimNavigationRanges(navCoverage, p.ThroughSeq)
-			if deletedItems.RowsAffected() > 0 {
+			if deletedItems > 0 {
 				if _, err := tx.Exec(ctx, `UPDATE conversation_histories SET summary='',summary_known=false
 					WHERE machine_id=$1 AND session_id=$2`, p.MachineID, p.SessionID); err != nil {
 					return err

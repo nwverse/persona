@@ -390,6 +390,37 @@ func TestConversationNavigationSameGenerationFullTailRewriteConsistency(t *testi
 		t.Fatalf("backfill %s did not finish", session)
 	}
 
+	t.Run("partial page preserves omitted older items", func(t *testing.T) {
+		initial := []proto.Item{
+			historyItem("a", 1, "one"), historyItem("b", 2, "two"), historyItem("c", 3, "three"),
+		}
+		if err := d.PutConversationPage(ctx, ConversationPage{
+			MachineID: "box", SessionID: "tail-partial", History: "h1", Revision: 1, ThroughSeq: 3, Tail: true, Items: initial,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.PutConversationPage(ctx, ConversationPage{
+			MachineID: "box", SessionID: "tail-partial", History: "h1", ExpectedHistory: "h1", Revision: 2,
+			FromSeq: 0, ThroughSeq: 4, Tail: true,
+			Items: []proto.Item{historyItem("c", 3, "three, edited"), historyItem("d", 4, "four")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"a", "b", "c", "d"}
+		if got := storedIDs("tail-partial"); !slices.Equal(got, want) {
+			t.Fatalf("stored items after partial page = %v, want %v", got, want)
+		}
+		if got := projectedIDs("tail-partial"); !slices.Equal(got, want) {
+			t.Fatalf("projection after partial page = %v, want %v", got, want)
+		}
+		if got := fullReadIDs("tail-partial", 4); !slices.Equal(got, want) {
+			t.Fatalf("full read after partial page = %v, want %v", got, want)
+		}
+		if got := navIndexIDs("tail-partial", 4); !slices.Equal(got, want) {
+			t.Fatalf("navigation index after partial page = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("truncation past new end", func(t *testing.T) {
 		items := []proto.Item{
 			historyItem("t1", 1, "one"), historyItem("t2", 2, "two"), historyItem("t3", 3, "three"),
