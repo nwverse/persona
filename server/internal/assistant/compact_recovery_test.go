@@ -27,15 +27,11 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 	ctx := context.Background()
 	s := newKBService(t, newFakeHub().withMachine())
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.ensureTodosLoaded(ctx))
 
 	project := &kb.Project{Slug: "recovery", Name: "Recovery"}
 	store := kbEng(t, s).Store
-	if err := store.PutProject(project); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, store.PutProject(project))
 	projectState := strings.Repeat("Project state. ", 28) + "Project checkpoint."
 	if err := os.WriteFile(store.Path(kb.KindProject, project.Slug, "STATE.md"), []byte(projectState), 0600); err != nil {
 		t.Fatal(err)
@@ -475,9 +471,7 @@ func TestCompactRecoveryLiveReceipts(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main", "server" })
 	prepareRecovery(t, s, "server", "main", compactRecoveryData{})
 	scope := fmt.Sprintf("%x", sha256.Sum256([]byte("server/main")))
-	if err := st.ApplyPromiseReceipts(ctx, scope, "main", map[string]string{strings.Repeat("a", 64): "weekly check"}, nil); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.ApplyPromiseReceipts(ctx, scope, "main", map[string]string{strings.Repeat("a", 64): "weekly check"}, nil))
 	p := ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "latest", RecoveryOnly: true}
 	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.handoffOpenTodos(ctx, "main")} {
 		if !strings.Contains(got, "aaaaaaaaaaaa") {

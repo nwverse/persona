@@ -724,7 +724,7 @@ func (b *Book) observeLocked(st *state, row proto.Session, now time.Time) {
 	if plausible {
 		if st.peakTokens > 0 && tokens < st.peakTokens/2 && row.Status != proto.StatusWorking {
 			// Context shrank by over half outside an active turn: native or manual compaction occurred.
-			if row.Compaction == nil || row.Compaction.State != proto.CompactionFailed {
+			if !st.lastTokenChangeAt.IsZero() && (row.Compaction == nil || row.Compaction.State != proto.CompactionFailed) {
 				st.auditPending, st.auditSince = true, st.lastTokenChangeAt
 			}
 			b.resetCompactionBaselineLocked(st, row, now, false)

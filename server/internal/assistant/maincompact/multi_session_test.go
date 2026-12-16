@@ -113,3 +113,15 @@ func TestNativeContextDropRequestsOneProbe(t *testing.T) {
 		t.Fatal("replayed sample")
 	}
 }
+
+func TestNativeDropWithoutTimestampSkipsAudit(t *testing.T) {
+	b, _, _ := newTestBook()
+	ref := NewRef("box", "main")
+	b.mu.Lock()
+	b.stateLocked(ref).peakTokens = 100000
+	b.mu.Unlock()
+	b.ObserveSessions(ref, []proto.Session{{SessionID: "main", ContextTokens: 20000, Status: proto.StatusDone}})
+	if _, ok := b.TakeAudit(ref); ok {
+		t.Fatal("unbounded historical probe")
+	}
+}

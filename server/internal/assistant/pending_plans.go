@@ -224,6 +224,7 @@ func (s *Service) retireOpenPlans(ctx context.Context, rotation string) {
 		return
 	}
 	for _, row := range rows {
+		s.logf("event=%s reason=%s plan=%s", taskPlanWithdrawnEvent, db.PlanRetirementReason(rotation), row.ID)
 		s.planPushOver(row.ID)
 		s.publishTaskPlan(ctx, planFromRow(row))
 	}

@@ -9,12 +9,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type receiptStore interface {
-	ApplyPromiseReceipts(context.Context, string, string, map[string]string, []string) error
+	ApplyPromiseReceipts(context.Context, string, string, map[string]string, []string, ...db.PromiseMatch) error
 	PromiseReceipts(context.Context, string) (int, []string, []string, error)
 }
 
@@ -35,59 +36,75 @@ func Recovery(ctx context.Context, store any, machine, session, lang string) str
 	return prompts.RenderPromiseRecovery(lang, total, ids, labels)
 }
 
-// A later successful write can reconcile an exact normalized item even when
-// the reminder turn does not repeat the promise. Never spend a receipt on an
-// unrelated write, or accept a one-off as proof of a recurring check.
-func recordedItems(items []proto.Item) []string {
-	var resolved []string
-	calls := map[string][]string{}
-	for _, it := range items {
-		if it.ToolUseID == "" {
-			continue
-		}
-		if it.Kind == proto.KindToolResult && !it.IsError {
-			resolved = append(resolved, calls[it.ToolUseID]...)
-			continue
-		}
-		if it.Kind != proto.KindToolUse {
-			continue
-		}
+// Reminders and later writes can settle a previous promise without repeating
+// its wording. Prefer exact fingerprints and keep each unit of work separate.
+func recordedItems(items []proto.Item, allowCategories bool) ([]db.PromiseMatch, map[string]bool) {
+	var actions []db.PromiseMatch
+	exact := map[string]bool{}
+	for _, it := range successfulCalls(items) {
 		name, input := toolCall(it)
+		if carrierUnits(name, input, true) == 0 {
+			continue
+		}
 		var a struct {
-			Title, Prompt string
-			Tasks         []struct{ Title string }
+			Title, Prompt, Question, Note, Reason, Message, Remind string
+			Task                                                   struct{ Title string }
+			Tasks                                                  []struct{ Title string }
+			Enabled                                                *bool
 		}
-		if json.Unmarshal(input, &a) != nil {
+		if json.Unmarshal(input, &a) != nil || a.Enabled != nil && !*a.Enabled {
 			continue
 		}
-		var titles []string
-		switch name {
-		case "task_create", "todo_create":
-			titles = []string{a.Title}
-		case "task_plan":
+		titles := [][]string{{a.Title, a.Prompt, a.Question, a.Note, a.Reason, a.Message, a.Task.Title}}
+		if name == "task_plan" && len(a.Tasks) > 0 {
+			titles = nil
 			for _, task := range a.Tasks {
-				titles = append(titles, task.Title)
+				titles = append(titles, []string{task.Title})
 			}
-		case "schedule_followup", "schedule_routine":
-			titles = []string{a.Title, a.Prompt}
-		default:
-			continue
 		}
-		for _, title := range titles {
-			key := strings.ToLower(strings.Join(strings.Fields(title), " "))
-			if key == "" {
+		var categories []string
+		if allowCategories {
+			categories = []string{"follow-up"}
+			if name == "schedule_followup" || name == "schedule_routine" {
+				switch {
+				case matchesCadence(name, input, "daily check", ""):
+					categories = []string{"daily check", "recurring check", "follow-up"}
+				case matchesCadence(name, input, "weekly check", ""):
+					categories = []string{"weekly check", "recurring check", "follow-up"}
+				case matchesCadence(name, input, "recurring check", ""):
+					categories = []string{"recurring check", "follow-up"}
+				case name == "schedule_routine":
+					continue
+				}
+			}
+		}
+		for i, fields := range titles {
+			var hashes []string
+			for _, title := range fields {
+				key := strings.ToLower(strings.Join(strings.Fields(title), " "))
+				if key == "" {
+					continue
+				}
+				if cadence(key) != "" && ((name != "schedule_followup" && name != "schedule_routine") || !matchesSchedule(name, input, key)) {
+					continue
+				}
+				for _, h := range []string{digest(key), digest("list\x00" + key)} {
+					exact[h] = true
+					hashes = append(hashes, h)
+				}
+			}
+			if len(hashes)+len(categories) == 0 {
 				continue
 			}
-			if want := cadence(key); want != "" && (name != "schedule_followup" && name != "schedule_routine" || !matchesSchedule(name, input, key)) {
-				continue
-			}
-			calls[it.ToolUseID] = append(calls[it.ToolUseID], digest(key), digest("list\x00"+key))
+			id := digest(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s\x00%s", it.ToolUseID, it.ID, it.Seq, i, name, input))
+			actions = append(actions, db.NewPromiseMatch(id, hashes, categories))
 		}
 	}
-	return resolved
+	return actions, exact
 }
 
 type turnCheck struct {
+	actions                []db.PromiseMatch
 	list, single, resolved []string
 	labels                 map[string]string
 	recorded               int
@@ -104,11 +121,15 @@ func unseen(ids []string, seen map[string]bool) []string {
 }
 
 func evaluateTurn(reply string, items []proto.Item) turnCheck {
-	c := turnCheck{labels: map[string]string{}, resolved: recordedItems(items)}
-	if reminderTurn(items) {
-		return c
+	var list, sentences []string
+	if !reminderTurn(items) {
+		list = listPromises(reply)
+		sentences = untrackedPromises(reply)
 	}
-	list := listPromises(reply)
+	// Do not spend the same write on both a current promise and a prior
+	// category. An explicit item match can still close its earlier receipt.
+	actions, exact := recordedItems(items, len(list) < 2 && len(sentences) == 0)
+	c := turnCheck{labels: map[string]string{}, actions: actions}
 	if len(list) >= 2 {
 		c.recorded = actionCount(items, true)
 		for _, item := range list {
@@ -121,10 +142,6 @@ func evaluateTurn(reply string, items []proto.Item) turnCheck {
 			}
 		}
 		// Keep exact matches outside the estimated uncovered tail.
-		exact := make(map[string]bool, len(c.resolved))
-		for _, h := range c.resolved {
-			exact[h] = true
-		}
 		slices.SortStableFunc(c.list, func(a, b string) int {
 			if exact[a] == exact[b] {
 				return 0
@@ -137,7 +154,7 @@ func evaluateTurn(reply string, items []proto.Item) turnCheck {
 	}
 	// An independent cadence sentence can follow a fully covered checklist.
 	action := promiseActionInTurn(items)
-	for _, p := range untrackedPromises(reply) {
+	for _, p := range sentences {
 		label := actionLabel(p)
 		if len(c.list) > 0 && label == "follow-up" {
 			continue

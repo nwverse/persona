@@ -157,3 +157,51 @@ func TestAuditRejectsRotation(t *testing.T) {
 		t.Fatal("audit used a stale or unpinned source")
 	}
 }
+
+type aliasProbe struct{ *probeHost }
+
+func (h aliasProbe) AuditConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return &db.LogicalConversation{MachineID: "alias", SessionID: "main", Epoch: 2, Segments: []logwire.Segment{{MachineID: "physical", SessionID: "active", State: "active"}}}, nil
+}
+
+func TestAuditPhysicalInteractionAndAlias(t *testing.T) {
+	now := time.Now()
+	host := &fakeHost{hasSession: true, items: []proto.Item{{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now}}}
+	h := aliasProbe{&probeHost{host, "Waiting for user approval", make(chan string, 2)}}
+	c := New(h, &maincompact.Book{})
+	host.questions = []proto.Interaction{{MachineID: "physical", SessionID: "active"}}
+	c.audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
+	if len(h.result) != 0 {
+		t.Fatal("unfolded question on active segment")
+	}
+	host.questions = nil
+	c.audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
+	if len(h.result) != 1 {
+		t.Fatal("validated alias was rejected")
+	}
+}
+
+func TestAuditAlternatingClaimsAndLegacyKey(t *testing.T) {
+	st := &receiptBook{}
+	ctx := t.Context()
+	w := truth.Read(ctx, scan(func(*truth.Projection) {}))
+	var keys []string
+	run := func(claim string) {
+		Correct(ctx, st, w, "box", "main", "Waiting for user: "+claim, "en", func(key, text string) error {
+			keys = append(keys, key)
+			return nil
+		})
+	}
+	run("first")
+	if len(keys) != 1 {
+		t.Fatal(keys)
+	}
+	st.raw, _ = json.Marshal(keys[0])
+	run("first")
+	run("second")
+	run("first")
+	run("second")
+	if len(keys) != 2 {
+		t.Fatal(keys)
+	}
+}

@@ -86,7 +86,7 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 	}
 	st, _ := store.(receiptStore)
 	check := evaluateTurn(reply, items)
-	if len(check.labels) == 0 && (st == nil || len(check.resolved) == 0) {
+	if len(check.labels) == 0 && (st == nil || len(check.resolved)+len(check.actions) == 0) {
 		return
 	}
 	m.mu.Lock()
@@ -129,8 +129,8 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 				}
 			}
 		}
-		if len(pending)+len(check.resolved) > 0 {
-			if err := st.ApplyPromiseReceipts(ctx, scope, session, pending, check.resolved); err != nil {
+		if len(pending)+len(check.resolved)+len(check.actions) > 0 {
+			if err := st.ApplyPromiseReceipts(ctx, scope, session, pending, check.resolved, check.actions...); err != nil {
 				m.base.Logf("promise check: receipt store unavailable")
 				return
 			}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
@@ -27,6 +28,7 @@ type auditStore interface {
 // The ordinary logical handoff can fall back to the previous segment.
 // Pin both reads to the same active segment and reject rotation races.
 func auditSource(ctx context.Context, h auditHost, ref maincompact.Ref) (maincompact.Ref, int64, bool) {
+	// AuditConversation resolves machine aliases and rejects ambiguous roots.
 	row, err := h.AuditConversation(ctx, ref.Machine(), ref.Session())
 	if err != nil {
 		return ref, 0, false
@@ -35,7 +37,7 @@ func auditSource(ctx context.Context, h auditHost, ref maincompact.Ref) (maincom
 		return ref, 0, true
 	}
 	segment, ok := row.Active()
-	if !ok || row.Switch != nil || row.Deleted || row.MachineID != ref.Machine() || row.SessionID != ref.Session() || segment.SessionID == "" || segment.MachineID == "" {
+	if !ok || row.Switch != nil || row.Deleted || row.MachineID == "" || row.SessionID != ref.Session() || segment.SessionID == "" || segment.MachineID == "" {
 		return ref, 0, false
 	}
 	return maincompact.NewRef(segment.MachineID, segment.SessionID), row.Epoch, true
@@ -63,7 +65,7 @@ func (c *Component) audit(ctx context.Context, ref maincompact.Ref, h auditHost,
 	}
 	if current, revision, ok := auditSource(ctx, h, ref); ok && source == current && epoch == revision {
 		session, available := c.host.ReadSession(ctx, ref.Machine(), ref.Session())
-		if !available || session.Archived || truth.Pending(session) || c.HasPendingInteraction(ref.Machine(), ref.Session()) || ctx.Err() != nil {
+		if !available || session.Archived || truth.Pending(session) || c.HasPendingInteraction(ref.Machine(), ref.Session()) || source != ref && c.HasPendingInteraction(source.Machine(), source.Session()) || ctx.Err() != nil {
 			return
 		}
 		h.AuditWaits(ctx, ref.Machine(), ref.Session(), answer.Summary)
@@ -79,16 +81,15 @@ func Correct(ctx context.Context, store any, waits truth.Projection, machine, si
 	}
 	scope := fmt.Sprintf("assistant.compact_wait.%x", sha256.Sum256([]byte(machine+"/"+sid)))
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(scope+truth.WaitClaim(summary))))
-	raw, _ := json.Marshal(key)
 	claimed := false
-	var previous json.RawMessage
 	_, err := st.UpdateSetting(ctx, scope, func(current json.RawMessage) (json.RawMessage, error) {
-		claimed = string(current) != string(raw)
+		keys, err := auditKeys(current)
+		claimed = err == nil && !slices.Contains(keys, key)
 		if !claimed {
-			return nil, nil
+			return nil, err
 		}
-		previous = current
-		return raw, nil
+		keys = append(keys, key)
+		return json.Marshal(keys[max(0, len(keys)-32):])
 	})
 	if err != nil || !claimed {
 		return
@@ -99,12 +100,30 @@ func Correct(ctx context.Context, store any, waits truth.Projection, machine, si
 	retry, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
 	_, _ = st.UpdateSetting(retry, scope, func(current json.RawMessage) (json.RawMessage, error) {
-		if string(current) != string(raw) {
+		keys, err := auditKeys(current)
+		if err != nil {
+			return nil, err
+		}
+		i := slices.Index(keys, key)
+		if i < 0 {
 			return nil, nil
 		}
-		if len(previous) == 0 {
-			return json.RawMessage("null"), nil
-		}
-		return previous, nil
+		return json.Marshal(slices.Delete(keys, i, i+1))
 	})
+}
+
+// Older managers stored one digest. Never treat malformed history as empty.
+func auditKeys(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var keys []string
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		var previous string
+		if json.Unmarshal(raw, &previous) != nil {
+			return nil, err
+		}
+		return []string{previous}, nil
+	}
+	return keys, nil
 }

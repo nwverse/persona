@@ -90,3 +90,134 @@ func TestPromiseReceiptReconciliation(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCadenceNounsPreserveOneOffs(t *testing.T) {
+	for _, reply := range []string{
+		"I'll check the daily logs.", "I'll review a weekly report.", "I'll check this monthly bill.", "I'll check today's daily logs.",
+		"I'll review the weekly report.", "I will implement the daily summary feature.", "我会看一下每日简报。", "我会检查每周报告。", "我会查看每月账单。", "等会儿我再看一下每日简报。",
+	} {
+		t.Run(reply, func(t *testing.T) {
+			if got := evaluateTurn(reply, nil); len(got.single) != 1 || got.labels[got.single[0]] != "follow-up" {
+				t.Fatalf("lost or promoted ordinary promise: %+v", got)
+			}
+			for _, tool := range []string{"todo_create", "schedule_followup"} {
+				if got := evaluateTurn(reply, promiseTestItems(tool, `{"at":"1d"}`, false)); len(got.single) != 0 {
+					t.Fatal("ordinary write did not cover promise", got)
+				}
+			}
+		})
+	}
+}
+
+func TestOwnedCadenceAcrossClausesAndPeriods(t *testing.T) {
+	for _, reply := range []string{
+		"已完成部署，我会每天 18:00 核查。", "我会每天核查，不会漏掉。", "我会每天 18:00 核查，不会漏掉。", "I'll check daily and not miss it.",
+		"I'll check v1.2 daily.", "I'll review foo.go daily.", "Complete. I'll check daily.", "I'll check the weekly report daily.",
+	} {
+		t.Run(reply, func(t *testing.T) {
+			got := evaluateTurn(reply, promiseTestItems("schedule_followup", `{"at":"1d"}`, false))
+			if len(got.single) != 1 || got.labels[got.single[0]] != "daily check" {
+				t.Fatalf("missed cadence: %+v", got)
+			}
+			if covered := evaluateTurn(reply, promiseTestItems("schedule_followup", `{"cron":"0 18 * * *"}`, false)); len(covered.single) != 0 {
+				t.Fatal("compatible cadence rejected")
+			}
+		})
+	}
+	for _, s := range []string{"我不会每天核查。", "我每天不核查。", "I'll not review weekly.", "I will never check daily.", "私が毎週確認しません。"} {
+		if len(untrackedPromises(s)) != 0 {
+			t.Error(s)
+		}
+	}
+	if got := untrackedPromises("I'll check v1.2 daily. I will review foo.go weekly."); len(got) != 2 || !strings.Contains(got[0], "v1.2") || !strings.Contains(got[1], "foo.go") {
+		t.Fatal(got)
+	}
+}
+
+func TestScheduleForms(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+		ok                bool
+	}{
+		{"schedule_followup", `{"every":"1W"}`, "weekly check", true},
+		{"schedule_followup", `{"every":"1D"}`, "daily check", true},
+		{"schedule_routine", `{"time":"9:00"}`, "daily check", true},
+		{"schedule_followup", `{"cron":"0 9 31 * *"}`, "monthly", true},
+		{"schedule_followup", `{"cron":"0 9 30 * *"}`, "monthly", true},
+		{"schedule_followup", `{"cron":"0 9 1 */2 *"}`, "monthly", false},
+	} {
+		if matchesCadence(tc.name, []byte(tc.input), tc.want, "") != tc.ok {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestReminderAndLaterWritesReconcileShortTitles(t *testing.T) {
+	ctx := t.Context()
+	url := os.Getenv(dbtest.Env)
+	if url == "" {
+		t.Skip("database fixture unavailable")
+	}
+	d, err := db.Open(ctx, url, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	store := repositorystore.New(d)
+	for _, tc := range []struct {
+		sid, reply, tool, input string
+		reminder                bool
+	}{
+		{"daily", "I'll check progress daily.", "schedule_followup", `{"title":"Status","every":"24h"}`, true},
+		{"weekly", "我会每周核查交付结果。", "schedule_routine", `{"time":"9:00","weekdays":[2],"title":"Progress"}`, false},
+		{"recurring", "I'll check regularly.", "schedule_followup", `{"every":"2h","prompt":"Check"}`, true},
+		{"todo", "I will implement the migration.", "todo_create", `{"title":"Migration"}`, true},
+		{"update", "I'll review the results.", "todo_update", `{"remind":"1h"}`, false},
+		{"park", "I'll check progress.", "task_review", `{"verdict":"parked","until":"2030-01-01T00:00:00Z"}`, true},
+		{"dispatch", "I'll check the examples.", "agent_send", `{"task":{"title":"Examples"}}`, false},
+		{"question", "I will follow up on the selection.", "ask_user", `{"question":"Which option?"}`, true},
+	} {
+		t.Run(tc.sid, func(t *testing.T) {
+			original, b, h := testModule(t, tc.reply, nil, true)
+			b.SetStore(store)
+			b.SetSessions("box", proto.Session{MachineID: "box", SessionID: tc.sid, Assistant: true, Status: proto.StatusDone})
+			check := func(want int) {
+				NewModule(b, h, original.ids).Check(ctx, "box", tc.sid)
+				n, _, _, err := store.PromiseReceipts(ctx, digest("box/"+tc.sid))
+				if err != nil || n != want {
+					t.Fatalf("got %d, want %d, err %v", n, want, err)
+				}
+			}
+			check(1)
+			h.reply = "Recorded."
+			origin := proto.Item{Role: "user"}
+			if tc.reminder {
+				origin.From = "promise_check"
+			}
+			if tc.sid == "daily" {
+				for _, input := range []string{`{"at":"1d"}`, `{"every":"7d"}`, `{"every":"24h","enabled":false}`} {
+					h.items = append([]proto.Item{origin}, promiseTestItems(tc.tool, input, false)...)
+					check(1)
+				}
+			}
+			h.items = append([]proto.Item{origin}, promiseTestItems(tc.tool, tc.input, true)...)
+			check(1)
+			h.items = append([]proto.Item{origin}, promiseTestItems(tc.tool, tc.input, false)...)
+			check(0)
+			if h.count() != 1 {
+				t.Fatal("reminder feedback loop")
+			}
+		})
+	}
+}
+
+func TestInvalidWritesNeverReconcile(t *testing.T) {
+	for _, tc := range []struct{ tool, input string }{
+		{"todo_update", `{"remind":""}`}, {"todo_update", `{"title":"rename"}`}, {"task_review", `{"verdict":"parked"}`}, {"agent_send", `{"message":"ok"}`}, {"schedule_routine", `{"enabled":false}`},
+	} {
+		got := evaluateTurn("Recorded.", promiseTestItems(tc.tool, tc.input, false))
+		if len(got.actions) != 0 {
+			t.Fatal(tc)
+		}
+	}
+}

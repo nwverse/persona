@@ -176,7 +176,7 @@ func (s *Service) mainAutoCompactTurnEnd(ctx context.Context) bool {
 func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary string) {
 	s := h.s
 	cfg := s.settings(ctx)
-	if s.compactRole(ctx, cfg, machine, sid) == "" || s.ensureTodosLoaded(ctx) != nil {
+	if !autoSupervisionOf(cfg) || s.compactRole(ctx, cfg, machine, sid) == "" || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
 	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, Todo{}, false)
