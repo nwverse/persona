@@ -982,6 +982,72 @@ func TestDiskItemsIndexRewindAndWithdrawnIntegrity(t *testing.T) {
 			t.Fatalf("cold Full resurrected u-target#0 stamped by stale loadOlder: %+v", it)
 		}
 	})
+
+	t.Run("same_size_v1_items_record_from_pre_fix_upgrade_is_invalidated", func(t *testing.T) {
+		store := useTempDiskIndex(t, 64<<20)
+		smallColdWindow(t)
+		path := filepath.Join(t.TempDir(), "upgrade-v1-items.jsonl")
+		pad := strings.Repeat("v1-pad-", 10)
+		var rows strings.Builder
+		fmt.Fprintln(&rows, `{"type":"user","uuid":"u-root","message":{"role":"user","content":"Root"}}`)
+		fmt.Fprintln(&rows, `{"type":"assistant","uuid":"a-root","parentUuid":"u-root","message":{"role":"assistant","content":[{"type":"text","text":"Root reply."}]}}`)
+		deadLine := `{"type":"user","uuid":"u-dead","parentUuid":"a-root","message":{"role":"user","content":"Abandoned branch item"}}`
+		deadOff := int64(rows.Len())
+		fmt.Fprintln(&rows, deadLine)
+		fmt.Fprintln(&rows, `{"type":"assistant","uuid":"a-dead","parentUuid":"u-dead","message":{"role":"assistant","content":[{"type":"text","text":"Dead reply."}]}}`)
+		fmt.Fprintln(&rows, `{"type":"user","uuid":"u-live","parentUuid":"a-root","message":{"role":"user","content":"Live branch"}}`)
+		fmt.Fprintln(&rows, `{"type":"assistant","uuid":"a-live","parentUuid":"u-live","message":{"role":"assistant","content":[{"type":"text","text":"Live reply."}]}}`)
+		parent := "a-live"
+		for i := range 45 {
+			u, a := fmt.Sprintf("u-%03d", i), fmt.Sprintf("a-%03d", i)
+			fmt.Fprintf(&rows, `{"type":"user","uuid":%q,"parentUuid":%q,"message":{"role":"user","content":"Q %03d"}}`+"\n", u, parent, i)
+			fmt.Fprintf(&rows, `{"type":"assistant","uuid":%q,"parentUuid":%q,"message":{"role":"assistant","content":[{"type":"text","text":"A %03d %s"}]}}`+"\n", a, u, i, pad)
+			parent = a
+		}
+		if err := os.WriteFile(path, []byte(rows.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed a synthetic pre-fix version-1 "items" record stamped at the exact current file
+		// size/stat containing the abandoned branch item locator u-dead#0.
+		fh, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := fh.Stat()
+		if err != nil {
+			fh.Close()
+			t.Fatal(err)
+		}
+		sample, ok := diskindex.Sample(fh, st.Size())
+		fh.Close()
+		if !ok {
+			t.Fatal("Sample failed")
+		}
+		v1Payload := encodeItemIndex(&itemIndex{
+			locs: map[string]itemLocation{
+				"u-dead#0": {off: deadOff, n: len(deadLine), seq: 3},
+			},
+			stems: map[string]itemStem{},
+		})
+		v1Payload[0] = 1
+		v1Meta := diskindex.NewMeta(inode(st), st.Size(), st.ModTime(), diskindex.FileChangeTime(st), sample, []byte{1})
+		if err := store.PutRecord("items", path, v1Meta, v1Payload); err != nil {
+			t.Fatal(err)
+		}
+
+		f := NewFile(path)
+		if _, err := f.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if it, err := f.Full("u-dead#0"); err == nil {
+			t.Fatalf("cold Full resurrected abandoned u-dead#0 from same-size v1 items record: %+v", it)
+		}
+		// Active cold item must still be found via fallback and persist a v2 record.
+		if it, err := f.Full("u-live#0"); err != nil || it.Text != "Live branch" {
+			t.Fatalf("Full(u-live#0) = (%+v, %v), want Live branch", it, err)
+		}
+	})
 }
 
 func BenchmarkIndexedFullAfterRestart(b *testing.B) {

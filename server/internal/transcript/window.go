@@ -861,7 +861,7 @@ type itemIndex struct {
 	dirty  bool
 }
 
-const itemIndexRecordVersion = 1
+const itemIndexRecordVersion = 2
 
 func (f *File) itemIdx() *itemIndex {
 	if f.idx == nil {
