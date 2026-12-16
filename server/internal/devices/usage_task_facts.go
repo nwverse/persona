@@ -54,6 +54,9 @@ func (d *Devices) loadTaskFacts(ctx context.Context, st usageTaskStore, from, to
 	for _, s := range sup {
 		b.supervision[s.TodoID] = s
 	}
+	// Events are read only over the request window (kind+at index backed).
+	// Pre-window trigger reworks are anchored from the full supervision
+	// review ledger (already loaded per task), not from a wider event scan.
 	events, err := st.WorkEventsBetween(ctx, from, to, taskEventKinds)
 	if err != nil {
 		return b, err
@@ -83,24 +86,32 @@ func (d *Devices) loadFirstDispatches(ctx context.Context, st usageTaskStore, id
 // (escalation, handoff, reopen). It is deliberately conservative: a verdict it
 // does not recognise contributes nothing rather than guessing.
 //
+// When the ledger row is absent, firstPassed/qualityReworks/acceptanceCount are
+// nil so callers can serialize missing evidence as JSON null. A present ledger
+// with no matching verdict returns pointers to the measured zero.
+//
 // firstAcceptedAt is the earliest accepted review time. A rework verdict is a
 // return, NOT a delivery and never a delivery timestamp.
-func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bool, qualityReworks int, acceptanceCount int, state string, firstAcceptedAt time.Time) {
+func (b taskFactsBundle) reviewFacts(todoID string) (firstExists bool, firstPassed *bool, qualityReworks, acceptanceCount *int, state string, firstAcceptedAt time.Time) {
 	s, ok := b.supervision[todoID]
 	if !ok {
-		return false, false, 0, 0, "", time.Time{}
+		return false, nil, nil, nil, "", time.Time{}
 	}
 	state = s.State
 	var reviews []taskReviewLite
 	if len(s.Reviews) > 0 {
 		_ = json.Unmarshal(s.Reviews, &reviews)
 	}
+	qr, ac := 0, 0
+	var firstPass *bool
 	for _, rv := range reviews {
 		switch rv.Verdict {
 		case "accepted":
-			acceptanceCount++
+			ac++
 			if !firstExists {
-				firstExists, firstPassed = true, true
+				firstExists = true
+				v := true
+				firstPass = &v
 			}
 			if !rv.At.IsZero() && (firstAcceptedAt.IsZero() || rv.At.Before(firstAcceptedAt)) {
 				firstAcceptedAt = rv.At
@@ -109,15 +120,16 @@ func (b taskFactsBundle) reviewFacts(todoID string) (firstExists, firstPassed bo
 			// Only in-scope quality defects count as quality rework; new
 			// requirements and low-ROI stalls are different buckets.
 			if isQualityRework(rv) {
-				qualityReworks++
+				qr++
 			}
 			if !firstExists {
 				firstExists = true
-				firstPassed = false
+				v := false
+				firstPass = &v
 			}
 		}
 	}
-	return
+	return firstExists, firstPass, &qr, &ac, state, firstAcceptedAt
 }
 
 // deliveryTime returns the durable first-delivery timestamp, or zero when the
@@ -187,27 +199,38 @@ type handoffFacts struct {
 }
 
 // handoffFactsFor matches each quality hand-off to its own first
-// re-verification using task + round anchor and the append-only review ledger
-// order with explicit time bounds.
+// re-verification using task + round anchoring and the append-only review
+// ledger order, bounded to the request evidence window [from,to).
 //
-// An escalation event anchors the triggering rework round in detail.round
-// (the writer emits it after the continuation succeeds). Accepted ledger
-// reviews do not carry a Round (only rework verdicts set it), so round is used
-// as the anchor identity while the unique pairing is resolved by ordered
-// reviews between this hand-off and the next one. A review after the next
-// hand-off belongs to that later hand-off; a hand-off with no review in its
-// interval was taken over or never re-verified and is unknown, never guessed
-// from the nearest later acceptance.
-func (b taskFactsBundle) handoffFactsFor(todoID string) handoffFacts {
+// Trigger anchor: rework_escalated is emitted only after a successful
+// continuation inside the review handling, so the triggering rework verdict is
+// the last rework review at or before the event within the same review cycle
+// (after the last accepted review / reopen). detail.round is the ladder failure
+// count (which can be smaller than the ledger's per-rework Round because
+// excluded kinds do not advance the ladder); it is used as a falsifiable
+// bound: a positive ladder round cannot exceed the triggering ledger round. A
+// missing/impossible round makes the trigger unverifiable -> ambiguous.
+//
+// First re-verification: the earliest ordered accepted/rework review strictly
+// after the trigger and before the next escalation/reopen AND inside [from,to).
+// Evidence outside the window is never borrowed. Opposite verdicts sharing the
+// earliest timestamp are not uniquely ordered -> ambiguous. A review claimed by
+// several hand-offs is ambiguous too. Nothing is guessed from nearest time.
+func (b taskFactsBundle) handoffFactsFor(todoID string, from, to time.Time) handoffFacts {
+	inWindow := func(t time.Time) bool {
+		return !t.Before(from) && t.Before(to)
+	}
 	var hfs []db.WorkEvent
 	for _, e := range b.events {
-		if e.Kind == "rework_escalated" && eventTodo(e) == todoID && !e.At.IsZero() {
+		if e.Kind == "rework_escalated" && eventTodo(e) == todoID && !e.At.IsZero() && inWindow(e.At) {
 			hfs = append(hfs, e)
 		}
 	}
 	if len(hfs) == 0 {
 		return handoffFacts{}
 	}
+	// The store returns rows ordered by (at,id); SliceStable preserves that
+	// tie order for same-instant duplicate events (which stay ambiguous).
 	sort.SliceStable(hfs, func(i, j int) bool { return hfs[i].At.Before(hfs[j].At) })
 
 	s, ok := b.supervision[todoID]
@@ -218,53 +241,109 @@ func (b taskFactsBundle) handoffFactsFor(todoID string) handoffFacts {
 	type timedReview struct {
 		at      time.Time
 		verdict string
+		round   int
 	}
-	rs := make([]timedReview, 0, len(reviews))
+	allRs := make([]timedReview, 0, len(reviews))
 	for _, rv := range reviews {
 		if rv.At.IsZero() {
 			continue
 		}
 		switch rv.Verdict {
 		case "accepted", "rework":
-			rs = append(rs, timedReview{rv.At, rv.Verdict})
+			allRs = append(allRs, timedReview{rv.At, rv.Verdict, rv.Round})
 		}
 	}
-	sort.SliceStable(rs, func(i, j int) bool { return rs[i].at.Before(rs[j].at) })
+	sort.SliceStable(allRs, func(i, j int) bool { return allRs[i].at.Before(allRs[j].at) })
+	// Matching (first re-verification) uses only in-window evidence; the
+	// trigger anchor may reference the immediately preceding in-cycle rework
+	// even if it sits just before the window.
+	rs := make([]timedReview, 0, len(allRs))
+	for _, r := range allRs {
+		if inWindow(r.at) {
+			rs = append(rs, r)
+		}
+	}
 
-	// Lifecycle reopen starts a fresh review round (the ledger resets its
-	// round counter), so it is another explicit right boundary for an open
-	// hand-off interval: a review after the reopen belongs to the new cycle.
 	var reopens []time.Time
 	for _, e := range b.events {
-		if e.Kind == "todo_reopened" && eventTodo(e) == todoID && !e.At.IsZero() {
+		if e.Kind == "todo_reopened" && eventTodo(e) == todoID && !e.At.IsZero() && inWindow(e.At) {
 			reopens = append(reopens, e.At)
 		}
 	}
 	sort.SliceStable(reopens, func(i, j int) bool { return reopens[i].Before(reopens[j]) })
-	nextBoundary := func(from time.Time) time.Time {
+	// cycleStart is the last accepted/reopen time at or before t (a review
+	// cycle resets after acceptance; reopen clears done_at and round counters).
+	cycleStart := func(t time.Time) time.Time {
+		var start time.Time
+		for _, r := range rs {
+			if r.at.After(t) {
+				break
+			}
+			if r.verdict == "accepted" {
+				start = r.at
+			}
+		}
+		for _, rt := range reopens {
+			if !rt.After(t) && (start.IsZero() || rt.After(start)) {
+				start = rt
+			}
+		}
+		return start
+	}
+	nextBoundary := func(fromTime time.Time) time.Time {
 		var right time.Time
 		for _, h := range hfs {
-			if h.At.After(from) && (right.IsZero() || h.At.Before(right)) {
+			if h.At.After(fromTime) && (right.IsZero() || h.At.Before(right)) {
 				right = h.At
 			}
 		}
 		for _, rt := range reopens {
-			if rt.After(from) && (right.IsZero() || rt.Before(right)) {
+			if rt.After(fromTime) && (right.IsZero() || rt.Before(right)) {
 				right = rt
 			}
+		}
+		if to.IsZero() == false && (right.IsZero() || to.Before(right)) {
+			right = to // evidence window end is a hard bound
 		}
 		return right
 	}
 
 	out := handoffFacts{Total: len(hfs)}
 	type match struct {
-		reviewIdx int // -1 when no review in the interval
+		reviewIdx int // -1 when unresolved/ambiguous
+		ambiguous bool
 	}
 	matches := make([]match, len(hfs))
-	claimed := map[int]int{} // review index -> number of hand-offs claiming it
+	claimed := map[int]int{}
 	for i, h := range hfs {
+		// Trigger review: last rework at/before the event within its cycle,
+		// searched across the whole ledger (the trigger may precede the window).
+		var trigger *timedReview
+		cs := cycleStart(h.At)
+		for j := range allRs {
+			r := &allRs[j]
+			if r.at.After(h.At) {
+				break
+			}
+			if r.verdict != "rework" {
+				continue
+			}
+			if !cs.IsZero() && r.at.Before(cs) {
+				continue
+			}
+			trigger = r
+		}
+		ladderRound := detailInt(h.Detail, "round")
+		if trigger == nil || ladderRound <= 0 || ladderRound > trigger.round {
+			// No verifiable triggering rework, or an impossible round (ladder
+			// count cannot exceed the ledger's per-rework round number).
+			matches[i] = match{reviewIdx: -1, ambiguous: true}
+			continue
+		}
+
 		right := nextBoundary(h.At)
-		idx := -1
+		firstIdx := -1
+		earliest := time.Time{}
 		for j := range rs {
 			r := &rs[j]
 			if !r.at.After(h.At) {
@@ -273,29 +352,47 @@ func (b taskFactsBundle) handoffFactsFor(todoID string) handoffFacts {
 			if !right.IsZero() && !r.at.Before(right) {
 				break
 			}
-			idx = j
-			break // ledger order: earliest review in the interval
+			if firstIdx == -1 || r.at.Before(earliest) {
+				firstIdx, earliest = j, r.at
+			}
 		}
-		matches[i] = match{reviewIdx: idx}
-		if idx >= 0 {
-			claimed[idx]++
+		if firstIdx < 0 {
+			matches[i] = match{reviewIdx: -1}
+			continue
 		}
+		// Opposite verdicts at the same earliest timestamp are unordered.
+		sameTime := 0
+		verdicts := map[string]bool{}
+		for j := range rs {
+			r := &rs[j]
+			if r.at.After(h.At) && r.at.Equal(earliest) && (!right.IsZero() && r.at.Before(right)) {
+				sameTime++
+				verdicts[r.verdict] = true
+			}
+		}
+		if sameTime > 1 && len(verdicts) > 1 {
+			matches[i] = match{reviewIdx: -1, ambiguous: true}
+			continue
+		}
+		matches[i] = match{reviewIdx: firstIdx}
+		claimed[firstIdx]++
 	}
 	for i := range hfs {
-		idx := matches[i].reviewIdx
-		if idx < 0 {
+		m := matches[i]
+		if m.ambiguous {
+			out.Ambiguous++
+			continue
+		}
+		if m.reviewIdx < 0 {
 			out.Unresolved++
 			continue
 		}
-		// A review claimed by more than one hand-off is an ambiguous pairing
-		// (e.g. same-timestamp escalations): stay unknown and out of the
-		// denominator rather than assigning it by nearest time.
-		if claimed[idx] > 1 {
+		if claimed[m.reviewIdx] > 1 {
 			out.Ambiguous++
 			continue
 		}
 		out.Concluded++
-		if rs[idx].verdict == "accepted" {
+		if rs[m.reviewIdx].verdict == "accepted" {
 			out.FirstPassed++
 		}
 	}
@@ -308,6 +405,20 @@ func eventTodo(e db.WorkEvent) string {
 		return v
 	}
 	return ""
+}
+
+// detailInt reads an integer detail field. Real Postgres JSON decodes numbers
+// to float64; in-memory fakes and tests may store int.
+func detailInt(d map[string]any, key string) int {
+	switch v := d[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	}
+	return 0
 }
 
 // reopenCount counts lifecycle reopen events for the task. Reopen is NOT a
@@ -335,7 +446,7 @@ func (b taskFactsBundle) reopenCount(todoID string) int {
 func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to time.Time, firstDispatch time.Time, hasDispatch bool) usageattrib.TaskFacts {
 	t := b.todos[todoID]
 	firstExists, firstPassed, qr, acceptanceCount, _, firstAcceptedAt := b.reviewFacts(todoID)
-	hf := b.handoffFactsFor(todoID)
+	hf := b.handoffFactsFor(todoID, from, to)
 	reopens := b.reopenCount(todoID)
 	deliveredAt := deliveryTime(t, firstAcceptedAt)
 
@@ -347,9 +458,9 @@ func buildTaskFacts(todoID string, agg taskUsageAgg, b taskFactsBundle, from, to
 		FirstAcceptanceExists: firstExists, FirstPassed: firstPassed,
 		AcceptanceCount: acceptanceCount,
 		QualityReworks:  qr,
-		// Lifecycle reopen is not a proven same-route retry; do not fabricate
-		// a retry count from it. Retries remain 0 until a dedicated source.
-		Retries:            0,
+		// No durable same-route retry source: leave nil so the wire emits null
+		// (unknown), never a fabricated 0. reopens are lifecycle events.
+		Retries:            nil,
 		UpgradeHandoffs:    hf.Total,
 		UpgradeConcluded:   hf.Concluded,
 		UpgradeFirstPassed: hf.FirstPassed,

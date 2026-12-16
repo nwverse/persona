@@ -74,7 +74,7 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 			TodoID: "t2", State: "accepted",
 			// Rework verdict 03:00 triggers the hand-off; accepted 03:20 is the
 			// first review inside the hand-off interval (escalation 03:05).
-			Reviews: json.RawMessage(`[{"at":"2026-12-16T03:00:00Z","verdict":"rework","quality_defect":true},{"at":"2026-12-16T03:20:00Z","verdict":"accepted"}]`),
+			Reviews: json.RawMessage(`[{"at":"2026-12-16T03:00:00Z","verdict":"rework","quality_defect":true,"round":2},{"at":"2026-12-16T03:20:00Z","verdict":"accepted"}]`),
 		}},
 		events: []db.WorkEvent{
 			{At: base.Add(20 * time.Minute), Kind: "todo_reopened", Detail: map[string]any{"todo": "t2", "done_by": "review"}},
@@ -180,14 +180,14 @@ func TestTaskOutcomesAcceptanceMatrix(t *testing.T) {
 		t.Fatalf("cross-model reported names=%v", names)
 	}
 	o := t2.Outcome
-	if o.QualityReworks != 1 || o.FirstPass || o.AcceptanceCount != 1 {
+	if o.QualityReworks == nil || *o.QualityReworks != 1 || o.FirstPass == nil || *o.FirstPass || o.AcceptanceCount == nil || *o.AcceptanceCount != 1 {
 		t.Fatalf("t2 acceptance/rework wrong: %+v", o)
 	}
 	// Lifecycle reopen is not a proven same-route retry; the real
 	// handoff_taken carries no todo and is not a quality hand-off. Exactly one
 	// rework_escalated hand-off is matched to its first accepted re-review.
-	if o.Retries != 0 {
-		t.Fatalf("reopen must not count as same-route retry: %+v", o)
+	if o.Retries != nil {
+		t.Fatalf("unproven retry must be null, got %+v", o.Retries)
 	}
 	if o.Upgrades != 1 || o.Handoffs != 1 {
 		t.Fatalf("quality hand-off counters wrong: upgrades=%d handoffs=%d", o.Upgrades, o.Handoffs)

@@ -532,7 +532,9 @@ and report the reconciliation. They are owner-only and are off by default behind
   first rework verdict fails that hand-off even if a later review accepts, and a hand-off without a unique
   first re-verification is unresolved/ambiguous and stays out of the resolution denominator. `handoff_taken`
   is message-delivery latency with no todo correlation and is not a quality hand-off; `todo_reopened` is a
-  lifecycle reopen, not a proven same-route retry, so retry stays zero until a dedicated source exists.
+  lifecycle reopen, not a proven same-route retry, so `retries` serializes as null (unknown) until a dedicated
+  retry source exists. Review-derived `first_pass`/`quality_reworks`/`acceptance_count` are likewise null when
+  the supervision ledger row is absent and concrete zero/false when a ledger exists without that verdict.
   Dispatch duration starts from the batched window-independent earliest active `model_routing` row
   (`FirstActiveDispatches`); without it dispatch/duration are null rather than using `created_at`.
   Review/rework counts come from the supervision ledger and the other counters from `session_work_events`;

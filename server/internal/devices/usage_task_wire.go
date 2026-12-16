@@ -86,11 +86,13 @@ func (d *Devices) taskWireFromFacts(f usageattrib.TaskFacts, agg *taskUsageAgg, 
 	return tw
 }
 
-func acceptanceState(exists, passed bool) string {
-	if !exists {
+func acceptanceState(exists bool, passed *bool) string {
+	if !exists || passed == nil {
+		// No verdict in the durable ledger: state is unknown/open, distinct
+		// from a measured first rework.
 		return "open"
 	}
-	if passed {
+	if *passed {
 		return "accepted"
 	}
 	return "rework"

@@ -97,11 +97,13 @@ type UsageTaskModel struct {
 // are per independent quality hand-off (rework_escalated success events),
 // never message-delivery handoff_taken events.
 type UsageTaskOutcome struct {
-	FirstPass      bool `json:"first_pass"`
-	QualityReworks int  `json:"quality_reworks"`
-	// Retries counts proven same-route retries; lifecycle reopens are not
-	// retries, so this stays 0 until a dedicated retry source exists.
-	Retries int `json:"retries"`
+	// Review-derived fields are pointers so missing ledger evidence serializes
+	// as JSON null; a present ledger with zero verdicts serializes as 0.
+	FirstPass      *bool `json:"first_pass"`
+	QualityReworks *int  `json:"quality_reworks"`
+	// Retries is null until a durable same-route retry source exists;
+	// lifecycle reopens are not retries.
+	Retries *int `json:"retries"`
 	// Upgrades/Handoffs both count executed quality-model hand-offs; the
 	// escalation ladder is the only persisted quality hand-off source.
 	Upgrades int `json:"upgrades"`
@@ -114,7 +116,7 @@ type UsageTaskOutcome struct {
 	UpgradeFirstPassed int    `json:"upgrade_first_passed"`
 	UpgradeUnresolved  int    `json:"upgrade_unresolved"`
 	AcceptanceState    string `json:"acceptance_state"`
-	AcceptanceCount    int    `json:"acceptance_count"`
+	AcceptanceCount    *int   `json:"acceptance_count"`
 }
 
 // UsageTaskMissingFields counts missing evidence fields for one task.

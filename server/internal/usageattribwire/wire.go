@@ -276,21 +276,27 @@ type TaskFacts struct {
 	// the request window. Tasks with window consumption but no in-window
 	// delivery are grouped as open; the window's rate denominator is the
 	// in-window-delivered set.
-	WindowDelivered       bool
-	AcceptedAt            int64
-	DurationSeconds       int64
-	ActiveSeconds         int64
-	Attempts              int
-	Requests              int
-	Tokens                Tokens
-	FamilyTokens          Tokens
+	WindowDelivered bool
+	AcceptedAt      int64
+	DurationSeconds int64
+	ActiveSeconds   int64
+	Attempts        int
+	Requests        int
+	Tokens          Tokens
+	FamilyTokens    Tokens
+	// FirstAcceptanceExists reports whether a first acceptance/rework verdict
+	// exists in the durable ledger.
 	FirstAcceptanceExists bool
-	FirstPassed           bool
-	AcceptanceCount       int
-	QualityReworks        int
-	// Retries counts proven same-route retries only. Lifecycle reopens are not
-	// same-route retries and must not populate it without a dedicated source.
-	Retries int
+	// FirstPassed is nil when no first verdict exists (missing evidence); a
+	// non-nil false is a real first rework conclusion.
+	FirstPassed *bool
+	// AcceptanceCount/QualityReworks are nil when the supervision ledger row
+	// is absent (unknown); a present ledger yields a pointer, possibly to 0.
+	AcceptanceCount *int
+	QualityReworks  *int
+	// Retries is nil unless a durable same-route retry source exists. Lifecycle
+	// reopens are not same-route retries, so today it stays unknown/null.
+	Retries *int
 	// UpgradeHandoffs is the number of actually executed quality-model
 	// hand-offs (rework_escalated success events), one per independent hand-off.
 	UpgradeHandoffs int

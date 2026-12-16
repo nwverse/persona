@@ -70,8 +70,11 @@ func (d *DB) FirstActiveDispatches(ctx context.Context, todoIDs []string) (map[s
 	if len(todoIDs) == 0 {
 		return out, nil
 	}
+	// The explicit todo_id <> '' predicate matches the partial index
+	// model_routing_todo (WHERE todo_id <> ''); the ANY list only contains
+	// attributed non-empty ids, so the aggregate is one index-backed query.
 	rows, err := d.pool.Query(ctx, `SELECT todo_id, min(at) FROM model_routing
-		WHERE active AND todo_id = ANY($1) GROUP BY todo_id`, todoIDs)
+		WHERE active AND todo_id <> '' AND todo_id = ANY($1) GROUP BY todo_id`, todoIDs)
 	if err != nil {
 		return nil, err
 	}

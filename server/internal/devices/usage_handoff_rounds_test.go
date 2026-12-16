@@ -23,17 +23,24 @@ func TestTaskOutcomesHandoffRoundMatching(t *testing.T) {
 	to := base.Add(6 * time.Hour)
 	link := base.Add(-30 * time.Minute)
 
-	// Two independent hand-offs on one task:
-	//  h1 @10:10 -> first re-review rework @10:20 (first verification fails),
-	//              accepted @10:40 belongs to h1 interval and counts as a later
-	//              pass but the FIRST review determines first_pass=false;
-	//  h2 @12:00 -> accepted @12:20 (first verification passes).
-	// A third escalation @14:00 has no review before window end -> unresolved.
+	// Real write order per hand-off: triggering rework verdict is persisted
+	// first; the ladder continuation succeeds and only then the
+	// rework_escalated event is emitted.
+	//  h1 trigger rework round1 @10:05 -> escalation @10:10 round1; the
+	//     hand-off's first re-verification is rework @10:20 (fails), a later
+	//     accepted @10:40 does not flip the first-pass result;
+	//  h2 trigger rework round3 @11:55 -> escalation @12:00 round3 (the
+	//     intervening excluded/non-ladder round2 is absent here); first
+	//     re-verification accepted @12:20 (passes);
+	//  h3 trigger rework round4 @13:55 -> escalation @14:00 round4 with no
+	//     review before the 16:00 window end -> unresolved.
 	reviews := `[
 		{"at":"2026-12-16T10:05:00Z","verdict":"rework","quality_defect":true,"round":1},
 		{"at":"2026-12-16T10:20:00Z","verdict":"rework","quality_defect":true,"round":2},
 		{"at":"2026-12-16T10:40:00Z","verdict":"accepted"},
-		{"at":"2026-12-16T12:20:00Z","verdict":"accepted"}
+		{"at":"2026-12-16T11:55:00Z","verdict":"rework","quality_defect":true,"round":3},
+		{"at":"2026-12-16T12:20:00Z","verdict":"accepted"},
+		{"at":"2026-12-16T13:55:00Z","verdict":"rework","quality_defect":true,"round":4}
 	]`
 	st := &fakeTaskStore{
 		enabled: true,
@@ -45,7 +52,7 @@ func TestTaskOutcomesHandoffRoundMatching(t *testing.T) {
 		todos:  []db.TodoRow{{ID: "h1", CreatedAt: link, DoneAt: ptrTime(base.Add(3 * time.Hour)), DoneBy: db.DoneByReview}},
 		sup:    []db.TodoSupervisionRow{{TodoID: "h1", State: "accepted", Reviews: json.RawMessage(reviews)}},
 		events: []db.WorkEvent{
-			{At: base.Add(10 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "h1", "round": 2, "action": "next"}},
+			{At: base.Add(10 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "h1", "round": 1, "action": "next"}},
 			{At: base.Add(120 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "h1", "round": 3, "action": "next"}},
 			{At: base.Add(240 * time.Minute), Kind: "rework_escalated", Detail: map[string]any{"todo": "h1", "round": 4, "action": "next"}},
 			// Real message-delivery event shape: no todo correlation.
@@ -135,6 +142,95 @@ func TestTaskOutcomesHandoffAmbiguousPairingUnknown(t *testing.T) {
 		if o.UpgradeUnresolved != 2 {
 			t.Fatalf("both should count as unresolved/ambiguous: %+v", o)
 		}
+	}
+}
+
+// TestTaskOutcomesHandoffRoundAnchorAndBounds pins round-anchored pairing and
+// the evidence-range rule (review supervisor round 5):
+//   - an escalation must match the triggering rework review's persisted round;
+//   - opposite verdicts at the same timestamp are ambiguous, not time-ordered;
+//   - a re-verification outside the query window must not be borrowed.
+func TestTaskOutcomesHandoffRoundAnchorAndBounds(t *testing.T) {
+	// Window 10:00-11:00.
+	from := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	link := time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)
+	minute := time.Date(2026, 12, 16, 10, 5, 0, 0, time.UTC)
+
+	mkStore := func(reviews string, events []db.WorkEvent) *fakeTaskStore {
+		return &fakeTaskStore{
+			enabled: true,
+			buckets: []db.UsageBucketRow{{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/r",
+				Input: 10, Output: 5, Requests: 1}},
+			shards: []db.UsageSessionShardRow{{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/r", SessionID: "s1",
+				Input: 10, Output: 5, Requests: 1}},
+			agents:          []db.TodoAgentRow{{TodoID: "r1", MachineID: "m1", SessionID: "s1", LinkedAt: link}},
+			todos:           []db.TodoRow{{ID: "r1", CreatedAt: link}},
+			sup:             []db.TodoSupervisionRow{{TodoID: "r1", State: "rework", Reviews: json.RawMessage(reviews)}},
+			events:          events,
+			firstDispatches: map[string]time.Time{"r1": link},
+		}
+	}
+	run := func(st *fakeTaskStore) devicewire.UsageTaskOutcome {
+		d := newTaskTestDevices(st)
+		ans, err := d.buildTaskOutcomes(context.Background(), usageTaskQuery{Days: 7}, from, to, time.UTC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tw := range append(ans.Tasks, ans.OpenTasks...) {
+			if string(tw.TodoID) == "r1" {
+				return tw.Outcome
+			}
+		}
+		t.Fatal("r1 missing")
+		return devicewire.UsageTaskOutcome{}
+	}
+
+	// A) Wrong/missing round trigger: escalation claims round 9 but the ledger
+	//    only has round 1 rework. The trigger cannot be verified -> unknown.
+	st := mkStore(
+		`[{"at":"2026-12-16T10:01:00Z","verdict":"rework","quality_defect":true,"round":1}]`,
+		[]db.WorkEvent{{At: time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), Kind: "rework_escalated",
+			Detail: map[string]any{"todo": "r1", "round": 9, "action": "next"}}})
+	o := run(st)
+	if o.Upgrades != 1 || o.UpgradeConcluded != 0 {
+		t.Fatalf("wrong-round trigger must be unknown: %+v", o)
+	}
+
+	// B) Matching round anchor, but accepted + rework share one timestamp:
+	//    the first re-verification is not uniquely ordered -> ambiguous.
+	st = mkStore(
+		`[{"at":"2026-12-16T10:01:00Z","verdict":"rework","quality_defect":true,"round":2},
+		  {"at":"2026-12-16T10:20:00Z","verdict":"rework","quality_defect":true,"round":3},
+		  {"at":"2026-12-16T10:20:00Z","verdict":"accepted"}]`,
+		[]db.WorkEvent{{At: time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), Kind: "rework_escalated",
+			Detail: map[string]any{"todo": "r1", "round": 2, "action": "next"}}})
+	o = run(st)
+	if o.UpgradeConcluded != 0 || o.UpgradeUnresolved != 1 {
+		t.Fatalf("same-timestamp opposite verdicts must be ambiguous/unresolved: %+v", o)
+	}
+
+	// C) Correct round anchor and a pass, but the only accepted review is
+	//    after the window end (11:05). The window must not borrow it.
+	st = mkStore(
+		`[{"at":"2026-12-16T10:01:00Z","verdict":"rework","quality_defect":true,"round":2},
+		  {"at":"2026-12-16T11:05:00Z","verdict":"accepted"}]`,
+		[]db.WorkEvent{{At: time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), Kind: "rework_escalated",
+			Detail: map[string]any{"todo": "r1", "round": 2, "action": "next"}}})
+	o = run(st)
+	if o.UpgradeConcluded != 0 || o.UpgradeUnresolved != 1 {
+		t.Fatalf("out-of-window re-verification must not be borrowed: %+v", o)
+	}
+
+	// D) Correct anchor + in-window first re-verification accepted -> pass.
+	st = mkStore(
+		`[{"at":"2026-12-16T10:01:00Z","verdict":"rework","quality_defect":true,"round":2},
+		  {"at":"2026-12-16T10:20:00Z","verdict":"accepted"}]`,
+		[]db.WorkEvent{{At: time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC), Kind: "rework_escalated",
+			Detail: map[string]any{"todo": "r1", "round": 2, "action": "next"}}})
+	o = run(st)
+	if o.UpgradeConcluded != 1 || o.UpgradeFirstPassed != 1 {
+		t.Fatalf("round-anchored in-window pass expected: %+v", o)
 	}
 }
 

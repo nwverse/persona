@@ -55,13 +55,13 @@ func SummarizeRates(tasks []TaskFacts) OutcomeRates {
 		if t.DurationSeconds > 0 {
 			durations = append(durations, t.DurationSeconds)
 		}
-		if t.FirstAcceptanceExists {
+		if t.FirstAcceptanceExists && t.FirstPassed != nil {
 			firstConcluded++
 			firstAcceptedTotal++
-			if t.FirstPassed {
+			if *t.FirstPassed {
 				firstPass++
 			}
-			if t.QualityReworks > 0 {
+			if t.QualityReworks != nil && *t.QualityReworks > 0 {
 				reworked++
 			}
 		}
