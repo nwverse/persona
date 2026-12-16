@@ -1447,6 +1447,10 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 			now := time.Now().UTC()
 			putItems(s, &InboxItem{ID: "github:pr21", Source: "github", Kind: KindMention, Title: "Review", Sender: "maintainer", Last: "c1",
 				UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app#21", URL: pr + "#issuecomment-1"}})
+			s.linkInboxTaskURLs(ctx)
+			s.inbox.mu.Lock()
+			linkedTo := cmp.Or(s.inbox.items["github:pr21"].Agent, &InboxAgent{}).TodoID
+			s.inbox.mu.Unlock()
 			forwardInboxNow(s)
 			s.setTaskStage(ctx, ids["delivery"], "review", pr)
 			linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr)
@@ -1462,6 +1466,9 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 			}
 			if !conflict {
 				t.Errorf("the task delivering the PR now did not get its conflict: %v", receipts)
+			}
+			if linkedTo == ids["former"] {
+				t.Errorf("the comment was linked to the task that removed its PR")
 			}
 		})
 	}
