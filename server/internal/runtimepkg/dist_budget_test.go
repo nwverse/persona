@@ -639,7 +639,23 @@ func TestDistBudget(t *testing.T) {
 	// emitting them at the tail of their turn (`integrations/antigravity/src/prompt-notice.ts`,
 	// `integrations/antigravity/lib/{prompt-notice,map,runtime}.js`) and mapping PLANNER_RESPONSE errors in map.js add
 	// 2,090 B packed (501,628 B -> 503,718 B, exact measured size with Go 1.27.4).
-	const budget = 503_718
+	// Extracting ExitPlanMode plan text from edit_file Replacement/Edits, multi_replace_file_content
+	// ReplacementChunks, and ArtifactMetadata.Summary in `integrations/antigravity/lib/map.js` (#33608) adds 180 B
+	// packed (503,718 B -> 503,898 B, exact measured size with Go 1.27.4).
+	// Reconciling stale OpenCode 2.x running background shell jobs via DB settlement proof, framed opencode-pty pipe
+	// probing, cross-platform PID liveness, and ACP/server process lifecycle boundaries
+	// (`integrations/opencode/{index.js,lib/{acp,companion,db,map,opencode}.js}`, #33603) adds 3,820 B packed
+	// (503,718 B -> 507,538 B, exact measured size).
+	// Re-checking head() after expiring an incompatible queue head in `integrations/antigravity/src/prompt-session.ts`
+	// (`lib/prompt-session.js`, #33670) adds 2 B packed (507,718 B -> 507,720 B, exact measured size with Go 1.27.4).
+	// Bounding foreground latency: waiting a bounded native-error window in Antigravity prepareTranscript and
+	// preempting lower-priority huge transcript reads for foreground reads (`integrations/antigravity/lib/{runtime,map}.js`)
+	// add 401 B packed (507,720 B -> 508,121 B, exact measured size with Go 1.27.4).
+	// Normalizing CORTEX_STEP_STATUS_* failure/cancelled statuses in `integrations/antigravity/src/{live-tps,prompt-session,queued-inputs}.ts`
+	// (`lib/{live-tps,prompt-session,queued-inputs}.js`, #33696) adds 58 B packed (508,121 B -> 508,179 B, exact measured size with Go 1.27.4).
+	// Scanning column-0 multi-line JSON objects in `integrations/antigravity/src/usage.ts` (`lib/usage.js`, #33722)
+	// adds 235 B packed (508,179 B -> 508,414 B, exact measured size with Go 1.27.4).
+	const budget = 508_414
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
