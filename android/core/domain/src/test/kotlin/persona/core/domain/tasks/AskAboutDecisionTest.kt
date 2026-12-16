@@ -38,13 +38,20 @@ class AskAboutDecisionTest {
     }
 
     @Test fun discussionQuoteListsQuestionOptionsRecommendationAndContext() {
-        val text = ask().discussionQuoteText(recommendedLabel = "Recommended: %s", discussionContext = "keep it open")
+        val text = ask().discussionQuoteText(recommendedLine = "Recommended: Wait", discussionContext = "keep it open")
         val lines = text.split("\n")
         assertEquals("Merge now or wait?", lines.first())
         assert(lines.contains("- Merge now: ships today"))
         assert(lines.contains("- Wait: safer"))
         assert(lines.contains("Recommended: Wait"))
         assertEquals("keep it open", lines.last())
+    }
+
+    @Test fun fullQuoteStartsWithTheTaskProtocolLine() {
+        val quote = buildDecisionDiscussionQuote("t1", "Release", ask(), "Recommended: Wait", "keep open")
+        val first = quote.lineSequence().first()
+        assertEquals("任务「Release」（todo id: t1）", first)
+        assert(quote.contains("Merge now or wait?"))
     }
 
     @Test fun taskQuoteFirstLineMatchesTheSharedProtocolAndFlattensNewlines() {

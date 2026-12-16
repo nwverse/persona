@@ -15,11 +15,11 @@ fun TodoAsk.directionAskTarget(): String? =
 /**
  * The decision context quoted into a discussion composer, matching the web `decisionDiscussionText`: the question,
  * each option with its consequence, the recommendation and the standing instruction to keep the decision open.
- * `discussionContext` and `recommendedLabel` are supplied by the caller so the text stays localized and the domain
- * layer needs no Android resources.
+ * `recommendedLine` is the already-localized "Recommended: <option>" line and `discussionContext` the localized
+ * standing instruction, so the domain layer needs no Android resources.
  */
 fun TodoAsk.discussionQuoteText(
-    recommendedLabel: String,
+    recommendedLine: String,
     discussionContext: String,
 ): String {
     val options = decisionOptions
@@ -28,13 +28,23 @@ fun TodoAsk.discussionQuoteText(
         val leads = option.leadsTo?.takeIf { it.isNotBlank() }
         lines += if (leads != null) "- ${option.label}: $leads" else "- ${option.label}"
     }
-    val recommended = recommend?.takeIf { it.isNotBlank() } ?: options.firstOrNull()?.label.orEmpty()
-    lines += ""
-    lines += recommendedLabel.format(recommended)
+    if (recommendedLine.isNotBlank()) {
+        lines += ""
+        lines += recommendedLine
+    }
     lines += ""
     lines += discussionContext
     return lines.joinToString("\n")
 }
+
+/** The full quote text for a discussion composer: the shared task first line then the decision body. */
+fun buildDecisionDiscussionQuote(
+    todoId: String,
+    todoTitle: String,
+    ask: TodoAsk,
+    recommendedLine: String,
+    discussionContext: String,
+): String = taskQuoteFirstLine(todoTitle, todoId) + "\n" + ask.discussionQuoteText(recommendedLine, discussionContext)
 
 /** The task-reference first line the apps recognize (web `taskQuoteLine`, i18n-ignore: message data). */
 fun taskQuoteFirstLine(title: String, todoId: String): String =
