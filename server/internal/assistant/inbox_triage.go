@@ -619,6 +619,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	b := &s.inbox
+	owner := s.hello(ctx).Owner
 	b.mu.Lock()
 	it := b.items[id]
 	if it == nil {
@@ -730,6 +731,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		b.mu.Unlock()
 		return "", errSuggestionStale
 	}
+	shadowSnap := s.snapshotInboxShadowLocked(it, owner, nil, g.Version, text, authorization.instruction)
 	b.settle(w)
 	b.mu.Unlock()
 	failed := s.saveWrites(ctx, []*inboxWrite{w}, "its on-demand reply suggestion")
@@ -798,6 +800,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	}
 	if publishedVersion != nil {
 		*publishedVersion = g.Version
+	}
+	if shadowSnap.Valid() {
+		s.shadowComposeInboxReply(ctx, shadowSnap)
 	}
 	return text, nil
 }
