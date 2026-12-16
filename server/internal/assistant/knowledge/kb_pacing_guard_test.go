@@ -106,6 +106,74 @@ func TestKBPacingReloadAndRefreshGuard(t *testing.T) {
 		}
 	})
 
+	// An extension's merge_into and unmerge, through its token on the HTTP API or through kb.extension_update, are
+	// made, and only mark the projects: their rewrite waits for the cooldown. The owner's own merge is rewritten at once.
+	t.Run("ExtensionMergeAndUnmerge", func(t *testing.T) {
+		ctx := context.Background()
+		f := newFakeHub()
+		c := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+		e, err := c.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		for _, slug := range []string{"alpha", "ext-tmp", "ext-rpc-tmp", "owner-tmp"} {
+			if err := e.Store.PutProject(&kb.Project{Slug: slug, Name: slug, Kind: "long", Status: "active", Created: now.Add(-time.Hour), Updated: now, RewrittenAt: now}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put := func(id, body, role string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/kb/projects/"+id, bytes.NewBufferString(body))
+			if role != "" {
+				req.Header.Set(assistantwire.RoleHeader, role)
+				req.Header.Set(assistantwire.ExtensionHeader, "third-party-ext")
+			}
+			rec := httptest.NewRecorder()
+			f.ServeHTTP(rec, req)
+			return rec
+		}
+		marks := func(slug string) (bool, bool) {
+			p, _ := e.Store.Project(slug)
+			return p.Dirty, p.RefreshAsked
+		}
+
+		if rec := put("ext-tmp", `{"merge_into":"alpha"}`, roleExtension); rec.Code != http.StatusOK {
+			t.Fatalf("an extension's PUT merge_into = %d %s", rec.Code, rec.Body.String())
+		}
+		if dirty, asked := marks("alpha"); !dirty || asked {
+			t.Fatalf("after an extension's merge_into: alpha dirty=%v refresh_asked=%v, want true and false", dirty, asked)
+		}
+		if rec := put("ext-tmp", `{"unmerge":true}`, roleExtension); rec.Code != http.StatusOK {
+			t.Fatalf("an extension's PUT unmerge = %d %s", rec.Code, rec.Body.String())
+		}
+		for _, slug := range []string{"alpha", "ext-tmp"} {
+			if dirty, asked := marks(slug); !dirty || asked {
+				t.Fatalf("after an extension's unmerge: %s dirty=%v refresh_asked=%v, want true and false", slug, dirty, asked)
+			}
+		}
+
+		envRaw, _ := json.Marshal(assistantwire.KBExtensionUpdate{
+			Extension: "ext-bg",
+			Params:    json.RawMessage(`{"kind":"projects","id":"ext-rpc-tmp","merge_into":"alpha"}`),
+		})
+		if _, ok, err := c.RPCRequest(ctx, assistantwire.MethodKBExtensionUpdate, envRaw); !ok || err != nil {
+			t.Fatalf("kb.extension_update merge_into: ok=%v err=%v", ok, err)
+		}
+		if p, _ := e.Store.Project("ext-rpc-tmp"); p.Live() {
+			t.Fatal("kb.extension_update merge_into did not merge")
+		}
+		if dirty, asked := marks("alpha"); !dirty || asked {
+			t.Fatalf("after kb.extension_update merge_into: alpha dirty=%v refresh_asked=%v, want true and false", dirty, asked)
+		}
+
+		if rec := put("owner-tmp", `{"merge_into":"alpha"}`, ""); rec.Code != http.StatusOK {
+			t.Fatalf("the owner's PUT merge_into = %d %s", rec.Code, rec.Body.String())
+		}
+		if _, asked := marks("alpha"); !asked {
+			t.Fatal("the owner's merge_into did not ask for a rewrite now")
+		}
+	})
+
 	t.Run("ExtensionRPCAndAgentTurn", func(t *testing.T) {
 		ctx := context.Background()
 		f := newFakeHub()

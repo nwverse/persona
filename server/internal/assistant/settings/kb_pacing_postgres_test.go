@@ -166,4 +166,39 @@ func TestKBRewritePacingValidationAndPostgres(t *testing.T) {
 			t.Fatalf("SetKBRewritePacing with the store away = %q, no error", summary)
 		}
 	})
+
+	// A stored document this version cannot read (written by hand, or by a later version) is replaced even by the
+	// defaults, which the knowledge base already runs by: the card says the stored one cannot be read, in each language.
+	t.Run("UnreadableDocumentReplaced", func(t *testing.T) {
+		database, observer, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
+		st := repositorystore.New(database)
+		ctx := t.Context()
+		if err := database.PutSetting(ctx, settings.KBRewritePacingKey, json.RawMessage(`{"chat_min_interval":"bad_duration"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := settings.KBRewritePacing(ctx, st); err == nil {
+			t.Fatal("reading an unreadable document: no error")
+		}
+		summary, cardText, apply, err := settings.SetKBRewritePacing(ctx, json.RawMessage(`{}`), st)
+		if err != nil || cardText == nil || apply == nil {
+			t.Fatalf("setting the defaults over an unreadable document = (%q, card=%v, apply=%v, %v)", summary, cardText != nil, apply != nil, err)
+		}
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			body := cardText(lang)
+			if strings.Contains(body, "replace_kb_rewrite_pacing") || strings.Contains(body, "{settings}") ||
+				!strings.Contains(body, "chat_min_interval: 3h; chat_min_lines: 50; project_cooldown: 4h") {
+				t.Errorf("locale %s card: %q", lang, body)
+			}
+		}
+		if _, err := apply(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		if err := observer.QueryRow(ctx, `SELECT value::text FROM settings WHERE key=$1`, settings.KBRewritePacingKey).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if pace, err := kb.ParsePacing([]byte(stored)); err != nil || pace != kb.DefaultPacing() {
+			t.Fatalf("the row after the reset: %s (%v)", stored, err)
+		}
+	})
 }

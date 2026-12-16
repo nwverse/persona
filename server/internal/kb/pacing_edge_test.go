@@ -383,6 +383,104 @@ func TestStaleProjectWritesKeepPacingState(t *testing.T) {
 		}
 	})
 
+	// A copy read while a refresh's rewrite runs, and written after it committed, holds the marks that rewrite took in:
+	// it brings back neither the refresh (a second rewrite a minute later, past the cooldown) nor the dirty mark. What
+	// a writer marks itself on such a copy stays: a refresh asked for on it, and its own news (after the cooldown).
+	t.Run("CopyReadBeforeARewrite", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			mark             func(p *Project)
+			dirty, refresh   bool
+			rewritesInMinute int
+		}{
+			{name: "ItsMarksAsRead", mark: func(p *Project) { p.Items = append(p.Items, KindDoc+"/doc-concurrent") }},
+			{name: "ItsOwnNews", mark: func(p *Project) { p.markDirty() }, dirty: true},
+			{name: "ItsOwnRefresh", mark: func(p *Project) { p.askRewrite() }, dirty: true, refresh: true, rewritesInMinute: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clock := &syncClock{now: pacingStart().Add(9 * time.Hour)}
+				inModel, release := make(chan struct{}), make(chan struct{})
+				m := &recordingPacingModel{}
+				m.onProjectCall = func(seq int) {
+					if seq == 2 { // the refresh's rewrite
+						close(inModel)
+						<-release
+					}
+				}
+				st, err := NewStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				e := &Engine{Store: st, Model: m, Owner: "me", Logf: func(string, ...any) {}, Pacing: DefaultPacing}
+				e.clock = clock.Now
+				slug, err := e.Apply(KindProject, "Alpha Cooldown", Update{Name: "Alpha Cooldown", Kind: "long", Log: "init"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := e.RefreshProjects(context.Background(), 3); n != 1 {
+					t.Fatalf("first rewrite = %d, want 1", n)
+				}
+				clock.Advance(10 * time.Minute)
+				if _, err := e.ApplyUser(KindProject, slug, UserUpdate{Refresh: true}); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan int, 1)
+				go func() { done <- e.RefreshProjects(context.Background(), 3) }()
+				<-inModel
+				stale, ok := e.Store.Project(slug) // dirty and refresh_asked, as read
+				if !ok {
+					t.Fatal("project missing")
+				}
+				close(release)
+				if n := <-done; n != 1 {
+					t.Fatalf("the refresh's rewrite = %d, want 1", n)
+				}
+				if p := mustProject(t, e, slug); p.Dirty || p.RefreshAsked {
+					t.Fatalf("after the rewrite: dirty=%v refresh_asked=%v", p.Dirty, p.RefreshAsked)
+				}
+				tc.mark(stale)
+				if err := e.Store.putEntity(KindProject, stale.Slug, stale, &stale.Tagging, false); err != nil {
+					t.Fatal(err)
+				}
+				clock.Advance(time.Minute)
+				p := mustProject(t, e, slug)
+				if p.Dirty != tc.dirty || p.RefreshAsked != tc.refresh {
+					t.Fatalf("after the stale write: dirty=%v refresh_asked=%v, want %v and %v", p.Dirty, p.RefreshAsked, tc.dirty, tc.refresh)
+				}
+				if n := e.RefreshProjects(context.Background(), 3); n != tc.rewritesInMinute {
+					t.Fatalf("a minute after the rewrite: %d rewrites, want %d", n, tc.rewritesInMinute)
+				}
+				if tc.dirty && !tc.refresh {
+					clock.Advance(DefaultPacing().projectEvery)
+					if n := e.RefreshProjects(context.Background(), 3); n != 1 {
+						t.Fatalf("the copy's own news after the cooldown: %d rewrites, want 1", n)
+					}
+				}
+			})
+		}
+	})
+
+	// A write that retires a project (ignored as noise, merged away) clears its mark: the rounds pass it over.
+	t.Run("RetiringWriteClearsTheMark", func(t *testing.T) {
+		st, err := NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := &Engine{Store: st, Owner: "me", Logf: func(string, ...any) {}, Pacing: DefaultPacing}
+		now := pacingStart()
+		if err := st.PutProject(&Project{Slug: "noise", Name: "Noise", Kind: "short", Status: "active", Dirty: true, Created: now, Updated: now}); err != nil {
+			t.Fatal(err)
+		}
+		p := mustProject(t, e, "noise")
+		p.Status, p.Dirty = "ignored", false
+		if err := st.PutProject(p); err != nil {
+			t.Fatal(err)
+		}
+		if p := mustProject(t, e, "noise"); p.Dirty {
+			t.Fatal("an ignored project kept its dirty mark")
+		}
+	})
+
 	t.Run("Parallel", func(t *testing.T) {
 		dir := t.TempDir()
 		clock := &syncClock{now: pacingStart().Add(9 * time.Hour)}

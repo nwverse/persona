@@ -63,19 +63,20 @@ func SetKBRewritePacing(ctx context.Context, raw json.RawMessage, st platform.St
 	if err != nil { // the store could not be read: what the change replaces is unknown, so it is not made
 		return "", nil, nil, err
 	}
-	before, err := kb.ParsePacing(stored)
-	if err != nil {
-		before = kb.DefaultPacing() // a stored document this version cannot read is replaced
-	}
-	was, _ := json.Marshal(before)
 	will, _ := json.Marshal(next)
-	if bytes.Equal(was, will) {
+	before, err := kb.ParsePacing(stored)
+	unreadable := err != nil // a stored document this version cannot read is replaced, even by the defaults it runs by
+	was, _ := json.Marshal(before)
+	if !unreadable && bytes.Equal(was, will) {
 		return KBRewritePacingKey + " is unchanged", nil, nil, nil
 	}
 	if st == nil {
 		return "", nil, nil, errors.New("no database on this hub")
 	}
 	cardText = func(l i18n.Lang) string {
+		if unreadable {
+			return i18n.T(l, "assistant-settings_tool.replace_kb_rewrite_pacing", i18n.Args{"settings": kbPacingChanges(nil, will)})
+		}
 		return i18n.T(l, "assistant-settings_tool.change_kb_rewrite_pacing", i18n.Args{"changes": kbPacingChanges(was, will)})
 	}
 	apply = func(ctx context.Context) (string, error) {
@@ -102,6 +103,7 @@ func KBRewritePacingSet[C any](store func() platform.Store, adapt func(string, f
 
 // kbPacingChanges is what a change sets differently, field by field in the document's order, as the approval card
 // says it: "project_cooldown: 4h → 2h; merge_batch: 20 → 10" (durations without their zero minutes and seconds).
+// Without was (nothing readable to change), every field as it will be: "chat_min_interval: 3h; chat_min_lines: 50; …".
 func kbPacingChanges(was, will []byte) string {
 	before := map[string]any{}
 	_ = json.Unmarshal(was, &before)
@@ -120,7 +122,9 @@ func kbPacingChanges(was, will []byte) string {
 		if dec.Decode(&after) != nil {
 			break
 		}
-		if old := before[key]; fmt.Sprint(old) != fmt.Sprint(after) {
+		if was == nil {
+			parts = append(parts, fmt.Sprintf("%s: %s", key, shortPacingValue(after)))
+		} else if old := before[key]; fmt.Sprint(old) != fmt.Sprint(after) {
 			parts = append(parts, fmt.Sprintf("%s: %s → %s", key, shortPacingValue(old), shortPacingValue(after)))
 		}
 	}

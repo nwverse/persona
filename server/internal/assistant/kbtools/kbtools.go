@@ -163,6 +163,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
+		// A conversation that writes to other people may be steered by what they wrote: it cannot ask for a rewrite now,
+		// and its merges wait for the rewrite cooldown (kb.UserUpdate.NotOwner).
+		a.NotOwner = c.host.OutwardReader(ctx)
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate
 		if a.Kind == kb.KindProject {

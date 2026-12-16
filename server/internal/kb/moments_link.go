@@ -237,7 +237,7 @@ func (e *Engine) judgeMoments(ctx context.Context, p *Project, cands []*MomentPo
 			post := byID[m.ID]
 			_ = e.Store.AppendLog(cur.Slug, m.At, "公司圈 · "+momentForPrompt(post, "", 0, e.Store.Zone()).Author,
 				textfmt.FirstNonEmpty(m.Note, clip(oneLine(post.Text), 60)))
-			cur.Dirty = true
+			cur.markDirty()
 		}
 	}
 	if err := e.Store.PutProject(cur); err != nil {
@@ -289,7 +289,7 @@ func (e *Engine) SeedKeywords(recent time.Duration) int {
 		if !p.Live() || p.referenceOnly() || p.Status == "ignored" || p.Status == "done" || len(p.Keywords) > 0 || p.Dirty || e.now().Sub(p.Updated) > recent {
 			continue
 		}
-		p.Dirty = true
+		p.markDirty()
 		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil { // not PutProject: Updated stays
 			failed++
 			e.logf("keywords: project %s: %v (the one-time backfill runs again at the next start)", p.Slug, err)

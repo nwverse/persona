@@ -636,7 +636,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if from == nil || to == nil {
 				return "", ErrNotFound
 			}
-			if err := e.mergeProjects(to.Slug, from.Slug, "手动合并", true); err != nil {
+			if err := e.mergeProjects(to.Slug, from.Slug, "手动合并", true, writer == UserWriter && !uu.NotOwner); err != nil {
 				return "", err
 			}
 			return to.Slug, nil
@@ -726,7 +726,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 				return "", err
 			}
 			if u.Summary == "" {
-				p.Dirty = true
+				p.markDirty()
 			}
 		}
 		if uu.Refresh {

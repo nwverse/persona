@@ -174,12 +174,44 @@ func (p Pacing) mergeDue(t *Topic, now time.Time) bool {
 	return t.Waiting >= max(p.mergeBatch, 1) || t.WaitingSince.IsZero() || waited(t.WaitingSince, now, p.mergeWait)
 }
 
+// dropPending takes n removed messages off c's pending count, and the pacing's state with it: the count a lost race
+// left (CompressRaced) stays within what is pending, and a chat with nothing pending left has no backlog to go on with.
+// A stale count would make the chat's next message due once it is quiet, ahead of chat_min_interval.
+func (c *Chat) dropPending(n int) {
+	c.Pending = max(0, c.Pending-n)
+	c.CompressRaced = min(c.CompressRaced, c.Pending)
+	if c.Pending == 0 {
+		c.CompressMore, c.CompressUntil = false, time.Time{}
+	}
+}
+
+// ErrNotOwner refuses a rewrite now (UserUpdate.Refresh) asked for by someone other than the owner or the assistant
+// (UserUpdate.NotOwner): it would skip the cooldown.
+var ErrNotOwner = errors.New("only the owner can ask for a summary to be rewritten now")
+
 // askRewrite marks p for a rewrite at the next round, past the cooldown: the owner (or the assistant on their behalf)
 // asked for it, or changed the project in a way its summary must follow at once (forgetting a source, merging and
 // unmerging by hand). A reference-only project has no summary to rewrite, so it is only marked dirty as before.
 func (p *Project) askRewrite() {
-	p.Dirty = true
+	p.markDirty()
 	if !p.referenceOnly() {
-		p.RefreshAsked = true
+		p.RefreshAsked, p.raised.refresh = true, true
 	}
+}
+
+// changed marks p after a change by hand (a merge, an unmerge): asked for by the owner, its rewrite comes at the next
+// round (askRewrite); made by someone else (an extension), once its cooldown is over (markDirty).
+func (p *Project) changed(ask bool) {
+	if ask {
+		p.askRewrite()
+	} else {
+		p.markDirty()
+	}
+}
+
+// markDirty marks p for a rewrite once its cooldown is over: it has news its summary does not reflect yet. A writer
+// marks it this way rather than setting Dirty, so the mark it raises is told from the one its copy was read with
+// (putEntity): a copy read before a rewrite keeps its own news, not the news that rewrite already took in.
+func (p *Project) markDirty() {
+	p.Dirty, p.raised.dirty = true, true
 }

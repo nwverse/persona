@@ -83,10 +83,13 @@ type Chat struct {
 	CompressBackoffRev int       `json:"compress_backoff_rev,omitempty"`
 
 	// CompressMore: the last compression stopped short of the pending messages (compress_window.go), so the next goes
-	// on at once. CompressRaced: Pending when the last one lost a race with messages archived while it ran (0: it did
-	// not), so the next waits for the chat to go quiet or for chat_min_lines more (pacing.go), not for the next round.
-	CompressMore  bool `json:"compress_more,omitempty"`
-	CompressRaced int  `json:"compress_raced,omitempty"`
+	// on at once, with the messages written before CompressUntil: the backlog there was when the first of those
+	// compressions began. What came after waits for the pacing (pacing.go), as any news does. CompressRaced: Pending
+	// when the last one lost a race with messages archived while it ran (0: it did not), so the next waits for the
+	// chat to go quiet or for chat_min_lines more, not for the next round.
+	CompressMore  bool      `json:"compress_more,omitempty"`
+	CompressUntil time.Time `json:"compress_until,omitzero"`
+	CompressRaced int       `json:"compress_raced,omitempty"`
 
 	// State is where the conversation stands at its source (kbwire.ChatOpen, ChatMerged, ChatClosed; "" none
 	// reported) and StateAt since when, as Ingest last recorded them (#9427): the source's fact, never the model's.
@@ -166,6 +169,9 @@ type Project struct {
 	// RefreshAsked: the owner or the assistant asked for a rewrite (kb_update refresh): the next round rewrites it
 	// whatever the cooldown, and the rewrite clears it.
 	RefreshAsked bool `json:"refresh_asked,omitempty"`
+	// raised: the marks this copy raised itself (markDirty, askRewrite), not the ones it was read with. Only these outlast
+	// a rewrite that cleared the marks after the copy was read (putEntity).
+	raised struct{ dirty, refresh bool }
 	Tagging
 }
 

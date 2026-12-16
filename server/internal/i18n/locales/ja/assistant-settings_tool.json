@@ -268,6 +268,7 @@
   "change_terminal_cooldown": "ターミナルモデルのクールダウン: {changes}。以降のモデル利用不可の停止に適用されます。",
   "title_kb_rewrite_pacing": "ナレッジベースの書き直しペース",
   "change_kb_rewrite_pacing": "ナレッジベースの書き直しペース: {changes}。5 分以内にナレッジベースへ反映されます。",
+  "replace_kb_rewrite_pacing": "ナレッジベースの書き直しペース: 保存されている設定を読み取れないため、{settings} に置き換えます。5 分以内にナレッジベースへ反映されます。",
   "change_model_tier": "{profile} · {tier}：{before} → {after}",
   "change_model_group_provider": "{purpose}：{before} → {after}。別の provider に変更すると、以前の provider の model、effort、permission mode は消去されます。以前の provider を再設定すると元に戻せます。",
   "restore_model_group_default": "{purpose}は既定の設定に従います。{before} → {after}。",

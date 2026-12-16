@@ -347,20 +347,27 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    owner's hub rewrote 81 chat, 85 project and 57 topic summaries in a day.
    - A chat compressed less than `chat_min_interval` (3h) ago waits while fewer than `chat_min_lines` (50) new messages wait;
      50 or more compress it at once, as before. A summary is read as context; the messages themselves are read live.
-     A compression reads the pending messages oldest first, whole minutes up to one call's 24 KB (`kb/compress_window.go`): a
-     chat with more, such as long messages that waited out the interval, is compressed in as many calls as it takes, the next
-     going on at once (`compress_more`), so each is read once. A chat's first compression reads the newest of its recent
+     A compression reads the pending messages oldest first, whole minutes up to one call's 24 KB (`kb/compress_window.go`), in
+     time order rather than file order, since a late message is written after newer ones: a chat with more, such as long
+     messages that waited out the interval, is compressed in as many calls as it takes, so each is read once. The calls go on
+     at once (`compress_more`) only through the backlog there was when the first read (`compress_until`); messages that come
+     meanwhile wait for the pacing. A late message or a reaction to an old one reopens the coverage back to its minute, and
+     the next compression reads again from there, skipping nothing. A chat's first compression reads the newest of its recent
      history, and a single minute longer than one call its newest part, as before. A compression that loses the race with
      messages archived while it runs leaves them pending and is due again once the chat is quiet or 50 more came
-     (`compress_raced`), not at every round of a burst.
+     (`compress_raced`), not at every round of a burst; duplicates removed later take their count off it too.
    - A project rewritten less than `project_cooldown` (4h) ago stays dirty; every mark inside the window is one rewrite at its end.
      `rewritten_at` in its `meta.json` keeps the cooldown across restarts, as `dirty` keeps the mark. A `kb_update` (or
-     `PUT /api/v1/kb/projects/{id}`) with `refresh: true`, the owner's request (the assistant asks on their behalf; an extension's
-     is refused, and so is one for a reference-only project, which has no summary to rewrite), sets `refresh_asked` and the next
-     round rewrites it whatever the cooldown, as it does every project a forgotten source touched and the projects the owner
-     merges or unmerges; the background writers' log lines (Agents' turns, to-dos' outcomes) wait for it. Only a rewrite clears
-     `dirty` and `refresh_asked` or moves `rewritten_at`: a writer holding a copy read earlier can raise a mark, never lower
-     one, and a rewrite that finds the project changed while the model wrote leaves the marks for the next round.
+     `PUT /api/v1/kb/projects/{id}`) with `refresh: true`, the owner's request (the assistant asks on their behalf), sets
+     `refresh_asked` and the next round rewrites it whatever the cooldown, as it does every project a forgotten source touched
+     and the projects the owner merges or unmerges. Others may not: an extension's token gets 403, a conversation that writes
+     to other people (the Inbox's, Lark `/agent`'s) gets an error, and a reference-only project, which has no summary to
+     rewrite, refuses it; their merges and unmerges (an extension's `merge_into` through `kb.extension_update` too) only mark
+     the projects, and the background writers' log lines (Agents' turns, to-dos' outcomes) wait for the cooldown. Only a
+     rewrite clears `dirty` and `refresh_asked` or moves `rewritten_at`. A writer never lowers a mark (except to retire the
+     project: ignored, merged away), and raises one it set itself, or one its copy holds when that copy was read after the
+     last rewrite: a copy read before it carries marks that rewrite took in, so writing it back brings back neither a refresh
+     nor a rewrite. A rewrite that finds the project changed while the model wrote leaves the marks for the next round.
    - A project distilled to the end of its timeline less than `distill_cooldown` (6h) ago waits; a pass its input cap cut short goes on
      at once. Chats are distilled at most every 12 hours, as before.
    - A topic's candidates are merged once `merge_batch` (20, half of one merge call's 40) wait or the oldest has waited `merge_wait`

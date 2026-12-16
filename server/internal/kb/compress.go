@@ -126,19 +126,28 @@ func samePendingWork(current, snapshot *Chat) bool {
 // model judged its snapshot. The minute boundary and pending count move together
 // for both a successful summary and a refusal; unseen IDs must remain readable.
 // A window that stopped short (compress_window.go) moves the boundary to where it
-// stopped and leaves the rest pending, to go on at once. A snapshot that lost the
-// race leaves both and records the pending count it lost at (CompressRaced).
+// stopped and leaves the rest pending, to go on at once through the same backlog
+// (CompressUntil). One that read its whole backlog leaves what was written since
+// (from the bound on) to the pacing. A snapshot that lost the race leaves both,
+// records the pending count it lost at (CompressRaced) and ends the backlog's run:
+// the next pass, when it is due again, starts a backlog of its own.
 func settleCompression(current, snapshot *Chat, w compressWindow) bool {
+	current.CompressMore, current.CompressUntil = false, time.Time{}
 	if !samePendingWork(current, snapshot) {
-		current.CompressRaced, current.CompressMore = current.Pending, false
+		current.CompressRaced = current.Pending
 		return false
 	}
-	if w.rest > 0 {
-		current.Pending, current.CoveredUntil = w.rest, w.until
-	} else {
-		current.Pending, current.CoveredUntil = 0, snapshot.LastAt.Add(time.Minute)
+	current.CompressRaced = 0
+	// What is left is at most what the window did not read, and at most what was pending: coverage reopened far back
+	// reads again messages that were summarized before.
+	if left := min(current.Pending, w.rest+w.after); left > 0 {
+		current.Pending, current.CoveredUntil = left, w.until
+		if w.rest > 0 {
+			current.CompressMore, current.CompressUntil = true, w.bound
+		}
+		return true
 	}
-	current.CompressMore, current.CompressRaced = w.rest > 0, 0
+	current.Pending, current.CoveredUntil = 0, snapshot.LastAt.Add(time.Minute)
 	return true
 }
 
@@ -173,7 +182,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 	}
 	current.CompressFailures++
 	wait := retryWait(current.CompressFailures)
-	current.CompressRetryAt = time.Now().Add(wait)
+	current.CompressRetryAt = e.now().Add(wait)
 	current.CompressBackoffRev = compressBackoffRev
 	if errors.Is(err, ai.ErrTruncated) {
 		current.CompressFailReason = compressFailTruncated
@@ -258,7 +267,8 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		return nil
 	}
 	// The first compression reads the chat's recent history, the newest that fits one call; every later one reads its
-	// pending messages, oldest first and all of them, in as many calls as it takes (compress_window.go).
+	// pending messages, oldest first and all of them, in as many calls as it takes (compress_window.go): a backlog's
+	// later calls read up to where it ended (CompressUntil).
 	from := c.CoveredUntil
 	var news string
 	var w compressWindow
@@ -273,15 +283,22 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		}
 		news, err = e.Store.readSince(c.ID, from, compressInput)
 	} else {
-		news, w, err = e.Store.readPending(c.ID, from, compressInput, c.Pending)
+		var bound time.Time
+		if c.CompressMore {
+			bound = c.CompressUntil
+		}
+		news, w, err = e.Store.readPending(c.ID, from, bound, compressInput)
 	}
 	if err != nil {
 		return e.compressFailed(ctx, c, w, err)
 	}
 	if strings.TrimSpace(news) == "" {
 		_, err := e.putCompressed(c, func(cur *Chat) {
-			if samePendingWork(cur, c) {
-				cur.Pending, cur.CompressMore, cur.CompressRaced = 0, false, 0
+			switch {
+			case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
+				settleCompression(cur, c, w)
+			case samePendingWork(cur, c):
+				cur.Pending, cur.CompressMore, cur.CompressUntil, cur.CompressRaced = 0, false, time.Time{}, 0
 			}
 		})
 		return err
