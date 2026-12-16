@@ -43,7 +43,7 @@ func DigestEntry(ctx context.Context, h Host, wake w.Wake, kind, to, web string)
 			return empty, false, false
 		}
 		if plan.Hidden {
-			return prompts.SuperviseEntry{Kind: kind, Title: "Private background job", Detail: "Contact the supervising conversation privately."}, true, false
+			return prompts.SuperviseEntry{Kind: kind, Title: "Private background job", Detail: fmt.Sprintf("job_id=%s. Contact the supervisor privately.", j.ID)}, true, false
 		}
 	} else if to != string(j.SupervisorID) {
 		return empty, false, false

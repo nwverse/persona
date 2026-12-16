@@ -1,8 +1,9 @@
 package model_test
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/bgjob/model"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/model"
 )
 
 func TestSupervisedJobsProgressAndReminders(t *testing.T) {

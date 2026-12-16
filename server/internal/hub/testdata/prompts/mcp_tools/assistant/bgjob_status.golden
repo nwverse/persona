@@ -1,11 +1,8 @@
 {
   "name": "bgjob_status",
-  "description": "Read your job’s last observation and incident.",
+  "description": "Read one job or list your jobs and incidents.",
   "input_schema": {
     "type": "object",
-    "required": [
-      "job_id"
-    ],
     "properties": {
       "job_id": {
         "type": "string"

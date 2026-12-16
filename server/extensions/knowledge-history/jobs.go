@@ -85,7 +85,7 @@ func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now tim
 			j.State = bgjobwire.StateFailed
 		case st.State == "paused":
 			j.State = bgjobwire.StatePaused
-		default:
+		case st.State == "" || st.State == "idle":
 			// A freshly resumed source can still be idle. The manager counts
 			// consecutive observations so a restart does not renew this grace.
 			j.ReasonCode = "idle"

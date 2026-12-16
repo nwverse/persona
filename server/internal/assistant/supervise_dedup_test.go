@@ -316,6 +316,9 @@ func (*supervisedJobStore) DueSupervisedJobs(context.Context, time.Time, string)
 	return nil, nil
 }
 func (*supervisedJobStore) SaveSupervisedJob(context.Context, bgjobwire.Job) error { return nil }
+func (*supervisedJobStore) SupervisorJobs(context.Context, bgjobwire.SupervisorID) ([]bgjobwire.Job, error) {
+	return nil, nil
+}
 func (*supervisedJobStore) SupervisedJob(_ context.Context, id bgjobwire.JobID) (bgjobwire.Job, error) {
 	at := time.Now().Add(-time.Hour)
 	return bgjobwire.Job{ID: id, Title: string(id), SupervisorID: "conv1", Enabled: true, AlertState: "failed", IncidentOpenedAt: &at, IncidentSeq: 1}, nil

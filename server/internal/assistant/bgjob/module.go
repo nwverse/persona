@@ -26,6 +26,7 @@ type Store interface {
 	Setting(context.Context, string, any) (bool, error)
 	SupervisedJobsWritable(context.Context) error
 	DueSupervisedJobs(context.Context, time.Time, string) ([]w.Job, error)
+	SupervisorJobs(context.Context, w.SupervisorID) ([]w.Job, error)
 	SupervisedJob(context.Context, w.JobID) (w.Job, error)
 	SaveSupervisedJob(context.Context, w.Job) error
 }

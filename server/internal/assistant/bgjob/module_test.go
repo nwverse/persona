@@ -49,6 +49,12 @@ func (f *fixture) SupervisedJobsWritable(context.Context) error {
 func (f *fixture) DueSupervisedJobs(context.Context, time.Time, string) ([]w.Job, error) {
 	return []w.Job{f.j}, nil
 }
+func (f *fixture) SupervisorJobs(_ context.Context, owner w.SupervisorID) ([]w.Job, error) {
+	if owner != f.j.SupervisorID {
+		return []w.Job{}, nil
+	}
+	return []w.Job{f.j}, nil
+}
 func (f *fixture) SupervisedJob(context.Context, w.JobID) (w.Job, error) { return f.j, nil }
 func (f *fixture) SaveSupervisedJob(_ context.Context, j w.Job) error {
 	if f.j.Revision != j.Revision {
@@ -105,6 +111,17 @@ func TestSupervisedJobsTools(t *testing.T) {
 		}
 	}
 	call("status", "")
+	if text, err := m.call(ctx, "bgjob_status", json.RawMessage("{}")); err != nil || !strings.Contains(text, string(f.j.ID)) {
+		t.Fatal(text, err)
+	}
+	f.caller.Session = "other"
+	if _, err := m.call(ctx, "bgjob_update", json.RawMessage(ref+`,"enabled":false}`)); err == nil {
+		t.Fatal("cross-owner update")
+	}
+	if text, err := m.call(ctx, "bgjob_status", json.RawMessage("{}")); err != nil || text != "[]" {
+		t.Fatal("cross-owner inventory", text, err)
+	}
+	f.caller = leader
 	call("update", `,"shadow":true`)
 	now := time.Now()
 	f.snapshots = []w.JobSnapshot{{JobKey: "logs", State: w.StateWaitingConfirmation, ReasonCode: "plan_changed", Cursor: "a"}}
@@ -251,5 +268,60 @@ func TestSupervisedJobsAvailability(t *testing.T) {
 	tick(false)
 	if len(f.wakes) != 2 {
 		t.Fatal("approval ignored")
+	}
+}
+
+func TestSupervisedJobsSnoozeAndReadback(t *testing.T) {
+	m, f := registered(t)
+	now := time.Now().Add(-time.Minute)
+	ctx := t.Context()
+	f.snapshots = []w.JobSnapshot{{State: w.StateFailed, JobKey: "logs", ReasonCode: "read_failed"}}
+	m.round(ctx, "", now, false)
+	ack := func(until time.Time, seq int) error {
+		b, err := json.Marshal(map[string]any{"job_id": f.j.ID, "until": until, "incident_seq": seq})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = m.call(ctx, "bgjob_ack", b)
+		return err
+	}
+	if ack(now.Add(25*time.Hour), 1) == nil || ack(now.Add(time.Hour), 2) == nil {
+		t.Fatal("accepted invalid acknowledgement")
+	}
+	if err := ack(now.Add(time.Hour), 1); err != nil {
+		t.Fatal(err)
+	}
+	m.round(ctx, "", now.Add(45*time.Minute), false)
+	if len(f.wakes) != 1 {
+		t.Fatal("snooze ignored")
+	}
+	f.snapshots[0].State = w.StateRunning
+	// A stale batch still reports failure. A forced read before escalation sees recovery.
+	stale := []w.JobSnapshot{{JobKey: "logs", State: w.StateFailed, ReasonCode: "read_failed"}}
+	if err := m.poll(ctx, f, f.j, stale, now.Add(time.Hour), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.wakes) != 1 || f.j.IncidentOpenedAt != nil || f.j.AckUntil != nil {
+		t.Fatal("escalated stale incident")
+	}
+}
+
+func TestSupervisedJobsRestAndOverdue(t *testing.T) {
+	m, f := registered(t)
+	ctx := t.Context()
+	now := time.Now()
+	resume := now.Add(3 * time.Hour)
+	f.snapshots = []w.JobSnapshot{{State: w.StateResting, JobKey: "logs", ResumeAt: &resume}}
+	m.round(ctx, "", now, false)
+	if len(f.wakes) != 0 || !f.j.NextPollAt.Equal(now.Add(5*time.Minute)) {
+		t.Fatal(f.j)
+	}
+	m.round(ctx, "", resume.Add(15*time.Minute), false)
+	if len(f.wakes) != 0 {
+		t.Fatal("early reminder")
+	}
+	m.round(ctx, "", resume.Add(15*time.Minute+time.Millisecond), false)
+	if len(f.wakes) != 1 || f.wakes[0].AlertState != "resting_overdue" {
+		t.Fatal(f.wakes)
 	}
 }

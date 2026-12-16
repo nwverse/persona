@@ -21,6 +21,16 @@ const jobColumns = `id, supervisor_id, todo_id, title, probe_kind,
     acked_at, ack_until, ack_note, escalated_at, completed_notified_at,
     created_at, updated_at`
 
+// SupervisorJobs scopes the inventory at the query, including closed jobs
+// so a supervisor can recover an ID after a restart.
+func (d *DB) SupervisorJobs(ctx context.Context, owner bgjobwire.SupervisorID) ([]bgjobwire.Job, error) {
+	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE supervisor_id=$1 ORDER BY created_at DESC,id`, owner)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[bgjobwire.Job])
+}
+
 func (d *DB) SupervisedJob(ctx context.Context, id bgjobwire.JobID) (bgjobwire.Job, error) {
 	rows, err := d.pool.Query(ctx, `SELECT `+jobColumns+` FROM supervised_jobs WHERE id=$1`, id)
 	if err != nil {

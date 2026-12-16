@@ -118,7 +118,23 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		var ref struct {
 			ID w.JobID `json:"job_id"`
 		}
-		if len(args) > 4096 || json.Unmarshal(args, &ref) != nil || ref.ID == "" {
+		if len(args) > 4096 || json.Unmarshal(args, &ref) != nil {
+			return "", errInvalid
+		}
+		if !write {
+			if decode(args, &ref) != nil || bytes.Equal(bytes.TrimSpace(args), []byte("null")) {
+				return "", errInvalid
+			}
+			if ref.ID == "" {
+				jobs, err := st.SupervisorJobs(ctx, c.Session)
+				if err != nil {
+					return "", errUnavailable
+				}
+				data, err := json.Marshal(jobs)
+				return string(data), err
+			}
+		}
+		if ref.ID == "" {
 			return "", errInvalid
 		}
 		var err error
@@ -130,10 +146,7 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 			j.UpdatedAt = now
 		}
 		switch name {
-		case "bgjob_status":
-			if decode(args, &ref) != nil {
-				return "", errInvalid
-			}
+		case "bgjob_status": // Already validated before the inventory lookup.
 		case "bgjob_update":
 			var a struct {
 				options
