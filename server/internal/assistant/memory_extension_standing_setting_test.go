@@ -141,10 +141,19 @@ func TestMemoryStandingPinAndDynamicScope(t *testing.T) {
 	if got := read(); !strings.Contains(got, "initial") || strings.Contains(got, "replacement") {
 		t.Fatal(got)
 	}
+	p.RecoveryID = "first"
 	p.RecoveryOnly = true
 	read()
 	p.RecoveryOnly = false
 	if got := read(); !strings.Contains(got, "replacement") {
+		t.Fatal(got)
+	}
+	src.batch.Entries[0].Text = "third version"
+	if got := read(); strings.Contains(got, "third version") {
+		t.Fatal(got)
+	}
+	p.RecoveryID = "second"
+	if got := read(); !strings.Contains(got, "third version") {
 		t.Fatal(got)
 	}
 }

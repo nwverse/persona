@@ -35,8 +35,10 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		return ContextResult{}
 	}
 	firstAfterClear, _ := ctx.Value(directionClearFirstTurnKey{}).(bool)
-	if p.RecoveryOnly || firstAfterClear {
+	if firstAfterClear || p.RecoveryOnly && p.RecoveryID == "" {
 		s.live.standing.Reset(p.MachineID, p.SessionID)
+	} else if p.RecoveryID != "" {
+		s.live.standing.Open(p.MachineID, p.SessionID, p.RecoveryID)
 	}
 	if p.RecoveryOnly {
 		if firstAfterClear {

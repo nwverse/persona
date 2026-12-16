@@ -230,7 +230,8 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
-	b.Entries = s.live.standing.Select(machine, session, b.Entries)
+	version := s.live.standing.Open(machine, session, "")
+	b.Entries = version.Select(b.Entries)
 	if len(b.Entries) == 0 {
 		return ""
 	}
@@ -238,7 +239,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, b)
 	section, entries := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
-	s.live.standing.Remember(machine, session, b.Entries, entries)
+	version.Remember(b.Entries, entries)
 	s.journalMemory(ctx, session, "", "standing", entries)
 	for _, e := range entries {
 		dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))

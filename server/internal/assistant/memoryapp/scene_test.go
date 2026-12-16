@@ -97,18 +97,18 @@ func TestStandingPinRechecksScopeAndSpeaker(t *testing.T) {
 	no := false
 	original := Entry{ID: "rule", Domain: "work", Text: "first", SpeakerVerified: &no}
 	var pins Pins
-	pins.Remember("machine", "session", []Entry{original}, []proto.AssistantEntry{original.Assistant("")})
+	pins.Open("machine", "session", "").Remember([]Entry{original}, []proto.AssistantEntry{original.Assistant("")})
 	changed := Entry{ID: "rule", Domain: "work", Text: "next"}
-	got := pins.Select("machine", "session", []Entry{changed})
+	got := pins.Open("machine", "session", "").Select([]Entry{changed})
 	if len(got) != 1 || got[0].Text != "first" || got[0].Guarded("en") == got[0].Text {
 		t.Fatal(got)
 	}
 	changed.Domain = "health"
-	if got := pins.Select("machine", "session", []Entry{changed}); len(got) != 0 {
+	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 0 {
 		t.Fatal(got)
 	}
 	pins.Reset("machine", "session")
-	if got := pins.Select("machine", "session", []Entry{changed}); len(got) != 1 || got[0].Text != "next" {
+	if got := pins.Open("machine", "session", "").Select([]Entry{changed}); len(got) != 1 || got[0].Text != "next" {
 		t.Fatal(got)
 	}
 }
@@ -126,5 +126,14 @@ func TestStandingSkipsOversizedRowsWhole(t *testing.T) {
 	block, kept := Standing(entries, "", 4096)
 	if len(block) > 4096 || len(kept) != 1 || kept[0].ID != "small" {
 		t.Fatal(len(block), len(kept))
+	}
+}
+
+func TestMemoryRecoveryRetryKeepsSameVersion(t *testing.T) {
+	var p Pins
+	first := p.Open("host", "chat", "")
+	recovered := p.Open("host", "chat", "revision")
+	if first == recovered || recovered != p.Open("host", "chat", "revision") || recovered != p.Open("host", "chat", "") || recovered == p.Open("host", "chat", "next") {
+		t.Fatal("unexpected checkpoint transition")
 	}
 }

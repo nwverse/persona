@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,7 @@ func Standing(entries []proto.AssistantEntry, lang string, limit int) (string, [
 // must still find an active entry from the same source under current policy.
 type Pins struct {
 	mu       sync.Mutex
-	sessions map[[2]string][]pinned
+	sessions map[[2]string]*Version
 	order    [][2]string
 }
 type pinned struct {
@@ -57,19 +58,48 @@ func (p *Pins) Reset(machine, session string) {
 	}
 }
 
-// Select applies a previously pinned version to current records. Scope,
-// attribution and expiry are deliberately taken from the current record.
-func (p *Pins) Select(machine, session string, entries []Entry) []Entry {
+// Version is an immutable checkpoint identity. Concurrent opening turns
+// publish one selection. A late result can only publish to its original version.
+type Version struct {
+	checkpoint string
+	rows       atomic.Pointer[[]pinned]
+}
+
+// Open reuses the current version on ordinary turns and recovery retries.
+func (p *Pins) Open(machine, session, checkpoint string) *Version {
 	if session == "" {
-		return entries
+		return &Version{}
 	}
 	key := [2]string{machine, session}
 	p.mu.Lock()
-	version, ok := p.sessions[key]
-	p.mu.Unlock()
-	if !ok {
+	defer p.mu.Unlock()
+	if p.sessions == nil {
+		p.sessions = map[[2]string]*Version{}
+	}
+	if v := p.sessions[key]; v != nil {
+		if checkpoint == "" || v.checkpoint == checkpoint {
+			return v
+		}
+	} else {
+		if len(p.order) >= 1024 {
+			delete(p.sessions, p.order[0])
+			p.order = p.order[1:]
+		}
+		p.order = append(p.order, key)
+	}
+	v := &Version{checkpoint: checkpoint}
+	p.sessions[key] = v
+	return v
+}
+
+// Select applies a previously pinned version to current records. Scope,
+// attribution and expiry are deliberately taken from the current record.
+func (v *Version) Select(entries []Entry) []Entry {
+	rows := v.rows.Load()
+	if rows == nil {
 		return entries
 	}
+	version := *rows
 	wanted := make(map[string]int, len(version))
 	for i, v := range version {
 		wanted[v.id] = i
@@ -94,24 +124,10 @@ func (p *Pins) Select(machine, session string, entries []Entry) []Entry {
 	return out
 }
 
-func (p *Pins) Remember(machine, session string, entries []Entry, selected []proto.AssistantEntry) {
-	if session == "" || len(entries) == 0 {
+func (version *Version) Remember(entries []Entry, selected []proto.AssistantEntry) {
+	if len(entries) == 0 || version.rows.Load() != nil {
 		return
 	}
-	key := [2]string{machine, session}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, ok := p.sessions[key]; ok {
-		return
-	}
-	if p.sessions == nil {
-		p.sessions = map[[2]string][]pinned{}
-	}
-	if len(p.order) >= 1024 {
-		delete(p.sessions, p.order[0])
-		p.order = p.order[1:]
-	}
-	p.order = append(p.order, key)
 	chosen := map[string]bool{}
 	for _, e := range selected {
 		chosen[strings.TrimPrefix(string(e.ID), ExtensionEntryIDPrefix)] = true
@@ -122,5 +138,5 @@ func (p *Pins) Remember(machine, session string, entries []Entry, selected []pro
 			v = append(v, pinned{id: e.ID, source: e.Source, text: e.Text, domain: e.domain(), unverified: e.SpeakerVerified != nil && !*e.SpeakerVerified})
 		}
 	}
-	p.sessions[key] = v
+	version.rows.CompareAndSwap(nil, &v)
 }
