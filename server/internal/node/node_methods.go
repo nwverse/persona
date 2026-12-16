@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/sessionexec"
-
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 // Methods is a connection's RPC table. Assemble it before serving. The zero value is empty.

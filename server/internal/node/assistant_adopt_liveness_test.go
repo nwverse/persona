@@ -79,7 +79,7 @@ func TestAdoptRacingAnExitNeverOrphansTheProcess(t *testing.T) {
 		a.procs, b.procs = map[string]*assistantProc{}, map[string]*assistantProc{}
 		p := fakeAssistantProc(id, 4100+i, "", false, false)
 		p.cx = &codexConn{p: p, key: key}
-		p.owner.Store(a)
+		p.owner.Bind(a)
 		a.procs[id], a.akeys[key] = p, p
 		a.handOverAssistants()
 		if k.procs[id] != p {

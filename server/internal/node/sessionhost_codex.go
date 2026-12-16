@@ -401,7 +401,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		n.pathsAt[id] = time.Now()
 		n.mu.Unlock()
 	}
-	p.owner.Store(n)
+	p.owner.Bind(n)
 	liveAssistants.Store(p, struct{}{})
 	go n.watchCodexStderr(p, r.agent, h.Key, runner.stderr)
 	go c.read(runner.stdout)

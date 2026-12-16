@@ -941,7 +941,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	}
 	p.partial.WriteString(rec.Partial)
 	p.started() // its CLI started long ago, in the earlier process
-	p.owner.Store(n)
+	p.owner.Bind(n)
 	liveAssistants.Store(p, struct{}{})
 	if cacheProxy != nil {
 		n.cacheWarmPool().put(id, cacheProxy, rec.Launcher, rec.Model, n.executionFingerprint(rec.Launcher, modelExecution{}))

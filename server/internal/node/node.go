@@ -2,8 +2,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/sessionexec"
-
 	"bytes"
 	"cmp"
 	"context"
@@ -50,6 +48,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -58,6 +57,7 @@ import (
 )
 
 type Node struct {
+	logical                  *sessionexec.Binding[context.Context]
 	readonlyReports          map[string]readonlyReportGrant
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
@@ -805,6 +805,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if n.keeper != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
+	n.logical = n.execution().Connection.Bind(ctx)
+	defer n.logical.Release()
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
@@ -885,10 +887,11 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.keeper.adopt(n)
 	}
+	var detachRuntime func()
 	startLocalSession := func() {
 		n.startState(ctx, adopted)
 		if rh := n.runtimeHost; rh != nil {
-			rh.attach(n)
+			detachRuntime = rh.attach(n)
 		}
 	}
 	if local == nil {
@@ -897,8 +900,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		retire := local.hooks.activate(ctx, n, startLocalSession)
 		defer retire()
 	}
-	if rh := n.runtimeHost; rh != nil {
-		defer rh.detach(n)
+	if detachRuntime != nil {
+		defer detachRuntime()
 	}
 
 	go n.startWhenConfigured(ctx) // polling and the engine's events, once the hub said which engine (engine.go)

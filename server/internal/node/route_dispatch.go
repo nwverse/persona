@@ -1,19 +1,17 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/sessionexec"
-
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 // errCodexMultipleOwners is returned by codexOwner when more than one ready app-server of the same Codex home
@@ -66,21 +64,25 @@ func admissionFrom(ctx context.Context) sessionexec.Admission {
 }
 
 func (n *Node) admitSession(ctx context.Context, id string, params json.RawMessage) (context.Context, error) {
-	if !bytes.Contains(params, []byte(`"route_epoch"`)) {
-		return ctx, nil
-	}
+
 	var p struct {
 		Route proto.SessionRouteRef   `json:"route"`
 		Epoch proto.SessionRouteEpoch `json:"route_epoch"`
 	}
-	if json.Unmarshal(params, &p) != nil || p.Epoch == "" {
+	if n.logical != nil && !n.logical.Current() {
+		return ctx, context.Canceled
+	}
+	if bytes.Contains(params, []byte(`"route_epoch"`)) {
+		_ = json.Unmarshal(params, &p)
+	}
+	if p.Epoch == "" && n.logical == nil {
 		return ctx, nil
 	}
 	a, err := n.execution().Routes.Admit(id, p.Route, p.Epoch)
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, admissionKey{}, a), nil
+	return context.WithValue(ctx, admissionKey{}, a.On(n.logical)), nil
 }
 
 func codexOwnerRefusal(err error, fallback string) error {

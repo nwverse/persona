@@ -1,14 +1,11 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/sessionexec"
-
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -17,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 // Typing into someone's terminal is the riskiest thing Persona does. Before a message goes into a running agent's

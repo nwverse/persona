@@ -1,6 +1,7 @@
 package sessionexec
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -14,22 +15,30 @@ import (
 // Admission retains the original fence key even when dispatch resolves a
 // terminal or app-server alias to a different target.
 type Admission struct {
-	routes  *Routes
-	session string
-	route   proto.SessionRouteRef
-	epoch   proto.SessionRouteEpoch
+	connection *Binding[context.Context]
+	routes     *Routes
+	session    string
+	route      proto.SessionRouteRef
+	epoch      proto.SessionRouteEpoch
 }
 
 func (f *Routes) Admit(id string, route proto.SessionRouteRef, epoch proto.SessionRouteEpoch) (Admission, error) {
-	a := Admission{f, id, route, epoch}
+	a := Admission{routes: f, session: id, route: route, epoch: epoch}
 	if err := a.Check(); err != nil {
 		return Admission{}, err
 	}
 	return a, nil
 }
 
+// On binds an operation to one logical connection. Standalone callers can
+// use the route lease alone.
+func (a Admission) On(b *Binding[context.Context]) Admission { a.connection = b; return a }
+
 // Check is also used at the commit boundary after waiting for an adapter.
 func (a Admission) Check() error {
+	if b := a.connection; b != nil && (!b.Current() || b.Value().Err() != nil) {
+		return context.Canceled
+	}
 	if a.epoch == "" {
 		return nil
 	}

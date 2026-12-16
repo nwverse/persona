@@ -229,7 +229,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	n.akeys[key] = p
 	n.mu.Unlock()
 	go n.watchCodexStderr(p, agent, key, stderr)
-	p.owner.Store(n)
+	p.owner.Bind(n)
 	liveAssistants.Store(p, struct{}{})
 	go c.read(stdout)
 	go n.watchCodexExit(p, c, key, wait, releaseGates)

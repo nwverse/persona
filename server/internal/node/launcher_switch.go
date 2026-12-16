@@ -1093,7 +1093,7 @@ func (n *Node) applySwitch(ctx context.Context, id, pane string, ps proto.Pendin
 		n.logf("session %s: switch to launcher %s refused: another one is under way", id, ps.Launcher)
 		return "", false, switchUnderWay() // not typed into a pane that one is quitting and starting again (whether or not it ended since)
 	}
-	var serving *Node
+	var serving switchEndpoint
 	defer func() {
 		// last: what the switch wrote is written by then, here or by the Node serving now (the next connection's),
 		// whose list then shows the row on its launcher again

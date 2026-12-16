@@ -14,6 +14,7 @@ import (
 // Directory separates input, startup and recovery. A start may need to
 // supply its own first prompt before queued user input can run.
 type Directory struct {
+	Connection ConnectionRef[context.Context]
 	Routes     Routes
 	Input      Input
 	Recovery   Queue
