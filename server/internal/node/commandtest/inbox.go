@@ -84,7 +84,7 @@ func InboxLocalReadOnlyBashAllowedMatrix(t *testing.T, newFixture NewInbox) {
 	}
 }
 
-func InboxLocalReadOnlyBashAdversarialMatrix(t *testing.T, newFixture NewInbox) {
+func InboxLocalReadOnlyBashAdversarialMatrix(t *testing.T, newFixture NewInbox, maxBytes int) {
 
 	f := newFixture(t, true)
 
@@ -181,8 +181,8 @@ func InboxLocalReadOnlyBashAdversarialMatrix(t *testing.T, newFixture NewInbox) 
 		{name: "unquoted glob", cmd: "cat " + f.Repo + "/*"},
 		{name: "unquoted brace expansion", cmd: "cat {" + repoFile + "," + filepath.Join(f.Home, ".ssh", "id_rsa") + "}"},
 		{name: "too many commands", cmd: strings.Repeat("pwd && ", 16) + "pwd"},
-		{name: "exceeds max bytes", cmd: "git -C " + f.Repo + " log --grep='" + strings.Repeat("a", inboxReadOnlyMaxBytes) + "'"},
-		{name: "truncated command note", cmd: "git -C " + f.Repo + " status\n…（已截断，共 9999 字节）"},
+		{name: "exceeds max bytes", cmd: "git -C " + f.Repo + " log --grep='" + strings.Repeat("a", maxBytes) + "'"},
+		{name: "truncated command note", cmd: "git -C " + f.Repo + " status\n…（已截断，共 9999 字节）"}, // i18n-ignore: matches the truncation marker in command input
 		// 8. Interpreters & builders & env leakers
 		{name: "python3 -c", cmd: "python3 -c 'print(1)'"},
 		{name: "node -e", cmd: "node -e 'console.log(1)'"},

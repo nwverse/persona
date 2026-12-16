@@ -129,7 +129,7 @@ func TestInboxLocalReadOnlyBashAllowedMatrix(t *testing.T) {
 }
 func TestInboxLocalReadOnlyBashAdversarialMatrix(t *testing.T) {
 	needsLarkGate(t)
-	commandtest.InboxLocalReadOnlyBashAdversarialMatrix(t, commandInbox)
+	commandtest.InboxLocalReadOnlyBashAdversarialMatrix(t, commandInbox, inboxReadOnlyMaxBytes)
 }
 func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 	needsLarkGate(t)
