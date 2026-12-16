@@ -88,6 +88,39 @@ describe("structured decision evidence (#22595)", () => {
       expect(renderToStaticMarkup(<EvidenceLinks ask={ask} todoId="t1" />)).toContain("PR #12");
     }
   });
+
+  it("replaces a server host-only fallback label with the PR/Issue reference (#33262)", () => {
+    const issue = renderToStaticMarkup(
+      <EvidenceLink todoId="t1" label="github.com" link="https://github.com/nwverse/persona/issues/33237" />,
+    );
+    expect(issue).toContain("Issue #33237");
+    expect(issue).not.toContain(">github.com<");
+    expect(issue).toContain('href="https://github.com/nwverse/persona/issues/33237"');
+
+    const pr = renderToStaticMarkup(
+      <EvidenceLink todoId="t1" label="GitHub.COM" link="https://github.com/org/repo/pull/33262" />,
+    );
+    expect(pr).toContain("PR #33262");
+    expect(pr).not.toContain(">GitHub.COM<");
+
+    const mr = renderToStaticMarkup(
+      <EvidenceLink todoId="t1" label="gitlab.example.com" link="https://gitlab.example.com/org/repo/-/merge_requests/7" />,
+    );
+    expect(mr).toContain("MR !7");
+  });
+
+  it("keeps a genuine custom label and a host fallback on a non-reference URL", () => {
+    const custom = renderToStaticMarkup(
+      <EvidenceLink todoId="t1" label="Tracking issue" link="https://github.com/nwverse/persona/issues/33237" />,
+    );
+    expect(custom).toContain("Tracking issue");
+    expect(custom).not.toContain("Issue #33237");
+
+    const plain = renderToStaticMarkup(
+      <EvidenceLink todoId="t1" label="example.com" link="https://example.com/preview" />,
+    );
+    expect(plain).toContain("example.com");
+  });
 });
 
 describe("task report links (#32747, #33237)", () => {
