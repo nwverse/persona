@@ -5,7 +5,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -82,9 +81,7 @@ func TestLeaseExpiryRedeliversAfterCrash(t *testing.T) {
 	seedHitOutbox(t, e, "evt-crash-redeliver")
 
 	a, _ := NewStoreWithOwner(e.db, "crash-owner")
-	a.SetLease(40 * time.Millisecond)
 	b, _ := NewStoreWithOwner(e.db, "recovery-owner")
-	b.SetLease(time.Minute)
 
 	rows, err := a.ClaimBatch(ctx, 16)
 	if err != nil || len(rows) != 1 {
@@ -94,8 +91,11 @@ func TestLeaseExpiryRedeliversAfterCrash(t *testing.T) {
 	if blocked, err := b.ClaimBatch(ctx, 16); err != nil || len(blocked) != 0 {
 		t.Fatalf("B claim during A lease rows=%d err=%v want 0", len(blocked), err)
 	}
-	// A crashes: it never marks delivered. Wait for its lease to expire.
-	time.Sleep(120 * time.Millisecond)
+	// A crashes: it never marks delivered. Expire its lease deterministically by moving the
+	// deadline into the past (no wall-clock sleep), then B may reclaim the row.
+	if err := expireLease(t, e, "evt-crash-redeliver"); err != nil {
+		t.Fatal(err)
+	}
 	var deliveries int
 	n, err := b.DeliverPending(ctx, WakeSinkFunc(func(context.Context, dispatchwaitwire.Wake) error {
 		deliveries++
@@ -149,7 +149,6 @@ func TestFailedSinkRetriesAfterLease(t *testing.T) {
 	ctx := context.Background()
 	seedHitOutbox(t, e, "evt-sink-fail")
 	s, _ := NewStoreWithOwner(e.db, "flaky")
-	s.SetLease(30 * time.Millisecond)
 
 	shouldFail := true
 	var mu sync.Mutex
@@ -168,7 +167,10 @@ func TestFailedSinkRetriesAfterLease(t *testing.T) {
 	if pending != 1 {
 		t.Fatalf("pending after fail=%d want 1", pending)
 	}
-	time.Sleep(100 * time.Millisecond)
+	// Deterministically expire the failed claim's lease instead of sleeping.
+	if err := expireLease(t, e, "evt-sink-fail"); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	shouldFail = false
 	mu.Unlock()
@@ -176,6 +178,17 @@ func TestFailedSinkRetriesAfterLease(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("retry delivery n=%d err=%v want 1", n, err)
 	}
+}
+
+// expireLease forces one outbox row's claim lease into the past so reclaim is deterministic.
+func expireLease(t *testing.T, e *pgEnv, eventID string) error {
+	t.Helper()
+	return e.db.Transaction(context.Background(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(context.Background(),
+			`UPDATE dispatch_wait_wake_outbox SET lease_until=now()-interval '1 second' WHERE event_id=$1`,
+			eventID)
+		return err
+	})
 }
 
 // TestStopNewRegistrationsStillProcessesExisting is the operational guarantee: once the hub stops
