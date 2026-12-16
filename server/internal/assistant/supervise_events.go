@@ -141,7 +141,10 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c taskDoneCheck, err error) {
 	if current, ok := s.todoNow(t.ID); ok {
 		if p := current.Supervision.parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
-			return // A reply is not an observation of the watched condition.
+			// A reply is not a watch observation and must not move the park; still reconcile a stale resumed_at
+			// left by a maintenance compaction edge so it cannot block acceptance forever (#33827).
+			clearSupervisionResumed(ctx, s, t.ID, work, c.run)
+			return
 		}
 		t = current
 	}
@@ -421,6 +424,23 @@ func taskWorkingSince(s *Service, id string) time.Time {
 		return time.Now()
 	}
 	return at
+}
+
+// resumeRoundView reads the latest turn-ledger round for the stale-accept rule (#33827).
+func (s *Service) resumeRoundView(id string) (work time.Time, closed, judged bool) {
+	e, ok := s.turnOf(context.Background(), id)
+	if !ok {
+		return time.Time{}, false, false
+	}
+	return e.Work, e.State == turnDone || e.State == turnInterrupted, e.Judged != nil
+}
+
+func (s *Service) staleAcceptRefusal(id, verdict string, snap, now bool, at *time.Time) error {
+	if verdict != reviewAccepted || at == nil {
+		return nil
+	}
+	work, closed, judged := s.resumeRoundView(id)
+	return taskapp.StaleAcceptRefusalWithRound(id, verdict, snap, now, at, work, closed, judged, s.taskWorkCurrent(id, work))
 }
 
 // supervisedWorking: one of supervised task t's agents started a turn: a review waiting is moot (the work goes on),

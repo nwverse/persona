@@ -175,7 +175,7 @@ func ApplySupervisedWorking(
 
 // ResumedWorkError returns the refusal when task_review accepted answers an earlier round while newer work is unjudged.
 func ResumedWorkError(todoID string) error {
-	return fmt.Errorf("task %s cannot be accepted: its agent started a new round of work that has not been judged yet. Leave the task open and wait for the next supervision message", todoID)
+	return ResumedWorkErrorWithHint(todoID, "")
 }
 
 // CloneTime returns a copy of p, or nil when p is nil.

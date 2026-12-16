@@ -833,7 +833,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		}
 	}
 	if a.Verdict == reviewAccepted && t.Supervision != nil {
-		if err := taskapp.StaleAcceptRefusal(t.ID, a.Verdict, t.DoneAt == nil, false, t.Supervision.ResumedAt); err != nil {
+		if err := s.staleAcceptRefusal(t.ID, a.Verdict, t.DoneAt == nil, false, t.Supervision.ResumedAt); err != nil {
 			return "", err
 		}
 	}
@@ -921,14 +921,19 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
+	resumeWork, resumeClosed, resumeJudged := s.resumeRoundView(t.ID)
+	resumeCurrent := s.taskWorkCurrent(t.ID, resumeWork)
 	v, _, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 		if verdict == reviewAccepted && v.AutoReview != nil {
 			if autoReviewErr = codereview.RunningAcceptRefusal(v.AutoReview.viewInput(t.ID, time.Now().UTC()), reviewFallback); autoReviewErr != nil {
 				return false
 			}
 		}
-		if resumedErr = taskapp.StaleAcceptRefusal(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt); resumedErr != nil {
-			return false
+		if verdict == reviewAccepted && v.ResumedAt != nil {
+			resumedErr = taskapp.StaleAcceptRefusalWithRound(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt, resumeWork, resumeClosed, resumeJudged, resumeCurrent)
+			if resumedErr != nil {
+				return false
+			}
 		}
 		if verdict == reviewAccepted {
 			if modelLed {

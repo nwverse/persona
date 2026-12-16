@@ -571,7 +571,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if verdict == reviewAccepted { // delivery_gate: owner wait & criteria first, then PR/issue/deploy gate (supervise_review_delivery.go)
 		ctx = withFollowupWatchHints(ctx)
 		if t.Supervision != nil {
-			if err := taskapp.StaleAcceptRefusal(t.ID, verdict, t.DoneAt == nil, false, t.Supervision.ResumedAt); err != nil {
+			if err := s.staleAcceptRefusal(t.ID, verdict, t.DoneAt == nil, false, t.Supervision.ResumedAt); err != nil {
 				return "", err
 			}
 		}
@@ -877,6 +877,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewAccepted && closing == nil {
 			s.tasks.completionMu.Lock()
 		}
+		// Snapshot the round before the write closure; the closure uses the pure taskapp rule (#33827).
+		resumeWork, resumeClosed, resumeJudged := s.resumeRoundView(t.ID)
+		resumeCurrent := s.taskWorkCurrent(t.ID, resumeWork)
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 			if rechecking {
 				pending := pendingDeliveryRecheck(v)
@@ -898,8 +901,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 			}
-			if resumedErr = taskapp.StaleAcceptRefusal(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt); resumedErr != nil {
-				return false
+			if verdict == reviewAccepted && v.ResumedAt != nil {
+				resumedErr = taskapp.StaleAcceptRefusalWithRound(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt, resumeWork, resumeClosed, resumeJudged, resumeCurrent)
+				if resumedErr != nil {
+					return false
+				}
 			}
 			if verdict == reviewAccepted && t.DoneAt == nil && v.Waits != nil && !withdraw {
 				w := *v.Waits
