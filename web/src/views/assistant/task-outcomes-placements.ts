@@ -1,22 +1,25 @@
 // Runtime projection for `core/usage.task-outcomes` (#33506).
 //
-// Two independent explicit choices govern this region:
-//   1. `assistant.usage_task_outcomes` (default false) is the product exposure gate.
-//      When it is off the section does not mount and issues no usage requests.
-//   2. Placement overrides are the owner's fine-grained layout choice. An explicit
-//      hidden override hides one control; pinned/more shows it.
+// The Go catalog ships every new Core entry as `hidden` (governance default-exposure
+// rule). Visibility therefore follows the OFFICIAL effective projection
+// (`projectUIPlacements`: accepted baseline + owner overrides, global → form factor →
+// client scopes, recommendation host filtering), exactly like devices/actions and
+// usage-popover readers.
 //
-// The Go catalog ships every new Core entry as `hidden` to satisfy the governance
-// default-exposure rule. That recommendation baseline is the *factory* default, not a
-// second runtime gate once the owner has explicitly enabled the feature via (1): the
-// whole region would otherwise be unreachable on a freshly initialized hub and would
-// flash visible before the placement snapshot lands. So this reader honours only the
-// owner's explicit `layout.overrides` layer; the factory baseline hidden is treated as
-// "no owner preference". A missing snapshot, region or entry (not-ready / older hub /
-// partial layout) likewise keeps the controls reachable because the feature switch
-// and the API authorization already gate the data.
+// Consequences that must hold:
+//   * Before the placement snapshot loads (`placements === undefined`) nothing is shown,
+//     so there is no flash of controls that the hidden default will remove.
+//   * A fresh hub initialized from the catalog projects every entry as hidden.
+//   * An older accepted layout that has not adopted the new region projects no bucket,
+//     so the entries stay hidden until the owner explicitly enables them (layout
+//     editor adopt + set_visibility, or the product enablement path).
+//   * An explicit owner `hidden` override hides one control; pinned/more shows it.
+//
+// The product switch `assistant.usage_task_outcomes` remains the separate feature/data
+// gate: when false the section does not mount and issues no usage requests; the hub
+// returns 404 for the new routes when authorized but switched off.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { scopeLayers, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -63,52 +66,49 @@ const ALL_FIELDS: readonly (keyof ProjectedTaskOutcomes)[] = [
   "openDetailVisible",
 ];
 
-// No projection store / region: keep the bundled controls usable for the local
-// development and mock paths. The trusted Go default is hidden once the region exists.
-export const DEFAULT_TASK_OUTCOMES: ProjectedTaskOutcomes = {
-  filterAllVisible: true,
-  filterUpgradedVisible: true,
-  filterUnknownVisible: true,
-  filterOpenVisible: true,
-  natureVisible: true,
-  typeFilterVisible: true,
-  openDetailVisible: true,
+// Before the placement snapshot exists the hidden factory default wins: no control is
+// shown, which prevents the visible-then-hidden flash. Tests that render without a
+// placement provider therefore need to supply an explicit visible projection.
+export const HIDDEN_TASK_OUTCOMES: ProjectedTaskOutcomes = {
+  filterAllVisible: false,
+  filterUpgradedVisible: false,
+  filterUnknownVisible: false,
+  filterOpenVisible: false,
+  natureVisible: false,
+  typeFilterVisible: false,
+  openDetailVisible: false,
 };
-
-/**
- * Read only the owner's explicit override visibility for this region. The accepted
- * baseline and the Go recommendation carry the factory `hidden` default, which must
- * not silence a feature the owner explicitly switched on via
- * `assistant.usage_task_outcomes`; overrides are the layer a user/editor changed.
- * Scope resolution follows the same global → size → client order as projectUIPlacements,
- * with more specific scopes winning.
- */
-function explicitOverrideVisibility(
-  placements: PublicPlacements | undefined,
-  formFactor: UIPlacementFormFactor,
-): Map<string, UIPlacementVisibility> {
-  const visById = new Map<string, UIPlacementVisibility>();
-  if (!placements) return visById;
-  const scopes = scopeLayers(webUIPlacementScope(formFactor));
-  for (const scope of scopes) {
-    for (const bucket of placements.layout.overrides ?? []) {
-      if (bucket.scope !== scope || bucket.region_id !== TASK_OUTCOMES_REGION) continue;
-      for (const entry of bucket.entries ?? []) {
-        if (entry.visibility) visById.set(entry.id, entry.visibility);
-      }
-    }
-  }
-  return visById;
-}
 
 export function projectTaskOutcomes(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedTaskOutcomes {
-  // No snapshot / region / entry / explicit override means the owner made no layout
-  // choice: keep the control reachable behind the product switch. Only an explicit
-  // owner "hidden" override hides an individual control.
-  const visById = explicitOverrideVisibility(placements, formFactor);
+  if (!placements) return HIDDEN_TASK_OUTCOMES;
+  const bucket = projectUIPlacements(
+    placements.layout,
+    placements.recommendation,
+    webUIPlacementScope(formFactor),
+  ).find((item) => item.region_id === TASK_OUTCOMES_REGION);
+  // An unadopted/old layout without the region still has the factory hidden default.
+  if (!bucket) return HIDDEN_TASK_OUTCOMES;
+  // Default every known entry to hidden (the catalog factory default) so an entry
+  // missing from a partial/older projection stays hidden; the effective bucket values
+  // then override it. This mirrors the devices/actions reader's hidden-set approach.
+  const KNOWN_IDS = [
+    TASK_OUTCOMES_FILTER_ALL,
+    TASK_OUTCOMES_FILTER_UPGRADED,
+    TASK_OUTCOMES_FILTER_UNKNOWN,
+    TASK_OUTCOMES_FILTER_OPEN,
+    TASK_OUTCOMES_NATURE,
+    TASK_OUTCOMES_TYPE_FILTER,
+    TASK_OUTCOMES_OPEN_DETAIL,
+  ] as const;
+  const visById = new Map<string, UIPlacementVisibility>(KNOWN_IDS.map((id) => [id, "hidden" as const]));
+  for (const entry of bucket.entries ?? []) {
+    if (entry.binding?.hosts.includes("web") && entry.visibility) visById.set(entry.id, entry.visibility);
+  }
+  // Direct visById.get(CONST) !== "hidden" shape is also what the static projection
+  // correspondence check proves for each final control.
   return {
     filterAllVisible: visById.get(TASK_OUTCOMES_FILTER_ALL) !== "hidden",
     filterUpgradedVisible: visById.get(TASK_OUTCOMES_FILTER_UPGRADED) !== "hidden",
