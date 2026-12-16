@@ -7,6 +7,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -259,7 +262,7 @@ func TestJobsStatusLiveTool(t *testing.T) {
 			}
 			external := spec
 			external.Tool = "mcptest_external_status"
-			if _, err := h.ProbeJob(ctx, "mcptest", external); !errors.Is(err, errJobArgs) {
+			if _, err := h.ProbeJob(ctx, "mcptest", external); !errors.Is(err, errJobArgs) || countMCPToolCalls(t, log, external.Tool) != 0 {
 				t.Fatal("external reference", err)
 			}
 			gate, _ := h.jobProbes.gates.Load("mcptest")
@@ -300,7 +303,13 @@ func TestJobsStatusSchemaAndSize(t *testing.T) {
 	tool.item.ID = "sync_status"
 	tool.item.Access = "read"
 	spec := w.ProbeSpec{Tool: "sync_status", JobKey: "one"}
-	for _, ref := range []string{"file:///example.json", "https://example.invalid/remote.json"} {
+	// A missing file would also fail if the compiler allowed external reads.
+	path := filepath.Join(t.TempDir(), "schema.json")
+	if err := os.WriteFile(path, []byte(`{"type":"object"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	for _, ref := range []string{local.String(), "https://example.invalid/remote.json"} {
 		tool.item.InputSchema = []byte(`{"type":"object","$ref":"` + ref + `"}`)
 		if cache.validStatusArgs(tool, []byte("{}")) {
 			t.Fatal(ref)
@@ -328,7 +337,13 @@ func TestJobsStatusSchemaAndSize(t *testing.T) {
 }
 
 func TestJobsStatusNoApproval(t *testing.T) {
-	tree, err := parser.ParseFile(token.NewFileSet(), "jobs_status.go", nil, 0)
+	for _, file := range []string{"jobs_status.go", "jobs_schema.go"} {
+		t.Run(file, func(t *testing.T) { checkNoJobApproval(t, file) })
+	}
+}
+
+func checkNoJobApproval(t *testing.T, file string) {
+	tree, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
