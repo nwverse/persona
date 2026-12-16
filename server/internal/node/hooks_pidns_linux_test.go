@@ -104,9 +104,9 @@ func TestTranslatedHookPIDChecksReportedStart(t *testing.T) {
 }
 
 func TestCompactDiscussionSocketOwnership(t *testing.T) {
-	n, _ := testNode(t)
+	n, sid := assistantNode(t), reportSession
+	n.dir = t.TempDir()
 	events, send := hookHub(t, n), hookSock(t, n)
-	const sid = reportSession
 	proc, _ := reapTestProc(sid, 0)
 	proc.cmd.Process = &os.Process{Pid: os.Getpid()}
 	n.processes.Register(sid, "", proc)

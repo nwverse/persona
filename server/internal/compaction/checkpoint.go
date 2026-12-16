@@ -108,6 +108,23 @@ func scan(ctx context.Context, f io.Reader, id string, p CompactionProfile) *dis
 	return nil
 }
 
+// CaptureForHook stops waiting at the hook's shorter deadline even if a
+// filesystem call is still in flight. CaptureSession checks that same
+// context before replacing the cache and publishing the session update.
+func CaptureForHook(ctx context.Context, capture func(context.Context) bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	result := make(chan bool, 1)
+	go func() { result <- capture(ctx) }()
+	select {
+	case ok := <-result:
+		return ok && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // Capture serializes a session's scan, atomic replacement and validation.
 func Capture(parent context.Context, dir, id, transcript string, p CompactionProfile) bool {
 	return CaptureSession(parent, dir, id, transcript, p, nil, nil)

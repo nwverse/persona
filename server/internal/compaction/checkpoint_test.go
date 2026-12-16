@@ -157,3 +157,29 @@ func TestDiscussionProfileSwitchAndCacheLoss(t *testing.T) {
 		t.Fatal("legacy delivery checkpoint rejected")
 	}
 }
+
+func TestCompactHookCanFallBackDuringSlowWrite(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release, returned := make(chan struct{}), make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- CaptureForHook(ctx, func(scan context.Context) bool {
+			cancel()
+			<-release
+			close(returned)
+			return scan.Err() == nil
+		})
+	}()
+	select {
+	case ok := <-done:
+		close(release)
+		<-returned
+		if ok {
+			t.Fatal("late write authorized compaction")
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("hook blocked behind storage")
+	}
+}

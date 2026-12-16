@@ -89,7 +89,7 @@ func (n *Node) captureCompactEvidence(ctx context.Context, id string, st session
 }
 
 func (n *Node) preCompact(ctx context.Context, id string, st sessionState) any {
-	if !n.captureCompactEvidence(ctx, id, st) {
+	if !compaction.CaptureForHook(ctx, func(scan context.Context) bool { return n.captureCompactEvidence(scan, id, st) }) {
 		n.logger.Printf("pre-compaction checkpoint unavailable")
 	}
 	current, ok := n.state.get(id)
