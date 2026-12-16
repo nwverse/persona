@@ -94,6 +94,9 @@ class GuardTests(unittest.TestCase):
         head = self.commit("Add page-local controls")
         if (ROOT / "web/node_modules/typescript/lib/typescript.js").is_file():
             self.assertIn("IconButton", str(changed_ratchets.check(self.root, base, head)[0]))
+        else:
+            with self.assertRaisesRegex(changed_ratchets.CheckError, "Missing TypeScript"):
+                changed_ratchets.check(self.root, base, head)
 
     def test_fixture_only_change_checks_the_candidate_not_the_checkout(self):
         self.git("init", "-qb", "main")
