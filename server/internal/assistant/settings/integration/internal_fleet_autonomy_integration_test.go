@@ -389,15 +389,22 @@ func (h *fleetTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 		ls := slices.Clone(h.launchers[call.Device])
 		h.mu.Unlock()
 		return json.Marshal(map[string]any{"launchers": ls})
-	case assistant.DeviceSessionItems:
+	case assistant.DeviceSessionItems: // a test's own items first (a patrol turn), else a known session's owner turn
 		var p struct {
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal(call.Params, &p)
 		h.mu.Lock()
-		items := slices.Clone(h.items[p.SessionID])
+		items, own := h.items[p.SessionID]
+		known := slices.ContainsFunc(h.sessions[call.Device], func(s proto.Session) bool { return s.SessionID == p.SessionID })
 		h.mu.Unlock()
-		return json.Marshal(map[string]any{"items": items})
+		if own {
+			return json.Marshal(map[string]any{"items": slices.Clone(items)})
+		}
+		if !known {
+			return json.RawMessage(`{"items":[]}`), nil
+		}
+		return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Run the tests"}]}`), nil
 	case "session.retire", "session.retire_guarded":
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -416,18 +423,6 @@ func (h *fleetTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 		h.started = append(h.started, call.Device+":"+p.Cwd)
 		h.mu.Unlock()
 		return json.RawMessage(`{"session_id":"agent_started_1"}`), nil
-	case "session.items":
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		_ = json.Unmarshal(call.Params, &p)
-		h.mu.Lock()
-		known := slices.ContainsFunc(h.sessions[call.Device], func(s proto.Session) bool { return s.SessionID == p.SessionID })
-		h.mu.Unlock()
-		if !known {
-			return json.RawMessage(`{"items":[]}`), nil
-		}
-		return json.RawMessage(`{"items":[{"role":"user","kind":"text","text":"Run the tests"}]}`), nil
 	default:
 		return h.batchTestHub.DeviceCall(ctx, call)
 	}

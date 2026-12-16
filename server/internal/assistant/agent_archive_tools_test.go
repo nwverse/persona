@@ -257,7 +257,7 @@ func TestAgentArchiveCloseToolRefusesBusy(t *testing.T) {
 // stays archived, and the answer says it is still open and why.
 func TestAgentArchiveCloseToolReportsPartialFailure(t *testing.T) {
 	ft, row := closeTestService(t, nil)
-	_ = ft.st.PutSetting(t.Context(), originsKey, map[string]convOrigin{"conv1": {MachineID: "server", Origin: OriginUser, By: originByStart, At: time.Now().UTC()}})
+	seedVerifiedOwnerTurn(t, ft.s, ft.f, "server", "conv1", "Archive and close that idle Agent") // an owner turn, not a scheduled one
 	ft.f.mu.Lock()
 	ft.f.retireErr = &rpc.Error{Code: "not_retirable", Message: "this session belongs to another tool"}
 	ft.f.mu.Unlock()
