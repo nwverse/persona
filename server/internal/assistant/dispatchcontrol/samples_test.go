@@ -3,6 +3,7 @@ package dispatchcontrol
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"strings"
 	"testing"
@@ -75,21 +76,21 @@ func TestDispatchObservedReportPublication(t *testing.T) {
 func TestDispatchReviewCyclePublication(t *testing.T) {
 	for _, n := range []int{1, 2, 3} {
 		st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
-		read := func(i int) (string, string, int, time.Time) {
+		read := func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
 			at := time.Unix(int64(i+1), 0)
 			if i == 1 {
-				return "accepted", "", 0, at
+				return "accepted", "", 0, at, nil
 			}
 			if i == 2 {
-				return "rework", "external_input", 1, at
+				return "rework", "external_input", 1, at, nil
 			}
 			if i == 3 {
-				return "rework", "substantive_new", 2, at
+				return "rework", "substantive_new", 2, at, nil
 			}
 			if i == 0 {
-				return "rework", "quality_defect", 1, at
+				return "rework", "quality_defect", 1, at, nil
 			}
-			return "rework", "quality_defect", 3 + (i-4)/2, at
+			return "rework", "quality_defect", 3 + (i-4)/2, at, []assistantwire.ReviewCheck{{Criterion: "criterion", Evidence: "defect"}}
 		}
 		for _, want := range []bool{true, false} {
 			if ok, err := Quality(t.Context(), st, "id", "p", 4+n*2, read); ok != want || err != nil {
@@ -116,5 +117,15 @@ func TestDispatchReportMetricsAreNotConclusions(t *testing.T) {
 	}
 	if st.rev != 0 {
 		t.Fatal("counter generated an observation")
+	}
+}
+
+func TestDispatchReviewMissingIdentityNoUpgrade(t *testing.T) {
+	st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
+	ok, err := Quality(t.Context(), st, "t", "p", 2, func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
+		return "rework", "quality_defect", i + 1, time.Now(), nil
+	})
+	if ok || err != ErrRejected || st.rev != 0 {
+		t.Fatal(ok, err, st.rev)
 	}
 }

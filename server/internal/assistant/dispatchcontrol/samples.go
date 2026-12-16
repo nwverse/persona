@@ -89,18 +89,18 @@ func ReportPair(ctx context.Context, store any, id, project, machine, session st
 
 // Quality is reconstructed from committed review rounds. A delivery retry
 // reuses the same round, independent of callback time and session changes.
-func Quality(ctx context.Context, store any, id, project string, n int, read func(int) (string, string, int, time.Time)) (bool, error) {
+func Quality(ctx context.Context, store any, id, project string, n int, read func(int) (string, string, int, time.Time, []assistantwire.ReviewCheck)) (bool, error) {
 	if n < 1 {
 		return false, nil
 	}
-	verdict, kind, round, stamp := read(n - 1)
+	verdict, kind, round, stamp, _ := read(n - 1)
 	if verdict != "rework" || kind != "quality_defect" || round <= 0 || stamp.IsZero() {
 		return false, nil
 	}
-	seen := map[int]bool{}
+	var reviews []r.QualityReview
 	cycle := "initial"
 	for i := n - 1; i >= 0; i-- {
-		v, k, num, at := read(i)
+		v, k, num, at, checks := read(i)
 		if v == "accepted" {
 			if at.IsZero() {
 				return false, ErrRejected
@@ -112,12 +112,28 @@ func Quality(ctx context.Context, store any, id, project string, n int, read fun
 			if num <= 0 || num > round {
 				return false, ErrRejected
 			}
-			seen[num] = true
+			var refs []string
+			for _, check := range checks {
+				if !check.Met && (strings.TrimSpace(check.Criterion) != "" || strings.TrimSpace(check.Evidence) != "") {
+					refs = append(refs, Digest(strings.TrimSpace(check.Criterion), strings.TrimSpace(check.Evidence)))
+				}
+			}
+			slices.Sort(refs)
+			fingerprint := ""
+			if len(refs) > 0 {
+				fingerprint = Digest(slices.Compact(refs)...)
+			}
+			reviews = append(reviews, r.NewQualityReview(v, "substantive_new", true, "", "", fingerprint, num))
 		}
 	}
-	failure := Digest(id, cycle, "quality", strconv.Itoa(round))
+	// The current review is first. No round-only identity may justify promotion.
+	total, ids, complete := r.CountQualityFailures(reviews)
+	if !complete || total == 0 || len(ids) == 0 {
+		return false, ErrRejected
+	}
+	failure := Digest(id, cycle, "quality", ids[0])
 	trigger := Digest(failure, stamp.UTC().Format(time.RFC3339Nano))
-	ev := r.Evaluate(ctx, r.NewObservation().WithTodo(id).WithTrigger(trigger).WithFailure(failure).WithSignal(r.SignalQuality).WithQualityFailures(len(seen)))
+	ev := r.Evaluate(ctx, r.NewObservation().WithTodo(id).WithTrigger(trigger).WithFailure(failure).WithSignal(r.SignalQuality).WithQualityFailures(total))
 	count, ok := ev.QualityFailures()
 	if !ok {
 		return false, ErrRejected
