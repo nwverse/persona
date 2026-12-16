@@ -215,6 +215,8 @@ var (
 const (
 	ownerSender = "我"   // i18n-ignore: the connector's own words, matched, never shown
 	atOwnerNote = "@了我" // i18n-ignore: the connector's own words, matched, never shown
+	senderColon = "："   // i18n-ignore: the connector's own punctuation, matched, never shown
+	senderParen = "（"   // i18n-ignore: the connector's own punctuation, matched, never shown
 )
 
 // SettleToolUnsupported says an error shows a connector has no group.tool / messages_around to read a conversation.
@@ -254,7 +256,7 @@ func AddressesOwner(contextText, fresh string) bool {
 		}
 	}
 	for _, line := range strings.Split(fresh, "\n") {
-		if sender, _, ok := strings.Cut(stripTime(line), "："); ok && strings.Contains(sender, atOwnerNote) {
+		if sender, _, ok := strings.Cut(stripTime(line), senderColon); ok && strings.Contains(sender, atOwnerNote) {
 			return true
 		}
 		_, targets := contextNote(line)
@@ -294,7 +296,8 @@ func stripTime(line string) string {
 // ownLine says a context line is the owner's: its sender is 我, with or without a note in brackets after it.
 func ownLine(line string) bool {
 	rest, ok := strings.CutPrefix(stripTime(line), ownerSender)
-	return ok && (strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "（") || strings.HasPrefix(rest, "("))
+	return ok && (strings.HasPrefix(rest, senderColon) || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, senderParen) ||
+		strings.HasPrefix(rest, "("))
 }
 
 // BuildSettlePromptLines converts messages strictly after floor (excluding owner recalls) into
