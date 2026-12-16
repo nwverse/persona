@@ -374,7 +374,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	p.mu.Lock()
 	idle := !p.workingLocked() && !subagentActive && len(p.controls) == 0
 	p.mu.Unlock()
-	state, known := n.state.get(p.id)
+	state, _ := n.state.get(p.id)
 	if !same || !idle || state.SegmentRetired {
 		return
 	}
@@ -384,11 +384,11 @@ func (n *Node) compactIdle(p *assistantProc) {
 	}
 	command := n.assistantCompactCommand(p.id)
 	fresh, _ := n.state.get(p.id)
-	if fresh.CompactProfile == compaction.Discussion {
-		if fresh.CompactInstructions == "" || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion) {
+	if fresh.CompactProfile == compaction.Discussion() {
+		if fresh.CompactInstructions == "" || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion()) {
 			return
 		}
-	} else if fresh.CompactProfile != compaction.Delivery && (known || n.peer != nil) && !state.IsMain && !state.IsLeader && state.TaskID == "" {
+	} else if fresh.CompactProfile != compaction.Delivery() && !state.IsMain && !state.IsLeader && state.TaskID == "" {
 		return
 	}
 	n.forgetCacheWarm(p.id)

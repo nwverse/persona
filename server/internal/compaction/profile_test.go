@@ -29,7 +29,7 @@ func TestCompactCheckpoint(t *testing.T) {
 	write("room", "user", "unrelated fragment?")
 	f.WriteString(`{"type":"assistant","sessionId":"room","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/plan.md","offset":45}}]}}` + "\n")
 	f.Close()
-	for p, want := range map[CompactionProfile]int{Delivery: 4096, Discussion: 10240} {
+	for p, want := range map[CompactionProfile]int{Delivery(): 4096, Discussion(): 10240} {
 		if p.Budget() != want || !Capture(dir, "room", file, p) {
 			t.Fatal(p)
 		}
@@ -71,7 +71,7 @@ func TestCompactLastSummary(t *testing.T) {
 }
 
 func TestCompactUTF8Limits(t *testing.T) {
-	for _, p := range []CompactionProfile{Delivery, Discussion} {
+	for _, p := range []CompactionProfile{Delivery(), Discussion()} {
 		limit := p.Budget()
 		exact := strings.Repeat("界", limit/3) + strings.Repeat("a", limit%3)
 		if got := textfmt.ClipHandoffSummaryBytes(exact, limit); got != exact {
@@ -79,7 +79,21 @@ func TestCompactUTF8Limits(t *testing.T) {
 		}
 		got := textfmt.ClipHandoffSummaryBytes(exact+"界", limit)
 		if len(got) > limit || !utf8.ValidString(got) {
-			t.Fatalf("%s clipped to %d bytes", p, len(got))
+			t.Fatalf("%v clipped to %d bytes", p, len(got))
 		}
+	}
+}
+
+func TestCompactProfileWire(t *testing.T) {
+	for _, p := range []CompactionProfile{Delivery(), Discussion()} {
+		b, err := json.Marshal(p)
+		var decoded CompactionProfile
+		if err != nil || json.Unmarshal(b, &decoded) != nil || decoded != p {
+			t.Fatalf("round trip %q", b)
+		}
+	}
+	p := Delivery()
+	if json.Unmarshal([]byte(`"future"`), &p) != nil || p.Known() {
+		t.Fatal("unknown profile selected a real policy")
 	}
 }

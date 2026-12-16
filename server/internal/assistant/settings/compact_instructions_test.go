@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/compaction"
 )
 
 type compactStore struct{ values map[string]any }
@@ -155,8 +157,8 @@ func TestCompactRenderDefaultClause(t *testing.T) {
 func TestCompactProfiles(t *testing.T) {
 	for _, cap := range []int{0, 4096, 65536} {
 		st := &compactStore{values: map[string]any{CompactSummaryMaxBytesKey: cap}}
-		delivery := *ForProfile(t.Context(), st, "en", "ops_delivery")
-		discussion := *ForProfile(t.Context(), st, "en", "open_discussion")
+		delivery := *ForProfile(t.Context(), st, "en", compaction.Delivery())
+		discussion := *ForProfile(t.Context(), st, "en", compaction.Discussion())
 		if !strings.Contains(delivery, "4096 B") || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4096 B") {
 			t.Fatal(delivery, discussion)
 		}

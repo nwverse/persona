@@ -18,15 +18,23 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-type CompactionProfile string
+// CompactionProfile has an unknown zero value for peers predating the contract.
+type CompactionProfile struct{ name string }
 
-const (
-	Delivery   CompactionProfile = "ops_delivery"
-	Discussion CompactionProfile = "open_discussion"
-)
+func Delivery() CompactionProfile                        { return CompactionProfile{"ops_delivery"} }
+func Discussion() CompactionProfile                      { return CompactionProfile{"open_discussion"} }
+func (p CompactionProfile) Known() bool                  { return p == Delivery() || p == Discussion() }
+func (p CompactionProfile) MarshalText() ([]byte, error) { return []byte(p.name), nil }
+func (p *CompactionProfile) UnmarshalText(b []byte) error {
+	*p = CompactionProfile{string(b)}
+	if !p.Known() {
+		*p = CompactionProfile{}
+	}
+	return nil
+}
 
 func (p CompactionProfile) Budget() int {
-	if p == Discussion {
+	if p == Discussion() {
 		return 10240
 	}
 	return 4096
@@ -34,9 +42,9 @@ func (p CompactionProfile) Budget() int {
 
 func Select(delivery bool) CompactionProfile {
 	if delivery {
-		return Delivery
+		return Delivery()
 	}
-	return Discussion
+	return Discussion()
 }
 
 // Ledger entries are excerpts, never permissions or inferred decisions.
@@ -203,7 +211,7 @@ func Load(dir, id string) string {
 		return ""
 	}
 	b, err := os.ReadFile(path(dir, id))
-	if err != nil || len(b) > Discussion.Budget() {
+	if err != nil || len(b) > Discussion().Budget() {
 		return ""
 	}
 	return string(b)

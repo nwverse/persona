@@ -252,7 +252,7 @@ func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
 func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
-	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: "open_discussion", CompactInstructions: "discussion"})
+	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
 	proc, in := reapTestProc(id, 2*assistantIdleTimeout)
 	n.procs[id] = proc
 	n.compactIdle(proc)

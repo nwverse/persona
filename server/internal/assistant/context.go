@@ -125,7 +125,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 	}
 	if firstAfterClear {
-		return ContextResult{Text: text, CompactProfile: compaction.Delivery, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), compaction.Delivery)}
+		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), compaction.Delivery())}
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision

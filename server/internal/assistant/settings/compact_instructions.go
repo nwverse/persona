@@ -140,7 +140,7 @@ func ReadCompact(ctx context.Context, st CompactStore) prompts.CompactInstructio
 
 // ForProfile keeps owner overrides for delivery and protects discussion evidence from legacy short templates.
 func ForProfile(ctx context.Context, st CompactStore, language string, p compaction.CompactionProfile) *string {
-	if p == compaction.Discussion {
+	if p == compaction.Discussion() {
 		return CompactStringPtr(prompts.RenderDiscussion(language))
 	}
 	c := ReadCompact(ctx, st)

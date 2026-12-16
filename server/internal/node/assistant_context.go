@@ -612,7 +612,7 @@ type contextAnswer struct {
 	requestedRecoveryID string
 	RecoveryID          string                       `json:"recovery_id,omitempty"`
 	Recovery            string                       `json:"recovery,omitempty"`
-	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitempty"`
+	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
 	CompactInstructions *string                      `json:"compact_instructions,omitempty"` // nil = omitted by an older/recovery hub
 	Text                string                       `json:"text"`
 	Revision            int64                        `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)

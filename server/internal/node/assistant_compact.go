@@ -718,7 +718,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
 	limit := textfmt.HandoffSummaryMaxBytes
-	if st, ok := n.state.get(id); ok && (st.IsMain || st.IsLeader || st.CompactProfile != "") {
+	if st, ok := n.state.get(id); ok && (st.IsMain || st.IsLeader || st.CompactProfile.Known()) {
 		limit = st.CompactProfile.Budget()
 	}
 	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, limit), Recent: recentTurns(page, at, skipBackground)}, nil

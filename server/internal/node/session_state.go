@@ -164,7 +164,7 @@ type sessionState struct {
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string                       `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool                         `json:"recovery_hook_pending,omitempty"`
-	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitempty"`
+	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
 	CompactInstructions string                       `json:"compact_instructions,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock and unattended compaction latch.
 	IdleCompaction *idleCompactionState `json:"idle_compaction,omitempty"`
