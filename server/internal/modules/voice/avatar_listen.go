@@ -89,7 +89,7 @@ var (
 
 // listenAfter runs f after d (time.AfterFunc, or the plugin's stand-in in tests) and returns what stops it.
 func (c *conversation) listenAfter(d time.Duration, f func()) func() bool {
-	if c.pl.listenAfter != nil {
+	if c.pl != nil && c.pl.listenAfter != nil {
 		return c.pl.listenAfter(d, f)
 	}
 	return time.AfterFunc(d, f).Stop
@@ -297,7 +297,7 @@ type listenDialer func(ctx context.Context, p *Provider, w wire, model string) (
 func (c *conversation) listenBlocked(now time.Time) string {
 	a := c.av
 	switch {
-	case !c.pl.cfg.AvatarListen:
+	case c.pl == nil || !c.pl.cfg.AvatarListen: // no plugin: a conversation a unit test builds by itself
 		return "off in the settings"
 	case c.closed:
 		return "the call ended"

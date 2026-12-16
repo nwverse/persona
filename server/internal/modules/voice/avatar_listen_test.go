@@ -164,6 +164,7 @@ func TestListenGates(t *testing.T) {
 	}{
 		{"all open", func(*conversation) {}, ""},
 		{"setting off", func(c *conversation) { c.pl.cfg.AvatarListen = false }, "off in the settings"},
+		{"no plugin (a unit test's own call)", func(c *conversation) { c.pl = nil }, "off in the settings"},
 		{"model not verified", func(c *conversation) { c.model = "m2" }, "the model is not verified to listen silently"},
 		{"empty allowlist", func(c *conversation) { c.pl.cfg.AvatarListenModels = nil }, "the model is not verified to listen silently"},
 		{"no avatar negotiated", func(c *conversation) { c.av = nil }, "the call has no avatar"},
