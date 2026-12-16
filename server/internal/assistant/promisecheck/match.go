@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,6 +55,11 @@ func untrackedPromises(reply string) []string {
 				continue
 			}
 			match := promisePattern.FindString(sentence)
+			if recurringPromise(sentence) || self.MatchString(sentence) && strings.Contains(sentence, "します") && followAction.MatchString(sentence) && !attributed.MatchString(sentence) && !listExcluded.MatchString(sentence) { // i18n-ignore: Japanese affirmative
+				match = strings.TrimSuffix(sentence, ".")
+			} else if cadence(sentence) != "" && (attributed.MatchString(sentence) || reportedPlan.MatchString(sentence) || listExcluded.MatchString(sentence) || userChecklist.MatchString(sentence)) {
+				continue
+			}
 			if match == "" {
 				match = casualPromisePattern.FindString(sentence)
 			}
@@ -145,15 +149,7 @@ func actionCount(items []proto.Item, list bool) int {
 		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
 			continue
 		}
-		name, input := it.ToolName, it.ToolInput
-		// Folded calls keep the outer tool_use id and result, while the durable action
-		// is in the envelope. Inspect the inner name/arguments exactly as dispatch did.
-		if inner, args, ok := compat.FoldInnerCall(name, input); ok {
-			name, input = inner, args
-		}
-		if i := strings.LastIndex(name, "__"); i >= 0 {
-			name = name[i+2:]
-		}
+		name, input := toolCall(it)
 		switch name {
 		case "task_spawn", "agent_start":
 			if list {

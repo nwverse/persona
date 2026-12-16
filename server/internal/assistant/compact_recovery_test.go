@@ -221,11 +221,7 @@ func TestPromptContextDedupCompactRecovery(t *testing.T) {
 	prepared.State = append(prepared.State, prompts.RecoveryEntry{Source: "todo/active", Text: "Current task status"})
 	decision := "Verbatim owner decision. " + strings.Repeat("Details. ", 300)
 	prepared.Decisions = append(prepared.Decisions, prompts.RecoveryEntry{Source: "todo/active/decision/one", Text: decision})
-	s.compactRecovery.mu.Lock()
-	s.compactRecovery.entries = map[[2]string]compactRecoveryCached{
-		{p.MachineID, p.SessionID}: {data: prepared, at: time.Now()},
-	}
-	s.compactRecovery.mu.Unlock()
+	prepareRecovery(t, s, p.MachineID, p.SessionID, prepared)
 	setSettings(t, s, func(v *Settings) { v.PromptContextDedup = ptr(true) })
 	p.RecoveryOnly = true
 	got := s.compactRecoveryContext(ctx, p).Recovery
@@ -322,10 +318,8 @@ func TestCompactRecoveryNativeHookUsesPreparedScopedRecords(t *testing.T) {
 			f.hello.Locale = tc.locale
 			s := newTestService(t, f)
 			setSettings(t, s, func(v *Settings) { v.Main = "main" })
-			s.compactRecovery.entries = map[[2]string]compactRecoveryCached{
-				{"server", "main"}: {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/prepared", Text: "PREPARED_STATE"}}}, at: time.Now()},
-				{"other", "main"}:  {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/other", Text: "OTHER_MACHINE"}}}, at: time.Now()},
-			}
+			prepareRecovery(t, s, "server", "main", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/prepared", Text: "PREPARED_STATE"}}})
+			prepareRecovery(t, s, "other", "main", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/other", Text: "OTHER_MACHINE"}}})
 			f.setItems(proto.Item{ID: "latest", Seq: 9, Role: "user", Kind: proto.KindText, Text: "LATEST_QUOTE"})
 			got := s.Context(t.Context(), ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "native-checkpoint", RecoveryOnly: true})
 			if got.Text != "" || got.RecoveryID != "native-checkpoint" || !strings.Contains(got.Recovery, "PREPARED_STATE") || !strings.Contains(got.Recovery, "LATEST_QUOTE") || strings.Contains(got.Recovery, "OTHER_MACHINE") {
@@ -444,11 +438,30 @@ func TestCompactRecoveryExpiredPrewarm(t *testing.T) {
 	e.s.prepareCompactRecovery(context.WithValue(t.Context(), st, true), ContextParams{MachineID: "server", SessionID: "main"})
 	c := &e.s.compactRecovery
 	waitFor(t, "expired recovery prewarm", func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.busy != nil && !c.busy[[2]string{"server", "main"}]
+		return !c.Preparing([2]string{"server", "main"})
 	})
-	if len(c.entries) != 0 {
+	if _, ok := c.Load([2]string{"server", "main"}, 0); ok {
 		t.Fatal("cached an expired recovery")
+	}
+}
+
+func prepareRecovery(t *testing.T, s *Service, machine, sid string, data compactRecoveryData) {
+	key := [2]string{machine, sid}
+	s.compactRecovery.Prepare(t.Context(), key, 0, func(context.Context) compactRecoveryData { return data })
+	waitFor(t, "prepared recovery", func() bool { return !s.compactRecovery.Preparing(key) })
+}
+
+func TestCompactRecoveryRetiresHistoricalCardlessReview(t *testing.T) {
+	old := time.Now().AddDate(0, 0, -9)
+	todo := Todo{DoneAt: &old, DoneBy: db.DoneByReview, Supervision: &Supervision{State: reviewAccepted}}
+	ask := acceptAsk{AskedAt: old, NoCard: true, Conclusion: true}
+	for _, policy := range []string{"", "guided", "autonomous"} {
+		if acceptRoundWaits(&ask, todo, false, policy) || !ask.AcceptedAt.IsZero() {
+			t.Fatal(policy)
+		}
+	}
+	ask.MessageID = "card"
+	if !acceptRoundWaits(&ask, todo, false, "guided") {
+		t.Fatal("live card lost")
 	}
 }

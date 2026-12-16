@@ -81,6 +81,12 @@ func (c *Component) ObserveSessions(ctx context.Context, machine string, sids []
 		if compactionFinished {
 			c.host.SchedulePendingSupervision()
 		}
+		if h, ok := c.host.(auditHost); ok {
+			ref := maincompact.NewRef(machine, sid)
+			if since, ready := c.book.TakeAudit(ref); ready {
+				go c.audit(context.WithoutCancel(ctx), ref, h, since)
+			}
+		}
 		if scheduleDelayed {
 			c.Schedule(context.WithoutCancel(ctx), c.mainAutoCompactDelayedSettled, machine, sid)
 		}

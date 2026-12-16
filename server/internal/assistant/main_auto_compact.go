@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,4 +170,21 @@ func mainAutoCompactTurnEndOf(v Settings) bool {
 
 func (s *Service) mainAutoCompactTurnEnd(ctx context.Context) bool {
 	return mainAutoCompactTurnEndOf(s.settings(ctx))
+}
+
+func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary string) {
+	s := h.s
+	cfg := s.settings(ctx)
+	if s.compactRole(ctx, cfg, machine, sid) == "" || s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, Todo{}, false)
+	if hidden == nil {
+		return
+	}
+	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
+	autocompact.Correct(ctx, s.store(), waits, machine, sid, summary, string(s.lang(ctx)), func(key, text string) error {
+		_, err := s.queueRelayDurable(sid, relayMsg{OnceID: key, From: "compact_audit", FromTitle: "Persona", Tool: "compact_audit", Text: text, At: time.Now().UTC()})
+		return err
+	})
 }

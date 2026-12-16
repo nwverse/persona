@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -65,5 +66,28 @@ func TestBookEvictsBeyondBound(t *testing.T) {
 	b.mu.Unlock()
 	if n > maxTrackedSessions {
 		t.Fatalf("tracked sessions=%d exceed bound %d", n, maxTrackedSessions)
+	}
+}
+
+func TestTakeAuditDistinguishesFailureAndReplay(t *testing.T) {
+	b := &Book{}
+	ref := NewRef("box", "main")
+	now := time.Now()
+	observe := func(state string, at time.Time) {
+		b.ObserveSessions(ref, []proto.Session{{SessionID: "main", Compaction: &proto.Compaction{State: state, StartedAt: at}}})
+	}
+	observe(proto.CompactionRunning, now)
+	observe(proto.CompactionFailed, now)
+	if _, ok := b.TakeAudit(ref); ok {
+		t.Fatal("failed")
+	}
+	next := now.Add(time.Minute)
+	observe(proto.CompactionDone, next)
+	if since, ok := b.TakeAudit(ref); !ok || !since.Equal(next) {
+		t.Fatal(since, ok)
+	}
+	observe(proto.CompactionDone, next)
+	if _, ok := b.TakeAudit(ref); ok {
+		t.Fatal("replay")
 	}
 }

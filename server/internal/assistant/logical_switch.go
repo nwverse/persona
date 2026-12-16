@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
@@ -1097,6 +1098,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			}
 			return activationErr
 		}
+		if isMainSession(s.settings(ctx), c.MachineID, c.SessionID) {
+			s.retireOpenPlans(ctx, c.SessionID)
+		}
 		retiredEpoch := c.Epoch
 		source, hadSource := c.Active()
 		var err error
@@ -1576,8 +1580,13 @@ func (s *Service) handoffOpenTodos(ctx context.Context, sid string) string {
 func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string) string {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	lang := string(s.lang(ctx))
+	receipts := ""
+	if s.promiseCheckEligible(ctx, machine, sid) {
+		receipts = promisecheck.Recovery(ctx, s.store(), machine, sid, lang)
+	}
 	if sid == "" || s.ensureTodosLoaded(ctx) != nil {
-		return ""
+		return receipts
 	}
 	var todos []Todo
 	hidden := s.privateSeats(ctx, sid)
@@ -1611,7 +1620,7 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 		item.Runtime(t.WaitState)
 		ptrs = append(ptrs, truth.Pointer(waits, item, segmentrotate.NewOpenTodoPointer))
 	}
-	return segmentrotate.FormatOpenTodoPointers(string(s.lang(ctx)), ptrs)
+	return segmentrotate.FormatRecoveryPointers(lang, ptrs, receipts)
 }
 
 func forwardLogicalHandoff(prev json.RawMessage, from, to string) (json.RawMessage, error) {
@@ -1785,7 +1794,7 @@ var logicalSummaryTimeout = 60 * time.Second
 // fallback names why it went ahead without a new summary ("" when it has one); only the end of ctx itself is
 // returned as an error.
 func summarizeLogicalHandoff(ctx context.Context, h mainHandoff, previousSummary string, run func(context.Context) (assistantwire.ModelCompleteResult, error)) (mainHandoff, string, error) {
-	result, err := waitLogicalSummary(ctx, run)
+	result, err := segmentrotate.WaitSummary(ctx, logicalSummaryTimeout, run)
 	if err == nil {
 		if clean := segmentrotate.SanitizeText(result.Text); clean != "" {
 			h.Summary = clean
@@ -1825,28 +1834,6 @@ func logicalSummaryFallback(err error) string {
 		return "the knowledge-processing model is unavailable"
 	default:
 		return "the summary call failed: " + logicalSwitchErrorText(err)
-	}
-}
-
-// waitLogicalSummary makes the one bounded summary call: it never waits out a pause or retries, and it stops waiting
-// at logicalSummaryTimeout even when run does not honour its context.
-func waitLogicalSummary(ctx context.Context, run func(context.Context) (assistantwire.ModelCompleteResult, error)) (assistantwire.ModelCompleteResult, error) {
-	call, cancel := context.WithTimeout(ctx, logicalSummaryTimeout)
-	defer cancel()
-	type answer struct {
-		out assistantwire.ModelCompleteResult
-		err error
-	}
-	done := make(chan answer, 1)
-	go func() {
-		out, err := run(call)
-		done <- answer{out, err}
-	}()
-	select {
-	case a := <-done:
-		return a.out, a.err
-	case <-call.Done():
-		return assistantwire.ModelCompleteResult{}, call.Err()
 	}
 }
 

@@ -78,35 +78,51 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 		return
 	}
 	reply, items, err := m.host.LastTurn(ctx, machine, session)
-	if err != nil || reminderTurn(items) {
+	if err != nil {
 		return
 	}
-	promises := listPromises(reply)
+	store := m.base.Store()
+	if store == nil {
+		return
+	}
+	st, _ := store.(receiptStore)
+	var resolved []string
+	if st != nil {
+		resolved = recordedItems(items)
+	}
+	var promises []string
+	if !reminderTurn(items) {
+		promises = listPromises(reply)
+	}
 	k := len(promises)
-	var recorded int
-	var role string
+	recorded := 0
+	labels := map[string]string{}
+	var candidates []string
+	add := func(key, label string, covered bool) {
+		h := digest(key)
+		if covered {
+			resolved = append(resolved, h)
+			return
+		}
+		candidates = append(candidates, h)
+		labels[h] = label
+	}
 	if k >= 2 {
 		recorded = actionCount(items, true)
-		if k <= recorded {
-			return
+		for _, item := range promises {
+			add("list\x00"+item, "follow-up", recorded >= k)
 		}
-		// Eligibility already limits the remaining conversations to main.
-		role = "main"
-		if seat, ok := m.seats.ActiveSupervisor(ctx, session); ok {
-			if seat.IsSpace() {
-				role = "space"
-			} else {
-				role = "direction"
+	} else if !reminderTurn(items) {
+		action := promiseActionInTurn(items)
+		for _, p := range untrackedPromises(reply) {
+			label, covered := "follow-up", action
+			if want := cadence(p); want != "" {
+				label, covered = want, scheduled(items, want)
 			}
+			add(p, label, covered)
 		}
-	} else {
-		if promiseActionInTurn(items) {
-			return
-		}
-		promises = untrackedPromises(reply)
 	}
-	store := m.base.Store()
-	if len(promises) == 0 || store == nil {
+	if len(candidates) == 0 && (st == nil || len(resolved) == 0) {
 		return
 	}
 	m.mu.Lock()
@@ -116,7 +132,8 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 		return
 	}
 	// Per-conversation fingerprints survive restart and compaction; never store reply text here.
-	key := fmt.Sprintf("assistant.promise_check_seen.%x", sha256.Sum256([]byte(machine+"/"+session)))
+	scope := digest(machine + "/" + session)
+	key := "assistant.promise_check_seen." + scope
 	seen := map[string]bool{}
 	if _, err := store.Setting(ctx, key, &seen); err != nil {
 		return
@@ -125,17 +142,40 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 		seen = map[string]bool{}
 	}
 	var fresh []string
-	for _, p := range promises {
-		if k >= 2 {
-			// A shadow receipt must never suppress a later sentence advisory.
-			p = "list\x00" + p
-		}
-		h := fmt.Sprintf("%x", sha256.Sum256([]byte(p)))
+	for _, h := range candidates {
 		if !seen[h] {
 			fresh = append(fresh, h)
 		}
 	}
-	if len(fresh) == 0 {
+	gap := len(fresh)
+	if k >= 2 {
+		gap = min(gap, max(0, k-recorded))
+	}
+	role := "main"
+	if gap > 0 {
+		if seat, ok := m.seats.ActiveSupervisor(ctx, session); ok {
+			role = "direction"
+			if seat.IsSpace() {
+				role = "space"
+			}
+		}
+	}
+	if st != nil {
+		pending := map[string]string{}
+		// Carrier counts estimate the gap only. Keep a bounded set of
+		// candidate references and mark all observed items seen below.
+		for _, h := range fresh[len(fresh)-gap:] {
+			pending[h] = labels[h]
+			if role == "space" {
+				pending[h] = ""
+			}
+		}
+		if err := st.ApplyPromiseReceipts(ctx, scope, session, pending, resolved); err != nil {
+			m.base.Logf("promise check: receipt store unavailable")
+			return
+		}
+	}
+	if gap == 0 {
 		return
 	}
 	// Persist before queuing: a failed enqueue rolls back the receipt for a later retry.
@@ -148,7 +188,7 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 	if k >= 2 {
 		// Writes are a proxy, not an item mapping. Cap the estimated gap
 		// at the number of newly observed items on a partial replay.
-		gap := min(k-recorded, len(fresh))
+
 		m.detections++
 		m.untracked += uint64(gap)
 		slices.Sort(fresh)
@@ -158,6 +198,12 @@ func (m *Module) Check(ctx context.Context, machine, session string) {
 		return
 	}
 	text := prompts.RenderPromiseCheckReminder(string(m.base.Lang(ctx)))
+	for _, h := range fresh {
+		if labels[h] != "follow-up" {
+			text = prompts.RenderCadenceCheck(string(m.base.Lang(ctx)))
+			break
+		}
+	}
 	if err := m.host.QueueReminder(ctx, machine, session, text); err != nil {
 		for _, h := range fresh {
 			delete(seen, h)

@@ -1,0 +1,2 @@
+{{if or (eq .Language "English") (eq .Language "en")}}Unresolved follow-ups (estimate {{.Total}}). Check the original promises and records before acting. No new permission.{{else if or (eq .Language "日本語") (eq .Language "ja")}}未確認の約束（推定{{.Total}}件）。元の約束と記録を照合してください。新たな許可はありません。{{else}}未核销承诺（估计 {{.Total}} 项）。请核对原承诺及记录，不新增授权。{{end}}{{range $i,$id := .IDs}}
+- {{$id}}{{with index $.Labels $i}} {{.}}{{end}}{{end}}
