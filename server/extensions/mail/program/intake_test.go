@@ -38,3 +38,58 @@ func TestIntakeMailboxes(t *testing.T) {
 		}
 	}
 }
+
+func TestIntakeCacheInvalidation(t *testing.T) {
+	srv := newTestIMAP(t)
+	s := newServiceWithAccount(t, srv)
+	read := func() []string {
+		t.Helper()
+		boxes, err := s.IntakeMailboxes(t.Context(), "acc_test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return boxes
+	}
+	read()[0] = "Changed"
+	add := func(name string) {
+		t.Helper()
+		if err := srv.user.Create(name, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("Projects")
+	if boxes := read(); boxes[0] != "INBOX" || slices.Contains(boxes, "Projects") {
+		t.Fatalf("cache miss or shared slice: %v", boxes)
+	}
+	s.mu.Lock()
+	s.intake["acc_test"].expires = time.Time{}
+	s.mu.Unlock()
+	if !slices.Contains(read(), "Projects") {
+		t.Fatal("expired list reused")
+	}
+	add("Notes")
+	if _, err := s.Mailboxes(t.Context(), "acc_test"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(read(), "Notes") {
+		t.Fatal("manual refresh ignored")
+	}
+	add("Receipts")
+	a, err := s.account("acc_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Name = "Updated"
+	if _, err := s.upsertAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(read(), "Receipts") {
+		t.Fatal("account update ignored")
+	}
+	if err := s.DeleteAccount("acc_test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IntakeMailboxes(t.Context(), "acc_test"); err == nil {
+		t.Fatal("deleted account retained cached folders")
+	}
+}

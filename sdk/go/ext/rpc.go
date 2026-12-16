@@ -63,6 +63,9 @@ func newPeer(w io.Writer) *peer {
 }
 
 func (p *peer) serve(ctx context.Context, r io.Reader) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var inflight sync.Map // request ID to context.CancelFunc
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -75,11 +78,29 @@ func (p *peer) serve(ctx context.Context, r io.Reader) error {
 			if f.ID == "" {
 				continue
 			}
-			rctx := ctx
-			if p.onRead != nil {
-				rctx = p.onRead(ctx, f.Method)
+			// Register before reading another frame, including an immediate cancellation.
+			rctx, cancel := context.WithCancel(ctx)
+			if _, duplicate := inflight.LoadOrStore(f.ID, cancel); duplicate {
+				cancel()
+				continue
 			}
-			go p.handle(rctx, f)
+			if p.onRead != nil {
+				rctx = p.onRead(rctx, f.Method)
+			}
+			go func() {
+				defer cancel()
+				defer inflight.Delete(f.ID)
+				p.handle(rctx, f)
+			}()
+		case f.Event == "rpc.cancel":
+			var target struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(f.Params, &target) == nil {
+				if cancel, ok := inflight.Load(target.ID); ok {
+					cancel.(context.CancelFunc)()
+				}
+			}
 		case f.Event != "":
 			if p.onEvent != nil {
 				p.onEvent(f.Event, f.Params)

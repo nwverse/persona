@@ -384,3 +384,25 @@ func TestOlderResult(t *testing.T) {
 		t.Fatalf("a result with neither push nor pop: %+v", res)
 	}
 }
+
+func TestRequestCancellationIsScoped(t *testing.T) {
+	release := make(chan struct{})
+	h, _ := startWithHub(t, Program{ID: "demo", Version: "1.0.0", Namespaces: map[string]Handler{
+		"demo": func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+			select {
+			case <-ctx.Done():
+				return "canceled", nil
+			case <-release:
+				return "finished", nil
+			}
+		},
+	}})
+	h.send(`{"id":"a","method":"demo.read"}`, `{"id":"b","method":"demo.read"}`, `{"event":"rpc.cancel","params":{"id":"a"}}`)
+	if f := h.next(); f.ID != "a" || string(f.Result) != `"canceled"` {
+		t.Fatalf("cancellation: %+v", f)
+	}
+	close(release)
+	if f := h.next(); f.ID != "b" || string(f.Result) != `"finished"` {
+		t.Fatalf("sibling: %+v", f)
+	}
+}

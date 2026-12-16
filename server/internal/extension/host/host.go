@@ -1144,6 +1144,12 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 	}
 	if p.spec.RPC {
 		peer := rpc.New("h", writerOf(ch))
+		// Only opt in reads. A timed-out mutation may already have taken effect.
+		peer.Cancels = map[string]bool{
+			"connector.archive.changes": true,
+			"connector.archive.history": true,
+			"connector.archive.media":   true,
+		}
 		peer.Limits = p.spec.RPCBounds
 		if p.spec.Handle != nil {
 			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {

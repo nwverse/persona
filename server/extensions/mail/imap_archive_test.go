@@ -100,7 +100,7 @@ func TestArchiveCancelledRebuildKeepsCheckpoint(t *testing.T) {
 	const broken = `{"acc":`
 	a := NewArchive(broken, func(ctx context.Context, _ ListOptions) (*ListResult, error) { return nil, ctx.Err() }, time.Now())
 	result, err := a.ReadFolder(ctx, "acc", "INBOX")
-	if err != nil || !errors.Is(result.FirstErr, context.Canceled) || a.Cursor(false) != broken {
+	if !errors.Is(err, context.Canceled) || a.Cursor(false) != broken {
 		t.Fatalf("replaced checkpoint: %+v %v %q", result, err, a.Cursor(false))
 	}
 }
@@ -116,5 +116,17 @@ func TestArchivePartialRebuildRetainsUnlistedFolders(t *testing.T) {
 	}
 	if a.Cursor(true) != `{"acc":42,"acc#v":2}` {
 		t.Fatalf("complete replacement = %q", a.Cursor(true))
+	}
+}
+
+func TestArchiveCanceledDuringList(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := NewArchive("{}", func(context.Context, ListOptions) (*ListResult, error) {
+		cancel()
+		return nil, errors.New("interrupted")
+	}, time.Now())
+	if _, err := a.ReadFolder(ctx, "alpha", "INBOX"); !errors.Is(err, context.Canceled) || a.Cursor(true) != "{}" {
+		t.Fatalf("cancellation: %v cursor %s", err, a.Cursor(true))
 	}
 }
