@@ -62,3 +62,17 @@ func TestCompactDiscussionLanguages(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomaticCompactionPreferences(t *testing.T) {
+	for _, mode := range []string{CompactModeDefault, CompactModeCustom, CompactModeNone} {
+		cfg := AutoCompact{CompactMode: mode, CompactCustom: "Custom checkpoint", CompactSizeClause: CompactSizeClause("en", 2048)}
+		d := AssistantClaudeMD{Language: "English", CompactMode: mode, CompactCustom: cfg.CompactCustom, CompactSizeClause: cfg.CompactSizeClause}
+		standard := RenderAssistantClaudeMD(d)
+		d.Direct = true
+		for _, s := range []string{standard, RenderAssistantClaudeMD(d), RenderAssistantSpaceClaudeMD(AssistantSpaceClaudeMD{AutoCompact: cfg}), RenderAssistantHealthClaudeMD(AssistantHealthClaudeMD{AutoCompact: cfg})} {
+			if strings.Contains(s, "Custom checkpoint") != (mode == CompactModeCustom) || strings.Contains(s, "10240") != (mode == CompactModeDefault) || strings.Contains(s, "(<=2 KB)") != (mode == CompactModeDefault) {
+				t.Fatalf("unexpected policy for %s: %s", mode, s)
+			}
+		}
+	}
+}

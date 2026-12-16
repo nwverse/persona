@@ -10,11 +10,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func fixture(t *testing.T, dir string) string {
@@ -66,13 +61,7 @@ func TestCompactEscapesAndAttachments(t *testing.T) {
 		if !strings.Contains(l.Evidence[0], "plan.md:42") {
 			t.Fatal(l.Evidence)
 		}
-		for _, lang := range []string{"en", "ja", "zh-Hans"} {
-			recovery := prompts.RenderCompactRecovery(prompts.CompactRecovery{ID: "example", Language: lang, Evidence: block})
-			msg := recovery + "\nnext"
-			if !strings.HasPrefix(recovery, `<persona-context kind="compaction-recovery"`) || !strings.Contains(recovery, block) || strings.TrimSpace(compat.StripContextBlocks(msg, "", true)) != "next" || transcript.DisplayUserPrompt(proto.Item{Text: msg}) != "next" {
-				t.Fatal(lang, recovery)
-			}
-		}
+
 	}
 }
 

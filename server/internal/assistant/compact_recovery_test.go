@@ -109,6 +109,10 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 func TestGoldenCompactRecoveryConfiguredSummaryLanguage(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
+	spaceSupervised(s, "trip", "lead")
+	if s.compactionProfile(t.Context(), ContextParams{SessionID: "lead", MachineID: "server"}).Budget() != 4096 {
+		t.Fatal("space supervisor lost its delivery role")
+	}
 	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "简体中文"}, {"en", "English"}, {"ja", "日本語"}} {
 		f.hello.Locale = tc.locale
 		got := s.Context(context.Background(), ContextParams{SessionID: "ordinary", MachineID: "server"})
@@ -343,12 +347,9 @@ func TestCompactRecoveryPinsSkipSlashCommands(t *testing.T) {
 		proto.Item{ID: "u4", Seq: 4, Role: "user", Kind: proto.KindText, Text: "/clear"},
 	)
 	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "cp-slash"})
-	if strings.Contains(got.Recovery, "Keep real request.") {
-		t.Fatalf("unexpected recent quote in recovery: %s", got.Recovery)
-	}
-	for _, cmd := range []string{"/compact", "/clear"} {
+	for _, cmd := range []string{"Keep real request.", "/compact", "/clear"} {
 		if strings.Contains(got.Recovery, cmd) {
-			t.Fatalf("slash command %q leaked into compact recovery pins: %s", cmd, got.Recovery)
+			t.Fatalf("unscoped input %q leaked into recovery: %s", cmd, got.Recovery)
 		}
 	}
 }
