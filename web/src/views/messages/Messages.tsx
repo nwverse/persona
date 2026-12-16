@@ -3,7 +3,7 @@
 // (lib/store.ts). Smoothly falls back to legacy /api/v1/lark when connected to an older hub without /api/v1/messaging.
 // Controlled by the independent Settings › Messages page (/settings?tab=messaging), with no dependency on any
 // single connector extension.
-import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { providerLabel, refreshAgentSessions, togglePin, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../lib/agents";
 import { flipPin } from "../../lib/agent-actions";
 import { awaitsReply, justFinished, type AgentMutes } from "../../lib/agent-groups";
@@ -55,11 +55,12 @@ import {
   arrangeConversations, conversationPreview, larkChatsFor, unreadBadge, useLarkChats, type LarkChatsStore, type LarkConversation,
 } from "./legacy-lark-chats";
 import {
-  agentKey, agentPreview, arrangeFeed, codingKey, codingSessionKey, eligibleCodingSessions, messagesTarget,
+  agentKey, agentPreview, arrangeFeed, codingKey, collectCodingSessions, eligibleCodingSessions, messagesTarget,
   messagingKey, sourceFilter, sourceFilterId, type FeedFilter, type FeedItem, type MessagingSourceSlice,
 } from "./mixed-feed";
 import { useDisabledMessagingSources, useMessagesCodingMix, useMessagesMix } from "../../lib/messages-prefs";
-import { COLLAB_SOURCE_ID } from "../../lib/collab";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
+import { COLLAB_SOURCE_ID, collabSetting } from "../../lib/collab";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
 import {
   MESSAGES_NEW_COLLABORATION,
@@ -108,20 +109,6 @@ export function MessagesPage({ path, onToggleSidebar }: { path: readonly string[
 
 // The list's filter, kept for this tab while the page comes and goes.
 let lastFilter: FeedFilter = "all";
-
-/** Merge store `sessions` (complete rows) and `sessionSummaries` (paged list deltas) into one deduplicated list of active coding Agents. */
-function collectCodingSessions(sessions: Record<string, Session[]>, summaries: readonly Session[]): Session[] {
-  const byKey = new Map<string, Session>();
-  for (const s of summaries) byKey.set(codingSessionKey(s), s);
-  for (const list of Object.values(sessions)) {
-    for (const s of list) {
-      const k = codingSessionKey(s);
-      const prev = byKey.get(k);
-      if (!prev || (s.updated_at ?? "") >= (prev.updated_at ?? "")) byKey.set(k, s);
-    }
-  }
-  return eligibleCodingSessions([...byKey.values()]);
-}
 
 /** Subscribes to a dynamic list of per-source conversation stores and returns their current snapshots. */
 function useMultiSourceStates(stores: readonly SourceConversationsStore[]): SourceConversationsState[] {
@@ -177,8 +164,15 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
     [enabledSources],
   );
   const sourceStates = useMultiSourceStates(sourceStores);
-  const collabOn = enabledSources.some((src) => src.id === COLLAB_SOURCE_ID);
-  const [newGroup, setNewGroup] = useState(false);
+  const [newGroup, setNewGroup] = useState<{ owner: string; initialMemberKey?: string }>();
+  const collabSource = discovered.sources.find((src) => src.id === COLLAB_SOURCE_ID && src.extension === COLLAB_SOURCE_ID);
+  const readOnly = useStore((s) => s.readOnlySession);
+  const collabOn = collabSource && !disabledSources.includes(COLLAB_SOURCE_ID);
+  const canCreate = collabOn && !readOnly && resolveMessagingCapabilities(collabSource).canSend;
+  // Keep the existing placement and both opt-ins. A missing source can be off at the hub or hidden in this browser.
+  const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const [setupOwner, setSetupOwner] = useState<string>();
+  const groupLabel = canCreate ? t("messages.collab_new_group") : t("messages.collab_setup");
   const headerMoreMenu = useMenu();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -186,6 +180,21 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
     () => projectMessagesWorkspaceToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+
+  // A hub with no active sources does not advertise "messaging". Check the existing owner-only setting
+  // only on an opted-in Messages page. Unavailable settings and older hubs keep their original toolbar.
+  const checkSetup = on && !readOnly && !collabSource && discovered.loaded && !discovered.error
+    && !toolbarPlacement.hidden.has(MESSAGES_NEW_COLLABORATION);
+  useEffect(() => {
+    if (!checkSetup) return;
+    let live = true;
+    collabSetting().then((setting) => {
+      if (live) setSetupOwner(setting?.writable && setting.enabled === false ? credential : undefined);
+    }).catch(() => { if (live) setSetupOwner(undefined); });
+    return () => { live = false; };
+  }, [checkSetup, credential]);
+  const showGroupAction = canCreate || (!readOnly && !collabOn && !!collabSource)
+    || (checkSetup && setupOwner === credential);
 
   // Legacy `/api/v1/lark` fallback when the hub exposes no `/api/v1/messaging` sources and the optional Lark module is available.
   const larkModuleAvailable = hubServes(moduleFeature("lark")) && !moduleSwitchedOff("lark");
@@ -361,6 +370,49 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
   };
   const refreshDisabled = useLegacyLark ? s.loading : sourceStates.some((st) => st.loading);
 
+  const openGroupAction = (fromDetail: boolean) => {
+    if (!canCreate) {
+      navigate(SETTINGS + (collabSource ? "#messages-sources" : "#messages-collab"));
+      return;
+    }
+    // Snapshot only the eligible candidate key. Never copy a private message, topic or transcript.
+    const initialMemberKey = !fromDetail ? undefined : agentSession?.canSend ? `ensemble:${agentSession.id}`
+      : codingSession && eligibleCodingSessions([codingSession]).length
+        ? codingKey(codingSession.machine_id, codingSession.session_id)
+        : undefined;
+    setNewGroup({ owner: credential, initialMemberKey });
+  };
+  const detailHeader = codingSession ? <CodingAgentHeader session={codingSession} machines={storeMachines} />
+    : agentSession ? <AgentHeader session={agentSession} />
+    : openedSourceStore ? <SourceChatHeader source={openedSourceStore.state.source} conversation={openedSourceConv} account={openedSourceStore.state.account} />
+    : chat ? <ChatHeader chat={chat} accountName={accounts.selectedName} account={accounts.selected} />
+    : null;
+  // The list always starts empty. Only a detail action may seed the current Agent in the shared dialog.
+  const groupAction = (origin: "list" | "detail", compactOnly = false) => {
+    if (!showGroupAction || !toolbarPlacement.headerPinned.includes(MESSAGES_NEW_COLLABORATION)) return null;
+    const label = canCreate && origin === "detail" && (agentSession?.canSend || codingSession)
+      ? t("messages.collab_from_chat") : groupLabel;
+    return (
+      <span key={MESSAGES_NEW_COLLABORATION} data-ui-placement={MESSAGES_NEW_COLLABORATION} data-collab-origin={origin}
+        className={cx("inline-flex shrink-0", compactOnly && "@4xl:hidden")}>
+        {/* projected messages-new-collaboration action */}
+        <Button
+          tone="secondary"
+          className="group touch-hit relative size-8 !p-0"
+          title={label}
+          aria-label={label}
+          aria-haspopup={canCreate ? "dialog" : undefined}
+          onClick={() => openGroupAction(origin === "detail")}
+        >
+          <Icon name="plus" size={16} />
+          <span aria-hidden className="pointer-events-none absolute end-0 top-full z-20 mt-1 hidden w-max rounded-control bg-tooltip-bg px-2 py-1 text-submeta text-tooltip-fg shadow-overlay group-focus-visible:block">
+            {label}
+          </span>
+        </Button>
+      </span>
+    );
+  };
+
   const headerMoreItems: MenuItem[] = [];
   for (const actionId of toolbarPlacement.headerMore) {
     if (actionId === MESSAGES_PIN) {
@@ -395,10 +447,10 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
         // overflow row for projected messages-refresh action
         { key: "refresh", label: t("messages.refresh"), icon: "retry", disabled: refreshDisabled, onSelect: refreshAll },
       );
-    } else if (actionId === MESSAGES_NEW_COLLABORATION && collabOn) {
+    } else if (actionId === MESSAGES_NEW_COLLABORATION && showGroupAction) {
       headerMoreItems.push(
         // overflow row for projected messages-new-collaboration action
-        { key: "new-collab", label: t("messages.collab_new_group"), icon: "users", onSelect: () => setNewGroup(true) },
+        { key: "new-collab", label: groupLabel, icon: "plus", onSelect: () => openGroupAction(open) },
       );
     } else if (actionId === MESSAGES_SETTINGS) {
       headerMoreItems.push(
@@ -478,13 +530,7 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
             );
           }
           if (actionId === MESSAGES_NEW_COLLABORATION) {
-            if (!collabOn) return null;
-            return (
-              <span key={actionId} data-ui-placement={actionId} className="inline-flex">
-                {/* projected messages-new-collaboration action */}
-                <IconButton icon="users" label={t("messages.collab_new_group")} onClick={() => setNewGroup(true)} />
-              </span>
-            );
+            return open ? groupAction("detail", Boolean(detailHeader)) : null;
           }
           return (
             <span key={actionId} data-ui-placement={actionId} className="inline-flex">
@@ -504,13 +550,15 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           </>
         )}
       </header>
-      {newGroup && (
+      {newGroup?.owner === credential && canCreate && (
         <Suspense fallback={null}>
           <CollabGroupModal
-            open={newGroup}
-            onClose={() => setNewGroup(false)}
+            open
+            initialMemberKey={newGroup.initialMemberKey}
+            onClose={() => setNewGroup(undefined)}
             onCreated={(groupId) => {
-              setNewGroup(false);
+              if (credentialOwner() !== credential) return;
+              setNewGroup(undefined);
               sourceStores.find((st) => st.state.source.id === COLLAB_SOURCE_ID)?.refresh();
               navigate(sourceMessagesRoute(COLLAB_SOURCE_ID, groupId));
             }}
@@ -518,8 +566,9 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
         </Suspense>
       )}
       <div className="flex min-h-0 flex-1">
-        <section aria-label={t("messages.chat_list")} className={cx("min-h-0 w-full flex-col @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
+        <section aria-label={t("messages.chat_list")} className={cx("min-h-0 w-full flex-col bg-surface @4xl:flex @4xl:w-[380px] @4xl:shrink-0 @4xl:border-r @4xl:border-line", open ? "hidden" : "flex")}>
           <ChatList
+            groupAction={groupAction("list")}
             selected={selectedKey}
             useLegacyLark={useLegacyLark}
             store={larkChats}
@@ -537,54 +586,44 @@ export function Messages({ id: larkId, sourceTarget, agent, coding, onToggleSide
           />
         </section>
         <section aria-label={t("messages.chat")} className={cx("min-h-0 min-w-0 flex-1 flex-col @4xl:flex", open ? "flex" : "hidden")}>
+          {detailHeader && (
+            <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+              {detailHeader}
+              {groupAction("detail")}
+            </div>
+          )}
           {coding ? (
-            <div className="flex h-full min-h-0 flex-col">
-              <CodingAgentHeader session={codingSession} machines={storeMachines} />
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <ChatView key={`${coding.mid}/${coding.sid}`} mid={coding.mid} sid={coding.sid} embedded />
-              </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <ChatView key={`${coding.mid}/${coding.sid}`} mid={coding.mid} sid={coding.sid} embedded />
             </div>
           ) : agent ? (
-            <div className="flex h-full min-h-0 flex-col">
-              <AgentHeader session={agentSession} />
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <AgentConversation id={agent} />
-              </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <AgentConversation id={agent} />
             </div>
           ) : sourceTarget && openedSourceStore ? (
-            <div className="flex h-full min-h-0 flex-col">
-              <SourceChatHeader
-                source={openedSourceStore.state.source}
-                conversation={openedSourceConv}
-                account={openedSourceStore.state.account}
-              />
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
-                  {sourceTarget.sourceId === COLLAB_SOURCE_ID ? (
-                    <CollabThread
-                      key={`${sourceTarget.sourceId}:${sourceTarget.id}`}
-                      provider={openedSourceStore.sourceProvider}
-                      conversationId={sourceTarget.id}
-                      account={openedSourceStore.state.account}
-                    />
-                  ) : <MessagingThread
-                    key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <Suspense fallback={<div className="p-5"><Loading label={t("messages.loading_source", { name: openedSourceStore.state.source.name })} /></div>}>
+                {sourceTarget.sourceId === COLLAB_SOURCE_ID && openedSourceStore.state.source.extension === COLLAB_SOURCE_ID ? (
+                  <CollabThread
+                    key={`${credential}:${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
                     provider={openedSourceStore.sourceProvider}
                     conversationId={sourceTarget.id}
                     account={openedSourceStore.state.account}
-                  />}
-                </Suspense>
-              </div>
+                  />
+                ) : <MessagingThread
+                  key={`${sourceTarget.sourceId}:${sourceTarget.id}:${openedSourceStore.state.account ?? ""}`}
+                  provider={openedSourceStore.sourceProvider}
+                  conversationId={sourceTarget.id}
+                  account={openedSourceStore.state.account}
+                />}
+              </Suspense>
             </div>
           ) : id ? (
-            <div className="flex h-full min-h-0 flex-col">
-              <ChatHeader chat={chat} accountName={accounts.selectedName} account={accounts.selected} />
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {landing ? (
-                  <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
-                    senderAccount: accounts.selected, group: chat?.is_group, ...landing }} pinsOpen={pins} onPinsOpen={setPins} />
-                ) : <div className="p-5"><Loading label={t("inbox-larkthread.loading")} /></div>}
-              </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {landing ? (
+                <LarkThread key={entryKey} chat={{ feed: id, title: chat?.name || t("messages.lark_chat"), topic: chat?.is_topic, account: accounts.request,
+                  senderAccount: accounts.selected, group: chat?.is_group, ...landing }} pinsOpen={pins} onPinsOpen={setPins} />
+              ) : <div className="p-5"><Loading label={t("inbox-larkthread.loading")} /></div>}
             </div>
           ) : (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
@@ -637,59 +676,57 @@ function SourceChatHeader({ source, conversation, account }: {
     .filter(Boolean)
     .join(" · ");
   return (
-    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+    <>
       <SourceAvatar sourceId={source.id} name={conversation?.name || source.name} row={conversation ?? {}} account={account} size={28} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{conversation?.name || source.name}</p>
         <p className="truncate text-submeta text-ink-3">{subtitle}</p>
       </div>
-    </div>
+    </>
   );
 }
 
-function ChatHeader({ chat, accountName, account }: { chat?: LarkConversation; accountName?: string; account?: number }) {
-  if (!chat) return null;
+function ChatHeader({ chat, accountName, account }: { chat: LarkConversation; accountName?: string; account?: number }) {
   return (
-    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+    <>
       <LarkAvatar name={chat.name} size={28} avatarURL={chat.avatar_url} avatar={chat.avatar} account={account} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{chat.name}</p>
         <p className="truncate text-submeta text-ink-3">{[chat.is_topic ? t("messages.kind_topic") : chat.is_group ? t("messages.kind_group") : t("messages.kind_dm"), accountName].filter(Boolean).join(" · ")}</p>
       </div>
-    </div>
+    </>
   );
 }
 
-function AgentHeader({ session }: { session?: AgentSession }) {
-  if (!session) return null;
+function AgentHeader({ session }: { session: AgentSession }) {
   return (
-    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+    <>
       <QuotaRing quota={session.quota} size={28}><AgentAvatar s={session} size={28} /></QuotaRing>
       <div className="min-w-0 flex-1">
         <p className="flex min-w-0 items-center gap-2"><span className="truncate text-meta font-semibold text-ink">{session.title || t("lib-format.untitled_session")}</span><QuotaBattery quota={session.quota} /></p>
         <p className="truncate text-submeta text-ink-3">{[t("messages.kind_agent"), providerLabel(session.provider)].join(" · ")}</p>
       </div>
-    </div>
+    </>
   );
 }
 
-function CodingAgentHeader({ session, machines }: { session?: Session; machines: readonly Machine[] }) {
-  if (!session) return null;
+function CodingAgentHeader({ session, machines }: { session: Session; machines: readonly Machine[] }) {
   const machine = machines.find((m) => m.id === session.machine_id);
   const engine = resolveHostingEngine(session, machine);
   const machineLabel = machineWithHub(session.machine_id, [...machines]) || session.machine_id;
   return (
-    <div className="hidden shrink-0 items-center gap-3 border-b border-line px-4 py-2.5 @4xl:flex sm:px-6">
+    <>
       <CodingAgentAvatar session={session} size={28} ring="page" machine={machine} />
       <div className="min-w-0 flex-1">
         <p className="truncate text-meta font-semibold text-ink">{sessionTitle(session)}</p>
         <p className="truncate text-submeta text-ink-3">{[t("messages.kind_coding"), engine?.name, machineLabel].filter(Boolean).join(" · ")}</p>
       </div>
-    </div>
+    </>
   );
 }
 
 function ChatList({
+  groupAction,
   selected,
   useLegacyLark,
   store: larkChats,
@@ -705,6 +742,7 @@ function ChatList({
   mutes,
   machines,
 }: {
+  groupAction: React.ReactNode;
   selected?: string;
   useLegacyLark: boolean;
   store: LarkChatsStore;
@@ -839,14 +877,17 @@ function ChatList({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-[760px] px-3 pt-3 pb-16 sm:px-4">
-        <label className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
-          <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
-          {query && (
-            /* clears the local messages search input */
-            <IconButton icon="x" label={t("messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />
-          )}
-        </label>
+        <div className="flex items-center gap-2">
+          <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-control bg-field px-2.5 focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
+            <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("messages.search_placeholder")} aria-label={t("messages.search_label")} className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3" />
+            {query && (
+              /* clears the local messages search input */
+              <IconButton icon="x" label={t("messages.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />
+            )}
+          </label>
+          {groupAction}
+        </div>
 
         {filters.length > 0 && (
           <div role="group" aria-label={t("messages.filter_label")} className="mt-2.5 flex flex-wrap gap-1.5 pb-0.5">
@@ -940,7 +981,7 @@ function ChatList({
         )}
 
         {shown.length > 0 && (
-          <div className="mt-3 flex flex-col gap-1.5">
+          <div className="mt-3 flex flex-col gap-0.5">
             {shown.map((x) => x.kind === "agent"
               ? <AgentRow key={x.key} s={x.session} selected={x.key === selected} time={x.at ? shortTime(new Date(x.at).toISOString()) : ""} />
               : x.kind === "coding"
@@ -1088,6 +1129,11 @@ function PinnedShelf({ items, selected, account, mutes, machineMap }: {
 }
 
 /** One conversation from a generic `contributes.messaging` source, with source badge when mixed with other streams. */
+function conversationRowClass(selected: boolean) {
+  return cx("flex scroll-my-3 items-center gap-3 rounded-control px-2.5 py-2.5 -outline-offset-2 transition-colors",
+    selected ? "bg-accent/10" : "hover:bg-hover");
+}
+
 const MessagingRow = memo(function MessagingRow({
   source,
   account,
@@ -1114,7 +1160,7 @@ const MessagingRow = memo(function MessagingRow({
       href={href(to)}
       onClick={(e) => onLinkClick(e, to)}
       aria-current={selected ? "page" : undefined}
-      className={cx("flex scroll-my-3 gap-3 rounded-[14px] p-3 outline-offset-[-2px] transition-[background-color,box-shadow] duration-150 hover:bg-inset", selected ? "bg-inset shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-card")}
+      className={conversationRowClass(selected)}
     >
       <SourceAvatar sourceId={source.id} name={c.name} row={c} account={account} size={40} />
       <span className="min-w-0 flex-1">
@@ -1173,7 +1219,7 @@ const CodingAgentRow = memo(function CodingAgentRow({ s, selected, time, mutes, 
         onLinkClick(e, to);
       }}
       aria-current={selected ? "page" : undefined}
-      className={cx("flex scroll-my-3 gap-3 rounded-[14px] p-3 outline-offset-[-2px] transition-[background-color,box-shadow] duration-150 hover:bg-inset", selected ? "bg-inset shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-card")}
+      className={conversationRowClass(selected)}
     >
       <CodingAgentAvatar
         session={row}
@@ -1218,7 +1264,7 @@ const AgentRow = memo(function AgentRow({ s, selected, time }: { s: AgentSession
       href={href(to)}
       onClick={(e) => onLinkClick(e, to)}
       aria-current={selected ? "page" : undefined}
-      className={cx("flex scroll-my-3 gap-3 rounded-[14px] p-3 outline-offset-[-2px] transition-[background-color,box-shadow] duration-150 hover:bg-inset", selected ? "bg-inset shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-card")}
+      className={conversationRowClass(selected)}
     >
       <QuotaRing quota={s.quota} size={40}><AgentAvatar s={s} size={40} /></QuotaRing>
       <span className="min-w-0 flex-1">
@@ -1248,7 +1294,7 @@ const ChatRow = memo(function ChatRow({ c, selected, time, account }: { c: LarkC
       href={href(to)}
       onClick={(e) => onLinkClick(e, to)}
       aria-current={selected ? "page" : undefined}
-      className={cx("flex scroll-my-3 gap-3 rounded-[14px] p-3 outline-offset-[-2px] transition-[background-color,box-shadow] duration-150 hover:bg-inset", selected ? "bg-inset shadow-[0_0_0_1.5px_var(--accent)]" : "bg-surface shadow-card")}
+      className={conversationRowClass(selected)}
     >
       <LarkAvatar name={c.name} size={40} avatarURL={c.avatar_url} avatar={c.avatar} account={account} />
       <span className="min-w-0 flex-1">
