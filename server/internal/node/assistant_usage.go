@@ -273,7 +273,7 @@ func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
 	launcher, cwd, execution := p.launcher, p.cwd, p.model
 	p.mu.Unlock()
 	if !tooLong {
-		unlock, ok := n.assistantLife.tryLock(p.id)
+		unlock, ok := n.execution().Life.TryTake(p.id)
 		if !ok {
 			return
 		}

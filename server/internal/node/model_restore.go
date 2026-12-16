@@ -223,7 +223,7 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	}
 	// In turn with assistantSend, assistantCompact and compactIdle (assistantLife). Not waited for: whoever holds it is
 	// working, and a wait could outlive the request (a cancelled one would still close the process after).
-	unlock, ok := n.assistantLife.tryLock(id)
+	unlock, ok := n.execution().Life.TryTake(id)
 	if !ok {
 		return nil, errRestoreBusy()
 	}

@@ -816,10 +816,8 @@ func TestSendsWaitingForAStartKeepTheirOrder(t *testing.T) {
 	var mu sync.Mutex
 	var order []int
 	var wg sync.WaitGroup
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[sidA]
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(sidA)
 	}
 	gone, giveUp := context.WithCancel(context.Background())
 	defer giveUp()
@@ -1110,10 +1108,8 @@ func TestUltracodeRetryDecidesAgainOnceItHasTheInput(t *testing.T) {
 // lock and go first.
 func TestInputTurnLeavesTheLineOnlyWithTheLock(t *testing.T) {
 	n, _ := testNode(t)
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[sidA]
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(sidA)
 	}
 	unlock0, err := n.inputTurn(context.Background(), sidA)
 	if err != nil {
@@ -1127,7 +1123,7 @@ func TestInputTurnLeavesTheLineOnlyWithTheLock(t *testing.T) {
 		}
 		got1 <- unlock
 	}()
-	var second chan struct{}
+	var second <-chan struct{}
 	for wait := time.Now().Add(2 * time.Second); second == nil && time.Now().Before(wait); time.Sleep(time.Millisecond) {
 		second = tail()
 	}
@@ -1167,10 +1163,8 @@ func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tail := func() chan struct{} {
-		n.sendOrder.mu.Lock()
-		defer n.sendOrder.mu.Unlock()
-		return n.sendOrder.tail[s.SessionID]
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(s.SessionID)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

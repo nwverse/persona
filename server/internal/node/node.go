@@ -2,6 +2,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/sessionexec"
+
 	"bytes"
 	"cmp"
 	"context"
@@ -63,9 +65,6 @@ type Node struct {
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool             *agyModelRunPool
 	agyProfileCalls          map[string]map[chan struct{}]context.CancelFunc
-	segmentStarts            segmentStarts
-	segmentInputs            segmentInputs
-	segmentAuth              segmentAuthLocks
 	runtimeUsage             runtimeUsageReports
 	runtimeItemsFlights      runtimeItemsFlightGroup
 	runtimeUserInputsFlights runtimeUserInputsFlightGroup
@@ -83,7 +82,6 @@ type Node struct {
 	managerListPatch          atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
 	managerGoalWait           atomic.Bool // the manager answers structured goal wait queries and pushes goal syncs
 	worktreeCacheSweepRunning atomic.Bool
-	routeFences               routeFenceState
 	netTunnels                netTunnelState
 
 	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
@@ -366,14 +364,10 @@ type Node struct {
 	claudeTakeovers claudeTakeovers
 	usageWin        usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
 	machineID       string
-	sends           sentLog           // recent client_msg_ids (sendsafe.go)
 	channelStarts   channelStartBook  // receipts for plugin-channel first turns
 	echoes          echoLog           // sends tied to their transcript lines (echo.go)
-	typing          typingLocks       // one send at a time per session (sendsafe_turns.go)
 	goalSync        codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
 	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
-	recovery        typingLocks       // guarded resumes and user closures; first-message delivery takes typing independently
-	sendOrder       sendQueue         // sends waiting for a start, in the order they came (sendsafe_turns.go)
 	cx              codexCards        // Codex questions and approvals listed to the hub (codexask.go)
 	kept            map[string]bool   // sessions always listed (node.configure keep_sessions)
 	forked          map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
@@ -598,10 +592,6 @@ type Node struct {
 	// herdrBlockedIDs: session ID -> named herdr session for sessions seen inside a blocked herdr session (herdrsessions.go)
 	herdrBlockedIDs map[string]string
 
-	// assistantLife: a conversation's process is taken, compacted or closed by one of assistantSend,
-	// assistantCompact, compactIdle, restoreModel, a queue edit (assistantEditQueue) and a round's process retiring
-	// (roundSettled) at a time (model_restore.go, #2528)
-	assistantLife  typingLocks
 	restores       restoreMarks     // "back to the configured model" asked, until newer model evidence (model_restore.go)
 	hookFlights    hookFlights      // hook calls in progress by session: their process waits on them (model_restore.go)
 	activeAsks     hooks.ActiveAsks // blocking interaction.create RPCs in progress by session and question call (hooks.go)
@@ -1470,8 +1460,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if fenceSID != "" {
 		fenceSID = n.resolveSessionAlias(method, fenceSID)
 	}
-	if err := n.checkRouteEpochForCall(fenceSID, params); err != nil {
-		return nil, err
+	ctx, admitErr := n.admitSession(ctx, fenceSID, params)
+	if admitErr != nil {
+		return nil, admitErr
 	}
 	switch method {
 	case "session.a2a.send":
@@ -1778,23 +1769,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"closed": done, "guard_verified": true}, nil
 	}
 	if method == "session.stop" || method == nodeproto.StopIfIdle {
-		var a struct {
-			Retire        bool            `json:"retire"`
-			CloseTerminal bool            `json:"close_terminal"`
-			StopCause     proto.StopCause `json:"stop_cause"`
-		}
+		var a sessionexec.Stop
 		_ = json.Unmarshal(params, &a)
-		if method == nodeproto.StopIfIdle && (!a.Retire || !a.StopCause.AllowsSupervisorResume()) {
-			return nil, refusal(notRetirable, "an automatic stop needs retire and an automatic stop cause", nil)
-		}
-		if method == nodeproto.StopIfIdle && a.CloseTerminal && a.StopCause != proto.StopTaskCompleted && a.StopCause != proto.StopIdle {
-			return nil, refusal(notRetirable, "automatic terminal close requires a completed task or idle stop", nil)
-		}
-		cause := proto.StopUser
-		if a.Retire && a.StopCause.AllowsSupervisorResume() {
-			cause = a.StopCause
-		} else if !a.Retire && a.StopCause == proto.StopTimeout {
-			cause = proto.StopTimeout
+		cause, err := a.Resolve(method == nodeproto.StopIfIdle)
+		if err != nil {
+			return nil, refusal(notRetirable, err.Error(), nil)
 		}
 		if method == nodeproto.StopIfIdle && a.CloseTerminal {
 			stopped, closed, err := n.closeIdleTerminal(ctx, p.SessionID, cause)
@@ -1812,8 +1791,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == "session.ultracode" {
 		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
 	}
-	admission := Admission{method: methodName(method), sessionID: p.SessionID}
+	admission := Admission{method: methodName(method), sessionID: p.SessionID, Admission: admissionFrom(ctx)}
 	if h := n.methods().sessions[admission.method]; h != nil {
+		if err := admission.Check(); err != nil {
+			return nil, err
+		}
 		return h(ctx, admission, params)
 	}
 	if method == "session.fork" && p.Side { // a side chat (fork_side.go): before a runtime is asked to fork
@@ -1931,7 +1913,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				})
 			}
 			if q.RouteEpochPrefix != "" {
-				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
+				n.execution().Routes.NotePrefix(q.RouteEpochPrefix)
 			}
 			n.writeUnread(ctx, q.Replay) // before the answer: the last manager's unread events come first
 		}
@@ -2580,7 +2562,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		if p.ResumeSessionID != "" {
-			defer n.recovery.lock(p.ResumeSessionID)()
+			defer n.execution().Recovery.Take(p.ResumeSessionID)()
 			ctx = withOmpResumeSend(ctx, p.Images, p.ClientMsgID) // what a resumed omp is sent with the prompt (ompresume.go)
 		}
 		if p.ResumeAutomatic {
@@ -2959,7 +2941,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				dedupKey = opts.ClientMsgID
 			}
 			var id string
-			err := n.sends.once(dedupKey, func() (err error) {
+			err := n.execution().Deliveries.Once(dedupKey, func() (err error) {
 				id, err = send()
 				if err == nil {
 					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
@@ -2987,7 +2969,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// A start under a given id with its first message's client_msg_id (a meeting's room, its follow-up, Just me's
 		// new main chat): sent once, and its transcript item carries the id, as a session.send's (echo.go).
 		var id string
-		err := n.sends.once(opts.ClientMsgID, func() error {
+		err := n.execution().Deliveries.Once(opts.ClientMsgID, func() error {
 			return n.sendEchoed(p.NewSessionID, opts.ClientMsgID, p.Text, len(p.Images), echoAfter{}, func() (err error) {
 				id, err = send()
 				return err
@@ -3070,7 +3052,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		ctx, sendSpace := withTaskSpace(ctx, opts.TaskID, opts.WorkspaceID, opts.WorkspaceLabel)
 		var retry *echoRecord
-		var previous *sendRecord
+		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
 			check := n.checkEcho(ctx, p.SessionID, opts.ClientMsgID)
 			switch check.state {
@@ -3098,7 +3080,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ctx = withRuntimeInterject(ctx, interject)
 		}
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
-		err := n.sends.onceReplacing(opts.ClientMsgID, previous, func() error {
+		err := n.execution().Deliveries.OnceReplacing(opts.ClientMsgID, previous, func() error {
 			if retry != nil {
 				return n.sendUnseen(ctx, p.SessionID, p.Text, p.Images, opts, *retry)
 			}
@@ -4231,15 +4213,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return ok(nil)
 		}
 		if n.isAssistantSession(p.SessionID) {
-			defer n.typing.lock(p.SessionID)()
+			defer n.execution().Input.Take(p.SessionID)()
 			n.forgetCacheWarm(p.SessionID)
 			n.cancelAssistantRecovery(p.SessionID)
 			n.stopAssistantProcessAndForgetTasks(p.SessionID)
 			return ok(nil)
 		}
-		release := n.recovery.lock(p.SessionID)
+		release := n.execution().Recovery.Take(p.SessionID)
 		defer release()
-		unlock := n.typing.lock(p.SessionID)
+		unlock := n.execution().Input.Take(p.SessionID)
 		defer unlock()
 		return ok(n.close(withCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
 	case "session.archive", "session.unarchive": // the tool's own archive (archive.go); a runtime's answers above

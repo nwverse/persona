@@ -182,7 +182,7 @@ func TestARetiringRoundProcessWaitsForAQueueEdit(t *testing.T) {
 	}()
 	<-paused
 	looked := make(chan struct{}) // the retiring look comes now
-	if unlock, free := n.assistantLife.tryLock(queueTestID); free {
+	if unlock, free := n.execution().Life.TryTake(queueTestID); free {
 		unlock()
 		n.roundSettled(p)
 		close(looked)

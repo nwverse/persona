@@ -1329,7 +1329,7 @@ func TestTookUpAgain(t *testing.T) {
 func TestEngineSwitchLooksAgainBeforeTheQuit(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := codexSwitchNode(t)
-	unlock := n.typing.lock(sidA) // a message to it going in
+	unlock := n.execution().Input.Take(sidA) // a message to it going in
 	t.Cleanup(unlock)
 	n.state.setPendingSwitch(sidB, &proto.PendingSwitch{Launcher: "claude", Agent: "claude", At: time.Now()})
 	// The last look before the quit reads the pane a second time: by then sidA runs in another pane.

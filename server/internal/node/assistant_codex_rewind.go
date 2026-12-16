@@ -24,7 +24,7 @@ func (n *Node) codexAssistantRewindSupported(id, cwd string, st sessionState, pa
 }
 
 func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	defer n.assistantLife.lock(id)()
+	defer n.execution().Life.Take(id)()
 
 	n.mu.Lock()
 	p := n.procs[id]

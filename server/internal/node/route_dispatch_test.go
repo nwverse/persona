@@ -248,7 +248,7 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 		}
 	})
 	t.Run("lease changes while the same dialog is open", func(t *testing.T) {
-		n.advanceRouteFence(remoteRaw, term, "manager:2")
+		n.execution().Routes.Advance(remoteRaw, term, "manager:2")
 		h.reset()
 		assertStaleRouteNone(t, answer(t, app, "manager:1"))
 		if got := h.trace("pane.send_keys"); len(got) != 0 {
@@ -525,7 +525,7 @@ func TestNodeReportsExternalTurnOnCodexAppServer(t *testing.T) {
 
 func TestNodeRouteEpochFencingOnResumeWakeAndAlias(t *testing.T) {
 	n, _, _, _ := setNode(t)
-	n.noteRouteEpochPrefix("mgrA")
+	n.execution().Routes.NotePrefix("mgrA")
 
 	canonical := "canon-fence-1"
 	alias := "alias-fence-1"
@@ -537,7 +537,7 @@ func TestNodeRouteEpochFencingOnResumeWakeAndAlias(t *testing.T) {
 	n.mu.Unlock()
 
 	routeA := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "inst-a"}
-	n.advanceRouteFence(canonical, routeA, "mgrA:5")
+	n.execution().Routes.Advance(canonical, routeA, "mgrA:5")
 
 	for _, tc := range []struct {
 		name   string

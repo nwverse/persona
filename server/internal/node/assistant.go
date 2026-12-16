@@ -677,7 +677,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	var previousStopAt int64
 	if id != "" {
-		defer n.typing.lock(id)()
+		release, err := n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
+		if err != nil {
+			return "", err
+		}
+		defer release()
 		state, _ := n.state.get(id)
 		previousStopAt = state.StopCauseAt
 		if err := n.a2aSendReady(ctx, id); err != nil {
@@ -1387,7 +1391,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// One at a time with restoreModel and compactions on this conversation's process (model_restore.go): a restore
 	// either sees the process this send made busy, or this send starts a new one after the restore closed it.
 	lockedID := id
-	defer n.assistantLife.lock(lockedID)()
+	defer n.execution().Life.Take(lockedID)()
 	timing.mark("lifecycle_locked", true)
 	n.mu.Lock()
 	p = n.procs[id]
@@ -2529,7 +2533,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				if p.cacheWarmTripped() {
 					go func() {
 						n := p.ownerOr(n)
-						defer n.assistantLife.lock(p.id)()
+						defer n.execution().Life.Take(p.id)()
 						n.recycleTrippedCacheWarm(p)
 					}()
 				}

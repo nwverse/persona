@@ -909,7 +909,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 		}
 		defer unlock()
 	}
-	unlockModes := n.switches().modesInput.lock(id)
+	unlockModes := n.switches().modesInput.Take(id)
 	defer unlockModes()
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
@@ -1652,7 +1652,7 @@ func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 // stopIdleForModeRestart stops p only if no operation holds assistantLife and p is still the registered, idle process
 // for id. It reports whether p was stopped and whether n.procs[id] already moved on from p.
 func (n *Node) stopIdleForModeRestart(id string, p *assistantProc) (stopped, replaced bool) {
-	unlock, ok := n.assistantLife.tryLock(id)
+	unlock, ok := n.execution().Life.TryTake(id)
 	if !ok {
 		n.mu.Lock()
 		replaced = n.procs[id] != p

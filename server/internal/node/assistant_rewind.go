@@ -22,7 +22,7 @@ import (
 // the first user message (no predecessor anchor) sets PendingRewindReset so the next send starts fresh
 // under the same conversation ID if the manager did not rotate logical segments.
 
-// rewindAssistant handles session.rewind for headless Assistant conversations. The caller holds n.typing.lock(id).
+// rewindAssistant handles session.rewind for headless Assistant conversations. The caller holds n.execution().Input.Take(id).
 func (n *Node) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
 	if o.Restore != RestoreConversation {
 		return nil, rewindError(rewindUnsupported, "Assistant conversations only support conversation-only rewind.")
@@ -159,7 +159,7 @@ func (n *Node) assistantConversationAgent(ctx context.Context, id string, st ses
 }
 
 func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	defer n.assistantLife.lock(id)()
+	defer n.execution().Life.Take(id)()
 
 	n.mu.Lock()
 	p := n.procs[id]
@@ -277,7 +277,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 }
 
 // prepareClaudePendingRewind consumes any persisted pending rewind state before spawning a Claude assistant turn.
-// Caller holds n.typing.lock(id) and n.assistantLife.lock(id).
+// Caller holds n.execution().Input.Take(id) and n.execution().Life.Take(id).
 func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *assistantProc) (round spawnRound, forceFresh bool, backupPath, origPath string, err error) {
 	if n.state == nil {
 		return spawnRound{}, false, "", "", nil

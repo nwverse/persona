@@ -197,7 +197,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 	if !info.IsDir() {
 		return nil, errors.New("the task's worktree path is no longer a directory")
 	}
-	defer n.typing.lock("herdr-worktree:" + target.session + "\x00" + dir)()
+	defer n.execution().Input.Take("herdr-worktree:" + target.session + "\x00" + dir)()
 	spaces, err := target.c.Workspaces(ctx)
 	if err != nil {
 		return nil, err

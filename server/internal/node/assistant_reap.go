@@ -70,7 +70,7 @@ func (n *Node) assistantInterrupt(id string) error {
 		n.rememberTasks(id, nil)
 		return nil
 	}
-	defer n.typing.lock(id)()
+	defer n.execution().Input.Take(id)()
 	n.cancelAssistantRecovery(id)
 	if n.runtimeAssistant(id) {
 		return n.assistantInterruptRuntime(context.Background(), id)
@@ -361,7 +361,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	}
 	// Not while a send, a restore or the user's compaction has this conversation (assistantLife), and only on the same
 	// process, still idle: the next sweep tries again.
-	unlock, ok := n.assistantLife.tryLock(p.id)
+	unlock, ok := n.execution().Life.TryTake(p.id)
 	if !ok {
 		return
 	}
@@ -532,7 +532,7 @@ func (n *Node) sweepAssistants() {
 // reapIdleProcess releases one reapable process if no operation holds assistantLife, p is still registered for id,
 // and p has not become active again since sweepAssistants inspected it.
 func (n *Node) reapIdleProcess(id string, p *assistantProc) {
-	unlock, ok := n.assistantLife.tryLock(id)
+	unlock, ok := n.execution().Life.TryTake(id)
 	if !ok {
 		return
 	}

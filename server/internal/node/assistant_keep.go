@@ -500,7 +500,7 @@ func (n *Node) handOverAssistants() {
 			<-done // the active send has delivered or the chain has published its final state; no old sender remains
 		}
 		// Also serialize with any ordinary in-flight send before the process changes owner.
-		unlock := n.typing.lock(id)
+		unlock := n.execution().Input.Take(id)
 		unlock()
 	}
 	n.mu.Lock()

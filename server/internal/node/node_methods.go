@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/sessionexec"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +27,7 @@ type sessionHandler func(context.Context, Admission, json.RawMessage) (any, erro
 // Admission identifies the call that passed session middleware. Only the session
 // dispatcher supplies it. Its zero value matches no registered method.
 type Admission struct {
+	sessionexec.Admission
 	method    methodName
 	sessionID string
 }

@@ -1,6 +1,10 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
+
+	"github.com/nwverse/persona/server/internal/sessionexec"
+
 	"context"
 	"fmt"
 	"sort"
@@ -19,7 +23,8 @@ import (
 
 // switchShare is what a node's Nodes share of launcher switches. Its lock is never held while calling into a Node.
 type switchShare struct {
-	mu sync.Mutex
+	sessions assistant.Sessions
+	mu       sync.Mutex
 	// pending: the switches waiting for a message, of sessions with no state record (a recorded session keeps its own
 	// in the record).
 	pending map[string]proto.PendingSwitch
@@ -38,7 +43,7 @@ type switchShare struct {
 	restarts   map[string]*modeRestart
 	efforts    map[string]effortChange   // queued terminal effort changes (effort_change.go)
 	confirmed  map[string]terminalEffort // last confirmed effort of a managed Claude pane
-	modesInput typingLocks               // serializes terminal mode and effort changes across hub connections
+	modesInput sessionexec.Queue         // serializes terminal mode and effort changes across hub connections
 	held       map[string]sessionState
 	to         *Node
 	delivering bool
