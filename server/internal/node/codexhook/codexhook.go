@@ -47,8 +47,11 @@ func launcherScript() []byte {
 	if runtime.GOOS == "windows" {
 		return []byte("@echo off\r\n" +
 			"setlocal\r\n" +
+			"for /f \"tokens=2 delims=:.\" %%c in ('chcp') do set \"PERSONA_CODEX_HOOK_CP=%%c\"\r\n" +
+			"chcp 65001 >nul\r\n" +
 			"set \"PERSONA_CODEX_HOOK_TARGET=%~dp0" + targetName + "\"\r\n" +
 			"set /p PERSONA_CODEX_HOOK_BIN=<\"%PERSONA_CODEX_HOOK_TARGET%\"\r\n" +
+			"chcp %PERSONA_CODEX_HOOK_CP% >nul\r\n" +
 			"if not defined PERSONA_CODEX_HOOK_BIN exit /b 1\r\n" +
 			"\"%PERSONA_CODEX_HOOK_BIN%\" %*\r\n" +
 			"exit /b %errorlevel%\r\n")

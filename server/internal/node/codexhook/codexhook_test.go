@@ -17,6 +17,7 @@ import (
 func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	home, real := linkedHome(t)
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows os.UserHomeDir ignores HOME.
 	oldAccountHome := accountHome
 	accountHome = func() string { return real }
 	t.Cleanup(func() { accountHome = oldAccountHome })

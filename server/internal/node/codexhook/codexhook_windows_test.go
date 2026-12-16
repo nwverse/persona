@@ -1,0 +1,58 @@
+//go:build windows
+
+package codexhook
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+const recordArgsEnv = "PERSONA_CODEXHOOK_TEST_RECORD_ARGS"
+
+func TestMain(m *testing.M) {
+	if path := os.Getenv(recordArgsEnv); path != "" {
+		_ = os.WriteFile(path, []byte(strings.Join(os.Args[1:], "\n")), 0o600)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestWindowsLauncherForwardsArgumentsWithNonASCIIHome(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "用户 数据")
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	received := filepath.Join(t.TempDir(), "received args.txt")
+	t.Setenv(recordArgsEnv, received)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := Command(dir, dir, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("cmd.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:       `cmd.exe /C "` + command + `"`,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("hidden Codex-style launcher failed: %v\n%s", err, output)
+	}
+	body, err := os.ReadFile(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(body)), "\n")
+	want := []string{HookCommand, "--persona-home", dir}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("forwarded args = %q, want %q", got, want)
+	}
+}
