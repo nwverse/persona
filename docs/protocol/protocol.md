@@ -8190,7 +8190,8 @@ The Feishu-only routes below ("Joining a Feishu meeting the owner picks") stay u
 the provider's joins and waits.
 
 **Contract.** `schema/wire/meetings.schema.json` (samples in `spec/fixtures/meetings`), generated for Go
-(`meetingwire`), the web (`web/src/lib/meetings-wire.ts`), Swift and Kotlin. ArkTS is not generated yet.
+(`meetingwire`), Swift and Kotlin. TypeScript and ArkTS are not generated yet: the change that adds a web or HarmonyOS
+reader adds its language to the schema's `x-out` (dropping it from `x-guard`) and runs `scripts/gen/extension_schema.py`.
 
 | Method | Path | Answer |
 | --- | --- | --- |
