@@ -89,6 +89,7 @@ func TestCheckWorkdirRootAndResolveListScope(t *testing.T) {
 		wantErr  bool
 	}{
 		{`{}`, false, true, false},
+		{`{"scope":"space","space":"qa-notes"}`, false, true, false},
 		{`{"scope":"main"}`, true, false, false},
 		{`{"space":""}`, true, false, false},
 		{`{"scope":"all"}`, true, true, false},
@@ -100,6 +101,19 @@ func TestCheckWorkdirRootAndResolveListScope(t *testing.T) {
 		}
 		if sf == nil && (sc.Includes(spaceprofile.SlugMain()) != tc.wantMain || sc.Includes(qaNotes) != tc.wantNote) {
 			t.Fatalf("%s: main=%v notes=%v", tc.raw, sc.Includes(spaceprofile.SlugMain()), sc.Includes(qaNotes))
+		}
+	}
+}
+
+func TestSpaceWorkdirRootGuard(t *testing.T) {
+	var cat spaceprofileadapt.Catalog
+	cat.AddStateDir(".persona")
+	cat.SetDataDir("/state")
+	for _, root := range []string{"/home/me/.persona/tracks/qa-notes", "/state/tracks/qa-notes", "/home/me/.persona/health"} {
+		for suffix, allowed := range map[string]bool{"": false, "/scratch": false, "/notes": false, "/work": true, "/work/sub": true} {
+			if cat.JudgeWorkdir(root+suffix).Allows() != allowed {
+				t.Errorf("%s: want allowed=%v", root+suffix, allowed)
+			}
 		}
 	}
 }

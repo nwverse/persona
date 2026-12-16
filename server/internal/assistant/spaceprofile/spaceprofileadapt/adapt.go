@@ -71,6 +71,26 @@ func (c *Catalog) JudgeWorkdir(cwd string) spaceprofile.WorkdirVerdict {
 	return spaceprofile.JudgeAgentWorkdir(dir, layout)
 }
 
+// JudgeWorkdirForCaller returns the owning space and the caller's admission decision.
+func (c *Catalog) JudgeWorkdirForCaller(cwd, caller string) (string, spaceprofile.WorkdirVerdict) {
+	dir, f := outcome.Unpack(spaceprofile.ParseDirPath(cwd))
+	if f != nil {
+		return "", spaceprofile.WorkdirVerdictAllow()
+	}
+	slug, f := outcome.Unpack(spaceprofile.ParseSlug(caller))
+	if f != nil {
+		return "", spaceprofile.WorkdirVerdictRejectCrossSpace()
+	}
+	owner, v := spaceprofile.JudgeAgentWorkdirForCaller(dir, slug, spaceprofile.NewHostLayout(c.dataDir, c.stateDirs, c.profiles))
+	return owner.Wire(), v
+}
+
+// OwnerSpaceSlug identifies the space even when the directory is protected.
+func (c *Catalog) OwnerSpaceSlug(cwd string) string {
+	owner, _ := c.JudgeWorkdirForCaller(cwd, "")
+	return owner
+}
+
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that
 // is empty (none) or a conversation id of at most 200 bytes without whitespace.
 func CheckSupervisorJSON(raw string) error {

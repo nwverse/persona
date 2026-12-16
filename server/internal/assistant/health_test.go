@@ -64,9 +64,11 @@ func TestHealthSpaceIsolation(t *testing.T) {
 		t.Fatal("main sent to a health conversation")
 	}
 	// From the health space: default lists own space only; explicit scope=all reaches main, and cross-space sends confirm.
-	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{}`)
-	if strings.Contains(out, "main-0000") || strings.Contains(out, "work-0000") || !strings.Contains(out, "steps-000-0000") {
-		t.Fatalf("health's conversations_list: %s", out)
+	for _, args := range []string{`{}`, `{"scope":"space","space":"health"}`} {
+		out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", args)
+		if strings.Contains(out, "main-0000") || strings.Contains(out, "work-0000") || !strings.Contains(out, "steps-000-0000") {
+			t.Fatalf("health's conversations_list: %s", out)
+		}
 	}
 	out, _ = spaceTool(t, s, "sleep-000-0000", "conversations_list", `{"scope":"all"}`)
 	if !strings.Contains(out, "work-0000-0000") || !strings.Contains(out, "space:main") || !strings.Contains(out, "steps-000-0000") {
@@ -224,6 +226,10 @@ func TestHealthSpaceOutbound(t *testing.T) {
 		t.Fatalf("declined agent_start: %s, starts %v", out, f.starts)
 	}
 
+	attestScheduleOwnerTurn(t, s, f, "server", "sleep-000-0000", "Start an agent in this space")
+	if out, failed := spaceTool(t, s, "sleep-000-0000", "agent_start", `{"machine":"server","cwd":"/home/me/.persona/health/work","prompt":"Read the report"}`); failed || len(f.starts) != 1 || f.starts[0]["cwd"] != "/home/me/.persona/health/work" {
+		t.Fatalf("expected an in-place start without a second confirmation: %s, starts %v", out, f.starts)
+	}
 	attestScheduleOwner(t, s, "server", "sleep-000-0000")
 	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatal("health routine")
@@ -241,8 +247,10 @@ func TestHealthSpaceOutbound(t *testing.T) {
 			ownID = task.ID
 		}
 	}
-	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{}`); !strings.Contains(out, healthID) || strings.Contains(out, ownID) {
-		t.Fatalf("health's list_followups: %s", out)
+	for _, args := range []string{`{}`, `{"scope":"space","space":"health"}`} {
+		if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", args); !strings.Contains(out, healthID) || strings.Contains(out, ownID) {
+			t.Fatalf("health's list_followups: %s", out)
+		}
 	}
 	if out, _ := spaceTool(t, s, "sleep-000-0000", "list_followups", `{"scope":"all"}`); !strings.Contains(out, healthID) || !strings.Contains(out, ownID) {
 		t.Fatalf("health's scope=all list_followups: %s", out)

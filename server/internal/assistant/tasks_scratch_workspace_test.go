@@ -384,7 +384,7 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 		const target = `"machine":"remote-b","readonly":true,"user_requested":true`
 		wantError(plan(target+`,"workspace":{"none":true}`), "none_requires_cwd")
 		wantError(plan(target), "space_host_required")
-		wantError(plan(target+`,"machine_policy":"flexible","workspace":"none","cwd":"/home/me/.persona/tracks/example-space/trips"`), "space_host_required")
+		wantError(plan(target+`,"machine_policy":"flexible","workspace":"none","cwd":"/home/me/.persona/tracks/example-space/work"`), "space_host_required")
 		if err := plan(`"machine":"unknown","readonly":true,"user_requested":true`); err == nil || !strings.Contains(err.Error(), "unknown machine") {
 			t.Fatalf("unknown machine: %v", err)
 		}

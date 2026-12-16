@@ -15,7 +15,7 @@ import (
 
 func TestDispatchRefusesAssistantWorkspace(t *testing.T) {
 	for _, tool := range []string{"task_plan", "agent_start"} {
-		for _, cwd := range []string{"~/.persona/assistant", "~/" + compat.StateDir + "/assistant", "/home/me/.persona/assistant/.", "/home/me/" + compat.StateDir + "/assistant/../assistant", "/home/me/.persona/assistant-m-abc", "/state/assistant", "/state/assistant-m-abc"} {
+		for _, cwd := range []string{"~/.persona/assistant", "~/" + compat.StateDir + "/assistant", "/home/me/.persona/assistant/.", "/home/me/" + compat.StateDir + "/assistant/../assistant", "/home/me/.persona/assistant-m-abc", "/state/assistant", "/state/assistant-m-abc", "/state/tracks/qa-notes", "/state/tracks/qa-notes/notes"} {
 			t.Run(tool+cwd, func(t *testing.T) {
 				s, f := newTaskService(t)
 				f.devices = []Device{{ID: "box", Home: "/home/me", DataDir: "/state", Online: true, Reachable: true}}
@@ -58,19 +58,5 @@ func TestAutoTaskRefusesAssistantWorkspaceBeforeQueue(t *testing.T) {
 				t.Fatalf("invalid plan created a feed item or to-do: %s", got)
 			}
 		})
-	}
-}
-
-func TestSpaceWorkdirRootGuard(t *testing.T) {
-	d := Device{ID: "box", Home: "/home/me", DataDir: "/state"}
-	for _, blocked := range []string{"/home/me/.persona/tracks/qa-notes", "/home/me/.persona/tracks/qa-notes/scratch", "/state/tracks/qa-notes", "/home/me/.persona/health"} {
-		if !assistantWorkspace(d, blocked) {
-			t.Errorf("%s should be blocked", blocked)
-		}
-	}
-	for _, allowed := range []string{"/home/me/.persona/tracks/qa-notes/work", "/home/me/.persona/tracks/qa-notes/work/sub", "/state/tracks/qa-notes/work/x", "/home/me/.persona/health/work/job"} {
-		if assistantWorkspace(d, allowed) {
-			t.Errorf("%s should be allowed under space workdir root", allowed)
-		}
 	}
 }

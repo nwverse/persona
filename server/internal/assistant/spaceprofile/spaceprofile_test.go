@@ -249,3 +249,23 @@ func TestZeroDefects(t *testing.T) {
 	var zeroProf spaceprofile.Profile
 	wantDefect(t, "zero Profile", func() { zeroProf.Accept(nil) })
 }
+
+func TestJudgeAgentWorkdirForCaller(t *testing.T) {
+	caller := mustSlug(t, "example-space")
+	layout := spaceprofile.NewHostLayout(opt.None[spaceprofile.DirPath](), []spaceprofile.StateDirName{mustStateDir(t, ".persona"), mustStateDir(t, ".legacy-state")}, nil)
+	for _, state := range []string{".persona", ".legacy-state"} {
+		for path, want := range map[string]spaceprofile.WorkdirVerdict{
+			"tracks/example-space":          spaceprofile.WorkdirVerdictRejectSpaceRoot(),
+			"tracks/example-space/notes":    spaceprofile.WorkdirVerdictRejectOutsideSpaceWorkdir(),
+			"tracks/example-space/work/new": spaceprofile.WorkdirVerdictAllow(),
+			"tracks/other-space/work":       spaceprofile.WorkdirVerdictRejectCrossSpace(),
+			"assistant":                     spaceprofile.WorkdirVerdictRejectAssistant(),
+			"repository":                    spaceprofile.WorkdirVerdictAllow(),
+		} {
+			owner, v := spaceprofile.JudgeAgentWorkdirForCaller(mustPath(t, "/home/me/"+state+"/"+path), caller, layout)
+			if v != want || owner.IsSame(caller) != (path == "tracks/example-space" || path == "tracks/example-space/notes" || path == "tracks/example-space/work/new") {
+				t.Errorf("%s: owner %v verdict %v", path, owner, v)
+			}
+		}
+	}
+}
