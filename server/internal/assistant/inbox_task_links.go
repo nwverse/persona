@@ -154,10 +154,29 @@ func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
 	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, "", "", nil)
 }
 
-// inboxForeignPR says the Inbox thread at url is a PR task t neither delivers nor came from (another task's business).
-func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item, url string) bool {
-	ref, kind := inboxLinkRef(url)
-	return kind == "pull_request" && t.InboxItem != item && !s.inboxTaskDeliversPR(ctx, t.ID, ref)
+// inboxForeignPR says Inbox item `item` is a PR task t neither delivers nor came from (another task's business): one of
+// its links (inboxItemLinks) is such a PR.
+func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, links []string) bool {
+	return t.InboxItem != item && slices.ContainsFunc(links, func(raw string) bool {
+		ref, kind := inboxLinkRef(raw)
+		return kind == "pull_request" && !s.inboxTaskDeliversPR(ctx, t.ID, ref)
+	})
+}
+
+// inboxItemLinks are the links of Inbox item it (nil when gone) with its signal's thread url: every link the forwarder
+// reads off it (inboxForwardSourceLinks), a GitLab or self-hosted merge request or a PR's mail as well as a GitHub
+// thread. Under s.inbox.mu; inboxItemLinksNow takes it.
+func inboxItemLinks(it *InboxItem, url string) []string {
+	if it == nil {
+		return []string{url}
+	}
+	return append(inboxForwardSourceLinks(it), url)
+}
+
+func (s *Service) inboxItemLinksNow(item, url string) []string {
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	return inboxItemLinks(s.inbox.items[item], url)
 }
 
 func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool {
@@ -251,8 +270,10 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		s.logf("inbox: task link receipts could not be read: %v", err)
 		return
 	}
+	excludedOf := map[string]map[string]bool{}
 	acceptedPRs := idx.IndexLinkTasks(len(tasks), func(i int) (string, *time.Time, []string, taskapp.MatchTask) {
 		t, excluded := tasks[i], repository.ExcludedPRKeys(repositories[tasks[i].ID], seen[tasks[i].ID], normalizePRKey)
+		excludedOf[t.ID] = excluded
 		t.PRURL, t.PRs = "", slices.DeleteFunc(append(slices.Clone(t.PRs), t.PRURL), func(u string) bool { return excluded[normalizePRKey(u)] })
 		return t.ID, t.DoneAt, t.PRs, matchTaskOf(t) // without the PRs it references or removed: the delivering task's
 	}, repositories, triageNormalizePRURL)
@@ -279,8 +300,8 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			}
 			continue
 		}
-		if a := it.Agent; a != nil && a.TodoID != "" {
-			if t, ok := indexed[a.TodoID]; ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID) {
+		if a := it.Agent; a != nil && a.TodoID != "" { // what was forwarded to the task stays, but not a PR it referenced or removed since
+			if t, ok := indexed[a.TodoID]; ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID || excludedOf[t.ID][normalizePRKey(connectorURL(it))]) {
 				repo := inboxScopeOf(it).repo
 				if idx.OutsideTaskScope(t.ID, connectorURL(it), repo, inboxItemNumber(it), t.DoneAt != nil, repo != "" && taskOfRepo(t, repo), repositories[t.ID]) {
 					w := beginWrite(it)

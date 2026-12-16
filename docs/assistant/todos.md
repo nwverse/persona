@@ -1607,7 +1607,8 @@ only on the requested event, and only through its supervisor. Its CI failures, m
 belong to the task that delivers it (its current or an earlier stage PR): they never reach the waiting task's Agent and
 never end the wait (#33392). Inbox forwarding and Inbox signals hold to the same rule, including the external information
 a task waiting for its owner hears: a PR's comments, reviews and conflict notices go only to the task delivering it,
-and a wait on a PR event is left to the PR pass. A PR the task removed (its link receipts) or that only a supervisor
+whatever the forge (a GitLab or self-hosted merge request, or a PR's mail, as much as a GitHub pull request), a conflict
+notice reaches no other task even when no task delivers the PR, and a wait on a PR event is left to the PR pass. A PR the task removed (its link receipts) or that only a supervisor
 review linked is not one it delivers.
 
 The existing minute PR pass can add this exact source to its bounded sample even for a task with no stage PR.

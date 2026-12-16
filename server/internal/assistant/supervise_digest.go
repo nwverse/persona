@@ -1559,7 +1559,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // closed, card already active, or no longer waiting on owner
 		}
 	case sigInbox:
-		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxForeignPR(ctx, t, g.Inbox.Item, g.Inbox.URL) {
+		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL)) {
 			return prompts.SuperviseEntry{}, false // switch went off meanwhile, or another task's PR
 		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {

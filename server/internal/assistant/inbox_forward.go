@@ -369,8 +369,12 @@ type todoForwardMatch struct {
 	wait         bool
 }
 
-// matchWait considers only explicitly registered waits, including current notification text.
+// matchWait considers only explicitly registered waits, including current notification text. A merge conflict notice
+// is the delivering task's alone (idx.registered): never a waiting one's, even with no task delivering the PR.
 func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bool, bool) {
+	if it.Kind == "review_conflict" {
+		return todoForwardMatch{}, false, false
+	}
 	links := inboxForwardSourceLinks(it)
 	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
 	// for explicit waits, never as a general inferred task assignment or as proof that the event succeeded.
@@ -411,12 +415,12 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 }
 
 // match prefers registered task links, then explicit waits, before inferred forge hints.
-// Ambiguous matches do not select a task.
+// Ambiguous matches do not select a task, and a merge conflict notice matches only a registered (delivery) link.
 func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
 	links := inboxForwardSourceLinks(it)
 	if m, found, ambiguous := idx.matchCandidates(links, idx.registered, todoForwardMatchLink); found {
 		return m, true
-	} else if ambiguous {
+	} else if ambiguous || it.Kind == "review_conflict" {
 		return todoForwardMatch{}, false
 	}
 	if m, found, ambiguous := idx.matchWait(it); found {

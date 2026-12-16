@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1471,6 +1472,95 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 				t.Errorf("the comment was linked to the task that removed its PR")
 			}
 		})
+	}
+}
+
+// A merge request is a PR on any forge: once a task that delivered one makes it a reference, a new comment on it is
+// neither a signal for its supervisor (when the pass sees it or when a signal queued before is told) nor linked to it,
+// and a task waiting for its owner hears nothing from a merge request it does not deliver.
+func TestInboxSignalsOnAMergeRequestReachOnlyTheDeliveringTask(t *testing.T) {
+	const mr = "https://gitlab.com/example/app/-/merge_requests/40"
+	t.Run("made a reference after a comment was forwarded", func(t *testing.T) {
+		s, f, store, ids := prRoleTasks(t, prWorker("former"))
+		ctx, now := t.Context(), time.Now().UTC()
+		forwardInbox(t, s, f, nil)
+		turnInboxSignalsOn(t, s)
+		s.setTaskStage(ctx, ids["former"], "review", mr)
+		linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, mr)
+		putItems(s, &InboxItem{ID: "gitlab:mr40", Source: "gitlab", Kind: KindMention, Title: "Review", Sender: "maintainer",
+			Last: "c1", Count: 1, UpdatedAt: now, Connector: &InboxConnector{Thread: "example/app!40", URL: mr + "#note_1"}})
+		forwardInboxNow(s)
+		set, err := store.TodoRepositories(ctx, ids["former"])
+		if err == nil {
+			_, err = s.setTodoRepositoryLinks(ctx, ids["former"], set.Repositories[0].RepoID, repository.LinksInput{
+				ExpectedRevision: &set.Revision, Links: []repository.LinkInput{{URL: mr, Role: repository.LinkRoleReference}}})
+		}
+		if sent := sentBySession(f)["former"]; err != nil || len(sent) != 1 {
+			t.Fatalf("the delivering task was not sent the first comment, or the link was not changed: %q, %v", sent, err)
+		}
+		queued := superviseSignal{Todo: ids["former"], Kind: sigInbox, Key: "gitlab:mr40@c1", Inbox: &prompts.SuperviseInbox{
+			Item: "gitlab:mr40", Title: "Review", Sender: "maintainer", Preview: "Looks good.", Count: 1}}
+		if _, holds := s.digestEntry(ctx, queued, ""); holds {
+			t.Errorf("a signal queued while the task delivered the merge request was still told")
+		}
+		s.inbox.mu.Lock()
+		it := s.inbox.items["gitlab:mr40"]
+		it.Last, it.Count, it.Preview, it.UpdatedAt, it.Connector.URL = "c2", 2, "Please fix CI.", now.Add(time.Minute), mr+"#note_2"
+		s.inbox.mu.Unlock()
+		forwardInboxNow(s)
+		s.linkInboxTaskURLs(ctx)
+		s.inbox.mu.Lock()
+		linked := it.Agent != nil && it.Agent.TodoID == ids["former"]
+		s.inbox.mu.Unlock()
+		if got := pendingKinds(s, ids["former"]); linked || len(sentBySession(f)["former"]) != 1 || slices.ContainsFunc(got,
+			func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
+			t.Fatalf("a comment on the merge request reached the task that made it a reference: linked %v, signals %v", linked, got)
+		}
+	})
+	t.Run("a task waiting for its owner", func(t *testing.T) {
+		s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
+		turnInboxSignalsOn(t, s)
+		holdDigest(s)
+		it := linkedItem(s, "gitlab:mr41", todo.ID, "c1", "Please rebase.", 1)
+		s.inbox.mu.Lock()
+		it.Source, it.Connector = "gitlab", &InboxConnector{Thread: "example/app!41", URL: mr + "1#note_5"}
+		s.inbox.mu.Unlock()
+		s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+		if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigNeedsUserExternalInfo) }) {
+			t.Fatalf("a comment on a merge request the task does not deliver woke its supervisor: %v", got)
+		}
+	})
+}
+
+// A merge conflict notice is the delivering task's alone: it wins over an Agent's own wait on the PR, and with no task
+// delivering the PR (its task closed or removed it) the notice reaches no task at all, the waiting Agent included.
+func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
+	s, f, store, ids := prRoleTasks(t, prWorker("delivery"), prWorker("waiter"))
+	ctx, now, pr := t.Context(), time.Now().UTC(), func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
+	forwardInbox(t, s, f, nil)
+	s.setTaskStage(ctx, ids["delivery"], "review", pr(51))
+	linkPRs(t, store, ids["delivery"], repository.LinkRoleDelivery, pr(51))
+	waitOn := func(n int) {
+		s.todos.mu.Lock()
+		w := s.todos.todos[ids["waiter"]]
+		w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, now.Add(-time.Minute)
+		w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr(n)}}
+		s.todos.mu.Unlock()
+	}
+	waitOn(51)
+	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{51: {State: "open", HeadOID: "h51", BaseOID: "main", Own: true, Conflicts: true}}}
+	s.sweepPRStatuses(ctx, now)
+	forwardInboxNow(s)
+	if sent := sentBySession(f); len(sent["delivery"]) != 1 || len(sent["waiter"]) != 0 {
+		t.Fatalf("the delivering task did not get its PR's conflict alone: %q", sent)
+	}
+	waitOn(53)
+	putItems(s, &InboxItem{ID: "github:conflict53", Source: "github", Kind: "review_conflict", Title: "PR 53", Sender: "Review status monitor",
+		Last: "h53", UpdatedAt: now.Add(time.Second), Preview: "Review has merge conflicts: " + pr(53), Context: "Review has merge conflicts: " + pr(53),
+		Connector: &InboxConnector{Thread: "review-conflict:" + pr(53) + "@h53", URL: pr(53)}})
+	forwardInboxNow(s)
+	if sent := sentBySession(f)["waiter"]; len(sent) != 0 {
+		t.Fatalf("a conflict notice on a PR no task delivers reached the Agent waiting on it: %q", sent)
 	}
 }
 
