@@ -9,10 +9,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 )
 
 type backendLaunchKey struct{}

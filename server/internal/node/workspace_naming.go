@@ -10,8 +10,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/managedworkspace"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -25,7 +26,7 @@ func (n *Node) resolveWorkspacePlan(source workspacenaming.Source) workspacenami
 	ctx := workspacenaming.NodeContext{Home: n.home, PersonaHome: n.dir}
 	physicalHome := n.workspacePhysicalHome()
 	return workspacenaming.ResolveWithPhysicalBase(source, ctx, func(base string) string {
-		return workspaceDiskCase(workspacenaming.PhysicalHomePath(base, n.home, physicalHome))
+		return localpath.DiskCase(workspacenaming.PhysicalHomePath(base, n.home, physicalHome))
 	})
 }
 

@@ -1,4 +1,4 @@
-package node
+package localpath
 
 import (
 	"os"
@@ -6,23 +6,23 @@ import (
 	"strings"
 )
 
-// workspaceDiskCase spells each existing component of an absolute, clean path
+// DiskCase spells each existing component of an absolute, clean path
 // the way its directory stores it. On a case-insensitive volume (the default on
 // macOS and Windows) "~/workspace" opens "~/Workspace", but Git reports the
 // stored spelling, so a plan frozen with the typed spelling never compares
 // equal to what Git says about it. Components that do not exist yet, and
 // everything after a symbolic link, are kept as given: the path checks that
 // run later must still see them.
-func workspaceDiskCase(path string) string {
-	return workspaceDiskCaseIn(path, nil)
+func DiskCase(path string) string {
+	return DiskCaseIn(path, nil)
 }
 
-// workspaceDiskCaseIn spells the path like workspaceDiskCase, with one lookup
+// DiskCaseIn spells the path like DiskCase, with one lookup
 // per (on-disk parent, typed component) per pass, including misses. A nil pass
 // looks up each component fresh. If a component is replaced by a symlink after
 // its first lookup, the pass still uses that result, so the walk may continue
 // below it for the rest of the pass.
-func workspaceDiskCaseIn(path string, pass *codexListPass) string {
+func DiskCaseIn(path string, pass *DiskNames) string {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return path
 	}
@@ -46,6 +46,8 @@ func workspaceDiskCaseIn(path string, pass *codexListPass) string {
 	return out
 }
 
+type DiskNames struct{ storedNames map[storedNameKey]storedName }
+
 type storedNameKey struct{ dir, part string }
 
 type storedName struct {
@@ -55,7 +57,7 @@ type storedName struct {
 }
 
 // storedName keeps the first lookup of a component in its respelled parent for this pass, including misses.
-func (p *codexListPass) storedName(dir, part string) storedName {
+func (p *DiskNames) storedName(dir, part string) storedName {
 	if p == nil {
 		return lookupStoredName(dir, part)
 	}
@@ -101,4 +103,9 @@ func workspaceStoredName(dir, name string, st os.FileInfo) string {
 		}
 	}
 	return name
+}
+
+// Cached reports whether this pass already found the given component.
+func (p *DiskNames) Cached(dir, part string) bool {
+	return p.storedNames[storedNameKey{dir, part}].exists
 }

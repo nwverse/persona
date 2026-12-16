@@ -9,9 +9,9 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 )
 
 func (e *workspaceExecutor) materialize(ctx context.Context, r *taskworkspace.Instance) string {

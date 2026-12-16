@@ -17,11 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/node/managedworkspace"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -146,7 +146,7 @@ func (e *workspaceExecutor) gitWithTimeout(ctx context.Context, timeout time.Dur
 	defer cancel()
 	cmd := e.workspaceGitCommand(ctx, dir, args...)
 	var out managedworkspace.GitOutput
-	stderr := keptOutput{tailMost: managedworkspace.GitStderrTail}
+	stderr := osproc.BoundedOutput{TailMost: managedworkspace.GitStderrTail}
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	err, inFlight := runWorkspaceGit(cmd, len(args) != 0 && args[0] == "fetch")

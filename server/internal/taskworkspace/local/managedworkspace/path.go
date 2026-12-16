@@ -5,6 +5,7 @@
 package managedworkspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -79,4 +80,22 @@ func StillListed(fields []string, path string) bool {
 		listed, ok := strings.CutPrefix(strings.TrimSpace(field), "worktree ")
 		return ok && listed != "" && GitPath(listed) == path
 	})
+}
+
+// BranchCheckedOutAt is the worktree of dir's repository that has branch checked out, "" when none does, in the
+// host's native form (Git for Windows lists C:/…, #32967).
+func BranchCheckedOutAt(ctx context.Context, dir, branch string, git func(context.Context, string, ...string) (string, error)) (string, error) {
+	out, err := git(ctx, dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	var at string
+	for _, line := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			at = GitPath(p)
+		} else if line == "branch refs/heads/"+branch {
+			return at, nil
+		}
+	}
+	return "", nil
 }
