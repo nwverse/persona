@@ -437,9 +437,9 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	case "notes":
 		return gitNotesReadOnly(args)
 	case "branch":
-		return refList(args, "arvl", []string{"--all", "--remotes", "--verbose", "--show-current"}, false)
+		return refList(args, "l", "arvi", []string{"--all", "--remotes", "--verbose", "--show-current"}, false)
 	case "tag":
-		return refList(args, "l", nil, true)
+		return refList(args, "l", "i", nil, true)
 	case "worktree":
 		return len(args) > 0 && args[0] == "list"
 	case "stash":
@@ -696,7 +696,7 @@ func tagListNFlag(arg string) bool {
 	return true
 }
 
-func refList(args []string, shortListChars string, extras []string, allowTagAnnotation bool) bool {
+func refList(args []string, shortListChars, shortBoolChars string, extras []string, allowTagAnnotation bool) bool {
 	list := false
 	hasPositional := false
 	for i := 0; i < len(args); i++ {
@@ -709,16 +709,24 @@ func refList(args []string, shortListChars string, extras []string, allowTagAnno
 				hasPositional = true
 			}
 			return !hasPositional || list
-		case "--color", "--no-color", "-i", "--ignore-case", "--no-abbrev", "--no-column", "--omit-empty":
+		case "--color", "--no-color", "--ignore-case", "--no-abbrev", "--no-column", "--omit-empty":
 		case "--format", "--sort":
 			if i+1 >= len(args) {
 				return false
 			}
 			i++
 		default:
-			if (allShortFlagsIn(arg, shortListChars+"i") && strings.ContainsAny(arg[1:], shortListChars)) ||
-				slices.Contains(extras, arg) || (allowTagAnnotation && tagListNFlag(arg)) {
+			if allowTagAnnotation && tagListNFlag(arg) {
 				list = true
+				continue
+			}
+			if allShortFlagsIn(arg, shortListChars+shortBoolChars) {
+				if strings.ContainsAny(arg[1:], shortListChars) {
+					list = true
+				}
+				continue
+			}
+			if slices.Contains(extras, arg) {
 				continue
 			}
 			flag, _, inline := strings.Cut(arg, "=")
