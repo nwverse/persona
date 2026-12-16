@@ -153,11 +153,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if reason, deny := turnresume.PreToolDeny(n, sid); deny {
 			return preToolDecision("deny", reason), nil
 		}
-		// A guarded answer-again follow-up only restates the missing answer:
-		// refuse execution/write tools so it cannot re-run anything (#33624 R2-Q5).
-		if n.answerOnly.Blocked(sid, in.ToolName, time.Now()) {
-			n.logf("answer-only turn blocked tool %s for %s", in.ToolName, short(sid))
-			return preToolDecision("deny", "This recovery only asks for the missing reply; tools are disabled for it."), nil
+		if reason, deny := n.answerOnly.Deny(sid, in.ToolName, time.Now()); deny { // answer-again is reply-only (#33624 R2-Q5)
+			return preToolDecision("deny", reason), nil
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)

@@ -796,12 +796,12 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			return true
 		}
 		s.logf("supervise: %v; queued", err)
-		if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
+		if supervisequeue.IsSteerTimeout(err) {
 			for i := range kept {
-				kept[i].InterruptAttempted = kept[i].InterruptAttempted || kept[i].Kind == sigDecisionReply
+				if kept[i].Kind == sigDecisionReply {
+					kept[i].InterruptAttempted = true
+				}
 			}
-			// The bound recovery watcher is armed once inside sendRelay with the
-			// interrupt issue time (covers direct and dequeued sends).
 		}
 		if s.queueDigest(to, msg, kept, now, prev) {
 			accepted = true

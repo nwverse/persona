@@ -58,6 +58,12 @@ func IsConversationBusy(err error) bool {
 	return code == assistantwire.CodeConversationBusy
 }
 
+// IsSteerTimeout reports whether err is the unsettled-interrupt refusal.
+func IsSteerTimeout(err error) bool {
+	code, _ := ErrorCode(err)
+	return code == CodeSteerTimeout
+}
+
 // Relay queue ranks returned by RelayRankIn / RelayRankInWith (lower goes first).
 const (
 	RankAnswer = iota

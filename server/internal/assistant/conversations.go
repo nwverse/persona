@@ -299,9 +299,8 @@ type relayMsg struct {
 	Urgent bool `json:"urgent,omitempty"`
 	// Interject: this supervision message contains a validated decision_reply for a pending round; the node may bring
 	// it into a running assistant turn and move foreground work to the background. It is never persisted in the relay queue.
-	Interject bool `json:"interject,omitempty"`
-	// InterruptAttempted persists a steer_timeout so direct/dequeue retries never press Esc twice (#33624 R2-Q6).
-	InterruptAttempted bool `json:"interrupt_attempted,omitempty"`
+	Interject          bool `json:"interject,omitempty"`
+	InterruptAttempted bool `json:"interrupt_attempted,omitempty"` // steer_timeout: retry must not press Esc twice (#33624 R2-Q6)
 	// QueuedAt and Depth are when it was first queued and how long the queue was with it then (the queue wait,
 	// availability/availability.go): kept by a message that takes its place (queuedAs).
 	QueuedAt time.Time `json:"queued_at,omitzero"`
@@ -1225,8 +1224,8 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	steerIssuedAt := time.Now().UTC()
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
-		if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
-			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt) // one turn-bound recovery (#33624 R2-Q5)
+		if supervisequeue.IsSteerTimeout(err) {
+			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
 		if !relayInDoubt(err) {
 			rollbackFollowup()
@@ -2098,8 +2097,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return fmt.Sprintf("Sent to 「%s」 (%s).%s", name, c.SessionID, back), nil
 	}
 	f := relayFailureOf(err)
-	if code, _ := relayErrCode(err); code == supervisequeue.CodeSteerTimeout {
-		msg.InterruptAttempted = true // queueRelay persists it for the dequeue retry; the watcher is armed in sendRelay (#33624 R2-Q5/Q6)
+	if supervisequeue.IsSteerTimeout(err) {
+		msg.InterruptAttempted = true // queueRelay persists it; watcher armed in sendRelay (#33624 R2-Q5/Q6)
 	}
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && !(interject && f == relayFailedBusy) {
 		return "", err

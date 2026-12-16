@@ -153,14 +153,10 @@ func (b *tuiBridge) screenState(plain string) {
 	// The translator is also touched by readTranscript and the undelivered path, so its idle
 	// predicate and state transition must stay under b.mu; only the emits happen outside it.
 	var idleEvents []map[string]any
-	quiet := tuiIdleQuiet
-	if short := steerrest.ScreenQuietForInterrupt(b.interruptMark.Age(time.Now())); short > 0 {
-		quiet = short // a just-sent Esc settles on screen evidence within the 3s steer window
-	}
-	if b.tr.busy && time.Since(b.rowAt) > quiet && inputBoxVisible(plain) && !screen.Choosing(plain) &&
-		!screen.ClaudeSpinnerRunning.MatchString(plain) {
+	quiet := b.interruptMark.ScreenQuiet(tuiIdleQuiet, time.Now()) // short window after Esc (#33624 R2-Q3)
+	if b.tr.busy && time.Since(b.rowAt) > quiet && inputBoxVisible(plain) && !screen.Choosing(plain) && !screen.ClaudeSpinnerRunning.MatchString(plain) {
 		idleEvents = b.tr.idle()
-		steerrest.BindSettleEvents(idleEvents, b.interruptMark.Take()) // bind screen-only settle to this Esc (#33624 R2-Q3)
+		steerrest.BindSettleEvents(idleEvents, b.interruptMark.Take())
 	}
 	b.mu.Unlock()
 	if emitTasks {

@@ -389,7 +389,6 @@ func (s *Service) a2aProcessQueued(ctx context.Context, st a2aStore, cfg assista
 	if !canPreempt {
 		return nil
 	}
-	// Final same-turn gate; PreemptedAt is set only after the interrupt is confirmed so a block keeps re-eval (#33624 R2-Q2).
 	if sess.Assistant && s.a2aOwnerTurnActive(t.TargetSession, s.a2aWakes.clock()) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
 		return nil
 	}
@@ -567,9 +566,7 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 	if e.Kind == "message" && urgent && (cfg.PriorityQueueEnabled() || cfg.UrgentInterruptEnabled()) {
 		params["a2a_priority"] = cmp.Or(t.Priority, relaypriority.Urgent)
 	}
-	// Re-check the owner-turn gate at parameter construction: canInterrupt predates an owner speak (#33624 R2-Q2).
-	if canInterrupt && sess.Assistant && s.a2aOwnerTurnActive(to.Session, s.a2aWakes.clock()) &&
-		!relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
+	if canInterrupt && sess.Assistant && s.a2aOwnerTurnActive(to.Session, s.a2aWakes.clock()) && !relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized) {
 		canInterrupt = false
 	}
 	if canInterrupt {

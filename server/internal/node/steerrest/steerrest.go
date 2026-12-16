@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,6 +29,15 @@ func ScreenQuietForInterrupt(age time.Duration) time.Duration {
 		return ScreenSettleQuiet
 	}
 	return 0 // caller keeps its default idle quiet
+}
+
+// ScreenQuiet resolves the effective idle quiet, shortening it inside the
+// steer window after a recent Esc attempt.
+func (m *InterruptMarker) ScreenQuiet(defaultQuiet time.Duration, now time.Time) time.Duration {
+	if short := ScreenQuietForInterrupt(m.Age(now)); short > 0 {
+		return short
+	}
+	return defaultQuiet
 }
 
 // InterruptMarker binds TUI screen/transcript settle evidence to the latest Esc
@@ -117,6 +127,33 @@ func InterruptTime(raw string, fallback time.Time) time.Time {
 	return fallback
 }
 
+// TranscriptInterrupt is the translator's latest "[Request interrupted by user]"
+// transcript time. It lives in the leaf so the node root package stays small.
+type TranscriptInterrupt struct{ at time.Time }
+
+// Observe records a transcript row timestamp when parseable.
+func (t *TranscriptInterrupt) Observe(timestamp string) {
+	if at, ok := ParseInterruptAt(timestamp); ok {
+		t.at = at
+	}
+}
+
+// Apply stamps a result map with the bound interrupt time and clears it.
+func (t *TranscriptInterrupt) Apply(result map[string]any) {
+	if t.at.IsZero() {
+		return
+	}
+	StampInterrupt(result, t.at)
+	t.at = time.Time{}
+}
+
+// Result builds a stream-json result event and binds the interrupt time.
+func (t *TranscriptInterrupt) Result(subtype string, failed bool, text string) map[string]any {
+	r := map[string]any{"type": "result", "subtype": subtype, "is_error": failed, "result": text}
+	t.Apply(r)
+	return r
+}
+
 // StampInterrupt carries an interrupt attempt time onto a translator result
 // map and reports whether it was stamped (#33624 R2-Q3).
 func StampInterrupt(result map[string]any, at time.Time) bool {
@@ -189,6 +226,13 @@ func (g *AnswerOnlyGuards) Arm(session string, now time.Time) {
 		g.active = map[string]time.Time{}
 	}
 	g.active[session] = now.Add(AnswerOnlyTTL)
+}
+
+// ArmSend arms the guard only for the answer-again RPC.
+func (g *AnswerOnlyGuards) ArmSend(method, session string, now time.Time) {
+	if method == assistantwire.DeviceAssistantAnswerAgain {
+		g.Arm(session, now)
+	}
 }
 
 // Disarm clears the guard for session.

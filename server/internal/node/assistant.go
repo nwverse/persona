@@ -2033,7 +2033,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.mu.Lock()
 				busy, interruptedAt := p.busy, p.interruptedAt
 				p.mu.Unlock()
-				a, live := n.agent(id) // private-TUI pane has no n.agents entry; interrupted result is its evidence (#33624)
+				a, live := n.agent(id)
 				return steerrest.Settled(busy, interruptedAt, issuedAt, live, n.liveStatus(id, a, time.Now()))
 			}); err != nil {
 				return "", err

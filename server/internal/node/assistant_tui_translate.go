@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 )
 
 type tuiTranslator struct {
@@ -14,7 +16,7 @@ type tuiTranslator struct {
 	apiError         bool            // that text is an API error notice (isApiErrorMessage)
 	apiRequestAt     time.Time       // newest request time; compare event times because file order differs
 	undelivered      string          // a message typed during the turn that never reached Claude Code
-	interruptAt      time.Time       // transcript timestamp of the latest "[Request interrupted by user]" row
+	interruptAt      steerrest.TranscriptInterrupt
 }
 
 type tuiRow struct {
@@ -81,9 +83,7 @@ func (t *tuiTranslator) row(line []byte) []map[string]any {
 				}
 			}
 			if !r.Meta && b.Type == "text" && strings.HasPrefix(text, "[Request interrupted by user") {
-				if at, err := time.Parse(time.RFC3339Nano, r.Timestamp); err == nil {
-					t.interruptAt = at // transcript time, not the node's read time (#33624 R2-Q3)
-				}
+				t.interruptAt.Observe(r.Timestamp) // transcript time, not the node's read time (#33624 R2-Q3)
 				return t.end("Request interrupted by user", false)
 			}
 		}
@@ -153,14 +153,7 @@ func (t *tuiTranslator) end(text string, failed bool) []map[string]any {
 	if failed {
 		subtype = "error_during_execution"
 	}
-	result := map[string]any{"type": "result", "subtype": subtype, "is_error": failed, "result": text}
-	// Carry the transcript row time of an interrupt so the node can tell a
-	// late previous-turn result from the interrupt it just issued (#33624 R2-Q3).
-	if !t.interruptAt.IsZero() {
-		result["interrupt_at"] = t.interruptAt.UTC().Format(time.RFC3339Nano)
-		t.interruptAt = time.Time{}
-	}
-	return []map[string]any{result}
+	return []map[string]any{t.interruptAt.Result(subtype, failed, text)}
 }
 
 func (t *tuiTranslator) idle() []map[string]any {

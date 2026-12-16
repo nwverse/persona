@@ -1081,10 +1081,6 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			p["is_main"] = id != "" && cfg.Main == id && cfg.mainRouteMachine() == device
 		}
 		sid, _ := p["session_id"].(string)
-		// Enforce at the final boundary: sendModel may already have stamped the
-		// legacy interject_background=true for a scheduled/machine callback, so
-		// the guard must overwrite it on an active owner turn (#33624 R2-Q1).
-		// Owner sends/taps carry no manager machine marker and keep their value.
 		relaypriority.EnforceMachineCallbackInterject(p, s.interjectBackground(ctx), relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(sid, time.Now()))
 	}
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
