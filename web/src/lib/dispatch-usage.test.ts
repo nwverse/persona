@@ -55,6 +55,7 @@ const sample = {
       duration_seconds: 1800, tokens: { input: 12000, cache_read: 90000, cache_write: 2000, output: 4000 },
       models: [
         {
+          reported_model: "gemini-4-neon-xhigh",
           requested_model: "gemini-4-neon-xhigh", requested_effort: "xhigh",
           served_model: null, served_effort: null, evidence: "missing", requests: 1,
           tokens: { input: 1000, output: 200 },
@@ -73,6 +74,15 @@ describe("decodeOutcomes", () => {
     expect(d.tasks[0].tokens.in).toBe(12000);
     expect(d.totals?.attributedTokens.in).toBe(98000);
     expect(d.reconciliation?.reasons[0].tokens.in).toBe(9000);
+  });
+
+  it("keeps reported/requested/served model fields distinct per contract v1.2", () => {
+    const d = decodeOutcomes(sample);
+    const m = d.tasks[0].models[0];
+    expect(m.reportedModel).toBe("gemini-4-neon-xhigh");
+    expect(m.requestedModel).toBe("gemini-4-neon-xhigh");
+    expect(m.servedModel).toBeNull();
+    expect(m.evidence).toBe("missing");
   });
 
   it("keeps null evidence and missing counts null instead of zero", () => {
@@ -112,7 +122,7 @@ describe("decodeDetail", () => {
       requests: [
         {
           request_id: "r_1", source: "relay_log", tokens: { input: 1000, output: 300 },
-          requested_model: "seed", served_model: "gpt-6.2-sol-max", evidence: "header",
+          reported_model: "seed", requested_model: "seed", served_model: "gpt-6.2-sol-max", evidence: "header",
         },
       ],
       events: [{ at: "2026-12-16T03:00:00Z", kind: "quality_rework", detail: { reason_code: "acceptance" } }],
@@ -120,6 +130,8 @@ describe("decodeDetail", () => {
     expect(d.attempts[0].requested?.model).toBe("seed");
     expect(d.attempts[0].served?.model).toBe("gpt-6.2-sol-max");
     expect(d.requests[0].requestId).toBe("r_1");
+    expect(d.requests[0].reportedModel).toBe("seed");
+    expect(d.requests[0].servedModel).toBe("gpt-6.2-sol-max");
     expect((d.requests[0] as unknown as Record<string, unknown>).dedup_key).toBeUndefined();
     expect(d.events[0].kind).toBe("quality_rework");
   });

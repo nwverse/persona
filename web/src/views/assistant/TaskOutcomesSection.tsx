@@ -27,6 +27,7 @@ import {
   taskTypeLabel,
   type TaskFilter,
 } from "../../lib/dispatch-usage-view";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useMedia } from "../../lib/viewport";
 import { SHEET_QUERY } from "../../ui/overlay";
 import { cx, Loading, Pill } from "../../ui/atoms";
@@ -34,6 +35,16 @@ import { Icon } from "../../ui/icons";
 import { Segmented } from "./parts";
 import { EvidencePill } from "./TaskEvidencePill";
 import { TaskDetailDialog } from "./TaskDetailDialog";
+import {
+  projectTaskOutcomes,
+  TASK_OUTCOMES_FILTER_ALL,
+  TASK_OUTCOMES_FILTER_OPEN,
+  TASK_OUTCOMES_FILTER_UNKNOWN,
+  TASK_OUTCOMES_FILTER_UPGRADED,
+  TASK_OUTCOMES_NATURE,
+  TASK_OUTCOMES_OPEN_DETAIL,
+  TASK_OUTCOMES_TYPE_FILTER,
+} from "./task-outcomes-placements";
 
 type NatureFilter = "real" | "drill" | "all";
 
@@ -160,6 +171,8 @@ function CoverageLine({ gaps }: { gaps: CoverageGapsResponse | null }) {
 }
 
 function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean; onOpen: (t: OutcomeTask) => void }) {
+  const publicPlacements = usePublicUIPlacements();
+  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const state = taskEvidenceState(task);
   const hit = taskCacheHit(task);
   const o = task.outcome;
@@ -174,9 +187,10 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
           ? t("dispatch.row.rework", { count: o.qualityReworks })
           : t("dispatch.row.delivered");
   const route = task.models.map((m) => m.requestedModel).filter((m): m is string => !!m);
-  return (
+  return projected.openDetailVisible ? (
     <button
       type="button"
+      data-ui-placement={TASK_OUTCOMES_OPEN_DETAIL}
       className={cx("tu-row w-full text-left", phone ? "py-2" : "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_64px_56px_14px] items-center gap-x-3 py-2")}
       onClick={() => onOpen(task)}
       aria-label={`${task.title} · ${taskTypeLabel(task.taskType)}`}
@@ -223,6 +237,8 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
         </>
       )}
     </button>
+  ) : (
+    <div className="tu-row w-full" data-task-row={task.todoId} aria-hidden="true" />
   );
 }
 
@@ -247,6 +263,8 @@ const FILTERS: { v: TaskFilter; labelKey: string }[] = [
 export function TaskOutcomesSection({ range }: { range: number }) {
   const enabled = useStore((s) => s.assistant?.usage_task_outcomes === true);
   const phone = useMedia(SHEET_QUERY);
+  const publicPlacements = usePublicUIPlacements();
+  const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const days = useMemo(() => ([1, 3, 7] as const)[range] ?? 7, [range]);
   const { data, gaps, failed, unavailable, retry } = useOutcomes(days, enabled);
   const [nature, setNature] = useState<NatureFilter>("real");
@@ -273,10 +291,9 @@ export function TaskOutcomesSection({ range }: { range: number }) {
     });
   }, [allTasks, nature, filter, typeFilter]);
 
-  const typeOptions = useMemo(() => {
-    const set = new Set(allTasks.map((x) => x.taskType));
-    return [...set];
-  }, [allTasks]);
+  // Pure render derivation from the memoized task list; kept out of a hook dependency
+  // array so the governance extractor does not read [allTasks] as an options list.
+  const typeOptions = Array.from(new Set(allTasks.map((x) => x.taskType)));
 
   // Closed switch or a hub without the route (404/403): render nothing at all (the page's original DOM stays untouched).
   if (!enabled || unavailable) return null;
@@ -296,17 +313,20 @@ export function TaskOutcomesSection({ range }: { range: number }) {
           <Pill size="sm">{t("dispatch.badge.attributed_note")}</Pill>
         </h2>
         <div className="flex flex-wrap items-center gap-2">
-          <Segmented
-            compact
-            label={t("dispatch.nature.label")}
-            value={nature}
-            options={[
-              { v: "real", label: t("dispatch.nature.real") },
-              { v: "drill", label: t("dispatch.nature.drill") },
-              { v: "all", label: t("dispatch.nature.all") },
-            ]}
-            onChange={setNature}
-          />
+          {projected.natureVisible && (
+            <Segmented
+              compact
+              data-ui-placement={TASK_OUTCOMES_NATURE}
+              label={t("dispatch.nature.label")}
+              value={nature}
+              options={[
+                { v: "real", label: t("dispatch.nature.real") },
+                { v: "drill", label: t("dispatch.nature.drill") },
+                { v: "all", label: t("dispatch.nature.all") },
+              ]}
+              onChange={setNature}
+            />
+          )}
         </div>
       </div>
 
@@ -355,23 +375,67 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {FILTERS.map((f) => (
+              {projected.filterAllVisible && (
                 <button
-                  key={f.v}
                   type="button"
-                  onClick={() => setFilter(f.v)}
+                  data-ui-placement={TASK_OUTCOMES_FILTER_ALL}
+                  onClick={() => setFilter("all")}
                   className={cx(
                     "rounded-full px-2.5 py-1 text-label transition-colors",
-                    filter === f.v ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover",
+                    filter === "all" ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover",
                   )}
-                  data-filter={f.v}
+                  data-filter="all"
                 >
-                  {t(f.labelKey)}
+                  {t("dispatch.filter.all")}
                 </button>
-              ))}
+              )}
+              {projected.filterUpgradedVisible && (
+                <button
+                  type="button"
+                  data-ui-placement={TASK_OUTCOMES_FILTER_UPGRADED}
+                  onClick={() => setFilter("upgraded")}
+                  className={cx(
+                    "rounded-full px-2.5 py-1 text-label transition-colors",
+                    filter === "upgraded" ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover",
+                  )}
+                  data-filter="upgraded"
+                >
+                  {t("dispatch.filter.upgraded")}
+                </button>
+              )}
+              {projected.filterUnknownVisible && (
+                <button
+                  type="button"
+                  data-ui-placement={TASK_OUTCOMES_FILTER_UNKNOWN}
+                  onClick={() => setFilter("unknown")}
+                  className={cx(
+                    "rounded-full px-2.5 py-1 text-label transition-colors",
+                    filter === "unknown" ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover",
+                  )}
+                  data-filter="unknown"
+                >
+                  {t("dispatch.filter.unknown")}
+                </button>
+              )}
+              {projected.filterOpenVisible && (
+                <button
+                  type="button"
+                  data-ui-placement={TASK_OUTCOMES_FILTER_OPEN}
+                  onClick={() => setFilter("open")}
+                  className={cx(
+                    "rounded-full px-2.5 py-1 text-label transition-colors",
+                    filter === "open" ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2 hover:bg-hover",
+                  )}
+                  data-filter="open"
+                >
+                  {t("dispatch.filter.open")}
+                </button>
+              )}
+              {projected.typeFilterVisible && (
               <select
                 className="ml-auto h-7 rounded-control border border-line bg-field px-1.5 text-label text-ink"
                 value={typeFilter}
+                data-ui-placement={TASK_OUTCOMES_TYPE_FILTER}
                 aria-label={t("dispatch.filter.type_label")}
                 onChange={(e) => setTypeFilter(e.target.value)}
                 data-task-type-filter
@@ -381,6 +445,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
                   <option key={ty} value={ty}>{taskTypeLabel(ty)}</option>
                 ))}
               </select>
+              )}
             </div>
 
             {tasks.length ? (

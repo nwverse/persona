@@ -57,6 +57,12 @@ vi.mock("../../lib/store", () => ({
     sel({ assistant: { usage_task_outcomes: hub.enabled } }),
 }));
 
+// Placement projection is unrelated to the contract assertions here: no projection
+// store means the binding falls back to its bundled visible defaults.
+vi.mock("../../lib/ui-placements-client", () => ({
+  usePublicUIPlacements: () => undefined,
+}));
+
 import { TaskOutcomesSection } from "./TaskOutcomesSection";
 
 const OUTCOMES_FIXTURE = {

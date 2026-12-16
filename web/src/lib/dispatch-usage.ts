@@ -41,6 +41,8 @@ export type TaskStatus = "delivered" | "open" | string;
 export type EvidenceKind = "header" | "usage_event" | "none" | "missing" | string;
 
 export interface ModelEvidence {
+  /** Model the source reported for the request (contract v1.2 `reported_model`). */
+  reportedModel: string | null;
   requestedModel: string | null;
   requestedEffort: string | null;
   servedModel: string | null;
@@ -239,6 +241,7 @@ function decodeModel(v: unknown): ModelEvidence | null {
   const o = obj(v);
   if (!o) return null;
   return {
+    reportedModel: str(o.reported_model),
     requestedModel: str(o.requested_model),
     requestedEffort: str(o.requested_effort),
     servedModel: str(o.served_model),
@@ -444,6 +447,7 @@ export interface TaskRequestEvidence {
   endedAt: string | null;
   tokens: ProjectTokens;
   cache: { readTokens: number | null; writeTokens: number | null; cachedInputTokens: number | null; denominatorKnown: boolean } | null;
+  reportedModel: string | null;
   requestedModel: string | null;
   requestedEffort: string | null;
   servedModel: string | null;
@@ -511,6 +515,7 @@ function decodeRequest(v: unknown): TaskRequestEvidence | null {
       cachedInputTokens: num(cache.cached_input_tokens),
       denominatorKnown: bool(cache.denominator_known) ?? false,
     } : null,
+    reportedModel: str(o.reported_model),
     requestedModel: str(o.requested_model),
     requestedEffort: str(o.requested_effort),
     servedModel: str(o.served_model),
