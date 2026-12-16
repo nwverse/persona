@@ -3,9 +3,11 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -178,21 +180,28 @@ func TestTriageOperationsUsageBreakdownInCatalog(t *testing.T) {
 	r.call(t, assistantwire.PurposeInboxTriageGroup)
 	r.call(t, assistantwire.PurposeAgentNaming)
 	r.call(t, "inbox.triage")
-	purposes := []ModelPurpose{}
-	for _, id := range append([]string{"inbox.triage"}, assistantwire.TriageOperations...) {
-		p, _ := builtinModelPurpose(id)
-		purposes = append(purposes, p)
-	}
-	r.s.addModelUsage(t.Context(), purposes)
-	got := map[string]int64{}
-	for _, p := range purposes {
-		if p.Usage != nil {
-			got[p.ID] = p.Usage.Calls
+	usage := func(path string) map[string]int64 {
+		var out struct{ Purposes []ModelPurpose }
+		if err := json.Unmarshal(getJSON(t, r.s, path), &out); err != nil {
+			t.Fatal(err)
 		}
+		got := map[string]int64{}
+		for _, p := range out.Purposes {
+			if p.Usage != nil && (p.ID == "inbox.triage" || TriageOperation(p.ID)) {
+				got[p.ID] = p.Usage.Calls
+			}
+		}
+		return got
 	}
-	want := map[string]int64{"inbox.triage": 1, assistantwire.PurposeInboxTriageGroup: 2, assistantwire.PurposeAgentNaming: 1}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("usage by purpose: %v, want %v", got, want)
+	// The catalog by inheritance lists each operation with its own calls; the legacy catalog lists Sorting alone,
+	// with its operations' calls added to its row.
+	for path, want := range map[string]map[string]int64{
+		"/api/v1/model-config?view=inheritance": {"inbox.triage": 1, assistantwire.PurposeInboxTriageGroup: 2, assistantwire.PurposeAgentNaming: 1},
+		"/api/v1/model-config":                  {"inbox.triage": 4},
+	} {
+		if got := usage(path); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("GET %s: usage by purpose %v, want %v", path, got, want)
+		}
 	}
 }
 
@@ -302,5 +311,21 @@ func TestTriageOperationDisable(t *testing.T) {
 	}
 	if c := r.call(t, group); c.Purpose != group {
 		t.Fatalf("switched back on, counted %+v", c)
+	}
+
+	// Switched off, a use carries no warning about how it would run: here, its open circuit's.
+	title := assistantwire.PurposeInboxTriageTitle
+	r.s.purposeHealth.MinSamples = 1
+	r.s.purposeHealth.Record(PurposeHealthKey{Purpose: title, Provider: "launcher.triage-conn", Model: "m-triage"},
+		errors.New("fixture failure"), false, 0, false, nil)
+	if res := modelRequest(r.s, http.MethodGet, title, ""); !strings.Contains(res.Body.String(), `"circuit"`) {
+		t.Fatalf("no open circuit to hide: %s", res.Body)
+	}
+	if code, p = r.patch(t, title, `{"revision":0,"disabled":true}`); code != http.StatusOK || p.Circuit != nil || p.Status != ModelUnverified {
+		t.Fatalf("switched off: %d, status %q, circuit %+v", code, p.Status, p.Circuit)
+	}
+	// Nor does it count as usable to the parts that ask (models.usable).
+	if u, err := r.s.purposeModelUsability(ctx, assistantwire.ModelsUsableParams{Purpose: title}); err != nil || u.Usable {
+		t.Fatalf("a switched-off use is usable: %+v %v", u, err)
 	}
 }

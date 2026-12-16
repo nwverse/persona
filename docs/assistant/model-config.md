@@ -661,20 +661,40 @@ with no migration of the usage table and nothing new for clients to learn. The f
 
 - **Upgrade keeps behaviour.** With nothing saved for it, an operation resolves to exactly Sorting's effective binding
   (provider, model, effort), follows Sorting's fallbacks (they are looked up by the category, `ModelCategoryID`), and
-  falls under the same global spending cap and connection holds. Each operation keeps its own error-rate window, so one
-  failing operation does not open the circuit for the others; the terminal model cooldown stays shared by connection
-  and model.
+  falls under the same global spending cap and connection holds. The terminal model cooldown stays shared by
+  connection and model.
+- **One circuit while on Sorting's model** (`models/triage_circuit.go`). Each operation keeps an error-rate window of
+  its own, for failures that are its own (an answer cut short, a request the provider refuses as it is). While it runs
+  on Sorting's own provider and model it also follows Sorting's circuit: when Sorting's is open its calls go to
+  Sorting's fallbacks, or fail fast or pass through as Sorting's do; its successes and its failures that say something
+  about the provider (upstream errors, timeouts, refused keys, rate limits) count in Sorting's window as well, so an
+  outage opens the circuit for Sorting and every operation after as many failures as before the split; and once
+  Sorting's open time is over, an operation's call is the probe that closes or reopens it. An operation the owner gave
+  a model of its own has only its own window.
 - **Override.** Each operation has its own record, edited like any other purpose
   (`PATCH /api/v1/model-config/purposes/{id}`). One set to a connection of its own with no effort does not think, as
-  Sorting does not. Clearing the override follows Sorting again.
-- **Switching off.** `{"revision": n, "disabled": true}` switches an operation off, `false` or `null` back on; the
-  switch is written with the record's revision check, and the set is stored in `assistant.purposes_disabled`. A
-  switched-off operation's calls fail at once as having no model (`ai.IsNotConfigured`, `models.IsPurposeDisabled`):
-  nothing is sent, counted or fed to the circuit, and each caller takes its path without a model. Grouping falls back to
-  the connector's own grouping, a recheck leaves the event open, a follow-up only the model would confirm is not raised,
-  a merged row keeps its title and an Agent session keeps its name. Sorting one item cannot be switched off: it is what
-  the Inbox is for, and without it every item would be sorted by rules and retried. Routing cannot either: external
-  updates would wait to be routed and never reach the Inbox or the Agents watching them. Any other purpose answers 400.
+  Sorting does not. Clearing the override follows Sorting again. Single items and routing are what plugins that need
+  screening run on, so, as for Sorting, an edit or a reset that would leave them on a model that can't be called is
+  refused with 422 `triage_model_in_use` while such plugins are installed.
+- **Switching off.** `{"revision": n, "disabled": true}` switches an operation off, `false` or `null` back on. A request
+  that changes nothing else only saves the switch and is not validated, so a connection removed since the operation's
+  override was saved does not keep the owner from switching it off. The set is stored in `assistant.purposes_disabled`
+  and written in one transaction with the record's next revision, checked against both rows as they were read: a
+  failed or conflicting write saves neither. A switched-off operation's calls fail at once as having no model
+  (`ai.IsNotConfigured`, `models.IsPurposeDisabled`): nothing is sent, counted or fed to the circuit, and its catalog
+  row carries no warnings about how it would run. Each caller stops before the work that only fed the model:
+  - grouping goes by the connector's own grouping, and a connector without one has the batch come in as one event,
+    as under scoped routing;
+  - the "Handled elsewhere" pass does not run, so open events stay open and their conversations are not read;
+  - a follow-up only the model would confirm is not raised, and a merged row keeps its title;
+  - Agent session naming stops before it reads a dialogue: the background pass and a desktop start leave the ledger as
+    it is (no lease, no failure counted), so switched back on, sessions are named as before, and a requested name
+    answers 409 `model_switched_off`.
+
+  Sorting one item cannot be switched off: it is what the Inbox is for, and without it a connector's item with no rule
+  fallback would wait for a model on every round. Routing cannot either: external updates would wait to be routed and
+  never reach the Inbox or the Agents watching them. `disabled: true` on these or any other purpose answers 400;
+  `false` or `null` is accepted, as there is nothing to switch back on.
 - **Counting.** Each operation's calls are counted under its own id in `model_usage`, the spending cap's per-source
   breakdown and the `model_usage` log line. The inheritance catalog (`?view=inheritance`) lists each operation with its
   own `usage`, so the operations and Sorting's remaining calls can be read apart. The legacy catalog still lists Sorting
@@ -1197,11 +1217,12 @@ Saving one item:
 }
 ```
 
-`disabled` (`true`, `false` or `null`) switches a purpose that has `can_disable` off or back on; any other purpose
-answers 400. Only `assistant` may write `config_dir` (`"private"` or `"legacy"`, see “Main chat's profile for new conversations”). A `runtime` an older client sends is accepted and ignored on every purpose (“How the main chat runs (#9799)”).
+`disabled` (`true`, `false` or `null`) switches a purpose that has `can_disable` off or back on; `disabled: true` on
+any other purpose answers 400. A request that changes nothing but the switch is not validated. Only `assistant` may write `config_dir` (`"private"` or `"legacy"`, see “Main chat's profile for new conversations”). A `runtime` an older client sends is accepted and ignored on every purpose (“How the main chat runs (#9799)”).
 
 Plugins using Inbox screening without a fallback require a callable Information screening model. Edits to Information
-processing or screening and Model Profile apply or rollback check the screening binding that would take effect.
+processing or screening and Model Profile apply or rollback check the screening binding that would take effect, as do
+edits and resets of Sorting's single-item and routing operations (“Sorting's operations”).
 If it would be uncallable and a dependent plugin is enabled, the write returns HTTP 422 `triage_model_in_use` with
 plugin names in `plugins[]`. An unavailable plugin inventory returns HTTP 503 when the manager needs it to decide.
 An Information processing edit can proceed when screening has a separate binding that the edit leaves intact.

@@ -489,6 +489,16 @@ func (c *Component) SaveModelRecord(ctx context.Context, id string, revision int
 // WriteModelRecord is saveModelRecord that also sets an extension purpose's candidate setting when setCandidates
 // (nil: the extension's own list); otherwise the stored setting is kept.
 func (c *Component) WriteModelRecord(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, pool ...*proto.ExecutionPoolID) error {
+	var poolPatch *proto.ExecutionPoolID
+	if len(pool) > 0 {
+		poolPatch = pool[0]
+	}
+	return c.writeModelRecordSwitch(ctx, id, revision, b, candidates, setCandidates, poolPatch, nil)
+}
+
+// writeModelRecordSwitch is WriteModelRecord that, with disable set, also switches purpose id off or back on in the
+// same write (writeRecordAndSwitch).
+func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, poolPatch *proto.ExecutionPoolID, disable *bool) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
 	}
@@ -497,10 +507,6 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		return i18n.Err("assistant-models.err_no_database")
 	}
 	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates}
-	var poolPatch *proto.ExecutionPoolID
-	if len(pool) > 0 {
-		poolPatch = pool[0]
-	}
 	if poolPatch != nil {
 		r.Pool = *poolPatch
 	}
@@ -528,6 +534,9 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		} else {
 			r.Candidates = old.Candidates // keep what the user decided about candidates
 		}
+	}
+	if disable != nil {
+		return c.writeRecordAndSwitch(ctx, st, id, revision, r, *disable)
 	}
 	if cas, ok := st.(interface {
 		CompareSetting(context.Context, string, int64, any) (bool, error)

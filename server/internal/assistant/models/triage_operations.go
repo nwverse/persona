@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -72,28 +73,64 @@ func (c *Component) PurposeDisabled(ctx context.Context, id string) bool {
 	return assistantwire.PurposeCanDisable(id) && slices.Contains(c.disabledPurposes(ctx), id)
 }
 
-// setPurposeDisabled switches purpose id off or back on. The caller holds models.Mu, as for the record it writes with it.
-func (c *Component) setPurposeDisabled(ctx context.Context, id string, disabled bool) error {
-	if disabled && !assistantwire.PurposeCanDisable(id) {
-		return i18n.Err("assistant-models.err_cannot_disable")
-	}
-	st := c.host.Store()
-	if st == nil {
-		return i18n.Err("assistant-models.err_no_database")
-	}
-	var ids []string
-	if _, err := st.Setting(ctx, PurposeDisabledKey, &ids); err != nil {
-		return err
-	}
+// switchedPurposes is ids, the purposes switched off, with id switched off or back on, sorted.
+func switchedPurposes(ids []string, id string, disabled bool) []string {
 	next := slices.DeleteFunc(slices.Clone(ids), func(v string) bool { return v == id })
 	if disabled {
 		next = append(next, id)
 	}
 	slices.Sort(next)
-	if slices.Equal(next, ids) {
-		return nil
+	return next
+}
+
+// writeRecordAndSwitch saves purpose id's record r, expected at revision, and switches id off or back on with it.
+// Where the database can (db.DB), both are one transaction checked against the rows as they were read, so the switch
+// is never saved without the record's new revision or the other way round, and two devices switching at once conflict
+// as edits do. Elsewhere the record is written first, as WriteModelRecord does, then the switch. The caller holds
+// models.Mu.
+func (c *Component) writeRecordAndSwitch(ctx context.Context, st platform.Store, id string, revision int64, r ModelRecord, disabled bool) error {
+	if disabled && !assistantwire.PurposeCanDisable(id) {
+		return i18n.Err("assistant-models.err_cannot_disable")
 	}
-	err := st.PutSetting(ctx, PurposeDisabledKey, next)
-	evictMemoSetting(ctx, PurposeDisabledKey)
-	return err
+	defer evictMemoSetting(ctx, PurposeDisabledKey)
+	tx, ok := st.(interface {
+		SettingsWithRevisions(context.Context, map[string]any) (map[string]int64, error)
+		CompareSettingsRevisions(context.Context, map[string]int64, map[string]any) (map[string]int64, bool, error)
+	})
+	var old ModelRecord
+	var ids []string
+	if !ok {
+		if _, err := st.Setting(ctx, ModelRecordKey(id), &old); err != nil {
+			return err
+		}
+		if old.Revision != revision {
+			return ErrModelConflict
+		}
+		if err := st.PutSetting(ctx, ModelRecordKey(id), r); err != nil {
+			return err
+		}
+		if _, err := st.Setting(ctx, PurposeDisabledKey, &ids); err != nil {
+			return err
+		}
+		return st.PutSetting(ctx, PurposeDisabledKey, switchedPurposes(ids, id, disabled))
+	}
+	revs, err := tx.SettingsWithRevisions(ctx, map[string]any{ModelRecordKey(id): &old, PurposeDisabledKey: &ids})
+	if err != nil {
+		return err
+	}
+	if old.Revision != revision {
+		return ErrModelConflict
+	}
+	values := map[string]any{ModelRecordKey(id): r}
+	if next := switchedPurposes(ids, id, disabled); !slices.Equal(next, ids) {
+		values[PurposeDisabledKey] = next
+	}
+	_, saved, err := tx.CompareSettingsRevisions(ctx, revs, values)
+	if err != nil {
+		return err
+	}
+	if !saved {
+		return ErrModelConflict
+	}
+	return nil
 }
