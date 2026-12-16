@@ -263,6 +263,7 @@ func renderHandoffRecord(lang i18n.Lang, loc *time.Location, h handoffRecord, te
 		loc = time.UTC
 	}
 	local := h.Until.In(loc)
+	// assistant-direction_notes.handoff_until stores a Go time.Time.Format layout (reference time 2006-01-02 15:04).
 	until := local.Format(i18n.T(lang, "assistant-direction_notes.handoff_until"))
 	hp := prompts.DirectionHandoff{
 		Language:      string(lang),
