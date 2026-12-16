@@ -658,7 +658,13 @@ func TestDistBudget(t *testing.T) {
 	// Keeping Antigravity segment history tokens stable across equivalent handoffs, appends and transient probes,
 	// with structured rotation logging and structural rewrite tracking (`integrations/antigravity/lib/{runtime,map}.js`,
 	// #33784) adds 1,812 B packed (508,414 B -> 510,226 B, exact measured size with Go 1.27.4).
-	const budget = 510_226
+	// Flag a warm Antigravity worker whose reconnect receipt never confirms the Persona tools so the existing idle
+	// worker replacement path recycles it once busy work is clear (#33248): acp.js stale marker/hook plus the
+	// runtime.js staleReason branch add 166 B packed on top of the latest main tree
+	// (508,414 B -> 508,580 B, exact measured size).
+	// The history-stabilization merge adds 1,823 B packed on that tree (508,580 B -> 510,403 B, exact measured size
+	// with Go 1.27.4).
+	const budget = 510_403
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
