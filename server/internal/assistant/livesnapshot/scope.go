@@ -131,7 +131,7 @@ func Visible(s prompts.Snapshot, hidden map[string]bool, privateSpace func(strin
 	if len(hidden) == 0 && privateSpace == nil {
 		return s
 	}
-	visible := func(o prompts.SnapshotOwner) bool { return !hidden[o.Origin] && !hidden[o.Supervisor] }
+	visible := func(o prompts.SnapshotOwner) bool { return visibleOwner(hidden, o) }
 	s.Tasks, _ = firstOf(s.Tasks, len(s.Tasks), func(t prompts.SnapshotTask) bool { return visible(t.Owner) })
 	s.OpenTodos, _ = firstOf(s.OpenTodos, len(s.OpenTodos), func(t prompts.SnapshotOpenTodo) bool { return visible(t.Owner) })
 	s.Approvals, _ = firstOf(s.Approvals, len(s.Approvals), func(a prompts.SnapshotApproval) bool { return visible(a.Owner) })

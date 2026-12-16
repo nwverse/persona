@@ -61,7 +61,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
-	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden})
+	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden, nil})
 	waits.Apply(&out)
 	slugs := []string{}
 	lead := p.SessionID
@@ -323,6 +323,7 @@ type waitHost struct {
 	machine, sid string
 	loadErr      error
 	hidden       map[string]bool
+	lists        machineSessions
 }
 
 func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
@@ -336,7 +337,10 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	}
 	questions := slices.Clone(s.askTodos.List())
 	s.askTodos.Unlock()
-	lists := machineSessions{}
+	lists := h.lists
+	if lists == nil {
+		lists = machineSessions{}
+	}
 	refs := map[a2aRef][]string{{h.machine, h.sid}: {h.sid}}
 	cfg := s.settings(ctx)
 	s.accept.mu.Lock()

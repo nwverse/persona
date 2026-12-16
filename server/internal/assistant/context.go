@@ -97,12 +97,19 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		cfg := s.settings(ctx)
 		c.BackgroundStarted = s.announceBackground(ctx) // until a message carrying it is delivered: its tasks are followed up in the background now (supervise_background.go)
 		names := s.leaderNames(ctx, cfg.Leaders)
+		hidden := s.privateSeats(ctx, cfg.Main)
+		seen := map[string]bool{}
 		for _, id := range cfg.Leaders {
-			if id != "" && id != cfg.Main {
+			if id != "" && id != cfg.Main && !hidden[id] && !seen[id] {
+				seen[id] = true
 				c.Directions = append(c.Directions, prompts.ContextDirection{ID: id, Name: names[id]})
 			}
 		}
 		c.SpaceSupervisors = s.supervisorSummaries(ctx, time.Now(), true)
+		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
+			st, _ := s.store().(livesnapshot.HealthReader)
+			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(ctx, st, &c, cfg.Main, hidden, time.Now()))
+		}
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
