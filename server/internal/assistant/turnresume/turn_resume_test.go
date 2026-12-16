@@ -3,8 +3,10 @@ package turnresume
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ledgerOnly embeds the Ledger interface (nil) and overrides only the token
@@ -58,5 +60,27 @@ func TestDispatchAccessors(t *testing.T) {
 	}
 	if DispatchFrom(context.Background()) != nil {
 		t.Fatal("missing dispatch must be nil")
+	}
+}
+
+func TestResumeStallManualWaitsForLiveProcess(t *testing.T) {
+	// A live or unclassifiable continuation must never be declared dead by the
+	// 30s clock: the real incident marked a 16-minute model request manual at 30s.
+	for _, state := range []string{
+		proto.ExecutionRunning, proto.ExecutionStarting, proto.ExecutionUnknown, "",
+	} {
+		if resumeStallManual(state, 10*time.Minute) {
+			t.Fatalf("state %q with a live/unknown process must not stall-manual", state)
+		}
+	}
+	// A gone process still gets the grace window, then is handed to manual recovery.
+	if resumeStallManual(proto.ExecutionStopped, 10*time.Second) {
+		t.Fatal("stopped process inside the grace window must wait")
+	}
+	if !resumeStallManual(proto.ExecutionStopped, turnResumeStallAfterGone+time.Second) {
+		t.Fatal("stopped process past the grace window must be manual")
+	}
+	if !resumeStallManual(proto.ExecutionOffline, turnResumeStallAfterGone+time.Second) {
+		t.Fatal("offline process past the grace window must be manual")
 	}
 }

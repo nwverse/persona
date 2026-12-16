@@ -23,7 +23,35 @@ const (
 	turnResumeMinAge    = 8 * time.Second
 	turnResumeClaimTTL  = 2 * time.Minute
 	turnResumeBatch     = 50
+	// turnResumeStallAfterGone is how long a process-gone continuation with no
+	// final answer is observed before it is handed to manual recovery. The clock
+	// only starts once assistant.execution says the runtime is no longer live;
+	// a running long-context request is never bounded by this timeout.
+	turnResumeStallAfterGone = 30 * time.Second
 )
+
+// continuationProcessLive reports whether the node still owns the continuation
+// process. Unknown is treated as live: a probe we cannot classify must not be
+// used to declare the continuation dead while it may still be running.
+func continuationProcessLive(state string) bool {
+	switch state {
+	case "", proto.ExecutionRunning, proto.ExecutionStarting, proto.ExecutionUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// resumeStallManual decides whether a resuming row whose transcript still has
+// no final answer may be handed to manual recovery. A live or unclassifiable
+// process is never stalled by the clock; only a gone process after the grace
+// window is.
+func resumeStallManual(executionState string, sinceUpdate time.Duration) bool {
+	if continuationProcessLive(executionState) {
+		return false
+	}
+	return sinceUpdate > turnResumeStallAfterGone
+}
 
 // turnResumeLoop is active-only and deliberately slow: a live model request is
 // reported running by assistant.execution and is never claimed. The durable
@@ -206,7 +234,11 @@ func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
 		return
 	case transcript.TurnResumeEligible:
 		if t.State == db.TurnResuming {
-			if time.Since(t.UpdatedAt) > 30*time.Second {
+			// A large-context continuation can stay in one model request for many
+			// minutes. The stall bound only applies once the node no longer owns a
+			// live process; a running/starting continuation is left for the turn-end
+			// settlement and the next scan.
+			if resumeStallManual(execution.State, time.Since(t.UpdatedAt)) {
 				c.manual(ctx, t, "continuation ended without a final answer")
 			}
 			return
