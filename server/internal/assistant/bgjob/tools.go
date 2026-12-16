@@ -96,7 +96,7 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 	var j w.Job
 	if name == "bgjob_register" {
 		var a registration
-		if err := json.Unmarshal(args, &a); err != nil {
+		if len(args) > 4096 || json.Unmarshal(args, &a) != nil {
 			return "", errInvalid
 		}
 		if a.Kind != "builtin" || a.Target != "kb_history" {
@@ -118,7 +118,7 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		var ref struct {
 			ID w.JobID `json:"job_id"`
 		}
-		if json.Unmarshal(args, &ref) != nil || ref.ID == "" {
+		if len(args) > 4096 || json.Unmarshal(args, &ref) != nil || ref.ID == "" {
 			return "", errInvalid
 		}
 		var err error

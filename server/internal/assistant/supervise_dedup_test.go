@@ -6,11 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 

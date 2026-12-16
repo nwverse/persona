@@ -54,6 +54,10 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	if after(s.ApprovedAt, j.ApprovedAt) && !s.ApprovedAt.After(now) {
 		j.ApprovedAt = s.ApprovedAt
 	}
+	// A legal rest or disabled provider does not consume the next step budget.
+	if s.State == w.StateRunning && (j.ObservedState == w.StateResting || j.ObservedState == w.StateUnavailable || j.ObservedState == w.StateUnknown) && j.AlertState == "healthy" {
+		j.CursorChangedAt = &now
+	}
 	j.ObservedState = s.State
 	j.ResumeAt = s.ResumeAt
 	j.Summary = model.ParseText(s.Summary).Wire()
@@ -61,6 +65,9 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	until := int64(0)
 	if s.ResumeAt != nil {
 		until = int64(s.ResumeAt.Sub(now).Seconds())
+		if s.ResumeAt.After(now.Add(seconds(j.MaxRestSec))) {
+			until = int64(j.MaxRestSec) + 1
+		}
 		if s.ResumeAt.Before(now.Add(-seconds(j.StepTimeoutSec))) {
 			until = -int64(j.StepTimeoutSec) - 1
 		}
@@ -68,21 +75,22 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	observation := model.ParseObservation(string(s.State), j.AlertState, s.ResumeAt != nil, progress.Advanced())
 	window := model.ParseWindow(int64(now.Sub(*j.CursorChangedAt).Seconds()), until, j.StepTimeoutSec, j.MaxRestSec)
 	alert := model.Decide(observation, window).Wire()
-	if s.State == w.StateResting && alert == "healthy" && until > 0 {
-		j.NextPollAt = now.Add(seconds(min(300, int(until))))
+	if s.State == w.StateResting && alert == "healthy" && s.ResumeAt.After(now) {
+		j.NextPollAt = now.Add(min(5*time.Minute, s.ResumeAt.Sub(now)))
 	}
 	reason := model.ParseText(s.ReasonCode).Wire()
 	if alert == "stalled" || alert == "resting_overdue" {
 		reason = alert
 	}
-	if alert != j.AlertState || reason != j.ReasonCode {
-		if j.IncidentOpenedAt != nil && alert == "healthy" {
+	episode := model.ParseEpisode(j.AlertState, alert, j.ReasonCode, reason)
+	if episode.Changed() {
+		if j.IncidentOpenedAt != nil && episode.Recovers() {
 			j.CursorChangedAt = &now
 		}
 		j.IncidentKey, j.IncidentOpenedAt = "", nil
 		j.NotifyCount, j.LastNotifiedAt, j.EscalatedAt = 0, nil, nil
 		j.AckedAt, j.AckUntil, j.AckNote = nil, nil, ""
-		if alert != "healthy" && alert != "completed" {
+		if episode.Opens() {
 			j.IncidentSeq++
 			j.IncidentOpenedAt = &now
 			j.IncidentKey = model.ParseIncident(string(j.ID), alert, reason, j.IncidentSeq).Wire()

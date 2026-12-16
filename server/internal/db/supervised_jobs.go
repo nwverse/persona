@@ -3,9 +3,10 @@ package db
 import (
 	"context"
 	"errors"
+	"time"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
-	"time"
 )
 
 var ErrJobChanged = errors.New("background job changed, read current status and retry")
@@ -32,7 +33,7 @@ func (d *DB) SupervisedJob(ctx context.Context, id bgjobwire.JobID) (bgjobwire.J
 // did not finish before a handover. It never reopens a completed job.
 func (d *DB) DueSupervisedJobs(ctx context.Context, now time.Time, source string) ([]bgjobwire.Job, error) {
 	query := `SELECT ` + jobColumns + ` FROM supervised_jobs WHERE enabled AND
- (observed_state <> 'completed' OR completed_notified_at IS NULL) AND `
+ (observed_state <> 'completed' OR (NOT shadow AND completed_notified_at IS NULL)) AND `
 	var arg any = now
 	if source != "" {
 		query += `probe_kind='builtin' AND probe_target='kb_history' AND probe_spec->>'source'=$1`

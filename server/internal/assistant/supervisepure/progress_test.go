@@ -1,10 +1,11 @@
 package supervisepure
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestReviewRecommendations(t *testing.T) {

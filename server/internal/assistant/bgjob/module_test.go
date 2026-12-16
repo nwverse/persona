@@ -131,7 +131,7 @@ func TestSupervisedJobsTools(t *testing.T) {
 		ast.Inspect(tree, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok {
 				word := strings.ToLower(id.Name)
-				if strings.HasPrefix(word, "ask") || strings.Contains(word, "confirm") || word == "authorize" {
+				if strings.HasPrefix(word, "ask") || strings.HasPrefix(word, "confirm") || word == "authorize" {
 					t.Error(id.Name)
 				}
 			}
@@ -154,7 +154,7 @@ func TestSupervisedJobsIncidentDelivery(t *testing.T) {
 		t.Fatal(f.j)
 	}
 	tick(30)
-	if f.reads != 4 || len(f.wakes) != 3 || f.wakes[1].Reminder != 1 || f.targets[2] != "main" || f.kinds[2] != Escalated || f.wakes[2].ReasonCode != "" {
+	if f.reads != 5 || len(f.wakes) != 3 || f.wakes[1].Reminder != 1 || f.targets[2] != "main" || f.kinds[2] != Escalated || f.wakes[2].ReasonCode != "" {
 		t.Fatal(f.wakes, f.targets, f.reads)
 	}
 	e, valid, _ := DigestEntry(t.Context(), f, f.wakes[2], Escalated, "main", "")

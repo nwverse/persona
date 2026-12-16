@@ -1,9 +1,10 @@
 package kbhistory
 
 import (
-	"github.com/nwverse/persona/sdk/go/history"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/history"
 )
 
 func TestSupervisedJobsHistoryBlocks(t *testing.T) {

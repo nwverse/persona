@@ -3,11 +3,12 @@ package supervisepure
 import (
 	"cmp"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // SpinAfter is how long a task that should take expect minutes may go with only waits before its supervisor hears of it.

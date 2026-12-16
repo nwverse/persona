@@ -2,12 +2,12 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/bgjob"
-	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"net/http"
 	"runtime/debug"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 )
 
@@ -60,6 +60,15 @@ func (s *Service) JobCaller(ctx context.Context) bgjobwire.Caller {
 		return bgjobwire.Caller{}
 	}
 	role := s.supervisionRoleOf(ctx, c.conversation)
+	if role.IsMain() && !s.sameMachine(c.machine, s.settings(ctx).mainRouteMachine()) {
+		return bgjobwire.Caller{}
+	}
+	if role.IsLeader() {
+		seat, ok := s.activeSupervisor(ctx, c.conversation)
+		if !ok || seat.MachineID != "" && !s.sameMachine(c.machine, seat.MachineID) {
+			return bgjobwire.Caller{}
+		}
+	}
 	r := s.callerRestrictions(ctx, s.canonical(c.machine), c.conversation)
 	return bgjobwire.Caller{Session: bgjobwire.SupervisorID(c.conversation), Main: role.IsMain(), Leader: role.IsLeader(),
 		Guest: r.guest || r.failed, Tainted: r.tainted || r.external || r.waking, Trusted: s.autonomousCaller(ctx, c.machine, c.conversation).Trusted()}
@@ -72,7 +81,8 @@ func (s *Service) JobRoute(ctx context.Context, id string) (main, parent string,
 	if chain := s.supervisionChainAbove(ctx, id); len(chain) > 0 {
 		parent = chain[0]
 	}
-	private = s.privateSeats(ctx, main)[id]
+	seat, known := s.activeSupervisor(ctx, id)
+	private = !known || s.privateSeats(ctx, main)[id] || s.privateSupervisor(ctx, seat.Space)
 	return
 }
 func (s *Service) JobSignal(kind, to string, wake bgjobwire.Wake) bool {

@@ -2,9 +2,10 @@ package db
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 )
 
 func TestSupervisedJobsEpochAndUniqueSource(t *testing.T) {

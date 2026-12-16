@@ -143,7 +143,10 @@ func (m Module) poll(ctx context.Context, st Store, j w.Job, samples []w.JobSnap
 	main, parent, private := m.host.JobRoute(ctx, string(j.SupervisorID))
 	if j.ObservedState != w.StateCompleted {
 		s, ok := sample(samples, j.ProbeSpec.Source)
-		if ok && modeladapt.Plan(j, main, parent, private).Escalate {
+		// Re-read an unexpected stop immediately under the short deadline.
+		// Always re-read before escalation, even on a stop hint.
+		urgent := s.State == w.StateWaitingConfirmation || s.State == w.StateFailed || s.State == w.StatePaused
+		if ok && (urgent && s.State != j.ObservedState || modeladapt.Plan(j, main, parent, private).Escalate) {
 			s, ok = sample(m.snapshots(ctx), j.ProbeSpec.Source)
 		}
 		if !ok {

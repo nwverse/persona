@@ -15,7 +15,7 @@ type Key struct{ key string }
 
 func (k Key) Wire() string { return k.key }
 func part(s string) string {
-	return strings.NewReplacer("%", "%25", "|", "%7C").Replace(strings.TrimSpace(s))
+	return strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(s), "%", "%25"), "|", "%7C")
 }
 func ParseProbe(kind, target string) Key { return Key{part(kind) + "|" + part(target)} }
 func ParseSelector(jobKey, source, tool string) Key {
@@ -33,7 +33,7 @@ func (t Text) Wire() string { return t.text }
 func ParseText(raw string) Text {
 	raw = strings.Join(strings.Fields(strings.ToValidUTF8(strings.ReplaceAll(raw, "\x00", ""), "")), " ")
 	lower := strings.ToLower(raw)
-	for _, mark := range []string{"authorization", "bearer ", "basic ", "token", "secret", "password", "passwd", "api_key", "apikey", "api-key", "private key", "cookie", "credential", "sk-", "ghp_", "github_pat_", "xox", "eyj", "akia", "signature="} {
+	for _, mark := range []string{"authorization", "bearer ", "basic ", "token", "secret", "password", "passwd", "api_key", "apikey", "api-key", "private key", "cookie", "credential", "sk-", "ghp_", "github_pat_", "xox", "eyj", "akia", "signature=", "pwd=", "access_key", "access-key", "ssh-rsa", "ghs_", "gho_", "glpat-", "key=", "auth=", "session="} {
 		if strings.Contains(lower, mark) {
 			return Text{"[redacted]"}
 		}
@@ -105,6 +105,22 @@ func Decide(o Observation, w Window) Alert {
 	}
 	return Alert{"healthy"}
 }
+
+// Episode compares an incoming health decision to the open incident.
+// The zero Episode is closed.
+type Episode struct {
+	prior, next   state
+	reasonChanged flag
+}
+
+func ParseEpisode(prior, next, oldReason, reason string) Episode {
+	return Episode{state{prior}, state{next}, flag{oldReason != reason}}
+}
+func (e Episode) Changed() bool { return e.prior != e.next || e.reasonChanged.on }
+func (e Episode) Opens() bool {
+	return e.Changed() && e.next.name != "healthy" && e.next.name != "completed"
+}
+func (e Episode) Recovers() bool { return e.prior != e.next && e.next.name == "healthy" }
 
 // Response describes evidence since the incident opened. The zero Response is unhandled.
 type Response struct{ ack, approval, left, quiet flag }

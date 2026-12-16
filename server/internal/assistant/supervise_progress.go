@@ -2,13 +2,12 @@ package assistant
 
 import (
 	"cmp"
-	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
-
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
