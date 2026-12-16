@@ -1883,12 +1883,15 @@ class MergeVerifyRepoTests(unittest.TestCase):
             heads.append(self.commit(f"F2c no-op PR {idx}"))
         res1 = self.run_verify(base, heads[0])
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
-        cache_path = self.repo / ".git/persona-merge-verify/base-failures" / f"{base}.json"
-        entry = json.loads(cache_path.read_text(encoding="utf-8"))["failures"]["server:./internal/f2c"]["TestRed"]
-        self.assertIn("TestRed/Flaky", entry["full"])
         res2 = self.run_verify(base, heads[1])
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertIn("BASE-EXISTING FAILURES", res2.stdout)
+        # Gate 1: merged, base 1/2, base 2/2 (Flaky fails in runs 1 and 3); gate 2: merged (run 4, fails) and ONE
+        # cache-confirm run on base (run 5, Flaky passes). Five runs prove gate 2 took the cache-hit path.
+        self.assertEqual(counter.read_text(encoding="utf-8").strip(), "5")
+        cache_path = self.repo / ".git/persona-merge-verify/base-failures" / f"{base}.json"
+        entry = json.loads(cache_path.read_text(encoding="utf-8"))["failures"]["server:./internal/f2c"]["TestRed"]
+        self.assertIn("TestRed/Flaky", entry["full"])
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
@@ -1899,19 +1902,20 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.write_files({
             "server/pkg/api/marker_test.go": (
                 "package api\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\n"
-                "func TestMarker(t *testing.T) {\n"
-                "\tfor _, dir := range []string{os.TempDir(), os.Getenv(\"HOME\")} {\n"
-                "\t\tp := filepath.Join(dir, \"l1-marker\")\n"
-                "\t\t_, err := os.Stat(p)\n"
-                "\t\t_ = os.WriteFile(p, nil, 0o600)\n"
-                "\t\tif err != nil {\n\t\t\tt.Fatalf(\"marker missing in %s: depends on a previous run\", dir)\n\t\t}\n"
-                "\t}\n}\n"
+                "func needMarker(t *testing.T, dir string) {\n"
+                "\tp := filepath.Join(dir, \"l1-marker\")\n"
+                "\t_, err := os.Stat(p)\n"
+                "\t_ = os.WriteFile(p, nil, 0o600)\n"
+                "\tif err != nil {\n\t\tt.Fatalf(\"marker missing in %s: depends on a previous run\", dir)\n\t}\n"
+                "}\n\n"
+                "func TestMarkerTmp(t *testing.T) { needMarker(t, os.TempDir()) }\n\n"
+                "func TestMarkerHome(t *testing.T) { needMarker(t, os.Getenv(\"HOME\")) }\n"
             ),
         })
         head = self.commit("L1 test depending on files left by an earlier run")
         res = self.run_verify(self.base, head)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("new failures (attributed to PR): ./pkg/api: TestMarker", res.stderr)
+        self.assertIn("new failures (attributed to PR): ./pkg/api: TestMarkerHome, TestMarkerTmp", res.stderr)
         self.assert_cleaned_up()
 
         with tempfile.TemporaryDirectory() as tmp:
