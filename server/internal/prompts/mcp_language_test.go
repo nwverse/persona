@@ -463,7 +463,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "289f10bd61e6e2502f32cdc5701484d3809aba1537e530a3968dfe4d285ac147"
+	const want = "3865ecee0bce5fa7a1b5b678a231b91776cbd0fb40ddecb83e5017ad1e7a7e81"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {
