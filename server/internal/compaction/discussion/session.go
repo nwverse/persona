@@ -15,21 +15,20 @@ const maxBlock = 9900
 // Only the six sections travel in the legacy checkpoint. The version and
 // physical session binding stay in the node's private session record.
 type record struct {
-	Version int             `json:"version"`
-	Session string          `json:"session"`
-	Data    json.RawMessage `json:"data"`
+	Version int    `json:"version"`
+	Session string `json:"session"`
+	sections
 }
 
 func decode(id, saved string) (sections, bool) {
 	var r record
-	var l sections
 	if id == "" || saved == "" || len(saved) > assistantwire.DiscussionProfile().Budget() ||
 		!utf8.ValidString(saved) || json.Unmarshal([]byte(saved), &r) != nil ||
-		r.Version != 1 || r.Session != id || json.Unmarshal(r.Data, &l) != nil ||
-		len(l.Question) == 0 || strings.TrimSpace(l.Question[0]) == "" {
+		r.Version != 1 || r.Session != id ||
+		len(r.Question) == 0 || strings.TrimSpace(r.Question[0]) == "" {
 		return sections{}, false
 	}
-	return l, true
+	return r.sections, true
 }
 
 // Read returns a canonical, escaped checkpoint for the existing recovery
@@ -69,15 +68,32 @@ func Update(id, saved string, scan Ledger) string {
 			fresh.Open = prior.Open
 		}
 	}
-	data := fresh.encode(maxBlock)
-	if len(data) == 0 {
+	if len(fresh.encode(maxBlock)) == 0 {
 		return ""
 	}
-	encoded, err := json.Marshal(record{1, id, data})
+	encoded, err := json.Marshal(record{1, id, fresh})
 	if err != nil || len(encoded) > assistantwire.DiscussionProfile().Budget() {
 		return ""
 	}
 	return string(encoded)
+}
+
+// Cached recognizes old unversioned checkpoints and the session-bound
+// cache. Never hand a discussion snapshot to a delivery conversation.
+func Cached(id, raw string, p assistantwire.CompactionProfile) string {
+	var header struct {
+		Version int `json:"version"`
+	}
+	if raw == "" || json.Unmarshal([]byte(raw), &header) != nil {
+		return ""
+	}
+	if header.Version == 0 {
+		return raw
+	}
+	if p != assistantwire.DiscussionProfile() {
+		return ""
+	}
+	return Read(id, raw)
 }
 
 func merge(older, newer []string) []string {

@@ -61,7 +61,7 @@ func (n *Node) compactRecoveryHookDelivered(out *compactRecoveryHookOutput) {
 
 // Publish only to the session that supplied the transcript. The file stripe
 // serializes hook and idle captures, including the state writer notification.
-func (n *Node) captureCheckpoint(ctx context.Context, id string, st sessionState) bool {
+func (n *Node) captureCompactEvidence(ctx context.Context, id string, st sessionState) bool {
 	load := func() string {
 		current, _ := n.state.get(id)
 		return current.DiscussionLedger
@@ -85,10 +85,10 @@ func (n *Node) captureCheckpoint(ctx context.Context, id string, st sessionState
 }
 
 func (n *Node) preCompact(ctx context.Context, id string, st sessionState) any {
-	if !n.captureCheckpoint(ctx, id, st) {
+	if !n.captureCompactEvidence(ctx, id, st) {
 		n.logger.Printf("pre-compaction checkpoint unavailable")
 	}
-	if st.CompactProfile == compaction.Discussion() {
+	if st.CompactProfile == compaction.Discussion() && st.CompactInstructions != "" {
 		current, ok := n.state.get(id)
 		if ok && current.CompactProfile == st.CompactProfile && current.Guest == nil && !current.SegmentRetired && current.Incarnation == st.Incarnation {
 			if text := discussion.PreCompact(discussion.Read(id, current.DiscussionLedger)); text != "" {

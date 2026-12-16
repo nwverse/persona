@@ -309,11 +309,21 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	if !strings.Contains(got, "guide.md:42") || !strings.Contains(got, "next.md:10") || compaction.Recovery(cold, id, compaction.Delivery(), st.DiscussionLedger) != "" {
 		t.Fatal(got)
 	}
-	n.state.update(id, func(v *sessionState) bool { v.CompactProfile = compaction.Delivery(); return true })
+	if compaction.Recovery(n.dir, id, compaction.Delivery(), st.DiscussionLedger) != "" {
+		t.Fatal("cache exposed discussion to task")
+	}
+	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
+	if out, err = n.handleHook(t.Context(), req); err != nil || out != nil {
+		t.Fatal("disabled instructions emitted text")
+	}
+	n.state.update(id, func(v *sessionState) bool {
+		v.CompactProfile = compaction.Delivery()
+		v.CompactInstructions = "delivery"
+		return true
+	})
 	if out, err = n.handleHook(t.Context(), req); err != nil || out != nil {
 		t.Fatal("delivery emitted discussion data", out, err)
 	}
-
 }
 
 // Compacting a meeting's room whose process is not running (#8253: the hub compacts long meetings' rooms) starts it as

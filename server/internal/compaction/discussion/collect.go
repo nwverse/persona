@@ -14,8 +14,8 @@ import (
 )
 
 var (
-	stance   = lazyre.New(`(?i)\b(i (prefer|want|disagree|meant|said)|wrong|incorrect|actually|not|do not|don.t|only|cannot|should|require[ds]?)\b|不是|不对|不要|应该|需要|不能|只要|错误|我认为|我的意思|違い|違う|ではなく|修正|希望`) // i18n-ignore: transcript markers
-	verified = lazyre.New(`(?i)\b(verified|measured|confirmed|limit|constraint|ceiling|budget)\b|已核实|已验证|实测|上限|预算|约束|確認済|実測|制約`)                                                                       // i18n-ignore: transcript markers
+	stance   = lazyre.New(`(?i)\b(i (prefer|want|disagree|meant|said)|wrong|incorrect|actually|not|do not|don['’]t|only|cannot|should|require[ds]?)\b|不是|不对|不要|应该|需要|不能|只要|错误|我认为|我的意思|違い|違う|ではなく|修正|希望`) // i18n-ignore: transcript markers
+	verified = lazyre.New(`(?i)\b(verified|measured|confirmed|limit|constraint|ceiling|budget)\b|已核实|已验证|实测|上限|预算|约束|確認済|実測|制約`)                                                                          // i18n-ignore: transcript markers
 	anchor   = lazyre.New(`[^\s]+\.[a-zA-Z0-9]+(:[0-9]+|#\S+|\s+§\S+)`)
 	number   = lazyre.New(`[0-9]+(\.[0-9]+)?\s*(%|[kKmMgGtT]?[bB]|ms|s\b|tokens?|万|亿|秒|件|倍)`)
 	rejected = lazyre.New(`(?i)reject|ruled out|discard|否决|排除|不成立|却下|棄却`)
@@ -47,8 +47,10 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 		}
 		for _, b := range blocks {
 			if b.Type == "text" {
+				if texts.Len() > 0 {
+					texts.WriteByte('\n')
+				}
 				texts.WriteString(b.Text)
-				texts.WriteByte('\n')
 			} else if e.Type == "assistant" && b.Type == "tool_use" && b.Name == "Read" {
 				var read struct {
 					Path   string `json:"file_path"`
@@ -78,8 +80,14 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 	if discuss && len(e.Timestamp) > 0 && len(e.Timestamp) <= 40 {
 		source += " " + e.Timestamp
 	}
+	// Preserve entire short positions, including continuation lines, spacing
+	// and punctuation. For long documents retain only the matching excerpts.
+	wholePosition := discuss && user && len(source)+2+len(body) <= 2*unit
 	if discuss && user && len(l.Question) == 0 {
-		add(&l.Question, source+": "+strings.TrimRight(body, "\n"), unit)
+		add(&l.Question, source+": "+body, unit)
+	}
+	if wholePosition && (decision.MatchString(body) || stance.MatchString(body)) {
+		add(&l.Corrections, source+": "+body, 2*unit)
 	}
 	for original := range strings.SplitSeq(body, "\n") {
 		if ctx.Err() != nil {
@@ -98,7 +106,7 @@ func (scan *Ledger) Collect(ctx context.Context, raw []byte, id string, seq int,
 			if len(l.Question) == 0 {
 				add(&l.Question, line, unit)
 			}
-			if position {
+			if position && !wholePosition {
 				add(&l.Corrections, line, unit)
 			}
 		}

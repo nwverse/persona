@@ -844,7 +844,7 @@ func TestNodeSessionDiscussionLedgerRestart(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	row := NodeSession{Launcher: "claude", Cwd: "/example", StartedAt: time.Now().UTC(), CompactProfile: "open_discussion"}
 	var coalesced NodeSession
-	for _, ledger := range []string{"", `{"version":1,"data":{"Question":["scope"]}}`, "", `{"version":1,"data":{"Question":["scope"],"Corrections":["updated"]}}`, ""} {
+	for _, ledger := range []string{"", `{"version":1,"session":"room","Question":["scope"]}`, "", `{"version":1,"session":"room","Question":["scope"],"Corrections":["updated"]}`, ""} {
 		row.DiscussionLedger = ledger
 		if err := d.PutNodeSession(ctx, "discussion", "room", row); err != nil {
 			t.Fatal(err)

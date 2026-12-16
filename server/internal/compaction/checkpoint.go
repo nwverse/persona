@@ -141,7 +141,7 @@ func CaptureSession(parent context.Context, dir, id, transcript string, p Compac
 	var saved string
 	if p == Discussion() && load != nil && save != nil {
 		saved = discussion.Update(id, load(), *fresh)
-		data = []byte(discussion.Read(id, saved))
+		data = []byte(saved)
 	} else {
 		data = fresh.Encode(p.Budget())
 	}
@@ -163,7 +163,7 @@ func CaptureSession(parent context.Context, dir, id, transcript string, p Compac
 	if closeErr := tmp.Close(); err != nil || closeErr != nil || ctx.Err() != nil || os.Rename(tmp.Name(), dest) != nil {
 		return false
 	}
-	if got := read(dest); got != string(data) || Restore(got, p) == "" || ctx.Err() != nil {
+	if got := read(dest); got != string(data) || Restore(discussion.Cached(id, got, p), p) == "" || ctx.Err() != nil {
 		return false
 	}
 	return saved == "" || save(saved)
@@ -194,10 +194,14 @@ func Recovery(dir, id string, p CompactionProfile, saved string) string {
 			return raw
 		}
 	}
-	return Load(dir, id)
+	return discussion.Cached(id, load(dir, id), p)
 }
 
 func Load(dir, id string) string {
+	return discussion.Cached(id, load(dir, id), Discussion())
+}
+
+func load(dir, id string) string {
 	if dir == "" || id == "" || !cacheOK(dir, false) {
 		return ""
 	}

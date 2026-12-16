@@ -391,7 +391,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	command := n.assistantCompactCommand(p.id)
 	fresh, _ := n.state.get(p.id)
 	if fresh.CompactProfile == compaction.Discussion() {
-		if fresh.CompactInstructions == "" || !n.captureCheckpoint(context.Background(), p.id, fresh) {
+		if fresh.CompactInstructions == "" || !n.captureCompactEvidence(context.Background(), p.id, fresh) {
 			n.reapIdleHeld(p.id, p, true)
 			return
 		}

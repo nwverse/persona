@@ -23,7 +23,7 @@ func input(t *testing.T, l *Ledger, seq int, role, text string) {
 
 func TestDiscussionRepeatedCompaction(t *testing.T) {
 	var first Ledger
-	const correction = "  Correction: keep  both <draft> & final.  "
+	const correction = "  Correction: keep  both <draft> & final.  \n  Second line.  "
 	input(t, &first, 1, "user", "Which route?\nScope: local only.")
 	input(t, &first, 2, "assistant", "Verified 18 MB at plan.md:42 including headers\nRejected A because it loses the index\nVerify B?")
 	input(t, &first, 3, "user", correction)
@@ -87,6 +87,9 @@ func TestDiscussionCompatibilityAndBounds(t *testing.T) {
 		if !strings.Contains(raw, `"`+field+`":["`) {
 			t.Fatal(field)
 		}
+	}
+	if Cached("room", saved, assistantwire.DeliveryProfile()) != "" || Cached("other", saved, assistantwire.DiscussionProfile()) != "" || Cached("room", saved, assistantwire.DiscussionProfile()) != raw {
+		t.Fatal("cache crossed session or profile")
 	}
 	future := strings.Replace(saved, `"version":1`, `"version":7`, 1)
 	for _, bad := range []string{"", future, "{", strings.Repeat("a", 11000)} {
