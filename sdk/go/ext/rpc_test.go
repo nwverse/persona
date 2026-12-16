@@ -446,3 +446,43 @@ func TestRequestIDReuseDuringReply(t *testing.T) {
 	}
 	call("demo.second")
 }
+
+func TestRequestEOFStopsHandlers(t *testing.T) {
+	in, send := io.Pipe()
+	defer send.Close()
+	p := newPeer(io.Discard)
+	started := make(chan struct{}, 2)
+	stopped := make(chan error, 2)
+	p.onRequest = func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		stopped <- ctx.Err()
+		return nil, ctx.Err()
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.serve(t.Context(), in) }()
+	for _, id := range []string{"first", "second"} {
+		if err := json.NewEncoder(send).Encode(frame{ID: id, Method: "demo.read"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("handler did not start")
+		}
+	}
+	send.Close()
+	if err := <-done; !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case err := <-stopped:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("handler survived disconnect")
+		}
+	}
+}

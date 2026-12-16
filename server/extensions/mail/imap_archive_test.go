@@ -130,3 +130,29 @@ func TestArchiveCanceledDuringList(t *testing.T) {
 		t.Fatalf("cancellation: %v cursor %s", err, a.Cursor(true))
 	}
 }
+
+func TestArchiveCanceledWhileFillingGap(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const cursor = `{"alpha":9,"alpha#f":1,"alpha#h":8}`
+	calls := 0
+	a := NewArchive(cursor, func(_ context.Context, o ListOptions) (*ListResult, error) {
+		calls++
+		switch o.BeforeUID {
+		case 0:
+			return &ListResult{Messages: []MailSummary{{UID: 10}}}, nil
+		case 8:
+			return &ListResult{Messages: []MailSummary{{UID: 7}}, HasMore: true, NextBeforeUID: 7}, nil
+		case 7:
+			cancel()
+			return nil, ctx.Err()
+		default:
+			t.Fatalf("unexpected boundary %d", o.BeforeUID)
+			return nil, nil
+		}
+	}, time.Now())
+	page, err := a.ReadFolder(ctx, "alpha", "INBOX")
+	if !errors.Is(err, context.Canceled) || calls != 3 || len(page.Messages) != 0 || a.Cursor(true) != cursor {
+		t.Fatalf("calls %d page %+v error %v cursor %s", calls, page, err, a.Cursor(true))
+	}
+}
