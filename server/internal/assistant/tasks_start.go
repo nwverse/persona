@@ -102,7 +102,8 @@ func (s *Service) startPlanWithOptions(ctx context.Context, id string, edits []P
 }
 
 type automaticPlanRelease struct {
-	replacement *TaskPlan
+	replacement   *TaskPlan
+	checkStanding bool
 }
 
 func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, edits []PlanTask, remember bool, automatic *automaticPlanRelease, opts planStartOptions) (_ *TaskPlan, err error) {
@@ -139,7 +140,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		attempt := *p
 		attempt.Tasks = slices.Clone(p.Tasks)
 		defer func() {
-			if err != nil && !admitted {
+			if err != nil && !admitted && !errors.Is(err, errStandingRequiresCard) {
 				s.recordAutomaticStartFailure(ctx, &attempt, retryVersion, err)
 			}
 		}()
@@ -334,23 +335,47 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, err
 		}
 	}
-	p.State = planStarted
 	for i := range p.Tasks {
 		if p.Tasks[i].Skipped {
 			continue
 		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
-		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
-		// the one the plan was made from when the workspace is in another (#8259).
 		if irreversible {
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
 		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
-			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule // added once admission fixed the folder (startTaskAgent)
+			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule
 		}
 	}
-	ok, err := s.movePlanVersion(ctx, p, from, retryVersion)
+	var ok bool
+	if automatic != nil && automatic.checkStanding {
+		for attempt := 0; attempt < 2; attempt++ {
+			blocked, curRev := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+			if blocked {
+				if cur, lerr := s.loadPlan(ctx, id); from == planOpen && automatic.replacement == nil && lerr == nil && cur.State == planOpen && len(cur.Tasks) == len(p.Tasks) {
+					for i := range cur.Tasks {
+						cur.Tasks[i].StandingConfirmedScopes = p.Tasks[i].StandingConfirmedScopes
+					}
+					_, _ = s.movePlanVersion(ctx, cur, planOpen, retryVersion)
+				}
+				return nil, planInvalid{errStandingRequiresCard}
+			}
+			p.State = planStarted
+			ok, err = s.movePlanWithStandingRevision(ctx, p, from, retryVersion, curRev)
+			if errors.Is(err, db.ErrSettingRevisionConflict) {
+				p.State = from
+				if attempt == 0 {
+					continue
+				}
+				return nil, planInvalid{errStandingRequiresCard}
+			}
+			break
+		}
+	} else {
+		p.State = planStarted
+		ok, err = s.movePlanVersion(ctx, p, from, retryVersion)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -490,7 +515,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		// A plan that asked for a collaboration-role pipeline creates its durable document as part of the same start.
 		// A newly launched Stage 0 uses that stage's prompt, runtime and model as the Agent's first message; a reused,
 		// already linked to-do gets the prompt through the production dispatch path.
-		if spec, enabled := rolePipelineStartRequest(t.RolePipeline, s.collaborationRoles(ctx)); enabled && s.rolePipelineOn(ctx) {
+		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx)); enabled && s.rolePipelineOn(ctx) {
 			var saved *assistantwire.RolePipeline
 			if t.ReuseTodo == "" || len(spec.Stages) > 0 && spec.Stages[0].PersonalAgent != nil {
 				saved, err = s.createRolePipelineDocument(ctx, todo, spec, time.Now())
@@ -725,7 +750,7 @@ func (s *Service) applyTaskDispatchDefaults(ctx context.Context, conversation, s
 		t.DirectionID = effSup
 	}
 	subtask := t.PartOf != "" || t.Parent != "" || existing != nil && existing.PartOf != ""
-	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || !t.UserRequested || subtask) {
+	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || (!t.UserRequested && !t.OwnerDelivery) || subtask) {
 		t.Audience = db.AudienceAutonomous
 	}
 }
@@ -1670,6 +1695,11 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.handleDuplicateQueuedStart(ctx, &t, duplicate)
 		return
 	}
+	var holdErr *standingLaunchHoldError
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
+	}
 	var blocked *todoStartBlocked
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
@@ -1722,6 +1752,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}
 	}
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
+	}
 	if !t.reconnectReplay && err != nil && autoRetryableStart(err) {
 		// Still failing for a passing reason: the hub retries it by itself, with a growing wait, before anyone is told
 		// (start_auto_retry.go).
@@ -1732,6 +1766,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 				c()
 			}
 		}()
+	}
+	if errors.As(err, &holdErr) {
+		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr)
+		return
 	}
 	if waitForReconnect(err) {
 		return
@@ -2860,7 +2898,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	// its real launcher, runtime, channel, model, effort and ordered candidates reach the first start.
 	t.Tier = ""
 	if pick, perr := s.models().PickTierCandidate(ctx, string(stage.Role), models.TierFacts{Machine: t.Machine}); perr == nil {
-		t.Launcher, t.Runtime, t.Model = pick.Tier.Launcher, pick.Tier.Runtime, pick.Tier.Model
+		t.Tier, t.Launcher, t.Runtime, t.Model = pick.Name, pick.Tier.Launcher, pick.Tier.Runtime, pick.Tier.Model
 		t.Effort, t.Channel, t.Speed = pick.Tier.Effort, pick.Tier.Channel, pick.Tier.Speed
 	} else {
 		t.Launcher, t.Runtime, t.Model = stage.Launcher, stage.Runtime, stage.Model

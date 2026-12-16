@@ -9,6 +9,7 @@ import { Button, cx, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
 const MAX_STAGES = 6;
+const MAX_PARALLEL_ROLES = 4;
 
 const KIND_PROMPT: Record<RoleStageKind, string> = {
   investigate: "Investigate the task read-only, record the failing path and the smallest safe fix, and hand the findings on as an artifact.",
@@ -108,6 +109,19 @@ function ContractPills({ stage, role, onChange }: { stage: RolePipelineStage; ro
   );
 }
 
+type RoleOption = { role: string; name: string };
+
+function parallelCandidates(roles: readonly CollaborationRole[], seats: readonly string[]): CollaborationRole[] {
+  const seen = new Set<string>();
+  return roles.filter((r) => {
+    if (seats.includes(r.role) || seen.has(r.role)) return false;
+    const kind = r.capability ?? r.kind;
+    if (!(r.readonly || kind === "review" || kind === "verify" || r.default_contract?.verdict)) return false;
+    seen.add(r.role);
+    return true;
+  });
+}
+
 export default function RolePipelineStageComposer({
   manager, initial, onChange, onStart, busy = false, compact = false,
 }: {
@@ -170,6 +184,16 @@ export default function RolePipelineStageComposer({
   if (error) return <div role="alert" className="text-submeta text-red">{error}</div>;
   if (!roles) return <Loading />;
   const presets = pipelinePresets(roles);
+  const renderRoleOptions = (rows: readonly RoleOption[]) => rows.map((r) => (
+    <option key={r.role} value={r.role}>{r.role ? `${r.role} · ${r.name}` : r.name}</option>
+  ));
+  const singleOption = (label: string): RoleOption => ({ role: "", name: label });
+  const parallelSeats = (stage: RolePipelineStage) => (stage.parallel_roles?.length ?? 0) >= 2 ? stage.parallel_roles! : [stage.role];
+  const setParallel = (stage: RolePipelineStage, extras: string[]): RolePipelineStage => {
+    const cleaned = Array.from(new Set(extras.filter((s) => s && s !== stage.role))).slice(0, MAX_PARALLEL_ROLES - 1);
+    if (cleaned.length === 0) return { ...stage, readonly: true, worktree: false, parallel_roles: undefined };
+    return { ...stage, parallel_roles: [stage.role, ...cleaned], readonly: true, worktree: false };
+  };
   return (
     <div data-role-stage-composer className={cx("flex flex-col gap-2", compact && "gap-1.5")} >
       {presets.length > 0 && (
@@ -192,6 +216,9 @@ export default function RolePipelineStageComposer({
           const role = byRole.get(stage.role);
           const assigned = stage.personal_agent;
           const groups = stageChoices(stage, roles, agents, search);
+          const seats = parallelSeats(stage);
+          const extras = seats.slice(1);
+          const parallelOptions = parallelCandidates(roles, seats);
           return (
             <div key={`${stage.id}-${i}`} data-composer-stage={i} className="flex min-w-0 flex-col gap-1 rounded-control bg-inset p-2">
               <div className="flex min-w-0 items-center gap-1.5">
@@ -199,10 +226,22 @@ export default function RolePipelineStageComposer({
                 <select aria-label={t("role-pipeline.composer_role")} value={assigned ? executorKey(assigned) : stage.role} onChange={(e) => {
                   const choice = groups.flatMap((group) => group.entries).find((entry) => entry.role === e.target.value);
                   if (!choice) return;
-                  if (choice.agent || choice.role === stage.role) update(i, { ...stage, personal_agent: choice.agent });
+                  // A personal Agent runs one stage on its own; it never joins a parallel verification group.
+                  if (choice.agent) update(i, { ...stage, personal_agent: choice.agent, parallel_roles: undefined });
+                  else if (choice.role === stage.role) update(i, { ...stage, personal_agent: undefined });
                   else {
-                    const next = byRole.get(choice.role);
-                    if (next) update(i, { ...stageFromRole(next), id: stage.id });
+                    const r = byRole.get(choice.role);
+                    if (!r) return;
+                    const next = { ...stageFromRole(r), id: stage.id };
+                    if ((stage.parallel_roles?.length ?? 0) >= 2 && (next.kind === "review" || next.kind === "verify")) {
+                      const seats = Array.from(new Set([r.role, ...stage.parallel_roles!])).slice(0, MAX_PARALLEL_ROLES);
+                      if (seats.length >= 2) {
+                        next.parallel_roles = seats;
+                        next.readonly = true;
+                        next.worktree = false;
+                      }
+                    }
+                    update(i, next);
                   }
                 }} className="min-w-0 max-w-[45%] rounded-control border border-line bg-field px-1.5 py-0.5 text-xs text-ink">
                   {groups.map((group) => {
@@ -219,6 +258,33 @@ export default function RolePipelineStageComposer({
               </div>
               {assigned && <span className="truncate text-xs text-ink-2">{t("role-pipeline.executor")} · {t("role-pipeline.personal_agents")} · {assigned.name}</span>}
               <ContractPills stage={stage} role={role} onChange={(contract) => update(i, { ...stage, contract })} />
+              {!assigned && (stage.kind === "review" || stage.kind === "verify") && (
+                <div data-composer-parallel className="flex min-w-0 flex-wrap items-center gap-1" title={t("role-pipeline.parallel_hint")}>
+                  <span className="text-xs text-ink-3">{t("role-pipeline.parallel_label")}</span>
+                  {extras.map((seat, slot) => (
+                    <select key={`${seat}-${slot}`} data-composer-parallel-seat={seat} aria-label={t("role-pipeline.parallel_remove", { role: seat })}
+                      value={seat}
+                      onChange={(e) => {
+                        const picked = e.target.value;
+                        if (!picked) {
+                          update(i, setParallel(stage, extras.filter((_, j) => j !== slot)));
+                          return;
+                        }
+                        update(i, setParallel(stage, extras.map((s, j) => j === slot ? picked : s)));
+                      }}
+                      className="min-w-0 max-w-[45%] rounded-control border border-line bg-field px-1.5 py-0.5 text-xs text-ink">
+                      {renderRoleOptions([singleOption(t("role-pipeline.parallel_single")), ...roles])}
+                    </select>
+                  ))}
+                  {seats.length < MAX_PARALLEL_ROLES && parallelOptions.length > 0 && (
+                    <select data-composer-parallel-add aria-label={t("role-pipeline.parallel_add")} value=""
+                      onChange={(e) => { if (e.target.value) update(i, setParallel(stage, [...extras, e.target.value])); }}
+                      className="min-w-0 max-w-[45%] rounded-control border border-line bg-field px-1.5 py-0.5 text-xs text-ink">
+                      {renderRoleOptions([singleOption(t("role-pipeline.parallel_add")), ...parallelOptions.map((r) => ({ role: r.role, name: r.name }))])}
+                    </select>
+                  )}
+                </div>
+              )}
             </div>
           );
         })}

@@ -20,6 +20,19 @@ export interface RolePersonalAgent {
   background?: boolean;
 }
 
+export type RolePipelineSeatState = "pending" | "running" | "passed" | "changes" | "failed";
+
+export interface RolePipelineVerifySeat {
+  role: string;
+  state: RolePipelineSeatState;
+  session_id?: string;
+  machine_id?: string;
+  head?: string;
+  summary?: string;
+  findings?: string[];
+  started_at?: string;
+}
+
 export interface RolePipelineStage {
   personal_agent?: RolePersonalAgent;
   id: string;
@@ -32,6 +45,10 @@ export interface RolePipelineStage {
   readonly?: boolean;
   prompt?: string;
   contract: RoleStageContract;
+  /** Optional read-only parallel verification seats (2-4 unique @roles) on a review or verify stage. */
+  parallel_roles?: string[];
+  /** Persisted per-seat state while the stage runs its verification group. */
+  verify_seats?: RolePipelineVerifySeat[];
 }
 
 export interface RolePipelineAttempt {
@@ -192,4 +209,18 @@ export async function dispatchRoleAgent(todoId: string, manager: string | undefi
 export function shortHead(head?: string): string {
   if (!head) return "";
   return head.slice(0, 10);
+}
+
+/** A task status (lib/todos.ts TodoStatus) that says its Agent stopped without a stage receipt: cut off by an error
+ *  (Interrupted), held by a usage limit, or never started (Didn't start). */
+export type RolePipelineStop = "interrupted" | "usage_limit" | "failed";
+
+/** The task's own status, when it says the current stage's Agent stopped while the pipeline is still active (ready,
+ *  running or rework). The document moves only on receipts, cancel and rework, and nothing is inferred from an Agent
+ *  stopping, so a stage whose Agent stopped on an error still reads `running` there (#33033). The pipeline's surfaces then
+ *  say the task's status instead, so they never contradict its row and header. Undefined otherwise: a pipeline that waits
+ *  for review, passed, needs the user or ended keeps its own word, and so does one whose task works, waits or asks. */
+export function rolePipelineStop(state: RolePipelineState | undefined, taskStatus: string | undefined): RolePipelineStop | undefined {
+  if (state !== "ready" && state !== "running" && state !== "rework") return undefined;
+  return taskStatus === "interrupted" || taskStatus === "usage_limit" || taskStatus === "failed" ? taskStatus : undefined;
 }

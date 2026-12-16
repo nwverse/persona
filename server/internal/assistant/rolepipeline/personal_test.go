@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -40,7 +41,7 @@ func TestPersonalStageDiscoveryUsesConnectorPermissions(t *testing.T) {
 	if _, err := Resolve(t.Context(), catalog, target); err == nil {
 		t.Fatal("session from a different account")
 	}
-	_, err := Normalize("t", "test", assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "fix", PersonalAgent: target}}}, 2, time.Now(), testCollaborationRoles())
+	_, err := Normalize("t", "test", assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "fix", PersonalAgent: target}}}, 2, time.Now(), rulesTestRoles())
 	if err == nil {
 		t.Fatal("personal Agent was allowed to use a local worktree")
 	}
@@ -48,7 +49,7 @@ func TestPersonalStageDiscoveryUsesConnectorPermissions(t *testing.T) {
 
 func TestPersonalStageRejectsUnrelatedOrIncompleteResponses(t *testing.T) {
 	now := time.Now()
-	p := testPipeline(2)
+	p := testPipeline(t, 2)
 	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "a"}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "expected", SessionKey: "chat", StartedAt: now}
 	reply := func(key, role, turn string, truncated bool) fakeConnector {
@@ -74,12 +75,12 @@ func TestPersonalStageRejectsUnrelatedOrIncompleteResponses(t *testing.T) {
 }
 
 func TestPersonalStageReviewChecksProducedCommit(t *testing.T) {
-	p := testPipeline(2)
+	p := testPipeline(t, 2)
 	p.Stages[2].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "review"}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "turn", SessionKey: "review", StartedAt: time.Now()}
 	p.Current = 2
 	p.StageHeads = []string{"", strings.Repeat("f", 40), ""}
-	if !strings.Contains(StageMessage("en", "review", "", p, 2), p.StageHeads[1]) {
+	if !strings.Contains(StageMessage(p, 2, "en", "review", ""), p.StageHeads[1]) {
 		t.Fatal("missing exact head in review instructions")
 	}
 	text := fmt.Sprintf(`{"turn":"turn","kind":"done","head":"%s","verdict":"pass"}`, strings.Repeat("a", 40))
@@ -90,5 +91,16 @@ func TestPersonalStageReviewChecksProducedCommit(t *testing.T) {
 	}
 	if _, err := Decide(p, *got, time.Now()); err == nil {
 		t.Fatal("approved a different commit")
+	}
+}
+
+func TestPersonalAgentCannotJoinParallelVerification(t *testing.T) {
+	_, err := Normalize("t1", "Parallel verify", assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
+		{Role: "@dev", Kind: assistantwire.RoleStageImplement, Prompt: "fix it"},
+		{Role: "@review", Kind: assistantwire.RoleStageReview, ParallelRoles: []assistantwire.CollaborationRoleSlug{"@review", "@qa"}, Prompt: "verify it",
+			PersonalAgent: &assistantwire.RolePersonalAgent{AccountID: "a", Name: "Team"}},
+	}}, 2, time.Now(), parallelRoles())
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("personal Agent joined a parallel group: %v", err)
 	}
 }
