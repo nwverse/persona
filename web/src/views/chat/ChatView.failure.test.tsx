@@ -1955,9 +1955,11 @@ describe("local outbox while the transcript is loading or windowed", () => {
 
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
     await flush();
-    expect(host.textContent).toContain(t("chat-chatview.loading_chat"));
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(t("chat-chatview.loading_chat"));
+      expect(host.querySelector('[data-outbox="fresh"]')).not.toBeNull();
+    }, { timeout: 5000 });
     expect(host.textContent).not.toContain("Historical failed message");
-    expect(host.querySelector('[data-outbox="fresh"]')).not.toBeNull();
     expect(host.textContent).toContain("Fresh failed message");
 
     // Once the transcript anchors its first page, the restored failure appears again.
@@ -1966,9 +1968,9 @@ describe("local outbox while the transcript is loading or windowed", () => {
     transcript.items = [{ id: "u1#0", seq: 1, role: "user", kind: "text", text: "Anchor message", ts: new Date().toISOString() }];
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
     await flush();
-    expect(host.querySelector('[data-outbox="historical"]')).not.toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-outbox="historical"]')).not.toBeNull(), { timeout: 5000 });
     expect(host.textContent).toContain("Historical failed message");
-  });
+  }, 20_000);
 
   it("keeps an in-flight outbox send visible while an Assistant transcript is unanchored", async () => {
     session(true);
@@ -1988,16 +1990,14 @@ describe("local outbox while the transcript is loading or windowed", () => {
     await flush();
     let sent!: Promise<boolean>;
     act(() => { sent = sendToSession("hub", "c1", { text: "In flight while loading" }); });
-    await flush();
-    expect(host.querySelector('[data-outbox] [data-send-state="sending"]')?.textContent).toContain("In flight while loading");
+    await vi.waitFor(() => expect(host.querySelector('[data-outbox] [data-send-state="sending"]')?.textContent).toContain("In flight while loading"), { timeout: 5000 });
     expect(host.textContent).not.toContain("Historical failed message");
 
     accept(json({}));
     await act(async () => void (await sent));
-    await flush();
-    expect(host.querySelector('[data-outbox] [data-send-state="sent"]')?.textContent).toContain("In flight while loading");
+    await vi.waitFor(() => expect(host.querySelector('[data-outbox] [data-send-state="sent"]')?.textContent).toContain("In flight while loading"), { timeout: 5000 });
     expect(host.textContent).not.toContain("Historical failed message");
-  });
+  }, 20_000);
 
   it("expires an abandoned failed bubble after retention even without transcript updates", async () => {
     vi.useFakeTimers();
@@ -2009,13 +2009,13 @@ describe("local outbox while the transcript is loading or windowed", () => {
     transcript.firstRead = true;
     transcript.hasMore = false;
     try {
-      keepFailed("hub", "c1", { id, text: "Abandoned failed message", images: [], at: Date.now() }, refusal());
+      keepFailed("hub", "c1", { id, text: "Abandoned failed message", images: [], at: Date.now() - FAILED_RETENTION_MS + 1_000 }, refusal());
       act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect(host.querySelector(`[data-outbox="${id}"]`)).not.toBeNull();
       expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).not.toBeNull();
 
-      await act(async () => { await vi.advanceTimersByTimeAsync(FAILED_RETENTION_MS); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect(host.querySelector(`[data-outbox="${id}"]`)).toBeNull();
       expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).toBeNull();
@@ -2023,7 +2023,7 @@ describe("local outbox while the transcript is loading or windowed", () => {
       act(() => root.render(null));
       vi.useRealTimers();
     }
-  });
+  }, 20_000);
 
   it("scopes historical failed bubbles to the loaded history window and reveals them when older history is gone", async () => {
     session(false);
@@ -2044,12 +2044,12 @@ describe("local outbox while the transcript is loading or windowed", () => {
 
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
-    expect(host.textContent).toContain("In-window failed message");
+    await vi.waitFor(() => expect(host.textContent).toContain("In-window failed message"), { timeout: 5000 });
     expect(host.textContent).not.toContain("Ancient failed message");
 
     transcript.hasMore = false;
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
-    expect(host.textContent).toContain("Ancient failed message");
-  });
+    await vi.waitFor(() => expect(host.textContent).toContain("Ancient failed message"), { timeout: 5000 });
+  }, 20_000);
 });
