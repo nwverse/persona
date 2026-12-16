@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestDispatchObservedReportPublication(t *testing.T) {
 	ctx := t.Context()
 	start := time.Now()
 	report := func(line string) (bool, error) {
-		return ReportPair(ctx, st, "private-task", "p", "private-box", "private-agent", 1, 2, "private conclusion", line, start, start.Add(time.Second))
+		return Turn(ctx, st, "private-task", "p", "private-box", "private-agent", start, conclusions(start, "private conclusion", line))
 	}
 	if ok, err := report("private conclusion"); ok || err != nil {
 		t.Fatal(ok, err)
@@ -111,7 +112,7 @@ func TestDispatchReviewCyclePublication(t *testing.T) {
 func TestDispatchReportMetricsAreNotConclusions(t *testing.T) {
 	st := &sampleMemory{mode: `{"mode":"shadow","provider":"dispatch-policy"}`}
 	for _, line := range []string{"耗时 45 分钟", "Token 消耗 120000", "工具调用 230 次", "改动量 900 行", "duration: 600s", "tokens: 2391", "tool calls: 42", "diff: 300 lines"} {
-		if ok, err := ReportPair(t.Context(), st, "t", "p", "box", "s", 1, 1, line, line, time.Unix(1, 0), time.Unix(2, 0)); ok || err != nil {
+		if ok, err := Turn(t.Context(), st, "t", "p", "box", "s", time.Unix(1, 0), conclusions(time.Unix(1, 0), line, line)); ok || err != nil {
 			t.Fatal(line, ok, err)
 		}
 	}
@@ -127,5 +128,12 @@ func TestDispatchReviewMissingIdentityNoUpgrade(t *testing.T) {
 	})
 	if ok || err != ErrRejected || st.rev != 0 {
 		t.Fatal(ok, err, st.rev)
+	}
+}
+
+func conclusions(at time.Time, a, b string) []proto.Item {
+	return []proto.Item{
+		{ID: "first", AssistantRound: Digest("r1"), TS: at, Role: "assistant", Kind: proto.KindText, Text: a},
+		{ID: "second", AssistantRound: Digest("r2"), TS: at, Role: "assistant", Kind: proto.KindText, Text: b},
 	}
 }

@@ -66,6 +66,7 @@ type DispatchSample struct {
 	Signal   string   `json:"signal"`
 	Pattern  string   `json:"pattern"`
 	Evidence []string `json:"event_refs"`
+	Rounds   []string `json:"round_refs,omitempty"`
 	Count    *int     `json:"quality_failures,omitempty"`
 	Proposal string   `json:"proposal"`
 	Action   string   `json:"action"`

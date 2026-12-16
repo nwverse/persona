@@ -16,7 +16,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
-	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -1702,13 +1701,6 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	}
 	noted := s.noteProgress(ctx, t.ID, progress)
 	if noted {
-		if v := current.Supervision; v != nil && current.DoneAt == nil && current.WaitState == nil && v.Waits == nil && v.state(current) == "" && kind == upReportProgress && len(evidence) == 0 {
-			if prev := v.Progress; prev != nil && prev.Kind == kind && prev.machine == progress.machine && prev.session == session && len(prev.Evidence) == 0 && prev.Step == step && prev.Steps == steps && machineHandoffOwnsAgent(current, progress.machine, session) {
-				if _, err := dc.ReportPair(ctx, s.store(), current.ID, current.Project, progress.machine, session, v.Round, step, cmp.Or(prev.Detail, prev.Text), text, prev.At, now); err != nil {
-					s.logf("dispatch observation unavailable: %T", err)
-				}
-			}
-		}
 		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
 	if !current.hasTaskRuntime() {

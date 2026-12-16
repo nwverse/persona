@@ -67,3 +67,10 @@ func TestDispatchPolicySignedReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatchPolicyMissingInstallation(t *testing.T) {
+	h, _, _ := marketHub(t)
+	if result, ok := h.DispatchPolicyAdvice(t.Context(), json.RawMessage(`{"schema_version":1}`)); ok || len(result.Content) != 0 {
+		t.Fatal("empty manager supplied dispatch advice")
+	}
+}

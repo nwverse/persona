@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
@@ -22,83 +22,44 @@ func TestTaskPlanSchemaStructAndDocParity(t *testing.T) {
 		func(v string) bool { return (&PlanTask{Role: v}).checkRole(false) == nil }, validOwnerStep, func(v string) bool { _, err := todoAudience(v); return err == nil })
 }
 func TestDispatchPlanTypeRoundTrip(t *testing.T) {
-	var schema struct {
-		Properties map[string]struct {
-			Items struct{ Properties map[string]json.RawMessage }
-		}
-	}
-	if err := json.Unmarshal(prompts.Tool("task_plan").InputSchema, &schema); err != nil || schema.Properties["tasks"].Items.Properties["task_type"] == nil {
-		t.Fatalf("schema: %v", err)
-	}
-	for _, tc := range []struct{ input, want string }{
-		{`{"title":"complex plan","tier":"core","task_type":"research"}`, "research"},
-		{`{"title":"research","tier":"core","task_type":"complex_plan"}`, "complex_plan"},
-		{`{"tier":"core"}`, "unknown"},
-		{`{"tier":"core","task_type":"bogus"}`, "unknown"},
-	} {
+	plancheck.PlanTypes(t, prompts.Tool("task_plan").InputSchema, func(input string) (string, string, string) {
 		var in planTaskIn
-		if err := json.Unmarshal([]byte(tc.input), &in); err != nil {
+		if err := json.Unmarshal([]byte(input), &in); err != nil {
 			t.Fatal(err)
 		}
 		in.PlanTask.TodoID = "t"
 		p := planFromRow(db.TaskPlanRow{ID: "p", State: planStarted, Tasks: marshalPlanTasks([]PlanTask{in.PlanTask})})
 		task := p.Tasks[0]
 		task.planID = p.ID
-		if got := dispatchKind(p, &task); got != tc.want || task.Tier != "core" {
-			t.Fatalf("%s: %s", tc.input, got)
-		}
+		got := dispatchKind(p, &task)
 		task.TaskType = "visual"
-		if dispatchKind(p, &task) != "unknown" {
-			t.Fatal("accepted a stale stage")
-		}
-	}
+		return got, task.Tier, dispatchKind(p, &task)
+	})
 }
-
 func TestDispatchOutcomesSwitchIndependent(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	setSettings(t, s, func(v *Settings) { v.Main = "main-1"; v.MachineID = "server" })
-	put := func(body string) map[string]any {
+	plancheck.UsageSwitch(t, func(body string) (int, []byte) {
 		rec := putAssistantSettingsReq(s, body, true)
-		var result map[string]any
-		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
-			t.Fatalf("status %d: %.200s", rec.Code, rec.Body.String())
-		}
-		return result
-	}
-	for _, v := range []struct {
-		body string
-		want bool
-	}{{"{}", false}, {`{"usage_task_outcomes":true}`, true}, {"{}", true}, {`{"usage_task_outcomes":false}`, false}} {
-		if got := put(v.body)["usage_task_outcomes"]; got != v.want {
-			t.Fatalf("usage flag %v want %v", got, v.want)
-		}
-	}
+		return rec.Code, rec.Body.Bytes()
+	})
 	if _, err := s.setDispatchMode(t.Context(), json.RawMessage(`{"mode":"live","projects":["p"],"provider":"dispatch-policy"}`)); err == nil {
 		t.Fatal("production accepted live")
 	}
 }
 
-type dispatchReportStore struct{ *memStore }
+type dispatchReportStore struct {
+	*memStore
+	plancheck.SampleCAS
+}
 
 func (s dispatchReportStore) ReadTodoRun(context.Context, string) (db.TodoRun, error) {
 	return db.TodoRun{RunEpoch: 1}, nil
 }
-func (s dispatchReportStore) SettingWithRevision(ctx context.Context, k string, v any) (int64, bool, error) {
-	ok, err := s.Setting(ctx, k, v)
-	return 0, ok, err
-}
-func (s dispatchReportStore) CompareSettingRevision(ctx context.Context, k string, rev int64, v any) (int64, bool, error) {
-	if !strings.HasPrefix(k, "assistant.dispatch_sample.") {
-		return 0, false, nil
-	}
-	if ok, err := s.Setting(ctx, k, new(json.RawMessage)); ok || err != nil {
-		return 1, false, err
-	}
-	return 1, true, s.PutSetting(ctx, k, v)
-}
 func TestDispatchRealSupervisionReports(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
-	st := dispatchReportStore{memStoreOf(map[string][]byte{"assistant.dispatch_mode": []byte(`{"mode":"shadow","provider":"dispatch-policy"}`)})}
+	m := memStoreOf(map[string][]byte{"assistant.dispatch_mode": []byte(`{"mode":"shadow","provider":"dispatch-policy"}`)})
+	st := dispatchReportStore{m, plancheck.SampleCAS{Read: m.Setting, Write: m.PutSetting}}
 	s.setStore(func() Store { return st })
 	a := todo.Agents[0]
 	start := time.Now().UTC()
@@ -108,10 +69,17 @@ func TestDispatchRealSupervisionReports(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	result, err := dispatchcontrol.Samples(t.Context(), st)
-	if err != nil || !strings.Contains(result, `"stall_samples":1`) || strings.Contains(result, "private") {
-		t.Fatal(result, err)
-	}
+	var items []proto.Item
+	s.devs = &devicesOver{Devices: newFleetDevs(), callNode: func(_ context.Context, id, method string, _ json.RawMessage) (json.RawMessage, error) {
+		if id != a.MachineID || method != DeviceSessionItems {
+			return nil, ErrNoDevice
+		}
+		return json.Marshal(SessionItems{SessionID: a.SessionID, Items: items})
+	}}
+	plancheck.Settled(t, start, dispatchcontrol.Digest, func() (string, error) { return dispatchcontrol.Samples(t.Context(), st) }, func(page []proto.Item) {
+		items = page
+		s.observeSettledToolItems(t.Context(), a.MachineID, a.SessionID)
+	})
 	current, _ := s.todoNow(todo.ID)
 	if current.Supervision.Round != 0 || len(current.Agents) != 1 || current.Agents[0].SessionID != a.SessionID || current.WaitState != nil {
 		t.Fatal("observation changed execution")

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +47,7 @@ func publish(ctx context.Context, store any, id, project string, row sample) (bo
 	}
 	row.Task = Digest("task", id)
 	row.Attempt = Digest(row.Task, fmt.Sprint(run.ReopenEpoch), fmt.Sprint(run.RunEpoch))
-	row.Version = 1
+	row.Version = 2
 	row.Action = "keep"
 	row.Observed = time.Now().UTC().Format(time.RFC3339Nano)
 	latest, err := ReadMode(ctx, st)
@@ -65,26 +64,6 @@ var counters = regexp.MustCompile(`(?i)(?:duration|elapsed|time|wall|spent|token
 
 func counterOnly(line string) bool {
 	return strings.TrimSpace(counters.ReplaceAllString(line, "")) == ""
-}
-
-// Compare distinct reports from the same active worker. A change in evidence,
-// a new step or a wait breaks the pair before it reaches the semantic marker.
-func ReportPair(ctx context.Context, store any, id, project, machine, session string, round, step int, prior, current string, a, b time.Time) (bool, error) {
-	if machine == "" || session == "" || a.IsZero() || !b.After(a) || prior == "" || current == "" || len(prior) > 8192 || len(current) > 8192 || counterOnly(prior) || counterOnly(current) {
-		return false, nil
-	}
-	ref := func(t time.Time) string { return Digest(id, machine, session, t.UTC().Format(time.RFC3339Nano)) }
-	marks := r.MarkStalls([]r.StallEvent{r.NewStallEvent(r.EventConclusion, prior, "", "", false, ref(a)), r.NewStallEvent(r.EventConclusion, current, "", "", false, ref(b))})
-	if len(marks) != 1 || len(marks[0].EventIDs()) != 2 {
-		return false, nil
-	}
-	m := marks[0]
-	failure := Digest(id, machine, session, strconv.Itoa(round), strconv.Itoa(step), m.Type(), m.Key())
-	ev := r.EvaluateSignal(r.NewSignalInput().WithTodo(id).WithKind("stalled").WithStretchKey(ref(b)).WithFailure(failure).WithEvidence(m.EventIDs()...))
-	if ev.Action() != r.ActionKeep || ev.Escalate() {
-		return false, ErrRejected
-	}
-	return publish(ctx, store, id, project, sample{Trigger: ev.TriggerID(), Failure: ev.FailureID(), Signal: ev.Signal(), Pattern: m.Type(), Evidence: m.EventIDs(), Proposal: ev.Action()})
 }
 
 // Quality is reconstructed from committed review rounds. A delivery retry
@@ -157,7 +136,7 @@ func Samples(ctx context.Context, store any) (string, error) {
 	stalls := 0
 	for key, b := range raw {
 		var v sample
-		if json.Unmarshal(b, &v) != nil || v.Version != 1 || v.Action != "keep" || key != samplePrefix+v.Failure {
+		if json.Unmarshal(b, &v) != nil || (v.Version != 2 && (v.Version != 1 || v.Signal != r.SignalQuality)) || v.Action != "keep" || key != samplePrefix+v.Failure {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339Nano, v.Observed)
@@ -165,12 +144,13 @@ func Samples(ctx context.Context, store any) (string, error) {
 			continue
 		}
 		refs := append([]string{v.Task, v.Attempt, v.Trigger, v.Failure}, v.Evidence...)
+		refs = append(refs, v.Rounds...)
 		if slices.ContainsFunc(refs, func(s string) bool { return len(s) != 64 || strings.Trim(s, "abcdef0123456789") != "" }) {
 			continue
 		}
 		switch v.Signal {
 		case r.SignalStalled:
-			if v.Proposal != "keep" || v.Pattern != r.MarkRepeatedConclusion || len(v.Evidence) != 2 || v.Evidence[0] == v.Evidence[1] || v.Trigger != v.Evidence[1] || v.Count != nil {
+			if v.Proposal != "keep" || !slices.Contains([]string{r.MarkRepeatedConclusion, r.MarkRepeatedPromiseUnfulfilled, r.MarkSameActionSameResult}, v.Pattern) || len(v.Rounds) != 2 || v.Rounds[0] == v.Rounds[1] || len(v.Evidence) != 2 || v.Evidence[0] == v.Evidence[1] || v.Trigger != v.Evidence[1] || v.Count != nil {
 				continue
 			}
 			stalls++
