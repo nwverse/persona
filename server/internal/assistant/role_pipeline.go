@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -1411,7 +1412,7 @@ func (s *Service) sendPersonalStage(ctx context.Context, t Todo, p *assistantwir
 	}
 	res, ok := s.ext.CallTool(sendCtx, machine, sid, name, raw, true)
 	if key == "" {
-		key = assistantwire.PersonalSessionKey(clubAgentStartedKey(res))
+		key = assistantwire.PersonalSessionKey(clubagentread.StartedKey(res))
 	}
 	if !ok || res.IsError || key == "" {
 		s.blockPersonalStage(ctx, t, p, "Personal Agent dispatch was declined or could not be verified")
