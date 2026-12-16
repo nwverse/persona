@@ -34,7 +34,6 @@ func (s *Service) inboxModelComplete(ctx context.Context, purpose, system, input
 	return s.models().PurposeModel(purpose).Complete(ctx, system, input, maxTokens)
 }
 
-// modelUnconfigured: nothing is set up for the purpose.
 func modelUnconfigured(err error) bool { return ai.IsNotConfigured(err) }
 
 // modelPaused: the model's connection is held; quota: its quota is used up (rather than busy).
@@ -57,12 +56,17 @@ const (
 	inboxGroupAppend   = assistantwire.InboxGroupAppend
 )
 
-// inboxConfigFor is how long the hub's inbox settings are taken as they were read.
 const inboxConfigFor = 30 * time.Second
 
-// queryInboxConfig distinguishes a valid configuration object (including {}) from an absent response. appCall accepts
-// empty responses for other methods, but an authorization configuration must be an actual JSON object.
-func (s *Service) queryInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
+func (s *Service) queryInboxConfig(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return s.fetchInboxConfig(ctx, false)
+}
+
+// Authorization requires an actual object, even when empty.
+func (s *Service) fetchInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
+	if err := ctx.Err(); err != nil {
+		return assistantwire.InboxConfig{}, err
+	}
 	params, _ := json.Marshal(map[string]bool{"cached": cached})
 	p := AppCall{AppID: AppInbox, Method: assistantwire.InboxConfigMethod, Params: params}
 	res, ok, err := s.localFleetAppCall(ctx, p)
@@ -101,7 +105,7 @@ func (s *Service) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	if cached && (ctx.Err() != nil || time.Since(at) < inboxConfigFor) {
 		return last, nil
 	}
-	cfg, err := s.queryInboxConfig(ctx, cached)
+	cfg, err := s.fetchInboxConfig(ctx, cached)
 	if err != nil && ctx.Err() == nil {
 		s.logf("inbox: configuration read failed: %v", err)
 	}
