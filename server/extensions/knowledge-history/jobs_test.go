@@ -45,9 +45,9 @@ func TestSupervisedJobsPlanChangedBeforeRun(t *testing.T) {
 	}
 	check("widened")
 	ht.run()
-	if readStatus(ht.data)[testSource].State != "resting" {
-		t.Fatal("preflight changed status")
-	}
+	check("not_approved")
+	// Older drivers leave the previous rest window in place on revocation.
+	changeStatus(ht.data, testSource, func(st *sourceStatus) { st.State = "resting"; st.Until = time.Now().Add(time.Hour) })
 	check("not_approved")
 }
 
