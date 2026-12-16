@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -762,16 +763,8 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	if in.HookEventName == "PreToolUse" {
-		n.mu.Lock()
-		resumeProc := n.procs[in.SessionID]
-		n.mu.Unlock()
-		if resumeProc != nil {
-			resumeProc.mu.Lock()
-			disabled := resumeProc.model.TurnResumeToolsDisabled
-			resumeProc.mu.Unlock()
-			if disabled {
-				return preToolDecision("deny", "This automatic continuation may only produce its final answer; tool execution is disabled."), nil
-			}
+		if reason, deny := turnresume.PreToolDeny(n, in.SessionID); deny {
+			return preToolDecision("deny", reason), nil
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(in.SessionID)

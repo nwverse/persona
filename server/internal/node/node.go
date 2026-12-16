@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -2859,15 +2860,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
 		}
 		if method == assistantwire.DeviceAssistantResumeTurn {
-			var resume turnResumeRequest
-			if err := json.Unmarshal(params, &resume); err != nil || p.SessionID == "" || p.NewSessionID != "" ||
-				resume.OwnerID == "" || resume.After == "" || resume.ClaimToken == "" {
-				return nil, errors.New("invalid fenced turn resume")
-			}
-			if err := n.turnResumeCurrent(sctx, p.SessionID, &resume); err != nil {
+			resume, err := turnresume.Decode(params, p.SessionID, p.NewSessionID)
+			if err != nil {
 				return nil, err
 			}
-			sctx = context.WithValue(sctx, turnResumeKey{}, &resume)
+			if err := turnresume.Current(sctx, n, p.SessionID, resume); err != nil {
+				return nil, err
+			}
+			sctx = turnresume.With(sctx, resume)
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
 			var guard struct {

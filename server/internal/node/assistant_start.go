@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -557,8 +558,8 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	privateMCP := false
 	if execution.TurnResumeToolsDisabled {
 		// The fenced continuation reuses the resumed transcript; every tool result is already in it, so the
-		// process mounts no MCP server and exposes no built-in tool (turnResumeClaudeToolArgs).
-		args = append(args, turnResumeClaudeToolArgs()...)
+		// process mounts no MCP server and exposes no built-in tool (turnresume.ClaudeToolArgs).
+		args = append(args, turnresume.ClaudeToolArgs()...)
 	} else {
 		mounts = n.preparedMCPMounts(cwd)
 		var mcpFlags []string
@@ -889,10 +890,4 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
-}
-
-// turnResumeClaudeToolArgs mounts no MCP server and exposes no built-in tool.
-// The PreToolUse deny is a second fence if profile settings re-enable one.
-func turnResumeClaudeToolArgs() []string {
-	return []string{"--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "", "--disallowedTools", "*"}
 }

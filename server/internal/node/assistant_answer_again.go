@@ -2,51 +2,61 @@ package node
 
 import (
 	"context"
-	"errors"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 type answerAgainAfterKey struct{}
 
-// answerAgainCurrent runs under the same typing lock as owner sends. It requires the settled
-// process and transcript tail the manager inspected. A newer send, stopped process or turn that
-// has resumed on its own makes the follow-up obsolete. An unchanged transcript
-// whose process is gone needs a manual retry, unless the owner stopped it.
 func (n *Node) answerAgainCurrent(ctx context.Context, id string) error {
 	after, _ := ctx.Value(answerAgainAfterKey{}).(string)
-	if after == "" {
-		return nil
-	}
-	changed := func() error {
-		return refusal(assistantwire.CodeAnswerAgainChanged, "the conversation moved on", nil)
-	}
+	return turnresume.AnswerAgainCurrent(ctx, n, id, after)
+}
+
+func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }
+func (n *Node) Refusal(code, reason string) error              { return refusal(code, reason, nil) }
+func (n *Node) PeerCall() turnresume.PeerCall                  { return n.peer }
+func (n *Node) Transcript(id string) (*transcript.File, error) { return n.file(id) }
+func (n *Node) Refresh(id string, f *transcript.File) error    { return n.refresh(id, f) }
+func (n *Node) EchoTag(id string, items []proto.Item) []proto.Item {
+	return n.echoes.tag(id, echoInTranscript, items)
+}
+func (n *Node) ProcessAlive(id string) bool {
 	n.mu.Lock()
 	p := n.procs[id]
 	n.mu.Unlock()
-	if cause := n.stopCause(id); cause == proto.StopUser || cause == proto.StopExit {
-		return changed()
+	return p != nil && p.alive()
+}
+func (n *Node) RunnerSlot(id string) (<-chan struct{}, bool, bool) {
+	s := runnerSlots.owner(id)
+	if s == nil {
+		return nil, false, false
 	}
-	f, err := n.file(id)
-	if err != nil {
-		return changed()
-	}
-	if err := n.refresh(id, f); err != nil {
-		return err
-	}
-	items, _, _ := f.Page(0, 1)
-	if len(items) == 0 || items[len(items)-1].ID != after {
-		return changed()
-	}
+	return s.done, s.childFinished(), true
+}
+func (n *Node) AnswerAgainState(id string) (bool, bool) {
+	n.mu.Lock()
+	p := n.procs[id]
+	n.mu.Unlock()
 	if p == nil || !p.alive() {
-		return errors.New("the conversation process is unavailable for a follow-up")
+		return false, false
 	}
 	p.mu.Lock()
 	busy := p.workingLocked() || p.stopReason != "" || p.turnError != ""
 	p.mu.Unlock()
-	if busy || !p.alive() {
-		return changed()
+	return true, busy
+}
+
+func (n *Node) ToolDisabled(id string) bool {
+	n.mu.Lock()
+	p := n.procs[id]
+	n.mu.Unlock()
+	if p == nil {
+		return false
 	}
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.model.TurnResumeToolsDisabled
 }
