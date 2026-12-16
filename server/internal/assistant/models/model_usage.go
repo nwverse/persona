@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -37,8 +38,8 @@ func (s *Component) CountedClient(purpose, operation, provider string, c ai.Conf
 }
 
 // countedClientWithHealth is CountedClient on circuit healthKey; shared are circuits the call counts in as well
-// (recordShared: Sorting's, for one of its operations).
-func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64, shared ...PurposeHealthKey) *ai.Client {
+// (recordShared: Sorting's, for one of its operations), as their probe when it holds it.
+func (s *Component) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey PurposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool, terminalProbe bool, terminalToken uint64, shared ...sharedCircuit) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
@@ -50,7 +51,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 	if purpose != "" {
 		client = client.WithSpendSource("purpose:" + purpose)
 	}
-	if isProbe || terminalProbe {
+	if isProbe || terminalProbe || slices.ContainsFunc(shared, func(sh sharedCircuit) bool { return sh.probe }) {
 		client = client.WithPanicCleanup(func() {
 			if isProbe {
 				s.purposeHealth.ReleaseProbe(healthKey, probeToken)
@@ -58,6 +59,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 		})
 	}
 	return client.WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
@@ -73,6 +75,7 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 			return
 		}
 		// Best-effort calls with a short timeout budget (< ai.MinNormalTimeoutBudget) have a
@@ -86,10 +89,11 @@ func (s *Component) countedClientWithHealth(purpose, operation, provider string,
 			if terminalProbe {
 				s.terminalCooldown.ReleaseProbe(terminalKey, terminalToken)
 			}
+			s.purposeHealth.releaseShared(shared)
 		} else {
 			s.purposeHealth.Record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.host.Logf)
-			for _, k := range shared { // Sorting's window, for one of its operations' calls (triage_circuit.go)
-				s.purposeHealth.recordShared(k, err, s.host.Logf)
+			for _, sh := range shared { // Sorting's window, for one of its operations' calls (triage_circuit.go)
+				s.purposeHealth.recordShared(sh, err, s.host.Logf)
 			}
 			s.recordTerminalOutcome(terminalKey, terminalProbe, terminalToken, err)
 		}

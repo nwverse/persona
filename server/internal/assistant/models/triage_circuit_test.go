@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,8 +21,12 @@ type circuitRig struct {
 	s    *Component
 	mu   sync.Mutex
 	fail int // the HTTP status the primary answers with; 0 is an answer
-	hits map[string]int
-	now  time.Time
+	// retryAfter goes with a failure as its Retry-After (a 429 with one holds the connection: ai.Held).
+	retryAfter string
+	// hold, when set, keeps the next request to the primary waiting until it is closed; entered says it arrived.
+	hold, entered chan struct{}
+	hits          map[string]int
+	now           time.Time
 }
 
 func newCircuitRig(t *testing.T) *circuitRig {
@@ -43,9 +48,19 @@ func newCircuitRig(t *testing.T) *circuitRig {
 		_ = json.NewDecoder(req.Body).Decode(&body)
 		r.mu.Lock()
 		r.hits[body.Model]++
-		fail := r.fail
+		fail, retryAfter, hold, entered := r.fail, r.retryAfter, r.hold, r.entered
+		if body.Model != "m-spare" {
+			r.hold, r.entered = nil, nil // only the first request to the primary waits
+		}
 		r.mu.Unlock()
+		if hold != nil && body.Model != "m-spare" {
+			close(entered)
+			<-hold
+		}
 		if fail != 0 && body.Model != "m-spare" {
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
 			w.WriteHeader(fail)
 			_, _ = w.Write([]byte(`{"error":{"type":"api_error","message":"failing"}}`))
 			return
@@ -181,5 +196,134 @@ func TestTriageOperationProbesSortingsCircuit(t *testing.T) {
 	}
 	if r.s.purposeHealth.IsTripped(PurposeHealthKey{Purpose: "inbox.triage", Provider: "launcher.prim", Model: "m-prim"}) {
 		t.Fatal("an operation's successful probe left Sorting's circuit open")
+	}
+}
+
+// Once Sorting's open time is over, one call is Sorting's probe; the operations' calls meanwhile go to the fallback
+// rather than all trying the failing primary at once.
+func TestTriageOperationsTakeOneProbeOfSortingsCircuit(t *testing.T) {
+	r := newCircuitRig(t)
+	r.set(http.StatusInternalServerError, 0)
+	for range 2 {
+		r.call(t, "inbox.triage")
+	}
+	r.set(http.StatusInternalServerError, PurposeCircuitCooldown+time.Minute)
+	r.mu.Lock()
+	r.hold, r.entered = make(chan struct{}), make(chan struct{})
+	release, entered := r.hold, r.entered
+	r.mu.Unlock()
+	probe := make(chan int, 1)
+	go func() {
+		_, primary := r.call(t, assistantwire.PurposeInboxTriageItem)
+		probe <- primary
+	}()
+	<-entered // the probe is at the primary
+	for _, op := range []string{assistantwire.PurposeInboxTriageItem, assistantwire.PurposeInboxTriageGroup, assistantwire.PurposeAgentNaming} {
+		if answered, primary := r.call(t, op); answered != "m-spare" || primary != 0 {
+			t.Errorf("%s while Sorting's probe was out: answered by %q, %d request(s) to the primary", op, answered, primary)
+		}
+	}
+	close(release)
+	if primary := <-probe; primary != 1 || !r.sortingOpen() {
+		t.Fatalf("the probe: %d request(s) to the primary, Sorting open again: %v", primary, r.sortingOpen())
+	}
+}
+
+// Once Sorting's open time is over while its connection is held (a quota pause), an operation's call does not probe:
+// the probe waits for the hold, as Sorting's own would, and the call goes to the fallback.
+func TestTriageOperationPutsSortingsProbeOffWhileTheConnectionIsHeld(t *testing.T) {
+	r := newCircuitRig(t)
+	r.set(http.StatusInternalServerError, 0)
+	for range 2 {
+		r.call(t, "inbox.triage")
+	}
+	r.mu.Lock()
+	r.fail, r.retryAfter = http.StatusTooManyRequests, "3600"
+	r.mu.Unlock()
+	if err := r.s.SaveModelRecord(t.Context(), PurposeTranslate, 0, assistantwire.ModelBinding{Provider: "launcher.prim", Model: "m-prim"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.PurposeModel(PurposeTranslate).Complete(t.Context(), "", "hello", 16); !ai.IsPaused(err) {
+		t.Fatalf("the quota answer did not hold the connection: %v", err)
+	}
+	r.set(http.StatusTooManyRequests, PurposeCircuitCooldown+time.Minute)
+	if answered, primary := r.call(t, assistantwire.PurposeInboxTriageItem); answered != "m-spare" || primary != 0 {
+		t.Fatalf("with Sorting's probe due on a held connection: answered by %q, %d request(s) to the primary", answered, primary)
+	}
+	if !r.sortingOpen() {
+		t.Fatal("Sorting's probe was not put off until the hold ends")
+	}
+}
+
+// An operation whose own failures opened its circuit and Sorting's probes both once their open time is over: a
+// failure opens both again, so a sibling goes to the fallback; a success closes both.
+func TestTriageOperationsOwnProbeIsSortingsToo(t *testing.T) {
+	r := newCircuitRig(t)
+	item := PurposeHealthKey{Purpose: assistantwire.PurposeInboxTriageItem, Provider: "launcher.prim", Model: "m-prim"}
+	r.set(http.StatusInternalServerError, 0)
+	for range 2 {
+		r.call(t, assistantwire.PurposeInboxTriageItem)
+	}
+	if !r.sortingOpen() || !r.s.purposeHealth.isCoolingDown(item) {
+		t.Fatal("the operation's failures did not open both circuits")
+	}
+	r.set(http.StatusInternalServerError, PurposeCircuitCooldown+time.Minute)
+	if _, primary := r.call(t, assistantwire.PurposeInboxTriageItem); primary != 1 {
+		t.Fatalf("the probe: %d request(s) to the primary", primary)
+	}
+	if answered, primary := r.call(t, assistantwire.PurposeInboxTriageGroup); answered != "m-spare" || primary != 0 {
+		t.Fatalf("a sibling after the failed probe: answered by %q, %d request(s) to the primary", answered, primary)
+	}
+	r.set(0, PurposeCircuitCooldown+time.Minute)
+	if answered, _ := r.call(t, assistantwire.PurposeInboxTriageItem); answered != "m-prim" {
+		t.Fatalf("the probe after recovery went to %q", answered)
+	}
+	if r.s.purposeHealth.IsTripped(item) || r.s.purposeHealth.IsTripped(PurposeHealthKey{Purpose: "inbox.triage", Provider: "launcher.prim", Model: "m-prim"}) {
+		t.Fatal("a successful probe left a circuit open")
+	}
+}
+
+// Sorting's probe went out and never came back: once it is overdue, an operation's call is the next probe, and its
+// success closes Sorting's circuit instead of leaving it half open.
+func TestTriageOperationRetakesAnOverdueSortingProbe(t *testing.T) {
+	r := newCircuitRig(t)
+	sorting := PurposeHealthKey{Purpose: "inbox.triage", Provider: "launcher.prim", Model: "m-prim"}
+	r.set(http.StatusInternalServerError, 0)
+	for range 2 {
+		r.call(t, "inbox.triage")
+	}
+	r.set(http.StatusInternalServerError, PurposeCircuitCooldown+time.Minute)
+	if decision, _ := r.s.purposeHealth.Acquire(sorting); decision != PurposeRouteProbe {
+		t.Fatalf("no probe to lose: %d", decision)
+	}
+	if answered, primary := r.call(t, assistantwire.PurposeInboxTriageGroup); answered != "m-spare" || primary != 0 {
+		t.Fatalf("while Sorting's probe is out: answered by %q, %d request(s) to the primary", answered, primary)
+	}
+	r.set(0, r.s.purposeHealth.maxProbeDuration()+time.Minute)
+	if answered, _ := r.call(t, assistantwire.PurposeInboxTriageItem); answered != "m-prim" {
+		t.Fatalf("the operation did not retake the overdue probe: answered by %q", answered)
+	}
+	if r.s.purposeHealth.IsTripped(sorting) {
+		t.Fatalf("Sorting's circuit stayed %+v", r.s.purposeHealth.PurposeSnapshot("inbox.triage", "launcher.prim", "m-prim"))
+	}
+}
+
+// While Sorting's circuit sends an operation to the fallback, the operation's row says so (Sorting's circuit, with the
+// fallback it routes to), not that it is healthy.
+func TestTriageOperationRowShowsSortingsCircuit(t *testing.T) {
+	r := newCircuitRig(t)
+	r.set(http.StatusInternalServerError, 0)
+	for range 2 {
+		r.call(t, "inbox.triage")
+	}
+	if answered, _ := r.call(t, assistantwire.PurposeInboxTriageTitle); answered != "m-spare" {
+		t.Fatalf("answered by %q", answered)
+	}
+	var out struct{ Purpose ModelPurpose }
+	if err := json.Unmarshal(getJSON(t, r.s, "/api/v1/model-config/purposes/"+assistantwire.PurposeInboxTriageTitle), &out); err != nil {
+		t.Fatal(err)
+	}
+	if c := out.Purpose.Circuit; c == nil || c.Purpose != "inbox.triage" || c.State != assistantwire.PurposeCircuitOpen || c.ActiveFallback == "" {
+		t.Fatalf("the operation's row shows circuit %+v", c)
 	}
 }

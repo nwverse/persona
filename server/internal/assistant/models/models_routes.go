@@ -155,7 +155,7 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 				p.Status, p.Limit = pause.Text(), pause
 			}
 		}
-		if circuit := c.purposeHealth.PurposeSnapshot(p.ID, p.Effective.Provider, cmp.Or(config.Model, p.Effective.Model)); circuit != nil {
+		if circuit := c.circuitFor(ctx, p, config); circuit != nil {
 			p.Circuit = circuit
 			if p.Status == ModelUnverified {
 				switch circuit.State {
