@@ -1,0 +1,160 @@
+package codexhook
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+)
+
+func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
+	home, real := linkedHome(t)
+	t.Setenv("HOME", home)
+	oldAccountHome := accountHome
+	accountHome = func() string { return real }
+	t.Cleanup(func() { accountHome = oldAccountHome })
+	dir := filepath.Join(real, ".persona")
+	visibleDir := filepath.Join(home, ".persona")
+	binA := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-aaaaaaaaaaaa.aaaaaa", "personad"))
+	binB := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-bbbbbbbbbbbb.bbbbbb", "personad"))
+
+	commandA, err := Command(real, dir, binA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(visibleDir, "bin", launcherName())
+	launcherBefore, err := os.ReadFile(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(launcher, old, old); err != nil {
+		t.Fatal(err)
+	}
+	commandB, err := Command(home, visibleDir, nodekit.HomeSpelling(binB, home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commandA != commandB {
+		t.Fatalf("command changed with the deployment/home spelling:\nA: %s\nB: %s", commandA, commandB)
+	}
+	if strings.Contains(commandA, real) || !strings.Contains(commandA, launcher) || !strings.Contains(commandA, visibleDir) {
+		t.Fatalf("command does not use stable visible paths: %s (real %q)", commandA, real)
+	}
+	launcherAfter, err := os.ReadFile(launcher)
+	if err != nil || !bytes.Equal(launcherBefore, launcherAfter) {
+		t.Fatalf("launcher content changed: %v", err)
+	}
+	if st, err := os.Stat(launcher); err != nil || !st.ModTime().Equal(old) {
+		t.Fatalf("unchanged launcher was rewritten: %v, %v", st, err)
+	}
+	targetBody, err := os.ReadFile(filepath.Join(visibleDir, "bin", targetName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(targetBody)), nodekit.HomeSpelling(binB, home); got != want {
+		t.Fatalf("target = %q, want %q", got, want)
+	}
+}
+
+func TestCommandPrefersInstalledNodeBinary(t *testing.T) {
+	dir := t.TempDir()
+	configured := writeProgram(t, filepath.Join(dir, "bin", ".deploy-local-aaaaaaaaaaaa.aaaaaa", "personad"))
+	installed := writeProgram(t, filepath.Join(dir, "bin", "persona-node"+programExeSuffix()))
+	if _, err := Command(dir, dir, configured); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "bin", targetName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(body)), installed; got != want {
+		t.Fatalf("target = %q, want installed node %q", got, want)
+	}
+}
+
+func TestVisiblePathBeforeDataDirExists(t *testing.T) {
+	home, real := linkedHome(t)
+	dir := filepath.Join(real, ".persona")
+	if got, want := visiblePath(dir, home), filepath.Join(home, ".persona"); got != want {
+		t.Fatalf("missing data dir = %q, want %q", got, want)
+	}
+	outside := filepath.Join(t.TempDir(), "personad")
+	if got := visiblePath(outside, home); got != outside {
+		t.Fatalf("outside-home executable moved: %q -> %q", outside, got)
+	}
+}
+
+func TestLauncherForwardsArguments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test; the Windows batch path is covered by command generation tests")
+	}
+	dir := filepath.Join(t.TempDir(), "home with spaces")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	received := filepath.Join(t.TempDir(), "received args")
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := fakeexe.Write(t, filepath.Join(dir, "bin", "personad"),
+		"#!/bin/sh\nprintf '%s\\n' \"$@\" > "+nodekit.ShellQuote(received)+"\n")
+	command, err := Command(dir, dir, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output, err := exec.Command("/bin/sh", "-c", command).CombinedOutput(); err != nil {
+		t.Fatalf("launcher failed: %v\n%s", err, output)
+	}
+	body, err := os.ReadFile(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(body)), "\n")
+	wantDir := visiblePath(dir, preferredHome(dir))
+	want := []string{HookCommand, "--persona-home", wantDir}
+	if len(got) != len(want) {
+		t.Fatalf("forwarded args = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("forwarded args = %q, want %q", got, want)
+		}
+	}
+}
+
+func linkedHome(t *testing.T) (home, real string) {
+	t.Helper()
+	base := t.TempDir()
+	real = filepath.Join(base, "data", "home", "u")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "home"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home = filepath.Join(base, "home", "u")
+	if err := os.Symlink(real, home); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return home, resolved
+}
+
+func writeProgram(t *testing.T, p string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return fakeexe.Write(t, p, "#!/bin/sh\n")
+}

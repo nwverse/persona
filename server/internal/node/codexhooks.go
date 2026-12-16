@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/codexhook"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,7 +41,11 @@ func codexHookBinary(path string) bool {
 func codexHookHandlerBinary(path string) bool {
 	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
 	name = strings.TrimSuffix(name, ".cmd")
-	return codexHookBinary(name) || name == codexHookLauncherBase
+	return codexHookBinary(name) || name == codexhook.LauncherBase
+}
+
+func codexHookCommandLine(home, dir, bin string) (string, error) {
+	return codexhook.Command(home, dir, bin)
 }
 
 // codexHookCommandLineFor builds the session-scoped write-boundary hook command. Its declaration and trust are scoped
