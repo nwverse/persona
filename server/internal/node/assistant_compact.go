@@ -1,19 +1,17 @@
 package node
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/compaction"
-	"io"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -711,7 +709,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	if err != nil {
 		return Handoff{}, err
 	}
-	summary, at := lastCompactSummary(r)
+	summary, at := compaction.LastSummary(r)
 	r.Close()
 	f, err := n.file(id)
 	if err != nil {
@@ -720,23 +718,10 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
 	limit := textfmt.HandoffSummaryMaxBytes
-	if st, ok := n.state.get(id); ok && (st.IsMain || st.IsLeader || st.CompactInstructions != "") {
-		limit = compaction.From(st.CompactInstructions, st.IsMain || st.IsLeader).Budget()
+	if st, ok := n.state.get(id); ok && (st.IsMain || st.IsLeader || st.CompactProfile != "") {
+		limit = st.CompactProfile.Budget()
 	}
 	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, limit), Recent: recentTurns(page, at, skipBackground)}, nil
-}
-
-// lastCompactSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
-// its line (1-based; 0 when it was never compacted).
-func lastCompactSummary(r io.Reader) (summary string, at int) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
-	for seq := 1; sc.Scan(); seq++ {
-		if s, ok := compaction.Summary(sc.Bytes()); ok {
-			summary, at = s, seq
-		}
-	}
-	return summary, at
 }
 
 // recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within

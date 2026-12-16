@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/compaction"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -125,7 +125,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 	}
 	if firstAfterClear {
-		return ContextResult{Text: text, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), s.compactionProfile(ctx, p))}
+		return ContextResult{Text: text, CompactProfile: compaction.Delivery, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), compaction.Delivery)}
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
@@ -165,7 +165,8 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
 	}
-	out := ContextResult{Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), s.compactionProfile(ctx, p))}
+	profile := s.compactionProfile(ctx, p)
+	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), profile)}
 	if !cleanRound {
 		if p.PrepareRecovery && p.RecoveryID == "" {
 			s.prepareCompactRecovery(ctx, p)

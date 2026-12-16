@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"html"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -95,7 +94,7 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 		}
 	}
 	body = strings.TrimSpace(compat.StripContextBlocks(body, "", true))
-	if body == "" || strings.HasPrefix(body, "/") || strings.HasPrefix(body, "<") {
+	if body == "" || strings.HasPrefix(body, "/compact") || strings.HasPrefix(body, "/clear") || strings.HasPrefix(body, "<") {
 		return
 	}
 	unit := (budget - 256) / 8
@@ -107,7 +106,15 @@ func (l *ledger) collect(raw []byte, id string, seq, budget int) {
 		line := fmt.Sprintf("%s L%d: %s", e.Type, seq, s)
 		if e.Type == "user" {
 			if len(l.Question) == 0 {
-				add(&l.Question, line, unit)
+				question := line
+				if len(question) > unit {
+					question = question[:unit-3]
+					for !utf8.ValidString(question) {
+						question = question[:len(question)-1]
+					}
+					question += "…"
+				}
+				add(&l.Question, question, unit)
 			}
 			if decision.MatchString(s) {
 				add(&l.Corrections, line, unit)
@@ -154,7 +161,7 @@ func Capture(dir, id, transcript string, p CompactionProfile) bool {
 		return false
 	}
 	data, err := json.Marshal(l)
-	if err != nil || len(data) > p.Budget() {
+	if err != nil || Restore(string(data), p) == "" {
 		return false
 	}
 	dest := path(dir, id)
@@ -194,13 +201,9 @@ func Restore(raw string, p CompactionProfile) string {
 		return ""
 	}
 	b, _ := json.Marshal(l)
-	block := "<session-evidence>" + html.EscapeString(string(b)) + "</session-evidence>\n"
+	block := "<session-evidence>" + string(b) + "</session-evidence>\n"
 	if len(block) > p.Budget() {
 		return ""
 	}
 	return block
-}
-
-func From(instructions string, delivery bool) CompactionProfile {
-	return Select(delivery || !strings.Contains(instructions, string(Discussion)))
 }

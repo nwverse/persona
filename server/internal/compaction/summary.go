@@ -1,7 +1,9 @@
 package compaction
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"strings"
 )
 
@@ -43,4 +45,17 @@ func Summary(line []byte) (string, bool) {
 		return strings.TrimSpace(e.Payload.Message), true
 	}
 	return "", false
+}
+
+// LastSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
+// its line (1-based; 0 when it was never compacted).
+func LastSummary(r io.Reader) (summary string, at int) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
+	for seq := 1; sc.Scan(); seq++ {
+		if s, ok := Summary(sc.Bytes()); ok {
+			summary, at = s, seq
+		}
+	}
+	return summary, at
 }

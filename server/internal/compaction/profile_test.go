@@ -45,3 +45,23 @@ func TestCompactCheckpoint(t *testing.T) {
 		}
 	}
 }
+func TestCompactLastSummary(t *testing.T) {
+	jsonl := strings.Join([]string{
+		`{"type":"user","message":{"role":"user","content":"第一个问题"}}`,
+		`{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"旧的摘要"}}`,
+		`{"type":"system","subtype":"compact_boundary"}`,
+		`{"type":"user","isCompactSummary":true,"message":{"role":"user","content":[{"type":"text","text":"示例摘要"}]}}`,
+		`{"type":"user","message":{"role":"user","content":"之后的问题"}}`,
+	}, "\n")
+	summary, at := LastSummary(strings.NewReader(jsonl))
+	if summary != "示例摘要" || at != 4 {
+		t.Fatalf("claude: %q at %d", summary, at)
+	}
+	if summary, at := LastSummary(strings.NewReader(`{"type":"compacted","payload":{"message":"Codex 的摘要"}}`)); summary != "Codex 的摘要" || at != 1 {
+		t.Fatalf("codex: %q at %d", summary, at)
+	}
+	if summary, at := LastSummary(strings.NewReader(`{"type":"user","message":{"role":"user","content":"x"}}`)); summary != "" || at != 0 {
+		t.Fatalf("never compacted: %q at %d", summary, at)
+	}
+
+}

@@ -109,7 +109,7 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 func TestGoldenCompactRecoveryConfiguredSummaryLanguage(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
-	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "压缩摘要必须使用简体中文"}, {"en", "Write every compaction summary in English"}, {"ja", "圧縮要約は必ず日本語"}} {
+	for _, tc := range []struct{ locale, want string }{{"zh-Hans", "Simplified Chinese"}, {"en", "English"}, {"ja", "Japanese"}} {
 		f.hello.Locale = tc.locale
 		got := s.Context(context.Background(), ContextParams{SessionID: "ordinary", MachineID: "server"})
 		if got.CompactInstructions == nil || !strings.Contains(*got.CompactInstructions, tc.want) || got.Recovery != "" {
@@ -320,8 +320,8 @@ func TestCompactRecoveryNativeHookUsesPreparedScopedRecords(t *testing.T) {
 			prepareRecovery(t, s, "server", "main", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/prepared", Text: "PREPARED_STATE"}}})
 			prepareRecovery(t, s, "other", "main", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/other", Text: "OTHER_MACHINE"}}})
 			f.setItems(proto.Item{ID: "latest", Seq: 9, Role: "user", Kind: proto.KindText, Text: "LATEST_QUOTE"})
-			got := s.Context(t.Context(), ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "native-checkpoint", RecoveryOnly: true})
-			if got.Text != "" || got.RecoveryID != "native-checkpoint" || !strings.Contains(got.Recovery, "PREPARED_STATE") || strings.Contains(got.Recovery, "LATEST_QUOTE") || strings.Contains(got.Recovery, "OTHER_MACHINE") {
+			got := s.Context(t.Context(), ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "native-checkpoint", Checkpoint: `{"Question":["Scope"],"Evidence":["guide.md:42"]}`, RecoveryOnly: true})
+			if !strings.Contains(got.Recovery, "guide.md:42") || got.Text != "" || got.RecoveryID != "native-checkpoint" || !strings.Contains(got.Recovery, "PREPARED_STATE") || strings.Contains(got.Recovery, "LATEST_QUOTE") || strings.Contains(got.Recovery, "OTHER_MACHINE") {
 				t.Fatalf("native hook context: %+v", got)
 			}
 			if !strings.Contains(got.Recovery, "\n"+tc.want+"\n") {

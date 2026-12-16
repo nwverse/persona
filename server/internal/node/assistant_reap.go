@@ -3,11 +3,11 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/compaction"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -383,10 +383,13 @@ func (n *Node) compactIdle(p *assistantProc) {
 		return
 	}
 	command := n.assistantCompactCommand(p.id)
-	if known && !state.IsMain && !state.IsLeader && state.TaskID == "" {
-		if compaction.From(command, false) != compaction.Discussion || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion) {
+	fresh, _ := n.state.get(p.id)
+	if fresh.CompactProfile == compaction.Discussion {
+		if fresh.CompactInstructions == "" || !compaction.Capture(n.dir, p.id, n.claudeTranscript(p.id, true), compaction.Discussion) {
 			return
 		}
+	} else if fresh.CompactProfile != compaction.Delivery && known && !state.IsMain && !state.IsLeader && state.TaskID == "" {
+		return
 	}
 	n.forgetCacheWarm(p.id)
 	line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": command}})

@@ -151,3 +151,14 @@ func TestCompactRenderDefaultClause(t *testing.T) {
 		t.Fatalf("default zh render missing %q:\n%s", want, zh)
 	}
 }
+
+func TestCompactProfiles(t *testing.T) {
+	for _, cap := range []int{0, 4096, 65536} {
+		st := &compactStore{values: map[string]any{CompactSummaryMaxBytesKey: cap}}
+		delivery := *ForProfile(t.Context(), st, "en", "ops_delivery")
+		discussion := *ForProfile(t.Context(), st, "en", "open_discussion")
+		if !strings.Contains(delivery, "4 KB") || !strings.Contains(delivery, "UTF-8") || !strings.Contains(discussion, "10240") || strings.Contains(discussion, "4 KB") {
+			t.Fatal(delivery, discussion)
+		}
+	}
+}

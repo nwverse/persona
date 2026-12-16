@@ -55,7 +55,7 @@ func TestConfiguredCompactInstructionsZeroCapKeepsSections(t *testing.T) {
 }
 
 func TestCompactDiscussionLanguages(t *testing.T) {
-	for lang, anchor := range map[string]string{"ja": "証拠表", "zh-Hans": "证据表", "en": "Evidence table"} {
+	for lang, anchor := range map[string]string{"ja": "Japanese", "zh-Hans": "Simplified Chinese", "en": "English"} {
 		s := RenderDiscussion(lang)
 		if !strings.Contains(s, anchor) || !strings.Contains(s, "10240 UTF-8") || strings.Contains(s, "4 KB") {
 			t.Fatal(s)
