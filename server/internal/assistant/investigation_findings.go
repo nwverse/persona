@@ -257,16 +257,6 @@ func (r *investigationFindings) review(t Todo, v *Supervision, in findingReview,
 	return nil
 }
 
-func activeInvestigationAgents(t Todo) []TodoAgent {
-	var out []TodoAgent
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
 func sameActiveAgents(a, b []TodoAgent) bool {
 	if len(a) != len(b) {
 		return false
@@ -360,7 +350,7 @@ func (s *Service) todoAgentLiveListedAt(ctx context.Context, a TodoAgent, hasOrp
 // callers can re-check under the todo write lock that no replacement Agent was linked.
 // Live or unreachable Agents stay fail-closed.
 func (s *Service) investigationWorkerGone(ctx context.Context, t Todo) ([]TodoAgent, bool) {
-	active := activeInvestigationAgents(t)
+	active := activeTodoAgents(t)
 	if len(active) == 0 {
 		return active, true
 	}
@@ -422,7 +412,7 @@ func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone 
 	return cur.hasStaleInvestigationReport() ||
 		(workersGone && cur.Supervision != nil && cur.Supervision.Investigation != nil &&
 			!cur.Supervision.Investigation.current(cur, cur.Supervision) &&
-			sameActiveAgents(activeInvestigationAgents(cur), checked))
+			sameActiveAgents(activeTodoAgents(cur), checked))
 }
 
 func completedFollowUpActionMet(parent, target Todo, next string) bool {
@@ -631,7 +621,7 @@ func (s *Service) probeConfirmedStaleWorkers(ctx context.Context, t Todo) ([]Tod
 // has no live or replacement worker left (verified against the pre-probed snapshot),
 // and every finding is already durably resolved. It performs ZERO network RPCs.
 func (s *Service) confirmedStaleFindingsCoveredLocked(ctx context.Context, t Todo, v *Supervision, r *investigationFindings, checked []TodoAgent, workersGone bool) bool {
-	if !workersGone || !confirmedStaleFindingsEligible(t, v, r) || !sameActiveAgents(activeInvestigationAgents(t), checked) {
+	if !workersGone || !confirmedStaleFindingsEligible(t, v, r) || !sameActiveAgents(activeTodoAgents(t), checked) {
 		return false
 	}
 	for _, f := range r.Items {
@@ -837,7 +827,7 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 			return false
 		}
 		canReviewStale := current.hasStaleInvestigationReport() ||
-			(allowStale && sameActiveAgents(activeInvestigationAgents(current), checkedAgents))
+			(allowStale && sameActiveAgents(activeTodoAgents(current), checkedAgents))
 		if problem = v.Investigation.review(current, v, *in, canReviewStale); problem != nil {
 			return false
 		}
