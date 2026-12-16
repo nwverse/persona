@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -172,13 +173,12 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 		return (kindFilter == "" || strings.HasPrefix(rel, kindFilter+"/")) &&
 			kbSearchAllowed(rel) && (skipPath == nil || !skipPath(rel)) && !folded(rel)
 	}
-	scanFile := func(p, rel string) {
-		t, st, ok := e.searchText(p, gen, recording)
-		if !ok || !fileKeeps(t.lower) || isUntitledDocStubContent(rel, t.raw) {
+	scanText := func(rel string, t *findText, ok bool) {
+		if !ok || !fileKeeps(t.lower) || strings.HasPrefix(rel, KindDoc+"/") && isUntitledDocStubContent(rel, t.raw) {
 			return
 		}
 		kind, entity := searchEntity(rel)
-		at := hitRecency(rel, st, t.raw, recording)
+		at := hitRecency(rel, t.stat, t.raw, recording)
 		h := tieredHit{Hit: Hit{Path: rel}, kind: kind, entity: entity, Layer: searchLayerOf(rel), Recency: at}
 		key := bucketKey{kind, h.Layer}
 		b := buckets[key]
@@ -239,41 +239,102 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 		}
 	}
 
-	scanEnts := func(l []*dirEnt) {
-		if filter == nil {
-			for _, d := range l {
-				if eligible(d.rel) {
-					scanFile(d.path, d.rel)
-				}
-			}
-			return
+	scanFile := func(p, rel string) {
+		t, _, ok := e.searchText(p, gen, recording)
+		scanText(rel, t, ok)
+	}
+
+	// A day has a single score known before reading it. Once counting
+	// saturates, only days that can improve the chat bucket need opening.
+	strict := !anyWord && !proximityMode
+	dayCanRank := func(d *dirEnt) bool {
+		if !strict || coverage != nil && !coverage.full() {
+			return true
 		}
-		workers := max(1, min(8, runtime.NumCPU()))
-		var skipMask []bool
-		for n := 64; len(l) > 0; n = min(2*n, 8192) {
-			part := l[:min(n, len(l))]
+		b := buckets[bucketKey{KindChat, layerOriginal}]
+		if b == nil || len(b.hits) < limit {
+			return true
+		}
+		last := b.hits[limit-1]
+		at, err := time.Parse(time.DateOnly, strings.TrimSuffix(d.name, ".md"))
+		return err != nil || !at.Before(last.Recency) && searchDecay(now, at) >= last.Score
+	}
+
+	type candidate struct {
+		d     *dirEnt
+		st    fileTime
+		score float64
+	}
+	workers := max(1, min(8, runtime.NumCPU()))
+	scanEnts := func(l []*dirEnt, days bool) {
+		for len(l) > 0 {
+			part := l[:min(1024, len(l))]
 			l = l[len(part):]
-			skipMask = append(skipMask[:0], make([]bool, len(part))...)
+			candidates := make([]candidate, len(part))
 			each(len(part), workers, func(i int) {
 				d := part[i]
-				if !eligible(d.rel) {
-					skipMask[i] = true
+				if days && !dayCanRank(d) {
 					return
 				}
-				if !recordingViewFile(d.rel) {
-					st := statFile(d.path)
-					skipMask[i] = st.ok && filter.skip(d.rel, st)
+				if d.kind == "" {
+					if !eligible(d.rel) {
+						return
+					}
+				} else if kindFilter != "" && d.kind != kindFilter || skipPath != nil && skipPath(d.rel) || d.kind == KindMeeting && folded(d.rel) {
+					return
 				}
+				var st fileTime
+				uniform := strict && !days && d.kind != KindRecording && strings.HasSuffix(d.name, ".md")
+				if (filter != nil || uniform) && !recordingViewFile(d.rel) {
+					st = statFile(d.path)
+					if filter != nil && st.ok && filter.skip(d.rel, st) {
+						return
+					}
+				}
+				c := candidate{d: d, st: st}
+				if uniform && st.ok {
+					c.score = fieldWeight(d.rel, "", ws) * searchDecay(now, time.Unix(0, st.mod))
+				}
+				candidates[i] = c
 			})
-			for i, d := range part {
-				if !skipMask[i] {
+			candidates = slices.DeleteFunc(candidates, func(c candidate) bool { return c.d == nil })
+			if strict && !days {
+				slices.SortFunc(candidates, func(a, b candidate) int {
+					if a.score != b.score {
+						return cmp.Compare(b.score, a.score)
+					}
+					if a.st.mod != b.st.mod {
+						return cmp.Compare(b.st.mod, a.st.mod)
+					}
+					return cmp.Compare(a.d.rel, b.d.rel)
+				})
+			}
+			for _, c := range candidates {
+				d := c.d
+				if days && !dayCanRank(d) {
+					continue
+				}
+				if c.score > 0 && (coverage == nil || coverage.full()) {
+					kind, _ := searchEntity(d.rel)
+					layer := searchLayerOf(d.rel)
+					if b := buckets[bucketKey{kind, layer}]; b != nil && len(b.hits) == limit {
+						best := tieredHit{Hit: Hit{Path: d.rel}, Score: c.score, Layer: layer, Recency: time.Unix(0, c.st.mod)}
+						if compareHits(best, b.hits[limit-1]) >= 0 {
+							continue
+						}
+					}
+				}
+				if c.st.ok {
+					t, ok := e.find.textAt(d.path, gen, fileStat{path: d.path, mod: c.st.mod, size: c.st.size})
+					scanText(d.rel, t, ok)
+				} else {
 					scanFile(d.path, d.rel)
 				}
 			}
 		}
 	}
 
-	scanEnts(o.files)
+	scanEnts(o.files, false)
 	if kindFilter == "" {
 		for _, dir := range extraDirs {
 			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
@@ -296,10 +357,10 @@ func (e *Engine) collectTiered(ws []string, fileKeeps func(string) bool, filter 
 				return nil
 			})
 		}
-		scanEnts(o.moments)
+		scanEnts(o.moments, false)
 	}
 	if messages && (kindFilter == "" || kindFilter == KindChat) {
-		scanEnts(o.days)
+		scanEnts(o.days, true)
 	}
 	var out []tieredHit
 	for _, b := range buckets {
