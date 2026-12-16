@@ -991,6 +991,38 @@ class CoreUIGovernanceTests(CommandCase):
                     self.assertIn(path + ":", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_moved_row_mark_must_still_import_the_sidebar_placement(self):
+        old = "web/src/views/assistant/AllChatsPopover.tsx"
+        new = "web/src/views/assistant/history/AllChatsPopover.tsx"
+        source = '''import { NAV_CONVERSATION_ROW_DIRECTION_BADGE as mark } from "../sidebar-placements";
+            function AllChatsPopover() {
+              return <a role="option">{visible && <span data-ui-placement={mark}><Icon /></span>}</a>
+            }'''
+
+        def seed():
+            self.write(old, source)
+            for path in (web.SIDEBAR, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+            self.write("web/src/views/assistant/sidebar-placements.ts",
+                       'export const NAV_CONVERSATION_ROW_DIRECTION_BADGE = "unrelated";')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8").replace(old, new))
+        data["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(data))
+        (self.repo / old).unlink()
+        self.write(new, source.replace("../sidebar-placements", "../../sidebar-placements"))
+        self.commit("Move the conversation renderer and update its relative import")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.write(new, source)
+        self.commit("Point the mark at an unrelated binding after the move")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("row mark", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_live_conversation_rows_accept_style_edits_but_reject_visibility_bypasses(self):
         swift = native.VIEWS + "Assistant/"
         web_gate = ("rowDisplay.directionBadge && ", "")
