@@ -72,8 +72,9 @@ type Node struct {
 	usageDirs usageDirsOn
 
 	// Only the manager's initial node.info can negotiate source delivery on this connection.
-	managerInfoOnce           sync.Once
+	sourceInfoOnce            sync.Once
 	sourceSend                atomic.Bool
+	managerInfoOnce           sync.Once
 	managerToolVisibility     atomic.Bool
 	managerNetTunnel          atomic.Bool
 	managerRouteLeases        atomic.Bool
@@ -1934,9 +1935,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "node.info":
 		var q nodeproto.NodeInfoQuery
 		if json.Unmarshal(params, &q) == nil {
+			// An empty first query still closes source negotiation. Other
+			// capabilities use the first non-empty feature announcement.
+			n.sourceInfoOnce.Do(func() {
+				n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
+			})
 			if len(q.ManagerFeatures) > 0 {
 				n.managerInfoOnce.Do(func() {
-					n.sourceSend.Store(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions))
 					n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
 					n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
 					n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
