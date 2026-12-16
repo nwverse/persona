@@ -632,7 +632,7 @@ func (n *Node) grantGateCalls(snapshot execpolicy.Snapshot, cfg proto.AssistantL
 			continue // rule-allowed calls need no grant; larkCheck refused every confirmation-required unknown query
 		}
 		if !c.CLI && c.Gate >= 0 && c.Gate < len(cfg.Gates) && cfg.Gates[c.Gate].Auth != nil {
-			n.gates().issue(snapshot, cfg.Gates[c.Gate].Command, session, c, through, time.Now())
+			n.gates().issue(snapshot, cfg.Gates[c.Gate], session, c, through, time.Now())
 		}
 	}
 }

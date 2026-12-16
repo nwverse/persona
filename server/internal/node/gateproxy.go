@@ -535,7 +535,7 @@ func gateAgentRequestAccount(g proto.CommandGate, r *http.Request) string {
 
 // The adapter knows which shell bodies are literal. Pin every inspectable
 // JSON value and never downgrade ambiguous JSON to a wildcard.
-func (p *gateProxy) issue(snapshot execpolicy.Snapshot, command, session string, c larkCall, through proto.LarkLetThrough, now time.Time) {
+func (p *gateProxy) issue(snapshot execpolicy.Snapshot, gate proto.CommandGate, session string, c larkCall, through proto.LarkLetThrough, now time.Time) {
 	var match func([]byte) bool
 	if c.bodyLiteral || !strings.Contains(c.Body, "$") {
 		if c.fileBodyAmbiguous {
@@ -547,11 +547,14 @@ func (p *gateProxy) issue(snapshot execpolicy.Snapshot, command, session string,
 			return
 		}
 	}
-	p.grants.Issue(snapshot, gateTarget(command, session, c), match, nil, through, now)
+	p.grants.Issue(snapshot, approvedTarget(gate, session, c), match, nil, through, now)
 }
 
-func gateTarget(command, session string, c larkCall) execpolicy.Target {
-	return execpolicy.NewTarget(command, session, c.Method, c.Path, c.Query, c.Account)
+// Rules use the path relative to a gate. The one-use grant covers the
+// complete route that the script is expected to send to the proxy.
+func approvedTarget(gate proto.CommandGate, session string, c larkCall) execpolicy.Target {
+	path := strings.TrimSuffix(gate.PathPrefix, "/") + c.Path
+	return execpolicy.NewTarget(gate.Command, session, c.Method, path, c.Query, c.Account)
 }
 
 func matchGateBody(confirmed any) func([]byte) bool {
@@ -565,7 +568,7 @@ func (p *gateProxy) take(store *execpolicy.PolicyStore, snapshot execpolicy.Snap
 	if !isJSON {
 		body = nil
 	}
-	return p.grants.Consume(store, snapshot, gateTarget(k.command, k.session, c), k.space || k.remote, body, time.Now())
+	return p.grants.Consume(store, snapshot, execpolicy.NewTarget(k.command, k.session, c.Method, c.Path, c.Query, c.Account), k.space || k.remote, body, time.Now())
 }
 
 // gateJSONExponentMax bounds the exponent a JSON number in a compared body may be written with. Past it a number
@@ -1019,6 +1022,8 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// How the call was let through, for the ledger once the API has taken it.
+	actual := c
+	actual.Path = restPath
 	session, through := gk.session, proto.LarkLetThrough{}
 	var rewriteBody []byte
 	switch larkDecision(cfg, c) {
@@ -1026,7 +1031,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A call larkCheck confirmed and a rule allows too (a space or remote runtime conversation confirms what a rule allows)
 		// was let through by the card: it uses up its grant, as a confirmed call does. In a space or remote runtime conversation
 		// a write goes only so: a rule's allow is not the phone's yes.
-		if owner, proof, rewrite, ok := p.take(&n.policy, snapshot, gk, c, body, isJSON); ok {
+		if owner, proof, rewrite, ok := p.take(&n.policy, snapshot, gk, actual, body, isJSON); ok {
 			session, through, rewriteBody = firstNonEmpty(owner, session), proof, rewrite
 		} else if (gk.space || gk.remote || n.isRemoteRuntimeSession(session)) && !larkGateRead(g, c) {
 			gateNeedsPhone(w, command, c)
@@ -1038,7 +1043,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		gateRefuse(w, http.StatusForbidden, "这个操作按配置不允许（"+c.Method+" "+c.Path+"）。")
 		return
 	default:
-		owner, proof, rewrite, ok := p.take(&n.policy, snapshot, gk, c, body, isJSON)
+		owner, proof, rewrite, ok := p.take(&n.policy, snapshot, gk, actual, body, isJSON)
 		if !ok {
 			gateNeedsPhone(w, command, c)
 			return

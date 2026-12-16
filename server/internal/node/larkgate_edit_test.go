@@ -135,10 +135,10 @@ func TestLarkEditGrantKeepsTheApprovedAgentAccount(t *testing.T) {
 	p := n.gates()
 	t.Cleanup(p.close)
 	key := gateKey{command: gate.Command, session: testThread}
-	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: call.Path, Account: ""}, []byte(call.Body), true); ok {
+	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: gate.PathPrefix + call.Path, Account: ""}, []byte(call.Body), true); ok {
 		t.Fatal("an edited added-account grant was taken by the primary account")
 	}
-	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: call.Path, Account: "2"}, []byte(call.Body), true); !ok {
+	if _, _, _, ok := p.take(&n.policy, n.policy.Snapshot(), key, larkCall{Method: http.MethodPost, Path: gate.PathPrefix + call.Path, Account: "2"}, []byte(call.Body), true); !ok {
 		t.Fatal("the edited added-account request lost its grant")
 	}
 }
@@ -579,6 +579,23 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		}
 		if code, _ := send(t, http.MethodPost, base+"/api/v1/conversations/F1/messages", `{"text":"arbitrary"}`); code != http.StatusForbidden {
 			t.Fatalf("wildcard body = %d, want 403", code)
+		}
+	})
+
+	t.Run("a new endpoint cannot inherit the edit", func(t *testing.T) {
+		var r *spaceRig
+		r = newLarkEditRig(t, func(ix proto.Interaction) proto.Resolution {
+			r.n.editPolicy(func(c *proto.AssistantLark) {
+				g := c.Gates[0]
+				g.Env[g.BaseEnv] = "https://other.example.com"
+			})
+			return editedAllow(ix, "edited")
+		})
+		cwd := t.TempDir()
+		r.processIn(cwd, testThread)
+		spec := runLarkEditHook(t, r, cwd, `ex POST /conversations/F1/messages '{"text":"before"}'`, nil)
+		if spec["permissionDecision"] != "deny" || len(r.n.gates().grants.Pending()) != 0 {
+			t.Fatal("edited grant followed a changed endpoint")
 		}
 	})
 

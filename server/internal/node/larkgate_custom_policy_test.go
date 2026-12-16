@@ -408,7 +408,13 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		if res.decision != "allow" || len(fh.interactions()) != 1 {
 			t.Fatalf("proxied confirm: decision=%q cards=%d, want allow after 1 card", res.decision, len(fh.interactions()))
 		}
-		if _, _, _, ok := n.gates().take(&n.policy, n.policy.Snapshot(), gateKey{command: "ol", session: testThread}, larkCall{Method: "POST", Path: "/conversations/c1/messages"}, []byte(`{"text":"hi"}`), true); !ok {
+		var prefix string
+		for _, gate := range n.policyConfig().Gates {
+			if gate.Command == "ol" {
+				prefix = gate.PathPrefix
+			}
+		}
+		if _, _, _, ok := n.gates().take(&n.policy, n.policy.Snapshot(), gateKey{command: "ol", session: testThread}, larkCall{Method: "POST", Path: prefix + "/conversations/c1/messages"}, []byte(`{"text":"hi"}`), true); !ok {
 			t.Fatal("expected one-use proxy grant to be minted after custom confirm approval")
 		}
 	})

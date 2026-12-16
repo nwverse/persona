@@ -166,6 +166,20 @@ func editableTextFields(body string) (map[string]json.RawMessage, string, bool) 
 	return fields, text, true
 }
 
+// Rules may refresh and gates may move while the owner edits a message.
+// Recheck those rules only against the original endpoint and credentials.
+func editedGateIndex(old proto.CommandGate, gates []proto.CommandGate) int {
+	i := slices.IndexFunc(gates, func(g proto.CommandGate) bool { return g.Command == old.Command && g.Auth != nil })
+	if i < 0 {
+		return -1
+	}
+	g := gates[i]
+	if old.Plugin != g.Plugin || old.Script != g.Script || old.PathPrefix != g.PathPrefix || old.Relay != g.Relay || old.BaseEnv != g.BaseEnv || *old.Auth != *g.Auth || !maps.Equal(old.Env, g.Env) {
+		return -1
+	}
+	return i
+}
+
 func (n *Node) applyLarkEdit(ctx context.Context, oldCfg proto.AssistantLark, session string, card proto.LarkLetThrough, command, cwd string, old larkCall, span larkBodySpan, edited string) (string, error) {
 	if old.Gate < 0 || old.Gate >= len(oldCfg.Gates) || oldCfg.Gates[old.Gate].Auth == nil {
 		return "", fmt.Errorf("the original command has no authenticated gate")
@@ -181,10 +195,9 @@ func (n *Node) applyLarkEdit(ctx context.Context, oldCfg proto.AssistantLark, se
 		return "", fmt.Errorf("the edited command could not be rebuilt")
 	}
 	command = updated
-	gateCmd := oldCfg.Gates[old.Gate].Command
 	fresh := n.policySnapshot(ctx)
 	freshCfg := fresh.Config()
-	freshGate := slices.IndexFunc(freshCfg.Gates, func(g proto.CommandGate) bool { return g.Command == gateCmd && g.Auth != nil })
+	freshGate := editedGateIndex(oldCfg.Gates[old.Gate], freshCfg.Gates)
 	if freshGate < 0 {
 		return "", fmt.Errorf("the edited command has no authenticated gate")
 	}
@@ -226,10 +239,9 @@ func (n *Node) applyLarkProxyEdit(ctx context.Context, oldCfg proto.AssistantLar
 	if err := verifyEditedLarkBody(oldFields, string(rewrittenBody), edited); err != nil {
 		return err
 	}
-	gateCmd := oldCfg.Gates[old.Gate].Command
 	fresh := n.policySnapshot(ctx)
 	freshCfg := fresh.Config()
-	freshGate := slices.IndexFunc(freshCfg.Gates, func(g proto.CommandGate) bool { return g.Command == gateCmd && g.Auth != nil })
+	freshGate := editedGateIndex(oldCfg.Gates[old.Gate], freshCfg.Gates)
 	if freshGate < 0 {
 		return fmt.Errorf("the edited command has no authenticated gate")
 	}
@@ -330,7 +342,7 @@ func (n *Node) grantEdited(snapshot execpolicy.Snapshot, cfg proto.AssistantLark
 	if !ok {
 		return fmt.Errorf("edited body is not unambiguous JSON")
 	}
-	target := gateTarget(cfg.Gates[c.Gate].Command, session, c)
+	target := approvedTarget(cfg.Gates[c.Gate], session, c)
 	if !n.gates().grants.Issue(snapshot, target, matchGateBody(body), rewriteBody, through, time.Now()) {
 		return fmt.Errorf("unverified policy for edited command")
 	}

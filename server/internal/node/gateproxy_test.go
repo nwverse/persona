@@ -263,7 +263,7 @@ func TestGateProxyHoldsRequestsToTheRules(t *testing.T) {
 	if code, _ := send(t, "POST", base+"/api/v1/conversations/F2/messages", `{"text":"what the shell filled in"}`); code != http.StatusOK {
 		t.Fatalf("a confirmed body the shell fills in: %d", code)
 	}
-	p.issue(n.policy.Snapshot(), "ex", "", larkCall{Method: "POST", Path: "/conversations/F3/messages"}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now().Add(-execpolicy.GrantLifetime))
+	p.issue(n.policy.Snapshot(), n.policyConfig().Gates[0], "", larkCall{Method: "POST", Path: "/conversations/F3/messages"}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now().Add(-execpolicy.GrantLifetime))
 	if code, _ := send(t, "POST", base+"/api/v1/conversations/F3/messages", `{}`); code != http.StatusForbidden {
 		t.Fatalf("a grant past its time: %d", code)
 	}
@@ -2535,7 +2535,14 @@ func TestGateURLQueryStdinCannotBeConfirmed(t *testing.T) {
 }
 
 func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
-	p.issue(p.cur.Load().policy.Snapshot(), command, session, c, through, time.Now())
+	snapshot := p.cur.Load().policy.Snapshot()
+	for _, gate := range snapshot.Config().Gates {
+		if gate.Command == command {
+			p.issue(snapshot, gate, session, c, through, time.Now())
+			return
+		}
+	}
+	panic("unknown gate in test")
 }
 
 func TestGateProxyCannotSpendApprovalAfterRevalidation(t *testing.T) {
@@ -2550,6 +2557,9 @@ func TestGateProxyCannotSpendApprovalAfterRevalidation(t *testing.T) {
 	cfg := n.policyConfig()
 	c := larkCall{Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}
 	p.grant("ex", "s", c, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	if code, _ := send(t, c.Method, base+c.Path, c.Body); code != http.StatusForbidden || len(api.requests()) != 0 || len(p.grants.Pending()) != 1 {
+		t.Fatalf("different API prefix spent the grant: status %d", code)
+	}
 	n.policy.Invalidate()
 	n.setPolicy(cfg, time.Now())
 	if code, _ := send(t, c.Method, base+"/api/v1"+c.Path, c.Body); code != http.StatusForbidden || len(api.requests()) != 0 {
