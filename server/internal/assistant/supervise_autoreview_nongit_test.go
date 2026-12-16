@@ -60,29 +60,18 @@ func reviewDiffIn(root string, paths ...string) proto.GitReview {
 	files := make([]proto.GitReviewFile, 0, len(paths))
 	for _, p := range paths {
 		files = append(files, proto.GitReviewFile{
-			Path:   p,
-			Status: "modified",
-			Added:  2,
-			Hunks:  []proto.GitHunk{{OldStart: 1, NewStart: 1, Lines: []string{" package svc", "+var fixed = true"}}},
+			Path: p, Status: "modified", Added: 2,
+			Hunks: []proto.GitHunk{{OldStart: 1, NewStart: 1, Lines: []string{" package svc", "+var fixed = true"}}},
 		})
 	}
 	return proto.GitReview{
-		Root:  root,
-		Scope: proto.ReviewBranch,
-		Base:  proto.GitReviewBase{Short: "1a2b3c4", Subject: "base"},
-		Files: files,
+		Root: root, Scope: proto.ReviewBranch, Base: proto.GitReviewBase{Short: "1a2b3c4", Subject: "base"}, Files: files,
 	}
 }
 
 func nonGitReviewWorker(dir, status string) proto.Session {
 	return proto.Session{
-		SessionID:    "s1",
-		MachineID:    "box",
-		Cwd:          dir,
-		WorkspaceCwd: dir,
-		Agent:        "claude",
-		Status:       status,
-		UpdatedAt:    time.Now(),
+		SessionID: "s1", MachineID: "box", Cwd: dir, WorkspaceCwd: dir, Agent: "claude", Status: status, UpdatedAt: time.Now(),
 	}
 }
 
@@ -95,9 +84,7 @@ func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []B
 		task.Readonly = false
 		ws := &TaskWorkspace{Mode: mode}
 		res := &TaskWorkspaceResolved{
-			Machine:      "box",
-			Path:         dir,
-			Repositories: repos,
+			Machine: "box", Path: dir, Repositories: repos,
 		}
 		switch mode {
 		case workspaceContainer:
@@ -310,11 +297,9 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		})
 		st.wmu.Lock()
 		st.workspaces["op_ws1"] = &taskworkspace.Record{
-			OperationID: "op_ws1",
-			State:       "ready",
+			OperationID: "op_ws1", State: "ready",
 			Plan: workspacenaming.Plan{
-				RootPath: nonGitWorkspace,
-				Source:   workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "box"},
+				RootPath: nonGitWorkspace, Source: workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "box"},
 				Repositories: []workspacenaming.RepositoryPlan{
 					{RepoID: "repo_removed", RelativePath: "service-removed", AbsolutePath: removedCheckout},
 					{RepoID: "repo_a", RelativePath: "service-a", AbsolutePath: boundCheckout},
@@ -365,11 +350,9 @@ func TestAutoReviewNonGitParentBoundRepoCrossMachineIgnored(t *testing.T) {
 	s, f, todo, _ := nonGitAutoReviewTask(t, st, nonGitNotesDir, workspaceScratch, nil)
 	st.wmu.Lock()
 	st.workspaces["op_other"] = &taskworkspace.Record{
-		OperationID: "op_other",
-		State:       "ready",
+		OperationID: "op_other", State: "ready",
 		Plan: workspacenaming.Plan{
-			RootPath: "/other",
-			Source:   workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "other-box"},
+			RootPath: "/other", Source: workspacenaming.Source{Manager: s.managerIdentity(), TodoID: todo.ID, MachineID: "other-box"},
 			Repositories: []workspacenaming.RepositoryPlan{
 				{RepoID: "repo_remote", AbsolutePath: otherPath},
 			},
@@ -836,8 +819,7 @@ func TestAutoReviewNonGitParentMultiRepoDeterministic(t *testing.T) {
 		s, f, todo, n := nonGitAutoReviewTask(t, st, nonGitWorkspace, workspaceExisting, nil)
 		st.memRepoStore.mu.Lock()
 		st.memRepoStore.sets[todo.ID] = repository.TaskSet{
-			TodoID:   todo.ID,
-			Revision: 1,
+			TodoID: todo.ID, Revision: 1,
 			Repositories: []repository.TaskRepository{
 				{RepoID: "repo_z", DirectoryAlias: "z-target"},
 			},
@@ -1092,52 +1074,43 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 		wantList int
 	}{
 		{
-			name: "direct node offline",
-			mode: workspaceScratch,
+			name: "direct node offline", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, _ json.RawMessage) (any, error) {
 					return nil, fmt.Errorf("box: %w", apierr.ErrOffline)
 				}
 			},
-			wantErr:  "offline",
-			wantList: 0,
+			wantErr: "offline", wantList: 0,
 		},
 		{
-			name: "direct permission denied",
-			mode: workspaceScratch,
+			name: "direct permission denied", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, _ json.RawMessage) (any, error) {
 					return nil, errors.New("permission denied")
 				}
 			},
-			wantErr:  "permission denied",
-			wantList: 0,
+			wantErr: "permission denied", wantList: 0,
 		},
 		{
-			name: "direct timeout",
-			mode: workspaceScratch,
+			name: "direct timeout", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, _ json.RawMessage) (any, error) {
 					return nil, context.DeadlineExceeded
 				}
 			},
-			wantErr:  "deadline exceeded",
-			wantList: 0,
+			wantErr: "deadline exceeded", wantList: 0,
 		},
 		{
-			name: "direct missing folder",
-			mode: workspaceScratch,
+			name: "direct missing folder", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, _ json.RawMessage) (any, error) {
 					return nil, &rpc.Error{Code: proto.CodeNoFolder, Message: "the folder is not there"}
 				}
 			},
-			wantErr:  "the folder is not there",
-			wantList: 0,
+			wantErr: "the folder is not there", wantList: 0,
 		},
 		{
-			name: "bound repo CodeNoFolder fails instead of autoSkipped",
-			mode: workspaceContainer,
+			name: "bound repo CodeNoFolder fails instead of autoSkipped", mode: workspaceContainer,
 			repos: []BackendLaunchRepository{
 				{RepositoryPlan: workspacenaming.RepositoryPlan{RepoID: "repo_a", AbsolutePath: serviceA}, ResolvedCommit: "aaa111"},
 			},
@@ -1151,12 +1124,10 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 					return nil, nonGitErr()
 				}
 			},
-			wantErr:  "the folder is not there",
-			wantList: 0,
+			wantErr: "the folder is not there", wantList: 0,
 		},
 		{
-			name: "Priority 1 partial error fails even when sibling repo has changes",
-			mode: workspaceContainer,
+			name: "Priority 1 partial error fails even when sibling repo has changes", mode: workspaceContainer,
 			repos: []BackendLaunchRepository{
 				{RepositoryPlan: workspacenaming.RepositoryPlan{RepoID: "repo_a", AbsolutePath: serviceA}, ResolvedCommit: "aaa111"},
 				{RepositoryPlan: workspacenaming.RepositoryPlan{RepoID: "repo_b", AbsolutePath: serviceB}, ResolvedCommit: "bbb222"},
@@ -1175,12 +1146,10 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 					}
 				}
 			},
-			wantErr:  "permission denied",
-			wantList: 0,
+			wantErr: "permission denied", wantList: 0,
 		},
 		{
-			name: "listing permission denied after CodeNotGit",
-			mode: workspaceScratch,
+			name: "listing permission denied after CodeNotGit", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, _ json.RawMessage) (any, error) {
 					return nil, nonGitErr()
@@ -1189,12 +1158,10 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 					return nil, errors.New("permission denied")
 				}
 			},
-			wantErr:  "permission denied",
-			wantList: 1,
+			wantErr: "permission denied", wantList: 1,
 		},
 		{
-			name: "child git.review timeout after CodeNotGit",
-			mode: workspaceScratch,
+			name: "child git.review timeout after CodeNotGit", mode: workspaceScratch,
 			setup: func(f *fakeHub) {
 				f.nodes["git.review"] = func(_ string, raw json.RawMessage) (any, error) {
 					var req proto.GitReviewRequest
@@ -1206,8 +1173,7 @@ func TestAutoReviewRealErrorsStillFail(t *testing.T) {
 				}
 				f.nodes[methodReviewFsTaskList] = reviewDirListHandler(nonGitWorkspace, reviewDirEntry{Name: "service-a", Dir: true})
 			},
-			wantErr:  "deadline exceeded",
-			wantList: 1,
+			wantErr: "deadline exceeded", wantList: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
