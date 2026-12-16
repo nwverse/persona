@@ -132,6 +132,7 @@ core server/internal/hub/extensions_link.go
 guard server/internal/archguard
 guard web/src/core/module-boundary.lint.test.ts
 guard web/eslint.modules.config.mjs
+guard web/shell-imports.baseline.json
 guard android/module-guard-baseline.txt
 guard scripts/test/test_module_*.py
 guard scripts/test/module_classification.py

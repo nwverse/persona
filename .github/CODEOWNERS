@@ -96,6 +96,7 @@
 /server/scripts/transcribelive/
 /spec/ui-governance/ @chyroc @szupzj18
 /web/eslint.modules.config.mjs @chyroc @szupzj18
+/web/shell-imports.baseline.json @chyroc @szupzj18
 /web/src/core/module-boundary.lint.test.ts @chyroc @szupzj18
 /web/src/core/module-flags.ts @chyroc @szupzj18
 /web/src/core/module-host.test.ts @chyroc @szupzj18
