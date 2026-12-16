@@ -32,7 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
 	machineprobe "github.com/nwverse/persona/server/internal/machineops/probe"
@@ -983,26 +982,7 @@ func (n *Node) loadState(ctx context.Context) bool {
 	n.state.mu.Lock()
 	n.state.persist = n.persistState
 	n.state.mu.Unlock()
-	legacyPath := filepath.Join(n.dir, "sessions.json")
-	if legacy := legacyState(legacyPath, n.logf); len(legacy) > 0 {
-		allOk := true
-		for id, v := range legacy {
-			if n.peer == nil {
-				allOk = false
-				break
-			}
-			if err := n.peer.Notify("state.put", map[string]any{"session_id": id, "state": v}); err != nil {
-				allOk = false
-				n.logf("legacy migration: state.put for %s failed: %v", id, err)
-			}
-		}
-		n.state.merge(legacy)
-		if allOk {
-			_ = os.Rename(legacyPath, legacyPath+".migrated")
-		} else {
-			n.logf("legacy migration: kept %s for retry because not all entries could be notified", legacyPath)
-		}
-	}
+	n.importLegacyState()
 	return n.fetchState(ctx)
 }
 
@@ -1022,6 +1002,13 @@ func (n *Node) reloadState(ctx context.Context) bool {
 	}
 }
 
+func (n *Node) notifyState(id string, v sessionState) error {
+	return n.peer.Notify("state.put", struct {
+		SessionID string       `json:"session_id"`
+		State     sessionState `json:"state"`
+	}{id, v})
+}
+
 // persistState writes session id's record v through the hub (state.put). One a launcher switch writes after this
 // connection ended (it runs on to its end) goes to the next connection's Node, which writes it (switch_share.go).
 func (n *Node) persistState(id string, v sessionState) {
@@ -1029,7 +1016,7 @@ func (n *Node) persistState(id string, v sessionState) {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "peer_unavailable")
 		return
 	}
-	if err := n.peer.Notify("state.put", map[string]any{"session_id": id, "state": v}); err != nil {
+	if err := n.notifyState(id, v); err != nil {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "send_error")
 		n.switches().keep(n, id, v)
 	} else if v.CreationID != "" || v.Incarnation != "" {
@@ -1130,18 +1117,6 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 	execution.OriginDecisionRequired = true
 	return launcher, execution, nil
 }
-
-// writeClaudeConfig writes the files the sessions Persona starts load (hooks, MCP, skills; generatedFiles).
-// The shared mcp.json follows the connection's current hub-capability snapshot: until the authenticated hub's
-// features arrive (and for an old hub that does not announce persona_contracts_v1) it keeps the dual legacy
-// registration, exactly as agentAllowedToolsWith reads the same snapshot for the Agent --allowedTools list.
-func (n *Node) writeClaudeConfig() error {
-	return writeGeneratedConfig(n.dir, n.bin, !n.hubSupportsPersonaContracts())
-}
-
-// hubSupportsPersonaContracts snapshots the hub capability for one process start.
-// Until the authenticated hub's configuration arrives, keep the legacy MCP alias.
-func (n *Node) hubSupportsPersonaContracts() bool { return n.hubPersonaContracts.Load() }
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if n.reload != nil {
@@ -1935,22 +1910,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		running, known := n.herdrRunning(ctx)
 		installing, installErr := n.herdrInstalling() // herdrinstall.go
 		return map[string]any{"running": running, "known": known, "installing": installing, "install_error": installErr}, nil
-	case "connector.list", "connector.chats", "connector.older", "connector.changes", "connector.search": // this Mac's own data (connectors.go)
-		// The legacy direct connector.* names predate builtin_programs. For imessage an installed package that took
-		// over the built-in id answers first while it runs with a live lease (#16271); with no host or no running
-		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
-		// hand-off stays inside this existing branch.
-		if ph := n.pluginHostIfAny(); ph != nil {
-			call := proto.PluginNodeCall{
-				ID:     proto.PluginNodeExtensionID(imessagewire.ID),
-				Method: method,
-				Params: proto.PluginNodeCallParams(params),
-			}
-			if out, ok, err := ph.callHandoff(ctx, call); ok {
-				return out, err
-			}
-		}
-		return localConnector(ctx, method, params)
 	case "credential.gh_token": // the GitHub connector's token from this machine's gh login (credential.go)
 		var c struct {
 			Host string `json:"host"`
@@ -2106,20 +2065,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.applyHubModules(*c.HubFeatures) // Tern/Rex hosts follow the engines-extra switch at once (engine.go)
 		}
 		if c.HubFeatures != nil || c.MachineID != "" {
-			contracts := c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts)
-			n.hubPersonaContracts.Store(contracts)
-			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
-			// Remember the confirmed snapshot for the next process replacement's startup
-			// mcp.json write at the HUP boundary; the cache only seeds New and this
-			// configure is the authoritative refresh, including an empty feature list.
-			n.persistHubPersonaContracts(contracts)
-			// Node startup wrote the dual legacy mcp.json before the handshake. Once the capability snapshot is
-			// known, narrow (or restore) just that shared file so a herdr resume or the Paseo bridge that reads it
-			// before the next startOnce sees the same namespace policy as the --allowedTools lists. A write
-			// failure is logged and never blocks applying the configuration.
-			if err := n.writeAgentMCPConfig(); err != nil {
-				n.logf("write agent mcp config after hub features: %v", err)
-			}
+			n.applyHubCapabilities(c.HubFeatures)
 		}
 		if c.ManagerFeatures != nil || c.MachineID != "" {
 			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
@@ -3852,13 +3798,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return previewlocal.Start(ctx, params, panePrefix, n.previewTerminal, n.refreshPreview)
 	case methodPreviewOpen: // a headless browser tab on a port of this computer, on a stream (preview.go)
 		return n.preview.Open(ctx, params, n.streams, n.logf)
-	// The built-in programs cua and ego by their old names, for a hub from before builtin_programs (builtin.go).
-	case "computer.status", "computer.call", "computer.install", "computer.grant", "computer.cancel", "computer.clipboard",
-		"computer.cursor", "computer.nolock", "computer.lock",
-		"browser.status", "browser.install", "browser.open", "browser.cancel", "browser.call",
-		"browser.download_info", "browser.download_chunk",
-		"browser.cookies.list", "browser.cookies.import", "browser.cookies.clear":
-		return legacyBuiltinCall(ctx, method, params, n.lcuComputerCall)
 	case methodFsStat: // detail: the Info sheet (files_info.go)
 		var in fsStatParams
 		if err := json.Unmarshal(params, &in); err != nil {
@@ -4241,7 +4180,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.nativeArchive(ctx, p.SessionID, method == "session.archive")
 	}
-	return nil, fmt.Errorf("unknown method %s", method)
+	return n.legacyBuiltinCall(ctx, method, params)
 }
 
 func ok(err error) (any, error) {
