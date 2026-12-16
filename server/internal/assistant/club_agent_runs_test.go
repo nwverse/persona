@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -315,36 +316,6 @@ func TestTakeClubAgentBindingKeepsOtherCallsByteForByte(t *testing.T) {
 	}
 }
 
-func TestClubAgentObserve(t *testing.T) {
-	since := time.Date(2026, 12, 1, 10, 0, 30, 500, time.UTC)
-	text := func(v any) proto.ToolResult {
-		raw, _ := json.Marshal(v)
-		return proto.TextResult("untrusted:\n"+string(raw), false)
-	}
-	for _, tc := range []struct {
-		name     string
-		res      proto.ToolResult
-		want     assistantwire.TodoExternalRunStatus
-		explicit bool
-	}{
-		{"explicit waiting", text(clubRead("waiting")), assistantwire.TodoExternalRunStatusWaiting, true},
-		{"explicit idle", text(clubRead("idle")), assistantwire.TodoExternalRunStatusDone, true},
-		{"no messages", text(clubRead("")), assistantwire.TodoExternalRunStatusRunning, false},
-		{"failed send", text(clubRead("", clubMsg{Role: "user", Text: "x", Status: "failed"})), assistantwire.TodoExternalRunStatusFailed, false},
-		{"same-second reply", text(clubRead("", clubMsg{Role: "assistant", At: "2026-12-01T10:00:30Z", Text: "ok"})), assistantwire.TodoExternalRunStatusDone, false},
-		{"older reply", text(clubRead("", clubMsg{Role: "assistant", At: "2026-12-01T10:00:29Z", Text: "ok"})), assistantwire.TodoExternalRunStatusRunning, false},
-		{"empty reply", text(clubRead("", clubMsg{Role: "assistant", At: "2026-12-01T10:01:00Z"})), assistantwire.TodoExternalRunStatusRunning, false},
-	} {
-		obs, explicit, ok := clubAgentObserve(tc.res, since)
-		if !ok || obs.status != tc.want || explicit != tc.explicit {
-			t.Errorf("%s: %+v explicit=%v ok=%v", tc.name, obs, explicit, ok)
-		}
-	}
-	if _, _, ok := clubAgentObserve(proto.TextResult("no json", false), since); ok {
-		t.Error("read text without JSON")
-	}
-}
-
 func TestClubAgentStartedKey(t *testing.T) {
 	res := proto.TextResult(`已新开会话：{"title":"x {y}","session_key":"agent:p:a:s"}`, false) // i18n-ignore
 	if got := clubAgentStartedKey(res); got != "agent:p:a:s" {
@@ -352,5 +323,241 @@ func TestClubAgentStartedKey(t *testing.T) {
 	}
 	if got := clubAgentStartedKey(proto.TextResult("no session", false)); got != "" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// clubAfterDue makes every finished run's session due to be read again, as if clubAgentAfterDoneEvery had passed.
+func clubAfterDue(s *Service) {
+	r := &s.clubAgents
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, a := range r.after {
+		a.readAt = time.Time{}
+		r.after[k] = a
+	}
+}
+
+// clubForget is a manager that restarted: what the poller remembered is gone, the to-dos are not.
+func clubForget(s *Service) {
+	r := &s.clubAgents
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.started, r.seen, r.after = nil, nil, nil
+}
+
+// clubReviewed is the supervisor acting on a review wake: it sends the work back and its wake is consumed.
+func clubReviewed(t *testing.T, s *Service, id string) {
+	t.Helper()
+	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool { v.State = reviewRework; return true }); err != nil {
+		t.Fatal(err)
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for k := range b.pending {
+		if strings.HasPrefix(k, id+"|") {
+			delete(b.pending, k)
+		}
+	}
+}
+
+func clubStarted(t *testing.T, s *Service) (Todo, time.Time) {
+	t.Helper()
+	if res := clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Write the plan"}); res.IsError {
+		t.Fatalf("start: %+v", res)
+	}
+	todo, ok := s.clubAgentRunOf(clubTestKey)
+	if !ok {
+		t.Fatal("the start is not followed")
+	}
+	supervised(t, s, todo.ID)
+	return todo, todoNow(s, todo.ID).ExternalRun.UpdatedAt
+}
+
+// The connector says running, even with text on the latest turn: the run stays running however often it is read;
+// its done is taken at once and asks for review once.
+func TestClubAgentExplicitRunningThenDone(t *testing.T) {
+	s, ext := clubService(t)
+	ctx := context.Background()
+	todo, stretch := clubStarted(t, s)
+	base := pendingCount(s, todo.ID)
+
+	ext.setRead(clubRead("running", clubMsg{Role: "assistant", At: stretch.Add(time.Second).Format(time.RFC3339), Text: "OK, on it."}))
+	for range 3 {
+		s.pollClubAgentRuns(ctx)
+	}
+	if got := todoNow(s, todo.ID); got.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning || pendingCount(s, todo.ID) != base {
+		t.Fatalf("explicit running: run=%+v pending=%v", got.ExternalRun, pendingKinds(s, todo.ID))
+	}
+	ext.setRead(clubRead("done", clubMsg{Role: "assistant", At: stretch.Add(time.Hour).Format(time.RFC3339), Text: "The plan is ready."}))
+	s.pollClubAgentRuns(ctx)
+	got := todoNow(s, todo.ID)
+	if got.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || got.ExternalRun.Summary != "The plan is ready." ||
+		!clubHasKind(s, todo.ID, sigReview) {
+		t.Fatalf("explicit done: run=%+v pending=%v", got.ExternalRun, pendingKinds(s, todo.ID))
+	}
+	reviews := pendingCount(s, todo.ID)
+	s.pollClubAgentRuns(ctx)
+	clubAfterDue(s)
+	s.pollClubAgentRuns(ctx) // read again after it finished: the same answer changes nothing
+	if again := todoNow(s, todo.ID); *again.ExternalRun != *got.ExternalRun || pendingCount(s, todo.ID) != reviews {
+		t.Fatalf("a finished run moved: %+v pending=%v", again.ExternalRun, pendingKinds(s, todo.ID))
+	}
+}
+
+// The reported bug: an Agent (claude_duet) acknowledges at once, with no state from the connector, and posts the
+// result from a background job much later. The acknowledgement finishes the run as before (a synchronous Agent is
+// read the same way), but the session is still read now and then: the late result follows the to-do again, updates
+// it and asks the supervisor for a review again.
+func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
+	s, ext := clubService(t)
+	ctx := context.Background()
+	todo, stretch := clubStarted(t, s)
+
+	ack := clubMsg{Role: "assistant", At: stretch.Add(10 * time.Second).Format(time.RFC3339), Text: "好，就按你给的这份资料来做方案，不读仓库。"} // i18n-ignore
+	ext.setRead(clubRead("", ack))
+	s.pollClubAgentRuns(ctx)
+	s.pollClubAgentRuns(ctx)
+	first := todoNow(s, todo.ID)
+	if first.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || first.ExternalRun.Summary != ack.Text || !clubHasKind(s, todo.ID, sigReview) {
+		t.Fatalf("the acknowledgement: run=%+v pending=%v", first.ExternalRun, pendingKinds(s, todo.ID))
+	}
+	clubReviewed(t, s, todo.ID)
+
+	// Nothing new: a finished run's session is read rarely and changes nothing.
+	reads := len(ext.argsOf(clubAgentReadTool))
+	s.pollClubAgentRuns(ctx)
+	if len(ext.argsOf(clubAgentReadTool)) != reads {
+		t.Fatal("a finished run was read again before it was due")
+	}
+	clubAfterDue(s)
+	s.pollClubAgentRuns(ctx)
+	if len(ext.argsOf(clubAgentReadTool)) != reads+1 || *todoNow(s, todo.ID).ExternalRun != *first.ExternalRun || pendingCount(s, todo.ID) != 0 {
+		t.Fatalf("a quiet finished session: reads %d→%d run=%+v pending=%v", reads, len(ext.argsOf(clubAgentReadTool)),
+			todoNow(s, todo.ID).ExternalRun, pendingKinds(s, todo.ID))
+	}
+
+	// Hours later the result arrives. It is not taken on one read (it may still stream): the run is followed again.
+	answer := clubMsg{Role: "assistant", At: stretch.Add(3 * time.Hour).Format(time.RFC3339), Text: "方案已完成：plan.md，共 12 页。"} // i18n-ignore
+	ext.setRead(clubRead("", ack, answer))
+	clubAfterDue(s)
+	s.pollClubAgentRuns(ctx)
+	reopened := todoNow(s, todo.ID)
+	if reopened.ExternalRun == nil || reopened.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning ||
+		!reopened.ExternalRun.UpdatedAt.After(first.ExternalRun.UpdatedAt) {
+		t.Fatalf("the late answer did not follow the run again: %+v", reopened.ExternalRun)
+	}
+	// The next regular read agrees: done, with the answer, and the supervisor is asked to review again.
+	s.pollClubAgentRuns(ctx)
+	done := todoNow(s, todo.ID)
+	if done.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || done.ExternalRun.Summary != answer.Text ||
+		done.Supervision.State != reviewPending || !clubHasKind(s, todo.ID, sigReview) {
+		t.Fatalf("the answer: run=%+v ledger=%+v pending=%v", done.ExternalRun, done.Supervision, pendingKinds(s, todo.ID))
+	}
+	// And it is not taken again.
+	reviews := pendingCount(s, todo.ID)
+	clubAfterDue(s)
+	s.pollClubAgentRuns(ctx)
+	s.pollClubAgentRuns(ctx)
+	if got := todoNow(s, todo.ID); *got.ExternalRun != *done.ExternalRun || pendingCount(s, todo.ID) != reviews {
+		t.Fatalf("the same answer moved the run again: %+v pending=%v", got.ExternalRun, pendingKinds(s, todo.ID))
+	}
+}
+
+// After a restart the poller has forgotten which message a finished run ended on: the run's summary and time stand
+// in. The same acknowledgement reopens nothing; a later answer does. An owner's own message, with no answer yet, does not.
+func TestClubAgentLateAnswerAfterRestart(t *testing.T) {
+	s, ext := clubService(t)
+	ctx := context.Background()
+	todo, stretch := clubStarted(t, s)
+	ack := clubMsg{Role: "assistant", At: stretch.Add(10 * time.Second).Format(time.RFC3339), Text: "On it; I will post the plan here."}
+	ext.setRead(clubRead("", ack))
+	s.pollClubAgentRuns(ctx)
+	s.pollClubAgentRuns(ctx)
+	first := todoNow(s, todo.ID).ExternalRun
+	if first.Status != assistantwire.TodoExternalRunStatusDone {
+		t.Fatalf("the acknowledgement: %+v", first)
+	}
+
+	clubForget(s)
+	s.pollClubAgentRuns(ctx)
+	ext.setRead(clubRead("", ack, clubMsg{Role: "user", At: stretch.Add(time.Hour).Format(time.RFC3339), Text: "any news?"}))
+	clubAfterDue(s)
+	s.pollClubAgentRuns(ctx)
+	if got := todoNow(s, todo.ID).ExternalRun; *got != *first {
+		t.Fatalf("the same acknowledgement or the owner's message reopened the run: %+v", got)
+	}
+
+	clubForget(s)
+	ext.setRead(clubRead("idle", clubMsg{Role: "assistant", At: stretch.Add(2 * time.Hour).Format(time.RFC3339), Text: "The plan is ready."}))
+	s.pollClubAgentRuns(ctx) // an explicit idle with a new answer: reopened and finished on the same read
+	got := todoNow(s, todo.ID).ExternalRun
+	if got.Status != assistantwire.TodoExternalRunStatusDone || got.Summary != "The plan is ready." || !got.UpdatedAt.After(first.UpdatedAt) {
+		t.Fatalf("the late answer after a restart: %+v", got)
+	}
+}
+
+// A session whose own turn is idle while background work it started still runs is not done; nor is a reply that
+// still streams. The run finishes when the work does.
+func TestClubAgentIdleWithBackgroundWorkKeepsRunning(t *testing.T) {
+	s, ext := clubService(t)
+	ctx := context.Background()
+	todo, stretch := clubStarted(t, s)
+	ack := clubMsg{Role: "assistant", At: stretch.Add(10 * time.Second).Format(time.RFC3339), Text: "Started a background job."}
+	read := clubRead("idle", ack)
+	read["background_tasks"] = []map[string]any{{"id": "job_1", "status": "running"}}
+	ext.setRead(read)
+	s.pollClubAgentRuns(ctx)
+	s.pollClubAgentRuns(ctx)
+	if got := todoNow(s, todo.ID).ExternalRun.Status; got != assistantwire.TodoExternalRunStatusRunning {
+		t.Fatalf("idle with a background job running read as %s", got)
+	}
+	streaming := clubRead("", clubMsg{Role: "assistant", At: stretch.Add(time.Minute).Format(time.RFC3339), Text: "The plan so far", Status: "streaming"})
+	ext.setRead(streaming)
+	s.pollClubAgentRuns(ctx)
+	s.pollClubAgentRuns(ctx)
+	if got := todoNow(s, todo.ID).ExternalRun.Status; got != assistantwire.TodoExternalRunStatusRunning {
+		t.Fatalf("a streaming reply read as %s", got)
+	}
+	read["background_tasks"] = []map[string]any{{"id": "job_1", "status": "completed"}}
+	read["messages"] = []clubMsg{{Role: "assistant", At: stretch.Add(time.Hour).Format(time.RFC3339), Text: "Done: plan.md."}}
+	ext.setRead(read)
+	s.pollClubAgentRuns(ctx)
+	if got := todoNow(s, todo.ID).ExternalRun; got.Status != assistantwire.TodoExternalRunStatusDone || got.Summary != "Done: plan.md." {
+		t.Fatalf("finished background work: %+v", got)
+	}
+}
+
+func TestClubAgentLateTurn(t *testing.T) {
+	finishedAt := time.Date(2026, 12, 1, 10, 0, 30, 0, time.UTC)
+	run := assistantwire.TodoExternalRun{Source: clubAgentRunSource, RunID: clubTestKey, Status: assistantwire.TodoExternalRunStatusDone, Summary: "On it.", UpdatedAt: finishedAt}
+	turn := func(state, id, text string, at time.Time) (clubagentread.Turn, bool) {
+		raw, _ := json.Marshal(map[string]any{"state": state, "messages": []map[string]any{{"id": id, "role": "assistant", "at": at.Format(time.RFC3339), "text": text}}})
+		obs, explicit, _ := clubagentread.Observe(proto.TextResult(string(raw), false), time.Time{})
+		return obs, explicit
+	}
+	same, _ := turn("", "m1", "On it.", finishedAt.Add(-time.Minute))
+	known := clubAgentAfter{mark: same.Mark(), known: true}
+	for _, tc := range []struct {
+		name            string
+		after           clubAgentAfter
+		state, id, text string
+		at              time.Time
+		want            bool
+	}{
+		{"same message", known, "", "m1", "On it.", finishedAt.Add(-time.Minute), false},
+		{"same message, idle", known, "idle", "m1", "On it.", finishedAt.Add(-time.Minute), false},
+		{"new message", known, "", "m2", "Here it is.", finishedAt.Add(time.Hour), true},
+		{"new empty message", known, "", "m2", " ", finishedAt.Add(time.Hour), false},
+		{"working again", known, "busy", "m1", "On it.", finishedAt.Add(-time.Minute), true},
+		{"waiting now", known, "needs_confirmation", "m1", "On it.", finishedAt.Add(-time.Minute), true},
+		{"restart, same summary", clubAgentAfter{}, "", "m1", "On it.", finishedAt.Add(-time.Minute), false},
+		{"restart, new answer", clubAgentAfter{}, "", "m2", "Here it is.", finishedAt.Add(time.Hour), true},
+		{"restart, older other text", clubAgentAfter{}, "", "m0", "Something earlier.", finishedAt.Add(-time.Hour), false},
+	} {
+		obs, explicit := turn(tc.state, tc.id, tc.text, tc.at)
+		if got := clubAgentLateTurn(run, tc.after, obs, explicit); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
 	}
 }
