@@ -161,7 +161,7 @@ func TestDirectionBadgeDefaultsHiddenAndAdoptsPerScope(t *testing.T) {
 	}
 
 	// Only the badge is offered to native conversation lists.
-	for _, host := range []string{"android"} {
+	for _, host := range []string{"android", "harmony"} {
 		for _, form := range []string{"compact", "regular"} {
 			scope := assistantwire.UIPlacementScope(host + ":" + form)
 			got := placementsOn(fresh.Effective, scope, conversations, host)
