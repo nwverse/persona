@@ -225,45 +225,39 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 }
 
 // turnResumeHost narrows the Service edges the turnresume component needs.
-// platform.Base is satisfied by *Service directly; the store parameters use the
-// component's small interfaces and are narrowed back to the root store.
+// platform.Base is satisfied by *Service directly; store params are narrowed
+// back to the root logicalConversationStore.
 type turnResumeHost struct {
 	platform.Base
 	s *Service
 }
 
-func (s *Service) turnResumeHost() turnresume.Host {
-	return turnResumeHost{Base: s, s: s}
-}
-
+func (s *Service) turnResumeHost() turnresume.Host { return turnResumeHost{Base: s, s: s} }
 func (s *Service) turnResumeComponent() *turnresume.Component {
 	return turnresume.New(s.turnResumeHost())
 }
-
-func (h turnResumeHost) ReadOnlyPhysical(ctx context.Context, machine, method string, params any) (json.RawMessage, error) {
-	return h.s.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
+func (h turnResumeHost) ReadOnlyPhysical(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
+	return h.s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
 }
 func (h turnResumeHost) SameMachine(a, b string) bool { return h.s.physicalSameMachine(a, b) }
-func (h turnResumeHost) PhysicalLogicalConversation(ctx context.Context, st turnresume.LogicalStore, machine, session string) (*db.LogicalConversation, error) {
+func (h turnResumeHost) PhysicalLogicalConversation(ctx context.Context, st turnresume.LogicalStore, m, sid string) (*db.LogicalConversation, error) {
 	ls, ok := st.(logicalConversationStore)
 	if !ok {
 		return nil, nil
 	}
-	return h.s.physicalLogicalConversation(ctx, ls, machine, session)
+	return h.s.physicalLogicalConversation(ctx, ls, m, sid)
 }
-func (h turnResumeHost) HistorySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
-	return h.s.historySession(ctx, machine, sid)
+func (h turnResumeHost) HistorySession(ctx context.Context, m, sid string) (proto.Session, bool) {
+	return h.s.historySession(ctx, m, sid)
 }
-func (h turnResumeHost) IsAssistantRow(row proto.Session) bool { return h.s.isAssistantRow(row) }
-func (h turnResumeHost) SessionEngineAgent(row proto.Session) string {
-	return sessionEngineAgent(row)
-}
-func (h turnResumeHost) AdoptOrdinary(ctx context.Context, st turnresume.LogicalStore, machine, id string, row proto.Session) (*db.LogicalConversation, error) {
+func (h turnResumeHost) IsAssistantRow(row proto.Session) bool       { return h.s.isAssistantRow(row) }
+func (h turnResumeHost) SessionEngineAgent(row proto.Session) string { return sessionEngineAgent(row) }
+func (h turnResumeHost) AdoptOrdinary(ctx context.Context, st turnresume.LogicalStore, m, id string, row proto.Session) (*db.LogicalConversation, error) {
 	ls, ok := st.(logicalConversationStore)
 	if !ok {
 		return nil, nil
 	}
-	return h.s.adoptLogicalSwitchSource(ctx, ls, machine, id, row, true, false)
+	return h.s.adoptLogicalSwitchSource(ctx, ls, m, id, row, true, false)
 }
 func (h turnResumeHost) LogicalChanged() { h.s.logicalChanged() }
 func (h turnResumeHost) MainRoute(ctx context.Context) (string, string) {
@@ -273,6 +267,6 @@ func (h turnResumeHost) MainRoute(ctx context.Context) (string, string) {
 func (h turnResumeHost) DefaultLauncher(ctx context.Context) string {
 	return h.s.assistantDefaultLauncher(ctx)
 }
-func (h turnResumeHost) LauncherAgent(ctx context.Context, machine, launcher string) string {
-	return h.s.models().LauncherAgent(ctx, machine, launcher)
+func (h turnResumeHost) LauncherAgent(ctx context.Context, m, launcher string) string {
+	return h.s.models().LauncherAgent(ctx, m, launcher)
 }
