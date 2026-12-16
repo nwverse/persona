@@ -5,29 +5,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// assistantSteerSettled is the settlement predicate for an interactive Assistant
-// Claude turn after an interrupt control/Escape. The process's own busy flag is
-// the primary signal; a live host/pane observation that already reports a rest
-// state (idle/done/interrupted/offline) is positive evidence too. Escape can make
-// Claude show "Request interrupted" and close the API request before the
-// translated result clears busy, so waiting only on busy would burn the whole
-// 3 s window and fail with steer_timeout even though the request is cancelled
-// (#33479).
-func (n *Node) assistantSteerSettled(id string, p *assistantProc) bool {
-	p.mu.Lock()
-	busy := p.busy
-	p.mu.Unlock()
-	if !busy {
-		return true
-	}
-	if a, live := n.agent(id); live {
-		return segmentStatusAtRest(n.liveStatus(id, a, time.Now()))
-	}
-	return false
-}
 
 // steerBlocked covers local asks that have not reached the hub yet, and the
 // manager's pending cards that a runtime's working row may not show.
@@ -44,25 +24,10 @@ func (n *Node) steerBlocked(id string) bool {
 	return n.runtimes != nil && n.runtimes.compacting(id)
 }
 
-// steerSettleWait is the default window for one interrupt to be observed as
-// settled. Interactive Claude can need longer than three seconds to unwind a
-// request that was just issued (the upstream gateway reports the cancel and the
-// TUI then records the interruption); assistantSteerSettleWait gives that path
-// more room while the enhanced settlement predicate returns as soon as an
-// interrupted/rest state is visible.
-const (
-	steerSettleWait          = 3 * time.Second
-	assistantSteerSettleWait = 10 * time.Second
-)
-
 // One interrupt, then wait for positive evidence of settlement. Only the
 // caller sends the message, through its ordinary send and receipt path.
 func interruptForSteer(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error {
-	return interruptForSteerTimeout(ctx, steerSettleWait, interrupt, settled)
-}
-
-func interruptForSteerTimeout(ctx context.Context, wait time.Duration, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error {
-	ctx, cancel := context.WithTimeout(ctx, wait)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	done, err := interrupt(ctx)
 	if err != nil && ctx.Err() == nil {
@@ -108,7 +73,7 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assi
 		return n.interruptRuntimeTurn(ctx, h, id, false)
 	}, func(context.Context) bool {
 		current, ok := h.row(id)
-		return ok && segmentStatusAtRest(current.Status)
+		return ok && steerrest.AtRest(current.Status)
 	})
 }
 
@@ -130,7 +95,7 @@ func (n *Node) steerPane(ctx context.Context, id, pane, kind string) error {
 		return false, n.sendKeys(ctx, pane, "esc")
 	}, func(ctx context.Context) bool {
 		cur, err := n.paneAgent(ctx, pane)
-		return err == nil && cur != nil && segmentStatusAtRest(n.liveStatus(id, *cur, time.Now()))
+		return err == nil && cur != nil && steerrest.AtRest(n.liveStatus(id, *cur, time.Now()))
 	})
 	if err != nil {
 		return err

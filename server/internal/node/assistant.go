@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -2016,10 +2017,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", externalAdapterError(ctx, ctx.Err())
 		}
 		if attempt == 1 && interject && !background && p.midTurn() {
-			if err := interruptForSteerTimeout(ctx, assistantSteerSettleWait, func(ctx context.Context) (bool, error) {
+			if err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
 				return false, p.control(ctx, map[string]any{"subtype": "interrupt"})
 			}, func(context.Context) bool {
-				return n.assistantSteerSettled(id, p)
+				p.mu.Lock()
+				busy := p.busy
+				p.mu.Unlock()
+				if !busy {
+					return true
+				}
+				a, live := n.agent(id) // an interrupted/rest pane state settles before busy clears (#33479)
+				return live && steerrest.AtRest(n.liveStatus(id, a, time.Now()))
 			}); err != nil {
 				return "", err
 			}

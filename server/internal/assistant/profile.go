@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
@@ -567,9 +568,8 @@ type Settings struct {
 	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
 	// Interject preemption on busy non-owner turns. false is off (the default).
 	UrgentRelay bool `json:"urgent_relay,omitempty"`
-	// RelayNoInterruptOwnerTurn makes machine-generated relay/supervision deliveries queue behind an active owner
-	// turn instead of interrupting it (Escape/steer). The owner's own explicit Steer/Send-now still interrupts.
-	// nil/false is off (the default): the legacy urgent-interject policy is unchanged.
+	// RelayNoInterruptOwnerTurn queues machine relays behind an active owner turn instead of interrupting (#33479);
+	// nil/false is off (default). The owner's own explicit Steer/Send-now still interrupts.
 	RelayNoInterruptOwnerTurn *bool `json:"relay_no_interrupt_owner_turn,omitempty"`
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
 	// least this many minutes without delivery. nil or 0 is off (the default).
@@ -1003,13 +1003,6 @@ func ownerApprovalPhrase(v Settings, text string) bool {
 func (s *Service) interjectBackground(ctx context.Context) bool {
 	v := s.settings(ctx).InterjectBackground
 	return v != nil && *v
-}
-
-func relayQueueAlertMinutesOf(v Settings) int {
-	if v.RelayQueueAlertMinutes == nil || *v.RelayQueueAlertMinutes <= 0 {
-		return 0
-	}
-	return *v.RelayQueueAlertMinutes
 }
 
 // startRequestedTasks: task_plan starts the tasks the user asked for without waiting for "Start" (start_requested_tasks,
@@ -1521,8 +1514,6 @@ type assistantView struct {
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
 	UrgentRelay            bool `json:"urgent_relay"`
 	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
-	// RelayNoInterruptOwnerTurn is in effect (false by default).
-	RelayNoInterruptOwnerTurn bool `json:"relay_no_interrupt_owner_turn"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
@@ -1690,8 +1681,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
 		View:                           watchstall.Projection(v.Settings),
 		UrgentRelay:                    v.UrgentRelay,
-		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
-		RelayNoInterruptOwnerTurn:      v.RelayNoInterruptOwnerTurn != nil && *v.RelayNoInterruptOwnerTurn,
+		RelayQueueAlertMinutes:         relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),
 		SupervisionTriage:              v.supervisionTriageOn(),

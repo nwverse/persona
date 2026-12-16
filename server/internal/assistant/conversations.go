@@ -2055,7 +2055,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	interject := effectiveInterject && c.Status == proto.StatusWorking && !c.Starting &&
 		!s.relayReplacing(c.SessionID) && !s.relayHasUnresolvedSupervision(c.SessionID) &&
 		!s.directionClearInProgress(ctx, c.MachineID, c.SessionID) &&
-		s.ownerTurnPreemptAllowed(ctx, c.SessionID, quote != nil)
+		relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(c.SessionID, time.Now()), quote != nil)
 	running := c.Status == proto.StatusWorking || c.Starting
 	if !interject && (running || s.relayWaitsWith(c.SessionID, msg, cfg.UrgentRelay) || s.directionClearInProgress(ctx, c.MachineID, c.SessionID)) {
 		n := s.queueRelay(c.SessionID, msg)

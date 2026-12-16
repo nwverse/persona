@@ -572,17 +572,15 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.urgent_relay", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).UrgentRelay), nil },
 			set: s.setUrgentRelay},
-		{Setting: settings.ManagerEntry("assistant.relay_no_interrupt_owner_turn", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.relayNoInterruptOwnerTurn(ctx)), nil },
-			set: s.setRelayNoInterruptOwnerTurn},
+		s.offByDefaultBoolSetting("assistant.relay_no_interrupt_owner_turn", "assistant-settings_tool.change_relay_no_interrupt_owner_turn", getSet, func(v *Settings) **bool { return &v.RelayNoInterruptOwnerTurn }),
 		{Setting: settings.ManagerEntry("assistant.relay_queue_alert_minutes", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(relayQueueAlertMinutesOf(s.settings(ctx))), nil
+				return fmt.Sprint(relaypriority.AlertMinutesOf(s.settings(ctx).RelayQueueAlertMinutes)), nil
 			},
 			set: s.setRelayQueueAlertMinutes},
 		{Setting: settings.ManagerEntry("assistant.chat_reply_relay", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return fmt.Sprint(chatReplyRelayOn(s.settings(ctx))), nil
+				return fmt.Sprint(relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay)), nil
 			},
 			set: s.setChatReplyRelay},
 		s.chatReplyMutedChatsSetting(),
@@ -2307,34 +2305,19 @@ func (s *Service) setUrgentRelay(ctx context.Context, v json.RawMessage) (*ownCh
 		"assistant.urgent_relay is %v from the next conversation_send on.")
 }
 
-// relayNoInterruptOwnerTurn reports whether machine-generated relay/supervision deliveries must queue behind an
-// active owner turn instead of interrupting it. Off by default: the legacy urgent-interject policy.
-func (s *Service) relayNoInterruptOwnerTurn(ctx context.Context) bool {
-	v := s.settings(ctx).RelayNoInterruptOwnerTurn
-	return v != nil && *v
-}
-
-func (s *Service) setRelayNoInterruptOwnerTurn(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSettingWith(ctx, v, func(ctx context.Context) bool { return s.relayNoInterruptOwnerTurn(ctx) },
-		"assistant.relay_no_interrupt_owner_turn is unchanged", func(l i18n.Lang, before, after string) string {
-			return i18n.T(l, "assistant-settings_tool.change_relay_no_interrupt_owner_turn", i18n.Args{"before": before, "after": after})
-		}, func(v Settings) any { return v.RelayNoInterruptOwnerTurn }, func(v *Settings, on bool) { v.RelayNoInterruptOwnerTurn = &on },
-		"assistant.relay_no_interrupt_owner_turn is %v from the next relay delivery.")
-}
-
 func (s *Service) setRelayQueueAlertMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	var input *int
 	if err := json.Unmarshal(raw, &input); err != nil || input == nil || *input < 0 || *input > relaypriority.MaxQueueAlertMinutes {
 		return nil, i18n.Err("assistant-settings_tool.bad_relay_queue_alert_minutes")
 	}
 	return s.setIntSetting(ctx, raw, func(v int) bool { return v >= 0 && v <= relaypriority.MaxQueueAlertMinutes },
-		"assistant-settings_tool.bad_relay_queue_alert_minutes", relayQueueAlertMinutesOf(s.settings(ctx)), true,
+		"assistant-settings_tool.bad_relay_queue_alert_minutes", relaypriority.AlertMinutesOf(s.settings(ctx).RelayQueueAlertMinutes), true,
 		"assistant-settings_tool.relay_queue_alert_minutes_unchanged", "assistant-settings_tool.change_relay_queue_alert_minutes", false,
 		func(v *Settings) **int { return &v.RelayQueueAlertMinutes }, "assistant-settings_tool.relay_queue_alert_minutes_saved")
 }
 
 func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	ch, err := s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return chatReplyRelayOn(s.settings(ctx)) },
+	ch, err := s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) },
 		"assistant.chat_reply_relay is unchanged", func(l i18n.Lang, before, after string) string {
 			return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay", i18n.Args{"before": before, "after": after})
 		}, func(v *Settings) **bool { return &v.ChatReplyRelay },
@@ -2345,7 +2328,7 @@ func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ow
 	apply := ch.apply
 	ch.apply = func(ctx context.Context) (string, error) {
 		out, err := apply(ctx)
-		if err == nil && !chatReplyRelayOn(s.settings(ctx)) {
+		if err == nil && !relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) {
 			s.dropQueuedChatReplies(ctx, "", time.Time{})
 		}
 		return out, err

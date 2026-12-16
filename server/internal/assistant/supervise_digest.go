@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -762,7 +763,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
 	}
 	c, ok := s.session(ctx, toMachine, to)
-	s.suppressRelayInterjectForOwnerTurn(ctx, to, &msg)
+	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
 	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		s.restoreDigest(kept, now, prev)
@@ -846,19 +847,6 @@ func (s *Service) directRelayBlocked(ctx context.Context, machine string, c prot
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
 
-// suppressRelayInterjectForOwnerTurn strips interject intent from a
-// machine-generated relay when the owner's own turn is active and the
-// owner-controlled guard is on. The message then follows the ordinary queued
-// delivery at the turn boundary. It never strips an owner card answer (Owner).
-func (s *Service) suppressRelayInterjectForOwnerTurn(ctx context.Context, to string, msg *relayMsg) {
-	if msg == nil || !msg.Interject || msg.Owner {
-		return
-	}
-	if s.relayNoInterruptOwnerTurn(ctx) && s.a2aOwnerTurnActive(to, time.Now()) {
-		msg.Interject = false
-	}
-}
-
 // digestDirectBlocked: a digest of kept for conversation to could not go in directly at now (directRelayBlocked, the
 // check the send makes), so the signals that need revalidation stay pending while the rest queue. It asks the node
 // for the session, so deliverDigest calls it only when such a signal rides along; otherwise the direct send looks
@@ -866,7 +854,7 @@ func (s *Service) suppressRelayInterjectForOwnerTurn(ctx context.Context, to str
 func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, kept []superviseSignal, now time.Time) bool {
 	c, listed := s.session(ctx, machine, to)
 	msg := digestRelayMsg(kept, now)
-	s.suppressRelayInterjectForOwnerTurn(ctx, to, &msg)
+	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	return s.directRelayBlocked(ctx, machine, c, listed, to, msg)
 }
 

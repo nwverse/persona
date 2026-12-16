@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -843,7 +844,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	}
 	if st, ok := s.store().(chatSentStore); ok {
 		cfg := s.settings(ctx)
-		if chatReplyRelayOn(cfg) {
+		if relaypriority.ChatReplyRelayOn(cfg.ChatReplyRelay) {
 			now := time.Now()
 			rows, err := st.SentAsUsersForArchive(ctx, connector.Lark, now.Add(-chatReplyWindow), now)
 			if err == nil {

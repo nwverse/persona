@@ -1295,7 +1295,7 @@ func (s *Service) drainHeldRelays(ctx context.Context, now time.Time) {
 
 func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 	here := s.settings(ctx)
-	mins := relayQueueAlertMinutesOf(here)
+	mins := relaypriority.AlertMinutesOf(here.RelayQueueAlertMinutes)
 	if mins <= 0 {
 		return
 	}
