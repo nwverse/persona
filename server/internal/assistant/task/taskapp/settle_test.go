@@ -388,6 +388,9 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	if !WritesNativeTurnEnd(proto.Session{Agent: "antigravity"}) {
 		t.Fatal("expected antigravity agent to write native turn end")
 	}
+	if !WritesNativeTurnEnd(proto.Session{Agent: "antigravity-desktop"}) || !WritesNativeTurnEnd(proto.Session{Launcher: "antigravity-desktop"}) {
+		t.Fatal("expected antigravity-desktop to write native turn end")
+	}
 	if !WritesNativeTurnEnd(proto.Session{Launcher: "agy"}) || !WritesNativeTurnEnd(proto.Session{Launcher: "agy-remote-cli"}) {
 		t.Fatal("expected agy and agy-remote-cli launchers to write native turn end")
 	}
@@ -439,6 +442,27 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	if AgyErrorTurnClosed(errRow, errThenTool, apiErr, now) {
 		t.Fatal("agy row with tool call after error must fail AgyErrorTurnClosed")
 	}
+	echoedErr := []proto.Item{
+		{ID: "s4#0", Role: "user", Kind: proto.KindText, Text: "Retry", TS: now.Add(-2 * time.Second)},
+		{ID: "s5#0", Role: "assistant", Kind: proto.KindText, Text: "The last run failed with " + apiErr + " - retrying", TS: now.Add(-time.Second)},
+	}
+	if AgyErrorTurnClosed(errRow, echoedErr, apiErr, now) {
+		t.Fatal("agy open turn echoing stale error mid-sentence must fail AgyErrorTurnClosed")
+	}
+	fragErr := []proto.Item{
+		{ID: "s4#0", Role: "user", Kind: proto.KindText, Text: "Retry", TS: now.Add(-2 * time.Second)},
+		{ID: "s5#0", Role: "assistant", Kind: proto.KindText, Text: "prompt is too long", TS: now.Add(-time.Second)},
+	}
+	if AgyErrorTurnClosed(errRow, fragErr, apiErr, now) {
+		t.Fatal("agy open turn matching only an error fragment must fail AgyErrorTurnClosed")
+	}
+	rawErrItems := []proto.Item{
+		{ID: "s0#0", Role: "user", Kind: proto.KindText, Text: "Run", TS: now.Add(-2 * time.Second)},
+		{ID: "s1#0", Role: "assistant", Kind: proto.KindText, Text: "API Error: Boom", TS: now.Add(-time.Second)},
+	}
+	if !AgyErrorTurnClosed(proto.Session{Agent: "antigravity-desktop", Status: proto.StatusDone, State: proto.StateIdle, TurnError: "Boom"}, rawErrItems, "Boom", now) {
+		t.Fatal("antigravity-desktop error with API Error: prefix must pass AgyErrorTurnClosed")
+	}
 	if HasTurnDurationItem(openWithReply) {
 		t.Fatal("openWithReply should not report HasTurnDurationItem")
 	}
@@ -454,5 +478,60 @@ func TestWritesNativeTurnEndAndNativeTurnEndClosed(t *testing.T) {
 	})
 	if !HasTurnDurationItem(openRound2) || NativeTurnEndClosed(proto.Session{Agent: "future", Status: proto.StatusDone}, openRound2) {
 		t.Fatal("runtime with prior turn_duration and open follow-up turn must report HasTurnDurationItem=true, NativeTurnEndClosed=false")
+	}
+}
+
+func TestShippedRuntimesClassifiedAndUnheardPeerSettled(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	shipped := []string{
+		"dsh", "managed-agents", "antigravity-desktop", "pi", "omp", "opencode",
+		"cursor", "grok", "kiro", "hermes", "paseo", "traex", "agy", "claude", "codex",
+	}
+	for _, agent := range shipped {
+		row := proto.Session{Agent: agent}
+		if !WritesNativeTurnEnd(row) && !KnownNoNativeTurnEnd(row) {
+			t.Errorf("shipped runtime %q must be classified in WritesNativeTurnEnd or KnownNoNativeTurnEnd", agent)
+		}
+	}
+	if KnownNoNativeTurnEnd(proto.Session{Agent: "PI"}) || WritesNativeTurnEnd(proto.Session{Agent: "AGY"}) {
+		t.Fatal("WritesNativeTurnEnd and KnownNoNativeTurnEnd must both match exact lowercase names consistently")
+	}
+
+	replyOnly := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Write docs", TS: now.Add(-10 * time.Second)},
+		{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: now.Add(-5 * time.Second)},
+	}
+	for _, agent := range []string{"dsh", "managed-agents", "custom-managed-runtime"} {
+		skip, closed := UnheardPeerSettled(proto.Session{Agent: agent, Status: proto.StatusIdle}, nil, replyOnly, true, "", now)
+		if !skip || !closed {
+			t.Errorf("agent %q readable reply-only without turn_duration = (%v, %v), want (true, true)", agent, skip, closed)
+		}
+	}
+	if skip, closed := UnheardPeerSettled(proto.Session{Agent: "future_native", Status: proto.StatusIdle}, nil, nil, false, "", now); skip || closed {
+		t.Fatalf("unreadable unknown runtime = (%v, %v), want (false, false)", skip, closed)
+	}
+}
+
+func TestTaskTurnAwaitingAnswerInterruptedNotice(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	toolUse := proto.Item{ID: "t1", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now.Add(-4 * time.Second)}
+	cancelled := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Run suite", TS: now.Add(-5 * time.Second)},
+		toolUse,
+		{ID: "n1", Role: "system", Kind: proto.KindNotice, Text: "已中断", TS: now.Add(-3 * time.Second)}, // i18n-ignore: transcript.InterruptedNotice
+	}
+	if TaskTurnAwaitingAnswer(cancelled) {
+		t.Fatal("cancelled tool ending with InterruptedNotice must not be treated as awaiting answer")
+	}
+	if !TaskTurnAwaitingAnswer(cancelled[:2]) {
+		t.Fatal("open tool call without InterruptedNotice must still be treated as awaiting answer")
+	}
+	plainNotice := append(append([]proto.Item(nil), cancelled[:2]...), proto.Item{ID: "n2", Role: "system", Kind: proto.KindNotice, Text: "notice", TS: now})
+	if !TaskTurnAwaitingAnswer(plainNotice) {
+		t.Fatal("non-interrupted notice after open tool call must still be treated as awaiting answer")
+	}
+	resumedTool := append(append([]proto.Item(nil), cancelled...), proto.Item{ID: "t2", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: now})
+	if !TaskTurnAwaitingAnswer(resumedTool) {
+		t.Fatal("new tool call after earlier InterruptedNotice must be treated as awaiting answer")
 	}
 }

@@ -113,14 +113,14 @@ func TestRR7AgyPeerModelErrorSweep(t *testing.T) {
 	}
 }
 
-// L7-1 (R7-F): an unknown named runtime (not in KnownNoNativeTurnEnd) must stay fail-closed on sweep
-// recovery when its transcript is open without prior turn_duration or when its transcript cannot be read.
+// L7-1 / N8-1: an unknown named runtime (not in KnownNoNativeTurnEnd) must stay fail-closed on sweep
+// recovery when its transcript cannot be read or when a prior turn wrote turn_duration and the current turn is open.
 func TestRR7UnknownRuntimePeerFailClosed(t *testing.T) {
 	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
 	t.Cleanup(restore)
 
 	for _, unreadable := range []bool{false, true} {
-		name := "open without prior turn_duration"
+		name := "open with prior turn_duration"
 		if unreadable {
 			name = "transcript unreadable"
 		}
@@ -152,6 +152,10 @@ func TestRR7UnknownRuntimePeerFailClosed(t *testing.T) {
 			pD := rr5Codex(parentID, "box", "Codex parent", proto.StatusDone, proto.StateUnread, pAt, 71)
 			qAt := now.Add(-20 * time.Second)
 			hub.setItems(peer,
+				proto.Item{ID: "u-prev", Role: "user", Kind: proto.KindText, Text: "Round 1", TS: qAt.Add(-30 * time.Second)},
+				proto.Item{ID: "a-prev", Role: "assistant", Kind: proto.KindText, Text: "Round 1 done.", TS: qAt.Add(-25 * time.Second)},
+				proto.Item{ID: "e-prev#turn_duration", Role: "system", Kind: "turn_duration", TS: qAt.Add(-20 * time.Second),
+					TurnDuration: &proto.TurnDuration{TurnID: "prev"}},
 				proto.Item{ID: "u-f", Role: "user", Kind: proto.KindText, Text: "Do work", TS: qAt.Add(-5 * time.Second)},
 				proto.Item{ID: "t-f", Role: "assistant", Kind: proto.KindToolUse, Text: "run_command", TS: qAt.Add(-4 * time.Second)},
 			)

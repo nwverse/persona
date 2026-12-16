@@ -73,22 +73,23 @@ func RequiresNativeTurnEnd(c proto.Session) bool {
 }
 
 // WritesNativeTurnEnd reports whether c's runtime emits native turn_duration turn-end records
-// (Claude Code, Codex, and Antigravity / agy).
+// (Claude Code, Codex, Antigravity CLI, and Antigravity Desktop).
 func WritesNativeTurnEnd(c proto.Session) bool {
 	return RequiresNativeTurnEnd(c) ||
 		assistantwire.EngineForCLIName(c.Agent) == assistantwire.CLIAgy ||
-		assistantwire.EngineForCLIName(c.Launcher) == assistantwire.CLIAgy
+		assistantwire.EngineForCLIName(c.Launcher) == assistantwire.CLIAgy ||
+		c.Agent == "antigravity-desktop" || c.Launcher == "antigravity-desktop"
 }
 
-// KnownNoNativeTurnEnd reports whether c belongs to a known runtime that never emits native
-// turn_duration markers and therefore settles by row status during sweep recovery.
+// KnownNoNativeTurnEnd reports whether c belongs to a known shipped runtime that never emits native
+// turn_duration markers and therefore settles by row status even when its transcript cannot be read.
 func KnownNoNativeTurnEnd(c proto.Session) bool {
 	if WritesNativeTurnEnd(c) {
 		return false
 	}
 	for _, name := range []string{c.Agent, c.Launcher} {
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "pi", "omp", "opencode", "cursor", "cursor-cli", "kiro", "grok", "hermes", "traex", "paseo", "gemini", "aider":
+		switch name {
+		case "pi", "omp", "opencode", "cursor", "cursor-cli", "kiro", "grok", "hermes", "traex", "paseo", "gemini", "aider", "dsh", "managed-agents":
 			return true
 		}
 	}
@@ -124,15 +125,16 @@ func NativeTurnEndClosed(row proto.Session, items []proto.Item) bool {
 }
 
 // UnheardPeerSettled evaluates a reachable non-proven-stopped peer on the unheard settle path.
-// Returns (skipRow=true, closed=true) when row status alone suffices (known non-native runtime without
-// turn_duration or empty transcript), (false, true) when transcript proves the turn closed (native end or
+// Returns (skipRow=true, closed=true) when row status alone suffices (empty transcript, unreadable
+// transcript for a known non-native runtime, or a readable non-native-end runtime whose two-turn
+// window has no turn_duration), (false, true) when transcript proves the turn closed (native end or
 // agy error end), and (false, false) when the peer is still open or unreadable.
 func UnheardPeerSettled(c proto.Session, earlier, peerItems []proto.Item, peerRead bool, rowTurnError string, now time.Time) (skipRow, closed bool) {
-	rowFallback := KnownNoNativeTurnEnd(c) || c.Agent == "" && c.Launcher == ""
+	knownNonNative := KnownNoNativeTurnEnd(c) || c.Agent == "" && c.Launcher == ""
 	if !peerRead {
-		return rowFallback, rowFallback
+		return knownNonNative, knownNonNative
 	}
-	if len(peerItems) == 0 || rowFallback && !HasTurnDurationItem(earlier) && !HasTurnDurationItem(peerItems) {
+	if len(peerItems) == 0 || !WritesNativeTurnEnd(c) && !HasTurnDurationItem(earlier) && !HasTurnDurationItem(peerItems) {
 		return true, true
 	}
 	return false, NativeTurnEndClosed(c, peerItems) || AgyErrorTurnClosed(c, peerItems, rowTurnError, now)
@@ -167,7 +169,12 @@ func AgyErrorTurnClosed(row proto.Session, items []proto.Item, rowTurnError stri
 			!it.TS.Before(c.StartedAt) && !it.TS.After(*c.FinishedAt) {
 			return false
 		}
-		return got == errText || strings.Contains(got, errText) || strings.Contains(errText, got)
+		if got == errText {
+			return true
+		}
+		ng := strings.TrimSpace(strings.TrimPrefix(got, "API Error:"))
+		ne := strings.TrimSpace(strings.TrimPrefix(errText, "API Error:"))
+		return ng != "" && ng == ne
 	}
 	return false
 }
@@ -464,6 +471,10 @@ func TaskTurnAwaitingAnswer(items []proto.Item) bool {
 		switch it.Kind {
 		case "turn_duration":
 			return false
+		case proto.KindNotice:
+			if it.Text == transcript.InterruptedNotice {
+				return false
+			}
 		case proto.KindText:
 			return it.Role != "assistant"
 		case proto.KindToolUse, proto.KindToolResult, proto.KindThinking:
