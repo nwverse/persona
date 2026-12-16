@@ -53,6 +53,7 @@ type PlanReroute struct {
 
 // PlanTask is one task of a plan, as the assistant proposed it and the user may have edited it.
 type PlanTask struct {
+	readSelector        json.RawMessage                    // consumed before the plan can be saved
 	DelegatedReadScopes *assistantwire.DelegatedReadScopes `json:"delegated_read_scopes,omitempty"`
 	run                 *db.TodoRun                        // observed before dispatch; late results must belong to this attempt
 	ModelAliases        proto.ModelAliases                 `json:"model_aliases,omitempty"`

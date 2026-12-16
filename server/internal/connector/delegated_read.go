@@ -11,10 +11,11 @@ type delegatedRead struct {
 	name, source string
 	chat         bool
 	allowed      []string
+	verify       func(context.Context, string, string) bool
 }
 
-func WithDelegatedRead(ctx context.Context, name, source string, chat bool, allowed []string) context.Context {
-	return context.WithValue(WithoutOwnerCaller(ctx), delegatedReadKey{}, delegatedRead{name, source, chat, allowed})
+func WithDelegatedRead(ctx context.Context, name, source string, chat bool, allowed []string, verify func(context.Context, string, string) bool) context.Context {
+	return context.WithValue(WithoutOwnerCaller(ctx), delegatedReadKey{}, delegatedRead{name, source, chat, allowed, verify})
 }
 
 func DelegatedReadOf(ctx context.Context, name string) (source string, chat bool, allowed []string, ok bool) {
@@ -22,9 +23,26 @@ func DelegatedReadOf(ctx context.Context, name string) (source string, chat bool
 	return d.source, d.chat, d.allowed, ok && name == d.name
 }
 
+// VerifyDelegation rechecks custody with the actual dispatch identity. No
+// marker or a marker for a different call confers any authority.
+func VerifyDelegation(ctx context.Context, machine, session, name string) bool {
+	d, ok := ctx.Value(delegatedReadKey{}).(delegatedRead)
+	return ok && d.name == name && d.verify != nil && d.verify(ctx, machine, session)
+}
+
 func ChatProvider(c Connector) bool {
 	m := c.Manifest()
-	return m.Has(CapChats) || m.Has(CapInboxVisibility) || m.Has(CapThreads)
+	if m.Has(CapChats) || m.Has(CapInboxVisibility) {
+		return true
+	}
+	// Some older messaging providers expose chat tools without declaring a
+	// chat capability. They cannot turn an opaque fetch into a non-chat read.
+	for _, tool := range ToolNames(c) {
+		if strings.HasSuffix(tool, "_messages") || strings.HasSuffix(tool, "_chats") {
+			return true
+		}
+	}
+	return false
 }
 
 // DelegableRead is checked again against the exact connector used by PrepareCall.

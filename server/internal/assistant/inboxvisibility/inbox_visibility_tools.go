@@ -3,9 +3,9 @@ package inboxvisibility
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/connector"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

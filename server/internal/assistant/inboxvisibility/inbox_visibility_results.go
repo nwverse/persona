@@ -3,7 +3,7 @@ package inboxvisibility
 import (
 	"context"
 	"encoding/json"
-	"encoding/json/jsontext"
+
 	"slices"
 	"strings"
 
@@ -95,10 +95,8 @@ func (c *Component) ToolResult(ctx context.Context, machine, session, origin, na
 func filterInboxVisibilityResult(raw, kind, source string, cfg *assistantwire.InboxVisibilityConfig) (string, bool) {
 	return filterRows(raw, kind, source, cfg, nil)
 }
+
 func filterRows(raw, kind, source string, cfg *assistantwire.InboxVisibilityConfig, allowed []string) (string, bool) {
-	if !jsontext.Value(raw).IsValid() {
-		return "", false
-	}
 	if kind != "messages" && kind != "chats" {
 		return "", false
 	}

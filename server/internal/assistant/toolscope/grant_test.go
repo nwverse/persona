@@ -78,7 +78,13 @@ func TestDelegatedIntersection(t *testing.T) {
 	if !ok || connector.OwnerCallerOf(call) {
 		t.Fatal("expected a non-owner read")
 	}
+	if !connector.VerifyDelegation(call, "node", "child", "chat_messages") || connector.VerifyDelegation(call, "node", "other", "chat_messages") {
+		t.Fatal("misbound proof")
+	}
 	delete(f.rows, "worker")
+	if connector.VerifyDelegation(call, "node", "child", "chat_messages") {
+		t.Fatal("dispatch raced revocation")
+	}
 	if _, ok := a.ForCall(ctx, "node", "child", "chat_messages", false); ok {
 		t.Fatal("revoked parent retained")
 	}
@@ -127,14 +133,15 @@ func TestReadLeaseRevalidation(t *testing.T) {
 	}
 }
 func TestPlanSelectors(t *testing.T) {
-	raw := []byte(`{"tasks":[{"read_scopes":{"tools":["docs_find"]}},{}]}`)
-	if a, err := PlanRequest(raw, 0); err != nil || len(a) == 0 {
-		t.Fatal("missing selector")
-	}
-	if b, err := PlanRequest(raw, 1); err != nil || b != nil {
+	raw := json.RawMessage(`{"sources":["ext:docs"],"tools":["docs_find"]}`)
+	if !SameRequest(Select(raw, nil), Select(nil, raw)) || Select(nil, nil) != nil {
 		t.Fatal("scope crossed tasks")
 	}
-	if _, err := PlanRequest([]byte(`{"read_scopes":{},"tasks":[{"read_scopes":{}}]}`), 0); err == nil {
+	if !SameRequest(raw, []byte(`{"tools": ["docs_find"], "sources": ["ext:docs"]}`)) || SameRequest(raw, nil) {
+		t.Fatal("retry scope mismatch")
+	}
+	a, _ := setup()
+	if _, err := a.Grant(t.Context(), "node", "main", true, Select(raw, raw)); err == nil {
 		t.Fatal("ambiguous selector")
 	}
 }

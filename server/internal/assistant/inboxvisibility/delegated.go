@@ -3,6 +3,7 @@ package inboxvisibility
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"slices"
 	"strings"
@@ -93,7 +94,7 @@ func (c *Component) EnforceReadBoundary(ctx context.Context, name string, args j
 
 func (c *Component) FilterReadResult(ctx context.Context, name string, args json.RawMessage, r proto.ToolResult) proto.ToolResult {
 	b, ok := c.readBoundary(ctx, name, args)
-	if ok && !r.IsError && len(r.Content) == 1 && r.Content[0].Type == "text" {
+	if ok && !r.IsError && len(r.Content) == 1 && r.Content[0].Type == "text" && jsontext.Value(r.Content[0].Text).IsValid() {
 		if text, ok := filterRows(r.Content[0].Text, b.kind, b.source, &b.cfg, b.allowed); ok {
 			return proto.TextResult(text, false)
 		}

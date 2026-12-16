@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type request struct {
@@ -81,7 +82,7 @@ func (a Access) Grant(ctx context.Context, machine, session string, assistant bo
 		if parent == nil {
 			return nil, invalid
 		}
-		g.ParentMachine, g.ParentSession = machine, session
+		g.ParentMachine, g.ParentSession = wireids.MachineID(machine), wireids.SessionID(session)
 		if len(parent.ChatScope.AllowedChats) > 0 {
 			if len(g.ChatScope.AllowedChats) == 0 {
 				g.ChatScope.AllowedChats = parent.ChatScope.AllowedChats
@@ -100,7 +101,10 @@ func (a Access) Grant(ctx context.Context, machine, session string, assistant bo
 	for _, t := range visible {
 		name := t.Name
 		offer, ok := offers[name]
-		if !ok || !matches(req.Sources, offer.Source) || len(req.Tools) > 0 && !slices.Contains(req.Tools, name) || parent != nil && parent.Bindings[name] != offer.Source || !a.allowed(ctx, machine, session, offer.Source) || g.Bindings[name] != "" {
+		if !ok || g.Bindings[name] != "" || !matches(req.Sources, offer.Source) || len(req.Tools) > 0 && !slices.Contains(req.Tools, name) {
+			continue
+		}
+		if parent != nil && parent.Bindings[name] != offer.Source || !a.allowed(ctx, machine, session, offer.Source) {
 			continue
 		}
 		g.Bindings[name] = offer.Source
@@ -132,13 +136,13 @@ func (a Access) Append(ctx context.Context, machine, session string, tools []pro
 }
 
 // Hints never add an entry to the permitted catalog.
-func (a Access) Hints(ctx context.Context, tools []proto.Tool, v assistantwire.ToolVisibilityDecision) []string {
+func (a Access) Hints(ctx context.Context, machine, session string, tools []proto.Tool, v assistantwire.ToolVisibilityDecision) []string {
 	if a.provider == nil {
 		return nil
 	}
 	var out []string
-	for name := range a.provider.ReadOffers(ctx) {
-		if v.Allows(name) && !slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name }) {
+	for name, offer := range a.provider.ReadOffers(ctx) {
+		if v.Allows(name) && a.allowed(ctx, machine, session, offer.Source) && !slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name }) {
 			out = append(out, assistantwire.ReadHint(name))
 		}
 	}

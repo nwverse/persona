@@ -2,11 +2,12 @@ package inboxvisibility
 
 import (
 	"encoding/json"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"testing"
 )
 
 func TestDelegatedReadBoundary(t *testing.T) {
@@ -14,7 +15,7 @@ func TestDelegatedReadBoundary(t *testing.T) {
 	h.notInbox = true
 	const name = "chat_search"
 	h.sources[name] = "chat"
-	ctx := connector.WithDelegatedRead(t.Context(), name, "connector:chat", true, []string{"one", "two"})
+	ctx := connector.WithDelegatedRead(t.Context(), name, "connector:chat", true, []string{"one", "two"}, nil)
 	args := json.RawMessage(`{"query":"topic"}`)
 	if _, stop := c.ToolRefusal(ctx, "node", "worker", "", name, args); !stop {
 		t.Fatal("unchecked provider")

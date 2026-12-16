@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -204,7 +205,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 					if err := s.resolveA2ALaunch(ctx, cfg, c.Ref, a.a2aRef, a.Context, launch); err != nil {
 						return nil, err
 					}
-					launch.Resolved.DelegatedReadScopes, err = readAccess(s).Grant(ctx, c.Ref.Machine, c.Ref.Session, s.listedAssistant(c.Ref.Machine, c.Ref.Session) && s.assistantCaller(ctx, c.Ref.Machine, c.Ref.Session), a.ReadScopes)
+					launch.Resolved.DelegatedReadScopes, err = readAccess(s).Grant(ctx, c.Ref.Machine, c.Ref.Session, toolscope.AssistantCaller(ctx), a.ReadScopes)
 					if err != nil {
 						return nil, err
 					}

@@ -72,6 +72,7 @@ func VerifiedRule(level, kind, tool string, persona, safeCommand, verified bool)
 	return ScopedRule(level, kind, tool, persona, safeCommand, verified, false)
 }
 
+// ScopedRule treats only an authenticated Persona permission request with a live read grant as inspection.
 func ScopedRule(level, kind, tool string, persona, safeCommand, verified, delegated bool) Record {
 	l, f := outcome.Unpack(capability.ParseLevel(level))
 	if f != nil {

@@ -5,7 +5,11 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// A2ATaskID identifies one peer assignment.
+type A2ATaskID string
 
 // DelegatedReadScopes is a hub-issued snapshot. Only the selectors are accepted
 // from a tool call. Bindings pin each tool to its provider across registry changes.
@@ -14,10 +18,10 @@ type DelegatedReadScopes struct {
 	Tools         []string          `json:"tools"`
 	ChatScope     ChatReadScope     `json:"chat_scope"`
 	Bindings      map[string]string `json:"bindings"`
-	TodoID        string            `json:"todo_id,omitempty"`
-	A2ATaskID     string            `json:"a2a_task_id,omitempty"`
-	ParentMachine string            `json:"parent_machine,omitempty"`
-	ParentSession string            `json:"parent_session,omitempty"`
+	TodoID        wireids.TodoID    `json:"todo_id,omitempty"`
+	A2ATaskID     A2ATaskID         `json:"a2a_task_id,omitempty"`
+	ParentMachine wireids.MachineID `json:"parent_machine,omitempty"`
+	ParentSession wireids.SessionID `json:"parent_session,omitempty"`
 }
 
 type ChatReadScope struct {

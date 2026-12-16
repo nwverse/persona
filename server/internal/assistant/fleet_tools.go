@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
@@ -107,7 +106,8 @@ func readAccess(s *Service) toolscope.Access {
 		return err == nil && !guest && toolscope.InSpace(source, space, policy.HideFromExtensions, policy.DenyMainRead)
 	}, func(ctx context.Context, machine, session, id string) bool {
 		task, ok := s.taskOf(ctx, machine, session)
-		return ok && task.ID == id
+		policy := s.todoPolicy(ctx, task)
+		return ok && task.ID == id && !policy.DenyMainRead && !policy.HideFromExtensions
 	})
 }
 
@@ -391,7 +391,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.toolSecretStoreFor(ctx, machine, session, args, assistant)
 	}
 	if assistantwire.IsA2ATool(name) {
-		return s.a2aTool(ctx, a2aRef{s.canonical(machine), session}, name, args)
+		return s.a2aTool(toolscope.Caller(ctx, assistant), a2aRef{s.canonical(machine), session}, name, args)
 	}
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
@@ -444,7 +444,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return s.sessionReviews.scoped.Call(ctx, machine, session, args, assistant)
 		}
 		callerMachine := machine
-		if name == "browser_fetch_download" {
+		if delegated {
+			callerMachine = s.canonical(machine)
+		} else if name == "browser_fetch_download" {
 			// The file belongs on the machine running this turn. Approval still belongs to the logical conversation.
 			if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok &&
 				caller.Machine == machine && caller.Session == session && caller.current() {

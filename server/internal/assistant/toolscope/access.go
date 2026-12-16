@@ -3,6 +3,8 @@ package toolscope
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type provider interface {
@@ -40,7 +43,7 @@ func New(ext any, store ledger, list directory, allowed, active func(context.Con
 func Bind(r *assistantwire.ResolvedLaunchWire, todo, peer string) {
 	if g := r.DelegatedReadScopes; g != nil {
 		bound := *g
-		bound.TodoID, bound.A2ATaskID = todo, peer
+		bound.TodoID, bound.A2ATaskID = wireids.TodoID(todo), assistantwire.A2ATaskID(peer)
 		r.DelegatedReadScopes = &bound
 	}
 }
@@ -55,25 +58,25 @@ func (a Access) live(ctx context.Context, machine, session string, depth int) *a
 		return nil
 	}
 	g := r.DelegatedReadScopes
-	if !g.ChatScope.ExcludeDirectChats || len(g.Tools) == 0 || !valid(g.ChatScope.AllowedChats) {
+	if !g.ChatScope.ExcludeDirectChats || len(g.Tools) == 0 || len(g.Tools) != len(g.Bindings) || !valid(g.ChatScope.AllowedChats) {
 		return nil
 	}
 	if g.A2ATaskID != "" {
 		st, ok := a.store.(interface {
 			A2AGet(context.Context, string) (*db.A2ARow, error)
 		})
-		if !ok || row.A2ATaskID != g.A2ATaskID {
+		if !ok || row.A2ATaskID != string(g.A2ATaskID) {
 			return nil
 		}
-		t, err := st.A2AGet(ctx, g.A2ATaskID)
-		if err != nil || t == nil || t.TargetMachine != machine || t.TargetSession != session || relaypriority.A2ATerminal(t.State) {
+		t, err := st.A2AGet(ctx, string(g.A2ATaskID))
+		if err != nil || t == nil || t.ID != string(g.A2ATaskID) || t.TargetMachine != machine || t.TargetSession != session || relaypriority.A2ATerminal(t.State) {
 			return nil
 		}
-	} else if g.TodoID == "" || row.TodoID != g.TodoID || !a.active(ctx, machine, session, g.TodoID) {
+	} else if g.TodoID == "" || row.TodoID != string(g.TodoID) || !a.active(ctx, machine, session, string(g.TodoID)) {
 		return nil
 	}
 	if g.ParentSession != "" {
-		parent := a.live(ctx, g.ParentMachine, g.ParentSession, depth+1)
+		parent := a.live(ctx, string(g.ParentMachine), string(g.ParentSession), depth+1)
 		if parent == nil {
 			return nil
 		}
@@ -116,31 +119,44 @@ func (a Access) ForCall(ctx context.Context, machine, session, name string, assi
 	o, ok := a.provider.ReadOffers(ctx)[name]
 	if !ok || !slices.Contains(g.Tools, name) || g.Bindings[name] != o.Source {
 		if ok && o.Chat {
-			return connector.WithDelegatedRead(ctx, name, "", true, nil), false
+			return connector.WithDelegatedRead(ctx, name, "", true, nil, nil), false
 		}
 		return ctx, false
 	}
-	return connector.WithDelegatedRead(ctx, name, o.Source, o.Chat, g.ChatScope.AllowedChats), true
+	verify := func(current context.Context, mid, sid string) bool {
+		return mid == machine && sid == session && reflect.DeepEqual(g, a.live(current, mid, sid, 0))
+	}
+	return connector.WithDelegatedRead(ctx, name, o.Source, o.Chat, g.ChatScope.AllowedChats, verify), true
 }
 
-func PlanRequest(args json.RawMessage, index int) (json.RawMessage, error) {
-	type selector struct {
-		ReadScopes json.RawMessage `json:"read_scopes"`
+type callerKey struct{}
+
+// Caller carries the authenticated role to A2A. A missing role is a worker.
+func Caller(ctx context.Context, assistant bool) context.Context {
+	return context.WithValue(ctx, callerKey{}, assistant)
+}
+func AssistantCaller(ctx context.Context) bool { v, _ := ctx.Value(callerKey{}).(bool); return v }
+
+// Select rejects ambiguous requests by returning an invalid selector. The
+// common grant validator then refuses the entire plan before any launch.
+func Select(plan, task json.RawMessage) json.RawMessage {
+	if len(plan) == 0 {
+		return task
 	}
-	var in struct {
-		selector
-		Tasks []selector `json:"tasks"`
+	if len(task) > 0 {
+		return json.RawMessage("null")
 	}
-	if json.Unmarshal(args, &in) != nil || index >= len(in.Tasks) {
-		return nil, invalid
+	return plan
+}
+
+// SameRequest compares a retry against the original request after a JSONB
+// round trip. Property order and whitespace do not change its identity.
+func SameRequest(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == len(b)
 	}
-	if raw := in.Tasks[index].ReadScopes; len(raw) > 0 {
-		if len(in.ReadScopes) > 0 {
-			return nil, invalid
-		}
-		return raw, nil
-	}
-	return in.ReadScopes, nil
+	var x, y request
+	return jsonv2.Unmarshal(a, &x, jsonv2.RejectUnknownMembers(true)) == nil && jsonv2.Unmarshal(b, &y, jsonv2.RejectUnknownMembers(true)) == nil && reflect.DeepEqual(x, y)
 }
 
 func InSpace(source, space string, hidden, private bool) bool {

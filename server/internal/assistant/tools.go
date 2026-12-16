@@ -1142,11 +1142,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		targetTodo, err := s.resolveAgentStartTodo(ctx, self, a.TodoID, a.Prompt)
+		targetTodo, err := s.resolveAgentStartTodo(ctx, self, string(a.TodoID), a.Prompt)
 		if err != nil {
 			return "", err
 		}
-		a.TodoID = targetTodo.ID
 		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
 			return "", err
@@ -1420,7 +1419,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if s.settings(sctx).NotesEnabled() && self != "" {
 			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
-				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.TodoID, a.AgentNotes, params["prompt"].(string))
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, targetTodo.ID, a.AgentNotes, params["prompt"].(string))
 			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).

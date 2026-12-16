@@ -2,10 +2,11 @@ package phonetools
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Cache is the phone's tools as the hub last listed them (ok: it has answered since the manager started).

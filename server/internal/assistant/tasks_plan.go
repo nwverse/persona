@@ -137,9 +137,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		a.Tasks = tasks
 	} else {
 		var in struct {
-			Tasks          []planTaskIn `json:"tasks"`
-			Supervisor     string       `json:"supervisor"`
-			PreviewParents bool         `json:"preview_parents"`
+			ReadScopes     json.RawMessage `json:"read_scopes"`
+			Tasks          []planTaskIn    `json:"tasks"`
+			Supervisor     string          `json:"supervisor"`
+			PreviewParents bool            `json:"preview_parents"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return "", fmt.Errorf("tasks: %v", err)
@@ -158,6 +159,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			t.PlanTask.ReuseTodo = strings.TrimSpace(t.TodoID)
 			t.PlanTask.Parent = "" // the hub's, set only for a task leader's workers
 			t.PlanTask.Supervisor = lead
+			t.PlanTask.readSelector = toolscope.Select(in.ReadScopes, t.ReadScopes)
 			t.PlanTask.WriteScope = nil
 			if len(t.WritePrefixes) > 0 || len(t.ChangedFiles) > 0 {
 				t.PlanTask.WriteScope = &planWriteScope{WritePrefixes: t.WritePrefixes, ChangedFiles: t.ChangedFiles, ForceParallel: t.ForceParallel}
@@ -184,11 +186,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		caller = scope.agent.SessionID
 	}
 	for i := range a.Tasks {
-		raw, err := toolscope.PlanRequest(args, i)
-		if err != nil {
-			return "", err
-		}
-		a.Tasks[i].DelegatedReadScopes, err = readAccess(s).Grant(ctx, s.canonical(machine), caller, scope == nil, raw)
+		task := &a.Tasks[i]
+		task.DelegatedReadScopes, err = readAccess(s).Grant(ctx, s.canonical(machine), caller, scope == nil, task.readSelector)
+		task.readSelector = nil
 		if err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}

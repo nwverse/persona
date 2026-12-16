@@ -1071,7 +1071,7 @@ func TestDelegatedExtensionRead(t *testing.T) {
 		{"mcptest_find", "ext:mcptest", true, true, false},
 		{"mcptest_find", "ext:mcptest", true, false, true},
 	} {
-		call := connector.WithDelegatedRead(connector.WithToolCallScope(ctx, tc.main, tc.guest), tc.name, tc.source, false, nil)
+		call := connector.WithDelegatedRead(connector.WithToolCallScope(ctx, tc.main, tc.guest), tc.name, tc.source, false, nil, func(context.Context, string, string) bool { return true })
 		result, ok := h.CallTool(call, "server", "worker", tc.name, json.RawMessage(`{"query":"notes"}`), false)
 		if !ok || result.IsError == tc.allow {
 			t.Fatalf("%+v: %+v", tc, result)

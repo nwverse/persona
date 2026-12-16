@@ -417,7 +417,7 @@ type AgentStartInput struct {
 	Cwd               string             `json:"cwd"`
 	Workspace         *TaskWorkspace     `json:"workspace"`
 	Prompt            string             `json:"prompt"`
-	TodoID            string             `json:"todo_id"`
+	TodoID            wireids.TodoID     `json:"todo_id"`
 	AgentNotes        []string           `json:"agent_notes"`
 	SkipProjectMemory bool               `json:"skip_project_memory"`
 	ModelAliases      proto.ModelAliases `json:"model_aliases"`

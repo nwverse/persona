@@ -51,7 +51,7 @@ func (h *Manager) ReadOffers(ctx context.Context) map[string]assistantwire.ReadO
 func (h *Manager) callDelegated(ctx context.Context, by asker, name string, args json.RawMessage, source string, chat bool) proto.ToolResult {
 	denied := proto.TextResult("Read access unavailable. Ask your supervisor to check read_scopes.", true)
 	main, guest, known := connector.ToolCallScopeOf(ctx)
-	if !known || guest || by.machine == "" || by.session == "" || !delegableName(name) {
+	if !known || guest || by.machine == "" || by.session == "" || !delegableName(name) || !connector.VerifyDelegation(ctx, by.machine, by.session, name) {
 		return denied
 	}
 	ctx = connector.WithoutOwnerCaller(ctx)
