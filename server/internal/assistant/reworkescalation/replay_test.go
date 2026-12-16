@@ -2,6 +2,7 @@ package reworkescalation
 
 import (
 	"context"
+	"strconv"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestReplayTUIDynamicFramesMarkedButNotSwitched(t *testing.T) {
 	frames := make([]StallEvent, 0, 24)
 	for i := 0; i < 24; i++ {
 		frames = append(frames, NewStallEvent(EventAction, "",
-			"⠋ waiting for build "+itoa(i)+"s", "still running, no output", false, "frame-"+itoa(i)))
+			"⠋ waiting for build "+strconv.Itoa(i)+"s", "still running, no output", false, "frame-"+strconv.Itoa(i)))
 	}
 	marks := MarkStalls(frames)
 	if len(marks) != 1 || marks[0].Type() != MarkSameActionSameResult {
@@ -91,18 +92,4 @@ func TestReplayRepeatedConclusionSeedCase(t *testing.T) {
 	if len(marks) != 1 || marks[0].Type() != MarkRepeatedConclusion || marks[0].Occurrences() != 3 {
 		t.Fatalf("repeated conclusion marks = %+v", marks)
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
 }
