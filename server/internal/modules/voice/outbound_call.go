@@ -209,10 +209,12 @@ func classifyCallApproval(ix proto.Interaction) int {
 	}
 }
 
-// pathWithinWorkspace ensures a file path stays inside cwd without ".." traversal or escaping the workspace.
+// pathWithinWorkspace ensures a file path stays inside cwd without ".." traversal or escaping the workspace. A path in a
+// home directory ("~/secrets.txt", "~root/x", "~") is outside it: the hub would read "~" as a folder in cwd, while the
+// runtime on the node expands it to the home directory.
 func pathWithinWorkspace(cwd, target string) bool {
 	target = strings.TrimSpace(target)
-	if target == "" || strings.ContainsRune(target, '\x00') {
+	if target == "" || strings.HasPrefix(target, "~") || strings.ContainsRune(target, '\x00') {
 		return false
 	}
 	cleanTarget := filepath.Clean(target)

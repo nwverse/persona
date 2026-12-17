@@ -9,6 +9,8 @@ package voice
 //   - Every key of a tool input counts: a read-only tool's input names no hidden or outside path in any key, glob
 //     spelling or brace alternative, and a shell input holds one command, run in the session's directory, without an
 //     environment. The input is one JSON object with each key once, and the read-back names what the tier checked.
+//     A home-directory path ("~/x") is outside the workspace, and a glob mixing braces and character classes is not
+//     expanded by the hub.
 //   - Confirmation requires an exact whole-utterance confirm word starting strictly after the read-back reply-end,
 //     bound to the active card ID and cleared on card switch.
 
@@ -759,5 +761,74 @@ func TestOutboundApprovalGlobBracesAreBoundedBeforeExpanding(t *testing.T) {
 		if got := classifyCallApproval(ix); got != tierLow {
 			t.Errorf("Glob of %d bytes (%.20q…) = tier %d, want low (%d)", len(pattern), pattern, got, tierLow)
 		}
+	}
+}
+
+// Matchers (ripgrep's globset, fnmatch, filepath.Match) read a brace inside a character class as a plain character, so
+// "[a{,-}z]env" is a class holding the range from "," to "}", which takes in "." and "/" and matches ".env". The hub
+// does not expand braces inside a class, or read a class inside braces: such a glob, or a class left open, stays on
+// screen, while a class and a brace group side by side ("[a-z]*.{go,ts}") are checked as before.
+func TestOutboundApprovalBracesInsideCharacterClassesStayOnScreen(t *testing.T) {
+	for _, pattern := range []string{"[a{,-}z]env", "[0{,-}9]env"} {
+		if ok, err := filepath.Match(pattern, ".env"); err != nil || !ok {
+			t.Fatalf("filepath.Match(%q, \".env\") = %v, %v; the case rests on it matching", pattern, ok, err)
+		}
+	}
+	for _, tc := range []struct{ tool, input string }{
+		{"Grep", `{"pattern":"API_KEY","glob":"[a{,-}z]env"}`},
+		{"Grep", `{"pattern":"API_KEY","include":"[0{,-}9]env"}`},
+		{"Grep", `{"pattern":"API_KEY","glob":"[A{,-}Z]env"}`},
+		{"Glob", `{"pattern":"[a{,-}z]env"}`},
+		{"Glob", `{"pattern":"**/[a{,-}z]env"}`},
+		{"Glob", `{"pattern":"**/[a{,-}z]git/**"}`},
+		{"Grep", `{"pattern":"token","glob":"[a{,-}z]git/config"}`},
+		{"Glob", `{"pattern":"[a{,-}z][a{,-}z]/etc/passwd"}`},
+		{"Glob", `{"pattern":"{[.],a}env"}`},
+		{"Glob", `{"pattern":"{a,b]}env"}`},
+		{"Glob", `{"pattern":"src/[a-z"}`},
+	} {
+		ix := proto.Interaction{ID: "ix_class_brace", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("%s %s = tier %d, want on screen (%d)", tc.tool, tc.input, got, tierHigh)
+		}
+	}
+	for _, input := range []string{`{"pattern":"[a-z]*.{go,ts}"}`, `{"pattern":"{src,lib}/[a-z]*.go"}`, `{"pattern":"**/[A-Z0-9]*.{md,txt}"}`} {
+		ix := proto.Interaction{ID: "ix_class_brace_ok", Kind: proto.IxPermission, ToolName: "Glob", ToolInput: json.RawMessage(input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierLow {
+			t.Errorf("Glob %s = tier %d, want low (%d)", input, got, tierLow)
+		}
+	}
+}
+
+// A path in a home directory is outside the workspace: the runtime on the node expands a leading "~" ("~/x", "~user/x",
+// "~"), while the hub would read it as a folder named "~" inside the workspace. So it stays on screen in every path key
+// of a read tool, with or without the session's directory, and is not a workspace path for a write either. A "~" later
+// in a path is an ordinary character.
+func TestOutboundApprovalHomeDirectoryPathsStayOnScreen(t *testing.T) {
+	for _, tc := range []struct{ tool, cwd, input string }{
+		{"Read", "/work/repo", `{"file_path":"~/secrets.txt"}`},
+		{"Read", "/work/repo", `{"filePath":"~/Desktop/keys.pem"}`},
+		{"Read", "/work/repo", `{"notebook_path":"~/private.ipynb"}`},
+		{"Read", "", `{"file_path":"~/secrets.txt"}`},
+		{"Read", "/work/repo", `{"file_path":"~root/secret.txt"}`},
+		{"Read", "/work/repo", `{"file_path":" ~/secrets.txt"}`},
+		{"Grep", "/work/repo", `{"pattern":"API_KEY","path":"~"}`},
+		{"Grep", "/work/repo", `{"pattern":"secret","path":"~/Documents"}`},
+		{"Glob", "/work/repo", `{"pattern":"*","path":"~"}`},
+		{"Glob", "/work/repo", `{"pattern":"*.pem","path":"~/Downloads"}`},
+		{"LS", "/work/repo", `{"path":"~"}`},
+		{"LS", "/work/repo", `{"path":"~/"}`},
+	} {
+		ix := proto.Interaction{ID: "ix_home", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: tc.cwd}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("%s %s (cwd %q) = tier %d, want on screen (%d)", tc.tool, tc.input, tc.cwd, got, tierHigh)
+		}
+	}
+	if isSafeWorkspaceWritePath("/work/repo", "~/notes.md") {
+		t.Error(`isSafeWorkspaceWritePath("/work/repo", "~/notes.md") = true, want a home-directory path refused`)
+	}
+	ix := proto.Interaction{ID: "ix_home_ok", Kind: proto.IxPermission, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"docs/~draft.md"}`), Cwd: "/work/repo"}
+	if got := classifyCallApproval(ix); got != tierLow {
+		t.Errorf(`Read {"file_path":"docs/~draft.md"} = tier %d, want low (%d)`, got, tierLow)
 	}
 }

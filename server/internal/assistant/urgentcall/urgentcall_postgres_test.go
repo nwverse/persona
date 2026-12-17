@@ -1167,9 +1167,9 @@ func TestPGObserveRetryHandledCardPushedOutOfFullQueueGetsNoFallback(t *testing.
 	}
 }
 
-// The owner handles a card while its observation retry reads the day's calls or the runtime state, after the look-up
-// that follows the settings read. The retry looks the card up once more just before its push, so it pushes nothing and
-// leaves no escalation behind.
+// The owner handles a card while its observation retry reads the day's calls or the runtime state. The retry looks the
+// card up after the calls read, before it writes anything, and once more just before its push and its log line, so it
+// pushes nothing, leaves no escalation behind and never logs the card as queued.
 func TestPGObserveRetrySkipsCardHandledDuringItsRuntimeWrite(t *testing.T) {
 	for _, during := range []string{"calls_read", "runtime_read"} {
 		t.Run(during, func(t *testing.T) {
@@ -1194,6 +1194,9 @@ func TestPGObserveRetrySkipsCardHandledDuringItsRuntimeWrite(t *testing.T) {
 			c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
 			if len(h.pushes) != 0 || len(c.observeRetry) != 0 || len(pendingKeys(t, c)) != 0 {
 				t.Fatalf("a card handled during its retry's %s: pushes=%d queue=%d pending=%v, want nothing", during, len(h.pushes), len(c.observeRetry), pendingKeys(t, c))
+			}
+			if slices.ContainsFunc(h.FakeBase.Logs(), func(l string) bool { return strings.Contains(l, "oncall queued") }) {
+				t.Fatalf("a card handled during its retry's %s was logged as queued: %q", during, h.FakeBase.Logs())
 			}
 		})
 	}
@@ -1257,6 +1260,141 @@ func TestPGInFlightObserveRetryIsNotPushedOutOfTheQueue(t *testing.T) {
 			}
 			if len(got) != 1 || got[0] != want {
 				t.Fatalf("pushes for the card in flight: %q, want only %q", got, want)
+			}
+		})
+	}
+}
+
+// pushesFor is the related keys of the pushes about the card key, in order.
+func pushesFor(pushes []assistantwire.Notification, key string) []string {
+	var out []string
+	for _, n := range pushes {
+		if strings.HasSuffix(n.RelatedKey, ":"+key) {
+			out = append(out, n.RelatedKey)
+		}
+	}
+	return out
+}
+
+// Freshness is judged when a card first enters the observation retry queue. A card queued 20 seconds inside the window
+// is past it by its retry: while the store still fails, it keeps its attempts and ends in the fallback push; once the
+// store works, it gets the push a stale card gets (no call). It never vanishes with no push.
+func TestPGObserveRetryOfACardThatAgesPastFreshnessEndsInAPush(t *testing.T) {
+	for _, tc := range []struct{ outage, want string }{
+		{"settings_read_failed", "oncall:observe_fallback:"},
+		{"runtime_read_failed", "oncall:observe_fallback:"},
+		{"store_back_by_the_retry", "oncall:stale:"},
+	} {
+		t.Run(tc.outage, func(t *testing.T) {
+			ctx := context.Background()
+			database := openUrgentPG(t)
+			seedUrgentPGSettings(t, database, nil)
+			c, h := bootPGFlaky(t, database)
+			t0 := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+			const key = "lark:aging-past-freshness"
+			h.store.mu.Lock()
+			switch tc.outage {
+			case "settings_read_failed":
+				h.store.failSettingsNext = 1000
+			case "runtime_read_failed":
+				h.store.failRuntimeNext = 1000
+			default:
+				h.store.failSettingsNext = 1
+			}
+			h.store.mu.Unlock()
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-(maxOncallCardAge - 20*time.Second)))}, t0)
+			if len(c.observeRetry) != 1 {
+				t.Fatalf("setup: queue=%d, want the fresh card queued", len(c.observeRetry))
+			}
+			for i := 1; i <= maxObserveRetries; i++ {
+				c.processPendingEscalations(ctx, t0.Add(time.Duration(i)*observeRetryBackoff))
+			}
+			if got := pushesFor(h.pushes, key); len(got) != 1 || got[0] != tc.want+key {
+				t.Fatalf("a card queued fresh and retried past the window: pushes=%q queue=%d, want only %q", got, len(c.observeRetry), tc.want+key)
+			}
+			if len(c.observeRetry) != 0 {
+				t.Fatalf("queue=%d after the card's push, want empty", len(c.observeRetry))
+			}
+			if tc.outage == "store_back_by_the_retry" {
+				if pending := pendingKeys(t, c); len(pending) != 0 {
+					t.Fatalf("a stale card got an escalation: %v", pending)
+				}
+			}
+		})
+	}
+}
+
+// While a card's observation retry is running, the inbox observes the same card again. If that observation fails too
+// it leaves the card to the running retry instead of queuing it a second time (where a burst could push it out into a
+// fallback push, followed by the retry's own push); if it gets through, the running retry, should its read fail, stops
+// instead of going on to a fallback push. Either way the card gets one push.
+func TestPGObservationOfACardWhoseRetryIsRunningGivesOnePush(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		observationWorks bool
+		retryReadWorks   bool
+		want             string
+	}{
+		{name: "both_fail", want: "oncall:observe_fallback:"},
+		{name: "observation_fails_retry_works", retryReadWorks: true, want: "oncall:"},
+		{name: "observation_works_retry_fails", observationWorks: true, want: "oncall:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			database := openUrgentPG(t)
+			seedUrgentPGSettings(t, database, nil)
+			c, h := bootPGFlaky(t, database)
+			t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+			const key = "lark:observed-while-retrying"
+			card := freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+			h.store.mu.Lock()
+			h.store.failSettingsNext = 1000
+			h.store.mu.Unlock()
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, t0)
+			c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+			if len(c.observeRetry) != 1 || c.observeRetry[0].attempts != 2 {
+				t.Fatalf("setup: want the card queued at its second attempt, got %+v", c.observeRetry)
+			}
+			reading, release := make(chan struct{}), make(chan struct{})
+			h.store.mu.Lock()
+			h.store.holdSettingsRead = func() bool {
+				close(reading)
+				<-release
+				return !tc.retryReadWorks
+			}
+			h.store.mu.Unlock()
+			tRetry := t0.Add(2 * observeRetryBackoff)
+			retried := make(chan struct{})
+			go func() {
+				defer close(retried)
+				c.processPendingEscalations(ctx, tRetry)
+			}()
+			<-reading
+			if tc.observationWorks {
+				h.store.mu.Lock()
+				h.store.failSettingsNext = 0
+				h.store.mu.Unlock()
+			}
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, tRetry)
+			if !tc.observationWorks {
+				var burst []assistantwire.UrgentCallOncallInput
+				for i := range maxObserveRetryQueue {
+					burst = append(burst, freshOncallInput(fmt.Sprintf("lark:burst-after-reobserve-%02d", i), connectorwire.OncallSeverityP0, tRetry.Add(-30*time.Second)))
+				}
+				c.ObserveOncallInbox(ctx, burst, tRetry)
+			}
+			close(release)
+			<-retried
+			c.processPendingEscalations(ctx, tRetry.Add(observeRetryBackoff))
+			if got := pushesFor(h.pushes, key); len(got) != 1 || got[0] != tc.want+key {
+				t.Fatalf("pushes for a card observed again while its retry ran: %q, want only %q", got, tc.want+key)
+			}
+			if !tc.observationWorks {
+				// The retry has ended, so a new failed observation of the card queues it again.
+				c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, tRetry.Add(time.Minute))
+				if !slices.ContainsFunc(c.observeRetry, func(r pendingObserveRetry) bool { return r.input.ItemKey == key }) {
+					t.Fatalf("a failed observation after the retry ended did not queue the card: %+v", c.observeRetry)
+				}
 			}
 		})
 	}

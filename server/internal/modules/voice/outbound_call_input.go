@@ -261,12 +261,42 @@ func globNamesHidden(pattern string) bool {
 }
 
 // globExpansions is the names a glob's braces expand to (expandGlobBraces); false for a glob with an escape, negation
-// or extended-glob syntax, which the hub does not evaluate.
+// or extended-glob syntax, or with braces and character classes inside each other (classesTangleBraces), which the
+// hub does not evaluate.
 func globExpansions(pattern string) ([]string, bool) {
-	if strings.ContainsAny(pattern, `\!()|`) {
+	if strings.ContainsAny(pattern, `\!()|`) || classesTangleBraces(pattern) {
 		return nil, false
 	}
 	return expandGlobBraces(pattern)
+}
+
+// classesTangleBraces: a brace inside a character class ("[a{,-}z]env"), a class inside a brace group ("{[.],a}env"),
+// or a class left open. Matchers (ripgrep's globset, fnmatch, filepath.Match) read a brace inside a class as a plain
+// character, so "[a{,-}z]" holds the range from "," to "}", which takes in "." and "/": expanding the braces first
+// would check "[az]" and "[a-z]" instead, neither of which matches ".env". The scan reads the first "]" as the class's
+// end; a class that starts with "]" is not plain anyway (plainGlobClass).
+func classesTangleBraces(pattern string) bool {
+	inClass, inBraces := false, false
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case inClass:
+			if c == ']' {
+				inClass = false
+			} else if c == '{' || c == '}' {
+				return true
+			}
+		case c == '[' || c == ']':
+			if inBraces {
+				return true
+			}
+			inClass = c == '['
+		case c == '{':
+			inBraces = true
+		case c == '}':
+			inBraces = false
+		}
+	}
+	return inClass
 }
 
 // expandGlobBraces expands a glob's brace alternatives, which may hold "/" and may be empty; false when a brace is
