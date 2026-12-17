@@ -21,6 +21,13 @@ func ReplyPlaceholder(text string) bool {
 // FoldBackgroundPlaceholders displays a background turn's placeholder as folded work. Keep the item ID so
 // a previously loaded reply is replaced by the projection. The native transcript is still the source of truth.
 func (f *File) FoldBackgroundPlaceholders(items []proto.Item) []proto.Item {
+	return f.FoldBackgroundPlaceholdersWith(items, nil)
+}
+
+// FoldBackgroundPlaceholdersWith is FoldBackgroundPlaceholders with an optional echo tagger applied to
+// preceding transcript items read from f so echo-matched ClientMsgID and Source identity are preserved
+// on coalesced lines during both full-page and incremental reply-only reads.
+func (f *File) FoldBackgroundPlaceholdersWith(items []proto.Item, tag func([]proto.Item) []proto.Item) []proto.Item {
 	var out []proto.Item
 	for i, item := range items {
 		if item.Seq <= 0 || item.Role != "assistant" || item.Kind != proto.KindText || item.Narration ||
@@ -29,6 +36,10 @@ func (f *File) FoldBackgroundPlaceholders(items []proto.Item) []proto.Item {
 		}
 		// An incremental watch or a page can start inside the round. Read the actual preceding input.
 		before, _, _ := f.PageTurns(item.Seq, 1, 2000)
+		if tag != nil {
+			before = tag(before)
+		}
+		before = overlayEchoIdentity(before, items[:i])
 		if _, _, background := lastBackgroundInputGroup(before); background {
 			if out == nil {
 				out = slices.Clone(items)
@@ -42,6 +53,61 @@ func (f *File) FoldBackgroundPlaceholders(items []proto.Item) []proto.Item {
 	return out
 }
 
+func overlayEchoIdentity(before, tagged []proto.Item) []proto.Item {
+	if len(before) == 0 || len(tagged) == 0 {
+		return before
+	}
+	var byID map[string]proto.Item
+	for _, it := range tagged {
+		if it.ID == "" || (it.ClientMsgID == "" && it.Source == nil) {
+			continue
+		}
+		if byID == nil {
+			byID = make(map[string]proto.Item)
+		}
+		byID[it.ID] = it
+	}
+	if len(byID) == 0 {
+		return before
+	}
+	var out []proto.Item
+	for i, it := range before {
+		src, ok := byID[it.ID]
+		if !ok {
+			continue
+		}
+		changed := false
+		if it.ClientMsgID == "" && src.ClientMsgID != "" {
+			it.ClientMsgID = src.ClientMsgID
+			changed = true
+		}
+		if it.Source == nil && src.Source != nil {
+			it.Source = src.Source
+			changed = true
+		}
+		if changed {
+			if out == nil {
+				out = slices.Clone(before)
+			}
+			out[i] = it
+		}
+	}
+	if out == nil {
+		return before
+	}
+	return out
+}
+
+func trailingInputUnanswered(opening, after []proto.Item) bool {
+	for _, it := range after {
+		if it.TurnDuration != nil && it.TurnDuration.UserItemID != "" && !supervisionRoundMatchesUserItemID(opening, it.TurnDuration.UserItemID) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // BackgroundReplyMissing checks the latest verified background input and its final text. A projected placeholder
 // can already be folded as thinking, which carries the same words. A normal answer overrides earlier work.
 func BackgroundReplyMissing(items []proto.Item) bool {
@@ -49,7 +115,7 @@ func BackgroundReplyMissing(items []proto.Item) bool {
 	if !background {
 		return false
 	}
-	if end == len(items) {
+	if trailingInputUnanswered(items[start:end], items[end:]) {
 		if previous, _, previousBackground := lastBackgroundInputGroup(items[:start]); previous >= 0 && !previousBackground {
 			// A trailing input with no output yet belongs to the next turn. It must not silence the completed
 			// non-background exchange above it; an earlier background turn keeps the missing-reply behavior.

@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -276,6 +277,77 @@ func TestBackgroundReplyMultipartAndCoalescedInputs(t *testing.T) {
 		}
 		if BackgroundReplyMissing(items) {
 			t.Fatal("clipped thinking block (FullSize > 0) must not count as a placeholder relay outcome")
+		}
+	})
+
+	t.Run("stale_prior_turn_duration_after_trailing_patrol_preserves_owner_turn", func(t *testing.T) {
+		base := []proto.Item{
+			direct,
+			answer,
+			{ID: "p1#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "Check work.", Source: patrolSrc},
+			{ID: "p1#1", Seq: 3, Role: "user", Kind: proto.KindImage},
+		}
+		stale := append(append([]proto.Item{}, base...), proto.Item{
+			ID: "td0", Seq: 4, Role: "system", Kind: "turn_duration",
+			TurnDuration: &proto.TurnDuration{UserItemID: direct.ID},
+		})
+		if BackgroundReplyMissing(stale) {
+			t.Fatal("stale prior-turn duration after unanswered trailing patrol silenced direct owner turn")
+		}
+		closed := append(append([]proto.Item{}, base...), proto.Item{
+			ID: "td1", Seq: 4, Role: "system", Kind: "turn_duration",
+			TurnDuration: &proto.TurnDuration{UserItemID: "p1#0"},
+		})
+		if !BackgroundReplyMissing(closed) {
+			t.Fatal("patrol closed by its own duration without reply should remain quiet")
+		}
+	})
+
+	t.Run("fold_background_placeholders_preserves_echo_identity_on_coalesced_line", func(t *testing.T) {
+		relay := prompts.MessageSourceText("Relay check.", convSrc)
+		lines := &tline{}
+		raw, err := json.Marshal(map[string]any{
+			"type": "user", "uuid": "u1", "timestamp": ts(1),
+			"message": map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "text", "text": relay},
+				map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "AA=="}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines.add(string(raw))
+		lines.reply("a1", "u1", "No response requested.", 2)
+		f := NewFile(writeLines(t, lines))
+		items, err := f.Refresh()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 3 || items[1].Kind != proto.KindImage || items[2].Kind != proto.KindText {
+			t.Fatalf("unexpected parsed items: %+v", items)
+		}
+		// Control: untagged image belongs to the background relay, so placeholder folds.
+		if folded := f.FoldBackgroundPlaceholders(items); folded[2].Kind != proto.KindThinking {
+			t.Fatalf("untagged background text+image should fold placeholder, got %q", folded[2].Kind)
+		}
+		// Page read with echo-tagged owner image on the same coalesced line must stay visible.
+		tagged := append([]proto.Item{}, items...)
+		tagged[1].ClientMsgID = "owner-img-1"
+		if got := f.FoldBackgroundPlaceholders(tagged); got[2].Kind != proto.KindText {
+			t.Fatalf("echo-tagged owner image on coalesced line should keep placeholder visible, got %q", got[2].Kind)
+		}
+		// Incremental watch (reply-only tail) with echo tagger must also keep placeholder visible.
+		tagger := func(before []proto.Item) []proto.Item {
+			out := append([]proto.Item{}, before...)
+			for i := range out {
+				if out[i].ID == items[1].ID {
+					out[i].ClientMsgID = "owner-img-1"
+				}
+			}
+			return out
+		}
+		if got := f.FoldBackgroundPlaceholdersWith(items[2:], tagger); got[0].Kind != proto.KindText {
+			t.Fatalf("incremental watch with echo tagger should keep owner placeholder visible, got %q", got[0].Kind)
 		}
 	})
 }
