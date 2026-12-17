@@ -1,6 +1,10 @@
 package inboxsend
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
 
 // RepeatState is the immutable slice of an item and the per-item send record needed
 // to decide whether a retried request is the same send that already went out.
@@ -90,7 +94,7 @@ func FinishOutcome(err error, s OutcomeSentinels, rpcFailure func(code string) (
 	case errors.Is(err, s.mailTargetChanged):
 		return Outcome{status: AttemptFailed, code: "mail_reply_target_changed"}
 	case errors.Is(err, s.policyBlocked):
-		return Outcome{status: AttemptFailed, code: "reply_policy_blocked"}
+		return Outcome{status: AttemptFailed, code: assistantwire.CodeInboxReplyPolicyBlocked}
 	case errors.Is(err, s.cannotReply):
 		return Outcome{status: AttemptFailed, code: CodeCannotReply}
 	case errors.Is(err, s.invalidSender):

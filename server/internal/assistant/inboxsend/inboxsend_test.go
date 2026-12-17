@@ -138,8 +138,8 @@ func TestFinishOutcome(t *testing.T) {
 		t.Fatalf("stale outcome %+v", o)
 	}
 	o = FinishOutcome(policy, s, rpcFailure)
-	if o.Code() != "reply_policy_blocked" {
-		t.Fatalf("policy outcome %+v", o)
+	if o.Code() != assistantwire.CodeInboxReplyPolicyBlocked {
+		t.Fatalf("policy outcome code=%q want %q", o.Code(), assistantwire.CodeInboxReplyPolicyBlocked)
 	}
 	o = FinishOutcome(&rpc.Error{Code: assistantwire.CodeInboxSendRateLimited}, s, rpcFailure)
 	if o.Status() != AttemptFailed || !o.Retryable() {
