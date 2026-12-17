@@ -51,7 +51,7 @@ func (s *Service) Sweep(ctx context.Context) time.Time {
 		return s.clock().Add(loadBackoff)
 	}
 	sw := &sweep{s: s, ctx: ctx, calls: sweepCalls, views: map[calKey][]meetingwire.Occurrence{}}
-	for _, step := range []func(){sw.revocations, sw.stopWaits, sw.holdState, sw.reads, sw.reconcile, sw.checkHold,
+	for _, step := range []func(){sw.revocations, sw.stopWaits, sw.holdState, sw.reads, sw.rules, sw.reconcile, sw.checkHold,
 		sw.handOvers, sw.followUps, sw.stopWaits, sw.tell} {
 		if sw.failed {
 			break // a write failed: the next sweep starts over from what was kept
@@ -123,6 +123,9 @@ func (sw *sweep) revocations() {
 		}
 		for _, n := range snap.outbox {
 			has = has || (n.Provider == id && revoked(bd, true, n.Account, n.Gen))
+		}
+		for _, rs := range snap.rules {
+			has = has || (rs.Provider == id && rulesRevoked(bd, true, rs.Owner))
 		}
 		if has {
 			_ = s.revoke(sw.ctx, id) // one that cannot be kept stays pending: its provider stays blocked
@@ -521,6 +524,19 @@ func (sw *sweep) reads() {
 			need[k] = true
 		}
 	}
+	for _, rs := range snap.rules {
+		if _, ok := sw.ready(rs.Provider, rs.Owner); !ok || !rs.active() {
+			continue
+		}
+		k := calKey{rs.Provider, rs.Owner}
+		s.mu.Lock()
+		c := s.cals[k]
+		due := c == nil || (c.pace.due(now) && now.Sub(c.read) >= refresh)
+		s.mu.Unlock()
+		if due {
+			need[k] = true // the rules decide on a view read every refresh
+		}
+	}
 	if h := snap.holder; h != nil && h.State == holdWaiting && h.Inst.Event != "" && now.Sub(h.Inst.Read) >= refresh {
 		if _, ok := sw.ready(h.Provider, h.Account); ok {
 			need[calKey{h.Provider, h.Account}] = true
@@ -559,6 +575,7 @@ func (sw *sweep) reads() {
 		}
 		if cal.Access == meetingwire.MeetingCalendarAccessReady {
 			s.cache(k, cal.Occurrences, at, false)
+			s.keepView(k, cal.Occurrences, at)
 			sw.views[k] = cal.Occurrences
 		}
 	}
@@ -741,7 +758,9 @@ func (sw *sweep) lookup(id meetingwire.MeetingBookingID) bool {
 		switch {
 		case st != meetingwire.EventFound:
 			delete(next.bookings, id)
-			next.tell(cur, noticeKey(cur, "gone", cur.Next), noticeText(lang, "booking_event_gone", cur.Next, instance{}), now)
+			if !cur.byRule() { // a rule's goes quietly: the owner never booked it
+				next.tell(cur, noticeKey(cur, "gone", cur.Next), noticeText(lang, "booking_event_gone", cur.Next, instance{}), now)
+			}
 		case o.Declined, !o.End.After(now):
 			if m, ok := asRead(cur, o, true); ok {
 				tellMissed(next, cur, m, lang, now)
@@ -989,19 +1008,25 @@ func (sw *sweep) handOvers() {
 			sw.pass(c, "booking_passcode_unreadable", nil)
 			continue
 		}
+		if h := snap.holder; h != nil && (h.State == holdWaiting || h.State == holdJoined) && h.Booking != c.ID && atMeeting(h, c, c.Next) {
+			sw.pass(c, "", nil) // the assistant is at that very meeting already (another booking's, or a join now)
+			continue
+		}
+		if other, ok := ownerOver(snap, c); ok {
+			sw.pass(c, "booking_skipped_rule", &hold{Inst: other}) // a rule's meeting gives way to one the owner asked for
+			continue
+		}
 		if h := snap.holder; h != nil {
-			if (h.State == holdWaiting || h.State == holdJoined) && h.Booking != c.ID && atMeeting(h, c, c.Next) {
-				sw.pass(c, "", nil) // the assistant is at that very meeting already (another booking's, or a join now)
-				continue
-			}
-			span := h.Inst
-			if span.End.IsZero() && !h.GiveUp.IsZero() {
-				span.End = h.GiveUp
-			}
+			span := h.span()
 			earlier := rankOf(c, c.Next).before(rank{h.Inst.Start, h.Seq, h.Booking})
 			switch {
 			case h.State == holdPending || h.State == holdStopping:
 				return // it waits for that one to be settled (markBehind keeps it)
+			case h.State == holdWaiting && h.Booking != "" && h.ByRule && !c.byRule() && span.overlaps(c.Next):
+				if !sw.preempt(*h, c) { // a rule's wait gives way to the owner's meeting, whichever starts first
+					return
+				}
+				continue
 			case h.State == holdWaiting && h.Booking != "" && earlier && span.overlaps(c.Next):
 				if !sw.preempt(*h, c) {
 					return
@@ -1082,6 +1107,30 @@ func atMeeting(h *hold, b *booking, m instance) bool {
 		return true
 	}
 	return h.Inst.Event != "" && h.Inst.Event == m.Event
+}
+
+// ownerOver is a meeting the owner (or the chat, or a join now) asked for that rule booking c's next meeting overlaps:
+// what the owner asked for is joined over what a rule booked, whichever starts first. False when c is not a rule's, or
+// none overlaps it.
+func ownerOver(st *state, c *booking) (instance, bool) {
+	if !c.byRule() {
+		return instance{}, false
+	}
+	if h := st.holder; h != nil && h.State != holdStopping && !h.ByRule && h.Booking != c.ID && h.span().overlaps(c.Next) &&
+		!atMeeting(h, c, c.Next) {
+		return h.Inst, true
+	}
+	ids := slices.Sorted(maps.Keys(st.bookings))
+	for _, id := range ids {
+		o := st.bookings[id]
+		if o.byRule() || o.ID == c.ID || !st.shown(o) {
+			continue
+		}
+		if m := shownOf(st, o); m.overlaps(c.Next) && !sameMeeting(o, m, c, c.Next) {
+			return m, true
+		}
+	}
+	return instance{}, false
 }
 
 // missedBehind is the meeting that held the assistant while b's meeting m went by: the one m's turn waited behind (also
@@ -1254,9 +1303,13 @@ func (sw *sweep) preempt(h hold, c *booking) bool {
 		if b == nil {
 			return nil
 		}
-		key := noticeKey(b, "booking_skipped_overlap", h.Inst)
+		notice := "booking_skipped_overlap"
+		if b.byRule() && !c.byRule() {
+			notice = "booking_skipped_rule"
+		}
+		key := noticeKey(b, notice, h.Inst)
 		if !b.told(key) {
-			next.tell(b, key, noticeText(lang, "booking_skipped_overlap", h.Inst, c.Next), now)
+			next.tell(b, key, noticeText(lang, notice, h.Inst, c.Next), now)
 			b.Told = append(b.Told, key)
 		}
 		if !b.series() {
@@ -1285,8 +1338,11 @@ func (sw *sweep) handOver(c *booking) bool {
 			return errStale // b's binding no longer covers it now (it cannot tell, or b is out of sight: scoped)
 		}
 		h = hold{Kind: kindHold, Key: key, Booking: b.ID, Seq: b.Seq, Provider: b.Provider, Account: b.Owner, Gen: b.Gen,
-			Inst: b.Next, Join: join, State: holdPending, Since: now}
+			ByRule: b.byRule(), Inst: b.Next, Join: join, State: holdPending, Since: now}
 		next.holder = &h
+		if !b.series() && b.Next.Event != "" {
+			next.passFor(b.Provider, b.Owner, mark{Event: b.Next.Event, Start: b.Next.Start}, now) // handed over: no rule books it again
+		}
 		if b.series() {
 			b.Done = append(b.Done, mark{Event: b.Next.Event, Start: b.Next.Start})
 		}

@@ -144,4 +144,8 @@ type CalendarMeeting struct {
 	Series LarkCalendarSeriesID
 	// Declined: the owner declined this occurrence (their RSVP, self_rsvp_status "decline").
 	Declined bool
+	// Accepted and Tentative are the owner's other answers (self_rsvp_status "accept", "tentative"); neither, and not
+	// declined: not answered yet.
+	Accepted  bool
+	Tentative bool
 }

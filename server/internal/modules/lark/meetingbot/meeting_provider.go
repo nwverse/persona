@@ -176,7 +176,13 @@ func occurrenceOf(m larkmeetingwire.CalendarMeeting) (meetingwire.Occurrence, bo
 	}
 	o := meetingwire.Occurrence{Event: meetingwire.MeetingEventID(m.Event), Series: meetingwire.MeetingSeriesID(m.Series),
 		Title: m.Title, Start: m.Start, End: m.End, Meeting: no, Display: groupDigits(no), IsOrganizer: m.OwnOrganized,
-		Private: m.Private, Declined: m.Declined}
+		Private: m.Private, Declined: m.Declined, Answer: meetingwire.AnswerNone}
+	switch {
+	case m.Accepted, m.OwnOrganized:
+		o.Answer = meetingwire.AnswerAccepted // the organizer's own event counts as accepted
+	case m.Tentative:
+		o.Answer = meetingwire.AnswerTentative
+	}
 	if !m.OwnOrganized {
 		o.OrganizerName = m.OrganizerName
 	}
