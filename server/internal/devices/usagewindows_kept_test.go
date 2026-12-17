@@ -106,9 +106,9 @@ func TestUsageReadAnswersAKeptAnswerAtOnceAndRefreshesIt(t *testing.T) {
 	}
 }
 
-// An answer as old as usageHubKept, or one invalidated (a gateway answered, the sources were edited), still returns
-// cached machine data immediately (re-merged at now so expired windows drop) and refreshes machines in the background.
-func TestUsageReadReMergesCachedDataAndRefreshesWhenTooOldOrInvalidated(t *testing.T) {
+// An answer as old as usageHubKept waits up to usageHubReadWait so healthy machines return fresh data after idle;
+// an invalidated answer returns cached data immediately and refreshes online machines in the background.
+func TestUsageReadWaitsWhenTheKeptAnswerIsTooOld(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now().Truncate(time.Second)
 		k := &keptSource{now: now}
@@ -119,46 +119,50 @@ func TestUsageReadReMergesCachedDataAndRefreshesWhenTooOldOrInvalidated(t *testi
 			t.Fatalf("first read: %+v asked %d", got, k.asked.Load())
 		}
 
-		// Past usageHubKept (still before window reset): returns cached 12 immediately and refreshes in the background.
-		gate := make(chan struct{})
-		k.gate.Store(&gate)
+		// Healthy machine answering promptly past usageHubKept returns fresh data immediately.
 		k.used.Store(34)
 		old := now.Add(usageHubKept)
-		if got := u.read(context.Background(), src, old); usedOf(t, got) != 12 {
-			close(gate)
-			t.Fatalf("past usageHubKept: want cached 12, got %+v", got)
-		}
-		close(gate)
-		synctest.Wait()
-		if k.asked.Load() != 2 {
-			t.Fatalf("past usageHubKept: asked %d, want 2", k.asked.Load())
-		}
-		if got := u.read(context.Background(), src, old.Add(time.Second)); usedOf(t, got) != 34 {
-			t.Fatalf("after background refresh: want 34, got %+v", got)
+		if got := u.read(context.Background(), src, old); usedOf(t, got) != 34 || k.asked.Load() != 2 {
+			t.Fatalf("an answer usageHubKept old was handed out: %+v asked %d", got, k.asked.Load())
 		}
 
-		// Past the window's reset time: in-memory re-merge drops the expired window instead of serving stale expired data.
+		// A healthy machine answering within usageHubReadWait (500ms < 1s) still returns fresh data.
+		gate := make(chan struct{})
+		k.gate.Store(&gate)
+		k.used.Store(45)
+		go func() {
+			<-time.After(usageHubReadWait / 2)
+			close(gate)
+		}()
+		older := old.Add(usageHubKept)
+		start := time.Now()
+		got := u.read(context.Background(), src, older)
+		if elapsed := time.Since(start); elapsed != usageHubReadWait/2 {
+			t.Fatalf("read waited %v for 500ms healthy machine, want %v", elapsed, usageHubReadWait/2)
+		}
+		if usedOf(t, got) != 45 || k.asked.Load() != 3 {
+			t.Fatalf("healthy machine within read wait: %+v asked %d", got, k.asked.Load())
+		}
+
+		// After invalidate(): returns cached answer immediately without waiting, and triggers one background refresh.
+		u.invalidate()
 		gate2 := make(chan struct{})
 		k.gate.Store(&gate2)
-		expired := now.Add(2 * time.Hour)
-		if got := u.read(context.Background(), src, expired); len(got) != 0 {
+		k.used.Store(56)
+		startInv := time.Now()
+		inv := u.read(context.Background(), src, older.Add(time.Second))
+		if d := time.Since(startInv); d != 0 {
 			close(gate2)
-			t.Fatalf("expired window should be dropped on re-merge, got %+v", got)
+			t.Fatalf("read after invalidate waited %v, want immediate return", d)
+		}
+		if usedOf(t, inv) != 45 {
+			close(gate2)
+			t.Fatalf("read after invalidate: want cached 45, got %+v", inv)
 		}
 		close(gate2)
 		synctest.Wait()
-
-		// After invalidate(): returns cached answer immediately and triggers one background refresh.
-		u.invalidate()
-		gate3 := make(chan struct{})
-		k.gate.Store(&gate3)
-		k.now = expired
-		k.used.Store(56)
-		_ = u.read(context.Background(), src, expired.Add(time.Second))
-		close(gate3)
-		synctest.Wait()
-		if got := u.read(context.Background(), src, expired.Add(2*time.Second)); usedOf(t, got) != 56 {
-			t.Fatalf("after invalidated refresh: want 56, got %+v", got)
+		if got := u.read(context.Background(), src, older.Add(2*time.Second)); usedOf(t, got) != 56 || k.asked.Load() != 4 {
+			t.Fatalf("after invalidated refresh: %+v asked %d", got, k.asked.Load())
 		}
 	})
 }
@@ -239,7 +243,7 @@ func TestUsageReadDoesNotWaitForUnresponsiveMachineAfterInvalidate(t *testing.T)
 		start := time.Now()
 		got := u.read(context.Background(), src, t1)
 		elapsed := time.Since(start)
-		if elapsed >= time.Second {
+		if elapsed != 0 {
 			close(gate)
 			t.Fatalf("read after invalidate waited %v for unresponsive machine (want immediate cached return)", elapsed)
 		}
@@ -260,7 +264,7 @@ func TestUsageReadDoesNotWaitForUnresponsiveMachineAfterInvalidate(t *testing.T)
 		// A concurrent read while the background refresh is still blocked must also return immediately without a second ask.
 		start2 := time.Now()
 		_ = u.read(context.Background(), src, t1.Add(time.Second))
-		if d := time.Since(start2); d >= time.Second {
+		if d := time.Since(start2); d != 0 {
 			close(gate)
 			t.Fatalf("second read while background refresh blocked waited %v", d)
 		}
@@ -287,50 +291,103 @@ func TestUsageReadDoesNotWaitForUnresponsiveMachineAfterInvalidate(t *testing.T)
 	})
 }
 
-// Regression: once a cached answer is older than usageHubKept (3m), an unresponsive machine must still not block
-// usageWindowsHub.read synchronously for usageHubAsk (8s); read re-merges the cached data at now and refreshes behind.
+// Regression: once a cached answer is older than usageHubKept (3m), read waits at most usageHubReadWait (1s) instead of
+// usageHubAsk (8s) when a machine is unresponsive, returning fresh answers from responsive machines merged with cached
+// answers from slow ones (and dropping expired windows) while the slow machine finishes in the background.
 func TestUsageReadDoesNotWaitForUnresponsiveMachinePastKeptAge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now().Truncate(time.Second)
-		k := &keptSource{now: now}
-		k.used.Store(12)
-		src := []usageSource{k.source()}
+		var fastUsed atomic.Int64
+		fastUsed.Store(12)
+		fast := usageSource{id: "fast", online: true, ask: func(context.Context) (proto.UsageSnapshot, error) {
+			win := []proto.UsageWindow{uw("5h", 300, float64(fastUsed.Load()), now.Add(time.Hour))}
+			return proto.UsageSnapshot{Enabled: true, Accounts: []proto.UsageNodeAccount{{UsageAccount: proto.UsageAccount{
+				Provider: "claude", Name: "Claude", SampledAt: now, Windows: win,
+			}}}}, nil
+		}}
+
+		hung := &keptSource{now: now}
+		hung.used.Store(20)
+		src := []usageSource{fast, hung.source()}
 		var u usageWindowsHub
-		if got := u.read(context.Background(), src, now); usedOf(t, got) != 12 {
-			t.Fatalf("first read: %+v", got)
+		if got := u.read(context.Background(), src, now); len(got) != 2 {
+			t.Fatalf("first read: want 2 accounts, got %+v", got)
 		}
 
 		gate := make(chan struct{})
-		k.gate.Store(&gate)
-		k.used.Store(34)
+		hung.gate.Store(&gate)
+		fastUsed.Store(34)
+		hung.used.Store(55)
 
 		old := now.Add(usageHubKept + time.Minute)
 		start := time.Now()
 		got := u.read(context.Background(), src, old)
 		elapsed := time.Since(start)
-		if elapsed >= time.Second {
+		if elapsed > usageHubReadWait {
 			close(gate)
-			t.Fatalf("read past usageHubKept waited %v for unresponsive machine (want immediate cached return)", elapsed)
+			t.Fatalf("read past usageHubKept waited %v (> usageHubReadWait %v) for unresponsive machine", elapsed, usageHubReadWait)
 		}
-		if usedOf(t, got) != 12 {
+
+		var gotFast, gotHung float64
+		for _, a := range got {
+			switch a.Provider {
+			case "claude":
+				gotFast = a.Windows[0].UsedPercent
+			case "codex":
+				gotHung = a.Windows[0].UsedPercent
+			}
+		}
+		if gotFast != 34 || gotHung != 20 {
 			close(gate)
-			t.Fatalf("read past usageHubKept: want cached 12, got %+v", got)
+			t.Fatalf("read past usageHubKept: want fresh fast=34 and cached hung=20, got fast=%v hung=%v (%+v)", gotFast, gotHung, got)
+		}
+
+		// Follow-up read while the hung machine is still timing out returns immediately without starting a second refresh.
+		start2 := time.Now()
+		_ = u.read(context.Background(), src, old.Add(2*time.Second))
+		if d := time.Since(start2); d != 0 {
+			close(gate)
+			t.Fatalf("follow-up read while background refresh blocked waited %v", d)
 		}
 
 		close(gate)
 		synctest.Wait()
 
-		if n := k.asked.Load(); n != 2 {
-			t.Fatalf("asked machine %d times, want 2", n)
+		if n := hung.asked.Load(); n != 2 {
+			t.Fatalf("asked hung machine %d times, want 2", n)
 		}
-		if got := u.read(context.Background(), src, old.Add(time.Second)); usedOf(t, got) != 34 {
-			t.Fatalf("read after background refresh landed: want 34, got %+v", got)
+		refreshed := u.read(context.Background(), src, old.Add(3*time.Second))
+		gotHung = 0
+		for _, a := range refreshed {
+			if a.Provider == "codex" {
+				gotHung = a.Windows[0].UsedPercent
+			}
 		}
+		if gotHung != 55 {
+			t.Fatalf("read after background refresh landed: want hung=55, got %v (%+v)", gotHung, refreshed)
+		}
+
+		// Past the windows' reset time: timed-out re-merge drops expired windows instead of serving them.
+		gate2 := make(chan struct{})
+		hung.gate.Store(&gate2)
+		expired := now.Add(2 * time.Hour)
+		startExp := time.Now()
+		gotExp := u.read(context.Background(), src, expired)
+		if d := time.Since(startExp); d > usageHubReadWait {
+			close(gate2)
+			t.Fatalf("expired read waited %v (> %v)", d, usageHubReadWait)
+		}
+		if len(gotExp) != 0 {
+			close(gate2)
+			t.Fatalf("expired windows should be dropped on re-merge, got %+v", gotExp)
+		}
+		close(gate2)
+		synctest.Wait()
 	})
 }
 
 // Regression: even on a cold start (no cached answer yet), one unresponsive machine must not stall read for the full
-// usageHubAsk (8s); read returns responsive machines within a short wait while the slow machine finishes in the background.
+// usageHubAsk (8s); read returns responsive machines within usageHubReadWait (1s) while the slow machine finishes behind.
 func TestUsageReadColdStartDoesNotWaitFullAskOnUnresponsiveMachine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now().Truncate(time.Second)
@@ -357,9 +414,9 @@ func TestUsageReadColdStartDoesNotWaitFullAskOnUnresponsiveMachine(t *testing.T)
 		start := time.Now()
 		got := u.read(context.Background(), src, now)
 		elapsed := time.Since(start)
-		if elapsed >= usageHubAsk {
+		if elapsed > usageHubReadWait {
 			close(release)
-			t.Fatalf("cold read waited %v (>= usageHubAsk %v) for unresponsive machine", elapsed, usageHubAsk)
+			t.Fatalf("cold read waited %v (> usageHubReadWait %v) for unresponsive machine", elapsed, usageHubReadWait)
 		}
 		if usedOf(t, got) != 25 {
 			close(release)
@@ -369,7 +426,7 @@ func TestUsageReadColdStartDoesNotWaitFullAskOnUnresponsiveMachine(t *testing.T)
 		// Subsequent read while the hung machine is still timing out in the background returns immediately.
 		start2 := time.Now()
 		got2 := u.read(context.Background(), src, now.Add(2*time.Second))
-		if d := time.Since(start2); d >= time.Second {
+		if d := time.Since(start2); d != 0 {
 			close(release)
 			t.Fatalf("follow-up read during in-flight cold refresh waited %v", d)
 		}
@@ -382,6 +439,214 @@ func TestUsageReadColdStartDoesNotWaitFullAskOnUnresponsiveMachine(t *testing.T)
 		synctest.Wait()
 		if n := hungAsked.Load(); n != 1 {
 			t.Fatalf("hung machine asked %d times, want 1", n)
+		}
+	})
+}
+
+// Canceling the caller's context during the bounded wait returns early without aborting the in-flight background
+// refresh or prematurely marking the cache as polled.
+func TestUsageReadCanceledContextReturnsEarlyWithoutStoppingRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		k := &keptSource{now: now}
+		k.used.Store(42)
+		gate := make(chan struct{})
+		k.gate.Store(&gate)
+		src := []usageSource{k.source()}
+		var u usageWindowsHub
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		got := u.read(ctx, src, now)
+		if elapsed := time.Since(start); elapsed != 200*time.Millisecond {
+			close(gate)
+			t.Fatalf("canceled cold read waited %v, want 200ms", elapsed)
+		}
+		if len(got) != 0 {
+			close(gate)
+			t.Fatalf("canceled cold read before any machine answered: want empty, got %+v", got)
+		}
+
+		// A second caller while the same refresh is still running waits up to usageHubReadWait and receives the fresh
+		// answer once the machine finishes (proving the first caller's cancel neither aborted refresh nor set polled).
+		go func() {
+			<-time.After(300 * time.Millisecond)
+			close(gate)
+		}()
+		start2 := time.Now()
+		got2 := u.read(context.Background(), src, now.Add(200*time.Millisecond))
+		if elapsed := time.Since(start2); elapsed != 300*time.Millisecond {
+			t.Fatalf("second caller waited %v, want 300ms", elapsed)
+		}
+		if usedOf(t, got2) != 42 {
+			t.Fatalf("second caller after canceled first read: want 42, got %+v", got2)
+		}
+		if n := k.asked.Load(); n != 1 {
+			t.Fatalf("machine asked %d times, want 1 (shared refresh survived caller cancel)", n)
+		}
+	})
+}
+
+// While a manual Refresh now is running (up to 90s), cached reads return immediately—even past usageHubKept or after
+// invalidate—and a cold read caps its wait at usageHubReadWait instead of waiting for Refresh now.
+func TestUsageReadDuringManualRefreshDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		k := &keptSource{now: now}
+		k.used.Store(12)
+		src := []usageSource{k.source()}
+
+		var gwUsed atomic.Int64
+		gwUsed.Store(40)
+		u := usageWindowsHub{
+			gateways: func(at time.Time) []proto.UsageAccount {
+				return []proto.UsageAccount{{
+					Provider:  "claude",
+					Name:      "Relay seat",
+					Sources:   []string{"Relay"},
+					SampledAt: at,
+					Windows:   []proto.UsageWindow{uw("5h", 300, float64(gwUsed.Load()), at.Add(time.Hour))},
+				}}
+			},
+		}
+		if got := u.read(context.Background(), src, now); len(got) != 2 {
+			t.Fatalf("initial read: %+v", got)
+		}
+
+		gate := make(chan struct{})
+		k.gate.Store(&gate)
+		k.used.Store(88)
+		doneManual := make(chan error, 1)
+		go func() {
+			_, err := u.refreshNow(context.Background(), src)
+			doneManual <- err
+		}()
+		synctest.Wait()
+
+		// Past usageHubKept while manual refresh is in flight: returns immediately with cached machine data.
+		old := now.Add(usageHubKept + time.Minute)
+		start := time.Now()
+		got := u.read(context.Background(), src, old)
+		if d := time.Since(start); d != 0 {
+			close(gate)
+			t.Fatalf("read past usageHubKept during manual refresh waited %v", d)
+		}
+		if len(got) != 2 {
+			close(gate)
+			t.Fatalf("read during manual refresh: %+v", got)
+		}
+
+		// Invalidated during manual refresh: still returns immediately with updated gateway data.
+		gwUsed.Store(75)
+		u.invalidate()
+		startInv := time.Now()
+		inv := u.read(context.Background(), src, old.Add(time.Second))
+		if d := time.Since(startInv); d != 0 {
+			close(gate)
+			t.Fatalf("invalidated read during manual refresh waited %v", d)
+		}
+		var gotMachine, gotGW float64
+		for _, a := range inv {
+			if a.Local {
+				gotMachine = a.Windows[0].UsedPercent
+			} else if len(a.Sources) > 0 {
+				gotGW = a.Windows[0].UsedPercent
+			}
+		}
+		if gotMachine != 12 || gotGW != 75 {
+			close(gate)
+			t.Fatalf("invalidated read during manual refresh: want machine=12 gw=75, got machine=%v gw=%v", gotMachine, gotGW)
+		}
+
+		close(gate)
+		if err := <-doneManual; err != nil {
+			t.Fatalf("manual refresh failed: %v", err)
+		}
+		if n := k.asked.Load(); n != 2 {
+			t.Fatalf("machine asked %d times, want 2 (initial + manual refresh)", n)
+		}
+
+		// Cold start during an in-flight manual refresh caps wait at usageHubReadWait rather than usageHubRefreshAsk.
+		var cold usageWindowsHub
+		kCold := &keptSource{now: now}
+		kCold.used.Store(60)
+		gateCold := make(chan struct{})
+		kCold.gate.Store(&gateCold)
+		coldSrc := []usageSource{kCold.source()}
+		doneCold := make(chan error, 1)
+		go func() {
+			_, err := cold.refreshNow(context.Background(), coldSrc)
+			doneCold <- err
+		}()
+		synctest.Wait()
+
+		startCold := time.Now()
+		_ = cold.read(context.Background(), coldSrc, now)
+		if d := time.Since(startCold); d > usageHubReadWait {
+			close(gateCold)
+			t.Fatalf("cold read during manual refresh waited %v (> %v)", d, usageHubReadWait)
+		}
+		close(gateCold)
+		if err := <-doneCold; err != nil {
+			t.Fatalf("cold manual refresh failed: %v", err)
+		}
+		if n := kCold.asked.Load(); n != 1 {
+			t.Fatalf("cold machine asked %d times, want 1", n)
+		}
+	})
+}
+
+// When a node disables collection (Enabled: false) and answers during a bounded wait while a sibling machine is
+// unresponsive, its cached accounts are dropped immediately without waiting usageHubAsk for the unresponsive sibling.
+func TestUsageReadDropsDisabledMachineDuringBoundedWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		var m1Enabled atomic.Bool
+		m1Enabled.Store(true)
+		m1 := usageSource{id: "m1", online: true, ask: func(context.Context) (proto.UsageSnapshot, error) {
+			if !m1Enabled.Load() {
+				return proto.UsageSnapshot{Enabled: false}, nil
+			}
+			win := []proto.UsageWindow{uw("5h", 300, 15, now.Add(time.Hour))}
+			return proto.UsageSnapshot{Enabled: true, Accounts: []proto.UsageNodeAccount{{UsageAccount: proto.UsageAccount{
+				Provider: "claude", Name: "Claude", SampledAt: now, Windows: win,
+			}}}}, nil
+		}}
+
+		m2 := &keptSource{now: now}
+		m2.used.Store(30)
+		m2Src := m2.source()
+		m2Src.id = "m2"
+		src := []usageSource{m1, m2Src}
+		var u usageWindowsHub
+		if got := u.read(context.Background(), src, now); len(got) != 2 {
+			t.Fatalf("initial read: want 2 accounts, got %+v", got)
+		}
+
+		// m1 turns collection off and answers immediately; m2 becomes unresponsive.
+		m1Enabled.Store(false)
+		gate := make(chan struct{})
+		m2.gate.Store(&gate)
+
+		old := now.Add(usageHubKept + time.Minute)
+		start := time.Now()
+		got := u.read(context.Background(), src, old)
+		if d := time.Since(start); d > usageHubReadWait {
+			close(gate)
+			t.Fatalf("read waited %v (> %v)", d, usageHubReadWait)
+		}
+		if len(got) != 1 || got[0].Provider != "codex" || got[0].Windows[0].UsedPercent != 30 {
+			close(gate)
+			t.Fatalf("expected disabled m1 dropped and cached m2 kept, got %+v", got)
+		}
+
+		close(gate)
+		synctest.Wait()
+		after := u.read(context.Background(), src, old.Add(2*time.Second))
+		if len(after) != 1 || after[0].Provider != "codex" {
+			t.Fatalf("after background refresh: expected only m2, got %+v", after)
 		}
 	})
 }

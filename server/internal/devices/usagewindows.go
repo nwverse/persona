@@ -33,14 +33,14 @@ import (
 const (
 	usageHubFresh           = 30 * time.Second // the merged answer stands this long for every app reading it
 	usageHubAsk             = 8 * time.Second  // per machine
-	usageHubColdWait        = 1 * time.Second  // foreground wait cap on a cold read before returning partial results while slow machines finish behind
+	usageHubReadWait        = 1 * time.Second  // foreground wait cap on cold or >= usageHubKept reads before returning partial or cached results while slow machines finish behind
 	usageHubStaleAfter      = 30 * time.Minute // a sample older than this is shown as stale
 	usageHubMaxAge          = 3 * 24 * time.Hour
 	usagePassResetTolerance = 60 * time.Second // reset-time jitter tolerance when matching a local sample to a pass-through extension row
 
-	// usageHubKept bounds how long read reuses u.merged directly without re-merging cached machine snapshots and
-	// in-memory gateway/balance sources; older or invalidated answers still return immediately after an in-memory
-	// re-merge and refresh online machines in the background.
+	// usageHubKept bounds how long read serves a stale merged answer immediately while refreshing in the background.
+	// Past usageHubKept, read reuses usageHubReadWait so healthy machines return fresh data after idle without letting
+	// an unresponsive machine block the request for usageHubAsk.
 	usageHubKept = 3 * time.Minute
 
 	// usageHubRefreshAsk bounds one computer's usage.windows.refresh (Refresh now): the local collector's oneshot and a
@@ -129,12 +129,13 @@ func (d *Devices) usageSourcesAsking(refresh bool) []usageSource {
 	return out
 }
 
-// read is poll for the usage route. A fresh merged answer (within usageHubFresh) is returned at once. Any older or
-// invalidated cached answer is also returned immediately—re-merged in memory from cached machine snapshots and current
-// gateways or balances when invalidated or past usageHubKept—while a single background refresh polls online machines.
-// Only a cold read with no cached answer yet waits for online machines, bounded by usageHubColdWait, before returning
-// whatever has answered so far while unresponsive machines finish in the background. The scheduler's capacity view keeps
-// calling poll itself.
+// read is poll for the usage route. A fresh merged answer (within usageHubFresh) is returned at once. A cached answer
+// within usageHubKept, invalidated by a gateway, balance, or admin update (u.at is zero), or read while a manual
+// Refresh now is in flight is returned immediately (re-merged in memory from cached machine snapshots and current
+// gateways or balances when invalidated) while at most one background refresh polls online machines. A cold read with
+// no cached answer yet, or a cached answer at least usageHubKept old, waits for online machines up to usageHubReadWait
+// before returning whatever responsive machines, cached snapshots, gateways, and balances are available while slow or
+// unresponsive machines finish in the background. The scheduler's capacity view keeps calling poll itself.
 func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now time.Time) []proto.UsageAccount {
 	u.mu.Lock()
 	hasCached := u.polled || u.merged != nil
@@ -145,17 +146,17 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 	}
 	if hasCached && u.manual != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
 		out := u.merged
-		if u.at.IsZero() && (u.byMachine != nil || u.gateways != nil || u.balances != nil) {
+		if (u.at.IsZero() || now.Sub(u.at) >= usageHubKept) &&
+			(u.byMachine != nil || (u.at.IsZero() && (u.gateways != nil || u.balances != nil))) {
 			out = u.mergeLocked(sources, now)
 			u.merged = out
 		}
 		u.mu.Unlock()
 		return out
 	}
-	if hasCached {
+	if hasCached && (u.at.IsZero() || now.Sub(u.at) < usageHubKept) {
 		out := u.merged
-		if (u.at.IsZero() || now.Sub(u.at) >= usageHubKept) &&
-			(u.byMachine != nil || (u.at.IsZero() && (u.gateways != nil || u.balances != nil))) {
+		if u.at.IsZero() && (u.byMachine != nil || u.gateways != nil || u.balances != nil) {
 			out = u.mergeLocked(sources, now)
 			u.merged = out
 		}
@@ -176,7 +177,7 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 	}
 	u.mu.Unlock()
 
-	timer := time.NewTimer(usageHubColdWait)
+	timer := time.NewTimer(usageHubReadWait)
 	defer timer.Stop()
 	select {
 	case <-wait:
@@ -186,20 +187,33 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 		return out
 	case <-timer.C:
 		u.mu.Lock()
-		if u.polled || u.merged != nil {
+		select {
+		case <-wait:
 			out := u.merged
 			u.mu.Unlock()
 			return out
+		default:
 		}
-		out := u.mergeLocked(sources, now)
-		u.merged = out
+		out := u.merged
+		if u.byMachine != nil || u.gateways != nil || u.balances != nil || u.merged == nil {
+			out = u.mergeLocked(sources, now)
+			u.merged = out
+		}
 		u.polled = true
+		u.at = time.Time{}
 		u.mu.Unlock()
 		return out
 	case <-ctx.Done():
 		u.mu.Lock()
+		select {
+		case <-wait:
+			out := u.merged
+			u.mu.Unlock()
+			return out
+		default:
+		}
 		out := u.merged
-		if out == nil && (u.byMachine != nil || u.gateways != nil || u.balances != nil) {
+		if u.byMachine != nil || u.gateways != nil || u.balances != nil {
 			out = u.mergeLocked(sources, now)
 		}
 		u.mu.Unlock()
