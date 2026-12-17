@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -73,8 +74,12 @@ var (
 func (orcaLocal) Foreground(pid int) bool                        { return orcaCloseForeground(pid) }
 func (orcaLocal) ProcessCwd(ctx context.Context, pid int) string { return orcaCloseCwd(ctx, pid) }
 func (orcaLocal) PasteGap(text string) time.Duration             { return orcaPasteGap(text) }
-func (orcaLocal) Refusal(code, message string, data map[string]any) error {
-	return refusal(code, message, data)
+func (orcaLocal) Refusal(code, message string, data *orcawire.RefusalData) error {
+	var extra map[string]any
+	if data != nil && data.Delivered != "" {
+		extra = map[string]any{"delivered": data.Delivered}
+	}
+	return refusal(code, message, extra)
 }
 func (orcaLocal) Missing(err error) error { return orcaMissing(err) }
 

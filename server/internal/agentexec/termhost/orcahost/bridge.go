@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -23,9 +24,70 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// sessionsPush is the runtime.sessions notification envelope.
+type sessionsPush struct {
+	Sessions            []*orcawire.SessionRow `json:"sessions"`
+	UnlistedTranscripts []string               `json:"unlisted_transcripts"`
+}
+
+// chatErrorData is the structured data of a bridge refusal (rpc.Error.Data): the delivery state, the hub reason and
+// optional detail/program words. It is internal to the bridge; the cross-seam RefusalData lives in orcawire.
+type chatErrorData struct {
+	Delivered string `json:"delivered,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Program   string `json:"program,omitempty"`
+	Reason    string `json:"reason"`
+}
+
+// runtimeHelloCaps is the caps object of runtime.hello.
+type runtimeHelloCaps struct {
+	Send      bool `json:"send"`
+	Interrupt bool `json:"interrupt"`
+	Close     bool `json:"close"`
+	Modes     bool `json:"modes"`
+	Model     bool `json:"model"`
+	Rename    bool `json:"rename"`
+	Rewind    bool `json:"rewind"`
+	Seen      bool `json:"seen"`
+	Start     bool `json:"start"`
+}
+
+// runtimeHello is the runtime.hello call's params.
+type runtimeHello struct {
+	Runtime  string           `json:"runtime"`
+	Name     string           `json:"name"`
+	Agent    string           `json:"agent"`
+	Version  string           `json:"version"`
+	Instance string           `json:"instance"`
+	Caps     runtimeHelloCaps `json:"caps"`
+}
+
+// interactionParams is the interaction.create call's params.
+type interactionParams struct {
+	Interaction *proto.Interaction `json:"interaction"`
+}
+
+// interactionCancelParams is the interaction.cancel notification's params.
+type interactionCancelParams struct {
+	ID string `json:"id"`
+}
+
+// okResult is the common {"ok":true} reply.
+type okResult struct {
+	OK bool `json:"ok"`
+}
+
+// rewindReply is session.rewind's success answer.
+type rewindReply struct {
+	Prompt       string `json:"prompt"`
+	Restore      string `json:"restore"`
+	CodeRestored bool   `json:"code_restored"`
+	InputCleared bool   `json:"input_cleared"`
+}
+
 type BridgeLocal interface {
 	NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (session, savedTitle string, revision int64)
-	AppendClosed([]map[string]any, map[string]bool, map[string]string, map[string]bool, time.Time) []map[string]any
+	AppendClosed([]*orcawire.SessionRow, map[string]bool, map[string]string, map[string]bool, time.Time) []*orcawire.SessionRow
 	ChatAgent(string) string
 	Flush()
 	ForgetChat(string)
@@ -127,10 +189,10 @@ func (b *Bridge) Run(ctx context.Context, version, instance string, poll, tabsPo
 	b.peer.OnRequest = b.request
 	served := make(chan error, 1)
 	go func() { served <- b.peer.Serve(ctx, b.conn) }()
-	hello := map[string]any{"runtime": proto.EngineOrca, "name": proto.EngineNames[proto.EngineOrca], "agent": "claude",
-		"version": version, "instance": instance,
-		"caps": map[string]any{"send": true, "interrupt": true, "close": true, "modes": true, "model": true, "rename": true,
-			"rewind": true, "seen": true, "start": true}}
+	hello := runtimeHello{Runtime: proto.EngineOrca, Name: proto.EngineNames[proto.EngineOrca], Agent: "claude",
+		Version: version, Instance: instance,
+		Caps: runtimeHelloCaps{Send: true, Interrupt: true, Close: true, Modes: true, Model: true, Rename: true,
+			Rewind: true, Seen: true, Start: true}}
 	if err := b.peer.Call(ctx, "runtime.hello", hello, nil); err != nil {
 		return fmt.Errorf("hello: %w", err)
 	}
@@ -183,7 +245,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	launches := st.Has(orcart.CapChatLaunch)
 
 	now := time.Now()
-	rows := []map[string]any{}
+	rows := []*orcawire.SessionRow{}
 	orcaOf := map[string]string{}
 	waiting := map[string]string{}         // Orca session id → Persona session id, sessions with a prompt pending
 	open := map[string]bool{}              // Orca session ids of the chats open in Orca
@@ -201,22 +263,22 @@ func (b *Bridge) refresh(ctx context.Context) {
 		row := b.orcaRow(c, h, persona, title, updated)
 		orcaControls(row, c.agent, h.opts, st)
 		if launches && slices.Contains(agents, c.agent) && slices.Contains(orcaChatProviders, c.agent) {
-			row["launcher"] = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
+			row.Launcher = orcaLauncherPrefix + c.agent // its model picker lists Orca's models (orcaLaunchers)
 		}
 		if strings.HasPrefix(c.orca, b.local.StartPrefix()) {
-			row["started_by_persona"] = true
+			row.StartedByPersona = true
 		}
 		rows = append(rows, row)
 		orcaOf[persona] = c.orca
 		opts[c.agent] = append(opts[c.agent], h.opts)
-		if row["status"] == proto.StatusBlocked {
+		if row.Status == proto.StatusBlocked {
 			waiting[c.orca] = persona
 		}
 	}
 	started, startedOrca := b.startedRows(orcaOf, now)
 	for i, row := range started {
 		rows = append(rows, row)
-		orcaOf[row["session_id"].(string)] = startedOrca[i]
+		orcaOf[string(row.SessionID)] = startedOrca[i]
 	}
 	b.pushLaunchers(orcaLaunchers(agents, st, opts, b.local.LauncherModelLimit()))
 	closed := map[string]bool{}
@@ -240,7 +302,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	if raw, err := json.Marshal(rows); err == nil && string(raw) != b.pushed {
 		// unlisted_transcripts: none. The bridge lists the chats Orca closed itself (orcaClosedRow), so none of their
 		// Claude transcripts is left to the node as an ordinary session, which a Resume would open in a terminal.
-		if b.peer.Notify("runtime.sessions", map[string]any{"sessions": rows, "unlisted_transcripts": []string{}}) == nil {
+		if b.peer.Notify("runtime.sessions", sessionsPush{Sessions: rows, UnlistedTranscripts: []string{}}) == nil {
 			b.pushed = string(raw)
 		}
 	}
@@ -384,24 +446,24 @@ var orcaAgentNames = map[string]string{"antigravity": "Antigravity", "gemini": "
 // AgentFields are a row's agent (Persona's id where Persona knows the provider, else Orca's) and conversation:
 // a Claude chat's Claude transcript, a Codex chat's Codex thread (runtimes.md "Runtimes that run Codex"), and the
 // provider's name for one the apps do not know.
-func AgentFields(row map[string]any, agent, provider string) {
-	row["agent"] = agent
+func AgentFields(row *orcawire.SessionRow, agent, provider string) {
+	row.Agent = agent
 	switch agent {
 	case "claude":
 		if nodeclient.ValidSessionID(provider) {
-			row["transcript"] = provider
+			row.Transcript = provider
 		}
 	case "codex":
 		if provider != "" {
-			row["codex_thread"] = provider
+			row.CodexThread = provider
 		}
 	default:
-		row["agent_label"] = firstOf(orcaAgentNames[agent], agent)
+		row.AgentLabel = firstOf(orcaAgentNames[agent], agent)
 	}
 }
 
 // orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md).
-func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revision int64) map[string]any {
+func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revision int64) *orcawire.SessionRow {
 	rev := c.rev
 	if rev <= 0 {
 		rev = revision // a chat with no turn yet: when the bridge first saw it
@@ -411,25 +473,25 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, persona, title string, revisio
 	if c.row != nil {
 		status = orcaChatStatus(*c.row)
 	}
-	row := map[string]any{"session_id": persona, "title": firstOf(title, filepath.Base(c.tree.Path)), "cwd": c.tree.Path,
-		"status": status, "updated_at": updated, "rev": rev, "space_id": c.tree.WorktreeID,
-		"space_name": SpaceLabel(c.tree.Branch, c.tree.Path)}
+	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(persona), Title: firstOf(title, filepath.Base(c.tree.Path)), Cwd: c.tree.Path,
+		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
+		SpaceName: SpaceLabel(c.tree.Branch, c.tree.Path)}
 	AgentFields(row, c.agent, h.provider)
 	if parent := Parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); parent != "" {
-		row["parent_space_id"] = parent // folds under its parent worktree like the terminals' sessions (#2073)
+		row.ParentSpaceID = orcawire.SpaceID(parent) // folds under its parent worktree like the terminals' sessions (#2073)
 	}
 	if c.row != nil && c.row.LastAssistantMessage != "" {
-		row["last_text"] = b.local.Preview(c.row.LastAssistantMessage)
+		row.LastText = b.local.Preview(c.row.LastAssistantMessage)
 	}
 	if o := h.opts; o != nil {
 		if mode := orcaRowMode(o); mode != "" {
-			row["permission_mode"] = mode
+			row.PermissionMode = mode
 		}
 		if o.Effort != "" {
-			row["effort"] = o.Effort
+			row.Effort = o.Effort
 		}
 		if o.Model != "" {
-			row["model"] = o.Model
+			row.Model = o.Model
 		}
 	}
 	return row
@@ -525,10 +587,10 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 	go func() {
 		defer cancel()
 		var res proto.Resolution
-		err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": ix}, &res)
+		err := b.peer.Call(askCtx, "interaction.create", interactionParams{Interaction: ix}, &res)
 		if askCtx.Err() != nil {
 			if ctx.Err() == nil {
-				_ = b.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID})
+				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 			}
 			return
 		}
@@ -604,7 +666,7 @@ func (b *Bridge) orcaInteraction(persona string, p orcart.Prompt) *proto.Interac
 		if body.Detail != nil {
 			ix.Summary = *body.Detail
 			// Claude's tool calls come as their input in JSON: the card shows it as a hook's card does.
-			var input map[string]any
+			var input map[string]json.RawMessage
 			if d := strings.TrimSpace(*body.Detail); strings.HasPrefix(d, "{") && json.Unmarshal([]byte(d), &input) == nil {
 				ix.ToolInput = json.RawMessage(d)
 				ix.Summary = b.local.ToolSummary(ix.ToolName, ix.ToolInput)
@@ -798,7 +860,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		orcaControlParams
 	}
 	_ = json.Unmarshal(params, &p)
-	ok := map[string]any{"ok": true}
+	ok := okResult{OK: true}
 	switch method {
 	case "session.watch", "session.unwatch":
 		return ok, nil // a transcript is the node's to follow; a journal's rows come with the row's rev
@@ -881,7 +943,7 @@ func (b *Bridge) reopen(ctx context.Context, orca string) error {
 		var e *orcart.Error
 		if errors.As(err, &e) && strings.HasPrefix(e.Code, "agent_session_") && e.Code != "agent_session_operation_unknown" {
 			b.local.ForgetChat(orca)
-			return orcaChatErr("session_gone", "orca_session_gone", map[string]any{"delivered": "none"}, "")
+			return orcaChatErr("session_gone", "orca_session_gone", &chatErrorData{Delivered: "none"}, "")
 		}
 		return err
 	}
@@ -904,18 +966,18 @@ func (b *Bridge) reopen(ctx context.Context, orca string) error {
 // orcaChatErr is one of the bridge's refusals: the code the node and the apps act on, a reason the hub words in the
 // user's language (apierr, rpc-errors.<reason>), and the node's own words for an older hub. detail is Orca's own words,
 // shown beside.
-func orcaChatErr(code, reason string, data map[string]any, detail string) *rpc.Error {
+func orcaChatErr(code, reason string, data *chatErrorData, detail string) *rpc.Error {
 	if data == nil {
-		data = map[string]any{}
+		data = &chatErrorData{}
 	}
-	data["reason"] = reason
+	data.Reason = reason
 	if detail != "" {
-		data["detail"] = detail
+		data.Detail = detail
 	}
 	raw, _ := json.Marshal(data)
 	args := i18n.Args{"detail": detail}
-	if program, _ := data["program"].(string); program != "" {
-		args["program"] = program // the provider its words name (orca_chat_runtime_missing), as the hub's do
+	if data.Program != "" {
+		args["program"] = data.Program // the provider its words name (orca_chat_runtime_missing), as the hub's do
 	}
 	return &rpc.Error{Code: code, Message: i18n.T(i18n.Default, "rpc-errors."+reason, args), Data: raw}
 }
@@ -929,11 +991,11 @@ func orcaWriteErr(err error) error {
 	case errors.As(err, &re):
 		return err // the bridge's own
 	case errors.Is(err, orcart.ErrNotRunning):
-		return orcaChatErr("runtime_away", "orca_away", map[string]any{"delivered": "none"}, "")
+		return orcaChatErr("runtime_away", "orca_away", &chatErrorData{Delivered: "none"}, "")
 	case errors.As(err, &e) && orcart.Refused(err):
-		return orcaChatErr("refused", "orca_refused", map[string]any{"delivered": "none"}, firstOf(e.Message, e.Code))
+		return orcaChatErr("refused", "orca_refused", &chatErrorData{Delivered: "none"}, firstOf(e.Message, e.Code))
 	case errors.As(err, &e) && e.Code == "agent_session_operation_unknown":
-		return orcaChatErr("unknown", "orca_unknown", map[string]any{"delivered": "unknown"}, "")
+		return orcaChatErr("unknown", "orca_unknown", &chatErrorData{Delivered: "unknown"}, "")
 	}
 	return err
 }

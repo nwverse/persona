@@ -114,8 +114,8 @@ func (h *Host) RemoveAgentWorktree(ctx context.Context, w *orcart.Worktree, dele
 		Removing      bool `json:"removing"`
 		BranchDeleted bool `json:"branchDeleted"`
 	}
-	err = h.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + w.WorktreeID, "hostId": "local",
-		"deleteBranch": deleteBranch, "force": force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
+	err = h.c.Call(ctx, 2*time.Minute, "worktree.rm", worktreeRmParams{Worktree: "id:" + w.WorktreeID, HostID: "local",
+		DeleteBranch: deleteBranch, Force: force, RunHooks: true, WaitForBackgroundRemoval: true}, &result)
 	if err != nil {
 		return res, true, h.local.Refusal("worktree_failed", RuntimeError(err).Error(), nil)
 	}

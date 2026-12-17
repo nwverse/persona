@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -164,7 +165,7 @@ func (local orcaBridgeLocal) NoteChat(orca, agent, provider, title string, tree 
 	return entry.Persona, entry.Title, entry.Updated
 }
 
-func (local orcaBridgeLocal) AppendClosed(rows []map[string]any, open map[string]bool, taken map[string]string, closed map[string]bool, now time.Time) []map[string]any {
+func (local orcaBridgeLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, now time.Time) []*orcawire.SessionRow {
 	for _, entry := range local.closed(open, taken, now) {
 		rows = append(rows, orcaClosedRow(entry))
 		taken[entry.Persona] = entry.Orca
@@ -205,15 +206,16 @@ func (orcaBridgeLocal) StartID(requested string) string {
 
 // orcaClosedRow is the row of a chat closed in Orca, from the book: not running, its content read as when it was open,
 // and a message to it opens it in Orca again. Nothing else is offered on it.
-func orcaClosedRow(e orcaBookEntry) map[string]any {
+func orcaClosedRow(e orcaBookEntry) *orcawire.SessionRow {
 	updated := time.UnixMilli(max(e.Updated, e.Seen)).UTC()
-	row := map[string]any{"session_id": e.Persona, "title": firstOf(e.Title, filepath.Base(e.Cwd)), "cwd": e.Cwd,
-		"status": proto.StatusOffline, "updated_at": updated, "rev": max(e.Updated, e.Seen), "space_id": e.Space,
-		"space_name":   orcaSpaceLabel(e.Branch, e.Cwd),
-		"capabilities": map[string]any{"modes": false, "model": false, "rewind": false}}
+	no := false
+	row := &orcawire.SessionRow{SessionID: orcawire.SessionID(e.Persona), Title: firstOf(e.Title, filepath.Base(e.Cwd)), Cwd: e.Cwd,
+		Status: proto.StatusOffline, UpdatedAt: updated, Rev: max(e.Updated, e.Seen), SpaceID: orcawire.SpaceID(e.Space),
+		SpaceName:    orcaSpaceLabel(e.Branch, e.Cwd),
+		Capabilities: &orcawire.SessionCaps{Modes: &no, Model: &no, Rewind: false}}
 	orcahost.AgentFields(row, e.Agent, e.Provider)
 	if e.Parent != "" {
-		row["parent_space_id"] = e.Parent
+		row.ParentSpaceID = orcawire.SpaceID(e.Parent)
 	}
 	return row
 }

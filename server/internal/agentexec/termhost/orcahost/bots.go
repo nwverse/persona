@@ -281,10 +281,10 @@ func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it pro
 	go func() {
 		defer cancel()
 		var res proto.Resolution
-		err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": ix}, &res)
+		err := b.peer.Call(askCtx, "interaction.create", interactionParams{Interaction: ix}, &res)
 		if askCtx.Err() != nil {
 			if ctx.Err() == nil {
-				_ = b.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID})
+				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 			}
 			return
 		}

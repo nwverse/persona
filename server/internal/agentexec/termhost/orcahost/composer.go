@@ -24,6 +24,83 @@ func composerError(ctx context.Context, key string, args ...i18n.Args) error {
 
 type Composer func(context.Context, string, string) (*Host, Worktree, []Worktree, func(), error)
 
+// composer wire params, one struct per Orca method. The tags keep the historical JSON keys exactly.
+type worktreePSParams struct {
+	Limit           int `json:"limit"`
+	AfterSnapshotID any `json:"afterSnapshotId"`
+}
+
+type repoShowParams struct {
+	Repo       string `json:"repo"`
+	RepoHostID string `json:"repoHostId"`
+}
+
+type repoParams struct {
+	Repo string `json:"repo"`
+}
+
+type workItemParams struct {
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Type   string `json:"type,omitempty"`
+}
+
+type listWorkItemsParams struct {
+	Repo  string `json:"repo"`
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+}
+
+type saveSparsePresetParams struct {
+	Repo        string   `json:"repo"`
+	Name        string   `json:"name"`
+	Directories []string `json:"directories"`
+}
+
+type resolvePrBaseParams struct {
+	Repo              string `json:"repo"`
+	PRNumber          int    `json:"prNumber"`
+	HeadRefName       string `json:"headRefName"`
+	BaseRefName       string `json:"baseRefName"`
+	IsCrossRepository bool   `json:"isCrossRepository"`
+}
+
+// sparseCheckoutParams is the sparseCheckout object of worktree.create.
+type sparseCheckoutParams struct {
+	Directories []string `json:"directories"`
+	PresetID    string   `json:"presetId"`
+}
+
+// worktreeCreateParams is worktree.create's params: the optional keys are omitted exactly where the historical map
+// never set them (nameWasGenerated is explicitly deleted once a review source is chosen).
+type worktreeCreateParams struct {
+	Repo                  string                `json:"repo"`
+	RepoHostID            string                `json:"repoHostId"`
+	Name                  string                `json:"name"`
+	BaseBranch            string                `json:"baseBranch"`
+	Activate              bool                  `json:"activate"`
+	SetupDecision         string                `json:"setupDecision"`
+	NameWasGenerated      bool                  `json:"nameWasGenerated,omitempty"`
+	BranchNameOverride    string                `json:"branchNameOverride,omitempty"`
+	BranchIntent          string                `json:"branchIntent,omitempty"`
+	NoParent              bool                  `json:"noParent,omitempty"`
+	ParentWorktree        string                `json:"parentWorktree,omitempty"`
+	MatchFolderWorkspaces bool                  `json:"matchFolderWorkspaces,omitempty"`
+	Comment               string                `json:"comment,omitempty"`
+	SparseCheckout        *sparseCheckoutParams `json:"sparseCheckout,omitempty"`
+	DisplayName           string                `json:"displayName,omitempty"`
+	DisplayNameKind       string                `json:"displayNameKind,omitempty"`
+	LinkedIssue           int                   `json:"linkedIssue,omitempty"`
+	LinkedPR              int                   `json:"linkedPR,omitempty"`
+	CompareBaseRef        string                `json:"compareBaseRef,omitempty"`
+	PushTarget            json.RawMessage       `json:"pushTarget,omitempty"`
+}
+
+// workItemListReply is Sources' {"items":[...]} answer for a numbered work item.
+type workItemListReply struct {
+	Items []worktreeSource `json:"items"`
+}
+
 func (o *Host) ComposerWorkspace(ctx context.Context, id string) (Worktree, []Worktree, error) {
 	trees, err := composerCatalog(ctx, o)
 	if err != nil {
@@ -54,7 +131,7 @@ func composerCatalog(ctx context.Context, o *Host) ([]orcart.Worktree, error) {
 		Truncated bool              `json:"truncated"`
 		Unchanged bool              `json:"unchanged"`
 	}
-	if err := o.c.Call(ctx, orcart.ListTimeout, "worktree.ps", map[string]any{"limit": 100000, "afterSnapshotId": nil}, &res); err != nil {
+	if err := o.c.Call(ctx, orcart.ListTimeout, "worktree.ps", worktreePSParams{Limit: 100000, AfterSnapshotID: nil}, &res); err != nil {
 		return nil, err
 	}
 	if res.Truncated || res.Unchanged || res.Total > len(res.Worktrees) {
@@ -78,7 +155,7 @@ func classifyComposerWorkspace(ctx context.Context, o *Host, w orcart.Worktree) 
 			Kind string `json:"kind"`
 		} `json:"repo"`
 	}
-	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.show", map[string]any{"repo": selector, "repoHostId": "local"}, &info); err != nil {
+	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.show", repoShowParams{Repo: selector, RepoHostID: "local"}, &info); err != nil {
 		return w, RuntimeError(err)
 	}
 	if info.Repo.Kind == "folder" {
@@ -147,13 +224,13 @@ func (resolve Composer) Prepare(ctx context.Context, kind, id string) (proto.Wor
 			BaseRef     string `json:"worktreeBaseRef"`
 		} `json:"repo"`
 	}
-	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.show", map[string]any{"repo": selector, "repoHostId": "local"}, &info); err != nil {
+	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.show", repoShowParams{Repo: selector, RepoHostID: "local"}, &info); err != nil {
 		return proto.WorktreePrepare{}, RuntimeError(err)
 	}
 	var presets struct {
 		Presets []proto.WorktreePreset `json:"presets"`
 	}
-	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.sparsePresets", map[string]any{"repo": selector}, &presets); err != nil {
+	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.sparsePresets", repoParams{Repo: selector}, &presets); err != nil {
 		return proto.WorktreePrepare{}, RuntimeError(err)
 	}
 	refs, err := o.local.Git(ctx, repo.Root, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags")
@@ -289,34 +366,34 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 	if len(name) > maxBranch || strings.ContainsAny(name, "/\\\r\n\x00") || name == "." || name == ".." {
 		return res, composerError(ctx, "name_invalid")
 	}
-	p := map[string]any{"repo": selector, "repoHostId": "local", "name": name, "baseBranch": base, "activate": false, "setupDecision": "inherit"}
+	p := worktreeCreateParams{Repo: selector, RepoHostID: "local", Name: name, BaseBranch: base, Activate: false, SetupDecision: "inherit"}
 	if generated {
-		p["nameWasGenerated"] = true
+		p.NameWasGenerated = true
 	}
 	if branch != "" {
-		p["branchNameOverride"] = branch
+		p.BranchNameOverride = branch
 		// Pin a selected branch independently of directory-name retries. Review sources carry their own branch intent.
 		if !strings.HasPrefix(in.Source, "pr:") {
-			p["branchIntent"] = "create-exact"
+			p.BranchIntent = "create-exact"
 			if reuseBranch {
-				p["branchIntent"] = "open-existing-v2"
+				p.BranchIntent = "open-existing-v2"
 			}
 		}
 	}
 	if in.NoParent {
-		p["noParent"] = true
+		p.NoParent = true
 	} else {
-		p["parentWorktree"] = "id:" + in.Parent
-		p["matchFolderWorkspaces"] = true
+		p.ParentWorktree = "id:" + in.Parent
+		p.MatchFolderWorkspaces = true
 	}
 	if note := strings.TrimSpace(in.Note); note != "" {
-		p["comment"] = note
+		p.Comment = note
 	}
 	if in.Preset != "" {
 		found := false
 		for _, preset := range prepared.Composer.Presets {
 			if string(preset.ID) == in.Preset {
-				p["sparseCheckout"] = map[string]any{"directories": preset.Directories, "presetId": string(preset.ID)}
+				p.SparseCheckout = &sparseCheckoutParams{Directories: preset.Directories, PresetID: string(preset.ID)}
 				found = true
 				break
 			}
@@ -332,7 +409,7 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 			return res, composerError(ctx, "source_invalid")
 		}
 		var item *worktreeSource
-		if e = o.c.Call(ctx, 30*time.Second, "github.workItem", map[string]any{"repo": selector, "number": num, "type": typ}, &item); e != nil {
+		if e = o.c.Call(ctx, 30*time.Second, "github.workItem", workItemParams{Repo: selector, Number: num, Type: typ}, &item); e != nil {
 			return res, e
 		}
 		if item == nil || item.Number != num || item.Type != typ {
@@ -341,18 +418,18 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 		if in.SourceURL == "" || item.URL != in.SourceURL {
 			return res, composerError(ctx, "source_changed")
 		}
-		p["displayName"], p["displayNameKind"] = item.Title, "user"
-		delete(p, "nameWasGenerated")
+		p.DisplayName, p.DisplayNameKind = item.Title, "user"
+		p.NameWasGenerated = false // the historical map deleted nameWasGenerated here
 		if strings.TrimSpace(in.Name) == "" {
-			p["name"] = typ + "-" + number
+			p.Name = typ + "-" + number
 		}
 		if typ == "pr" && reuseBranch {
 			return res, composerError(ctx, "source_branch_conflict")
 		}
 		if typ == "issue" {
-			p["linkedIssue"] = num
+			p.LinkedIssue = num
 		} else {
-			p["linkedPR"] = num
+			p.LinkedPR = num
 			var resolved struct {
 				Base    string          `json:"baseBranch"`
 				Compare string          `json:"compareBaseRef"`
@@ -360,8 +437,8 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 				Push    json.RawMessage `json:"pushTarget"`
 				Error   string          `json:"error"`
 			}
-			if e = o.c.Call(ctx, orcart.WorktreeTimeout, "worktree.resolvePrBase", map[string]any{"repo": selector, "prNumber": num, "headRefName": item.Branch,
-				"baseRefName": item.Base, "isCrossRepository": item.Cross}, &resolved); e != nil {
+			if e = o.c.Call(ctx, orcart.WorktreeTimeout, "worktree.resolvePrBase", resolvePrBaseParams{Repo: selector, PRNumber: num, HeadRefName: item.Branch,
+				BaseRefName: item.Base, IsCrossRepository: item.Cross}, &resolved); e != nil {
 				return res, e
 			}
 			if resolved.Error != "" {
@@ -370,15 +447,15 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 			if resolved.Base == "" {
 				return res, composerError(ctx, "pr_unresolved")
 			}
-			p["baseBranch"] = resolved.Base
+			p.BaseBranch = resolved.Base
 			if resolved.Compare != "" {
-				p["compareBaseRef"] = resolved.Compare
+				p.CompareBaseRef = resolved.Compare
 			}
 			if branch == "" && resolved.Branch != "" {
-				p["branchNameOverride"] = resolved.Branch
+				p.BranchNameOverride = resolved.Branch
 			}
 			if len(resolved.Push) > 0 && string(resolved.Push) != "null" {
-				p["pushTarget"] = resolved.Push
+				p.PushTarget = resolved.Push
 			}
 		}
 	}
@@ -450,9 +527,9 @@ func (resolve Composer) Sources(ctx context.Context, kind, id string, raw json.R
 		}
 	}
 	if num, e := strconv.Atoi(number); e == nil && num > 0 {
-		p := map[string]any{"repo": selector, "number": num}
+		p := workItemParams{Repo: selector, Number: num}
 		if typ != "" {
-			p["type"] = typ
+			p.Type = typ
 		}
 		var item *worktreeSource
 		if err = o.c.Call(ctx, 30*time.Second, "github.workItem", p, &item); err != nil {
@@ -464,15 +541,18 @@ func (resolve Composer) Sources(ctx context.Context, kind, id string, raw json.R
 		if typ != "" && !strings.EqualFold(strings.TrimRight(item.URL, "/"), strings.TrimRight(query, "/")) {
 			return nil, composerError(ctx, "url_project")
 		}
-		return map[string]any{"items": []worktreeSource{*item}}, nil
+		return workItemListReply{Items: []worktreeSource{*item}}, nil
 	}
 	var result json.RawMessage
-	err = o.c.Call(ctx, 30*time.Second, "github.listWorkItems", map[string]any{"repo": selector, "query": query, "limit": 30}, &result)
+	err = o.c.Call(ctx, 30*time.Second, "github.listWorkItems", listWorkItemsParams{Repo: selector, Query: query, Limit: 30}, &result)
 	if err == nil {
-		var response map[string]any
+		// The list answer is Orca's opaque envelope; keep its values as raw JSON and only inspect the errors object.
+		var response map[string]json.RawMessage
 		if json.Unmarshal(result, &response) == nil {
-			if sourceErrors, ok := response["errors"].(map[string]any); ok && len(sourceErrors) > 0 {
-				response["warning"] = i18n.T(i18n.From(ctx), "worktree-composer.github_unavailable")
+			var sourceErrors map[string]json.RawMessage
+			if raw, ok := response["errors"]; ok && json.Unmarshal(raw, &sourceErrors) == nil && len(sourceErrors) > 0 {
+				warning, _ := json.Marshal(i18n.T(i18n.From(ctx), "worktree-composer.github_unavailable"))
+				response["warning"] = warning
 				return response, nil
 			}
 		}
@@ -515,6 +595,6 @@ func (resolve Composer) SavePreset(ctx context.Context, kind, id string, raw jso
 		return nil, composerError(ctx, "preset_empty")
 	}
 	var result json.RawMessage
-	err = o.c.Call(ctx, orcart.CallTimeout, "repo.saveSparsePreset", map[string]any{"repo": selector, "name": strings.TrimSpace(in.Name), "directories": dirs}, &result)
+	err = o.c.Call(ctx, orcart.CallTimeout, "repo.saveSparsePreset", saveSparsePresetParams{Repo: selector, Name: strings.TrimSpace(in.Name), Directories: dirs}, &result)
 	return result, err
 }

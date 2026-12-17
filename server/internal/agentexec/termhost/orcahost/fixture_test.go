@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -57,7 +58,7 @@ func (local *testLocal) WindowsShell() (string, error) {
 func (*testLocal) DirectoryCommand(dir, command string) string {
 	return "Set-Location -LiteralPath '" + strings.ReplaceAll(dir, "'", "''") + "'; " + command
 }
-func (*testLocal) Refusal(code, message string, data map[string]any) error {
+func (*testLocal) Refusal(code, message string, data *orcawire.RefusalData) error {
 	return &rpc.Error{Code: code, Message: message}
 }
 

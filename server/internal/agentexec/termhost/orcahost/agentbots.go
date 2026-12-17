@@ -13,6 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// acceptedResult is agentbot.send's {"accepted":true} receipt (agents.BotSendReceipt).
+type acceptedResult struct {
+	Accepted bool `json:"accepted"`
+}
+
 // Registered bot endpoints use the same Orca client as the structured-session bridge. The manager supplies an exact
 // session ID, or a bot ID whose open Home Chat this node resolves (bots.chats) on every call; this node never selects a
 // first/default bot or another chat, and the manager never dials Orca. agentbot.roster and agentbot.items list the
@@ -88,7 +93,7 @@ func HandleAgentBot(ctx context.Context, method string, raw json.RawMessage, orc
 		if err != nil {
 			return nil, agentBotSendError(err)
 		}
-		return map[string]any{"accepted": true}, nil
+		return acceptedResult{Accepted: true}, nil
 	default:
 		return nil, agentBotRPCError("invalid", "unsupported bot method")
 	}

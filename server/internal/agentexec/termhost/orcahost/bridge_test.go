@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -36,7 +37,7 @@ func TestOrcaBridgeStartCreatesOnAnOlderOrca(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row, _ := res.(map[string]any)["session"].(map[string]any); row["session_id"] != orcaStartHubID || row["started_by_persona"] != true {
+	if reply, ok := res.(startSessionReply); !ok || reply.Session.SessionID != orcaStartHubID || !reply.Session.StartedByPersona {
 		t.Fatalf("started %v", res)
 	}
 	creates := fake.Params("agentSession.create")
@@ -101,10 +102,10 @@ func TestOrcaBridgeWriteReplay(t *testing.T) {
 }
 
 func TestOrcaBridgeUnsupportedModes(t *testing.T) {
-	row := map[string]any{}
+	row := &orcawire.SessionRow{}
 	orcaControls(row, "pi", &orcart.Options{InteractionMode: ""}, nil)
-	if caps := row["capabilities"].(map[string]any); caps["permission_modes"] != nil {
-		t.Fatalf("pi offered %v", caps)
+	if row.Capabilities.PermissionModes != nil {
+		t.Fatalf("pi offered %v", row.Capabilities.PermissionModes)
 	}
 }
 

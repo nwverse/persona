@@ -10,7 +10,7 @@ import (
 
 const (
 	ChatID   = "claude_0b0e9c8e_6f1a_4c3e_9d2b_4a5f6e7d8c9b"
-	ChatUUID = "0b0e9c8e-6f1a-4c3e-9d2b-4a5f6e7d8c9b"
+	ChatUUID = "0b0e9c8e-6f1a-4c69-8d7e-0a1b2c3d4e5f"
 	// A Codex chat: Orca's session id and its Codex thread.
 	CodexID     = "codex_1234abcd"
 	CodexThread = "0199c5a2-1b2c-7d3e-8f40-5a6b7c8d9e0f"
@@ -32,51 +32,130 @@ type Chats struct {
 	Journal        []any  // the Codex chat's journal rows
 }
 
+// fakeCursor is the history page's liveCursor.
+type fakeCursor struct {
+	Epoch    string `json:"epoch"`
+	Sequence int64  `json:"sequence"`
+}
+
+// fakeHistoryPage is agentSession.history's page. Items stays []any because tests inject raw journal rows.
+type fakeHistoryPage struct {
+	Fence      int         `json:"fence"`
+	Working    bool        `json:"working"`
+	Epoch      string      `json:"epoch"`
+	Items      []any       `json:"items"`
+	LiveCursor *fakeCursor `json:"liveCursor"`
+}
+
+// fakeProviderSession is the providerSession object history answers.
+type fakeProviderSession struct {
+	Key string `json:"key"`
+	ID  string `json:"id"`
+}
+
+// fakeHistoryReply is agentSession.history's result envelope.
+type fakeHistoryReply struct {
+	OK              bool                 `json:"ok"`
+	Page            fakeHistoryPage      `json:"page"`
+	ProviderSession *fakeProviderSession `json:"providerSession,omitempty"`
+}
+
+// fakeMarker is currentRequests' marker.
+type fakeMarker struct {
+	Version string `json:"version"`
+}
+
+// fakeRequestsReply is agentSession.currentRequests' result.
+type fakeRequestsReply struct {
+	Marker     fakeMarker `json:"marker"`
+	JSON       string     `json:"json"`
+	NextCursor any        `json:"nextCursor"`
+	Restart    bool       `json:"restart,omitempty"`
+}
+
+// fakeOptionsCurrent is the default agentSession.options current value.
+type fakeOptionsCurrent struct {
+	PermissionMode string `json:"permissionMode"`
+	Effort         string `json:"effort"`
+	Model          string `json:"model"`
+}
+
+// fakeOptionsReply is agentSession.options' default result.
+type fakeOptionsReply struct {
+	Current fakeOptionsCurrent `json:"current"`
+}
+
+// fakeTabsSnapshot is one session.tabs.listAll snapshot.
+type fakeTabsSnapshot struct {
+	Worktree string `json:"worktree"`
+	Tabs     []any  `json:"tabs"`
+}
+
+// fakeTabsReply is session.tabs.listAll's result.
+type fakeTabsReply struct {
+	Snapshots []fakeTabsSnapshot `json:"snapshots"`
+}
+
+// fakeOKValue is the {"ok":true,"value":{}} answer the write methods return.
+type fakeOKValue struct {
+	OK    bool     `json:"ok"`
+	Value struct{} `json:"value"`
+}
+
+// fakeRevealReply is agentSession.reveal's result.
+type fakeRevealReply struct {
+	OK          bool   `json:"ok"`
+	SessionID   string `json:"sessionId"`
+	WorkspaceID string `json:"workspaceId"`
+	Agent       string `json:"agent"`
+	Readable    bool   `json:"readable"`
+}
+
 func NewChats(t *testing.T) *Chats {
 	t.Helper()
 	o := &Chats{Fake: orcarttest.New(t), state: "done", Title: "Refactor the parser", Preview: "Done: tests pass.", requests: "[]", Claude: true, codex: true, Provider: ChatUUID}
 	o.trees()
-	o.Fake.Handle("agentSession.history", func(p map[string]any) any {
+	o.Fake.Handle("agentSession.history", func(p orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		page := map[string]any{"fence": 3, "working": false, "epoch": "ep-1", "items": []any{},
-			"liveCursor": map[string]any{"epoch": "ep-1", "sequence": 0}}
+		page := fakeHistoryPage{Fence: 3, Working: false, Epoch: "ep-1", Items: []any{},
+			LiveCursor: &fakeCursor{Epoch: "ep-1", Sequence: 0}}
 		switch p["sessionId"] {
 		case ChatID:
 			if o.Provider == "" {
-				return map[string]any{"ok": true, "page": page}
+				return fakeHistoryReply{OK: true, Page: page}
 			}
-			return map[string]any{"ok": true, "page": page, "providerSession": map[string]any{"key": "session_id", "id": o.Provider}}
+			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: o.Provider}}
 		case CodexID:
-			page["items"] = o.Journal
-			page["liveCursor"] = map[string]any{"epoch": "ep-1", "sequence": len(o.Journal) * 2}
-			return map[string]any{"ok": true, "page": page, "providerSession": map[string]any{"key": "session_id", "id": CodexThread}}
+			page.Items = o.Journal
+			page.LiveCursor = &fakeCursor{Epoch: "ep-1", Sequence: int64(len(o.Journal) * 2)}
+			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: CodexThread}}
 		}
 		return orcarttest.Fail{Code: "agent_session_identity_required"}
 	})
-	o.Fake.Handle("agentSession.options", func(map[string]any) any {
-		return map[string]any{"current": map[string]any{"permissionMode": "accept-edits", "effort": "high", "model": "opus"}}
+	o.Fake.Handle("agentSession.options", func(orcarttest.Params) any {
+		return fakeOptionsReply{Current: fakeOptionsCurrent{PermissionMode: "accept-edits", Effort: "high", Model: "opus"}}
 	})
-	o.Fake.Handle("agentSession.currentRequests", func(p map[string]any) any {
+	o.Fake.Handle("agentSession.currentRequests", func(p orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		marker := map[string]any{"version": "v1"}
+		marker := fakeMarker{Version: "v1"}
 		if p["version"] != "v1" {
-			return map[string]any{"marker": marker, "json": "", "nextCursor": 0, "restart": true}
+			return fakeRequestsReply{Marker: marker, JSON: "", NextCursor: 0, Restart: true}
 		}
-		return map[string]any{"marker": marker, "json": o.requests, "nextCursor": nil}
+		return fakeRequestsReply{Marker: marker, JSON: o.requests, NextCursor: nil}
 	})
-	o.Fake.Handle("session.tabs.listAll", func(map[string]any) any {
+	o.Fake.Handle("session.tabs.listAll", func(orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		return map[string]any{"snapshots": []any{map[string]any{"worktree": "repo::/w/app", "tabs": o.Tabs}}}
+		return fakeTabsReply{Snapshots: []fakeTabsSnapshot{{Worktree: "repo::/w/app", Tabs: o.Tabs}}}
 	})
 	for _, m := range []string{"agentSession.send", "agentSession.cancel", "agentSession.setOption",
 		"agentSession.respondToApproval", "agentSession.respondToQuestion"} {
-		o.Fake.Handle(m, func(map[string]any) any { return map[string]any{"ok": true, "value": map[string]any{}} })
+		o.Fake.Handle(m, func(orcarttest.Params) any { return fakeOKValue{OK: true} })
 	}
-	o.Fake.Handle("agentSession.reveal", func(p map[string]any) any {
-		return map[string]any{"ok": true, "sessionId": p["sessionId"], "workspaceId": "repo::/w/app", "agent": "claude", "readable": true}
+	o.Fake.Handle("agentSession.reveal", func(p orcarttest.Params) any {
+		return fakeRevealReply{OK: true, SessionID: p["sessionId"].(string), WorkspaceID: "repo::/w/app", Agent: "claude", Readable: true}
 	})
 	return o
 }
@@ -90,16 +169,16 @@ func (o *Chats) trees() {
 	}
 	agents := []any{}
 	if claude {
-		agents = append(agents, map[string]any{"paneKey": "structured-agent-session-" + ChatID + ":aa", "agentType": "claude",
-			"state": state, "mainAgent": map[string]any{"state": main}, "conversationName": title,
+		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + ChatID + ":aa", "agentType": "claude",
+			"state": state, "mainAgent": orcarttest.Params{"state": main}, "conversationName": title,
 			"lastAssistantMessage": preview, "updatedAt": 1793850000000})
 	}
 	if codex {
-		agents = append(agents, map[string]any{"paneKey": "structured-agent-session-" + CodexID + ":bb", "agentType": "codex",
+		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + CodexID + ":bb", "agentType": "codex",
 			"state": "done", "conversationName": "Fix the build", "updatedAt": 1793850001000})
 	}
-	agents = append(agents, map[string]any{"paneKey": "tab-1:leaf-1", "agentType": "claude", "state": "done"})
-	o.Fake.SetWorktrees(map[string]any{"worktreeId": "repo::/w/app", "path": "/w/app", "branch": "refs/heads/feat",
+	agents = append(agents, orcarttest.Params{"paneKey": "tab-1:leaf-1", "agentType": "claude", "state": "done"})
+	o.Fake.SetWorktrees(orcarttest.Params{"worktreeId": "repo::/w/app", "path": "/w/app", "branch": "refs/heads/feat",
 		"hostId": "local", "parentWorktreeId": "repo::/w/main", "agents": agents})
 }
 
@@ -121,26 +200,47 @@ func (o *Chats) With(change func(o *Chats)) {
 // ControlsCaps are the status.get capabilities of an Orca whose chats take every control (1.4.277).
 var ControlsCaps = []string{"terminal.prompt-delivery.v1", orcart.CapChatRename, orcart.CapChatRewind, orcart.CapAttentionAck}
 
-func (o *Chats) Controls(current map[string]any) {
-	o.Fake.SetStatus(map[string]any{"capabilities": ControlsCaps})
-	o.Fake.Handle("agentSession.options", func(map[string]any) any {
+// fakeControlsModels is one model in the options reply.
+type fakeControlsModel struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Efforts []any  `json:"efforts"`
+}
+
+// fakeControlsOptionsReply is the options answer Controls installs, with rewind and models.
+type fakeControlsOptionsReply struct {
+	Current orcarttest.Params   `json:"current"`
+	Rewind  fakeRewindSupported `json:"rewind"`
+	Models  []fakeControlsModel `json:"models"`
+}
+
+// fakeRewindSupported is the options rewind object.
+type fakeRewindSupported struct {
+	Supported bool `json:"supported"`
+}
+
+func (o *Chats) Controls(current orcarttest.Params) {
+	o.Fake.SetStatus(orcarttest.Params{"capabilities": ControlsCaps})
+	o.Fake.Handle("agentSession.options", func(orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		cur := map[string]any{}
+		cur := orcarttest.Params{}
 		for k, v := range current {
 			cur[k] = v
 		}
-		return map[string]any{"current": cur, "rewind": map[string]any{"supported": true},
-			"models": []any{map[string]any{"id": "opus", "label": "Opus", "efforts": []any{"low", "high", "max"}},
-				map[string]any{"id": "gpt-6.2-sol", "label": "Sol", "efforts": []any{map[string]any{"value": "low"},
-					map[string]any{"value": "xhigh"}, map[string]any{"value": "ultra"}}}}}
+		return fakeControlsOptionsReply{Current: cur, Rewind: fakeRewindSupported{Supported: true},
+			Models: []fakeControlsModel{
+				{ID: "opus", Label: "Opus", Efforts: []any{"low", "high", "max"}},
+				{ID: "gpt-6.2-sol", Label: "Sol", Efforts: []any{orcarttest.Params{"value": "low"},
+					orcarttest.Params{"value": "xhigh"}, orcarttest.Params{"value": "ultra"}}},
+			}}
 	})
-	o.Fake.Handle("agentSession.setOption", func(p map[string]any) any { // Orca keeps what it was set to
+	o.Fake.Handle("agentSession.setOption", func(p orcarttest.Params) any { // Orca keeps what it was set to
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		if k, _ := p["key"].(string); k != "" {
 			current[k] = p["value"]
 		}
-		return map[string]any{"ok": true, "value": map[string]any{}}
+		return fakeOKValue{OK: true}
 	})
 }

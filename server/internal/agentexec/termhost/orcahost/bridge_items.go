@@ -29,6 +29,16 @@ type orcaItemsParams struct {
 	AfterSeq  *int `json:"after_seq"`
 }
 
+// itemsPage is the session.items answer: the items, the newest sequence, the journal epoch and, for a tail/before
+// page, whether more rows exist. HasMore is a pointer so a present false is still written while an after-seq page
+// omits the key entirely.
+type itemsPage struct {
+	Items   []proto.Item `json:"items"`
+	ToSeq   int          `json:"to_seq"`
+	History string       `json:"history"`
+	HasMore *bool        `json:"has_more,omitempty"`
+}
+
 // items answers session.items from the chat's journal: the newest rows, the ones before before_seq, or the ones
 // written since after_seq.
 func (b *Bridge) items(ctx context.Context, orca string, p orcaItemsParams) (any, error) {
@@ -59,9 +69,10 @@ func (b *Bridge) items(ctx context.Context, orca string, p orcaItemsParams) (any
 	if err != nil {
 		return nil, orcaWriteErr(err)
 	}
-	out := map[string]any{"items": orcaItems(page.Items), "to_seq": int(page.Live), "history": "orca:" + page.Epoch}
+	out := itemsPage{Items: orcaItems(page.Items), ToSeq: int(page.Live), History: "orca:" + page.Epoch}
 	if p.AfterSeq == nil {
-		out["has_more"] = page.HasOlder
+		hasMore := page.HasOlder
+		out.HasMore = &hasMore
 	}
 	return out, nil
 }

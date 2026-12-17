@@ -89,16 +89,32 @@ type removal struct {
 	BranchDeleted bool `json:"branchDeleted"`
 }
 
+// worktreeRmParams are worktree.rm's params for a Persona-owned worktree removal.
+type worktreeRmParams struct {
+	Worktree                 string `json:"worktree"`
+	HostID                   string `json:"hostId"`
+	DeleteBranch             bool   `json:"deleteBranch"`
+	Force                    bool   `json:"force"`
+	RunHooks                 bool   `json:"runHooks"`
+	WaitForBackgroundRemoval bool   `json:"waitForBackgroundRemoval"`
+}
+
+// folderDeleteParams are folderWorkspace.delete's params.
+type folderDeleteParams struct {
+	FolderWorkspaceID string `json:"folderWorkspaceId"`
+	RequireUniqueID   bool   `json:"requireUniqueId"`
+}
+
 func (o *Host) DeleteWorkspace(ctx context.Context, id string, folder, deleteBranch, force bool, clearSeeded func() bool) (removal, error) {
 	var result removal
 	var err error
 	if folder {
-		err = o.c.Call(ctx, 2*time.Minute, "folderWorkspace.delete", map[string]any{
-			"folderWorkspaceId": strings.TrimPrefix(id, "folder:"), "requireUniqueId": true}, &result)
+		err = o.c.Call(ctx, 2*time.Minute, "folderWorkspace.delete", folderDeleteParams{
+			FolderWorkspaceID: strings.TrimPrefix(id, "folder:"), RequireUniqueID: true}, &result)
 	} else {
 		callRM := func() error {
-			return o.c.Call(ctx, 2*time.Minute, "worktree.rm", map[string]any{"worktree": "id:" + id, "hostId": "local",
-				"deleteBranch": deleteBranch, "force": force, "runHooks": true, "waitForBackgroundRemoval": true}, &result)
+			return o.c.Call(ctx, 2*time.Minute, "worktree.rm", worktreeRmParams{Worktree: "id:" + id, HostID: "local",
+				DeleteBranch: deleteBranch, Force: force, RunHooks: true, WaitForBackgroundRemoval: true}, &result)
 		}
 		err = callRM()
 		if err != nil {

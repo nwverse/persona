@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -67,10 +68,10 @@ func (b *Bridge) status(ctx context.Context) *orcart.Status {
 // permission modes Orca takes for it (capabilities.permission_modes: its approval as default, full access as
 // bypassPermissions, plan where it takes Orca's interaction mode) and the efforts its model has; a chat Orca cannot
 // rewind says so.
-func orcaControls(row map[string]any, agent string, o *orcart.Options, st *orcart.Status) {
-	caps := map[string]any{"rewind": st.Has(orcart.CapChatRewind) && o != nil && o.Rewind}
+func orcaControls(row *orcawire.SessionRow, agent string, o *orcart.Options, st *orcart.Status) {
+	caps := &orcawire.SessionCaps{Rewind: st.Has(orcart.CapChatRewind) && o != nil && o.Rewind}
 	if agent == "claude" {
-		row["bypass_available"] = true
+		row.BypassAvailable = true
 	} else {
 		var modes []string
 		for _, mode := range proto.PermissionModes {
@@ -79,7 +80,7 @@ func orcaControls(row map[string]any, agent string, o *orcart.Options, st *orcar
 			}
 		}
 		if len(modes) > 0 {
-			caps["permission_modes"] = modes
+			caps.PermissionModes = modes
 		}
 		if o != nil {
 			var efforts []string
@@ -89,11 +90,11 @@ func orcaControls(row map[string]any, agent string, o *orcart.Options, st *orcar
 				}
 			}
 			if len(efforts) > 0 {
-				row["efforts"] = efforts
+				row.Efforts = efforts
 			}
 		}
 	}
-	row["capabilities"] = caps
+	row.Capabilities = caps
 }
 
 // orcaRowMode is a row's permission mode in Persona's words: plan while Orca's interaction mode is, else Orca's
@@ -249,8 +250,8 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 			b.reread(orca, true)
 			// The app puts the message back in its own input box: nothing of it is left in one the next message
 			// from Persona goes through.
-			return map[string]any{"prompt": prompt, "restore": restoreConversation, "code_restored": false,
-				"input_cleared": true}, nil
+			return rewindReply{Prompt: prompt, Restore: restoreConversation, CodeRestored: false,
+				InputCleared: true}, nil
 		case reason == "stale-epoch":
 			return nil, rewindError(rewindMismatch, "The conversation changed meanwhile. Nothing was changed.")
 		case reason == "busy":

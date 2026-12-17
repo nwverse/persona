@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +35,7 @@ type Local interface {
 	ComposerRepo(context.Context, string) (proto.WorktreePrepare, error)
 	CheckBranch(context.Context, string, string) error
 	BranchExists(context.Context, string, string) bool
-	Refusal(string, string, map[string]any) error
+	Refusal(string, string, *orcawire.RefusalData) error
 	Missing(error) error
 }
 
