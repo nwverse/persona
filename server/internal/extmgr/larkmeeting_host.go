@@ -214,7 +214,7 @@ type ownerGrants interface {
 const meetingOwnerScope = "vc:meeting.bot.realtime:write"
 
 // pairedGrants is the owner's grant holder and the owner paired now (nil, "" on a member hub or with no owner paired):
-// the calendar reads for the meetings the owner picks, which are always the paired owner's.
+// the calendar's authorization, which is always the paired owner's (its token goes through grants).
 func (a larkMeetingHost) pairedGrants() (ownerGrants, string) {
 	if a.h == nil || a.h.isMember() {
 		return nil, ""
@@ -393,11 +393,12 @@ func (a larkMeetingHost) SealSecret(plain string) (string, error) { return a.h.s
 // OpenSecret opens a sealed meeting password.
 func (a larkMeetingHost) OpenSecret(sealed string) (string, error) { return a.h.openKey(sealed) }
 
-// OwnerCalendarToken is the owner's user access token for the bot's app when their grant reads the calendar (one of
-// larkCalendarScopeSets), refreshed silently when it must be; ok false when it does not and the owner must authorize.
-func (a larkMeetingHost) OwnerCalendarToken(ctx context.Context, refused string) (string, bool, error) {
-	g, owner := a.pairedGrants()
-	if g == nil || owner == "" {
+// OwnerCalendarToken is owner's user access token for the bot's app when their grant reads the calendar (one of
+// larkCalendarScopeSets), refreshed silently when it must be; ok false when it does not and the owner must authorize,
+// or owner is not the owner paired now with joining meetings on (a refresh never gets another owner's token).
+func (a larkMeetingHost) OwnerCalendarToken(ctx context.Context, owner, refused string) (string, bool, error) {
+	g := a.grants(owner)
+	if g == nil {
 		return "", false, nil
 	}
 	return ownerCalendarToken(ctx, g, owner, refused)

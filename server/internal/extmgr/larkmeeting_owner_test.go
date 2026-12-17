@@ -34,7 +34,8 @@ func TestLarkMeetingHostOffersTheOwnersGrant(t *testing.T) {
 
 // The owner's grant is given to a meeting only for the owner its gate answered, while they are the one paired now with
 // joining meetings on: a meeting asking for an owner paired before (or none), with joining switched off, or on a member
-// hub gets no token, no authorization page and no wait, and the grant holder is never asked for them.
+// hub gets no token (for the meeting or the calendar), no authorization page and no wait, and the grant holder is never
+// asked for them.
 func TestTheOwnersMeetingGrantIsGivenOnlyForTheOwnerPairedNow(t *testing.T) {
 	needsLarkModule(t)
 	for _, c := range []struct {
@@ -72,6 +73,9 @@ func TestTheOwnersMeetingGrantIsGivenOnlyForTheOwnerPairedNow(t *testing.T) {
 			}
 			if host.AwaitOwnerMeetingGrant(t.Context(), c.owner, nil) != c.given {
 				t.Fatalf("AwaitOwnerMeetingGrant(%q); want given %v", c.owner, c.given)
+			}
+			if tok, ok, err := host.OwnerCalendarToken(t.Context(), c.owner, "u-refused"); err != nil || ok != c.given || (tok != "") != c.given {
+				t.Fatalf("OwnerCalendarToken(%q) = %q %v %v; want given %v", c.owner, tok, ok, err, c.given)
 			}
 			for _, asked := range grants.asked {
 				if asked != "ou_owner" || !c.given {

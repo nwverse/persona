@@ -120,9 +120,10 @@ type joinStoreHost interface {
 
 // calendarGrantHost is what a host offers of the owner's grant for their calendar (extmgr larkMeetingHost).
 type calendarGrantHost interface {
-	// OwnerCalendarToken is the owner's user access token when their grant reads the calendar (refused: a token a
-	// call saw refused); ok false (err nil) when it does not, and the owner must authorize.
-	OwnerCalendarToken(ctx context.Context, refused string) (token string, ok bool, err error)
+	// OwnerCalendarToken is owner's user access token when their grant reads the calendar (refused: a token a call
+	// saw refused); ok false (err nil) when it does not and the owner must authorize, or owner is not the owner
+	// paired now with joining meetings on.
+	OwnerCalendarToken(ctx context.Context, owner, refused string) (token string, ok bool, err error)
 	// CanAskOwnerCalendar reports whether the one-tap authorization can be asked for on this server.
 	CanAskOwnerCalendar(ctx context.Context) bool
 	// OwnerCalendarGrantLink is the page of an authorization that asks for the calendar and is still open for the
@@ -1479,7 +1480,7 @@ func (s *Service) calendarAccess(ctx context.Context) (ownerCalendarAccess, lark
 		none.Calendar = larkmeetingwire.LarkCalendarAccessUnavailable
 		return ownerCalendarAccess{}, none, false, nil
 	}
-	token, ok, err := grants.OwnerCalendarToken(ctx, "")
+	token, ok, err := grants.OwnerCalendarToken(ctx, owner, "")
 	if err != nil {
 		return ownerCalendarAccess{}, none, false, err
 	}
@@ -1508,7 +1509,8 @@ func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost) lark
 var errCalendarScope = errors.New("the owner's grant does not read the calendar")
 
 // readAs runs read with the owner's calendar token, once more with a fresh one when Feishu refused it (the grant
-// refreshes it under its one lock). errCalendarScope: the grant does not read the calendar.
+// refreshes it under its one lock, only while a.owner is still the owner paired). errCalendarScope: the grant does
+// not read the calendar.
 func (a *ownerCalendarAccess) readAs(ctx context.Context, read func(token string) error) error {
 	for attempt := 0; ; attempt++ {
 		err := read(a.token)
@@ -1517,7 +1519,7 @@ func (a *ownerCalendarAccess) readAs(ctx context.Context, read func(token string
 		}
 		code := botcard.ErrorCode(err)
 		if attempt == 0 && userTokenGone(code) {
-			fresh, ok, terr := a.grants.OwnerCalendarToken(ctx, a.token)
+			fresh, ok, terr := a.grants.OwnerCalendarToken(ctx, a.owner, a.token)
 			if terr == nil && ok && fresh != a.token {
 				a.token = fresh
 				continue

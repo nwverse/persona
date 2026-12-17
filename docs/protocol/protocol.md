@@ -8572,7 +8572,8 @@ iOS, so render it as a link or button.
 The calendar is read with the owner's user access token for the bot's app (`POST
 /open-apis/calendar/v4/calendars/primary`, then `GET …/calendars/{id}/events/instance_view`, repeating events
 expanded). This is the grant the daily sync uses, under its one refresh lock (`larksync` `OwnerToken`), never
-lark-cli's. A grant holding `calendar:calendar:readonly`, or `calendar:calendar:read` with
+lark-cli's. A token Feishu refused is refreshed only for the owner the read began for, while they are still the one
+paired with Join online meetings on; otherwise the read fails and nobody's token is used. A grant holding `calendar:calendar:readonly`, or `calendar:calendar:read` with
 `calendar:calendar.event:read` or `calendar:calendar`, reads it. An authorization under way is shared only by callers
 whose scope it asks for. A newer one that covers an older one replaces it: the older one's callers wait for the newer
 one, and its page no longer completes anything.
