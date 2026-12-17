@@ -707,4 +707,3 @@ func TestGrokHistoryWindowAndMaxTruncation(t *testing.T) {
 		}
 	}
 }
-
