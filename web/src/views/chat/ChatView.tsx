@@ -9,7 +9,7 @@ import { taskInConversation } from "../../lib/task-cards";
 import { byTime } from "../../lib/times";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
@@ -124,6 +124,7 @@ import {
   CONVERSATION_DIRECTION_HANDOFF,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
+  CONVERSATION_NEW_SEGMENT,
   CONVERSATION_COPY_SESSION_ID,
   CONVERSATION_DELETE,
   CONVERSATION_EXPORT,
@@ -264,6 +265,7 @@ import { currentLanguage, t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import type { ReviewDraftInput } from "../../sharing/ReviewShareDialog";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
+import { SwarmBoardSlot, SwarmHeaderOwnerContext } from "./SwarmBoardSlot";
 import { ConversationFrame, type LeaderView } from "./ConversationFrame";
 import { BackgroundFoldGroup } from "./BackgroundFoldGroup";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
@@ -595,7 +597,7 @@ export function ChatView(props: Parameters<typeof ActiveChatView>[0]) {
   return <ApprovalHostChat.Provider value={props}><ActiveChatView {...props} /></ApprovalHostChat.Provider>;
 }
 
-function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
+function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, swarmInHeader, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
   mid: string;
   sid: string;
   assistant?: boolean;
@@ -616,6 +618,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   /** The SidePanel that owns an embedded chat with its own header (a task's or an Agent's under the workspace's tabs,
    *  #30419: Clear Context hands that panel its replacement as it does a chat with the panel's chrome). */
   embeddedPanel?: "team" | "sides" | "subagent" | "task" | "agent";
+  /** True when the outer embedded panel header already mounts SwarmBoardSlot, preventing a duplicate inline trigger. */
+  swarmInHeader?: boolean;
   /** The work browser has verified that this session has an interactive pane. Standalone chats use their existing policy. */
   terminalAvailable?: boolean;
   /** Under the header: the assistant page's manager switcher (docs/assistant/managers.md "Clients"). */
@@ -641,6 +645,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   placeholder?: string;
 }) {
   const [decisionDrill, setDecisionDrill] = useState<Interaction | null>(null);
+  const ownedByOuterSwarmHeader = useContext(SwarmHeaderOwnerContext) || Boolean(swarmInHeader);
   const [sourceTarget, setSourceTarget] = useState<string | null>();
   const sourcePages = useRef(0);
   const landAt = requestedAt || sourceTarget || undefined;
@@ -4694,6 +4699,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onContinueTakeover={footerTakeover && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
         leaderView={leaderView}
+        swarmMid={!notFound ? mid : undefined}
+        swarmSid={!notFound ? sid : undefined}
+        swarmManager={session?.manager ?? assistantManager}
+        swarmWorking={working}
       />}
       <ConversationFrame
         chromePlacements={chromePlacements} session={session} assistantInfo={assistantInfo}
@@ -4712,6 +4721,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
         {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
         {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
+        {embedded && !ownedByOuterSwarmHeader && !notFound && (
+          <SwarmBoardSlot
+            mid={mid}
+            sid={sid}
+            assistant={isAssistant}
+            manager={session?.manager ?? assistantManager}
+            session={session}
+            working={working}
+            variant="inline"
+          />
+        )}
       </ConversationFrame>
       {!embedded && banner}
       {showAutoClassifierBanner && session && autoClassifierFailure && (
@@ -5512,6 +5532,10 @@ export const Header = memo(function Header({
   onContinueTakeover,
   takeoverBusy = false,
   leaderView,
+  swarmMid,
+  swarmSid,
+  swarmManager,
+  swarmWorking,
 }: {
   session?: Session;
   locateTarget?: SidebarLocateTarget;
@@ -5569,6 +5593,11 @@ export const Header = memo(function Header({
   takeoverBusy?: boolean;
   /** Existing direction view controls, available only after the leader-timeline placement is explicitly enabled. */
   leaderView?: LeaderView;
+  /** Stable primitive inputs for the lazy Live Swarm Board header trigger (keeps Header memo stable). */
+  swarmMid?: string;
+  swarmSid?: string;
+  swarmManager?: string;
+  swarmWorking?: boolean;
 }) {
   const preferTab = useHerdrTabName();
   const rpgIcons = useRpgRoleIcons();
@@ -5755,7 +5784,7 @@ export const Header = memo(function Header({
       checked: s.session_id === session?.session_id,
       onSelect: () => navigate({ name: "session", mid: s.machine_id, sid: s.session_id }),
     }));
-  const { items: assistantItems, dialogs: assistantDialogs } = useAssistantMenu(assistant ? session : undefined);
+  const { items: assistantItems, dialogs: assistantDialogs, newSegment } = useAssistantMenu(assistant ? session : undefined);
   const assistantKnowledgeItem = assistantItems.find((item) => item.key === "kb");
   const assistantArchiveItem = assistantItems.find((item) => item.key === "archive");
   const assistantCompactItem = assistantItems.find((item) => item.key === "compact");
@@ -5962,6 +5991,14 @@ export const Header = memo(function Header({
       icon: assistantCompactItem.icon ?? "layers",
       disabled: assistantCompactItem.disabled,
       onSelect: assistantCompactItem.onSelect,
+    });
+  }
+  if (newSegment) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_NEW_SEGMENT,
+      menuKey: "new-segment",
+      disabled: newSegment.disabled,
+      onSelect: newSegment.open,
     });
   }
   if (clearAction) {
@@ -6330,6 +6367,17 @@ export const Header = memo(function Header({
         </Button>
       )}
       <ChatHeaderActions actions={toolbar} />
+      {swarmSid && (
+        <SwarmBoardSlot
+          mid={swarmMid ?? ""}
+          sid={swarmSid}
+          assistant={Boolean(assistant || session?.assistant)}
+          manager={swarmManager}
+          session={session}
+          working={swarmWorking}
+          variant="header"
+        />
+      )}
       {showTeam && (
         <span className="relative flex shrink-0">
           <IconButton icon="users" label={team.needs && !team.open ? t("chat-chatview.team_needs_you") : t("chat-chatview.team")} onClick={team.onToggle} active={team.open} />
