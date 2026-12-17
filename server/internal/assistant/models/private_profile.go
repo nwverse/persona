@@ -15,16 +15,37 @@ import (
 // LeavesPrivateProfile reports whether moving a conversation in place from from to to leaves the managed private profile
 // its transcript lives in (ExecDecl.LeavesPrivateProfile). Such a pick is refused as a pick of another engine is
 // (explicit_switch_required), on a switched conversation's segment and in the pick book alike. External adapters keep
-// their own binding path.
+// their own binding path, and a connection that is not managed (or no longer is) keeps no private profile: asked first,
+// it spares every other conversation the execution catalog.
 func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick) bool {
 	if from.Launcher == to.Launcher && from.Runtime == to.Runtime && from.Channel == to.Channel ||
 		proto.IsExternalLauncher(from.Launcher) || proto.IsExternalLauncher(to.Launcher) {
+		return false
+	}
+	if _, managed := c.ManagedNamed(ctx, from.Launcher); !managed {
 		return false
 	}
 	exec := func(p ModelPick) ConversationExecution {
 		return ConversationExecution{Launcher: p.Launcher, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}
 	}
 	return c.ExecDecl(ctx).LeavesPrivateProfile(exec(from), exec(to))
+}
+
+// LauncherLeavesProfile is LeavesPrivateProfile between two launchers, for the direction pin planners
+// (convswitch.PlanLeadPin): a pin that would leave the lead's managed private profile is skipped, as one of another kind.
+func (c *Component) LauncherLeavesProfile(ctx context.Context) func(from, to string) bool {
+	return func(from, to string) bool {
+		return c.LeavesPrivateProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: to})
+	}
+}
+
+// SignedOutPinMoved moves direction lead sid's pin off signedOut, the connection a committed Clear found signed out,
+// onto fallback, the one the cleared conversation goes on with, as a model picked on a pinned lead moves its pin
+// (pickChangedPinned). Its direction's work then starts on a connection that runs.
+func (c *Component) SignedOutPinMoved(ctx context.Context, sid, signedOut, fallback string) {
+	if pin, ok := c.DirectionModelPin(ctx, sid); ok && pin.Provider == LauncherProvider(signedOut) {
+		c.pickChangedPinned(ctx, sid, ModelPick{Launcher: fallback})
+	}
 }
 
 // privateProfilePickRefusal refuses picking in for conversation sid on machine, one that never switched segments, when

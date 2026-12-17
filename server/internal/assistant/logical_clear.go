@@ -306,10 +306,11 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 	if target.Launcher == "" {
 		return clearRefusal(ctx, out, clearUnavailable), nil
 	}
-	// A pick saved in place out of a managed private profile left sends refused; Clear moves on where it last ran.
-	signedOut := target.Launcher
+	// A pick saved in place out of a managed private profile left sends refused; Clear moves on where it last ran, and
+	// says so once it commits (signedOut, clearSignedOutNotice).
+	var signedOut string
 	if ran, known := s.physicalDevices().Session(machine, session); known && s.models().SignedOutFallback(ctx, machine, target.Launcher, ran.Launcher) {
-		target.Launcher, target.Runtime, target.Channel, target.Model, target.Effort = ran.Launcher, "", "", "", ""
+		signedOut, target.Launcher, target.Runtime, target.Channel, target.Model, target.Effort = target.Launcher, ran.Launcher, "", "", "", ""
 	}
 	check, err := s.logicalTarget(ctx, machine, target.Launcher)
 	if err != nil {
@@ -336,11 +337,7 @@ func (s *Service) clearDirection(ctx context.Context, id string, p assistantwire
 		out.Epoch = c.Epoch
 		return clearRefusal(ctx, out, clearEpochChanged), nil
 	}
-	intent := directionClearIntent{Target: target, Confirmation: proof}
-	if signedOut != target.Launcher {
-		intent.SignedOut = signedOut // the notice goes in once the clear commits (clearSignedOutNotice)
-	}
-	raw, err := json.Marshal(directionClearOperation{Clear: &intent})
+	raw, err := json.Marshal(directionClearOperation{Clear: &directionClearIntent{Target: target, Confirmation: proof, SignedOut: signedOut}})
 	if err != nil {
 		return out, err
 	}
@@ -529,10 +526,11 @@ func (s *Service) prepareDirectionClear(ctx context.Context, st logicalSwitchSto
 }
 
 // clearSignedOutNotice tells conversation c, once its clear committed, that it continues on the connection the session
-// last ran on because the picked one's new-conversation profile is signed out. It is dated after the clear floor, so
-// the cleared feed shows it, and a clear that never commits writes none.
+// last ran on because the picked one's new-conversation profile is signed out, and moves a direction pin on that one
+// there too. It is dated after the clear floor, so the cleared feed shows it, and a clear that never commits writes none.
 func (s *Service) clearSignedOutNotice(ctx context.Context, c *db.LogicalConversation, operation string, intent *directionClearIntent) {
 	if a, ok := c.Active(); ok && intent.SignedOut != "" && c.ClearFloorAt != nil {
+		s.models().SignedOutPinMoved(ctx, c.SessionID, intent.SignedOut, a.Launcher)
 		text := i18n.T(s.lang(ctx), "assistant-conversation_segments.clear_signed_out_notice", i18n.Args{"launcher": intent.SignedOut, "fallback": a.Launcher})
 		_, _, _ = s.appendFeedItem(ctx, "clear-signed-out-"+operation, true, c.SessionID, feedNotice, "", noticeBody{Text: text}, c.ClearFloorAt.Add(time.Microsecond))
 	}

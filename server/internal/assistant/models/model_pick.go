@@ -1276,13 +1276,17 @@ func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher
 	return RefusePick(http.StatusBadRequest, err)
 }
 
-// CheckAskedSendLauncher verifies an explicit launcher picked on a message send exists on machine and matches the
-// conversation's agent kind.
+// CheckAskedSendLauncher verifies an explicit launcher picked on a message send exists on machine, matches the
+// conversation's agent kind and keeps it in the managed private profile it runs in (privateProfilePickRefusal): the
+// node refuses one that leaves it, and KeepSendPick would keep it as the conversation's pick.
 func (c *Component) CheckAskedSendLauncher(ctx context.Context, machine, sid, launcher string) error {
 	if err := c.ExplicitLauncherRefusal(ctx, machine, launcher); err != nil {
 		return err
 	}
-	return c.OtherKindPick(ctx, machine, sid, launcher)
+	if err := c.OtherKindPick(ctx, machine, sid, launcher); err != nil {
+		return err
+	}
+	return c.privateProfilePickRefusal(ctx, machine, sid, proto.ModelPick{Launcher: launcher})
 }
 
 // FinishAndCheckSendModel finalizes a conversation message's launcher/model parameters and validates an explicit model
