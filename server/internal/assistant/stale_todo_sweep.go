@@ -108,7 +108,7 @@ func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map
 	loc := s.location(ctx)
 	out := make(map[string]bool)
 	for _, t := range tasks {
-		if !failed[t.ID] && schedule.HasNext(t, now, loc) {
+		if !failed[t.ID] && t.NextRunActive(now, loc, true) {
 			out[t.TodoID] = true
 		}
 	}
