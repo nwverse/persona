@@ -163,6 +163,59 @@ describe("DecisionVisualEvidence rejected screenshots (#28548)", () => {
     root.unmount();
   });
 
+  it("retries a transiently failed image on a later same-identity poll without refetching good images", async () => {
+    const goodUrl = "/api/v1/todos/todo-1/images/decision-2026-01-01T00:00:00Z-0";
+    const flakyUrl = "/api/v1/todos/todo-1/images/decision-2026-01-01T00:00:00Z-1";
+    const blob = new Blob(["png"], { type: "image/png" });
+    // The flaky image fails exactly once, then recovers; the good image always succeeds.
+    let flakyAttempts = 0;
+    blobMock.mockImplementation((path: string) => {
+      if (/-0$/.test(path)) return Promise.resolve(blob);
+      flakyAttempts += 1;
+      if (flakyAttempts === 1) return Promise.reject(new Error("network"));
+      return Promise.resolve(blob);
+    });
+    const revokeMock = vi.fn();
+    URL.revokeObjectURL = revokeMock;
+    const makeAsk = () =>
+      ({
+        visual_evidence: {
+          screenshots: [
+            { label: "Good", image_url: goodUrl },
+            { label: "Flaky", image_url: flakyUrl },
+          ],
+        },
+      }) as unknown as TodoAsk;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    act(() => {
+      root.render(<DecisionVisualEvidence ask={makeAsk()} todo={todo} />);
+    });
+    await flush();
+
+    // First pass: the good image renders; the flaky one is marked unavailable after the failure.
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+    expect(host.querySelector('[data-image-unavailable="true"]')).not.toBeNull();
+    const goodSrc = host.querySelector("img")?.getAttribute("src");
+    expect(blobMock).toHaveBeenCalledTimes(2);
+
+    // A polling refresh re-parses the JSON into fresh references but keeps the same identity.
+    act(() => {
+      root.render(<DecisionVisualEvidence ask={makeAsk()} todo={todo} />);
+    });
+    await flush();
+
+    // Only the failed URL is retried; the successful image is not fetched again and stays mounted.
+    expect(blobMock).toHaveBeenCalledTimes(3);
+    expect(host.querySelectorAll("img")).toHaveLength(2);
+    expect(host.querySelector('[data-image-unavailable="true"]')).toBeNull();
+    expect(host.querySelector("img")?.getAttribute("src")).toBe(goodSrc);
+    expect(revokeMock).not.toHaveBeenCalled();
+    root.unmount();
+  });
+
   it("refetches when a shot flips to unavailable even if its image_url stays the same", async () => {
     blobMock.mockResolvedValue(new Blob(["png"], { type: "image/png" }));
     const revokeMock = vi.fn();

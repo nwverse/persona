@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { apiBlob, credentialOwner } from "../../lib/api";
 import { safeWebURL } from "../../lib/format";
 import { defaultManager, MANAGER_HEADER } from "../../lib/manager-choice";
@@ -18,44 +18,117 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
   const owner = credentialOwner();
   const prefix = `/api/v1/todos/${encodeURIComponent(todo.id)}/images/decision-`;
   const shots = ask.visual_evidence?.screenshots;
-  // Polling/WebSocket refreshes re-parse the task JSON, so `shots` is a fresh array reference on
-  // every update even when the image list is unchanged. Key the fetch effect on the fields that
-  // actually drive loading instead of the reference, otherwise the cleanup revokes the blob URLs
-  // and the images flash back to the text placeholder on every refresh.
-  const shotsKey = JSON.stringify(
-    (shots ?? []).slice(0, 4).map((shot) => [shot.unavailable ? 1 : 0, shot.image_url ?? ""]),
-  );
+  // Per-path blob registry: a loaded image stays mounted across polling refreshes (which re-parse
+  // the JSON into fresh array/object references) instead of being revoked and refetched. Failed
+  // paths are not in this map, so the next refresh retries them and recovers from transient errors.
+  const blobUrlsRef = useRef(new Map<string, string>());
+  const inflightRef = useRef(new Set<string>());
+  const controllersRef = useRef(new Map<string, AbortController>());
+
+  function isLoadablePath(path: string | undefined): path is string {
+    return Boolean(path?.startsWith(prefix) && /^[-0-9T:.Z]+$/.test(path.slice(prefix.length)));
+  }
+
+  // A change of todo scope, manager or owner invalidates every cached blob and in-flight request.
+  const firstScopeRef = useRef(true);
   useEffect(() => {
-    const controller = new AbortController();
-    const urls: string[] = [];
+    if (firstScopeRef.current) {
+      firstScopeRef.current = false;
+      return;
+    }
+    controllersRef.current.forEach((controller) => controller.abort());
+    controllersRef.current.clear();
+    inflightRef.current.clear();
+    blobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    blobUrlsRef.current.clear();
     setFiles({});
     setFailed({});
+  }, [prefix, manager, owner]);
+
+  // Revoke every blob on unmount.
+  useEffect(() => {
+    const controllers = controllersRef.current;
+    const blobUrls = blobUrlsRef.current;
+    return () => {
+      controllers.forEach((controller) => controller.abort());
+      blobUrls.forEach((url) => URL.revokeObjectURL(url));
+      controllers.clear();
+      blobUrls.clear();
+      inflightRef.current.clear();
+    };
+  }, []);
+
+  // Reconcile the latest screenshot list. Depending on the (fresh-per-refresh) `shots` reference is
+  // intentional: it is the retry trigger for previously failed paths, while paths already loaded or
+  // in flight are skipped, so successful images never churn or flash.
+  useEffect(() => {
+    const wanted = new Set<string>();
     for (const shot of shots?.slice(0, 4) ?? []) {
       const path = shot.image_url;
       // The server marks deterministically rejected images unavailable and sends no URL for them.
-      if (shot.unavailable || !path?.startsWith(prefix) || !/^[-0-9T:.Z]+$/.test(path.slice(prefix.length))) continue;
+      if (shot.unavailable || !isLoadablePath(path)) continue;
+      wanted.add(path);
+      if (blobUrlsRef.current.has(path) || inflightRef.current.has(path)) continue;
+
+      const controller = new AbortController();
+      controllersRef.current.set(path, controller);
+      inflightRef.current.add(path);
       void apiBlob(path.slice("/api/v1".length), {
         signal: controller.signal,
         tokenOwner: owner,
         headers: { [MANAGER_HEADER]: manager },
-      }).then((blob) => {
-        if (controller.signal.aborted || credentialOwner() !== owner) return;
-        const url = URL.createObjectURL(blob);
-        urls.push(url);
-        setFiles((previous) => ({ ...previous, [path]: url }));
-      }).catch(() => {
-        if (controller.signal.aborted || credentialOwner() !== owner) return;
-        // A rejected path or a vanished file must leave an explicit marker, not just a bare label (#28548).
-        setFailed((previous) => ({ ...previous, [path]: true }));
+      })
+        .then((blob) => {
+          if (controller.signal.aborted || credentialOwner() !== owner) return;
+          if (controllersRef.current.get(path) === controller) {
+            controllersRef.current.delete(path);
+            inflightRef.current.delete(path);
+          }
+          const url = URL.createObjectURL(blob);
+          blobUrlsRef.current.set(path, url);
+          setFiles((previous) => ({ ...previous, [path]: url }));
+          setFailed((previous) => {
+            if (!previous[path]) return previous;
+            const next = { ...previous };
+            delete next[path];
+            return next;
+          });
+        })
+        .catch(() => {
+          if (controller.signal.aborted || credentialOwner() !== owner) return;
+          if (controllersRef.current.get(path) === controller) {
+            controllersRef.current.delete(path);
+            inflightRef.current.delete(path);
+          }
+          // A rejected path or a vanished file must leave an explicit marker, not just a bare label (#28548).
+          setFailed((previous) => (previous[path] ? previous : { ...previous, [path]: true }));
+        });
+    }
+
+    // Revoke blobs for paths that left the list (image_url changed, the shot became unavailable,
+    // or the list shrank), and drop their stale state.
+    for (const [path, url] of blobUrlsRef.current) {
+      if (wanted.has(path)) continue;
+      URL.revokeObjectURL(url);
+      blobUrlsRef.current.delete(path);
+      controllersRef.current.get(path)?.abort();
+      controllersRef.current.delete(path);
+      setFiles((previous) => {
+        if (!(path in previous)) return previous;
+        const next = { ...previous };
+        delete next[path];
+        return next;
+      });
+      setFailed((previous) => {
+        if (!(path in previous)) return previous;
+        const next = { ...previous };
+        delete next[path];
+        return next;
       });
     }
-    return () => {
-      controller.abort();
-      urls.forEach((url) => URL.revokeObjectURL(url));
-    };
-    // `shots` is intentionally not a dependency: only its stable image identity key may rerun this effect.
+    // `isLoadablePath` and the refs are stable; `shots` is the per-refresh retry trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shotsKey, prefix, manager, owner]);
+  }, [shots, prefix, manager, owner]);
   const screenshots = (ask.visual_evidence?.screenshots ?? []).slice(0, 4);
   const images = screenshots.flatMap((shot, index) => {
     const url = files[shot.image_url ?? ""] || safeWebURL(shot.preview_url);
