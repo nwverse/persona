@@ -186,6 +186,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     items("core/composer.trailing-actions", "module/voice/call"),
+    {
+      ...items("core/model.agy-accounts", "core/model.agy-manage-accounts"),
+      migratedHosts: ["web/src/ui/model-panel/AgyAccountStrip.tsx"],
+    },
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [

@@ -143,6 +143,15 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			// AGY multi-account picker: selecting an account is the essential model
+			// path, while the shortcut to the machine account-management destination
+			// is an optional entry that defaults hidden.
+			Scope: "global", RegionID: "core/model.agy-accounts",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/model.agy-manage-accounts", hidden),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/conversation.task-tray",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.task-tray-bar", pinned),

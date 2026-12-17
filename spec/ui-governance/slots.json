@@ -1215,6 +1215,35 @@
         "server/internal/linktray/tray_pair_windows.go": {"builders": ["openPair", "pairMessage"]},
         "server/internal/linktray/web/panel.js": {"bindings": ["render", "run"]}
       }
+    },
+    {
+      "client": "web",
+      "surface": "model-picker",
+      "adapter": "react",
+      "binding": {
+        "web/src/ui/model-panel/AgyAccountStrip.tsx": {"containers": ["AgyAccountStrip"]},
+        "web/src/ui/model-panel/ModelPanel.tsx": {"containers": ["ModelPanel"]},
+        "web/src/ui/model-panel/LauncherRow.tsx": {"containers": ["LauncherRow"]},
+        "web/src/ui/model-panel/Row.tsx": {"containers": ["Row"]},
+        "web/src/views/chat/AgySwitchTarget.tsx": {"containers": ["AgySwitchTarget"]},
+        "web/src/views/chat/AgyQuotaNotice.tsx": {"containers": ["AgyQuotaNotice"]},
+        "web/src/views/chat/AssistantModelPanel.tsx": {"containers": ["AssistantModelPanel"]},
+        "web/src/views/NewAgentModel.tsx": {"containers": ["NewAgentModel"]}
+      }
+    },
+    {
+      "client": "apple",
+      "surface": "agy-accounts",
+      "adapter": "swiftui",
+      "binding": {
+        "apple/Persona/Views/Chat/AssistantModelSheet.swift": {"containers": ["AssistantModelSheet"]},
+        "apple/Persona/Views/Chat/ModelFallbackViews.swift": {"containers": ["AgyQuotaNotice"]},
+        "apple/Persona/Views/Machines/AgyProfileWizard.swift": {"containers": ["AgyProfileWizard"]},
+        "apple/Persona/Views/Machines/AgyProfilesSection.swift": {"containers": ["AgyProfilesSection", "AgyProfilesStatus", "AgyProfilesSheet"]},
+        "apple/Persona/Views/NewChat/AgyAccountPicker.swift": {"containers": ["AgyAccountPicker"]},
+        "apple/Persona/Views/NewChat/NewChatView.swift": {"containers": ["LauncherPicker"]},
+        "apple/Persona/Views/Settings/AgySchedulingSection.swift": {"containers": ["AgySchedulingSection"]}
+      }
     }
   ]
 }
