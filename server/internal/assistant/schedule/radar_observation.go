@@ -4,25 +4,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// RadarTodo is the small part of a linked to-do the radar needs to decide
-// whether a supervisor already took over and where to route the item.
-type RadarTodo struct {
-	ID, Title, Origin, Supervisor string
-	Done                          bool
-	FollowedUpAt, ResumedAt       *time.Time
-	ProgressAt                    *time.Time
-}
-
-// RadarLinks builds the same deep links as the assistant without making the
-// scheduler depend on the assistant root package.
-type RadarLinks struct {
-	Todo         func(id string) string
-	Conversation func(machine, id string) string
-	Name         func(id string) string
-}
+// RadarTodo and RadarLinks are contract-shaped rendering inputs.
+type RadarTodo = assistantwire.ScheduleRadarTodo
+type RadarLinks = assistantwire.ScheduleRadarLinks
 
 // RadarObservations renders unresolved schedule failures as failed job rows.
 // AddRadar supplies the owner-only visibility filter and elapsed minutes.
@@ -32,7 +20,7 @@ func RadarObservations(failures []RadarFailure, todo func(string) (RadarTodo, bo
 		owner, origin, title := f.Owner, f.Owner, f.Title
 		link := ""
 		if f.TodoID != "" && todo != nil {
-			if t, ok := todo(f.TodoID); ok {
+			if t, ok := todo(string(f.TodoID)); ok {
 				if t.Done || t.FollowedUpAt != nil && t.FollowedUpAt.After(f.At) ||
 					t.ResumedAt != nil && t.ResumedAt.After(f.At) ||
 					t.ProgressAt != nil && t.ProgressAt.After(f.At) {
@@ -48,12 +36,12 @@ func RadarObservations(failures []RadarFailure, todo func(string) (RadarTodo, bo
 					title = t.Title
 				}
 				if links.Todo != nil {
-					link = links.Todo(t.ID)
+					link = links.Todo(string(t.ID))
 				}
 			}
 		}
 		if link == "" && owner != "" && links.Conversation != nil {
-			link = links.Conversation(f.MachineID, owner)
+			link = links.Conversation(string(f.MachineID), owner)
 		}
 		supervisor := owner
 		if links.Name != nil {
@@ -66,7 +54,7 @@ func RadarObservations(failures []RadarFailure, todo func(string) (RadarTodo, bo
 		if link != "" {
 			reason += "; link=" + link
 		}
-		out = append(out, prompts.MatterObservation{Kind: "job", ID: f.TodoID, Owner: owner, Origin: origin,
+		out = append(out, prompts.MatterObservation{Kind: "job", ID: string(f.TodoID), Owner: owner, Origin: origin,
 			Title: title, State: "failed", Reason: reason, Since: f.At})
 	}
 	return out

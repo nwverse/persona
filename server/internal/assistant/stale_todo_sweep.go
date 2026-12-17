@@ -103,7 +103,7 @@ func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map
 	}
 	failed := make(map[string]bool)
 	for _, f := range schedule.UnresolvedFailures(tasks, runs, time.Time{}) {
-		failed[f.TaskID] = true
+		failed[string(f.TaskID)] = true
 	}
 	loc := s.location(ctx)
 	out := make(map[string]bool)

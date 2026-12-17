@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,14 +25,8 @@ type WakeDetailsReader interface {
 	MatterWakeDetails(context.Context, string, string, time.Time) ([]db.MatterWakeRow, error)
 }
 
-// WakeOptions resolves the human supervisor title and the privacy decision.
-// Route has the same shape as the assistant's generic job route: its third
-// result reports a private seat whose task facts must not reach this chat.
-type WakeOptions struct {
-	Web   string
-	Name  func(string) string
-	Route func(context.Context, string) (main, parent string, private, allowed bool)
-}
+// WakeOptions is the contract-shaped rendering view.
+type WakeOptions = assistantwire.MatterWakeOptions
 
 // WakeEntry discards stale notices after a recovery or reassignment. The
 // signal itself still carries no source identifiers for a main escalation;

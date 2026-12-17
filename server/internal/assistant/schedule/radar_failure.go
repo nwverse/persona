@@ -4,18 +4,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// RadarFailure is one scheduled review whose latest terminal run failed and
-// has not been followed by a successful run or a newer attempt still in
-// progress. It contains stable facts for the supervision radar, never the
-// raw upstream error text.
-type RadarFailure struct {
-	TaskID, TodoID, Title, Owner, MachineID string
-	Reason                                  string
-	At                                      time.Time
-	Count                                   int
-}
+// RadarFailure is the contract-shaped unresolved-failure record.
+type RadarFailure = assistantwire.ScheduleRadarFailure
 
 // UnresolvedFailures selects failed scheduled occurrences that still need
 // supervision. A later success for the same task or linked to the same to-do
@@ -76,7 +70,8 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 				machine = cmpText(run.OriginMachineID, run.MachineID)
 			}
 			g = &aggregate{failure: RadarFailure{
-				TaskID: run.RefID, TodoID: todoID, Title: title, Owner: owner, MachineID: machine,
+				TaskID: assistantwire.RadarTaskID(run.RefID), TodoID: assistantwire.RadarTodoID(todoID),
+				Title: title, Owner: owner, MachineID: assistantwire.RadarMachineID(machine),
 				Reason: FailureReason(run.Error), At: at,
 			}}
 			groups[key] = g
@@ -88,7 +83,7 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 			g.failure.At = at
 			g.failure.Reason = FailureReason(run.Error)
 			if g.failure.TodoID == "" {
-				g.failure.TodoID = todoID
+				g.failure.TodoID = assistantwire.RadarTodoID(todoID)
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -14,13 +15,8 @@ type ScheduleReader interface {
 	PeekSchedule(context.Context) ([]schedule.Task, []schedule.ScheduleRun, map[string]bool, error)
 }
 
-// TodoFacts is the linked-to-do evidence needed to recognize takeover.
-type TodoFacts struct {
-	ID, Title, Origin, Supervisor string
-	Done                          bool
-	FollowedUpAt, ResumedAt       *time.Time
-	ProgressAt                    *time.Time
-}
+// TodoFacts is the contract-shaped linked-to-do evidence.
+type TodoFacts = assistantwire.ScheduleRadarTodo
 
 // ScheduleHealth adds unresolved scheduled-review failures to the matter
 // inventory. A future next run does not erase an unresolved failure.

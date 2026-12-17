@@ -470,7 +470,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 		snap.MatterHealth = append(snap.MatterHealth, livesnapshot.ScheduleHealth(ctx, s.schedule(), now, web,
 			func(id string) livesnapshot.TodoFacts {
 				t, _ := s.todoNow(id)
-				facts := livesnapshot.TodoFacts{ID: t.ID, Title: t.Title, Origin: t.Origin, Done: t.DoneAt != nil || t.Cancelled()}
+				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin, Done: t.DoneAt != nil || t.Cancelled()}
 				if v := t.Supervision; v != nil {
 					facts.Supervisor, facts.FollowedUpAt, facts.ResumedAt = v.Supervisor, v.FollowedUpAt, v.ResumedAt
 					if v.Progress != nil {
