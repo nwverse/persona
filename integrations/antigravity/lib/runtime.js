@@ -5643,8 +5643,10 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
 async function sendNow({ session_id, stop_background }) {
   const rawId = ownedId(session_id), pid = toPersonaId(rawId), runner = activeTurns.get(pid);
   if (stop_background) return runner?.waiting && cancelPrompt(rawId, runner.turn); // Stop them and send: head goes next
-  // A direct Send Now may arrive before the session list restored this conversation. Reload its
-  // persisted identity so inbox/guest/channel/cwd checks and the resume fingerprint are authoritative.
+  // On the idle/recovery path a direct Send Now may arrive before the session list restored this
+  // conversation. Reload persisted identity first so inbox/guest/channel/cwd checks and the resume
+  // fingerprint are authoritative and getQueue reads the restored queue. Never on a live runner:
+  // restoreQueue must not replace an active queue.
   if (!runner) restorePersonaSession(rawId);
   const queue = getQueue(pid), head = queue.find(sendable);
   if (!head) throw unconfirmedQueue();
