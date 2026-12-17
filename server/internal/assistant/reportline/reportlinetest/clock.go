@@ -1,26 +1,22 @@
-// Package callwindowtest is a callwindow.Clock for tests: it reads the time a test set, moves only when the test
+// Package reportlinetest is a reportline.Clock for tests: it reads the time a test set, moves only when the test
 // advances it, and fires the timers that come due then, in order, on the test's goroutine. Nothing sleeps.
 //
 //persona:layer testkit
-package callwindowtest
+package reportlinetest
 
 import (
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/callwindow"
 )
 
-// Clock is a fake callwindow.Clock. It is safe for concurrent use.
+// Clock is a fake reportline.Clock. It is safe for concurrent use.
 type Clock struct {
 	mu     sync.Mutex
 	now    time.Time
 	seq    int
 	timers []*timer
 }
-
-var _ callwindow.Clock = (*Clock)(nil)
 
 type timer struct {
 	c       *Clock
@@ -41,7 +37,7 @@ func (c *Clock) Now() time.Time {
 }
 
 // AfterFunc sets a timer that fires when Advance moves the clock to d from now or past it.
-func (c *Clock) AfterFunc(d time.Duration, f func()) callwindow.Timer {
+func (c *Clock) AfterFunc(d time.Duration, f func()) interface{ Stop() bool } {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seq++

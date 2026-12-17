@@ -21,7 +21,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
-	"github.com/nwverse/persona/server/internal/assistant/callwindow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -45,11 +44,11 @@ const (
 
 // Lines paces the lines by task. The zero Lines is ready and reads the machine's clock.
 type Lines struct {
-	window callwindow.Window
+	window Window
 }
 
 // SetClock makes l read c (nil: the machine's clock); its timers give up a setting read too.
-func (l *Lines) SetClock(c callwindow.Clock) { l.window.SetClock(c) }
+func (l *Lines) SetClock(c Clock) { l.window.SetClock(c) }
 
 // Stop drops the lines waiting for their window, and every one asked for later that would wait, and returns once a
 // line already being asked for is handed to its write: for a process (or a test) that is ending.

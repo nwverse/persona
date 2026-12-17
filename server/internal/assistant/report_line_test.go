@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/callwindow/callwindowtest"
 	"github.com/nwverse/persona/server/internal/assistant/reportline"
+	"github.com/nwverse/persona/server/internal/assistant/reportline/reportlinetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -55,7 +55,7 @@ func progressOf(t *testing.T, s *Service, id string) TaskProgress {
 func TestReportLineIsWritten(t *testing.T) {
 	s, f := newQuietService(t)
 	f.reportLine = "「迁移脚本跑完，在补测试。」\n多余的一行"
-	todo, clk := reportingTask(t, s), callwindowtest.New(time.Now())
+	todo, clk := reportingTask(t, s), reportlinetest.New(time.Now())
 	s.supervise.reportLines.SetClock(clk)
 	long := "Ran the **migration** script on staging:\n\n- 41 tables moved\n- `orders` needs a backfill\n\n" +
 		strings.Repeat("Details of the run. ", 12) + "TAIL-MARKER"
@@ -167,7 +167,7 @@ func TestReportLineStaleDropped(t *testing.T) {
 	f.mu.Lock()
 	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKey: "fixture-key", Model: "fake"}
 	f.mu.Unlock()
-	todo, clk := reportingTask(t, s), callwindowtest.New(time.Now())
+	todo, clk := reportingTask(t, s), reportlinetest.New(time.Now())
 	s.supervise.reportLines.SetClock(clk)
 
 	reportAs(t, s, `{"kind":"progress","text":"first report: copying tables"}`)
@@ -205,7 +205,7 @@ func TestAHungSettingReadHoldsAReportNoLonger(t *testing.T) {
 	f.mu.Lock()
 	f.hello.Locale, f.reportLine = "en", "Copying tables"
 	f.mu.Unlock()
-	todo, clk := reportingTask(t, s), callwindowtest.New(time.Now())
+	todo, clk := reportingTask(t, s), reportlinetest.New(time.Now())
 	s.supervise.reportLines.SetClock(clk)
 	go func() { <-hang.reading; clk.Advance(reportline.SettingTimeout) }()
 	reportAs(t, s, `{"kind":"progress","text":"Copying the tables"}`)

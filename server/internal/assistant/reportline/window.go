@@ -1,10 +1,4 @@
-// Package callwindow spaces out background model calls made for one thing (a task, say): at most one call
-// per key per window. The first call after a quiet window runs at once; the ones asked for inside the window
-// coalesce into one that runs when the window ends, with whatever the latest asker handed in. It reads the time and
-// sets its timers through a Clock, so a test moves time by hand instead of sleeping.
-//
-//persona:layer library
-package callwindow
+package reportline
 
 import (
 	"sync"
@@ -17,10 +11,9 @@ type Clock interface {
 	AfterFunc(d time.Duration, f func()) Timer
 }
 
-// Timer is a timer a Clock set; Stop reports whether it stopped it before it fired.
-type Timer interface {
-	Stop() bool
-}
+// Timer is a timer a Clock set; Stop reports whether it stopped it before it fired. It names the plain interface, so a
+// test clock (reportlinetest) returns one without importing this package.
+type Timer = interface{ Stop() bool }
 
 // System is the machine's clock.
 type System struct{}
@@ -31,8 +24,13 @@ func (System) Now() time.Time { return time.Now() }
 // AfterFunc runs f on its own goroutine after d.
 func (System) AfterFunc(d time.Duration, f func()) Timer { return time.AfterFunc(d, f) }
 
-// Window keeps, per key, when its last call ran and the call waiting for the window to end. The zero Window is ready
-// and reads the machine's clock. Its lock is a leaf: f always runs without it.
+// Window spaces out the model calls made for one thing (a task's report lines): at most one call per key per window.
+// The first call after a quiet window runs at once; the ones asked for inside the window coalesce into one that runs
+// when the window ends, with whatever the latest asker handed in. It reads the time and sets its timers through a
+// Clock, so a test moves time by hand instead of sleeping.
+//
+// It keeps, per key, when its last call ran and the call waiting for the window to end. The zero Window is ready and
+// reads the machine's clock. Its lock is a leaf: f always runs without it.
 type Window struct {
 	mu      sync.Mutex
 	clock   Clock

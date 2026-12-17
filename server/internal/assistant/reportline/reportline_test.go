@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/callwindow/callwindowtest"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/reportline/reportlinetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,13 +63,13 @@ func (m *countingModel) asked() []string {
 // paced is Lines on a fake clock, with what each task's reports got: the report each line was written for, by task.
 type paced struct {
 	lines Lines
-	clk   *callwindowtest.Clock
+	clk   *reportlinetest.Clock
 	store *platformtest.MemStore
 	wrote map[string][]string
 }
 
 func newPaced(t *testing.T) *paced {
-	p := &paced{clk: callwindowtest.New(time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)), store: &platformtest.MemStore{},
+	p := &paced{clk: reportlinetest.New(time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)), store: &platformtest.MemStore{},
 		wrote: map[string][]string{}}
 	p.lines.SetClock(p.clk)
 	t.Cleanup(p.lines.Stop)
@@ -254,9 +254,9 @@ func openStore(t *testing.T) *db.DB {
 }
 
 // pacedOn is Lines on a fake clock writing lines with m's model.
-func pacedOn(t *testing.T, srv *httptest.Server) (*Lines, *callwindowtest.Clock, *ai.Client) {
+func pacedOn(t *testing.T, srv *httptest.Server) (*Lines, *reportlinetest.Clock, *ai.Client) {
 	t.Cleanup(srv.Close)
-	clk := callwindowtest.New(time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
+	clk := reportlinetest.New(time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
 	l := &Lines{}
 	l.SetClock(clk)
 	t.Cleanup(l.Stop)

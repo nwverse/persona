@@ -1,4 +1,4 @@
-package callwindow_test
+package reportline
 
 import (
 	"runtime"
@@ -6,17 +6,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/callwindow"
-	"github.com/nwverse/persona/server/internal/assistant/callwindow/callwindowtest"
+	"github.com/nwverse/persona/server/internal/assistant/reportline/reportlinetest"
 )
 
 var start = time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
 
+var _ Clock = (*reportlinetest.Clock)(nil)
+
 // The first call after a quiet window runs at once; the ones inside it come down to one, the latest's, when the window
 // ends; and a key's window is its own.
 func TestWindowRunsAtOnceThenCoalesces(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	var ran []string
 	run := func(key, what string) bool {
@@ -60,8 +61,8 @@ func TestWindowRunsAtOnceThenCoalesces(t *testing.T) {
 // call waiting for a window that is gone runs with the next call. Stop drops what waits and what would wait, and still
 // runs what runs at once.
 func TestWindowZeroAndStop(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	calls := 0
 	for range 3 {
@@ -104,8 +105,8 @@ func TestWindowZeroAndStop(t *testing.T) {
 // A waiting call that finds nothing left to do when its window ends (the owner turned the calls off meanwhile) starts no
 // new window: the next call runs at once.
 func TestWindowCallThatDidNothingStartsNoWindow(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	calls := 0
 	call := func() bool { calls++; return true }
@@ -122,8 +123,8 @@ func TestWindowCallThatDidNothingStartsNoWindow(t *testing.T) {
 // A window made shorter while a call waits brings the call forward to the shorter window's end; a longer one leaves it
 // where it was. The timer the call no longer waits for does not run it again.
 func TestWindowShrinkBringsTheWaitingCallForward(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	var ran []string
 	run := func(window time.Duration, what string) {
@@ -151,8 +152,8 @@ func TestWindowShrinkBringsTheWaitingCallForward(t *testing.T) {
 // Cancel drops the call waiting for key and forgets key's last call: nothing runs at the window's end, and the next
 // call runs at once. Other keys keep theirs.
 func TestWindowCancelForgetsTheKey(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	var ran []string
 	run := func(key, what string) bool {
@@ -179,8 +180,8 @@ func TestWindowCancelForgetsTheKey(t *testing.T) {
 
 // RunOrWait runs now when the call runs at once, and waited when it waited for its window to end.
 func TestWindowRunOrWaitRunsEachWay(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	var ran []string
 	call := func(what string) bool {
@@ -199,8 +200,8 @@ func TestWindowRunOrWaitRunsEachWay(t *testing.T) {
 // Stop returns only once a call that waited and had started when it was called is done, so whatever that call hands
 // work to can be waited for after Stop.
 func TestWindowStopWaitsForTheCallRunning(t *testing.T) {
-	clk := callwindowtest.New(start)
-	var w callwindow.Window
+	clk := reportlinetest.New(start)
+	var w Window
 	w.SetClock(clk)
 	started, release := make(chan struct{}), make(chan struct{})
 	var done atomic.Bool
