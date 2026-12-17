@@ -46,7 +46,6 @@ var larkIndependentExternalCommands = larkgate.LarkIndependentExternalCommands
 var larkZshIntegerSpecials = larkgate.LarkZshIntegerSpecials
 var larkCodeRuns = larkgate.LarkCodeRuns
 var larkNoteFile = larkgate.LarkNoteFile
-var gateMentionedRes = larkgate.GateMentionedRes
 var larkSystemPath = larkgate.LarkSystemPath
 var perlSwitches = larkgate.PerlSwitches
 var perlSwitchesE = larkgate.PerlSwitchesE
