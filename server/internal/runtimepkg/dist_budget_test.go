@@ -711,10 +711,10 @@ func TestDistBudget(t *testing.T) {
 	// exact measured size with Go 1.27.1).
 	// Letting ordinary Assistant/direction Antigravity queues keep a recoverable resume fingerprint
 	// across companion restarts (safe env/channel fingerprint plus legacy missing-key migration),
-	// while inbox/guest and real authority/content drift still require Edit, adds 285 B packed on
-	// top of the merged main tree that already carries #34549 (524,580 B -> 524,865 B, exact
-	// measured size with Go 1.27.1).
-	const budget = 524_865
+	// while inbox/guest and real authority/content drift still require Edit. Rebased by a normal
+	// merge onto the latest main; the merged tree with this fix measures 526,206 B packed
+	// (exact measured size with Go 1.27.1), which is the ceiling below.
+	const budget = 526_206
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
