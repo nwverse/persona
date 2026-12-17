@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
@@ -19,29 +20,27 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ---- kb_* ----
-
-func TestKBProjectNoteRoundTrip(t *testing.T) {
+// RetireCallerFactsWiring locks the root ctx->facts adapter; the authorize matrix is in kbtools.
+func TestRetireCallerFactsWiring(t *testing.T) {
 	s := newKBService(t, newFakeHub())
-	out, err := runTool(s, "c1", "kb_update", map[string]any{
-		"kind": "projects", "id": "Project note", "note": "  First line\n second line  ",
-		"project_kind": "invalid", "status": "invalid", "projects": []string{"other"},
-		"importance": "invalid", "relevance": 101,
-		"chats": []string{"missing"},
-	})
-	// A project does not use projects: said, not dropped silently. Invalid values of fields it does use are still
-	// dropped as before (projectUpdate).
-	if err != nil || out != "Saved projects/project-note.\nNot saved: projects (projects entries do not use projects)." {
-		t.Fatalf("update: %q %v", out, err)
+	setSettings(t, s, func(v *Settings) { v.Main = "main-conv" })
+	h := kbToolsHost{s}
+	main, err := h.RetireCallerFacts(withToolCaller(context.Background(), "box", "main-conv"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	out, err = runTool(s, "c1", "kb_get", map[string]any{"kind": "projects", "id": "Project note"})
-	if err != nil || !strings.Contains(out, `"note": "First line second line"`) {
-		t.Fatalf("get note: %q %v", out, err)
+	if by, err := kbtools.AuthorizeRetire("proj", main); err != nil || by != kb.ProjectMemoryOwner {
+		t.Fatalf("main facts %q %v", by, err)
 	}
-	if !strings.Contains(out, "\"locked_fields\": [\n    \"note\"\n  ]") || strings.Contains(out, `"locked": true`) {
-		t.Fatalf("get locks: %q", out)
+	for _, c := range []context.Context{context.Background(), withToolCaller(context.Background(), "box", "worker")} {
+		f, _ := h.RetireCallerFacts(c)
+		if _, err := kbtools.AuthorizeRetire("proj", f); err != kbtools.ErrRetireForbidden {
+			t.Fatalf("non-main facts %+v -> %v", f, err)
+		}
 	}
 }
+
+// ---- kb_* ----
 
 // kb_update takes a wrong person or chat off a project for good, and only that link: the lists stay open to the
 // pipeline, which no longer brings the removed ones back (#10333).

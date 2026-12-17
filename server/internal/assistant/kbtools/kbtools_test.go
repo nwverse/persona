@@ -456,6 +456,24 @@ func TestKBUpdate(t *testing.T) {
 	}
 }
 
+// TestKBUpdateProjectNoteRoundTrip was sunk from the assistant root package to keep the root test-line ratchet
+// shrinking: it exercises the kb_update/kb_get tool contract, which lives here.
+func TestKBUpdateProjectNoteRoundTrip(t *testing.T) {
+	h := newHost(t)
+	ctx := context.Background()
+	args := `{"kind":"projects","id":"Project note","note":"  First line\n second line  ","project_kind":"invalid","status":"invalid","projects":["other"],"importance":"invalid","relevance":101,"chats":["missing"]}`
+	if got := h.tool(t, ctx, "kb_update", args); got != "Saved projects/project-note.\nNot saved: projects (projects entries do not use projects)." {
+		t.Fatalf("update: %q", got)
+	}
+	out := h.tool(t, ctx, "kb_get", `{"kind":"projects","id":"Project note"}`)
+	if !strings.Contains(out, `"note": "First line second line"`) {
+		t.Fatalf("get note: %q", out)
+	}
+	if !strings.Contains(out, "\"locked_fields\": [\n    \"note\"\n  ]") || strings.Contains(out, `"locked": true`) {
+		t.Fatalf("get locks: %q", out)
+	}
+}
+
 // kb_update says where a project now sits in the tree and how to undo the change, and kb_get lists its children: the
 // tools hand on what ProjectTreeSaved and ProjectTreeText say (the tree is the knowledge component's,
 // TestKBProjectTreeHTTPAndTools there).

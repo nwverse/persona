@@ -263,3 +263,187 @@ func TestProjectMemoryEffectiveListsIDs(t *testing.T) {
 		}
 	}
 }
+
+// S1: a pitfall retired before its task is accepted must stay retired after settlement. The tombstone marks the worker
+// record superseded; settlement must not treat that as "no pitfall for the todo" and rewrite the same text from the
+// accepted input as a fresh accepted record.
+func TestRetiredPitfallDoesNotResurrectAtAcceptance(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	if err := e.AppendProjectMemoryBatch("persona", []ProjectMemoryRecord{
+		{ID: "w/pitfall/1", TodoID: "todo-1", Agent: "a", Type: ProjectMemoryPitfall, Conclusion: "STALE-PITFALL", Verification: ProjectMemoryAgentReported},
+		{ID: "w", TodoID: "todo-1", Agent: "a", Type: ProjectMemoryOutcome, Conclusion: "did it", Verification: ProjectMemoryAgentReported},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "w/pitfall/1", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("todo-1", "a", time.Unix(1700000000, 0).UTC(), "did it", nil, []string{"STALE-PITFALL"})
+	if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
+		t.Fatal(err)
+	}
+	mem, ok := e.ProjectMemoryForDispatch("persona", 10, 10, 10)
+	if !ok {
+		t.Fatal("dispatch not ok after settlement")
+	}
+	for _, p := range mem.Pitfalls {
+		if p.Conclusion == "STALE-PITFALL" {
+			t.Fatalf("retired pitfall resurrected in dispatch as %s", p.ID)
+		}
+	}
+	for _, r := range readProjectMemoryFile(t, e, "persona") {
+		if r.Type == ProjectMemoryPitfall && r.Conclusion == "STALE-PITFALL" && r.Verification == ProjectMemoryAccepted {
+			t.Fatalf("settlement wrote a new accepted pitfall: %+v", r)
+		}
+	}
+}
+
+// S1 decision counterpart: a retired decision is not rewritten from the accepted input.
+func TestRetiredDecisionDoesNotResurrectAtAcceptance(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	if err := e.AppendProjectMemoryBatch("persona", []ProjectMemoryRecord{
+		{ID: "w/decision/1", TodoID: "todo-2", Agent: "a", Type: ProjectMemoryDecision, Question: "DB", Decision: "old choice", Reason: "r", Verification: ProjectMemoryAgentReported},
+		{ID: "w", TodoID: "todo-2", Agent: "a", Type: ProjectMemoryOutcome, Conclusion: "done", Verification: ProjectMemoryAgentReported},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "w/decision/1", "superseded", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("todo-2", "a", time.Unix(1700000001, 0).UTC(), "done", nil, nil)
+	in.AddDecision("DB", "old choice", "r")
+	if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
+		t.Fatal(err)
+	}
+	mem, ok := e.ProjectMemoryForDispatch("persona", 10, 10, 10)
+	if !ok {
+		t.Fatal("dispatch not ok")
+	}
+	for _, d := range mem.Decisions {
+		if d.Decision == "old choice" {
+			t.Fatalf("retired decision resurrected in dispatch as %s", d.ID)
+		}
+	}
+}
+
+// The normal acceptance path still promotes a non-retired worker pitfall to an accepted record.
+func TestSettlePromotesNonRetiredPitfall(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	if err := e.AppendProjectMemoryBatch("persona", []ProjectMemoryRecord{
+		{ID: "w/pitfall/1", TodoID: "todo-3", Agent: "a", Type: ProjectMemoryPitfall, Conclusion: "KEEP-PITFALL", Verification: ProjectMemoryAgentReported},
+		{ID: "w", TodoID: "todo-3", Agent: "a", Type: ProjectMemoryOutcome, Conclusion: "did it", Verification: ProjectMemoryAgentReported},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("todo-3", "a", time.Unix(1700000002, 0).UTC(), "did it", nil, []string{"KEEP-PITFALL"})
+	if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
+		t.Fatal(err)
+	}
+	mem, ok := e.ProjectMemoryForDispatch("persona", 10, 10, 10)
+	if !ok {
+		t.Fatal("dispatch not ok")
+	}
+	found := false
+	for _, p := range mem.Pitfalls {
+		if p.Conclusion == "KEEP-PITFALL" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("non-retired pitfall was not promoted/kept: %+v", mem.Pitfalls)
+	}
+}
+
+// S6: memory writes fan out through the existing Store.change observer (the kb.changed channel) with What="memory",
+// after the write locks are released.
+func TestProjectMemoryWritesNotifyChange(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	var changes []Change
+	e.Changed = func(c Change) { changes = append(changes, c) }
+	e.ObserveChanges()
+
+	if err := e.AppendProjectMemory("persona", ProjectMemoryRecord{ID: "pit-1", Type: ProjectMemoryPitfall, Conclusion: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "pit-1", "", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("todo-1", "a", time.Unix(1700000100, 0).UTC(), "done", nil, nil)
+	if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
+		t.Fatal(err)
+	}
+	want := []Change{
+		{Kind: KindProject, ID: "persona", What: "memory"},
+		{Kind: KindProject, ID: "persona", What: "memory"},
+		{Kind: KindProject, ID: "persona", What: "memory"},
+	}
+	if len(changes) != len(want) {
+		t.Fatalf("changes = %+v, want %+v", changes, want)
+	}
+	for i := range want {
+		if changes[i] != want[i] {
+			t.Fatalf("change %d = %+v, want %+v", i, changes[i], want[i])
+		}
+	}
+}
+
+// S2: the tombstone's own id is not a valid new target; retiring it is an idempotent no-op with no extra line.
+func TestRetireTombstoneIDIsIdempotentNoOp(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	if err := e.AppendProjectMemory("persona", ProjectMemoryRecord{ID: "pit-x", Type: ProjectMemoryPitfall, Conclusion: "X"}); err != nil {
+		t.Fatal(err)
+	}
+	tomb, err := e.RetireProjectMemory("persona", "pit-x", "", ProjectMemoryOwner, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(readProjectMemoryFile(t, e, "persona"))
+	res, err := e.RetireProjectMemoryDetailed("persona", tomb.ID, "undo?", ProjectMemoryOwner, time.Now())
+	if err != nil {
+		t.Fatalf("retiring tombstone id: %v", err)
+	}
+	if res.State != RetireStateTombstone || res.Tombstone.ID != tomb.ID {
+		t.Fatalf("tombstone target result = %+v, want state %s with the same tombstone", res, RetireStateTombstone)
+	}
+	if after := len(readProjectMemoryFile(t, e, "persona")); after != before {
+		t.Fatalf("retiring a tombstone appended a line: %d -> %d", before, after)
+	}
+	mem, _ := e.ProjectMemoryForDispatch("persona", 5, 5, 5)
+	for _, p := range mem.Pitfalls {
+		if p.Conclusion == "X" {
+			t.Fatal("retiring the tombstone id resurrected pit-x")
+		}
+	}
+}
+
+// S3: retiring an older version already hidden by a newer record is idempotent: no new line and the live version stays.
+func TestRetireSupersededOldVersionIsIdempotentNoOp(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	if err := e.AppendProjectMemoryBatch("persona", []ProjectMemoryRecord{
+		{ID: "pit-old", TodoID: "t", Type: ProjectMemoryPitfall, Conclusion: "V1"},
+		{ID: "pit-new", TodoID: "t", Type: ProjectMemoryPitfall, Conclusion: "V2", SupersedesID: "pit-old", Verification: ProjectMemoryAccepted},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(readProjectMemoryFile(t, e, "persona"))
+	res, err := e.RetireProjectMemoryDetailed("persona", "pit-old", "", ProjectMemoryOwner, time.Now())
+	if err != nil {
+		t.Fatalf("retiring superseded record: %v", err)
+	}
+	if res.State != RetireStateHidden {
+		t.Fatalf("state = %q, want %q", res.State, RetireStateHidden)
+	}
+	if after := len(readProjectMemoryFile(t, e, "persona")); after != before {
+		t.Fatalf("retiring a superseded record appended a line: %d -> %d", before, after)
+	}
+	mem, _ := e.ProjectMemoryForDispatch("persona", 5, 5, 5)
+	if len(mem.Pitfalls) != 1 || mem.Pitfalls[0].ID != "pit-new" {
+		t.Fatalf("live newer version changed: %+v", mem.Pitfalls)
+	}
+}
