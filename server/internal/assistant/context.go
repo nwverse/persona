@@ -465,6 +465,27 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	if st, ok := s.store().(livesnapshot.HealthReader); ok && s.autoSupervisionOn(ctx) {
 		snap.MatterHealth = livesnapshot.ReadHealth(ctx, st, now)
 	}
+	if s.autoSupervisionOn(ctx) {
+		s.schedule().LoadSchedule(ctx) // failure rows need the run history on a cold manager too
+		snap.MatterHealth = append(snap.MatterHealth, livesnapshot.ScheduleHealth(ctx, s.schedule(), now, web,
+			func(id string) livesnapshot.TodoFacts {
+				t, _ := s.todoNow(id)
+				facts := livesnapshot.TodoFacts{ID: t.ID, Title: t.Title, Origin: t.Origin, Done: t.DoneAt != nil || t.Cancelled()}
+				if v := t.Supervision; v != nil {
+					facts.Supervisor, facts.FollowedUpAt, facts.ResumedAt = v.Supervisor, v.FollowedUpAt, v.ResumedAt
+					if v.Progress != nil {
+						facts.ProgressAt = &v.Progress.At
+					}
+				}
+				return facts
+			},
+			func(id string) string { return s.originDisplayName(ctx, s.settings(ctx), id) })...)
+	}
+	if source, ok := s.ext.(sourceSyncReader); ok {
+		if incidents, err := source.SourceSyncIncidents(ctx); err == nil {
+			snap.MatterHealth = append(snap.MatterHealth, livesnapshot.SourceSyncHealth(incidents, s.settings(ctx).Main, now)...)
+		}
+	}
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
 	if snap.FollowingEnabled {
 		snap.Following, snap.FollowingTotal = s.snapshotFollowing(ctx, loc)
@@ -472,7 +493,6 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	if e, err := s.knowledge.Get(ctx); err == nil {
 		snap.KB = e.PromptContext(ctx, 6, 8)
 	}
-	s.schedule().LoadSchedule(ctx) // warm the schedule off the message path; its rows are scoped as they are read
 	wg.Wait()
 	took := time.Since(start)
 	if most := cmp.Or(s.live.wait, snapshotWait); took > most {

@@ -34,9 +34,13 @@ type JobSnapshot struct {
 	Processed  *int64     `json:"processed,omitempty"`
 	Total      *int64     `json:"total,omitempty"`
 	ResumeAt   *time.Time `json:"resume_at,omitempty"`
+	Since      *time.Time `json:"since,omitempty"`
 	ReasonCode string     `json:"reason_code,omitempty"`
 	Summary    string     `json:"summary,omitempty"`
 	ActionHint string     `json:"action_hint,omitempty"`
+	// Expected marks a user- or administrator-requested stop. It stays visible
+	// as paused state but is not an incident or a broken chain carrier.
+	Expected bool `json:"expected,omitempty"`
 }
 
 type JobID string
@@ -54,6 +58,26 @@ type JobsStatusParams struct {
 }
 type JobsStatusResult struct {
 	Jobs []JobSnapshot `json:"jobs"`
+}
+
+// UnavailableSnapshot describes a probe whose provider cannot be reached.
+// The reason distinguishes an intentional disable from an abnormal stop.
+func UnavailableSnapshot(reason string) JobSnapshot {
+	return JobSnapshot{State: StateUnavailable, ReasonCode: reason}
+}
+
+// CheckedSnapshot accepts the states the job protocol knows and mirrors the
+// legacy done counter into processed. invalid is the caller's read error.
+func CheckedSnapshot(s JobSnapshot, invalid error) (JobSnapshot, error) {
+	switch s.State {
+	case StateRunning, StateResting, StatePaused, StateWaitingConfirmation, StateFailed, StateCompleted, StateUnavailable, StateUnknown:
+	default:
+		return JobSnapshot{}, invalid
+	}
+	if s.Processed == nil {
+		s.Processed = s.Done
+	}
+	return s, nil
 }
 
 type JobHint struct {

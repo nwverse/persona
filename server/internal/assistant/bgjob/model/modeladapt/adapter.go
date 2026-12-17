@@ -31,6 +31,7 @@ func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 // A heartbeat can only reset the stall timer for sources without a cursor requirement.
 func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	now := j.UpdatedAt
+	previousObserved := j.ObservedState
 	j.LastPolledAt = &now
 	j.NextPollAt = now.Add(seconds(j.PollIntervalSec))
 	if s.State == w.StateUnknown && s.ReasonCode == "idle" {
@@ -76,12 +77,28 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	observation := model.ParseObservation(string(s.State), j.AlertState, s.ResumeAt != nil, progress.Advanced())
 	window := model.ParseWindow(int64(now.Sub(*j.CursorChangedAt).Seconds()), until, j.StepTimeoutSec, j.MaxRestSec)
 	alert := model.Decide(observation, window).Wire()
+	expected := s.Expected || s.ReasonCode == "intentional_stop"
+	if expected {
+		// An explicit owner/administrator stop is a legal terminal state, not
+		// an incident; activeJob still recognizes the reason as expected.
+		alert = "healthy"
+		s.ReasonCode = "intentional_stop"
+	} else if s.State == w.StateUnavailable && unavailableStalled(j, previousObserved, now) {
+		// A runtime that disappeared after the line was running is not the
+		// same as a disabled provider. Latch the incident until a real sample
+		// returns, and allow the post-restart scan to recognize a long gap.
+		alert = "stalled"
+	}
 	if s.State == w.StateResting && alert == "healthy" && s.ResumeAt.After(now) {
 		j.NextPollAt = now.Add(min(max(5*time.Minute, seconds(j.PollIntervalSec)), s.ResumeAt.Sub(now)))
 	}
 	reason := model.ParseText(s.ReasonCode).Wire()
 	if alert == "stalled" || alert == "resting_overdue" {
-		reason = alert
+		if s.State != w.StateUnavailable {
+			reason = alert
+		} else if reason == "" {
+			reason = "unavailable"
+		}
 	}
 	episode := model.ParseEpisode(j.AlertState, alert, j.ReasonCode, reason)
 	if episode.Changed() {
@@ -93,12 +110,39 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 		j.AckedAt, j.AckUntil, j.AckNote = nil, nil, ""
 		if episode.Opens() {
 			j.IncidentSeq++
-			j.IncidentOpenedAt = &now
+			opened := now
+			if s.State == w.StateUnavailable {
+				opened = time.Time{}
+			}
+			if s.Since != nil && !s.Since.After(now) {
+				opened = *s.Since
+			}
+			if s.State == w.StateUnavailable {
+				for _, last := range []*time.Time{j.LastProgressAt, j.CursorChangedAt} {
+					if last != nil && !last.After(now) && last.After(opened) {
+						opened = *last
+					}
+				}
+			}
+			if opened.IsZero() {
+				opened = now
+			}
+			j.IncidentOpenedAt = &opened
 			j.IncidentKey = model.ParseIncident(string(j.ID), alert, reason, j.IncidentSeq).Wire()
 		}
 	}
 	j.AlertState, j.ReasonCode = alert, reason
 	return j
+}
+
+func unavailableStalled(j w.Job, previous w.JobState, now time.Time) bool {
+	if j.AlertState == "stalled" && previous == w.StateUnavailable {
+		return true
+	}
+	if previous != w.StateRunning && previous != w.StateResting || j.CursorChangedAt == nil {
+		return false
+	}
+	return now.Sub(*j.CursorChangedAt) >= time.Duration(j.StepTimeoutSec)*time.Second
 }
 
 func Plan(j w.Job, main, parent string, private bool) Record {
