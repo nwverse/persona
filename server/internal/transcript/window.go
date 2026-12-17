@@ -42,19 +42,12 @@ import (
 // windowBytes is how much of a big file's end a cold open parses (and how much more each step back parses).
 var windowBytes int64 = 8 << 20
 
-// maxWholeFallbackBytes bounds the old fallback that reads and parses the whole file when no useful window can be
-// chosen. A file at or below this size is cheap enough to read whole and keeps the exact parser state; a larger one
-// degrades to the tail window instead of turning a cold read into a full-file parse. With the default windowBytes,
-// openWindow is only called for files over 2*windowBytes, so every fallback in a production-sized file is degraded.
-var maxWholeFallbackBytes int64 = 8 << 20
-
 // window is what a File keeps while lines at its start are not parsed: where each of those lines starts (and where
 // the first parsed one does), and which of them carry state for later lines.
 type window struct {
 	starts    []int64 // starts[i]: offset of line i+1, for the lines before the first window and its first line
 	end       int64   // where the complete lines end (the start of the partial line), for base == len(starts)
 	degraded  bool    // a boundary may cut through a Codex turn, so older and parsed items can repeat an id
-	large     bool    // the file is past the exact whole-file fallback size: paging keeps a byte budget
 	notif     []notifSeed
 	bash      []int // lines mentioning a "! cmd" (input or output)
 	ultracode []int // lines mentioning ultracode attachments or local command output
@@ -126,11 +119,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 		return nil, false, err
 	}
 	n := len(starts)
-	wholeOK := size <= maxWholeFallbackBytes
 	if n == 0 {
-		if wholeOK {
-			return nil, false, nil
-		}
 		// There is no complete line yet: one line is still being written, possibly a huge tool result. Do not buffer
 		// the whole file waiting for its newline. Skip this truncated prefix; later appends are parsed from the new
 		// bytes, and an explicit page back has no line boundary to start from either.
@@ -145,7 +134,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 		f.firstHash = crc32.ChecksumIEEE(first)
 		return nil, true, nil
 	}
-	w := &window{starts: starts, end: lastNL, large: !wholeOK, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
+	w := &window{starts: starts, end: lastNL, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
 	// The window starts at the line windowBytes before the end (Codex: the turn starting there or before).
 	from := sort.Search(n, func(i int) bool { return starts[i] >= size-windowBytes })
 	b := max(from, 1)
@@ -155,25 +144,17 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	skipData := false
 	degraded := false
 	if b == 0 {
-		if wholeOK {
-			return nil, false, nil
-		}
 		degraded = true
 		// No turn start is close enough to the end. Parsing the whole file just to find one turns a cold read of a
 		// large rollout into the full-file parse this window exists to avoid. Start at the first complete line that
 		// begins inside the tail and tolerate the truncated turn before it.
 		b = from + 1
 	}
-	if b <= 1 {
-		if wholeOK {
-			return nil, false, nil
-		}
-	}
 	if b > n {
 		// No line start lies inside the tail: a single line crosses the whole window. Mark it unparsed so an explicit
 		// page back can still ask loadOlder to read it; paging never mistakes it for a line already parsed.
 		b, skipData, degraded = n, true, true
-	} else if !wholeOK && b >= from && lastNL-starts[b-1] > 2*windowBytes {
+	} else if b >= from && lastNL-starts[b-1] > 2*windowBytes {
 		// The line holding the window edge is itself enormous. Starting at its beginning would read the whole file
 		// again, so skip that truncated line and use only complete lines that begin inside the tail.
 		degraded = true
@@ -615,24 +596,39 @@ func (f *File) loadOlder() int64 {
 	return got
 }
 
-// loadOlderWithin is loadOlder with a byte ceiling. limit <= 0 keeps the unbounded exact path used by an explicit
-// page or item lookup. With a limit, a Codex turn start is searched only inside that budget and, when none is found,
-// parsing degrades to a line boundary. If one giant line fills the whole budget, nothing is parsed and false tells
-// the caller to stop rather than allocating that line whole. Callers hold f.mu.
+// loadOlderWithin is loadOlder with a byte ceiling. limit <= 0 keeps the unbounded exact path used by explicit
+// Page/ensureItems and ensureAfter reads (and by findOlder's own scan); an explicit item lookup can therefore still
+// parse a giant line that a backward turn page refused. With a limit, a Codex turn start is searched only inside that
+// budget and, when none is found, parsing degrades to a line boundary. If one giant line fills the whole budget,
+// nothing is parsed and false tells the caller to stop rather than allocating that line whole. Callers hold f.mu.
 func (f *File) loadOlderWithin(limit int64) (int64, bool) {
+	got, ok, _ := f.loadOlderBeforeWithin(0, limit)
+	return got, ok
+}
+
+// loadOlderBeforeWithin also honors beforeSeq when no items are cached: a continuation cursor may ask for lines
+// before an oversized line at the boundary, leaving that line to an explicit Page, item lookup or range read. The
+// third result says the next line itself crosses the byte limit. Callers hold f.mu.
+func (f *File) loadOlderBeforeWithin(beforeSeq int, limit int64) (int64, bool, bool) {
 	if f.base == 0 || f.win == nil {
-		return 0, false
+		return 0, false, false
 	}
 	fh, err := openTranscript(f.Path)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer fh.Close()
 	w := f.win
 	end := w.lineStart(f.base+1, w.end) // where the parsed lines start; w.end when the skipped last line is next
+	if beforeSeq > 0 && len(f.items) == 0 {
+		end = min(end, w.lineStart(beforeSeq, w.end))
+	}
+	if end <= w.starts[0] {
+		return 0, false, false // the cursor excludes every remaining line
+	}
 	st, err := statOpenedTranscript(fh)
 	if err != nil || (f.ino != 0 && inode(st) != f.ino) || st.Size() < end {
-		return 0, false // replaced or truncated: the next Refresh starts over
+		return 0, false, false // replaced or truncated: the next Refresh starts over
 	}
 	from := sort.Search(f.base, func(i int) bool { return w.starts[i] >= end-windowBytes })
 	b := max(min(from+1, f.base), 1)
@@ -658,12 +654,12 @@ func (f *File) loadOlderWithin(limit int64) (int64, bool) {
 		b = max(min(from+1, f.base), 1)
 		w.degraded = true
 		if end-w.starts[b-1] > limit {
-			return 0, false
+			return 0, false, true
 		}
 	}
 	data := make([]byte, end-w.starts[b-1])
 	if nr, err := fh.ReadAt(data, w.starts[b-1]); err != nil || nr != len(data) {
-		return 0, false
+		return 0, false, false
 	}
 	meta := f.seeded(fh, w, b, end, seedTaskIDs(data))
 	var older []proto.Item
@@ -715,7 +711,7 @@ func (f *File) loadOlderWithin(limit int64) (int64, bool) {
 		f.win = nil
 	}
 	f.persistItemIndex(fh, st)
-	return int64(len(data)), true
+	return int64(len(data)), true, false
 }
 
 // pageBudget is how much one page may parse back: a page of a long turn (a subagent's transcript is one prompt and
@@ -736,17 +732,22 @@ func (f *File) ensureItems(beforeSeq, n int) {
 }
 
 // ensureTurns parses back until the page PageTurns takes (`turns` exchanges or maxItems items before beforeSeq) has
-// an item before it, or the first line is parsed, or the page's budget is spent and it has an item. Callers hold f.mu.
-func (f *File) ensureTurns(beforeSeq, turns, maxItems int) {
+// an item before it, or the first line is parsed, or the page's budget is spent and it has an item. When a bounded
+// page still has no item, the result is an exclusive before_seq that makes the next request continue: the requested
+// cursor (or lines+1 for the latest page) after a budget stop, or f.base when the next line itself is too large and
+// must be skipped by this backward page. 0 means no continuation hint. Callers hold f.mu.
+func (f *File) ensureTurns(beforeSeq, turns, maxItems int) (nextBefore int) {
 	for spent := int64(0); f.base > 0; {
 		end := f.before(beforeSeq)
-		codex := f.win != nil && f.win.codex
-		bounded := codex && f.win.large
-		// Past the budget a large Codex page comes back short, even when it currently has no item: finding a turn
+		bounded := f.win != nil && f.win.codex
+		// Past the budget a windowed Codex page comes back short, even when it currently has no item: finding a turn
 		// start could otherwise read a whole long turn or a giant line. Small files keep the exact older behavior;
-		// an explicit item/full lookup can always page farther.
+		// an explicit Page/item/range read can still go farther without this budget.
 		if spent >= pageBudget() && (end > 0 || bounded) {
-			return
+			if end == 0 && bounded {
+				return f.turnContinueBefore(beforeSeq)
+			}
+			return 0
 		}
 		start, seen := end, 0
 		for start > 0 && seen < turns && end-start < maxItems {
@@ -756,20 +757,32 @@ func (f *File) ensureTurns(beforeSeq, turns, maxItems int) {
 			}
 		}
 		if start > 0 {
-			return
+			return 0
 		}
 		var got int64
-		ok := true
+		ok, tooLarge := true, false
 		if bounded {
-			got, ok = f.loadOlderWithin(pageBudget() - spent)
+			got, ok, tooLarge = f.loadOlderBeforeWithin(beforeSeq, pageBudget()-spent)
 		} else {
 			got = f.loadOlder()
 		}
 		if !ok || got == 0 {
-			return
+			if tooLarge {
+				return f.base
+			}
+			return 0
 		}
 		spent += got
 	}
+	return 0
+}
+
+// turnContinueBefore is the exclusive line cursor for an empty bounded page that stopped at its byte budget.
+func (f *File) turnContinueBefore(beforeSeq int) int {
+	if beforeSeq > 0 {
+		return beforeSeq
+	}
+	return f.lines + 1
 }
 
 // ensureAfter parses back until everything after afterSeq is parsed. Callers hold f.mu.

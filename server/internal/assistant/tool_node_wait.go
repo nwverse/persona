@@ -7,9 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 )
 
-// A model's tool call bounds the node calls it makes (internal/assistant/toolnodewait, #13196). This is the Service's
-// side: the tests' own waits (the field toolNodeWait), the computer's name and its node's last report, and the names
-// service.go and tools.go read.
+// A model's tool call bounds its node calls (internal/assistant/toolnodewait, #13196). This is the Service's side:
+// test waits (toolNodeWait), the computer name and last node report, and the error names service.go and tools.go use.
 
 // errNodeSilent is the cause of a bounded tool node call's deadline.
 var errNodeSilent = toolnodewait.ErrNodeSilent

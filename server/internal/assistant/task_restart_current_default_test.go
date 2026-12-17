@@ -20,13 +20,10 @@ import (
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
-// Another Agent for an existing task (task_plan's continues, task_retry) runs on what that call names, field by field,
-// else on the candidate of a tier its previous Agent ran on while that tier still lists it (#14701, which reverses
-// #12618 for tiers: candidate_dispatch_test.go covers the keeping and the re-pick), else on the task's own launch as
-// its plan named it, else on the current default: a tier resolves against the model profile in use now, and a task
-// that names neither a launcher nor a tier, and whose previous Agent ran on no tier, gets Model configuration › Agents
-// as it is now. What a default or the Agents binding resolved on an earlier start is not kept. Launcher, model and tier
-// names are placeholders.
+// Another Agent for an existing task (task_plan continues, task_retry) runs on what the call names field by field,
+// then its previous Agent's tier candidate while listed (keeping/re-picking: candidate_dispatch_test.go), then the
+// task's saved launch, then today's default/profile and Agents settings; earlier defaults are not kept. Names are
+// placeholders.
 
 // failedOnceOnFirst plans a task with extra (nothing of its launch when nil) while Model configuration › Agents runs
 // the other agent, then starts it after the default moved to first (model-one, high): Claude Code runs with Allow all,

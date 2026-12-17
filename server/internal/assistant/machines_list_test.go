@@ -14,6 +14,12 @@ import (
 )
 
 func TestMachinesListFacts(t *testing.T) {
+	// The root wrapper shares the assistantwire rules: empty queries and ambiguous names match nothing.
+	for _, q := range []string{"", "shared"} {
+		if _, ok := machineNamed([]Device{{ID: ""}, {ID: "a", Name: "shared"}, {ID: "b", Name: "SHARED"}}, q); ok {
+			t.Fatalf("machineNamed(%q) unexpectedly matched", q)
+		}
+	}
 	f := newFakeHub()
 	f.devices = []Device{
 		{ID: "active", Name: "Active", Online: true, Reachable: true},

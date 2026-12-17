@@ -66,6 +66,23 @@ type lineRef struct {
 type Span struct {
 	History  string
 	From, To int
+	// NextBefore is an exclusive before_seq for an empty bounded turn page with older lines; 0 when not needed.
+	NextBefore int
+}
+
+// WritePosition adds the session.items position fields for this span. from_seq is for continuation batches
+// (catch-up, live pushes and after_seq), not ordinary pages counted back from the end.
+func (sp Span) WritePosition(m map[string]any, continues bool) {
+	if sp.History != "" {
+		m["history"] = sp.History
+	}
+	m["to_seq"] = sp.To
+	if sp.NextBefore > 0 {
+		m["next_before_seq"] = sp.NextBefore
+	}
+	if continues {
+		m["from_seq"] = sp.From
+	}
 }
 
 func NewFile(path string) *File { return &File{Path: path} }
@@ -190,7 +207,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 			return nil, Span{}, errors.New("transcript source is not a regular file")
 		}
 	} else if err == nil && unchanged(st, f.offset, f.ino) {
-		return nil, Span{f.history(), f.lines, f.lines}, nil
+		return nil, Span{History: f.history(), From: f.lines, To: f.lines}, nil
 	}
 	fh, err := openTranscript(f.Path)
 	if err != nil {
@@ -222,7 +239,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	from := f.lines
 	if st.Size() == f.offset {
 		f.readMtime = st.ModTime()
-		return nil, Span{f.history(), from, from}, nil
+		return nil, Span{History: f.history(), From: from, To: from}, nil
 	}
 	if f.offset == 0 && st.Size() > 2*windowBytes {
 		// A big file read cold: its end only (the batch continues from the lines not parsed).
@@ -232,7 +249,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 		}
 		if ok {
 			f.readMtime = st.ModTime()
-			return fresh, Span{f.history(), f.base, f.lines}, nil
+			return fresh, Span{History: f.history(), From: f.base, To: f.lines}, nil
 		}
 	}
 	if _, err := fh.Seek(f.offset, io.SeekStart); err != nil {
@@ -299,7 +316,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	if st.Size() == f.offset {
 		f.readMtime = st.ModTime()
 	}
-	return fresh, Span{f.history(), from, f.lines}, nil
+	return fresh, Span{History: f.history(), From: from, To: f.lines}, nil
 }
 
 // before returns the index of the first item with seq >= beforeSeq (0 = len, the end). Callers hold f.mu.
@@ -342,7 +359,7 @@ func (f *File) Page(beforeSeq, limit int) ([]proto.Item, bool, Span) {
 func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Span) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ensureTurns(beforeSeq, turns, maxItems)
+	nextBefore := f.ensureTurns(beforeSeq, turns, maxItems)
 	end := f.before(beforeSeq)
 	start, seen := end, 0
 	for start > 0 && seen < turns && end-start < maxItems {
@@ -355,7 +372,12 @@ func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Sp
 		start--
 	}
 	out := append([]proto.Item(nil), f.items[start:end]...)
-	return out, start > 0 || f.base > 0, f.pageSpan(start, beforeSeq)
+	more := start > 0 || f.base > 0
+	sp := f.pageSpan(start, beforeSeq)
+	if len(out) == 0 && more {
+		sp.NextBefore = nextBefore
+	}
+	return out, more, sp
 }
 
 // rememberLine keeps a raw source location while the caller holds f.mu.

@@ -146,6 +146,45 @@ func TestGiantIncompleteLineKeepsCompleteLineCountAtZero(t *testing.T) {
 	}
 }
 
+// A Codex last line larger than the whole paging budget stays unparsed. The empty page must still tell the caller
+// which exclusive before_seq skips that line; the next request reaches the older turn instead of retrying forever.
+func TestCodexOversizedLastLineEmptyPageHasContinueCursor(t *testing.T) {
+	old := windowBytes
+	windowBytes = 64 << 10
+	t.Cleanup(func() { windowBytes = old })
+
+	huge := strings.Repeat("z", 9<<20)
+	lines := []string{
+		codexTestSession,
+		codexTestItem(codexTestUser("u1", "first question")),
+		fmt.Sprintf(`{"type":"AgentMessage","id":"huge","phase":"final_answer","content":[{"type":"Text","text":%q}]}`, huge),
+	}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if f.base != 3 || len(f.items) != 0 {
+		t.Fatalf("the huge last line should be unparsed: base=%d items=%d", f.base, len(f.items))
+	}
+	page, more, span := f.PageTurns(0, 1, 2000)
+	if len(page) != 0 || !more || span.NextBefore != 3 {
+		t.Fatalf("empty page = %d items, more=%v next_before=%d; want 0, true, 3", len(page), more, span.NextBefore)
+	}
+	wire := map[string]any{}
+	span.WritePosition(wire, false)
+	if wire["next_before_seq"] != 3 {
+		t.Fatalf("wire cursor = %v, want 3", wire["next_before_seq"])
+	}
+	older, more, _ := f.PageTurns(span.NextBefore, 1, 2000)
+	if len(older) == 0 || more || !itemsContainText(older, "first question") {
+		t.Fatalf("continuation reached %s, more=%v; want the older question and no more", codexItemShapes(older), more)
+	}
+}
+
 func itemsContainText(items []proto.Item, text string) bool {
 	for _, it := range items {
 		if strings.Contains(it.Text, text) {
