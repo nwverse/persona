@@ -375,13 +375,24 @@ func readCodexAppProjects(home string) map[string]codexAppProject {
 		return nil
 	}
 	out := map[string]codexAppProject{}
+	type builtProject struct {
+		name  string
+		roots []string
+	}
+	built := map[string]*builtProject{}
 	for _, r := range rows {
-		p := out[r.ID]
-		p.Name = r.Name
-		if root := stripWinExtendedPath(r.Root); root != "" {
-			p.RootPaths = append(p.RootPaths, root)
+		p := built[r.ID]
+		if p == nil {
+			p = &builtProject{}
+			built[r.ID] = p
 		}
-		out[r.ID] = p
+		p.name = r.Name
+		if root := stripWinExtendedPath(r.Root); root != "" {
+			p.roots = append(p.roots, root)
+		}
+	}
+	for id, p := range built {
+		out[id] = appdb.NewCodexAppProject(p.name, p.roots)
 	}
 	return out
 }

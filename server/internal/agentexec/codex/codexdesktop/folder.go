@@ -33,16 +33,16 @@ func ResolvedFolderKey(p string) string {
 // wins when several projects share a folder tree.
 func MatchProject(assigned map[string]string, projects map[string]appdb.CodexAppProject, thread, cwd string) (id, name string) {
 	if pid := assigned[thread]; pid != "" {
-		if p, ok := projects[pid]; ok && p.Name != "" {
-			return pid, p.Name
+		if p, ok := projects[pid]; ok && p.Name() != "" {
+			return pid, p.Name()
 		}
 	}
 	best := ""
 	for pid, p := range projects {
-		for _, root := range p.RootPaths {
+		for _, root := range p.RootPaths() {
 			root = filepath.Clean(localpath.StripWinExtendedPath(root))
 			if PathWithin(cwd, root) && len(root) > len(best) {
-				best, id, name = root, pid, p.Name
+				best, id, name = root, pid, p.Name()
 			}
 		}
 	}
@@ -68,8 +68,8 @@ func NewFolderIndex(order []string, projects map[string]appdb.CodexAppProject) F
 		}
 	}
 	for id, p := range projects {
-		name := strings.TrimSpace(p.Name)
-		for _, r := range p.RootPaths {
+		name := strings.TrimSpace(p.Name())
+		for _, r := range p.RootPaths() {
 			r = localpath.StripWinExtendedPath(r)
 			if !filepath.IsAbs(r) {
 				continue

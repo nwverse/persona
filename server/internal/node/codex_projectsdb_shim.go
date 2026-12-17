@@ -27,12 +27,23 @@ type (
 	codexProjectMigration = appdb.Migration
 )
 
+// newCodexAppProject builds a project record for the white-box fixtures that seed
+// the global-state JSON/SQLite readers.
+func newCodexAppProject(name string, roots []string) codexAppProject {
+	return appdb.NewCodexAppProject(name, roots)
+}
+
+// newCodexProjectMigration builds a migration marker for the migration fixtures.
+func newCodexProjectMigration(migrated, readMigrated bool, pending []string) codexProjectMigration {
+	return appdb.NewMigration(migrated, readMigrated, pending)
+}
+
 // Projects move independently of thread assignments from the desktop state file into Codex's database. Both
 // catalogs are needed during that migration, including projects with no chats. A mapped native row replaces its
 // legacy row; native positions lead, followed by the still-unmigrated projects in their saved sidebar order.
 func codexDesktopProjects(home string) (map[string]codexAppProject, []string, error) {
 	snapshot, err := codexDesktopProjectSnapshot(home)
-	return snapshot.Projects, snapshot.Order, err
+	return snapshot.Projects(), snapshot.Order(), err
 }
 
 func codexGlobalStateExists(home string) bool { return appdb.GlobalStateExists(home) }
@@ -108,8 +119,8 @@ func codexDesktopProjectSnapshot(home string) (codexProjectSnapshot, error) {
 	snapshot, err := readCodexDesktopProjectSnapshot(home, stateDB, stateJSON, db)
 	c.err = err
 	if err == nil {
-		snapshot.Stamp = stamp
-		snapshot.Revision = c.snapshot.Revision + 1
+		snapshot.SetStamp(stamp)
+		snapshot.SetRevision(c.snapshot.Revision() + 1)
 		c.snapshot = snapshot
 	}
 	return c.snapshot, c.err

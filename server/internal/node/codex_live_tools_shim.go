@@ -10,10 +10,3 @@ import "github.com/nwverse/persona/server/internal/agentexec/codex/codexlivetool
 type codexLiveToolReader = codexlivetools.Reader
 
 type codexLiveRecord = codexlivetools.Record
-
-// codexLiveItem is a defined wrapper rather than a plain alias: the node
-// fold-display white-box test calls the lowercase liveName seam, which stays a
-// node-side shim over the leaf's exported Item.LiveName.
-type codexLiveItem codexlivetools.Item
-
-func (i codexLiveItem) liveName() string { return codexlivetools.Item(i).LiveName() }

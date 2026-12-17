@@ -65,11 +65,11 @@ func TestProviderRetryModelActivityClock(t *testing.T) {
 	} {
 		r.Apply([]byte(event))
 	}
-	if got := r.LastModelActivity.UTC().Format(time.RFC3339); got != "2026-11-23T03:30:02Z" {
+	if got := r.LastModelActivity().UTC().Format(time.RFC3339); got != "2026-11-23T03:30:02Z" {
 		t.Fatalf("local activity superseded the retry: %s", got)
 	}
 	r.Apply([]byte(`{"type":"event_msg","timestamp":"2026-11-23T03:30:05Z","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"r"}}}`))
-	if got := r.LastModelActivity.UTC().Format(time.RFC3339); got != "2026-11-23T03:30:05Z" {
+	if got := r.LastModelActivity().UTC().Format(time.RFC3339); got != "2026-11-23T03:30:05Z" {
 		t.Fatal(got)
 	}
 }

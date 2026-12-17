@@ -200,8 +200,9 @@ func (n *Node) decorateCodexSessionIn(s *proto.Session, src codexSource, legacy 
 	cwd := s.Cwd
 	if pid, _ := app.project(chat, cwd); pid != "" {
 		project := app.projects[pid]
-		if len(project.RootPaths) == 1 && filepath.IsAbs(project.RootPaths[0]) {
-			cwd = project.RootPaths[0]
+		roots := project.RootPaths()
+		if len(roots) == 1 && filepath.IsAbs(roots[0]) {
+			cwd = roots[0]
 		}
 	}
 	s.RepoRoot = codexProjectRoot(cwd, projects)
@@ -209,7 +210,7 @@ func (n *Node) decorateCodexSessionIn(s *proto.Session, src codexSource, legacy 
 		if pid := app.assigned[chat]; pid != "" {
 			if p, ok := app.projects[pid]; ok {
 				s.SpaceID = codexDesktopProjectID(src.home, pid)
-				s.SpaceName = strings.TrimSpace(p.Name)
+				s.SpaceName = strings.TrimSpace(p.Name())
 				if s.SpaceName == "" && s.RepoRoot != "" {
 					s.SpaceName = filepath.Base(s.RepoRoot)
 				}

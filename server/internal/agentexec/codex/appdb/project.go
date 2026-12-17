@@ -20,9 +20,43 @@ import (
 )
 
 // CodexAppProject is one Codex Desktop project: its display name and the folder roots it owns.
+// Fields are unexported: the package is a library record, and the JSON/DTO codec below keeps
+// the on-disk shape while callers read through Name/RootPaths and build through NewCodexAppProject.
 type CodexAppProject struct {
+	name      string
+	rootPaths []string
+}
+
+// NewCodexAppProject builds a project record.
+func NewCodexAppProject(name string, rootPaths []string) CodexAppProject {
+	return CodexAppProject{name: name, rootPaths: rootPaths}
+}
+
+// Name returns the project display name.
+func (p CodexAppProject) Name() string { return p.name }
+
+// RootPaths returns the folder roots this project owns.
+func (p CodexAppProject) RootPaths() []string { return p.rootPaths }
+
+// codexAppProjectWire is the persisted project shape.
+type codexAppProjectWire struct {
 	Name      string   `json:"name"`
 	RootPaths []string `json:"rootPaths"`
+}
+
+// MarshalJSON preserves the historical {"name":...,"rootPaths":...} encoding.
+func (p CodexAppProject) MarshalJSON() ([]byte, error) {
+	return json.Marshal(codexAppProjectWire{Name: p.name, RootPaths: p.rootPaths})
+}
+
+// UnmarshalJSON decodes the persisted project record into private fields.
+func (p *CodexAppProject) UnmarshalJSON(data []byte) error {
+	var wire codexAppProjectWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	p.name, p.rootPaths = wire.Name, wire.RootPaths
+	return nil
 }
 
 const (
@@ -46,35 +80,128 @@ func GlobalStateExists(home string) bool {
 
 // Snapshot is the merged project/assignment catalog read from the global-state and native
 // databases. Nothing writes to any source; a failed refresh preserves the last snapshot.
+// Fields are unexported; callers read through the accessors. The node cache enriches the
+// source stamp and revision through the setters.
 type Snapshot struct {
-	Projects          map[string]CodexAppProject
-	Order             []string
-	ThreadProjects    map[string]string // active native thread id -> canonical project id; empty means confirmed projectless
-	NativeProjectIDs  map[string]string // native project id -> canonical project id
-	LegacyAssignments map[string]string // thread id -> project id from global state
-	Projectless       []string          // thread ids explicitly in projectless-thread-ids
-	Unread            []string          // local unread thread ids from electron-thread-read-state-v1
-	Stamp             string            // source stamp of the last complete successful refresh
-	Revision          uint64            // also changes when a previously unavailable reader becomes usable
+	projects          map[string]CodexAppProject
+	order             []string
+	threadProjects    map[string]string // active native thread id -> canonical project id; empty means confirmed projectless
+	nativeProjectIDs  map[string]string // native project id -> canonical project id
+	legacyAssignments map[string]string // thread id -> project id from global state
+	projectless       []string          // thread ids explicitly in projectless-thread-ids
+	unread            []string          // local unread thread ids from electron-thread-read-state-v1
+	stamp             string            // source stamp of the last complete successful refresh
+	revision          uint64            // also changes when a previously unavailable reader becomes usable
 }
 
+// Projects returns the canonical project catalog.
+func (s Snapshot) Projects() map[string]CodexAppProject { return s.projects }
+
+// Order returns the canonical project ids in sidebar order.
+func (s Snapshot) Order() []string { return s.order }
+
+// ThreadProjects returns active thread -> canonical project id (empty id means projectless).
+func (s Snapshot) ThreadProjects() map[string]string { return s.threadProjects }
+
+// NativeProjectIDs returns native project id -> canonical project id.
+func (s Snapshot) NativeProjectIDs() map[string]string { return s.nativeProjectIDs }
+
+// LegacyAssignments returns thread -> project id from global state.
+func (s Snapshot) LegacyAssignments() map[string]string { return s.legacyAssignments }
+
+// Projectless returns the explicitly projectless thread ids.
+func (s Snapshot) Projectless() []string { return s.projectless }
+
+// Unread returns the local unread thread ids.
+func (s Snapshot) Unread() []string { return s.unread }
+
+// Stamp returns the source stamp of the last complete refresh.
+func (s Snapshot) Stamp() string { return s.stamp }
+
+// Revision returns the snapshot revision.
+func (s Snapshot) Revision() uint64 { return s.revision }
+
+// SetStamp records the cache-computed source stamp.
+func (s *Snapshot) SetStamp(stamp string) { s.stamp = stamp }
+
+// SetRevision records the cache revision.
+func (s *Snapshot) SetRevision(revision uint64) { s.revision = revision }
+
+// SetProjects replaces the project catalog (cache/test assembly).
+func (s *Snapshot) SetProjects(projects map[string]CodexAppProject) { s.projects = projects }
+
+// SetNativeProjectIDs replaces the native->canonical mapping (cache/test assembly).
+func (s *Snapshot) SetNativeProjectIDs(ids map[string]string) { s.nativeProjectIDs = ids }
+
+// GlobalState is the decoded global-state settings catalog. Fields are unexported and decoded
+// field-by-field through DecodeGlobalStateEntry; the nested read-state wire field stays exported
+// so encoding/json can populate the whole nested value.
 type GlobalState struct {
-	Projects    map[string]CodexAppProject
-	Order       []string
-	Mapped      map[string]map[string]string
-	Migrations  []map[string]json.RawMessage
-	Assignments map[string]json.RawMessage
-	Projectless []string
-	ReadState   struct {
+	projects    map[string]CodexAppProject
+	order       []string
+	mapped      map[string]map[string]string
+	migrations  []map[string]json.RawMessage
+	assignments map[string]json.RawMessage
+	projectless []string
+	readState   struct {
 		UnreadByIdentity map[string]map[string][]string `json:"unreadByIdentity"`
 	}
 }
 
-// Migration is one app-server project migration marker.
+// Migration is one app-server project migration marker. Its fields are unexported; the private
+// wire DTO below preserves the JSON encoding exactly.
 type Migration struct {
+	threadAssignmentsMigrated     bool
+	threadAssignmentsReadMigrated bool
+	pendingThreadAssignmentIDs    []string
+}
+
+// NewMigration builds a migration marker.
+func NewMigration(threadAssignmentsMigrated, threadAssignmentsReadMigrated bool, pendingThreadAssignmentIDs []string) Migration {
+	return Migration{
+		threadAssignmentsMigrated:     threadAssignmentsMigrated,
+		threadAssignmentsReadMigrated: threadAssignmentsReadMigrated,
+		pendingThreadAssignmentIDs:    pendingThreadAssignmentIDs,
+	}
+}
+
+// ThreadAssignmentsMigrated reports whether thread assignments migrated.
+func (m Migration) ThreadAssignmentsMigrated() bool { return m.threadAssignmentsMigrated }
+
+// ThreadAssignmentsReadMigrated reports whether thread read state migrated.
+func (m Migration) ThreadAssignmentsReadMigrated() bool {
+	return m.threadAssignmentsReadMigrated
+}
+
+// PendingThreadAssignmentIDs returns the threads still awaiting assignment migration.
+func (m Migration) PendingThreadAssignmentIDs() []string { return m.pendingThreadAssignmentIDs }
+
+// migrationWire is the persisted migration marker shape.
+type migrationWire struct {
 	ThreadAssignmentsMigrated     bool     `json:"threadAssignmentsMigrated"`
 	ThreadAssignmentsReadMigrated bool     `json:"threadAssignmentsReadMigrated"`
 	PendingThreadAssignmentIDs    []string `json:"pendingThreadAssignmentIds"`
+}
+
+// MarshalJSON preserves the historical marker encoding.
+func (m Migration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(migrationWire{
+		ThreadAssignmentsMigrated:     m.threadAssignmentsMigrated,
+		ThreadAssignmentsReadMigrated: m.threadAssignmentsReadMigrated,
+		PendingThreadAssignmentIDs:    m.pendingThreadAssignmentIDs,
+	})
+}
+
+// UnmarshalJSON decodes a migration marker into private fields.
+func (m *Migration) UnmarshalJSON(data []byte) error {
+	var wire migrationWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	m.threadAssignmentsMigrated = wire.ThreadAssignmentsMigrated
+	m.threadAssignmentsReadMigrated = wire.ThreadAssignmentsReadMigrated
+	m.pendingThreadAssignmentIDs = wire.PendingThreadAssignmentIDs
+	return nil
 }
 
 // FolderKey normalizes a path for host/project identity comparison (Windows paths are
@@ -97,26 +224,26 @@ func HomeMatches(host, home string) bool {
 func DecodeGlobalStateEntry(raw *GlobalState, key string, value json.RawMessage) error {
 	switch {
 	case key == "local-projects":
-		return json.Unmarshal(value, &raw.Projects)
+		return json.Unmarshal(value, &raw.projects)
 	case key == "project-order":
-		return json.Unmarshal(value, &raw.Order)
+		return json.Unmarshal(value, &raw.order)
 	case key == "app-server-project-id-by-legacy-project-id-by-host":
-		return json.Unmarshal(value, &raw.Mapped)
+		return json.Unmarshal(value, &raw.mapped)
 	case key == "app-server-projects-migration-by-host" || strings.HasPrefix(key, GlobalStateOwnerMigrationPrefix):
 		var markers map[string]json.RawMessage
 		if err := json.Unmarshal(value, &markers); err != nil {
 			return err
 		}
 		if len(markers) > 0 {
-			raw.Migrations = append(raw.Migrations, markers)
+			raw.migrations = append(raw.migrations, markers)
 		}
 		return nil
 	case key == "thread-project-assignments":
-		return json.Unmarshal(value, &raw.Assignments)
+		return json.Unmarshal(value, &raw.assignments)
 	case key == "projectless-thread-ids":
-		return json.Unmarshal(value, &raw.Projectless)
+		return json.Unmarshal(value, &raw.projectless)
 	case key == "electron-thread-read-state-v1":
-		return json.Unmarshal(value, &raw.ReadState)
+		return json.Unmarshal(value, &raw.readState)
 	default:
 		return nil
 	}
@@ -207,7 +334,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 			return Snapshot{}, err
 		}
 	}
-	projects := maps.Clone(raw.Projects)
+	projects := maps.Clone(raw.projects)
 	if projects == nil {
 		projects = map[string]CodexAppProject{}
 	}
@@ -228,7 +355,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 
 	// Host identities include the Codex home. Never borrow another local profile's or a remote host's mapping.
 	legacyByNative := map[string]string{}
-	for host, mapping := range raw.Mapped {
+	for host, mapping := range raw.mapped {
 		if !HomeMatches(host, home) {
 			continue
 		}
@@ -261,7 +388,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 		}
 		appendID(key)
 	}
-	for _, id := range raw.Order {
+	for _, id := range raw.order {
 		appendID(id)
 	}
 	for _, id := range slices.Sorted(maps.Keys(projects)) {
@@ -271,7 +398,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 	// membership migration can override the legacy record, and pending or previously unknown chats stay untouched.
 	authoritative, foundMigration := false, false
 	pending := map[string]bool{}
-	for _, markers := range raw.Migrations {
+	for _, markers := range raw.migrations {
 		for host, marker := range markers {
 			if !HomeMatches(host, home) {
 				continue
@@ -279,21 +406,21 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 			// Older clients used numeric markers, and unrelated hosts may still do so.
 			// Only a complete, understood marker for this home can remove a legacy assignment.
 			var migration Migration
-			complete := json.Unmarshal(marker, &migration) == nil && migration.ThreadAssignmentsMigrated && migration.ThreadAssignmentsReadMigrated
+			complete := json.Unmarshal(marker, &migration) == nil && migration.threadAssignmentsMigrated && migration.threadAssignmentsReadMigrated
 			if !foundMigration {
 				authoritative = complete
 				foundMigration = true
 			} else {
 				authoritative = authoritative && complete
 			}
-			for _, thread := range migration.PendingThreadAssignmentIDs {
+			for _, thread := range migration.pendingThreadAssignmentIDs {
 				pending[thread] = true
 			}
 		}
 	}
 	known := map[string]bool{}
 	legacyAssignments := map[string]string{}
-	for thread, entry := range raw.Assignments {
+	for thread, entry := range raw.assignments {
 		known[thread] = true
 		var parsed struct {
 			ProjectID string `json:"projectId"`
@@ -302,11 +429,11 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 			legacyAssignments[thread] = parsed.ProjectID
 		}
 	}
-	for _, thread := range raw.Projectless {
+	for _, thread := range raw.projectless {
 		known[thread] = true
 	}
 	var unread []string
-	for _, hosts := range raw.ReadState.UnreadByIdentity {
+	for _, hosts := range raw.readState.UnreadByIdentity {
 		for host, ids := range hosts {
 			if !strings.HasPrefix(host, "local:") {
 				continue
@@ -327,13 +454,13 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 		}
 	}
 	return Snapshot{
-		Projects:          projects,
-		Order:             order,
-		ThreadProjects:    assigned,
-		NativeProjectIDs:  nativeIDs,
-		LegacyAssignments: legacyAssignments,
-		Projectless:       raw.Projectless,
-		Unread:            unread,
+		projects:          projects,
+		order:             order,
+		threadProjects:    assigned,
+		nativeProjectIDs:  nativeIDs,
+		legacyAssignments: legacyAssignments,
+		projectless:       raw.projectless,
+		unread:            unread,
 	}, nil
 }
 
@@ -420,11 +547,11 @@ func ReadNativeProjects(ctx context.Context, db string, resolve Program) (map[st
 		}
 		p, known := projects[row.ID]
 		if !known {
-			p.Name = row.Name
+			p.name = row.Name
 			order = append(order, row.ID)
 		}
-		if row.Path != nil && *row.Path != "" && !slices.Contains(p.RootPaths, *row.Path) {
-			p.RootPaths = append(p.RootPaths, *row.Path)
+		if row.Path != nil && *row.Path != "" && !slices.Contains(p.rootPaths, *row.Path) {
+			p.rootPaths = append(p.rootPaths, *row.Path)
 		}
 		projects[row.ID] = p
 	}

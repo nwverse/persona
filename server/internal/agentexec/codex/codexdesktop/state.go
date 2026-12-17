@@ -37,19 +37,19 @@ func BuildAppState(snapshot appdb.Snapshot, maxSidebar int) AppStateBuild {
 		projectless: map[string]bool{},
 		assigned:    map[string]string{},
 	}
-	for _, id := range snapshot.Unread {
+	for _, id := range snapshot.Unread() {
 		b.unread[id] = true
 	}
-	for _, id := range snapshot.Projectless {
+	for _, id := range snapshot.Projectless() {
 		b.projectless[id] = true
 	}
-	for id, pid := range snapshot.LegacyAssignments {
-		if canonical := snapshot.NativeProjectIDs[pid]; canonical != "" {
+	for id, pid := range snapshot.LegacyAssignments() {
+		if canonical := snapshot.NativeProjectIDs()[pid]; canonical != "" {
 			pid = canonical
 		}
 		b.assigned[id] = pid
 	}
-	for id, pid := range snapshot.ThreadProjects {
+	for id, pid := range snapshot.ThreadProjects() {
 		if pid == "" {
 			delete(b.assigned, id)
 			b.projectless[id] = true

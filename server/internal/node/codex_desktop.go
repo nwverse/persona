@@ -281,11 +281,11 @@ func loadCodexAppState(home string) *codexAppState {
 	snapshot, snapshotErr := codexDesktopProjectSnapshot(home)
 	if v, ok := codexAppStates.Load(home); ok {
 		c := v.(codexAppStateCache)
-		if snapshotErr != nil || c.stamp == snapshot.Stamp && c.revision == snapshot.Revision {
+		if snapshotErr != nil || c.stamp == snapshot.Stamp() && c.revision == snapshot.Revision() {
 			return c.state
 		}
 	}
-	if snapshot.Projects == nil {
+	if snapshot.Projects() == nil {
 		return nil
 	}
 	built := codexdesktop.BuildAppState(snapshot, codexAppSidebarMax)
@@ -293,11 +293,11 @@ func loadCodexAppState(home string) *codexAppState {
 		unread:      built.Unread(),
 		projectless: built.Projectless(),
 		assigned:    built.Assigned(),
-		projects:    snapshot.Projects,
-		order:       snapshot.Order,
+		projects:    snapshot.Projects(),
+		order:       snapshot.Order(),
 		sidebar:     built.Sidebar(),
 	}
-	codexAppStates.Store(home, codexAppStateCache{stamp: snapshot.Stamp, revision: snapshot.Revision, state: s})
+	codexAppStates.Store(home, codexAppStateCache{stamp: snapshot.Stamp(), revision: snapshot.Revision(), state: s})
 	return s
 }
 

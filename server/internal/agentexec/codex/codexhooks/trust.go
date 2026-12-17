@@ -9,13 +9,61 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 )
 
+// HooksListError is one path/message load error from a hooks/list entry. Its
+// fields are unexported so the library record adds no exported-field ratchet.
+type HooksListError struct {
+	path    string
+	message string
+}
+
+// Path returns the error's file path.
+func (e HooksListError) Path() string { return e.path }
+
+// Message returns the error message.
+func (e HooksListError) Message() string { return e.message }
+
 // HooksListEntry is one entry of Codex 0.172's hooks/list "data": cwd, command
-// metadata, and path/message errors/warnings.
+// metadata, and path/message errors/warnings. Fields are unexported; the private
+// wire DTO in UnmarshalJSON preserves the decoding of the raw hooks/list shape.
 type HooksListEntry struct {
-	Cwd      string                           `json:"cwd"`
-	Hooks    []json.RawMessage                `json:"hooks"`
-	Errors   []struct{ Path, Message string } `json:"errors"`
-	Warnings []string                         `json:"warnings"`
+	cwd      string
+	hooks    []json.RawMessage
+	errors   []HooksListError
+	warnings []string
+}
+
+// Cwd returns the entry's working directory.
+func (e HooksListEntry) Cwd() string { return e.cwd }
+
+// Hooks returns the raw hook command records.
+func (e HooksListEntry) Hooks() []json.RawMessage { return e.hooks }
+
+// Errors returns the load errors.
+func (e HooksListEntry) Errors() []HooksListError { return e.errors }
+
+// Warnings returns the load warnings.
+func (e HooksListEntry) Warnings() []string { return e.warnings }
+
+// UnmarshalJSON decodes the hooks/list entry into private fields.
+func (e *HooksListEntry) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Cwd    string            `json:"cwd"`
+		Hooks  []json.RawMessage `json:"hooks"`
+		Errors []struct {
+			Path    string
+			Message string
+		} `json:"errors"`
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	e.cwd, e.hooks, e.warnings = wire.Cwd, wire.Hooks, wire.Warnings
+	e.errors = make([]HooksListError, len(wire.Errors))
+	for i, err := range wire.Errors {
+		e.errors[i] = HooksListError{path: err.Path, message: err.Message}
+	}
+	return nil
 }
 
 // realPath resolves symlinks as far as they exist, matching the node package's
@@ -32,7 +80,7 @@ func TrustIssues(entries []HooksListEntry, home string, lang i18n.Lang, installe
 	path := filepath.Join(home, "hooks.json")
 	for _, entry := range entries {
 		persona := false
-		for _, raw := range entry.Hooks {
+		for _, raw := range entry.hooks {
 			if !IsPersonaHook(raw) {
 				continue
 			}
@@ -51,16 +99,16 @@ func TrustIssues(entries []HooksListEntry, home string, lang i18n.Lang, installe
 				issues = append(issues, i18n.T(lang, "node-doctor.codex_hooks_unsafe", i18n.Args{"path": path}))
 			}
 		}
-		for _, err := range entry.Errors {
-			errorPath := err.Path
+		for _, err := range entry.errors {
+			errorPath := err.path
 			if !filepath.IsAbs(errorPath) {
 				errorPath = filepath.Join(home, errorPath)
 			}
-			if realPath(errorPath) == realPath(path) || err.Path == "" && persona {
+			if realPath(errorPath) == realPath(path) || err.path == "" && persona {
 				issues = append(issues, i18n.T(lang, "node-doctor.codex_hooks_load_error", i18n.Args{"path": path}))
 			}
 		}
-		if persona && len(entry.Warnings) > 0 {
+		if persona && len(entry.warnings) > 0 {
 			issues = append(issues, i18n.T(lang, "node-doctor.codex_hooks_load_error", i18n.Args{"path": path}))
 		}
 	}

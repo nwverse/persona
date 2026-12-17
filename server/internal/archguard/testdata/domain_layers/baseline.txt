@@ -22,9 +22,6 @@
 # python3 scripts/gen/new_domain_slice.py.
 cmd/persona-link app-named-primitive 1
 internal/agentexec/claude/desktop app-exported-record 10
-internal/agentexec/codex/appdb app-exported-record 4
-internal/agentexec/codex/codexhooks app-exported-record 1
-internal/agentexec/codex/codexlivetools app-exported-record 3
 internal/agentexec/termhost/herdr/classic app-exported-record 3
 internal/agents app-exported-record 23
 internal/agentsend app-named-primitive 1
