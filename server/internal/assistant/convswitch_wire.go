@@ -31,12 +31,6 @@ type convswitchHost struct {
 	s *Service
 }
 
-var _ convswitch.Host = convswitchHost{}
-
-func (h convswitchHost) AccessibleConversation(ctx context.Context, self string, id string) (proto.Session, error) {
-	return h.s.accessibleConversation(ctx, self, id)
-}
-
 func (h convswitchHost) AccessibleConversationOnMachine(ctx context.Context, machine string, self string, id string) (proto.Session, error) {
 	return h.s.accessibleConversationOnMachine(ctx, machine, self, id)
 }
@@ -61,14 +55,13 @@ func (h convswitchHost) DirectionMachine(ctx context.Context, id string) string 
 	return h.s.directionMachineNow(ctx, id)
 }
 
-func (h convswitchHost) FailoverEligibleOffline(ctx context.Context, machine string, sid string) bool {
-	return h.s.isFailoverEligibleOffline(ctx, machine, sid)
-}
+func (h convswitchHost) AutoFresh() convswitch.RotationPolicy { return h.s.autoFresh() }
 
 func (h convswitchHost) LimitFallbackStatus(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session, fb convswitch.ConversationSwitchFallback) (valid, held bool) {
-	valid = h.s.limitFallbackStillStopped(ctx, item.Machine, item.ConversationID, row, fb) &&
+	machine, id := item.Machine, item.ConversationID
+	valid = h.s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
 		h.s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
-	return valid, fb.FailedTurnAt.IsZero() && h.s.meetingTurnNow(item.Machine, item.ConversationID)
+	return valid, fb.FailedTurnAt.IsZero() && (h.s.conversationSwitchBusy(machine, id, row) || h.s.meetingTurnNow(machine, id))
 }
 
 func (h convswitchHost) HistoryWake() { h.s.historyWake() }
@@ -90,10 +83,6 @@ func (h convswitchHost) LinkDown(err error) bool {
 func (h convswitchHost) LogicalChanged() { h.s.logicalChanged() }
 
 func (h convswitchHost) MachineID(ctx context.Context) string { return h.s.settings(ctx).MachineID }
-
-func (h convswitchHost) MachinePhysicallyOffline(ctx context.Context, machine string) bool {
-	return h.s.machinePhysicallyOffline(ctx, machine)
-}
 
 func (h convswitchHost) Models() convswitch.SwitchModels { return h.s.models() }
 

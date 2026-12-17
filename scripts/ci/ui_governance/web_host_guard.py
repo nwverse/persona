@@ -138,7 +138,8 @@ def host_config(config, catalog):
     return {**config, "rowHosts": catalog.row_hosts, "bannerHosts": catalog.banner_hosts,
             "messageHosts": catalog.message_hosts, "actionHosts": catalog.action_hosts,
             "displayHosts": catalog.display_hosts, "composerHosts": catalog.composer_hosts,
-            "essentialControls": catalog.essential_controls, "rootHosts": catalog.root_hosts}
+            "essentialControls": catalog.essential_controls, "rootHosts": catalog.root_hosts,
+            "moduleHosts": catalog.module_hosts}
 
 
 @contextmanager
@@ -348,7 +349,8 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
 # Avoid starting Node for copy, model-only files and plain layout changes. The
 # parser decides whether a signal is real and compares both complete blobs.
 JSX = re.compile(rb"<(?:[A-Z]|button\b|option\b|a\b|input\b)")
-SIGNAL = re.compile(rb"root-overlay|register(?:ContextCommands|SidePanel|Global|Root|Shell)|"
+SIGNAL = re.compile(rb"chatSlots|newAgentSlots|tasksSlots|settingsRows|shellSlots|SlotFillers|settingsRowFillers|"
+                    rb"useModuleSlot|registerModule|shellProjection|moduleSlots|callPlacement|root-overlay|register(?:ContextCommands|SidePanel|Global|Root|Shell)|"
                     rb"createPortal|createRoot|hydrateRoot|useSidePanelHost|on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
                     rb"contextMenus|addEventListener|createElement|\.concat\(|\.visibility\s*[!=]=|"
                     rb"\b(?:clients|hosts|surfaces|positions|formFactors|platforms)\s*:\s*\[|"
@@ -423,11 +425,24 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
     frames = {child: ref for child, ref in extracted.items()
               if child in catalog.banner_hosts and ref[1].get("banner")}
     for path, module in summaries.items():
+        slots = catalog.module_hosts.get(path, {})
+        for part in module["contributions"]:
+            name = part["name"]
+            condition = part["condition"]
+            owner = part["owner"]
+            surface = "module-contributions in " + path + (" " + owner if owner else "")
+            registered = name in slots.get("bindings", ()) and (not owner or owner in slots.get("containers", ()) or
+                                                                owner in slots.get("builders", ()))
+            entries.append(Entry(surface, name, bool(condition), path, part["line"], registered=registered,
+                                 target=part["source"], condition=condition))
+        root = catalog.root_hosts.get(path, {})
         for mount in module["overlays"]:
             condition = mount["condition"]
-            surface = catalog.location(path, mount["owner"]) or "root-overlays in " + path
-            registered = mount["owner"] == "Shell" and mount["name"] in catalog.root_hosts[path].get("bindings", ())
-            entries.append(Entry(surface, mount["name"], bool(condition), path, mount["line"], registered=registered,
+            name, owner = mount["name"], mount["owner"]
+            registered = owner in root.get("containers", ()) and name in root.get("bindings", ())
+            # All declared containers in the file share one mount per binding.
+            surface = catalog.location(path, name if registered else owner) or "root-overlays in " + path
+            entries.append(Entry(surface, name, bool(condition), path, mount["line"], registered=registered,
                                  target=mount["source"], condition=condition))
         if path in owners.pages:
             continue

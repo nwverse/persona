@@ -224,6 +224,8 @@ type LogicalSwitchRequest struct {
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
 	FreshSegment       bool   `json:"fresh_segment,omitempty"`
 	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
+	// Manager-owned evidence for rechecking an offline handoff after a restart.
+	MachineFallback *ConversationSwitchMachineFallback `json:"machine_fallback,omitempty"`
 	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
 	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
 	FollowsDefault bool `json:"follows_default,omitempty"`
@@ -660,14 +662,14 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		return true
 	}
 	automaticRestore := batch.RestoreOf != "" && batch.FirstTurn
-	machineFallback := batch.MachineFallback != nil
+	mf := batch.MachineFallback
 	row, known := s.host.Session(ctx, item.Machine, item.ConversationID)
 	if !known || !row.Assistant || row.PaneID != "" || row.IsDeleted() {
 		// Disconnected nodes can lose their cached row before their next snapshot. An explicit deletion is final.
 		if automaticRestore && !row.IsDeleted() && s.host.LimitRestoreNodeOffline(ctx, item.Machine) {
 			return false
 		}
-		if machineFallback && !row.IsDeleted() && s.host.MachinePhysicallyOffline(ctx, item.Machine) && s.host.FailoverEligibleOffline(ctx, item.Machine, item.ConversationID) {
+		if mf != nil && !known && !row.IsDeleted() {
 			row = offlineRow(key.ref, item.Before)
 		} else {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer available"
@@ -693,7 +695,12 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		item.Outcome, item.Phase = Refused, "rejected"
 		return true
 	}
-	if item.FreshSegment && batch.AutoFresh == nil {
+	if af := batch.AutoFresh; af != nil {
+		if !s.host.AutoFresh().Valid(ctx, *state, *item, *af) {
+			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer eligible for automatic rotation"
+			return true
+		}
+	} else if item.FreshSegment {
 		if row.Archived || source.pending.id != "" {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer available for a fresh segment"
 			return true
@@ -1063,20 +1070,15 @@ func (c *Component) Tool(ctx context.Context, machine, self string, raw json.Raw
 	defaultMachine := cmp.Or(explicitMachine, c.host.MachineID(ctx))
 	a.Machine = defaultMachine
 	resolve := func(ctx context.Context, targetMachine, id string) (proto.Session, error) {
-		if explicitMachine == "" && (targetMachine == "" || targetMachine == defaultMachine) {
-			row, err := c.host.AccessibleConversation(ctx, self, id)
-			if err != nil {
-				return proto.Session{}, err
-			}
-			row.MachineID = cmp.Or(row.MachineID, defaultMachine)
-			return row, nil
-		}
 		target := cmp.Or(targetMachine, defaultMachine)
+		if explicitMachine == "" && target == defaultMachine {
+			target = ""
+		}
 		row, err := c.host.AccessibleConversationOnMachine(ctx, target, self, id)
 		if err != nil {
 			return proto.Session{}, err
 		}
-		row.MachineID = cmp.Or(row.MachineID, target)
+		row.MachineID = cmp.Or(row.MachineID, target, defaultMachine)
 		return row, nil
 	}
 	if a.Preview {

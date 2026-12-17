@@ -404,15 +404,36 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						return false
 					}
 				case "diff", "diff-tree", "diff-index", "diff-files":
-					if flag == "--word-diff-regex" && !hasVal {
-						if j+1 >= len(rest) {
+					switch flag {
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws":
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+						}
+					case "--remerge-diff":
+						if sub == "diff-tree" {
 							return false
 						}
-						j++
+					case "--diff-merges":
+						if sub == "diff-tree" {
+							val := strings.TrimPrefix(a, flag+"=")
+							if !hasVal {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+								val = rest[j]
+							}
+							if val == "remerge" || val == "r" {
+								return false
+							}
+						}
 					}
 				case "range-diff":
 					switch flag {
-					case "--word-diff-regex", "--creation-factor", "--diff-merges":
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--creation-factor", "--diff-merges":
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -430,7 +451,25 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 							}
 							j++
 						}
-					case "--committer", "--word-diff-regex":
+					case "--remerge-diff":
+						if sub != "shortlog" {
+							return false
+						}
+					case "--diff-merges":
+						if sub != "shortlog" {
+							val := strings.TrimPrefix(a, flag+"=")
+							if !hasVal {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+								val = rest[j]
+							}
+							if val == "remerge" || val == "r" {
+								return false
+							}
+						}
+					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--exclude":
 						if sub != "shortlog" && !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -440,7 +479,17 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 					}
 				case "rev-list":
 					switch flag {
-					case "--grep", "--author", "--committer", "--since", "--after", "--until", "--before", "--format", "--max-count", "--skip":
+					case "--grep", "--author", "--committer", "--since", "--after", "--until", "--before", "--format", "--max-count", "--skip", "--date", "--exclude":
+						if !hasVal {
+							if j+1 >= len(rest) {
+								return false
+							}
+							j++
+						}
+					}
+				case "describe":
+					switch flag {
+					case "--match", "--exclude":
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -496,7 +545,7 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						if ch == 'o' || ch == 'O' || ch == 'x' {
 							return false
 						}
-						if ch == 'G' || ch == 'S' {
+						if ch == 'G' || ch == 'S' || (ch == 'I' && sub != "rev-list") {
 							if k == len(bundle)-1 {
 								if j+1 >= len(rest) {
 									return false
@@ -524,7 +573,16 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 						if ch == 'S' || ch == 'o' || ch == 'x' {
 							return false
 						}
-						if ch == 'L' || ch == 'C' || ch == 'M' {
+						if ch == 'L' {
+							if k == len(bundle)-1 {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+							}
+							break
+						}
+						if ch == 'C' || ch == 'M' {
 							break
 						}
 					}
@@ -1336,7 +1394,7 @@ func (policy scope) safeReadonlySort(args []string, cwd string) bool {
 		"--general-numeric-sort": false, "--ignore-nonprinting": false, "--month-sort": false,
 		"--human-numeric-sort": false, "--numeric-sort": false, "--random-sort": false,
 		"--reverse": false, "--version-sort": false, "--check": false, "--merge": false,
-		"--stable": false, "--unique": false, "--zero-terminated": false,
+		"--stable": false, "--unique": false, "--zero-terminated": false, "--debug": false,
 		"--key": true, "--field-separator": true, "--buffer-size": true,
 		"--batch-size": true, "--parallel": true, "--sort": true,
 	}, map[string]bool{"--check": true}, -1)
@@ -1730,6 +1788,29 @@ func safeReadonlyDate(args []string) bool {
 			default:
 				return false
 			}
+		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'u', 'R', 'j':
+				case 'v':
+					var val string
+					if j+1 < len(a) {
+						val = a[j+1:]
+					} else {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						val = args[i]
+					}
+					if val == "" || strings.ContainsRune(val, '\x00') {
+						return false
+					}
+					j = len(a)
+				default:
+					return false
+				}
+			}
 		default:
 			return false
 		}
@@ -2086,9 +2167,17 @@ func (policy scope) safeReadonlyDu(args []string, cwd string) bool {
 			flag, val, inline := strings.Cut(a, "=")
 			switch flag {
 			case "--summarize", "--human-readable", "--total", "--all", "--bytes", "--one-file-system",
-				"--apparent-size", "--si", "--inodes", "--separate-dirs", "--null":
+				"--apparent-size", "--si", "--inodes", "--separate-dirs", "--null", "--count-links":
 				if inline {
 					return false
+				}
+			case "--time":
+				if inline {
+					switch val {
+					case "atime", "access", "use", "ctime", "status", "mtime", "birth", "creation":
+					default:
+						return false
+					}
 				}
 			case "--max-depth":
 				if !inline {
@@ -2120,7 +2209,7 @@ func (policy scope) safeReadonlyDu(args []string, cwd string) bool {
 		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
-				case 's', 'h', 'k', 'm', 'g', 'b', 'a', 'c', 'x', 'P', 'S', '0':
+				case 's', 'h', 'k', 'l', 'm', 'g', 'b', 'a', 'c', 'x', 'P', 'S', '0':
 				case 'd':
 					val := a[j+1:]
 					if val == "" {
@@ -2188,7 +2277,7 @@ func (policy scope) safeReadonlyDf(args []string, cwd string) bool {
 		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
-				case 'h', 'T', 'k', 'm', 'g', 'P', 'i', 'l', 'a', 'H':
+				case 'h', 'T', 'k', 'm', 'g', 'P', 'i', 'l', 'a', 'H', 'Y':
 				case 't', 'x', 'B':
 					val := a[j+1:]
 					if val == "" {
