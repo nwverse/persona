@@ -121,8 +121,8 @@ func TestReviewOfASideConversationThatIsGoneIsHandedOver(t *testing.T) {
 	f.mu.Lock()
 	f.down = nil
 	f.mu.Unlock()
-
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
+	s.superviseWatch(ctx, time.Now().Add(time.Hour)) // two independent passes (#33509)
 	if got := supervisor(); got != "conv1" {
 		t.Fatalf("the review of a conversation that is gone stays with %q", got)
 	}
@@ -800,7 +800,6 @@ func TestAgySideConversationNotHandedOverWhileAgyRuntimeUnlisted(t *testing.T) {
 	if !s.canReviewLedger(ctx, agySide, todoNow(s, todo1.ID), todoNow(s, todo1.ID).Supervision) {
 		t.Fatal("agySide lost review permission after agy runtime reconnected")
 	}
-
 	// When the agy runtime IS listing other agy assistant sessions and agySide is absent, it hands over as gone.
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
@@ -815,6 +814,7 @@ func TestAgySideConversationNotHandedOverWhileAgyRuntimeUnlisted(t *testing.T) {
 		},
 	)
 	s.superviseWatch(ctx, time.Now())
+	s.superviseWatch(ctx, time.Now().Add(superviseTick)) // two independent passes (#33509)
 	if got := todoNow(s, todo1.ID).Supervision.Supervisor; got != "conv1" {
 		t.Fatalf("todo1 supervisor = %q after agy runtime listed other sessions without agySide, want conv1", got)
 	}
