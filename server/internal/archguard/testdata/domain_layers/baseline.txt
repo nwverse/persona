@@ -155,6 +155,7 @@ internal/kb app-exported-record TreeError #13784 #13891 #13914 #14029 #14104 #14
 internal/kb app-exported-record TreeMove #13784 #13891 #13914 #14029 #14104 #14362 #14934
 internal/kb app-named-primitive 1
 internal/lark app-exported-record 2
+internal/larkgate app-exported-record 7
 internal/lcuconfirm app-named-primitive 1
 internal/link app-exported-record 18
 internal/link app-named-primitive 1
