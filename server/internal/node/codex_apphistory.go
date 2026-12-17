@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -64,20 +65,9 @@ type codexHistoryFailure struct {
 	at      time.Time
 }
 
-// codexHistoryMark is what <file>.mark says: the last turn written (its rollout_ordinal, turn_id and status in the
-// database then; -1 and "" for none), what it is up to date with — the chat's updated_at_ms and the history database's
-// files (the App may write a turn's rows after updating the chat, and finish a turn without updating it) — and the size
-// the file had then (-1: no file, the chat has no finished turn).
-type codexHistoryMark struct {
-	Version int    `json:"version,omitempty"`
-	Turn    int64  `json:"turn"`
-	TurnID  string `json:"turn_id"`
-	Status  string `json:"status"`
-	Updated int64  `json:"updated"`
-	History string `json:"history"`
-	Size    int64  `json:"size"`
-	Lineage string `json:"lineage,omitempty"`
-}
+// codexHistoryMark is what <file>.mark says; the canonical type and IO live in
+// agentexec/codex/codexhistory.
+type codexHistoryMark = codexhistory.Mark
 
 // codexHistoryDBPath is the newest history database in home (thread_history_1.sqlite in 2026-11).
 func codexHistoryDBPath(home string) string {
@@ -209,20 +199,11 @@ func lockCodexAppHistory(path string) (func(), error) {
 
 // readCodexHistoryMark is p's mark and p's size now (-1 when there is no file).
 func readCodexHistoryMark(p string) (codexHistoryMark, int64) {
-	size := int64(-1)
-	if st, err := os.Stat(p); err == nil {
-		size = st.Size()
-	}
-	m := codexHistoryMark{Turn: -1, Size: -2} // no mark: nothing matches it
-	if b, err := os.ReadFile(p + ".mark"); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
-	return m, size
+	return codexhistory.ReadMark(p)
 }
 
 func writeCodexHistoryMark(p string, m codexHistoryMark) error {
-	b, _ := json.Marshal(m)
-	return os.WriteFile(p+".mark", b, 0o600)
+	return codexhistory.WriteMark(p, m)
 }
 
 func pruneCodexAppHistory(dir, tag string, live map[string]codexAppThread) {
