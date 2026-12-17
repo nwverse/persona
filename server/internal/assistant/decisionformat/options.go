@@ -215,4 +215,3 @@ func fitOptionLeadsWaterFill(l i18n.Lang, labels, leads []string, recs []bool, s
 	}
 	return joined, true
 }
-
