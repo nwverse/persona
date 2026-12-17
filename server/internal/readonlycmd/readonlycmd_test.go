@@ -1357,3 +1357,219 @@ func TestReadonlyCmdCLIQueriesFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestReadonlyCmdDateDuDfFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`date --rfc-2822`,
+		`date -u --rfc-2822`,
+		`date --date=yesterday +%Y-%m-%d`,
+		`date --date "2026-12-11" -u +%s`,
+		`date --date "-1 hour" +%s`,
+		`du --apparent-size --si --inodes -s .`,
+		`du --separate-dirs --null -h src`,
+		`du -PS0 src`,
+		`du --exclude='*.log' --block-size=1M --threshold=+10K --time-style=iso .`,
+		`du --exclude '*.tmp' --block-size 1K --threshold -5M --time-style long-iso src`,
+		`df -H -a`,
+		`df --si --all --total`,
+		`df --output`,
+		`df --output .`,
+		`df --output=source,pcent,avail .`,
+		`df --type=apfs --exclude-type=tmpfs --block-size=1M .`,
+		`df --type ext4 --exclude-type devtmpfs --block-size 1G .`,
+		`df -t ext4 -x tmpfs -B 1M .`,
+		`df -text4 -xtmpfs -B1M .`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`date --date= +%s`,
+		`date --date`,
+		`date -d yesterday +%s`,
+		`date -s 2026-01-01`,
+		`du -L .`,
+		`du -H .`,
+		`du --exclude-from=list.txt .`,
+		`du --files0-from=list.txt`,
+		`du --apparent-size=true .`,
+		`du --exclude= .`,
+		`du --exclude`,
+		`du --block-size -1 .`,
+		`df --output= .`,
+		`df --output ../.env`,
+		`df --si=true`,
+		`df --type`,
+		`df --type=`,
+		`df --type -a`,
+		`df -t`,
+		`df -x`,
+		`df -B`,
+		`df -t ext4 ../.env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdGitRangeDiffFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git range-diff origin/main..old origin/main..new`,
+		`git range-diff --dual-color --creation-factor=60 A...B`,
+		`git range-diff --creation-factor 60 --left-only A..B C..D`,
+		`git range-diff --diff-merges remerge --no-dual-color A...B`,
+		`git range-diff --word-diff-regex '[a-z]+' A...B -- src/`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`git range-diff --output=/tmp/out A...B`,
+		`git range-diff --ext-diff A...B`,
+		`git range-diff --textconv A...B`,
+		`git range-diff -o /tmp/out A...B`,
+		`git range-diff --creation-factor`,
+		`git range-diff --diff-merges`,
+		`git range-diff A..B C..D -- .env`,
+		`git range-diff A..B C..D -- ~/.ssh/id_rsa`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdSortDuDateFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`sort --debug -n src/main.go`,
+		`du -l -sh .`,
+		`du --count-links --time src`,
+		`du --time=atime --time-style=iso src`,
+		`du --time=mtime .`,
+		`du --time=birth src`,
+		`date -v-1d +%Y-%m-%d`,
+		`date -v -1s +%Y-%m-%d`,
+		`date -v-1s +%Y-%m-%d`,
+		`date -v 1d +%Y-%m-%d`,
+		`date -j -u +%s`,
+		`date -ju +%s`,
+		`date -jv-1d +%s`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`sort --debug=1 src/main.go`,
+		`sort --debug -o out.txt src/main.go`,
+		`sort --debug .env`,
+		`du --count-links=1 src`,
+		`du --time=bogus src`,
+		`du --time= src`,
+		`du -l ../.env`,
+		`date -v`,
+		`date -v '' +%s`,
+		`date -s 2026-01-01`,
+		`date -js 2026-01-01`,
+		`date -v-1d 202612170000`,
+		`date -d yesterday +%s`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdGitValueFlagFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git diff -Ifoo HEAD~1 HEAD`,
+		`git diff -I '^foo$' HEAD~1 HEAD`,
+		`git diff --ignore-matching-lines '^foo$' HEAD~1 HEAD`,
+		`git diff --color-moved-ws ignore-all-space HEAD~1 HEAD`,
+		`git log -I '\s+' -n 5 HEAD`,
+		`git log --ignore-matching-lines '^TODO$' --exclude 'refs/stash/..' --all`,
+		`git log --diff-merges first-parent -n 5 HEAD`,
+		`git show --ignore-matching-lines '^foo$' --diff-merges combined HEAD`,
+		`git diff-tree --diff-merges first-parent --ignore-matching-lines '^foo$' HEAD`,
+		`git range-diff --ignore-matching-lines '^foo$' --color-moved-ws no A..B C..D`,
+		`git rev-list --date 'format:%Y/%m/%d' --exclude 'refs/stash/..' -n 5 HEAD`,
+		`git describe --all --match 'v*..*' --exclude 'tmp/$bad'`,
+		`git blame -L '/^func main$/,+10' src/main.go`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`git diff -I`,
+		`git diff --ignore-matching-lines`,
+		`git diff -I '^foo$' HEAD -- .env`,
+		`git log --exclude`,
+		`git rev-list --date`,
+		`git rev-list --exclude`,
+		`git describe --match`,
+		`git describe --exclude`,
+		`git blame -L`,
+		`git blame -L '/^func main$/,+10' .env`,
+		`git blame -L '/^func main$/,+10' -- ../.env`,
+		`git log --remerge-diff HEAD`,
+		`git show --remerge-diff HEAD`,
+		`git diff-tree --remerge-diff HEAD`,
+		`git log --diff-merges=remerge HEAD`,
+		`git log --diff-merges remerge HEAD`,
+		`git show --diff-merges=r HEAD`,
+		`git diff-tree --diff-merges r HEAD`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdDfBSDTypeFlag(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`df -Y .`,
+		`df -hY src`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+	}
+	raw, _ := json.Marshal(map[string]string{"command": `df -Y ../.env`})
+	if Safe(raw, cwd) {
+		t.Error("expected df -Y ../.env to be blocked")
+	}
+}

@@ -655,16 +655,39 @@ func TestDistBudget(t *testing.T) {
 	// (`lib/{live-tps,prompt-session,queued-inputs}.js`, #33696) adds 58 B packed (508,121 B -> 508,179 B, exact measured size with Go 1.27.4).
 	// Scanning column-0 multi-line JSON objects in `integrations/antigravity/src/usage.ts` (`lib/usage.js`, #33722)
 	// adds 235 B packed (508,179 B -> 508,414 B, exact measured size with Go 1.27.4).
-	// Keeping Antigravity segment history tokens stable across equivalent handoffs, appends and transient probes,
-	// with structured rotation logging and structural rewrite tracking (`integrations/antigravity/lib/{runtime,map}.js`,
-	// #33784) adds 1,812 B packed (508,414 B -> 510,226 B, exact measured size with Go 1.27.4).
 	// Flag a warm Antigravity worker whose reconnect receipt never confirms the Persona tools so the existing idle
 	// worker replacement path recycles it once busy work is clear (#33248): acp.js stale marker/hook plus the
 	// runtime.js staleReason branch add 166 B packed on top of the latest main tree
 	// (508,414 B -> 508,580 B, exact measured size).
-	// The history-stabilization merge adds 1,823 B packed on that tree (508,580 B -> 510,403 B, exact measured size
-	// with Go 1.27.4).
-	const budget = 510_403
+	// Keeping listedIncStates and live.listedExportCache O(delta) with compact bgSteps folding and
+	// settledTurns reclamation, routing background transcript scans at low priority with foreground queueCheck
+	// promotion, removing sync >16 MiB reads from reaper/poll timers while carrying rollingTails across turn
+	// starts, and scoping summary-db invalidation and dormant listDays lookups
+	// (`integrations/antigravity/src/{summary-db,work-progress,queued-inputs,turn-lifecycle}.ts`,
+	// `integrations/antigravity/lib/{runtime,summary-db,work-progress,queued-inputs,turn-lifecycle}.js`) adds
+	// 8,088 B packed over origin/main (508,580 B -> 516,668 B, exact measured size).
+	// Normalizing default_api: tool names, CORTEX_STEP_* enums, failed PLANNER_RESPONSE, and errored DONE
+	// GENERIC steps in `integrations/antigravity/src/background.js` (`lib/background.js`, #33869) adds
+	// 115 B packed (516,668 B -> 516,783 B, exact measured size).
+	// Aligning `integrations/antigravity/lib/runtime.js` `foldBgSteps`/`slimBgToolCall` with `background.js`
+	// (`default_api:` tool names, `CORTEX_STEP_TYPE_SYSTEM_MESSAGE`, failed `PLANNER_RESPONSE`, #33878) adds
+	// 61 B packed (516,783 B -> 516,844 B, exact measured size).
+	// Handling `CORTEX_STEP_STATUS_*` and `CORTEX_STEP_TYPE_SYSTEM_MESSAGE` in
+	// `integrations/antigravity/lib/{map,desktop}.js` (#33890) adds 49 B packed
+	// (516,844 B -> 516,893 B, exact measured size).
+	// Recognizing `default_api:swarm_wait`, `CORTEX_STEP_STATUS_*`, and `CORTEX_STEP_TYPE_SYSTEM_MESSAGE`
+	// in `integrations/antigravity/src/{work-progress,turn-lifecycle}.ts` (#33898) adds 77 B packed
+	// (516,893 B -> 516,970 B, exact measured size).
+	// Publishing silent AGY background completion during an open native prompt
+	// (#33980) adds 149 B packed (516,970 B -> 517,119 B, exact measured size).
+	// Persisting Antigravity automatic-retry markers to a bounded atomic receipt and reloading them in the runtime
+	// (`integrations/antigravity/src/{prompt-notice,prompt-session}.ts`, `lib/{prompt-notice,prompt-session,runtime}.js`)
+	// adds 753 B packed (517,119 B -> 517,872 B, exact measured size with Go 1.27.4).
+	// Keeping Antigravity segment history tokens stable across equivalent projection handoffs, normal appends
+	// and transient tail metadata, with structural rewrite tracking and structured rotation logging
+	// (`integrations/antigravity/lib/{runtime,map}.js`, #33784) adds 1,511 B packed
+	// (517,872 B -> 519,383 B, exact measured size with Go 1.27.4).
+	const budget = 519_383
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
