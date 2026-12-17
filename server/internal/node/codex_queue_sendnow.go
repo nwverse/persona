@@ -2,64 +2,21 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// codexQueueEntry is one entry of a Codex app-server thread's persistent queue
-// (`thread/queue/list`). Only the fields the Send-now reconciliation uses are decoded.
-type codexQueueEntry struct {
-	ID    string `json:"id"`
-	Input []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"input"`
-}
-
-// Text returns the entry's concatenated text input. Codex stores one text item for an
-// owner follow-up; joining every text item keeps matching honest if that shape changes.
-func (e codexQueueEntry) Text() string {
-	out := ""
-	for _, in := range e.Input {
-		if in.Type == "text" && in.Text != "" {
-			if out != "" {
-				out += "\n"
-			}
-			out += in.Text
-		}
-	}
-	return out
-}
-
-// TextOnly reports whether every decoded input item is text. A submission that also carries an
-// image, skill mention or another typed item is not safe to steer as text and then delete whole.
-func (e codexQueueEntry) TextOnly() bool {
-	if len(e.Input) == 0 {
-		return false
-	}
-	for _, in := range e.Input {
-		if in.Type != "text" {
-			return false
-		}
-	}
-	return true
-}
-
-func (e codexQueueEntry) HasID() bool { return e.ID != "" }
+// The queue entry/page shape, page bound and wire codec live in agentexec/codex/codexqueue;
+// these aliases keep the node's other queue files and tests on the local names.
+type codexQueueEntry = codexqueue.Entry
 
 // codexQueueListPage is one `thread/queue/list` result page.
-type codexQueueListPage struct {
-	Data       []codexQueueEntry `json:"data"`
-	NextCursor string            `json:"nextCursor"`
-}
+type codexQueueListPage = codexqueue.ListPage
 
-// codexQueueMaxPages bounds how many queue pages a Send-now reconcile scans. A personal Codex
-// queue is short; the bound only stops a misbehaving cursor loop from making unbounded calls.
-// Reaching it is a refusal, never a guess about uniqueness.
-const codexQueueMaxPages = 32
+// codexQueueMaxPages bounds how many queue pages a Send-now reconcile scans.
+const codexQueueMaxPages = codexqueue.MaxPages
 
 // sendCodexQueuedNow delivers one queued Codex follow-up into the running turn without
 // interrupting it (`turn/steer` at the next tool boundary) and removes the same submission from
@@ -182,52 +139,24 @@ func (n *Node) codexActiveTurnForSendNow(ctx context.Context, c *codexRemote, t 
 }
 
 // codexSteerInput builds the single text input turn/steer expects.
-func codexSteerInput(text string) []map[string]any {
-	return []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
+func codexSteerInput(text string) []codexqueue.InputItem {
+	return codexqueue.SteerInput(text)
 }
 
 func codexQueueList(ctx context.Context, c *codexRemote, threadID, cursor string) (codexQueueListPage, error) {
-	params := map[string]any{"threadId": threadID}
-	if cursor != "" {
-		params["cursor"] = cursor
-	}
-	var page codexQueueListPage
-	err := c.wire.call(ctx, "thread/queue/list", params, &page)
-	return page, err
+	return codexqueue.List(ctx, codexqueue.CallerFunc(c.wire.call), threadID, cursor)
 }
 
-// codexQueueListAll follows nextCursor until the queue is exhausted and returns every entry. It
-// refuses past codexQueueMaxPages instead of truncating, because a truncated list cannot prove
-// match uniqueness.
+// codexQueueListAll follows nextCursor until the queue is exhausted and returns every entry.
+// It refuses past codexQueueMaxPages instead of truncating, because a truncated list cannot
+// prove match uniqueness.
 func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) (codexQueueListPage, []codexQueueEntry, error) {
-	var all []codexQueueEntry
-	cursor := ""
-	var first codexQueueListPage
-	for pageIndex := 0; pageIndex < codexQueueMaxPages; pageIndex++ {
-		page, err := codexQueueList(ctx, c, threadID, cursor)
-		if err != nil {
-			return codexQueueListPage{}, nil, err
-		}
-		if pageIndex == 0 {
-			first = page
-		}
-		all = append(all, page.Data...)
-		if page.NextCursor == "" {
-			return first, all, nil
-		}
-		cursor = page.NextCursor
-	}
-	return first, all, refusal("send_now_unrecognized", "Codex's queue has too many pages to check for a unique message.", nil)
+	return codexqueue.ListAll(ctx, codexqueue.CallerFunc(c.wire.call), threadID)
 }
 
-// codexQueueRemovalUncertain reports that the text was steered but its persistent entry could not
-// be confirmed removed: it may be delivered again at turn end. It mirrors the Claude send-now
+// codexQueueRemovalUncertain reports that the text was steered but its persistent entry could
+// not be confirmed removed: it may be delivered again at turn end. It mirrors the Claude send-now
 // in-doubt outcome and never triggers a retry of the steer.
 func codexQueueRemovalUncertain(id string, cause error) error {
-	msg := "the Codex message was sent into the running turn but could not be removed from its queue"
-	if cause != nil {
-		msg += ": " + cause.Error()
-	}
-	_ = id
-	return &rpc.Error{Code: "send_now_in_doubt", Message: msg, Data: json.RawMessage(`{"delivered":"unknown"}`)}
+	return codexqueue.RemovalUncertain(id, cause)
 }
