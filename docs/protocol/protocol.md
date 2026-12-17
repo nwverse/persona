@@ -8374,6 +8374,35 @@ same layer (`meetings.Booking`).
 **Polling.** No event pushes these states: a client reads `joins/{id}` every 15 seconds while a join is on screen, and
 `upcoming` and `bookings` when the page shows and again when it comes back to the foreground.
 
+**Assistant tools (#34156).** The owner can ask the assistant in a conversation for what these routes do ("send the
+bot to the 10:30 meeting", "go to every weekly sync from now on", "don't go to Friday's one", "what are you booked
+for?"). The manager serves four tools (`server/internal/extmgr/meetings_tools.go`) over the same layer
+(`meetings.Service.Tool`, `server/internal/meetings/chat.go`); they keep nothing of their own:
+- `meeting_upcoming`: `upcoming` for a window (`from`, `to`: RFC 3339, or a day in the owner's time zone) and
+  optional title words.
+- `meeting_book`: a meeting named by `event_id`, or described by title words, its `start`, or a day or window and
+  looked up in the calendar; `repeat` `once` or `series`; or a pasted link or number (`meeting`) with an optional
+  `start`. Occurrences of one repeating meeting count as one meeting (its next one, or the series). A description that
+  matches more than one meeting books nothing and answers `ambiguous` with the candidates, so the assistant asks which
+  one. A meeting going on now is joined at once (`join`); one ahead is booked (`Book`, source `chat`). A series whose
+  meeting goes on now joins that one and is booked from the next; when that join fails, that meeting is skipped so it
+  is not tried again behind the owner's back.
+- `meeting_bookings`: `bookings`, each with its `source`.
+- `meeting_cancel`: a booking cancelled (`scope` `series` cancels only a series booking), or one meeting of a series
+  skipped (`scope` `meeting`).
+
+Their answers are JSON with a `status` (`booked`, `already_booked`, `joined`, `waiting`, `join_failed`,
+`already_joining`, `ambiguous`, `no_match`, `not_repeating`, `needs_calendar_grant`, `calendar_unavailable`,
+`cancelled`, `skipped`, `not_series`, `refused`) and times in the owner's time zone. A refusal carries the routes'
+`code` and their message in the owner's language. A calendar the owner has not allowed answers its one-tap
+authorization's link (`grant_link`): the one open, or one started then. The tools are offered only while some provider
+can join meetings now (not while it cannot tell yet), to the owner's assistant conversations and never to a guest or
+an Agent. They are in no core set, so they are found through tool search and the core prompt does not carry them. The
+owner's request in the chat is the consent: no card is added. Listing reads; booking and cancelling are actions
+(`ToolAccess`, the visible-write registry), so an Inbox conversation cannot call them. What they do is audited like the
+routes' requests, with the assistant as the actor and `source: chat`. Turning joining on or off relists the running
+conversations' tools.
+
 ## Lark bot
 
 `/api/v1/bots/feishu` (read status / change credentials, toggles and features), `…/identity` (the paired bot's public identity, scope `bots.feishu.identity`), `…/handoffs` (hand a group question to the bot, scope `bots.feishu.handoff`), `…/group-access` (GET/PUT the group-access policy, full credentials only), `…/pair` (pairing code), `…/owner` (DELETE unpairs), `…/test` (test message); fields in `docs/extensions/bots.md` ("Configuration and endpoints").

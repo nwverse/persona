@@ -1130,6 +1130,9 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 	if ownerLeft || joiningOff {
 		h.revokeMeetings(ctx) // the bookings go at once and for good: turned on again, none comes back
 	}
+	if joinsOn(previous) != joinsOn(*cur) && h.opts.MCPToolsChanged != nil {
+		h.opts.MCPToolsChanged() // the assistant's meeting tools come and go with joining (meetings_tools.go)
+	}
 	if creds {
 		syncCtx := h.ctx
 		if syncCtx == nil {
