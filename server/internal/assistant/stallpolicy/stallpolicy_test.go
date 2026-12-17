@@ -70,6 +70,23 @@ func TestActive(t *testing.T) {
 	}
 }
 
+// TestQuietWindowInsideAndAfter pins the suppression boundary: inside the
+// declared window the working-Agent stall gate is held; once it ends the gate
+// releases and the signal is reported again.
+func TestQuietWindowInsideAndAfter(t *testing.T) {
+	now := fixedNow()
+	q := Renew(Quiet{}, now.Add(2*time.Hour), now)
+	until := q.Until()
+	inside := now.Add(time.Hour)
+	if !Active(&until, inside) {
+		t.Fatal("quiet window must hold the stall signal inside the declaration")
+	}
+	after := until.Add(time.Second)
+	if Active(&until, after) {
+		t.Fatal("quiet window must release the stall signal after it ends")
+	}
+}
+
 func TestNewestRecordWins(t *testing.T) {
 	now := fixedNow()
 	due := now.Add(-2 * time.Hour)
@@ -105,6 +122,28 @@ func TestEffectiveCurrentDue(t *testing.T) {
 	got = EffectiveCurrentDue(other, other.Format(time.RFC3339), NewCurrentTask("t", SourceAuto, ds), ri, 30)
 	if !got.Equal(other) {
 		t.Fatalf("moved deadline altered to %s", got)
+	}
+}
+
+func TestResumeRoundResetsDue(t *testing.T) {
+	now := fixedNow()
+	oldDue := now.Add(-2 * time.Hour).Truncate(time.Minute)
+	ds := oldDue.Format(time.RFC3339)
+	// A resume stamps a new round anchor well after the first-round deadline.
+	resumed := now.Add(-time.Minute).Truncate(time.Minute)
+	ri := NewRoundInput().WithResumed(&resumed)
+
+	reset, ok := ResetDue(ri, 120) // 2 * 120m = 4h span
+	if !ok || !reset.Equal(resumed.Add(4*time.Hour)) {
+		t.Fatalf("resume reset = %v ok=%v, want %s", reset, ok, resumed.Add(4*time.Hour))
+	}
+	got := EffectiveCurrentDue(oldDue, ds, NewCurrentTask("t", SourceAuto, ds), ri, 120)
+	if !got.After(now) {
+		t.Fatalf("resumed auto deadline not moved to a future point: %s", got)
+	}
+	// An explicit current commitment survives the resume reset.
+	if got := EffectiveCurrentDue(oldDue, ds, NewCurrentTask("t", SourceExplicit, ds), ri, 120); !got.Equal(oldDue) {
+		t.Fatalf("explicit deadline moved on resume to %s", got)
 	}
 }
 
