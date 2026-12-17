@@ -1,24 +1,6 @@
 package node
 
-import (
-	"unsafe"
-
-	"golang.org/x/sys/windows"
-)
-
-func init() {
-	// cmd.exe stays between the hook and Codex on Windows.
-	codexHookShellParent = func(pid int) int {
-		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-		if err != nil {
-			return 0
-		}
-		defer windows.CloseHandle(h)
-		var info windows.PROCESS_BASIC_INFORMATION
-		if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&info),
-			uint32(unsafe.Sizeof(info)), nil) != nil {
-			return 0
-		}
-		return int(info.InheritedFromUniqueProcessId)
-	}
-}
+// The Windows shell-parent probe (NtQueryInformationProcess over
+// PROCESS_BASIC_INFORMATION, because cmd.exe stays between the hook and Codex)
+// now lives in agentexec/codex/codexhooks/parent_windows.go. RunCodexHook calls
+// codexhooks.ShellParentPID, whose Windows implementation is installed there.
