@@ -440,8 +440,6 @@ func TestAdmissionAgentStartToolRefuses(t *testing.T) {
 	}
 }
 
-func ptrBool(b bool) *bool { return &b }
-
 // The running count only counts agents actually working a turn: linked agents whose sessions are idle, and tasks
 // parked, waiting for the owner or finished and held short of live, occupy no direction slot.
 func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
@@ -619,11 +617,6 @@ func TestAdmissionDirectionCapDeniesThird(t *testing.T) {
 			release()
 		})
 	}
-}
-
-func r1UseAdmission(s *Service, cfg AdmissionSettings) {
-	s.admission.cached = &cfg
-	s.admission.at = time.Now()
 }
 
 func TestR1ShadowAndOffPreserveRecommendationAndAdmission(t *testing.T) {
