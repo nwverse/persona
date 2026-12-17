@@ -379,7 +379,9 @@ func (c *Component) RelayOnPick(ctx context.Context, machine, sid string, params
 }
 
 // RelayMainModel puts Main chat's configured model into an unpicked main conversation's relayed message when it stays
-// on the conversation's current execution path, so an idle reload woken by a relay keeps the configured model.
+// on the conversation's current execution path, so an idle reload woken by a relay keeps the configured model. One
+// that would leave the managed private profile the conversation runs in keeps its connection, as a message the owner
+// types does (DefaultLeavesProfile): the node would refuse it.
 func (s *Component) RelayMainModel(ctx context.Context, machine, sid string, params map[string]any) {
 	c, known := s.host.Session(ctx, machine, sid)
 	if !known {
@@ -405,10 +407,29 @@ func (s *Component) RelayMainModel(ctx context.Context, machine, sid string, par
 		if err := s.host.LogicalAdapterPick(ctx, machine, c, targetLauncher); err != nil {
 			return
 		}
+		if s.DefaultLeavesProfile(ctx, machine, PurposeMain, c.Launcher) {
+			return
+		}
 	}
 	p := maps.Clone(params)
 	if err := preservePermissionMode(p, func() error { return s.ApplyModel(ctx, PurposeMain, p) }); err != nil {
 		s.host.Logf("[%s] %s: main chat relay model: %v; it keeps what it ran last", machine, textfmt.Short(sid), err)
+		return
+	}
+	maps.Copy(params, p)
+}
+
+// RelayBackgroundModel puts what the background supervisor runs on (PurposeSupervise) on params, a message relayed to
+// it, sid on machine: a change of that purpose's model applies from its next message, as the main chat's does. params
+// are left as they are when the purpose cannot be resolved, or when following it would leave the managed private
+// profile the supervisor runs in (DefaultLeavesProfile, as for a message typed to it): it goes on with what it ran last.
+func (s *Component) RelayBackgroundModel(ctx context.Context, machine, sid string, params map[string]any) {
+	if c, known := s.host.Session(ctx, machine, sid); known && s.DefaultLeavesProfile(ctx, machine, PurposeSupervise, c.Launcher) {
+		return
+	}
+	p := maps.Clone(params)
+	if err := preservePermissionMode(p, func() error { return s.ApplyModel(ctx, PurposeSupervise, p) }); err != nil {
+		s.host.Logf("[%s] %s: the background supervisor's model: %v; it keeps what it ran last", machine, textfmt.Short(sid), err)
 		return
 	}
 	maps.Copy(params, p)
@@ -1289,10 +1310,10 @@ func (c *Component) CheckAskedSendLauncher(ctx context.Context, machine, sid, la
 	return c.privateProfilePickRefusal(ctx, machine, sid, proto.ModelPick{Launcher: launcher})
 }
 
-// FinishAndCheckSendModel finalizes a conversation message's launcher/model parameters and validates an explicit model
-// pick against fixed-channel catalogs.
-func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, purpose string, p map[string]any, pickedLauncher, pickedModel bool) error {
-	if _, err := c.FinishMainChatModel(ctx, machine, purpose, p, pickedLauncher); err != nil {
+// FinishAndCheckSendModel finalizes the launcher/model parameters of a message to conversation sid on machine
+// (finishConversationModel) and validates an explicit model pick against fixed-channel catalogs.
+func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, purpose string, p map[string]any, pickedLauncher, pickedModel bool) error {
+	if _, err := c.finishConversationModel(ctx, machine, sid, purpose, p, pickedLauncher); err != nil {
 		return err
 	}
 	if pickedModel {
