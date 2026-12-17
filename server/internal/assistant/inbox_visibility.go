@@ -229,29 +229,15 @@ func inboxVisibilityWithMembersAllowedLocked(
 	if !inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
 		return false
 	}
-	if providerAllowed == nil {
-		return true
-	}
 	if stored := b.items[it.ID]; stored != nil {
 		it = stored
 	}
-	for _, ref := range it.MergedFrom {
-		if !providerAllowed[ref.Source] {
-			return false
-		}
-		if m := b.items[ref.ID]; m != nil && !inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed) {
-			return false
-		}
-	}
-	for _, ref := range it.VisibilityContentRefs {
-		if ref.Source != "" && !providerAllowed[ref.Source] {
-			return false
-		}
-		if m := b.items[ref.ID]; m != nil && !inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed) {
-			return false
-		}
-	}
-	return true
+	return inboxcontext.MembersVisible(providerAllowed, it.MergedFrom, it.VisibilityContentRefs,
+		func(ref InboxMergeRef) (string, string) { return ref.ID, ref.Source },
+		func(id string) bool {
+			m := b.items[id]
+			return m == nil || inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed)
+		})
 }
 
 // inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.

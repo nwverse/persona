@@ -316,10 +316,9 @@ func inboxItemMuteOpt(b *inboxBook, itemID, tag string) (string, MuteOption, boo
 	if !ok {
 		return "", MuteOption{}, false, false
 	}
-	for _, o := range mutesOf(it) {
-		if o.Tag == tag {
-			return it.Source, o, true, true
-		}
+	opts := mutesOf(it)
+	if idx := slices.IndexFunc(opts, func(o MuteOption) bool { return o.Tag == tag }); idx >= 0 {
+		return it.Source, opts[idx], true, true
 	}
 	return it.Source, MuteOption{}, true, false
 }

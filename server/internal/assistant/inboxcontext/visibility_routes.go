@@ -613,6 +613,33 @@ func ServeInboxItemRule[In any, Opt any](
 	apierr.WriteJSON(w, out)
 }
 
+// MembersVisible reports whether every merged or retained-content member ref is allowed by the
+// extension's live provider allow-list and item visibility check.
+func MembersVisible[R any](
+	providerAllowed map[string]bool,
+	merged []R,
+	contentRefs []R,
+	refInfo func(R) (id, source string),
+	memberVisible func(id string) bool,
+) bool {
+	if providerAllowed == nil {
+		return true
+	}
+	check := func(refs []R, requireSource bool) bool {
+		for _, ref := range refs {
+			id, src := refInfo(ref)
+			if (requireSource || src != "") && !providerAllowed[src] {
+				return false
+			}
+			if !memberVisible(id) {
+				return false
+			}
+		}
+		return true
+	}
+	return check(merged, true) && check(contentRefs, false)
+}
+
 // ServeInboxMerge handles POST /api/v1/inbox/merge, attaching a live visibility snapshot to ctx
 // for extension callers (503 on unreadable config) while keeping owner behaviour unchanged.
 func ServeInboxMerge[Raw any, Out any](
