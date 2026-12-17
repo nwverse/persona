@@ -502,6 +502,8 @@ type Snapshot struct {
 	// Approvals: open tasks whose finished work waits for the user's nod to go live (merge, deploy, turn on, send),
 	// oldest first: told to the user as one list to approve at once (docs/assistant/todos.md "Delivery").
 	Approvals []SnapshotApproval
+	// Quota: the model allowances the computers and gateways report (#34143); nil leaves the line out (no fleet).
+	Quota *SnapshotQuota
 	// Scoped: the snapshot of a conversation other than the main one and its stand-ins: Tasks, Unaccepted and Approvals
 	// hold only the tasks it handed out or supervises, and OpenTodos only its open ones Tasks does not show; other
 	// conversations' tasks and the user's own to-dos are left to task_list.
@@ -661,6 +663,9 @@ type TaskRun struct {
 	PageHeader string
 	// Wake: for a one-off that waited for a reply in a chat, the rendered task_wake block (RenderTaskWake).
 	Wake string
+	// SpaceTargetWorkdir is a validated optional working directory for a Space task. The conversation itself starts
+	// in the Space directory; this asks the Agent to do the task's work in that directory.
+	SpaceTargetWorkdir string
 }
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }

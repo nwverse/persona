@@ -130,6 +130,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.queue-strip",
       "core/conversation.leader-timeline",
     ),
+    {
+      ...items(
+        "core/conversation.checkpoint-fork",
+        "core/conversation.checkpoint-fork-adopt",
+        "core/conversation.checkpoint-fork-discard",
+      ),
+      migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
+    },
     items(
       "core/conversation.task-tray",
       "core/conversation.task-tray-bar",
@@ -178,6 +186,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     items("core/composer.trailing-actions", "module/voice/call"),
+    {
+      ...items("core/model.agy-accounts", "core/model.agy-manage-accounts"),
+      migratedHosts: ["web/src/ui/model-panel/AgyAccountStrip.tsx"],
+    },
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
@@ -225,6 +237,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.archive",
         "core/conversation.terminal",
         "core/conversation.compact",
+        "core/conversation.new-segment",
         "core/conversation.clear",
         "core/conversation.new-main",
         "core/conversation.pin",

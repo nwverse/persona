@@ -1,5 +1,17 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Run companion fixtures with and without the runtime package (#34520)
+
+An empty package hash can pass in a source checkout and fail during the handshake after packaging.
+For an origin or availability check, give the simulated companion the current package hash. Keep a different
+instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+## Reconnect a fresh node when testing the first message (#34460)
+
+A runtime can remember the first input ID in memory. A test that reads the same process twice will miss a lost Hub record.
+Start with a new client message ID, then reconnect with an empty runtime cache. Read the same user line with its ID omitted.
+Check the expected and matched records in both arrival orders and verify that the ordinary send ledger still accepts a fresh claim.
+
 ## Check approval again at the proxy (#33387)
 
 A confirmation can outlive a connection, and reading a request body can outlive a policy update.
@@ -330,6 +342,12 @@ dialogs available. Never send terminal keys to clear a supposed duplicate.
 ## A missing queue receipt leaves delivery unknown (#17444)
 
 Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
+
+## Reorder updates when testing withdrawn messages (#34483)
+
+A queue withdrawal and an expectation can reach storage in either order. Read the result on reconnect.
+Cover a confirmed line after an unmatched withdrawal, a stale notice after a matched withdrawal and a
+withdrawal from a previous attempt. Check that a second send claim still returns the original delivery state.
 
 ## Native queue acceptance is not transcript delivery (#21040)
 
@@ -1922,7 +1940,7 @@ through a queue that nothing reset, so one orphan call shifted every later resul
 newest calls ended with no result, which the hub does not fold and the web draws as running tools. A step whose index
 no retained step has is a late arrival: insert it in step order, keep the branch (item IDs) and change the content
 revision so watchers re-read. A planner step, a prompt or an error closes the calls before it. `integrations/antigravity/lib/map.js`
-and `server/internal/node/agytranscript.go` must stay in step. Test with a real export's shape (the swapped lines,
+and `server/internal/agentexec/agy/transcript/transcript.go` must stay in step. Test with a real export's shape (the swapped lines,
 an interrupted call, a system message between results) and compare each result with its own call, not only the counts.
 
 ## A send is not a history rewrite, even for steps the export has not caught up with (#12014)
@@ -2023,6 +2041,13 @@ smaller size before discarding that snapshot. For a large active conversation, m
 and the newest page after evicting the parsed export. The list needs native background results, while the page
 must show the live prompt and tools even before they appear in the export. A raw checkpoint cannot reconstruct
 hidden retries or renumbered steps. Resume the live projection from its immutable prefix.
+
+## Measure Antigravity worker reads after the list has caught up (#34328)
+
+A turn can finish before its session row is published. The delayed list and the export poll can both read the
+transcript independently of a worker check. In a cache test, wait for the row with the reply and the timer, then
+evict the transcript and start counting reads. Keep the export poll outside that window. Advance the clock by an
+offset when testing expiry so that the polling helper can still reach its own deadline.
 
 ## An Antigravity list without transcript rereads still reread its small files
 
@@ -2904,7 +2929,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/node/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only
@@ -2967,3 +2992,24 @@ list's critical path and discard the result as soon as the transcript, trajector
 
 Follow the result through the node as well. A native read can change only the diagnosis on a previously
 published idle row. Include that change in the session list key even when no recognized error code is available.
+
+## A `/effort` picker Persona opened must be closed on every way out (2026-12-17, #34199, 2.1.325)
+
+- **The picker can be drawn after the node stops looking for it.** `tuiSetEffort` used to send one Esc when it did not
+  see the picker within 3 s. On a loaded computer Claude drew it later, so that Esc reached the empty box, and the
+  picker held the terminal for 20 minutes. Other failures after `/effort` was typed (keys refused, the confirm key not
+  readable, the caller's context ending) left it open with no Esc at all. Every error after `/effort` now closes it
+  (`closeEffortPicker`): on a context of its own, Esc only while the picker is at the bottom of the screen (a second Esc
+  on Claude's empty box opens its rewind), and done only once the picker has stayed off the screen for a settle window.
+- **Blocked is a dialog, not a turn.** The effort change called a blocked Agent "working" while every send to it was
+  refused for its dialog: the user got two contradicting reasons for one screen. Refuse it as `dialog_open` with the
+  dialog's first line. A settings picker that Esc closes with nothing changed (`/effort` → `Cancelled`) is closed
+  before the change, and by a send with `dismiss_notice`.
+- **herdr's blocked status lags the screen.** After an interrupt's Esc closed the picker, the next instruction passed
+  the node's screen check and was then refused by herdr's `agent.prompt` as `agent_blocked`. When the host refuses a
+  Claude prompt as blocked and the screen shows no dialog, read the screen again and retry for a few seconds
+  (`promptPastStaleBlock`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
+- To see the real picker, start `claude` in a throwaway `tmux` session in an empty directory and type `/effort`. Its
+  footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
+  cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in
+  between.
