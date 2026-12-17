@@ -87,10 +87,52 @@ The exemption applies only to local controls in that file. It never passes to im
 siblings, subdirectories, launchers or callers supplying controls to a shell. Split shared components
 into their own files before requesting an audit.
 
+### Directory-level roots (`page_roots`)
+
+A directory of genuinely independent business pages can be declared once with an optional
+`page_roots` array alongside `pages`. Each row carries `client`, a `root` that is a POSIX relative
+directory prefix ending in `/`, and a nonempty `rationale`; an optional `exclude` list names
+repository-relative files or directory prefixes carved out of the root.
+
+```json
+{"client": "web", "root": "web/src/pages/", "rationale": "Directory of isolated business pages.",
+ "exclude": ["web/src/pages/NavigationBar.tsx", "web/src/pages/shell/"]}
+```
+
+Roots obey the same wildcard, traversal, duplicate and overlap rules as single records, and every
+registered slot host under a root must be excluded explicitly. The two exemption shapes have
+different audit contracts:
+
+- **Single-file `pages`.** The production file is merged first; the manifest audit is a separate
+  change reviewed against that already merged file. A record cannot exempt a file added in the same
+  change.
+- **Directory `page_roots`.** The root declaration itself is the audited change: it merges first and
+  becomes trusted parent policy only after that merge. Afterwards, a developer may add a *new*,
+  pure independent business page file under the already trusted root and it is covered immediately,
+  without a second per-file manifest pull request. The file still passes the shared-symbol check and
+  the strict shell/conversation/navigation import boundary (ESLint for Web, the platform guards for
+  the other clients); it never receives a shell-import baseline exemption.
+
+The directory shortcut has three hard limits, all fail-closed:
+
+1. **Protected names are never covered.** A concrete descendant whose path matches the shared
+   shell/conversation/navigation pattern or whose stem is `app`, `main` or `index` (for example
+   `NavigationBar.tsx` or `index.tsx`) must be named in `exclude`; otherwise validation fails.
+2. **No self-exemption.** A root added in a change, or an `exclude` narrowed in one, cannot cover
+   files that same change touches: the trusted-parent intersection requires the prior manifest to
+   cover the concrete file as well.
+3. **No move smuggling.** Moving or renaming an existing managed source from outside a trusted root
+   into it in the same change is refused via rename detection. A genuinely new file has no old path
+   and is allowed; a rename inside an already trusted root stays within the same directory trust.
+
+Enumeration is merge-aware: a file another branch deleted on `main` while this change was in flight
+is absent from the merge and does not become a missing-page failure for an unrelated change.
+
 **ConversationContent stays governed permanently.** This includes ChatView, conversation timelines,
 message streams and their shells. Navigation, root shells and every host in either slot catalog are
-also ineligible. A new exemption takes effect only after merge. Removing it restores checking in the
-same change. Reviewers must verify that an edited page still serves only its audited purpose.
+also ineligible. A new page record or root takes effect only after merge. Removing one restores
+checking in the same change. Reviewers must verify that an edited page still serves only its
+audited purpose.
 
 ## Upgrade decisions
 
@@ -207,13 +249,19 @@ remains a finding. Credit never erases a duplicate mount of the same identity.
    carries a fully credited projection control is data repetition of that one authored definition when the key is
    stable: a member access on the mapped item such as `key={task.id}`, or a string literal key. An index key such as
    `key={i}` or an unknown key is unstable and still counts; a static JSX duplicate has no `dataInstance` and counts
-   too.
+   too. This credit is same-file only: the component owning the credited control must be defined in the same source
+   file as the `.map()` mount, because the guard matches the mount tag against that file's credited owners. An
+   imported cross-file row does not receive this specific credit even with a stable key, though another rule may still
+   credit it.
 3. **Option enumeration** (`enumerationOf`). A valueless `<option>` is enumeration data of the one registered selector
    that owns it, only when that selector's container placement and projection chain verify through rule 1. An option
    with its own handler keeps a non-empty target and stays an independent control.
-4. **Sole-caller extraction** (`extracted`). A component extracted into another file is attributed to its only in-repo
-   caller. A child mounted by exactly one caller is not charged as a second mount; zero or multiple callers, or a
-   cross-owner / audited-page child, gets no such attribution.
+4. **Single-mount extraction** (`extracted`). Within the source snapshot the guard is checking, an extracted child is
+   attributed to its one recorded mount occurrence when that child has exactly one mount item among the summarized
+   files (one caller file and one JSX use); it is then not charged as a second mount. The count is scoped to the
+   checked snapshot rather than an enumeration of every caller in the repository, so an unchanged caller outside that
+   snapshot is not counted. Two mount occurrences even from the same caller, zero mounts, multiple recorded callers, or
+   a cross-owner / audited-page child receive no attribution.
 
 Banners have a parallel credential in `banner_placements()`: a Web registration in `core/conversation.chrome`, a
 hidden Go default, and a projected switch that is live in the chrome runtime for both the regular and compact sizes.
