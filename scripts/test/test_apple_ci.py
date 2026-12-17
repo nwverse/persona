@@ -2252,7 +2252,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
     def test_only_the_offline_test_build_uses_the_ci_compiler_settings(self):
         script = SCRIPT.read_text()
         settings = ("GCC_GENERATE_DEBUGGING_SYMBOLS=NO COMPILER_INDEX_STORE_ENABLE=NO\n"
-                    "    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-count 12')")
+                    "    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-size-limit 100')")
         self.assertIn("  IOS_BUILD_SPEED=(" + settings, script)
         self.assertEqual(script.count('"${IOS_BUILD_SPEED[@]}"'), 1)
         build = script.index("ci_run 'Build iOS offline unit tests'")
