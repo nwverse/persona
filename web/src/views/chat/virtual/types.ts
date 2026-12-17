@@ -16,6 +16,8 @@ export interface VirtualTranscriptRow {
   node: ReactNode;
   /** Line id (`ChatLineView`'s `[data-line]`), when the row is a line. */
   lineId?: string;
+  /** A collapsed group owns each of its chat lines, even before their DOM exists. */
+  members?: readonly { id: string; live?: boolean }[];
   /** Optional height estimate. Unmeasured exchanges otherwise use their message content. */
   estimate?: number;
   /** Present for exchange rows (segment virtualization + height cache). */

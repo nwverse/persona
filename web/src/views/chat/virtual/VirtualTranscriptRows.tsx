@@ -48,6 +48,8 @@ export interface VirtualRowSizeChange {
 interface Props {
   rows: readonly VirtualTranscriptRow[];
   scroller: HTMLElement | null;
+  /** May already be active when the lazy window first mounts. */
+  revealLineId?: string;
   getReading?: () => { line: string; contentTop: number } | null;
   controllerRef?: RefObject<VirtualTranscriptController | null>;
   /** Called when a mounted row's height changes from the height its slot had (mount or resize). ChatView turns this
@@ -81,6 +83,7 @@ export function VirtualTranscriptRows({
   rows,
   scroller,
   controllerRef,
+  revealLineId,
   getReading,
   onRowSizeChange,
   scrollToOffset,
@@ -131,6 +134,7 @@ export function VirtualTranscriptRows({
     const map = new Map<string, number>();
     rows.forEach((row, index) => {
       if (row.lineId) map.set(row.lineId, index);
+      if (row.members) for (const member of row.members) map.set(member.id, index);
     });
     return map;
   }, [rows]);
@@ -155,11 +159,17 @@ export function VirtualTranscriptRows({
   const pinnedIndexes = useMemo(() => {
     const set = new Set<number>();
     rows.forEach((row, index) => {
-      if (row.segment?.live || explicitPinsRef.current.has(row.key) ||
-          (row.lineId && explicitPinsRef.current.has(row.lineId))) set.add(index);
+      if (row.segment?.live || row.members?.some((member) => member.live)) set.add(index);
     });
+    // Independent pins can share one slot. Resolve them against the current grouping after every prepend.
+    const include = (id: string) => {
+      const index = lineIndex.get(id) ?? rowIndexes.get(id);
+      if (index !== undefined) set.add(index);
+    };
+    if (revealLineId) include(revealLineId);
+    explicitPinsRef.current.forEach(include);
     return set;
-  }, [rows, pinVersion]);
+  }, [rows, pinVersion, lineIndex, rowIndexes, revealLineId]);
 
   const extractRange = useCallback((range: VirtualRange) => {
     const start = Math.max(range.startIndex - range.overscan, 0);

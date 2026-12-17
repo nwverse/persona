@@ -18,8 +18,10 @@ export function estimateVirtualBlock(content: string): number {
 export function splitVirtualMarkdownBlocks(text: string): { blocks: VirtualBlock[]; contents: string[] } | null {
   // Top-level blocks from the shared streaming splitter (fences, lists, quotes, tables, HTML, math and definitions stay
   // whole). A single top-level block stays on the normal rich path below.
-  const { blocks: scanned, definitions } = longMarkdownBlocks(text, 32_768);
-  if (scanned.length < 2) return null;
+  const { blocks: scanned, definitions, hasFootnotes } = longMarkdownBlocks(text, 32_768);
+  // Footnote numbering, backlinks and the single notes section belong to one document.
+  // Copying a definition into each referencing block would duplicate its DOM ids.
+  if (hasFootnotes || scanned.length < 2) return null;
   const prefix = definitions.length ? definitions.join("\n") + "\n\n" : "";
   const blocks: VirtualBlock[] = [];
   const contents: string[] = [];

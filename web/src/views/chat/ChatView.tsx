@@ -3427,13 +3427,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // In-chat search / deep-link reveals keep the owning exchange mounted while its row is being sought, so the exact
   // item (or its opened fold) can be found even when the virtualizer had it off screen.
   const revealTargetItem = useRevealTarget(`${mid}/${sid}:`);
-  useEffect(() => {
-    if (!revealTargetItem) return;
-    const lineId = lineOfItem(linesNow.current, trNow.current.items, revealTargetItem);
-    if (!lineId) return;
-    virtualRef.current?.pinLine(lineId);
-    return () => virtualRef.current?.unpinLine(lineId);
-  }, [revealTargetItem, lines, sessionKey]);
+  const revealLineId = useMemo(() => revealTargetItem ? lineOfItem(lines, tr.items, revealTargetItem) : undefined,
+    [revealTargetItem, lines, tr.items]);
   const limitOn = limitLine ? lines.reduce((id, line) => (line.kind === "apiError" ? line.id : id), "") : "";
   const lastTasks = useRef<TaskIndex | undefined>(undefined);
   const tasks = useMemo(() => stableValue(lastTasks.current, buildTaskIndex(tr.items)), [tr.items]);
@@ -5142,6 +5137,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                       transcriptRows.push({
                         key: d.id,
                         kind: "background_group",
+                        members: d.lines,
                         estimate: 72,
                         node: (
                           <BackgroundFoldGroup id={d.id} lines={d.lines} feedByLine={activityFeedByLine} mid={mid} sid={sid}
@@ -5225,6 +5221,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         rows={transcriptRows}
                         scroller={scrollEl}
                         controllerRef={virtualRef}
+                        revealLineId={revealLineId}
                         getReading={() => readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}

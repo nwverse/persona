@@ -29,6 +29,15 @@ describe("long reply block split", () => {
     expect(split.contents.find((c) => c.includes("see [the guide]"))).toContain("[the guide]: https://example.com/guide");
   });
 
+  it("keeps footnotes in one parse but still windows fenced examples and ordinary references", () => {
+    const prose = "Long paragraph. ".repeat(4100);
+    const definition = "[^note]: A note.\n\n    Continued.";
+    expect(splitVirtualMarkdownBlocks(`First[^note].\n\n${prose}\n\nAgain[^note].\n\n${definition}`)).toBeNull();
+    expect(splitVirtualMarkdownBlocks("Reference[^note].\n\n> " + definition)).toBeNull();
+    const example = ["See [guide].", prose, "    [^code]: Literal.", "```md\n" + definition + "\n```", "[guide]: https://example.com"].join("\n\n");
+    expect(splitVirtualMarkdownBlocks(example)?.blocks.length).toBeGreaterThan(2);
+  });
+
   it("leaves a single top-level block on the normal rich path", () => {
     expect(splitVirtualMarkdownBlocks("one very long paragraph without blank lines")).toBeNull();
   });
