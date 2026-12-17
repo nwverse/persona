@@ -6,8 +6,9 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
-from test_changed_ratchets import CommandCase, ROOT, WEB_TS
-from ui_governance import pages, slots
+import changed_ratchets  # noqa: E402
+from test_changed_ratchets import CommandCase, ROOT, WEB_TS  # noqa: E402
+from ui_governance import pages, slots  # noqa: E402
 
 
 PAGE = "web/src/modules/voice/AudioPage.tsx"
@@ -134,6 +135,15 @@ class PageRootContractTests(unittest.TestCase):
 class PageTests(CommandCase):
     def ui(self):
         return self.run_main("--head", "change", "--ui-only")
+
+    def ui_pages(self):
+        """Run the trusted intersection logic directly, without the Web TypeScript analyzer."""
+        change = changed_ratchets.Change(changed_ratchets.Repository(self.repo), "main", "change")
+        inputs = change.repo.blobs(change.base, [slots.PATH, pages.PATH])
+        catalogs = [slots.Catalog(inputs[slots.PATH])]
+        failures = []
+        exempt = changed_ratchets.ui_pages(change, inputs, catalogs, failures)
+        return failures, exempt
 
     def register(self, *rows):
         self.write(pages.PATH, json.dumps({"pages": rows}))
@@ -283,10 +293,10 @@ class PageTests(CommandCase):
         self.register_roots(root_record())
         self.write(self.ROOT_PAGE, self.ROOT_SOURCE.replace("root", "root edited"))
         self.commit("Add a directory root and edit its page together")
-        code, _, error = self.ui()
-        self.assertEqual(code, 1, error)
-        self.assertIn(f"audit {self.ROOT_PAGE} separately from source changes", error)
-        self.assertIn(pages.PATH, error)
+        failures, exempt = self.ui_pages()
+        self.assertTrue(any(f"audit {self.ROOT_PAGE} separately from source changes" in f
+                            for f in failures), failures)
+        self.assertNotIn(self.ROOT_PAGE, exempt)
 
     def test_broadening_a_root_by_removing_exclude_cannot_self_exempt(self):
         special = "web/src/pages/Special.tsx"
@@ -300,9 +310,20 @@ class PageTests(CommandCase):
         self.register_roots(root_broadened)
         self.write(special, "export function Special() { return <section>special edited</section> }")
         self.commit("Drop the exclude and edit the formerly excluded page")
-        code, _, error = self.ui()
-        self.assertEqual(code, 1, error)
-        self.assertIn(f"audit {special} separately from source changes", error)
+        failures, exempt = self.ui_pages()
+        self.assertTrue(any(f"audit {special} separately from source changes" in f for f in failures), failures)
+        self.assertNotIn(special, exempt)
+
+    def test_trusted_root_on_the_parent_intersection_covers_the_page(self):
+        self.on_main(lambda: (
+            self.write(self.ROOT_PAGE, self.ROOT_SOURCE),
+            self.register_roots(root_record())))
+        self.git("merge", "-q", "main")
+        self.write(self.ROOT_PAGE, self.ROOT_SOURCE.replace("root", "root edited"))
+        self.commit("Edit a page under an already trusted root")
+        failures, exempt = self.ui_pages()
+        self.assertEqual(failures, [])
+        self.assertIn(self.ROOT_PAGE, exempt)
 
     def test_invalid_page_root_fails_closed(self):
         self.register_roots(root_record(root="web/src/chat/"))
