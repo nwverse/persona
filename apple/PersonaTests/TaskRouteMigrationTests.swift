@@ -251,6 +251,102 @@ struct TaskRouteMigrationTests {
         #expect(sent.headers[APIClient.managerHeader] == "work")
     }
 
+    private func twoHubModel(_ hub: FakeHub) throws -> (model: AppModel, home: String, work: String) {
+        let home = "home-" + UUID().uuidString
+        let work = "work-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: "TaskRouteMigrationTests." + UUID().uuidString) ?? .standard
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "task-route-multi-" + UUID().uuidString),
+                             hubSelectionDefaults: defaults)
+        model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
+        model.registry = HubRegistry(hubs: [
+            PairedHub(id: "home", config: ServerConfig(url: URL(string: "https://home.invalid")!, token: "t-home"), group: home, hubID: "home"),
+            PairedHub(id: "work", config: ServerConfig(url: URL(string: "https://work.invalid")!, token: "t-work"), group: work, hubID: "work"),
+        ])
+        model.buildLinks()
+        return (model, home, work)
+    }
+
+    private func singleManagerRoster(writes: Bool) throws -> ManagerRoster {
+        try roster([(id: "assistant", write: writes, modules: nil)])
+    }
+
+    /// Roster freshness is per hub group, not the selected hub's: with the selected Home hub fresh, a Work hub still
+    /// showing its kept snapshot must not accept that stale snapshot's write capability (a Work Manager that lost
+    /// `tasks_write_routes_v1` stays on the legacy route instead of hitting `/tasks` and a 409). Switching hubs does
+    /// not change either group's answer (#34278).
+    @Test func keptRosterOnAnotherHubNeverUsesSelectedHubsFreshness() async throws {
+        let hub = FakeHub()
+        let (model, home, work) = try twoHubModel(hub)
+        defer {
+            for link in model.links { link.live.disconnect() }
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + home)
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + work)
+        }
+        model.selectHub(home)
+        model.managerRosters[home] = try singleManagerRoster(writes: true)
+        model.managerRosters[work] = try singleManagerRoster(writes: true)
+        model.rostersKept = [work]
+        // Home's hello advertises writes, Work's Manager has since lost them.
+        model.link(home)?.received(HubHello(features: [write]))
+        model.link(work)?.received(HubHello(features: []))
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        #expect(model.rosterAsked)
+        #expect(model.api(home)?.taskWriteRoutes == true)
+        #expect(model.api(work)?.taskWriteRoutes == false, "Work's kept roster is not fresh, so its hello governs")
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+
+        model.selectHub(work)
+        #expect(model.api(home)?.taskWriteRoutes == true, "Home's fresh roster stays usable after switching away")
+        #expect(model.api(work)?.taskWriteRoutes == false)
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 2)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 2)
+    }
+
+    /// Roster freshness is per hub group, not the selected hub's: when the selected Home hub has no roster yet, a
+    /// fresh roster on the Work hub still gates Work's writes; switching hubs does not change either group's answer
+    /// (#34278).
+    @Test func freshRosterOnAnotherHubIsUsedWhileSelectedHubHasNone() async throws {
+        let hub = FakeHub()
+        let (model, home, work) = try twoHubModel(hub)
+        defer {
+            for link in model.links { link.live.disconnect() }
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + home)
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + work)
+        }
+        model.selectHub(home)
+        model.managerRosters[home] = nil
+        model.managerRosters[work] = try singleManagerRoster(writes: true)
+        model.rostersKept = []
+        model.link(home)?.received(HubHello(features: []))
+        model.link(work)?.received(HubHello(features: []))
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        #expect(!model.rosterAsked, "the selected Home hub has not answered its roster")
+        #expect(model.api(home)?.taskWriteRoutes == false)
+        #expect(model.api(work)?.taskWriteRoutes == true, "Work answered its roster in this run, so it governs Work")
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+
+        model.selectHub(work)
+        #expect(model.rosterAsked)
+        #expect(model.api(home)?.taskWriteRoutes == false)
+        #expect(model.api(work)?.taskWriteRoutes == true)
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 2)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 2)
+    }
+
     private func roster(_ managers: [(id: String, write: Bool?, modules: [String]?)]) throws -> ManagerRoster {
         let rows: [[String: Any]] = managers.map { m in
             var row: [String: Any] = ["id": m.id, "name": m.id, "online": true]
