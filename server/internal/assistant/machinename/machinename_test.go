@@ -1,6 +1,7 @@
 package machinename
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -31,6 +32,42 @@ func TestFindByIDNameAndSSHAlias(t *testing.T) {
 		if got, ok := Find(devices, query); ok {
 			t.Errorf("Find(%q) unexpectedly matched %q", query, got.ID)
 		}
+	}
+}
+
+func TestResolveRefusesAmbiguousName(t *testing.T) {
+	devices := []assistantwire.Device{
+		{ID: "dev-alpha", Name: "shared-box"},
+		{ID: "dev-beta", Name: "SHARED-BOX"},
+	}
+	_, matches, err := Resolve(devices, "shared-box")
+	if !errors.Is(err, ErrAmbiguous) || len(matches) != 2 {
+		t.Fatalf("duplicate display name: err=%v matches=%v", err, matches)
+	}
+	if _, ok := Find(devices, "shared-box"); ok {
+		t.Fatal("Find silently chose one of two same-named machines")
+	}
+}
+
+func TestResolveNameWinsOverAnotherMachinesAlias(t *testing.T) {
+	devices := []assistantwire.Device{
+		{ID: "dev-beta", Name: "beta-box", SSHHost: "alpha-box"},
+		{ID: "dev-alpha", Name: "alpha-box", SSHHost: "shared-alias"},
+	}
+	got, _, err := Resolve(devices, "alpha-box")
+	if err != nil || got.ID != "dev-alpha" {
+		t.Fatalf("display name did not take precedence: %q, %v", got.ID, err)
+	}
+}
+
+func TestResolveRefusesAmbiguousAlias(t *testing.T) {
+	devices := []assistantwire.Device{
+		{ID: "dev-alpha", Name: "alpha-box", SSHHost: "shared-alias"},
+		{ID: "dev-beta", Name: "beta-box", SSHHost: "SHARED-ALIAS"},
+	}
+	_, matches, err := Resolve(devices, "shared-alias")
+	if !errors.Is(err, ErrAmbiguous) || len(matches) != 2 {
+		t.Fatalf("duplicate ssh alias: err=%v matches=%v", err, matches)
 	}
 }
 

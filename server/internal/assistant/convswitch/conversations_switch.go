@@ -320,18 +320,25 @@ func (a *ConversationsSwitchArgs) validate(status bool) error {
 // machines the caller could have named.
 func (c *Component) normalizeMachines(ctx context.Context, a *ConversationsSwitchArgs) error {
 	devices := c.host.DeviceList(ctx)
+	if len(devices) == 0 {
+		// Standalone and test hosts have no inventory to validate against. Keep an id (or a name the caller's
+		// resolver may still understand) instead of rejecting every explicit machine.
+		return nil
+	}
 	for _, value := range []*string{&a.Machine, &a.TargetMachine} {
 		if *value == "" {
 			continue
 		}
-		d, ok := machinename.Find(devices, *value)
-		if !ok {
+		d, matches, err := machinename.Resolve(devices, *value)
+		if err != nil {
 			args := i18n.Args{"machine": *value}
-			key := "assistant-conversation_segments.unknown_machine_none"
-			if candidates := machinename.Candidates(devices); len(candidates) > 0 {
-				args["machines"] = strings.Join(candidates, ", ")
-				key = "assistant-conversation_segments.unknown_machine"
+			key := "assistant-conversation_segments.unknown_machine"
+			candidates := machinename.Candidates(devices)
+			if errors.Is(err, machinename.ErrAmbiguous) {
+				key = "assistant-conversation_segments.ambiguous_machine"
+				candidates = machinename.Candidates(matches)
 			}
+			args["machines"] = strings.Join(candidates, ", ")
 			return fmt.Errorf("%w: %w", errConversationSwitchInvalid, i18n.Err(key, args))
 		}
 		*value = d.ID
@@ -442,10 +449,10 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 // reason (also the item's code), empty for ready and queued outcomes. An offline source is fine: the new segment does
 // not resume or depend on its old process, just like the non-fresh path.
 func (s *Component) readiness(item *ConversationSwitchItem, row proto.Session) (outcome, reason string) {
-	blocked := s.host.ConversationSwitchBlocked(item.Machine, item.ConversationID, row, item.FreshSegment)
+	blocked, needsYou := s.host.ConversationSwitchBlocked(item.Machine, item.ConversationID, row, item.FreshSegment)
 	if item.FreshSegment {
 		switch {
-		case row.State == proto.StateNeedsYou:
+		case row.State == proto.StateNeedsYou || needsYou:
 			return Refused, ReasonNeedsYou
 		case row.PendingSwitch != nil:
 			return Refused, ReasonPendingSwitch
@@ -453,6 +460,11 @@ func (s *Component) readiness(item *ConversationSwitchItem, row proto.Session) (
 			return Refused, ReasonUnknown
 		case blocked:
 			return Refused, ReasonBlocked
+		}
+		if row.State == proto.StateOffline && row.Status == proto.StatusWorking {
+			// Unified offline state is authoritative over a stale working status; waiting on it could queue the
+			// fresh handoff forever.
+			return Ready, ""
 		}
 		if row.Status == proto.StatusWorking || row.State == proto.StateWorking {
 			return Queued, ""

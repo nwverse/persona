@@ -18,7 +18,7 @@
   "blocked": "This conversation is starting, running background work, compacting its context, or holding queued input. Wait for it to settle before starting a new segment.",
   "state_unavailable": "This conversation cannot start a new segment in its current state. Wait for it to finish or reconnect it, then try again.",
   "unknown_machine": "Unknown computer “{machine}”. Use a computer name or ID from this list: {machines}.",
-  "unknown_machine_none": "Unknown computer “{machine}”. No computers are available to this Persona server.",
+  "ambiguous_machine": "Computer name “{machine}” matches more than one computer: {machines}. Use a computer ID instead.",
   "private_segment": "Open this message through its conversation.",
   "unavailable": "This conversation is temporarily unavailable.",
   "unlisted": "This conversation is registered and its saved history can be read, but its computer is not listing the session right now (it may be offline or beyond the recent-session limit), so new messages cannot be sent. Try again when the computer lists it.",

@@ -51,11 +51,12 @@ func TestFreshSegmentRechecksTheTurnBeforeHandoff(t *testing.T) {
 
 type blockedReadinessHost struct {
 	fakeHost
-	blocked bool
+	blocked  bool
+	needsYou bool
 }
 
-func (h blockedReadinessHost) ConversationSwitchBlocked(string, string, proto.Session, bool) bool {
-	return h.blocked
+func (h blockedReadinessHost) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
+	return h.blocked, h.needsYou
 }
 
 func TestFreshSegmentReadinessReasons(t *testing.T) {
@@ -72,7 +73,9 @@ func TestFreshSegmentReadinessReasons(t *testing.T) {
 		{name: "needs user", row: func() proto.Session { r := base; r.State = proto.StateNeedsYou; return r }(), want: Refused, reason: ReasonNeedsYou},
 		{name: "switch pending", row: func() proto.Session { r := base; r.PendingSwitch = &proto.PendingSwitch{Launcher: "alpha"}; return r }(), want: Refused, reason: ReasonPendingSwitch},
 		{name: "unknown state", row: func() proto.Session { r := base; r.State = proto.StateUnknown; return r }(), want: Refused, reason: ReasonUnknown},
+		{name: "pending interaction from host", row: base, host: blockedReadinessHost{blocked: true, needsYou: true}, want: Refused, reason: ReasonNeedsYou},
 		{name: "blocked", row: base, host: blockedReadinessHost{blocked: true}, want: Refused, reason: ReasonBlocked},
+		{name: "offline state with stale working status", row: proto.Session{Status: proto.StatusWorking, State: proto.StateOffline}, want: Ready},
 		{name: "unavailable status", row: proto.Session{Status: proto.StatusInterrupted, State: proto.StateIdle}, want: Refused, reason: ReasonStateUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

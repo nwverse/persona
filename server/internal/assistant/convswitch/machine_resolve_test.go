@@ -25,6 +25,36 @@ func TestNormalizeMachinesAcceptsNamesAndAliases(t *testing.T) {
 	}
 }
 
+func TestNormalizeMachinesRefusesAmbiguousName(t *testing.T) {
+	base := platformtest.NewBase(t)
+	base.SetDevices(
+		assistantwire.Device{ID: "dev-alpha", Name: "shared-box"},
+		assistantwire.Device{ID: "dev-beta", Name: "shared-box"},
+	)
+	c := New(fakeHost{base})
+	a := ConversationsSwitchArgs{Machine: "shared-box"}
+	err := c.normalizeMachines(t.Context(), &a)
+	if !errors.Is(err, errConversationSwitchInvalid) {
+		t.Fatalf("ambiguous machine error = %v, want invalid request", err)
+	}
+	for _, want := range []string{"shared-box", "dev-alpha", "dev-beta"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestNormalizeMachinesEmptyInventoryPassesExplicitMachineThrough(t *testing.T) {
+	c := New(fakeHost{platformtest.NewBase(t)})
+	a := ConversationsSwitchArgs{Machine: "dev-alpha", TargetMachine: "alpha-box"}
+	if err := c.normalizeMachines(t.Context(), &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Machine != "dev-alpha" || a.TargetMachine != "alpha-box" {
+		t.Fatalf("empty inventory changed the request: %+v", a)
+	}
+}
+
 func TestNormalizeMachinesUnknownNamesAvailableComputers(t *testing.T) {
 	base := platformtest.NewBase(t)
 	base.SetDevices(assistantwire.Device{ID: "dev-alpha", Name: "alpha-box"})

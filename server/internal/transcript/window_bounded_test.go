@@ -23,7 +23,7 @@ func TestColdOpenWithoutTurnStartUsesBoundedTail(t *testing.T) {
 		item := fmt.Sprintf(`{"type":"AgentMessage","id":"m%d","phase":"final_answer","content":[{"type":"Text","text":%q}]}`, i, text)
 		lines = append(lines, codexTestItem(item))
 	}
-	path := filepath.Join(t.TempDir(), "rollout-2026-12-17T08-00-00-01a1.jsonl")
+	path := filepath.Join(t.TempDir(), "rollout-2026-01-01T08-00-00-01a1.jsonl")
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +37,26 @@ func TestColdOpenWithoutTurnStartUsesBoundedTail(t *testing.T) {
 	if !itemsContainText(f.items, "answer 399") {
 		t.Fatalf("the latest answer is missing from the tail: %s", codexItemShapes(f.items))
 	}
+
+	// conversation_read asks for whole turns. With no user question in this rollout, PageTurns must still stop at
+	// its byte budget instead of finding a turn start at line 1 and parsing the whole rollout.
+	baseBefore := f.base
+	endBefore := f.win.lineStart(baseBefore+1, f.win.end)
+	f.PageTurns(0, 2, 2000)
+	if f.base == 0 {
+		t.Fatal("PageTurns parsed all the way to line 1 instead of stopping at its bounded older window")
+	}
+	parsed := endBefore - f.win.lineStart(f.base+1, f.win.end)
+	if parsed <= 0 || parsed > pageBudget() {
+		t.Fatalf("PageTurns parsed %d bytes, want 1..%d", parsed, pageBudget())
+	}
+	seen := map[string]bool{}
+	for _, it := range f.items {
+		if it.ID != "" && seen[it.ID] {
+			t.Fatalf("PageTurns duplicated item %s across the degraded boundary", it.ID)
+		}
+		seen[it.ID] = true
+	}
 }
 
 // The line holding the window edge can itself be enormous (a tool result). Its beginning may be far before the tail
@@ -48,10 +68,10 @@ func TestColdOpenSkipsOversizedLineAtWindowEdge(t *testing.T) {
 
 	huge := strings.Repeat("x", 9<<20)
 	lines := []string{
-		fmt.Sprintf(`{"type":"user","uuid":"q0","timestamp":"2026-12-17T10:00:00Z","message":{"role":"user","content":%q}}`, huge),
+		fmt.Sprintf(`{"type":"user","uuid":"q0","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":%q}}`, huge),
 	}
 	for i := 1; i <= 20; i++ {
-		lines = append(lines, fmt.Sprintf(`{"type":"assistant","timestamp":"2026-12-17T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"tail answer %d"}]}}`, i))
+		lines = append(lines, fmt.Sprintf(`{"type":"assistant","timestamp":"2026-01-01T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"tail answer %d"}]}}`, i))
 	}
 	path := filepath.Join(t.TempDir(), "large.jsonl")
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
@@ -66,6 +86,42 @@ func TestColdOpenSkipsOversizedLineAtWindowEdge(t *testing.T) {
 	}
 	if !itemsContainText(f.items, "tail answer 20") {
 		t.Fatalf("the latest answer is missing: %+v", f.items)
+	}
+}
+
+// A final line larger than the whole tail is left unparsed by the cold open, but not lost: an explicit page reads
+// it through loadOlder and Full returns its complete text.
+func TestOversizedLastLineCanBePagedBack(t *testing.T) {
+	old := windowBytes
+	windowBytes = 64 << 10
+	t.Cleanup(func() { windowBytes = old })
+
+	huge := strings.Repeat("z", 9<<20)
+	lines := []string{
+		`{"type":"user","uuid":"q0","timestamp":"2026-01-01T09:00:00Z","message":{"role":"user","content":"first"}}`,
+		fmt.Sprintf(`{"type":"user","uuid":"q1","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":%q}}`, huge),
+	}
+	path := filepath.Join(t.TempDir(), "large-last.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if f.base != 2 || len(f.items) != 0 {
+		t.Fatalf("the skipped last line should remain unparsed at base 2, got base=%d items=%d", f.base, len(f.items))
+	}
+	items, _, _ := f.Page(0, 10)
+	if len(items) != 1 {
+		t.Fatalf("paging back did not parse the last line: %+v", items)
+	}
+	full, err := f.Full(items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Text != huge {
+		t.Fatalf("Full returned %d bytes of the giant line, want %d", len(full.Text), len(huge))
 	}
 }
 
