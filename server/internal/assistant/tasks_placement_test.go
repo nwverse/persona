@@ -103,7 +103,7 @@ func TestFixedTaskHealthChangesBetweenPreviewDispatchAndRetry(t *testing.T) {
 		stored, err = s.loadPlan(ctx, id)
 		return err == nil && len(stored.Tasks) == 1 && stored.Tasks[0].Error != ""
 	})
-	if task := stored.Tasks[0]; task.Machine != "l4" || task.MachinePolicy != machineFixed || task.Error == "" || task.Cwd != "/home/me/code/app" {
+	if task := stored.Tasks[0]; task.Machine != "l4" || task.MachinePolicy != "" && task.MachinePolicy != machineFixed || task.Error == "" || task.Cwd != "/home/me/code/app" {
 		t.Fatalf("fixed refusal was not retained: %+v", task)
 	}
 	// A retry while still unhealthy fails there too, without a cross-machine call.

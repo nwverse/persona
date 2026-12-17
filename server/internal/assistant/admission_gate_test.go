@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -517,6 +518,7 @@ func TestAdmissionDirectionCapResolution(t *testing.T) {
 	}
 	// A direction name entry resolves through the displayed name of a current leader.
 	s.prefs.profile.Replace(new(storedSettings{}.With(Settings{Main: "main-conv", Leaders: []string{"dir-4"}})), time.Now())
+	s.currentLeaders(ctx, s.settings(ctx))
 	s.directions.mu.Lock()
 	s.directions.m["dir-4"] = &direction{By: directionByUser, Name: "Infra", At: time.Now()}
 	s.directions.mu.Unlock()
@@ -682,6 +684,7 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 	newSpillService := func(t *testing.T, cfg AdmissionSettings) (*Service, *fakeHub, *resourceDevs) {
 		s, f, d := admissionHub(t)
 		healthyIdle(d)
+		d.machines["busy"] = admissionMachine(8) // managed but with no sample: the named target refuses
 		cfg.Enabled = ptrBool(true)
 		cfg.DynamicSlots, cfg.Spill = "on", "on_refusal"
 		r1UseAdmission(s, cfg)
@@ -702,7 +705,7 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 			if kind == "dedicated" {
 				cfg.Machines = map[string]MachineAdmission{"idle": {DedicatedCapabilities: []string{"gpu"}}}
 			}
-			s, _, _ := newSpillService(t, cfg)
+			s, f, _ := newSpillService(t, cfg)
 			task := admissionPlanTask("busy", "")
 			switch kind {
 			case "fixed":
@@ -720,9 +723,9 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 			case "existing":
 				task.Workspace = &TaskWorkspace{Mode: workspaceExisting}
 			case "hub":
-				s.settings(context.Background()).MachineID = "idle"
+				f.hello.Assistant.MachineID = "idle"
 			case "os":
-				task.PlacementConstraints = &PlacementConstraints{OS: "darwin"}
+				task.PlacementConstraints = &assistantwire.PlacementConstraints{OS: "darwin"}
 			case "launcher":
 				task.Launcher = "missing-launcher"
 			}

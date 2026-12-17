@@ -524,7 +524,7 @@ func TestR1DispatchAutoSkipsHubDedicatedAndMissingLauncher(t *testing.T) {
 			}
 			r1UseAdmission(s, cfg)
 			if kind == "hub" {
-				s.settings(context.Background()).MachineID = "box"
+				f.hello.Assistant.MachineID = "box"
 			}
 			args := `{"machine":"auto","cwd":"/code/app","prompt":"choose a computer"}`
 			if kind == "launcher" {
