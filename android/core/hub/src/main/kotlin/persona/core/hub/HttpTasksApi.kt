@@ -708,18 +708,35 @@ class HttpTasksApi internal constructor(
     override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray =
         withContext(Dispatchers.IO) {
             val options = TasksRequestOptions(headers = managerHeaders(manager), buffered = false)
-            requestWithOptions(path("todos", todoId, "images", imageId), "GET", null, options).use { response ->
-                if (!response.isSuccessful) throw HubFailure.from(response)
-                val body = response.body ?: throw IOException("Empty todo image response")
-                if (body.contentLength() > MAX_TODO_IMAGE_DOWNLOAD_BYTES ||
-                    body.source().request(MAX_TODO_IMAGE_DOWNLOAD_BYTES + 1)
-                ) {
-                    throw IOException("Todo image too large")
+            // The image twin serves the identical bytes handler; fall back to /todos only on a provable pre-handler
+            // router miss/gate, never on a handler 404 (missing image) which must surface to the caller.
+            val prefixes = listOf(
+                listOf("tasks", todoId, "images", imageId),
+                listOf("todos", todoId, "images", imageId),
+            )
+            var lastRouterFailure: HubFailure? = null
+            for (index in prefixes.indices) {
+                try {
+                    return@withContext requestWithOptions(
+                        path(*prefixes[index].toTypedArray()), "GET", null, options,
+                    ).use { response ->
+                        if (!response.isSuccessful) throw HubFailure.from(response)
+                        val body = response.body ?: throw IOException("Empty todo image response")
+                        if (body.contentLength() > MAX_TODO_IMAGE_DOWNLOAD_BYTES ||
+                            body.source().request(MAX_TODO_IMAGE_DOWNLOAD_BYTES + 1)
+                        ) {
+                            throw IOException("Todo image too large")
+                        }
+                        val bytes = body.source().buffer.readByteArray()
+                        if (bytes.isEmpty()) throw IOException("Empty todo image response")
+                        bytes
+                    }
+                } catch (failure: HubFailure) {
+                    lastRouterFailure = failure
+                    if (index == prefixes.lastIndex || !failure.allowsLegacyTwinRetry()) throw failure
                 }
-                val bytes = body.source().buffer.readByteArray()
-                if (bytes.isEmpty()) throw IOException("Empty todo image response")
-                bytes
             }
+            throw lastRouterFailure ?: IOException("Empty todo image response")
         }
 
     override suspend fun todoCausalTrace(todoId: String, manager: String?): TodoCausalTraceResponse? = try {
