@@ -73,10 +73,7 @@ type Service struct {
 	todos             map[string]string     // ActionTodos' to-dos: id → title
 	channelsPushedCnt int
 	channelPushToCnt  int
-	timings           map[string]time.Duration
-	lists             map[string][]time.Duration
-	now               func() time.Time
-	after             func(time.Duration, func()) func() bool
+	knobs             *recordingwire.Knobs
 
 	trans        transcribers
 	meetingModel recordingwire.Model
@@ -116,14 +113,15 @@ func newServiceOn(t testing.TB, f *fakeHub, st *memStore) *Service {
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Service{t: t, f: f, mux: http.NewServeMux(), st: st, origins: map[string]Origin{}, titles: map[string]string{},
 		guests: map[string]*guestConv{}, todos: map[string]string{}, kbDir: t.TempDir(), ctx: ctx, stop: stop,
-		data: memoryData{bytes: make(map[string][]byte), ids: make(map[recordingwire.ID]bool)}}
+		data:  memoryData{bytes: make(map[string][]byte), ids: make(map[recordingwire.ID]bool)},
+		knobs: recordingwire.NewKnobs(nil, nil, nil, nil)}
 	s.set.MachineID = "server"
 	f.mu.Lock()
 	if f.settings != nil {
 		s.set = *f.settings
 	}
 	f.mu.Unlock()
-	s.Recordings = New(s)
+	s.Recordings = New(s, s.knobs)
 	s.Recordings.Routes(s.engineFor)
 	// The production Core owns the read-only list beside these module routes; stand it in for the module's HTTP tests.
 	s.mux.HandleFunc("GET /api/v1/recordings/{id}/photos", s.corePhotoList)
@@ -187,13 +185,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 
 // recTimings sets the module's times by name (the core's Options.RecordingTimings).
 func recTimings(s *Service, one map[string]time.Duration, lists map[string][]time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.timings == nil {
-		s.timings, s.lists = map[string]time.Duration{}, map[string][]time.Duration{}
-	}
-	maps.Copy(s.timings, one)
-	maps.Copy(s.lists, lists)
+	s.knobs.MergeTimings(one, lists)
 }
 
 // transcriptionReadinessChanged: the contributions changed (the core probes them again; here they are read anew).
@@ -235,16 +227,6 @@ func (s *Service) Event(ctx context.Context, ev map[string]any) {
 		s.f.Broadcast(ctx, Broadcast{Message: raw})
 	}
 }
-func (s *Service) Timings() (map[string]time.Duration, map[string][]time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return maps.Clone(s.timings), maps.Clone(s.lists)
-}
-func (s *Service) FeedClock() (func() time.Time, func(time.Duration, func()) func() bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.now, s.after
-}
 func (s *Service) Lang(context.Context) i18n.Lang {
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
@@ -273,15 +255,19 @@ func (s *Service) MainSession(context.Context) (string, string) {
 	defer s.mu.Unlock()
 	return s.set.MachineID, s.set.Main
 }
-func (s *Service) MeetingGuard(context.Context) (time.Duration, time.Duration, bool) {
+func (s *Service) MeetingPolicy(context.Context) recordingwire.MeetingPolicy {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.set.MeetingQuiet, s.set.MeetingLimit, s.set.MeetingQuietAutoEnd
-}
-func (s *Service) MeetingRoomWebRead(context.Context) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.set.MeetingRoomWebRead
+	policy := recordingwire.MeetingPolicy{
+		GuardQuiet:   s.set.MeetingQuiet,
+		GuardLimit:   s.set.MeetingLimit,
+		GuardAutoEnd: s.set.MeetingQuietAutoEnd,
+		RoomWebRead:  s.set.MeetingRoomWebRead,
+	}
+	if s.set.MeetingGlossary != nil {
+		policy.Glossary = slices.Clone(*s.set.MeetingGlossary)
+	}
+	return policy
 }
 func (s *Service) RoomWorkTools() []recordingwire.RoomWorkTool {
 	return []recordingwire.RoomWorkTool{
@@ -291,14 +277,6 @@ func (s *Service) RoomWorkTools() []recordingwire.RoomWorkTool {
 		{Name: "phone_calendar_events", Legacy: true},
 		{Name: "phone_calendar_create_event", Write: true},
 	}
-}
-func (s *Service) MeetingGlossary(context.Context) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.set.MeetingGlossary == nil {
-		return nil
-	}
-	return slices.Clone(*s.set.MeetingGlossary)
 }
 
 func (s *Service) MeetingStore(ctx context.Context) (recordingwire.MeetingStore, error) {
@@ -333,8 +311,7 @@ func (s *Service) KBReadOnly(ctx context.Context) bool {
 	h := s.Hello(ctx)
 	return h.KB != nil && h.KB.ReadOnly
 }
-func (s *Service) KBConnected() bool        { return true }
-func (s *Service) SpeakerTurnsImport() bool { return false }
+func (s *Service) KBConnected() bool { return true }
 
 func (s *Service) Setting(_ context.Context, key string, out any) (bool, error) {
 	s.st.mu.Lock()
@@ -506,9 +483,7 @@ func (s *Service) titleOf(id string) string {
 
 // recClock gives the module the clock now (the core's Options.RecordingFeedNow).
 func recClock(s *Service, now func() time.Time) {
-	s.mu.Lock()
-	s.now = now
-	s.mu.Unlock()
+	s.knobs.SetNow(now)
 }
 
 // guestPut notes guest conversation id.
