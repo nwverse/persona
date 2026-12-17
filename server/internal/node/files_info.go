@@ -5,8 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/larkgate"
 	"github.com/nwverse/persona/server/internal/machineops/local/fileinfo"
 )
 
@@ -22,16 +22,10 @@ import (
 // maxInfoItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
 const maxInfoItems = fileinfo.MaxItems
 
-// fileOwner is the uid, gid and the times only the system's own stat has (fileInfoSys, per platform).
-// It stays a node type (the Lark CLI gate reads its lower-case fields); the platform core lives in
-// machineops/local/fileinfo and the shim maps it onto this shape.
-type fileOwner struct {
-	uid, gid   int
-	ok         bool
-	ctime      time.Time
-	birth      time.Time // zero where the file system or the platform does not keep it
-	birthKnown bool
-}
+// fileOwner is the engine's owner metadata type, shared via the larkgate package. The platform
+// stat implementation used to fill it lives in machineops/local/fileinfo; files_info_sys.go maps
+// that core value onto this shared shape.
+type fileOwner = larkgate.FileOwner
 
 func (n *Node) statDetail(asked, cwd string) PathStat {
 	s := PathStat{Path: asked, Kind: "missing"}
@@ -98,15 +92,15 @@ func (n *Node) statDetail(asked, cwd string) PathStat {
 	s.Mode = &mode
 	mt := info.ModTime()
 	s.ModTime = &mt
-	if o := fileInfoSys(info, at); o.ok {
-		s.Owner, s.Group = userName(o.uid), groupName(o.gid)
-		if !o.ctime.IsZero() {
-			s.ChangeTime = &o.ctime
+	if o := fileInfoSys(info, at); o.OK {
+		s.Owner, s.Group = userName(o.UID), groupName(o.GID)
+		if !o.Ctime.IsZero() {
+			s.ChangeTime = &o.Ctime
 		}
-		if o.birthKnown && !o.birth.IsZero() {
-			s.BirthTime = &o.birth
+		if o.BirthKnown && !o.Birth.IsZero() {
+			s.BirthTime = &o.Birth
 		}
-	} else if bt := o.birth; o.birthKnown && !bt.IsZero() { // Windows: no owner here, a creation time
+	} else if bt := o.Birth; o.BirthKnown && !bt.IsZero() { // Windows: no owner here, a creation time
 		s.BirthTime = &bt
 	}
 	return s
