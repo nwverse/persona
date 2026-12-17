@@ -1,5 +1,5 @@
 import { compactWorkspaceMenu } from '../components/WorkspacePlacementTabs';
-import { compactWorkspacePlacementID, secondaryPlacementLayout, showDirectionBadges } from '../core/SecondaryPlacements';
+import { compactWorkspacePlacementID, ShellPlacements, showDirectionBadges } from '../core/ShellHosts';
 import { PhoneBackgroundActivity } from '../components/PhoneBackgroundActivity';
 import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { smoothstepLinearColors } from '../components/EdgeFade';
@@ -198,7 +198,6 @@ import type { DocumentScanRequest, InteractiveDocumentScannerHandler } from '../
 import { documentScanBridge } from '../platform/NativeVisionTools';
 import { ConversationTopicsSection } from '../components/ConversationTopicsSection';
 import { conversationTopicsStore } from '../models/ConversationTopicsStore';
-import { conversationHeaderLayout, NEW_CHAT_PLACEMENT } from '../core/ConversationPlacements';
 import type { ConversationHeaderLayout } from '../core/ConversationPlacements';
 import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { toastCenter } from '../models/ToastCenter';
@@ -836,7 +835,10 @@ struct Index {
     const gap = this.compactChromeGap();
     const paletteReserve = this.phonePeer() && this.model.profile.id ? action + gap : 0;
     const topicsReserve = this.hasCompactTopicsBadge() ? (this.environment.isCompactSlab ? 38 : Tokens.controlBar) + gap : 0;
-    const chromeBudget = this.compactBarHorizontalPadding() * 2 + 2 * action + paletteReserve + topicsReserve + 8 + gap * 2;
+    const showPinned = this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation';
+    const pinnedCount = showPinned ? this.pinnedChatActions(this.phoneTop, this.phoneParam).length : 0;
+    const pinnedReserve = pinnedCount * (action + gap);
+    const chromeBudget = this.compactBarHorizontalPadding() * 2 + 2 * action + paletteReserve + topicsReserve + pinnedReserve + 8 + gap * 4;
     const room = (this.phoneWidth - chromeBudget) / 2;
     return Math.max(44, Math.min(PhoneStyle.formSize(98,114,this.environment.fontScale), room));
   }
@@ -3143,7 +3145,7 @@ struct Index {
   private settingsFamily(page: string): string { return resolveSettingsFamily(page); }
   private isAdminPage(page: string): boolean { return isAdminSettingsPage(page); }
   private settingsLabel(page: string): string { return resolveSettingsLabelKey(page); }
-  private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
+  private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
   private settingsTitle(param: Object): string { const descriptor = NavigationContext.from('settings', param as string); return descriptor.scoped && ['extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog','model_purpose'].includes(descriptor.page) ? descriptor.row.title : tr(this.settingsLabel(descriptor.page)); }
   private openSettingsDetail(page: string, row: ResourceRow): void { this.stack.pushPath({ name: 'settings', param: NavigationContext.settings(page, row) }); this.savePath(); }
   private openApplications(): void {
@@ -3203,7 +3205,7 @@ struct Index {
       showToast: (message: string): void => { this.getUIContext().getPromptAction().showToast({ message }); }
     }, param, effect);
   }
-  private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
+  private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
   private settingsKind(param: Object): string { return NavigationContext.from('settings', param as string).page; }
   private targetReady(name: string, param: Object): boolean {
     if (!this.chatReady || this.detailRoute !== this.childKey(name, param)) return false;
@@ -3418,7 +3420,7 @@ struct Index {
         }
         ForEach(this.destinationMenuItems(name, param), (item: NavigationMenuItem, index: number) => {
         Button({ type: ButtonType.Circle }) {
-          if (item.symbolIcon) SymbolGlyph().attributeModifier(item.symbolIcon).fontSize(Tokens.symbolFont)
+          if (item.symbolIcon) SymbolGlyph().attributeModifier(item.symbolIcon).fontSize(Tokens.symbolFont).fontColor([Colors.ink])
           else if (name === 'session' || name === 'conversation' || name === 'tools') {
             Row({ space: 3 }) {
               ForEach([0, 1, 2], (_dot: number) => {
@@ -4000,20 +4002,19 @@ struct Index {
   private chatMenuOptions(revision: number): MenuOptions {
     return { onDisappear: () => this.closeChatActions(revision) };
   }
+  private shellFor(owner: ClientModel): ShellPlacements {
+    return new ShellPlacements(owner.publicPlacementRead, this.placementFormFactor());
+  }
   @Computed get showDirectionBadges(): boolean {
     return showDirectionBadges(this.model.publicPlacementRead, this.placementFormFactor(), this.model.conversationPinsOrthogonal());
   }
   @Computed get chatHeaderLayout(): ConversationHeaderLayout {
-    return conversationHeaderLayout(this.detailModel.publicPlacementRead, this.placementFormFactor());
+    return this.shellFor(this.detailModel).header;
   }
   private startActionInTitle(): boolean {
-    if (this.model.section === 0) return this.newChatInTitle();
+    if (this.model.section === 0) return this.shellFor(this.model).newChatInTitle;
     if (this.model.section !== 1) return true;
-    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor(), 'agentDirectory').visibility.get('core/agents.directory-new-agent') === 'pinned';
-  }
-  private newChatInTitle(): boolean {
-    return conversationHeaderLayout(this.model.publicPlacementRead, this.placementFormFactor())
-      .visibility.get(NEW_CHAT_PLACEMENT) === 'pinned';
+    return this.shellFor(this.model).newAgentInTitle;
   }
   private hasChatActionTitle(name: string, param: Object): boolean {
     if (this.mainDestination(name, param)) return this.wide() ? !this.rail() : this.compactPaletteOnRight();
@@ -4030,7 +4031,7 @@ struct Index {
       canRun: (menuID: string) => this.pinnedChatActions(name, param).some((action: ChatActionEntry) => action.identity === menuID) })
   }
   @Computed get placedChatMenuActions(): ChatActionEntry[] {
-    return compactWorkspaceMenu(this.detailModel, this.placementFormFactor(),
+    return compactWorkspaceMenu(this.shellFor(this.detailModel),
       overflowConversationActions(this.chatMenuActions, this.chatHeaderLayout, this.pinnedChatActions(this.shownName, this.shownParam)));
   }
   private placementFormFactor(): UIPlacementFormFactor { return this.wide() ? 'regular' : 'compact'; }
@@ -4095,8 +4096,7 @@ struct Index {
         const identity = (label === 'git' || label === 'files' && name === 'tools' ? 'workspace.mode.' : 'session.mode.') + label;
         sheets.push({title: tr(label), identity, group:'workspace', symbol:symbols.get(label), action: () => {
           const id = compactWorkspacePlacementID(identity);
-          if (!valid() || (id && secondaryPlacementLayout(owner.publicPlacementRead, this.placementFormFactor(), 'workspaceTabs')
-            .visibility.get(id) !== 'more')) return;
+          if (!valid() || (id && this.shellFor(owner).workspaceTabs.visibility.get(id) !== 'more')) return;
           if (name === 'tools') owner.selectWorkspaceTab(pick);
           else this.openTools('', pick);
         }});

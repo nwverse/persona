@@ -382,8 +382,10 @@ func MessageSendShadowEligible(
 	if !outboundvoice.ShouldApplyStyleAndAutoFix(identity, protoOpts, false) {
 		return false, false
 	}
-	if outboundvoice.IsBotSenderKey(string(defaultSender)) {
-		return false, false
+	for _, opt := range prepOptions {
+		if opt.ChatScope == connectorwire.OutboundChatScopeBotDM || isSelfChatOption(opt) {
+			return false, false
+		}
 	}
 	var chosen *assistantwire.InboxOutboundOption
 	for i := range prepOptions {
@@ -393,23 +395,26 @@ func MessageSendShadowEligible(
 			break
 		}
 	}
-	if chosen != nil {
-		if chosen.ChatScope == connectorwire.OutboundChatScopeBotDM ||
-			chosen.Identity == connectorwire.OutboundIdentityBot ||
-			isSelfChatOption(*chosen) {
+	if chosen != nil && !chosen.Disabled {
+		if chosen.Identity == connectorwire.OutboundIdentityBot {
 			return false, false
 		}
 		// Fail closed: Lark groups can be cross-tenant/external and OutboundChatScopeGroup
 		// does not attest same-tenant membership.
 		return true, false
 	}
+	if chosen == nil && outboundvoice.IsBotSenderKey(string(defaultSender)) {
+		return false, false
+	}
+	hasEnabledUser := false
 	for _, opt := range prepOptions {
-		if opt.Disabled {
-			continue
+		if !opt.Disabled && opt.Identity == connectorwire.OutboundIdentityUser {
+			hasEnabledUser = true
+			break
 		}
-		if opt.ChatScope == connectorwire.OutboundChatScopeBotDM || isSelfChatOption(opt) {
-			return false, false
-		}
+	}
+	if len(prepOptions) > 0 && !hasEnabledUser {
+		return false, false
 	}
 	return true, false
 }
@@ -562,6 +567,8 @@ type inFlightPublishEntry struct {
 type Component struct {
 	host            Host
 	composer        *outboundcompose.Composer
+	docBrief        *outboundcompose.DocBriefGenerator
+	docLedger       *DocWriteLedger
 	sink            outboundcompose.TelemetrySink
 	now             func() time.Time
 	shadowCap       int
@@ -591,9 +598,10 @@ func NewWithCompleter(host Host, completer outboundcompose.Completer, opts ...Co
 		asyncCap:        defaultMaxConcurrentAsync,
 		inFlightPublish: make(map[string]*inFlightPublishEntry),
 	}
+	kbDir := ""
 	if host != nil {
-		_, dir := host.Knowledge()
-		c.sink = NewLogAndFileSink(dir, host.Logf)
+		_, kbDir = host.Knowledge()
+		c.sink = NewLogAndFileSink(kbDir, host.Logf)
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -607,6 +615,16 @@ func NewWithCompleter(host Host, completer outboundcompose.Completer, opts ...Co
 		outboundcompose.WithTelemetrySink(c.sink),
 		outboundcompose.WithClock(c.now),
 	)
+	var docSink outboundcompose.DocBriefTelemetrySink
+	if ds, ok := c.sink.(outboundcompose.DocBriefTelemetrySink); ok {
+		docSink = ds
+	}
+	c.docBrief = outboundcompose.NewDocBriefGenerator(
+		completer,
+		outboundcompose.WithDocBriefTelemetrySink(docSink),
+		outboundcompose.WithDocBriefClock(c.now),
+	)
+	c.docLedger = NewDocWriteLedger(kbDir, c.now)
 	return c
 }
 

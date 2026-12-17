@@ -1340,4 +1340,489 @@ func TestGitHubAndTreeReadOnlyFalsePositives(t *testing.T) {
 			t.Errorf("TreeReads(%q) = true, want false", w)
 		}
 	}
+
+	t.Run("tree formatting and sorting short flags", func(t *testing.T) {
+		for _, w := range [][]string{
+			{"tree", "-F", "src"},
+			{"tree", "-aF", "-L", "2", "src"},
+			{"tree", "-J", "-L", "2", "src"},
+			{"tree", "-t", "src"},
+			{"tree", "-U", "src"},
+			{"tree", "-i", "src"},
+			{"tree", "-A", "src"},
+			{"tree", "-S", "src"},
+			{"tree", "-aFJtUiAS", "src"},
+			{"tree", "-FL", "2", "src"},
+		} {
+			if !TreeReads(w) {
+				t.Errorf("TreeReads(%q) = false, want true", w)
+			}
+			if !programReads(w[0], w[1:]) {
+				t.Errorf("programReads(%q) = false, want true", w)
+			}
+		}
+		for _, w := range [][]string{
+			{"tree", "-Fo", "out.txt", "src"},
+			{"tree", "-Fl", "src"},
+			{"tree", "-FR", "src"},
+		} {
+			if TreeReads(w) {
+				t.Errorf("TreeReads(%q) = true, want false", w)
+			}
+			if programReads(w[0], w[1:]) {
+				t.Errorf("programReads(%q) = true, want false", w)
+			}
+		}
+	})
+
+	t.Run("column stdin stream filter", func(t *testing.T) {
+		for _, w := range [][]string{
+			{"column", "-t"},
+			{"column", "-tx"},
+			{"column", "-t", "-s", ","},
+			{"column", "-ts,"},
+			{"column", "--table", "--separator=:", "--output-separator", " | "},
+			{"column", "--table", "--json", "--table-columns", "A,B"},
+		} {
+			if !StreamFilter(w) {
+				t.Errorf("StreamFilter(%q) = false, want true", w)
+			}
+		}
+		for _, w := range [][]string{
+			{"column", "-t", "data.tsv"},
+			{"column", "-n"},
+			{"column", "-t", "-s"},
+			{"column", "--table=1"},
+			{"column", "--unknown"},
+			{"column", "--", "data.tsv"},
+		} {
+			if StreamFilter(w) {
+				t.Errorf("StreamFilter(%q) = true, want false", w)
+			}
+		}
+	})
+}
+
+func TestCLIQueryJqPsDockerKubeFalsePositives(t *testing.T) {
+	allowedJq := [][]string{
+		{"jq", "--seq", ".name"},
+		{"jq", "--stream", "."},
+		{"jq", "--stream-errors", ".name"},
+		{"jq", "--indent", "4", ".name"},
+	}
+	for _, w := range allowedJq {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+		if !JqFilterWithExpr(w) {
+			t.Errorf("JqFilterWithExpr(%q) = false, want true", w)
+		}
+	}
+	refusedJq := [][]string{
+		{"jq", "-0", ".name"},
+		{"jq", "--indent=2", ".name"},
+		{"jq", "--seq=true", ".name"},
+		{"jq", "--stream=true", ".name"},
+		{"jq", "--seq", "env"},
+		{"jq", "-n", "--seq", ".name"},
+		{"jq", "--seq", ".name", "secret.json"},
+	}
+	for _, w := range refusedJq {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+
+	allowedPs := [][]string{
+		{"ps", "--ppid", "1234", "-o", "pid,comm"},
+		{"ps", "--ppid=1234,5678", "--no-headers"},
+		{"ps", "--user", "alice", "-o", "pid,comm"},
+		{"ps", "--user=alice,bob", "-f"},
+		{"ps", "--group", "staff", "-o", "pid,comm"},
+		{"ps", "--group=staff"},
+		{"ps", "-C", "nginx,node", "-o", "pid,ppid,comm"},
+		{"docker", "container", "ls", "-a"},
+		{"docker", "container", "ps", "-q"},
+	}
+	for _, w := range allowedPs {
+		if !ProcessQuery(w) {
+			t.Errorf("ProcessQuery(%q) = false, want true", w)
+		}
+	}
+	refusedPs := [][]string{
+		{"ps", "--ppid", "abc"},
+		{"ps", "--ppid="},
+		{"ps", "--user", "bad/user"},
+		{"ps", "--group", ""},
+		{"ps", "-Ce", "nginx"},
+		{"ps", "-C"},
+		{"ps", "-C", "-e"},
+		{"docker", "container", "rm", "web"},
+		{"docker", "container", "exec", "web", "id"},
+	}
+	for _, w := range refusedPs {
+		if ProcessQuery(w) {
+			t.Errorf("ProcessQuery(%q) = true, want false", w)
+		}
+	}
+
+	allowedDocker := []string{
+		"docker container ls",
+		"docker container ls -a -q -f status=running --format '{{.ID}} | {{.Names}}'",
+		"docker container ps -n 5 --no-trunc",
+		"docker image ls",
+		"docker image ls -a --digests -f dangling=true --format json",
+		"docker compose -p myapp ps -a",
+		"docker compose --project-name myapp logs --tail 20 api",
+		"docker compose --project-name=myapp ps --services",
+		"docker compose version",
+		"docker compose version --short",
+		"docker compose version --format json",
+		"docker compose ls -a -q --filter status=running --format json",
+		"docker port web",
+		"docker port web 80",
+		"docker port web 80/tcp",
+	}
+	for _, line := range allowedDocker {
+		w, ok := SplitStatic(line)
+		if !ok || len(w) != 1 {
+			t.Fatalf("SplitStatic(%q) failed", line)
+		}
+		if !ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = false, want true", line)
+		}
+	}
+	refusedDocker := []string{
+		"docker container rm web",
+		"docker container inspect web",
+		"docker container ls --format '{{.Config.Env}}'",
+		"docker image rm alpine",
+		"docker image ls --format '{{.Mounts}}'",
+		"docker compose -f docker-compose.yml ps",
+		"docker compose -p ../bad ps",
+		"docker compose -p myapp exec api sh",
+		"docker compose -p myapp up",
+		"docker compose ls --format '{{.Config.Env}}'",
+		"docker compose version --format '{{.Env}}'",
+		"docker port",
+		"docker port web 80/tcp extra",
+		"docker port ../bad",
+	}
+	for _, line := range refusedDocker {
+		w, ok := SplitStatic(line)
+		if !ok || len(w) != 1 {
+			t.Fatalf("SplitStatic(%q) failed", line)
+		}
+		if ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = true, want false", line)
+		}
+	}
+
+	allowedKube := [][]string{
+		{"kubectl", "config", "current-context"},
+		{"kubectl", "config", "get-contexts"},
+		{"kubectl", "config", "get-contexts", "--no-headers", "-o", "name"},
+		{"kubectl", "config", "get-contexts", "staging"},
+		{"kubectl", "cluster-info"},
+		{"kubectl", "rollout", "history", "deployment/web", "-n", "prod"},
+		{"kubectl", "rollout", "history", "deployment/web", "--revision=3", "-o", "yaml"},
+		{"kubectl", "-n", "prod", "rollout", "history", "deployment/web", "--revision", "2"},
+		{"kubectl", "get", "pods", "-n", "demo", "-o", "custom-columns=NAME:.metadata.name,STATUS:.status.phase"},
+		{"kubectl", "get", "pods", "--output=custom-columns-no-headers=NAME:.metadata.name"},
+		{"kubectl", "describe", "pod", "web-0", "--show-events=false"},
+		{"kubectl", "describe", "pod", "web-0", "--show-events"},
+	}
+	for _, w := range allowedKube {
+		if !KubeQuery(w) {
+			t.Errorf("KubeQuery(%q) = false, want true", w)
+		}
+	}
+	refusedKube := [][]string{
+		{"kubectl", "config", "view"},
+		{"kubectl", "config", "use-context", "prod"},
+		{"kubectl", "config", "current-context", "extra"},
+		{"kubectl", "config", "get-contexts", "-o", "yaml"},
+		{"kubectl", "-n", "demo", "config", "current-context"},
+		{"kubectl", "cluster-info", "dump"},
+		{"kubectl", "rollout", "restart", "deployment/web"},
+		{"kubectl", "rollout", "undo", "deployment/web"},
+		{"kubectl", "rollout", "status", "deployment/web"},
+		{"kubectl", "rollout", "history", "deployment/web", "--revision=bad"},
+		{"kubectl", "rollout", "history", "secret/creds"},
+		{"kubectl", "get", "pods", "-o", "custom-columns="},
+		{"kubectl", "get", "pods", "-o", "custom-columns-file=cols.txt"},
+		{"kubectl", "get", "secrets", "-o", "custom-columns=NAME:.metadata.name"},
+		{"kubectl", "get", "pods", "--show-events=false"},
+		{"kubectl", "describe", "pod", "web-0", "--show-events=maybe"},
+	}
+	for _, w := range refusedKube {
+		if KubeQuery(w) {
+			t.Errorf("KubeQuery(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestDateBSDReadOnlyFalsePositives(t *testing.T) {
+	allowed := [][]string{
+		{"date", "-j", "-f", "%Y-%m-%d", "2026-12-17", "+%s"},
+		{"date", "-jf", "%Y-%m-%d", "2026-12-17", "+%s"},
+		{"date", "-u", "-j", "-f", "%Y-%m-%dT%H:%M:%SZ", "2026-12-17T00:00:00Z", "+%s"},
+		{"date", "-ujf", "%Y-%m-%dT%H:%M:%SZ", "2026-12-17T00:00:00Z", "+%s"},
+		{"date", "-j", "-v-1d", "-f", "%Y-%m-%d", "2026-12-17", "+%Y-%m-%d"},
+		{"date", "-j", "202612170000", "+%s"},
+		{"date", "-z", "UTC", "+%Y-%m-%d"},
+		{"date", "-zUTC", "+%Y-%m-%d"},
+	}
+	for _, w := range allowed {
+		if !programReads(w[0], w[1:]) {
+			t.Errorf("programReads(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"date", "-f", "/etc/passwd"},
+		{"date", "-f", "%Y-%m-%d", "2026-12-17", "+%s"},
+		{"date", "-j", "-f"},
+		{"date", "-j", "-f", "", "2026-12-17", "+%s"},
+		{"date", "-j", "-f", "%Y-%m-%d", "+%s"},
+		{"date", "-j", "-f", "%Y-%m-%d", "2026-12-17", "extra", "+%s"},
+		{"date", "-j", "--file", "/etc/passwd"},
+		{"date", "-z"},
+		{"date", "-z", "", "+%s"},
+		{"date", "-js", "2026-01-01"},
+		{"date", "202612170000"},
+	}
+	for _, w := range refused {
+		if programReads(w[0], w[1:]) {
+			t.Errorf("programReads(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestStreamFilterGrepAndRGPipelineFlags(t *testing.T) {
+	allowed := [][]string{
+		{"grep", "-I", "foo"},
+		{"grep", "-iI", "foo"},
+		{"grep", "-z", "foo"},
+		{"grep", "-T", "foo"},
+		{"grep", "-5", "foo"},
+		{"grep", "--null-data", "foo"},
+		{"grep", "--binary-files=without-match", "foo"},
+		{"grep", "--binary-files", "text", "foo"},
+		{"grep", "--files-without-match", "foo"},
+		{"grep", "--no-messages", "foo"},
+		{"grep", "--initial-tab", "foo"},
+		{"grep", "--null", "foo"},
+		{"rg", "-p", "foo"},
+		{"rg", "-0", "foo"},
+		{"rg", "-o", "#([0-9]+)", "-r", "$1"},
+		{"rg", "-o", "foo", "-r", ""},
+		{"rg", "-or$1", "foo"},
+		{"rg", "--replace", "$1", "foo"},
+		{"rg", "--replace=", "foo"},
+		{"rg", "-M", "200", "foo"},
+		{"rg", "-M200", "foo"},
+		{"rg", "--max-columns", "200", "--max-columns-preview", "foo"},
+		{"rg", "--max-columns=120", "foo"},
+		{"rg", "--heading", "--stats", "--multiline-dotall", "foo"},
+		{"rg", "--no-stats", "--vimgrep", "--include-zero", "--pretty", "foo"},
+		{"rg", "--null-data", "--binary", "--files-without-match", "--no-messages", "--null", "--no-config", "foo"},
+		{"rg", "--context-separator", "---", "--field-context-separator", ":", "--field-match-separator", "=", "foo"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"grep", "-r", "foo"},
+		{"grep", "-M", "200", "foo"},
+		{"grep", "-Z", "foo"},
+		{"grep", "--binary-files=invalid", "foo"},
+		{"grep", "--binary-files"},
+		{"grep", "--replace", "$1", "foo"},
+		{"grep", "--max-columns", "200", "foo"},
+		{"grep", "-I", "foo", "secret.txt"},
+		{"rg", "-z", "foo"},
+		{"rg", "-5", "foo"},
+		{"rg", "-L", "foo"},
+		{"rg", "-r"},
+		{"rg", "--replace"},
+		{"rg", "-M", "abc", "foo"},
+		{"rg", "--max-columns", "abc", "foo"},
+		{"rg", "--binary-files=text", "foo"},
+		{"rg", "--pre", "cat", "foo"},
+		{"rg", "-r", "$1", "foo", "secret.txt"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestDockerImageRefsAndCatUnbufferedFalsePositives(t *testing.T) {
+	const digest64 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	allowedDocker := [][]string{
+		{"docker", "images", "alpine:3.19"},
+		{"docker", "image", "ls", "ghcr.io/org/app:v1.2.3"},
+		{"docker", "images", "localhost:5000/org/app:dev"},
+		{"docker", "images", "registry.example.com:5000/team/svc"},
+		{"docker", "images", "alpine@" + digest64},
+		{"docker", "images", "ghcr.io/org/app:v1.2.3@" + digest64},
+		{"docker", "inspect", "--format", "{{.Id}}", "alpine:3.19"},
+		{"docker", "inspect", "--format", "{{.Created}}", "ghcr.io/org/app:v1.2.3"},
+		{"docker", "inspect", "--format", "{{.Id}}", digest64},
+	}
+	for _, w := range allowedDocker {
+		if !ContainerQuery(w) {
+			t.Errorf("ContainerQuery(%q) = false, want true", w)
+		}
+	}
+	refusedDocker := [][]string{
+		{"docker", "images", "/etc/passwd"},
+		{"docker", "images", "../secret"},
+		{"docker", "images", "alpine:"},
+		{"docker", "images", "alpine:3.19:extra"},
+		{"docker", "images", "alpine@sha256:short"},
+		{"docker", "images", "ghcr.io//app:v1"},
+		{"docker", "images", "org/..:v1"},
+		{"docker", "inspect", "--format", "{{.Id}}", "/etc/passwd"},
+		{"docker", "logs", "alpine:3.19"},
+		{"docker", "stats", "--no-stream", "alpine:3.19"},
+	}
+	for _, w := range refusedDocker {
+		if ContainerQuery(w) {
+			t.Errorf("ContainerQuery(%q) = true, want false", w)
+		}
+	}
+	for _, w := range [][]string{{"cat", "-u"}, {"cat", "-nu"}} {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+	if StreamFilter([]string{"cat", "-u", "file.txt"}) {
+		t.Error("StreamFilter(cat -u file.txt) = true, want false")
+	}
+}
+
+func TestStreamHeadTailClusteredShortFlags(t *testing.T) {
+	allowed := [][]string{
+		{"tail", "-rn", "10"},
+		{"tail", "-rn10"},
+		{"tail", "-qn", "+2"},
+		{"tail", "-qn2"},
+		{"tail", "-zn", "10"},
+		{"tail", "-qrc", "4KiB"},
+		{"tail", "-qc+4KiB"},
+		{"head", "-qn", "20"},
+		{"head", "-qn20"},
+		{"head", "-vn", "5"},
+		{"head", "-qc", "4KiB"},
+		{"head", "-qc4KiB"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+	refused := [][]string{
+		{"head", "-rn", "5"},
+		{"head", "-qn", "+2"},
+		{"head", "-qc", "+4KiB"},
+		{"tail", "-rf"},
+		{"tail", "-rF"},
+		{"tail", "-qn", "-2"},
+		{"tail", "-rn"},
+		{"head", "-qn", "20", "file.txt"},
+		{"tail", "-rn", "10", "file.txt"},
+		{"head", "-"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestAwkRangeFieldAndPsReadOnlyFalsePositives(t *testing.T) {
+	allowedAwk := [][]string{
+		{"awk", "{print}"},
+		{"awk", "{print;}"},
+		{"awk", "NF"},
+		{"awk", "NF {print $1}"},
+		{"awk", "NF>0 {print $1, $NF}"},
+		{"awk", "NR>=10 && NR<=20"},
+		{"awk", "NR>=10 && NR<=20 {print}"},
+		{"awk", "NR>1 && NR<=50 {print $1, $2}"},
+		{"awk", "NR==1 || NR==5 {print $0}"},
+		{"awk", "NR==10,NR==20"},
+		{"awk", "NR==10,NR==20 {print $1}"},
+		{"awk", "{print $1, $(NF-1), $NF}"},
+		{"awk", "-F:", "NR>=1 && NR<=5 {print $(NF - 1)}"},
+	}
+	for _, w := range allowedAwk {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+		if !AwkReads(w[1:]) {
+			t.Errorf("AwkReads(%q) = false, want true", w[1:])
+		}
+	}
+	if !AwkReads([]string{"NR>=10 && NR<=20 {print}", "app.log"}) {
+		t.Error("AwkReads(NR>=10 && NR<=20 {print} app.log) = false, want true")
+	}
+
+	refusedAwk := [][]string{
+		{"awk", "{print > \"out\"}"},
+		{"awk", "{print | \"sh\"}"},
+		{"awk", "{print $1 > out}"},
+		{"awk", "NR>=10 && NR<=20 {print > out}"},
+		{"awk", "NR==1 {system(\"id\")}"},
+		{"awk", "{print ENVIRON[\"HOME\"]}"},
+		{"awk", "{print $(NF+1)}"},
+		{"awk", "{print $(1-1)}"},
+		{"awk", "BEGIN {print}"},
+		{"awk", "END {print}"},
+		{"awk", "NR=1 {print}"},
+		{"awk", "NR>=1 && NR<=2 && NR!=3 {print}"},
+		{"awk", "{print}", "file.txt"},
+		{"awk", "NR==10,NR==20", "file.txt"},
+	}
+	for _, w := range refusedAwk {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+
+	allowedPs := [][]string{
+		{"ps", "-l"},
+		{"ps", "-el"},
+		{"ps", "-l", "-p", "1234"},
+		{"ps", "-ef", "--no-header"},
+		{"ps", "-o", "pid,comm", "1234"},
+		{"ps", "1234"},
+		{"ps", "-o", "pid,comm", "1234", "5678"},
+	}
+	for _, w := range allowedPs {
+		if !ProcessQuery(w) {
+			t.Errorf("ProcessQuery(%q) = false, want true", w)
+		}
+	}
+
+	refusedPs := [][]string{
+		{"ps", "-lE"},
+		{"ps", "--no-header=true"},
+		{"ps", "1234e"},
+		{"ps", "auxe"},
+		{"ps", "e"},
+		{"ps", "eww"},
+		{"ps", "1234,5678"},
+	}
+	for _, w := range refusedPs {
+		if ProcessQuery(w) {
+			t.Errorf("ProcessQuery(%q) = true, want false", w)
+		}
+	}
 }

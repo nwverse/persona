@@ -35,7 +35,7 @@ func ValidateMessageSendPurpose(raw string) (visiblewrite.IntentPurpose, error) 
 		return visiblewrite.IntentPurpose{}, nil
 	}
 	p, ok := visiblewrite.ParseIntentPurpose(trimmed)
-	if !ok {
+	if !ok || p == visiblewrite.PurposeProposalReview {
 		return visiblewrite.IntentPurpose{}, fmt.Errorf("invalid purpose %q: must be one of inform, ask, review, signoff", trimmed)
 	}
 	return p, nil
@@ -162,6 +162,24 @@ func AttachComposeCardAnnotations(
 		return outReport, hintBlock
 	}
 	return outReport, hintBlock + "\n\n" + summary
+}
+
+// PrependSummaryHint inserts a single non-blocking hint line into a message_send approval card's
+// Summary positioned above the message body without mutating EditableText, WireText,
+// ApprovedPayloadHash, or TelemetryLintReport.
+func PrependSummaryHint(lang i18n.Lang, summary, hint string) string {
+	hint = strings.TrimSpace(hint)
+	if hint == "" || strings.Contains(summary, hint) {
+		return summary
+	}
+	bodyMarker := "\n\n" + i18n.T(lang, "assistant-outbound.send_body", i18n.Args{"text": ""})
+	if idx := strings.Index(summary, bodyMarker); idx >= 0 {
+		return summary[:idx] + "\n" + hint + summary[idx:]
+	}
+	if strings.TrimSpace(summary) == "" {
+		return hint
+	}
+	return hint + "\n\n" + summary
 }
 
 // AttachComposeInboxAnnotations clones wireReport (NEVER mutating TelemetryLintReport) and attaches
@@ -340,6 +358,46 @@ func ResolveMessageSendOption(prepOptions []assistantwire.InboxOutboundOption, s
 		}
 	}
 	return nil, errInvalidSender
+}
+
+// MessageSendAutonomousInteraction constructs the proto.Interaction verified by
+// proto.AutonomousAllowed during message_send execution, carrying SenderOptions and
+// DefaultSender so proto-level defense-in-depth requires a unique enabled bot sender.
+func MessageSendAutonomousInteraction(needsPrivacyReview bool, prepOptions []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey) proto.Interaction {
+	return proto.Interaction{
+		Kind:          proto.IxPermission,
+		ToolName:      "message_send",
+		Private:       needsPrivacyReview,
+		SenderOptions: ToProtoSenderOptions(prepOptions, outboundtext.SanitizeDisplay),
+		DefaultSender: defaultSender,
+	}
+}
+
+// ResolveMessageSendOptionForApproval selects and validates the target InboxOutboundOption from
+// prepOptions and enforces the autonomous-send guardrail: autonomous delivery never proceeds
+// without a unique resolved, enabled bot option (never nil/unverified options, never duplicate
+// keys, never user identity).
+func ResolveMessageSendOptionForApproval(prepOptions []assistantwire.InboxOutboundOption, selectedSender, defaultSender proto.SenderKey, autonomousSend bool, errInvalidSender error) (*assistantwire.InboxOutboundOption, error) {
+	chosen, err := ResolveMessageSendOption(prepOptions, selectedSender, defaultSender, errInvalidSender)
+	if err != nil {
+		return nil, err
+	}
+	if autonomousSend {
+		selectedKey := selectedSender
+		if selectedKey == "" {
+			selectedKey = defaultSender
+		}
+		matches := 0
+		for i := range prepOptions {
+			if prepOptions[i].Key == selectedKey {
+				matches++
+			}
+		}
+		if chosen == nil || chosen.Disabled || chosen.Identity != connectorwire.OutboundIdentityBot || matches != 1 {
+			return nil, errInvalidSender
+		}
+	}
+	return chosen, nil
 }
 
 // MessageSendExcludedNow reports whether the current visibility settings exclude a prepared send.

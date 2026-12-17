@@ -5,11 +5,11 @@ import "strings"
 // plainReaders only read and print to standard output (cd only changes where later commands read), whatever their
 // arguments are.
 var plainReaders = map[string]bool{
-	"basename": true, "cat": true, "cd": true, "cksum": true, "cmp": true, "column": true, "comm": true, "cut": true,
+	"b2sum": true, "basename": true, "cat": true, "cd": true, "cksum": true, "cmp": true, "column": true, "comm": true, "cut": true,
 	"df": true, "diff": true, "dirname": true, "du": true, "echo": true, "egrep": true, "expand": true, "fgrep": true,
-	"fmt": true, "fold": true, "grep": true, "head": true, "hexdump": true, "id": true, "jq": true, "ls": true, "md5": true,
+	"fmt": true, "fold": true, "free": true, "grep": true, "head": true, "hexdump": true, "id": true, "jq": true, "ls": true, "md5": true,
 	"md5sum": true, "nl": true, "nproc": true, "od": true, "paste": true, "printenv": true, "pwd": true, "readlink": true,
-	"realpath": true, "rev": true, "sha1sum": true, "sha256sum": true, "sha512sum": true, "shasum": true, "stat": true,
+	"realpath": true, "rev": true, "sha1sum": true, "sha224sum": true, "sha256sum": true, "sha384sum": true, "sha512sum": true, "shasum": true, "stat": true,
 	"strings": true, "tac": true, "tail": true, "tr": true, "type": true, "uname": true, "unexpand": true, "uptime": true,
 	"wc": true, "whereis": true, "which": true, "whoami": true,
 }
@@ -75,7 +75,7 @@ func programReads(name string, args []string) bool {
 			!anyLongOption(args, fileShortBool, fileShortVal, fileLongBool, "--compile")
 	case "tree":
 		// -o FILE writes; -R writes an index file into every directory.
-		const treeShortBool = "adlfspugDhxNCncrQvq"
+		const treeShortBool = "adlfspugDhxNCncrQvqFJtUiAS"
 		const treeShortVal = "LPI"
 		return shortOptionsAvoid(args, 'l', treeShortVal, treeShortBool, treeLongBool) && shortOptionsAvoid(args, 'o', treeShortVal, treeShortBool, treeLongBool) &&
 			shortOptionsAvoid(args, 'R', treeShortVal, treeShortBool, treeLongBool) &&
@@ -414,6 +414,9 @@ func uniqReads(args []string) bool {
 // dateReads allows only output formats and options that change how the date is printed: an operand, -s or --set
 // sets the clock, and BSD's -d and -f differ from GNU's.
 func dateReads(args []string) bool {
+	noSet := false
+	hasInputFormat := false
+	nonFormatPos := 0
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -439,8 +442,12 @@ func dateReads(args []string) bool {
 		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
-				case 'u', 'R', 'j':
-				case 'v':
+				case 'u', 'R':
+				case 'j':
+					noSet = true
+				case 'I':
+					j = len(a)
+				case 'v', 'z', 'f':
 					var val string
 					if j+1 < len(a) {
 						val = a[j+1:]
@@ -454,14 +461,22 @@ func dateReads(args []string) bool {
 					if val == "" {
 						return false
 					}
+					if a[j] == 'f' {
+						hasInputFormat = true
+					}
 					j = len(a)
 				default:
 					return false
 				}
 			}
+		case !strings.HasPrefix(a, "-") && a != "":
+			nonFormatPos++
 		default:
 			return false
 		}
+	}
+	if hasInputFormat || nonFormatPos > 0 {
+		return noSet && nonFormatPos == 1
 	}
 	return true
 }
