@@ -96,7 +96,9 @@ func NewReportInput(present bool, raw string, now time.Time, current Quiet) Repo
 	return ReportInput{present: present, raw: raw, now: now, current: current}
 }
 
-// ReportResult tells the root whether/how to write the ledger.
+// ReportResult tells the root whether/how to write the ledger. Clear ends the
+// active window (Until) early; the root must keep the cumulative anchor (Since),
+// which only a new Agent round/resume resets.
 type ReportResult struct {
 	apply bool
 	clear bool

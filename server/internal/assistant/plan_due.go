@@ -55,7 +55,8 @@ func (s *Service) applyPlanTaskDue(ctx context.Context, todo Todo, t *PlanTask, 
 			return todo
 		}
 	case todoDueString(todo) != "":
-		t.Due, t.DueSource = todoDueString(todo), dueKept
+		// Preserve the takeover-carried provenance; an auto deadline stays resettable.
+		t.Due, t.DueSource = todoDueString(todo), stallpolicy.CarryDueSource(t.DueSource)
 		return todo
 	default:
 		at := now.Add(autoDueSpan(t.ExpectMinutes)).UTC().Truncate(time.Minute)

@@ -239,12 +239,6 @@ func stuckHandledAt(v *Supervision) time.Time {
 	}
 	return stallpolicy.HandledAt(reviewAt, v.FollowedUpAt)
 }
-func stuckLater(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
 
 func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time.Time) (stuckCase, bool) {
 	v := t.Supervision
@@ -422,7 +416,7 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		var ok bool
 		moved := []time.Time{s.realProgressAt(agents)}
 		if t.failedStart() || len(t.Agents) > 0 || !dispatchedAt.IsZero() {
-			c, ok = stuckOf(t, agents, starting, stuckLater(dispatchedAt, moved[0]), now)
+			c, ok = stuckOf(t, agents, starting, stallpolicy.Later(dispatchedAt, moved[0]), now)
 		}
 		if due, has := t.dueBy(loc); !ok && has && !now.Before(due) && !starting && !s.stuckParentWaiting(t, dispatchedAt) {
 			plan, _, _ := s.currentPlanAssignmentIn(ctx, t, reads.history)

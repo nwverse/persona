@@ -23,6 +23,14 @@ func SilentAfter(expect int) time.Duration {
 	return max(MinSilent, time.Duration(expect)*time.Minute*3/2)
 }
 
+// Later returns the later of two times.
+func Later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 // CauseOverdue is the stuck cause for a deadline that passed. It matches
 // supervisequeue.StuckOverdue.
 const CauseOverdue = "overdue"

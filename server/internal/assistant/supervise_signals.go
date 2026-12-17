@@ -1630,17 +1630,19 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 				continue
 			}
 			moved := taskprojection.LastSessionProgress(c)
+			// Quiet covers only a working-but-silent Agent; idle/offline keep the #5124 fallback.
+			quietWorking := quiet && c.State == proto.StateWorking
 			// Unresolved waits and unreachable agents still use the silentAfter fallback (#5124).
 			after := silentAfter(v.ExpectMinutes)
 			if c.State == proto.StateWorking {
 				after = stallAfter(v.ExpectMinutes)
 			}
-			if still := v.activeTimeSince(moved, now); !quiet && !moved.IsZero() && still >= after {
+			if still := v.activeTimeSince(moved, now); !quietWorking && !moved.IsZero() && still >= after {
 				g := base
 				g.Kind, g.Key, g.Minutes = sigStalled, stalledSignalKey(c.SessionID, moved), int(still.Minutes())
 				g.Detail = strings.TrimSpace(c.Activity)
 				out = append(out, g)
-			} else if !quiet {
+			} else if !quietWorking {
 				if since := taskprojection.ForegroundStallSince(&c, now); !since.IsZero() &&
 					(v.state(t) == "" || v.state(t) == reviewRework) {
 					g := base

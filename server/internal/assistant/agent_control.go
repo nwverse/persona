@@ -1428,10 +1428,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				return false
 			}
 			if r.Clear() {
-				if v.QuietUntil == nil && v.QuietSince == nil {
+				// Empty declaration ends the window but keeps QuietSince; only a new round clears it.
+				if v.QuietUntil == nil {
 					return false
 				}
-				v.QuietUntil, v.QuietSince = nil, nil
+				v.QuietUntil = nil
 				return true
 			}
 			st := r.State()

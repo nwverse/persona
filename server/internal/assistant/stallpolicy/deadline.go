@@ -160,6 +160,17 @@ func NewCurrentTask(todoID, source, due string) CurrentTask {
 	return CurrentTask{todoID: todoID, source: source, due: due}
 }
 
+// CarryDueSource returns the provenance a re-dispatched task inherits from its
+// predecessor: a known source is preserved; anything else defaults to kept.
+func CarryDueSource(prev string) string {
+	switch prev {
+	case SourceAuto, SourceExplicit, SourceKept:
+		return prev
+	default:
+		return SourceKept
+	}
+}
+
 // EffectiveCurrentDue applies the round reset only when the current plan task is
 // the hub-derived auto record carrying the stored deadline. An explicit/kept
 // current record is the owner's latest commitment and is never moved.

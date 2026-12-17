@@ -573,3 +573,75 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 		t.Fatal("old stuck survived retry")
 	}
 }
+func r2CommitOverdue(woke []superviseSignal, id string) bool {
+	for _, g := range woke {
+		if g.Todo == id && strings.HasPrefix(g.Key, stuckOverdue+"@") {
+			return true
+		}
+	}
+	return false
+}
+func TestStuckWatchReassignViaTaskPlanRestartsHubDeadline(t *testing.T) {
+	s, f, todo := plannedTask(t, nil)
+	ctx := context.Background()
+	old := time.Now().Add(-time.Hour).UTC().Truncate(time.Minute)
+	s.todos.mu.Lock()
+	row := s.todos.todos[todo.ID]
+	row.DueAt, row.DueDate = &old, ""
+	s.todos.todos[todo.ID] = row
+	s.todos.mu.Unlock()
+	f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
+	if _, err := s.toolTaskPlan(ctx, "conv1", continuesArgs(todo.ID)); err != nil {
+		t.Fatal(err)
+	}
+	roundAgentOn(t, s, todo.ID, longAgent)
+	if woke := s.stuckWatch(ctx, time.Now().Add(2*time.Minute), nil); r2CommitOverdue(woke, todo.ID) {
+		t.Fatalf("new round overdue on round one's hub deadline: %+v", woke)
+	}
+}
+func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
+	s, _, todo := plannedTask(t, nil)
+	ctx, now := context.Background(), time.Now().UTC()
+	old := now.Add(-time.Hour).Truncate(time.Minute)
+	setTodoDue(t, s, todo.ID, old)
+	plan, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
+	if err != nil || plan == nil || i < 0 {
+		t.Fatal(err)
+	}
+	if err := s.patchPlanTask(ctx, plan.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }); err != nil {
+		t.Fatal(err)
+	}
+	s.todos.mu.Lock()
+	for k := range s.todos.todos[todo.ID].Agents {
+		s.todos.todos[todo.ID].Agents[k].LinkedAt = now.Add(-8 * time.Hour)
+	}
+	s.todos.mu.Unlock()
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { at := now; v.ResumedAt = &at; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if woke := s.stuckWatch(ctx, now.Add(70*time.Minute), nil); r2CommitOverdue(woke, todo.ID) {
+		t.Fatalf("resume did not restart the hub deadline: %+v", woke)
+	}
+}
+func TestReportToSupervisorQuietWindowGatesStalledWatch(t *testing.T) {
+	s, f := newQuietService(t)
+	now := time.Now().UTC()
+	f.setSessions("box", proto.Session{SessionID: "q9abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now})
+	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q9abcdef", "expect_minutes": 30}); err != nil {
+		t.Fatal(err)
+	}
+	id := onlyTodo(s).ID
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "build", "quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
+	if _, err := s.reportToSupervisor(context.Background(), "box", "q9abcdef", raw, now); err != nil {
+		t.Fatal(err)
+	}
+	if todoNow(s, id).Supervision.QuietUntil == nil {
+		t.Fatal("quiet_until not persisted")
+	}
+	c := proto.Session{SessionID: "q9abcdef", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now.Add(-3 * time.Hour)}
+	for _, g := range watchSignals(todoNow(s, id), []proto.Session{c}, now) {
+		if g.Kind == sigStalled {
+			t.Fatalf("working silent Agent stalled inside quiet window: %+v", g)
+		}
+	}
+}

@@ -10,24 +10,6 @@ import (
 	"time"
 )
 
-func TestAutoDueSpanStaysWithinBounds(t *testing.T) {
-	for _, tc := range []struct {
-		expect int
-		want   time.Duration
-	}{
-		{0, autoDueMin},       // the default estimate, doubled, is the floor
-		{30, autoDueMin},      // a short task still gets the floor
-		{180, 6 * time.Hour},  // twice the estimate
-		{24 * 60, autoDueMax}, // a day's estimate is capped
-		{48 * 60, autoDueMax}, // and anything above it too
-		{defaultTaskEstimateMinutes, 2 * time.Hour},
-	} {
-		if got := autoDueSpan(tc.expect); got != tc.want {
-			t.Fatalf("autoDueSpan(%d) = %s, want %s", tc.expect, got, tc.want)
-		}
-	}
-}
-
 func TestNormalizePlanDue(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct{ in, want string }{

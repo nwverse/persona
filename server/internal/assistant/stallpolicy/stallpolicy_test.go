@@ -147,6 +147,25 @@ func TestResumeRoundResetsDue(t *testing.T) {
 	}
 }
 
+func TestClearThenRedeclareKeepsCumulativeAnchor(t *testing.T) {
+	t0 := fixedNow()
+	first := Renew(Quiet{}, t0.Add(2*time.Hour), t0)
+	if !first.Since().Equal(t0) {
+		t.Fatalf("first since = %s want %s", first.Since(), t0)
+	}
+	// An explicit empty declaration ends Until early; the root keeps Since (R2-2).
+	cleared := NewQuiet(time.Time{}, first.Since())
+	// Redeclaring 110 minutes later must still be capped from the original anchor.
+	at := t0.Add(110 * time.Minute)
+	again := Renew(cleared, at.Add(10*time.Hour), at)
+	if total := again.Until().Sub(t0); total > CumulativeMax+time.Minute {
+		t.Fatalf("clear-then-redeclare bought silence until +%s, cap %s (since restarted at %s)", total, CumulativeMax, again.Since())
+	}
+	if !again.Since().Equal(t0) {
+		t.Fatalf("since was reset to %s, want first declaration %s", again.Since(), t0)
+	}
+}
+
 func TestApplyReportStaleIgnored(t *testing.T) {
 	now := fixedNow()
 	r := ApplyReport(NewReportInput(true, now.Add(-time.Minute).Format(time.RFC3339), now, Quiet{}))
