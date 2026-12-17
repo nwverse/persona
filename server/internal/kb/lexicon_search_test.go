@@ -125,3 +125,74 @@ func TestLexiconDotfileNeverEntersSearchResults(t *testing.T) {
 		t.Fatalf("lexicon file entered search: %q", text)
 	}
 }
+
+func TestAliasExpansionKeepsMixedScriptOriginalRecall(t *testing.T) {
+	e := testEngine(t, nil)
+	writeTestLexicon(t, e, `{"version":1,"equivalents":[["alpha","阿尔法"],["api","application"]]}`)
+	for _, item := range []Item{
+		{Kind: KindDoc, ID: "mixed-alpha", Title: "Release", Content: "上线alpha版本"},
+		{Kind: KindDoc, ID: "mixed-api", Title: "Gateway", Content: "API网关"},
+	} {
+		if err := e.Store.PutItem(&item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.AliasExpand = true
+	for query, want := range map[string]string{"alpha": "docs/mixed-alpha.json", "api": "docs/mixed-api.json"} {
+		report := e.searchTiered(query, false, 10, nil)
+		if !report.AliasExpanded || report.Fallback || !reportHasPath(report, want) {
+			t.Fatalf("mixed-script query %q lost original recall: expanded=%v fallback=%v hits=%+v", query, report.AliasExpanded, report.Fallback, report.Hits)
+		}
+	}
+}
+
+func TestAliasExpansionDoesNotNarrowOriginalResults(t *testing.T) {
+	e := testEngine(t, nil)
+	writeTestLexicon(t, e, `{"version":1,"equivalents":[["alpha","阿尔法"]]}`)
+	for _, item := range []Item{
+		{Kind: KindDoc, ID: "deployment", Title: "Deployment", Content: "alpha deployment notes"},
+		{Kind: KindDoc, ID: "alias-only", Title: "Alias", Content: "阿尔法 deploy notes"},
+	} {
+		if err := e.Store.PutItem(&item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.AliasExpand = false
+	before := e.searchTiered("alpha deploy", false, 20, nil)
+	if !reportHasPath(before, "docs/deployment.json") {
+		t.Fatalf("default search did not find deployment: %+v", before.Hits)
+	}
+	e.AliasExpand = true
+	after := e.searchTiered("alpha deploy", false, 20, nil)
+	if !after.AliasExpanded || after.Fallback {
+		t.Fatalf("expanded query did not use the strict first stage: expanded=%v fallback=%v", after.AliasExpanded, after.Fallback)
+	}
+	for path := range reportPaths(before) {
+		if !reportHasPath(after, path) {
+			t.Errorf("expanded search lost %s: before=%v after=%v", path, reportPaths(before), reportPaths(after))
+		}
+	}
+	if len(after.Hits) < len(before.Hits) {
+		t.Fatalf("expanded hits = %d, fewer than default %d", len(after.Hits), len(before.Hits))
+	}
+	if !reportHasPath(after, "docs/deployment.json") || !reportHasPath(after, "docs/alias-only.json") {
+		t.Fatalf("expanded results missing original or alias-only document: %+v", after.Hits)
+	}
+}
+
+func reportHasPath(report searchReport, path string) bool {
+	for _, hit := range report.Hits {
+		if hit.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
+func reportPaths(report searchReport) map[string]bool {
+	out := make(map[string]bool, len(report.Hits))
+	for _, hit := range report.Hits {
+		out[hit.Path] = true
+	}
+	return out
+}

@@ -509,7 +509,7 @@ func containsFolded(text, term string) bool {
 }
 
 func wordRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_'
 }
 
 // NormName is the lexicon's stable key normalization: width folding, Unicode lower case, letters and numbers only.

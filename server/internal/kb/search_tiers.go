@@ -82,8 +82,13 @@ func (q *aliasQuery) hasAll(lowered string) bool {
 	}
 	for _, group := range q.groups {
 		matched := false
-		for _, term := range group {
-			if term != "" && kblexicon.ContainsFolded(lowered, term) {
+		for i, term := range group {
+			if term == "" {
+				continue
+			}
+			// The original query word keeps the default substring semantics. Boundary matching is only for
+			// alternatives, so mixed-script text and inflected words do not lose the original recall.
+			if (i == 0 && strings.Contains(lowered, term)) || (i > 0 && kblexicon.ContainsFolded(lowered, term)) {
 				matched = true
 				break
 			}
