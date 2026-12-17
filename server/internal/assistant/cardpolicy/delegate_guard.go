@@ -2,6 +2,7 @@ package cardpolicy
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -53,19 +54,20 @@ var (
 	// Non-ASCII entries match the whole trimmed option (exact), never as a prefix.
 	holdOffStandalone = []string{
 		"not now", "hold off", "hold on", "hold", "skip", "cancel", "wait", "defer", "no",
-		"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", // i18n-ignore: hold-off option labels
-		"先跳過", "跳過", "暫緩", "擱置", // i18n-ignore: Traditional Chinese hold-off labels
+		"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", "先不", "暂不", "不要", "不用", // i18n-ignore: hold-off option labels
+		"先跳過", "跳過", "暫緩", "擱置", "暫不", // i18n-ignore: Traditional Chinese hold-off labels
 		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese hold-off labels
 	}
-	// holdOffNegatedPrefixes directly negate one following action verb ("先不合并", "先不部署", "don't merge yet").
+	// holdOffNegatedPrefixes directly negate one following action verb ("先不合并", "暂不发布", "先別推送", "don't merge yet").
+	// Chinese prefixes accept only an exact risky action word or an entry in holdOffNegatedSafeVerbs.
 	holdOffNegatedPrefixes = []string{
 		"don't", "do not",
 		"先不", "暂不", "暫不", "不要", "不用", "先别", "先別", "别", "別", // i18n-ignore: hold-off negation prefixes
 	}
-	// holdOffStrictNegatedPrefixes refuse any risky remainder (e.g. "別等發布", "暫不測上線") so negating a wait or check
-	// before a risky verb cannot slip through as a hold-off.
-	holdOffStrictNegatedPrefixes = []string{
-		"暂不", "暫不", "先别", "先別", "别", "別", // i18n-ignore: strict hold-off negation prefixes
+	// holdOffNegatedSafeVerbs are explicit non-risky action verbs allowed after a Chinese negated prefix
+	// (e.g. "先别做", "先不动", "暫不改"). Unknown remainders such as "別管測試", "別等了", or "別備份" are rejected.
+	holdOffNegatedSafeVerbs = []string{
+		"做", "动", "動", "改", "补", "補", "发", "發", "推", "删", "刪", "操作", "处理", "處理", "启用", "啟用", // i18n-ignore: safe negated single-verb hold-offs
 	}
 	// holdOffExactNegations are explicit negated Chinese action labels without bare "不" wildcarding.
 	holdOffExactNegations = []string{
@@ -284,25 +286,12 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 			return false
 		}
 		if !isAllASCII(w) {
-			if strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
+			if rest == "" || strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
 				return false
 			}
-			if rest != "" && checkRisky(rest) {
-				if isStrictNegatedPrefix(w) || !isExactRiskyWord(rest) {
-					return false
-				}
-			}
+			return isExactRiskyWord(rest) || slices.Contains(holdOffNegatedSafeVerbs, rest)
 		}
 		return true
-	}
-	return false
-}
-
-func isStrictNegatedPrefix(w string) bool {
-	for _, p := range holdOffStrictNegatedPrefixes {
-		if w == p {
-			return true
-		}
 	}
 	return false
 }

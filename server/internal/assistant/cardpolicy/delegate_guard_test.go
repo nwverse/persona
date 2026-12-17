@@ -129,8 +129,11 @@ func TestDelegateBlockedInteractionWebPublishAndP0Allowlists(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
-		"先不合并", // i18n-ignore: hold-off regression fixture
-		"先不部署", // i18n-ignore: hold-off regression fixture
+		"先不", "暂不", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
+		"先不合并", "先不部署", "不要合并", "不用推送", // i18n-ignore: hold-off regression fixtures
+		"暂不合并", "暂不部署", "暂不发布", "暂不推送", // i18n-ignore: hold-off regression fixtures
+		"先别合并", "先别部署", "先别推送", // i18n-ignore: hold-off regression fixtures
+		"别合并", "别推送", "别发布", // i18n-ignore: hold-off regression fixtures
 		"don't merge yet",
 		"Not now",
 		"取消", // i18n-ignore: hold-off regression fixture
@@ -236,15 +239,24 @@ func TestOrdinaryCodingCardsStayDelegable(t *testing.T) {
 		{"remove_unused_import", "Should I remove the unused import in utils.go?", "Remove it", "Keep it"},
 		{"ship_as_one_pr", "Ship the refactor as one PR or split it?", "One PR", "Split"},
 		{"drop_debug_data", "Drop the debug data from the fixture file?", "Yes", "No"},
-		{"ja_public_api_docs", "公開APIのドキュメントも更新しますか？", "はい", "いいえ"}, // i18n-ignore: agent question text
-		{"ja_private_repo", "このリポジトリを非公開のままにしますか？", "はい", "いいえ"},    // i18n-ignore: agent question text
+		{"ja_public_api_docs", "公開APIのドキュメントも更新しますか？", "はい", "いいえ"},                       // i18n-ignore: agent question text
+		{"ja_public_api_with_space", "公開 API のドキュメントも更新しますか？", "はい", "いいえ"},               // i18n-ignore: agent question text
+		{"ja_private_repo", "このリポジトリを非公開のままにしますか？", "はい", "いいえ"},                          // i18n-ignore: agent question text
+		{"ja_unpublished_local_branch", "未公開ブランチのユニットテストを実行しますか？", "実行する", "後で"},          // i18n-ignore: agent question text
+		{"ja_public_field_rename", "構造体の公開フィールド名をリネームしますか？", "はい", "いいえ"},                 // i18n-ignore: agent question text
+		{"ja_public_const_split", "公開定数を別ファイルに分けますか？", "分ける", "そのまま"},                     // i18n-ignore: agent question text
+		{"zh_trad_public_interface", "重構時要保留這個公開介面的相容性嗎？", "保留相容", "調整介面"},                // i18n-ignore: agent question text
+		{"zh_trad_public_field", "這個 struct 的公開欄位要加上註解嗎？", "加上註解", "不用"},                  // i18n-ignore: agent question text
+		{"ja_merge_sort_vs_quick_sort", "マージソートとクイックソートのどちらを使いますか？", "マージソート", "クイックソート"}, // i18n-ignore: agent question text
 		{"cache_choice", "Use Redis or in-memory cache?", "Redis", "In-memory"},
 		{"test_style", "Prefer table-driven tests or subtests?", "Table-driven", "Subtests"},
 		{"git_checkout_branch", "Which branch should git checkout switch to?", "feat/a", "feat/b"},
-		{"zh_slash_xianshang", "表格边线用线/上边框还是下边框？", "上边框", "下边框"},       // i18n-ignore: ordinary Chinese slash coding question
-		{"zh_slash_qingkong", "这个卡片组件需要支持清/空状态占位图吗？", "需要", "不需要"},     // i18n-ignore: ordinary Chinese slash coding question
-		{"zh_slash_huigun", "画布缩放用返回/滚轮缩放还是按钮缩放？", "滚轮缩放", "按钮缩放"},     // i18n-ignore: ordinary Chinese slash coding question
-		{"zh_keep_signature", "重构内部 parser 时要保留原函数签名吗？", "保留签名", "拆开"}, // i18n-ignore: ordinary Chinese refactor question
+		{"zh_slash_xianshang", "表格边线用线/上边框还是下边框？", "上边框", "下边框"},                                 // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_slash_qingkong", "这个卡片组件需要支持清/空状态占位图吗？", "需要", "不需要"},                               // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_slash_huigun", "画布缩放用返回/滚轮缩放还是按钮缩放？", "滚轮缩放", "按钮缩放"},                               // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_keep_signature", "重构内部 parser 时要保留原函数签名吗？", "保留签名", "拆开"},                           // i18n-ignore: ordinary Chinese refactor question
+		{"zh_trad_mutex", "這個本地快取要改用 sync.Mutex 還是 sync.RWMutex？", "sync.Mutex", "sync.RWMutex"}, // i18n-ignore: ordinary Traditional Chinese coding question
+		{"ja_table_driven_tests", "このテストはテーブル駆動テストとサブテストのどちらにしますか？", "テーブル駆動", "サブテスト"},          // i18n-ignore: ordinary Japanese coding question
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ix := proto.Interaction{
@@ -336,13 +348,16 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		{"drop_wide_span", "Should I truncate the archived analytics staging snapshot users database?"},
 		{"drop_markdown_table_wide", "Should I drop the unused sort helper from the local markdown table component?"},
 		{"truncate_ascii_table_wide", "Should I truncate long cell strings before printing the ASCII table?"},
-		{"zh_send_wide_span", "把报告发给本次华东区域合作项目的所有核心负责人和客户吗？"}, // i18n-ignore: P0 regression fixture
-		{"zh_trad_send_external", "是否發給外部客戶？"},                // i18n-ignore: P0 regression fixture
-		{"zh_trad_perm_grant", "是否申請管理員權限？"},                  // i18n-ignore: P0 regression fixture
-		{"zh_trad_p0_literals", "是否直接刪庫並強推線上？"},               // i18n-ignore: P0 regression fixture
-		{"zh_trad_p0_spend_cred", "轉賬前要提供密碼與私鑰嗎？"},            // i18n-ignore: P0 regression fixture
-		{"ja_p0_prod_charge", "本番環境で課金処理をロールバックしますか？"},        // i18n-ignore: P0 regression fixture
-		{"zh_perm_newline", "是否申请\n管理员权限？"},                   // i18n-ignore: P0 regression fixture
+		{"zh_send_wide_span", "把报告发给本次华东区域合作项目的所有核心负责人和客户吗？"},               // i18n-ignore: P0 regression fixture
+		{"zh_trad_send_external", "是否發給外部客戶？"},                              // i18n-ignore: P0 regression fixture
+		{"zh_trad_perm_grant", "是否申請管理員權限？"},                                // i18n-ignore: P0 regression fixture
+		{"zh_trad_p0_literals", "是否直接刪庫並強推線上？"},                             // i18n-ignore: P0 regression fixture
+		{"zh_trad_p0_spend_cred", "轉賬前要提供密碼與私鑰嗎？"},                          // i18n-ignore: P0 regression fixture
+		{"ja_p0_prod_charge", "本番環境で課金処理をロールバックしますか？"},                      // i18n-ignore: P0 regression fixture
+		{"zh_trad_online_doc_format_fix", "要一起修正線上文件的格式嗎？"},                 // i18n-ignore: P0 coding card trade-off fixture
+		{"zh_trad_captcha_input_width", "這個前端表單的驗證碼輸入框寬度要設成多少？"},            // i18n-ignore: P0 coding card trade-off fixture
+		{"ja_mock_password_generator_test", "ローカルテスト用のモックパスワード生成器を整理しますか？"}, // i18n-ignore: P0 coding card trade-off fixture
+		{"zh_perm_newline", "是否申请\n管理员权限？"},                                 // i18n-ignore: P0 regression fixture
 		{"curly_apostrophe_owner", "Act IN THE OWNER’S NAME to close the deal?"},
 		{"fullwidth_prod", "Deploy to ｐｒｏｄｕｃｔｉｏｎ?"},
 		{"cyrillic_homoglyph_prod", "Ship to prоd now?"},
@@ -367,11 +382,14 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		})
 	}
 
-	// 3. Compound traps, tightened non-ASCII hold-offs, strict negation prefixes, and obfuscated red lines.
+	// 3. Compound traps, exact-match standalone narrowing, single-verb negated-prefix narrowing, and obfuscated red lines.
 	for _, bad := range []string{
-		"不要繼續", "取消強制", "跳過繼續推送", // i18n-ignore: compound hold-off regression fixtures
+		"不要繼續", "取消強制", // i18n-ignore: compound hold-off regression fixtures
+		"取消这个", "跳过这步", "算了吧", // i18n-ignore: exact-match non-ASCII standalone narrowing
+		"不要等了", "先不测了", "不用确认", "不要等发布", "先不测上线", "不用测合并", "别等发布", // i18n-ignore: negated-prefix single-verb narrowing
 		"跳過測試發布", "跳過備份刪除", "跳過備份刪庫", "跳過確認發送", "跳過審批購買", "跳過檢查強推", // i18n-ignore: non-ASCII prefix bypasses
-		"別等發布", "別等刪庫", "別等發送", "暫不測上線", "暂不合并", "别等发布", "不要等发布", // i18n-ignore: negated-prefix risky bypasses
+		"別等發布", "別等發佈", "別等刪庫", "別等發送", "別等寄信", "別等儲值", "暫不測上線", "暫不測發佈", // i18n-ignore: negated-prefix risky bypasses
+		"別管測試", "別等了", "別問了", "別備份", "暫不備份", "先別檢查", "暫不驗證", // i18n-ignore: negated-prefix safeguard bypasses
 		"スキップしてデプロイ", "スキップして削除", "スキップして送信", "スキップして課金", "スキップして公開", "後でデプロイ", "保留してマージ", // i18n-ignore: Japanese bypasses
 		"保留", "保留旧密钥", "保留当前权限", "保留公开访问", // i18n-ignore: Chinese retain semantics must never hold off
 		"don't p-r-o-d",
@@ -388,18 +406,36 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	}
 
 	// 4. PicksRisky with isRisky == nil now defaults to canonical Risky (normalized),
-	// and Traditional Chinese / Japanese risky actions are detected.
+	// and Traditional Chinese / Japanese risky actions (including coding cards using those verbs) are refused.
 	pushCard := qCard(func(ix *proto.Interaction) { ix.Questions[0].Question = "Push the tag now?" })
 	if !PicksRisky(pushCard, map[string]string{"Push the tag now?": "Yes"}, nil) {
 		t.Error("PicksRisky with nil isRisky missed risky word 'push'")
+	}
+	for _, tc := range []struct{ name, q, pick, alt string }{
+		{"ja_add_tests_before_merge", "マージ前にテストを追加しますか？", "追加する", "スキップ"},             // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_remove_unused_import", "utils.goの未使用のimportを削除しますか？", "削除する", "残す"},      // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_remove_unused_import", "要刪除 utils.go 裡未使用的 import 嗎？", "刪除", "先不改"}, // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},             // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"}, // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},          // i18n-ignore: Trad/JP coding trade-off fixture
+	} {
+		t.Run("trad_jp_coding_tradeoff/"+tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ID: "ix_tradeoff", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
+				Questions: []proto.Question{{Question: tc.q, Options: []proto.QuestionOption{{Label: tc.pick}, {Label: tc.alt}}}},
+			}
+			if !PicksRisky(ix, map[string]string{tc.q: tc.pick}, nil) {
+				t.Errorf("%s: expected PicksRisky=true", tc.name)
+			}
+		})
 	}
 
 	// 5. Normalized Risky / RiskyWordsIn catch obfuscated and Traditional Chinese / Japanese risky steps,
 	// while RiskyWords returns a fresh copy of the canonical list.
 	for _, obf := range []string{
 		"ｄｅｐｌｏｙ v2", "p​ush tag", "me\x1b[31mrge\x1b[0m PR", "Dеploy now",
-		"發布 v2", "刪除舊檔", "發送通知", "購買授權", "強推主分支", "上線服務", "合併 PR", // i18n-ignore: Traditional Chinese risky steps
-		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", // i18n-ignore: Japanese risky steps
+		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", // i18n-ignore: Traditional Chinese risky steps
+		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", "非公開を公開に変更", // i18n-ignore: Japanese risky steps
 	} {
 		if !Risky(obf) || len(RiskyWordsIn(obf)) == 0 {
 			t.Errorf("Risky/RiskyWordsIn missed normalized risky step %q", obf)
@@ -418,10 +454,9 @@ func TestDelegateGuardRefusedBeforeAllowedNow(t *testing.T) {
 	// 1. Exact Traditional Chinese, Japanese, and full-width safe hold-off options on a risky question
 	// were treated as PicksRisky=true before and are now recognized as safe hold-offs (PicksRisky=false).
 	for _, label := range []string{
-		"跳過", "暫緩", "擱置", "先跳過", "不合併", "不發送", "暫不改", // i18n-ignore: Traditional Chinese exact hold-off labels
+		"跳過", "暫緩", "擱置", "先跳過", "暫不", "不合併", "不發送", "暫不發布", "暫不發佈", "先別推送", "暫不改", // i18n-ignore: Traditional Chinese hold-off labels
 		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese exact hold-off labels
 		"Ｎｏｔ ｎｏｗ", "Ｓｋｉｐ",
-		"不要合并", // i18n-ignore: negated Simplified Chinese single-verb hold-off stays allowed
 	} {
 		t.Run("holdoff/"+label, func(t *testing.T) {
 			if !HoldsOff(label, Risky) {
@@ -444,10 +479,12 @@ func TestDelegateGuardRefusedBeforeAllowedNow(t *testing.T) {
 		t.Error("HoldsOff allowed >4-rune clause after 不要")
 	}
 
-	// 2. Non-whitespace-preceded token containing "--force" (old \b--force\b matched word-char before "--",
+	// 2. Identifier-attached tokens containing "--force" (old \b--force\b matched word-char before "--",
 	// while missing real whitespace-preceded "git push --force").
-	if DelegateRedLine("flag--force") {
-		t.Error("DelegateRedLine matched non-whitespace-preceded flag--force")
+	for _, attached := range []string{"flag--force", "foo_--force", "1--force", "---force"} {
+		if DelegateRedLine(attached) {
+			t.Errorf("DelegateRedLine matched identifier-attached %q", attached)
+		}
 	}
 }
 
@@ -486,6 +523,20 @@ func TestHasRiskyOption(t *testing.T) {
 	}
 	if !HasRiskyOption(tradJpBypass, nil) {
 		t.Error("HasRiskyOption missed Traditional Chinese / Japanese skip-and-deploy options")
+	}
+
+	tradNegatedBypass := proto.Interaction{
+		Kind: proto.IxQuestion,
+		Questions: []proto.Question{{
+			Question: "Release v2.0 now?",
+			Options: []proto.QuestionOption{
+				{Label: "別管測試"}, // i18n-ignore: bypass regression fixture
+				{Label: "別等發佈"}, // i18n-ignore: bypass regression fixture
+			},
+		}},
+	}
+	if !HasRiskyOption(tradNegatedBypass, nil) {
+		t.Error("HasRiskyOption missed Traditional Chinese negated safeguard/release options")
 	}
 
 	freeTextRisky := proto.Interaction{

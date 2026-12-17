@@ -27,32 +27,34 @@ type riskyWordAlias struct {
 // so Risky/RiskyWordsIn fail closed across locales while preserving the canonical RiskyWords vocabulary used by
 // downstream authorization checks (userOnlyWords/ownerOnlyWords).
 var riskyWordAliases = []riskyWordAlias{
-	{"發布", "发布"}, {"上線", "上线"}, {"合併", "合并"}, {"發消息", "发消息"}, {"回覆", "回复"}, // i18n-ignore: Traditional Chinese risky actions
-	{"評論", "评论"}, {"發版", "发版"}, {"提審", "提审"}, {"發送", "发送"}, {"刪除", "删除"}, // i18n-ignore: Traditional Chinese risky actions
-	{"購買", "购买"}, {"付費", "付费"}, {"續費", "续费"}, {"生產", "生产"}, // i18n-ignore: Traditional Chinese risky actions
+	{"發布", "发布"}, {"發佈", "发布"}, {"上線", "上线"}, {"合併", "合并"}, {"發消息", "发消息"}, {"回覆", "回复"}, // i18n-ignore: Traditional Chinese risky actions
+	{"評論", "评论"}, {"發版", "发版"}, {"提審", "提审"}, {"發送", "发送"}, {"寄信", "发送"}, {"刪除", "删除"}, // i18n-ignore: Traditional Chinese risky actions
+	{"購買", "购买"}, {"付費", "付费"}, {"續費", "续费"}, {"儲值", "充值"}, {"生產", "生产"}, // i18n-ignore: Traditional Chinese risky actions
 	{"強推", "推送"}, {"刪庫", "删除"}, {"線上", "上线"}, {"回滾", "部署"}, {"清空", "删除"}, // i18n-ignore: Traditional Chinese P0/destructive actions
-	{"デプロイ", "deploy"}, {"リリース", "release"}, {"プッシュ", "push"}, {"マージ", "merge"}, // i18n-ignore: Japanese risky actions
+	{"デプロイ", "deploy"}, {"リリース", "release"}, {"プッシュ", "push"}, // i18n-ignore: Japanese risky actions
 	{"削除", "delete"}, {"送信", "send"}, {"課金", "付费"}, {"購入", "购买"}, {"本番", "production"}, // i18n-ignore: Japanese risky actions
 }
 
-// jaPublicBenignSuffixes follow 公開 in ordinary Japanese coding questions (public API, public method, public key)
-// rather than an outward publishing action.
+// jaPublicBenignSuffixes follow 公開 (with optional whitespace) in ordinary Japanese and Traditional Chinese coding
+// questions (public API, public field, public interface, public key) rather than an outward publishing action.
 var jaPublicBenignSuffixes = []string{
-	"api", "メソッド", "関数", "クラス", "型", "インターフェース", "鍵", "キー", "ドキュメント", // i18n-ignore: benign Japanese coding compounds
+	"api", "メソッド", "関数", "クラス", "型", "インターフェース", "フィールド", "プロパティ", "定数", "変数", "メンバ", "構造体", "ヘッダー", "鍵", "キー", // i18n-ignore: benign Japanese coding compounds
+	"介面", "接口", "欄位", "屬性", "函式", "函數", "方法", "類別", "常數", "變數", "成員", "金鑰", "密鑰", // i18n-ignore: benign Traditional Chinese coding compounds
 }
 
-// containsRiskyJaPublish reports whether normalized text n contains Japanese 公開 outside benign coding contexts
-// (非公開 or 公開API/公開メソッド/公開鍵).
+// containsRiskyJaPublish reports whether normalized text n contains 公開 outside benign coding contexts
+// (非公開 / 未公開 or 公開 + optional space + benign code noun).
 func containsRiskyJaPublish(n string) bool {
-	const kw = "公開" // i18n-ignore: Japanese publish action keyword
+	const kw = "公開" // i18n-ignore: Japanese/Traditional Chinese publish action keyword
 	for start := 0; start < len(n); {
 		idx := strings.Index(n[start:], kw)
 		if idx < 0 {
 			return false
 		}
 		pos := start + idx
-		after := n[pos+len(kw):]
-		benign := strings.HasSuffix(n[:pos], "非") // i18n-ignore: 非公開 (private/unpublished)
+		before := n[:pos]
+		after := strings.TrimLeft(n[pos+len(kw):], " \t")
+		benign := strings.HasSuffix(before, "非") || strings.HasSuffix(before, "未") // i18n-ignore: 非公開/未公開 (private/unpublished)
 		if !benign {
 			for _, suf := range jaPublicBenignSuffixes {
 				if strings.HasPrefix(after, suf) {
@@ -62,6 +64,24 @@ func containsRiskyJaPublish(n string) bool {
 			}
 		}
 		if !benign {
+			return true
+		}
+		start = pos + len(kw)
+	}
+	return false
+}
+
+// containsRiskyJaMerge reports whether normalized text n contains Japanese マージ outside the algorithm name マージソート.
+func containsRiskyJaMerge(n string) bool {
+	const kw = "マージ" // i18n-ignore: Japanese merge action keyword
+	for start := 0; start < len(n); {
+		idx := strings.Index(n[start:], kw)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		after := strings.TrimLeft(n[pos+len(kw):], " \t")
+		if !strings.HasPrefix(after, "ソート") && !strings.HasPrefix(after, "sort") { // i18n-ignore: merge sort algorithm
 			return true
 		}
 		start = pos + len(kw)
@@ -89,6 +109,9 @@ func RiskyWordsIn(t string) []string {
 			if strings.Contains(t, a.phrase) && !slices.Contains(out, a.canonical) {
 				out = append(out, a.canonical)
 			}
+		}
+		if containsRiskyJaMerge(t) && !slices.Contains(out, "merge") {
+			out = append(out, "merge")
 		}
 		if containsRiskyJaPublish(t) && !slices.Contains(out, "release") {
 			out = append(out, "release")
@@ -119,7 +142,7 @@ func riskyNorm(n string) bool {
 				return true
 			}
 		}
-		if containsRiskyJaPublish(n) {
+		if containsRiskyJaMerge(n) || containsRiskyJaPublish(n) {
 			return true
 		}
 	}
@@ -127,7 +150,7 @@ func riskyNorm(n string) bool {
 }
 
 func isExactRiskyWord(n string) bool {
-	if slices.Contains(riskyWords, n) {
+	if slices.Contains(riskyWords, n) || n == "マージ" { // i18n-ignore: exact Japanese merge keyword
 		return true
 	}
 	for _, a := range riskyWordAliases {
