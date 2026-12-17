@@ -648,16 +648,14 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	now := time.Now().UTC()
-	c := proto.Session{SessionID: "q", MachineID: "box", State: proto.StateWorking, Status: proto.StateWorking, UpdatedAt: now}
+	c := proto.Session{SessionID: "q", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now}
 	f.setSessions("box", c)
-	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q", "expect_minutes": 30}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q", "expect_minutes": 30})
+	r3Must(t, err)
 	id := onlyTodo(s).ID
 	raw, _ := json.Marshal(map[string]any{"quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
-	if _, err := s.reportToSupervisor(ctx, "box", "q", raw, now); err != nil {
-		t.Fatal(err)
-	}
+	_, err = s.reportToSupervisor(ctx, "box", "q", raw, now)
+	r3Must(t, err)
 	q := todoNow(s, id)
 	if q.Supervision.QuietUntil == nil || q.Supervision.QuietSince == nil {
 		t.Fatal("M5")
@@ -685,13 +683,12 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	if todoNow(s, id).Supervision.QuietUntil != nil {
 		t.Fatal("M6")
 	}
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		su, uu := now.Add(-10*time.Minute), now.Add(time.Hour)
 		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &uu
 		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
+	r3Must(t, err)
 	s.supervisedWorking(ctx, todoNow(s, id))
 	if z := todoNow(s, id).Supervision; z.QuietUntil != nil || z.QuietSince != nil {
 		t.Fatal("M7")
