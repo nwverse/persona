@@ -1,6 +1,6 @@
 {
   "name": "kb_list",
-  "description": "Browse by importance, relevance and recency. Retention recording_text_days/minutes_days (forever by default).",
+  "description": "Ranked by importance, relevance, recency. Retention recording_text_days/minutes_days (forever by default).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -28,8 +28,7 @@
         "default": false
       },
       "include_untitled": {
-        "type": "boolean",
-        "description": "Untitled; default false."
+        "type": "boolean"
       },
       "group": {
         "type": "string",

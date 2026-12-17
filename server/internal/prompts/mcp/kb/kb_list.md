@@ -1,4 +1,4 @@
-Browse by importance, relevance and recency. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
+Ranked by importance, relevance, recency. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,8 +17,7 @@ Browse by importance, relevance and recency. Retention recording_text_days/minut
       "default": false
     },
     "include_untitled": {
-      "type": "boolean",
-      "description": "Untitled; default false."
+      "type": "boolean"
     },
     "group": {
       "type": "string",

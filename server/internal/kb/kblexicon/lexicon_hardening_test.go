@@ -1,6 +1,7 @@
 package kblexicon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +36,7 @@ func TestDuplicateTermAcrossGroupsWarnsAndKeepsFirstClass(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".lexicon.json")
 	writeLexicon(t, path, `{"version":1,"equivalents":[["alpha","beta"],["alpha","gamma"]]}`)
 	var warnings []string
-	l := NewLoader(path, func(format string, args ...any) { warnings = append(warnings, format) })
+	l := NewLoader(path, func(format string, args ...any) { warnings = append(warnings, fmt.Sprintf(format, args...)) })
 	lex := l.Reload()
 	if lex.duplicateTerms != 1 {
 		t.Fatalf("duplicateTerms = %d, want 1", lex.duplicateTerms)
@@ -55,7 +56,7 @@ func TestLoaderIgnoresOversizedAndNonRegularLexicon(t *testing.T) {
 			t.Fatal(err)
 		}
 		var warnings []string
-		lex := NewLoader(path, func(format string, args ...any) { warnings = append(warnings, format) }).Reload()
+		lex := NewLoader(path, func(format string, args ...any) { warnings = append(warnings, fmt.Sprintf(format, args...)) }).Reload()
 		if len(lex.Domains()) != 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "exceeds") {
 			t.Fatalf("oversized lexicon: domains=%d warnings=%v", len(lex.Domains()), warnings)
 		}
