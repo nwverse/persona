@@ -755,24 +755,28 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	if managed {
 		msg.TodoDeliveryID = relayMsgID(to, msg)
 	}
-	if background {
-		s.logf("supervise: %d signal(s) to the background supervisor %s", len(entries), short(to))
-	} else if to != here.Main {
-		s.logf("supervise: %d signal(s) to conversation %s", len(entries), short(to))
-	} else {
-		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
+	// Said once the message went in or queued: a digest put back for a busy recipient told nobody.
+	logSent := func() {
+		if background {
+			s.logf("supervise: %d signal(s) to the background supervisor %s", len(entries), short(to))
+		} else if to != here.Main {
+			s.logf("supervise: %d signal(s) to conversation %s", len(entries), short(to))
+		} else {
+			s.logf("supervise: %d signal(s) to the main conversation", len(entries))
+		}
 	}
 	c, ok := s.session(ctx, toMachine, to)
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
 	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
-		s.restoreDigest(kept, now, prev)
+		s.restoreDeferred(kept, now, time.Time{}, prev) // the recipient is busy: try again after the backoff
 		return false
 	}
 	if managed || blocked || result {
 		if !s.queueDigest(to, msg, kept, now, prev) {
 			return false
 		}
+		logSent()
 		accepted = true
 		s.publish(ctx)
 		if ok {
@@ -802,6 +806,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				func(g *superviseSignal) { g.InterruptAttempted = true })
 		}
 		if s.queueDigest(to, msg, kept, now, prev) {
+			logSent()
 			accepted = true
 			s.publish(ctx)
 			if !msg.LookAfter.IsZero() {
@@ -812,6 +817,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		return accepted
 	}
+	logSent()
 	accepted = true
 	if !msg.Interject { // an in-turn decision reply can pass an older supervision relay; keep that relay tracked
 		b.mu.Lock()
@@ -883,8 +889,9 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
-		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567).
-		s.restoreDigest(kept, at, prev)
+		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567). They
+		// wait out a backoff first: the recipient that could not take them now is not asked again at once.
+		s.restoreDeferred(kept, at, time.Time{}, prev)
 		return false
 	}
 	wasInterject := msg.Interject

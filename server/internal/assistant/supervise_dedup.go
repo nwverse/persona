@@ -18,6 +18,13 @@ import (
 const superviseDedupKey = "assistant.supervision_dedup"
 const superviseDedupWindow = 30 * time.Minute
 
+// A signal put back untold because it cannot go yet waits superviseDeferMin, doubling per attempt up to
+// superviseDeferMax (deferSignal): the bound on how late a released wake or an idle recipient is noticed.
+const (
+	superviseDeferMin = 15 * time.Second
+	superviseDeferMax = 2 * time.Minute
+)
+
 type superviseFingerprint struct {
 	Hash      string    `json:"hash"`
 	At        time.Time `json:"at"`
@@ -638,6 +645,41 @@ func (s *Service) retractStaleSupervisePending(id string) (superviseSignal, bool
 	return cur, true, true
 }
 
+// holdUntil is when g may go out at the earliest: its NotBefore, or later while a deferral holds it.
+func (g superviseSignal) holdUntil() time.Time {
+	if g.deferredUntil.After(g.NotBefore) {
+		return g.deferredUntil
+	}
+	return g.NotBefore
+}
+
+// deferSignal holds g, which a delivery attempt at now put back untold, until retry when that is a time still to come
+// and sooner than its backoff, otherwise for the backoff. Without the hold the restored signal is due again at once
+// (restoreDigest also gives back the last-message time), and the digest timer would take it again immediately.
+func deferSignal(g superviseSignal, now, retry time.Time) superviseSignal {
+	delay := superviseDeferMax
+	if g.deferrals < 8 {
+		delay = min(superviseDeferMin<<g.deferrals, superviseDeferMax)
+	}
+	until := now.Add(delay)
+	if retry.After(now) && retry.Before(until) {
+		until = retry
+	}
+	g.deferredUntil = until
+	g.deferrals++
+	return g
+}
+
+// restoreDeferred is restoreDigest for signals that could not go at now and must not be retried before their hold
+// (deferSignal): a wake not yet due, or a recipient still busy. retry is the wake to recheck at; zero: none.
+func (s *Service) restoreDeferred(signals []superviseSignal, now, retry, prev time.Time) {
+	held := make([]superviseSignal, len(signals))
+	for i, g := range signals {
+		held[i] = deferSignal(g, now, retry)
+	}
+	s.restoreDigest(held, now, prev)
+}
+
 func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 	mode := s.supervisionMode(context.Background())
 	if mode == supervisionModeOff {
@@ -670,6 +712,9 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 		}
 		if cur, newer := b.pending[g.id()]; !newer {
 			b.pending[g.id()] = g
+		} else if cur.Key == g.Key && g.deferredUntil.After(cur.deferredUntil) {
+			cur.deferredUntil, cur.deferrals = g.deferredUntil, g.deferrals // the same stretch raised meanwhile keeps the hold
+			b.pending[g.id()] = cur
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both
 		} else if g.Kind == sigOutageRecovery {

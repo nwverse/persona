@@ -534,6 +534,9 @@ func absorbPendingOutageSiblingLocked(b *superviseBook, held superviseSignal) (s
 }
 
 func signalNotBeforePending(g superviseSignal, now time.Time) bool {
+	if g.deferredUntil.After(now.Add(time.Second)) {
+		return true
+	}
 	if g.Kind == sigOutageRecovery {
 		return g.NotBefore.After(now)
 	}

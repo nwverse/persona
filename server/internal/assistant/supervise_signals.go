@@ -232,6 +232,11 @@ type superviseSignal struct {
 	// a persisted relay payload: once admitted, the existing queue owns delivery.
 	batchTo    string
 	batchUntil time.Time
+	// deferredUntil holds a signal a delivery attempt put back untold (a wake not yet due, a busy recipient) so the
+	// digest does not take it again at once; deferrals counts those attempts for the backoff (deferSignal). Memory
+	// only: a new stretch (another Key) starts without it, and a restart releases it once.
+	deferredUntil time.Time
+	deferrals     int
 	// digestUrgency is the in-memory fail-open urgency verdict for an optional digest Notice. Empty means not judged;
 	// routine permits the window, immediate releases at once. It is deliberately not persisted or sent to briefings.
 	digestUrgency string
@@ -1166,7 +1171,7 @@ func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p sup
 	}
 	for _, g := range pending {
 		atOnce := g.immediate() || (digestEnabled && g.digestAtOnce())
-		due.Add(superviseGatherAt(g, p.gather), g.NotBefore, cooldown, g.batchUntil, atOnce)
+		due.Add(superviseGatherAt(g, p.gather), g.holdUntil(), cooldown, g.batchUntil, atOnce)
 	}
 	return due.Wait(now)
 }
@@ -1406,6 +1411,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		}
 		if g.Kind == sigReport && cur.NotBefore.Before(g.NotBefore) {
 			g.NotBefore = cur.NotBefore // either report can release the batch
+		}
+		if cur.Key == g.Key {
+			g.deferredUntil, g.deferrals = cur.deferredUntil, cur.deferrals // the same stretch raised again keeps its backoff
 		}
 		g.batchTo, g.batchUntil = cur.batchTo, cur.batchUntil
 	} else if g.Kind == sigOutageRecovery && g.Outage != nil {

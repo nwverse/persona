@@ -39,7 +39,7 @@ func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseS
 			// An actionable sibling keeps the to-do out of mechanical parking, but its idle still needs the read-only wake check.
 			if g.Kind == sigIdle {
 				if _, retry := s.mechanicalCheck(ctx, g, now, true); !retry.IsZero() {
-					s.restoreScreened(g, now, prev)
+					s.restoreScreened(deferSignal(g, now, retry), now, prev)
 					continue
 				}
 			}
@@ -49,7 +49,7 @@ func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseS
 		handled, retry := s.mechanicalSignal(ctx, g, now)
 		switch {
 		case !retry.IsZero():
-			s.restoreScreened(g, now, prev)
+			s.restoreScreened(deferSignal(g, now, retry), now, prev)
 		case handled:
 			s.turnsTold(ctx, []superviseSignal{g})
 			s.logf("supervise: task %s %s handled without a model", g.Todo, g.Kind)
@@ -82,14 +82,15 @@ func (s *Service) screenFinalWakeSignals(ctx context.Context, list []superviseSi
 	return kept
 }
 
-// partitionFinalWakeSignals separates deferred idles without restoring them. Queue drain restores only after its
-// rewritten durable queue no longer contains those idles; ordinary final delivery restores them immediately.
+// partitionFinalWakeSignals separates deferred idles, held until their recheck (deferSignal), without restoring them.
+// Queue drain restores only after its rewritten durable queue no longer contains those idles; ordinary final delivery
+// restores them immediately.
 func (s *Service) partitionFinalWakeSignals(ctx context.Context, list []superviseSignal, now time.Time, boundary string) (kept, deferred []superviseSignal) {
 	kept = list[:0]
 	for _, g := range list {
 		if g.Kind == sigIdle {
 			if _, retry := s.mechanicalCheckAt(ctx, g, now, true, boundary); !retry.IsZero() {
-				deferred = append(deferred, g)
+				deferred = append(deferred, deferSignal(g, now, retry))
 				continue
 			}
 		}
@@ -98,7 +99,8 @@ func (s *Service) partitionFinalWakeSignals(ctx context.Context, list []supervis
 	return kept, deferred
 }
 
-// restoreScreened keeps a deferred signal out of the digest batch that screening just kept it out of.
+// restoreScreened keeps a deferred signal, already held by deferSignal, out of the digest batch that screening just
+// kept it out of.
 func (s *Service) restoreScreened(g superviseSignal, now, prev time.Time) {
 	g.batchTo, g.batchUntil = "", time.Time{}
 	s.restoreDigest([]superviseSignal{g}, now, prev)

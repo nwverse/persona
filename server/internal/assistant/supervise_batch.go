@@ -78,8 +78,8 @@ func digestWaitWithBatchEnabled(now, last time.Time, pending []superviseSignal, 
 	var due time.Time
 	for _, g := range pending {
 		at := superviseGatherAt(g, p.gather)
-		if g.NotBefore.After(at) {
-			at = g.NotBefore
+		if hold := g.holdUntil(); hold.After(at) {
+			at = hold
 		}
 		atOnce := g.immediate()
 		if digestEnabled {
