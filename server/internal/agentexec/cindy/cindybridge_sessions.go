@@ -1,10 +1,12 @@
-package node
+package cindy
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -82,14 +84,14 @@ func parseCindyTime(raw json.RawMessage, fallbackMs int64) (time.Time, int64) {
 	return now, now.UnixMilli()
 }
 
-func mapCindySessionRow(r cindyDBRow, isRunning, isBlocked bool, aliases map[string]string) (map[string]any, string) {
+func mapCindySessionRow(r cindyDBRow, isRunning, isBlocked bool, aliases map[string]string) (agentjson.Object, string) {
 	sid, transcript := cindyPersonaSessionID(r)
 	if sid == "" {
 		return nil, ""
 	}
 	agent := cindyAgentName(r.AgentKind)
-	cwd := firstOf(strings.TrimSpace(r.WorktreePath), strings.TrimSpace(r.WorkingDir), strings.TrimSpace(r.ProjectDir))
-	spaceDir := firstOf(strings.TrimSpace(r.ProjectDir), strings.TrimSpace(r.WorkingDir), strings.TrimSpace(r.WorktreePath))
+	cwd := agentutil.FirstNonEmpty(strings.TrimSpace(r.WorktreePath), strings.TrimSpace(r.WorkingDir), strings.TrimSpace(r.ProjectDir))
+	spaceDir := agentutil.FirstNonEmpty(strings.TrimSpace(r.ProjectDir), strings.TrimSpace(r.WorkingDir), strings.TrimSpace(r.WorktreePath))
 	title := strings.TrimSpace(r.Title)
 	if title == "" || title == "New Maker" {
 		if cwd != "" {
@@ -108,7 +110,7 @@ func mapCindySessionRow(r cindyDBRow, isRunning, isBlocked bool, aliases map[str
 		status = proto.StatusDone
 	}
 	updated, rev := parseCindyTime(r.UpdatedAt, max(r.LastActivityAt, r.UserSendAt))
-	row := map[string]any{
+	row := agentjson.Object{
 		"session_id": sid,
 		"title":      title,
 		"cwd":        cwd,
@@ -122,7 +124,7 @@ func mapCindySessionRow(r cindyDBRow, isRunning, isBlocked bool, aliases map[str
 	}
 	if r.WorkspaceKind != "dialogue" && spaceDir != "" {
 		row["space_id"] = spaceDir
-		row["space_name"] = firstOf(aliases[spaceDir], filepath.Base(spaceDir))
+		row["space_name"] = agentutil.FirstNonEmpty(aliases[spaceDir], filepath.Base(spaceDir))
 	}
 	if wt, proj := strings.TrimSpace(r.WorktreePath), strings.TrimSpace(r.ProjectDir); wt != "" && proj != "" && wt != proj {
 		row["repo_root"] = proj
@@ -163,10 +165,10 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		var wrapped struct {
 			Messages []cindyMessageRow `json:"messages"`
 		}
-		if err := b.postJSON(ctx, "/api/sessions/messages", map[string]any{"sessionId": cindyID, "limit": 500}, &wrapped); err == nil {
+		if err := b.postJSON(ctx, "/api/sessions/messages", agentjson.Object{"sessionId": cindyID, "limit": 500}, &wrapped); err == nil {
 			msgs = wrapped.Messages
 		} else {
-			_ = b.postJSON(ctx, "/api/messages/list", map[string]any{"sessionId": cindyID, "limit": 500}, &msgs)
+			_ = b.postJSON(ctx, "/api/messages/list", agentjson.Object{"sessionId": cindyID, "limit": 500}, &msgs)
 		}
 	} else if b.ep != nil && b.ep.DBPath != "" {
 		msgs, _ = readCindySQLiteMessages(ctx, b.ep.DBPath, cindyID)
@@ -208,7 +210,7 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		items = items[len(items)-limit:]
 		hasMore = true
 	}
-	return map[string]any{
+	return agentjson.Object{
 		"items":    items,
 		"to_seq":   toSeq,
 		"has_more": hasMore,
@@ -227,7 +229,7 @@ func unwrapCindyMessageContent(raw string) string {
 		Content string `json:"content"`
 	}
 	if json.Unmarshal([]byte(s), &obj) == nil {
-		if v := firstOf(obj.Text, obj.Message, obj.Content); v != "" {
+		if v := agentutil.FirstNonEmpty(obj.Text, obj.Message, obj.Content); v != "" {
 			return v
 		}
 	}

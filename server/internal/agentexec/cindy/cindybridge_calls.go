@@ -1,9 +1,11 @@
-package node
+package cindy
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"path/filepath"
 	"strings"
 
@@ -34,7 +36,7 @@ func (b *cindyBridge) request(ctx context.Context, method string, params json.Ra
 	if (method == "session.send" || method == "session.start") && len(p.Images) > 0 {
 		return nil, &rpc.Error{Code: "image_input_unsupported", Message: "Cindy does not support image input"}
 	}
-	ok := map[string]any{"ok": true}
+	ok := agentjson.Object{"ok": true}
 
 	switch method {
 	case "session.watch":
@@ -69,17 +71,17 @@ func (b *cindyBridge) request(ctx context.Context, method string, params json.Ra
 	case "session.send":
 		cid := p.ClientMsgID
 		if cid == "" {
-			cid = newUUID()
+			cid = agentutil.NewUUID()
 		}
 		var steerRes struct {
 			OK bool `json:"ok"`
 		}
-		if b.postJSON(ctx, "/api/input/steer", map[string]any{"sessionId": cindyID, "item": map[string]any{"text": p.Text}}, &steerRes) == nil && steerRes.OK {
+		if b.postJSON(ctx, "/api/input/steer", agentjson.Object{"sessionId": cindyID, "item": agentjson.Object{"text": p.Text}}, &steerRes) == nil && steerRes.OK {
 			return ok, nil
 		}
-		err := b.postJSON(ctx, "/api/input/enqueue", map[string]any{
+		err := b.postJSON(ctx, "/api/input/enqueue", agentjson.Object{
 			"sessionId": cindyID,
-			"item": map[string]any{
+			"item": agentjson.Object{
 				"clientId":         cid,
 				"text":             p.Text,
 				"persistedContent": p.Text,
@@ -90,20 +92,20 @@ func (b *cindyBridge) request(ctx context.Context, method string, params json.Ra
 		}
 		return ok, nil
 	case "session.interrupt":
-		if err := b.postJSON(ctx, "/api/input/stop", map[string]any{"sessionId": cindyID}, nil); err != nil {
+		if err := b.postJSON(ctx, "/api/input/stop", agentjson.Object{"sessionId": cindyID}, nil); err != nil {
 			return nil, err
 		}
 		return ok, nil
 	case "session.close":
-		if err := b.postJSON(ctx, "/api/sessions/update", map[string]any{
+		if err := b.postJSON(ctx, "/api/sessions/update", agentjson.Object{
 			"sessionId": cindyID,
-			"patch":     map[string]any{"status": "archived"},
+			"patch":     agentjson.Object{"status": "archived"},
 		}, nil); err != nil {
 			return nil, err
 		}
 		return ok, nil
 	case "session.modes":
-		patch := map[string]any{}
+		patch := agentjson.Object{}
 		if p.PermissionMode != "" {
 			cm := personaToCindyMode[p.PermissionMode]
 			if cm == "" {
@@ -116,7 +118,7 @@ func (b *cindyBridge) request(ctx context.Context, method string, params json.Ra
 			patch["effort"] = p.Effort
 		}
 		if len(patch) > 0 {
-			if err := b.postJSON(ctx, "/api/sessions/update", map[string]any{"sessionId": cindyID, "patch": patch}, nil); err != nil {
+			if err := b.postJSON(ctx, "/api/sessions/update", agentjson.Object{"sessionId": cindyID, "patch": patch}, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -140,9 +142,9 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 		}
 		if cindyID == "" {
 			cindyID = resume
-			createReq := map[string]any{
+			createReq := agentjson.Object{
 				"id":         cindyID,
-				"workingDir": firstOf(cwd, workspaceID),
+				"workingDir": agentutil.FirstNonEmpty(cwd, workspaceID),
 				"agentKind":  "claude-code",
 			}
 			if model != "" {
@@ -157,19 +159,19 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 			}
 			_ = b.postJSON(ctx, "/api/sessions/create", createReq, &row)
 		} else {
-			_ = b.postJSON(ctx, "/api/sessions/update", map[string]any{
+			_ = b.postJSON(ctx, "/api/sessions/update", agentjson.Object{
 				"sessionId": cindyID,
-				"patch":     map[string]any{"status": "active"},
+				"patch":     agentjson.Object{"status": "active"},
 			}, &row)
 		}
 		if backendRoot && (row.WorkingDir == "" || filepath.Clean(row.WorkingDir) != filepath.Clean(cwd)) {
 			return nil, errors.New("Cindy could not verify the task directory on resume")
 		}
 		if strings.TrimSpace(prompt) != "" {
-			_ = b.postJSON(ctx, "/api/input/enqueue", map[string]any{
+			_ = b.postJSON(ctx, "/api/input/enqueue", agentjson.Object{
 				"sessionId": cindyID,
-				"item": map[string]any{
-					"clientId":         newUUID(),
+				"item": agentjson.Object{
+					"clientId":         agentutil.NewUUID(),
 					"text":             prompt,
 					"persistedContent": prompt,
 				},
@@ -178,11 +180,11 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 		b.mu.Lock()
 		b.cindyOf[resume] = cindyID
 		b.mu.Unlock()
-		return map[string]any{
-			"session": map[string]any{
+		return agentjson.Object{
+			"session": agentjson.Object{
 				"session_id": resume,
-				"title":      firstOf(row.Title, filepath.Base(cwd), "Cindy"),
-				"cwd":        firstOf(row.WorkingDir, cwd),
+				"title":      agentutil.FirstNonEmpty(row.Title, filepath.Base(cwd), "Cindy"),
+				"cwd":        agentutil.FirstNonEmpty(row.WorkingDir, cwd),
 				"status":     proto.StatusIdle,
 				"agent":      "claude",
 				"transcript": resume,
@@ -197,8 +199,8 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 	case strings.HasSuffix(launcher, "-pi") || launcher == "pi":
 		agentKind = "pi"
 	}
-	dir := firstOf(cwd, workspaceID)
-	createReq := map[string]any{
+	dir := agentutil.FirstNonEmpty(cwd, workspaceID)
+	createReq := agentjson.Object{
 		"workingDir": dir,
 		"agentKind":  agentKind,
 	}
@@ -223,10 +225,10 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 		return nil, errors.New("Cindy did not return a session id")
 	}
 	if strings.TrimSpace(prompt) != "" {
-		if err := b.postJSON(ctx, "/api/input/enqueue", map[string]any{
+		if err := b.postJSON(ctx, "/api/input/enqueue", agentjson.Object{
 			"sessionId": created.ID,
-			"item": map[string]any{
-				"clientId":         newUUID(),
+			"item": agentjson.Object{
+				"clientId":         agentutil.NewUUID(),
 				"text":             prompt,
 				"persistedContent": prompt,
 			},
@@ -237,9 +239,9 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 	mapped, sid := mapCindySessionRow(created, strings.TrimSpace(prompt) != "", false, nil)
 	if sid == "" {
 		sid = "cindy-" + created.ID
-		mapped = map[string]any{
+		mapped = agentjson.Object{
 			"session_id": sid,
-			"title":      firstOf(created.Title, filepath.Base(dir), "Cindy"),
+			"title":      agentutil.FirstNonEmpty(created.Title, filepath.Base(dir), "Cindy"),
 			"cwd":        dir,
 			"status":     proto.StatusIdle,
 			"agent":      cindyAgentName(agentKind),
@@ -249,7 +251,7 @@ func (b *cindyBridge) startSession(ctx context.Context, cwd, prompt, launcher, m
 	b.cindyOf[sid] = created.ID
 	b.rowByID[created.ID] = created
 	b.mu.Unlock()
-	return map[string]any{"session": mapped}, nil
+	return agentjson.Object{"session": mapped}, nil
 }
 
 const openElsewhereCode = "open_elsewhere"

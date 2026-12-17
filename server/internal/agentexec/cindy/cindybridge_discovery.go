@@ -1,4 +1,4 @@
-package node
+package cindy
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"io"
 	"net/http"
 	"os"
@@ -401,12 +402,12 @@ func probeCindyHostHTTP(ctx context.Context, baseURL, token string) (bool, strin
 func probeCindyLocalAgent(ctx context.Context, port int, instance string) (bool, string) {
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	payload, _ := json.Marshal(map[string]any{
+	payload, _ := json.Marshal(agentjson.Object{
 		"version":  1,
 		"instance": instance,
 		"id":       "probe0001:1",
 		"method":   "capabilities",
-		"params":   map[string]any{},
+		"params":   agentjson.Object{},
 	})
 	url := fmt.Sprintf("http://127.0.0.1:%d/rpc", port)
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, url, bytes.NewReader(payload))
@@ -432,44 +433,4 @@ func probeCindyLocalAgent(ctx context.Context, port int, instance string) (bool,
 		return false, ""
 	}
 	return true, strings.TrimSpace(out.Result.Version)
-}
-
-// cindyEngine is the Cindy engine as found on this machine for node.info: available when its runtime bridge is
-// connected, its host / desktop endpoint or database is present, or the `cindy` application is installed.
-func (n *Node) cindyEngine(ctx context.Context) proto.Engine {
-	e := proto.Engine{ID: proto.EngineCindy, Name: proto.EngineNames[proto.EngineCindy]}
-	var h *runtimeConn
-	if n.runtimes != nil {
-		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(cindyRuntimeID)
-		n.runtimes.mu.Unlock()
-	}
-	dirs := cindyDataDirs()
-	bin := cindyBin()
-	if h != nil {
-		h.mu.Lock()
-		e.Version = h.hello.Version
-		h.mu.Unlock()
-		if e.Version == "" {
-			e.Version = cindyInstalledVersion(bin, dirs)
-		}
-		e.Available = true
-		return e
-	}
-	if ep, ok := discoverCindyEndpoint(ctx, dirs); ok {
-		e.Available = true
-		e.Version = ep.Version
-	}
-	if bin != "" {
-		e.Available = true
-	}
-	if e.Version == "" && (e.Available || bin != "") {
-		e.Version = cindyInstalledVersion(bin, dirs)
-	}
-	if n.runtimeHost != nil && e.Available {
-		if s := n.runtimeHost.cindyBridgeStatus(); s != "" {
-			e.Note = "Cindy 在运行，但 Persona 连不上它：" + s
-		}
-	}
-	return e
 }

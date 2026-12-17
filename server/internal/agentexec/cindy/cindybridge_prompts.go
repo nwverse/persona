@@ -1,10 +1,12 @@
-package node
+package cindy
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,17 +66,17 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, personaI
 	go func() {
 		defer cancel()
 		var res proto.Resolution
-		err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": ix}, &res)
+		err := b.peer.Call(askCtx, "interaction.create", agentjson.Object{"interaction": ix}, &res)
 		if askCtx.Err() != nil {
 			if ctx.Err() == nil {
-				_ = b.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID})
+				_ = b.peer.Notify("interaction.cancel", agentjson.Object{"id": ix.ID})
 			}
 			return
 		}
 		if err != nil {
 			b.mu.Lock()
 			if a := b.asks[key]; a != nil {
-				a.retryAt = time.Now().Add(cindyAskRetry)
+				a.retryAt = time.Now().Add(AskRetry)
 			}
 			b.mu.Unlock()
 			return
@@ -83,7 +85,7 @@ func (b *cindyBridge) askInteraction(ctx context.Context, key, cindyID, personaI
 			return
 		}
 		decision := mapCindyDecision(ix.Kind, res)
-		_ = b.postJSON(ctx, "/api/interactions/respond", map[string]any{
+		_ = b.postJSON(ctx, "/api/interactions/respond", agentjson.Object{
 			"sessionId": cindyID,
 			"requestId": p.RequestID,
 			"decision":  decision,
@@ -116,7 +118,7 @@ func mapCindyInteraction(personaID string, p cindyPendingInteraction) *proto.Int
 	switch raw.Kind {
 	case "plan":
 		ix.Kind = proto.IxPlan
-		ix.Plan = firstOf(raw.Plan, raw.Description)
+		ix.Plan = agentutil.FirstNonEmpty(raw.Plan, raw.Description)
 		return ix
 	case "question":
 		for _, q := range raw.Questions {
@@ -133,34 +135,34 @@ func mapCindyInteraction(personaID string, p cindyPendingInteraction) *proto.Int
 		return ix
 	default:
 		ix.Kind = proto.IxPermission
-		ix.ToolName = firstOf(raw.ToolName, "Tool")
+		ix.ToolName = agentutil.FirstNonEmpty(raw.ToolName, "Tool")
 		if len(raw.ToolInput) > 0 && string(raw.ToolInput) != "null" {
 			ix.ToolInput = raw.ToolInput
 			ix.Summary = toolSummary(ix.ToolName, raw.ToolInput)
 		}
 		if ix.Summary == "" {
-			ix.Summary = firstOf(raw.Description, ix.ToolName)
+			ix.Summary = agentutil.FirstNonEmpty(raw.Description, ix.ToolName)
 		}
 		ix.Reason = raw.Reason
 		return ix
 	}
 }
 
-func mapCindyDecision(kind string, res proto.Resolution) map[string]any {
+func mapCindyDecision(kind string, res proto.Resolution) agentjson.Object {
 	switch kind {
 	case proto.IxQuestion:
-		return map[string]any{"kind": "question", "answers": res.Answers}
+		return agentjson.Object{"kind": "question", "answers": res.Answers}
 	case proto.IxPlan:
 		allow := res.Approve != nil && *res.Approve
 		if !allow {
-			return map[string]any{"kind": "permission", "behavior": "deny", "reason": firstOf(res.Feedback, res.Message, "denied")}
+			return agentjson.Object{"kind": "permission", "behavior": "deny", "reason": agentutil.FirstNonEmpty(res.Feedback, res.Message, "denied")}
 		}
-		return map[string]any{"kind": "permission", "behavior": "allow"}
+		return agentjson.Object{"kind": "permission", "behavior": "allow"}
 	default:
 		allow := res.Allow != nil && *res.Allow
 		if !allow {
-			return map[string]any{"kind": "permission", "behavior": "deny", "reason": firstOf(res.Message, res.Feedback, "denied")}
+			return agentjson.Object{"kind": "permission", "behavior": "deny", "reason": agentutil.FirstNonEmpty(res.Message, res.Feedback, "denied")}
 		}
-		return map[string]any{"kind": "permission", "behavior": "allow", "always": res.Always}
+		return agentjson.Object{"kind": "permission", "behavior": "allow", "always": res.Always}
 	}
 }
