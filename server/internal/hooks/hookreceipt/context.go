@@ -32,6 +32,20 @@ type handle struct {
 	Offset int                `json:"offset,omitempty"`
 	Result hookwire.ToolUseID `json:"tool_use_id,omitempty"`
 }
+type handoff struct {
+	Reports []document `json:"reports"`
+	Read    string     `json:"read"`
+}
+
+type pressureNotice struct {
+	Total   int      `json:"turn_output_bytes,omitempty"`
+	Budget  int      `json:"budget_bytes,omitempty"`
+	Limit   int      `json:"next_read_limit_lines,omitempty"`
+	Percent int      `json:"context_percent_at_least,omitempty"`
+	Handles []handle `json:"replace_prior_outputs_with,omitempty"`
+	Reread  string   `json:"reread,omitempty"`
+}
+
 type history struct {
 	touched        time.Time
 	docs           []document
@@ -84,7 +98,7 @@ func (q *Queue) finish(key scope, in hookwire.Input, out any) any {
 			}
 		}
 	}
-	return extend(out, in.HookEventName, map[string]any{"reports": h.docs, "read": "Read(source, offset=from, limit=to-from+1)"})
+	return extend(out, in.HookEventName, handoff{Reports: h.docs, Read: "Read(source, offset=from, limit=to-from+1)"})
 }
 
 // Successful writes carry the actual content. An edit without its original
@@ -204,26 +218,26 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 			}
 		}
 	}
-	signal := map[string]any{}
+	var notice pressureNotice
 	if !h.warned && h.total > 64<<10 {
 		h.warned = true
-		signal["turn_output_bytes"] = h.total
-		signal["budget_bytes"] = 64 << 10
-		signal["next_read_limit_lines"] = 100
+		notice.Total = h.total
+		notice.Budget = 64 << 10
+		notice.Limit = 100
 	}
 	if known && !high {
 		h.folded = false
 	}
 	if high && !h.folded && len(h.handles) > 0 {
 		h.folded = true
-		signal["context_percent_at_least"] = 60
-		signal["replace_prior_outputs_with"] = h.handles
-		signal["reread"] = "Read(path,offset,limit=100) or filter transcript tool_result by tool_use_id"
+		notice.Percent = 60
+		notice.Handles = h.handles
+		notice.Reread = "Read(path,offset,limit=100) or filter transcript tool_result by tool_use_id"
 	}
-	if len(signal) == 0 {
+	if notice.Total == 0 && notice.Percent == 0 {
 		return out
 	}
-	return extend(out, in.HookEventName, signal)
+	return extend(out, in.HookEventName, notice)
 }
 
 func (q *Queue) entryFor(k scope) *history {
