@@ -38,11 +38,13 @@ func (h *workContextHub) AppCall(ctx context.Context, call assistant.AppCall) (j
 	if call.Method == w.InboxConfigMethod {
 		h.mu.Lock()
 		err := h.cfgErr
+		cfg := h.cfg
 		h.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
-		return h.draftServiceHub.AppCall(ctx, call)
+		raw, _ := json.Marshal(cfg)
+		return raw, nil
 	}
 	if strings.Contains(call.Method, "reply") || strings.Contains(call.Method, "send") {
 		h.mu.Lock()
