@@ -1,4 +1,4 @@
-Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent ("" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.{{template "shared/mcp_language" .}}
+dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=root)/milestones/sources/mode user-only; omit milestone id to add; reference/full restore.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,15 +11,15 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "id": {
       "type": "string",
-      "description": "ID or project name"
+      "description": "ID/name"
     },
     "create": {
       "type": "boolean",
-      "description": "people/topics by canonical ID"
+      "description": "create"
     },
     "stable_identity": {
       "type": "array",
-      "description": "required to initialize people",
+      "description": "new people",
       "items": {
         "type": "object",
         "required": ["kind", "value"],
@@ -31,15 +31,15 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "op_id": {
       "type": "string",
-      "description": "same payload; omit for merges/acks"
+      "description": "replay"
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed project timeline_end; alone with ack_timeline_hash"
+      "description": "end"
     },
     "ack_timeline_hash": {
       "type": "string",
-      "description": "matching freshness.timeline_hash"
+      "description": "hash"
     },
     "merge_into": {
       "type": "string"
@@ -91,7 +91,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "communication_style": {
       "type": "string",
-      "description": "chats/people; \"\" clears"
+      "description": "chats/people"
     },
     "importance": {
       "type": "string",
@@ -106,11 +106,11 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "summary": {
       "type": "string",
-      "description": "replace summary.md"
+      "description": "summary"
     },
     "log": {
       "type": "string",
-      "description": "append a project timeline entry"
+      "description": "log"
     },
     "aliases": {
       "type": "array",
@@ -121,7 +121,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
       "items": {
         "type": "string"
       },
-      "description": "projects only"
+      "description": "projects"
     },
     "chats": {
       "type": "array",
@@ -146,6 +146,32 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     "projects": {
       "type": "array",
       "items": { "type": "string" }
+    },
+    "relations_add": {
+      "type": "array",
+      "description": "owns|reports_to|depends_on|consumes_from|overlaps_with|decides_for",
+      "items": {
+        "type": "object",
+        "required": ["kind", "to"],
+        "properties": {
+          "kind": { "type": "string" },
+          "to": { "type": "string", "description": "ref" },
+          "weight": { "type": "integer" },
+          "basis": { "type": "string", "description": "<=160B" },
+          "source": { "type": "string" }
+        }
+      }
+    },
+    "relations_remove": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "to"],
+        "properties": {
+          "kind": { "type": "string" },
+          "to": { "type": "string", "description": "ref" }
+        }
+      }
     }
   }
 }

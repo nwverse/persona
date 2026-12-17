@@ -3,15 +3,18 @@ package kbtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbgraph"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -27,6 +30,10 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		return "", err
 	}
 	switch name {
+	case "kb_graph":
+		outward := c.host.OutwardReader(ctx)
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, kb.KindProject, outward, knowledge.DocSensitive)
+		return kbgraph.Run(ctx, e, args, outward, allowEntity)
 	case "kb_search":
 		a := struct {
 			Query    string `json:"query"`
@@ -135,21 +142,29 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		_ = json.Unmarshal(args, &a)
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
+		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)
 		return knowledge.RenderKBGetTool(
 			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
 			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, c.host.Location(ctx), c.host.Lang(ctx),
 			func(id string, m *kb.Minutes) string { return c.host.MinutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return c.host.RecapActionLines(ctx, id, rc) },
 			func(kind, id string) string { return c.recordingsAt(ctx, e, kind, id) },
+			keyPeople, selfPeople,
 		)
 	case "kb_update":
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
 		}
+		relationsRequested := hasRelationFields(args)
+		if relationsRequested && !kbrel.CanWrite(kbrel.CallerFromContext(ctx)) {
+			return "", errors.New("relations require a known writable assistant space; nothing was saved")
+		}
 		var a struct {
 			Kind string `json:"kind"`
 			ID   string `json:"id"`
 			kb.UserUpdate
+			RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
+			RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
 		}
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
@@ -157,11 +172,18 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := kb.ValidateTimelineAckPayload(args); err != nil {
 			return "", err
 		}
-		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		pureRelations := relationOnlyUpdate(args)
+		if a.AckTimelineThrough == nil && a.LockLists == nil && !pureRelations { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
+		}
+		if pureRelations {
+			if err := applyRelationArgs(ctx, e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
+				return "", err
+			}
+			return "Saved relations for " + a.Kind + "/" + a.ID + ".", nil
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate
@@ -181,6 +203,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		if a.Kind == kb.KindProject && (a.Parent != nil || a.Milestones != nil || a.Milestone != nil) {
 			out += knowledge.ProjectTreeSaved(e, id, undo)
+		}
+		if relationsRequested {
+			if err := applyRelationArgs(ctx, e, a.Kind, id, a.RelationsAdd, a.RelationsRemove); err != nil {
+				return out, err
+			}
+			out += "\nRelations updated."
 		}
 		return out, nil
 	}

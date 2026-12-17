@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.",
+  "description": "dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(\"\"=root)/milestones/sources/mode user-only; omit milestone id to add; reference/full restore.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -23,15 +23,15 @@
       },
       "id": {
         "type": "string",
-        "description": "ID or project name"
+        "description": "ID/name"
       },
       "create": {
         "type": "boolean",
-        "description": "people/topics by canonical ID"
+        "description": "create"
       },
       "stable_identity": {
         "type": "array",
-        "description": "required to initialize people",
+        "description": "new people",
         "items": {
           "type": "object",
           "required": [
@@ -57,15 +57,15 @@
       },
       "op_id": {
         "type": "string",
-        "description": "same payload; omit for merges/acks"
+        "description": "replay"
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "reviewed project timeline_end; alone with ack_timeline_hash"
+        "description": "end"
       },
       "ack_timeline_hash": {
         "type": "string",
-        "description": "matching freshness.timeline_hash"
+        "description": "hash"
       },
       "merge_into": {
         "type": "string"
@@ -145,7 +145,7 @@
       },
       "communication_style": {
         "type": "string",
-        "description": "chats/people; \"\" clears"
+        "description": "chats/people"
       },
       "importance": {
         "type": "string",
@@ -167,11 +167,11 @@
       },
       "summary": {
         "type": "string",
-        "description": "replace summary.md"
+        "description": "summary"
       },
       "log": {
         "type": "string",
-        "description": "append a project timeline entry"
+        "description": "log"
       },
       "aliases": {
         "type": "array",
@@ -184,7 +184,7 @@
         "items": {
           "type": "string"
         },
-        "description": "projects only"
+        "description": "projects"
       },
       "chats": {
         "type": "array",
@@ -220,6 +220,55 @@
         "type": "array",
         "items": {
           "type": "string"
+        }
+      },
+      "relations_add": {
+        "type": "array",
+        "description": "owns|reports_to|depends_on|consumes_from|overlaps_with|decides_for",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "to"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string",
+              "description": "ref"
+            },
+            "weight": {
+              "type": "integer"
+            },
+            "basis": {
+              "type": "string",
+              "description": "\u003c=160B"
+            },
+            "source": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "relations_remove": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "to"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string",
+              "description": "ref"
+            }
+          }
         }
       }
     }

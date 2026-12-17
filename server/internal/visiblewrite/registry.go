@@ -88,7 +88,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"iphone_look", "iphone_status",
 		// kb, larkcli, mail, meeting, messaging, orca
 		"kb_agent_read", "kb_agent_search", "kb_folder_read", "kb_folder_search",
-		"kb_get", "kb_history_status", "kb_list", "kb_search",
+		"kb_get", "kb_graph", "kb_history_status", "kb_list", "kb_search",
 		"larkcli_chats", "larkcli_messages", "larkcli_search",
 		"mail_accounts", "mail_read", "mail_search",
 		"meeting_artifacts", "meeting_earlier", "meeting_lines", "meeting_read_doc",
