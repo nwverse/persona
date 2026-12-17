@@ -147,7 +147,7 @@ func Initial(q Snapshot, c Config, profile *assistantwire.ModelProfile, err erro
 	role := Role(q.Kind, "", profile.Tiers)
 	aliases := map[string][]string{
 		"architecture": {"neon_xhigh", "astra"}, "core": {"seed", "sol_max"},
-		"dev": {"seed", "sol_max"}, "review": {"seed", "sol_max"},
+		"dev": {"seed", "sol_max"}, "review": {"neon_medium", "sol_max"},
 		"design": {"neon_high", "opus_5_5"}, "diagnose": {"seed", "neon_high"},
 	}[role]
 	list := profile.Tiers[role].List()
@@ -159,10 +159,25 @@ func Initial(q Snapshot, c Config, profile *assistantwire.ModelProfile, err erro
 		if role == "architecture" && (i == 0 && (list[i].Launcher != "agy" || list[i].Model != "gemini-4-neon-xhigh") || i == 1 && (list[i].Launcher != "codex" || list[i].Model != "codex/gpt-6.3-astra")) {
 			break
 		}
+		if role == "review" && !reviewCandidate(a, list[i]) {
+			break
+		}
 		q.Routes = append(q.Routes, a)
 	}
 	q.Locked = len(q.Routes) == 0 || q.Kind == "research"
 	b, _ := json.Marshal(list)
 	q.Revision = Digest(q.Revision, profile.ID, role, string(b))
 	return WithActionKey(q)
+}
+
+// Only advertise the verified prefix. An old first candidate must not
+// acquire a new alias, and an unknown fallback cannot authorize escalation.
+func reviewCandidate(alias string, c assistantwire.TierCandidate) bool {
+	switch alias {
+	case "neon_medium":
+		return c.Launcher == "agy" && c.Model == "gemini-4-neon-medium" && (c.Effort == "" || c.Effort == "medium")
+	case "sol_max":
+		return c.Launcher == "codex" && c.Model == "ade/gpt-6.2-sol" && c.Effort == "max"
+	}
+	return false
 }

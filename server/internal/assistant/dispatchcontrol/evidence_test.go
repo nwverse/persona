@@ -1,6 +1,8 @@
 package dispatchcontrol
 
 import (
+	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -89,5 +91,50 @@ func TestDispatchChangedPresetFallsBack(t *testing.T) {
 	p := &assistantwire.ModelProfile{Tiers: map[string]assistantwire.ModelTier{"architecture": {Launcher: "agy", Model: "other"}}}
 	if q := Initial(Snapshot{Kind: "architecture"}, Config{}, p, nil); !q.Locked || len(q.Routes) != 0 {
 		t.Fatal(q)
+	}
+}
+
+func TestDispatchInitialReviewCandidates(t *testing.T) {
+	first := assistantwire.TierCandidate{Launcher: "agy", Model: "gemini-4-neon-medium"}
+	next := assistantwire.TierCandidate{Launcher: "codex", Model: "ade/gpt-6.2-sol", Effort: "max"}
+	base := Snapshot{Kind: "review", Phase: "initial", Signal: "none", Todo: "t", Requirements: "q", Attempt: "a", Policy: "v1"}
+	for _, tc := range []struct {
+		name string
+		edit func([]assistantwire.TierCandidate)
+		want int
+	}{
+		{"current", nil, 2},
+		{"resolved medium", func(c []assistantwire.TierCandidate) { c[0].Effort = "medium" }, 2},
+		{"different provider", func(c []assistantwire.TierCandidate) { c[1].Model = "other/gpt-6.2-sol" }, 1},
+		{"old seed", func(c []assistantwire.TierCandidate) { c[0].Model = "seed" }, 0},
+		{"wrong launcher", func(c []assistantwire.TierCandidate) { c[0].Launcher = "proxy" }, 0},
+		{"wrong effort", func(c []assistantwire.TierCandidate) { c[0].Effort = "high" }, 0},
+		{"wrong fallback", func(c []assistantwire.TierCandidate) { c[1].Model = "other" }, 1},
+		{"wrong fallback launcher", func(c []assistantwire.TierCandidate) { c[1].Launcher = "other" }, 1},
+		{"missing max", func(c []assistantwire.TierCandidate) { c[1].Effort = "" }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := []assistantwire.TierCandidate{first, next}
+			if tc.edit != nil {
+				tc.edit(list)
+			}
+			p := &assistantwire.ModelProfile{Tiers: map[string]assistantwire.ModelTier{"review": {Candidates: list}}}
+			q := Initial(base, Config{}, p, nil)
+			want := []string{"neon_medium", "sol_max"}[:tc.want]
+			if !slices.Equal(q.Routes, want) || q.Locked != (tc.want == 0) {
+				t.Fatalf("routes %v locked %v", q.Routes, q.Locked)
+			}
+			old := Config{Routes: map[string][]string{"review": {"seed", "sol_max"}}}
+			if stale := Initial(base, old, p, nil); !stale.Locked || len(stale.Routes) != 0 {
+				t.Fatal("stale route configuration was accepted")
+			}
+			raw, err := json.Marshal(Proposal{1, q.Key, q.Revision, q.Policy, "route", "seed", "code_review"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Validate(q, raw); err == nil {
+				t.Fatal("accepted stale review advice")
+			}
+		})
 	}
 }
