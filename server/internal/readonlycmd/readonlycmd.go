@@ -418,7 +418,8 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 					}
 				case "diff", "diff-tree", "diff-index", "diff-files":
 					switch flag {
-					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws":
+					case "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws",
+						"--diff-filter", "--src-prefix", "--dst-prefix":
 						if !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -482,7 +483,8 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 								return false
 							}
 						}
-					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--exclude":
+					case "--committer", "--word-diff-regex", "--ignore-matching-lines", "--color-moved-ws", "--exclude",
+						"--diff-filter", "--src-prefix", "--dst-prefix":
 						if sub != "shortlog" && !hasVal {
 							if j+1 >= len(rest) {
 								return false
@@ -565,6 +567,23 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 									return false
 								}
 								j++
+							}
+							break
+						}
+						if ch == 'L' && sub == "log" {
+							var lval string
+							if k == len(bundle)-1 {
+								if j+1 >= len(rest) {
+									return false
+								}
+								j++
+								lval = rest[j]
+							} else {
+								lval = bundle[k+1:]
+							}
+							idx := strings.LastIndex(lval, ":")
+							if idx < 0 || idx+1 >= len(lval) || !policy.safeReadonlyGitArg(lval[idx+1:], curCwd) {
+								return false
 							}
 							break
 						}
@@ -2220,7 +2239,7 @@ func stdinStage(w []string) bool {
 	case "yq":
 		return shellread.YqQuery(w)
 	case "paste", "expand", "unexpand", "strings", "column", "sort", "uniq", "cut", "nl", "tac", "fold", "fmt",
-		"sha1sum", "sha256sum", "sha512sum", "md5sum", "shasum":
+		"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "b2sum", "md5sum", "md5", "shasum":
 		return scope{stdinOnly: true}.safeReadonlySegment(w, "")
 	}
 	return shellread.StreamFilter(w)
