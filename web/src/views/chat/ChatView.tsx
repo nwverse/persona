@@ -432,7 +432,7 @@ function visibleHistoryFront(scroller: HTMLElement, live: number, hasStretches: 
 
 type ReadingPlace = { line: string; offset: number };
 type ReadingBlock = { element: HTMLElement; text: string; index: number; offset: number };
-type ReadingAnchor = ReadingPlace & { session: string; contentTop: number; block?: ReadingBlock };
+type ReadingAnchor = ReadingPlace & { session: string; contentTop: number; readingQuestion: boolean; block?: ReadingBlock };
 const REPLY_BLOCK = "[data-answer] :is(p, li, h1, h2, h3, h4, h5, h6, pre, table)";
 
 function chatLineRow(scroller: HTMLElement | null, line: string): HTMLElement | null {
@@ -1726,7 +1726,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
       }
     }
-    readingAnchor.current = { session: sessionKey, line, offset: contentTop - scrollTop, contentTop, block };
+    // Locate the reader before a resize. A late attachment can push the question back
+    // into view even though the reader had already scrolled past it.
+    const question = !block && row?.querySelector("[data-user-bubble]");
+    const readingQuestion = !!question && question.getBoundingClientRect().bottom > viewTop;
+    readingAnchor.current = { session: sessionKey, line, offset: contentTop - scrollTop, contentTop, block, readingQuestion };
     semanticAnchor.current = captureSemanticAnchor(el, sessionKey, viewTop, locator);
   }, [sessionKey]);
   // A windowed transcript commits its rows on its own: refresh the reading anchor from the DOM that commit produced
@@ -1768,8 +1772,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // Rows without rich reply blocks still use the measured resize of partially visible content.
       // Rendering Markdown can shrink the answer while the question is still at the
       // top of the viewport. That resize is entirely below the reading position.
-      const question = changes.length && row.querySelector("[data-user-bubble]");
-      const withinView = changes.length && !(question && question.getBoundingClientRect().bottom > viewTop + beforeRow)
+      const withinView = changes.length && !saved.readingQuestion
         ? shiftAbove(changes.filter((change) => change.top >= rowTop), viewTop + beforeRow) : 0;
       shift = beforeRow + withinView;
     }
