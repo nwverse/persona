@@ -95,18 +95,18 @@ func TestAdmissionQueueCardShowsWaiting(t *testing.T) {
 // gate line now passes, so the retry is pulled forward, still through the ordinary async start and the same gate.
 func TestAdmissionQueueRetryStartsWhenGateOpens(t *testing.T) {
 	s, f, d := admissionHub(t)
-	busyOverloaded(d)
+	useAdmissionSettings(t, s, `{"session_memory_bytes":4294967296}`)
+	d.samples["busy"] = admissionSample(0.5, 16*gib, 12*gib, 1)
 	p, _ := queuedStart(t, s, "busy")
 	if p.Tasks[0].Queue == nil {
 		t.Fatal("precondition: the task is queued")
 	}
-	nextAt := loadedQueue(t, s, p.ID).NextAt
 
-	s.sweepAdmissionQueue(context.Background()) // the machine is still over every line: nothing starts
+	s.sweepAdmissionQueue(context.Background()) // memory headroom is still below the reserve: nothing starts
 	if got := taskStartMachines(f); len(got) != 0 {
 		t.Fatalf("a sweep while the gate is shut must not start anything: %v", got)
 	}
-	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(nextAt) {
+	if q := loadedQueue(t, s, p.ID); q == nil || !q.NextAt.Equal(p.Tasks[0].Queue.NextAt) {
 		t.Fatalf("the wait must stay untouched while the line is shut: %+v", q)
 	}
 

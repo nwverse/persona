@@ -532,9 +532,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	return nil, s.admissionRefused(ctx, t, direction, launcher, violation)
 }
 
-func sharedAdmissionLimit(violation *i18n.Message) bool {
-	return violation.Key == admissionGroupFullKey || violation.Key == "assistant-tasks.admission_direction_full"
-}
+var sharedAdmissionLimit = admissionline.SharedLimit
 
 func (s *Service) admissionRerouteCompatible(ctx context.Context, task PlanTask, from, alt Device, launcher string) bool {
 	p := placementOf(ctx)

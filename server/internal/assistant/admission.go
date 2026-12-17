@@ -29,11 +29,9 @@ import (
 // them. Other pinned starts record the same readings without claiming a slot.
 // A retained machine needs fresh metrics. An absent optional reading skips its line.
 
-// admissionMessage builds an *i18n.Message; i18n.Err always returns one, so the gate can keep its typed reasons and
-// render them in the request's language without re-looking the key up.
-func admissionMessage(key string, args ...i18n.Args) *i18n.Message {
-	return i18n.Err(key, args...).(*i18n.Message)
-}
+// admissionMessage builds a typed message; i18n.Err always returns one, so the gate keeps its typed reasons and can
+// render them in the request's language without re-looking the key up. It is an alias for the pure subpackage helper.
+var admissionMessage = admissionline.Message
 
 const admissionSettingsKey = "assistant.admission"
 
@@ -534,7 +532,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 	}
 	recommend, recommended := "", ""
 	// Another computer frees no slot in a shared limit (launcher group or direction cap), so name none.
-	if reason == nil || !sharedAdmissionLimit(reason) {
+	if reason == nil || !sharedAdmissionLimit(reason) && (task == nil || !task.noRecommendation) {
 		var suitable func(Device) bool
 		if task != nil {
 			from, _ := s.machineByName(ctx, machineID)

@@ -147,6 +147,12 @@ func TestSessionMemoryConcurrentClaimsCannotSpendSameHeadroom(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected the admitted start")
 	}
+	// The first Tool call has returned and released its machine claim. The warm-up ledger must still stop the next
+	// start without waiting for the resource sample to change.
+	second := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
+	if !second.IsError || !strings.Contains(resultText(second), reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)) {
+		t.Fatalf("start after claim release was not stopped by the 120s ledger: %+v", second)
+	}
 }
 
 type memoryQueue struct {
@@ -226,6 +232,84 @@ func TestSessionMemoryFlexibleReroutesAndFixedQueues(t *testing.T) {
 	})
 }
 
+func installStoppedResumeWorker(hub *diskTestHub) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.sessions["busy"] = append(hub.sessions["busy"], proto.Session{
+		SessionID: "stopped-worker", Cwd: "/tmp/work", Status: proto.StatusOffline,
+	})
+}
+
+func stoppedResumeArgs() json.RawMessage {
+	args, _ := json.Marshal(map[string]any{
+		"machine": "busy", "session_id": "stopped-worker", "text": "Continue",
+		"resume": true, "resume_why": "Continue the existing investigation", "todo_id": "missing-todo",
+	})
+	return args
+}
+
+func TestAgentSendResumeWithoutSessionOverrideStillRunsExistingGate(t *testing.T) {
+	ctx := context.Background()
+	t.Run("existing memory line refuses", func(t *testing.T) {
+		svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(0))
+		installStoppedResumeWorker(hub)
+		setMemoryAvailable(devs, "busy", memGiB)
+		res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", stoppedResumeArgs()))
+		want := i18n.T(i18n.En, "assistant-tasks.admission_memory", i18n.Args{
+			"available": admissionline.HumanBytes(memGiB), "limit": admissionline.HumanBytes(2 * memGiB),
+		})
+		if !res.IsError || !strings.Contains(resultText(res), want) {
+			t.Fatalf("resume bypassed the existing memory gate: %+v", res)
+		}
+		if strings.Contains(resultText(res), loadadmit.MemoryReserveKey) {
+			t.Fatalf("unset session override must not enable the reserve refusal: %s", resultText(res))
+		}
+	})
+
+	t.Run("green gate passes resume admission", func(t *testing.T) {
+		svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(0))
+		installStoppedResumeWorker(hub)
+		setMemoryAvailable(devs, "busy", 28*memGiB)
+		res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", stoppedResumeArgs()))
+		if !res.IsError || !strings.Contains(resultText(res), "todo_id missing-todo: there is no such to-do") {
+			t.Fatalf("green existing gate did not pass resume to to-do validation: %+v", res)
+		}
+	})
+}
+
+func TestAgentSendResumeConcurrentClaimsPreventDoubleSpend(t *testing.T) {
+	ctx := context.Background()
+	svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(4*memGiB))
+	installStoppedResumeWorker(hub)
+	setMemoryAvailable(devs, "busy", 6*memGiB)
+	const callers = 3
+	var wg sync.WaitGroup
+	texts := make([]string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", stoppedResumeArgs()))
+			texts[i] = resultText(res)
+		}(i)
+	}
+	wg.Wait()
+	passed, refused := 0, 0
+	for _, text := range texts {
+		switch {
+		case strings.Contains(text, "todo_id missing-todo: there is no such to-do"):
+			passed++
+		case strings.Contains(text, reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)):
+			refused++
+		default:
+			t.Errorf("unexpected resume result: %s", text)
+		}
+	}
+	if passed != 1 || refused != callers-1 {
+		t.Fatalf("resume admission passed=%d refused=%d, want 1 and %d", passed, refused, callers-1)
+	}
+}
+
 func TestAgentSendResumePlacementPreflight(t *testing.T) {
 	ctx := context.Background()
 	svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(4*memGiB))
@@ -243,7 +327,10 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 	res := svc.Tool(ctx, call)
 	text := admissionToolText(t, res)
 	if !res.IsError || !strings.Contains(text, reserveRefusalText(5*memGiB, 0, 4*memGiB)) {
-		t.Fatalf("resume preflight result = %+v, want reserve refusal", res)
+		t.Fatalf("resume admission result = %+v, want reserve refusal", res)
+	}
+	if strings.Contains(text, "Recommended computer:") {
+		t.Fatalf("a session fixed to its computer was offered a machine transfer: %s", text)
 	}
 
 	setMemoryAvailable(devs, "busy", 28*memGiB)
@@ -252,7 +339,15 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 	if strings.Contains(text, "not enough room for this session") {
 		t.Fatalf("adequate memory still rejected by preflight: %s", text)
 	}
-	if !res.IsError || !strings.Contains(text, "todo") {
-		t.Fatalf("expected control to pass preflight and reach to-do validation, got %+v", res)
+	if !res.IsError || !strings.Contains(text, "todo_id missing-todo: there is no such to-do") {
+		t.Fatalf("expected the resume to pass admission and reach the exact missing-to-do check, got %+v", res)
+	}
+
+	// The failed to-do validation returns through the same defer that releases the claim; its startup reservation
+	// remains, so an immediately following start cannot spend the same headroom.
+	setMemoryAvailable(devs, "busy", 6*memGiB)
+	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
+	if !start.IsError || !strings.Contains(resultText(start), reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)) {
+		t.Fatalf("start immediately after resume was not stopped by the ledger: %+v", start)
 	}
 }
