@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/node/agygeminidir"
 	"github.com/nwverse/persona/server/internal/node/testdata/agyacpgate"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -1356,7 +1357,7 @@ func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
 	const prompt = "BLOCK_GATE_1"
 	gate := agyacpgate.New(t)
 	fx := setupFakeAgyWarm(t, gate.Env())
-	gate.QueuePortProbe(t, portProbeAgent)
+	gate.QueuePortProbe(t, localport.Agent)
 	ch1 := fx.runAsync(t, t.Context(), proto.ModelRunParams{Launcher: "agy", Prompt: prompt})
 
 	// Wait deterministically until Request 1 is inside warm session/prompt.
@@ -2221,7 +2222,7 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 		env := gate.Env()
 		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
 		fx := setupFakeAgyWarm(t, env)
-		gate.QueuePortProbe(t, portProbeAgent)
+		gate.QueuePortProbe(t, localport.Agent)
 		result := fx.runAsync(t, t.Context(), proto.ModelRunParams{
 			Launcher:  "agy",
 			Prompt:    strings.Repeat("Q", 512*1024),
