@@ -2778,6 +2778,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.execution":
 		return n.assistantExecution(ctx, p.SessionID), nil
 	case "assistant.send", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn:
+		defer func() { n.answerOnly.ClearOnError(method, p.SessionID, resultErr) }() // answer-again write refusal disarms (#33624 R3-B1)
 		if p.ResumeOnly {
 			if err := n.checkAssistantResumable(ctx, p.SessionID, p.Launcher); err != nil {
 				return nil, err
@@ -2984,6 +2985,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.send", proto.MethodSessionSendUnseen:
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
+		// Every owner channel (Web/iOS/Android/channel) sends normal messages through
+		// session.send. A non-answer-again send clears any guard left by a lost answer_again
+		// result, including echo-dedup/unseen-retry returns (#33624 R3-B1).
+		n.answerOnly.SyncSend(method, p.SessionID, time.Now())
 		var isAssistant bool
 		var assistantCwd string
 		if p.ModelSource.Role != "" {

@@ -156,7 +156,7 @@ func (b *tuiBridge) screenState(plain string) {
 	quiet := b.interruptMark.ScreenQuiet(tuiIdleQuiet, time.Now()) // short window after Esc (#33624 R2-Q3)
 	if b.tr.busy && time.Since(b.rowAt) > quiet && inputBoxVisible(plain) && !screen.Choosing(plain) && !screen.ClaudeSpinnerRunning.MatchString(plain) {
 		idleEvents = b.tr.idle()
-		steerrest.BindSettleEvents(idleEvents, b.interruptMark.Take())
+		steerrest.BindIdleSettle(idleEvents, &b.interruptMark) // keep the short window when idle() is nil (#33624 R3-P2)
 	}
 	b.mu.Unlock()
 	if emitTasks {

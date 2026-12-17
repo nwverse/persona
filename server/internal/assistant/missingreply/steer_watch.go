@@ -120,7 +120,7 @@ func (c *Component) WatchSteerTimeout(ctx context.Context, machine, sid string, 
 		sess, ok := c.host.Session(ctx, machine, sid)
 		if !ok {
 			if steerExpired(age) {
-				c.writeSteerNotice(ctx, machine, sid, bound)
+				c.writeSteerNotice(ctx, machine, sid, bound, issuedAt)
 				return
 			}
 			continue
@@ -134,11 +134,11 @@ func (c *Component) WatchSteerTimeout(ctx context.Context, machine, sid string, 
 			// still get the retry notice; Recover silently returns on a
 			// working/stopped session otherwise.
 			if !steerSettled(sess.Status) || Stopped(sess) {
-				c.writeSteerNotice(ctx, machine, sid, bound)
+				c.writeSteerNotice(ctx, machine, sid, bound, issuedAt)
 				return
 			}
 			if queued {
-				c.writeSteerNotice(ctx, machine, sid, bound)
+				c.writeSteerNotice(ctx, machine, sid, bound, issuedAt)
 				return
 			}
 		}
@@ -150,7 +150,7 @@ func (c *Component) WatchSteerTimeout(ctx context.Context, machine, sid string, 
 			if !steerExpired(age) {
 				continue
 			}
-			c.writeSteerNotice(ctx, machine, sid, bound)
+			c.writeSteerNotice(ctx, machine, sid, bound, issuedAt)
 			return
 		}
 		// The Esc cancelled the owner turn: the ordinary recovery treats an
@@ -159,7 +159,7 @@ func (c *Component) WatchSteerTimeout(ctx context.Context, machine, sid string, 
 		// retryable notice instead of a stuck thinking state. Other idle/done
 		// settlements go through the transcript-based answer-again.
 		if sess.Status == "interrupted" || Stopped(sess) {
-			c.writeSteerNotice(ctx, machine, sid, bound)
+			c.writeSteerNotice(ctx, machine, sid, bound, issuedAt)
 			return
 		}
 		c.Recover(ctx, machine, sess)
@@ -171,11 +171,15 @@ func (c *Component) WatchSteerTimeout(ctx context.Context, machine, sid string, 
 // the interrupted owner input when known, so a later independent timeout on a
 // new turn gets its own notice instead of being deduped against the first
 // (#33624 R2-Q5).
-func (c *Component) writeSteerNotice(ctx context.Context, machine, sid string, bound boundOwnerInput) {
+func (c *Component) writeSteerNotice(ctx context.Context, machine, sid string, bound boundOwnerInput, issuedAt time.Time) {
 	lang := c.host.Lang(ctx)
 	turn := bound.id
 	if turn == "" {
-		turn = "turn-" + bound.at.UTC().Format(time.RFC3339Nano)
+		at := bound.at
+		if at.IsZero() {
+			at = issuedAt // a missing ledger timestamp still identifies this interrupt turn, not year 1 (#33624 R3-P2)
+		}
+		turn = "turn-" + at.UTC().Format(time.RFC3339Nano)
 	}
 	id := "assistant-steer-timeout-" + fmt.Sprintf("%x", sha256.Sum256([]byte(machine+"\x00"+sid+"\x00"+turn)))
 	text := i18n.T(lang, "rpc-errors.steer_timeout")

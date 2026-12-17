@@ -220,6 +220,26 @@ func BindSettleEvents(events []map[string]any, at time.Time) {
 	}
 }
 
+// BindIdleSettle consumes the Esc marker and stamps the idle events only when
+// at least one settle event is emitted; an apiPending idle() returning nil
+// keeps the short quiet window for the next tick (#33624 R3-P2).
+func BindIdleSettle(events []map[string]any, mark *InterruptMarker) {
+	if len(events) == 0 || mark == nil {
+		return
+	}
+	BindSettleEvents(events, mark.Take())
+}
+
+// ObserveInterrupt returns the interrupt evidence time for a result event: a
+// recognized interrupted result records its transcript time (read-time
+// fallback); any other result leaves the previous evidence untouched.
+func ObserveInterrupt(prev time.Time, result, rawAt string, now time.Time) time.Time {
+	if InterruptedResult(result) {
+		return InterruptTime(rawAt, now)
+	}
+	return prev
+}
+
 // AnswerAgainExecutionTool reports whether a tool is an execution or write tool
 // that the guarded missing-reply answer-again follow-up must not run: the
 // follow-up only asks the model to supply the omitted answer text, so it must
@@ -268,6 +288,16 @@ func (g *AnswerOnlyGuards) SyncSend(method, session string, now time.Time) {
 		return
 	}
 	g.Disarm(session)
+}
+
+// ClearOnError releases the guard when an answer-again RPC returns an error
+// before its result event (resumable/handle/write refusal). Other methods are
+// already cleared by SyncSend. Call from a defer so the named return error is
+// observed after the return value is set (#33624 R3-B1).
+func (g *AnswerOnlyGuards) ClearOnError(method, session string, err error) {
+	if method == assistantwire.DeviceAssistantAnswerAgain && err != nil {
+		g.Disarm(session)
+	}
 }
 
 // Disarm clears the guard for session.

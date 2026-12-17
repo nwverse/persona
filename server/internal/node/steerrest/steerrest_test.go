@@ -1,6 +1,7 @@
 package steerrest
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -189,6 +190,80 @@ func TestAnswerOnlySyncSendClearsStaleGuard(t *testing.T) {
 	g.SyncSend(assistantwire.DeviceAssistantAnswerAgain, "s1", now.Add(time.Second))
 	if !g.Blocked("s1", "Bash", now.Add(2*time.Second)) {
 		t.Fatal("an answer-again send must arm the guard")
+	}
+}
+
+// R3-B1: owner channels (Web/iOS/Android/channel) send normal messages through
+// session.send / session.send_unseen; both must clear a stale guard exactly like
+// assistant.send. An answer-again whose write-phase send fails must also leave
+// no guard, matching the root's error-path Disarm.
+func TestBindIdleSettleKeepsMarkWithoutEvents(t *testing.T) {
+	issued := time.Unix(1_700_000_000, 0)
+	var mark InterruptMarker
+	mark.Mark(issued)
+	BindIdleSettle(nil, &mark) // apiPending idle(): no event, mark must survive
+	if got := mark.Take(); !got.Equal(issued) {
+		t.Fatalf("empty idle settle consumed mark %v, want %v", got, issued)
+	}
+
+	mark.Mark(issued)
+	events := []map[string]any{{"type": "result", "result": "done"}}
+	BindIdleSettle(events, &mark)
+	if _, ok := events[0]["interrupt_at"]; !ok {
+		t.Fatal("non-empty idle settle must bind the consumed mark")
+	}
+	if got := mark.Take(); !got.IsZero() {
+		t.Fatalf("mark must be consumed once, got %v", got)
+	}
+}
+
+func TestObserveInterruptKeepsPriorEvidenceForOtherResults(t *testing.T) {
+	issued := time.Unix(1_700_000_000, 0)
+	prev := issued.Add(-time.Second)
+	if got := ObserveInterrupt(prev, "success", "", issued); !got.Equal(prev) {
+		t.Fatalf("non-interrupt result changed evidence to %v", got)
+	}
+	row := "2023-11-14T22:13:20.123456789Z"
+	want, _ := time.Parse(time.RFC3339Nano, row)
+	if got := ObserveInterrupt(prev, "[Request interrupted by user]", row, issued); !got.Equal(want) {
+		t.Fatalf("interrupt evidence=%v want transcript time %v", got, want)
+	}
+	if got := ObserveInterrupt(prev, "[Request interrupted by user]", "bad", issued); !got.Equal(issued) {
+		t.Fatalf("bad timestamp must fall back to read time %v, got %v", issued, got)
+	}
+}
+
+func TestAnswerOnlySyncSendCoversSessionSendAndFailedWrite(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	for _, method := range []string{"session.send", proto.MethodSessionSendUnseen} {
+		var g AnswerOnlyGuards
+		g.Arm("s1", now)
+		g.SyncSend(method, "s1", now.Add(time.Second))
+		if g.Blocked("s1", "Bash", now.Add(2*time.Second)) {
+			t.Fatalf("%s must clear a stale answer-only guard for the owner's new message", method)
+		}
+	}
+
+	var g AnswerOnlyGuards
+	g.SyncSend(assistantwire.DeviceAssistantAnswerAgain, "s1", now)
+	if !g.Blocked("s1", "Bash", now.Add(time.Second)) {
+		t.Fatal("answer-again must arm before the write")
+	}
+	// The root send path's deferred ClearOnError releases it on a write-phase error.
+	g.ClearOnError(assistantwire.DeviceAssistantAnswerAgain, "s1", errors.New("answer_again_changed"))
+	if g.Blocked("s1", "Bash", now.Add(time.Second)) {
+		t.Fatal("a failed answer-again write must not leave the guard armed")
+	}
+	// A nil error keeps the guard armed until the result event disarms it.
+	g.SyncSend(assistantwire.DeviceAssistantAnswerAgain, "s2", now)
+	g.ClearOnError(assistantwire.DeviceAssistantAnswerAgain, "s2", nil)
+	if !g.Blocked("s2", "Bash", now.Add(time.Second)) {
+		t.Fatal("a successful answer-again send must stay armed for its result")
+	}
+	// Non-answer-again methods are already cleared by SyncSend; ClearOnError must not re-arm or error.
+	g.ClearOnError(assistantwire.DeviceAssistantSend, "s3", errors.New("busy"))
+	if g.Blocked("s3", "Bash", now) {
+		t.Fatal("ordinary send must not be governed by the answer-again error path")
 	}
 }
 

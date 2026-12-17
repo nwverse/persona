@@ -2,6 +2,8 @@ package missingreply
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -159,15 +161,24 @@ func TestSteerNoticeIDBoundToOwnerInput(t *testing.T) {
 	const m, s = "server", "conv5"
 	b1 := boundOwnerInput{id: "owner-turn-1", at: time.Now().Add(-time.Hour)}
 	b2 := boundOwnerInput{id: "owner-turn-2", at: time.Now().Add(-time.Minute)}
-	c.writeSteerNotice(ctx, m, s, b1)
-	c.writeSteerNotice(ctx, m, s, b2)
+	issued := time.Now()
+	c.writeSteerNotice(ctx, m, s, b1, issued)
+	c.writeSteerNotice(ctx, m, s, b2, issued)
 	if len(h.feed) != 2 || h.feed[0] == h.feed[1] {
 		t.Fatalf("feed=%v want two distinct per-turn ids", h.feed)
 	}
-	// An empty bound still gets a stable time-based id.
-	c.writeSteerNotice(ctx, m, s, boundOwnerInput{})
+	// An empty bound falls back to the interrupt issue time instead of year 1.
+	c.writeSteerNotice(ctx, m, s, boundOwnerInput{}, issued)
 	if len(h.feed) != 3 {
 		t.Fatalf("feed=%d want a third time-bound notice", len(h.feed))
+	}
+	wantID := "assistant-steer-timeout-" + fmt.Sprintf("%x", sha256.Sum256(
+		[]byte(m+"\x00"+s+"\x00"+"turn-"+issued.UTC().Format(time.RFC3339Nano))))
+	if h.feed[2] != wantID {
+		t.Fatalf("empty-bound notice id=%s want issuedAt-bound %s", h.feed[2], wantID)
+	}
+	if strings.Contains(h.feed[2], "0001-01-01") {
+		t.Fatalf("empty-bound notice fell back to zero time: %s", h.feed[2])
 	}
 }
 
