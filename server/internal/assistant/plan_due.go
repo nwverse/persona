@@ -62,6 +62,7 @@ func (s *Service) applyPlanTaskDue(ctx context.Context, todo Todo, t *PlanTask, 
 		at := now.Add(autoDueSpan(t.ExpectMinutes)).UTC().Truncate(time.Minute)
 		t.Due, t.DueSource = at.Format(time.RFC3339), dueAuto
 		e.SetDue, e.DueAt = true, &at
+		e.AutoDue = true
 	}
 	updated, err := s.editTodo(ctx, todo.ID, e)
 	if err != nil {
@@ -79,4 +80,17 @@ func taskPlanDueNotes(tasks []PlanTask, loc *time.Location) string {
 		notes = append(notes, stallpolicy.NewDueNote(t.ExpectMinutes, t.DueSource, t.Due, t.TodoID, t.Error))
 	}
 	return stallpolicy.PlanDueNotes(notes, loc, defaultTaskEstimateMinutes)
+}
+
+// markPlanDueCommitted records an owner/tool due edit on the current plan task as explicit so a later
+// takeover carries a commitment instead of the hub auto lineage (#33589 R3-1).
+func (s *Service) markPlanDueCommitted(ctx context.Context, id string) {
+	t, ok := s.todoNow(id)
+	if !ok {
+		return
+	}
+	p, i, err := s.currentPlanAssignmentIn(ctx, t, nil)
+	if err == nil && p != nil && i >= 0 {
+		_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource = dueExplicit })
+	}
 }

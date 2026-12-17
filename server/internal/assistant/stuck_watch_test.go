@@ -581,28 +581,17 @@ func r2CommitOverdue(woke []superviseSignal, id string) bool {
 	}
 	return false
 }
-func TestStuckWatchReassignViaTaskPlanRestartsHubDeadline(t *testing.T) {
+
+// r3StableDeadlineFixture builds the acceptance-A4 fixture: a spent auto deadline,
+// quiet window, and a watch 70m out (past the 60m moving grace), so the overdue arm
+// is decisive and EffectiveCurrentDue is the only thing preventing it.
+func r3StableDeadlineFixture(t *testing.T, reassign bool, resume bool) (*Service, Todo, time.Time) {
+	t.Helper()
 	s, f, todo := plannedTask(t, nil)
 	ctx := context.Background()
-	old := time.Now().Add(-time.Hour).UTC().Truncate(time.Minute)
-	s.todos.mu.Lock()
-	row := s.todos.todos[todo.ID]
-	row.DueAt, row.DueDate = &old, ""
-	s.todos.todos[todo.ID] = row
-	s.todos.mu.Unlock()
-	f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
-	if _, err := s.toolTaskPlan(ctx, "conv1", continuesArgs(todo.ID)); err != nil {
-		t.Fatal(err)
-	}
-	roundAgentOn(t, s, todo.ID, longAgent)
-	if woke := s.stuckWatch(ctx, time.Now().Add(2*time.Minute), nil); r2CommitOverdue(woke, todo.ID) {
-		t.Fatalf("new round overdue on round one's hub deadline: %+v", woke)
-	}
-}
-func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
-	s, _, todo := plannedTask(t, nil)
-	ctx, now := context.Background(), time.Now().UTC()
-	old := now.Add(-time.Hour).Truncate(time.Minute)
+	t0 := time.Now().UTC()
+	old := t0.Add(-time.Hour).Truncate(time.Minute)
+	longTurn(s, f, "working", "")
 	setTodoDue(t, s, todo.ID, old)
 	plan, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
 	if err != nil || plan == nil || i < 0 {
@@ -611,16 +600,59 @@ func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
 	if err := s.patchPlanTask(ctx, plan.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	for k := range s.todos.todos[todo.ID].Agents {
-		s.todos.todos[todo.ID].Agents[k].LinkedAt = now.Add(-8 * time.Hour)
+	if reassign {
+		f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
+		if _, err := s.toolTaskPlan(ctx, "conv1", continuesArgs(todo.ID)); err != nil {
+			t.Fatal(err)
+		}
+		fresh := roundAgentOn(t, s, todo.ID, longAgent)
+		f.setSessions("box", proto.Session{SessionID: fresh, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: t0})
+	} else {
+		s.todos.mu.Lock()
+		for k := range s.todos.todos[todo.ID].Agents {
+			s.todos.todos[todo.ID].Agents[k].LinkedAt = t0.Add(-8 * time.Hour)
+		}
+		s.todos.mu.Unlock()
 	}
-	s.todos.mu.Unlock()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { at := now; v.ResumedAt = &at; return true }); err != nil {
+	watchAt := t0.Add(70 * time.Minute)
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		since, until := t0, watchAt.Add(30*time.Minute)
+		v.QuietSince, v.QuietUntil = &since, &until
+		if resume {
+			at := t0
+			v.ResumedAt = &at
+		}
+		return true
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if woke := s.stuckWatch(ctx, now.Add(70*time.Minute), nil); r2CommitOverdue(woke, todo.ID) {
-		t.Fatalf("resume did not restart the hub deadline: %+v", woke)
+	return s, todo, watchAt
+}
+
+// Real task_plan(continues) takeover: the new link restarts the spent auto deadline,
+// and the 70m observation is past the moving grace, so discarding EffectiveCurrentDue
+// makes this deterministically report overdue (stable M2 detector).
+func TestStuckWatchReassignViaTaskPlanRestartsHubDeadline(t *testing.T) {
+	s, todo, at := r3StableDeadlineFixture(t, true, false)
+	if woke := s.stuckWatch(context.Background(), at, nil); r2CommitOverdue(woke, todo.ID) {
+		t.Fatalf("reassign reset missing: %+v", woke)
+	}
+}
+
+// Real resume: ResumedAt is the sole new-round evidence and restarts the auto deadline.
+func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
+	s, todo, at := r3StableDeadlineFixture(t, false, true)
+	if woke := s.stuckWatch(context.Background(), at, nil); r2CommitOverdue(woke, todo.ID) {
+		t.Fatalf("resume reset missing: %+v", woke)
+	}
+}
+
+// Negative control: the same aged fixture without a resume anchor must report overdue,
+// proving the fixture distinguishes the reset rather than suppressing the arm.
+func TestStuckWatchResumeWithoutAnchorReportsOverdue(t *testing.T) {
+	s, todo, at := r3StableDeadlineFixture(t, false, false)
+	if woke := s.stuckWatch(context.Background(), at, nil); !r2CommitOverdue(woke, todo.ID) {
+		t.Fatalf("expected overdue without resume anchor: %+v", woke)
 	}
 }
 func TestReportToSupervisorQuietWindowGatesStalledWatch(t *testing.T) {

@@ -753,11 +753,6 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		if err != nil {
 			return "", fmt.Errorf("the change could not be saved, nothing changed: %w", err)
 		}
-		if e.SetDue {
-			if p, i, perr := s.currentPlanAssignmentIn(ctx, out, nil); perr == nil && p != nil && i >= 0 {
-				_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource = dueExplicit })
-			}
-		}
 	}
 	notMoved := ""
 	if move.Target() != "" {

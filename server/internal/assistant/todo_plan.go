@@ -311,7 +311,13 @@ func (s *Service) createPieceTodo(ctx context.Context, conversation, title, note
 // todo it closes has its outcome recorded and a question's to-do answered as dropped. db.ErrTodoNotFound when it is not
 // there.
 func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo, error) {
-	return s.editTodoWithCloseActivity(ctx, id, e, false)
+	t, err := s.editTodoWithCloseActivity(ctx, id, e, false)
+	if err == nil && e.SetDue && !e.AutoDue {
+		// Any owner/tool/API due edit is a commitment: record it on the current plan
+		// task so a later takeover does not carry hub-auto lineage into a reset (#33589 R3-1).
+		s.markPlanDueCommitted(ctx, id)
+	}
+	return t, err
 }
 
 func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db.TodoEdit, checkActivity bool) (Todo, error) {
