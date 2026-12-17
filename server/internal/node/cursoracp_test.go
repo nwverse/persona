@@ -2185,10 +2185,10 @@ func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
 	rh.cursorACP.mu.Lock()
 	bridge := rh.cursorACP.active
 	rh.cursorACP.mu.Unlock()
-	if s, err := bridge.getOrDiscoverSession(sid); err == nil {
-		s.mu.Lock()
-		acpMode := s.acpMode
-		s.mu.Unlock()
+	if s, err := bridge.GetOrDiscoverSessionForTest(sid); err == nil {
+		s.MuLockForTest()
+		acpMode := s.ACPModeForTest()
+		s.MuUnlockForTest()
 		if acpMode != "plan" {
 			t.Fatalf("live ACP modeId = %q, want plan", acpMode)
 		}
