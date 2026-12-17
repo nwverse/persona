@@ -3,7 +3,6 @@ package spaceprofileadapt
 import (
 	"encoding/json"
 	"errors"
-	"path"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -108,24 +107,6 @@ func (c *Catalog) JudgeWorkdirForCaller(cwd, caller string) (Record, spaceprofil
 func (c *Catalog) OwnerSpaceSlug(cwd string) Record {
 	owner, _ := c.JudgeWorkdirForCaller(cwd, "")
 	return owner
-}
-
-// WorkdirRootOrDefault returns a configured clean workdir root, or the shared default ("work") when it is empty or
-// invalid. Invalid values are ignored here because registry admission reports them separately.
-func WorkdirRootOrDefault(raw string) string {
-	root, f := outcome.Unpack(spaceprofile.ParseWorkdirRoot(raw))
-	if f != nil {
-		return spaceprofile.WorkdirRootDefault().Wire()
-	}
-	return root.Wire()
-}
-
-// SpaceWorkdir resolves a Space's configured agent work root below its prepared directory.
-func SpaceWorkdir(spaceDir, configuredRoot string) string {
-	if spaceDir == "" {
-		return ""
-	}
-	return path.Join(spaceDir, WorkdirRootOrDefault(configuredRoot))
 }
 
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that

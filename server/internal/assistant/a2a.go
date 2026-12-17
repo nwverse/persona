@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -412,7 +411,7 @@ func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.
 	autoSpaceWorkdir := false
 	if launch.CWD == "" && ok && callerSpace != "" && callerSpace != SpaceHealth && !s.trackPolicy(ctx, callerSpace).DenyMainRead {
 		if track, tracked := s.spaceTrack(ctx, callerSpace); tracked {
-			launch.CWD = spaceprofileadapt.SpaceWorkdir(spacework.SpaceDir(dev, track.DirName), track.Config.WorkDirRoot)
+			launch.CWD = spacework.SpaceWorkdir(spacework.SpaceDir(dev.DataDir, dev.Home, track.DirName), track.Config.WorkDirRoot)
 			autoSpaceWorkdir = launch.CWD != ""
 		}
 	}
@@ -443,11 +442,11 @@ func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.
 // operation, which makes it 0700 and rejects symbolic links. The isolated sibling cwd allocated by that operation is
 // not used by A2A; the launch continues in the returned Space target directory.
 func (s *Service) ensureSpaceWorkdir(ctx context.Context, dev Device, space, cwd string) error {
-	track, ok := s.spaceTrack(ctx, space)
-	if !ok {
-		return errA2ATrackDir
+	track, _ := s.spaceTrack(ctx, space)
+	if _, err := s.prepareSpace(ctx, dev.ID, space); err != nil {
+		return fmt.Errorf("%w: %v", errA2AUnavailable, err)
 	}
-	spaceDir := spacework.SpaceDir(dev, track.DirName)
+	spaceDir := spacework.SpaceDir(dev.DataDir, dev.Home, track.DirName)
 	rel := strings.TrimPrefix(cwd, spaceDir+"/")
 	if spaceDir == "" || rel == cwd || rel == "" || strings.HasPrefix(rel, "../") {
 		return errA2ATrackDir

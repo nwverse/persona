@@ -49,8 +49,8 @@ type TaskWorkspace = assistantwire.TaskWorkspace
 type BackendWorkspaceSelection = assistantwire.BackendWorkspaceSelection
 type ContainerWorkspaceSelection = assistantwire.ContainerWorkspaceSelection
 
-type BackendLaunchRepository = taskworkspace.BackendLaunchRepository
-type TaskWorkspaceResolved = taskworkspace.TaskWorkspaceResolved
+type BackendLaunchRepository = assistantwire.BackendLaunchRepository
+type TaskWorkspaceResolved = assistantwire.TaskWorkspaceResolved
 
 func (t *PlanTask) scratchWorkspace() bool {
 	return t.Workspace != nil && t.Workspace.Mode == workspaceScratch
@@ -58,13 +58,6 @@ func (t *PlanTask) scratchWorkspace() bool {
 
 func (t *PlanTask) spaceWorkspace() bool {
 	return t.Workspace != nil && t.Workspace.Mode == workspaceSpace
-}
-
-func scratchUnsupportedError(ctx context.Context, lang i18n.Lang, machine string) error {
-	return &rpc.Error{
-		Code:    "scratch_unsupported",
-		Message: i18n.T(lang, "assistant-tasks_workspace.scratch_unsupported", i18n.Args{"machine": machine}),
-	}
 }
 
 func (s *Service) prepareScratchWorkspace(ctx context.Context, t *PlanTask, dryRun bool) (nodeproto.ScratchWorkspaceResult, error) {
@@ -80,7 +73,7 @@ func (s *Service) prepareScratchWorkspace(ctx context.Context, t *PlanTask, dryR
 	if hasMachine {
 		label = firstNonEmpty(m.Name, m.ID)
 		if !m.ScratchWorkspace {
-			return nodeproto.ScratchWorkspaceResult{}, scratchUnsupportedError(ctx, s.lang(ctx), label)
+			return nodeproto.ScratchWorkspaceResult{}, spacework.ScratchUnsupportedError(s.lang(ctx), label)
 		}
 	}
 	var res nodeproto.ScratchWorkspaceResult
@@ -92,7 +85,7 @@ func (s *Service) prepareScratchWorkspace(ctx context.Context, t *PlanTask, dryR
 	}, &res)
 	if err != nil {
 		if spacework.UnknownWorkspacePrepare(err) {
-			return nodeproto.ScratchWorkspaceResult{}, scratchUnsupportedError(ctx, s.lang(ctx), label)
+			return nodeproto.ScratchWorkspaceResult{}, spacework.ScratchUnsupportedError(s.lang(ctx), label)
 		}
 		return nodeproto.ScratchWorkspaceResult{}, err
 	}
@@ -124,7 +117,7 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	spaceDir := ""
 	callerTrack, hasCallerTrack := s.trackEntryOf(ctx, caller)
 	if caller != "" && hasHost && hasCallerTrack {
-		spaceDir = spacework.SpaceDir(hostMachine, callerTrack.DirName)
+		spaceDir = spacework.SpaceDir(hostMachine.DataDir, hostMachine.Home, callerTrack.DirName)
 	}
 	requested := strings.TrimSpace(t.Machine)
 	m, hasMachine := s.machineByName(ctx, firstNonEmpty(requested, host))
@@ -147,7 +140,7 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 			if !remoteAllowed() {
 				return i18n.Err("assistant-tasks_workspace.space_host_required")
 			}
-			target, spaceDir = m, spacework.SpaceDir(m, callerTrack.DirName)
+			target, spaceDir = m, spacework.SpaceDir(m.DataDir, m.Home, callerTrack.DirName)
 			t.prepareSpaceFirst = true
 		}
 		w.SpaceDir = spaceDir
@@ -270,7 +263,7 @@ func (s *Service) prepareSpaceWorkspace(ctx context.Context, t *PlanTask, dryRun
 	spaceDir := t.Workspace.SpaceDir
 	if spaceDir == "" && hasMachine {
 		if track, ok := s.trackEntryOf(ctx, t.Workspace.Space); ok {
-			spaceDir = spacework.SpaceDir(m, track.DirName)
+			spaceDir = spacework.SpaceDir(m.DataDir, m.Home, track.DirName)
 			t.Workspace.SpaceDir = spaceDir
 		}
 	}

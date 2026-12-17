@@ -49,14 +49,14 @@ func TestCollectDeletedGroupsByOrigin(t *testing.T) {
 	origins := map[string]string{"a": "remote", "b": "remote"}
 	calls := map[string][]string{}
 	got := CollectDeleted(ctx, "primary", []string{"a", "b", "c"}, origins, nil,
-		func(_ context.Context, machine, id string) (DeletedConversation, bool, error) {
+		func(_ context.Context, machine, id string) (string, bool, error) {
 			calls[machine] = append(calls[machine], id)
-			return DeletedConversation{ID: id, Machine: machine}, true, nil
+			return machine + ":" + id, true, nil
 		}, nil)
 	if len(calls["remote"]) != 2 || len(calls["primary"]) != 1 {
 		t.Fatalf("groups = %+v, want two remote and one primary lookup", calls)
 	}
-	if got["a"].Machine != "remote" || got["c"].Machine != "primary" {
+	if got["a"] != "remote:a" || got["c"] != "primary:c" {
 		t.Fatalf("merged rows = %+v", got)
 	}
 }

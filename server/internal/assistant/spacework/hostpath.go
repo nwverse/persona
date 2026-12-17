@@ -1,8 +1,10 @@
 package spacework
 
 import (
+	"path"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,6 +26,17 @@ func SpaceDir(dataDir, home, dirName string) string {
 		return ""
 	}
 	return NormalizeCwd(proto.NodeClean(base+"/"+dirName), home)
+}
+
+// SpaceWorkdir resolves a Space's configured agent work root below its prepared directory.
+func SpaceWorkdir(spaceDir, configuredRoot string) string {
+	if spaceDir == "" {
+		return ""
+	}
+	if configuredRoot == "" {
+		configuredRoot = spaceprofile.WorkdirRootDefault().Wire()
+	}
+	return path.Join(spaceDir, configuredRoot)
 }
 
 // PathWithin reports whether p equals dir or lies below it, comparing node paths without platform separators.

@@ -1,4 +1,4 @@
-package taskworkspace
+package assistantwire
 
 import (
 	"github.com/nwverse/persona/server/internal/repositorywire"
