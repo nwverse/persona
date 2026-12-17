@@ -10,8 +10,8 @@ func TestRadarObservationsCarryOwnerTimeReasonAndLinks(t *testing.T) {
 	at := time.Date(2030, 1, 2, 4, 0, 0, 0, time.UTC)
 	failures := []RadarFailure{{TaskID: "routine", TodoID: "todo_review", Title: "Scheduled review",
 		Owner: "conv_creator", Reason: "upstream_502", At: at, Count: 5}}
-	todo := func(id string) (RadarTodo, bool) {
-		return RadarTodo{ID: RadarTodoID(id), Title: "Review the release", Origin: "conv_origin", Supervisor: "conv_lead"}, true
+	todo := func(string) (RadarTodo, bool) {
+		return RadarTodo{ID: "todo_review", Title: "Review the release", Origin: "conv_origin", Supervisor: "conv_lead"}, true
 	}
 	links := RadarLinks{
 		Todo:         func(id string) string { return "https://hub.example/todos/" + id },
