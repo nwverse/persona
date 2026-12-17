@@ -265,10 +265,10 @@ func TestSideHandoverReviewDeliversToMainAfterSideDedup(t *testing.T) {
 					proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 				)
 				s.superviseWatch(ctx, time.Now())
+				s.superviseWatch(ctx, time.Now().Add(superviseTick)) // second pass confirms (#34221)
 			case "timeout":
 				s.superviseWatch(ctx, time.Now().Add(time.Hour))
 			}
-
 			cur := todoNow(s, todo.ID)
 			if cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" {
 				t.Fatalf("after %s handover, supervisor = %+v, want conv1", mode, cur.Supervision)
