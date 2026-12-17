@@ -222,6 +222,7 @@ import {
   resolveNewAgentPermissionModes,
   sentNewAgentPermissionMode,
   supportsFirstMessageAttachments,
+  supportsFirstMessageDirectStart,
   usableProjectFolder,
   validAbsoluteFolder
 } from '../core/NewAgentStart';
@@ -4916,7 +4917,10 @@ struct Index {
       agent: Wire.text(chosen, 'agent'),
       agentType: Wire.text(chosen, 'agent_type'),
       source: Wire.text(chosen, 'source'),
-      permissionModes: Wire.strings(chosen, 'permission_modes')
+      permissionModes: Wire.strings(chosen, 'permission_modes'),
+      // Keep absence distinguishable so explicit prompt_optional=false is not overridden by the descriptor.
+      promptOptional: Wire.has(chosen, 'prompt_optional') ? Wire.bool(chosen, 'prompt_optional') : undefined,
+      driver: Object.keys(Wire.object(chosen, 'driver')).length > 0 ? Wire.object(chosen, 'driver') : undefined
     };
   }
   private updateAgentEfforts(): void {
@@ -4934,7 +4938,9 @@ struct Index {
   }
   private promptOptional(): boolean {
     const choice = this.chosenLauncher();
-    if (Wire.bool(choice,'prompt_optional')) return true;
+    // Explicit prompt_optional (false for codex-app) is authoritative and beats the descriptor.
+    if (Wire.has(choice, 'prompt_optional')) return Wire.bool(choice, 'prompt_optional');
+    if (supportsFirstMessageDirectStart(this.newAgentLauncherMeta())) return true;
     // Only known Codex launchers without the optional-prompt capability need a first message.
     const agent = Wire.text(choice,'agent') || Wire.text(choice,'agent_type') || Wire.text(choice,'name');
     return !!agent && agent !== 'codex';
@@ -5736,12 +5742,12 @@ struct Index {
         .concat(Wire.rows(reply,'unavailable'));
       this.blockedLaunchers = blocked.filter((v:Record<string,Object>) => !!Wire.text(v,'name')).map((v:Record<string,Object>) => {
         const reason = Wire.text(Wire.object(v,'block'),'reason') || Wire.text(v,'reason') || tr('offline');
-        return new LaunchChoice(Wire.text(v,'name'),builtinLauncherTitle(Wire.text(v,'name'),Wire.text(v,'display_name')),reason,true);
+        return new LaunchChoice(Wire.text(v,'name'),builtinLauncherTitle(Wire.text(v,'name'),Wire.text(v,'display_name'),Wire.object(v,'driver')),reason,true);
       });
       this.agentLauncherOptions = allowed.map((item: Record<string,Object>) => Wire.text(item,'name'));
       this.agentTierProfile = Wire.text(Wire.object(reply,'tiers_profile'),'name');
       this.agentPresets = Wire.rows(reply,'tiers').filter((v:Record<string,Object>) => !!Wire.text(v,'name') && this.agentLauncherOptions.includes(Wire.text(v,'launcher')));
-      this.agentLauncherLabels = allowed.map((item: Record<string,Object>) => builtinLauncherTitle(Wire.text(item,'name'),Wire.text(item,'display_name')));
+      this.agentLauncherLabels = allowed.map((item: Record<string,Object>) => builtinLauncherTitle(Wire.text(item,'name'),Wire.text(item,'display_name'),Wire.object(item,'driver')));
       if (!this.agentPanel) this.loadAgentModels();
     } catch (_) { /* Older nodes support entering the existing launcher name directly. */ }
     finally {

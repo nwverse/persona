@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
+	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/claudediscovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
@@ -171,6 +172,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
+	listIncomplete             atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -270,6 +272,7 @@ type Node struct {
 	agyCleared      map[string]map[string]bool   // pane -> previous conversations excluded after session.clear
 	hostAgyRaw      map[string]map[string]string // host kind -> pane -> pre-enrichment host-reported agy conversation
 	agyRoots        agyRootsState                // agy data directories besides the default (agyroots.go)
+	agySwarms       agyswarm.Working             // the Swarm workers at work (agyswarm.go)
 	agyTitles       map[string]*agyTitleBook     // metadata path -> agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
 	pumping bool
@@ -301,7 +304,7 @@ type Node struct {
 	gateDropLogAt    time.Time                  // last rate-limited closed-gate drop log
 	gateDropCount    int                        // suppressed publishes since last closed-gate log
 	gateLoggedDrop   bool                       // whether a closed-gate drop was logged on this connection
-	sent             sentList                   // the last sessions.changed as written, not written twice (sessions_sent.go)
+	sent             nodekit.SentList           // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows         atomic.Int32               // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs         map[string]int64           // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas            map[string]quickMeta       // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
@@ -2351,19 +2354,27 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.sessionConfigReceived() // an older manager can list without sending node.configure
 		n.configured()            // a hub that lists without engine.use keeps herdr (engine.go)
 		n.useBotmux(true, true)   // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
-		n.sent.answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
+		n.sent.Answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
 		if n.personaStartedSessionsOnly.Load() {
 			if err := n.state.loaded(ctx); err != nil {
 				return nil, err
 			}
 		}
-		list := n.sessionList(ctx, true)
+		list, incomplete := n.sessionListWithCompleteness(ctx, true)
 		visible, filterCounts := n.visibleSessionsWithCounts(list)
 		n.rememberSessionProbeList(visible)
 		// The node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		return map[string]any{"sessions": visible, "persona_filter": filterCounts}, nil
+		reply := map[string]any{"sessions": visible, "persona_filter": filterCounts}
+		if incomplete {
+			reply["incomplete"] = true
+			// Clear lastList so a subsequent complete publish is not suppressed as equal to an earlier pre-reply complete list.
+			n.mu.Lock()
+			n.lastList = ""
+			n.mu.Unlock()
+		}
+		return reply, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
