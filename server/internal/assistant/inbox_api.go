@@ -152,11 +152,7 @@ func (s *Service) inboxRoutes() {
 		}
 		it, err := s.setInboxDone(r.Context(), r.PathValue("id"), in.Done, in.Dismiss)
 		if err != nil {
-			if errors.Is(err, errNoInboxItem) {
-				apierr.Write(w, http.StatusNotFound, err)
-			} else {
-				apierr.Write(w, http.StatusInternalServerError, err)
-			}
+			inboxcontext.WriteSetInboxDoneError(w, err, errors.Is(err, errNoInboxItem))
 			return
 		}
 		apierr.WriteJSON(w, it)
@@ -174,16 +170,9 @@ func (s *Service) inboxRoutes() {
 			apierr.WriteJSON(w, map[string]any{"text": text})
 			return
 		}
-		status, code := inboxcontext.DraftQuickHTTPStatus(errors.Is(err, errNoInboxItem), errors.Is(err, errReplyPolicyDenied),
+		inboxcontext.WriteDraftQuickError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errReplyPolicyDenied),
 			errors.Is(err, errSuggestionStale) || errors.Is(err, errInboxItemDone), modelUnconfigured(err),
-			errors.Is(err, errDraftWithheld), errors.Is(err, errReplyPolicyBlocked))
-		if code == assistantwire.CodeModelUnavailable {
-			apierr.WriteCode(w, status, code, i18n.Err("assistant-inbox.draft_no_model"))
-		} else if code != "" {
-			apierr.WriteCode(w, status, code, err)
-		} else {
-			apierr.Write(w, status, err)
-		}
+			errors.Is(err, errDraftWithheld), errors.Is(err, errReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
 	})
 	s.handle("POST /api/v1/inbox/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -221,8 +210,7 @@ func (s *Service) inboxRoutes() {
 				return
 			}
 			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > outboundtext.MaxMessageBytes {
-				status, code, msg, _ := inboxcontext.ReplyCodedError(i18n.OfWriter(w), true, false, false, false, false)
-				apierr.WriteBody(w, status, map[string]any{"code": code, "error": msg, "retryable": false, "delivered": "none"})
+				inboxcontext.WriteReplyCodedError(w, true, false, false, false, false)
 				return
 			}
 		}
@@ -252,23 +240,18 @@ func (s *Service) inboxRoutes() {
 		} else {
 			it, err = send()
 		}
-		if status, code, msg, ok := inboxcontext.ReplyCodedError(i18n.OfWriter(w), errors.Is(err, errInboxInvalidSender),
+		if inboxcontext.WriteReplyCodedError(w, errors.Is(err, errInboxInvalidSender),
 			errors.Is(err, errInboxSenderChanged), errors.Is(err, errMailReplyTargetChanged),
-			errors.Is(err, errDraftDismissed), errors.Is(err, errInboxItemDone)); ok {
-			apierr.WriteBody(w, status, map[string]any{"code": code, "error": msg, "retryable": false, "delivered": "none"})
+			errors.Is(err, errDraftDismissed), errors.Is(err, errInboxItemDone)) {
 			return
 		}
 		switch {
 		case errors.Is(err, errReplyTargetChanged):
 			s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err, it)
-		case errors.Is(err, errNoInboxItem):
-			apierr.Write(w, http.StatusNotFound, err)
-		case errors.Is(err, errAnswerOnly):
-			apierr.Write(w, http.StatusForbidden, err)
-		case err != nil && s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err):
+		case err != nil && !errors.Is(err, errNoInboxItem) && !errors.Is(err, errAnswerOnly) && s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err):
 			// in doubt (delivered unknown), or why nothing was sent (#9125)
 		case err != nil:
-			apierr.Write(w, http.StatusBadGateway, err)
+			inboxcontext.WriteReplyFallbackError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errAnswerOnly))
 		default:
 			apierr.WriteJSON(w, it)
 		}
@@ -283,16 +266,11 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		it, err := s.setDocStatus(r.Context(), r.PathValue("id"), in)
-		switch {
-		case errors.Is(err, errNoInboxItem):
-			apierr.Write(w, http.StatusNotFound, err)
-		case errors.Is(err, errNoDocRow):
-			apierr.Write(w, http.StatusBadRequest, err)
-		case err != nil:
-			apierr.Write(w, http.StatusBadGateway, err)
-		default:
-			apierr.WriteJSON(w, it)
+		if err != nil {
+			inboxcontext.WriteDocStatusError(w, err, errors.Is(err, errNoInboxItem), errors.Is(err, errNoDocRow))
+			return
 		}
+		apierr.WriteJSON(w, it)
 	})
 	// A pull to refresh: the hub reads every source now and hands it over before it answers. When that fails nothing
 	// was read now: 502 inbox_refresh_failed, the collect's error as the detail, so the apps say the refresh did not
@@ -308,9 +286,7 @@ func (s *Service) inboxRoutes() {
 		}
 		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, in, nil); err != nil {
 			s.logf("inbox: refresh: %v", err)
-			l := i18n.OfWriter(w)
-			apierr.WriteBody(w, http.StatusBadGateway, map[string]any{"code": assistantwire.CodeInboxRefreshFailed,
-				"error": i18n.T(l, "assistant-inbox.refresh_failed"), "detail": i18n.Localize(err, l), "retryable": true})
+			inboxcontext.WriteInboxRefreshError(w, err)
 			return
 		}
 		s.writeInboxList(w, r, r.URL.Query().Get("sources") == "all", false)
