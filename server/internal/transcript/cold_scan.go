@@ -154,9 +154,8 @@ func (f *File) coldScanFor(highlights bool) *coldScan {
 		}
 		s.stop.Store(true)
 	}
-	end := min(f.base, max(len(f.win.starts)-1, 0)) // base == len(starts) marks a skipped last line the index cannot address
 	s := &coldScan{
-		highlights: highlights, path: f.Path, ino: f.ino, gen: f.gen, win: f.win, end: end,
+		highlights: highlights, path: f.Path, ino: f.ino, gen: f.gen, win: f.win, end: f.base,
 		withTree:  !f.coldTreeInstalled(highlights),
 		hotSize:   f.offset,
 		ephemeral: f.tree.hasEphemeralState(),
@@ -261,7 +260,7 @@ func (s *coldScan) run() {
 		return
 	}
 	st, err := statOpenedTranscript(fh)
-	if err == nil && ((s.ino != 0 && inode(st) != s.ino) || st.Size() < s.win.starts[s.end]) {
+	if err == nil && ((s.ino != 0 && inode(st) != s.ino) || st.Size() < s.win.lineStart(s.end+1, s.win.end)) {
 		err = errColdScanChanged
 	}
 	if err != nil {
