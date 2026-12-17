@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/agentexec/agy/filelinks"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agyfulltext"
 	"github.com/nwverse/persona/server/internal/node/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agyplan"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
@@ -56,33 +56,33 @@ type agyStepTurnError struct {
 }
 
 type agyStep struct {
-	Index                    *int                    `json:"step_index"`
-	Type                     string                  `json:"type"`
-	Source                   string                  `json:"source"`
-	Steered                  bool                    `json:"steered"`
-	Status                   string                  `json:"status"`
-	CreatedAt                string                  `json:"created_at"`
-	UpdatedAt                string                  `json:"updated_at"`
-	Content                  string                  `json:"content"`
-	ClientMsgID              string                  `json:"client_msg_id"`
-	Thinking                 string                  `json:"thinking"`
-	Error                    string                  `json:"error"`
-	TurnError                *agyStepTurnError       `json:"turn_error,omitempty"`
+	Index                    *int                 `json:"step_index"`
+	Type                     string               `json:"type"`
+	Source                   string               `json:"source"`
+	Steered                  bool                 `json:"steered"`
+	Status                   string               `json:"status"`
+	CreatedAt                string               `json:"created_at"`
+	UpdatedAt                string               `json:"updated_at"`
+	Content                  string               `json:"content"`
+	ClientMsgID              string               `json:"client_msg_id"`
+	Thinking                 string               `json:"thinking"`
+	Error                    string               `json:"error"`
+	TurnError                *agyStepTurnError    `json:"turn_error,omitempty"`
 	PromptNotice             *promptnotice.Notice `json:"prompt_notice,omitempty"`
-	Model                    string                  `json:"model"`
-	InputTokens              int64                   `json:"input_tokens"`
-	OutputTokens             int64                   `json:"output_tokens"`
-	CacheReadTokens          int64                   `json:"cache_read_tokens"`
-	CacheReadInputTokens     int64                   `json:"cache_read_input_tokens"`
-	CacheWriteTokens         int64                   `json:"cache_write_tokens"`
-	CacheCreationInputTokens int64                   `json:"cache_creation_input_tokens"`
-	CacheWrite1hTokens       int64                   `json:"cache_write_1h_tokens"`
-	ContextWindow            int                     `json:"context_window"`
-	ModelContextWindow       int                     `json:"model_context_window"`
-	Usage                    *agyStepUsage           `json:"usage"`
-	TruncatedFields          []string                `json:"truncated_fields"`
-	Media                    json.RawMessage         `json:"media"`
-	ToolCalls                []*agyToolCall          `json:"tool_calls"`
+	Model                    string               `json:"model"`
+	InputTokens              int64                `json:"input_tokens"`
+	OutputTokens             int64                `json:"output_tokens"`
+	CacheReadTokens          int64                `json:"cache_read_tokens"`
+	CacheReadInputTokens     int64                `json:"cache_read_input_tokens"`
+	CacheWriteTokens         int64                `json:"cache_write_tokens"`
+	CacheCreationInputTokens int64                `json:"cache_creation_input_tokens"`
+	CacheWrite1hTokens       int64                `json:"cache_write_1h_tokens"`
+	ContextWindow            int                  `json:"context_window"`
+	ModelContextWindow       int                  `json:"model_context_window"`
+	Usage                    *agyStepUsage        `json:"usage"`
+	TruncatedFields          []string             `json:"truncated_fields"`
+	Media                    json.RawMessage      `json:"media"`
+	ToolCalls                []*agyToolCall       `json:"tool_calls"`
 	seq                      int
 	key                      string
 	branch                   string

@@ -43,10 +43,10 @@ const (
 // FileSignInEnv is the agy setting that keeps its sign-in in the token file of its data directory, never the OS
 // keyring.
 const (
-	FileSignInEnv       = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
-	LegacyTokenFile     = "antigravity-oauth-token"
-	UnifiedTokenFile    = "antigravity-oauth-token-unified"
-	UnifiedSessionFile  = "antigravity-oauth-token-unified-session"
+	FileSignInEnv      = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+	LegacyTokenFile    = "antigravity-oauth-token"
+	UnifiedTokenFile   = "antigravity-oauth-token-unified"
+	UnifiedSessionFile = "antigravity-oauth-token-unified-session"
 )
 
 // SignInFiles are the sign-in files a model.run's own agy folder links.

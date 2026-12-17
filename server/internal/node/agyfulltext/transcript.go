@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/agentexec/agy/filelinks"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 var (
