@@ -118,6 +118,7 @@ go server/internal/agentexec/codex/codexrewrite core
 go server/internal/agentexec/codex/codexspare core
 go server/internal/agentexec/light core
 go server/internal/agentexec/termhost core
+go server/internal/agentexec/termhost/hostproc core
 go server/internal/agentexec/cursor core
 go server/internal/agentexec/t3code core
 go server/internal/agentexec/t3code/status core
