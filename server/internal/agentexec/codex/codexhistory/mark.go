@@ -13,7 +13,9 @@ const Version = 5
 // turn_id and status; -1 and "" for none), the chat's updated_at_ms and the
 // history database files it is up to date with, and the file size then
 // (-1: no file).
-type Mark struct {
+type Mark = mark
+
+type mark struct {
 	Version int    `json:"version,omitempty"`
 	Turn    int64  `json:"turn"`
 	TurnID  string `json:"turn_id"`

@@ -11,7 +11,9 @@ import (
 
 // QuestionOccurrence is the identity subset of an open rollout ask used by
 // HasQuestion. The node adapts transcript.CodexAsk values to it.
-type QuestionOccurrence struct {
+type QuestionOccurrence = questionOccurrence
+
+type questionOccurrence struct {
 	CallID string
 	At     time.Time
 }

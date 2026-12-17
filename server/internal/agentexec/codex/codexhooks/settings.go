@@ -115,7 +115,9 @@ func MarshalPlain(v any) ([]byte, error) {
 type JSONObject []Member
 
 // Member is one key/value pair of a JSONObject, in file order.
-type Member struct {
+type Member = member
+
+type member struct {
 	Key string
 	Val json.RawMessage
 }

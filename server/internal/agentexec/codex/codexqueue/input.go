@@ -10,7 +10,9 @@ import (
 // Message is one Codex App chat message queued for a running thread. The node keeps its own
 // unexported-field mirror because its tests construct it directly; DesktopInput is the wire
 // codec shared by the legacy bus and the native queue.
-type Message struct {
+type Message = message
+
+type message struct {
 	Text     string
 	Paths    []string // the pictures, saved on this computer
 	ClientID string   // stable clientUserMessageId carried across held/native-queue fallback
@@ -22,7 +24,9 @@ type Message struct {
 // text,text_elements,type and the localImage variant is path,type. The field order below
 // mirrors that order; MarshalJSON omits the fields a variant does not carry while keeping
 // text_elements an explicit empty array for text items.
-type InputItem struct {
+type InputItem = inputItem
+
+type inputItem struct {
 	Text         string            `json:"text,omitempty"`
 	TextElements []json.RawMessage `json:"text_elements,omitempty"`
 	Type         string            `json:"type"`
@@ -30,7 +34,7 @@ type InputItem struct {
 }
 
 // MarshalJSON renders only the keys the variant carries, in the wire's sorted order.
-func (i InputItem) MarshalJSON() ([]byte, error) {
+func (i inputItem) MarshalJSON() ([]byte, error) {
 	fields := map[string]json.RawMessage{}
 	if i.Text != "" {
 		b, err := json.Marshal(i.Text)

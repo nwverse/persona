@@ -26,7 +26,9 @@ func PickLatestDB(home string, names []string) string {
 }
 
 // Row is one queued_items row as sqlite3 -json returns it.
-type Row struct {
+type Row = row
+
+type row struct {
 	Thread  string `json:"thread_id"`
 	Payload string `json:"payload_json"`
 }

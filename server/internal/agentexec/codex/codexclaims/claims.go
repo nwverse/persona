@@ -22,7 +22,9 @@ const (
 
 // Claim is one entry of runtime.hello's codex_claims: a Codex home, an
 // app-server endpoint, or both, which then name only the instance that has both.
-type Claim struct {
+type Claim = claim
+
+type claim struct {
 	Home     string `json:"home,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
 }

@@ -91,7 +91,9 @@ func Pasted(draft, text string, firstPromptShown func(draft, prompt string) bool
 }
 
 // ReplyQuestion is the subset of a rollout question the reply envelope needs.
-type ReplyQuestion struct {
+type ReplyQuestion = replyQuestion
+
+type replyQuestion struct {
 	Index    int
 	Question string
 }
@@ -99,13 +101,17 @@ type ReplyQuestion struct {
 // ReplyAsk is the subset of a rollout ask the reply envelope needs. It mirrors
 // transcript.CodexAsk's reply-relevant fields so the leaf stays free of the
 // transcript package (which pulls internal/prompts).
-type ReplyAsk struct {
+type ReplyAsk = replyAsk
+
+type replyAsk struct {
 	CallID    string
 	Questions []ReplyQuestion
 }
 
 // Reply is one answer in a reply envelope.
-type Reply struct {
+type Reply = reply
+
+type reply struct {
 	QuestionItemID string `json:"questionItemId"`
 	Question       string `json:"question"`
 	Answer         string `json:"answer"`

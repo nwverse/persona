@@ -16,7 +16,9 @@ import (
 // CachedModel is one model row decoded from the Desktop models cache or a
 // model/list catalog. Both the snake_case and camelCase effort/name aliases are
 // retained because historical caches and wire responses use either spelling.
-type CachedModel struct {
+type CachedModel = cachedModel
+
+type cachedModel struct {
 	Slug              string              `json:"slug"`
 	Model             string              `json:"model"`
 	ID                string              `json:"id"`
@@ -38,12 +40,12 @@ type CachedModel struct {
 }
 
 // ModelID returns the canonical model identifier (slug, then model, then id).
-func (m CachedModel) ModelID() string {
+func (m cachedModel) ModelID() string {
 	return strings.TrimSpace(cmp.Or(m.Slug, m.Model, m.ID))
 }
 
 // Visible reports whether the model is not hidden and has a listable visibility.
-func (m CachedModel) Visible() bool {
+func (m cachedModel) Visible() bool {
 	if m.Hidden {
 		return false
 	}
@@ -52,7 +54,7 @@ func (m CachedModel) Visible() bool {
 
 // Efforts returns the deduplicated effort levels, default effort and service
 // tiers from either wire spelling.
-func (m CachedModel) Efforts() (levels []string, def string, tiers []proto.ServiceTier) {
+func (m cachedModel) Efforts() (levels []string, def string, tiers []proto.ServiceTier) {
 	levels = []string{}
 	for _, x := range m.Levels {
 		if e := strings.TrimSpace(x.Effort); e != "" && !slices.Contains(levels, e) {
@@ -351,7 +353,9 @@ func ReadHomeModels(home string) []proto.AgentModel {
 }
 
 // Efforts is the typed effort metadata for one model key.
-type Efforts struct {
+type Efforts = efforts
+
+type efforts struct {
 	Levels []string
 	Def    string
 	Tiers  []proto.ServiceTier

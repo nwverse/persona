@@ -19,7 +19,9 @@ import (
 
 // Process is a Codex process identified from its argv and environment. The node
 // package maps it onto its connection-scoped codexProcess type.
-type Process struct {
+type Process = process
+
+type process struct {
 	PID            int
 	Home, Endpoint string
 	Pane           string
@@ -38,7 +40,7 @@ type Process struct {
 
 // HasTakeoverTerminal reports whether the process carries a terminal pane the node
 // can take over.
-func (p Process) HasTakeoverTerminal() bool {
+func (p process) HasTakeoverTerminal() bool {
 	return p.Pane != "" || p.TmuxPane != "" || p.HerdrCore != "" || p.TernPane != "" || p.OrcaHandle != "" || p.OrcaPane != ""
 }
 

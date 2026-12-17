@@ -33,7 +33,7 @@ func PolicyHost(host string) bool {
 
 // OffersDecision reports whether decision is one of the request's advertised
 // available decisions; a request without the list offers every decision.
-func (r RemoteRequest) OffersDecision(decision any) bool {
+func (r remoteRequest) OffersDecision(decision any) bool {
 	want := string(marshalJSON(decision))
 	return len(r.AvailableDecisions) == 0 || slices.ContainsFunc(r.AvailableDecisions, func(option json.RawMessage) bool {
 		return CompactJSON(option) == want
@@ -41,14 +41,14 @@ func (r RemoteRequest) OffersDecision(decision any) bool {
 }
 
 // OffersAlways reports whether the amendments' "always" decision is offered.
-func (r RemoteRequest) OffersAlways(a ApprovalAmendments, allow bool) bool {
+func (r remoteRequest) OffersAlways(a ApprovalAmendments, allow bool) bool {
 	return r.OffersDecision(a.Approval(proto.Resolution{Allow: &allow, Always: true}, false))
 }
 
 // ApprovalAmendments validates the request's network/exec amendments against
 // the advertised decisions and annotates ix with the persistent "always"
 // labels and scope reason.
-func (r RemoteRequest) ApprovalAmendments(ix *proto.Interaction, home string, lang i18n.Lang) ApprovalAmendments {
+func (r remoteRequest) ApprovalAmendments(ix *proto.Interaction, home string, lang i18n.Lang) ApprovalAmendments {
 	var a ApprovalAmendments
 	var network []json.RawMessage
 	if json.Unmarshal(r.NetworkAmendments, &network) == nil {
@@ -138,7 +138,7 @@ func (a ApprovalAmendments) Approval(res proto.Resolution, legacy bool) any {
 // UserInputCard projects an item/tool/requestUserInput request onto the
 // interaction card: a secret field card, a text form schema or native
 // questions. It reports false when the request cannot be represented.
-func (r RemoteRequest) UserInputCard(ix *proto.Interaction) bool {
+func (r remoteRequest) UserInputCard(ix *proto.Interaction) bool {
 	ix.ToolName, ix.CanCancel = "request_user_input", true
 	hasSecret, hasChoices, hasOptionalText := false, false, false
 	ids := make(map[string]bool, len(r.Questions))

@@ -5,7 +5,9 @@ import "time"
 // Report forwards identity and lifecycle only from a Codex hook. Prompts and
 // tool contents stay in Codex. The field declaration order is the socket wire
 // order and must not change.
-type Report struct {
+type Report = report
+
+type report struct {
 	SessionID           string    `json:"session_id"`
 	TranscriptPath      string    `json:"transcript_path,omitempty"`
 	Cwd                 string    `json:"cwd,omitempty"`

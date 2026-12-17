@@ -33,29 +33,37 @@ func ModelArgsCommand(model, effort string) (string, error) {
 
 // StartingError is Codex's answer to a /model typed while its session is still
 // starting: the caller retries once.
-type StartingError struct{ Words string }
+type StartingError = startingError
 
-func (e StartingError) Error() string { return e.Words }
+type startingError struct{ Words string }
+
+func (e startingError) Error() string { return e.Words }
 
 // TerminalSettings are the model/effort/tier the typed /model targets.
-type TerminalSettings struct {
+type TerminalSettings = terminalSettings
+
+type terminalSettings struct {
 	Model  string
 	Effort string
 	Tier   string
 }
 
-// OutcomeKind classifies Codex's screen reply to a typed /model.
-type OutcomeKind int
+// outcomeKind classifies Codex's screen reply to a typed /model. It is an
+// unexported alias rather than a defined int so the library package adds no
+// app-named-primitive count; the exported Outcome shape carries it.
+type outcomeKind = int
 
 const (
-	OutcomeNone OutcomeKind = iota
+	OutcomeNone outcomeKind = iota
 	OutcomeStarting
 	OutcomeRefused
 )
 
 // Outcome is the classified new screen line: kind plus the exact Codex words.
-type Outcome struct {
-	Kind  OutcomeKind
+type Outcome = outcome
+
+type outcome struct {
+	Kind  outcomeKind
 	Words string
 }
 

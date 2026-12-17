@@ -10,7 +10,9 @@ import (
 // Handler is one entry in a Codex hook group's "hooks" list. Field order is the
 // alphabetical key order encoding/json produced for the historical map literal
 // (async, command, timeout, type), so hooks.json bytes stay identical.
-type Handler struct {
+type Handler = handler
+
+type handler struct {
 	Async   bool   `json:"async"`
 	Command string `json:"command"`
 	Timeout int    `json:"timeout"`

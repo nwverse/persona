@@ -9,7 +9,9 @@ import (
 // Request is the union of the request params the node reads from a Codex
 // app-server connection (the assistant process path and the shared-server
 // observer). ToolParams stays raw: it is only marshaled again onto the card.
-type Request struct {
+type Request = request
+
+type request struct {
 	ThreadID    string            `json:"threadId"`
 	TurnID      string            `json:"turnId"`
 	ItemID      string            `json:"itemId"`
@@ -28,13 +30,17 @@ type Request struct {
 }
 
 // Meta is the _meta block of a request.
-type Meta struct {
+type Meta = meta
+
+type meta struct {
 	Kind       string          `json:"codex_approval_kind"`
 	ToolParams json.RawMessage `json:"tool_params"`
 }
 
 // RequestQuestion is one question of the assistant-process request shape.
-type RequestQuestion struct {
+type RequestQuestion = requestQuestion
+
+type requestQuestion struct {
 	ID       string                  `json:"id"`
 	Header   string                  `json:"header"`
 	Question string                  `json:"question"`
@@ -42,7 +48,9 @@ type RequestQuestion struct {
 }
 
 // RequestQuestionOption is one option of a RequestQuestion.
-type RequestQuestionOption struct {
+type RequestQuestionOption = requestQuestionOption
+
+type requestQuestionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description"`
 }
@@ -50,7 +58,9 @@ type RequestQuestionOption struct {
 // RemoteRequest is the shared-server observer request: Request plus the
 // app-server-only fields. Command and Questions shadow the embedded shapes
 // with their app-server types (the shallowest field wins in encoding/json).
-type RemoteRequest struct {
+type RemoteRequest = remoteRequest
+
+type remoteRequest struct {
 	Request
 	ConversationID     string                     `json:"conversationId"`
 	CallID             string                     `json:"callId"`
@@ -68,7 +78,9 @@ type RemoteRequest struct {
 }
 
 // RemoteQuestion is one app-server user-input question.
-type RemoteQuestion struct {
+type RemoteQuestion = remoteQuestion
+
+type remoteQuestion struct {
 	proto.Question
 	ID          string `json:"id"`
 	IsOther     bool   `json:"isOther"`
@@ -77,7 +89,9 @@ type RemoteQuestion struct {
 }
 
 // NetworkAmendment is one proposed network-policy rule.
-type NetworkAmendment struct {
+type NetworkAmendment = networkAmendment
+
+type networkAmendment struct {
 	Action string `json:"action"`
 	Host   string `json:"host"`
 }
@@ -89,26 +103,34 @@ type ApprovalAmendments struct {
 }
 
 // AnswerValues is the {"answers": [...]} body of one question key.
-type AnswerValues struct {
+type AnswerValues = answerValues
+
+type answerValues struct {
 	Answers []string `json:"answers"`
 }
 
 // UserInputAnswers is the typed {"answers": {<question id>: ...}} reply. The
 // question ids are dynamic map keys.
-type UserInputAnswers struct {
+type UserInputAnswers = userInputAnswers
+
+type userInputAnswers struct {
 	Answers map[string]AnswerValues `json:"answers"`
 }
 
 // PermissionsReply is the typed permissions reply; field order is the sorted
 // key order (permissions, scope).
-type PermissionsReply struct {
+type PermissionsReply = permissionsReply
+
+type permissionsReply struct {
 	Permissions map[string]json.RawMessage `json:"permissions"`
 	Scope       string                     `json:"scope"`
 }
 
 // ElicitationReply is the typed elicitation reply; _meta sorts before action
 // and content.
-type ElicitationReply struct {
+type ElicitationReply = elicitationReply
+
+type elicitationReply struct {
 	Meta    any             `json:"_meta"`
 	Action  string          `json:"action"`
 	Content json.RawMessage `json:"content"`
@@ -116,66 +138,90 @@ type ElicitationReply struct {
 
 // ApprovalToolInput is the screen approval card's tool input; its fields are
 // declared in the sorted JSON key order (command, detail, title).
-type ApprovalToolInput struct {
+type ApprovalToolInput = approvalToolInput
+
+type approvalToolInput struct {
 	Command string `json:"command"`
 	Detail  string `json:"detail"`
 	Title   string `json:"title"`
 }
 
 // LegacyDenyDecision is the legacy {"denied":{"rejection": ...}} decision.
-type LegacyDenyDecision struct {
+type LegacyDenyDecision = legacyDenyDecision
+
+type legacyDenyDecision struct {
 	Denied LegacyDenyBody `json:"denied"`
 }
 
 // LegacyDenyBody is the rejected decision body.
-type LegacyDenyBody struct {
+type LegacyDenyBody = legacyDenyBody
+
+type legacyDenyBody struct {
 	Rejection string `json:"rejection"`
 }
 
 // ExecPolicyDecision is the modern execpolicy amendment decision.
-type ExecPolicyDecision struct {
+type ExecPolicyDecision = execPolicyDecision
+
+type execPolicyDecision struct {
 	AcceptWithExecpolicyAmendment ExecPolicyAmendment `json:"acceptWithExecpolicyAmendment"`
 }
 
 // ExecPolicyAmendment is the modern execpolicy amendment body.
-type ExecPolicyAmendment struct {
+type ExecPolicyAmendment = execPolicyAmendment
+
+type execPolicyAmendment struct {
 	ExecpolicyAmendment []string `json:"execpolicy_amendment"`
 }
 
 // LegacyExecPolicyDecision is the legacy execpolicy amendment decision.
-type LegacyExecPolicyDecision struct {
+type LegacyExecPolicyDecision = legacyExecPolicyDecision
+
+type legacyExecPolicyDecision struct {
 	ApprovedExecpolicyAmendment LegacyExecPolicyAmendment `json:"approved_execpolicy_amendment"`
 }
 
 // LegacyExecPolicyAmendment is the legacy execpolicy amendment body.
-type LegacyExecPolicyAmendment struct {
+type LegacyExecPolicyAmendment = legacyExecPolicyAmendment
+
+type legacyExecPolicyAmendment struct {
 	ProposedExecpolicyAmendment []string `json:"proposed_execpolicy_amendment"`
 }
 
 // NetworkPolicyDecision is the modern network-policy amendment decision.
-type NetworkPolicyDecision struct {
+type NetworkPolicyDecision = networkPolicyDecision
+
+type networkPolicyDecision struct {
 	ApplyNetworkPolicyAmendment NetworkPolicyAmendment `json:"applyNetworkPolicyAmendment"`
 }
 
 // NetworkPolicyAmendment wraps the rule under the wire's snake_case key.
-type NetworkPolicyAmendment struct {
+type NetworkPolicyAmendment = networkPolicyAmendment
+
+type networkPolicyAmendment struct {
 	NetworkPolicyAmendment NetworkAmendment `json:"network_policy_amendment"`
 }
 
 // LegacyNetworkPolicyDecision is the legacy network-policy decision, whose
 // outer and inner keys are both network_policy_amendment.
-type LegacyNetworkPolicyDecision struct {
+type LegacyNetworkPolicyDecision = legacyNetworkPolicyDecision
+
+type legacyNetworkPolicyDecision struct {
 	NetworkPolicyAmendment LegacyNetworkPolicyAmendment `json:"network_policy_amendment"`
 }
 
 // LegacyNetworkPolicyAmendment is the legacy network-policy body.
-type LegacyNetworkPolicyAmendment struct {
+type LegacyNetworkPolicyAmendment = legacyNetworkPolicyAmendment
+
+type legacyNetworkPolicyAmendment struct {
 	NetworkPolicyAmendment NetworkAmendment `json:"network_policy_amendment"`
 }
 
 // FormFieldSchema is one form property; minLength sorts first and is omitted
 // when zero.
-type FormFieldSchema struct {
+type FormFieldSchema = formFieldSchema
+
+type formFieldSchema struct {
 	MinLength int    `json:"minLength,omitempty"`
 	Title     string `json:"title"`
 	Type      string `json:"type"`
@@ -183,24 +229,32 @@ type FormFieldSchema struct {
 
 // FormSchema is the form schema root; properties, required, type is the sorted
 // key order.
-type FormSchema struct {
+type FormSchema = formSchema
+
+type formSchema struct {
 	Properties map[string]FormFieldSchema `json:"properties"`
 	Required   []string                   `json:"required,omitempty"`
 	Type       string                     `json:"type"`
 }
 
 // FirstUnconfirmedData is the fixed {"delivered":"unknown"} error data.
-type FirstUnconfirmedData struct {
+type FirstUnconfirmedData = firstUnconfirmedData
+
+type firstUnconfirmedData struct {
 	Delivered string `json:"delivered"`
 }
 
 // BusyAnswerData is the {"delivered":"none","reason": ...} busy error data.
-type BusyAnswerData struct {
+type BusyAnswerData = busyAnswerData
+
+type busyAnswerData struct {
 	Delivered string `json:"delivered"`
 	Reason    string `json:"reason"`
 }
 
 // DeliveredNoneData is the {"delivered":"none"} refusal data.
-type DeliveredNoneData struct {
+type DeliveredNoneData = deliveredNoneData
+
+type deliveredNoneData struct {
 	Delivered string `json:"delivered"`
 }

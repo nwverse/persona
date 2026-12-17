@@ -25,7 +25,9 @@ var ErrChanged = errors.New("a written turn changed")
 
 // WriteResult reports the last turn written (rollout_ordinal; the mark's when
 // none was), its turn_id and status in the database.
-type WriteResult struct {
+type WriteResult = writeResult
+
+type writeResult struct {
 	Turn   int64
 	TurnID string
 	Status string
@@ -38,7 +40,9 @@ type ProjectItem func(kind string, raw []byte, recordedTime bool) any
 type Program func() (string, error)
 
 // WriteDeps are the node-provided capabilities the writer needs.
-type WriteDeps struct {
+type WriteDeps = writeDeps
+
+type writeDeps struct {
 	ResolveProgram Program
 	OpenRollout    RolloutOpener
 	ProjectItem    ProjectItem

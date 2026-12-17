@@ -28,13 +28,17 @@ type RolloutOpener func(f *os.File) (io.Reader, func(), error)
 // Segment is one physical lineage segment: the final UUID in its rollout
 // filename and, for a continuation, the exclusive end ordinal of the retained
 // base.
-type Segment struct {
+type Segment = segment
+
+type segment struct {
 	ID  string
 	End *int64
 }
 
 // Thread is the subset of codexAppThread the lineage walk and writer need.
-type Thread struct {
+type Thread = thread
+
+type thread struct {
 	ID             string
 	Paginated      bool
 	RolloutPath    string

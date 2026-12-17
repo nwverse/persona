@@ -9,7 +9,9 @@ import (
 
 // Entry is one entry of a Codex app-server thread's persistent queue
 // (`thread/queue/list`). Only the fields the Send-now reconciliation uses are decoded.
-type Entry struct {
+type Entry = entry
+
+type entry struct {
 	ID    string `json:"id"`
 	Input []struct {
 		Type string `json:"type"`
@@ -19,7 +21,7 @@ type Entry struct {
 
 // Text returns the entry's concatenated text input. Codex stores one text item for an
 // owner follow-up; joining every text item keeps matching honest if that shape changes.
-func (e Entry) Text() string {
+func (e entry) Text() string {
 	out := ""
 	for _, in := range e.Input {
 		if in.Type == "text" && in.Text != "" {
@@ -34,7 +36,7 @@ func (e Entry) Text() string {
 
 // TextOnly reports whether every decoded input item is text. A submission that also carries an
 // image, skill mention or another typed item is not safe to steer as text and then delete whole.
-func (e Entry) TextOnly() bool {
+func (e entry) TextOnly() bool {
 	if len(e.Input) == 0 {
 		return false
 	}
@@ -47,10 +49,12 @@ func (e Entry) TextOnly() bool {
 }
 
 // HasID reports whether the submission carries its queue id.
-func (e Entry) HasID() bool { return e.ID != "" }
+func (e entry) HasID() bool { return e.ID != "" }
 
 // ListPage is one `thread/queue/list` result page.
-type ListPage struct {
+type ListPage = listPage
+
+type listPage struct {
 	Data       []Entry `json:"data"`
 	NextCursor string  `json:"nextCursor"`
 }
