@@ -13,12 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexmodel"
@@ -428,23 +425,6 @@ func runCodexBinaryVersion(ctx context.Context, exe string) ([]byte, error) {
 	return cmd.Output()
 }
 
-type codexBinaryVersionEntry struct {
-	info    os.FileInfo
-	mod     time.Time
-	size    int64
-	version string
-	read    bool
-	retryAt time.Time
-}
-
-// codexBinaryVersions caches `<exe> --version` by executable path and modification time (plus size and file identity)
-// so a machine with multiple Codex binaries does not thrash a single slot or re-run `--version` on every refresh.
-var codexBinaryVersions = struct {
-	sync.Mutex
-	byPath map[string]codexBinaryVersionEntry
-	flight singleflight.Group
-}{byPath: map[string]codexBinaryVersionEntry{}}
-
 // codexTerminalVersion is the Codex version running in pane a (from its executable's `--version`, cached by path and
 // mtime), falling back to the rollout's first session_meta cli_version when the pane process cannot be read (#13290).
 func (n *Node) codexTerminalVersion(ctx context.Context, a host.Agent, rollout string, fresh bool) string {
@@ -528,51 +508,9 @@ func codexScriptInArgv(argv []string) string {
 
 // codexBinaryVersion returns the version reported by `<exe> --version`, cached by executable path and modification time
 // (along with size and file identity so in-place writes, atomic replacements, and repointed symlinks all invalidate).
-// Returns "" when exe cannot be stated, fails to run, times out, or outputs no version.
+// The cache core lives in codexdiscovery; the node runner and retry window stay as the test seams below.
 func codexBinaryVersion(ctx context.Context, exe string) string {
-	if exe == "" || ctx.Err() != nil {
-		return ""
-	}
-	st, err := os.Stat(exe)
-	if err != nil || !st.Mode().IsRegular() {
-		return ""
-	}
-	now := time.Now()
-	codexBinaryVersions.Lock()
-	cached, ok := codexBinaryVersions.byPath[exe]
-	codexBinaryVersions.Unlock()
-	if ok && os.SameFile(cached.info, st) && cached.mod.Equal(st.ModTime()) && cached.size == st.Size() {
-		if cached.read {
-			return cached.version
-		}
-		if now.Before(cached.retryAt) {
-			return ""
-		}
-	}
-	key := exe + "\x00" + strconv.FormatInt(st.ModTime().UnixNano(), 10) + "\x00" + strconv.FormatInt(st.Size(), 10)
-	v, _, _ := codexBinaryVersions.flight.Do(key, func() (any, error) {
-		out, runErr := codexRunVersion(ctx, exe)
-		if runErr != nil && ctx.Err() != nil {
-			return "", nil // caller cancelled: keep nothing so a healthy caller can read it
-		}
-		var version string
-		if runErr == nil {
-			version = parseCodexVersion(string(out))
-		}
-		entry := codexBinaryVersionEntry{info: st, mod: st.ModTime(), size: st.Size(), version: version, read: version != ""}
-		if !entry.read {
-			entry.retryAt = time.Now().Add(codexBinaryVersionRetry)
-		}
-		codexBinaryVersions.Lock()
-		if len(codexBinaryVersions.byPath) >= 256 {
-			codexBinaryVersions.byPath = map[string]codexBinaryVersionEntry{}
-		}
-		codexBinaryVersions.byPath[exe] = entry
-		codexBinaryVersions.Unlock()
-		return version, nil
-	})
-	s, _ := v.(string)
-	return s
+	return codexdiscovery.BinaryVersions.Version(ctx, exe, codexRunVersion, codexBinaryVersionRetry)
 }
 
 // codexSessionVersions caches the Codex version each rollout's session_meta names (codexRolloutVersion): it never
