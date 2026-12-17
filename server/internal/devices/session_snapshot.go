@@ -31,14 +31,6 @@ func (m *Machine) sessionsRevision() uint64 {
 	return m.sessionRevision
 }
 
-// The reconnect read can finish after a newer sessions.changed notification.
-// Only install its snapshot if neither the connection nor the list advanced.
-// Direct snapshots have no request sequence and retain the original peer/revision fencing.
-func (m *Machine) setInitialSessions(peer *rpc.Peer, revision uint64, list []proto.Session) bool {
-	accepted, _ := m.installSessionsSnapshot(&sessionSnapshot{peer: peer, revision: revision}, list, true, false)
-	return accepted
-}
-
 // installSessionsSnapshot applies request sequencing separately from sessions.changed revision fencing.
 // Its second result asks the caller to forward the current list left unforwarded by a newer response.
 func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []proto.Session, complete, forward bool) (bool, bool) {
@@ -79,14 +71,10 @@ func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []prot
 	return true, false
 }
 
-// acceptSessionsList installs and optionally forwards a response only while its attempt still owns the current list.
+// acceptSessionsListWithCompleteness installs and optionally forwards a response only while its attempt still owns the current list.
 // A stale forwarding response can publish a newer accepted list that a non-forwarding caller left unpublished.
 // It always returns the current accepted list so a caller can make its own decision without using rejected rows.
 // sessionsEventMu makes accepting the response, reading the current list, and forwarding it one ordering unit.
-func (m *Machine) acceptSessionsList(snapshot *sessionSnapshot, list []proto.Session, forward bool) ([]proto.Session, bool) {
-	return m.acceptSessionsListWithCompleteness(snapshot, list, true, forward)
-}
-
 func (m *Machine) acceptSessionsListWithCompleteness(snapshot *sessionSnapshot, list []proto.Session, complete, forward bool) ([]proto.Session, bool) {
 	m.sessionsEventMu.Lock()
 	defer m.sessionsEventMu.Unlock()

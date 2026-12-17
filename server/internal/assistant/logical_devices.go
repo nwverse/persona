@@ -216,6 +216,9 @@ func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
 }
 
 func currentConnectionFresh(devs Devices, machine string) bool {
+	if ld, ok := devs.(*logicalDevices); ok {
+		return ld.CurrentConnectionListed(machine)
+	}
 	return fleetinventory.CurrentConnectionFresh(devs, machine)
 }
 

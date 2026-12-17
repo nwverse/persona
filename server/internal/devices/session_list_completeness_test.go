@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,5 +203,67 @@ func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
 				t.Fatalf("CurrentConnectionListComplete=%v, want %v", d.CurrentConnectionListComplete("box"), tc.wantComplete)
 			}
 		})
+	}
+}
+
+func TestSessionsSnapshotConcurrentReadWrite(t *testing.T) {
+	d := newTestDevices(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	peer := rpc.New("m", a)
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	m.mu.Lock()
+	m.peer, m.online = peer, true
+	m.mu.Unlock()
+	d.addEntry(m)
+
+	full := []proto.Session{{SessionID: "full-1"}, {SessionID: "full-2"}}
+	partial := []proto.Session{{SessionID: "partial"}}
+	m.setSessionsState(full, true, true)
+
+	const iters = 400
+	var wg sync.WaitGroup
+	var errCh = make(chan string, 4)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range iters {
+			if i%2 == 0 {
+				m.setSessionsState(partial, true, false)
+			} else {
+				m.setSessionsState(full, true, true)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var buf []proto.Session
+		for i := range iters {
+			var list []proto.Session
+			var ok, complete bool
+			if i%2 == 0 {
+				list, ok, complete = d.SessionsSnapshot("box")
+			} else {
+				list, ok, complete = d.AppendSessionsSnapshot(buf[:0], "box")
+				buf = list
+			}
+			if !ok {
+				errCh <- "machine disappeared during concurrent snapshot"
+				return
+			}
+			if complete && (len(list) != 2 || list[0].SessionID != "full-1" || list[1].SessionID != "full-2") {
+				errCh <- "complete=true observed with partial session list"
+				return
+			}
+			if !complete && (len(list) != 1 || list[0].SessionID != "partial") {
+				errCh <- "complete=false observed with full session list"
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
 	}
 }

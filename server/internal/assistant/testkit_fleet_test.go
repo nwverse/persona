@@ -256,12 +256,8 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
 }
 
-func (d *fleetDevs) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
-	return d.snapshot(nil, id, true)
-}
-
-func (d *fleetDevs) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
-	return d.snapshot(dst, id, false)
+func (d *fleetDevs) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	return d.snapshot(dst, id, dst == nil)
 }
 
 func (d *fleetDevs) snapshot(dst []proto.Session, id string, count bool) ([]proto.Session, bool, bool) {
@@ -1192,14 +1188,13 @@ func (o *devsOver) Follow(ctx context.Context, machine, session string, on bool)
 }
 func (o *devsOver) List() []devices.Summary                    { return o.list() }
 func (o *devsOver) Sessions(id string) ([]proto.Session, bool) { return o.sessions(id) }
-func (o *devsOver) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
-	list, ok := o.sessions(id)
-	_, _, complete := o.fleetDevs.AppendSessionsSnapshot(nil, id)
-	return list, ok, ok && complete
-}
-func (o *devsOver) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+func (o *devsOver) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	_, _, complete := o.fleetDevs.snapshot(nil, id, false)
+	if dst == nil {
+		list, ok := o.sessions(id)
+		return list, ok, ok && complete
+	}
 	list, ok := o.appendSessions(dst, id)
-	_, _, complete := o.fleetDevs.AppendSessionsSnapshot(nil, id)
 	return list, ok, ok && complete
 }
 func (o *devsOver) UsageAccounts(ctx context.Context) []proto.UsageAccount {

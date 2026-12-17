@@ -417,7 +417,7 @@ func (n *Node) retryUltracode(id, pane string) {
 	// Pushed only when the list changed: a switch still waiting (backoff) is not news every few seconds.
 	defer func() {
 		list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
-		n.publishWithCompleteness(list, incomplete)
+		n.publish(list, incomplete)
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

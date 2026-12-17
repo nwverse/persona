@@ -1128,12 +1128,7 @@ func (m *Machine) forgetSeqLocked(id string) {
 	}
 }
 
-// setSessions keeps the node's session list and reconciles multi-route write leases.
-// Returns true when route lease reconciliation annotated at least one row in list.
-func (m *Machine) setSessions(list []proto.Session) bool {
-	return m.setSessionsState(list, true, true)
-}
-
+// setSessionsEvent installs a sessions.changed list with its reported completeness without marking initial sessions.list done.
 func (m *Machine) setSessionsEvent(list []proto.Session, complete bool) bool {
 	return m.setSessionsState(list, false, complete)
 }

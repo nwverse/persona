@@ -2578,10 +2578,9 @@ func (b *runtimeRegistry) unlistedAssistantRuntime() (string, bool) {
 	return b.unlistedRuntime(func(hello *runtimeHello) bool { return hello.Caps.Assistant })
 }
 
-// hasUnlistedRuntime reports whether any ready connected runtime has not yet pushed its initial runtime.sessions list.
-func (b *runtimeRegistry) hasUnlistedRuntime() bool {
-	_, pending := b.unlistedRuntime(func(*runtimeHello) bool { return true })
-	return pending
+// unlistedAnyRuntime reports a ready connected runtime that has not yet pushed its initial runtime.sessions list.
+func (b *runtimeRegistry) unlistedAnyRuntime() (string, bool) {
+	return b.unlistedRuntime(func(*runtimeHello) bool { return true })
 }
 
 func (b *runtimeRegistry) unlistedRuntime(matches func(*runtimeHello) bool) (string, bool) {

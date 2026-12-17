@@ -114,9 +114,9 @@ func TestSessionsChangedOnlyWhenTheBytesDiffer(t *testing.T) {
 				before := len(w.changed())
 				switch s.do {
 				case "notify":
-					n.notifyList(s.list)
+					n.notifyList(s.list, false)
 				case "publish":
-					n.publish(s.list)
+					n.publish(s.list, false)
 				case "list":
 					list()
 				case "pending": // an answer being built or written
@@ -161,8 +161,8 @@ func TestEngineSwitchPushesItsListOnce(t *testing.T) {
 	if len(list) != 1 {
 		t.Fatalf("listed %d sessions, want the one transcript", len(list))
 	}
-	n.notifyList(list)
-	n.notifyList(list)
+	n.notifyList(list, false)
+	n.notifyList(list, false)
 	if got := len(w.changed()); got != 1 {
 		t.Fatalf("%d lists before the switch, want 1", got)
 	}

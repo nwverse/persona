@@ -7,15 +7,7 @@ import (
 
 // sendSessions writes list as sessions.changed unless the manager holds these very bytes already, or as the
 // sessions.patch that makes the manager's copy list.
-func (n *Node) sendSessions(list []proto.Session) {
-	n.sendSessionsCheckedWithCompleteness(list, false, false, 0)
-}
-
-func (n *Node) sendSessionsChecked(list []proto.Session, checkGen bool, gen uint64) {
-	n.sendSessionsCheckedWithCompleteness(list, false, checkGen, gen)
-}
-
-func (n *Node) sendSessionsCheckedWithCompleteness(list []proto.Session, incomplete, checkGen bool, gen uint64) {
+func (n *Node) sendSessions(list []proto.Session, incomplete, checkGen bool, gen uint64) {
 	n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), checkGen, &n.outsideListGen, gen)
 }
 

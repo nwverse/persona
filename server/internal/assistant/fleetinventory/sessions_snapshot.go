@@ -14,17 +14,11 @@ type SessionListSource interface {
 	AppendSessions([]proto.Session, string) ([]proto.Session, bool)
 }
 
-type sessionListSnapshotter interface {
-	SessionsSnapshot(string) ([]proto.Session, bool, bool)
-	AppendSessionsSnapshot([]proto.Session, string) ([]proto.Session, bool, bool)
-}
-
-type currentConnectionListState interface {
-	CurrentConnectionListed(string) bool
-}
-
-type completeSessionListState interface {
-	CurrentConnectionListComplete(string) bool
+// AtomicSessionSnapshotter is an opt-in interface for test doubles that return a session
+// list and its completeness under one lock. Production *devices.Devices is dispatched by
+// concrete type so test wrappers embedding *devices.Devices never inherit its methods.
+type AtomicSessionSnapshotter interface {
+	AtomicSessionsSnapshot([]proto.Session, string) ([]proto.Session, bool, bool)
 }
 
 // CurrentConnectionFresh reports whether machine has a live node connection that has
@@ -33,8 +27,8 @@ func CurrentConnectionFresh(devs SessionListSource, machine string) bool {
 	if devs == nil || machine == "" {
 		return true
 	}
-	if live, ok := devs.(currentConnectionListState); ok {
-		return live.CurrentConnectionListed(machine)
+	if real, ok := devs.(*devices.Devices); ok {
+		return real.CurrentConnectionListed(machine)
 	}
 	sum, ok := devs.Summary(machine)
 	if !ok || !sum.Reachable {
@@ -45,18 +39,23 @@ func CurrentConnectionFresh(devs SessionListSource, machine string) bool {
 }
 
 // SnapshotDeviceSessions reads machine's sessions and whether that exact snapshot is complete
-// enough to prune absent state marks. When devs implements atomic snapshotting, both values
-// come from one lock acquisition; when machine is absent (removed), complete is true so
-// callers can prune marks for deleted sessions.
+// enough to prune absent state marks. Production *devices.Devices is dispatched by exact type
+// so both values come from one lock acquisition without letting embedding wrappers bypass
+// overridden Sessions methods; when machine is absent (removed), complete is true so callers
+// can prune marks for deleted sessions.
 func SnapshotDeviceSessions(devs SessionListSource, dst []proto.Session, machine string) ([]proto.Session, bool, bool) {
-	if snap, ok := devs.(sessionListSnapshotter); ok {
+	if real, ok := devs.(*devices.Devices); ok {
 		var list []proto.Session
 		var found, complete bool
 		if dst == nil {
-			list, found, complete = snap.SessionsSnapshot(machine)
+			list, found, complete = real.SessionsSnapshot(machine)
 		} else {
-			list, found, complete = snap.AppendSessionsSnapshot(dst, machine)
+			list, found, complete = real.AppendSessionsSnapshot(dst, machine)
 		}
+		return list, found, !found || complete
+	}
+	if snap, ok := devs.(AtomicSessionSnapshotter); ok {
+		list, found, complete := snap.AtomicSessionsSnapshot(dst, machine)
 		return list, found, !found || complete
 	}
 	var list []proto.Session
@@ -68,9 +67,6 @@ func SnapshotDeviceSessions(devs SessionListSource, dst []proto.Session, machine
 	}
 	if !found {
 		return list, false, true
-	}
-	if check, ok := devs.(completeSessionListState); ok {
-		return list, true, check.CurrentConnectionListComplete(machine)
 	}
 	return list, true, CurrentConnectionFresh(devs, machine)
 }

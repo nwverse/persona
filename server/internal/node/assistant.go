@@ -2898,7 +2898,7 @@ func (n *Node) notifySessions() {
 		return
 	}
 	list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
-	n.notifyListWithCompleteness(list, incomplete)
+	n.notifyList(list, incomplete)
 }
 
 // notifySessionsSoon is notifySessions without holding the caller for the list. A message's send returns once its
@@ -2940,7 +2940,7 @@ func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 				n.notifySessions()
 			} else {
 				list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
-				n.publishWithCompleteness(list, incomplete)
+				n.publish(list, incomplete)
 			}
 			b.mu.Lock()
 			b.pushed++
@@ -2989,11 +2989,7 @@ func awaitList(done <-chan struct{}) {
 }
 
 // notifyList is notifySessions with the list built.
-func (n *Node) notifyList(list []proto.Session) {
-	n.notifyListWithCompleteness(list, false)
-}
-
-func (n *Node) notifyListWithCompleteness(list []proto.Session, incomplete bool) {
+func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 	if !n.canPublishSessionList() {
 		n.noteSessionGateDrop("notify")
 		return
@@ -3005,7 +3001,7 @@ func (n *Node) notifyListWithCompleteness(list []proto.Session, incomplete bool)
 	n.lastList = key
 	n.revsChanged(list)
 	n.mu.Unlock()
-	n.sendSessionsCheckedWithCompleteness(list, incomplete, false, 0)
+	n.sendSessions(list, incomplete, false, 0)
 }
 
 // assistantAnswer is what a conversation's row says it last said: its latest turn's answer from the first words on

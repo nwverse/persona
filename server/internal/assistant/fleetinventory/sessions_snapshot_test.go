@@ -21,13 +21,32 @@ func (s *atomicSource) AppendSessions(dst []proto.Session, id string) ([]proto.S
 	r, ok := s.rows[id]
 	return append(dst, r...), ok
 }
-func (s *atomicSource) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
+func (s *atomicSource) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
 	r, ok := s.rows[id]
+	if dst != nil {
+		r = append(dst, r...)
+	}
 	return r, ok, s.complete[id]
 }
-func (s *atomicSource) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
-	r, ok := s.rows[id]
-	return append(dst, r...), ok, s.complete[id]
+
+type embeddedDevicesWrapper struct {
+	*devices.Devices
+	rows map[string][]proto.Session
+}
+
+func (w *embeddedDevicesWrapper) Summary(id string) (devices.Summary, bool) {
+	_, ok := w.rows[id]
+	return devices.Summary{ID: id, Online: true, Reachable: true}, ok
+}
+
+func (w *embeddedDevicesWrapper) Sessions(id string) ([]proto.Session, bool) {
+	r, ok := w.rows[id]
+	return r, ok
+}
+
+func (w *embeddedDevicesWrapper) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
+	r, ok := w.rows[id]
+	return append(dst, r...), ok
 }
 
 type fallbackSource struct {
@@ -74,5 +93,17 @@ func TestSnapshotDeviceSessions(t *testing.T) {
 	_, found, complete = fleetinventory.SnapshotDeviceSessions(fb, nil, "grace")
 	if !found || complete {
 		t.Fatalf("fallback grace = (found=%v, complete=%v), want found=true complete=false", found, complete)
+	}
+
+	wrapped := &embeddedDevicesWrapper{
+		Devices: devices.New(devices.Options{}),
+		rows:    map[string][]proto.Session{"box": {{SessionID: "w1"}}},
+	}
+	list, found, complete = fleetinventory.SnapshotDeviceSessions(wrapped, nil, "box")
+	if !found || !complete || len(list) != 1 || list[0].SessionID != "w1" {
+		t.Fatalf("embedded *devices.Devices wrapper = (%+v, found=%v, complete=%v), want [w1] found=true complete=true", list, found, complete)
+	}
+	if !fleetinventory.CurrentConnectionFresh(wrapped, "box") {
+		t.Fatal("CurrentConnectionFresh bypassed embedded *devices.Devices wrapper overrides")
 	}
 }

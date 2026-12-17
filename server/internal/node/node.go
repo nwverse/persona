@@ -2367,6 +2367,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		reply := map[string]any{"sessions": visible, "persona_filter": filterCounts}
 		if incomplete {
 			reply["incomplete"] = true
+			// Clear lastList so a subsequent complete publish is not suppressed as equal to an earlier pre-reply complete list.
+			n.mu.Lock()
+			n.lastList = ""
+			n.mu.Unlock()
 		}
 		return reply, nil
 	case "session.start.options":

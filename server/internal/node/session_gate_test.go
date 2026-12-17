@@ -202,6 +202,14 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	conn.ready, conn.sessionsListed = true, false
 	conn.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}
 
+	// Non-publishing sessionList must not toggle the transition log state.
+	_ = n.sessionList(context.Background(), false)
+	if logs.Len() != 0 || n.listIncomplete.Load() {
+		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.listIncomplete.Load(), logs.String())
+	}
+	n.mu.Lock()
+	n.lastList = "stale-complete-key"
+	n.mu.Unlock()
 	out, err := request(t, n, "sessions.list", map[string]any{})
 	if err != nil {
 		t.Fatalf("sessions.list with unlisted runtime: %v", err)
@@ -209,9 +217,15 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	if incomplete, _ := out["incomplete"].(bool); !incomplete {
 		t.Fatalf("sessions.list with ready unlisted runtime: incomplete=%v, want true (reply=%+v)", out["incomplete"], out)
 	}
+	n.mu.Lock()
+	cleared := n.lastList == ""
+	n.mu.Unlock()
+	if !cleared {
+		t.Fatal("incomplete sessions.list reply did not clear n.lastList")
+	}
 
 	n.runtimes.setSessions(conn, nil)
-	if !n.sessionListIncomplete(newCodexListPass(), true) {
+	if !n.sessionListIncomplete(newCodexListPass(), "Antigravity", true, false) {
 		t.Fatal("unlistedBefore=true must keep snapshot incomplete when runtime finishes mid-build")
 	}
 	out, err = request(t, n, "sessions.list", map[string]any{})
@@ -221,8 +235,8 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	if _, present := out["incomplete"]; present {
 		t.Fatalf("sessions.list after runtime listed should omit incomplete, got %v", out["incomplete"])
 	}
-	if !strings.Contains(logs.String(), "session list incomplete") || !strings.Contains(logs.String(), "session list complete again") {
-		t.Fatalf("expected incomplete/complete transition logs, got:\n%s", logs.String())
+	if !strings.Contains(logs.String(), `unlisted_runtime="Antigravity"`) || !strings.Contains(logs.String(), "session list complete again") {
+		t.Fatalf("expected runtime-named incomplete/complete transition logs, got:\n%s", logs.String())
 	}
 }
 
@@ -237,33 +251,24 @@ func TestSessionsListMarksIncompleteWhenCodexHomeUnavailable(t *testing.T) {
 		n.indexCodexHome(slowHome, time.Time{})
 		<-entered
 
-		decode := func(raw any) map[string]any {
+		call := func() map[string]any {
 			t.Helper()
-			b, err := json.Marshal(raw)
+			raw, err := n.handle(context.Background(), "sessions.list", json.RawMessage(`{}`))
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("sessions.list: %v", err)
 			}
+			b, _ := json.Marshal(raw)
 			var out map[string]any
 			if err := json.Unmarshal(b, &out); err != nil {
 				t.Fatal(err)
 			}
 			return out
 		}
-
-		raw, err := n.handle(context.Background(), "sessions.list", json.RawMessage(`{}`))
-		if err != nil {
-			t.Fatalf("sessions.list with blocked Codex home: %v", err)
+		if out := call(); out["incomplete"] != true {
+			t.Fatalf("sessions.list with unavailable Codex home: incomplete=%v, want true", out["incomplete"])
 		}
-		if incomplete, _ := decode(raw)["incomplete"].(bool); !incomplete {
-			t.Fatalf("sessions.list with unavailable Codex home: incomplete=%v, want true", decode(raw)["incomplete"])
-		}
-
 		unblock()
-		raw, err = n.handle(context.Background(), "sessions.list", json.RawMessage(`{}`))
-		if err != nil {
-			t.Fatalf("sessions.list after Codex home recovered: %v", err)
-		}
-		if out := decode(raw); out["incomplete"] != nil {
+		if out := call(); out["incomplete"] != nil {
 			t.Fatalf("sessions.list after Codex home recovered should omit incomplete, got %v", out["incomplete"])
 		}
 	})

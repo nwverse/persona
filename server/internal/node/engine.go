@@ -435,7 +435,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 		current := n.engEpoch == epoch
 		n.mu.Unlock()
 		if current {
-			n.publishWithCompleteness(list, incomplete)
+			n.publish(list, incomplete)
 		}
 	}()
 	return nil

@@ -378,14 +378,11 @@ func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
 			ft.s.publishListAtArchiveMark("mac")
 			ft.s.fleet.hooked = map[[2]string]bool{{"mac", "missing"}: true}
 			wantMissing, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
-			if !ok {
-				t.Fatal("first publish did not mark missing")
-			}
 			mutate(ft.d, tc.apply)
 			ft.d.setSessions("mac", partial)
 			ft.s.publishListAtArchiveMark("mac")
-			if got, ok := ft.s.fleet.stateMarks.Get("mac", "changed"); !ok || got.State() != proto.StateWorking {
-				t.Fatalf("listed session mark not updated during %s: %+v ok=%v", tc.name, got, ok)
+			if got, gok := ft.s.fleet.stateMarks.Get("mac", "changed"); !ok || !gok || got.State() != proto.StateWorking {
+				t.Fatalf("listed session mark not updated during %s: %+v ok=%v", tc.name, got, gok)
 			}
 			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing || !ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
 				t.Fatalf("incomplete publish during %s pruned unlisted session: mark=%+v ok=%v want=%+v", tc.name, got, ok, wantMissing)
@@ -407,13 +404,24 @@ func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
 		ft := newFleetTestNoStore(t)
 		ft.d.setSessions("mac", full)
 		ft.s.publishListAtArchiveMark("mac")
-		wantMissing, _ := ft.s.fleet.stateMarks.Get("mac", "missing")
+		want, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
 		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
 		ft.d.setSessions("mac", partial)
 		ft.s.devs = &toctouHeldDevs{ft.d, func() { mutate(ft.d, func(n *fleetNode) { n.incomplete, n.sessions = false, full }) }}
 		ft.s.publishListAtArchiveMark("mac")
-		if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing {
-			t.Fatalf("stale incomplete snapshot pruned mark after concurrent complete flip: got=%+v ok=%v want=%+v", got, ok, wantMissing)
+		if got, still := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || !still || got != want {
+			t.Fatalf("stale incomplete snapshot pruned mark: got=%+v ok=%v want=%+v", got, still, want)
+		}
+	})
+	t.Run("logical_index_node_incomplete", func(t *testing.T) {
+		ft, _ := newLogicalIndexFleet(t, false)
+		ft.s.publishListAtArchiveMark("mac")
+		want, ok := ft.s.fleet.stateMarks.Get("mac", "offline")
+		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
+		ft.d.setSessions("mac", partial)
+		ft.s.publishListAtArchiveMark("mac")
+		if got, still := ft.s.fleet.stateMarks.Get("mac", "offline"); !ok || !still || got != want {
+			t.Fatalf("logical index incomplete publish pruned mark: got=%+v ok=%v want=%+v", got, still, want)
 		}
 	})
 }
@@ -424,9 +432,9 @@ type toctouHeldDevs struct {
 }
 
 func (d *toctouHeldDevs) HeldMessages(m string, lang i18n.Lang) map[string][]proto.UndeliveredMessage {
-	if fn := d.onHeld; fn != nil {
+	if d.onHeld != nil {
+		d.onHeld()
 		d.onHeld = nil
-		fn()
 	}
 	return d.fleetDevs.HeldMessages(m, lang)
 }
