@@ -50,14 +50,27 @@ func (e *preStartContextError) Unwrap() []error { return []error{e.rpc, e.cause}
 // retryable, so the caller knows nothing was sent and may send it again. It also matches context.DeadlineExceeded.
 func PreparationTimeout(ctx context.Context, began time.Time) error {
 	wait := max(0, time.Since(began)).Round(100 * time.Millisecond).String()
-	msg := i18n.T(i18n.From(ctx), "node-assistant-start.preparation_timeout", i18n.Args{"wait": wait})
+	return preparationRefusal(i18n.T(i18n.From(ctx), "node-assistant-start.preparation_timeout", i18n.Args{"wait": wait}), context.DeadlineExceeded)
+}
+
+// PreparationFailed is err, which stopped a start's preparation (a launcher probe, the profile's login shell) before
+// anything was spawned or written. When that preparation ran out of time it is PreparationTimeout's refusal worded as
+// err, which still matches err's chain; any other err is returned as it is.
+func PreparationFailed(err error) error {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return preparationRefusal(err.Error(), err)
+}
+
+func preparationRefusal(message string, cause error) error {
 	return &preStartContextError{
 		rpc: &rpc.Error{
 			Code:    devicewire.CodeDeadline,
-			Message: msg,
+			Message: message,
 			Data:    json.RawMessage(`{"delivered":"none","retryable":true,"stage":"preparation_timeout"}`),
 		},
-		cause: context.DeadlineExceeded,
+		cause: cause,
 	}
 }
 

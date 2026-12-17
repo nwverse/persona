@@ -1220,14 +1220,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if execution.Model != "" && !sameExternalProcessModel(existing, launcher, execution.Model) {
 		if _, err := n.launcherModelCheck(ctx, launcher, execution.Model); err != nil {
-			return "", err
+			return "", nodekit.PreparationFailed(err) // a probe that ran out of time sent nothing
 		}
 		timing.mark("model_checked", true) // a launcher probe when its kept one is stale (assistant_profile_probe.go)
 	}
 	execution.IsMain = isMain && guest == nil
 	agent, err := n.assistantAgent(ctx, launcher)
 	if err != nil {
-		return "", err
+		return "", nodekit.PreparationFailed(err)
 	}
 	timing.mark("agent_resolved", true)
 	if agent == "codex" {

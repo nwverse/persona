@@ -95,14 +95,24 @@ confirmed pre-delivery path separate from unknown delivery, which must neither r
 ## A start's own login shell is not a preparation step it can afford (#34479)
 
 Every scheduled task's new conversation asks the node for the `legacy` Claude profile (`startSignedIn`). Resolving it
-ran a login shell of its own on every start, capped at 10 s, while every other check of the same start read the kept,
-background-renewed shell probe (`keptProbe`). On a busy computer a login shell regularly takes 8–16 s, more while a
-deployment restarts processes, so a routine failed about 10 s after dispatch. The node returned the bare
+ran a login shell of its own on every start, capped at 10 s. On a busy computer a login shell regularly takes 8–16 s,
+more while a deployment restarts processes, so a routine failed about 10 s after dispatch. The node returned the bare
 `context deadline exceeded`, which the hub reads as a lost answer (`sendUnknown`): the run was recorded as unconfirmed
-and the pre-delivery retry never ran, although nothing had been spawned. Read shell-derived values from the kept probe,
-and when preparation still runs out of time, refuse with `nodekit.PreparationTimeout` (coded deadline,
-`delivered:"none"`, retryable), which the scheduler retries. `TestLegacyProfileReadsTheKeptShellProbe` and
-`TestNewConversationPreparationTimeoutIsRetried` keep both halves.
+and the pre-delivery retry never ran, although nothing had been spawned.
+
+- Read shell-derived values from a probe the start already has: a shell launcher's own probe saw the login shell before
+  the launcher ran (`Probe.Shell`). Only a managed or external launcher, or a wrapper read from its text, falls back to
+  the kept shell probe (`keptProbe(ctx, "")`), which still runs one shared login shell when it is cold (after a quiet
+  hour or a node restart). Both are caches: an edit to a file the startup files source shows after the probe ages out
+  (up to ten minutes), and only exported variables count (`nodekit.LegacyShellConfigDir`).
+- When preparation still runs out of time (that cold shell, a launcher probe), refuse with a code: `nodekit.PreparationTimeout`
+  or `nodekit.PreparationFailed` (deadline, `delivered:"none"`, retryable). The scheduler retries it for every kind of
+  dispatch, except after a briefing made its native thread (`nativeThreadStartedError`), where a retry would make another
+  empty thread.
+
+`TestLegacyShellConfigDir*`, `TestPreparationFailedCodesOnlyATimeout`, `TestNewConversationPreparationTimeoutIsRetried`
+and `TestNodePreparationTimeoutIsTransientOnlyWithProof` keep these. New tests for this live in `nodekit`: the node root
+package's test size only shrinks (`TestRootPackageSizeOnlyShrinks`).
 
 ## A schedule grant must bind to the model record its round consumed (#6800)
 

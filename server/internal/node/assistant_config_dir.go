@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -413,7 +412,7 @@ func (n *Node) assistantLauncherProfile(ctx context.Context, launcher string) (s
 		var err error
 		env, err = n.launcherProfileEnv(ctx, launcher)
 		if err != nil {
-			return "", err
+			return "", nodekit.PreparationFailed(err) // a probe that ran out of time: nothing was spawned or written
 		}
 	}
 	if dir, set := env["CLAUDE_CONFIG_DIR"]; set {
@@ -432,11 +431,6 @@ func (n *Node) assistantLauncherProfile(ctx context.Context, launcher string) (s
 
 // Capture the pre-change rules, only for a pre-existing unrecorded session (or
 // an explicit new-session "legacy" request). Never guess the new private path.
-//
-// The login shell's CLAUDE_CONFIG_DIR is read from the kept shell probe (keptProbe), which the start's other checks
-// share and renew in the background, not from a shell of its own on every start: every scheduled task's new
-// conversation asks for this profile, and on a busy machine a login shell takes longer than a start can wait. A probe
-// that runs out of time refuses the start before anything was spawned or written, and says so (delivered:"none").
 func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (string, error) {
 	if own, err := n.assistantLauncherProfile(ctx, launcher); err != nil || own != "" {
 		return own, err
@@ -446,21 +440,26 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 			return proto.ExpandHome(*d, n.home), nil
 		}
 	}
-	// Neither names one: the one a login shell sets, or the service's CLAUDE_CONFIG_DIR when the shell can't be read.
-	dir := os.Getenv("CLAUDE_CONFIG_DIR")
-	began := time.Now()
-	if p, err := n.keptProbe(ctx, ""); err == nil {
-		dir = p.Shell["CLAUDE_CONFIG_DIR"]
-	} else if errors.Is(err, context.DeadlineExceeded) {
-		return "", nodekit.PreparationTimeout(ctx, began)
-	} else if ctx.Err() != nil {
-		return "", ctx.Err()
+	// Neither names one: the login shell's, as this start's launcher probe saw it, else the kept shell probe's.
+	var started map[string]string
+	if _, managed := n.managedLauncher(launcher); !managed && !proto.IsExternalLauncher(launcher) {
+		p, _ := n.keptProbe(ctx, launcher) // the probe assistantLauncherProfile just read; on a failure no Shell
+		started = p.Shell
+	}
+	dir, err := nodekit.LegacyShellConfigDir(ctx, started, func(ctx context.Context) (map[string]string, error) {
+		p, err := n.keptProbe(ctx, "")
+		return p.Shell, err
+	}, os.Getenv("CLAUDE_CONFIG_DIR"))
+	if err != nil {
+		return "", err
 	}
 	if dir == "" {
 		return "default", nil
 	}
 	return proto.ExpandHome(dir, n.home), nil
 }
+
+func markedLine(out, marker string) (string, bool) { return nodekit.MarkedLine(out, marker) }
 
 func (n *Node) assistantConfigDir(launcher, selected string) string {
 	if n.sessionScope != nil {

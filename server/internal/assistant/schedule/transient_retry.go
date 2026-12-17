@@ -313,7 +313,9 @@ func isTransientPreDeliveryError(err error) bool {
 		return false
 	}
 	if nodePreparationTimeout(err) {
-		return true
+		// Every kind of dispatch: the node refused before it started a process or wrote anything. Not after a briefing
+		// made its native thread, which a retry would make again.
+		return !errors.As(err, new(nativeThreadStartedError))
 	}
 	if errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
 		// Bare closed-peer or context-deadline sentinels keep the existing one-off retry boundary unless the error
