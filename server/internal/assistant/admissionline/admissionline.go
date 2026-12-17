@@ -122,7 +122,8 @@ func PercentOr(v *float64, def float64) float64 {
 // maxSwap% of the RAM-based swap budget (2/5 of physical RAM, giving 32% of RAM at the default 80%). Both paths require
 // available memory under a quarter of RAM and skip missing or out-of-range swap readings (swapTotal == 0).
 func Swap(os string, available, memTotal, swapUsed, swapTotal int64, maxSwap float64) (string, i18n.Args) {
-	if swapTotal <= 0 || available >= memTotal/SwapFreeShare {
+	os = strings.ToLower(strings.TrimSpace(os))
+	if swapTotal <= 0 || swapUsed < 0 || swapUsed > swapTotal || available >= memTotal/SwapFreeShare {
 		return "", nil
 	}
 	if os == "darwin" {

@@ -4283,7 +4283,7 @@ func ryokanDecision() map[string]any {
 
 func ptrBool(b bool) *bool { return &b }
 
-func r1UseAdmission(s *Service, cfg AdmissionSettings) {
+func useAdmissionSettings(s *Service, cfg AdmissionSettings) {
 	s.admission.cached = &cfg
 	s.admission.at = time.Now()
 }

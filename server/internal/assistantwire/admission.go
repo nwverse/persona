@@ -108,8 +108,8 @@ type AdmissionSettings struct {
 	// the slot estimate without refusing on it, and enforces it together with automatic process limits when on.
 	// Empty means shadow.
 	DynamicSlots string `json:"dynamic_slots,omitempty"`
-	// Spill controls movable-task overflow: off, on_refusal (move immediately after the named machine refuses)
-	// or proactive (also move when another eligible machine has at least two more new slots). It has no effect
+	// Spill controls movable-task overflow: off or on_refusal (move immediately after the named machine refuses).
+	// proactive is reserved for a follow-up and is rejected until its placement path is enabled. It has no effect
 	// unless dynamic slots are on. Empty means off.
 	Spill string `json:"spill,omitempty"`
 	// RepoPaths maps a repository remote to each machine's checkout path: remote -> machine id -> absolute path.

@@ -1,6 +1,10 @@
 package loadadmit
 
-import "github.com/nwverse/persona/server/internal/proto"
+import (
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 // ResourceFacts is the resource view the admission gate reads for one machine. It keeps the raw
 // health, runtime-pool and disk samples as well as scalar headroom values so the hard lines and
@@ -80,7 +84,7 @@ func AssembleResourceFacts(osName string, cores int, sample *proto.MetricSample,
 		return ResourceFacts{}, "memory_ambiguous"
 	}
 	f := ResourceFacts{
-		os: osName, sampleT: sample.T, cores: cores, load1: sample.Load,
+		os: strings.ToLower(strings.TrimSpace(osName)), sampleT: sample.T, cores: cores, load1: sample.Load,
 		available: sample.MemTotal - sample.MemUsed, memTotal: sample.MemTotal,
 		claudeProcs: sample.ClaudeProcs, problems: sample.Problems, pools: sample.RuntimePools,
 		disks: sample.Disks, diskFree: diskFree, diskTotal: diskTotal, diskMount: diskMount,

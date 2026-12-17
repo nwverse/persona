@@ -294,7 +294,10 @@ func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, 
 	return loadadmit.Evaluate(loadadmit.SlotInput(facts, lim.workload, lim.minMemory, reserved, lim.maxSwap, samples))
 }
 
-// workingSessions counts working sessions in the last fleet snapshot; ok=false means no snapshot exists.
+// workingSessions counts a machine's sessions the fleet last saw working a turn. ok is false only when the fleet has no
+// snapshot for the machine at all (the fleet bus is off, or it never reported a list): a reporting machine with an
+// empty or all-idle list is ok with the true count, including zero. It reads the same snapshot setSessions keeps for
+// the session lists, so it costs one short lock and no node RPC.
 func (s *Service) workingSessions(machineID string) (count int, ok bool) {
 	if s.devs == nil {
 		return 0, false
@@ -342,6 +345,8 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 			first = msg
 		}
 	}
+	// Memory uses measured available bytes: in-flight starts do not decrement it, unlike process and direction claims.
+	// The process line counts working sessions from the fleet snapshot when one exists, not idle runtime processes.
 	working, hasWorking := s.workingSessions(machineID)
 	for _, v := range loadadmit.CoreViolations(facts, lim.minMemory, lim.maxProcs, lim.loadPerCore, lim.maxSwap, claims, working, hasWorking) {
 		hit(admissionMessage(v.Key(), v.Args()))
@@ -356,6 +361,8 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	for _, v := range loadadmit.DiskViolations(facts, lim.minFreeDisk) {
 		hit(admissionMessage(v.Key(), v.Args()))
 	}
+	// A full runtime pool makes the start wait at the gateway instead of queueing behind a busy runtime; a flexible
+	// task may move to another eligible machine.
 	for _, v := range loadadmit.PoolViolations(facts.Pools(), lim.launcher) {
 		hit(admissionMessage(v.Key(), v.Args()))
 	}
@@ -375,7 +382,10 @@ const admissionRuntimePoolFullKey = "assistant-tasks.admission_runtime_pool_full
 // admissionProblemKeys words the health line by the problem's kind.
 var admissionProblemKeys = admissionline.ProblemKeys
 
-// recommendMachine returns the best admission-passing machine, narrowed by except and suitable.
+// recommendMachine names the reachable computer best able to take work now: fresh metrics, every machine line
+// passing (including the memory floor), lowest working-to-slot ratio, then more available memory and lower
+// load1-per-core. except and the optional suitable filter narrow the field; shadow ordering keeps the legacy
+// ratio while dynamic slots are enforced only when enabled.
 func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool) (Device, bool) {
 	candidates := s.rankedAdmissionCandidates(ctx, except, suitable)
 	if len(candidates) == 0 {

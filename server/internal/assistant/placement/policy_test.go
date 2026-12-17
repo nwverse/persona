@@ -76,6 +76,14 @@ func TestNormalizeMachinePolicyAndCanReroute(t *testing.T) {
 	if placement.CanReroute(placement.MachinePolicyFixed, false) || placement.CanReroute("", false) {
 		t.Fatal("explicit or implicit fixed task must not take the ordinary reroute path")
 	}
+	for _, policy := range []string{"", "  ", placement.MachinePolicyFixed, " fixed "} {
+		if !placement.IsFixed(policy) {
+			t.Fatalf("IsFixed(%q) = false, want the conservative fixed default", policy)
+		}
+	}
+	if placement.IsFixed(placement.MachinePolicyFlexible) {
+		t.Fatal("flexible policy must not be fixed")
+	}
 }
 
 func TestMachineLocalWorkspace(t *testing.T) {

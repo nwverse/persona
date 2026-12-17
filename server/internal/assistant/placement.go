@@ -469,7 +469,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 		lim.workload = t.PlacementConstraints.Workload
 	}
 	spill := admissionline.SpillMode(cfg)
-	movable := t.canReroute() || spill != admissionline.SpillOff && loadadmit.Movable(t.MachinePolicy, t.machineLocalWorkspace())
+	movable := t.canReroute() || spill != admissionline.SpillOff && loadadmit.Movable(t.MachinePolicy, t.machineLocalWorkspace()) && len(admissionline.DedicatedCapabilitiesFor(cfg, t.Machine, s.canonical)) == 0
 	if stage == placementReport {
 		s.placementViolation(ctx, t.Machine, direction, lim)
 		return nil, nil

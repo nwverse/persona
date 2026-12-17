@@ -505,7 +505,7 @@ func TestDispatchStartEnforcesCallerCapabilityCeiling(t *testing.T) {
 	}
 }
 
-func TestR1DispatchAutoSkipsHubDedicatedAndMissingLauncher(t *testing.T) {
+func TestDispatchStartMachineAutoFilters(t *testing.T) {
 	for _, kind := range []string{"ok", "hub", "dedicated", "launcher"} {
 		t.Run(kind, func(t *testing.T) {
 			s, f, _ := newDispatchService(t, true)
@@ -522,7 +522,7 @@ func TestR1DispatchAutoSkipsHubDedicatedAndMissingLauncher(t *testing.T) {
 			if kind == "dedicated" {
 				cfg.Machines = map[string]MachineAdmission{"box": {DedicatedCapabilities: []string{"gpu"}}}
 			}
-			r1UseAdmission(s, cfg)
+			useAdmissionSettings(s, cfg)
 			if kind == "hub" {
 				f.hello.Assistant.MachineID = "box"
 			}

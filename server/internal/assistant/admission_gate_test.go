@@ -158,6 +158,17 @@ func TestAdmissionFixedRefused(t *testing.T) {
 	}
 }
 
+func TestShadowDefaultEmptyPolicyUsesFixedLauncherHealth(t *testing.T) {
+	s, f := launcherHealthHubOn(t, newStorelessService)
+	ctx := context.Background()
+	s.models().HealthRound(ctx, true)
+	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "shadow"})
+	_, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work"}, false)
+	if msg, ok := err.(*i18n.Message); !ok || msg.Key != "assistant-tasks.fixed_launcher_unhealthy" || len(taskStartMachines(f)) != 0 {
+		t.Fatalf("empty policy lost fixed launcher health: %v starts=%v", err, taskStartMachines(f))
+	}
+}
+
 // 6. The assistant's own conversations do not pass through the gate: with every machine over its lines, an assistant
 // conversation still starts (assistant.send), and no admission claim is taken.
 func TestAdmissionDoesNotBlockAssistantConversation(t *testing.T) {
@@ -502,8 +513,8 @@ func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
 	}
 }
 
-// The direction cap is taken from direction_cap_by_direction by supervisor conversation id, then by the direction's
-// displayed name; the project map stays as the fallback, and an explicit global line comes last. Zero means no line.
+// The direction cap resolves a direction-name entry through the displayed name of a current leader; pure precedence
+// and global fallback cases live with admissionline.DirectionCap.
 func TestAdmissionDirectionCapResolution(t *testing.T) {
 	s, _, d := admissionHub(t)
 	healthyIdle(d)
@@ -522,16 +533,6 @@ func TestAdmissionDirectionCapResolution(t *testing.T) {
 	s.directions.mu.Unlock()
 	if got := s.directionCap(ctx, "dir-4", "", cfg); got != 3 {
 		t.Fatalf("direction name override must resolve, got %d", got)
-	}
-	// The global line stays compatible with stored positive values, including 8 and a wider cap of 99.
-	for _, cap := range []int{8, 99} {
-		if got := s.directionCap(ctx, "dir-5", "", AdmissionSettings{DirectionCap: &cap}); got != cap {
-			t.Fatalf("global direction_cap %d must apply, got %d", cap, got)
-		}
-	}
-	zero := 0
-	if got := s.directionCap(ctx, "dir-6", "", AdmissionSettings{DirectionCap: &zero}); got != 0 {
-		t.Fatalf("explicit direction_cap 0 must mean unlimited, got %d", got)
 	}
 }
 
@@ -619,14 +620,14 @@ func TestAdmissionDirectionCapDeniesThird(t *testing.T) {
 	}
 }
 
-func TestR1ShadowAndOffPreserveRecommendationAndAdmission(t *testing.T) {
+func TestDynamicAdmissionShadowOrderEquivalence(t *testing.T) {
 	for _, mode := range []string{"off", "shadow"} {
 		t.Run(mode, func(t *testing.T) {
 			s, _, d := admissionHub(t)
 			d.machines["busy"] = admissionMachine(8)
 			d.samples["busy"] = admissionSample(6.0, 32*gib, 12*gib, 1)
 			d.samples["idle"] = admissionSample(0.5, 32*gib, 17*gib, 6)
-			r1UseAdmission(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: mode})
+			useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: mode})
 			ctx := context.Background()
 			if got, ok := s.recommendMachine(ctx, "", nil); !ok || got.ID != "busy" {
 				t.Fatalf("recommendMachine = %q,%v, want busy by legacy ratio", got.ID, ok)
@@ -646,10 +647,10 @@ func TestR1ShadowAndOffPreserveRecommendationAndAdmission(t *testing.T) {
 	}
 }
 
-func TestR1DynamicSlotsRefuseAndKeepStartupReservation(t *testing.T) {
+func TestDynamicSlotsRefuseAndKeepStartupReservation(t *testing.T) {
 	s, _, d := admissionHub(t)
 	healthyIdle(d)
-	r1UseAdmission(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
+	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
 	ctx := context.Background()
 	var releases []func()
 	for i := 0; i < 3; i++ {
@@ -673,14 +674,14 @@ func TestR1DynamicSlotsRefuseAndKeepStartupReservation(t *testing.T) {
 	}
 }
 
-func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
+func TestOnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 	newSpillService := func(t *testing.T, cfg AdmissionSettings) (*Service, *fakeHub, *resourceDevs) {
 		s, f, d := admissionHub(t)
 		healthyIdle(d)
 		d.machines["busy"] = admissionMachine(8) // managed but with no sample: the named target refuses
 		cfg.Enabled = ptrBool(true)
 		cfg.DynamicSlots, cfg.Spill = "on", "on_refusal"
-		r1UseAdmission(s, cfg)
+		useAdmissionSettings(s, cfg)
 		return s, f, d
 	}
 	t.Run("unset policy moves", func(t *testing.T) {
@@ -692,7 +693,7 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 		}
 		release()
 	})
-	for _, kind := range []string{"fixed", "in_pane", "resolved", "backend", "container", "space", "existing", "dedicated", "hub", "os", "launcher"} {
+	for _, kind := range []string{"fixed", "in_pane", "resolved", "backend", "container", "space", "existing", "dedicated", "source_dedicated", "hub", "os", "launcher"} {
 		t.Run(kind+" stays", func(t *testing.T) {
 			cfg := AdmissionSettings{}
 			if kind == "dedicated" {
@@ -715,6 +716,8 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 				task.Workspace = &TaskWorkspace{Mode: workspaceSpace}
 			case "existing":
 				task.Workspace = &TaskWorkspace{Mode: workspaceExisting}
+			case "source_dedicated":
+				s.admission.cached.Machines = map[string]MachineAdmission{"busy": {DedicatedCapabilities: []string{"gpu"}}}
 			case "hub":
 				f.hello.Assistant.MachineID = "idle"
 			case "os":
@@ -729,7 +732,7 @@ func TestR1OnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 	}
 }
 
-func TestR1DispatchLimitConfiguredAndFleetHeadroom(t *testing.T) {
+func TestDynamicDispatchLimitCap(t *testing.T) {
 	s, _, d := admissionHub(t)
 	healthyIdle(d)
 	ctx := context.Background()
@@ -738,7 +741,7 @@ func TestR1DispatchLimitConfiguredAndFleetHeadroom(t *testing.T) {
 	}
 	d.machines["idle"] = admissionMachine(64)
 	d.samples["idle"] = admissionSample(0.5, 128*gib, 8*gib, 0)
-	r1UseAdmission(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
+	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
 	if limit, basis := s.dispatchLimit(ctx); limit != 12 || basis != "fleet_headroom" {
 		t.Fatalf("fleet dispatch limit = %d,%s, want 12,fleet_headroom", limit, basis)
 	}

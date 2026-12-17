@@ -450,10 +450,9 @@ func ShouldSpill(mode string, refused bool, targetSlots, bestSlots int, movable 
 	}
 }
 
-// Movable reports whether a task may leave its named computer under the spill rule. An explicitly
-// fixed policy and every machine-local workspace binding are immovable. An empty policy is not an
-// explicit "fixed" and is therefore movable; callers that normalize the default to fixed before
-// persistence preserve the existing conservative behavior.
+// Movable reports whether the spill rule may leave the named computer. Machine-local workspaces and an explicit
+// fixed policy are immovable. The empty policy stays eligible for this spill-only decision even though
+// placement.IsFixed treats it as fixed for quota and launcher health; callers apply both rules.
 func Movable(policy string, localBound bool) bool {
 	return !localBound && !strings.EqualFold(strings.TrimSpace(policy), "fixed")
 }
