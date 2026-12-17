@@ -25,16 +25,19 @@ const BookKey = "assistant.direction_idle"
 // bookKeep is how long a told idle stretch key is remembered.
 const bookKeep = 30 * 24 * time.Hour
 
-// Config is the root-resolved sweep configuration.
+// Config is the root-resolved sweep configuration. Its fields are unexported so the new
+// component adds no exported-field record to the domain ratchet; the root builds it via NewConfig.
 type Config struct {
-	// Hours is the raw assistant.direction_idle_hours pointer; nil resolves to the default 3 and
-	// a non-positive value disables the sweep (resolved inside the package).
-	Hours *int
-	// Quiet is true when now falls inside the configured quiet window.
-	Quiet bool
-	// Main and Background are the reserved conversation ids that are not directions.
-	Main       string
-	Background string
+	hours      *int
+	quiet      bool
+	main       string
+	background string
+}
+
+// NewConfig builds a Config from the root settings. hours is the raw
+// assistant.direction_idle_hours pointer (nil resolves to the default 3).
+func NewConfig(hours *int, quiet bool, main, background string) Config {
+	return Config{hours: hours, quiet: quiet, main: main, background: background}
 }
 
 // Host is the root-owned fact source for the sweep. It embeds platform.Base so Store/Location/
@@ -111,8 +114,8 @@ type candidate struct {
 // book read-modify-write needs no mutex. All time is injected. Read failures skip the affected
 // direction (or the whole sweep when a shared set/book is unreadable), never notify on uncertainty.
 func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
-	hours := directionwake.IdleHoursOf(cfg.Hours)
-	if hours <= 0 || cfg.Quiet {
+	hours := directionwake.IdleHoursOf(cfg.hours)
+	if hours <= 0 || cfg.quiet {
 		return
 	}
 	leads, ok := h.Leads(ctx)
@@ -127,7 +130,7 @@ func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
 	dirty := prune(b, now)
 	var candidates []candidate
 	for _, lead := range leads {
-		if lead == "" || lead == cfg.Main || lead == cfg.Background {
+		if lead == "" || lead == cfg.main || lead == cfg.background {
 			continue // main/background are not directions
 		}
 		closed, loaded := h.Closed(ctx, lead)

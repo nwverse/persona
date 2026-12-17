@@ -514,8 +514,8 @@ func (s *Service) directionIdleSync(ctx context.Context, now time.Time) {
 	if leads, ok := s.directionLeadIDs(ctx); ok {
 		h.names = s.leaderNames(ctx, leads)
 	}
-	directionidle.Run(ctx, now, directionidle.Config{Hours: cfg.DirectionIdleHours, Quiet: quiet,
-		Main: cfg.Main, Background: cfg.BackgroundSupervisor}, h)
+	directionidle.Run(ctx, now, directionidle.NewConfig(cfg.DirectionIdleHours, quiet,
+		cfg.Main, cfg.BackgroundSupervisor), h)
 }
 
 type directionIdleHost struct {
