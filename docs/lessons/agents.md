@@ -2950,3 +2950,6 @@ An idle Desktop trajectory can contain an error immediately after the last expor
 transcripts still end at the input. A blank answer does not establish whether that request ran. Check the missing
 step against the native count and the original input before classifying the failure. Keep the check off the session
 list's critical path and discard the result as soon as the transcript, trajectory or session state changes.
+
+Follow the result through the node as well. A native read can change only the diagnosis on a previously
+published idle row. Include that change in the session list key even when no recognized error code is available.
