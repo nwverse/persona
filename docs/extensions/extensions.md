@@ -1,5 +1,11 @@
 # Extensions
 
+> **Looking for the right extension point?** Start with the compact
+> [extension capability map](capability-map.md): all 48 contribution points, permissions,
+> storage, local `personad` mount commands and marketplace publishing on one page. New
+> vertical features default to the official marketplace; see
+> [Extension admission](#extension-admission).
+
 Persona's extension foundation (#1101): the open-source repository holds only general capabilities and **extension points**. Anything that only makes sense for one company or one service is built as an extension: install it and you have it; without it, everything still runs.
 The skeleton follows VS Code (manifest + `contributes` + on-demand activation + separate process), permissions follow Chrome (declared explicitly, shown at install time), and from WordPress we borrow only event notifications, not filters.
 Design trade-offs, the step plan and what is not done yet are in `docs/plans/plan-extensions.md`. Code: manifest, schema subset, permissions and registry in `server/internal/extension`, process host in `extension/host`,
