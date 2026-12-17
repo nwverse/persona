@@ -732,6 +732,7 @@ go server/internal/machineops core
 go server/internal/machineops/local core
 go server/internal/machineops/local/archive core
 go server/internal/machineops/local/machinefile core
+go server/internal/machineops/local/portscan core
 go server/internal/machineops/probe core
 go server/internal/mailwire core
 go server/internal/manager core
