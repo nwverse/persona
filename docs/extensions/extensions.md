@@ -194,6 +194,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
 | `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
 | `web_surfaces` (version 1, #23336) | — | `id`, `name`, `description?`, `dir` | Declarative is enough. The bundle directory and its contents are link-free | [Read-only Web surfaces](#read-only-web-surfaces) for Settings v2 |
+| `terminal_sessions` (version 1, #16741) | `terminal.` | `id`, `title`, `description?` | Process speaks the protocol | Interactive PTY sessions provided by the extension (`terminal.open`, `terminal.input`, `terminal.resize`, `terminal.close`; events `terminal.frame`, `terminal.closed`; `schema/extension/terminal.schema.json`), transported over isolated `ext_terminal_*` WebSocket frames for `roleFull` devices only. |
 
 Extension points the hub doesn't know: the extension still installs (it may be written for a newer hub), that item has no effect, and the preview and list show a warning. When adding extension points later (knowledge base sources, link recognition…), add a row to this table.
 
@@ -512,12 +513,12 @@ Every extension that uses the Inbox (its connector declares `inbox`) must follow
    **Checked on install and upgrade** (at the preview step: CLI, App, admin UI, browser upload, marketplace, including auto-upgrades of marketplace extensions): without it, it can't be installed ("settings have no triage_rules … can't be installed").
    Already installed ones are not rechecked and run as usual; rolling back to a previously installed version is not checked either. Built-in extensions are exempt.
 3. **Its own fallback (optional)**: add `fallback` to the connector's `capabilities`, promising every Inbox item carries a fallback tier `extra.rule_tier` (`action` / `fyi` / `noise`):
-   when the model can't triage, the item enters the Inbox by that tier (`docs/assistant/inbox.md` ("AI triage")); the model still triages first. **Without `fallback`, a working triage model is required** (**Message triage** in **Settings › Models**, `inbox.triage`):
+   when the model can't triage, the item enters the Inbox by that tier (`docs/assistant/inbox.md` ("AI triage")); the model still triages first. **Without `fallback`, a working triage model is required** (**Message triage** in **Settings › Models**, `inbox.triage`; what is checked is the model that sorts each item, `inbox.triage.item`, which is Message triage's unless it was given one of its own, `docs/assistant/model-config.md` "Sorting's operations"):
    - **Enabling**: when turning it on (`PUT /api/v1/extensions/{id}/-/enabled`, likewise in the admin UI and the toggle on the channels page), and on install (installed means on) and upgrade while on (including auto-upgrade),
      if **Message triage** can't be called (resolution yields no URL, model or key: not set there, not in the manager's `manager.json` `ai` / `inbox.triage_ai`, and no keyed provider that can be picked automatically),
      it returns **409 `needs_triage_model`**: "Set up “Message triage” in Settings › Models first, then turn on this extension". A refused install or upgrade doesn't use up the preview; once the model is set, try again with the same preview.
      When an auto-upgrade is refused, the extension records an "Upgrade failed" with that sentence as the reason.
-   - **Changing the model**: while such an extension is on, changing **Message triage** to something that can't be called (`PATCH /api/v1/model-config/purposes/inbox.triage`) returns **422 `triage_model_in_use`** (not 409: the App treats a 409 on model settings as "changed elsewhere" and would hide the reason),
+   - **Changing the model**: while such an extension is on, changing **Message triage** (or single-item sorting or routing, `inbox.triage.item` / `inbox.triage.route`, by an edit, a reset or an undo) to something that can't be called (`PATCH /api/v1/model-config/purposes/inbox.triage`) returns **422 `triage_model_in_use`** (not 409: the App treats a 409 on model settings as "changed elsewhere" and would hide the reason),
      with `extensions` listing which extensions, and `error` asking to disable them first. Removing your own choice and falling back to a `manager.json` config (`ai` / `inbox.triage_ai`) or automatic pick that still works doesn't count as clearing it, and saves normally.
    - **Extensions in manager.json** have no toggle, so the hub can't block them: they start as usual, but while the model can't be called **their Inbox items are not accepted**; in **Settings › Extensions** the status is `needs_setup`,
      and `needs_setup` says "Needs a triage model"; it recovers once the model works. (manager.json can currently configure only HTTP extensions, not connectors; this rule is implemented ahead of time.)
@@ -4142,12 +4143,32 @@ Extensions **do not run code in the app**: they return a View (a few fixed kinds
 and button actions go back to the extension. Views and components are defined in `schema/extension/view.schema.json` (the types on all four clients are generated from it, see [schema/extension/README.md](../../schema/extension/README.md));
 the hub first checks against the schema (`wire.Validate`, `sdk/go/wire`), then checks what the schema cannot express (item count per page, no duplicate field names, consistent labels across chart series), in `server/internal/extension/ui.go`.
 
-A full page (`nav_page`, `extension_page`) may also use an action's `open` to navigate to an existing Persona **session**
-(`persona://session/<machine>/<session>`) or **to-do** (`persona://task/<id>`). A tap only routes, using the same validated
-targets and in-app routes as assistant cards: it sends no message, changes no destination data, returns no destination
-content to the extension, and Back returns to the page with its state. Every other `open` target (https, knowledge files,
-machine files) and the other assistant-only action fields (`reply`, `pop`, a page `push`) stay unavailable to extensions;
-cards (`overview_card`, `capsule_card`) keep no `open` at all.
+A full page (`nav_page`, `extension_page`, `plugin_page`) may also use an action's `open` to navigate to an existing Persona **session**
+(`persona://session/<machine>/<session>`), **to-do** (`persona://task/<id>`), **machine native terminal**
+(`persona://terminal/<machine_id>`), or the extension's own **interactive PTY terminal**
+(`persona://ext-terminal/<ext_id>/<target_id>`, where `<ext_id>` must match the extension's own ID). A tap only routes,
+using validated targets and in-app routes: it sends no message, changes no destination data, returns no destination
+content to the extension, and Back returns to the page with its state. Navigating to `persona://terminal/<machine_id>`
+or `persona://ext-terminal/<ext_id>/<target_id>` **always requires explicit owner confirmation** on the client (even
+when the action omits `confirm`), and native terminal streams or credentials never pass through the extension. Every
+other `open` target (https, knowledge files, machine files) and the other assistant-only action fields (`reply`, `pop`,
+a page `push`) stay unavailable to extensions; cards (`overview_card`, `capsule_card`), `inbox_item`, and `*_section`
+slots strip all `open` actions.
+
+### Extension WebShell: `machines.exec` and `terminal_sessions` (#16741)
+
+1. **Confirmed `machines.exec` RPC** (`schema/extension/machines.schema.json`):
+   - Requires the explicit named hub scope `machines.exec` (never included in legacy full-hub tokens; `InEveryScope("machines.exec")` is `false`).
+   - Parameters (`additionalProperties: false`): `machine_id`, mutually exclusive `argv` (≤ 64 items, ≤ 4096 bytes total, no NUL; executed directly without a shell) or `command` (≤ 1024 chars; executed via `/bin/sh -c`), optional `cwd`, `timeout_ms` (default 20000, max 60000), `max_output_bytes` (default 16384, max 65536), and `reason` (≤ 200 chars).
+   - Every invocation sends an owner approval card (`approveCard`) showing the extension name, target machine, full command/argv, cwd, and reason. Denied or timed-out approvals are rejected before reaching the hub or node, and redacted audit records are written.
+   - The hub verifies manager ownership, machine confirmation (not pending), online status, and node `machines_exec` capability (returning `node_outdated` for older nodes). The node executes with `Stdin = nil`, kills the entire process group on timeout/cancel, and truncates merged output cleanly at `max_output_bytes`.
+
+2. **Interactive PTY streaming (`contributes.terminal_sessions`, `schema/extension/terminal.schema.json`)**:
+   - Extensions declare `contributes.terminal_sessions` (`[{id, title, description?}]`) and implement the `terminal.*` RPC namespace: `terminal.open { session_id, target, cols, rows }`, `terminal.input { session_id, data_b64 }`, `terminal.resize { session_id, cols, rows }`, and `terminal.close { session_id, reason? }`.
+   - The extension pushes ordered PTY output via `terminal.frame { session_id, seq, data_b64 }` and exit notifications via `terminal.closed { session_id, exit_code?, reason? }`.
+   - Client transport uses isolated WebSocket messages (`ext_terminal_open`, `ext_terminal_subscribe`, `ext_terminal_input`, `ext_terminal_resize`, `ext_terminal_close`; server pushes `ext_terminal_opened`, `ext_terminal_frame`, `ext_terminal_closed`, `ext_terminal_error`) completely separate from native `machine_id` / `herdr` panes.
+   - Guardrails: `roleFull` devices only (watch-only, scoped, read-only, and extension tokens are refused), explicit owner confirmation (`confirmed: true`) required to open, max 4 concurrent sessions per extension, max 64 KiB per frame, 30-minute idle timeout auto-reap, and automatic `terminal.close` when the last subscriber disconnects.
+   - Web renders interactive extension terminals at `/extension/<ext_id>/terminal/<target_id>` using `@xterm/xterm` with full ANSI, 256-color/truecolor, alternate screen (`vim`/`tmux`/`htop`), and `ResizeObserver` dimension syncing.
 
 **Where it goes** (the `placement` of a `ui` contribution): see the slot table in the next section, "UI slots". The first two:
 

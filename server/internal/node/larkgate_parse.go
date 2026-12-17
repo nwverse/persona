@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/shellread"
@@ -163,10 +164,6 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 		} else {
 			v.deny = "不要读取进程的环境变量（/proc/*/environ）：里面有凭据。"
 		}
-		return v
-	}
-	if larkProfileEnv.MatchString(larkProfileRead.ReplaceAllString(cmd, "")) && larkCLIRe.MatchString(cmd) {
-		v.deny = "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己设或清 LARKSUITE_CLI_PROFILE。"
 		return v
 	}
 	if larkgateport.MentionsConfigPath(cmd) {
@@ -1903,7 +1900,7 @@ func isSafeFilterInvocation(base string, args []string) bool {
 		writesFile, runsProgram := inspectSortArgs(args)
 		return !writesFile && !runsProgram
 	case "date":
-		return safeDateArgs(args)
+		return readonlyguard.SafeDateArgs(args)
 	case "uniq":
 		return larkgateport.SafeUniqArgs(args)
 	default:
@@ -1973,52 +1970,6 @@ func inspectSortArgs(args []string) (writesFile, runsProgram bool) {
 		}
 	}
 	return writesFile, runsProgram
-}
-
-func safeDateArgs(args []string) bool {
-	afterEnd := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !afterEnd && arg == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "--") {
-			if isLongFlagPrefix(arg, "--set", 3) {
-				return false
-			}
-			if !strings.Contains(arg, "=") {
-				switch arg {
-				case "--date", "--file", "--reference", "--rfc-3339":
-					i++
-				}
-			}
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for j := 1; j < len(arg); j++ {
-				switch arg[j] {
-				case 's':
-					return false
-				case 'd', 'f', 'r':
-					if j+1 == len(arg) {
-						i++
-					}
-					j = len(arg)
-				case 'I':
-					// GNU date -I accepts an optional attached argument (such as -Iseconds);
-					// it never consumes the next word, and characters in that value are not flags.
-					j = len(arg)
-				}
-			}
-			continue
-		}
-		// GNU and BSD date treat any positional operand not starting with '+' as a clock-setting timestamp.
-		if !strings.HasPrefix(arg, "+") {
-			return false
-		}
-	}
-	return true
 }
 
 func isVirtualFSPath(p string) bool {

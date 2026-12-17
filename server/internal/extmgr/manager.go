@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/collabwire"
 
 	"github.com/coder/websocket"
 
@@ -99,6 +100,8 @@ type Options struct {
 	// Assistant asks the assistant in this process what the hub used to ask it over the bus (same methods and
 	// params: channels.receive, feishu.message, inbox.collected, kb.*…); nil: none here (tests).
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
+	// DispatchCollabTurn is an in-process port. No extension or model may issue a permit.
+	DispatchCollabTurn func(context.Context, collabwire.TurnDispatchRequest, func(context.Context) error) (collabwire.TurnDispatchOutput, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
@@ -195,6 +198,7 @@ type Manager struct {
 	build         update.Build
 	logger        *log.Logger
 	store         Store
+	kbHealth      kbHealthCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -269,6 +273,7 @@ type Manager struct {
 	uiPages          pageSessions
 	uploads          uploads // files on their way to an extension's page (extension_uploads.go)
 	uiDelivery       pageDelivery
+	extTerms         extTerminalManager
 	agents           *agents.Service
 	// orcaBots are the Orca bots found on the computers (orcabots.go, #16891), each an Agents → Bots source.
 	orcaBots orcaBotDiscovery

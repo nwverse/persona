@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,8 +26,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/settingshape"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -52,6 +56,9 @@ const settingsKey = settings.ProfileKey
 type profileSave func(context.Context, settings.ProfileEdit, storedSettings) error
 
 type profileEditOptions struct {
+	selectMain  bool
+	menu        *settings.MenuIntent // menu-only edit, in place of the general callback
+	notify      *bool                // let the HTTP writer combine pin and settings notifications
 	save        profileSave
 	changed     *bool // conditional profile edit, including the first migration
 	check       func(Settings) error
@@ -116,6 +123,7 @@ type Settings struct {
 	OwnerAliases []string `json:"owner_aliases,omitempty"`
 	// Main is the main conversation (the Persona tab opens it): one long-running conversation, the others are side ones.
 	Main          string `json:"main,omitempty"`
+	MainSelection string `json:"main_selection,omitempty"`  // private generation, including reselection and clear
 	MainMachineID string `json:"main_machine_id,omitempty"` // confirmed routing device of Main
 	// MainRotatedFrom links the automatically archived predecessor of the current (or next) main chat.
 	MainRotatedFrom *SessionRef `json:"main_rotated_from,omitempty"`
@@ -326,16 +334,13 @@ type Settings struct {
 	// HealthStrengthAtlas enables the experimental exercise reference and muscle maps. Nil is off.
 	HealthStrengthAtlas *bool `json:"health_strength_atlas,omitempty"`
 	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
-	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
-	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
-	// standing channel carries when the extension states no budget, and the most it may state above 8192
-	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
-	// 8192 (8 KB), 16384 (16 KB) or 32768 (32 KB). Read on every assembly, so a change applies from the next message.
+	SidebarDerivedNav     *bool `json:"sidebar_derived_nav,omitempty"`
+	VisualEvidenceAnyPath *bool `json:"visual_evidence_any_path,omitempty"` // owner-gated arbitrary host image paths; default off
+	// Preserve all four historical choices for peers that read this setting.
+	// The rendered section has an independent hard cap of 4096 bytes.
 	MemoryExtensionStandingBytes *int `json:"memory_extension_standing_bytes,omitempty"`
-	// MemoryEntityNonMain opens entity-mentioned memory sections (memory_entity.go) to the owner's conversations
-	// outside the main chat: direction leaders, space/track conversations and ordinary non-main chats. nil/false is
-	// the default and keeps the historical main-conversation-only behavior byte-for-byte; the same switch is the
-	// one-step rollback. Read on every assembly, so a change applies from the next message.
+	// MemoryEntityNonMain enables recall for ordinary side chats and direction leaders.
+	// Named spaces already recall relevant entries within their own boundaries.
 	MemoryEntityNonMain   *bool `json:"memory_entity_non_main,omitempty"`
 	MemoryApplicability   *bool `json:"memory_applicability,omitempty"`
 	MemoryHandoffStanding *bool `json:"memory_handoff_standing,omitempty"`
@@ -387,7 +392,9 @@ type Settings struct {
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
 	// OutboundVoiceGate selects the opt-in outbound voice gate mode (off, advisory, strict).
 	// nil falls back to manager.json's assistant.outbound_voice_gate (default off).
-	OutboundVoiceGate *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundVoiceGate    *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundComposeMode  *string                      `json:"outbound_compose_mode,omitempty"`
+	OutboundDocBriefMode *string                      `json:"outbound_doc_brief_mode,omitempty"`
 	// CloseEndedTerminals: when an Agent's session ends (its task is done or cancelled, it quit by itself or was told
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
@@ -566,7 +573,8 @@ type Settings struct {
 	// UrgentRelay enables the opt-in urgent conversation_send priority channel: urgent/p0 messages jump ahead of normal
 	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
 	// Interject preemption on busy non-owner turns. false is off (the default).
-	UrgentRelay bool `json:"urgent_relay,omitempty"`
+	UrgentRelay               bool  `json:"urgent_relay,omitempty"`
+	RelayNoInterruptOwnerTurn *bool `json:"relay_no_interrupt_owner_turn,omitempty"` // queue machine relays behind an active owner turn (#33479); nil/false off
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
 	// least this many minutes without delivery. nil or 0 is off (the default).
 	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
@@ -640,25 +648,20 @@ func (s *Service) cachedSettingsRead() (Settings, bool) {
 	return p.Value(), true
 }
 
-// updateSettings changes the saved settings with fn (which may refuse) and saves them.
 func (s *Service) updateSettings(ctx context.Context, fn func(*Settings) error) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{})
 }
 
-// updateSettingsChecked also checks the freshly read saved state while holding the settings write lock. The automatic
-// reversible-setting path uses it to reject a concurrent edit instead of rebasing its recorded before-image.
+// Check the automatic edit's recorded before-image under the write lock.
 func (s *Service) updateSettingsChecked(ctx context.Context, fn func(*Settings) error, check func(Settings) error) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{check: check})
 }
 
-// updateSettingsSave is updateSettings with an optional atomic writer for state that must change with the settings.
-// The ordinary path still writes only the assistant setting; a custom writer receives the store and complete value.
+// A custom writer saves side rows atomically with the complete profile.
 func (s *Service) updateSettingsSave(ctx context.Context, fn func(*Settings) error, save profileSave) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, profileEditOptions{save: save})
 }
 
-// Read and compare the durable profile, carrying through members from newer managers.
-// The cache is the source of a mutation only when there is no database.
 func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settings) error, edit profileEditOptions) (Settings, error) {
 	return s.updateProfile(ctx, func(value *Settings, _ settings.ProfileEdit) error { return fn(value) }, edit)
 }
@@ -673,7 +676,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	var gateChanged, notify, migrated bool
 	defer func() {
 		b.change.Unlock()
-		if notify {
+		if edit.notify != nil {
+			*edit.notify = notify
+		} else if notify {
 			broadcastSettingsChanged(ctx, s)
 		}
 		if gateChanged {
@@ -691,11 +696,9 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	if edit.changed != nil {
 		edit.save = convpins.Save[storedSettings](edit.changed, &migrated)
 	}
-	change := func(v *Settings, write settings.ProfileEdit) error {
+	change := func(v *Settings, write settings.ProfileEdit, changes *settings.ChangeSet) error {
 		previous = *v
-		before, floor = mcpSettings(*v), deliveryGateOf(*v)
-		// Seed the previous leaders before applying the edit so even the first unpin wins.
-		// A side-row writer can skip saving the profile, so it must also defer the migration.
+		// Seed leaders before the first unpin. Side-row writers defer migration.
 		if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
 			if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
 				return s.directionMachine(ctx, s.effective(ctx, *v), id)
@@ -703,9 +706,20 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 				return err
 			}
 			migrated, v.PinnedDirectionsMigrated = true, true
+			changes.RequireMigration()
 		}
+		if edit.menu != nil {
+			if migrated {
+				v.PinnedConversations = v.normalizedPins()
+			}
+			return changes.ApplyMenu(&v.UILabs, *edit.menu)
+		}
+		before, floor = mcpSettings(previous), deliveryGateOf(previous)
 		if err := fn(v, write); err != nil {
 			return err
+		}
+		if edit.selectMain || previous.Main != v.Main || previous.MainMachineID != v.MainMachineID {
+			v.MainSelection = rand.Text()
 		}
 		if edit.leaders != nil {
 			if err := edit.leaders(&v.Leaders, write); err != nil {
@@ -718,11 +732,15 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		}
 		return nil
 	}
-	v, collided, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
-	if err != nil {
-		return Settings{}, err
+	v, result, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
+	if err != nil || result.NoOp() {
+		return v, err
 	}
-	if collided {
+	if edit.menu != nil {
+		notify = result.Menu().SavedChanged() || migrated && !slices.Equal(previous.normalizedPins(), v.PinnedConversations)
+		return v, nil
+	}
+	if result.Unpair() {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
 	priorLeads, currentLeads := previous.Leaders, v.Leaders
@@ -757,8 +775,8 @@ var (
 	todosV2CanWaitSLAOptions       = []int{0, 24, 48, 72}
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
 	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default),
-	// 8 KB, 16 KB and 32 KB (memoryExtensionStandingCeiling is the largest).
-	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, memoryExtensionStandingCeiling}
+	// 8 KB, 16 KB and 32 KB remain valid settings for older hubs.
+	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, 32768}
 )
 
 // memoryExtensionStandingBytes is the owner's choice of the memory extension's standing budget (Settings.
@@ -927,15 +945,7 @@ func (s *Service) effective(ctx context.Context, v Settings) Settings {
 // that list on an unrelated edit (including starting or rotating the main conversation).
 func (s *Service) profileDefaults(ctx context.Context, v Settings) Settings {
 	def := s.hello(ctx).Assistant
-	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
-		v.MachineID = def.MachineID
-	}
-	if v.Launcher == "" {
-		v.Launcher = def.Launcher
-	}
-	if v.Launcher == "" {
-		v.Launcher = "claude"
-	}
+	v.MachineID, v.Launcher = settings.Placement(v.MachineID, v.Launcher, def)
 	if def.SupervisionBatchMinutes != nil {
 		v.SupervisionBatchMinutes = def.SupervisionBatchMinutes
 	}
@@ -999,13 +1009,6 @@ func ownerApprovalPhrase(v Settings, text string) bool {
 func (s *Service) interjectBackground(ctx context.Context) bool {
 	v := s.settings(ctx).InterjectBackground
 	return v != nil && *v
-}
-
-func relayQueueAlertMinutesOf(v Settings) int {
-	if v.RelayQueueAlertMinutes == nil || *v.RelayQueueAlertMinutes <= 0 {
-		return 0
-	}
-	return *v.RelayQueueAlertMinutes
 }
 
 // startRequestedTasks: task_plan starts the tasks the user asked for without waiting for "Start" (start_requested_tasks,
@@ -1429,10 +1432,10 @@ type assistantView struct {
 	SidebarDerivedNav             bool     `json:"sidebar_derived_nav"`
 	LabsSeen                      []string `json:"labs_seen"`
 	AutoApproveReversibleSettings bool     `json:"auto_approve_reversible_settings"`
-	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
+	// MemoryExtensionStandingBytes is the saved preference: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
-	// owner's direction leaders, space/track and ordinary non-main conversations.
+	// owner's direction leaders and ordinary non-main conversations.
 	MemoryEntityNonMain bool `json:"memory_entity_non_main"`
 	// MemoryApplicability is in effect; MemoryHandoffStanding is the saved standing-rules switch (active only with applicability).
 	MemoryApplicability   bool `json:"memory_applicability"`
@@ -1479,7 +1482,9 @@ type assistantView struct {
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
-	OutboundVoiceGate proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+	OutboundComposeMode  string                      `json:"outbound_compose_mode"`
+	OutboundDocBriefMode string                      `json:"outbound_doc_brief_mode"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals bool `json:"close_ended_terminals"`
 	// AgentCardsToOwner is in effect (true when AgentCardSupervision is "off"), for clients that know only the switch.
@@ -1515,8 +1520,9 @@ type assistantView struct {
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
 	watchstall.View           // effective values flattened into the view JSON
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
-	UrgentRelay            bool `json:"urgent_relay"`
-	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
+	UrgentRelay               bool `json:"urgent_relay"`
+	RelayQueueAlertMinutes    int  `json:"relay_queue_alert_minutes"`
+	RelayNoInterruptOwnerTurn bool `json:"relay_no_interrupt_owner_turn"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
@@ -1548,6 +1554,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	v.PinnedDirectionsMigrated = false
+	v.MainSelection = ""
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]
@@ -1662,6 +1669,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
+		OutboundComposeMode:            outboundcompose.ResolveMode(v.OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode).String(),
+		OutboundDocBriefMode:           outboundcompose.ResolveMode(v.OutboundDocBriefMode, s.hello(ctx).Assistant.OutboundDocBriefMode).String(),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
 		AgentCardSupervision:           agentCardSupervisionOf(v),
@@ -1684,7 +1693,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
 		View:                           watchstall.Projection(v.Settings),
 		UrgentRelay:                    v.UrgentRelay,
-		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
+		RelayQueueAlertMinutes:         relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
+		RelayNoInterruptOwnerTurn:      relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),
 		SupervisionTriage:              v.supervisionTriageOn(),
@@ -1972,11 +1982,9 @@ func (s *Service) warm(launcher string) {
 	// started in the main chat's, on a carried pick too (startMain, startOn).
 	profiled := s.models().WithNewConversationProfile(ctx, machine, params)
 	ctx = context.WithValue(ctx, supervisionStartup{}, supervisionrole.RoleMain())
-	err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	if profiled && (nodeOutdated(err) || profileRefused(err)) { // as startOn: an old node, or another agent than Claude Code
-		delete(params, "config_dir")
-		err = s.call(ctx, machine, DeviceAssistantWarm, params, nil)
-	}
+	err = startops.Dispatch(ctx, params, profiled, func() error {
+		return s.call(ctx, machine, DeviceAssistantWarm, params, nil)
+	})
 	if err != nil {
 		s.logf("warm assistant: %v", err)
 	}

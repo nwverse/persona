@@ -41,6 +41,17 @@ const (
 	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
 	// validation live in internal/assistant/models.
 	TerminalCooldownKey = "assistant.model_terminal_cooldown"
+	// VisualEvidenceAnyPathKey permits task_review screenshot paths anywhere on the manager host after the
+	// content/size/symlink/credential checks. Default off; the historical fixed roots stay the default.
+	VisualEvidenceAnyPathKey = "assistant.visual_evidence_any_path"
+	// Urgent-call oncall trigger & auto-tightening settings declared in the manager settings catalog and settingsmeta.
+	UrgentCallOncallEnabledKey        = "assistant.urgent_call.oncall.enabled"
+	UrgentCallOncallP0BreakQuietKey   = "assistant.urgent_call.oncall.p0_break_quiet"
+	UrgentCallOncallPushWindowKey     = "assistant.urgent_call.oncall.push_window_minutes"
+	UrgentCallOncallMinSeverityKey    = "assistant.urgent_call.oncall.min_severity"
+	UrgentCallOncallTrustedSendersKey = "assistant.urgent_call.oncall.trusted_senders"
+	UrgentCallOncallTrustedChatsKey   = "assistant.urgent_call.oncall.trusted_chats"
+	UrgentCallAutoTighteningsKey      = "assistant.urgent_call.auto_tightenings"
 )
 
 // promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -105,9 +116,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "How long the woken supervisor may leave a watch stall unhandled before the main conversation receives the escalation once. 1-120; nil or an invalid value uses 30 minutes.",
 			Value: "integer minutes 1-120 (default 30)",
 		},
-		AgentNotesDispatchKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
-		AgentNotesDispatchBytesKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
-		AgentBackgroundSearchKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		AgentNotesDispatchKey:             LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
+		AgentNotesDispatchBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentBackgroundSearchKey:          LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
+		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
+		UrgentCallOncallPushWindowKey:     LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallPushWindowKey}, i18n.En),
+		UrgentCallOncallMinSeverityKey:    LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallMinSeverityKey}, i18n.En),
+		UrgentCallOncallTrustedSendersKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallTrustedSendersKey}, i18n.En),
+		UrgentCallOncallTrustedChatsKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallTrustedChatsKey}, i18n.En),
+		UrgentCallAutoTighteningsKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallAutoTighteningsKey}, i18n.En),
 		"assistant.space_local_review_enabled": {
 			Title: "Quick draft review in private spaces",
 			About: "off (the default): nothing changes. on: conversations inside an isolated space (the health space, or one whose information stays out of the knowledge base and is confirmed before it leaves) may ask the plan review model for one stateless, tool-free second look at a draft they pass, only in a turn the user sent; nothing else is sent, nothing is stored, and no outbound confirmation is raised because the draft never leaves the space",
@@ -134,6 +152,20 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"advisory: runs calibrated voice lint and shows all findings as collapsed non-blocking soft hints without locking Allow or blocking standing grants. " +
 				"strict: enforces blocking acknowledgement on remaining high-precision fact/polarity/commitment hard blocks while keeping calibrated heuristics non-blocking",
 			Value: `"off", "advisory" or "strict" (default "off")`,
+		},
+		"assistant.outbound_compose_mode": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_compose_mode"),
+			About: "off (the default, or follows manager.json's assistant.outbound_compose_mode until changed here): disables stateless outbound message composition. " +
+				"shadow: runs the stateless outbound composer and dialect/integrity guards asynchronously in the background and logs anonymous telemetry with zero visible card changes. " +
+				"enforce: enables composed outbound drafts subject to deterministic integrity guards and automatic fallback to baseline",
+			Value: `"off", "shadow" or "enforce" (default "off")`,
+		},
+		"assistant.outbound_doc_brief_mode": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_doc_brief_mode"),
+			About: "off (the default, or follows manager.json's assistant.outbound_doc_brief_mode until changed here): disables proposal Decision Brief insertion and local doc link freshness hints. " +
+				"shadow: runs deterministic local doc prechecks and single-pass Decision Brief generation for telemetry without modifying documents or approval cards. " +
+				"enforce: prepends a guarded Decision Brief to explicit proposal_review new/full drafts while keeping the body untouched, and shows non-blocking stale-doc hints from local write logs",
+			Value: `"off", "shadow" or "enforce" (default "off")`,
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -179,9 +211,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		CompactSummaryMaxBytesKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_compact_summary_max_bytes"),
-			About: "Size ceiling rendered into the default compact template. 4096 (the default) keeps the historical 4 KB wording; " +
-				"0 removes the ceiling; any other non-zero value must be 256–65536 bytes. Ignored in custom and none modes",
-			Value: "an integer: 0 (no cap), or 256–65536; default 4096",
+			About: "Delivery limit in UTF-8 bytes. Zero removes the limit. Discussions use 10240. Ignored in custom and none modes",
+			Value: "0 for no limit, or 256–65536. Default 4096",
 		},
 		"assistant.conversation_topics_context": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_conversation_topics_context"),
@@ -506,6 +537,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"and Local tabs with origin filters, inline derived work popovers, and session lineage links across connected clients. " +
 				"Display only: no conversations, to-dos, or sessions are altered",
 			Value: "true or false",
+		},
+		VisualEvidenceAnyPathKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_visual_evidence_any_path"),
+			About: "off (the default): task_review screenshot paths are limited to the task agent workspace, the hub artifact root " +
+				"and the manager scratch directory. on: any absolute path on this computer is admitted after magic-byte image checks " +
+				"(PNG, JPEG, WebP, GIF, BMP), the 5 MiB cap, symlink/directory/empty-file refusal and credential-location denial " +
+				"(.ssh, .env, keys/certificates, the Persona data directory except its assistant scratch tree). Validated bytes are " +
+				"copied into the task's private evidence store",
+			Value: "true or false (default false)",
 		},
 		"assistant.meeting_attendance_default": {
 			Title: "Persona in recorded meetings",
@@ -895,6 +935,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
 			Value: "true or false",
 		},
+		"assistant.relay_no_interrupt_owner_turn": {
+			Title: "Relay messages wait behind the owner's turn",
+			About: "off (the default): urgent relay and supervision messages may interrupt a running turn with the existing steer policy. " +
+				"on: machine-generated relay, supervision and task-callback messages never press Escape or interrupt an active owner turn; " +
+				"they queue and are delivered at the turn boundary. The owner's own explicit Steer / Send now still interrupts. " +
+				"Applies from the next relay delivery",
+			Value: "true or false",
+		},
 		"assistant.relay_queue_alert_minutes": {
 			Title: "Queue-wait timeout reminder for conversation messages",
 			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
@@ -1194,6 +1242,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
+	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
+	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.memory_applicability":                "title_memory_applicability",
 	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",
@@ -1214,6 +1264,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
 	"assistant.urgent_relay":                        "title_urgent_relay",
+	"assistant.relay_no_interrupt_owner_turn":       "title_relay_no_interrupt_owner_turn",
 	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",
@@ -1242,9 +1293,17 @@ var CardTitleKeys = map[string]string{
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",
 	"assistant.sidebar_derived_nav":                 "title_sidebar_derived_nav",
+	VisualEvidenceAnyPathKey:                        "title_visual_evidence_any_path",
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",
+	UrgentCallOncallEnabledKey:                      "title_urgent_call_oncall_enabled",
+	UrgentCallOncallP0BreakQuietKey:                 "title_urgent_call_oncall_p0_break_quiet",
+	UrgentCallOncallPushWindowKey:                   "title_urgent_call_oncall_push_window_minutes",
+	UrgentCallOncallMinSeverityKey:                  "title_urgent_call_oncall_min_severity",
+	UrgentCallOncallTrustedSendersKey:               "title_urgent_call_oncall_trusted_senders",
+	UrgentCallOncallTrustedChatsKey:                 "title_urgent_call_oncall_trusted_chats",
+	UrgentCallAutoTighteningsKey:                    "title_urgent_call_auto_tightenings",
 }
 
 func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) assistantwire.Setting {
@@ -1261,6 +1320,14 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 	case AgentBackgroundSearchKey:
 		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
 		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	case UrgentCallOncallEnabledKey, UrgentCallOncallP0BreakQuietKey, UrgentCallOncallPushWindowKey,
+		UrgentCallOncallMinSeverityKey, UrgentCallOncallTrustedSendersKey, UrgentCallOncallTrustedChatsKey,
+		UrgentCallAutoTighteningsKey:
+		suffix := strings.ReplaceAll(strings.TrimPrefix(entry.Key, "assistant."), ".", "_")
+		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
+		entry.About = i18n.T(lang, prefix+"about_"+suffix)
+		entry.Value = i18n.T(lang, prefix+"value_"+suffix)
+		return entry
 	default:
 		return entry
 	}

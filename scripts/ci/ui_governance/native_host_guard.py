@@ -225,6 +225,7 @@ def regions(path, source, builders):
             continue
         previous = words[index - 1] if index else ''
         if word in builders and (previous in ('struct', 'enum', 'func', 'fun', 'var', 'get', 'function', 'component') or
+                                 language == 'kt' and previous == 'class' or
                                  previous == '.' and index >= 3 and words[index - 3] == 'fun' or
                                  language == 'ets' and previous != '.' and words[index + 1] == '('):
             if word == 'navigationItems':
@@ -336,6 +337,17 @@ HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreTo
                  'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
+def kotlin_argument(source, start, name, position):
+    """Kotlin callers can name and reorder arguments after the positional ones."""
+    for number, (first, end) in enumerate(source.arguments(start)):
+        if source.words[first + 1] == '=':
+            if source.words[first] == name:
+                return source.words[first + 2:end]
+        elif number == position:
+            return source.words[first:end]
+    return []
+
+
 def actions(path, source, start, end, scope, binding=''):
     words = source.words
     index = start
@@ -436,6 +448,26 @@ def actions(path, source, start, end, scope, binding=''):
             _, name = control(source, index)
             if name is not None:
                 yield scope, word, name, binding
+        elif source.language == 'kt' and words[index + 1] == '(':
+            # These suppliers forward existing actions. Compare the dispatch key even at equal counts.
+            if word == 'SidebarOrganizerPage':
+                yield scope, word, operation(kotlin_argument(source, index + 1, 'key', 0)), binding
+            elif word == 'actions' and words[index - 4:index] == ['LocalModuleActions', '.', 'current', '.']:
+                yield scope, word, identity(kotlin_argument(source, index + 1, 'slot', 0)), binding
+            elif word == 'StatusLine':
+                click = kotlin_argument(source, index + 1, 'onClick', 2)
+                if click and click != ['null']:
+                    yield scope, word, operation(click), binding
+            elif scope == 'ConversationShell' and word in ('ChatActionPlacement', 'SecondaryPlacement'):
+                # Only class properties own placements, even when a lazy initializer has local variables.
+                owner = scope
+                for i in source.direct(start - 1):
+                    if i >= index:
+                        break
+                    if words[i] in ('val', 'var'):
+                        owner = f'{scope}.{words[i + 1]}'
+                field = 'region' if word == 'ChatActionPlacement' else 'surface'
+                yield owner, word, identity(kotlin_argument(source, index + 1, field, 2)), binding
         index += 1
 
 
@@ -664,7 +696,7 @@ def page_actions(source, covered):
             yield 'page', word, name, ' && '.join(g for _, g in guards)
 
 
-def row_marks(source, block, condition=''):
+def row_marks(source, block, visibility, condition=''):
     """Count leaf views in a row builder. Skip arguments, layout wrappers and styling modifiers."""
     w = source.words
     guards = {}
@@ -675,17 +707,23 @@ def row_marks(source, block, condition=''):
             body = source.after(i + 1, '(')
             if body == i + 1:  # Swift and Loom use an unparenthesized condition.
                 body = w.index('{', body, source.ends[block])
-            guards[body] = ' && '.join(filter(None, (guard, ''.join(w[i + 1:body]))))
+            predicate = ''.join(w[i + 1:body])
+            predicate = visibility.get(predicate, predicate)
+            guards[body] = ' && '.join(filter(None, (guard, predicate)))
+            # The next branch runs only if every earlier test in this chain failed.
+            following = source.after(body, '{') if w[body] == '{' else source.after(body + 1, '(')
+            if w[following] == 'else':
+                guards[following + 1] = ' && '.join(filter(None, (guard, f'!({predicate})')))
         elif word == '{':
             if w[i - 2:i] != ['.', 'background']:
-                yield from row_marks(source, i, guard)
+                yield from row_marks(source, i, visibility, guard)
         elif word[0].isupper() and w[i + 1] == '(' and w[i - 1] not in ('.', '='):
             end = source.ends[i + 1]
             # Named Compose slots live inside the row call's argument list.
             for first, last in source.arguments(i + 1):
                 if (w[first] in ('accessory', 'titleAccessory', 'leading', 'trailing', 'trailingAccessory')
                         and w[first + 1:first + 3] == ['=', '{']):
-                    yield from row_marks(source, first + 2, guard)
+                    yield from row_marks(source, first + 2, visibility, guard)
                 if w[first:first + 2] == ['symbol', ':'] or source.language == 'ets' and first == i + 2:
                     if '?' in w[first:last]:
                         guard += ''.join(w[first:w.index('?', first, last)])
@@ -711,8 +749,8 @@ def row_entries(path, source, hosts):
                     break
         elif source.language == 'ets':
             block = next((source.body(i) for i in source.direct(block) if w[i] == 'build'), block)
-        for view, guard in row_marks(source, block):
-            yield name, view, visibility.get(guard, guard)
+        for view, guard in row_marks(source, block, visibility):
+            yield name, view, guard
     if source.language == 'loom':
         yield from loom.row_symbols(source, hosts)
 

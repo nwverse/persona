@@ -24,7 +24,7 @@ import sleep_ratchet  # noqa: E402
 import ui_placement_ratchet as placement
 import web_font_ratchet  # noqa: E402
 import wire_types_ratchet  # noqa: E402
-from ui_governance import discovery, native_host_guard as native, registry, slots, web_host_guard as web
+from ui_governance import discovery, native_host_guard as native, pages, registry, slots, web_host_guard as web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
@@ -68,7 +68,7 @@ class RepositoryCase(unittest.TestCase):
         self.write(WEB, tsx(2))
         self.write(placement.BASELINE_REL, "{}")
         self.write(slots.PATH, (ROOT / slots.PATH).read_text(encoding="utf-8"))
-        for path in (discovery.CLASSIFICATION, web.LOCK):
+        for path in (discovery.CLASSIFICATION, web.LOCK, pages.PATH):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
         self.baselines(sleeps={GO: 1}, fonts={WEB: 2})
         self.commit("main")
@@ -448,6 +448,17 @@ func (Module) Register(modapi.Host) error { return nil }
         self.write(inventory, "# All retired\n")
         self.commit("Remove the last entry")
         self.assertEqual(self.raised(), [])
+
+    def test_web_shell_debt_cannot_add_or_exchange_an_import_edge(self):
+        path = "web/shell-imports.baseline.json"
+        edge = "modules/demo/Page.tsx -> core/ChatSlots.tsx"
+        other = "modules/demo/Page.tsx -> core/ShellSlots.tsx"
+        self.on_main(lambda: self.json(path, [edge]))
+        self.git("merge", "-q", "main")
+        for candidate in ([edge, other], [other], []):
+            self.json(path, candidate)
+            self.commit("Update the recorded shell imports")
+            self.assertEqual(self.raised(), [path + ': adds "' + other + '"'] if candidate else [])
 
     def test_lines_list_items_and_lint_issues_never_grow(self):
         self.write(SHOTS, "# only shrinks\ndocs/a.png\ndocs/c.png\n")
@@ -947,13 +958,383 @@ class CoreUIGovernanceTests(CommandCase):
     def ui(self):
         return self.run_main("--head", "change", "--ui-only")
 
+    def test_native_publication_in_all_modes_reads_git_including_unchanged_references(self):
+        project = "apple/project.yml"
+        overlay = "apple/optional.yml"
+        manifest = "android/platform/shortcuts/src/main/AndroidManifest.xml"
+        module = "harmony/entry/src/main/module.json5"
+        profile = "harmony/entry/src/main/resources/base/profile/shortcuts_config.json"
+
+        def seed():
+            self.write(project, "include: [{path: optional.yml, enable: false}]")
+            self.write(overlay, "targets: {NewWidget: {type: app-extension, platform: iOS}}")
+            self.write(module, (ROOT / module).read_text(encoding="utf-8"))
+            self.write(profile, '{"shortcuts":[{"shortcutId":"archive","visible":false}]}')
+            self.write(manifest, '<manifest xmlns:a="http://schemas.android.com/apk/res/android"><application>'
+                       '<receiver a:name=".Alarm" a:enabled="false" a:exported="true"/></application></manifest>')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(project, "enable: false", "enable: true")
+        self.edit(manifest, ' a:enabled="false"', "")
+        self.edit(profile, "false", "true")
+        self.commit("Expose three optional entries")
+        for path in (project, overlay, manifest, module, profile):
+            (self.repo / path).unlink()
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            with self.subTest(mode=mode):
+                code, _, error = self.run_main("--head", "change", *mode)
+                self.assertEqual(code, 1, error)
+                for entry in ("NewWidget", ".Alarm", "archive"):
+                    self.assertIn(entry, error)
+
+    def test_shortcut_resources_follow_the_manifest_in_all_modes(self):
+        root = "android/feature/example/src/main/"
+        resource = root + "res/xml-v25/actions.xml"
+        manifest = root + "AndroidManifest.xml"
+        namespace = 'xmlns:a="http://schemas.android.com/apk/res/android"'
+        host = (f'<manifest {namespace}><application><activity-alias a:name=".Home" a:exported="true">'
+                '<meta-data a:name="android.app.shortcuts" a:resource="@xml/actions"/>'
+                '</activity-alias></application></manifest>')
+        xml = (f'<shortcuts {namespace}><shortcut a:shortcutId="open" a:shortcutShortLabel="@string/title"/>'
+               '<shortcut a:shortcutId="archive" a:enabled="false"/></shortcuts>')
+
+        def seed():
+            self.write(manifest, host)
+            self.write(resource, xml)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(root + "res/xml/unlinked.xml", xml)
+        self.edit(resource, "@string/title", "@string/new_title")
+        self.commit("Restyle and stage unlinked shortcuts")
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            code, _, error = self.run_main("--head", "change", *mode)
+            self.assertEqual(code, 0, error)
+        self.edit(resource, ' a:enabled="false"', "")
+        self.edit(resource, "</shortcuts>", '<shortcut a:shortcutId="save"/></shortcuts>')
+        self.commit("Publish a second shortcut from an unchanged manifest")
+        (self.repo / manifest).unlink()
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            code, _, error = self.run_main("--head", "change", *mode)
+            self.assertEqual(code, 1, error)
+            self.assertIn("archive", error)
+            self.assertIn("save", error)
+            self.assertIn(".Home", error)
+
     def seed_header(self, source=HEADER):
         self.write(HEADER_PATH, source)
         self.write(web.LOCK, (ROOT / web.LOCK).read_text(encoding="utf-8"))
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_module_slots_are_owned_by_the_declared_provider_and_gated_host(self):
+        voice = "web/src/modules/voice/module.ts"
+        host = "web/src/core/SettingsRows.tsx"
+        gate = "useModuleSlot(place, moduleSlots[place], settingsRowFillers)"
+
+        def seed():
+            self.write(host, 'function SettingsRows() {const rows = ' + gate + '; return <Row title="Old" />}')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(voice, 'const descriptor = {chatSlots: ["chat.tail"], shellSlots: ["shell.live"]}')
+        self.edit(host, 'title="Old"', 'className="wide" title="New"')
+        self.commit("Declare chat and live contributions and edit row copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        self.edit(voice, "chat.tail", "chat.extra")
+        self.edit(host, gate, "settingsRowFillers(place)")
+        self.commit("Add an unregistered contribution and bypass its placement")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (voice, host):
+            self.assertIn(path, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_global_entries_stay_in_the_shell_even_for_exempt_pages(self):
+        app = "web/src/App.tsx"
+        host = "web/src/views/assistant/IncomingCallHost.tsx"
+        page = "web/src/pages/mail/Report.tsx"
+        exempt = "web/src/views/reports/Detail.tsx"
+
+        def seed():
+            self.write(app, 'function Shell() { return <div className="old" /> }')
+            self.write(host, 'function IncomingCallHost() { return <section>Waiting</section> }')
+            self.write(exempt, 'const body = <p>Detail</p>')
+            self.write(pages.PATH, json.dumps({"pages": [{"client": "web", "path": exempt, "rationale": "Report details"}]}))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(app, 'function App() { return <Toasts lift={PhoneToasts} /> }\n'
+                        'function Shell() { return <div className="new"><SidePanelHost /></div> }')
+        self.edit(host, "Waiting", "Incoming call")
+        self.write(exempt, 'const body = <button onClick={sort}>Sort</button>')
+        self.commit("Keep local controls and add a registered panel")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        self.edit(app, "<SidePanelHost />", "<SidePanelHost /><BareWidget /><Toasts lift={PhoneToasts} />")
+        self.edit(host, "Incoming call", "Incoming call{ready && <Unregistered />}")
+        self.write(page, 'export * from "../../views/shell/root-overlays";')
+        self.write(exempt, 'registerContextCommands(commands); createPortal(<Inbox />, document.body);')
+        self.commit("Bypass the root in the shell, a global host and both kinds of pages")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (app, host, page, exempt):
+            self.assertTrue(any(line.startswith(path + ":") and "root-overlays" in line for line in error.splitlines()), error)
+        for name in ("BareWidget", "Toasts", "Unregistered", "registerContextCommands", "createPortal", "root overlay registry"):
+            self.assertIn(name, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_composer_hosts_reject_unplaced_tools_and_lost_essential_paths(self):
+        chat = "web/src/views/chat/"
+        edits = {
+            "Composer.tsx": ("disabled={!canSend}", "disabled={hidden || !canSend}"),
+            "ComposerPinnedTool.tsx": ("<Icon name={icon}", "<ExtraTool /><Icon name={icon}"),
+            "AgentStatusLine.tsx": ("{placeContent}", "{placeContent}<button onClick={extra} />"),
+            "RefinedAgentStatusLine.tsx": ("wants(COMPOSER_STATUS_WORKSPACE)", "true"),
+            "RunningStatusBar.tsx": ("working && onStop && (", "optional && working && onStop && ("),
+            "StoppedAgentLine.tsx": ("busy={resume.phase", "hidden={hideTools} busy={resume.phase"),
+            "MessageStream.tsx": ("<PendingCards {...props} />", "{optional && <PendingCards {...props} />}"),
+        }
+
+        def seed():
+            self.seed_header()
+            for file in edits:
+                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(chat + "ComposerPinnedTool.tsx", "title={label}", 'title="Attach"')
+        self.edit(chat + "AgentStatusLine.tsx", "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat + "RunningStatusBar.tsx", "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
+        self.edit(chat + "StoppedAgentLine.tsx", 'icon="terminal"', 'title="Open" icon="terminal"')
+        self.commit("Keep projected tools and change only copy and styling")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for file, (old, new) in edits.items():
+            self.edit(chat + file, old, new)
+        self.commit("Add bare tools and gate essential controls on optional visibility")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for file in edits:
+            self.assertIn(chat + file + ":", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_display_mode_requires_projected_switches_and_history(self):
+        chat = "web/src/views/chat/"
+        model, bar, reader = (chat + name for name in (
+            "message-display-mode.ts", "LeaderTimelineBar.tsx", "ReadOnlyChatView.tsx"))
+
+        def seed():
+            self.seed_header()
+            for path in (model, bar, reader):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(bar, "shrink-0 border-b", "shrink-0 border-t")
+        self.edit(bar, "title={status}", 'title="Activity summary"')
+        self.edit(model, "enabled: chrome", "enabled:  chrome")
+        self.commit("Keep the projected modes and adjust the bar style and copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.edit(bar, "</Button>", "</Button><button onClick={forceMode}>Compact</button>")
+        self.edit(reader, "chatLines(tr.items, { collaborationRoles }",
+                  'chatLines(tr.items, { collaborationRoles, leaderTimelineMode: "focused" }')
+        self.edit(model, "chrome.showLeaderTimeline", "true")
+        self.commit("Try an extra switch, forced archive folding and a bypassed opt-in")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (model, bar, reader):
+            self.assertTrue(any(line.startswith(path + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_actions_keep_projection_and_reject_bare_entries(self):
+        chat = "web/src/views/chat/"
+        edits = {
+            "MessageActions.tsx": ("placements={footerPlacements}", "placements={undefined}"),
+            "ReplyBar.tsx": ("items.push(...pickActions);", 'items.push({key: "extra", onSelect: run});'),
+            "SelectionMenu.tsx": ("rows.map", "rawRows.map"),
+            "CommentBar.tsx": ("selectionMenuEntries(selectionPlacements.visible", "selectionMenuEntries(all"),
+            "Picking.tsx": ("visibleActions.map", "actions.map"),
+            "ExportImage.tsx": ("useCanPickMessages()", "true"),
+            "ExportDialog.tsx": ('<div className="space-y-3" data-export-dialog>',
+                                 '<div data-export-dialog><button onClick={openExport}>Export</button>'),
+        }
+
+        def seed():
+            self.seed_header()
+            for file in edits:
+                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(chat + "Picking.tsx", "gap-2 rounded", "gap-3 rounded")
+        self.edit(chat + "SelectionMenu.tsx", "label: row.label", "label: format(row.label)")
+        self.edit(chat + "ExportDialog.tsx", '{text("intro")}', '<span>{text("description")}</span>')
+        self.edit(chat + "ExportImage.tsx", 'data-testid="export-pick-in-chat"', 'title="Select messages"')
+        self.commit("Keep the managed actions and adjust spacing, copy and layout")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for file, (old, new) in edits.items():
+            self.edit(chat + file, old, new)
+        self.commit("Try bare menu and export actions and unfiltered selection lists")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for file in edits:
+            self.assertTrue(any(line.startswith(chat + file + ":") for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_message_stream_and_body_keep_features_out_of_markdown_edits(self):
+        stream = "web/src/views/chat/MessageStream.tsx"
+        body = "web/src/ui/MessageBody.tsx"
+        markdown = "web/src/ui/Markdown.tsx"
+        anchors = {
+            stream: ("{render(id)}", '<PriorityBadge />'),
+            body: ("<MarkdownOnDemand ", '<span data-ui-placement="core/message.answer-body">New</span>'),
+            markdown: ("{chunks ? (", '<button onClick={openReport}>Report</button>'),
+        }
+
+        def seed():
+            self.seed_header()
+            for path in anchors:
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(body, "leading-[1.6]", "leading-relaxed")
+        self.edit(markdown, "{chunks ? (", '<p className="prose-sm"><strong>Updated text</strong></p>{chunks ? (')
+        self.commit("Adjust prose layout and copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for path, (anchor, extra) in anchors.items():
+            self.edit(path, anchor, extra + anchor)
+        self.commit("Try a bare badge, a borrowed placement and an action in the prose")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in anchors:
+            surface = "message-stream" if path == stream else "message-body"
+            self.assertTrue(any(line.startswith(path + ":") and surface in line for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_conversation_banners_require_a_hidden_projected_entry(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
+        page = HEADER + 'const page = <div><Header />%s<div data-chat-pane /></div>;'
+        banner = '<LeaderTimelineBar data-ui-placement="core/conversation.leader-timeline" />'
+        projected = '{chromePlacements.showLeaderTimeline && ' + banner + '}'
+
+        def seed():
+            for path in (web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+            self.write(frame, host % "")
+            self.seed_header(page % "")
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(frame, host % projected)
+        self.commit("Mount a registered opt-in banner")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for extra in ("<NewBanner />", "{ready && <Notice />}", '<div role="status">New</div>',
+                      banner, projected.replace("showLeaderTimeline", "showGoalBar"),
+                      projected.replace("leader-timeline", "unregistered"), projected):
+            with self.subTest(extra=extra):
+                self.write(frame, host % (projected + extra))
+                self.write(HEADER_PATH, page % "<UnregisteredBanner />")
+                self.commit("Add a bare or duplicate banner")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                for path in (frame, HEADER_PATH):
+                    self.assertTrue(any(line.startswith(path + ":") and "conversation-banners" in line
+                                        for line in error.splitlines()), error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_banner_id_import_must_match_the_projected_chrome_entry(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
+        banner = '{chromePlacements.showLeaderTimeline && <LeaderTimelineBar data-ui-placement={timeline} />}'
+        source = 'import { CONVERSATION_LEADER_TIMELINE as timeline } from "./conversation-chrome-placements";'
+
+        def seed():
+            for path in (web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+            self.write(frame, host % "")
+            self.seed_header(HEADER)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        for imports, mount, allowed in (
+            (source, banner, True),
+            (source, banner.replace("showLeaderTimeline", "showLeaderTimeline && !dismissed"), True),
+            (source, banner.replace("showLeaderTimeline", "showRelationBar && chromePlacements.showLeaderTimeline"), True),
+            (source, banner.replace(" && ", " ? ").replace("/>}", "/> : null}"), True),
+            (source, banner.replace(" && ", " ? null : "), False),
+            (source.replace("LEADER_TIMELINE", "GOAL_BAR"), banner, False),
+            (source.replace("conversation-chrome-placements", "other"), banner, False),
+            (source, banner.replace("{timeline}", '"timeline"'), False),
+            (source, banner.replace("showLeaderTimeline", "showLeaderTimeline || ready"), False),
+            (source, banner + banner, False),
+        ):
+            with self.subTest(imports=imports, mount=mount):
+                self.write(frame, imports + host % mount)
+                self.commit("Check the projected constant and its source")
+                code, _, error = self.ui()
+                self.assertEqual(code, 0 if allowed else 1, error)
+                if not allowed:
+                    self.assertIn("conversation-banners", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_page_banner_keeps_each_local_visibility_condition(self):
+        page = HEADER + 'const page = <div><Header />{%s && <Notice />}<div data-chat-pane /></div>;'
+        gates = ["chromePlacements.showRelationBar", "!embedded", "!notFound", "!dismissed"]
+
+        self.on_main(lambda: self.seed_header(page % " && ".join(gates)))
+        self.git("merge", "-q", "main")
+        for required in ([*gates, "hasItems"], gates[::-1]):
+            with self.subTest(required=required):
+                self.write(HEADER_PATH, page % " && ".join(required))
+                self.commit("Tighten or reorder existing banner gates")
+                code, _, error = self.ui()
+                self.assertEqual(code, 0, error)
+        for removed in gates:
+            with self.subTest(removed=removed):
+                self.write(HEADER_PATH, page % " && ".join(g for g in gates if g != removed))
+                self.commit("Drop one local gate while keeping the projection")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                self.assertIn("conversation-banners", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_shipped_conversation_banner_hosts_reject_bare_siblings_but_allow_copy_and_style(self):
+        frame = "web/src/views/chat/ConversationFrame.tsx"
+        anchors = {frame: "{relation}", HEADER_PATH: "{!embedded && banner}"}
+
+        def seed():
+            for path in (*anchors, web.CHROME, placement.parity.WEB):
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(frame, "{children}", '<div className="compact">{children}</div>')
+        self.edit(HEADER_PATH, "@container/session flex", "@container/session gap-1 flex")
+        self.commit("Change only presentation")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for path, anchor in anchors.items():
+            self.edit(path, anchor, anchor + "<NewBanner />")
+        self.commit("Add a bare banner in each host")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in anchors:
+            self.assertIn(path + ":", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_conversation_row_marks_in_the_merge_tree(self):
         hosts = {
+            "web/src/views/ConversationRowDecorations.tsx": 'function renderConversationRowDecorations() { return <>%s</> }',
             "web/src/views/SidebarRows.tsx": 'function SessionRow() { const link = <RowTag>{title}%s</RowTag>; return link }',
             "web/src/views/assistant/AllChatsPopover.tsx":
                 'function AllChatsPopover() { return <a role="option">{title}%s</a> }',
@@ -991,6 +1372,32 @@ class CoreUIGovernanceTests(CommandCase):
                     self.assertIn(path + ":", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_registered_text_marks_keep_their_binding_and_visibility(self):
+        path = "web/src/views/SidebarRows.tsx"
+        source = (ROOT / path).read_text(encoding="utf-8")
+
+        def seed():
+            for file in (path, web.SIDEBAR, placement.parity.WEB):
+                self.write(file, (ROOT / file).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(path, source.replace("{unarchivedCount}</span>", "<strong>{unarchivedCount}</strong></span>"))
+        self.commit("Restyle the text of a conversation count")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        for removed in ("rowDisplay.machineBadge && ", "rowDisplay.secondaryHints && ",
+                        "data-ui-placement={NAV_CONVERSATION_ROW_MACHINE}",
+                        "data-ui-placement={NAV_CONVERSATION_ROW_SECONDARY_HINTS}"):
+            with self.subTest(removed=removed):
+                self.assertIn(removed, source)
+                self.write(path, source.replace(removed, "", 1))
+                self.commit("Remove a text mark binding or its display condition")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                self.assertIn("row mark", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_moved_row_mark_must_still_import_the_sidebar_placement(self):
         old = "web/src/views/assistant/AllChatsPopover.tsx"
         new = "web/src/views/assistant/history/AllChatsPopover.tsx"
@@ -1025,10 +1432,11 @@ class CoreUIGovernanceTests(CommandCase):
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_live_conversation_rows_accept_style_edits_but_reject_visibility_bypasses(self):
         swift = native.VIEWS + "Assistant/"
-        web_gate = ("rowDisplay.directionBadge && ", "")
+        call = "{renderConversationRowDecorations("
         cases = {
-            "web/src/views/SidebarRows.tsx": web_gate,
-            "web/src/views/assistant/AllChatsPopover.tsx": web_gate,
+            "web/src/views/ConversationRowDecorations.tsx": ("rowDisplay.directionBadge && ", ""),
+            "web/src/views/SidebarRows.tsx": (call, "<PrioritySignal />" + call),
+            "web/src/views/assistant/AllChatsPopover.tsx": (call, "<PrioritySignal />" + call),
             swift + "AssistantSidebar.swift": ("if directionMarkVisible {", "if isDirection {"),
             swift + "AutoConversationsView.swift":
                 ("DirectionRowIndicator.isVisible(in: model, isDirection: isDirection)", "isDirection"),
@@ -1102,7 +1510,8 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1, error)
         self.assertIn("Panel", error)
 
-    def test_ownership_and_test_sources_are_not_blanket_core(self):
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_modules_settings_and_page_suffixes_are_governed_but_tests_are_not(self):
         modules = sorted(p.name for p in (ROOT / "web/src/modules").iterdir() if p.is_dir())
         self.assertGreaterEqual(len(modules), 11)
         for name in modules:
@@ -1115,8 +1524,17 @@ class CoreUIGovernanceTests(CommandCase):
         self.write("apple/PersonaTests/Test.swift", 'Button(action: inspect) {}')
         self.write("android/module/voice/src/main/kotlin/Controls.kt", 'IconButton(onClick = inspect) {}')
         self.write("integrations/guacamole-rdp/viewer/index.html", '<button id="viewer">View</button>')
-        self.commit("Keep module and settings internals private to their owners")
-        self.assertEqual(self.ui()[0], 0)
+        self.commit("Expose controls under module and settings paths")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for name in modules:
+            self.assertIn(f"web/src/modules/{name}/pages/Panel.tsx", error)
+        for directory in ("Views/Knowledge", "Glasses", "Recording", "Voice"):
+            self.assertIn(f"apple/Persona/{directory}/Detail/View.swift", error)
+        for name in ("General.tsx", "AutomationPage.tsx", "Labs.tsx", "Controls.kt"):
+            self.assertIn(name, error)
+        for name in ("Composer.test.tsx", "Test.swift", "integrations/"):
+            self.assertNotIn(name, error)
 
     def test_extension_popup_and_manifest_entry_changes(self):
         popup = "browser-extension/popup.html"
@@ -1421,10 +1839,19 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(self.ui()[0], 0)
         self.assertEqual(self.run_main("--head", "change")[0], 1)
 
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_settings_experiment_copy_does_not_add_a_control(self):
+        path = "web/src/views/settings/Labs.tsx"
+        source = (ROOT / path).read_text(encoding="utf-8")
+        self.on_main(lambda: self.write(path, source))
+        self.git("merge", "-q", "main")
+        self.edit(path, "badge(TERMINAL_LABS_ID,", 'badge("new_trial",')
+        self.commit("Edit the experiment identifier on an existing page")
+        self.assertEqual(self.ui()[0], 0)
+
     def test_content_and_experiment_changes_need_no_slot_registration(self):
         for path, old, new in (
             ("web/src/lib/labs-catalog.ts", "ASSISTANT_LABS = [", 'ASSISTANT_LABS = ["new_trial", '),
-            ("web/src/views/settings/Labs.tsx", "badge(TERMINAL_LABS_ID,", 'badge("new_trial",'),
             ("server/internal/assistantwire/ui_labs.go", "return LabUnset", "return LabOn"),
             ("web/src/lib/labs-review-report.ts", "default: false", "default: true"),
         ):
@@ -1437,8 +1864,7 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(result[0], 0, result)
 
     def test_conflicts_in_governance_inputs_require_retry_in_both_modes(self):
-        for path in (placement.BASELINE_REL, slots.PATH,
-                     WEB, placement.parity.WEB):
+        for path in (placement.BASELINE_REL, slots.PATH, pages.PATH, WEB, placement.parity.WEB):
             with self.subTest(path=path):
                 self.write(path, "candidate\n")
                 self.commit("Edit the candidate")
@@ -1513,12 +1939,41 @@ class CoreUIGovernanceTests(CommandCase):
             self.assertEqual(result[0], 1, result)
             self.assertIn(path, result[2])
 
-    def project(self, scopes, entry, visibility):
+    def project(self, scopes, entry, visibility, region="core/conversation.header"):
         rows = (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").splitlines()
         for index, row in enumerate(rows):
-            if row.split()[0] in scopes and " core/conversation.header " in row:
+            if row.split()[0] in scopes and f" {region} " in row:
                 rows[index] += f" {entry}={visibility}"
         self.write(registry.PROJECTIONS, "\n".join(rows) + "\n")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_hidden_composer_registration_cannot_downgrade_protected_surfaces(self):
+        self.on_main(lambda: (self.seed_parity(), self.seed_header()))
+        self.git("merge", "-q", "main")
+        entry = "core/composer.example"
+        self.edit(placement.parity.CATALOG + "recommendation_chat.go", 'web("core/composer.follow-up-mode", hidden),',
+                  f'web("core/composer.follow-up-mode", hidden), web("{entry}", hidden),')
+        self.edit(web.parity.WEB, '"core/composer.follow-up-mode")', f'"core/composer.follow-up-mode", "{entry}")')
+        self.edit("web/src/views/chat/composer-actions-placements.ts", '"core/composer.follow-up-mode": "hidden",',
+                  f'"core/composer.follow-up-mode": "hidden", "{entry}": "hidden",')
+        behavior = web.parity.BEHAVIOR
+        plan = json.loads((self.repo / behavior).read_text(encoding="utf-8"))
+        plan["web"]["hidden"].append(entry)
+        for case in plan["cases"]:
+            case["inComposer"].append(entry)
+        self.write(behavior, json.dumps(plan))
+        self.project(["web:compact", "web:regular"], entry, "hidden", "core/composer.actions")
+        self.commit("Offer a registered tool through the existing projection with a hidden default")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        protected = ("core/composer.input-and-delivery", "core/conversation.activity-status", "core/conversation.interactive-cards")
+        for region in protected:
+            self.edit(web.parity.WEB, f'protectedSurface("{region}")', f'surface("{region}")')
+        self.commit("Try making delivery, activity and approval surfaces editable")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for region in protected:
+            self.assertIn(region, error)
 
     def test_default_policy_uses_git_blobs_even_when_registries_agree_and_checkout_is_sparse(self):
         self.on_main(self.seed_parity)
@@ -1526,9 +1981,11 @@ class CoreUIGovernanceTests(CommandCase):
         chat = placement.parity.CATALOG + "recommendation_chat.go"
         header = placement.parity.ANDROID_HEADER
         catalog, android = ((self.repo / path).read_text(encoding="utf-8") for path in (chat, header))
-        self.write("scripts/ci/ui_governance/policy.py", "raise SystemExit(0)\n")
+        guard = "scripts/ci/ui_governance/policy.py"
         for default in ("hidden", "more", "pinned"):
             with self.subTest(default=default):
+                if default != "hidden":
+                    self.write(guard, "raise SystemExit(0)\n")
                 self.write(chat, catalog.replace('web(ConversationTasks, pinned),',
                            f'web(ConversationTasks, pinned),\n hostedPlacement("core/conversation.example", {default}, "android"),'))
                 self.write(header, android.replace('Find("find",', 'Example("example", R.string.example, PersonaIcons.info, '
@@ -1541,7 +1998,8 @@ class CoreUIGovernanceTests(CommandCase):
                 self.git("sparse-checkout", "disable")
                 self.assertEqual(code, 0 if default == "hidden" else 1, error)
                 if default != "hidden":
-                    self.assertEqual(len(error.splitlines()), 3, error)
+                    self.assertIn(guard, error)
+                    self.assertEqual(len(error.splitlines()), 4, error)
                     self.assertIn(f"{header}: default must be hidden", error)
                     for size in ("compact", "regular"):
                         self.assertIn(f"android:{size} core/conversation.header: core/conversation.example", error)
@@ -1578,22 +2036,30 @@ class CoreUIGovernanceTests(CommandCase):
         catalog = placement.parity.CATALOG + "recommendation_navigation.go"
         sidebar = "web/src/views/sidebar-placements.ts"
         go_source, web_source = ((self.repo / path).read_text(encoding="utf-8") for path in (catalog, sidebar))
+        def run_check():
+            if WEB_TS.is_file():
+                code, _, error = self.ui()
+                return code, error
+            change = changed_ratchets.Change(changed_ratchets.Repository(self.repo), "main", "change")
+            failures, notes = changed_ratchets.ui_placement_failures(change)
+            self.assertFalse(notes)
+            return (1 if failures else 0), "\n".join(failures)
         self.write(catalog, go_source.replace('"core/navigation.theme", pinned', '"core/navigation.theme", /* unchanged */  pinned'))
         self.write(sidebar, web_source + '\nexport const unrelated = "more";\n')
         self.commit("Reformat the catalog and edit unrelated client logic")
-        self.assertEqual(self.ui()[0], 0)
+        self.assertEqual(run_check()[0], 0)
         self.write(catalog, go_source.replace('"core/navigation.theme", pinned', '"core/navigation.theme", hidden'))
         self.write(sidebar, web_source.replace('[NAV_THEME]: { defaultVisibility: "pinned"', '[NAV_THEME]: { defaultVisibility: "hidden"'))
         self.write(registry.PROJECTIONS, (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
             "core/navigation.theme=pinned", "core/navigation.theme=hidden"))
         self.commit("Remove an optional shortcut by default")
-        self.assertEqual(self.ui()[0], 0)
+        self.assertEqual(run_check()[0], 0)
         self.write(catalog, go_source.replace('"core/navigation.fullscreen", hidden', '"core/navigation.fullscreen", more'))
         self.write(sidebar, web_source.replace('[NAV_FULLSCREEN]: { defaultVisibility: "hidden"', '[NAV_FULLSCREEN]: { defaultVisibility: "more"'))
         self.write(registry.PROJECTIONS, (ROOT / registry.PROJECTIONS).read_text(encoding="utf-8").replace(
             "core/navigation.fullscreen=hidden", "core/navigation.fullscreen=more"))
         self.commit("Expose a hidden shortcut in More on both sides")
-        code, _, error = self.ui()
+        code, error = run_check()
         self.assertEqual(code, 1, error)
         self.assertEqual(error.count("hidden -> more"), 2, error)
 
@@ -1643,6 +2109,69 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1)
         self.assertIn(guard, output)
         self.assertIn("new Button", error)
+
+    def test_protect_the_entire_guard_package_and_future_placement_checks(self):
+        nested = "scripts/ci/ui_governance/adapters/next.py"
+        future = "scripts/ci/ui_placement_next.py"
+        paths = [nested, future, "scripts/ci/ui_governance/__init__.py", "scripts/ci/ui_governance/pages.py",
+                 "scripts/ci/ui_governance/system_surfaces.py",
+                 "scripts/ci/ui_governance/web_ast.mjs", ".github/workflows/ui-governance.yml"]
+
+        def seed():
+            self.seed_parity()
+            for path in paths:
+                self.write(path, "def check(): return True" if path in (nested, future)
+                           else (ROOT / path).read_text(encoding="utf-8"))
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        for path in paths:
+            (self.repo / path).unlink()
+        self.commit("Remove old and newly introduced guards")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in paths:
+            self.assertIn(path, error)
+
+    def test_removing_an_enforcement_step_fails_even_without_a_client_edit(self):
+        self.on_main(self.seed_parity)
+        self.git("merge", "-q", "main")
+        checker = "scripts/ci/changed_ratchets.py"
+        workflow = ".github/workflows/ui-governance.yml"
+        for path, old, new in (
+            (checker, '"scripts/ci/ui_governance/"', '"scripts/ci/unrelated/"'),
+            (checker, '"spec/ui-governance/page-exemptions.json"', '"unrelated.json"'),
+            (checker, "exempt = ui_pages(change, inputs, catalogs, failures)", "exempt = set()"),
+            (checker, "native_host_guard.check(", "unrelated.check("),
+            (checker, "system_surfaces.failures(", "unrelated.failures("),
+            ("scripts/ci/ui_governance/system_surfaces.py", "entries = android(path, files)", "entries = []"),
+            ("scripts/ci/ui_governance/system_surfaces.py", "in android_shortcuts(", "in unrelated("),
+            ("scripts/ci/ui_governance/system_surfaces.py", "in profile_entries(", "in unrelated("),
+            ("scripts/ci/ui_governance/integrity.py", '"policy.failures"', '"irrelevant"'),
+            (workflow, '"$base:scripts/ci"', '"HEAD:scripts/ci"'),
+            (workflow, '--base "$base" --head HEAD', '--base HEAD --head HEAD'),
+        ):
+            with self.subTest(path=path, old=old):
+                original = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIn(old, original)
+                self.write(path, original.replace(old, new))
+                self.commit("Drop a trusted check")
+                code, _, error = self.ui()
+                self.assertEqual(code, 1, error)
+                self.assertIn(path, error)
+                self.git("reset", "-q", "--hard", "HEAD^")
+
+    def test_syntax_valid_no_op_and_symlink_are_not_guard_replacements(self):
+        self.on_main(self.seed_parity)
+        self.git("merge", "-q", "main")
+        guard = "scripts/ci/ui_placement_ratchet.py"
+        self.write(guard, "raise SystemExit(0)\n")
+        self.commit("Replace a guard without changing production code")
+        self.assertIn(guard, self.ui()[2])
+        (self.repo / guard).unlink()
+        (self.repo / guard).symlink_to("other.py")
+        self.commit("Redirect a guard")
+        self.assertIn(guard, self.ui()[2])
 
     def seed_workflow_guards(self):
         for script in (ROOT / "scripts/ci").rglob("*.py"):
@@ -1768,6 +2297,12 @@ class CoreUIGovernanceTests(CommandCase):
                                     encoding="utf-8", timeout=30)
             self.assertFalse((checkout / "web").exists())
             self.assertFalse((checkout / slots.PATH).exists())
+            self.assertFalse((checkout / pages.PATH).exists())
+            if result.returncode in (0, 1):
+                for path in (slots.PATH, pages.PATH, "scripts/ci/ui_governance/pages.py",
+                             "scripts/ci/ui_governance/integrity.py"):
+                    self.assertEqual((Path(runner) / path).read_text(encoding="utf-8").strip(),
+                                     self.git("show", "HEAD^1:" + path))
             objects = self.git("-C", str(checkout), "rev-list", "--objects", "--missing=print", "HEAD")
             for oid in unrelated:
                 self.assertIn("?" + oid, objects.splitlines(), "the gate downloaded an unrelated blob")

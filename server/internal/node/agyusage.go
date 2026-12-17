@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agyplan"
+	"github.com/nwverse/persona/server/internal/node/agypromptnotice"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -38,10 +40,13 @@ var agyModelWindowCache = struct {
 }{byID: map[string]int{}}
 
 type agyMetaEntry struct {
-	file os.FileInfo
-	path string
-	meta agySessionMeta
-	dirs agyMetaDirs
+	file    os.FileInfo
+	notices os.FileInfo
+	steered os.FileInfo
+	retries os.FileInfo
+	path    string
+	meta    agySessionMeta
+	dirs    agyMetaDirs
 }
 
 // agyMetaDirs records the data root and every directory below it down to the export's parent.
@@ -66,6 +71,9 @@ func (e *agyMetaEntry) reusable(path string, info os.FileInfo, now time.Time) bo
 type agyMetaFiles struct {
 	dirs                agyMetaDirs
 	file                os.FileInfo
+	notices             os.FileInfo
+	steered             os.FileInfo
+	retries             os.FileInfo
 	path                string
 	conversationMissing bool
 }
@@ -110,6 +118,15 @@ func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
 		return agyMetaFiles{}
 	}
 	files.file = info
+	if notices, err := os.Lstat(filepath.Join(dir, "brain", conversation, agypromptnotice.FileName)); err == nil && notices.Mode().IsRegular() {
+		files.notices = notices
+	}
+	if steered, err := os.Lstat(filepath.Join(dir, "brain", conversation, agyinput.SteeredFileName)); err == nil && steered.Mode().IsRegular() {
+		files.steered = steered
+	}
+	if retries, err := os.Lstat(filepath.Join(dir, "brain", conversation, agyinput.RetryFileName)); err == nil && retries.Mode().IsRegular() {
+		files.retries = retries
+	}
 	return files
 }
 
@@ -265,6 +282,10 @@ func extractAgyUsage(steps []agyStep) agyTranscriptUsage {
 	var pairing agyplan.StepPairing
 	explicitCompact := false
 	for _, step := range steps {
+		if step.Type == "PLANNER_RESPONSE" && agypromptnotice.PlannerFailure(step.Status, step.Error, step.Content).Kind() != "" {
+			pairing.ObserveType(step.Type)
+			continue
+		}
 		u.observeContextStep(step)
 		pairing.ObserveType(step.Type)
 		switch step.Type {
@@ -279,7 +300,9 @@ func extractAgyUsage(steps []agyStep) agyTranscriptUsage {
 					break
 				}
 				u.lastInput = step.key
-				u.turns++
+				if !step.Steered {
+					u.turns++
+				}
 				if u.first == "" {
 					u.first = text
 				}
@@ -621,7 +644,7 @@ func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel 
 		n.forgetMissingAgyMeta(key, cached, os.ErrNotExist)
 		return agySessionMeta{}, false
 	}
-	if cached.reusable(files.path, files.file, now) && files.dirs.matches(cached.dirs) {
+	if cached.reusable(files.path, files.file, now) && files.dirs.matches(cached.dirs) && sameAgyExport(cached.notices, files.notices) {
 		return cached.meta, true
 	}
 	return n.readAgyTranscriptMeta(dir, conversation, now, rel, key, cached, files)
@@ -672,6 +695,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 		return agySessionMeta{}, false
 	}
 	defer root.Close()
+	noticesFile, steeredFile, retriesFile := agypromptnotice.Stat(root), agyinput.StatSteered(root), agyinput.StatRetries(root)
 	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		rel = agyOtherTranscriptPath(rel)
@@ -685,9 +709,10 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	if files.matches(rel, info) {
 		dirs = files.dirs
 	}
-	if cached.reusable(rel, info, now) {
+	if cached.reusable(rel, info, now) && sameAgyExport(cached.notices, noticesFile) && sameAgyExport(cached.steered, steeredFile) &&
+		sameAgyExport(cached.retries, retriesFile) {
 		if dirs[0] != nil {
-			n.storeAgyMeta(key, &agyMetaEntry{file: info, path: rel, meta: cached.meta, dirs: dirs})
+			n.storeAgyMeta(key, &agyMetaEntry{file: info, notices: noticesFile, steered: steeredFile, retries: retriesFile, path: rel, meta: cached.meta, dirs: dirs})
 		}
 		return cached.meta, true
 	}
@@ -709,6 +734,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 			steps = parseAgyStepsMeta(raw[:end], conversation)
 		}
 	}
+	steps = withAgyPromptNotices(root, agyPrepareInputs(steps, agyinput.ReadSteered(root), agyinput.ReadRetries(root)))
 	usage := extractAgyUsage(steps)
 	usage.turn = summarizeAgyTurn(steps)
 	usage.modTime = info.ModTime().UTC()
@@ -716,7 +742,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()
 	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
 	meta.ownStrings()
-	n.storeAgyMeta(key, &agyMetaEntry{file: info, path: rel, meta: meta, dirs: dirs})
+	n.storeAgyMeta(key, &agyMetaEntry{file: info, notices: noticesFile, steered: steeredFile, retries: retriesFile, path: rel, meta: meta, dirs: dirs})
 	return meta, true
 }
 

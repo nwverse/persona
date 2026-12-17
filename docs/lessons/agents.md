@@ -8,6 +8,20 @@ Exercise both a changed target and an invalidation followed by identical rules. 
 Normalize the configured route prefix before issuing a grant, then compare the full path the proxy will forward.
 When an approval is edited, check the relay's socket selector too. Remote nodes can receive an empty environment for two different relays.
 
+## Read the export at the native wait boundary (#33999)
+
+A slow error probe and a late file write can overlap. A test that always releases the probe before requesting
+the page only covers normal completion. Hold the probe until the page returns and verify that it includes the
+reply already present on disk. A fake worker should also read an existing completion marker when a retry starts.
+A new reader can join a probe with no remaining wait (#34045). Advance the file after a reader captures its first
+bytes to exercise that window without relying on a timer.
+
+## Observe background work after the foreground reply (#33980)
+
+An exported step can change from running to finished without advancing the last sequence. Verify the running
+task on the first published row before changing its status in a test. Otherwise the first list can race ahead
+and include the result, hiding a missing update. Disable periodic refresh for this check.
+
 ## Keep follow-ups behind a pending decision (#32511)
 
 The manager may already show a card when the node still sees a running turn. A local approval can also arrive
@@ -924,6 +938,9 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   other rc files print greetings, and an `EXIT` trap prints after the script. The launcher scan read that as helper output ("To", "See" listed as launchers) and lost the last PATH entry.
   The script now frames its output with begin/end markers and node parses only between them (`launcherOutput`); a test's fake rc file should print noise before and after the definitions.
 
+- Orca can omit blank rows, and Codex hides its shortcuts hint while the composer holds text (#33588). This leaves the model and directory
+  directly below a pasted answer. Keep that ambiguous row in the draft during preflight. After pasting, use `codexBoxShows` to check the
+  expected reply above a possible status row. A closing tag alone cannot identify the answer.
 - Codex has two kinds of questions (source read + measurements on 0.153.4 / 0.163.0, 2026-11-02): in Default mode, current models receive `request_user_input_async`; the call immediately returns
   `{"accepted":true}`, the turn ends normally, and the answer later arrives as a user message carrying `<send_user_message_question_reply>`. "Call without output" can't recognize this;
   inspect the AgentMessage with `delivery: "async"` in `item_completed`. The 0.163 TUI clears the question panel as soon as the turn ends, leaving only text. Only Plan mode uses blocking
@@ -2940,3 +2957,13 @@ global hooks, MCP servers, `~/.gemini/config` skills or `~/.agents/skills`, and 
 
 A marker MCP server for such checks has to exit or answer at once: one that only reads stdin holds `agy -p` before the
 model call ("MCP: 1 server(s) still connecting after 2m0s") until the caller's time runs out.
+
+## A missing Desktop error can look like an unanswered request (#33960)
+
+An idle Desktop trajectory can contain an error immediately after the last exported user input while both local
+transcripts still end at the input. A blank answer does not establish whether that request ran. Check the missing
+step against the native count and the original input before classifying the failure. Keep the check off the session
+list's critical path and discard the result as soon as the transcript, trajectory or session state changes.
+
+Follow the result through the node as well. A native read can change only the diagnosis on a previously
+published idle row. Include that change in the session list key even when no recognized error code is available.

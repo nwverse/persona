@@ -447,6 +447,9 @@ type ScheduleRun struct {
 	// StreakTold: this run made its task's streak of runs that did not go through long enough to tell the user, who
 	// was told then (schedule_streak.go): the rest of that streak is not told again.
 	StreakTold bool `json:"streak_told,omitempty"`
+	// StreakDeferred is internal schedule state. Recovery crossed the threshold
+	// quietly, so the next eligible failure can still issue the single alert.
+	StreakDeferred bool `json:"streak_deferred,omitempty"`
 	// Ended: the task reached its end time and was turned off. Not a missed run: it does not count toward the
 	// streak of runs that did not go through, and it ends that streak (schedule_streak.go).
 	Ended bool `json:"ended,omitempty"`
@@ -2808,7 +2811,13 @@ func (c *Component) UpdateRunResult(r ScheduleRun, status, errText string, suppr
 // UpdateRunResultMissing can append an unknown outcome when bounded history no longer holds the original run.
 // Ordinary updateRun callers retain the old missing-run behavior.
 func (c *Component) UpdateRunResultMissing(r ScheduleRun, status, errText string, allowMissing bool, suppressPush ...bool) (bool, error) {
-	sc, err := c.LockedSchedule(context.Background())
+	return c.updateRunResult(context.Background(), r, status, errText, allowMissing, nil, suppressPush...)
+}
+
+// A history read can race another observation, a provider retry or a handover.
+// Validate the exact unconfirmed attempt while holding the schedule lock.
+func (c *Component) updateRunResult(ctx context.Context, r ScheduleRun, status, errText string, allowMissing bool, expected *ScheduleRun, suppressPush ...bool) (bool, error) {
+	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -2824,6 +2833,12 @@ func (c *Component) UpdateRunResultMissing(r ScheduleRun, status, errText string
 		i = len(sc.Runs) - 1
 	}
 	previous := sc.Runs[i]
+	if expected != nil && (ctx.Err() != nil || sc.writerEpoch != writerEpoch(c.store()) || previous.Phase != assistantwire.ScheduleUnconfirmed ||
+		previous.DeliveryUnknown || previous.Retried || previous.RefID != expected.RefID || !previous.At.Equal(expected.At) ||
+		previous.MachineID != expected.MachineID || previous.SessionID != expected.SessionID) {
+		sc.Mu.Unlock()
+		return false, nil
+	}
 	if !sc.Runs[i].settle(r, status, errText) {
 		sc.Mu.Unlock()
 		return false, nil
@@ -2862,14 +2877,14 @@ func (c *Component) UpdateRunResultMissing(r ScheduleRun, status, errText string
 	var streakN int
 	var streak bool
 	if !r.transientRetrying {
-		streakTask, streakN, streak = StreakToldLocked(sc, i, wasOK) // a turn that ends in an error is a failed run too (schedule_streak.go)
+		streakTask, streakN, streak = recordStreakLocked(sc, i, wasOK, slices.Contains(suppressPush, true))
 	}
 	streakRun := sc.Runs[i]
 	saveErr := c.saveRunStateLocked(sc)
 	sc.Mu.Unlock()
 	c.host.SnapshotOld()
 	c.BroadcastSchedule()
-	return streak && !slices.Contains(suppressPush, true) && c.PushStreak(streakTask, streakN, streakRun), saveErr
+	return streak && c.PushStreak(streakTask, streakN, streakRun), saveErr
 }
 
 // ErrTaskBusy: the task's last run is still going; this one is skipped (and recorded) rather than queued behind it.
@@ -3144,7 +3159,9 @@ func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantw
 		return
 	}
 	key := ""
+	var sess proto.Session
 	if c, ok := s.host.Session(ctx, m.ID, t.RunSessionID); ok && (c.State == proto.StateNeedsYou || c.PendingInteractions > 0) {
+		sess = c
 		key = s.host.WaitKey(m.ID, t.RunSessionID, c)
 	}
 	s.sched.Mu.Lock()
@@ -3167,14 +3184,16 @@ func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantw
 	l := s.host.Lang(ctx)
 	name := t.LabelIn(l)
 	// the lock screen does not name a task whose name says something sensitive (sceneuse, scene 4)
-	if s.host.ExitRedact(ctx, name, t.RunSessionID, t.Space) {
+	redacted := s.host.ExitRedact(ctx, name, t.RunSessionID, t.Space)
+	if redacted {
 		name, _ = s.host.RedactedNotice(ctx, l, t.Space)
 	}
+	link := waitingSkipLink(m.ID, t.RunSessionID, sess, t.ContinuesSource())
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
-	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
+	skipBody := waitingSkipBody(ctx, s.host, l, t, key, link, redacted)
 	notifID := waitingSkipNotifID(runID)
 	_ = s.pushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: skipTitle, Body: skipBody}, t.ID, name, runID, assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+		Title: skipTitle, Body: skipBody, Link: link}, t.ID, name, runID, assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
 }
 
 // waitingSkipNotifID derives the deterministic notification id for one skipped run. Run ids are unique per recorded
@@ -3499,6 +3518,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			c.logWatchSettlement(run, t.StateRunKey, watchSettlement{exitReason: "turn_ended", promptStatus: promptStatusNotRead})
 		}
 		if baseCtx.Err() != nil {
+			cancelVerify()
 			c.EndRound(m.ID, run.SessionID, t.ID, run)
 			return // leave a durable watch for the next manager
 		}
@@ -3513,6 +3533,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		if run.Phase != "" && (settlement.exitReason != "" && settlement.exitReason != "turn_ended" ||
 			!verifiedQuiet && (!hasSession || !c.runSucceeded(ctx, run, failedSession, t.StateRunKey))) {
 			unconfirmed()
+			cancelVerify()
 			return
 		}
 		c.UpdateRun(run, RunOK, "")
@@ -3539,6 +3560,7 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		finishWatch()
 		c.EndRound(m.ID, run.SessionID, t.ID, run)
+		cancelVerify()
 		return
 	}
 	// Its turn failed: end the live round before any retry delay, so a later turn is not taken for this round.

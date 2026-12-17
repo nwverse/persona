@@ -31,9 +31,11 @@ from ui_governance.lexical import source_without_comments
 PARSER = Path(__file__).with_name("web_ast.mjs")
 LOCK = "web/package-lock.json"
 SIDEBAR = "web/src/views/sidebar-placements.ts"
+CHROME = "web/src/views/chat/conversation-chrome-placements.ts"
 TYPESCRIPT = PARSER.resolve().parents[3] / "web/node_modules/typescript/lib/typescript.js"
 EXTENSIONS = (".tsx", ".ts", ".jsx", ".js")
 MAX_DEPTH = 6
+CHAT_PREVIEW = "web/src/views/settings-v2/layout-workbench/preview/scenes/ChatScene.tsx"
 
 
 @dataclass(frozen=True)
@@ -132,13 +134,21 @@ def locked_parser(change, config):
             yield parse
 
 
+def host_config(config, catalog):
+    return {**config, "rowHosts": catalog.row_hosts, "bannerHosts": catalog.banner_hosts,
+            "messageHosts": catalog.message_hosts, "actionHosts": catalog.action_hosts,
+            "displayHosts": catalog.display_hosts, "composerHosts": catalog.composer_hosts,
+            "essentialControls": catalog.essential_controls, "rootHosts": catalog.root_hosts,
+            "moduleHosts": catalog.module_hosts}
+
+
 @contextmanager
 def parser(compiler=TYPESCRIPT, version="", config=None):
     """One trusted TypeScript process for both trees; never execute code from either tree."""
     if config is None:
         catalog = slots.local()
-        config = {**catalog.web, "rowHosts": catalog.row_hosts}
-    config = {**config, "sidebarPlacements": SIDEBAR}
+        config = host_config(catalog.web, catalog)
+    config = {**config, "sidebarPlacements": SIDEBAR, "chromePlacements": CHROME}
     with subprocess.Popen(["node", str(PARSER), str(compiler), version], cwd=PARSER.parent,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
@@ -198,11 +208,11 @@ def relevant(before, changed, config):
     host = config["container"]["path"]
     for files in (before, changed):
         for path, data in files.items():
-            if not data or not caller_path(path) or b"ChatView" not in data:
+            if not data or not caller_path(path):
                 continue
             source = source_without_comments(data.decode("utf-8"))
             if re.search(r"\b(?:headerActions|panel|actions)\s*=", source):
-                imports = re.findall(r'''["'](\.[^"'\n]*ChatView(?:\.[jt]sx?)?)["']''', source)
+                imports = re.findall(r'''["'](\.[^"'\n]*)["']''', source)
                 if any(host in candidates(path, specifier) for specifier in imports):
                     return True
     return False
@@ -267,7 +277,7 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
             row = mount.get("surface")
             primitive = mount.get("primitive")
             component = not row and name[0].isupper() and not primitive
-            boundaries = ("Dialog", "Modal", "Form") if mount.get("bucket") == "panel launcher" else ("Dialog", "Modal", "Form", "Page")
+            boundaries = ("Dialog", "Modal", "Form")
             child = None
             if component and not name.endswith(boundaries) and len(seen) < MAX_DEPTH:
                 child = resolve(path, module, mount["local"])
@@ -324,12 +334,14 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
                 visit(*renderer, components[name], owner=name)
     for path in sorted(callers | {host}):
         text = modules[path]
-        if not text or (path != host and "ChatView" not in text):
+        # Resolve each supplied JSX binding in its own tree. Neither the filename
+        # nor the local import alias has to survive a host move.
+        if not text:
             continue
         module = parse(path, text)
         for supplied in module["supplied"]:
             binding = module["imports"].get(supplied["local"])
-            if path == host or (binding and host in locate(path, binding[0])):
+            if (path == host and not binding) or (binding and host in locate(path, binding[0])):
                 visit(path, module, supplied["mounts"], caller=path, via=(host,))
     return entries
 
@@ -337,7 +349,9 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
 # Avoid starting Node for copy, model-only files and plain layout changes. The
 # parser decides whether a signal is real and compares both complete blobs.
 JSX = re.compile(rb"<(?:[A-Z]|button\b|option\b|a\b|input\b)")
-SIGNAL = re.compile(rb"on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
+SIGNAL = re.compile(rb"chatSlots|newAgentSlots|tasksSlots|settingsRows|shellSlots|SlotFillers|settingsRowFillers|"
+                    rb"useModuleSlot|registerModule|shellProjection|moduleSlots|callPlacement|root-overlay|register(?:ContextCommands|SidePanel|Global|Root|Shell)|"
+                    rb"createPortal|createRoot|hydrateRoot|useSidePanelHost|on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
                     rb"contextMenus|addEventListener|createElement|\.concat\(|\.visibility\s*[!=]=|"
                     rb"\b(?:clients|hosts|surfaces|positions|formFactors|platforms)\s*:\s*\[|"
                     rb"\.\.\.(?:ordered|sorted)|\.(?:push|unshift)\(|"
@@ -360,8 +374,137 @@ def row_placements(read, parse):
     return {name: entry for name, entry in parse(SIDEBAR, sources[SIDEBAR])["registered"].items() if entry in live}
 
 
+PROJECTION_BINDING_SUFFIX = "-placements.ts"
+
+
+def projection_credit(item, path, module, summaries, parse, locate, read, facts):
+    """Prove one JSX control is the final rendered face of one registered projection entry.
+
+    The correspondence is one-to-one and fail-closed. Every link below must hold:
+    the control's placement attribute is an imported wire-ID constant from a typed
+    ``*-placements.ts`` binding; that binding declares the entry hidden by default and
+    maps the exact projection field the control's positive gate reads from the same
+    entry constant; the project function is imported from that same binding; and the
+    trusted facts (Go catalog + Web registry) confirm the entry is hidden and the host
+    is an approved consumer. Returns the stable entry id, or None.
+    """
+    ref = item.get("projectionRef")
+    if not ref or not facts:
+        return None
+    const_name = ref.get("placementConst")
+    if not const_name:
+        # A bare string literal cannot prove its projection source; fail closed.
+        return None
+    imported = module["imports"].get(const_name)
+    if not imported:
+        return None
+    specifier, _symbol = imported
+    binding_paths = [p for p in locate(path, specifier) if p.endswith(PROJECTION_BINDING_SUFFIX)]
+    if not binding_paths:
+        return None
+    binding_path = binding_paths[0]
+    binding = summaries.get(binding_path)
+    if binding is None and read:
+        text = read([binding_path]).get(binding_path)
+        if text is not None:
+            binding = parse(binding_path, text)
+    if not binding:
+        return None
+    entry_id = binding.get("constants", {}).get(const_name)
+    if not entry_id or not isinstance(entry_id, str) or not entry_id.startswith(("core/", "module/")):
+        return None
+    fact = facts.get(entry_id)
+    if not fact or not fact.get("hidden"):
+        return None
+    if path not in fact.get("hosts", ()):
+        return None
+    declared = next((b for b in binding.get("projectionBindings", [])
+                     if any(e.get("const") == const_name and e.get("entry") == entry_id for e in b["entries"])), None)
+    if not declared:
+        return None
+    entry_decl = next(e for e in declared["entries"] if e["const"] == const_name)
+    # The typed binding and the trusted Go/registry facts must both say hidden.
+    if entry_decl.get("defaultVisibility") != "hidden":
+        return None
+    gate = ref.get("gate") or {}
+    field = gate.get("field")
+    if not field or gate.get("negated"):
+        return None
+    if binding.get("projectionGates", {}).get(field) != const_name:
+        return None
+    project_name = gate.get("project")
+    project_import = module["imports"].get(project_name) if project_name else None
+    if not project_import or project_import[0] != specifier:
+        return None
+    if project_name not in binding.get("projectionBuilders", []):
+        return None
+    return entry_id
+
+
+def projection_facts(registry_text, go_defaults):
+    """Build entry -> {hidden, hosts, region} from the Web registry and trusted Go defaults.
+
+    ``go_defaults`` maps ``(region, entry)`` to a parity ``Default``. Hosts are the
+    registry region declaration's explicit ``migratedHosts`` consumer paths: the
+    official way a region names the pages allowed to render its controls. Parsing each
+    ``items(...)``/``surface(...)`` declaration as one balanced unit keeps a host bound
+    to its own region even when entry names repeat.
+    """
+    facts = {}
+    if not registry_text:
+        return facts
+    registry = source_without_comments(registry_text)
+    # Mirror parity.web_registry's area/declaration split so migratedHosts (a sibling
+    # of the spread items() call in the same object declaration) is bound to its region.
+    hosts_by_region = {}
+    try:
+        registry_body = parity.body(r"\bWEB_UI_PLACEMENT_REGISTRY\s*=\s*\{", registry)
+        for _header, area in parity.blocks(parity.STRING + r"\s*:\s*\[", registry_body):
+            for declaration in parity.parts(area):
+                call = re.search(r"\b(items|surface)\s*\(", declaration)
+                if not call:
+                    continue
+                try:
+                    args = parity.parts(parity.body(r"\(", declaration))
+                    region = parity.required(parity.STRING, next(args))
+                except parity.PlacementError:
+                    continue
+                host_match = re.search(r"migratedHosts\s*:\s*\[([^\]]*)\]", declaration, re.S)
+                if host_match:
+                    hosts_by_region[region] = frozenset(
+                        re.findall(r'''["']([^"']+)["']''', host_match.group(1)))
+    except parity.PlacementError:
+        # A malformed registry is already reported by the parity registry check; the
+        # correspondence check simply grants no credit.
+        return facts
+    for region, entry_id in parity.web_registry(registry, set()):
+        default = go_defaults.get((region, entry_id))
+        facts[entry_id] = {
+            "hidden": bool(default is not None and default.default_visibility == "hidden"),
+            "hosts": hosts_by_region.get(region, frozenset()),
+            "region": region,
+        }
+    return facts
+
+
+def banner_placements(read, parse):
+    """A banner needs a Web registration, a hidden default and a projected switch."""
+    sources = read([CHROME, parity.WEB])
+    if CHROME not in sources or parity.WEB not in sources:
+        return {}
+    region = "core/conversation.chrome"
+    live = set(parity.web_registry(source_without_comments(sources[parity.WEB]), {region}))
+    text = source_without_comments(sources[CHROME])
+    for size in ("regular", "compact"):
+        live.intersection_update((area, entry) for area, entry, default in parity.web_runtime({CHROME: text}, size)
+                                 if default.default_visibility == "hidden")
+    return {switch: (entry["id"], entry["symbol"]) for switch, entry in parse(CHROME, sources[CHROME])["registered"].items()
+            if (region, entry["id"]) in live}
+
+
 def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
-                 locate=candidates, prior_locate=candidates, row_ids=None):
+                 locate=candidates, prior_locate=candidates, row_ids=None, banner_ids=None,
+                 projection_facts=None):
     """Unregistered siblings still count when one slot in the file is registered."""
     def binding(path, module, local, resolve):
         if local not in module["imports"]:
@@ -376,32 +519,103 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
     row_ids = row_ids or {}
     summaries = {path: parse(path, text) for path, text in files.items()}
     entries, filters = [], Counter()
+
+    # Components whose own definition contains a fully credited projection control.
+    # A stable-key .map() mount of such a component is a data instance of that one
+    # registered definition (the static JSX node is authored once), not a new control.
+    credited_owners = {}
+    if projection_facts:
+        for path, module in summaries.items():
+            owners_for_path = set()
+            for item in module["entries"]:
+                if item.get("projectionRef") and projection_credit(
+                        item, path, module, summaries, parse, locate, read, projection_facts):
+                    owner = item.get("owner")
+                    if owner:
+                        owners_for_path.add(owner)
+            if owners_for_path:
+                credited_owners[path] = owners_for_path
+
     # Attribute a direct extraction to its sole caller, so moving a button
     # across a file boundary cannot pay for a second mount or a different target.
     mounts = {}
     for path, module in summaries.items():
+        if path in owners.pages:
+            continue
         for item in module["entries"]:
             local = item["local"]
             if local in module["imports"]:
                 specifier, _ = module["imports"][local]
                 paths = locate(path, specifier)
                 child = next((p for p in paths if p in summaries), None)
-                if child and child != path:
+                if child and child != path and child not in owners.pages and not owners.internal(child):
                     mounts.setdefault(child, []).append((path, item))
 
     extracted = {child: refs[0] for child, refs in mounts.items()
                  if len(refs) == 1 and summaries[child]["entries"]}
+    frames = {child: ref for child, ref in extracted.items()
+              if child in catalog.banner_hosts and ref[1].get("banner")}
     for path, module in summaries.items():
+        slots = catalog.module_hosts.get(path, {})
+        for part in module["contributions"]:
+            name = part["name"]
+            condition = part["condition"]
+            owner = part["owner"]
+            surface = "module-contributions in " + path + (" " + owner if owner else "")
+            registered = name in slots.get("bindings", ()) and (not owner or owner in slots.get("containers", ()) or
+                                                                owner in slots.get("builders", ()))
+            entries.append(Entry(surface, name, bool(condition), path, part["line"], registered=registered,
+                                 target=part["source"], condition=condition))
+        root = catalog.root_hosts.get(path, {})
+        for mount in module["overlays"]:
+            condition = mount["condition"]
+            name, owner = mount["name"], mount["owner"]
+            registered = owner in root.get("containers", ()) and name in root.get("bindings", ())
+            # All declared containers in the file share one mount per binding.
+            surface = catalog.location(path, name if registered else owner) or "root-overlays in " + path
+            entries.append(Entry(surface, name, bool(condition), path, mount["line"], registered=registered,
+                                 target=mount["source"], condition=condition))
+        if path in owners.pages:
+            continue
         existing = Counter()
+        previews = set()
         if previous and path in previous:
             prior = parse(path, previous[path])
             existing.update((item["local"], binding(path, prior, item["local"], prior_locate), item["condition"])
                             for item in prior["entries"] if item["kind"] == "mount")
+            if path == CHAT_PREVIEW and read:
+                regions = {item["preview"][0] for item in module["entries"] if item.get("preview")}
+                registry = read([parity.WEB]).get(parity.WEB) if regions else None
+                if registry:
+                    previews = set(parity.web_registry(source_without_comments(registry), regions))
+                    previews.difference_update(tuple(e["preview"]) for e in prior["entries"] if e.get("preview"))
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
-            if discovery.atomic(target or kind):
+            # Expand and collapse on a mode switch change the timeline itself.
+            switch = catalog.display_hosts.get(path, {}).get(item["owner"]) == "containers"
+            if discovery.atomic(target or kind) and not switch:
                 continue
+            if (banner := item.get("banner")) and not any(ref is item for _, ref in frames.values()):
+                # Keep looking for ordinary controls below. Passive banners also count, even
+                # when the component has no local import or actionable children.
+                owner, mount = frames[path] if path in frames and previous is not None and path not in previous else (path, {})
+                surface = catalog.location(owner, mount.get("banner", banner))
+                imported = item.get("bannerImport")
+                identity, registered = local, False
+                for gate in item["bannerGates"]:
+                    if not banner_ids or gate not in banner_ids:
+                        continue
+                    wire, symbol = banner_ids[gate]
+                    if (item["id"] == "data-ui-placement=" + wire or
+                            imported and imported[1] == symbol and CHROME in locate(path, imported[0])):
+                        identity, registered = wire, True
+                        break
+                condition = item["condition"]
+                if path in frames:
+                    condition = " && ".join(filter(None, [frames[path][1]["condition"], condition]))
+                entries.append(Entry(surface, f"banner {identity}", bool(condition), path, item["line"],
+                                     registered=registered, target=local if registered else "", condition=condition))
             if mark := item.get("mark"):
                 placement = mark["placement"]
                 imported = module["imports"].get(placement)
@@ -413,6 +627,9 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 surface = catalog.location(path, mark["owner"])
                 condition = item["condition"]
                 label = f"row mark {wire or placement or local}"
+                # Removing a text span's ID leaves plain text and no new mount to compare.
+                if local == "span":
+                    filters[path, f"{label} in {mark['owner']}"] = 1
                 entries.append(Entry(surface, label, bool(condition), path,
                                      item["line"], registered=bool(wire), condition=condition))
                 continue
@@ -422,7 +639,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 if any(p in extracted and extracted[p][1] is item for p in paths):
                     continue
                 if kind == "mount":
-                    if any(owners.internal(p) for p in paths):
+                    if any(p in owners.pages or owners.internal(p) for p in paths):
                         kind = "external " + local
                     elif any(p in catalog.roles for p in paths):
                         kind = "slot " + local
@@ -446,9 +663,44 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 if symbol == "default":
                     kind = binding(path, module, local, locate)[0]
             elif kind == "mount":
-                if not any(e["owner"] == local and e["kind"] != "mount" for e in module["entries"]):
+                # Same atomic-operation rule as the imported-child path: a component
+                # whose only non-mount entries are atomic actions (retry/close/…) owns
+                # no new governed control. A component with any other action still counts.
+                if not any(e["owner"] == local and e["kind"] != "mount"
+                           and not discovery.atomic(e["target"] or e["kind"])
+                           for e in module["entries"]):
                     continue
                 kind = "control " + local
+            # A stable-key .map() instance of a component whose own definition carries
+            # a fully credited projection control is data repetition of one authored
+            # definition. The definition entry is credited once; the runtime row count is
+            # data, not new controls. A static JSX duplicate has no dataInstance and
+            # still counts, as does an index-keyed map (extractor marks it unstable).
+            instance = item.get("dataInstance")
+            if (kind.startswith("control ") and instance and instance.get("stable")
+                    and local in credited_owners.get(path, set())):
+                continue
+            # Options of a fully credentialed <select> are enumeration data of that
+            # one registered selector. <select> itself is not an extracted control, so
+            # verify the container placement + projection chain directly from the
+            # claim the AST attached to the option. An option with its own handler
+            # has a non-empty target above and stays an independent control.
+            enum_of = item.get("enumerationOf")
+            if local == "option" and not target and enum_of and projection_credit(
+                    {"projectionRef": enum_of}, path, module, summaries, parse, locate, read, projection_facts):
+                continue
+            registered = kind == "opt-in preference"
+            if path == CHAT_PREVIEW and item.get("preview"):
+                kind = "preview choice"
+                registered = tuple(item["preview"]) in previews
+            projection_id = projection_credit(item, path, module, summaries, parse, locate, read, projection_facts)
+            if projection_id:
+                # One stable entry identity per credited control; violations() still
+                # offsets only one occurrence per (surface, identity), so a duplicate
+                # mount of the same entry remains a failure.
+                kind = "projection control"
+                item = {**item, "id": f"action id={projection_id}"}
+                registered = True
             owner, mount = extracted.get(path, (path, {}))
             condition = " && ".join(filter(None, [mount.get("condition"), item["condition"]]))
             position = item["position"] or mount.get("position")
@@ -456,7 +708,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             surface = (catalog.location(path, item["owner"]) or catalog.location(owner, mount.get("owner"))
                        or "Core UI in " + owner)
             entries.append(Entry(surface, label, bool(condition), path, item["line"],
-                                 registered=kind == "opt-in preference", condition=condition, via=(owner,)))
+                                 registered=registered, condition=condition, via=(owner,)))
     return entries, filters
 
 
@@ -513,7 +765,9 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
 
     prior_locate, locate = resolver(False), resolver(True)
     if catalog:
-        config = {**config, "rowHosts": catalog.row_hosts}
+        config = host_config(config, catalog)
+        if owners:
+            config["pageBodies"] = sorted(owners.pages)
     with locked_parser(change, config) as parse:
         failures = []
         if exact:
@@ -530,13 +784,49 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             def merged(paths):
                 return read(paths, merged=True)
 
+            # The correspondence facts are read from the trusted base tree plus the
+            # merged Web registry: a PR cannot invent a hidden default for itself.
+            base_registry = read([parity.WEB]).get(parity.WEB, "")
+            merged_registry = merged([parity.WEB]).get(parity.WEB, base_registry)
+            tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.CATALOG])
+            catalog_paths = {p for p in tree.decode("utf-8", "surrogateescape").split("\0")
+                             if parity.catalog_source(p)}
+            # A feature PR adds its own region to an existing catalog file; include
+            # touched catalog sources so the merged tree carries the new entry.
+            catalog_paths |= {p for p in change.touched if parity.catalog_source(p)}
+            go_base = change.repo.blobs(change.base, sorted(catalog_paths))
+            go_merged = merged(sorted(catalog_paths))
+            go_sources = {}
+            for path in catalog_paths:
+                data = go_merged.get(path) or go_base.get(path)
+                if data is None:
+                    continue
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", "replace")
+                go_sources[path] = source_without_comments(data)
+            # The hidden-by-default policy is enforced independently by the parity
+            # snapshot/policy check that runs before this guard; here we only read
+            # the effective Go defaults to corroborate the typed binding.
+            go_defaults = {}
+            if go_sources:
+                projection = parity.server_projection(go_sources)
+                for key, default in projection.items():
+                    if key.host == "web":
+                        go_defaults[(key.region, key.entry_id)] = default
+            facts_before = projection_facts(base_registry, go_defaults)
+            facts_after = projection_facts(merged_registry, go_defaults)
             prior = read(discover)
             rows = catalog.row_hosts.keys() & set(discover)
+            banners = catalog.banner_hosts.keys() & set(discover)
             old, filters = page_entries(prior, parse, owners, catalog, locate=prior_locate,
-                                        row_ids=row_placements(read, parse) if rows else None)
+                                        banner_ids=banner_placements(read, parse) if banners else None,
+                                        row_ids=row_placements(read, parse) if rows else None,
+                                        projection_facts=facts_before)
             new, kept = page_entries(merged(discover), parse, owners, catalog, merged, prior,
                                      locate=locate, prior_locate=prior_locate,
-                                     row_ids=row_placements(merged, parse) if rows else None)
+                                     banner_ids=banner_placements(merged, parse) if banners else None,
+                                     row_ids=row_placements(merged, parse) if rows else None,
+                                     projection_facts=facts_after)
             failures.extend(violations(old, new, moved))
             failures.extend(f"{path}: lost action visibility filter {value[:80]}" for path, value in filters - kept)
         return failures
