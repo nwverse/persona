@@ -284,7 +284,7 @@ func TestCursorHookKindRejectsForeignPaths(t *testing.T) {
 	t.Setenv("PERSONA_CURSOR_HOME", "")
 	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, &cursorHookExtra{TranscriptPath: new("/etc/" + cursorPaneConv + ".jsonl"), Command: "git status"})
 	r, ok := n.cursorPanes.report(cursorPane)
-	if !ok || r.path != "" || r.command != "git status" {
+	if !ok || r.Path() != "" || r.Command() != "git status" {
 		t.Fatalf("report = %+v", r)
 	}
 	if got := n.cursorPaneCommand(cursorPane, time.Now()); got != "git status" {

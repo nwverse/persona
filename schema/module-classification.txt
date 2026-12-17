@@ -112,6 +112,11 @@ go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexrewrite core
 go server/internal/agentexec/codex/codexspare core
 go server/internal/agentexec/termhost core
+go server/internal/agentexec/cursor core
+go server/internal/agentexec/t3code core
+go server/internal/agentexec/t3code/status core
+go server/internal/agentexec/t3code/visit core
+go server/internal/agentexec/t3code/visit/t3codevisittest core
 go server/internal/agentjson core
 go server/internal/agentprompt core
 go server/internal/agentref core
@@ -818,9 +823,6 @@ go server/internal/node/sessionsearch core
 go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/integration core
-go server/internal/node/t3codestatus core
-go server/internal/node/t3codevisit core
-go server/internal/node/t3codevisit/t3codevisittest core
 go server/internal/node/tailcatnode core
 go server/internal/node/toolpath core
 go server/internal/node/transcriptindex core
@@ -1137,6 +1139,7 @@ web web/src/views/session core
 web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
+web web/src/views/shell core
 web web/src/views/settings-v2 core
 web web/src/views/settings-v2/layout-workbench core
 web web/src/views/settings-v2/layout-workbench/preview core
@@ -1145,7 +1148,6 @@ web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
-web web/src/views/shell core
 web web/src/views/spaces core
 web web/src/views/spaces/entries core
 web web/src/views/subscriptions core
