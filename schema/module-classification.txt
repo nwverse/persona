@@ -117,6 +117,8 @@ go server/internal/agentexec/agy/quota core
 go server/internal/agentexec/agy/transcript core
 go server/internal/agentexec/agy/usagedir core
 go server/internal/agentexec/claude core
+go server/internal/agentexec/claude/desktop core
+go server/internal/agentexec/claude/peer core
 go server/internal/agentexec/codex core
 go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexrewrite core
@@ -757,6 +759,10 @@ go server/internal/localport core
 go server/internal/machineops core
 go server/internal/machineops/local core
 go server/internal/machineops/local/archive core
+go server/internal/machineops/local/fileinfo core
+go server/internal/machineops/local/filescan core
+go server/internal/machineops/local/machinefile core
+go server/internal/machineops/local/portscan core
 go server/internal/machineops/probe core
 go server/internal/mailwire core
 go server/internal/manager core
