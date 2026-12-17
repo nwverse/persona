@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/modules/lark/feishubot"
@@ -249,10 +250,11 @@ func TestAJoinThatCannotReadTheRecordingsGoingOnLeaves(t *testing.T) {
 // it goes to the owner paired now, and the recording's card is never taken over.
 func TestASessionGoingOnWithAnotherOwnersRecordingIsTheirs(t *testing.T) {
 	for _, c := range []struct {
-		name      string
-		noMeeting bool // the upload's answer does not say whose it is: only the snapshot does
+		name        string
+		noMeeting   bool // the upload's answer does not say whose it is
+		noSnapOwner bool // the live snapshot does not say whose it is
 	}{
-		{name: "the upload's answer says whose it is"},
+		{name: "only the upload's answer says whose it is", noSnapOwner: true},
 		{name: "only the live snapshot says whose it is", noMeeting: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -266,7 +268,7 @@ func TestASessionGoingOnWithAnotherOwnersRecordingIsTheirs(t *testing.T) {
 			id := RecordingID(feishu.joinMeetingID)
 			capPort.mu.Lock()
 			capPort.owners[id] = "ou_alice" // kept with the recording; not listed as going on
-			capPort.noMeeting = c.noMeeting
+			capPort.noMeeting, capPort.noSnapOwner = c.noMeeting, c.noSnapOwner
 			capPort.mu.Unlock()
 
 			svc.OnInvite(runCtx, larkmeetingwire.Invite{MeetingNo: "123123123", CallID: "c_going", InviterOpenID: "ou_owner"})
@@ -546,4 +548,45 @@ func TestTheOwnersAuthorizationAndWordsHoldToTheGate(t *testing.T) {
 			t.Fatalf("a recovered meeting's card was updated %d times for the owner before or an unknown one", n)
 		}
 	})
+}
+
+// A press on a meeting card's attendance buttons acts only on a meeting of the owner paired now: on another owner's
+// meeting, or one whose owner is not known, it changes nothing and its answer shows nothing of the meeting.
+func TestAnAttendancePressActsOnlyOnThePairedOwnersMeeting(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		owner string
+		acts  bool
+	}{
+		{name: "the paired owner's meeting", owner: "ou_owner", acts: true},
+		{name: "another owner's meeting", owner: "ou_alice"},
+		{name: "a meeting whose owner is not known", owner: ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			feishu := newJoinFeishu(t)
+			capPort := newFakeCapturePort(true)
+			svc := NewService(newJoinHost(t, feishu.fakeFeishuServer, capPort, t.Context()))
+			const id = "66666666-6666-4666-8666-666666666666"
+			sess := newSession(svc, feishu.client(), capPort, "111222333", "70009", "Board")
+			sess.recordingID = id
+			sess.forOwner(c.owner, nil)
+			sess.attendance = recordingwire.AttendanceListener
+			sess.audioUplink = &audioUplink{protocol: extwire.MeetingAudioProtocolV2, utterances: map[string]*uplinkUtteranceState{}}
+			svc.mu.Lock()
+			svc.byMeetingID["70009"] = sess
+			svc.mu.Unlock()
+
+			resp, err := svc.SetAttendance(t.Context(), id, recordingwire.AttendanceParticipant)
+			if err != nil || resp == nil || resp.Toast == nil {
+				t.Fatalf("SetAttendance = %+v, %v", resp, err)
+			}
+			capPort.mu.Lock()
+			set := capPort.attendanceSet[id]
+			capPort.mu.Unlock()
+			acted := resp.Toast.Type == "success" && resp.Card != nil
+			if acted != c.acts || (set == recordingwire.AttendanceParticipant) != c.acts || (!c.acts && resp.Card != nil) {
+				t.Fatalf("the press acted %v (attendance kept %q, card %v); want %v", acted, set, resp.Card != nil, c.acts)
+			}
+		})
+	}
 }

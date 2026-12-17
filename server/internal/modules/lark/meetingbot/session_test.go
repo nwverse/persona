@@ -487,6 +487,7 @@ type fakeCapturePort struct {
 	waitStopper    recordingwire.CaptureWaitStopper
 	activesErr     error // what ActiveCaptures fails with (nil: it reads)
 	noMeeting      bool  // Put answers without the meeting.json after it (a store that does not say)
+	noSnapOwner    bool  // LiveSnapshot does not say whom the recording is for
 }
 
 func newFakeCapturePort(hubReady bool) *fakeCapturePort {
@@ -725,6 +726,9 @@ func (c *fakeCapturePort) LiveSnapshot(_ context.Context, id string) (recordingw
 		if snap.Owner == "" {
 			snap.Owner = ac.Capture.Owner
 		}
+	}
+	if c.noSnapOwner {
+		snap.Owner = ""
 	}
 	return snap, nil
 }
