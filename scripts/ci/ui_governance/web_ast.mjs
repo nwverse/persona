@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
+import { posix } from "node:path";
 
 const [, , compiler, version] = process.argv;
 const ts = createRequire(import.meta.url)(compiler);
@@ -300,6 +301,118 @@ function bannerOwner(node, banners) {
 }
 
 function discover(source, imports, line, offers, config) {
+  const root = config.rootHosts?.[source.fileName];
+  const app = config.rootHosts?.["web/src/App.tsx"];
+  const checkRoots = app && source.fileName.startsWith("web/src/");
+  const page = config.pageBodies?.includes(source.fileName) || source.fileName.startsWith("web/src/pages/");
+  const overlays = [];
+  // Keep passive mounts separate from ordinary controls. A page exemption only covers the latter.
+  function overlay(node, name, target = "", owner = "") {
+    overlays.push({ name, owner, source: target, condition: visibility(node), line: line(node) });
+  }
+  function rootEntry(node) {
+    if (jsx(node)) {
+      const local = ref(opening(node).tagName);
+      const name = imports[local]?.[1] ?? local.split(".").at(-1);
+      if (!root) {
+        if (app?.bindings?.includes(name) || app?.builders?.includes(name) ||
+            /^(GlobalOverlay|RootOverlay|SidePanel|AssistantTrayContents|UsagePopover)$/.test(name)) overlay(node, name);
+        return;
+      }
+      const fields = props(node);
+      if (name === "ShellLive") filters.push("live strip " + ref(fields.place) + " " + visibility(node));
+      const mount = /^[A-Z]/.test(local) && !/^(React\.)?(Suspense|Fragment)$/.test(local);
+      const dialog = local === "dialog" || /^(alertdialog|dialog)$/.test(ref(fields.role)) || fields["aria-modal"];
+      if (!mount && !dialog) return;
+      const owner = ts.findAncestor(node, p => (functionNode(p) || ts.isVariableDeclaration(p)) &&
+        root.containers?.includes(ref(p.name)));
+      if (owner) overlay(node, local, imports[local]?.join("#"), ref(owner.name));
+    }
+    if (ts.isObjectLiteralExpression(node) && (root || page)) {
+      const fields = props(node);
+      if (ref(fields.role) === "root-overlay") overlay(node, "root-overlay", ref(fields.region));
+    }
+    if (root && ts.isTypeAliasDeclaration(node) && root.builders?.includes(ref(node.name)) && ts.isTypeLiteralNode(node.type))
+      for (const member of node.type.members) filters.push(ref(node.name) + ":root view " + compact(member));
+    if (root && ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+      const load = node.initializer, name = ref(node.name);
+      if (root.builders?.includes(name)) {
+        filters.push(name + ":root loader " + ref(load.expression) + ":" + load.arguments.map(compact).join(","));
+        const type = node.type ?? load.typeArguments?.[0];
+        if (type && compact(type).startsWith("RootOverlay")) filters.push(name + ":" + compact(type));
+      } else if (/^(lazyDialog|lazyOverlay)$/.test(ref(load.expression))) overlay(node, name);
+    }
+    if (ts.isCallExpression(node)) {
+      const local = ref(node.expression);
+      const name = imports[local]?.[1] ?? local.split(".").at(-1);
+      if (/^(register(ContextCommands|SidePanelPreloader|(?:Global|Root|Shell)(?:Overlay|Entry))|useSidePanelHost|createRoot|hydrateRoot)$/.test(name) ||
+          name === "createPortal" && (root || (page || feature) && ref(node.arguments[1]).startsWith("document.")) ||
+          root && (name === "createElement" || local === "root.render"))
+        overlay(node, name, ref(node.arguments[0]), local === "root.render" ? "root" : "");
+    }
+    // Type-only edges, re-exports and lazy imports are all reverse dependencies.
+    if (!root && ts.isStringLiteralLike(node) && node.text.includes("root-overlays")) {
+      const p = node.parent;
+      if (p.moduleSpecifier !== node && !ts.isExternalModuleReference(p) &&
+          !(ts.isLiteralTypeNode(p) && ts.isImportTypeNode(p.parent)) &&
+          !(ts.isCallExpression(p) && (p.expression.kind === ts.SyntaxKind.ImportKeyword || ref(p.expression) === "require"))) return;
+      const spec = node.text.split(/[?#]/)[0];
+      const path = posix.normalize(spec.startsWith("/src/") ? "web" + spec : posix.join(posix.dirname(source.fileName), spec));
+      if (path.replace(/\.[cm]?[jt]sx?$/, "") === "web/src/views/shell/root-overlays") overlay(node, "root overlay registry");
+    }
+  }
+  const moduleHost = config.moduleHosts?.[source.fileName];
+  const feature = /^web\/src\/modules\/[^/]+\//.test(source.fileName);
+  const contributions = [];
+  function contribution(node, name, source = "") {
+    const owner = ts.findAncestor(node, ts.isFunctionDeclaration);
+    contributions.push({ name, owner: ref(owner?.name), source, condition: visibility(node), line: line(node) });
+  }
+  function moduleEntry(node) {
+    if (feature && (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node))) {
+      const field = ref(ts.isComputedPropertyName(node.name) ? node.name.expression : node.name);
+      if (!/^(chatSlots|shellSlots|newAgentSlots|tasksSlots|settingsRows)$/.test(field)) return;
+      let value = unwrap(node.initializer ?? node.name);
+      // A shorthand field can name the same literal list declared at module scope.
+      if (ts.isIdentifier(value)) {
+        const list = source.statements.filter(ts.isVariableStatement).map(s => s.declarationList)
+          .filter(d => d.flags & ts.NodeFlags.Const).flatMap(d => d.declarations).find(d => ref(d.name) === value.text);
+        value = unwrap(list?.initializer) ?? value;
+      }
+      // ModuleCode.settingsRows is the implementation map, not the descriptor's list of places.
+      if (field === "settingsRows" && ts.isObjectLiteralExpression(value)) return;
+      for (const slot of ts.isArrayLiteralExpression(value) ? value.elements : [value])
+        contribution(slot, field + ":" + (ts.isStringLiteralLike(slot) ? slot.text : "<computed>"));
+    }
+    if (moduleHost?.containers && jsx(node)) {
+      const local = ref(opening(node).tagName);
+      if (/^[A-Z]/.test(local) && !/^(React\.)?(Suspense|Fragment)$/.test(local))
+        contribution(node, imports[local]?.join("#") ?? local);
+    }
+    if (ts.isCallExpression(node)) {
+      const local = ref(node.expression);
+      const name = imports[local]?.[1] ?? local.split(".").at(-1);
+      if (/^((chat|shell|newAgent|tasks)SlotFillers|settingsRowFillers)$/.test(name) ||
+          feature && /^(registerModule|useModuleSlot)$/.test(name)) contribution(node, name);
+      if (moduleHost && name === "shellSlotFillers")
+        filters.push("live controls " + ref(node.arguments[0]) + " " + visibility(node));
+      if (moduleHost?.containers && name === "createElement") contribution(node, ref(node.arguments[0]?.expression) || ref(node.arguments[0]));
+      if (moduleHost && /^(useModuleSlot|shellProjection|useLoadedParts|useChatSlot|useNewAgentSlot|useTasksSlot)$/.test(name))
+        filters.push("module placement " + (name === "useChatSlot" ? name + ":" + ref(node.arguments[0]) : compact(node)));
+    }
+    if (!moduleHost) return;
+    if (ts.isFunctionDeclaration(node) && node.body &&
+        (moduleHost.containers?.includes(ref(node.name)) || moduleHost.builders?.includes(ref(node.name))))
+      filters.push(ref(node.name) + ":module host");
+    if (ts.isVariableDeclaration(node) && node.initializer &&
+        (moduleHost.bindings?.includes(ref(node.name)) || moduleHost.builders?.includes("useModuleSlot") && /^(entry|visible)$/.test(ref(node.name))))
+      filters.push(ref(node.name) + ":module binding " + compact(node.initializer));
+    if (ts.isReturnStatement(node) && node.expression) {
+      const owner = ts.findAncestor(node, ts.isFunctionDeclaration);
+      if (/^(shellSlotFillers|useModuleSlot)$/.test(ref(owner?.name)))
+        filters.push(ref(owner.name) + ":" + compact(node.expression));
+    }
+  }
   const rows = config.rowHosts?.[source.fileName], banners = config.bannerHosts?.[source.fileName];
   const messages = config.messageHosts?.[source.fileName];
   const actions = config.actionHosts?.[source.fileName];
@@ -419,6 +532,8 @@ function discover(source, imports, line, offers, config) {
     filters.push(name + ":essential " + visibility(node) + " " + guards.join(","));
   }
   function visit(node) {
+    if (checkRoots) rootEntry(node);
+    if (config.moduleHosts && (moduleHost || feature || ts.isCallExpression(node))) moduleEntry(node);
     if (composer && ts.isVariableDeclaration(node) && ref(node.name) === "toolbar" && ref(node.initializer) === "composerPlacements.inComposer")
       filters.push("toolbar:composerPlacements.inComposer");
     if (essential && ts.isVariableDeclaration(node) && node.initializer && essential[ref(node.name)] === "builders")
@@ -542,7 +657,7 @@ function discover(source, imports, line, offers, config) {
     }
   }
   visit(source);
-  return { entries, filters };
+  return { entries, filters, overlays, contributions };
 }
 
 function analyze(path, text, config, optional) {
