@@ -64,16 +64,16 @@ func jsonObjectField(raw json.RawMessage) (json.RawMessage, error) {
 	return append(json.RawMessage(nil), trim...), nil
 }
 
-func deepSeekChatHeaders(raw json.RawMessage) map[string]string {
+func deepSeekChatHeaders(raw json.RawMessage) (map[string]string, bool) {
 	obj, err := jsonObjectField(raw)
 	if err != nil || len(obj) == 0 {
-		return nil
+		return nil, false
 	}
-	var headers map[string]string
-	if json.Unmarshal(obj, &headers) != nil {
-		return nil
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(obj, &entries); err != nil || entries == nil {
+		return nil, true
 	}
-	return headers
+	return lenientChatHeaders(entries)
 }
 
 // DeepSeekProviderFromConfig builds the DeepSeek pipeline provider from
@@ -111,23 +111,25 @@ func DeepSeekProviderFromConfig(raw json.RawMessage) (Provider, error) {
 		extra = obj
 	}
 
+	headers, headersDropped := deepSeekChatHeaders(c.ChatHeaders)
 	p := Provider{
-		ID:              DeepSeekProviderID,
-		Name:            deepSeekProviderName,
-		URL:             chatURL,
-		Dialect:         DialectPipeline,
-		Key:             chatKey,
-		Models:          []string{chatModel},
-		DefaultModel:    chatModel,
-		STTURL:          deepSeekSTTURL,
-		STTFormat:       SpeechFormatDeepSeek,
-		STTKey:          key,
-		TTSURL:          deepSeekTTSURL,
-		TTSFormat:       SpeechFormatDeepSeek,
-		TTSDefaultVoice: selectedVoice,
-		ttsCredential:   key,
-		ChatHeaders:     deepSeekChatHeaders(c.ChatHeaders),
-		ChatExtra:       extra,
+		ID:                 DeepSeekProviderID,
+		Name:               deepSeekProviderName,
+		URL:                chatURL,
+		Dialect:            DialectPipeline,
+		Key:                chatKey,
+		Models:             []string{chatModel},
+		DefaultModel:       chatModel,
+		STTURL:             deepSeekSTTURL,
+		STTFormat:          SpeechFormatDeepSeek,
+		STTKey:             key,
+		TTSURL:             deepSeekTTSURL,
+		TTSFormat:          SpeechFormatDeepSeek,
+		TTSDefaultVoice:    selectedVoice,
+		ttsCredential:      key,
+		ChatHeaders:        headers,
+		ChatExtra:          extra,
+		chatHeadersDropped: headersDropped,
 	}
 	var cfg Config
 	cfg.validateProviderChat(&p)
