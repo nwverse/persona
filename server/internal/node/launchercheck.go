@@ -604,7 +604,7 @@ func (n *Node) launcherAgent(ctx context.Context, name string) string {
 	if name != "claude" {
 		if res, ok := n.runtimeLauncherModels(name); ok && res.Agent != "" {
 			return res.Agent
-		} else if d := n.launcherProbeCached(ctx, name); d.Agent != "" {
+		} else if d, _ := n.launcherProbeCached(ctx, name); d.Agent != "" {
 			return d.Agent
 		}
 		if launcherAgentType(name) == cursorAgent {

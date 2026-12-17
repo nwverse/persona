@@ -1227,7 +1227,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	execution.IsMain = isMain && guest == nil
 	agent, err := n.assistantAgent(ctx, launcher)
 	if err != nil {
-		return "", nodekit.PreparationFailed(err)
+		return "", err
 	}
 	timing.mark("agent_resolved", true)
 	if agent == "codex" {

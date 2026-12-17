@@ -105,14 +105,19 @@ and the pre-delivery retry never ran, although nothing had been spawned.
   the kept shell probe (`keptProbe(ctx, "")`), which still runs one shared login shell when it is cold (after a quiet
   hour or a node restart). Both are caches: an edit to a file the startup files source shows after the probe ages out
   (up to ten minutes), and only exported variables count (`nodekit.LegacyShellConfigDir`).
-- When preparation still runs out of time (that cold shell, a launcher probe), refuse with a code: `nodekit.PreparationTimeout`
-  or `nodekit.PreparationFailed` (deadline, `delivered:"none"`, retryable). The scheduler retries it for every kind of
-  dispatch, except after a briefing made its native thread (`nativeThreadStartedError`), where a retry would make another
-  empty thread.
+- When preparation still runs out of time (that cold shell, a launcher probe), refuse with a code:
+  `nodekit.PreparationTimeout` or `nodekit.PreparationFailed` (deadline, `delivered:"none"`, retryable). The code needs
+  the error chain: a probe failure flattened into a string (`launcherProbeCached` used to keep only
+  `LauncherDetail.Error`, and `assistantAgent` wrapped it with `%s`) cannot be told from any other refusal, so keep the
+  error and wrap it with `%w`. The scheduler retries the refusal for every kind of dispatch, except after a briefing
+  made its native thread (`nativeThreadStartedError`), where a retry would make another empty thread. Held messages and
+  held start replays read the same code as "not sent, wait and send again".
 
-`TestLegacyShellConfigDir*`, `TestPreparationFailedCodesOnlyATimeout`, `TestNewConversationPreparationTimeoutIsRetried`
-and `TestNodePreparationTimeoutIsTransientOnlyWithProof` keep these. New tests for this live in `nodekit`: the node root
-package's test size only shrinks (`TestRootPackageSizeOnlyShrinks`).
+`TestLegacyShellConfigDir*`, `TestPreparationFailedCodesOnlyATimeout`, the timeout case of
+`TestAssistantLauncherProbeFailureClosesStart`, `TestNewConversationPreparationTimeoutIsRetried`,
+`TestNodePreparationTimeoutIsTransientOnlyWithProof` and `TestHeldOutcomeOf` keep these. New tests for this live in
+`nodekit`: the node root package's test size only shrinks (`TestRootPackageSizeOnlyShrinks`), so a root test that needs
+new lines gives as many back in the same file.
 
 ## A schedule grant must bind to the model record its round consumed (#6800)
 

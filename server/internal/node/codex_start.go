@@ -116,7 +116,7 @@ func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe
 	}
 	var d proto.LauncherDetail
 	if probe {
-		d = n.launcherProbeCached(ctx, launcher)
+		d, _ = n.launcherProbeCached(ctx, launcher)
 	} else {
 		probeCache.Lock()
 		if at, ok := probeCache.at[launcher]; ok && time.Since(at) < 10*time.Minute {
