@@ -210,10 +210,15 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		return allowGate(assistantwire.AutonomousActionRepositoryAdd, extractRepositoryTarget(ix.ToolInput), "autonomous_repository_add")
 	case "external_sources_write":
 		return allowGate(assistantwire.AutonomousActionExternalSources, extractExternalSourceTarget(ix.ToolInput), "autonomous_external_sources_write")
+	case "meeting_relay":
+		return denyGate("meeting_relay_owner_only")
 	case "subscription_save":
 		return allowGate(assistantwire.AutonomousActionSubscriptionSave, extractSubscriptionTarget(ix.ToolInput), "autonomous_subscription_save")
 	default:
 		inner := canonicalInnerTool(ix.ToolName)
+		if strings.EqualFold(inner, "meeting_relay") {
+			return denyGate("meeting_relay_owner_only")
+		}
 		if IsPhoneWriteTool(inner) {
 			return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
 		}
@@ -258,6 +263,9 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	inner := strings.ToLower(canonicalInnerTool(ix.ToolName))
 	if inner == "" {
 		return denyGate("missing_tool_name")
+	}
+	if inner == "meeting_relay" {
+		return denyGate("meeting_relay_owner_only")
 	}
 	if inner == settings.ToolName {
 		return evaluatePersonaSettingsCard(ix)
@@ -477,6 +485,9 @@ func EvaluateAgentCard(
 		return allowGate(assistantwire.AutonomousActionAgentPlan, "plan:"+ix.SessionID, "autonomous_agent_plan")
 	}
 	inner := canonicalInnerTool(ix.ToolName)
+	if strings.EqualFold(inner, "meeting_relay") {
+		return denyGate("meeting_relay_owner_only")
+	}
 	switch inner {
 	case settings.ToolName:
 		return evaluatePersonaSettingsCard(ix)

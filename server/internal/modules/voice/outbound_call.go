@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -181,6 +182,9 @@ func classifyCallApproval(ix proto.Interaction) int {
 		return tierHigh
 	case proto.IxPermission:
 		tool := strings.ToLower(strings.TrimSpace(ix.ToolName))
+		if isOwnerOnlyVoiceTool(tool) {
+			return tierHigh
+		}
 		if ix.ReadOnlyCommand {
 			return tierLow
 		}
@@ -207,6 +211,21 @@ func classifyCallApproval(ix proto.Interaction) int {
 	default:
 		return tierHigh
 	}
+}
+
+func isOwnerOnlyVoiceTool(tool string) bool {
+	tool = strings.ToLower(strings.TrimSpace(tool))
+	if inner, ok := compat.PersonaMCPTool(tool); ok {
+		tool = strings.ToLower(strings.TrimSpace(inner))
+	} else {
+		for _, p := range []string{"persona.", compat.MCPServer + "."} {
+			if rest, ok := strings.CutPrefix(tool, p); ok {
+				tool = strings.TrimSpace(rest)
+				break
+			}
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(compat.MCPToolIdentity(tool)), "meeting_relay")
 }
 
 // pathWithinWorkspace ensures a file path stays inside cwd without ".." traversal or escaping the workspace. A path in a

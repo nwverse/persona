@@ -301,7 +301,8 @@ func TestEveryWordToAMeetingsOwnerPassesOneGate(t *testing.T) {
 						t.Errorf("%s: deliverCardLocked sends without asking toOwner right before", pos)
 					}
 				case "captions_ask.go:askCaption", "owner_identity.go:sendOwnerGrantCard", "owner_identity.go:realtimeAsOwner",
-					"owner_identity.go:askOwnerOnce", "service.go:readSharedDocWithFallback":
+					"owner_identity.go:askOwnerOnce", "service.go:readSharedDocWithFallback",
+					"relay.go:OnMentionAlert", "relay.go:finishMentionCardAction", "relay.go:HandleOwnerProxyDM", "relay.go:handleDeferredVoiceAnswer":
 					if !rightBefore(f.decl, c, []string{"toOwner", "asOwner"}, ownerSlow, nil) {
 						t.Errorf("%s: %s tells the owner or uses their authorization (%s) without asking the gate right before",
 							pos, f.decl.Name.Name, name)

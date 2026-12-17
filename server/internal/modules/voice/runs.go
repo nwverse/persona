@@ -496,6 +496,22 @@ func (t *tracker) finish(r *voiceRun, res *channel.Result, look channel.Look) {
 		t.c.tell(r, plainWords(prompts.RenderVoiceReport(prompts.VoiceReport{Lang: l, To: to, Status: "failed", Tasks: r.Tasks,
 			Folded: r.foldedCalls > 0, Failure: r.failure, Observed: r.Observed})), true, false)
 	default:
+		if !empty && !r.Observed {
+			t.c.mu.Lock()
+			tooLate, elapsed, topicMoved := t.c.meetingAnswerTooLateLocked(meetingNow(), r.Started)
+			if tooLate {
+				t.c.deferLateMeetingAnswerLocked(r.Delegation, r.Gen, res.Answer, elapsed, topicMoved)
+				t.c.mu.Unlock()
+				told = false
+				break
+			}
+			question := ""
+			if len(r.Tasks) > 0 {
+				question = r.Tasks[len(r.Tasks)-1]
+			}
+			t.c.recordMeetingAnswerTextLocked(question, res.Answer)
+			t.c.mu.Unlock()
+		}
 		rep := prompts.VoiceReport{Lang: l, To: to, Status: "done", Tasks: r.Tasks, Folded: r.foldedCalls > 0, Stopped: res.Stopped, Again: r.Held,
 			Observed: r.Observed}
 		if res.Held {
@@ -596,7 +612,11 @@ func (t *tracker) send(ctx context.Context, r *voiceRun, message string) error {
 	}
 	if main == "" {
 		began := time.Now()
-		sess, err := hub.startMain(ctx, message, t.c.originDevice())
+		via := ""
+		if t.c.isMeetingLiveTainted() {
+			via = "meeting_live_state"
+		}
+		sess, err := hub.startMainWithVia(ctx, message, t.c.originDevice(), via)
 		t.c.logf("run %s: started a main conversation on %s: %s in %v", r.ID, machine, hubOutcome(err), logDur(time.Since(began)))
 		if err != nil {
 			return maybeSent(err)
@@ -621,7 +641,11 @@ func (t *tracker) send(ctx context.Context, r *voiceRun, message string) error {
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout(sess))
 	defer cancel()
 	began := time.Now()
-	err = hub.send(sctx, machine, main, message, id, sendOpts{OriginDevice: t.c.originDevice()})
+	opts := sendOpts{OriginDevice: t.c.originDevice()}
+	if t.c.isMeetingLiveTainted() {
+		opts.Via = "meeting_live_state"
+	}
+	err = hub.send(sctx, machine, main, message, id, opts)
 	t.c.logf("run %s: sent to %s/%s as %s: %s in %v", r.ID, machine, main, id, hubOutcome(err), logDur(time.Since(began)))
 	if err != nil {
 		t.link.unwatch(key)

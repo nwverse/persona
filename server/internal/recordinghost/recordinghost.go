@@ -12,7 +12,9 @@ package recordinghost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -216,10 +218,93 @@ func New(s moduleswitch.Set, h Host) (Layer, bool) {
 	return newLayer(h), true
 }
 
+// Capabilities are the hello capabilities served by the recording module.
+var Capabilities = []string{
+	assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation,
+	assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView, assistantwire.CapabilityMeetingHighlights,
+	assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription,
+	assistantwire.CapabilityMeetingSpeakers, assistantwire.CapabilityRecordingDay,
+}
+
+// FilterCapabilities returns caps without the recording module's capabilities when the module is inactive.
+func FilterCapabilities(caps []string, active, noService bool) []string {
+	if noService {
+		active = InBuild(moduleswitch.Set{})
+	}
+	if active {
+		return caps
+	}
+	return slices.DeleteFunc(caps, func(c string) bool { return slices.Contains(Capabilities, c) })
+}
+
 // CaptureOf returns l's server-internal capture port, or nil when l is nil.
 func CaptureOf(l Layer) Capture {
 	if l == nil {
 		return nil
 	}
 	return l.Capture()
+}
+
+// RoomToolsOf returns l's meeting room tools, or nil when l is nil.
+func RoomToolsOf(l Layer) []proto.Tool {
+	if l == nil {
+		return nil
+	}
+	return l.RoomTools()
+}
+
+// RoomToolNamesOf returns l's meeting room tool names, or nil when l is nil.
+func RoomToolNamesOf(l Layer) []string {
+	if l == nil {
+		return nil
+	}
+	return l.RoomToolNames()
+}
+
+// RoomToolCallOf runs a meeting room tool on l, or returns an unavailable error when l is nil.
+func RoomToolCallOf(ctx context.Context, l Layer, recording, name string, args json.RawMessage) proto.ToolResult {
+	if l == nil {
+		return proto.TextResult("this meeting is not available now", true)
+	}
+	return l.RoomToolCall(ctx, recording, name, args)
+}
+
+// assistantToolProvider is optionally implemented by Layer to expose owner-facing meeting MCP tools
+// (meeting_live_state, meeting_relay) to the main conversation without breaking existing Layer mocks.
+type assistantToolProvider interface {
+	AssistantTools() []proto.Tool
+	AssistantToolCall(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool)
+}
+
+// AssistantToolsOf returns l's owner-facing meeting MCP tools, or nil when l is nil or provides none.
+func AssistantToolsOf(l Layer) []proto.Tool {
+	if p, ok := l.(assistantToolProvider); ok && l != nil {
+		return p.AssistantTools()
+	}
+	return nil
+}
+
+// CallAssistantTool dispatches an owner-facing meeting MCP tool on l; ok is false when l does not own name.
+func CallAssistantTool(ctx context.Context, l Layer, machine, session, name string, args json.RawMessage) (string, error, bool) {
+	p, ok := l.(assistantToolProvider)
+	if !ok || l == nil {
+		return "", nil, false
+	}
+	res, ran := p.AssistantToolCall(ctx, machine, session, name, args)
+	if !ran {
+		return "", nil, false
+	}
+	var text string
+	for _, b := range res.Content {
+		if b.Type == "text" && b.Text != "" {
+			if text != "" {
+				text += "\n"
+			}
+			text += b.Text
+		}
+	}
+	if res.IsError {
+		return "", errors.New(text), true
+	}
+	return text, nil, true
 }

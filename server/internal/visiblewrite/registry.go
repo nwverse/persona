@@ -60,6 +60,8 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"text", "changes[].value"})))
 	add(NewToolPolicy("mail_send", AudienceHumanExternal,
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"subject", "text", "html"})))
+	add(NewToolPolicy("meeting_relay", AudienceHumanExternal,
+		WithFormat(FormatPlain), WithVisibleTextFields([]string{"text"})))
 	add(NewToolPolicy("message_send", AudienceHumanExternal,
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"text"})))
 	add(NewToolPolicy("propose_external_actions", AudienceHumanExternal,
@@ -72,7 +74,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"agent_autoname_receipt", "agent_read", "agents_list", "machines_list", "task_start_screen",
 		// assistant
 		"conversation_read", "conversations_list", "expand_event", "extension_discover",
-		"external_sources_read", "model_profile_get", "model_profiles_list", "owner_messages",
+		"external_sources_read", "meeting_live_state", "model_profile_get", "model_profiles_list", "owner_messages",
 		"repositories_list", "repository_get", "view_get",
 		// browser, cloud, computer, dispatch, entries, fold
 		"browser_fetch_download", "browser_look",
@@ -110,7 +112,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"task_get", "task_list",
 		"todo_decisions", "todo_get", "todo_list", "todo_repositories_get",
 		"list_agents", "search_knowledge",
-		"voice_get_status", "voice_kb_get", "voice_schedule_list", "voice_todo_list",
+		"voice_get_status", "voice_kb_get", "voice_meeting_live_state", "voice_schedule_list", "voice_todo_list",
 	)
 
 	// --- Built-in prompts.ToolNames(): AudienceMachineOrAdmin ---

@@ -113,6 +113,9 @@ type session struct {
 	audioCancel context.CancelFunc
 	audioWG     sync.WaitGroup
 
+	activity      roomActivity
+	relaySpeakSem chan struct{}
+
 	voiceMu        sync.Mutex
 	voiceParentCtx context.Context
 	voiceCancel    context.CancelFunc
@@ -1000,6 +1003,9 @@ func (sess *session) pollOnce(ctx context.Context) {
 		}
 	}
 
+	if gotNew && sess.speakUnavailable() == recordingwire.SpeakRealtimeRefused {
+		_, _ = sess.uploadState(ctx, false)
+	}
 	sess.askAddressedCaptions(ctx)
 	if ended {
 		sess.requestEnd("events_ended")

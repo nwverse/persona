@@ -5,17 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/moduleswitch"
-	"github.com/nwverse/persona/server/internal/recordingwire"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The meeting recording module (internal/modules/recording, docs/architecture/core-and-modules.md "Recording"): the
@@ -60,22 +56,12 @@ func (s *Service) recordingWait(d time.Duration) {
 
 // recordingCapabilities are the capabilities of the manager's hello that the recording module serves: the hub
 // announces the meeting features only while the default manager's hello names them (hub/extensions_link.go).
-var recordingCapabilities = []string{assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation,
-	assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView, assistantwire.CapabilityMeetingHighlights,
-	assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription,
-	assistantwire.CapabilityMeetingSpeakers, assistantwire.CapabilityRecordingDay}
+var recordingCapabilities = recordinghost.Capabilities
 
 // withRecording is caps without the recording module's capabilities when svc has no recording layer (none yet: when
 // the build has no recording module), in their order.
 func withRecording(caps []string, svc *Service) []string {
-	on := recordinghost.InBuild(moduleswitch.Set{}) // no service yet: as the build has it
-	if svc != nil {
-		on = svc.recordingOn()
-	}
-	if on {
-		return caps
-	}
-	return slices.DeleteFunc(caps, func(c string) bool { return slices.Contains(recordingCapabilities, c) })
+	return recordinghost.FilterCapabilities(caps, svc != nil && svc.recordingOn(), svc == nil)
 }
 
 // recordingOn says whether the module is loaded.
@@ -206,27 +192,14 @@ func (s *Service) roomRefusesSend(ctx context.Context, machine, session, lang st
 }
 
 func (s *Service) roomToolCall(ctx context.Context, recording, name string, args json.RawMessage) proto.ToolResult {
-	if s.rec == nil {
-		return proto.TextResult("this meeting is not available now", true)
-	}
-	return s.rec.RoomToolCall(ctx, recording, name, args)
+	return recordinghost.RoomToolCallOf(ctx, s.rec, recording, name, args)
 }
 
 // meetingRoomTools are the meeting rooms' tools; none without the module.
-func (s *Service) meetingRoomTools() []proto.Tool {
-	if s.rec == nil {
-		return nil
-	}
-	return s.rec.RoomTools()
-}
+func (s *Service) meetingRoomTools() []proto.Tool { return recordinghost.RoomToolsOf(s.rec) }
 
 // meetingRoomToolNames are their names; none without the module.
-func (s *Service) meetingRoomToolNames() []string {
-	if s.rec == nil {
-		return nil
-	}
-	return s.rec.RoomToolNames()
-}
+func (s *Service) meetingRoomToolNames() []string { return recordinghost.RoomToolNamesOf(s.rec) }
 
 // meetingTurnSent marks that a meeting's batch went to machine's session (the module's meeting turns); an error
 // without the module.

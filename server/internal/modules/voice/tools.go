@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,11 +20,11 @@ import (
 // The function tools the voice model may call (live dialect with tools): what Persona knows and the agents on the
 // user's machines, through the hub's API. Their descriptions are prompts (prompts/mcp/voice), and so is what they
 // answer (prompts/voice/tool_result.md, prompts/voice/refused.md).
-var toolNames = []string{"search_knowledge", "kb_get", "todo_list", "schedule_list", "list_agents", "send_to_agent", "ask_persona"}
+var toolNames = []string{"search_knowledge", "kb_get", "todo_list", "schedule_list", "meeting_live_state", "list_agents", "send_to_agent", "ask_persona"}
 
 // readTools are the quick tools that only read (#33179): their result goes straight back to the model on its call, never
 // held to the user-speech gate (gate.go: reading is not gated) nor sent to a conversation.
-var readTools = []string{"search_knowledge", "kb_get", "todo_list", "schedule_list", "list_agents"}
+var readTools = []string{"search_knowledge", "kb_get", "todo_list", "schedule_list", "meeting_live_state", "list_agents"}
 
 // controlTools are the bound conversation's controls (#33179), in place of the "Status:" / "Stop:" / "Answer:" marks a
 // delegation starts with (send.go, which still reads them): get_status reads its live state (not gated), stop_target
@@ -38,18 +39,19 @@ var boundTools = slices.Concat(readTools, controlTools, []string{"delegate_task"
 // other scenes' tools too (mcp/kb, mcp/todo), and every prompt's name is reserved for extensions' MCP tools
 // (extmgr), so the generic names stay off that list.
 var toolPrompts = map[string]string{"kb_get": "voice_kb_get", "todo_list": "voice_todo_list", "schedule_list": "voice_schedule_list",
-	"get_status": "voice_get_status", "stop_target": "voice_stop_target", "answer_card": "voice_answer_card"}
+	"meeting_live_state": "voice_meeting_live_state", "get_status": "voice_get_status", "stop_target": "voice_stop_target", "answer_card": "voice_answer_card"}
 
 // toolLabelKeys maps voice tools to their localized progress labels shown while a tool runs.
 var toolLabelKeys = map[string]string{
-	"search_knowledge": "voice-session.tool_search_knowledge",
-	"kb_get":           "voice-session.tool_kb_get",
-	"todo_list":        "voice-session.tool_todo_list",
-	"schedule_list":    "voice-session.tool_schedule_list",
-	"list_agents":      "voice-session.tool_list_agents",
-	"send_to_agent":    "voice-session.tool_send_to_agent",
-	"ask_persona":      "voice-session.tool_ask_persona",
-	"delegate_task":    "voice-session.tool_delegate_task",
+	"search_knowledge":   "voice-session.tool_search_knowledge",
+	"kb_get":             "voice-session.tool_kb_get",
+	"todo_list":          "voice-session.tool_todo_list",
+	"schedule_list":      "voice-session.tool_schedule_list",
+	"meeting_live_state": "voice-session.tool_meeting_live_state",
+	"list_agents":        "voice-session.tool_list_agents",
+	"send_to_agent":      "voice-session.tool_send_to_agent",
+	"ask_persona":        "voice-session.tool_ask_persona",
+	"delegate_task":      "voice-session.tool_delegate_task",
 }
 
 // toolDecls declares the named tools, in toolNames' order, then controlTools' (delegate_task, remain_silent,
@@ -74,25 +76,32 @@ func toolDecls(names []string, meeting bool, language ...string) []toolDecl {
 // runTool runs one of the hub tools (ask_persona is the conversation's: it answers later) and returns what the model
 // is told, in language l.
 func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) string {
+	out, _ := runToolWithSession(ctx, hub, l, name, args, "", "", false)
+	return out
+}
+
+func runToolWithSession(ctx context.Context, hub *hubClient, l i18n.Lang, name, args, targetMachine, targetSession string, callTainted bool) (string, bool) {
 	res := prompts.VoiceToolResult{Lang: string(l), Tool: name}
 	var in struct {
-		Query     string `json:"query"`
-		Kind      string `json:"kind"` // search_knowledge: one kind only, as kb_search takes it (recordings for meetings)
-		MachineID string `json:"machine_id"`
-		SessionID string `json:"session_id"`
-		Text      string `json:"text"`
-		ID        string `json:"id"`
+		Query       string `json:"query"`
+		Kind        string `json:"kind"` // search_knowledge: one kind only, as kb_search takes it (recordings for meetings)
+		MachineID   string `json:"machine_id"`
+		SessionID   string `json:"session_id"`
+		Text        string `json:"text"`
+		ID          string `json:"id"`
+		RecordingID string `json:"recording_id"`
 	}
 	if strings.TrimSpace(args) != "" && json.Unmarshal([]byte(args), &in) != nil {
-		if slices.Contains([]string{"kb_get", "todo_list", "schedule_list"}, name) {
-			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"})
+		if slices.Contains([]string{"kb_get", "todo_list", "schedule_list", "meeting_live_state"}, name) {
+			return prompts.RenderVoiceReadResult(prompts.VoiceReadResult{Tool: name, Code: "bad_args"}), false
 		}
 		res.Code = "bad_args"
-		return prompts.RenderVoiceToolResult(res)
+		return prompts.RenderVoiceToolResult(res), false
 	}
 	switch name {
-	case "kb_get", "todo_list", "schedule_list":
-		return readTool(ctx, hub, name, strings.TrimSpace(in.Kind), strings.TrimSpace(in.ID), strings.TrimSpace(in.Query))
+	case "kb_get", "todo_list", "schedule_list", "meeting_live_state":
+		targetID := cmp.Or(strings.TrimSpace(in.RecordingID), strings.TrimSpace(in.ID))
+		return readToolWithSession(ctx, hub, name, strings.TrimSpace(in.Kind), targetID, strings.TrimSpace(in.Query), targetMachine, targetSession)
 	case "search_knowledge":
 		if strings.TrimSpace(in.Query) == "" {
 			res.Code = "bad_args"
@@ -142,23 +151,27 @@ func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string
 					Task:   task,
 					Reason: i18n.T(l, "voice-session.outbound_approval_on_screen"),
 					Agent:  true,
-				})
+				}), false
 			}
 		}
 		// As long as a send to the main conversation may take (sendTimeout): an agent that is offline is resumed first.
 		sess, _ := hub.session(ctx, in.MachineID, in.SessionID)
 		sctx, cancel := context.WithTimeout(ctx, sendTimeout(sess))
-		err := hub.send(sctx, in.MachineID, in.SessionID, in.Text, voiceMessageID())
+		var opts []sendOpts
+		if callTainted {
+			opts = append(opts, sendOpts{Via: "meeting_live_state"})
+		}
+		err := hub.send(sctx, in.MachineID, in.SessionID, in.Text, voiceMessageID(), opts...)
 		cancel()
 		if err != nil {
 			code, reason := sendFailure(maybeSent(err))
 			reason, _ = localizeVoiceHubError(l, reason)
-			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true})
+			return prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(l), Code: code, Task: task, Reason: reason, Agent: true}), false
 		}
 	default:
 		res.Code = "unknown_tool"
 	}
-	return prompts.RenderVoiceToolResult(res)
+	return prompts.RenderVoiceToolResult(res), false
 }
 
 // oneLine is s with its runs of white space (newlines too) as one space.
@@ -200,7 +213,13 @@ func searchHit(r kbResult) prompts.VoiceHit {
 // readTool runs one of the quick tools that only read and are answered by voice/read_result (#33179): kb_get (kind,
 // id), todo_list (query: words a title has) and schedule_list.
 func readTool(ctx context.Context, hub *hubClient, name, kind, id, query string) string {
+	out, _ := readToolWithSession(ctx, hub, name, kind, id, query, "", "")
+	return out
+}
+
+func readToolWithSession(ctx context.Context, hub *hubClient, name, kind, id, query, targetMachine, targetSession string) (string, bool) {
 	res := prompts.VoiceReadResult{Tool: name}
+	tainted := false
 	switch name {
 	case "kb_get":
 		if kind == "" || id == "" {
@@ -253,8 +272,72 @@ func readTool(ctx context.Context, hub *hubClient, name, kind, id, query string)
 		for _, f := range matched {
 			res.Followups = append(res.Followups, prompts.VoiceFollowup{Title: clipRunes(oneLine(f.Title), 120), At: spokenTime(f.At, loc)})
 		}
+	case "meeting_live_state":
+		now := time.Now()
+		var targets []liveRecordingNow
+		if id != "" {
+			targets = []liveRecordingNow{{ID: id}}
+		} else {
+			list, err := hub.recordingsNow(ctx)
+			if err != nil {
+				res.Code, res.Reason = "failed", hubReason(err)
+				break
+			}
+			targets = list
+		}
+		if len(targets) > 4 {
+			targets = targets[:4]
+		}
+		for _, rec := range targets {
+			st, err := hub.recordingLiveForSession(ctx, rec.ID, targetMachine, targetSession)
+			if err != nil {
+				if id != "" {
+					res.Code, res.Reason = "failed", hubReason(err)
+				}
+				continue
+			}
+			m := prompts.VoiceLiveMeeting{
+				Title: clipRunes(oneLine(firstNonEmpty(rec.Name, rec.ID)), 80),
+			}
+			if !rec.StartedAt.IsZero() && now.After(rec.StartedAt) {
+				mins := int(now.Sub(rec.StartedAt).Minutes())
+				if mins > 0 {
+					m.Elapsed = fmt.Sprintf("%dm", mins)
+				}
+			}
+			for _, t := range st.Topics {
+				if t.State == "current" && strings.TrimSpace(t.Title) != "" {
+					m.Topic = clipRunes(oneLine(t.Title), 80)
+					break
+				}
+			}
+			if m.Topic == "" && len(st.Topics) > 0 {
+				m.Topic = clipRunes(oneLine(st.Topics[len(st.Topics)-1].Title), 80)
+			}
+			for i, h := range st.Highlights {
+				if i == 3 {
+					break
+				}
+				if txt := clipRunes(oneLine(h.Text), 140); txt != "" {
+					m.Highlights = append(m.Highlights, txt)
+				}
+			}
+			startM := max(0, len(st.Mentions)-3)
+			for _, mn := range st.Mentions[startM:] {
+				line := clipRunes(oneLine(mn.Text), 120)
+				if mn.Speaker != "" {
+					line = clipRunes(oneLine(mn.Speaker), 32) + ": " + line
+				}
+				if mn.Matched != "" {
+					line = "[" + clipRunes(oneLine(mn.Matched), 32) + "] " + line
+				}
+				m.Mentions = append(m.Mentions, line)
+			}
+			res.Meetings = append(res.Meetings, m)
+			tainted = true
+		}
 	}
-	return prompts.RenderVoiceReadResult(res)
+	return prompts.RenderVoiceReadResult(res), tainted
 }
 
 // entryTitle is what an entry is called: its meta's name or title, else its id.

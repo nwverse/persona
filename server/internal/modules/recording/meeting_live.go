@@ -133,6 +133,18 @@ func (s *Recordings) meetingRoutes() {
 			lines, more := liveLines(l, from)
 			view.Lines, view.More = &lines, more
 		}
+		if sid := strings.TrimSpace(r.URL.Query().Get("session_id")); sid != "" {
+			hasExternal := (view.Topics != nil && len(*view.Topics) > 0) ||
+				(view.Mentions != nil && len(*view.Mentions) > 0) ||
+				(view.Highlights != nil && len(*view.Highlights) > 0) ||
+				(view.Lines != nil && len(*view.Lines) > 0) ||
+				strings.TrimSpace(liveMeetingTitle(rec)) != ""
+			if hasExternal {
+				if marker, ok := s.h.(externalDataTurnMarker); ok {
+					marker.MarkExternalDataTurn(strings.TrimSpace(r.URL.Query().Get("session_machine")), sid, toolMeetingLiveState)
+				}
+			}
+		}
 		if parts := r.URL.Query().Get("parts"); parts != "" {
 			apierr.WriteJSON(w, view.only(strings.Split(parts, ",")))
 			return
@@ -145,6 +157,7 @@ func (s *Recordings) meetingRoutes() {
 	s.meetingConversationRoutes()
 	s.meetingPhotoRoutes()
 	s.meetingSpeakerRoutes()
+	s.mentionRoutes()
 }
 
 // meetingCaller: the request carries full credentials; anything else has been answered 403 forbidden.
@@ -378,6 +391,8 @@ type meetingLiveView struct {
 	// SpeakUnavailable is why it cannot, while it cannot and its source says (#28501): the apps keep the attendance
 	// switch on Listener, disabled, with the reason.
 	SpeakUnavailable recordingwire.SpeakUnavailable `json:"speak_unavailable,omitempty"`
+	// Mentions are live owner/watch-list mention alerts detected during this meeting (GET only).
+	Mentions *[]recordingwire.LiveMention `json:"mentions,omitempty"`
 }
 
 // only is v cut to parts (GET …/live?parts=asks,room): those of them it has, with their revisions.
@@ -447,6 +462,10 @@ func (v meetingLiveView) only(parts []string) map[string]any {
 			}
 		case recordingwire.PartSpeakers:
 			// Only its revision: speakers are read from GET /api/v1/kb/recordings/{id}.
+		case recordingwire.PartMentions:
+			if v.Mentions != nil {
+				out[p] = *v.Mentions
+			}
 		default:
 			continue
 		}
@@ -506,6 +525,10 @@ func (s *Recordings) liveView(ctx context.Context, l recordingwire.Live, rec rec
 		if !l.HighlightsAt.IsZero() {
 			at := l.HighlightsAt
 			out.HighlightsAt = &at
+		}
+		if mentions, mrev := s.MentionsSnapshot(string(rec.ID)); mrev > 0 {
+			out.Mentions = &mentions
+			out.Revs[recordingwire.PartMentions] = mrev
 		}
 	}
 	if rec.RoomMeeting() {

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -147,6 +148,7 @@ func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
 		}
 		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
 	}
+	out = append(out, recordinghost.AssistantToolsOf(s.rec)...)
 	return append(out, s.origins.publishing.Tools(ctx)...)
 }
 
@@ -154,6 +156,10 @@ func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
 // and session strings become the contract's ID types here, once, and the module's result becomes the text every
 // tool returns.
 func (s *Service) runModuleTool(ctx context.Context, machine, self, name string, args json.RawMessage) (out string, err error, ok bool) {
+	if out, err, ran := recordinghost.CallAssistantTool(ctx, s.rec, machine, self, name, args); ran {
+		tooltelemetry.RecognizeTool(ctx, name)
+		return out, err, true
+	}
 	if webpublishadapt.IsTool(name) {
 		if _, ok := s.origins.publishing.Tool(ctx, name); !ok {
 			return "", nil, false

@@ -75,6 +75,7 @@ type conversation struct {
 	meeting      *meetingCall
 	outboundCall *outboundCallState
 	dictation    bool
+	speakOneShot bool
 	// dictationPartial: session.started granted interim captions, so standard deltas are ignored in favor of them.
 	dictationPartial bool
 	// sendsAnyway: the app's start said speech_gate, true or false (#5904): it has Send Anyway for what the
@@ -167,6 +168,9 @@ type conversation struct {
 	askReadbackSentAt  time.Time
 	askReadbackReplied bool
 	askReadbackDoneAt  time.Time
+	// meetingLiveTainted is set once meeting_live_state returns meeting content during this voice call
+	// so subsequent handovers mark the target session as an external-data turn.
+	meetingLiveTainted bool
 	// stopAt is when "Stop:" began to interrupt the bound conversation (zero: it did not, or that failed): a card
 	// that goes from then on was closed by it (asks.go).
 	stopAt time.Time
@@ -306,6 +310,9 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 		}
 		return
 	}
+	if c.speakOneShot {
+		return
+	}
 	if c.meeting != nil && !c.meeting.continuous {
 		go c.feedSilence(silenceTick) // between Talk spans the upstream hears silence (meeting.go)
 	}
@@ -395,6 +402,10 @@ func (c *conversation) begin() error {
 	var start startFrame
 	if typ != websocket.MessageText || json.Unmarshal(b, &start) != nil || start.Type != "start" {
 		return errors.New("the first frame must be start")
+	}
+	if start.Mode == modeSpeak {
+		c.speakOneShot = true
+		return c.runSpeakWS(&start)
 	}
 	if err := c.negotiate(&start); err != nil {
 		return err
@@ -519,10 +530,16 @@ func (c *conversation) negotiate(s *startFrame) error {
 	if meeting {
 		// The snapshot is the room's own turns, read from it: the app's recent may hold lines the room must not know
 		// (the meeting page shows Just me beside the room).
+		var rawOwners []string
+		if owner := strings.TrimSpace(c.pl.cfg.Owner); owner != "" {
+			rawOwners = append(rawOwners, owner)
+		}
+		rawOwners = append(rawOwners, s.OwnerAliases...)
 		c.meeting, recording, recent = &meetingCall{
 			recording:  s.RecordingID,
 			continuous: s.Continuous,
 			wakeNames:  cleanWakeNames(s.WakeNames),
+			ownerNames: cleanWakeNames(rawOwners),
 		}, s.RecordingID, nil
 	}
 	c.prep = make(chan prepared, 1)

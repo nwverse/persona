@@ -278,6 +278,7 @@ func (s *Service) deliverCardLocked(
 	rec.lastJSON = rawJSON
 
 	if created {
+		s.recordMeetingMessage(callCtx, rec.messageID, botcard.MeetingMessageKindLiveCard, recordingID, "")
 		if sess != nil {
 			sess.mu.Lock()
 			sess.cardMessageID = rec.messageID
@@ -636,6 +637,9 @@ func (s *Service) OnMinutesReady(ctx context.Context, rec recordingwire.Recordin
 	}
 
 	recID := string(rec.ID)
+	s.mu.Lock()
+	s.clearMentionStateForRecordingLocked(recID)
+	s.mu.Unlock()
 	capPort := s.host.Capture()
 	card := s.cardRec(recID)
 

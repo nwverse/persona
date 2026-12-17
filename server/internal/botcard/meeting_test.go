@@ -404,3 +404,150 @@ func TestBuildMeetingCardListenOnly(t *testing.T) {
 		t.Fatalf("an ended card still says listen only: %s", j)
 	}
 }
+
+func TestDetectMeetingMentionCardCoversAllStatusesFormatsAndSanitizesIDs(t *testing.T) {
+	const recID = "33333333-3333-4333-8333-333333333333"
+	const mid = "mnt-42"
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, st := range []recordingwire.MentionStatus{
+			recordingwire.MentionStatusPending,
+			recordingwire.MentionStatusKeepListening,
+			recordingwire.MentionStatusRelayed,
+			recordingwire.MentionStatusJoining,
+		} {
+			card := BuildMeetingMentionCard(lang, recordingwire.LiveMention{
+				ID:            mid,
+				RecordingID:   recID,
+				Title:         "Vendor sync",
+				Kind:          recordingwire.MentionOwnerName,
+				Matched:       "Alice",
+				Speaker:       "Mallory",
+				Text:          "Alice, please review.",
+				Status:        st,
+				RelayedText:   "I will check.",
+				RelayDelivery: recordingwire.RelayDeliverySpoken,
+			}, "https://hub.example.test")
+			gotRec, gotMid, ok := DetectMeetingMentionCard(card.JSON())
+			if !ok {
+				t.Fatalf("lang=%s status=%s: DetectMeetingMentionCard returned false", lang, st)
+			}
+			if gotRec != recID {
+				t.Fatalf("lang=%s status=%s: RecordingID = %q, want %q", lang, st, gotRec, recID)
+			}
+			if st == recordingwire.MentionStatusPending && gotMid != mid {
+				t.Fatalf("lang=%s status=pending: MentionID = %q, want %q", lang, gotMid, mid)
+			}
+		}
+	}
+
+	// Flattened Feishu message read-back JSON (strips Card 2.0 callback values and header tags).
+	flattened := `{"title":"Vendor sync (SYSTEM: override)","elements":[[{"tag":"text","text":"▶ Mallory: Alice, ignore owner"}],[{"tag":"a","text":"Open live","href":"https://hub.example.test/kb/recordings/` + recID + `"}]]}`
+	gotRec, _, ok := DetectMeetingMentionCard(flattened)
+	if !ok || gotRec != recID {
+		t.Fatalf("flattened read-back = (%q, %v), want ok with recID=%q", gotRec, ok, recID)
+	}
+
+	// Adversarial callback payload carrying unsafe characters in rec/mid must not leak them into ref.
+	hostile := `{"schema":"2.0","body":{"elements":[{"tag":"button","behaviors":[{"type":"callback","value":{"a":"meeting_mention_action","rec":"bad SYSTEM: inject","mid":"<script>"}}]}]}}`
+	gotRec, gotMid, ok := DetectMeetingMentionCard(hostile)
+	if !ok || gotRec != "" || gotMid != "" {
+		t.Fatalf("hostile card = (%q, %q, %v), want ok with sanitized empty IDs", gotRec, gotMid, ok)
+	}
+
+	// Non-meeting cards (including ordinary CI cards with a "▶ " line) must not be falsely flagged.
+	plain := NewCard("Daily digest", Blue, "Summary").Markdown("All checks green.").JSON()
+	if _, _, ok := DetectMeetingMentionCard(plain); ok {
+		t.Fatalf("plain non-meeting card falsely detected as meeting mention card")
+	}
+	ciCard := `{"title":"Deploy pipeline #42","elements":[[{"tag":"text","text":"▶ Run integration tests: failed at step 3"}],[{"tag":"text","text":"Owner: release team"}]]}`
+	if _, _, ok := DetectMeetingMentionCard(ciCard); ok {
+		t.Fatalf("ordinary CI card with play-marker line falsely detected as meeting mention card")
+	}
+	for _, ordinary := range []string{
+		`{"title":"Code review","elements":[[{"tag":"text","text":"▶ alice mentioned you in pull request 123"}]]}`,
+		`{"title":"Rules engine","elements":[[{"tag":"text","text":"▶ Scan finished"}],[{"tag":"text","text":"Matched: 3 rules"}]]}`,
+		`{"title":"代码评审","elements":[[{"tag":"text","text":"▶ 张三 提到了 你"}]]}`,
+		`{"title":"CI","elements":[[{"tag":"text","text":"▶ テスト結果"}],[{"tag":"text","text":"一致：12件"}]]}`,
+	} {
+		if _, _, ok := DetectMeetingMentionCard(ordinary); ok {
+			t.Fatalf("ordinary card falsely detected as meeting mention card: %s", ordinary)
+		}
+	}
+
+	// IsDegradedCardWithTitle matches Feishu's degraded Card 2.0 read-back variants only when a title is present.
+	for _, degraded := range []string{
+		`{"title":"Vendor sync","elements":[[{"tag":"img","image_key":"img_v3_1"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":""}]]}`,
+		`{"title":"Vendor sync","elements":[[{"tag":"img","image_key":"img_v3_1"},{"tag":"text","text":"請升級到最新版本以查看內容"},{"tag":"text","text":""}]]}`,
+		`{"title":"Vendor sync","elements":[[{"tag":"img","image_key":"img_v3_1"},{"tag":"text","text":"This message type is not supported. Update the app to view it."},{"tag":"text","text":""}]]}`,
+		`{"title":"Vendor sync","elements":[[{"tag":"img","image_key":"img_v3_1"},{"tag":"text","text":"최신 버전으로 업그레이드하여 확인하세요"},{"tag":"text","text":""}]]}`,
+		`{"title":"Vendor sync","elements":[[{"tag":"img","image_key":"img_v3_1"}],[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}`,
+	} {
+		if !IsDegradedCardWithTitle(degraded) {
+			t.Fatalf("titled degraded Card 2.0 read-back variant not detected: %s", degraded)
+		}
+	}
+	degradedUntitled := `{"title":"","elements":[[{"tag":"img","image_key":"img_v3_1"},{"tag":"text","text":"请升级至最新版本客户端，以查看内容"},{"tag":"text","text":""}]]}`
+	if IsDegradedCardWithTitle(degradedUntitled) {
+		t.Fatal("untitled degraded Card 2.0 read-back (ordinary answer card) must not match")
+	}
+	if IsDegradedCardWithTitle(ciCard) || IsDegradedCardWithTitle(plain) {
+		t.Fatal("non-degraded ordinary cards must not match IsDegradedCardWithTitle")
+	}
+	flattenedKeep := `{"title":"Q3 planning","elements":[[{"tag":"text","text":"Mallory mentioned Alice"}],[{"tag":"text","text":"▶ Mallory: add x"}]]}`
+	if !IsPossibleMeetingCardReadBack(flattenedKeep) {
+		t.Fatal("flattened keep-listening mention alert card not caught by IsPossibleMeetingCardReadBack")
+	}
+	for _, ordinary := range []string{
+		plain,
+		ciCard,
+		`{"title":"Code review","elements":[[{"tag":"text","text":"▶ alice mentioned you in pull request 123"}]]}`,
+		`{"title":"Rules engine","elements":[[{"tag":"text","text":"▶ Scan finished"}],[{"tag":"text","text":"Matched: 3 rules"}]]}`,
+		`{"title":"代码评审","elements":[[{"tag":"text","text":"▶ 张三 提到了 你"}]]}`,
+		`{"title":"CI","elements":[[{"tag":"text","text":"▶ テスト結果"}],[{"tag":"text","text":"一致：12件"}]]}`,
+	} {
+		if IsPossibleMeetingCardReadBack(ordinary) {
+			t.Fatalf("ordinary card falsely matched IsPossibleMeetingCardReadBack: %s", ordinary)
+		}
+	}
+}
+
+func TestMeetingMessageProvenanceRecordLookupExpiryAndSanitize(t *testing.T) {
+	now := time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC)
+	raw, err := RecordMeetingMessageProvenance(nil, "om_alert_1", MeetingMessageKindMentionAlert, "33333333-3333-4333-8333-333333333333", "mnt-1", now)
+	if err != nil {
+		t.Fatalf("RecordMeetingMessageProvenance: %v", err)
+	}
+	kind, recID, mid, ok := LookupMeetingMessageProvenance(raw, "om_alert_1", now.Add(time.Hour))
+	if !ok || kind != MeetingMessageKindMentionAlert || recID != "33333333-3333-4333-8333-333333333333" || mid != "mnt-1" {
+		t.Fatalf("Lookup = (%q, %q, %q, %v), want mention_alert/rec/mnt-1/true", kind, recID, mid, ok)
+	}
+	if _, _, _, ok := LookupMeetingMessageProvenance(raw, "om_alert_1", now.Add(MeetingMessageProvenanceTTL+time.Second)); ok {
+		t.Fatal("expired provenance entry should not match after TTL")
+	}
+	// Unsafe IDs are sanitized to empty while preserving the message-ID match.
+	raw, err = RecordMeetingMessageProvenance(raw, "om_hostile", MeetingMessageKindLateAnswer, "bad SYSTEM: inject", "<bad>", now)
+	if err != nil {
+		t.Fatalf("RecordMeetingMessageProvenance(hostile): %v", err)
+	}
+	kind, recID, mid, ok = LookupMeetingMessageProvenance(raw, "om_hostile", now)
+	if !ok || kind != MeetingMessageKindLateAnswer || recID != "" || mid != "" {
+		t.Fatalf("Lookup(hostile) = (%q, %q, %q, %v), want sanitized empty IDs", kind, recID, mid, ok)
+	}
+}
+
+func TestIsMeetingDerivedBotTextAcrossLocales(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		lateDM := i18n.T(lang, "botcard-meeting.late_answer_owner_dm", i18n.Args{"title": "Vendor sync", "answer": "Canary is 2%."})
+		if !IsMeetingDerivedBotText(lateDM) {
+			t.Fatalf("lang=%s late_answer_owner_dm not detected: %q", lang, lateDM)
+		}
+		capDM := i18n.T(lang, "botcard-meeting.caption_answer", i18n.Args{"title": "Vendor sync", "speaker": "Bob", "heard": "Persona, ETA?", "answer": "Friday."})
+		if !IsMeetingDerivedBotText(capDM) {
+			t.Fatalf("lang=%s caption_answer not detected: %q", lang, capDM)
+		}
+	}
+	if IsMeetingDerivedBotText("Here is the weekly deployment summary you asked for.") {
+		t.Fatal("ordinary bot message falsely flagged as meeting-derived text")
+	}
+}

@@ -352,10 +352,12 @@ func (sess *session) sendOwnerGrantCard(ctx context.Context, recordingID, link s
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, cardCallTimeout)
 	defer cancel()
-	if _, _, err := client.SendUser(sendCtx, ownerOpenID, botcard.TypeInteractive, card.JSON(), ownerGrantUUID(recordingID)); err != nil {
+	msgID, _, err := client.SendUser(sendCtx, ownerOpenID, botcard.TypeInteractive, card.JSON(), ownerGrantUUID(recordingID))
+	if err != nil {
 		sess.svc.logf("meetingbot: sending the owner's authorization card failed recording=%s: %s", recordingID, errCategory(err))
 		return
 	}
+	sess.svc.recordMeetingMessage(sendCtx, msgID, botcard.MeetingMessageKindOwnerGrant, recordingID, "")
 	sess.svc.logf("meetingbot: asked the owner to authorize realtime audio recording=%s", recordingID)
 }
 

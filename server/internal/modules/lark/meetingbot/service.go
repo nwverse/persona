@@ -120,6 +120,15 @@ type Service struct {
 	// joins: the meetings the owner picked for the bot, those waiting to start and how each went (meeting_join.go).
 	joins joinBook
 
+	// relay & mention alerts (relay.go).
+	relayCfg             relayConfig
+	relayCfgSet          bool
+	mentionCardsByMsg    map[string]*mentionCardRecord
+	mentionCardsByID     map[recordingwire.MentionID]*mentionCardRecord
+	mentionActionResults map[string]*botcard.CardResponse
+	mentionRelayedText   map[string]string
+	mentionInFlightText  map[string]string
+
 	startOnce sync.Once
 	// restored: Start has restored the waits and the meetings the bot was in before a restart (the meetings layer
 	// decides nothing about them until then: feishuProvider.Binding, Holds).
@@ -166,6 +175,10 @@ func (s *Service) ensureMinutesHandler(capPort recordingwire.Capture) {
 	capPort.RegisterMinutesHandler(recordingwire.CaptureKindLark, s.OnMinutesReady)
 	capPort.RegisterDocReader(recordingwire.CaptureKindLark, s.readDocForRoom)
 	capPort.RegisterWaitStopper(recordingwire.CaptureKindLark, s.stopWaitingJoin)
+	if reg, ok := capPort.(recordingwire.CaptureProxyRegistrar); ok {
+		reg.RegisterRelayHandler(recordingwire.CaptureKindLark, s.RelayMessage)
+		reg.RegisterMentionHandler(recordingwire.CaptureKindLark, s.OnMentionAlert)
+	}
 }
 
 type userSharedDocClient interface {
@@ -833,13 +846,16 @@ func (s *Service) releaseSlot(sess *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess.mu.Lock()
-	mno, mid := sess.meetingNo, sess.meetingID
+	mno, mid, recID := sess.meetingNo, sess.meetingID, sess.recordingID
 	sess.mu.Unlock()
 	if mno != "" && s.byMeetingNo[mno] == sess {
 		delete(s.byMeetingNo, mno)
 	}
 	if mid != "" && s.byMeetingID[mid] == sess {
 		delete(s.byMeetingID, mid)
+	}
+	if recID != "" {
+		s.clearMentionStateForRecordingLocked(recID)
 	}
 }
 
