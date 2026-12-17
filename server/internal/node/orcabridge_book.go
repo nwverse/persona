@@ -30,7 +30,7 @@ type orcaBook struct {
 
 // loadOrcaBook reads the book at path ("": an empty one kept in memory).
 func loadOrcaBook(path string) *orcaBook {
-	return &orcaBook{Book: orca.LoadBook(path)}
+	return &orcaBook{Book: orca.OpenBook(path)}
 }
 
 // orcaPersonaID is the Persona session id of a chat the book has no entry for.

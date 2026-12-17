@@ -53,8 +53,8 @@ type Book struct {
 	savedAt time.Time
 }
 
-// LoadBook reads the book at path ("": an empty one kept in memory).
-func LoadBook(path string) *Book {
+// OpenBook reads the book at path ("": an empty one kept in memory).
+func OpenBook(path string) *Book {
 	b := &Book{path: path, byOrca: map[string]*Entry{}}
 	if path == "" {
 		return b

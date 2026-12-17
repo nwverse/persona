@@ -6,7 +6,7 @@ import (
 )
 
 func TestBookNoteClosedAndPersonaID(t *testing.T) {
-	b := LoadBook("")
+	b := OpenBook("")
 	now := time.Unix(1_700_000_000, 0)
 	provider := "3029711c-1234-5678-90ab-cdef12345678"
 	e := b.Note(Entry{Orca: "oc1", Agent: "claude", Provider: provider, Cwd: "/p"}, now)
