@@ -2,23 +2,22 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// codexQueueListPage is one `thread/queue/list` result page. The entry wire type is the
-// codexdesktop queue record shared with the native queue and cache projections.
 type codexQueueListPage struct {
-	Data       []codexdesktop.QueueEntry `json:"data"`
-	NextCursor string                    `json:"nextCursor"`
+	Data       []codexqueue.Entry `json:"data"`
+	NextCursor string             `json:"nextCursor"`
 }
 
-// codexQueueMaxPages bounds how many queue pages a Send-now reconcile scans.
-const codexQueueMaxPages = codexqueue.MaxPages
+const codexQueueMaxPages = 32
 
 // sendCodexQueuedNow delivers one queued Codex follow-up:
 //   - While a turn runs, it steers the unique entry (`turn/steer`) and deletes it from the queue (#21867).
@@ -53,7 +52,7 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	turnID, interrupted := n.codexTurnStateForSendNow(ctx, c, t)
 	if turnID == "" {
 		if interrupted {
-			return n.startPausedCodexQueued(ctx, c, t, want)
+			return n.startPausedCodexQueued(ctx, id, c, t, want)
 		}
 		return refusal("send_now_unsupported", "The Codex turn just ended, so Send now cannot steer into it without starting a new turn.", nil)
 	}
@@ -77,6 +76,9 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	}, nil); err != nil {
 		return err
 	}
+	if cid := entry.ClientMsgID(); cid != "" {
+		n.markCodexQueuedConsumed(id, cid)
+	}
 
 	if err := c.wire.call(ctx, "thread/queue/delete", map[string]any{
 		"threadId":           t.id,
@@ -93,13 +95,14 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 			return codexQueueRemovalUncertain(entry.ID(), nil)
 		}
 	}
-	n.rememberCodexQueueTexts(t.id, codexdesktop.QueueEntryTexts(after))
+	afterTexts, _ := codexqueue.ExtractSnapshot(after)
+	n.rememberCodexQueueTexts(t.id, afterTexts)
 	n.notifyCodex()
 	n.notifySessionsSoon()
 	return nil
 }
 
-func (n *Node) startPausedCodexQueued(ctx context.Context, c *codexRemote, t remoteThread, want string) error {
+func (n *Node) startPausedCodexQueued(ctx context.Context, id string, c *codexRemote, t remoteThread, want string) error {
 	entries, err := codexQueueListAll(ctx, c, t.id)
 	if err != nil {
 		return refusal("codex_read_only", "Persona could not read Codex's queue: "+err.Error(), nil)
@@ -126,6 +129,9 @@ func (n *Node) startPausedCodexQueued(ctx context.Context, c *codexRemote, t rem
 		}
 		return err
 	}
+	if cid := entry.ClientMsgID(); cid != "" {
+		n.markCodexQueuedConsumed(id, cid)
+	}
 	c.mu.Lock()
 	if live, ok := c.threads[t.id]; ok {
 		live.interrupted = false
@@ -141,14 +147,15 @@ func (n *Node) startPausedCodexQueued(ctx context.Context, c *codexRemote, t rem
 	c.mu.Unlock()
 	after, lerr := codexQueueListAll(ctx, c, t.id)
 	if lerr != nil {
-		after = make([]codexdesktop.QueueEntry, 0, len(entries))
+		after = make([]codexqueue.Entry, 0, len(entries))
 		for _, e := range entries {
 			if e.ID() != entry.ID() {
 				after = append(after, e)
 			}
 		}
 	}
-	n.rememberCodexQueueTexts(t.id, codexdesktop.QueueEntryTexts(after))
+	afterTexts, _ := codexqueue.ExtractSnapshot(after)
+	n.rememberCodexQueueTexts(t.id, afterTexts)
 	n.notifyCodex()
 	n.notifySessionsSoon()
 	return nil
@@ -183,11 +190,8 @@ func codexQueueList(ctx context.Context, c *codexRemote, threadID, cursor string
 	return page, err
 }
 
-// codexQueueListAll follows nextCursor until the queue is exhausted and returns every entry.
-// It refuses past codexQueueMaxPages instead of truncating, because a truncated list cannot
-// prove match uniqueness.
-func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) ([]codexdesktop.QueueEntry, error) {
-	var all []codexdesktop.QueueEntry
+func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) ([]codexqueue.Entry, error) {
+	var all []codexqueue.Entry
 	cursor := ""
 	for range codexQueueMaxPages {
 		page, err := codexQueueList(ctx, c, threadID, cursor)
@@ -203,9 +207,11 @@ func codexQueueListAll(ctx context.Context, c *codexRemote, threadID string) ([]
 	return all, refusal("send_now_unrecognized", "Codex's queue has too many pages to check for a unique message.", nil)
 }
 
-// codexQueueRemovalUncertain reports that the text was steered but its persistent entry could
-// not be confirmed removed: it may be delivered again at turn end. It mirrors the Claude send-now
-// in-doubt outcome and never triggers a retry of the steer.
 func codexQueueRemovalUncertain(id string, cause error) error {
-	return codexqueue.RemovalUncertain(id, cause)
+	msg := "the Codex message was sent into the running turn but could not be removed from its queue"
+	if cause != nil {
+		msg += ": " + cause.Error()
+	}
+	_ = id
+	return &rpc.Error{Code: "send_now_in_doubt", Message: msg, Data: json.RawMessage(`{"delivered":"unknown"}`)}
 }

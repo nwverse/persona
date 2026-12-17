@@ -1,16 +1,16 @@
-package codexqueue
+package nodekit
 
 import "github.com/nwverse/persona/server/internal/rpc"
 
-// Submission describes the information needed to match a queue entry.
+// codexSubmission describes the information needed to match a queue entry.
 // The app-server wire format stays with the connection that decodes it.
-type Submission interface {
+type codexSubmission interface {
 	HasID() bool
 	Text() string
 	TextOnly() bool
 }
 
-// Plan decides which persistent Codex queue entry a Send-now for `want`
+// PlanCodexQueuedNow decides which persistent Codex queue entry a Send-now for `want`
 // (the first message Persona shows as queued) must steer into the running turn.
 //
 // The app-server offers no atomic "send this queued item now": the node steers the same
@@ -18,14 +18,14 @@ type Submission interface {
 // deletes the persistent entry so Codex does not deliver it again at turn end. The match
 // therefore has to be unique: with no entries the queue lives only in the TUI's memory
 // (nothing safe to reconcile), and several same-text entries cannot be told apart.
-func Plan[T Submission](want string, entries []T) (T, *rpc.Error) {
-	return planEntry(want, entries, true)
+func PlanCodexQueuedNow[T codexSubmission](want string, entries []T) (T, *rpc.Error) {
+	return planCodexQueuedEntry(want, entries, true)
 }
 
-// PlanStart selects a unique persistent Codex queue entry to start on an idle interrupted
-// thread via `thread/queue/start`. Unlike steering into a running turn, Codex starts the
-// stored submission intact by ID, so attachments and non-text inputs stay preserved.
-func PlanStart[T Submission](want string, entries []T) (T, *rpc.Error) {
+// PlanCodexQueuedStart selects a unique persistent Codex queue entry to start on an idle
+// interrupted thread via `thread/queue/start`. Unlike steering into a running turn, Codex
+// starts the stored submission intact by ID, so attachments and non-text inputs stay preserved.
+func PlanCodexQueuedStart[T codexSubmission](want string, entries []T) (T, *rpc.Error) {
 	var zero T
 	if len(entries) == 0 {
 		return zero, &rpc.Error{Code: "nothing_queued", Message: "Nothing is queued for the Codex conversation any more."}
@@ -33,10 +33,10 @@ func PlanStart[T Submission](want string, entries []T) (T, *rpc.Error) {
 	if want == "" && len(entries) == 1 && entries[0].HasID() {
 		return entries[0], nil
 	}
-	return planEntry(want, entries, false)
+	return planCodexQueuedEntry(want, entries, false)
 }
 
-func planEntry[T Submission](want string, entries []T, requireTextOnly bool) (T, *rpc.Error) {
+func planCodexQueuedEntry[T codexSubmission](want string, entries []T, requireTextOnly bool) (T, *rpc.Error) {
 	var zero T
 	if want == "" {
 		return zero, &rpc.Error{Code: "nothing_queued", Message: "Nothing is queued for the Codex conversation any more."}
@@ -49,7 +49,7 @@ func planEntry[T Submission](want string, entries []T, requireTextOnly bool) (T,
 		if !e.HasID() {
 			continue
 		}
-		if TextMatches(want, e.Text()) {
+		if codexQueueTextMatches(want, e.Text()) {
 			// Deleting the submission removes ALL of its input, while the steer only carries
 			// its text. An entry with an image, skill or other non-text item cannot be reconciled
 			// without dropping that input, so refuse it even when its text is the unique match.
@@ -69,13 +69,13 @@ func planEntry[T Submission](want string, entries []T, requireTextOnly bool) (T,
 	}
 }
 
-// TextMatches compares the queue text Persona projected (parsed from the screen
+// codexQueueTextMatches compares the queue text Persona projected (parsed from the screen
 // or transcript) with the app-server's stored text. Codex prefixes terminal queue rows with
 // "↳ " and Persona's parse may trim surrounding whitespace; compare trimmed, and accept a
 // projected prefix only when the stored text is longer (a one-line truncation).
-func TextMatches(projected, stored string) bool {
-	p := NormalizeQueueText(projected)
-	s := NormalizeQueueText(stored)
+func codexQueueTextMatches(projected, stored string) bool {
+	p := codexNormalizeQueueText(projected)
+	s := codexNormalizeQueueText(stored)
 	if p == "" || s == "" {
 		return false
 	}
@@ -92,8 +92,7 @@ func TextMatches(projected, stored string) bool {
 	return false
 }
 
-// NormalizeQueueText collapses whitespace and drops the terminal "↳" prefix marker.
-func NormalizeQueueText(s string) string {
+func codexNormalizeQueueText(s string) string {
 	out := make([]rune, 0, len(s))
 	space := false
 	for _, r := range s {

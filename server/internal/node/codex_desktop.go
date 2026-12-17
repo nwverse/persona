@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexqueue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -185,7 +184,7 @@ func (n *Node) sendCodexDesktop(ctx context.Context, src codexSource, text strin
 }
 
 // startCodexDesktopTurn asks the window owning src's thread to run a turn with input, as the App's own composer does.
-func (n *Node) startCodexDesktopTurn(ctx context.Context, src codexSource, input []codexqueue.InputItem) error {
+func (n *Node) startCodexDesktopTurn(ctx context.Context, src codexSource, input []map[string]any) error {
 	ctx, cancel := context.WithTimeout(ctx, codexDesktopTimeout)
 	defer cancel()
 	c, err := dialCodexDesktop(ctx, src.home)

@@ -650,6 +650,7 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 			return codexhome.NewOwnerSnapshot(owner.spec.ID, thread.status, thread.parent, thread.turn,
 				thread.title, thread.cwd, thread.model, thread.effort, thread.joined, edit, sendNow), true
 		},
+		n.withdrawnQueuedIDs,
 		nativeCodexPaneCapabilities,
 	))
 }

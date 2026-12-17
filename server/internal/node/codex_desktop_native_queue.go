@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 )
 
 func missingCodexDesktopBus(err error) bool {
@@ -245,7 +245,7 @@ var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource
 	return exec.CommandContext(ctx, "/usr/bin/open", "-a", codexdesktop.AppBundle(cli), "codex://threads/"+src.thread).Run()
 }
 
-func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSource, input []codexqueue.InputItem) (deliveryErr error) {
+func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSource, input []map[string]any) (deliveryErr error) {
 	defer func() {
 		if deliveryErr != nil {
 			n.logf("codex app %s: native queue delivery failed: %v", src.thread, deliveryErr)
@@ -288,6 +288,7 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 	}
 	if pending {
 		markSendQueued(ctx)
+		n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 		return nil
 	}
 	params := map[string]any{"threadId": src.thread, "clientUserMessageId": id, "input": input}
@@ -312,11 +313,12 @@ func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSou
 		return uncertain(errors.New("Codex returned no matching message receipt"))
 	}
 	markSendQueued(ctx)
+	n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 	n.notifyCodex()
 	return nil
 }
 
-func (n *Node) fallbackCodexDesktopQueue(ctx context.Context, cli string, src codexSource, input []codexqueue.InputItem, nativeErr error, opened bool) error {
+func (n *Node) fallbackCodexDesktopQueue(ctx context.Context, cli string, src codexSource, input []map[string]any, nativeErr error, opened bool) error {
 	if !opened {
 		if err := openCodexQueueThread(ctx, cli, src); err != nil {
 			return refusal("codex_read_only", err.Error(), nil)
@@ -333,7 +335,7 @@ func (n *Node) fallbackCodexDesktopQueue(ctx context.Context, cli string, src co
 	return refusal("codex_read_only", message, nil)
 }
 
-func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codexSource, input []codexqueue.InputItem) error {
+func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codexSource, input []map[string]any) error {
 	help, err := codexQueueHelp(ctx, cli, src.home)
 	if err != nil {
 		return refusal("codex_read_only", err.Error(), nil)
@@ -341,11 +343,19 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 	id, _ := ctx.Value(sendTraceKey{}).(string)
 	var texts, images []string
 	for _, item := range input {
-		switch item.Type {
+		switch item["type"] {
 		case "text":
-			texts = append(texts, item.Text)
+			text, ok := item["text"].(string)
+			if !ok {
+				return refusal("codex_read_only", "Invalid Codex queue text input", nil)
+			}
+			texts = append(texts, text)
 		case "localImage":
-			images = append(images, item.Path)
+			path, ok := item["path"].(string)
+			if !ok {
+				return refusal("codex_read_only", "This Codex queue CLI cannot deliver these attachments; update Codex", nil)
+			}
+			images = append(images, path)
 		default:
 			return refusal("codex_read_only", "This Codex queue CLI cannot deliver this input type", nil)
 		}
@@ -365,6 +375,7 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 		return uncertain(err)
 	}
 	markSendQueued(ctx)
+	n.noteCodexQueued(n.codexSessionIDFor(src.home, src.thread), src.home, src.thread, id, codexqueue.SourceSQLite)
 	n.notifyCodex()
 	return nil
 }
@@ -384,8 +395,26 @@ func codexQueueLegacyOwner(ctx context.Context, cli string, src codexSource) boo
 	return err == nil
 }
 
-// codexSubmissionPending delegates the paged client-id probe to codexqueue, adapting the
-// stdio connection's lowercase call to the leaf Caller port.
 func codexSubmissionPending(ctx context.Context, s *codexStdio, thread, id string) (bool, error) {
-	return codexqueue.SubmissionPending(ctx, codexqueue.CallerFunc(s.call), thread, id)
+	params := map[string]any{"threadId": thread}
+	for {
+		var page struct {
+			Data []struct {
+				ClientID string `json:"clientUserMessageId"`
+			} `json:"data"`
+			Next string `json:"nextCursor"`
+		}
+		if err := s.call(ctx, "thread/queue/list", params, &page); err != nil {
+			return false, err
+		}
+		for _, message := range page.Data {
+			if message.ClientID == id {
+				return true, nil
+			}
+		}
+		if page.Next == "" {
+			return false, nil
+		}
+		params["cursor"] = page.Next
+	}
 }

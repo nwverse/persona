@@ -3,6 +3,7 @@ package codexhome
 import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // AgentSnapshot is the live agent record the row projection needs.
@@ -54,6 +55,8 @@ func NewOwnerSnapshot(
 type RowPorts struct {
 	agent func(id string) (AgentSnapshot, bool)
 	owner func(id string) (OwnerSnapshot, bool)
+	// withdrawn returns the queue messages the node knows were withdrawn for the session.
+	withdrawn func(id string) []wireids.ClientMsgID
 	// nativeCaps builds the full herdr native-pane capability set.
 	nativeCaps func() *proto.SessionCapabilities
 }
@@ -62,9 +65,10 @@ type RowPorts struct {
 func NewRowPorts(
 	agent func(id string) (AgentSnapshot, bool),
 	owner func(id string) (OwnerSnapshot, bool),
+	withdrawn func(id string) []wireids.ClientMsgID,
 	nativeCaps func() *proto.SessionCapabilities,
 ) RowPorts {
-	return RowPorts{agent: agent, owner: owner, nativeCaps: nativeCaps}
+	return RowPorts{agent: agent, owner: owner, withdrawn: withdrawn, nativeCaps: nativeCaps}
 }
 
 // UnavailableRow preserves the identity and last confirmed context of a home
@@ -82,6 +86,11 @@ func UnavailableRow(s proto.Session, p RowPorts) proto.Session {
 		SourceKind: s.SourceKind, SourceInstanceID: s.SourceInstanceID, SourceThreadID: s.SourceThreadID,
 		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID,
 		IsSubagent: s.IsSubagent, Status: proto.StatusUnknown, Capabilities: &proto.SessionCapabilities{},
+	}
+	if withdrawn := p.withdrawn(s.SessionID); len(withdrawn) > 0 {
+		row.SetWithdrawnQueuedIDs(withdrawn)
+	} else if len(s.WithdrawnQueuedIDs()) > 0 {
+		row.SetWithdrawnQueuedIDs(s.WithdrawnQueuedIDs())
 	}
 	// A history gap does not remove a live native pane. Only a healthy row for the
 	// same pane can retain its controls; a failed revalidation removes that evidence.

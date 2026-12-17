@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexqueue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -79,14 +78,18 @@ func (q *codexDesktopThreads) thread(src codexSource) *codexDesktopThread {
 	return t
 }
 
+type sendQueuedKey struct{}
+
 // withSendQueued lets a send say the message only waits behind the running turn (the session.send answer's `queued`).
-// The marker and its key live in codexqueue; this node wrapper keeps the node tests and call sites unchanged.
 func withSendQueued(ctx context.Context) (context.Context, *bool) {
-	return codexqueue.WithQueued(ctx)
+	q := new(bool)
+	return context.WithValue(ctx, sendQueuedKey{}, q), q
 }
 
 func markSendQueued(ctx context.Context) {
-	codexqueue.MarkQueued(ctx)
+	if q, ok := ctx.Value(sendQueuedKey{}).(*bool); ok {
+		*q = true
+	}
 }
 
 // sendOrHoldCodexDesktop starts a turn with m in src's thread, enqueues it through the native thread queue when the
@@ -136,7 +139,7 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 
 // recentlyStarted: the node started a turn here a moment ago and the App has written nothing since.
 func (t *codexDesktopThread) recentlyStarted(mark string) bool {
-	return codexqueue.RecentlyStarted(t.startedAt, t.startMark, mark, codexDesktopStartGrace)
+	return !t.startedAt.IsZero() && time.Since(t.startedAt) < codexDesktopStartGrace && mark == t.startMark
 }
 
 // start runs one turn with msgs; t.send is held.
@@ -149,12 +152,23 @@ func (t *codexDesktopThread) start(ctx context.Context, n *Node, msgs []codexDes
 	return err
 }
 
-func codexDesktopInput(msgs []codexDesktopMessage) []codexqueue.InputItem {
-	core := make([]codexqueue.Message, len(msgs))
-	for i, m := range msgs {
-		core[i] = codexqueue.Message{Text: m.text, Paths: m.paths, ClientID: m.clientID, Lang: m.lang}
+func codexDesktopInput(msgs []codexDesktopMessage) []map[string]any {
+	var texts []string
+	var paths []string
+	for _, m := range msgs {
+		if m.text != "" {
+			texts = append(texts, m.text)
+		}
+		paths = append(paths, m.paths...)
 	}
-	return codexqueue.DesktopInput(core)
+	input := []map[string]any{}
+	if len(texts) > 0 {
+		input = append(input, map[string]any{"type": "text", "text": strings.Join(texts, "\n\n"), "text_elements": []any{}})
+	}
+	for _, p := range paths {
+		input = append(input, map[string]any{"type": "localImage", "path": p})
+	}
+	return input
 }
 
 // deliverHeldCodexDesktop waits for the turn to end and records failures on the original sends.
