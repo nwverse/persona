@@ -100,6 +100,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -609,9 +610,9 @@ type Service struct {
 	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
 	// the meeting.answer model in tests (nil: the configured one).
 	rec          recordingLayer
-	healthMod    healthhost.Layer   // the Health module, nil without it (health_layer.go)
-	execPools    execpoolhost.Layer // the execution pools module, nil without it (execpool_layer.go)
-	recOpts      recordingOptions   // Options' recording knobs, for the module's Host
+	healthMod    healthhost.Layer     // the Health module, nil without it (health_layer.go)
+	execPools    execpoolhost.Layer   // the execution pools module, nil without it (execpool_layer.go)
+	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into the module
 	meetingModel kb.Model
 	// speakerTurnsImport is kb.speaker_turns_import read once at start (off by default); no app or PUT /api/v1/assistant
 	// can change it.
@@ -797,8 +798,7 @@ func New(o Options) *Service {
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
-	s.recOpts.timings, s.recOpts.lists = maps.Clone(o.RecordingTimings), maps.Clone(o.RecordingTimingLists)
-	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
+	s.recOpts = recordingwire.NewKnobs(o.RecordingTimings, o.RecordingTimingLists, o.RecordingFeedNow, o.RecordingFeedAfter)
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
 	s.knowledge.LoadUI() // the knowledge history import's module (knowledge/knowledge_ui.go)
@@ -1130,7 +1130,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			s.putCacheKeepalive(ctx, device, id, cfg.Main == id && cfg.mainRouteMachine() == device, p)
 		}
 	}
-	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || method == DeviceAssistantWarm || sessionSend) {
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || method == DeviceAssistantWarm || sessionSend || method == assistantwire.DeviceAssistantResumeTurn) {
 		// The window the main conversation and each direction's lead are held to (main_compact_window.go), as sendModel
 		// puts it: a start, a relay, an internal message (a lead's supervision digest, #15318) and the spare warmed for
 		// the main conversation's next start carry it, or the node starts the conversation again on its launcher's
@@ -1147,9 +1147,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		} else {
 			delete(p, "is_leader")
 		}
-		// Interactive Claude Code (#10058) is part of what a process runs: every send and warm carries it, or the node
-		// restarts a conversation between the two kinds as messages without it come.
-		settings.PutInteractivePolicies(s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), p)
+		// Interactive Claude Code (#10058) and follows_setting key the node's process (settings.PutSendProcessPolicies).
+		settings.PutSendProcessPolicies(id, s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), s.supervisionPolicyOf().FollowsSetting(ctx, id), p)
 	}
 	if p, ok := params.(map[string]any); ok && models.StartScopeMethods[method] {
 		// A Persona-managed provider out of this computer's scope does not run there (models_launchers_scope.go).
