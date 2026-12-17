@@ -117,6 +117,18 @@ func NextRunOwned(t Task, runs []ScheduleRun, now time.Time, loc *time.Location)
 	return true
 }
 
+// OwnedTodoIDs returns linked to-do IDs whose scheduler next run still owns
+// the next step and whose last failure has not gone unresolved.
+func OwnedTodoIDs(tasks []Task, runs []ScheduleRun, now time.Time, loc *time.Location) map[string]bool {
+	out := make(map[string]bool)
+	for _, task := range tasks {
+		if NextRunOwned(task, runs, now, loc) {
+			out[task.TodoID] = true
+		}
+	}
+	return out
+}
+
 func runTodoID(run ScheduleRun) string {
 	if id := strings.TrimSpace(run.TodoID); id != "" {
 		return id

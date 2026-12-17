@@ -101,14 +101,7 @@ func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map
 	if err != nil {
 		return nil, err
 	}
-	loc := s.location(ctx)
-	out := make(map[string]bool)
-	for _, t := range tasks {
-		if schedule.NextRunOwned(t, runs, now, loc) {
-			out[t.TodoID] = true
-		}
-	}
-	return out, nil
+	return schedule.OwnedTodoIDs(tasks, runs, now, s.location(ctx)), nil
 }
 
 // staleQueuedTodoIDs returns plan tasks with a live queue record. A queued start already has a concrete next attempt
