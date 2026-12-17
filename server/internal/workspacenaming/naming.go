@@ -270,19 +270,7 @@ type NodeContext struct {
 	PersonaHome string `json:"persona_home,omitempty"`
 	PathFlavor  string `json:"path_flavor,omitempty"`
 }
-type RepositoryPlan struct {
-	RepoID       string                      `json:"repo_id"`
-	RequestedRef repositorywire.RequestedRef `json:"requested_ref"`
-	RelativePath string                      `json:"relative_path"`
-	AbsolutePath string                      `json:"absolute_path"`
-	TaskBranch   string                      `json:"task_branch"`
-}
-
-// AssistantWire projects the plan into the pure assistant wire contract.
-func (p RepositoryPlan) AssistantWire() assistantwire.RepositoryPlan {
-	return assistantwire.RepositoryPlan{RepoID: p.RepoID, RequestedRef: p.RequestedRef, RelativePath: p.RelativePath,
-		AbsolutePath: p.AbsolutePath, TaskBranch: p.TaskBranch}
-}
+type RepositoryPlan = assistantwire.RepositoryPlan
 
 type Plan struct {
 	Version      string           `json:"version"`

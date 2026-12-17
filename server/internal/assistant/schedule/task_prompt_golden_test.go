@@ -9,7 +9,7 @@ import (
 
 func goldenTaskPrompt(t *testing.T, name, got string) {
 	t.Helper()
-	path := filepath.Join("..", "assistant", "testdata", "prompts", name+".golden")
+	path := filepath.Join("..", "testdata", "prompts", name+".golden")
 	if os.Getenv("UPDATE_GOLDEN") != "" {
 		if err := os.WriteFile(path, []byte(got), 0o600); err != nil {
 			t.Fatal(err)

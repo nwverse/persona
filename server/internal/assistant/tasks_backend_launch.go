@@ -68,7 +68,7 @@ func applySavedBackendPlan(t *PlanTask, plan *workspacenaming.Plan, op string) {
 	t.MachinePolicy, t.Cwd = machineFixed, plan.RootPath
 	resolved := &TaskWorkspaceResolved{Machine: t.Machine, Path: t.Cwd, OperationID: op}
 	for _, repo := range plan.Repositories {
-		resolved.Repositories = append(resolved.Repositories, BackendLaunchRepository{RepositoryPlan: repo.AssistantWire()})
+		resolved.Repositories = append(resolved.Repositories, BackendLaunchRepository{RepositoryPlan: repo})
 	}
 	if len(plan.Repositories) == 1 {
 		resolved.Branch = plan.Repositories[0].TaskBranch
