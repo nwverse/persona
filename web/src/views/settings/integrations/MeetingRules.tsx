@@ -7,6 +7,7 @@ import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { clock } from "../../../lib/format";
 import type { MeetingBooking, MeetingRuleKind, MeetingRuleSet } from "../../../lib/meetings-wire";
+import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import { Button, cx, toast } from "../../../ui/atoms";
 import { Row, settingsInputClass, Switch } from "../SettingsParts";
 import {
@@ -35,18 +36,18 @@ const MATCH_WHY: Record<MeetingRuleKind, string> = {
   accepted: "settings-feishubot.rules_match_accepted",
 };
 
-export function MeetingRules({ joinOn, busy }: { joinOn: boolean; busy?: boolean }) {
+export function MeetingRules({ client, joinOn, busy }: { client: ScopedAssistantClient; joinOn: boolean; busy?: boolean }) {
   // Indented under Join online meetings: the rows start where its text does.
   return (
     <div data-meeting-rules="" className="divide-y divide-line pl-7">
-      {joinOn ? <RulesEditor busy={busy} /> : (
+      {joinOn ? <RulesEditor client={client} busy={busy} /> : (
         <Row muted wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_needs_join")} />
       )}
     </div>
   );
 }
 
-function RulesEditor({ busy }: { busy?: boolean }) {
+function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: boolean }) {
   const [read, setRead] = useState<RulesRead | { state: "loading" }>({ state: "loading" });
   const [saving, setSaving] = useState(false);
   const alive = useRef(true);
@@ -54,18 +55,18 @@ function RulesEditor({ busy }: { busy?: boolean }) {
 
   const load = useCallback(async (quiet: boolean) => {
     if (!quiet) setRead({ state: "loading" });
-    const r = await readRules();
+    const r = await readRules(client, quiet);
     if (!alive.current) return;
     setRead((cur) => (quiet && r.state !== "ready" ? cur : r));
-  }, []);
+  }, [client]);
   const rereadMatches = useCallback(async () => {
     try {
-      const matches = await readMatches();
+      const matches = await readMatches(client);
       if (alive.current) setRead((cur) => (cur.state === "ready" ? { ...cur, matches } : cur));
     } catch {
       // the list keeps what it shows; the next visit reads it again
     }
-  }, []);
+  }, [client]);
 
   useEffect(() => {
     alive.current = true;
@@ -97,7 +98,7 @@ function RulesEditor({ busy }: { busy?: boolean }) {
     setRead({ ...read, set: next }); // shown at once; put back if the hub refuses
     setSaving(true);
     try {
-      const kept = await saveRules(next);
+      const kept = await saveRules(client, next);
       if (!alive.current) return;
       setRead((cur) => (cur.state === "ready" ? { ...cur, set: kept } : cur));
       void rereadMatches();
@@ -115,7 +116,7 @@ function RulesEditor({ busy }: { busy?: boolean }) {
   const skip = async (b: MeetingBooking) => {
     setRead((cur) => (cur.state === "ready" ? { ...cur, matches: cur.matches.filter((m) => m.id !== b.id) } : cur));
     try {
-      await skipMatch(b.id);
+      await skipMatch(client, b.id);
     } catch (e) {
       toast(t("settings-feishubot.rules_skip_failed", { error: errorText(e) }), "error");
       void rereadMatches();
@@ -237,7 +238,7 @@ function KeywordsRow({ label, hint, words, placeholder, disabled, save, autoFocu
     <div data-row="" className="px-4 py-2.5">
       <label htmlFor={id} className="block text-meta text-ink">{label}</label>
       <div id={`${id}-hint`} className={cx("mt-0.5 text-submeta leading-snug", problem ? "text-red" : "text-ink-3")}>
-        {problem ? t(`settings-feishubot.rules_keywords_${problem}`) : hint}
+        {problem ? t(problem === "count" ? "settings-feishubot.rules_keywords_over_count" : "settings-feishubot.rules_keywords_over_length") : hint}
       </div>
       <div className="mt-2 flex items-center gap-2">
         <input

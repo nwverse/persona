@@ -10,24 +10,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import type { MeetingBooking, MeetingRuleSet } from "../../../lib/meetings-wire";
+import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
 import { keywordsProblem, parseKeywords, ruleMatches, withRule } from "./meeting-rules";
 
 type Route = (body: Record<string, unknown> | undefined) => unknown;
 const hub = vi.hoisted(() => ({ routes: new Map<string, Route>(), calls: [] as Array<{ method: string; path: string; body?: Record<string, unknown> }> }));
 const toasts = vi.hoisted(() => [] as string[]);
 
-vi.mock("../../../lib/api", async (orig) => ({
-  ...(await orig<typeof import("../../../lib/api")>()),
-  api: vi.fn(async (path: string, init?: { method?: string; json?: Record<string, unknown> }) => {
-    const method = init?.method ?? "GET";
-    hub.calls.push({ method, path, body: init?.json });
-    const route = hub.routes.get(`${method} ${path}`);
-    if (!route) throw new Error(`no route ${method} ${path}`);
-    const out = await route(init?.json);
-    if (out instanceof Error) throw out;
-    return out;
-  }),
-}));
+/** The bot's assistant, as the settings page hands it over: every request goes through it. */
+async function call(method: string, path: string, json?: unknown) {
+  const body = json as Record<string, unknown> | undefined;
+  hub.calls.push({ method, path, body });
+  const route = hub.routes.get(`${method} ${path}`);
+  if (!route) throw new Error(`no route ${method} ${path}`);
+  const out = await route(body);
+  if (out instanceof Error) throw out;
+  return out;
+}
+const client = {
+  managerId: "builtin", key: "test",
+  read: (path: string) => call("GET", path),
+  request: (path: string, mutation?: { method: string; json?: unknown }) => call(mutation?.method ?? "GET", path, mutation?.json),
+} as unknown as ScopedAssistantClient;
 vi.mock("../../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../../ui/atoms")>()), toast: (text: string) => void toasts.push(text) }));
 
 const { MeetingRules } = await import("./MeetingRules");
@@ -57,7 +61,7 @@ const field = (label: string) => {
 };
 
 async function show(joinOn = true) {
-  await act(async () => root.render(<MeetingRules joinOn={joinOn} />));
+  await act(async () => root.render(<MeetingRules client={client} joinOn={joinOn} />));
   await flush();
 }
 
@@ -149,7 +153,7 @@ describe("auto-join rules", () => {
     await show();
     const input = field(t("settings-feishubot.rules_exclude"));
     await act(async () => typeInto(input, "x".repeat(41)));
-    expect(host.textContent).toContain(t("settings-feishubot.rules_keywords_too_long"));
+    expect(host.textContent).toContain(t("settings-feishubot.rules_keywords_over_length"));
     const save = [...input.closest("[data-row]")!.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.rules_save"))!;
     expect(save.disabled).toBe(true);
     await act(async () => typeInto(input, "1:1, Interview"));
@@ -229,7 +233,8 @@ describe("meeting-rules helpers", () => {
   it("reads keywords split by any script's commas, without repeats", () => {
     expect(parseKeywords(" Review，周会、 review ;; weekly   sync ")).toEqual(["Review", "周会", "weekly sync"]);
     expect(parseKeywords("")).toEqual([]);
-    expect(keywordsProblem(Array.from({ length: 21 }, (_, i) => `w${i}`))).toBe("too_many");
+    expect(keywordsProblem(Array.from({ length: 21 }, (_, i) => `w${i}`))).toBe("count");
+    expect(keywordsProblem(["x".repeat(41)])).toBe("length");
     expect(keywordsProblem(["ok"])).toBe("");
   });
 

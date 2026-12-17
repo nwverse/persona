@@ -800,7 +800,7 @@ export function FeishuBotDetail({
     return (
       <Fragment key={f.key}>
         {row}
-        <MeetingRules joinOn={features.meetings ?? false} busy={saving} />
+        <MeetingRules client={client} joinOn={features.meetings ?? false} busy={saving} />
       </Fragment>
     );
   };
