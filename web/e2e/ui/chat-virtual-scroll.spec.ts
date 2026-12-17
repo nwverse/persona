@@ -388,19 +388,27 @@ test.describe("touch phone virtual scrolling", () => {
     expect(atEnd.rows).toBe(atEnd.mounted);
     expect(atEnd.text).toContain("Question 60:");
     expect(atEnd.text).not.toContain("Question 1:");
-    await shot(page, "virtual-touch-light.png");
 
     // Use actual finger events. Measure both the drag and the native fling before any scripted scroll.
     const cdp = await page.context().newCDPSession(page);
     const scroller = page.locator("[data-chat-scroll]");
     const position = () => scroller.evaluate((el) => el.scrollTop);
+    await expect.poll(async () => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(1);
     const before = await position();
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 195, y: 200 }] });
-    for (let y = 245; y <= 605; y += 45) {
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 195, y }] });
+    // Keep swipe velocity independent of round trips to the browser. Sample at
+    // touchend in the page, before a busy test runner can miss the entire fling.
+    const atRelease = scroller.evaluate((el) => new Promise<number>((resolve) => {
+      el.addEventListener("touchend", () => resolve(el.scrollTop), { once: true, passive: true });
+    }));
+    const start = Date.now() / 1000 - 0.1;
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", timestamp: start, touchPoints: [{ x: 195, y: 200 }] });
+    for (let step = 1; step <= 9; step++) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchMove", timestamp: start + step / 100, touchPoints: [{ x: 195, y: 200 + step * 45 }],
+      });
     }
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    const released = await position();
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", timestamp: start + 0.1, touchPoints: [] });
+    const released = await atRelease;
     expect(before - released).toBeGreaterThan(100);
     await expect.poll(position).toBeLessThan(released - 60);
     const fling = released - await position();
@@ -432,6 +440,7 @@ test.describe("touch phone virtual scrolling", () => {
     test.info().annotations.push({ type: "metrics", description: JSON.stringify({
       total: back.count, mounted: [atEnd.rows, atTop.rows, back.rows], drag: before - released, fling,
     }) });
+    await shot(page, "virtual-touch-light.png");
   });
 
   test("touch dark: same bounded virtual window", async ({ openVirtualChat }) => {
