@@ -125,6 +125,27 @@ func TestOversizedLastLineCanBePagedBack(t *testing.T) {
 	}
 }
 
+// A file with no newline yet has zero complete lines; skipping its still-written prefix must not count it as a
+// parsed line, or the next appended line gets the wrong sequence number.
+func TestGiantIncompleteLineKeepsCompleteLineCountAtZero(t *testing.T) {
+	old := windowBytes
+	windowBytes = 4 << 10
+	t.Cleanup(func() { windowBytes = old })
+
+	path := filepath.Join(t.TempDir(), "incomplete.jsonl")
+	data := []byte(strings.Repeat("q", 9<<20))
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if f.lines != 0 || f.base != 0 || f.offset != int64(len(data)) {
+		t.Fatalf("incomplete line: lines=%d base=%d offset=%d, want 0, 0, %d", f.lines, f.base, f.offset, len(data))
+	}
+}
+
 func itemsContainText(items []proto.Item, text string) bool {
 	for _, it := range items {
 		if strings.Contains(it.Text, text) {
