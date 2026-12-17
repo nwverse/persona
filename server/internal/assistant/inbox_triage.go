@@ -464,7 +464,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 				gv, gk, handback = g.Version, g.Kind, g.Handback
 			}
 			v := inboxsend.CheckDraftVersion(inboxsend.NewDraftVersion(
-				g != nil, gv, gk, handback, expectedVersion, false))
+				g != nil, gv, gk, handback, expectedVersion, false).WithHandbackAllowed())
 			if v.Stale() {
 				b.mu.Unlock()
 				return "", errSuggestionStale
