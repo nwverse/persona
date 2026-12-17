@@ -218,6 +218,32 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 	})
 }
 
+func TestLimitFallbackLeaderDownRearmsAfterRecovery(t *testing.T) {
+	ctx := context.Background()
+	r, _ := newLimitFallbackRig(t)
+	r.s.stopSuperviseTimers()
+	r.s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+	setSettings(t, r.s, func(c *Settings) { c.LimitFallbacks, c.LimitFallbacksOff = nil, true })
+	emit503 := func(at time.Time) {
+		limitRow(r, "lead-chat", gatewayFailureTurn(at, "503"))
+		row, _ := r.s.session(ctx, "server", "lead-chat")
+		r.s.tryGatewayFallback(ctx, "server", row)
+	}
+	for i := range 3 { // repeated turns of one outage collapse to one pending generation
+		emit503(time.Now().Add(-10 * time.Minute).Add(time.Duration(i) * time.Minute))
+	}
+	if n := leaderDownPending(r.s); n != 1 {
+		t.Fatalf("continuous 503 must produce one pending, got %d", n)
+	}
+	limitRow(r, "lead-chat", func(row *proto.Session) { // clean turn = recovery boundary
+		row.TurnError, row.TurnErrorKind, row.LastText = "", "", "Recovered."
+		row.Status, row.State = proto.StatusIdle, proto.StateIdle
+	})
+	r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+	emit503(time.Now().Add(-time.Minute))
+	wantLeaderDowns(t, r.s, 1, "same category after recovery")
+}
+
 func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	r, sends := newLimitFallbackRig(t)
 	ctx := context.Background()

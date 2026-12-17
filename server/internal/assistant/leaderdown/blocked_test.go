@@ -104,6 +104,30 @@ func TestBlockedInFlightAndSameStretchSilent(t *testing.T) {
 	}
 }
 
+// Q1: once the row names the backup, a repeated settle of the SAME failed turn (unchanged reset/failedAt) must not
+// report backup_down; only a strictly newer anchor is a new backup failure generation.
+func TestBlockedBackupSameStretchRepeatSilent(t *testing.T) {
+	h := &fakeHost{info: blockedInfo()}
+	n := New(h)
+	reset := time.Now().Add(2 * time.Hour)
+	batch, item := switchedBatch(convswitch.Switched, reset)
+	row := proto.Session{SessionID: "lead-chat", Launcher: "backup", TurnErrorKind: proto.TurnErrorUsageLimit}
+	// current fb carries the identical reset the stored batch already handled.
+	n.Blocked(context.Background(), "server", "lead-chat", row, *batch.Fallback, batch, item)
+	if len(h.events) != 0 {
+		t.Fatalf("same failed turn re-settled on the backup must not re-report backup_down: %+v", h.events)
+	}
+	// A gateway-style repeat with an unchanged failed-turn anchor is likewise not a new generation.
+	failedAt := time.Now().Add(-time.Minute)
+	gwBatch := convswitch.ConversationSwitchBatch{Items: []convswitch.ConversationSwitchItem{item}}
+	gwBatch.Fallback = &convswitch.ConversationSwitchFallback{FailedTurnAt: failedAt}
+	gwRow := proto.Session{SessionID: "lead-chat", Launcher: "backup", UpdatedAt: failedAt}
+	n.Blocked(context.Background(), "server", "lead-chat", gwRow, *gwBatch.Fallback, gwBatch, item)
+	if len(h.events) != 0 {
+		t.Fatalf("same gateway turn re-settled on the backup must stay silent: %+v", h.events)
+	}
+}
+
 // M5-O: a private entry carries no machine/session location at all.
 func TestPrivateEntryHasNoLocation(t *testing.T) {
 	ev := NewEvent(ReportDown, "main-chat", "space-lead", "secret-space", "server", "space-lead", "x", "k", "detail", time.Now())

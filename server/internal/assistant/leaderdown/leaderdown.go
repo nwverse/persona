@@ -406,17 +406,20 @@ func (n *Notifier) Blocked(ctx context.Context, machine, sid string, row proto.S
 	// Queued/Switching/Ready: the switch is still in flight, so no down line yet.
 }
 
-// backupAlsoDown reports that the conversation is visibly on the completed backup and its current failure is a newer
-// stretch than the one the original fallback batch handled.
+// backupAlsoDown reports that the completed backup is behind a genuinely newer failure stretch. A repeated settle of
+// the same failed turn (same reset/failed-turn anchor, even if the row already names the backup) must not cry
+// backup_down again (Q1). The row still naming the primary means the original stretch is being handled.
 func backupAlsoDown(row proto.Session, current convswitch.ConversationSwitchFallback, stored *convswitch.ConversationSwitchFallback, item convswitch.ConversationSwitchItem) bool {
-	if row.Launcher != "" && item.Target.Launcher != "" {
-		if row.Launcher == item.Target.Launcher {
-			return true // the completed backup is the active launcher behind this qualifying failure
-		}
-		return false // row still names the primary: the original stretch is being handled
+	if row.Launcher != "" && item.Target.Launcher != "" && row.Launcher != item.Target.Launcher {
+		return false
 	}
+	return newerFailureStretch(current, stored)
+}
+
+// newerFailureStretch compares the current failed-turn anchor with the one the stored batch handled.
+func newerFailureStretch(current convswitch.ConversationSwitchFallback, stored *convswitch.ConversationSwitchFallback) bool {
 	if !current.ResetsAt.IsZero() {
-		return stored == nil || stored.ResetsAt.IsZero() || !current.ResetsAt.Equal(stored.ResetsAt)
+		return stored == nil || stored.ResetsAt.IsZero() || current.ResetsAt.After(stored.ResetsAt)
 	}
 	if !current.FailedTurnAt.IsZero() {
 		return stored == nil || stored.FailedTurnAt.IsZero() || current.FailedTurnAt.After(stored.FailedTurnAt)
