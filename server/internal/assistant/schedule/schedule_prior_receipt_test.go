@@ -283,3 +283,133 @@ func TestReconnectReceiptOnlyUpdatesOnce(t *testing.T) {
 		t.Fatalf("events=%d, phase=%s", len(base.Events()), c.sched.Runs[0].Phase)
 	}
 }
+
+func TestScheduledAntigravityReceipt(t *testing.T) {
+	for _, tc := range []string{
+		"prior", "new work", "checkpoint", "current checkpoint", "native error",
+		"wrong parent", "missing parent", "wrong input", "missing input", "foreign source",
+		"notice", "wake", "task", "injection", "interruption", "unsettled",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			sess := proto.Session{SessionID: "chat-1", Assistant: true, Agent: "antigravity", Status: proto.StatusDone, State: proto.StateIdle}
+			r, a := priorRunFixture(time.Now().UTC().Add(-3 * time.Hour))
+			// stepsToItems puts the end and reply at the same sequence and timestamp.
+			a[0].ID = "1@abc#0"
+			a[1].ID = "2@abc#0"
+			d := &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: a[0].ID}
+			a[2] = proto.Item{ID: "2@abc#turn_duration", Seq: a[1].Seq, Role: "system", Kind: "turn_duration", TurnDuration: d, TS: a[1].TS}
+			cp := proto.Item{ID: "3@abc#0", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: a[1].TS.Add(time.Second)}
+			want := assistantwire.ScheduleUnconfirmed
+			switch tc {
+			case "prior":
+				want = assistantwire.ScheduleSucceeded
+			case "new work":
+				sess.State, sess.Status = proto.StateWorking, proto.StatusWorking
+				a = a[:4]
+				want = assistantwire.ScheduleSucceeded
+			case "wrong parent":
+				d.ParentUUID = "2@ab"
+			case "missing parent":
+				d.ParentUUID = ""
+			case "wrong input":
+				d.UserItemID = a[3].ID
+			case "missing input":
+				d.UserItemID = ""
+			case "foreign source":
+				d.Source = "codex_task_complete"
+			case "unsettled":
+				a = a[:2]
+			default:
+				switch tc {
+				case "checkpoint", "current checkpoint":
+					want = assistantwire.ScheduleSucceeded
+				case "native error":
+					a[1].Text = "API Error: 503"
+					want = assistantwire.ScheduleFailed
+				case "notice":
+					cp.Text = "Waiting for work"
+				case "wake":
+					cp.Wake = true
+				case "task":
+					cp.Task = &proto.TaskNote{}
+				case "injection":
+					cp.Injected = &proto.Injected{}
+				case "interruption":
+					cp.Text = transcript.InterruptedNotice
+				}
+				a = append(append(a[:3:3], cp), a[3:]...)
+				if tc == "current checkpoint" {
+					a = a[:4]
+				}
+			}
+			c, h, b := newTransientHarness(t, "job", ctx, sess)
+			c.sched.Runs = []ScheduleRun{r}
+			h.setItems(a...)
+			check := func() { c.ReconcileMachineRuns(ctx, r.MachineID) }
+			if tc == "new work" {
+				check = func() { c.ReconcileRun(ctx, r.MachineID, r.SessionID) }
+			}
+			check()
+			if got := c.sched.Runs[0]; got.Phase != want || got.ID != r.ID {
+				t.Fatalf("got phase %s, want %s for the original run", got.Phase, want)
+			}
+			n := len(b.Events())
+			check()
+			if len(h.sendTimes) != 0 || len(h.pushList()) != 0 || len(b.Events()) != n {
+				t.Error("receipt reconciliation replayed work")
+			}
+		})
+	}
+}
+
+func TestScheduledReceiptCompactionTail(t *testing.T) {
+	notice := func(text string) proto.Item {
+		return proto.Item{ID: "checkpoint", Kind: proto.KindNotice, Role: "system", Text: text}
+	}
+	boundary, summary := notice(transcript.CompactedNotice), notice(transcript.CompactSummaryNotice)
+	summary.ID = "continuation"
+	metadata := notice("")
+	metadata.Compact = &proto.Compact{Trigger: "auto"}
+	for _, tc := range []struct {
+		name string
+		tail []proto.Item
+		ok   bool
+	}{
+		{"boundary and summary", []proto.Item{boundary, summary}, true},
+		{"continuation only", []proto.Item{summary}, true},
+		{"command", []proto.Item{notice(transcript.CompactNotice)}, true},
+		{"structured", []proto.Item{metadata}, true},
+		{"new task", []proto.Item{{Role: "system", Kind: proto.KindNotice, Text: summary.Text, Task: &proto.TaskNote{}}}, false},
+		{"injected", []proto.Item{{Role: "system", Kind: proto.KindNotice, Text: summary.Text, Injected: &proto.Injected{}}}, false},
+		{"wake", []proto.Item{{Role: "system", Kind: proto.KindNotice, Text: summary.Text, Wake: true}}, false},
+		{"user notice", []proto.Item{{Role: "user", Kind: proto.KindNotice, Text: summary.Text}}, false},
+		{"text", []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: summary.Text}}, false},
+		{"interrupted", []proto.Item{notice(transcript.InterruptedNotice), summary}, false},
+		{"error metadata", []proto.Item{{Role: "system", Kind: proto.KindNotice, Text: transcript.APIErrorPrefix + "503", Compact: metadata.Compact}}, false},
+		{"unrelated before summary", []proto.Item{notice("Other activity"), summary}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, a := priorRunFixture(time.Now().UTC().Add(-3 * time.Hour))
+			a[1].ID = "reply#0"
+			a[2].TurnDuration = &proto.TurnDuration{Source: "claude_turn_duration", ParentUUID: "reply", DurationMS: 1300}
+			withTail := append(a[:3:3], tc.tail...)
+			for _, prior := range []bool{false, true} {
+				items := withTail
+				if prior {
+					items = append(items, a[3:]...)
+				}
+				turn, current := receiptTurn(items, r)
+				if (len(turn) > 0) != tc.ok {
+					t.Fatalf("recognized %d items, prior %v", len(turn), prior)
+				}
+				if tc.ok && (current == prior || len(turn) != len(withTail) || turn[len(turn)-1].ID != tc.tail[len(tc.tail)-1].ID) {
+					t.Fatal("lost the visible tail or ownership")
+				}
+			}
+			if turn, _ := receiptTurn(append(a[:2:2], tc.tail...), r); len(turn) > 0 {
+				t.Fatal("a notice replaced the native end")
+			}
+		})
+	}
+}

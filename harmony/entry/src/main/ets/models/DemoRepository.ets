@@ -289,6 +289,10 @@ export class DemoRepository extends HubRepository {
   private memoryCardSeq: number = 0;
   private urgentCallSettingsData: DemoRecord = {};
   private urgentCallsData: Map<string, DemoRecord> = new Map();
+  private urgentCallAutoTightens: DemoRecord[] = [];
+  private urgentCallCandidates: DemoRecord[] = [];
+  private urgentCallFeedbacks: Map<string, string> = new Map();
+  private urgentCallFeedbackStreaks: Map<string, number> = new Map();
   private liveCallsData: DemoRecord[] = [];
   private weeklyReviewsData: Map<string, DemoRecord> = new Map();
   private weeklyReviewOrder: string[] = [];
@@ -370,6 +374,8 @@ export class DemoRepository extends HubRepository {
   private demoOffloadJobs: Map<string, DemoRecord> = new Map();
   private demoScheduledTasksData: DemoRecord[] = [];
   private demoScheduleRunsData: DemoRecord[] = [];
+  private demoHandoffReceipts: Map<string, DemoRecord> = new Map();
+  private demoRolePipelines: Map<string, DemoRecord> = new Map();
   private counter: number = 0;
   private messageSequence: number = 0;
   readonly mainId: string = 'demo-main';
@@ -386,6 +392,8 @@ export class DemoRepository extends HubRepository {
   reset(): void {
     this.defaultChatPermission='default';this.inboxModelBinding={};this.inboxModelRevision=0;
     this.nextSuggestionsEnabled = true; this.settledRuleSuggestions = new Set(); this.todoDecisionsData = new Map();
+    this.demoHandoffReceipts = new Map();
+    this.demoRolePipelines = new Map();
     this.timelineHighlightsFlag = false;
     this.intelligentUIV1Flag = false;
     this.visualAnswersDensityMode = 'auto';
@@ -504,8 +512,18 @@ export class DemoRepository extends HubRepository {
         ])
       ])
     ];
+    this.urgentCallAutoTightens = [];
+    this.urgentCallFeedbacks = new Map();
+    this.urgentCallFeedbackStreaks = new Map();
+    this.urgentCallCandidates = [
+      demoRecord(
+        ['app_id', 'name', 'chat_id', 'chat_name', 'last_seen'],
+        ['cli_oncall_bot_1', 'ReleaseOncallBot', 'oc_prod_oncall', '#prod-oncall', new Date().toISOString()]
+      )
+    ];
     this.urgentCallSettingsData = demoRecord(
-      ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers'],
+      ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers',
+        'triggers', 'oncall_p0_break_quiet', 'auto_tightenings'],
       [
         false,
         [
@@ -516,7 +534,18 @@ export class DemoRepository extends HubRepository {
         3,
         Wire.parse('{"v":null}')['v'],
         3,
-        true
+        true,
+        demoRecord(
+          ['oncall'],
+          [
+            demoRecord(
+              ['enabled', 'push_window_minutes', 'min_severity', 'trusted_senders', 'trusted_chats'],
+              [false, 3, 'P1', [], []]
+            )
+          ]
+        ),
+        false,
+        []
       ]
     );
     this.seedDemoCallsAndWeeklyReviews();
@@ -1415,6 +1444,54 @@ export class DemoRepository extends HubRepository {
         ['demo-dec-docs-1', 'demo-todo-docs', 'Target devices for changelog notes?', 'Phone, Foldable, and Mate XT 2', 'Cover all adaptive breakpoints', 'outcome', '', '', '', '', '', '2026-11-27T08:50:00Z']
       )
     ]);
+    this.demoRolePipelines.set('demo-todo-release', demoRecord(
+      ['todo_id', 'title', 'max_rework_rounds', 'state', 'current', 'rework_rounds', 'stages', 'attempts', 'reworks', 'stage_heads', 'stage_sessions', 'created_at', 'updated_at', 'revision'],
+      [
+        'demo-todo-release',
+        'Review the release checklist',
+        2,
+        'rework',
+        2,
+        1,
+        [
+          demoRecord(['id', 'kind', 'role', 'readonly', 'worktree'], ['st-1', 'investigate', '@architect', true, false]),
+          demoRecord(['id', 'kind', 'role', 'readonly', 'worktree'], ['st-2', 'implement', '@developer', false, true]),
+          demoRecord(['id', 'kind', 'role', 'readonly', 'worktree', 'parallel_roles', 'verify_seats'], [
+            'st-3', 'review', '@security-reviewer', true, false,
+            ['@security-reviewer', '@quality-reviewer'],
+            [
+              demoRecord(['role', 'state', 'head', 'summary', 'findings'], [
+                '@security-reviewer', 'passed', 'abc123def456',
+                'Verified auth guards and token redaction across all changed routes.', []
+              ]),
+              demoRecord(['role', 'state', 'head', 'summary', 'findings'], [
+                '@quality-reviewer', 'changes', 'abc123def456',
+                'Needs an explicit restore-choice guard when local hand-off memory is missing.',
+                ['Missing test case for unreadable remembered conversation fallback']
+              ])
+            ]
+          ])
+        ],
+        [
+          demoRecord(['stage_index', 'role', 'kind', 'round', 'head', 'summary', 'accepted', 'at'], [
+            0, '@architect', 'investigate', 1, 'abc123def456', 'Mapped release checklist invariants.', true, '2026-11-27T08:15:00Z'
+          ]),
+          demoRecord(['stage_index', 'role', 'kind', 'round', 'head', 'artifact_ref', 'verdict', 'summary', 'accepted', 'at'], [
+            1, '@developer', 'implement', 1, 'abc123def456', 'docs/release/wave53-notes.md', 'pass', 'Implemented fix and added unit coverage.', true, '2026-11-27T08:35:00Z'
+          ])
+        ],
+        [
+          demoRecord(['from_stage', 'to_stage', 'round', 'head', 'summary', 'findings', 'at'], [
+            2, 1, 1, 'abc123def456', 'Review requested additional test coverage.', ['Add explicit restore choice coverage'], '2026-11-27T08:48:00Z'
+          ])
+        ],
+        ['abc123def456', 'abc123def456'],
+        [demoRecord(['stage_index', 'machine_id', 'session_id'], [2, DEMO_MACHINE, 'demo-agent-review'])],
+        '2026-11-27T08:00:00Z',
+        '2026-11-27T08:50:00Z',
+        3
+      ]
+    ));
     const demoChatNotes = this.knowledgeEntry('chats', 'demo-chat-notes', 'Planning discussion', 'A synthetic discussion about the sample release.', 'The team agreed to review the plan before preparing the release notes.', ['demo', 'planning']);
     demoChatNotes['recent'] = '## 2026-11-11\n- 08:15 Mina Example: Can someone review the sample release checklist?\n- 08:20 Demo user: Checking now.';
     const demoRecordingNotes = this.knowledgeEntry('recordings', 'demo-recording-notes', 'Planning notes', 'A synthetic recording entry.', 'No audio file or personal recording is stored in the local demo.', ['demo', 'planning']);
@@ -1700,7 +1777,7 @@ export class DemoRepository extends HubRepository {
     if (resource === 'kb-trash') return this.kbTrashRoute(parts, verb);
     if (resource === 'kb') return this.knowledgeRoute(parts, query, verb, input);
     if (resource === 'recordings') return this.recordingsRoute(parts, query, verb, input);
-    if (resource === 'inbox') return this.inboxRoute(parts, verb, input, operationId);
+    if (resource === 'inbox') return this.inboxRoute(parts, query, verb, input, operationId);
     if (resource === 'messaging') return this.messaging(parts, query, verb, input, operationId);
     if (resource === 'lark') return this.legacyLark(parts, query, verb, input);
     if (resource === 'bots') return this.botsRoute(parts, verb, input);
@@ -2712,6 +2789,11 @@ export class DemoRepository extends HubRepository {
       }
       return demoRecord(['items'], [[]]);
     }
+    if (parts.length === 3 && parts[1] === 'turns' && method === 'GET') {
+      const receipt = this.demoHandoffReceipts.get(parts[2]);
+      if (!receipt) throw new HttpFailure(404, 'demo_turn_not_found');
+      return cloneRecord(receipt);
+    }
     if (parts.length === 2 && parts[1] === 'segments') {
       if (method === 'GET') {
         return demoRecord(['enabled', 'feature', 'routing'], [this.demoSegmentsEnabled, 'assistant_segments', true]);
@@ -3021,9 +3103,56 @@ export class DemoRepository extends HubRepository {
       this.urgentCallsData.set(id, cloneRecord(call));
       return demoRecord(['call', 'devices', 'reason'], [call, 1, '']);
     }
+    if (parts.length === 3 && parts[2] === 'undo-tighten' && method === 'POST') {
+      const entryId = Wire.text(body, 'id').trim();
+      const ruleId = Wire.text(body, 'rule_id').trim();
+      let idx = -1;
+      if (entryId) {
+        idx = this.urgentCallAutoTightens.findIndex((t: DemoRecord) => Wire.text(t, 'id') === entryId);
+      } else {
+        for (let i = this.urgentCallAutoTightens.length - 1; i >= 0; i--) {
+          if (!ruleId || Wire.text(this.urgentCallAutoTightens[i], 'rule_id') === ruleId) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx < 0) throw new HttpFailure(404, 'urgent_call_not_found');
+      const rec = this.urgentCallAutoTightens[idx];
+      this.urgentCallAutoTightens.splice(idx, 1);
+      const change = Wire.text(rec, 'change');
+      const recRule = Wire.text(rec, 'rule_id');
+      const triggersObj = Wire.object(this.urgentCallSettingsData, 'triggers');
+      const oncallObj = Wire.object(triggersObj, 'oncall');
+      if (change === 'severity_p0_only') {
+        oncallObj['min_severity'] = Wire.text(rec, 'previous_min_severity') || 'P1';
+      } else if (change === 'push_window_extended') {
+        const prevWin = Wire.number(rec, 'previous_push_window_minutes', 3);
+        oncallObj['push_window_minutes'] = prevWin >= 2 && prevWin <= 5 ? prevWin : 3;
+      } else if (change === 'quiet_override_off') {
+        this.urgentCallSettingsData['oncall_p0_break_quiet'] = true;
+      } else if (change === 'trigger_disabled') {
+        oncallObj['enabled'] = true;
+      } else if (change === 'rule_disabled') {
+        const curRules = Wire.rows(this.urgentCallSettingsData, 'rules');
+        const foundRule = curRules.find((r: DemoRecord) => Wire.text(r, 'id') === recRule);
+        if (foundRule) foundRule['disabled'] = false;
+      }
+      if (Object.keys(oncallObj).length > 0) triggersObj['oncall'] = oncallObj;
+      this.urgentCallSettingsData['triggers'] = triggersObj;
+      this.urgentCallSettingsData['auto_tightenings'] = this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t));
+      this.urgentCallFeedbackStreaks.delete(recRule);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
+    }
     if (parts.length !== 2) throw new HttpFailure(404, 'demo_unsupported');
     if (method === 'GET') {
-      return demoRecord(['settings', 'builtin', 'today', 'can_write'], [cloneRecord(this.urgentCallSettingsData), builtins, 0, true]);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
     }
     if (method === 'PUT') {
       const cap = Wire.has(body, 'daily_cap') ? Number(body['daily_cap']) : 3;
@@ -3058,16 +3187,47 @@ export class DemoRepository extends HubRepository {
         seen.add(id);
         const row: DemoRecord = demoRecord(['id', 'builtin'], [id, isBuiltin]);
         if (text) row['text'] = text;
+        if (rRec['disabled'] === true) row['disabled'] = true;
         rules.push(row);
       }
       const ringComputers = typeof body['ring_computers'] === 'boolean'
         ? body['ring_computers'] === true
         : Wire.bool(this.urgentCallSettingsData, 'ring_computers', true);
+      const nextP0Break = typeof body['oncall_p0_break_quiet'] === 'boolean'
+        ? body['oncall_p0_break_quiet'] === true
+        : Wire.bool(this.urgentCallSettingsData, 'oncall_p0_break_quiet', false);
+      let nextTriggers: DemoRecord = cloneRecord(Wire.object(this.urgentCallSettingsData, 'triggers'));
+      if (body['triggers'] && typeof body['triggers'] === 'object' && !Array.isArray(body['triggers'])) {
+        const inTriggers = Wire.record(body['triggers']);
+        if (inTriggers['oncall'] && typeof inTriggers['oncall'] === 'object' && !Array.isArray(inTriggers['oncall'])) {
+          const oncallIn = Wire.record(inTriggers['oncall']);
+          const pushWin = Wire.has(oncallIn, 'push_window_minutes') ? Number(oncallIn['push_window_minutes']) : 3;
+          const minSev = Wire.text(oncallIn, 'min_severity').trim().toUpperCase() || 'P1';
+          if (!Number.isInteger(pushWin) || pushWin < 2 || pushWin > 5 || (minSev !== 'P0' && minSev !== 'P1')) {
+            throw new HttpFailure(400, 'urgent_call_invalid');
+          }
+          const senders = Wire.strings(oncallIn, 'trusted_senders');
+          const chats = Wire.strings(oncallIn, 'trusted_chats');
+          if (senders.length > 32 || chats.length > 32 || senders.some((s: string) => s.startsWith('ou_'))) {
+            throw new HttpFailure(400, 'urgent_call_invalid');
+          }
+          inTriggers['oncall'] = demoRecord(
+            ['enabled', 'push_window_minutes', 'min_severity', 'trusted_senders', 'trusted_chats'],
+            [oncallIn['enabled'] === true, pushWin, minSev, senders, chats]
+          );
+        }
+        nextTriggers = inTriggers;
+      }
       this.urgentCallSettingsData = demoRecord(
-        ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers'],
-        [body['enabled'] === true, rules, cap, quietVal, retry, ringComputers]
+        ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers',
+          'triggers', 'oncall_p0_break_quiet', 'auto_tightenings'],
+        [body['enabled'] === true, rules, cap, quietVal, retry, ringComputers,
+          nextTriggers, nextP0Break, this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t))]
       );
-      return demoRecord(['settings', 'builtin', 'today', 'can_write'], [cloneRecord(this.urgentCallSettingsData), builtins, 0, true]);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
     }
     throw new HttpFailure(405, 'demo_unsupported');
   }
@@ -3076,7 +3236,7 @@ export class DemoRepository extends HubRepository {
     this.urgentCallsData = new Map();
     const urgent1 = demoRecord(
       ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
-        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rule', 'rang_at'],
+        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rule', 'rang_at', 'context_packet'],
       [
         'call_demo_urgent_1',
         'Release v2.4 production approval',
@@ -3088,12 +3248,26 @@ export class DemoRepository extends HubRepository {
         'demo-plan-1',
         'ringing',
         1,
-        '2026-12-04T09:15:00Z',
+        new Date(Date.now() - 45000).toISOString(),
         0,
         '',
         '',
-        demoRecord(['id', 'text'], ['agent_disaster', 'Call before risky production release actions']),
-        '2026-12-04T09:15:02Z'
+        demoRecord(['id', 'text'], ['agent_disaster', 'Call before major production deploys']),
+        new Date(Date.now() - 40000).toISOString(),
+        demoRecord(
+          ['call_id', 'kind', 'purpose', 'rule_id', 'title', 'opening_line', 'severity', 'source_ref', 'fallback_after_ms'],
+          [
+            'call_demo_urgent_1',
+            'urgent',
+            'urgent',
+            'agent_disaster',
+            'Release v2.4 production approval',
+            'ReleaseDesk finished checks and is waiting for your sign-off on release v2.4.',
+            'P1',
+            'plan:demo-plan-1',
+            2000
+          ]
+        )
       ]
     );
     const reviewCall1 = demoRecord(
@@ -3313,7 +3487,15 @@ export class DemoRepository extends HubRepository {
       const matched: DemoRecord[] = [];
       this.urgentCallsData.forEach((call: DemoRecord) => {
         if (Wire.text(call, 'conversation_id') === conv && Wire.text(call, 'why') !== 'test') {
-          matched.push(cloneRecord(call));
+          const item = cloneRecord(call);
+          const cid = Wire.text(item, 'id');
+          if (this.urgentCallFeedbacks.has(cid)) {
+            item['feedback'] = this.urgentCallFeedbacks.get(cid)!;
+          }
+          if (Wire.text(item, 'state') === 'ended') {
+            item['feedback_prompted'] = true;
+          }
+          matched.push(item);
         }
       });
       return demoRecord(['calls'], [matched]);
@@ -3323,7 +3505,61 @@ export class DemoRepository extends HubRepository {
       const id = parts[2];
       const found = this.urgentCallsData.get(id);
       if (!found) throw new HttpFailure(404, 'urgent_call_not_found');
-      return cloneRecord(found);
+      const copy = cloneRecord(found);
+      if (this.urgentCallFeedbacks.has(id)) {
+        copy['feedback'] = this.urgentCallFeedbacks.get(id)!;
+      }
+      if (Wire.text(copy, 'state') === 'ended' && Wire.text(copy, 'why') !== 'test') {
+        copy['feedback_prompted'] = true;
+      }
+      return copy;
+    }
+    // POST /api/v1/assistant/calls/{id}/feedback
+    if (parts.length === 4 && parts[3] === 'feedback' && method === 'POST') {
+      const id = parts[2];
+      const existing = this.urgentCallsData.get(id);
+      if (!existing) throw new HttpFailure(404, 'urgent_call_not_found');
+      const verdict = Wire.text(body, 'verdict').trim();
+      if (verdict !== 'worth_it' && verdict !== 'push_enough') {
+        throw new HttpFailure(400, 'urgent_call_invalid');
+      }
+      if (Wire.text(existing, 'state') !== 'ended') {
+        throw new HttpFailure(409, 'urgent_call_state');
+      }
+      const already = this.urgentCallFeedbacks.get(id);
+      if (already) {
+        return demoRecord(['call_id', 'feedback'], [id, already]);
+      }
+      this.urgentCallFeedbacks.set(id, verdict);
+      const ruleObj = Wire.object(existing, 'rule');
+      const ruleKey = Wire.text(ruleObj, 'id').trim() || Wire.text(existing, 'why').trim();
+      let autoTighten: DemoRecord | undefined = undefined;
+      if (ruleKey && Wire.text(existing, 'why') !== 'test') {
+        if (verdict === 'worth_it') {
+          this.urgentCallFeedbackStreaks.set(ruleKey, 0);
+        } else {
+          const nextStreak = (this.urgentCallFeedbackStreaks.get(ruleKey) || 0) + 1;
+          if (nextStreak >= 2) {
+            this.urgentCallFeedbackStreaks.set(ruleKey, 0);
+            const curRules = Wire.rows(this.urgentCallSettingsData, 'rules');
+            const ruleEntry = curRules.find((r: DemoRecord) => Wire.text(r, 'id') === ruleKey && !Wire.bool(r, 'disabled'));
+            if (ruleEntry) {
+              ruleEntry['disabled'] = true;
+              autoTighten = demoRecord(
+                ['id', 'rule_id', 'change', 'applied_at'],
+                ['t_demo_' + (++this.counter), ruleKey, 'rule_disabled', new Date().toISOString()]
+              );
+              this.urgentCallAutoTightens.push(autoTighten);
+              this.urgentCallSettingsData['auto_tightenings'] = this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t));
+            }
+          } else {
+            this.urgentCallFeedbackStreaks.set(ruleKey, nextStreak);
+          }
+        }
+      }
+      const res = demoRecord(['call_id', 'feedback'], [id, verdict]);
+      if (autoTighten) res['auto_tightened'] = cloneRecord(autoTighten);
+      return res;
     }
     // POST /api/v1/assistant/calls/{id}/state
     if (parts.length === 4 && parts[3] === 'state' && method === 'POST') {
@@ -6782,6 +7018,11 @@ export class DemoRepository extends HubRepository {
         [machine, sessionId, Wire.text(agent, 'title'), Wire.text(agent, 'cwd'), Wire.text(agent, 'launcher'), 'manual', '2026-11-11T09:30:00Z']));
       todo['agents'] = rows; return demoRecord(['todo'], [cloneRecord(todo)]);
     }
+    if (parts.length === 3 && parts[2] === 'pipeline' && method === 'GET') {
+      const pipeline = this.demoRolePipelines.get(id);
+      if (!pipeline) throw new HttpFailure(404, 'demo_pipeline_not_found');
+      return demoRecord(['pipeline'], [cloneRecord(pipeline)]);
+    }
     throw new HttpFailure(404, 'demo_unsupported');
   }
 
@@ -6946,6 +7187,8 @@ export class DemoRepository extends HubRepository {
         );
         const waitObj = Wire.object(row, 'wait');
         if (Wire.text(waitObj, 'kind')) rec['wait'] = cloneRecord(waitObj);
+        const pipelineSummary = this.demoTaskPipelineSummary(Wire.text(row, 'id'));
+        if (pipelineSummary) rec['role_pipeline'] = pipelineSummary;
         return rec;
       });
       let openCount = 0;
@@ -6992,6 +7235,8 @@ export class DemoRepository extends HubRepository {
       detailTask['notes'] = Wire.text(todo, 'notes');
       detailTask['quiet'] = Wire.bool(todo, 'quiet');
       detailTask['agents'] = Wire.rows(todo, 'agents');
+      const pipelineSummary = this.demoTaskPipelineSummary(id);
+      if (pipelineSummary) detailTask['role_pipeline'] = pipelineSummary;
       return demoRecord(
         ['task', 'criteria', 'rounds', 'decisions', 'links', 'gates', 'handoffs'],
         [detailTask, [], [], cloneRecords(this.todoDecisionsData.get(id) || []), [], [], []]
@@ -7224,7 +7469,28 @@ export class DemoRepository extends HubRepository {
     return demoRecord(['enabled', 'rules', 'folders'], [this.demoInboxFoldersEnabled, this.demoInboxFolderRules, folders]);
   }
 
-  private inboxRoute(parts: string[], method: string, body: DemoRecord, operationId: string): DemoRecord {
+  private demoTaskPipelineSummary(todoId: string): DemoRecord | undefined {
+    const p = this.demoRolePipelines.get(todoId);
+    if (!p) return undefined;
+    const rawStages = Wire.rows(p, 'stages');
+    const cur = Wire.number(p, 'current', 0);
+    const stages = rawStages.map((s: DemoRecord, idx: number): DemoRecord => {
+      const rec = demoRecord(['id', 'kind', 'role', 'done', 'current', 'sent_back'], [
+        Wire.text(s, 'id'), Wire.text(s, 'kind'), Wire.text(s, 'role'), idx < cur, idx === cur, idx === cur && Wire.text(p, 'state') === 'rework'
+      ]);
+      const seats = Wire.rows(s, 'verify_seats');
+      if (seats.length) {
+        rec['verify_seats'] = seats.map((seat: DemoRecord): DemoRecord => demoRecord(['role', 'state'], [Wire.text(seat, 'role'), Wire.text(seat, 'state')]));
+      }
+      return rec;
+    });
+    return demoRecord(['state', 'current', 'total', 'rework_rounds', 'max_rework_rounds', 'stages', 'updated_at'], [
+      Wire.text(p, 'state'), cur, stages.length, Wire.number(p, 'rework_rounds', 0),
+      Wire.number(p, 'max_rework_rounds', 0), stages, Wire.text(p, 'updated_at')
+    ]);
+  }
+
+  private inboxRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord, operationId: string): DemoRecord {
     if (parts.length === 1 && method === 'GET') {
       const triage = demoRecord(['state', 'reason', 'waiting', 'sources'], ['ok', '', 0, []]);
       return demoRecord(['as_of', 'items', 'triage'], [new Date().toISOString(), cloneRecords(this.inboxData), triage]);
@@ -7445,7 +7711,33 @@ export class DemoRepository extends HubRepository {
     const item = this.inboxData.find((value: DemoRecord) => Wire.text(value, 'id') === parts[1]);
     if (!item) throw new HttpFailure(404, 'demo_inbox_not_found');
     if (parts.length === 2 && method === 'GET') {
-      const reply = demoRecord(['item'], [cloneRecord(item)]);
+      const itemClone = cloneRecord(item);
+      if (query['handoff_conversations'] === 'all') {
+        const liveChats: DemoRecord[] = [];
+        for (const conv of this.conversationsData) {
+          if (Wire.bool(conv, 'main') || Wire.bool(conv, 'deleted') || Wire.bool(conv, 'archived')) continue;
+          const sid = Wire.text(conv, 'session_id', Wire.text(conv, 'id'));
+          const mid = Wire.text(conv, 'machine_id', DEMO_MACHINE);
+          if (!sid || !mid) continue;
+          liveChats.push(demoRecord(['machine_id', 'session_id', 'title', 'active_at'], [
+            mid, sid, Wire.text(conv, 'title', sid), Wire.text(conv, 'updated_at', '2026-11-27T09:00:00Z')
+          ]));
+        }
+        const liveAgents = this.sessionsData
+          .filter((s: DemoRecord) => !Wire.bool(s, 'deleted') && !Wire.bool(s, 'archived'))
+          .slice(0, 5)
+          .map((s: DemoRecord): DemoRecord => demoRecord(['machine_id', 'session_id'], [
+            Wire.text(s, 'machine_id', DEMO_MACHINE), Wire.text(s, 'session_id', Wire.text(s, 'id'))
+          ]));
+        itemClone['handoff'] = demoRecord(['targets', 'more', 'conversations', 'more_conversations'], [
+          liveAgents, 0, liveChats, 0
+        ]);
+        itemClone['handoff_unavailable'] = [
+          demoRecord(['machine_id', 'session_id', 'title', 'reason'], [DEMO_MACHINE, 'demo-chat-archived', 'Previous Q3 review', 'archived']),
+          demoRecord(['machine_id', 'session_id', 'title', 'reason'], [DEMO_MACHINE, 'demo-chat-stopped', 'Paused migration notes', 'stopped'])
+        ];
+      }
+      const reply = demoRecord(['item'], [itemClone]);
       if (Wire.text(item, 'id') === 'demo-inbox-lark') {
         reply['kb_chat'] = demoRecord(['id', 'path'], ['demo-chat-notes', 'chats']);
       }
@@ -7484,6 +7776,9 @@ export class DemoRepository extends HubRepository {
       return cloneRecord(item);
     }
     if (action === 'reply' && method === 'POST') return this.replyInbox(item, body, operationId);
+    if (action === 'handoff' && parts.length === 4 && parts[3] === 'queue' && method === 'POST') {
+      return this.queueHandoffInbox(item, body, operationId);
+    }
     if (action === 'handoff' && method === 'POST') return this.handoffInbox(item, body, operationId);
     if (action === 'retry' && method === 'POST') {
       item['now'] = 'handling';
@@ -7553,6 +7848,41 @@ export class DemoRepository extends HubRepository {
     item['handoffs'] = handoffs;
     const result = demoRecord(['item', 'session'], [cloneRecord(item), demoRecord(['machine_id', 'session_id'], [DEMO_MACHINE, sessionId])]);
     this.rememberOperation(clientId, result); return cloneRecord(result);
+  }
+
+  private queueHandoffInbox(item: DemoRecord, body: DemoRecord, operationId: string): DemoRecord {
+    const text = nonEmpty(Wire.text(body, 'text'), MAX_TEXT_BYTES);
+    const clientId = nonEmpty(Wire.text(body, 'client_id', operationId), 200);
+    if (operationId && operationId !== clientId) throw new HttpFailure(400, 'demo_invalid_input');
+    const cached = this.demoHandoffReceipts.get(clientId);
+    if (cached) return cloneRecord(cached);
+
+    const sessionObj = Wire.object(body, 'session');
+    const machineId = Wire.text(sessionObj, 'machine_id', DEMO_MACHINE).trim() || DEMO_MACHINE;
+    const sessionId = Wire.text(sessionObj, 'session_id').trim() || this.mainId;
+    const targetAddr = demoRecord(['machine_id', 'session_id'], [machineId, sessionId]);
+    const key = this.transcriptKey(machineId, sessionId);
+    const existingTranscript = this.transcripts.get(key) || [];
+    const appended = existingTranscript.concat([
+      this.item('user', text, clientId),
+      this.item('assistant', 'Queued hand-off for “' + Wire.text(item, 'title', 'Inbox item') + '” received.')
+    ]);
+    this.transcripts.set(key, appended.slice(-MAX_TRANSCRIPT_ITEMS));
+
+    item['handoffs'] = Wire.rows(item, 'handoffs').concat([
+      demoRecord(['machine_id', 'session_id', 'created_at'], [machineId, sessionId, '2026-11-27T09:05:00Z'])
+    ]);
+    if (Wire.bool(body, 'mark_done', false)) {
+      item['done'] = true;
+      item['done_at'] = '2026-11-27T09:05:00Z';
+      item['state'] = 'done';
+      item['unread'] = false;
+    }
+    const receipt = demoRecord(['operation_id', 'state', 'session', 'target'], [
+      clientId, 'done', cloneRecord(targetAddr), cloneRecord(targetAddr)
+    ]);
+    this.demoHandoffReceipts.set(clientId, receipt);
+    return cloneRecord(receipt);
   }
 
   private messaging(parts: string[], query: Record<string, string>, method: string, body: DemoRecord, operationId: string): DemoRecord {

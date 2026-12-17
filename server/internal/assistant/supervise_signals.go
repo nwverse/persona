@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -159,7 +160,8 @@ type superviseSignal struct {
 	ParkWake bool `json:"park_wake,omitempty"`
 	// P0 is an explicitly supplied top-priority marker from a structured source. It is never inferred from prose.
 	// A P0 notice takes the immediate Decision path and releases its recipient's whole held digest.
-	P0 bool `json:"p0,omitempty"`
+	P0          bool `json:"p0,omitempty"`
+	UserStopped bool `json:"user_stopped,omitempty"`
 	// PendingPredecessors: keys of earlier stretches of this id replaced before their delivery or queue acknowledgment.
 	// An ACK removes exactly its own Key; a still-present predecessor's dedup reservation is not delivery proof.
 	PendingPredecessors []string
@@ -1607,7 +1609,7 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	if len(groups) > 0 {
 		group = groups[0]
 	}
-	if g, ok := allStoppedSignal(t, group.tasks, group.sessions, now); ok && !group.unknown {
+	if g, ok := allStoppedSignal(t, group.tasks, group.sessions, now, group.proven); ok && !group.unknown {
 		return []superviseSignal{g} // one group diagnosis, not another silent signal for each member
 	}
 	if v.state(t) == reviewNeedsUser {
@@ -1628,7 +1630,7 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 		case c.Assistant && (c.State != proto.StateWorking || c.BackgroundWorking):
 			// An assistant conversation (a task leader) waits on its workers, each told of on its own; a message always reaches it.
 		default:
-			if todoruntime.CleanlyStopped(c) || taskprojection.AliveBackgroundWork(c, now) {
+			if taskapp.CleanlyStoppedAgent(c) || taskprojection.AliveBackgroundWork(c, now) {
 				continue
 			}
 			moved := taskprojection.LastSessionProgress(c)
@@ -1998,7 +2000,7 @@ taskLoop:
 			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) {
 				continue
 			}
-			if todoruntime.CleanlyStopped(c) {
+			if taskapp.CleanlyStoppedAgent(c) {
 				if todoruntime.RecentlyActive(c, now, superviseAllStoppedAfter) {
 					working = true
 					break
