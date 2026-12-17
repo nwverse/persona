@@ -4000,10 +4000,9 @@ function prepareTranscript(rawId, { checkError = true, signal, priority = "norma
       const errFlight = readNativeError(rawId, native, exported);
       if (errFlight) {
         errFlight.catch(() => {});
-        // Even a probe whose wait has expired may have outlived the
-        // captured export. waitBounded returns false for nonpositive waits.
-        const elapsed = Date.now() - (errFlight._at || 0);
-        if (await waitBounded(errFlight, nativeErrorWaitMs - elapsed) ||
+        const remaining = Math.max(0, nativeErrorWaitMs - (Date.now() - (errFlight._at || 0)));
+        // A zero wait still requires evidence that the captured export is current.
+        if (await waitBounded(errFlight, remaining) ||
             !verifiedTranscriptVersion(raw, transcriptVersion(bDir, true))) {
           if (ctrl.signal.aborted) throw abortErr(ctrl.signal);
           native = nativeStateOf(rawId);
