@@ -106,3 +106,57 @@ func TestRecoverySubstituteKeepsTheManagedProfile(t *testing.T) {
 		t.Fatalf("with no substitute configured: %v, want the refusal it gives today", err)
 	}
 }
+
+// What a relayed message is checked against is what ApplyModel would put on it, not only the purpose's own binding: the
+// main chat's execution pool (which the background supervisor inherits) and the supervisor's role fallback while gw-key
+// fails its health check. One out of gw-key's private profile keeps gw-key, for a message the owner types too
+// (DefaultLeavesProfile); one in it (gw-b) is followed. A relay to a conversation the hub has no row for keeps what it ran.
+func TestRelayModelsCheckWhatTheyWouldRun(t *testing.T) {
+	ctx := t.Context()
+	s, f := profileFixture(t)
+	relays := map[string]func(context.Context, string, string, map[string]any){"main": s.RelayMainModel, "bg": s.RelayBackgroundModel}
+	purposes := map[string]string{"main": PurposeMain, "bg": PurposeSupervise}
+	relayed := func(what string, want any, sids ...string) {
+		t.Helper()
+		for _, sid := range sids {
+			p := map[string]any{"session_id": sid, "text": "notice"}
+			relays[sid](ctx, "server", sid, p)
+			if leaves := s.DefaultLeavesProfile(ctx, "server", purposes[sid], "gw-key"); p["launcher"] != want || leaves != (want == nil) {
+				t.Errorf("%s: the message relayed to %s runs on %v (one typed leaves the profile: %v), want %v", what, sid, p["launcher"], leaves, want)
+			}
+		}
+	}
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.gw-key"})
+	pool := &fakePurposePoolPort{nodePools: map[string]proto.ExecutionPoolID{"chat": "chat"}, results: map[string]proto.ExecutionPoolResolveResult{}}
+	s.SetPoolPort(pool)
+	chat := proto.ExecutionPoolID("chat")
+	if err := s.WriteModelRecord(ctx, PurposeMain, modelRecordOf(t, s, PurposeMain).Revision, assistantwire.ModelBinding{Provider: "launcher.gw-key"}, nil, false, &chat); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{"claude", "gw-oauth", "gw-b"} {
+		pool.results["chat"] = proto.ExecutionPoolResolveResult{PoolID: "chat", Kind: proto.ExecutionPoolNode, Machine: "server", Launcher: to,
+			Verdict: proto.CombinationVerdict{Level: proto.CombinationAllowed}}
+		relayed("the pool's "+to, map[string]any{"gw-b": "gw-b"}[to], "main", "bg")
+	}
+	s.SetPoolPort(nil)
+	s.RecordHealth(ctx, "server", "gw-key", HealthResult{Ok: false, Agent: "claude", Err: "upstream 503", Kind: ErrKindOther})
+	for _, to := range []string{"claude", "gw-b"} {
+		role := ModelRecord{Revision: modelRecordOf(t, s, PurposeSupervise).Revision + 1, Binding: assistantwire.ModelBinding{Provider: "launcher.gw-key"},
+			Role: &supervisionRole{Fallbacks: []TierCandidate{{Launcher: to}}}}
+		if err := s.host.Store().PutSetting(ctx, ModelRecordKey(PurposeSupervise), role); err != nil {
+			t.Fatal(err)
+		}
+		relayed("the supervisor's fallback "+to, map[string]any{"gw-b": "gw-b"}[to], "bg")
+	}
+	if err := s.host.Store().PutSetting(ctx, ModelRecordKey(PurposeSupervise), ModelRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
+	f.setSessions("server")
+	for sid, relay := range relays {
+		p := map[string]any{"session_id": sid}
+		if relay(ctx, "server", sid, p); p["launcher"] != nil {
+			t.Errorf("a relay to %s, which the hub has no row for, runs on %v", sid, p["launcher"])
+		}
+	}
+}

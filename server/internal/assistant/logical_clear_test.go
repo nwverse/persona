@@ -992,20 +992,66 @@ func TestLarkConversationKeepsItsManagedProfile(t *testing.T) {
 	}
 }
 
-// What the hub relays to a never-switched main chat or background supervisor on gw-key (reports, notices, A2A wakes)
-// keeps gw-key when the default moves out of its managed profile, as the owner's own messages do (R3-1).
+// claudePool is execution pool "chat", whose ready candidate is native claude.
+type claudePool struct{}
+
+func (claudePool) LookupNodePool(context.Context, string) (proto.ExecutionPoolID, error) {
+	return "chat", nil
+}
+
+func (claudePool) ResolvePurposePool(context.Context, string, string) (proto.ExecutionPoolResolveResult, error) {
+	return proto.ExecutionPoolResolveResult{PoolID: "chat", Kind: proto.ExecutionPoolNode, Machine: "server", Launcher: "claude",
+		Verdict: proto.CombinationVerdict{Level: proto.CombinationAllowed}}, nil
+}
+
+// What the hub relays to a never-switched main chat or background supervisor on gw-key (reports, notices, A2A wakes),
+// and what the owner types to them, keeps gw-key whenever following the default would run out of its managed profile:
+// on the default itself, the main chat's execution pool (the supervisor's too), or the supervisor's role fallback while
+// gw-key fails its health check (R3-1). A relay to a conversation the hub has no row for yet keeps what it runs.
 func TestRelaysKeepTheManagedProfile(t *testing.T) {
-	r := newProfileRig(t, "main-chat:gw-key", "bg-sup:gw-key")
-	setSettings(t, r.s, func(cfg *Settings) { cfg.Main, cfg.BackgroundSupervisor = "main-chat", "bg-sup" })
-	setModel(t, r.s, "assistant", ModelBinding{Provider: "launcher.claude"})
-	for _, sid := range []string{"main-chat", "bg-sup"} {
-		wake := map[string]any{"text": "wake"}
-		if err := r.s.a2aAssistantWakeModel(t.Context(), "server", sid, wake); err != nil || wake["launcher"] != nil {
-			t.Fatalf("%s's wake runs on %v (%v), want what it ran", sid, wake["launcher"], err)
-		}
-		if _, _, err := r.s.sendRelay(t.Context(), "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
-			t.Fatalf("a notice relayed to %s: %v", sid, err)
-		}
+	for _, leave := range []string{"default", "pool", "role fallback", "no row"} {
+		t.Run(leave, func(t *testing.T) {
+			ctx := t.Context()
+			r := newProfileRig(t, "main-chat:gw-key", "bg-sup:gw-key")
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Main, cfg.BackgroundSupervisor = "main-chat", "bg-sup" })
+			switch chat := proto.ExecutionPoolID("chat"); leave {
+			case "pool":
+				r.s.models().SetPoolPort(claudePool{})
+				if err := r.s.models().WriteModelRecord(ctx, models.PurposeMain, modelRecordOf(t, r.s, models.PurposeMain).Revision, ModelBinding{Provider: "launcher.gw-key"}, nil, false, &chat); err != nil {
+					t.Fatal(err)
+				}
+			case "role fallback":
+				setCollaborationRoles(t, r.s, true)
+				var roles struct{ Revision int64 }
+				if g := request(r.s, http.MethodGet, "/api/v1/model-roles", ""); json.Unmarshal(g.Body.Bytes(), &roles) != nil {
+					t.Fatalf("GET the roles: HTTP %d %s", g.Code, g.Body.String())
+				}
+				body := fmt.Sprintf(`{"revision":%d,"candidates":[{"launcher":"gw-key"},{"launcher":"claude"}]}`, roles.Revision)
+				if w := request(r.s, http.MethodPut, "/api/v1/model-roles/supervise", body); w.Code != http.StatusOK {
+					t.Fatalf("PUT the supervisor's role: HTTP %d %s", w.Code, w.Body.String())
+				}
+				r.s.models().RecordHealth(ctx, "server", "gw-key", models.HealthResult{Agent: "claude", Err: "upstream 503", Kind: models.ErrKindOther})
+			default:
+				setModel(t, r.s, "assistant", ModelBinding{Provider: "launcher.claude"})
+			}
+			if leave == "no row" {
+				r.devices.setSessions("server", nil)
+			}
+			for _, sid := range []string{"main-chat", "bg-sup"} {
+				if wake := map[string]any{"text": "wake"}; r.s.a2aAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
+					t.Errorf("%s's wake runs on %v, want what it ran", sid, wake["launcher"])
+				}
+				if _, _, err := r.s.sendRelay(ctx, "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
+					t.Errorf("a notice relayed to %s: %s", sid, rpcCode(err))
+				}
+				if leave == "no row" {
+					continue
+				}
+				if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": "owner-" + sid}); err != nil || p["launcher"] != "gw-key" {
+					t.Errorf("the owner's message to %s runs on %v (%v), want gw-key", sid, p["launcher"], err)
+				}
+			}
+		})
 	}
 }
 

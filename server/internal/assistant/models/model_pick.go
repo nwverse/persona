@@ -378,59 +378,53 @@ func (c *Component) RelayOnPick(ctx context.Context, machine, sid string, params
 	return nil
 }
 
-// RelayMainModel puts Main chat's configured model into an unpicked main conversation's relayed message when it stays
-// on the conversation's current execution path, so an idle reload woken by a relay keeps the configured model. One
-// that would leave the managed private profile the conversation runs in keeps its connection, as a message the owner
-// types does (DefaultLeavesProfile): the node would refuse it.
+// RelayMainModel puts what Main chat runs on into a message the hub relays to an unpicked main conversation
+// (relayDefaultModel), so an idle reload woken by a relay keeps the configured model.
 func (s *Component) RelayMainModel(ctx context.Context, machine, sid string, params map[string]any) {
+	s.relayDefaultModel(ctx, machine, sid, PurposeMain, params)
+}
+
+// RelayBackgroundModel puts what the background supervisor runs on (PurposeSupervise) into a message the hub relays to
+// it (relayDefaultModel): a change of that purpose's model applies from its next message, as the main chat's does.
+func (s *Component) RelayBackgroundModel(ctx context.Context, machine, sid string, params map[string]any) {
+	s.relayDefaultModel(ctx, machine, sid, PurposeSupervise, params)
+}
+
+// relayDefaultModel puts what purpose runs on (defaultBinding: its binding, its execution pool's candidate or a role
+// fallback) into params, a message the hub relays to conversation sid on machine, which has no pick. params are left as
+// they are, and the conversation goes on with what it ran last, when the hub has no row for it yet or can't resolve the
+// purpose, and when the default is an external adapter, another kind of agent, out of the managed private profile the
+// conversation runs in (defaultLeaves, as for a message the owner types: the node would refuse it) or, for the main
+// chat, a runtime adapter's. A runtime adapter's session only takes its own launcher's model and effort.
+func (s *Component) relayDefaultModel(ctx context.Context, machine, sid, purpose string, params map[string]any) {
 	c, known := s.host.Session(ctx, machine, sid)
 	if !known {
 		return
 	}
-	resolved, err := s.ResolveModel(ctx, PurposeMain)
+	b, err := s.defaultBinding(ctx, purpose)
 	if err != nil {
-		s.host.Logf("[%s] %s: main chat relay model: %v; it keeps what it ran last", machine, textfmt.Short(sid), err)
+		s.host.Logf("[%s] %s: the relay model of %s: %v; it keeps what it ran last", machine, textfmt.Short(sid), purpose, err)
 		return
 	}
-	targetLauncher, ok := strings.CutPrefix(resolved.Provider, "launcher.")
-	if !ok || targetLauncher == "" || proto.IsExternalLauncher(targetLauncher) {
+	target, ok := strings.CutPrefix(b.Provider, "launcher.")
+	if !ok || target == "" || proto.IsExternalLauncher(target) {
 		return
 	}
 	if c.SourceKind == proto.SourceRuntime {
-		if c.Launcher == "" || c.Launcher != targetLauncher || (resolved.Model == "" && resolved.Effort == "") {
+		if c.Launcher == "" || c.Launcher != target || (b.Model == "" && b.Effort == "") {
 			return
 		}
-	} else {
-		if err := s.OtherKindPick(ctx, machine, sid, targetLauncher); err != nil {
-			return
-		}
-		if err := s.host.LogicalAdapterPick(ctx, machine, c, targetLauncher); err != nil {
-			return
-		}
-		if s.DefaultLeavesProfile(ctx, machine, PurposeMain, c.Launcher) {
-			return
-		}
+	} else if s.OtherKindPick(ctx, machine, sid, target) != nil || s.defaultLeaves(ctx, machine, c.Launcher, target) ||
+		purpose == PurposeMain && s.host.LogicalAdapterPick(ctx, machine, c, target) != nil {
+		return // the adapter check reads the machine's launchers: the supervisor follows its model when they can't be read
 	}
 	p := maps.Clone(params)
-	if err := preservePermissionMode(p, func() error { return s.ApplyModel(ctx, PurposeMain, p) }); err != nil {
-		s.host.Logf("[%s] %s: main chat relay model: %v; it keeps what it ran last", machine, textfmt.Short(sid), err)
+	if err := preservePermissionMode(p, func() error { return s.ApplyModel(ctx, purpose, p) }); err != nil {
+		s.host.Logf("[%s] %s: the relay model of %s: %v; it keeps what it ran last", machine, textfmt.Short(sid), purpose, err)
 		return
 	}
-	maps.Copy(params, p)
-}
-
-// RelayBackgroundModel puts what the background supervisor runs on (PurposeSupervise) on params, a message relayed to
-// it, sid on machine: a change of that purpose's model applies from its next message, as the main chat's does. params
-// are left as they are when the purpose cannot be resolved, or when following it would leave the managed private
-// profile the supervisor runs in (DefaultLeavesProfile, as for a message typed to it): it goes on with what it ran last.
-func (s *Component) RelayBackgroundModel(ctx context.Context, machine, sid string, params map[string]any) {
-	if c, known := s.host.Session(ctx, machine, sid); known && s.DefaultLeavesProfile(ctx, machine, PurposeSupervise, c.Launcher) {
-		return
-	}
-	p := maps.Clone(params)
-	if err := preservePermissionMode(p, func() error { return s.ApplyModel(ctx, PurposeSupervise, p) }); err != nil {
-		s.host.Logf("[%s] %s: the background supervisor's model: %v; it keeps what it ran last", machine, textfmt.Short(sid), err)
-		return
+	if p["launcher"] != target {
+		return // the default moved between the check and ApplyModel (a health result, the pool's candidate): checked next time
 	}
 	maps.Copy(params, p)
 }
