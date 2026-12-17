@@ -224,16 +224,25 @@ var (
 	}
 )
 
+// JqFilterWithExpr reports whether w is a safe stdin jq stage carrying an explicit
+// filter expression (never an implicit `.`), suitable as the prefix before file operands.
+func JqFilterWithExpr(w []string) bool {
+	return len(w) > 0 && w[0] == "jq" && stdinJq(w[1:], true)
+}
+
 // stdinJq permits jq ONLY as a pure stdin filter with safe output
 // formatting flags (no -n/--null-input, no -L/--library-path, no file flags),
-// zero file operands, and a strictly allowlisted read-only filter expression.
-func stdinJq(args []string) bool {
+// zero file operands, and (when provided) a strictly allowlisted read-only filter
+// expression. When requireFilter is false, zero operands are permitted because jq
+// defaults to the identity `.` filter on stdin.
+func stdinJq(args []string, requireFilter bool) bool {
 	// Deliberately excludes -n/--null-input, -L/--library-path, -f/--from-file,
 	// --rawfile, --slurpfile, --argfile, --arg, --argjson.
 	const shortBool = "rceSMasjCR"
 	afterEnd := false
 	filterSeen := false
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if !afterEnd && a == "--" {
 			afterEnd = true
 			continue
@@ -241,8 +250,14 @@ func stdinJq(args []string) bool {
 		if !afterEnd && !filterSeen && strings.HasPrefix(a, "--") {
 			switch a {
 			case "--raw-output", "--compact-output", "--exit-status", "--sort-keys",
-				"--monochrome-output", "--ascii-output", "--slurp",
+				"--monochrome-output", "--ascii-output", "--slurp", "--unbuffered",
 				"--join-output", "--color-output", "--raw-input", "--tab", "--raw-output0":
+				continue
+			case "--indent":
+				if i+1 >= len(args) || !digits(args[i+1]) {
+					return false
+				}
+				i++
 				continue
 			default:
 				return false
@@ -266,7 +281,7 @@ func stdinJq(args []string) bool {
 		// Any positional argument after the filter is a file operand: rejected for Tier 0.
 		return false
 	}
-	return filterSeen
+	return filterSeen || !requireFilter
 }
 
 // isSafeJqFilterExpr enforces a strict allowlisted pure read-only jq subset
@@ -577,9 +592,12 @@ func dockerFilter(v string) bool {
 	return ok && BareName(k) && val != ""
 }
 
-var dockerProjection = lazyre.New("^[{][{][.][A-Za-z0-9_.]+[}][}]([\\t :|-]+[{][{][.][A-Za-z0-9_.]+[}][}])*$")
+var dockerProjection = lazyre.New("^(?:table )?[{][{][.][A-Za-z0-9_.]+[}][}]((?:[\\t :|-]|\\\\t)+[{][{][.][A-Za-z0-9_.]+[}][}])*$")
 
 func validDockerProjection(v string) bool {
+	if v == "json" || v == "table" {
+		return true
+	}
 	lower := strings.ToLower(v)
 	return dockerProjection.MatchString(v) && !strings.Contains(lower, "env") && !strings.Contains(lower, "config") && !strings.Contains(lower, "mounts")
 }
@@ -637,23 +655,86 @@ func ContainerQuery(w []string) bool {
 		}
 		return true
 	case "compose":
-		if len(w) < 3 || w[2] != "ps" {
+		if len(w) < 3 {
 			return false
 		}
-		for i := 3; i < len(w); i++ {
-			switch w[i] {
-			case "-a", "--all", "-q", "--quiet", "-aq", "-qa", "--services":
-				continue
+		switch w[2] {
+		case "ps":
+			formatted := false
+			for i := 3; i < len(w); i++ {
+				switch w[i] {
+				case "-a", "--all", "-q", "--quiet", "-aq", "-qa", "--services", "--no-trunc",
+					"--orphans", "--orphans=true", "--orphans=false":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					if !BareName(w[i]) {
+						return false
+					}
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "--status":
+					if !validDockerComposeStatus(v) {
+						return false
+					}
+				case "--filter":
+					if !dockerFilter(v) {
+						return false
+					}
+				case "--format":
+					if formatted || !validDockerProjection(v) {
+						return false
+					}
+					formatted = true
+				default:
+					return false
+				}
 			}
-			if !strings.HasPrefix(w[i], "-") {
-				return false
+			return true
+		case "logs":
+			for i := 3; i < len(w); i++ {
+				switch w[i] {
+				case "-t", "--timestamps", "--no-color", "--no-log-prefix":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					if !BareName(w[i]) {
+						return false
+					}
+					continue
+				}
+				if v, ok := strings.CutPrefix(w[i], "-n"); ok && v != "" && !strings.HasPrefix(v, "=") {
+					if !digits(v) && v != "all" {
+						return false
+					}
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "--tail", "-n":
+					if !digits(v) && v != "all" {
+						return false
+					}
+				case "--since", "--until":
+					if !safeSince(v) {
+						return false
+					}
+				default:
+					return false
+				}
 			}
-			k, v, ok := optionValue(w, &i)
-			if !ok || k != "--status" || !validDockerComposeStatus(v) {
-				return false
-			}
+			return true
+		default:
+			return false
 		}
-		return true
 	case "ps", "images", "logs", "inspect", "version", "info", "stats":
 	default:
 		return false
@@ -766,10 +847,26 @@ func ContainerQuery(w []string) bool {
 	return true
 }
 
-var kubeSortPathRe = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
+var (
+	kubeSortPathRe   = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
+	kubeLabelKeyRe   = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
+	kubeAPIVersionRe = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)?$`)
+)
 
 func isKubeBoolFlag(arg, flag string) bool {
 	return arg == flag || arg == flag+"=true" || arg == flag+"=false"
+}
+
+func validKubeLabelColumns(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, part := range strings.Split(v, ",") {
+		if !kubeLabelKeyRe.MatchString(part) {
+			return false
+		}
+	}
+	return true
 }
 
 func validKubeVerbs(v string) bool {
@@ -848,6 +945,7 @@ func KubeQuery(w []string) bool {
 			sub == "get" && isKubeBoolFlag(w[i], "--show-kind") ||
 			sub == "explain" && isKubeBoolFlag(w[i], "--recursive") ||
 			sub == "version" && isKubeBoolFlag(w[i], "--short") ||
+			sub == "top" && isKubeBoolFlag(w[i], "--sum") ||
 			sub == "api-resources" && (isKubeBoolFlag(w[i], "--namespaced") || w[i] == "--api-group=") {
 			continue
 		}
@@ -878,6 +976,14 @@ func KubeQuery(w []string) bool {
 			}
 		case "--api-group":
 			if sub != "api-resources" || !BareName(v) {
+				return false
+			}
+		case "-L", "--label-columns":
+			if sub != "get" || !validKubeLabelColumns(v) {
+				return false
+			}
+		case "--api-version":
+			if sub != "explain" || !kubeAPIVersionRe.MatchString(v) {
 				return false
 			}
 		case "--since":
@@ -1108,11 +1214,18 @@ const treeShortBoolFlags = "adfspugDhxNCncrQvq"
 
 var treeFlag = lazyre.New("^-[" + treeShortBoolFlags + "]+$")
 
-// TreeFlagTakesNext reports whether arg is a single-dash short-flag bundle
-// accepted by TreeReads whose final character ('L', 'I', or 'P') consumes the
-// following argument.
+// TreeFlagTakesNext reports whether arg is a tree option accepted by TreeReads
+// that consumes the following argument (single-dash short-flag bundles ending in
+// 'L', 'I', or 'P', or space-separated valued long options).
 func TreeFlagTakesNext(arg string) bool {
-	return treeShortValueFlag(arg) != 0
+	if treeShortValueFlag(arg) != 0 {
+		return true
+	}
+	switch arg {
+	case "--sort", "--filelimit", "--timefmt", "--charset":
+		return true
+	}
+	return false
 }
 
 func treeShortValueFlag(arg string) byte {
@@ -1162,9 +1275,37 @@ func TreeReads(w []string) bool {
 			continue
 		}
 		if strings.HasPrefix(w[i], "--") {
-			switch w[i] {
+			flag, val, inline := strings.Cut(w[i], "=")
+			switch flag {
 			case "--dirsfirst", "--filesfirst", "--noreport", "--gitignore", "--prune",
 				"--si", "--du", "--ignore-case", "--matchdirs", "--inodes", "--device", "--nolinks":
+				if inline {
+					return false
+				}
+				continue
+			case "--filelimit":
+				if !inline {
+					if i+1 >= len(w) {
+						return false
+					}
+					i++
+					val = w[i]
+				}
+				if !digits(val) {
+					return false
+				}
+				continue
+			case "--sort", "--timefmt", "--charset":
+				if !inline {
+					if i+1 >= len(w) {
+						return false
+					}
+					i++
+					val = w[i]
+				}
+				if val == "" || strings.HasPrefix(val, "-") {
+					return false
+				}
 				continue
 			default:
 				return false

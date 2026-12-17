@@ -1019,3 +1019,325 @@ func TestCLIQueryReadOnlyFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamFilterAndFdJqSedGrepRgFalsePositives(t *testing.T) {
+	allowedFilters := [][]string{
+		{"jq"},
+		{"jq", "-S"},
+		{"jq", "-c"},
+		{"jq", "--unbuffered"},
+		{"jq", "--unbuffered", ".name"},
+		{"jq", "--indent", "2", ".name"},
+		{"jq", "--indent", "0"},
+		{"sed", "-z", "s/a/b/g"},
+		{"sed", "--null-data", "s/a/b/g"},
+		{"sed", "--posix", "1,5p"},
+		{"sed", "--sandbox", "1,5p"},
+		{"grep", "-C", "2", "--no-group-separator", "func"},
+		{"grep", "-C", "2", "--group-separator", "---", "func"},
+		{"grep", "--group-separator=---", "func"},
+		{"grep", "--no-ignore-case", "func"},
+		{"grep", "-U", "func"},
+		{"grep", "--binary", "func"},
+		{"rg", "--passthrough", "func"},
+		{"rg", "--crlf", "func"},
+		{"rg", "--no-crlf", "func"},
+		{"rg", "--no-unicode", "func"},
+		{"rg", "--no-column", "func"},
+		{"rg", "--stop-on-nonmatch", "func"},
+		{"rg", "--no-follow", "func"},
+	}
+	for _, w := range allowedFilters {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refusedFilters := [][]string{
+		{"jq", "--indent", "2", ".name", "file.json"},
+		{"jq", "--indent", "abc", "."},
+		{"jq", "--indent=2", "."},
+		{"jq", "-S", "env"},
+		{"jq", "-S", "file.json"},
+		{"sed", "-z", "s/a/b/e"},
+		{"sed", "-z", "1p", "file.txt"},
+		{"grep", "--group-separator"},
+		{"grep", "--no-group-separator=1", "func"},
+		{"rg", "--follow", "func"},
+		{"rg", "--unrestricted", "func"},
+	}
+	for _, w := range refusedFilters {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+
+	allowedFd := [][]string{
+		{"--regex", "foo.*bar"},
+		{"--ignore-contain", ".git", "foo"},
+		{"--ignore-contain=.git", "foo"},
+		{"--strip-cwd-prefix=always", "foo"},
+		{"--strip-cwd-prefix=auto", "foo"},
+		{"--strip-cwd-prefix=never", "foo"},
+		{"--max-buffer-time", "100ms", "foo"},
+		{"--max-buffer-time=100ms", "foo"},
+	}
+	for _, args := range allowedFd {
+		if !FdReads(args) {
+			t.Errorf("FdReads(%q) = false, want true", args)
+		}
+	}
+
+	refusedFd := [][]string{
+		{"--strip-cwd-prefix=bogus", "foo"},
+		{"--ignore-contain"},
+		{"--regex=1", "foo"},
+		{"--regex", "foo", "-x", "rm"},
+	}
+	for _, args := range refusedFd {
+		if FdReads(args) {
+			t.Errorf("FdReads(%q) = true, want false", args)
+		}
+	}
+}
+
+func TestDockerComposeKubeAndGHApiReadOnlyFalsePositives(t *testing.T) {
+	allowedDocker := []string{
+		`docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}"`,
+		`docker ps --format 'table {{.ID}}\t{{.Names}}'`,
+		`docker ps --format json`,
+		`docker ps --format table`,
+		`docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}"`,
+		`docker images --format json`,
+		`docker network ls --format json`,
+		`docker volume ls --format "table {{.Name}}\t{{.Driver}}"`,
+		`docker stats --no-stream --format json`,
+		`docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}"`,
+		`docker version --format json`,
+		`docker compose ps web`,
+		`docker compose ps -q web api`,
+		`docker compose ps --no-trunc --orphans=false --filter status=running web`,
+		`docker compose ps --format json`,
+		`docker compose ps --format "table {{.Name}}\t{{.Status}}"`,
+		`docker compose logs --tail 50 web`,
+		`docker compose logs --tail=all -t --no-color --no-log-prefix --since 10m --until 5m web api`,
+		`docker compose logs -n20`,
+	}
+	for _, line := range allowedDocker {
+		w, ok := SplitStatic(line)
+		if !ok {
+			t.Fatalf("SplitStatic(%q) = false", line)
+		}
+		if !ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = false, want true", line)
+		}
+	}
+
+	refusedDocker := []string{
+		`docker inspect --format json app`,
+		`docker inspect --format table app`,
+		`docker inspect --format "table {{.Name}}" app`,
+		`docker ps --format "table {{.Config.Env}}"`,
+		`docker ps --format "table {{.Mounts}}"`,
+		`docker compose ps --format "{{json .}}"`,
+		`docker compose ps --format "{{.Name}}" --format "{{.Status}}"`,
+		`docker compose ps --format "{{.Config.Env}}"`,
+		`docker compose ps -f compose.yml`,
+		`docker compose ps ../bad`,
+		`docker compose logs -f web`,
+		`docker compose logs --follow web`,
+		`docker compose logs --tail bad web`,
+		`docker compose logs --since bad web`,
+		`docker compose logs ../bad`,
+	}
+	for _, line := range refusedDocker {
+		w, ok := SplitStatic(line)
+		if !ok {
+			t.Fatalf("SplitStatic(%q) = false", line)
+		}
+		if ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = true, want false", line)
+		}
+	}
+
+	allowedKube := [][]string{
+		{"kubectl", "get", "pods", "-L", "app,tier"},
+		{"kubectl", "get", "nodes", "--label-columns=topology.kubernetes.io/zone"},
+		{"kubectl", "explain", "deployment.spec", "--api-version=apps/v1"},
+		{"kubectl", "explain", "pods", "--api-version", "v1"},
+		{"kubectl", "top", "pods", "--containers", "--sum"},
+		{"kubectl", "top", "pods", "--sum=true"},
+	}
+	for _, w := range allowedKube {
+		if !KubeQuery(w) {
+			t.Errorf("KubeQuery(%q) = false, want true", w)
+		}
+	}
+
+	refusedKube := [][]string{
+		{"kubectl", "logs", "pod-1", "-L", "app"},
+		{"kubectl", "get", "pods", "-L", ""},
+		{"kubectl", "get", "pods", "-L", "app,secret"},
+		{"kubectl", "get", "pods", "--api-version=v1"},
+		{"kubectl", "explain", "pods", "--api-version=bad/v1/extra"},
+		{"kubectl", "get", "pods", "--sum"},
+		{"kubectl", "top", "pods", "--sum=maybe"},
+	}
+	for _, w := range refusedKube {
+		if KubeQuery(w) {
+			t.Errorf("KubeQuery(%q) = true, want false", w)
+		}
+	}
+
+	allowedGH := [][]string{
+		{"api", "-X", "get", "repos/nwverse/persona"},
+		{"api", "--method=head", "repos/nwverse/persona"},
+		{"api", "--cache", "5m", "repos/nwverse/persona"},
+		{"api", "--cache=1h", "--jq", ".name", "repos/nwverse/persona"},
+	}
+	for _, args := range allowedGH {
+		if !GitHubQuery(args) {
+			t.Errorf("GitHubQuery(%q) = false, want true", args)
+		}
+	}
+
+	refusedGH := [][]string{
+		{"api", "-X", "post", "repos/nwverse/persona"},
+		{"api", "--method=delete", "repos/nwverse/persona"},
+		{"api", "--cache", "bad", "repos/nwverse/persona"},
+		{"api", "--cache=-5m", "repos/nwverse/persona"},
+		{"api", "--cache", "repos/nwverse/persona"},
+	}
+	for _, args := range refusedGH {
+		if GitHubQuery(args) {
+			t.Errorf("GitHubQuery(%q) = true, want false", args)
+		}
+	}
+}
+
+func TestStreamHeadTailReadOnlyFalsePositives(t *testing.T) {
+	allowed := [][]string{
+		{"tail", "-r"},
+		{"tail", "-r", "-n", "10"},
+		{"tail", "-v", "-z", "-n", "+2"},
+		{"tail", "--verbose", "--zero-terminated", "-c", "4KiB"},
+		{"head", "-v", "-z", "-n", "5"},
+		{"head", "--verbose", "--zero-terminated", "-c", "4K"},
+		{"head", "-c4MiB"},
+		{"head", "--bytes=512b"},
+		{"tail", "--bytes=+1KiB"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"head", "-r"},
+		{"head", "-n", "+2"},
+		{"head", "-c", "+4KiB"},
+		{"head", "-c", "4KiBB"},
+		{"tail", "-n", "-2"},
+		{"tail", "-r", "file.txt"},
+		{"tail", "-f"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestGitHubAndTreeReadOnlyFalsePositives(t *testing.T) {
+	allowedGH := [][]string{
+		{"version"},
+		{"--version"},
+		{"auth", "status"},
+		{"auth", "status", "-a", "-h", "github.com"},
+		{"auth", "status", "--hostname", "github.com", "--no-refresh"},
+		{"gist", "list", "-L", "20", "--public"},
+		{"gist", "view", "abc123", "-f", "note.md", "--raw"},
+		{"project", "list", "--owner", "@me", "--format", "json"},
+		{"project", "view", "1", "--owner", "@me", "--format", "json"},
+		{"project", "item-list", "1", "--owner", "@me", "-L", "50", "--query", "is:open"},
+		{"project", "field-list", "1", "--owner", "@me"},
+		{"ruleset", "list", "-R", "owner/repo", "-L", "20"},
+		{"ruleset", "list", "-o", "nwverse", "--parents"},
+		{"ruleset", "view", "42", "-o", "nwverse"},
+		{"ruleset", "check", "main", "-R", "owner/repo", "--default"},
+		{"cache", "list", "-R", "owner/repo", "-L", "20", "-k", "go-", "-S", "size_in_bytes", "-O", "desc"},
+		{"alias", "list"},
+		{"extension", "list"},
+		{"api", "repos/o/r/pulls/1", "-H", "Accept: application/vnd.github.diff"},
+		{"api", "repos/o/r/issues", "--header=X-GitHub-Api-Version: 2022-11-28", "--jq", ".[0].number"},
+	}
+	for _, args := range allowedGH {
+		if !GitHubQuery(args) {
+			t.Errorf("GitHubQuery(%q) = false, want true", args)
+		}
+	}
+
+	refusedGH := [][]string{
+		{"auth", "status", "--show-token"},
+		{"auth", "status", "-t"},
+		{"auth", "status", "-at"},
+		{"auth", "status", "--show-token=true"},
+		{"auth", "token"},
+		{"auth", "login"},
+		{"gist", "view", "abc123", "--web"},
+		{"gist", "view", "abc123", "-w"},
+		{"gist", "create", "note.md"},
+		{"project", "list", "--web"},
+		{"project", "view", "1", "-w"},
+		{"project", "create", "--owner", "@me"},
+		{"ruleset", "list", "--web"},
+		{"ruleset", "view", "42", "-w"},
+		{"ruleset", "check", "main", "-w"},
+		{"cache", "delete", "123"},
+		{"alias", "set", "pv", "pr view"},
+		{"extension", "install", "owner/gh-ext"},
+		{"api", "repos/o/r", "-H", "Authorization: Bearer secret"},
+		{"api", "repos/o/r", "--header", "Cookie: session=abc"},
+		{"api", "repos/o/r", "--header=Proxy-Authorization: Basic x"},
+		{"api", "repos/o/r", "-H", "@headers.txt"},
+		{"api", "repos/o/r", "-H", "no-colon-header"},
+	}
+	for _, args := range refusedGH {
+		if GitHubQuery(args) {
+			t.Errorf("GitHubQuery(%q) = true, want false", args)
+		}
+	}
+
+	allowedTree := [][]string{
+		{"tree", "--sort", "mtime", "src"},
+		{"tree", "--sort=size", "src"},
+		{"tree", "--filelimit", "50", "src"},
+		{"tree", "--filelimit=50", "src"},
+		{"tree", "--timefmt", "%Y-%m-%d", "src"},
+		{"tree", "--timefmt=%Y-%m-%d", "src"},
+		{"tree", "--charset", "ascii", "src"},
+		{"tree", "--charset=utf-8", "src"},
+	}
+	for _, w := range allowedTree {
+		if !TreeReads(w) {
+			t.Errorf("TreeReads(%q) = false, want true", w)
+		}
+	}
+
+	refusedTree := [][]string{
+		{"tree", "--sort", "--", "-o", "out.txt", "."},
+		{"tree", "--sort", "-o", "out.txt", "."},
+		{"tree", "--sort=", "."},
+		{"tree", "--filelimit", "abc", "."},
+		{"tree", "--filelimit=abc", "."},
+		{"tree", "--filelimit"},
+		{"tree", "--charset", "-o", "out.txt", "."},
+		{"tree", "--timefmt", ""},
+	}
+	for _, w := range refusedTree {
+		if TreeReads(w) {
+			t.Errorf("TreeReads(%q) = true, want false", w)
+		}
+	}
+}
