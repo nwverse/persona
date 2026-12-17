@@ -1041,6 +1041,10 @@
           "builders": ["messageMenu", "suggestionChipMenu"],
           "bindings": ["messageMenuAction"]
         },
+        "harmony/entry/src/main/ets/components/ConversationInteractionHost.ets": {
+          "containers": ["build"],
+          "builders": ["chipMenu"]
+        },
         "harmony/entry/src/main/ets/components/ConversationComposerTools.ets": {
           "containers": ["ComposerAttachmentLauncher", "ComposerPinnedTools", "ComposerAttachmentChoiceList", "ComposerAttachmentChoicesMenu"]
         },

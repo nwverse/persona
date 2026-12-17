@@ -5615,7 +5615,7 @@ export struct Conversation {
     this.model.updateDraft(chip.text);
     this.sendDraft().catch(() => undefined);
   }
-  @Builder suggestionChipsBar() {
+  @Builder suggestionChipMenu() {
     ConversationSuggestionChipsBar({
       suggestions: this.composerSuggestions,
       availableWidth: this.availableWidth,
@@ -6247,7 +6247,7 @@ export struct Conversation {
             active: this.active && this.mounted
           })
           if (this.attachments.busy && !this.sending && (this.attachments.errorKey === 'chat_attachment_storage_unavailable' || this.model.error === 'cache_unavailable')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => { this.attachmentKey = ''; this.syncAttachments(); })
-          this.suggestionChipsBar()
+          this.suggestionChipMenu()
           ConversationOfflineQueueHost({
             model: this.model,
             sending: this.sending,
