@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // A Codex-compatible CLI can run in herdr panes without being recognized by the host. The node therefore finds
@@ -36,7 +36,11 @@ import (
 //     synthetic classic-herdr resume fallback), a spinner in the terminal title or "esc to interrupt" on screen is
 //     working, a numbered choice on screen is blocked, and anything else is a finished turn.
 
-const traexAgent = "traex"
+const traexAgent = traex.Agent
+
+// The TRAE protocol/status/pane-selection core lives in
+// agentexec/codex/traex; the node wrappers below preserve the historical names
+// and inject the node-local shell predicate and resume source.
 
 func (n *Node) traexHome() string {
 	if n.sessionScope != nil {
@@ -300,117 +304,14 @@ func isTraexSharedWriter(pid int, processName string) bool {
 	return err == nil && traexAppServerArgs(argv)
 }
 
-func traexAppServerName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	return strings.Contains(lower, "app-server") ||
-		strings.Contains(lower, "app_server") ||
-		strings.Contains(lower, "appserver")
-}
+func traexAppServerName(name string) bool { return traex.AppServerName(name) }
 
-func traexAppServerArgs(argv []string) bool {
-	if len(argv) == 0 {
-		return false
-	}
-	if traexAppServerName(filepath.Base(argv[0])) {
-		return true
-	}
-	args := traexUnwrapRunner(argv)
-	if len(args) == 0 {
-		return false
-	}
-	if traexAppServerName(filepath.Base(args[0])) {
-		return true
-	}
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			return false
-		}
-		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && traexFlagTakesValue(arg) && i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		lower := strings.ToLower(arg)
-		return lower == "app-server" || lower == "app_server" || lower == "appserver"
-	}
-	return false
-}
+func traexAppServerArgs(argv []string) bool { return traex.AppServerArgs(argv) }
 
 // traexUnwrapRunner strips leading `env` or script-runtime wrappers so subcommand parsing sees the CLI itself.
-func traexUnwrapRunner(argv []string) []string {
-	args := argv
-	for len(args) > 0 {
-		base := strings.ToLower(strings.TrimSuffix(filepath.Base(args[0]), ".exe"))
-		switch base {
-		case "env":
-			i := 1
-			for i < len(args) {
-				a := args[i]
-				if a == "--" {
-					i++
-					break
-				}
-				if strings.HasPrefix(a, "-") {
-					if (a == "-u" || a == "-C" || a == "-S") && i+1 < len(args) {
-						i += 2
-						continue
-					}
-					i++
-					continue
-				}
-				if strings.Contains(a, "=") {
-					i++
-					continue
-				}
-				break
-			}
-			if i >= len(args) {
-				return nil
-			}
-			args = args[i:]
-		case "node", "bun", "deno", "python", "python3":
-			i := 1
-			for i < len(args) {
-				a := args[i]
-				if a == "--" {
-					i++
-					break
-				}
-				if strings.HasPrefix(a, "-") {
-					if (a == "-r" || a == "--require" || a == "--import" || a == "-e" || a == "-c" || a == "-m") && i+1 < len(args) {
-						i += 2
-						continue
-					}
-					i++
-					continue
-				}
-				break
-			}
-			if i >= len(args) {
-				return nil
-			}
-			args = args[i:]
-		default:
-			return args
-		}
-	}
-	return args
-}
+func traexUnwrapRunner(argv []string) []string { return traex.UnwrapRunner(argv) }
 
-func isTraexProgram(name string) bool {
-	base := strings.ToLower(filepath.Base(name))
-	base = strings.TrimSuffix(base, ".exe")
-	for _, ext := range []string{".js", ".mjs", ".cjs", ".sh", ".cmd", ".bat"} {
-		base = strings.TrimSuffix(base, ext)
-	}
-	switch base {
-	case "traex", "traecli", "trae-cli", "trae_cli":
-		return true
-	}
-	return false
-}
+func isTraexProgram(name string) bool { return traex.IsProgram(name) }
 
 func (n *Node) isTraexLauncher(name string) bool {
 	if isTraexProgram(name) {
@@ -426,100 +327,22 @@ func (n *Node) isTraexLauncher(name string) bool {
 	return false
 }
 
-func traexFlagTakesValue(flag string) bool {
-	switch flag {
-	case "-c", "--config", "-C", "--cd", "--cwd", "-m", "--model", "-p", "--profile",
-		"-s", "--sandbox", "--sandbox-mode", "-a", "--ask-for-approval", "--approval-policy",
-		"-i", "--image", "--add-dir", "--color", "-o", "--output-last-message", "--output-schema",
-		"--local-provider", "--enable", "--disable", "--remote", "--remote-auth-token-env",
-		"--listen", "--reasoning-effort":
-		return true
-	}
-	return false
+func traexFlagTakesValue(flag string) bool { return traex.FlagTakesValue(flag) }
+
+// traexIsShell is the node-local shell predicate the resume parser uses (Unix
+// shells plus Windows PowerShell/cmd).
+func traexIsShell(prog string) bool {
+	return shellProgram(prog) || windowsPowerShellProgram(prog)
 }
 
 // traexResumedIDFromArgs extracts an explicitly resumed conversation ID from a TRAE CLI client command line.
 // Non-resume commands and UUIDs inside prompts or other subcommands are ignored.
 func traexResumedIDFromArgs(argv []string, allowAnyProgram bool, isManaged func(string) bool) string {
-	args := traexUnwrapRunner(argv)
-	if len(args) == 0 {
-		return ""
-	}
-	prog := args[0]
-	if !isTraexProgram(prog) && (isManaged == nil || !isManaged(prog)) {
-		if !allowAnyProgram || shellProgram(prog) || windowsPowerShellProgram(prog) {
-			return ""
-		}
-	}
-	inResume := false
-	afterDoubleDash := false
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if !afterDoubleDash && arg == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if !afterDoubleDash {
-			if id, handled := traexResumeFlag(args, &i, inResume); handled {
-				return id
-			}
-			if !inResume {
-				if arg == "resume" {
-					inResume = true
-					continue
-				}
-				if strings.HasPrefix(arg, "-") {
-					if !strings.Contains(arg, "=") && traexFlagTakesValue(arg) && i+1 < len(args) {
-						i++
-					}
-					continue
-				}
-				return ""
-			}
-			if strings.HasPrefix(arg, "-") {
-				if !strings.Contains(arg, "=") && traexFlagTakesValue(arg) && i+1 < len(args) {
-					i++
-				}
-				continue
-			}
-		}
-		if inResume && validID(arg) {
-			return arg
-		}
-		return ""
-	}
-	return ""
+	return traex.ResumedIDFromArgs(argv, allowAnyProgram, isManaged, traexIsShell)
 }
 
 func traexResumeFlag(args []string, i *int, inResume bool) (string, bool) {
-	arg := args[*i]
-	prefixes := []string{"--resume=", "--resume-session-id="}
-	flags := []string{"--resume", "--resume-session-id"}
-	if inResume {
-		prefixes = append(prefixes, "--session-id=", "--thread-id=", "--conversation-id=")
-		flags = append(flags, "--session-id", "--thread-id", "--conversation-id")
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(arg, p) {
-			val := strings.TrimPrefix(arg, p)
-			if validID(val) {
-				return val, true
-			}
-			return "", true
-		}
-	}
-	for _, f := range flags {
-		if arg == f {
-			if *i+1 < len(args) {
-				*i++
-				if validID(args[*i]) {
-					return args[*i], true
-				}
-			}
-			return "", true
-		}
-	}
-	return "", false
+	return traex.ResumeFlag(args, i, inResume)
 }
 
 func (n *Node) traexPaneForegroundResumed(ctx context.Context, pane string, p *host.Agent, allowAnyProgram, allowHostQuery bool, observed map[string][]int) string {
@@ -583,29 +406,13 @@ func (n *Node) traexPaneForegroundResumed(ctx context.Context, pane string, p *h
 // Classic herdr's PaneReportResume fallback claims unrecognized panes with a synthetic idle state
 // (no AgentSession, or Source == resumeSource); those still fall back to title/screen detection.
 func traexNativeStatus(a host.Agent) string {
-	switch a.AgentStatus {
-	case proto.StatusWorking, proto.StatusDone, proto.StatusBlocked:
-		return a.AgentStatus
-	case proto.StatusIdle:
-		if host.ParsePane(a.PaneID).Kind != host.Herdr {
-			return a.AgentStatus
-		}
-		if a.AgentSession != nil && a.SessionID() != "" && a.AgentSession.Source != resumeSource {
-			return a.AgentStatus
-		}
-		return ""
-	default:
-		return ""
-	}
+	return traex.NativeStatus(a, resumeSource)
 }
 
 // Classic Herdr can report synthetic Idle before Persona's second RPC
 // supplies a session. Only a distinct native reporter positively identifies it.
 func traexAppliedStatus(a host.Agent, source string) string {
-	if source == traexForegroundSource && a.AgentStatus == proto.StatusIdle && a.AgentSession != nil && a.AgentSession.Source != "" && a.AgentSession.Source != resumeSource {
-		return proto.StatusIdle
-	}
-	return traexNativeStatus(a)
+	return traex.AppliedStatus(a, source, traexForegroundSource, resumeSource)
 }
 
 // alive says whether the process behind a pid file this user's claude or a compatible CLI wrote still runs. A pid now held by
@@ -960,75 +767,14 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 // but cannot replace an ancestor's conversation. Among independent roots a still-owned host id wins, else the
 // lowest pid makes the choice stable. Without ancestry and a host claim, ambiguous writers are left unclaimed.
 func traexPaneThread(owners map[int][]string, preferred string, parent func(int) (int, error)) string {
-	pids := make([]int, 0, len(owners))
-	for pid := range owners {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	roots := pids
-	complete := true
-	if len(pids) > 1 { // most panes have one writer process: no process-tree reads needed
-		roots = nil
-		for _, pid := range pids {
-			ancestors := lineage(pid, func(pid int) (int, error) {
-				next, err := parent(pid)
-				if err != nil {
-					complete = false
-				}
-				return next, err
-			})
-			if len(ancestors) == ancestorsMost {
-				complete = false
-			}
-			nested := false
-			for _, ancestor := range ancestors[1:] {
-				if len(owners[ancestor]) > 0 {
-					nested = true
-					break
-				}
-			}
-			if !nested {
-				roots = append(roots, pid)
-			}
-		}
-	}
-	for _, pid := range roots {
-		for _, id := range owners[pid] {
-			if id == preferred {
-				return id
-			}
-		}
-	}
-	if len(roots) == 0 || !complete && len(roots) > 1 {
-		return ""
-	}
-	return owners[roots[0]][0]
+	return traex.PaneThread(owners, preferred, parent)
 }
 
 var traexWorkedForRE = lazyre.New(`^\s*(?:─{2,}\s*)?Worked for \d`)
 
 // traexScreenStatus reuses the screen reader used to guard sends, so a Markdown list above the live composer cannot
 // mark a resting pane blocked. The run hint below the last completed turn still detects work without a title spinner.
-func traexScreenStatus(text string) string {
-	cs := screen.ReadCodex(text)
-	switch cs.View {
-	case screen.CodexApproval, screen.CodexQuestion, screen.CodexDialog:
-		return proto.StatusBlocked
-	}
-	if cs.Working {
-		return proto.StatusWorking
-	}
-	lines := strings.Split(screen.Plain(text), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if traexWorkedForRE.MatchString(lines[i]) {
-			break
-		}
-		if strings.Contains(lines[i], "esc to interrupt") {
-			return proto.StatusWorking
-		}
-	}
-	return proto.StatusDone
-}
+func traexScreenStatus(text string) string { return traex.ScreenStatus(text) }
 
 // traexStatus: working from the title's spinner at once; otherwise the screen, read at most every 2s.
 func (n *Node) traexStatus(ctx context.Context, p host.Agent) string {

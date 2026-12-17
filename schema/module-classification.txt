@@ -119,6 +119,7 @@ go server/internal/agentexec/codex/codexhistory core
 go server/internal/agentexec/codex/codexmodel core
 go server/internal/agentexec/codex/codexrewrite core
 go server/internal/agentexec/codex/codexspare core
+go server/internal/agentexec/codex/traex core
 go server/internal/agentexec/termhost core
 go server/internal/agentprompt core
 go server/internal/agentref core
