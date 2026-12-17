@@ -231,7 +231,7 @@ function DecisionEvidence({ body, mid, open, onToggle }: { body: DecisionBody; m
   );
 }
 
-export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, moreItems, hideTitle = false, hideBriefingMark = false, dock = false, collapse, onBlockedChoice, onDismissBlocked, dismissingBlocked = false, blockedDone = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view" | "agents">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; /** What else the ⋯ menu offers (#23314): putting the decision aside (Later, Don't handle) and other ways to answer it (Ask in main chat), each group under its heading. */ moreItems?: { aside: MenuItem[]; another: MenuItem[] }; hideTitle?: boolean; hideBriefingMark?: boolean; collapse?: React.ReactNode; /** Over an Agent's composer: a raised card, as the pending cards there, instead of the tray's row. */ dock?: boolean; /** Notifies the owner wrapper when an inline refusal records a choice on this round (#34424). */ onBlockedChoice?: (choice: string) => void; /** Dismisses a blocked round via the asks decline handoff, sharing `admission` with Resend (#34424). */ onDismissBlocked?: () => void; dismissingBlocked?: boolean; blockedDone?: boolean }) {
+export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnswered, blocked = false, moreItems, hideTitle = false, hideBriefingMark = false, dock = false, collapse, onBlockedChoice, onDismiss, dismissingBlocked = false, blockedDone = false }: { todo: Pick<Todo, "id" | "title" | "origin" | "manager" | "view" | "agents">; ask: TodoAsk; rowKey?: string; admission?: { current: boolean }; onBusyChange?: (busy: boolean) => void; onAnswered?: () => void; blocked?: boolean; /** What else the ⋯ menu offers (#23314): putting the decision aside (Later, Don't handle) and other ways to answer it (Ask in main chat), each group under its heading. */ moreItems?: { aside: MenuItem[]; another: MenuItem[] }; hideTitle?: boolean; hideBriefingMark?: boolean; collapse?: React.ReactNode; /** Over an Agent's composer: a raised card, as the pending cards there, instead of the tray's row. */ dock?: boolean; /** Notifies the owner wrapper when an inline refusal records a choice on this round (#34424). */ onBlockedChoice?: (choice: string) => void; /** Dismisses a blocked round via the asks decline handoff, sharing `admission` with Resend (#34424). */ onDismiss?: () => void; dismissingBlocked?: boolean; blockedDone?: boolean }) {
   const options = askOptions(ask);
   const recommended = ask.recommend && (options.find((o) => o.label === ask.recommend) ?? options.find((o) => o.id === ask.recommend));
   const responses = askResponses(ask);
@@ -262,8 +262,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
   const busy = answering.state === "busy";
   const done = answering.state === "done" || blockedDone;
   const disabled = busy || done || blocked || replyBusy || replyUncertain;
-  const showBlockedDismiss = Boolean(onDismissBlocked) && cardOffer(ask.card, "dismiss", true).offered;
-  const doneText = answering.state === "done" ? answering.text : t("assistant-brief.recorded_not_delivered");
+  const showBlockedDismiss = Boolean(onDismiss) && cardOffer(ask.card, "dismiss", true).offered;
   const open = () => openTask(todo.id);
 
 
@@ -445,16 +444,16 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
       )}
       <DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} />
       {/* held for the briefing (#5803): nothing was pushed for it, which is why it did not ring */}
-      {!hideBriefingMark && ask.for_briefing && !done && !replyDone && <BriefingMark />}
-      {ask.response && !done && !replyDone && (
+      {!hideBriefingMark && ask.for_briefing && answering.state !== "done" && !replyDone && <BriefingMark />}
+      {ask.response && answering.state !== "done" && !replyDone && (
         <p data-decision-response={ask.response} className="truncate text-label text-ink-2">
           {t("assistant-decisionrow.responded")}
         </p>
       )}
-      {terminal && !ask.terminal_option && !kept && answering.state !== "busy" && !done && !replyDone && (
+      {terminal && !ask.terminal_option && !kept && answering.state !== "busy" && !replyDone && (
         <Button tone="secondary" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
       )}
-      {blocker && !kept && !done && !replyDone && (
+      {blocker && !kept && !replyDone && (
         <div data-decision-blocked role="alert" className="flex min-w-0 items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange">
           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             {blocker.recorded && <span data-decision-recorded className="block">{t("assistant-brief.recorded_refused")}</span>}
@@ -467,7 +466,7 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
           )}
         </div>
       )}
-      {secondOpinionOn && !done && !replyDone && (
+      {secondOpinionOn && answering.state !== "done" && !replyDone && (
         <div data-decision-second-opinion className="flex min-w-0 flex-col gap-1.5">
           {!secondOpinionOpen ? (
             <div className="flex items-center">
@@ -489,15 +488,19 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
         </div>
       )}
       <div className="flex min-w-0 flex-col gap-1.5">
-      {done ? (
-        <p data-decision-done className="text-label text-ink-2 [overflow-wrap:anywhere]" title={doneText}>
-          {doneText}
+      {answering.state === "done" ? (
+        <p data-decision-done className="text-label text-ink-2 [overflow-wrap:anywhere]" title={answering.text}>
+          {answering.text}
         </p>
       ) : (
         <>
           {/* the round's answer is recorded but its Agent's computer refused it (#25490): said as that, with sending it
               again, dismissing it to the supervisor (#34424), and the way to the terminal that holds it */}
-          {kept && !replyDone && (
+          {kept && !replyDone && (blockedDone ? (
+            <p data-decision-done className="text-label text-ink-2 [overflow-wrap:anywhere]" title={t("assistant-brief.recorded_not_delivered")}>
+              {t("assistant-brief.recorded_not_delivered")}
+            </p>
+          ) : (
             <div data-decision-kept className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               <p role="status" className="rounded-control bg-orange-tint px-2.5 py-1.5 text-label text-orange [overflow-wrap:anywhere]">
                 {t("todos.ask_blocked", { option: kept })}
@@ -513,13 +516,13 @@ export function DecisionRow({ todo, ask, rowKey, admission, onBusyChange, onAnsw
                   <Button tone="secondary" className="touch-hit" onClick={openTerminal}>{t("assistant-decisionrow.open_terminal")}</Button>
                 ) : null}
                 {showBlockedDismiss && (
-                  <Button tone="quiet" className="touch-hit" busy={dismissingBlocked} disabled={disabled} onClick={onDismissBlocked}>
+                  <Button tone="quiet" className="touch-hit" busy={dismissingBlocked} disabled={disabled} onClick={onDismiss}>
                     {t("tasks-core.ask_dismiss")}
                   </Button>
                 )}
               </div>
             </div>
-          )}
+          ))}
           {!kept && !replyDone && options.length > 0 && (
             <ul className="flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
