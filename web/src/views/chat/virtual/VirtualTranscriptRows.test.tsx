@@ -19,11 +19,11 @@ function rows(count = 40): VirtualTranscriptRow[] {
       key: identity,
       lineId: identity,
       kind: "segment",
+      estimate: 120,
       segment: {
         identity,
         seg: { id: identity, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] },
         live: index === count - 1,
-        estimate: 120,
         cacheKey,
       },
       node: (

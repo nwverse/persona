@@ -6,8 +6,7 @@ export interface VirtualRowSegment {
   identity: string;
   seg: Segment;
   live: boolean;
-  /** Estimate before any measured height is cached. */
-  estimate: number;
+  collaborationRoles?: boolean;
   /** `(sessionKey, identity, widthBucket, foldState)` cache key. */
   cacheKey: string;
 }
@@ -19,7 +18,7 @@ export interface VirtualTranscriptRow {
   node: ReactNode;
   /** Line id (`ChatLineView`'s `[data-line]`), when the row is a line. */
   lineId?: string;
-  /** Height estimate for a non-segment row before it is measured. */
+  /** Optional height estimate. Unmeasured exchanges otherwise use their message content. */
   estimate?: number;
   /** Present for exchange rows (segment virtualization + height cache). */
   segment?: VirtualRowSegment;

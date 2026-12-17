@@ -1,9 +1,7 @@
 // Segment height estimates shared by the chat's virtualizer (off-screen rows before they are measured) and
 // SegmentView's first-draw --seg-est (used while the exchange is still outside the measured height cache).
-import { exchangeSteps, segmentIdentity, type Segment, type UserMessage } from "../../../lib/turns";
-import { workBlocks, type WorkNode } from "../../../lib/work-groups";
-import { estimateTurnToolViews } from "../../../lib/turn-tool-view-estimate";
-import { legacyEngineSwitch } from "../../../lib/engine-switch";
+import type { UserMessage } from "../../../lib/turns";
+import type { WorkNode } from "../../../lib/work-groups";
 
 /** A message longer than this many lines folds to ten of them (FOLDED), with "Expand" under it (the reference client's UserMessage). */
 export const BUBBLE_MAX_LINES = 14;
@@ -45,23 +43,4 @@ export function segmentHeight(user: UserMessage | undefined, nodes: WorkNode[], 
   if (engineSwitch) h += ENGINE_DIVIDER_HEIGHT;
   if (toolViews > 0) h += toolViews * TOOL_VIEW_HEIGHT + Math.max(0, toolViews - 1) * 8;
   return Math.round(h + gap * Math.max(0, nodes.length + (user ? 1 : 0) + (modelChange ? 1 : 0) + (engineSwitch ? 1 : 0) + (toolViews > 0 ? 1 : 0) - 1));
-}
-
-/** A cheap height estimate for a segment row the virtualizer has not measured yet. It mirrors the main blocks of
- *  SegmentView (bubble, work, reply, dividers) without running any of the heavy child renderers. */
-export function estimateSegmentHeight(seg: Segment, opts: { collaborationRoles?: boolean; isOpen?: (group: WorkNode) => boolean } = {}): number {
-  const own = exchangeSteps(seg);
-  const nodes = workBlocks(own, {
-    live: false,
-    turnStart: seg.user?.ts ?? seg.start,
-    streaming: false,
-    identity: segmentIdentity(seg),
-    interrupted: seg.cut,
-    collaborationRoles: opts.collaborationRoles,
-    isOpen: opts.isOpen ?? (() => false),
-  });
-  const divided = Boolean(seg.modelChange?.refusal);
-  const engineSwitch = opts.collaborationRoles ? seg.engineSwitch : legacyEngineSwitch(seg.engineSwitch);
-  const toolViews = estimateTurnToolViews(own);
-  return segmentHeight(seg.user, nodes, divided, Boolean(engineSwitch), toolViews);
 }

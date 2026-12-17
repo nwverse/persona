@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { chatLines } from "../../../lib/turns";
-import { forgetExpanded, openExpanded } from "../expanded";
+import { forgetExpanded, openExpanded, openFoldRange } from "../expanded";
 import { segmentFoldState } from "./fold-state";
 
 beforeEach(() => forgetExpanded());
@@ -29,6 +29,15 @@ describe("segment fold state", () => {
     expect(state).toContain("mac/s1:g:a2#0");
     expect(state).not.toContain("mac/s1:other");
     expect(state).not.toContain("closed:x");
+  });
+
+  it("tracks overlapping fold ranges in a stable order and ignores distant ranges", () => {
+    const { seg, lineId } = fixture();
+    openFoldRange("mac/s1:", 10, 20);
+    expect(segmentFoldState("mac/s1:", seg, lineId)).toBe("");
+    openFoldRange("mac/s1:", 2, 4);
+    openFoldRange("mac/s1:", 1, 1);
+    expect(segmentFoldState("mac/s1:", seg, lineId)).toBe("range:1-1,range:2-4");
   });
 
   it("is stable across unrelated expansions, and changes when this exchange opens", () => {

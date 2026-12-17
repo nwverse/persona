@@ -9,6 +9,30 @@ import { getMeasuredHeight, setMeasuredHeight } from "./height-cache";
 import { DEFAULT_VIRTUAL_VIEW as DEFAULT_VIEW, observeViewport, observeOffset } from "./scroll-observer";
 import { isPinnedRow, observePinChanges } from "./pins";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "./types";
+import { exchangeSteps, segmentIdentity, type Segment } from "../../../lib/turns";
+import { workBlocks } from "../../../lib/work-groups";
+import { estimateTurnToolViews } from "../../../lib/turn-tool-view-estimate";
+import { legacyEngineSwitch } from "../../../lib/engine-switch";
+import { segmentHeight } from "./estimate";
+
+/** A cheap height estimate for a segment row the virtualizer has not measured yet. It mirrors the main blocks of
+ *  SegmentView (bubble, work, reply, dividers) without running any of the heavy child renderers. */
+function estimateSegmentHeight(seg: Segment, collaborationRoles?: boolean): number {
+  const own = exchangeSteps(seg);
+  const nodes = workBlocks(own, {
+    live: false,
+    turnStart: seg.user?.ts ?? seg.start,
+    streaming: false,
+    identity: segmentIdentity(seg),
+    interrupted: seg.cut,
+    collaborationRoles,
+    isOpen: () => false,
+  });
+  const divided = Boolean(seg.modelChange?.refusal);
+  const engineSwitch = collaborationRoles ? seg.engineSwitch : legacyEngineSwitch(seg.engineSwitch);
+  const toolViews = estimateTurnToolViews(own);
+  return segmentHeight(seg.user, nodes, divided, Boolean(engineSwitch), toolViews);
+}
 
 /** The transcript's flex gap (`gap-3.5` = 0.875rem = 14px). */
 export const TRANSCRIPT_ROW_GAP = 14;
@@ -139,7 +163,8 @@ export function VirtualTranscriptRows({
     if (!row) return 0;
     if (row.segment) {
       const cached = getMeasuredHeight(row.segment.cacheKey);
-      return cached ?? Math.max(1, row.segment.estimate);
+      // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
+      return cached ?? Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
     }
     // A non-segment row (day divider, feed card, ...) keeps a height measured while the transcript was drawn in flow.
     return getMeasuredHeight(`row:${row.key}`) ?? Math.max(1, row.estimate ?? 40);

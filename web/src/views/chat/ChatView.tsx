@@ -59,7 +59,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePic
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type Segment, type UserMessage } from "../../lib/turns";
 import { collectBlockedReviewIds } from "../../lib/internal-card-review";
 import { relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
@@ -221,7 +221,6 @@ import type { LoadOutcome } from "./ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "./search-reveal";
 import type { VirtualRowSizeChange } from "./virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "./virtual/types";
-import { estimateSegmentHeight } from "./virtual/estimate";
 import { heightCacheKey, setMeasuredHeight } from "./virtual/height-cache";
 import { segmentFoldState } from "./virtual/fold-state";
 import { useWidthBucket } from "./virtual/useWidthBucket";
@@ -4232,22 +4231,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
+  const segmentKey = (identity: string, seg: Segment) => heightCacheKey({
+    sessionKey, segmentIdentity: identity, widthBucket, foldState: segmentFoldState(`${sessionKey}:`, seg, identity),
+  });
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
     if (line.kind === "segment") {
       const identity = line.id;
-      const cacheKey = heightCacheKey({
-        sessionKey: `${mid}/${sid}`,
-        segmentIdentity: identity,
-        widthBucket,
-        foldState: segmentFoldState(`${mid}/${sid}:`, line.seg, identity),
-      });
-      const estimate = estimateSegmentHeight(line.seg, { collaborationRoles });
+      const cacheKey = segmentKey(identity, line.seg);
       transcriptRows.push({
         key,
         lineId: line.id,
         kind: "segment",
-        estimate,
-        segment: { identity, seg: line.seg, live: line.live, estimate, cacheKey },
+        segment: { identity, seg: line.seg, live: line.live, collaborationRoles, cacheKey },
         node,
         ...extra,
       });
@@ -4259,12 +4254,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
-  const virtualHeightKey = useCallback((row: VirtualTranscriptRow) => row.segment ? heightCacheKey({
-    sessionKey: `${mid}/${sid}`,
-    segmentIdentity: row.segment.identity,
-    widthBucket,
-    foldState: segmentFoldState(`${mid}/${sid}:`, row.segment.seg, row.segment.identity),
-  }) : undefined, [mid, sid, widthBucket]);
   // Short transcripts draw in normal flow and never fetch the virtualizer chunk; watch each mounted exchange's own
   // box so delayed content (opened folds, pictures, attachments) still moves the view by the change above its top
   // before paint, as VirtualTranscriptRows does for windowed rows. Windowed rows are not watched here (no double
@@ -5252,7 +5241,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}
-                        heightKeyFor={virtualHeightKey}
+                        heightKeyFor={({ segment }) => segment && segmentKey(segment.identity, segment.seg)}
                         onRowsCommitted={captureVirtualAnchor}
                       />
                     </Suspense>

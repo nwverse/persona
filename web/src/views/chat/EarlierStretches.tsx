@@ -10,7 +10,6 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { VirtualTranscriptRows, type VirtualRowSizeChange } from "./virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptRow } from "./virtual/types";
-import { estimateSegmentHeight } from "./virtual/estimate";
 import { heightCacheKey } from "./virtual/height-cache";
 import { segmentFoldState } from "./virtual/fold-state";
 import { api, errorText, sessionHistoryNotFound, sessionPath } from "../../lib/api";
@@ -380,13 +379,11 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
           widthBucket,
           foldState: segmentFoldState(scope, line.seg, identity),
         });
-        const estimate = estimateSegmentHeight(line.seg, { collaborationRoles: base.collaborationRoles });
         out.push({
           key: line.id,
           lineId: line.id,
           kind: "segment",
-          estimate,
-          segment: { identity, seg: line.seg, live: line.live, estimate, cacheKey },
+          segment: { identity, seg: line.seg, live: line.live, collaborationRoles: base.collaborationRoles, cacheKey },
           node,
         });
       } else {
