@@ -84,14 +84,14 @@ func lockPageRoutineGrant(ctx context.Context, tx pgx.Tx, page *AssistantPageRow
 }
 
 // FillAssistantPageKeys gives the stored view of page pageID its missing component keys (fill), with the page and its
-// routine's grant locked, and stores the grant fill rewrites with them. A key is no content: the page's version,
-// history and write counts stay. A missing or removed page is left alone; filling a page that has its keys changes
-// nothing.
-func (d *DB) FillAssistantPageKeys(ctx context.Context, pageID string, fill PageKeyFill) error {
+// routine's grant locked, and stores the grant fill rewrites with them; rewrote says it did. A key is no content: the
+// page's version and write counts stay, and the current version's history row takes the keys too, so restoring it
+// keeps them. A missing or removed page is left alone; filling a page that has its keys changes nothing.
+func (d *DB) FillAssistantPageKeys(ctx context.Context, pageID string, fill PageKeyFill) (rewrote bool, err error) {
 	if pageID == "" || fill == nil {
-		return nil
+		return false, nil
 	}
-	err := d.pagesTx(ctx, false, func(tx pgx.Tx) error {
+	err = d.pagesTx(ctx, false, func(tx pgx.Tx) error {
 		page, err := scanAssistantPage(tx.QueryRow(ctx, `SELECT `+assistantPageColumns+`
 			FROM assistant_pages WHERE id=$1 FOR UPDATE`, pageID), true)
 		if errors.Is(err, ErrAssistantPageNotFound) {
@@ -121,13 +121,15 @@ func (d *DB) FillAssistantPageKeys(ctx context.Context, pageID string, fill Page
 		_, err = tx.Exec(ctx, `UPDATE assistant_page_grants SET slots=$5
 			WHERE page_id=$1 AND grantee_kind=$2 AND grantee_ref=$3 AND rights=$4`,
 			page.ID, AssistantPageGrantRoutine, page.RoutineID, AssistantPageRightData, rewritten)
+		rewrote = err == nil
 		return err
 	})
-	return err
+	return rewrote && err == nil, err
 }
 
-// fillPageKeys stores the keys fill gives page's view (page.View is updated in place) and returns the grant fill
-// rewrote, nil when it stays. Keys are only stored with the grant they belong to: no keys, no rewrite.
+// fillPageKeys stores the keys fill gives page's view (page.View is updated in place), in the page and in its current
+// version's history row, and returns the grant fill rewrote, nil when it stays. Keys are only stored with the grant
+// they belong to: no keys, no rewrite.
 func fillPageKeys(ctx context.Context, tx pgx.Tx, page *AssistantPageRow, grant json.RawMessage, fill PageKeyFill) (json.RawMessage, error) {
 	view, rewritten, err := fill(page.View, grant)
 	if err != nil || view == nil {
@@ -137,6 +139,10 @@ func fillPageKeys(ctx context.Context, tx pgx.Tx, page *AssistantPageRow, grant 
 		return nil, nil // past the store's size with its keys: the page stays as it was, its components unkeyed
 	}
 	if _, err := tx.Exec(ctx, `UPDATE assistant_pages SET view=$2 WHERE id=$1`, page.ID, []byte(view)); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE assistant_page_versions SET view=$3 WHERE page_id=$1 AND version=$2`,
+		page.ID, page.Version, []byte(view)); err != nil {
 		return nil, err
 	}
 	page.View = view

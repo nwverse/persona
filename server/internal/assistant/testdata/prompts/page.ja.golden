@@ -1,4 +1,4 @@
-Draft dashboard via view, from_view (own card, shown version) or watch. Owner keeps. Bind schedule_routine.page_id now. Update replaces view/watch. Kept display fixed. Alert edits disable alerts. Patch kept pages only. Get on conflict. Reuse key for retries. Ask before resuming paused/restored pages. Remove needs reason.
+Draft dashboard via view, from_view (own card, shown version) or watch. Owner keeps. Bind schedule_routine.page_id now. Update replaces view/watch. Kept display fixed; to update a kept page, get it first and send each component back with its key. Alert edits disable alerts. Patch kept pages only. Get on conflict. Reuse key for retries. Ask before resuming paused/restored pages. Remove needs reason.
 
 タイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。
 

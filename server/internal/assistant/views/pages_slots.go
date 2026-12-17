@@ -156,7 +156,7 @@ func (c *Component) usePageSlots(ctx context.Context, routine string, writer db.
 	if err != nil {
 		return "", err
 	}
-	if err := fillPageKeys(ctx, store, in.ID); err != nil {
+	if err := c.FillKeys(ctx, store, in.ID); err != nil {
 		return "", err
 	}
 	var result string

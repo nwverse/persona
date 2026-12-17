@@ -1,4 +1,4 @@
-Draft dashboard via view, from_view (own card, shown version) or watch. Owner keeps. Bind schedule_routine.page_id now. Update replaces view/watch. Kept display fixed. Alert edits disable alerts. Patch kept pages only. Get on conflict. Reuse key for retries. Ask before resuming paused/restored pages. Remove needs reason.{{template "shared/mcp_language" .}}
+Draft dashboard via view, from_view (own card, shown version) or watch. Owner keeps. Bind schedule_routine.page_id now. Update replaces view/watch. Kept display fixed; to update a kept page, get it first and send each component back with its key. Alert edits disable alerts. Patch kept pages only. Get on conflict. Reuse key for retries. Ask before resuming paused/restored pages. Remove needs reason.{{template "shared/mcp_language" .}}
 
 ```json
 {

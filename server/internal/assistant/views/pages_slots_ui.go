@@ -22,7 +22,7 @@ func (r *pageRequest) pageSlotAction(ctx context.Context, page *db.AssistantPage
 	}
 	if action != "persona.revoke" {
 		// A page kept before its components had keys gets them here, so the menu can name them.
-		if err := fillPageKeys(ctx, r.st, page.ID); err != nil {
+		if err := r.s.FillKeys(ctx, r.st, page.ID); err != nil {
 			return extension.ActionResult{}, err
 		}
 		current, err := r.st.AssistantPage(ctx, page.ID)

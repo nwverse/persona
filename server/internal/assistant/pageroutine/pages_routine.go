@@ -506,7 +506,7 @@ func (c *Component) PrepareRun(ctx context.Context, t schedule.Task) (header str
 	}
 	data := prompts.PageRoutineRun{PageID: p.ID}
 	// A page kept before its components had keys gets them (and its Keep grant names them) before the run reads them.
-	if err := st.FillAssistantPageKeys(ctx, p.ID, views.FillPageKeys); err != nil {
+	if err := c.host.Views().FillKeys(ctx, st, p.ID); err != nil {
 		return "", i18n.Err("assistant-page-routine.skip_unavailable")
 	}
 	err = st.WithAssistantPageSlots(ctx, p.ID, t.ID, func(_ context.Context, page *db.AssistantPageRow, raw json.RawMessage) error {

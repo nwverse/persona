@@ -149,7 +149,7 @@ func TestPageHasRoutineData(t *testing.T) {
 		want              bool
 	}{
 		{"sections only", sectionsOnlyView, "", true},
-		{"unkeyed metric", `{"sections":[{"items":[{"type":"metric","label":"N","value":"1"}]}]}`, "", true},
+		{"unkeyed metric", `{"fallback":"N","sections":[{"items":[{"type":"metric","label":"N","value":"1"}]}]}`, "", true},
 		{"markdown and a button", nothingToUpdateView, "", false},
 		{"keyed metric", `{"sections":[{"items":[{"type":"metric","key":"n","label":"N","value":"1"}]}]}`, "", true},
 		{"watch", "", `{"display":"number","question":"Count"}`, true},
