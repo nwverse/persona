@@ -1793,8 +1793,8 @@ The primary knowledge-base directory may contain a hidden `.lexicon.json` file. 
 ```json
 {
   "version": 1,
-  "equivalents": [["阿尔法", "alpha", "ALP"]],
-  "domains": [{"id": "platform", "names": ["平台", "Platform"], "terms": ["网关", "gateway"]}]
+  "equivalents": [["alpha", "alpha alias", "ALP"]],
+  "domains": [{"id": "platform", "names": ["Platform"], "terms": ["gateway"]}]
 }
 ```
 
