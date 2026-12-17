@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -1660,8 +1661,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
-		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(s.idleCloseAfter(ctx) / time.Hour),
-		DoneCloseMinutes:               int(s.doneCloseAfter(ctx) / time.Minute),
+		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(idleclose.IdleAfter(v.IdleCloseHours) / time.Hour),
+		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,

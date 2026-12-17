@@ -80,15 +80,21 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 		want Decision
 	}{
 		{
-			name: "done ignores recent open task update",
-			edit: func(s *proto.Session) { s.Status = proto.StatusDone },
+			name: "done ignores recent open decision-wait update",
+			edit: func(s *proto.Session) {
+				s.Status = proto.StatusDone
+				s.Work = &proto.WorkState{Phase: proto.WorkDone}
+			},
 			idle: idle, done: doneDelay,
-			task: NewTaskProtection(true, now.Add(-time.Hour), false),
+			task: NewTaskProtection(true, now.Add(-time.Hour), false).WithDecisionWait(true),
 			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
 		},
 		{
 			name: "done still waits for its own quiet period",
-			edit: func(s *proto.Session) { s.Status, s.UpdatedAt = proto.StatusDone, recent },
+			edit: func(s *proto.Session) {
+				s.Status, s.UpdatedAt = proto.StatusDone, recent
+				s.Work = &proto.WorkState{Phase: proto.WorkDone}
+			},
 			idle: 0, done: doneDelay,
 			want: Decision{},
 		},
@@ -100,7 +106,10 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 		},
 		{
 			name: "done keeps user acceptance protection",
-			edit: func(s *proto.Session) { s.Status = proto.StatusDone },
+			edit: func(s *proto.Session) {
+				s.Status = proto.StatusDone
+				s.Work = &proto.WorkState{Phase: proto.WorkDone}
+			},
 			idle: idle, done: doneDelay,
 			task: NewTaskProtection(true, now, true),
 			want: Decision{},
@@ -122,6 +131,41 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 			},
 			idle: idle, done: doneDelay,
 			want: Decision{},
+		},
+		{
+			name: "done status without work evidence cannot bypass open task protection",
+			edit: func(s *proto.Session) { s.Status = proto.StatusDone },
+			idle: idle, done: doneDelay,
+			task: NewTaskProtection(true, now.Add(-time.Hour), false),
+			want: Decision{},
+		},
+		{
+			name: "empty work phase is not done evidence",
+			edit: func(s *proto.Session) {
+				s.Status = proto.StatusDone
+				s.Work = &proto.WorkState{}
+			},
+			idle: 0, done: doneDelay,
+			want: Decision{},
+		},
+		{
+			name: "done evidence on an active open todo stays under the ordinary protection",
+			edit: func(s *proto.Session) {
+				s.Status = proto.StatusDone
+				s.Work = &proto.WorkState{Phase: proto.WorkDone}
+			},
+			idle: idle, done: doneDelay,
+			task: NewTaskProtection(true, now.Add(-time.Hour), false),
+			want: Decision{},
+		},
+		{
+			name: "viewed idle terminal with done evidence uses the completed tier",
+			edit: func(s *proto.Session) {
+				s.Status = proto.StatusIdle
+				s.Work = &proto.WorkState{Phase: proto.WorkDone}
+			},
+			idle: 0, done: doneDelay,
+			want: Decision{close: true, tier: TierDone, quiet: 13 * time.Hour},
 		},
 		{
 			name: "ordinary idle keeps recent open task protection",
@@ -173,7 +217,6 @@ func TestDoneWorkingBackgroundStartsQuietOnlyAfterItEnds(t *testing.T) {
 	s.State = proto.StateIdle
 	s.Work = &proto.WorkState{Phase: proto.WorkDone}
 	s.Background = nil
-	s.UpdatedAt = ended
 	if Busy(s) {
 		t.Fatal("idle session after background work still counted as busy")
 	}

@@ -19,16 +19,6 @@ import (
 // blocked: the user, another agent, CI or a deploy, a transient error), and one of an open task unless that task has
 // itself been quiet for three times the idle time.
 
-// idleCloseAfter is the ordinary idle tier's delay; 0 turns only that tier off.
-func (s *Service) idleCloseAfter(ctx context.Context) time.Duration {
-	return idleclose.IdleAfter(s.settings(ctx).IdleCloseHours)
-}
-
-// doneCloseAfter is the completed-session tier's delay; 0 turns only that tier off.
-func (s *Service) doneCloseAfter(ctx context.Context) time.Duration {
-	return idleclose.DoneAfter(s.settings(ctx).DoneCloseMinutes)
-}
-
 // idleSeen: (machine, session) → when the pass first saw it running in a pane. A resumed agent's last activity can be
 // old until its first step lands, so the idle time counts from the later of the two. The map lives in memory only: the
 // first list of a machine after the hub starts (marked by idlePrimed) counts from each agent's own last activity
@@ -39,19 +29,53 @@ type idleSeen map[[2]string]time.Time
 // idlePrimed is the mark of a machine whose running agents the pass has listed once since the hub started.
 func idlePrimed(machine string) [2]string { return [2]string{machine, ""} }
 
-// openTaskOf reports key's open task, its last activity, and whether personal verification still protects it.
+// openTaskOf reports key's open tasks, their latest activity, and whether personal verification still protects one.
 func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userCheck bool) {
+	open, touched, userCheck, _ = s.sessionTodoGate(key)
+	return
+}
+
+// sessionTodoGate examines every open to-do linked to the session, not only the activeBySession owner. waiting is true
+// only when there is no open to-do or all of them are intentional decision waits. touched is the newest update among
+// them so the ordinary 36h protection also sees a second, recently active to-do.
+func (s *Service) sessionTodoGate(key [2]string) (open bool, touched time.Time, userCheck, waiting bool) {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
-	id, ok := s.todos.activeBySession[key]
-	if !ok {
-		return false, time.Time{}, false
+	activeID := s.todos.activeBySession[key]
+	waiting = true
+	for id, t := range s.todos.todos {
+		if t == nil || t.DoneAt != nil {
+			continue
+		}
+		linked := id == activeID
+		if !linked {
+			for _, a := range t.Agents {
+				if a.active() && a.MachineID == key[0] && a.SessionID == key[1] {
+					linked = true
+					break
+				}
+			}
+		}
+		if !linked {
+			continue
+		}
+		open = true
+		if t.UpdatedAt.After(touched) {
+			touched = t.UpdatedAt
+		}
+		state := t.Supervision.state(*t)
+		userCheck = userCheck || state == reviewUserCheck
+		if !orphanWaitsOnDecision(*t) {
+			waiting = false
+		}
 	}
-	t := s.todos.todos[id]
-	if t == nil {
-		return true, time.Time{}, false
+	if activeID != "" {
+		if t := s.todos.todos[activeID]; t == nil || t.DoneAt == nil && !open {
+			// The active index can outlive its row only in a partially reloaded store. Fail closed.
+			open, waiting = true, false
+		}
 	}
-	return true, t.UpdatedAt, t.Supervision.state(*t) == reviewUserCheck
+	return
 }
 
 // idleCloseable keeps the original ordinary-idle predicate for root callers and tests.
@@ -61,12 +85,12 @@ func idleCloseable(c proto.Session, since, now time.Time, idle time.Duration, op
 
 // closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleCloseable).
 func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused, completed doneSeen, seen idleSeen) {
-	idle := s.idleCloseAfter(ctx)
-	done := s.doneCloseAfter(ctx)
+	idle := idleclose.IdleAfter(s.settings(ctx).IdleCloseHours)
+	done := idleclose.DoneAfter(s.settings(ctx).DoneCloseMinutes)
 	if (idle <= 0 && done <= 0) || !s.todosLoaded() {
 		return
 	}
-	now := time.Now()
+	now := s.taskActivityNow()
 	running := map[[2]string]bool{}
 	closedTasks := map[[2]string]bool{}
 	for _, a := range s.doneTaskAgents() {
@@ -122,9 +146,9 @@ func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused,
 				seen[key] = now
 				continue
 			}
-			open, touched, userCheck := s.openTaskOf(key)
+			open, touched, userCheck, waiting := s.sessionTodoGate(key)
 			decision := idleclose.Closeable(c, since, now, idle, done,
-				idleclose.NewTaskProtection(open, touched, userCheck))
+				idleclose.NewTaskProtection(open, touched, userCheck).WithDecisionWait(waiting))
 			if !decision.ShouldClose() {
 				continue
 			}

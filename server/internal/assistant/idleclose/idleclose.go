@@ -33,14 +33,22 @@ const (
 // protects the Agent; touched only protects the ordinary idle tier while the to-do is active. Its zero value has no
 // open-to-do protection.
 type TaskProtection struct {
-	open      bool
-	touched   time.Time
-	userCheck bool
+	open         bool
+	touched      time.Time
+	userCheck    bool
+	decisionWait bool
 }
 
 // NewTaskProtection builds the root's to-do facts for Closeable.
 func NewTaskProtection(open bool, touched time.Time, userCheck bool) TaskProtection {
 	return TaskProtection{open: open, touched: touched, userCheck: userCheck}
+}
+
+// WithDecisionWait says every open to-do bound to the session is an intentional decision wait. It is the only open-to-do
+// state that permits the completed tier to bypass the ordinary recent-update protection.
+func (t TaskProtection) WithDecisionWait(waiting bool) TaskProtection {
+	t.decisionWait = waiting
+	return t
 }
 
 // Decision is the policy result. Its state stays private to satisfy the library-layer record rules; the accessors
@@ -83,6 +91,13 @@ func ValidDoneMinutes(minutes int) bool {
 	return minutes >= 0 && minutes <= MaxDoneCloseMinutes
 }
 
+// HasDoneEvidence reports the two terminal display states plus the runtime's explicit completed work phase. The status
+// alone is only a herdr unread marker: a viewed terminal changes done to idle, while triage/failure may leave Work nil.
+func HasDoneEvidence(c proto.Session) bool {
+	return (c.Status == proto.StatusDone || c.Status == proto.StatusIdle) &&
+		c.Work != nil && c.Work.Phase == proto.WorkDone
+}
+
 // Closeable applies the work-state and to-do protections before the ordinary and completed timing rules.
 // The caller still applies owner activity, App viewers, node refusals and the node's own final guard.
 func Closeable(c proto.Session, since, now time.Time, idle, done time.Duration, task TaskProtection) Decision {
@@ -92,7 +107,7 @@ func Closeable(c proto.Session, since, now time.Time, idle, done time.Duration, 
 	if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || !c.Work.WakeAt.IsZero()) {
 		return Decision{}
 	}
-	if done > 0 && c.Status == proto.StatusDone && RetirableAfter(c, since, now, done) {
+	if done > 0 && HasDoneEvidence(c) && (!task.open || task.decisionWait) && RetirableAfter(c, since, now, done) {
 		return Decision{close: true, tier: TierDone, quiet: Quiet(c, since, now)}
 	}
 	if idle <= 0 {

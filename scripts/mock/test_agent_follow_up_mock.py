@@ -79,6 +79,17 @@ class AgentFollowUpMockTests(unittest.TestCase):
         self.assertEqual(call(base, "/api/v1/assistant", {"task_workspace_preference": "prefer-new"})["task_workspace_preference"], "prefer-new")
         self.assertEqual(status(base, "/api/v1/assistant", {"task_workspace_preference": "somewhere"}), 400)
 
+    def test_done_close_minutes_validation_and_sparse_write(self):
+        base = self.serve()
+        self.assertEqual(call(base, "/api/v1/assistant")["done_close_minutes"], 30)
+        for value in (-1, 525601):
+            self.assertEqual(status(base, "/api/v1/assistant", {"done_close_minutes": value}), 400)
+        self.assertEqual(call(base, "/api/v1/assistant", {"done_close_minutes": 0})["done_close_minutes"], 0)
+        after = call(base, "/api/v1/assistant", {"idle_close_hours": 6})
+        self.assertEqual(after["done_close_minutes"], 0, "an omitted field must keep its stored value")
+        self.assertEqual(after["idle_close_hours"], 6)
+        self.assertEqual(call(base, "/api/v1/assistant", {"done_close_minutes": 45})["done_close_minutes"], 45)
+
     def test_session_names_need_the_manager_named_and_stay_in_range(self):
         base = self.serve()
         self.assertEqual(status(base, "/api/v1/assistant", {"agent_auto_naming_max": 5}), 400, "no manager named")

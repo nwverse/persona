@@ -177,28 +177,23 @@ func TestDoneCloseFailsClosedWhenActivityUnknown(t *testing.T) {
 	startedTask(t, s, f)
 	old := time.Now().Add(-2 * time.Hour)
 	row := idleAgent(old)
-	row.Status, row.State = proto.StatusDone, proto.StateIdle
+	row.Status, row.State, row.Work = proto.StatusDone, proto.StateIdle, &proto.WorkState{Phase: proto.WorkDone}
 	f.setSessions("box", row)
 
 	st := newSettingsFaultStore()
 	st.failRead = taskActivityKey
 	s.setStore(func() Store { return st })
 	s.taskActivity.mu.Lock()
-	s.taskActivity.loaded = false
-	clear(s.taskActivity.times)
+	s.taskActivity.loaded, s.taskActivity.times = false, nil
 	s.taskActivity.mu.Unlock()
 	seen := idleSeen{{"box", "s1"}: old, idlePrimed("box"): time.Now()}
 
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	if got := f.retires(); len(got) != 0 {
-		t.Fatalf("done tier closed while owner activity was unknown: %v", got)
-	}
+	assertRetired(t, f)
 
 	st.failRead = ""
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
-		t.Fatalf("done tier did not resume after activity loaded: %v", got)
-	}
+	assertRetired(t, f, "s1")
 }
 
 func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {

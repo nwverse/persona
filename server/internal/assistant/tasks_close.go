@@ -129,17 +129,6 @@ func (s *Service) doneTaskAgents() []doneTaskAgent {
 	return out
 }
 
-// Root adapters for the shared retirement policy in idleclose.
-func retirable(s proto.Session, doneAt, now time.Time) bool {
-	return idleclose.RetirableAfter(s, doneAt, now, taskCloseIdle)
-}
-
-func retirableAfter(s proto.Session, doneAt, now time.Time, idle time.Duration) bool {
-	return idleclose.RetirableAfter(s, doneAt, now, idle)
-}
-
-func taskAgentHasUnfinishedWork(c proto.Session) bool { return idleclose.HasUnfinishedWork(c) }
-
 // closeDoneTaskAgents stops eligible agents of done tasks; refused remembers the sessions a node would not close,
 // seen what each agent did since its task was done.
 func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefused, seen doneSeen) {
@@ -193,7 +182,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 			since = w.running
 		}
 		startupBlocked := now.Sub(a.doneAt) >= taskCloseIdle && blockedAtTaskStartup(c)
-		if !startupBlocked && (!retirable(c, since, now) || (runtimeCanClose(c) && !s.closeEndedTerminals(ctx))) {
+		if !startupBlocked && (!idleclose.RetirableAfter(c, since, now, taskCloseIdle) || (runtimeCanClose(c) && !s.closeEndedTerminals(ctx))) {
 			continue
 		}
 		if s.sessionActivityReason(ctx, a.machine, a.session, now) != "" {
@@ -233,7 +222,7 @@ func (s *Service) closeDoneTaskAgents(ctx context.Context, refused taskCloseRefu
 func blockedAtTaskStartup(c proto.Session) bool {
 	return c.StartedByPersona && !c.Assistant && c.SourceKind == "" && !c.Starting && c.PaneID != "" &&
 		c.Status == proto.StatusBlocked && c.State != proto.StateWorking && c.UpdatedAt.IsZero() &&
-		!c.BackgroundWorking && !c.BackgroundWaiting && !taskAgentHasUnfinishedWork(c)
+		!c.BackgroundWorking && !c.BackgroundWaiting && !idleclose.HasUnfinishedWork(c)
 }
 
 // doneTaskAgentStillLinked rechecks ownership after fetching the agent's row.
