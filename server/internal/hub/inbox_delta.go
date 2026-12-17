@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/inboxdelta"
 )
 
@@ -72,19 +73,19 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 	}
 	started := time.Now()
 	var relay time.Duration
-	askOne := func(id, since string) (listAnswer, inboxdelta.Head, *bufferedWriter) {
+	askOne := func(id, since string) (listAnswer, assistantwire.InboxSinceHead, *bufferedWriter) {
 		bw := newBufferedWriter()
 		start := time.Now()
 		ask(bw, sinceSet(r, &since), id)
 		relay += time.Since(start)
 		a := listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}
-		var head inboxdelta.Head
+		var head assistantwire.InboxSinceHead
 		if !a.ok() || json.Unmarshal(a.body, &head) != nil || head.Cursor == "" {
-			return listAnswer{}, inboxdelta.Head{}, bw
+			return listAnswer{}, assistantwire.InboxSinceHead{}, bw
 		}
 		if head.Partial {
 			if len(ids) != 1 || since != "0" || q.Get("first") != "50" || head.Delta {
-				return listAnswer{}, inboxdelta.Head{}, bw
+				return listAnswer{}, assistantwire.InboxSinceHead{}, bw
 			}
 			if a.localize != nil {
 				a.localize.slot.initial = true
@@ -93,7 +94,7 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 		return a, head, nil
 	}
 	answers := make([]listAnswer, len(ids))
-	heads := make([]inboxdelta.Head, len(ids))
+	heads := make([]assistantwire.InboxSinceHead, len(ids))
 	delta := true
 	for i, id := range ids {
 		a, head, failed := askOne(id, held[id])

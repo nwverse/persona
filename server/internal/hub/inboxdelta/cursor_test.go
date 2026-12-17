@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestInboxCursorsRoundTrip(t *testing.T) {
@@ -23,7 +25,7 @@ func TestInboxCursorsRoundTrip(t *testing.T) {
 
 func TestStampKeepsManagerIdentityAcrossRemovals(t *testing.T) {
 	ids := []string{"a", "b"}
-	heads := []Head{
+	heads := []assistantwire.InboxSinceHead{
 		{Cursor: "1", Delta: true, Removed: []json.RawMessage{json.RawMessage(`{"id":"x"}`)}},
 		{Cursor: "2", Delta: true, Removed: []json.RawMessage{json.RawMessage(`{"id":"x","manager":"stale"}`)}},
 	}

@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 const cursorPrefix = "m1."
@@ -54,17 +56,9 @@ func Join(ids, cursors []string, omitFolded bool) string {
 	return cursorHead(omitFolded) + base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// Head is what a manager's answer to `since` says besides its items.
-type Head struct {
-	Cursor  string            `json:"cursor"`
-	Delta   bool              `json:"delta"`
-	Partial bool              `json:"partial"`
-	Removed []json.RawMessage `json:"removed"`
-}
-
 // Stamp replaces the first manager's delta metadata on a merged list. The
 // ordered heads correspond to ids, after any retries for a full response.
-func Stamp(top map[string]json.RawMessage, ids []string, heads []Head, omitFolded, delta bool) {
+func Stamp(top map[string]json.RawMessage, ids []string, heads []assistantwire.InboxSinceHead, omitFolded, delta bool) {
 	cursors := make([]string, len(ids))
 	for i := range heads {
 		cursors[i] = heads[i].Cursor

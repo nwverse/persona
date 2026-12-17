@@ -121,7 +121,7 @@ func TestBusReadGzipMergedInbox(t *testing.T) {
 	t.Run("merged cursor", func(t *testing.T) {
 		plain := read(t, "&since=", "identity", false)
 		packed := read(t, "&since=", "packed", false)
-		var reply inboxdelta.Head
+		var reply assistantwire.InboxSinceHead
 		if plain.Code != http.StatusOK || packed.Code != http.StatusOK || !bytes.Equal(plain.Body.Bytes(), packed.Body.Bytes()) ||
 			json.Unmarshal(packed.Body.Bytes(), &reply) != nil {
 			t.Fatalf("merged cursor: identity %d, gzip %d", plain.Code, packed.Code)
