@@ -57,7 +57,7 @@ func dedupeNode(t *testing.T) (n *Node, w *wireRec, list func()) {
 	w = &wireRec{}
 	n, hub := runtimeNodeTapped(t, nil, w)
 	w.mu.Lock()
-	w.pending = &n.sent.pending
+	w.pending = n.sent.PendingCounter()
 	w.mu.Unlock()
 	list = func() {
 		if err := hub.nodePeer.Call(context.Background(), "sessions.list", map[string]any{}, nil); err != nil {
@@ -70,7 +70,7 @@ func dedupeNode(t *testing.T) (n *Node, w *wireRec, list func()) {
 		if at == 0 {
 			t.Fatal("the sessions.list answer was written after its request ended")
 		}
-		waitFor(t, "the answer seen written", func() bool { return n.sent.pending.Load() == 0 })
+		waitFor(t, "the answer seen written", func() bool { return n.sent.PendingCounter().Load() == 0 })
 	}
 	return n, w, list
 }
@@ -121,11 +121,11 @@ func TestSessionsChangedOnlyWhenTheBytesDiffer(t *testing.T) {
 					list()
 				case "pending": // an answer being built or written
 					ctx, cancel := context.WithCancel(context.Background())
-					n.sent.answering(ctx)
+					n.sent.Answering(ctx)
 					answered = cancel
 				case "answered":
 					answered()
-					waitFor(t, "the answer seen written", func() bool { return n.sent.pending.Load() == 0 })
+					waitFor(t, "the answer seen written", func() bool { return n.sent.PendingCounter().Load() == 0 })
 				case "reconnect":
 					w = &wireRec{}
 					n.peer = rpc.New("n", w)

@@ -3000,10 +3000,7 @@ func (n *Node) notifyListWithCompleteness(list []proto.Session, incomplete bool)
 	}
 	list = n.visibleSessions(list)
 	n.rememberSessionProbeList(list)
-	key := listKey(list)
-	if incomplete {
-		key = "incomplete:" + key
-	}
+	key := nodekit.ListKeyWithCompleteness(list, 0, incomplete)
 	n.mu.Lock()
 	n.lastList = key
 	n.revsChanged(list)

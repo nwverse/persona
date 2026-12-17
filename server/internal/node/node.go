@@ -300,7 +300,7 @@ type Node struct {
 	gateDropLogAt    time.Time                  // last rate-limited closed-gate drop log
 	gateDropCount    int                        // suppressed publishes since last closed-gate log
 	gateLoggedDrop   bool                       // whether a closed-gate drop was logged on this connection
-	sent             sentList                   // the last sessions.changed as written, not written twice (sessions_sent.go)
+	sent             nodekit.SentList           // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows         atomic.Int32               // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs         map[string]int64           // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas            map[string]quickMeta       // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
@@ -2351,7 +2351,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.sessionConfigReceived() // an older manager can list without sending node.configure
 		n.configured()            // a hub that lists without engine.use keeps herdr (engine.go)
 		n.useBotmux(true, true)   // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
-		n.sent.answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
+		n.sent.Answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
 		if n.personaStartedSessionsOnly.Load() {
 			if err := n.state.loaded(ctx); err != nil {
 				return nil, err

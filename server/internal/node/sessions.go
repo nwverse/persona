@@ -1195,10 +1195,7 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
-	key := nodekit.ListKey(list, size)
-	if incomplete {
-		key = "incomplete:" + key
-	}
+	key := nodekit.ListKeyWithCompleteness(list, size, incomplete)
 	n.mu.Lock()
 	if checkGen && n.outsideListGen.Load() != gen {
 		n.mu.Unlock()

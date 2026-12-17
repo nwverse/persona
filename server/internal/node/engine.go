@@ -411,7 +411,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	terms := n.terms
 	n.terms = nil
 	n.mu.Unlock()
-	n.sent.forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
+	n.sent.Forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
 	traexCache.Lock()
 	traexCache.panes, traexCache.status = map[int]string{}, map[string]traexState{}
 	traexCache.Unlock()
