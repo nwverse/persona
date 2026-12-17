@@ -206,39 +206,24 @@ func TestBackgroundStopResultIncremental(t *testing.T) {
 			result := func(id, text string, isError bool) string {
 				return `{"type":"user","timestamp":"` + ts + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"` + text + `","is_error":` + strconv.FormatBool(isError) + `}]}}` + "\n"
 			}
-			appendRows := func(rows string) {
-				t.Helper()
-				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := f.WriteString(rows); err != nil {
-					t.Fatal(err)
-				}
-				if err := f.Close(); err != nil {
-					t.Fatal(err)
-				}
-			}
 			n := &Node{bgScans: map[string]*bgScan{}}
 			rows := call("launch", "Bash", `{"command":"sleep 60","run_in_background":true}`) +
 				result("launch", "Command running in background with ID: shell. Output is being written to: /tmp/shell.out", false)
-			if err := os.WriteFile(path, []byte(rows), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeFile(t, path, rows)
 			if tasks, _, _, _ := n.backgroundTasks(path); len(tasks) != 1 {
 				t.Fatalf("launch: %+v", tasks)
 			}
 
 			// A result names only the pending call's id. Read the call and result in separate appends.
-			appendRows(call("denied", tc.tool, tc.input))
+			appendFile(t, path, call("denied", tc.tool, tc.input))
 			n.backgroundTasks(path)
-			appendRows(result("denied", "Permission denied", true))
+			appendFile(t, path, result("denied", "Permission denied", true))
 			if tasks, _, _, _ := n.backgroundTasks(path); len(tasks) != 1 || len(n.bgEnded(path)) != 0 {
 				t.Fatalf("denied stop: running %+v ended %+v", tasks, n.bgEnded(path))
 			}
-			appendRows(call("stopped", tc.tool, tc.input))
+			appendFile(t, path, call("stopped", tc.tool, tc.input))
 			n.backgroundTasks(path)
-			appendRows(result("stopped", "Stopped background task shell", false))
+			appendFile(t, path, result("stopped", "Stopped background task shell", false))
 			tasks, _, _, _ := n.backgroundTasks(path)
 			ended := n.bgEnded(path)
 			if len(tasks) != 0 || len(ended) != 1 || ended[0].Status != "stopped" || ended[0].ExitCode != nil {
@@ -260,9 +245,7 @@ func TestBackgroundEndedRetention(t *testing.T) {
 		t.Fatalf("retained outcomes: %+v", ended)
 	}
 	path := filepath.Join(t.TempDir(), "cached.jsonl")
-	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, path, "{}\n")
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
