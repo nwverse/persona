@@ -52,7 +52,6 @@ import (
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -2936,42 +2935,6 @@ func agentsListLabel(c proto.Session) string {
 		return "被停下了，没做完" // i18n-ignore: agents_list output for the model, as the lines around it
 	}
 	return "中断了，没做完" // i18n-ignore: agents_list output for the model, as the lines around it
-}
-
-// kbUpdateText is the words a kb_update writes (names, notes, summaries, log lines, profile items), not its ids, links
-// or settings.
-func kbUpdateText(args json.RawMessage) string {
-	var u kbwire.Update
-	if json.Unmarshal(args, &u) != nil {
-		return ""
-	}
-	parts := []string{u.Name, u.Status, u.Goal, u.MyRole, u.Note, u.Summary, u.Log}
-	if u.Pinned != nil {
-		parts = append(parts, *u.Pinned)
-	}
-	if u.CommunicationStyle != nil {
-		parts = append(parts, *u.CommunicationStyle)
-	}
-	parts = append(parts, u.Aliases...)
-	parts = append(parts, u.Tags...)
-	if p := u.Profile; p != nil {
-		for _, items := range [][]kbwire.ProfileItem{p.Facts, p.Views, p.Inferences} {
-			for _, it := range items {
-				parts = append(parts, it.Text, it.Basis)
-			}
-		}
-		for _, c := range p.Commitments {
-			parts = append(parts, c.Text)
-		}
-	}
-	var b strings.Builder
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			b.WriteString(p)
-			b.WriteByte('\n')
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 // kbWriteCheckKey carries what a knowledge-base write from a conversation is checked against (withKBWriteCheck).
