@@ -237,6 +237,7 @@ func installStoppedResumeWorker(hub *diskTestHub) {
 	defer hub.mu.Unlock()
 	hub.sessions["busy"] = append(hub.sessions["busy"], proto.Session{
 		SessionID: "stopped-worker", Cwd: "/tmp/work", Status: proto.StatusOffline,
+		Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle},
 	})
 }
 
@@ -244,6 +245,15 @@ func stoppedResumeArgs() json.RawMessage {
 	args, _ := json.Marshal(map[string]any{
 		"machine": "busy", "session_id": "stopped-worker", "text": "Continue",
 		"resume": true, "resume_why": "Continue the existing investigation", "todo_id": "missing-todo",
+	})
+	return args
+}
+
+func validResumeTaskArgs() json.RawMessage {
+	args, _ := json.Marshal(map[string]any{
+		"machine": "busy", "session_id": "stopped-worker", "text": "Continue",
+		"resume": true, "resume_why": "Continue the existing investigation",
+		"task": map[string]any{"title": "Finish the admission regression", "done_when": []string{"The regression test passes"}},
 	})
 	return args
 }
@@ -284,29 +294,45 @@ func TestAgentSendResumeConcurrentClaimsPreventDoubleSpend(t *testing.T) {
 	setMemoryAvailable(devs, "busy", 6*memGiB)
 	const callers = 3
 	var wg sync.WaitGroup
-	texts := make([]string, callers)
+	results := make([]proto.ToolResult, callers)
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", stoppedResumeArgs()))
-			texts[i] = resultText(res)
+			results[i] = svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", validResumeTaskArgs()))
 		}(i)
 	}
 	wg.Wait()
 	passed, refused := 0, 0
-	for _, text := range texts {
+	for _, result := range results {
+		text := resultText(result)
 		switch {
-		case strings.Contains(text, "todo_id missing-todo: there is no such to-do"):
-			passed++
 		case strings.Contains(text, reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)):
 			refused++
+		case !result.IsError:
+			passed++
 		default:
 			t.Errorf("unexpected resume result: %s", text)
 		}
 	}
 	if passed != 1 || refused != callers-1 {
 		t.Fatalf("resume admission passed=%d refused=%d, want 1 and %d", passed, refused, callers-1)
+	}
+	// Every caller has returned, so the buffered start channel now holds exactly the dispatches that happened.
+	started := 0
+	for {
+		select {
+		case machine := <-hub.starts:
+			started++
+			if machine != "busy" {
+				t.Errorf("resume started on %q, want busy", machine)
+			}
+		default:
+			if started != 1 {
+				t.Fatalf("resume dispatch count = %d, want exactly one session.start", started)
+			}
+			return
+		}
 	}
 }
 
@@ -316,9 +342,10 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 	hub.mu.Lock()
 	hub.sessions["busy"] = append(hub.sessions["busy"], proto.Session{
 		SessionID: "stopped-worker", Cwd: "/tmp/work", Status: proto.StatusOffline,
+		Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle},
 	})
 	hub.mu.Unlock()
-	setMemoryAvailable(devs, "busy", 5*memGiB)
+	setMemoryAvailable(devs, "busy", memGiB)
 	args, _ := json.Marshal(map[string]any{
 		"machine": "busy", "session_id": "stopped-worker", "text": "Continue",
 		"resume": true, "resume_why": "Continue the existing investigation", "todo_id": "missing-todo",
@@ -326,8 +353,11 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 	call := assistantToolCall("busy", "main-sess", "agent_send", args)
 	res := svc.Tool(ctx, call)
 	text := admissionToolText(t, res)
-	if !res.IsError || !strings.Contains(text, reserveRefusalText(5*memGiB, 0, 4*memGiB)) {
-		t.Fatalf("resume admission result = %+v, want reserve refusal", res)
+	wantMemory := i18n.T(i18n.En, "assistant-tasks.admission_memory", i18n.Args{
+		"available": admissionline.HumanBytes(memGiB), "limit": admissionline.HumanBytes(2 * memGiB),
+	})
+	if !res.IsError || !strings.Contains(text, wantMemory) {
+		t.Fatalf("resume admission result = %+v, want the existing read-only memory gate", res)
 	}
 	if strings.Contains(text, "Recommended computer:") {
 		t.Fatalf("a session fixed to its computer was offered a machine transfer: %s", text)
@@ -343,11 +373,47 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 		t.Fatalf("expected the resume to pass admission and reach the exact missing-to-do check, got %+v", res)
 	}
 
-	// The failed to-do validation returns through the same defer that releases the claim; its startup reservation
-	// remains, so an immediately following start cannot spend the same headroom.
+	// Missing-to-do validation runs before the reservation, so it leaves no startup ledger entry and an immediate
+	// start on the same machine still has enough headroom.
 	setMemoryAvailable(devs, "busy", 6*memGiB)
 	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
-	if !start.IsError || !strings.Contains(resultText(start), reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)) {
-		t.Fatalf("start immediately after resume was not stopped by the ledger: %+v", start)
+	if start.IsError {
+		t.Fatalf("start immediately after the rejected resume was refused: %+v", start)
+	}
+	select {
+	case machine := <-hub.starts:
+		if machine != "busy" {
+			t.Fatalf("start after rejected resume ran on %q, want busy", machine)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("start after rejected resume did not reach the node")
+	}
+}
+
+func TestAgentSendResumeValidationFailureLeavesNoReservation(t *testing.T) {
+	ctx := context.Background()
+	svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(4*memGiB))
+	hub.mu.Lock()
+	hub.sessions["busy"] = append(hub.sessions["busy"], proto.Session{
+		SessionID: "stopped-worker", Cwd: "/tmp/work", Status: proto.StatusOffline,
+		Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser},
+	})
+	hub.mu.Unlock()
+	setMemoryAvailable(devs, "busy", 28*memGiB)
+
+	res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", validResumeTaskArgs()))
+	if !res.IsError || !strings.Contains(resultText(res), "cannot be resumed by the assistant") {
+		t.Fatalf("resume with a user stop did not fail validation: %+v", res)
+	}
+
+	setMemoryAvailable(devs, "busy", 6*memGiB)
+	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
+	if start.IsError {
+		t.Fatalf("start after validation failure was refused, suggesting a leftover reservation: %+v", start)
+	}
+	select {
+	case <-hub.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("start after validation failure did not reach the node")
 	}
 }
