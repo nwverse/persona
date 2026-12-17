@@ -16,11 +16,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 type BridgeLocal interface {
@@ -319,7 +319,7 @@ func orcaOpenChats(trees, tabs []orcart.Worktree) []orcaChat {
 
 func (chat orcaChat) title() string {
 	if row := chat.row; row != nil {
-		return firstOf(row.ConversationName, row.DisplayName, row.TaskTitle, nodekit.FirstLine(row.Prompt))
+		return firstOf(row.ConversationName, row.DisplayName, row.TaskTitle, firstLine(row.Prompt))
 	}
 	return ""
 }
@@ -945,4 +945,11 @@ func firstOf(s ...string) string {
 		}
 	}
 	return ""
+}
+
+// firstLine is the first line of s, cut to 200 bytes on a whole character. It is the local copy of
+// node/nodekit.FirstLine: this package must not import internal/node under the execution-domain guard.
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	return textfmt.Cut(s, 200)
 }

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -331,7 +330,7 @@ func orcaStartRow(persona, agent string, p orcaStartParams, tree *orcart.Worktre
 	if strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0 {
 		status = proto.StatusWorking
 	}
-	row := map[string]any{"session_id": persona, "title": firstOf(nodekit.FirstLine(p.Prompt), filepath.Base(tree.Path)),
+	row := map[string]any{"session_id": persona, "title": firstOf(firstLine(p.Prompt), filepath.Base(tree.Path)),
 		"cwd": tree.Path, "status": status, "updated_at": now.UTC(), "rev": now.UnixMilli(), "space_id": tree.WorktreeID,
 		"space_name": SpaceLabel(tree.Branch, tree.Path), "launcher": p.Launcher, "started_by_persona": true}
 	if parent := Parent(tree.WorktreeID, tree.ParentWorktreeID); parent != "" {
@@ -349,7 +348,7 @@ func orcaStartRow(persona, agent string, p orcaStartParams, tree *orcart.Worktre
 // noteStarted keeps a started chat's row listed until Orca lists the chat (orcaStartKeep), puts it in the book under
 // its id, and has the next refresh read the chat tabs (where Orca shows it first).
 func (b *Bridge) noteStarted(orca, agent string, row map[string]any, tree *orcart.Worktree, now time.Time) {
-	b.local.NoteChat(orca, agent, "", nodekit.FirstLine(row["title"].(string)), *tree, now.UnixMilli(), now)
+	b.local.NoteChat(orca, agent, "", firstLine(row["title"].(string)), *tree, now.UnixMilli(), now)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.starts == nil {
