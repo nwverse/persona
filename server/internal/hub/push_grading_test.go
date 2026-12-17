@@ -246,82 +246,43 @@ func gradingNotification(level, key, title string) assistantwire.Notification {
 	}
 }
 
+// The briefing's notify_user and its finished push (NotifyDone, no level) pass grading; other pushes are held as before.
 func TestPushGradingScheduledBriefingDelivery(t *testing.T) {
 	for _, tc := range []struct {
-		name                       string
-		asked, briefing, delivered bool
-		gradingOff                 bool
+		name, from, kind, level, basis, held string
+		asked, briefing, gradingOff          bool
 	}{
-		{name: "ordinary P1", asked: true},
-		{name: "scheduled briefing", asked: true, briefing: true, delivered: true},
-		{name: "implicit push with briefing marker", briefing: true},
-		{name: "grading disabled", asked: true, briefing: true, delivered: true, gradingOff: true},
+		{name: "ordinary P1", from: assistantwire.AssistantID, kind: assistantwire.NotifyPush, level: assistantwire.LevelP1, held: interceptReasonP1, asked: true},
+		{name: "scheduled briefing", from: assistantwire.AssistantID, kind: assistantwire.NotifyPush, level: assistantwire.LevelP1, basis: assistantwire.GradingBasisScheduledBriefing, asked: true, briefing: true},
+		{name: "implicit push with briefing marker", from: assistantwire.AssistantID, kind: assistantwire.NotifyPush, level: assistantwire.LevelP1, held: interceptReasonP1, briefing: true},
+		{name: "grading disabled", from: assistantwire.AssistantID, kind: assistantwire.NotifyPush, level: assistantwire.LevelP1, asked: true, briefing: true, gradingOff: true},
+		{name: "briefing finished push", from: assistantwire.AssistantID, kind: assistantwire.NotifyDone, basis: assistantwire.GradingBasisScheduledBriefing, briefing: true},
+		{name: "ordinary finished turn", from: assistantwire.AssistantID, kind: assistantwire.NotifyDone, held: interceptReasonP2},
+		{name: "finished push marker from another manager", from: "devices", kind: assistantwire.NotifyDone, held: interceptReasonP2, briefing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub, apns := gradingHub(t)
 			if err := hub.push.setPushGrading(t.Context(), !tc.gradingOff); err != nil {
 				t.Fatal(err)
 			}
-			notification := gradingNotification(assistantwire.LevelP1, "report", "Report")
+			notification := gradingNotification(tc.level, "report", "Report")
 			notification.GateClass = assistantwire.PushGateSubscribed
-			notification.Asked, notification.ScheduledBriefing = tc.asked, tc.briefing
-			out, err := hub.deliverPushFrom(assistantwire.AssistantID, notification)
-			if err != nil {
-				t.Fatal(err)
-			}
-			result := notifyAnswer(out)
-			if result.Held == tc.delivered || result.Devices == nil || (*result.Devices > 0) != tc.delivered {
-				t.Fatalf("unexpected routing result: %+v", result)
-			}
-			if tc.delivered {
-				wantBasis := assistantwire.GradingBasisScheduledBriefing
-				if tc.gradingOff {
-					wantBasis = ""
-				}
-				if result.GradingBasis != wantBasis || len(apns.calls(t, 1)) != 1 {
-					t.Fatalf("missing briefing routing evidence: %+v", result)
-				}
-			} else if result.Reason != interceptReasonP1 || result.GradingBasis != "" {
-				t.Fatalf("unexpected hold: %+v", result)
-			}
-		})
-	}
-}
-
-// A scheduled briefing's own finished push (NotifyDone with the briefing's counts) is the briefing reaching the owner:
-// push grading lets it through as it does the briefing's notify_user, while every other finished turn stays P2 and
-// silent, and a manager other than the assistant cannot claim the exemption.
-func TestPushGradingScheduledBriefingDonePush(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		from               string
-		briefing, delivers bool
-	}{
-		{name: "briefing finished push", from: assistantwire.AssistantID, briefing: true, delivers: true},
-		{name: "ordinary finished turn", from: assistantwire.AssistantID},
-		{name: "briefing marker from another manager", from: "devices", briefing: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hub, apns := gradingHub(t)
-			if err := hub.push.setPushGrading(t.Context(), true); err != nil {
-				t.Fatal(err)
-			}
-			notification := assistantwire.Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDone, Subtitle: "Persona",
-				Title: "Morning briefing", Body: "waiting for you 3", ScheduledBriefing: tc.briefing}
+			notification.Kind, notification.Asked, notification.ScheduledBriefing = tc.kind, tc.asked, tc.briefing
 			out, err := hub.deliverPushFrom(tc.from, notification)
 			if err != nil {
 				t.Fatal(err)
 			}
 			result := notifyAnswer(out)
-			if !tc.delivers {
-				if !result.Held || result.Reason != interceptReasonP2 || result.GradingBasis != "" {
-					t.Fatalf("a finished turn that is not the briefing should stay silent: %+v", result)
-				}
-				return
+			delivered := tc.held == ""
+			if result.Held == delivered || result.Devices == nil || (*result.Devices > 0) != delivered {
+				t.Fatalf("unexpected routing result: %+v", result)
 			}
-			if result.Held || result.Devices == nil || *result.Devices == 0 ||
-				result.GradingBasis != assistantwire.GradingBasisScheduledBriefing || len(apns.calls(t, 1)) != 1 {
-				t.Fatalf("the briefing's finished push was not delivered: %+v", result)
+			if delivered {
+				if result.GradingBasis != tc.basis || len(apns.calls(t, 1)) != 1 {
+					t.Fatalf("missing briefing routing evidence: %+v", result)
+				}
+			} else if result.Reason != tc.held || result.GradingBasis != "" {
+				t.Fatalf("unexpected hold: %+v", result)
 			}
 		})
 	}
