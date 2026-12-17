@@ -2,22 +2,21 @@ package recording
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/modules/recording/writers"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
 
 // Host is what the module needs of the core: the assistant's Service, through internal/recordinghost.Host, which has
 // the same methods (internal/modules/all checks it). Each takes and gives only what both sides can name: the standard
-// library's, the knowledge base's (kb), and the contract packages'.
+// library's and the contract packages'.
 type Host interface {
 	// Logging, routes, the service's life.
 	Logf(format string, args ...any)
@@ -25,11 +24,6 @@ type Host interface {
 	RunCtx() context.Context
 	Hello(ctx context.Context) assistantwire.Hello
 	Event(ctx context.Context, ev map[string]any)
-
-	// The module's times over its defaults, and the attending feeder's clock and timer (nil: the real ones): a test and
-	// tuning knob of the core's (assistant.Options.RecordingTimings), never a user setting.
-	Timings() (one map[string]time.Duration, lists map[string][]time.Duration)
-	FeedClock() (now func() time.Time, after func(time.Duration, func()) func() bool)
 
 	// The owner: language, zone, name, the web app, the main conversation, the meetings' glossary.
 	Lang(ctx context.Context) i18n.Lang
@@ -48,8 +42,7 @@ type Host interface {
 	RoomWorkTools() []recordingwire.RoomWorkTool
 
 	// The knowledge base the manager has open.
-	KB(ctx context.Context) (*kb.Engine, error)
-	KBOff(err error) bool
+	MeetingStore(ctx context.Context) (recordingwire.MeetingStore, error)
 	KBWake()
 	KBReadOnly(ctx context.Context) bool
 	KBConnected() bool
@@ -62,8 +55,6 @@ type Host interface {
 	// Pushes and channels.
 	Notify(ctx context.Context, n assistantwire.Notification) error
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification)
-	Answered(err error) bool
-	PushRefused(err error) bool
 	ChannelsPushed(machine, session, title, body string)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
 	ChannelPushTo(ctx context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error)
@@ -75,7 +66,6 @@ type Host interface {
 
 	// Models.
 	MeetingAnswerModel() recordingwire.Model
-	ModelUnavailable(err error) bool
 	ApplyModel(ctx context.Context, purpose string, params map[string]any) error
 
 	// Computers and their conversations.
@@ -97,7 +87,6 @@ type Host interface {
 	SessionsChanged(machine string)
 	IsMainOn(ctx context.Context, machine, session string) bool
 	LastSeq(ctx context.Context, machine, sid string) int
-	TurnErrorTransient(sess proto.Session) bool
 
 	// Guest conversations and the conversations' origins.
 	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
@@ -121,9 +110,6 @@ type Host interface {
 	PutSpaceRecordingRoute(w http.ResponseWriter, r *http.Request, u recordingwire.RecordingUpload, clean recordingwire.UploadCleaner)
 	DeleteSpaceRecording(w http.ResponseWriter, r *http.Request, id string) bool
 	SpaceRecordingStates(ctx context.Context) (kept []recordingwire.RecordingState, deleted []string)
-
-	// Requests.
-	DecodeLargeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
 }
 
 // Origin is a conversation's origin as the core keeps it (ConversationOrigins, OriginsOf).
@@ -154,13 +140,15 @@ func (s *Recordings) settings(ctx context.Context) mainRef {
 	return mainRef{MachineID: m, Main: sess}
 }
 
-func (s *Recordings) kbGet(ctx context.Context) (*kb.Engine, error) { return s.h.KB(ctx) }
-func (s *Recordings) kbWake()                                       { s.h.KBWake() }
-func (s *Recordings) kbReadOnly(ctx context.Context) bool           { return s.h.KBReadOnly(ctx) }
-func (s *Recordings) kbConnected() bool                             { return s.h.KBConnected() }
-func (s *Recordings) speakerTurnsImport() bool                      { return s.h.SpeakerTurnsImport() }
-func (s *Recordings) meetingRoomWebRead(ctx context.Context) bool   { return s.h.MeetingRoomWebRead(ctx) }
-func (s *Recordings) roomWorkTools() []recordingwire.RoomWorkTool   { return s.h.RoomWorkTools() }
+func (s *Recordings) kbGet(ctx context.Context) (recordingwire.MeetingStore, error) {
+	return s.h.MeetingStore(ctx)
+}
+func (s *Recordings) kbWake()                                     { s.h.KBWake() }
+func (s *Recordings) kbReadOnly(ctx context.Context) bool         { return s.h.KBReadOnly(ctx) }
+func (s *Recordings) kbConnected() bool                           { return s.h.KBConnected() }
+func (s *Recordings) speakerTurnsImport() bool                    { return s.h.SpeakerTurnsImport() }
+func (s *Recordings) meetingRoomWebRead(ctx context.Context) bool { return s.h.MeetingRoomWebRead(ctx) }
+func (s *Recordings) roomWorkTools() []recordingwire.RoomWorkTool { return s.h.RoomWorkTools() }
 
 // settingStore is the manager's settings rows.
 type settingStore interface {
@@ -292,8 +280,4 @@ func (s *Recordings) putSpaceRecordingRoute(w http.ResponseWriter, r *http.Reque
 }
 func (s *Recordings) spaceRecordingStates(ctx context.Context) (kept []recordingwire.RecordingState, deleted []string) {
 	return s.h.SpaceRecordingStates(ctx)
-}
-
-func (s *Recordings) decodeLargeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
-	return s.h.DecodeLargeBody(w, r, v, limit)
 }

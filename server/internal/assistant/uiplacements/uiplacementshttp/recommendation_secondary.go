@@ -65,6 +65,7 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/tasks.open-deliverables", pinned, "web", "harmony"),
 				hostedPlacement("core/tasks.handoff", pinned, "web", "harmony", "ios"),
 				web("core/tasks.watch-info", pinned),
+				web("core/tasks.role-pipeline", hidden),
 			},
 		},
 		{
@@ -128,6 +129,14 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 			Entries: []assistantwire.UIPlacementEntry{
 				hostedPlacement("core/published.manage-data", hidden, "android"),
 				hostedPlacement("core/published.permanent-delete", hidden, "android"),
+			},
+		},
+		{
+			// The Feishu bot's auto-join rules for meetings (Settings › the Feishu bot, under Join online meetings), hidden
+			// until the owner turns them on in Settings › Labs.
+			Scope: "global", RegionID: "core/settings.meeting-auto-join",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("module/lark/meeting-auto-join", hidden),
 			},
 		},
 		{

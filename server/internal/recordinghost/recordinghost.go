@@ -1,6 +1,6 @@
 // Package recordinghost is the seam between the core and the meeting recording module (internal/modules/recording,
 // docs/architecture/core-and-modules.md "Recording"): what the core asks of the module (Layer) and what the module
-// asks of the core (Host), each in terms both sides name (the standard library, the knowledge base, the contracts).
+// asks of the core (Host), each in terms both sides name (the standard library and the contracts).
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no recording layer: no recording routes, no
 // meeting tools, feature flags or jobs.
@@ -12,17 +12,15 @@ package recordinghost
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
 
@@ -31,8 +29,8 @@ const ModuleID = "recording"
 
 // Layer is what the core asks of the recording module.
 type Layer interface {
-	// Routes registers the module's HTTP routes (through Host.Handle); engine is the knowledge base for a route.
-	Routes(engine func(http.ResponseWriter, *http.Request) *kb.Engine)
+	// Routes registers the module's HTTP routes through Host.Handle. A nil store means the host answered.
+	Routes(access func(http.ResponseWriter, *http.Request) recordingwire.SyncStore)
 	// AudioSocket serves GET /api/v1/recordings/{id}/audio, the phone's audio socket.
 	AudioSocket(w http.ResponseWriter, r *http.Request)
 	// Capture returns the server-internal meeting capture port implemented by the recording module.
@@ -113,11 +111,6 @@ type Host interface {
 	Hello(ctx context.Context) assistantwire.Hello
 	Event(ctx context.Context, ev map[string]any)
 
-	// The module's times over its defaults, and the attending feeder's clock and timer (nil: the real ones): a test and
-	// tuning knob of the core's (assistant.Options.RecordingTimings), never a user setting.
-	Timings() (one map[string]time.Duration, lists map[string][]time.Duration)
-	FeedClock() (now func() time.Time, after func(time.Duration, func()) func() bool)
-
 	Lang(ctx context.Context) i18n.Lang
 	AppLang(ctx context.Context, lang string) i18n.Lang
 	Location(ctx context.Context) *time.Location
@@ -129,8 +122,7 @@ type Host interface {
 	MeetingRoomWebRead(ctx context.Context) bool
 	RoomWorkTools() []RoomWorkTool
 
-	KB(ctx context.Context) (*kb.Engine, error)
-	KBOff(err error) bool
+	MeetingStore(ctx context.Context) (recordingwire.MeetingStore, error)
 	KBWake()
 	KBReadOnly(ctx context.Context) bool
 	KBConnected() bool
@@ -141,8 +133,6 @@ type Host interface {
 
 	Notify(ctx context.Context, n assistantwire.Notification) error
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification)
-	Answered(err error) bool
-	PushRefused(err error) bool
 	ChannelsPushed(machine, session, title, body string)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
 	ChannelPushTo(ctx context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error)
@@ -152,7 +142,6 @@ type Host interface {
 	ActionTodo(ctx context.Context, todoID string) string
 
 	MeetingAnswerModel() recordingwire.Model
-	ModelUnavailable(err error) bool
 	ApplyModel(ctx context.Context, purpose string, params map[string]any) error
 
 	Call(ctx context.Context, device, method string, params, out any) error
@@ -173,7 +162,6 @@ type Host interface {
 	SessionsChanged(machine string)
 	IsMainOn(ctx context.Context, machine, session string) bool
 	LastSeq(ctx context.Context, machine, sid string) int
-	TurnErrorTransient(sess proto.Session) bool
 
 	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
 	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
@@ -196,26 +184,29 @@ type Host interface {
 	PutSpaceRecordingRoute(w http.ResponseWriter, r *http.Request, u recordingwire.RecordingUpload, clean recordingwire.UploadCleaner)
 	DeleteSpaceRecording(w http.ResponseWriter, r *http.Request, id string) bool
 	SpaceRecordingStates(ctx context.Context) (kept []recordingwire.RecordingState, deleted []string)
-
-	DecodeLargeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
 }
 
-var port = moduleswitch.NewPort[func(Host) Layer]("recordinghost")
+// Knobs are the module's constructor-injected time overrides and feeder clock (the contract's type, aliased so the
+// composition root names it here). Nil means the defaults and the real clock and timer.
+type Knobs = recordingwire.Knobs
 
-// Provide provides the module under its id: new makes its layer for one manager's host (init only; twice panics).
-func Provide(module string, new func(Host) Layer) { port.Provide(module, new) }
+var port = moduleswitch.NewPort[func(Host, *Knobs) Layer]("recordinghost")
+
+// Provide provides the module under its id: new makes its layer for one manager's host and knobs (init only; twice
+// panics).
+func Provide(module string, new func(Host, *Knobs) Layer) { port.Provide(module, new) }
 
 // InBuild says whether the recording module is in this build and s has it on.
 func InBuild(s moduleswitch.Set) bool { return port.On(s) }
 
-// New is the module's layer for h; false when the module is not in this build or s switched it off (the `modules`
-// setting the manager started with), so it is absent exactly as one built out.
-func New(s moduleswitch.Set, h Host) (Layer, bool) {
+// New is the module's layer for h with knobs; false when the module is not in this build or s switched it off (the
+// `modules` setting the manager started with), so it is absent exactly as one built out.
+func New(s moduleswitch.Set, h Host, knobs *Knobs) (Layer, bool) {
 	newLayer, ok := port.Get(s)
 	if !ok {
 		return nil, false
 	}
-	return newLayer(h), true
+	return newLayer(h, knobs), true
 }
 
 // CaptureOf returns l's server-internal capture port, or nil when l is nil.

@@ -23,6 +23,8 @@ import { mediaMatches, NARROW } from "../../lib/viewport";
 import { getPanel, openPanel } from "../../lib/panel";
 import type { ForwardPick } from "../../lib/forward";
 import type { Action } from "./MessageActions";
+import { indexFooterActions } from "./message-action-model";
+import { showsTurnUsage } from "./message-display-mode";
 import { messageMoreVisibility, type MessageFooterEntryID, type ResolvedMessageFooterPlacements } from "./message-footer-placements";
 import { TurnUsage } from "./TurnUsage";
 import type { ReplyTranslation } from "../../lib/reply-translation";
@@ -197,6 +199,7 @@ export function rewindActions(
     /** This chat's checkpoint for the message, when the Labs switch is on and the node has one. */
     checkpoint?: { turn: number; changed: number } | null;
     checkpointKey?: string;
+    checkpointFork?: (turn: number) => void;
     run: Rewind["run"];
   } | undefined,
 ): Action[] {
@@ -227,6 +230,22 @@ export function rewindActions(
       return rewind.run(messageId, text, "code_and_conversation");
     },
   };
+  const confirm = () => {
+    if (checkpoint && rewind.checkpointFork) void rewind.checkpointFork(checkpoint.turn);
+  };
+  const forkChoice =
+    // forks the checkpoint into an isolated worktree and starts a candidate session
+    checkpoint && rewind.checkpointFork
+      ? {
+        key: "rewind-fork",
+        label: t("rewind.fork_from_checkpoint"),
+        ...(checkpoint.changed
+          ? { detail: t("rewind.checkpoint_detail", { turn: checkpoint.turn, files: checkpoint.changed }) }
+          : { detail: t("rewind.checkpoint_detail_empty", { turn: checkpoint.turn }) }),
+        inline: true,
+        onSelect: confirm,
+      }
+      : null;
   return [
     // rewind submenu for the current message
     {
@@ -246,6 +265,7 @@ export function rewindActions(
           onSelect: go("conversation"),
         },
         ...(canCode ? [codeChoice] : []),
+        ...(forkChoice ? [forkChoice] : []),
       ],
     },
   ];
@@ -444,23 +464,6 @@ function messageOverflowActions(
   };
 }
 
-const FOOTER_KEY_TO_PLACEMENT: Readonly<Record<string, MessageFooterEntryID>> = {
-  copy: "core/message.copy",
-  fork: "core/message.fork",
-  quote: "core/message.quote",
-  translate: "core/message.translate",
-  pin: "core/message.pin",
-  forward: "core/message.forward",
-  "share-image": "core/message.share-image",
-  star: "core/message.star",
-  "save-prompt": "core/message.save-as-prompt",
-  edit: "core/message.edit",
-  select: "core/message.select-text",
-  "scroll-to-top": "core/message.scroll-to-top",
-  context: "core/message.use-as-context",
-  delete: "core/message.delete",
-};
-
 /** Menu-only actions and their live disabled reasons load with the existing reply controls, not the transcript. */
 export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, onScrollToTop, pick, star, pin, loadStar, ts, beforeCompact, retiredSegment, imageOnly, inPlaceEdit, placements }: {
   anchor: HTMLElement | { x: number; y: number };
@@ -521,8 +524,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         { key: "select", label: t("chat-messageactions.select_text"), icon: "read", onSelect: onSelectText }
       )
       : undefined;
-    const managedById = new Map<MessageFooterEntryID, Action>();
-    for (const a of [
+    const managedById = indexFooterActions([
       ...basePrimary,
       ...shareActions,
       ...(pinControl ? [pinControl.action] : []),
@@ -532,10 +534,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...(scrollAction ? [scrollAction] : []),
       ...(selectAction ? [selectAction] : []),
       ...delActions,
-    ]) {
-      const pid = FOOTER_KEY_TO_PLACEMENT[a.key];
-      if (pid && !managedById.has(pid)) managedById.set(pid, a);
-    }
+    ]);
     const orderIds = more ? placements.more : placements.order.filter((id) => placements.visibility[id] !== "hidden");
     const orderIndex = new Map<MessageFooterEntryID, number>(orderIds.map((id, idx) => [id, idx]));
     const rewindBase = rewindActions(
@@ -547,13 +546,14 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         assistant: rewind.assistant ?? chat?.assistant,
         allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
-        checkpointKey: chat?.draftKey, run: rewind.run,
+        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
       key === "rewind-conversation" ? "core/message.rewind-conversation"
         : key === "rewind-code" ? "core/message.rewind-code"
-          : undefined;
+          : key === "rewind-fork" ? "core/message.rewind-fork"
+            : undefined;
     const rewindChildren = (Array.isArray(rewindBase?.children) ? rewindBase.children : [])
       .filter((child) => {
         const pid = rewindChildPlacement(child.key);
@@ -567,7 +567,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
     for (const id of orderIds) {
-      if (id === "core/message.rewind-conversation" || id === "core/message.rewind-code") {
+      if (id === "core/message.rewind-conversation" || id === "core/message.rewind-code" || id === "core/message.rewind-fork") {
         if (rewindSubmenu && !rewindEmitted) {
           managedOrdered.push(rewindSubmenu);
           rewindEmitted = true;
@@ -600,7 +600,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...forkActions,
       ...replyActions,
       ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
-        checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null, checkpointKey: chat?.draftKey, run: rewind.run }),
+        checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null, checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run }),
       ...saveActions,
       ...delActions,
     ];
@@ -669,7 +669,7 @@ export function SideBarExtraButton({
   const shareAction = shareImageActions(chat, pick, text, imageOnly)[0];
   const saveAction = isUser && chat?.canCompose && !chat?.viewingHistory ? savePromptActions(text)[0] : undefined;
   const delAction = deleteActions(onDelete)[0];
-  const isRewind = id === "core/message.rewind-conversation" || id === "core/message.rewind-code";
+  const isRewind = id === "core/message.rewind-conversation" || id === "core/message.rewind-code" || id === "core/message.rewind-fork";
   const rewind = isRewind && isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
   const liveBlock = useWhileOpen(rewind?.block, isRewind, "");
   const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
@@ -731,6 +731,28 @@ export function SideBarExtraButton({
         className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2 disabled:opacity-50"
       >
         <Icon name="undo" size={14} />
+      </button>
+    );
+  }
+  if (id === "core/message.rewind-fork") {
+    const checkpoint = messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null;
+    if (!checkpoint || !rewind?.checkpointFork || !messageId) return null;
+    const label = t("rewind.fork_from_checkpoint");
+    const confirm = () => {
+      rewind.checkpointFork?.(checkpoint.turn);
+    };
+    return (
+      // projected checkpoint-fork shortcut on the message bubble
+      <button
+        type="button"
+        data-ui-placement={id}
+        aria-label={label}
+        title={rewindBlockText || label}
+        disabled={Boolean(rewindBlockText)}
+        onClick={confirm}
+        className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2 disabled:opacity-50"
+      >
+        <Icon name="fork" size={14} />
       </button>
     );
   }
@@ -868,7 +890,7 @@ export function TouchReplyBar({ text = "", copy, menuOpen, onMore, ts, itemId, i
   const forwardAction = actions.find((a) => a.key === "forward");
   const contextAction = actions.find((a) => a.key === "context");
   const editAction = actions.find((a) => a.key === "edit");
-  const showTurnUsage = placements.visibility["core/message.turn-usage"] === "pinned";
+  const showTurnUsage = showsTurnUsage(placements);
   const renderPinnedTouch = (id: MessageFooterEntryID) => {
     switch (id) {
       case "core/message.copy":
@@ -962,6 +984,7 @@ export function TouchReplyBar({ text = "", copy, menuOpen, onMore, ts, itemId, i
       case "core/message.scroll-to-top":
       case "core/message.rewind-conversation":
       case "core/message.rewind-code":
+      case "core/message.rewind-fork":
         return null;
     }
   };
@@ -1011,18 +1034,11 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
   const copyLabel = t("chat-messageactions.copy_message");
   const moreLabel = t("chat-replybar.more_actions");
 
-  const managedActions = new Map<MessageFooterEntryID, Action>();
+  const managedActions = indexFooterActions(actions);
   managedActions.set("core/message.copy",
     // copy menu row keyed by the footer placement ID
     { key: "copy", label: t("chat-messageactions.copy"), icon: "copy", onSelect: runCopy });
   if (branch) managedActions.set("core/message.fork", branch);
-  for (const a of actions) {
-    if (a.key === "quote") managedActions.set("core/message.quote", a);
-    else if (a.key === "translate") managedActions.set("core/message.translate", a);
-    else if (a.key === "forward") managedActions.set("core/message.forward", a);
-    else if (a.key === "edit") managedActions.set("core/message.edit", a);
-    else if (a.key === "context") managedActions.set("core/message.use-as-context", a);
-  }
   if (pinControl) managedActions.set("core/message.pin", pinControl.action);
   if (shareActions[0]) managedActions.set("core/message.share-image", shareActions[0]);
   if (starActions[0]) managedActions.set("core/message.star", starActions[0]);
@@ -1089,7 +1105,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
 
   const time = relativeTime(ts, now);
   const fade = visible || menu || card ? "opacity-100" : "pointer-events-none opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100";
-  const showTurnUsage = !placements?.live || placements.visibility["core/message.turn-usage"] === "pinned";
+  const showTurnUsage = showsTurnUsage(placements);
 
   const renderManagedInline = (id: MessageFooterEntryID) => {
     switch (id) {
@@ -1179,6 +1195,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
       case "core/message.scroll-to-top":
       case "core/message.rewind-conversation":
       case "core/message.rewind-code":
+      case "core/message.rewind-fork":
         return null;
     }
   };

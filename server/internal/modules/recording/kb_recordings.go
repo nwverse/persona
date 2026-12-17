@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -49,31 +50,21 @@ func (s *Recordings) backgroundFromRequest(request context.Context, fn func(cont
 	}()
 }
 
-// The host owns retention and deletion, including tombstones for uploads that arrive late.
-type recordingSync interface {
-	AudioDays() int
-	RecordingDays() int
-	DeleteRecording(rawID string, now time.Time) (bool, error)
-	RecordingProvider() recordingwire.Provider
-}
-
 // recordingAccess binds each request to one knowledge base after the host checks access.
 // A nil result means the host already answered the request.
 type recordingAccess func(http.ResponseWriter, *http.Request) *recordingRequest
 
 type recordingRequest struct {
-	sync         recordingSync
-	read         minutesReader
-	readDayRecap func(rawID string) (*recordingwire.DayRecap, error)
-	writers      *writers.Writers
-	put          func(id string, u recordingwire.RecordingUpload) (recordingwire.RecordingPut, error)
+	sync    recordingwire.SyncStore
+	read    minutesReader
+	writers *writers.Writers
 }
 
 func (s *Recordings) recordingRoutes(access recordingAccess) {
 	s.handle("PUT /api/v1/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var u recordingwire.RecordingUpload
 		// The transcript is at most 4 MB of text; JSON escaping and the segments' numbers on top.
-		if err := s.decodeLargeBody(w, r, &u, 16<<20); err != nil {
+		if err := reqbody.DecodeLarge(w, r, &u, 16<<20); err != nil {
 			if access(w, r) != nil { // a knowledge base that is off or read-only answers first, as before
 				apierr.Write(w, http.StatusBadRequest, err)
 			}
@@ -88,7 +79,7 @@ func (s *Recordings) recordingRoutes(access recordingAccess) {
 		if e == nil {
 			return
 		}
-		put, err := e.put(r.PathValue("id"), u)
+		put, err := s.putKBRecording(transcriptionOf(e.sync), r.PathValue("id"), u)
 		status := put.Status
 		var full recordingwire.DayFullError
 		switch {

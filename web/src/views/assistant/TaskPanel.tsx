@@ -18,10 +18,13 @@ import { leaveChat } from "../../lib/handoff";
 import { TaskWaitInfo } from "./TaskWaitInfo";
 import { LatestReport } from "./Supervision";
 import { getSession, taskSessionLookup, useStore } from "../../lib/store";
-import { Button, cx, IconButton, Loading, Menu, useMenu, type MenuItem } from "../../ui/atoms";
+import { errorText } from "../../lib/api";
+import { announceRolePipelineChange, startRolePipeline, type RolePipelineStage } from "../../lib/role-pipeline";
+import { Button, cx, Dialog, IconButton, Loading, Menu, useMenu, toast, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
-import { ChatView } from "../chat/ChatView";
+import { useChatSurface } from "../chat/chat-surface";
+import { SwarmBoardSlot } from "../chat/SwarmBoardSlot";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { place, TaskMark, useTaskLookup, useTaskNow, useTodo } from "./Tasks";
 import { NeedsYouBody, removeTaskNow, retryTaskNow, taskMeterLabel, useRetrying, useTaskState } from "./TaskRows";
@@ -40,6 +43,8 @@ import { todoWithDetail, useTodoDetail } from "../../features/tasks/todo-reads";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { projectTasksBoardToolbar, TASKS_OPEN_DETAIL } from "../tasks/tasks-board-toolbar-placements";
+import { projectTasksDetailToolbar, TASKS_ROLE_PIPELINE } from "../tasks/tasks-detail-toolbar-placements";
+import { TaskPipelineUpgradeItem } from "../tasks/tasks-detail-toolbar-actions";
 
 // the question a failed start's tab stopped on, answered here (#10365): only for such a failure. After the imports: in
 // development Vite turns `import { lazy }` into a const at its place, which a call above it would read too early.
@@ -47,6 +52,8 @@ const ShellQuestion = lazy(() => import("../ShellQuestionCard"));
 const TaskPanelDetails = lazy(() => import("./TaskPanelDetails"));
 // The collaboration-role stage rail (Labs: collaboration_roles); it renders nothing, and requests nothing, while off.
 const RolePipelineRail = lazy(() => import("./RolePipelineRail"));
+// The low-frequency upgrade of an open single-Agent task to a collaboration-role pipeline, from ⋯ only.
+import RolePipelineUpgradeDialog from "./RolePipelineUpgradeDialog";
 
 /** ⋯'s "Open in new tab" (in the desktop app "Open in new window"): the page the panel shows, on its own (⌘-click on the
  *  link does the same). */
@@ -56,6 +63,7 @@ function openInWindow(to: Route): MenuItem {
 }
 
 export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string; manager?: string; agent?: TaskPanelAgent; onClose: () => void }) {
+  const { ChatView } = useChatSurface();
   const listed = useTodo(todoId, manager);
   const detail = useTodoDetail(todoId, manager ?? listed?.manager);
   const todo = todoWithDetail(listed, detail);
@@ -80,6 +88,10 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     () => projectTasksBoardToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+  const detailPlacement = useMemo(
+    () => projectTasksDetailToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   useEffect(() => {
     if (!boardPlacement.showOpenDetail && showDetails) {
       setShowDetails(false);
@@ -97,6 +109,53 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const pipelineRail = rolesOn && todo
     ? <Suspense fallback={null}><RolePipelineRail todoId={todo.id} manager={todo.manager} title={todo.title} /></Suspense>
     : null;
+  // Upgrading an open single-Agent task is a low-frequency, Labs-only action: it lives in ⋯, never as a banner in
+  // the chat header. A task with a pipeline already shows its rail and has nothing to upgrade.
+  const [pipelineDialog, setPipelineDialog] = useState(false);
+  const [pipelineBusy, setPipelineBusy] = useState(false);
+  const [pipelineError, setPipelineError] = useState("");
+  const [pipelineStarted, setPipelineStarted] = useState(false);
+  useEffect(() => {
+    setPipelineDialog(false);
+    setPipelineError("");
+    setPipelineStarted(false);
+  }, [todoId]);
+  const canStartPipeline = Boolean(rolesOn && todo && !todo.done_at && !isCancelled(todo) && !todo.role_pipeline && !pipelineStarted);
+  const canOfferPipeline = Boolean(canStartPipeline
+    && (detailPlacement.moreHeader.includes(TASKS_ROLE_PIPELINE) || detailPlacement.pinnedHeader.includes(TASKS_ROLE_PIPELINE)));
+  const startPipeline = async (stages: RolePipelineStage[]) => {
+    if (!todo) return;
+    setPipelineBusy(true);
+    setPipelineError("");
+    try {
+      await startRolePipeline(todo.id, todo.manager, stages, 2);
+      announceRolePipelineChange(todo.id);
+      setPipelineStarted(true);
+      setPipelineDialog(false);
+      toast(t("role-pipeline.started"), "ok");
+    } catch (e) {
+      setPipelineError(errorText(e));
+    } finally {
+      setPipelineBusy(false);
+    }
+  };
+  const pipelineDialogElement = pipelineDialog && todo ? (
+    <Dialog open onClose={() => { if (!pipelineBusy) setPipelineDialog(false); }} title={t("role-pipeline.start_title")} width={520}>
+      <div className="flex flex-col gap-3">
+        <p className="text-meta leading-snug text-ink-2">{t("role-pipeline.start_hint")}</p>
+        {todo.agents?.some((a) => !a.released_at && !a.dismissed_at) && (
+          <p data-role-pipeline-live-hint className="rounded-control bg-inset px-3 py-2 text-meta leading-snug text-ink-2">
+            {t("role-pipeline.start_live_agent_hint")}
+          </p>
+        )}
+        <Suspense fallback={<Loading />}>
+          {/* ui-placement-ok: the Labs role-pipeline stage composer, inside its confirmation dialog */}
+          <RolePipelineUpgradeDialog manager={todo.manager} busy={pipelineBusy} onStart={(stages) => void startPipeline(stages)} />
+        </Suspense>
+        {pipelineError && <p role="alert" className="break-words text-label text-red">{pipelineError}</p>}
+      </div>
+    </Dialog>
+  ) : null;
   const detailFeedback = listed?.notes === undefined && (detail.error != null || (listed && detail.data === null))
     ? <div role="alert" className="flex items-center gap-2 px-4 py-2 text-meta text-ink-2">
         {t("todos.detail_load_failed")}
@@ -164,6 +223,8 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
       { key: "todo-detail", label: t("assistant-taskpanel.open_todo_detail"), icon: "todo" as const, onSelect: () => navigate({ name: "todos", id: todo.id, manager: todo.manager }) },
     ] : []),
     openInWindow(page ?? { name: "todos", id: todo.id, manager: todo.manager }),
+    // ui-placement-ok: the registered core/tasks.role-pipeline action, offered only when its placement is visible
+    ...(canOfferPipeline ? [new TaskPipelineUpgradeItem(() => { setPipelineError(""); setPipelineDialog(true); })] : []),
     ...(isRemovable(st.status) ? [
       // removes the failed or inactive task from the task panel overflow
       { key: "remove", label: t("assistant-taskpanel.remove_ellipsis"), icon: "trash" as const, danger: true, onSelect: () => removeTaskNow(todo) },
@@ -212,15 +273,25 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     </>
   ) : undefined;
   if (target && compact) {
+    const shownSession = shown ?? getSession(target.mid, target.sid);
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <PanelHeader icon="todo" title={todo.title} onClose={onClose} actions={<>
           {detailsButton}
+          <SwarmBoardSlot
+            mid={target.mid}
+            sid={target.sid}
+            session={shownSession}
+            agentHint={chosen?.agent}
+            working={shownSession ? stateOf(shownSession) === "working" : st.status === "working"}
+            variant="header"
+          />
           {page && <OpenAgentPage page={page} onClose={onClose} />}
           <PanelMore items={taskItems} />
         </>} />
         {banner}
-        <ChatView key={`${target.mid}/${target.sid}`} mid={target.mid} sid={target.sid} embedded embeddedPanel="task" />
+        <ChatView key={`${target.mid}/${target.sid}`} mid={target.mid} sid={target.sid} embedded embeddedPanel="task" swarmInHeader />
+        {pipelineDialogElement}
       </div>
     );
   }
@@ -238,6 +309,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
           </> }}
           banner={banner}
         />
+        {pipelineDialogElement}
       </div>
     );
   }
@@ -292,6 +364,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
         )}
         <Suspense fallback={<Loading />}><TaskPanelDetails todo={todo} hideOrigin={hasSubtasks} /></Suspense>
       </div>
+      {pipelineDialogElement}
     </>
   );
 }
@@ -463,6 +536,7 @@ function PanelMore({ items }: { items: MenuItem[] }) {
 /** An agent the main conversation's dock shows that no task stands for (#1113; iOS opens it in the task's sheet): its
  * own chat, whose header is the panel's (its state, title and machine; ⋯ opens it in a new window). */
 export function AgentPanel({ mid, sid, onClose }: { mid: string; sid: string; onClose: () => void }) {
+  const { ChatView } = useChatSurface();
   const page: Route = { name: "session", mid, sid };
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const todo = useStore((s) => s.todos.find((t) => t.agents?.some((a) => a.machine_id === mid && a.session_id === sid)));
@@ -476,9 +550,19 @@ export function AgentPanel({ mid, sid, onClose }: { mid: string; sid: string; on
   if (compact) return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PanelHeader icon="robot" title={session ? sessionTitle(session) : t("sidepanel.agent")} onClose={onClose}
-        actions={<><OpenAgentPage page={page} onClose={onClose} /><PanelMore items={[openInWindow(page)]} /></>} />
+        actions={<>
+          <SwarmBoardSlot
+            mid={mid}
+            sid={sid}
+            session={session}
+            working={session ? stateOf(session) === "working" : false}
+            variant="header"
+          />
+          <OpenAgentPage page={page} onClose={onClose} />
+          <PanelMore items={[openInWindow(page)]} />
+        </>} />
       {pipelineRail}
-      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} embedded embeddedPanel="agent" />
+      <ChatView key={`${mid}/${sid}`} mid={mid} sid={sid} embedded embeddedPanel="agent" swarmInHeader />
     </div>
   );
   return (

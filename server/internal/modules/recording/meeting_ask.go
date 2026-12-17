@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -532,7 +533,7 @@ func (s *Recordings) answerMeetingAsk(ctx context.Context, w *writers.Writers, i
 	case err == nil:
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return failAsk(a, askModelTimeout)
-	case s.h.ModelUnavailable(err):
+	case aiwire.ModelUnavailable(err):
 		return failAsk(a, askModelUnavailable)
 	default:
 		s.logf("recording %s: question %s: %v", id, a.ID, err)
@@ -693,7 +694,7 @@ func answerSources(m recordingwire.MeetingMaterial, named []json.RawMessage) []r
 			ref = cmp.Or(obj.ID, obj.Slug)
 		}
 		ref = strings.TrimSpace(ref)
-		ref = strings.TrimPrefix(strings.TrimPrefix(ref, recordingwire.KindRecording+"/"), askProjectKind+"/")
+		ref = strings.TrimPrefix(strings.TrimPrefix(ref, recordingwire.KindRecording+"/"), recordingwire.KindProject+"/")
 		if ref == "" {
 			continue
 		}
@@ -703,7 +704,7 @@ func answerSources(m recordingwire.MeetingMaterial, named []json.RawMessage) []r
 			}
 			for _, p := range em.Projects {
 				if p.Slug == ref {
-					add(recordingwire.AskSource{Kind: askProjectKind, ID: p.Slug, Name: p.Name})
+					add(recordingwire.AskSource{Kind: recordingwire.KindProject, ID: p.Slug, Name: p.Name})
 				}
 			}
 		}

@@ -251,7 +251,14 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Inter
 			caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
 			valid := !s.isPrivacySpaceOutbound(ctx, *ix) && s.ensureTodosLoaded(ctx) == nil
 			t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID)
-			return caller, t.ID, valid && (!open || !s.todoPolicyBlocked(ctx, ix.MachineID, t))
+			if !open || !valid {
+				return caller, "", valid
+			}
+			root, allowed := autonomy.MatterRoot(t.ID, func(id string) (string, bool) {
+				current, ok := s.todoNow(id)
+				return current.PartOf, ok && current.DoneAt == nil && !current.Cancelled() && !s.todoPolicyBlocked(ctx, ix.MachineID, current)
+			})
+			return caller, root, allowed
 		})
 	}
 	op := *operation
@@ -365,16 +372,16 @@ func (s *Service) autonomyCaptureHooks() autonomy.CaptureHooks {
 
 func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 	return autonomy.NewRollbackHooks(
-		func(ctx context.Context, mutate func([]byte) ([]byte, error)) error {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error {
+		func(ctx context.Context, edit autonomy.ProfileRollback) error {
+			if _, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 				var next Settings
-				if err := autonomy.MutateJSONStruct(*v, mutate, &next); err != nil {
+				if err := autonomy.MutateJSONStruct(*v, edit.Mutate, &next); err != nil {
 					return err
 				}
 				next.attentionDigest = v.attentionDigest
 				*v = next
 				return nil
-			}); err != nil {
+			}, autonomy.SaveProfileRollback[storedSettings](edit)); err != nil {
 				return err
 			}
 			s.settingsChanged(ctx)
@@ -427,7 +434,7 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 		func(ctx context.Context, action, taskID string, beforeRaw json.RawMessage, expectedAfterDigest string) error {
 			return s.schedule().RollbackTask(ctx, action, taskID, beforeRaw, expectedAfterDigest)
 		},
-	).WithExtensionConfig(s.ext)
+	).WithExtensionConfig(s.ext).WithLayout(s.layoutSetting(), &s.tasks.trustMu)
 }
 
 // setOrchestrationPolicy is assistant.orchestration_policy's persona_settings write. A write of the retired model_led
