@@ -61,12 +61,13 @@ type usageAnswer struct {
 }
 
 type usageWindowsHub struct {
-	mu        sync.Mutex
-	byMachine map[string]usageAnswer
-	merged    []proto.UsageAccount
-	at        time.Time
-	loading   chan struct{}      // closed when the poll in flight is done
-	manual    *usageRefreshRound // the Refresh now in flight, if loading is one: another press joins it
+	mu          sync.Mutex
+	byMachine   map[string]usageAnswer
+	merged      []proto.UsageAccount
+	at          time.Time
+	loading     chan struct{}      // closed when the poll in flight is done
+	invalidated bool               // the running poll may have read a snapshot before the last invalidation
+	manual      *usageRefreshRound // the Refresh now in flight, if loading is one: another press joins it
 	// gateways gives the samples of the account-pool gateways (usagegateways.go, #2595); nil: none.
 	gateways func(now time.Time) []proto.UsageAccount
 	// balances gives the launchers' prepaid balances (usagebalance.go, #11825); nil: none.
@@ -77,6 +78,7 @@ type usageWindowsHub struct {
 func (u *usageWindowsHub) invalidate() {
 	u.mu.Lock()
 	u.at = time.Time{}
+	u.invalidated = u.loading != nil
 	u.mu.Unlock()
 }
 
@@ -149,32 +151,36 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 // poll asks the online machines (in parallel) and returns the merged accounts. Concurrent callers share one poll.
 func (u *usageWindowsHub) poll(ctx context.Context, sources []usageSource, now time.Time) []proto.UsageAccount {
 	u.mu.Lock()
-	if u.merged != nil && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
-		out := u.merged
-		u.mu.Unlock()
-		return out
-	}
-	if u.manual != nil && u.merged != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
-		out := u.merged
-		u.mu.Unlock()
-		return out
-	}
-	if wait := u.loading; wait != nil { // someone is asking already: take their answer
+	defer u.mu.Unlock()
+	wait := func(done chan struct{}) {
 		u.mu.Unlock()
 		select {
-		case <-wait:
+		case <-done:
 		case <-ctx.Done():
 		}
 		u.mu.Lock()
-		out := u.merged
-		u.mu.Unlock()
-		return out
 	}
-	done := make(chan struct{})
-	u.loading = done
-	u.mu.Unlock()
-	accounts, _ := u.refresh(ctx, sources, now, done, usageHubAsk)
-	return accounts
+
+	// A poll invalidated before this read may already have sampled the old quota. Let it finish,
+	// then check again under the lock: another reader may have started or finished its replacement.
+	// Skip at most one round, even when the sources keep changing.
+	if u.invalidated {
+		wait(u.loading)
+	}
+	if ctx.Err() != nil {
+		return u.merged
+	}
+	// Keep answering during a long Refresh now only while the cached answer has not been invalidated.
+	if u.merged != nil && !u.at.IsZero() && (now.Sub(u.at) < usageHubFresh || u.manual != nil) {
+		return u.merged
+	}
+	if u.loading == nil {
+		done := make(chan struct{})
+		u.loading = done
+		go u.refresh(ctx, sources, now, done, usageHubAsk)
+	}
+	wait(u.loading)
+	return u.merged
 }
 
 // usageRefreshRound is one Refresh now: what it merged and how many computers answered, once done is closed.
@@ -309,6 +315,10 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 		all = append(all, u.balances(now)...)
 	}
 	u.merged, u.at = mergeUsageAccounts(all, now), now
+	if u.invalidated {
+		u.at = time.Time{}
+		u.invalidated = false
+	}
 	u.loading, u.manual = nil, nil // a Refresh now in flight is this load; its presses take r from refreshNow
 	close(done)
 	answered := 0
