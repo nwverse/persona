@@ -165,6 +165,7 @@ internal/assistant/inboxlark legacy
 internal/assistant/inboxoffer legacy
 internal/assistant/inboxreconcile legacy
 internal/assistant/inboxread refactor-split Inbox read-only snapshot deep-copy kernel and follow/brief projections extracted from the assistant root package (#34262)
+internal/assistant/inboxsend refactor-split Inbox send version, repeat, doubt and failure-retention coordination rules extracted from the assistant root package (#34262)
 internal/assistant/inboxtranslate legacy
 internal/assistant/inboxview legacy
 internal/assistant/inboxvisibility legacy
@@ -530,7 +531,8 @@ internal/nodeupdate legacy
 internal/orcart legacy
 internal/osproc legacy
 internal/outboundcompose legacy
-internal/outboundhook core-capability neutral outbound hook seam approved in #34534
+internal/outboundhook core-capability neutral bounded fail-open dispatcher for the outbound hook seam approved in #34534
+internal/outboundhookwire core-capability pure outbound hook DTOs, enums and Provider contract split from the dispatcher in #34534 PR-1.5
 internal/outboxcli legacy
 internal/pageruntime legacy
 internal/passwordpake legacy
@@ -546,6 +548,7 @@ internal/proto legacy
 internal/proxyproto legacy
 internal/publicpage legacy
 internal/pushcrypto legacy
+internal/pushrefuse refactor-split push and channel refusal classification extracted from the assistant root recording host
 internal/quota legacy
 internal/quotacli legacy
 internal/readonlycmd legacy
@@ -604,6 +607,7 @@ internal/toolschema legacy
 internal/transcribejob legacy
 internal/transcript legacy
 internal/tunnel legacy
+internal/turnerr refactor-split turn-error transient/code classification extracted from assistant/models turn_error.go
 internal/update legacy
 internal/updatelayers legacy
 internal/upgrade legacy

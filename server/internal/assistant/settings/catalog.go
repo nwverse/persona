@@ -445,6 +445,18 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"from 1m to 2h (default 15m); the operator PERSONA_MODEL_TERMINAL_COOLDOWN override still wins for the term",
 			Value: `{"enabled":bool,"match":"strict"|"broad","notify":bool,"cooldown":"15m"}; omitted fields keep the current value`,
 		},
+		KBRewritePacingKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_kb_rewrite_pacing"),
+			About: "How often the knowledge base may rewrite its summaries in the background. A chat is summarized again at most " +
+				"every chat_min_interval (default 3h) unless chat_min_lines new messages wait (default 50); a project's summary is " +
+				"rewritten at most every project_cooldown (default 4h), with the news in between folded into one rewrite (a " +
+				"kb_update of the project with refresh true goes first); a project's knowledge points are distilled at most every " +
+				"distill_cooldown (default 6h); a topic is merged once merge_batch candidates wait (default 20) or the oldest has " +
+				"waited merge_wait (default 12h). Nothing is dropped: what waits is rewritten when its wait ends. Durations are " +
+				"from 0s (no wait, as before pacing) to 168h. Applies within five minutes",
+			Value: `{"chat_min_interval":"3h","chat_min_lines":50,"project_cooldown":"4h","distill_cooldown":"6h",` +
+				`"merge_batch":20,"merge_wait":"12h"}; omitted fields take their defaults`,
+		},
 		QuotaRoutingKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_quota_routing"),
 			About: "How quota weighs on which candidate of a role a dispatch runs on. mode shadow (default) keeps the " +
@@ -893,7 +905,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"at least this many minutes after the model's last sort before the model is asked again, and everything that " +
 				"came meanwhile is sorted at once. A direct message, an @ of the owner, a message naming the owner or one of " +
 				"their aliases (owner_aliases), a reply to or in the thread of the owner's own message, or a message a policy " +
-				"of the owner's puts in \"Needs you\" is sorted at once. In a group chat whose rules grade the activity FYI " +
+				"of the owner's puts in \"Needs you\", or holds there, is sorted at once. In a group chat whose rules grade the activity FYI " +
 				"or noise, with none of these and no @all, the item keeps its grade by rule with no model call, unless it is " +
 				"in \"Needs you\" or under rules of the owner's own (inbox.rules, its source's, or a policy that would grade " +
 				"it otherwise): those wait out the cooldown and are then sorted. 0 turns this pacing " +
@@ -1354,6 +1366,7 @@ var CardTitleKeys = map[string]string{
 	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
 	ReworkEscalationKey:                             "title_rework_escalation",
 	TerminalCooldownKey:                             "title_terminal_cooldown",
+	KBRewritePacingKey:                              "title_kb_rewrite_pacing",
 	ReportLinesKey:                                  "title_report_lines",
 	QuotaRoutingKey:                                 "title_quota_routing",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
