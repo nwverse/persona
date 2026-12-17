@@ -913,6 +913,17 @@ func TestReadonlyCmdEchoPrintfBoolChecksumsTabsDateHostnameID(t *testing.T) {
 		{"date iso-8601 inline", `date --iso-8601=minutes`},
 		{"date rfc-3339 inline", `date --rfc-3339=seconds`},
 		{"date rfc-3339 space", `date --rfc-3339 date`},
+		{"date bsd -j -f parse", `date -j -f "%Y-%m-%d" "2026-12-17" +%s`},
+		{"date bsd -jf combined parse", `date -jf "%Y-%m-%d" "2026-12-17" +%s`},
+		{"date bsd -ujf iso parse", `date -ujf "%Y-%m-%dT%H:%M:%SZ" "2026-12-17T00:00:00Z" +%s`},
+		{"date bsd -j -v -f parse", `date -j -v-1d -f "%Y-%m-%d" "2026-12-17" +%Y-%m-%d`},
+		{"date bsd -j canonical parse", `date -j 202612170000 +%s`},
+		{"date bsd -z output zone", `date -z UTC +%Y-%m-%d`},
+		{"date bsd -z attached zone", `date -zUTC +%Y-%m-%d`},
+		{"date utc clustered -uI", `date -uI`},
+		{"date utc clustered -uIseconds", `date -uIseconds`},
+		{"date bsd clustered -jIseconds", `date -jIseconds`},
+		{"date bsd clustered -juIdate with timestamp", `date -juIdate 202612170000`},
 		{"hostname bare", `hostname`},
 		{"hostname short", `hostname -s`},
 		{"hostname fqdn long", `hostname --fqdn`},
@@ -982,10 +993,17 @@ func TestReadonlyCmdEchoPrintfBoolChecksumsTabsDateHostnameID(t *testing.T) {
 		{"date set clock -s", `date -s 2020-01-01`},
 		{"date set clock positional", `date 0101000020`},
 		{"date file read -f", `date -f /etc/passwd`},
+		{"date -f without -j", `date -f "%Y-%m-%d" "2026-12-17" +%s`},
+		{"date -j -f missing input", `date -j -f "%Y-%m-%d" +%s`},
+		{"date -j -f extra positional", `date -j -f "%Y-%m-%d" "2026-12-17" extra +%s`},
+		{"date -j --file refused", `date -j --file /etc/passwd`},
+		{"date -z missing value", `date -z`},
 		{"date file stat -r", `date -r /etc/passwd`},
 		{"date -d BSD/GNU mismatch", `date -d yesterday`},
 		{"date space-separated -I", `date -I date`},
 		{"date invalid -I spec", `date -Ibogus`},
+		{"date clustered invalid -I spec", `date -uIbogus`},
+		{"date clustered -uIseconds positional timestamp", `date -uIseconds 202612170000`},
 		{"date invalid --rfc-3339 spec", `date --rfc-3339=bogus`},
 		{"date --rfc-3339 missing arg", `date --rfc-3339`},
 		{"date duplicate format", `date +%s +%Y`},
@@ -1571,5 +1589,154 @@ func TestReadonlyCmdDfBSDTypeFlag(t *testing.T) {
 	raw, _ := json.Marshal(map[string]string{"command": `df -Y ../.env`})
 	if Safe(raw, cwd) {
 		t.Error("expected df -Y ../.env to be blocked")
+	}
+}
+
+func TestReadonlyCmdJqPsDockerKubeFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`cat data.json | jq --seq '.name'`,
+		`cat data.json | jq --stream '.'`,
+		`jq --stream-errors '.name' data.json`,
+		`ps --ppid 1234 -o pid,comm`,
+		`ps --user=alice --no-headers`,
+		`ps --group staff -o pid,comm`,
+		`ps -C nginx,node -o pid,comm`,
+		`docker container ls -a -f status=running`,
+		`docker container ps -n 5`,
+		`docker image ls -a --digests`,
+		`docker compose -p myapp ps -a`,
+		`docker compose --project-name=myapp logs --tail 20 api`,
+		`docker compose version --short`,
+		`docker compose ls --format json`,
+		`docker port web 80/tcp`,
+		`kubectl config current-context`,
+		`kubectl config get-contexts --no-headers -o name`,
+		`kubectl cluster-info`,
+		`kubectl rollout history deployment/web -n prod --revision=3`,
+		`kubectl get pods -n demo -o custom-columns=NAME:.metadata.name,STATUS:.status.phase`,
+		`kubectl describe pod web-0 --show-events=false`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`cat data.json | jq --indent=2 '.'`,
+		`ps -Ce nginx`,
+		`docker container rm web`,
+		`docker compose -f compose.yml ps`,
+		`docker port ../bad`,
+		`kubectl config view`,
+		`kubectl cluster-info dump`,
+		`kubectl rollout restart deployment/web`,
+		`kubectl get secrets -o custom-columns=NAME:.metadata.name`,
+		`kubectl get pods -o custom-columns-file=cols.txt`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyCmdFdStringsGoTreeColumnFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`fd foo`,
+		`fd -e go src`,
+		`fd -t f pattern src internal`,
+		`fd --hidden --exclude .git -e ts web`,
+		`fd --search-path src --extension go pattern`,
+		`fd --base-directory src --regex '^foo'`,
+		`fdfind -t f main src`,
+		`fd --help`,
+		`fd --version`,
+		`strings bin/app`,
+		`strings -n 8 build/out.o`,
+		`strings -8 -a build/out.o`,
+		`strings --bytes=12 --radix=x bin/app`,
+		`cat bin/app | strings -n 8`,
+		`strings --version`,
+		`go doc fmt.Printf`,
+		`go doc -src strings.Cut`,
+		`go doc --all encoding/json`,
+		`go version`,
+		`go version --help`,
+		`go version -m bin/server`,
+		`go version -m -v bin/server`,
+		`go doc --help`,
+		`go help test`,
+		`tree -F src`,
+		`tree -aF -L 2 src`,
+		`tree -J -L 2 src`,
+		`tree -t src`,
+		`tree -U -i src`,
+		`tree -A -S src`,
+		`tree -FL 2 src`,
+		`column -t data.tsv`,
+		`column -t -s ',' data.csv`,
+		`column -tx -c 100 data.tsv`,
+		`column --table --separator=: data.txt`,
+		`cat data.tsv | column -t`,
+		`ps -e -o pid,comm | column -t`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`fd -x rm pattern`,
+		`fd -X cat pattern`,
+		`fd --exec cat pattern`,
+		`fd --exec-batch cat pattern`,
+		`fd -L pattern src`,
+		`fd --follow pattern src`,
+		`fd pattern ../.env`,
+		`fd --search-path ../.env pattern`,
+		`fd --ignore-file .env pattern`,
+		`fd --base-directory ../.env pattern`,
+		`fd --base-directory src --search-path ../outside pattern`,
+		`strings .env`,
+		`strings ../.env`,
+		`strings @/etc/passwd`,
+		`strings -n 8 @list.txt`,
+		`cat bin/app | strings .env`,
+		`go doc -http=:6060`,
+		`go doc ../secret`,
+		`go doc /etc/passwd`,
+		`go version -m .env`,
+		`go version -m ../.env`,
+		`go run main.go`,
+		`go test ./...`,
+		`tree -F ../.env`,
+		`tree -Fo out.txt src`,
+		`tree -Fl src`,
+		`column -t .env`,
+		`column -t ../.env`,
+		`column -n data.tsv`,
+		`column -t -s`,
+		`column --table=1 data.tsv`,
+		`cat data.tsv | column -t .env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+
+	rawEmptyCwd, _ := json.Marshal(map[string]string{"command": `fd --base-directory . --search-path /etc pattern`})
+	if Safe(rawEmptyCwd, "") {
+		t.Error("expected fd --base-directory . --search-path /etc with empty cwd to be blocked")
 	}
 }

@@ -160,6 +160,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"enforce: enables composed outbound drafts subject to deterministic integrity guards and automatic fallback to baseline",
 			Value: `"off", "shadow" or "enforce" (default "off")`,
 		},
+		"assistant.outbound_doc_brief_mode": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_doc_brief_mode"),
+			About: "off (the default, or follows manager.json's assistant.outbound_doc_brief_mode until changed here): disables proposal Decision Brief insertion and local doc link freshness hints. " +
+				"shadow: runs deterministic local doc prechecks and single-pass Decision Brief generation for telemetry without modifying documents or approval cards. " +
+				"enforce: prepends a guarded Decision Brief to explicit proposal_review new/full drafts while keeping the body untouched, and shows non-blocking stale-doc hints from local write logs",
+			Value: `"off", "shadow" or "enforce" (default "off")`,
+		},
 		"modules": {
 			Title: "Built-in modules",
 			About: "built-in feature modules switched off, and the opt-in ones switched on; a change applies when the manager next starts, not to the running process",
@@ -928,6 +935,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
 			Value: "true or false",
 		},
+		"assistant.relay_no_interrupt_owner_turn": {
+			Title: "Relay messages wait behind the owner's turn",
+			About: "off (the default): urgent relay and supervision messages may interrupt a running turn with the existing steer policy. " +
+				"on: machine-generated relay, supervision and task-callback messages never press Escape or interrupt an active owner turn; " +
+				"they queue and are delivered at the turn boundary. The owner's own explicit Steer / Send now still interrupts. " +
+				"Applies from the next relay delivery",
+			Value: "true or false",
+		},
 		"assistant.relay_queue_alert_minutes": {
 			Title: "Queue-wait timeout reminder for conversation messages",
 			About: "0 (the default): queued wake-intended conversation_send messages wait silently until delivered. " +
@@ -1228,6 +1243,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
+	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
 	"assistant.memory_entity_non_main":              "title_memory_entity_non_main",
 	"assistant.memory_applicability":                "title_memory_applicability",
 	"assistant.memory_handoff_standing":             "title_memory_handoff_standing",
@@ -1248,6 +1264,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.question_timeout_minutes":            "title_question_timeout_minutes",
 	ParkWatchAutoApproveKey:                         "title_park_watch_auto_approve",
 	"assistant.urgent_relay":                        "title_urgent_relay",
+	"assistant.relay_no_interrupt_owner_turn":       "title_relay_no_interrupt_owner_turn",
 	"assistant.relay_queue_alert_minutes":           "title_relay_queue_alert_minutes",
 	"model_profiles.bindings":                       "title_model_bindings",
 	"model_profiles.tiers":                          "title_model_tiers",

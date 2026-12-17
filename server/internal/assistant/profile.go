@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
@@ -391,8 +392,9 @@ type Settings struct {
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
 	// OutboundVoiceGate selects the opt-in outbound voice gate mode (off, advisory, strict).
 	// nil falls back to manager.json's assistant.outbound_voice_gate (default off).
-	OutboundVoiceGate   *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
-	OutboundComposeMode *string                      `json:"outbound_compose_mode,omitempty"`
+	OutboundVoiceGate    *proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	OutboundComposeMode  *string                      `json:"outbound_compose_mode,omitempty"`
+	OutboundDocBriefMode *string                      `json:"outbound_doc_brief_mode,omitempty"`
 	// CloseEndedTerminals: when an Agent's session ends (its task is done or cancelled, it quit by itself or was told
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
@@ -571,7 +573,8 @@ type Settings struct {
 	// UrgentRelay enables the opt-in urgent conversation_send priority channel: urgent/p0 messages jump ahead of normal
 	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
 	// Interject preemption on busy non-owner turns. false is off (the default).
-	UrgentRelay bool `json:"urgent_relay,omitempty"`
+	UrgentRelay               bool  `json:"urgent_relay,omitempty"`
+	RelayNoInterruptOwnerTurn *bool `json:"relay_no_interrupt_owner_turn,omitempty"` // queue machine relays behind an active owner turn (#33479); nil/false off
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
 	// least this many minutes without delivery. nil or 0 is off (the default).
 	RelayQueueAlertMinutes *int `json:"relay_queue_alert_minutes,omitempty"`
@@ -1006,13 +1009,6 @@ func ownerApprovalPhrase(v Settings, text string) bool {
 func (s *Service) interjectBackground(ctx context.Context) bool {
 	v := s.settings(ctx).InterjectBackground
 	return v != nil && *v
-}
-
-func relayQueueAlertMinutesOf(v Settings) int {
-	if v.RelayQueueAlertMinutes == nil || *v.RelayQueueAlertMinutes <= 0 {
-		return 0
-	}
-	return *v.RelayQueueAlertMinutes
 }
 
 // startRequestedTasks: task_plan starts the tasks the user asked for without waiting for "Start" (start_requested_tasks,
@@ -1486,8 +1482,9 @@ type assistantView struct {
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
-	OutboundVoiceGate   proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
-	OutboundComposeMode string                      `json:"outbound_compose_mode"`
+	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+	OutboundComposeMode  string                      `json:"outbound_compose_mode"`
+	OutboundDocBriefMode string                      `json:"outbound_doc_brief_mode"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals bool `json:"close_ended_terminals"`
 	// AgentCardsToOwner is in effect (true when AgentCardSupervision is "off"), for clients that know only the switch.
@@ -1523,8 +1520,9 @@ type assistantView struct {
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
 	watchstall.View           // effective values flattened into the view JSON
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
-	UrgentRelay            bool `json:"urgent_relay"`
-	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
+	UrgentRelay               bool `json:"urgent_relay"`
+	RelayQueueAlertMinutes    int  `json:"relay_queue_alert_minutes"`
+	RelayNoInterruptOwnerTurn bool `json:"relay_no_interrupt_owner_turn"`
 	// AutoSupervisionMessages is in effect (true unless the mode is off), for clients that know only the switch.
 	AutoSupervisionMessages bool `json:"auto_supervision_messages"`
 	// AutoSupervisionMode is in effect: all, outcomes or off.
@@ -1672,6 +1670,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
 		OutboundComposeMode:            outboundcompose.ResolveMode(v.OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode).String(),
+		OutboundDocBriefMode:           outboundcompose.ResolveMode(v.OutboundDocBriefMode, s.hello(ctx).Assistant.OutboundDocBriefMode).String(),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
 		AgentCardSupervision:           agentCardSupervisionOf(v),
@@ -1694,7 +1693,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
 		View:                           watchstall.Projection(v.Settings),
 		UrgentRelay:                    v.UrgentRelay,
-		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
+		RelayQueueAlertMinutes:         relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
+		RelayNoInterruptOwnerTurn:      relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:        autoSupervisionOf(v),
 		AutoSupervisionMode:            supervisionModeOf(v),
 		SupervisionTriage:              v.supervisionTriageOn(),

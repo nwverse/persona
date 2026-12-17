@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -7,8 +8,9 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { nativeErrorStep, streamedErrorInfo } from '../lib/errors.js'
-import { stepsToItems, transcriptState } from '../lib/map.js'
+import { stepsToItems, transcriptState, releaseColdTranscriptCaches } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+import { readPromptRetries } from '../lib/prompt-notice.js'
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`
@@ -373,7 +375,10 @@ async function fixture(t, options = {}) {
   chmodSync(binary, 0o700)
   const node = await startFakeNode(t)
   const runtimeOptions = { home, agyDir: config, agyBin: binary, personadBin: binary, socketPath: node.path, log: () => {},
-    transient401RetryDelayMs: options.retryDelay ?? 10, exportPollMs: options.exportPollMs ?? 20, nativeErrorRetryMs: options.nativeErrorRetryMs }
+    transient401RetryDelayMs: options.retryDelay ?? 10, exportPollMs: options.exportPollMs ?? 20, nativeErrorRetryMs: options.nativeErrorRetryMs,
+    // These tests check what the fake native response contains. Allow for its
+    // process startup. The latency suite separately sets a short wait budget.
+    nativeErrorWaitMs: options.nativeErrorWaitMs ?? 1_500 }
   let runtime = createAgyRuntime(runtimeOptions)
   t.after(async () => { await runtime.stop(); db.close(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
@@ -422,7 +427,7 @@ for (const exported of [false, true]) {
 }
 
 test('an empty Antigravity completion retries the same prompt once and displays one user message', async (t) => {
-  const { node, calls, items, row, idle } = await fixture(t, { initialCount: 1, promptPlan: [
+  const { node, calls, items, row, idle, brainDir } = await fixture(t, { initialCount: 1, promptPlan: [
     { export: true, thinking: 'Thinking', reply: '\n' },
     { export: true, reply: 'Here is the answer.' },
   ] })
@@ -436,6 +441,9 @@ test('an empty Antigravity completion retries the same prompt once and displays 
   assert.deepEqual(messages.map((item) => item.text), [input.content, 'Please answer.', 'Here is the answer.'])
   assert.equal(messages[1].client_msg_id, 'empty-retry')
   assert.equal(row().turn_error, undefined)
+  const markers = readPromptRetries(brainDir)
+  assert.ok(markers.some((marker) => marker.text === 'Please answer.' && Number.isFinite(marker.endedAt)),
+    `automatic retry marker was not persisted: ${JSON.stringify(markers)}`)
 })
 
 test('a second empty completion publishes a retryable turn error', async (t) => {
@@ -683,7 +691,7 @@ test('omitted errors of a conversation this process never loaded return at their
   const page = await items()
   assert.deepEqual(page.items.map((item) => [item.seq, item.text]),
     [[1, input.content], [2, `API Error: ${MESSAGE}`], [3, again.content], [4, `API Error: ${MESSAGE}`]])
-  assert.match(page.history, /:native-errors:1$/)
+  assert.doesNotMatch(page.history, /:native-errors/, 'transient native-error probes must not change the history token')
   await until('last error published', () => row()?.turn_error === MESSAGE)
   const reads = calls().filter((call) => call.method === 'GetCascadeTrajectorySteps')
   assert.deepEqual(reads.map((call) => call.params.stepOffset), [1, 1])
@@ -703,7 +711,7 @@ test('a failed native read shows a turn error and is retried at most twice', asy
 })
 
 for (const recovered of [true, false]) {
-  test(`a native read that fails and then ${recovered ? 'finds the error replaces' : 'finds no error drops'} the failure under a new history`, async (t) => {
+  test(`a native read that fails and then ${recovered ? 'finds the error replaces' : 'finds no error drops'} the failure without rotating history`, async (t) => {
     const { row, items, nativeFile } = await fixture(t, { stepsUnavailable: true, nativeErrorRetryMs: 0,
       nativeError: recovered ? error : { type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE' } })
     const failure = 'Persona could not read this turn\'s result from Antigravity.'
@@ -714,7 +722,7 @@ for (const recovered of [true, false]) {
     delete snapshot.stepsUnavailable
     writeFileSync(nativeFile, JSON.stringify(snapshot))
     const page = await items()
-    assert.notEqual(page.history, failed.history)
+    assert.equal(page.history, failed.history, 'transient native probe recovery must keep the structural history token')
     assert.deepEqual(page.items.map((item) => [item.seq, item.text]),
       recovered ? [[1, input.content], [2, `API Error: ${MESSAGE}`]] : [[1, input.content]])
     await until('row updated', () => row()?.turn_error === (recovered ? MESSAGE : undefined))
@@ -927,30 +935,74 @@ test('a pending native error probe does not hold a completed prompt active', asy
   await items()
 })
 
-test('prepareTranscript refreshes the exported transcript after awaiting a native error probe', async (t) => {
-  const { calls, items, write, state, nativeFile } = await fixture(t, { holdErrors: true })
-  const release = () => {
-    const snapshot = JSON.parse(readFileSync(nativeFile, 'utf8'))
-    snapshot.holdErrors = false
-    writeFileSync(nativeFile, JSON.stringify(snapshot))
-  }
-  const pending = items()
-  await until('native error probe started', () => calls().some((call) => call.method === 'GetCascadeTrajectorySteps'))
-  try {
-    write([
-      input,
-      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-02T12:00:05Z', content: 'Fresh reply during error probe' },
-    ])
-    state(2)
-  } finally {
-    release()
-  }
-  const page = await pending
-  assert.ok(
-    page.items.some((item) => item.text === 'Fresh reply during error probe'),
-    'session.items must include steps written while awaiting errFlight',
-  )
-})
+for (const wait of [0, 60]) {
+  test(`a changed AGY export is read with ${wait ? 'an expired shared probe' : 'a zero wait'}`, { timeout: 10_000 }, async (t) => {
+    const { calls, items, write, transcript, brainDir, nativeFile } = await fixture(t, { holdErrors: true, nativeErrorWaitMs: wait })
+    const probes = () => calls().filter((call) => call.method === 'GetCascadeTrajectorySteps').length
+    const readFile = fs.promises.readFile
+    let advanced = false
+    try {
+      if (wait) {
+        await items()
+        await until('the first probe is still running', () => probes() === 1)
+      }
+      releaseColdTranscriptCaches(brainDir, 0)
+      // Simulate an export update just after the reader captured
+      // the old bytes. The pending native response cannot reveal this change.
+      fs.promises.readFile = async function (file, ...args) {
+        const bytes = await readFile.call(this, file, ...args)
+        if (!advanced && String(file) === transcript) {
+          advanced = true
+          write([input, { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-02T12:00:05Z', content: 'Newly exported answer' }])
+        }
+        return bytes
+      }
+      syncBuiltinESMExports()
+      const page = await items()
+      assert.ok(advanced, 'the initial transcript read was intercepted')
+      assert.ok(page.items.some((item) => item.text === 'Newly exported answer'), 'the first page must include the fresh export')
+      await until('one probe shared by both snapshots', () => probes() > 0)
+      assert.equal(probes(), 1)
+    } finally {
+      fs.promises.readFile = readFile
+      syncBuiltinESMExports()
+      const snapshot = JSON.parse(readFileSync(nativeFile, 'utf8'))
+      snapshot.holdErrors = false
+      writeFileSync(nativeFile, JSON.stringify(snapshot))
+    }
+  })
+}
+
+for (const held of [false, true]) {
+  test(`prepareTranscript refreshes the exported transcript after a native error probe ${held ? 'times out' : 'finishes'}`, { timeout: 10_000 }, async (t) => {
+    const { calls, items, write, state, nativeFile } = await fixture(t, { holdErrors: true, nativeErrorWaitMs: 1_500 })
+    const release = () => {
+      const snapshot = JSON.parse(readFileSync(nativeFile, 'utf8'))
+      snapshot.holdErrors = false
+      writeFileSync(nativeFile, JSON.stringify(snapshot))
+    }
+    let page
+    const pending = items()
+    await until('native error probe started', () => calls().some((call) => call.method === 'GetCascadeTrajectorySteps'))
+    try {
+      write([
+        input,
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-01-02T12:00:05Z', content: 'Fresh reply during error probe' },
+      ])
+      state(2)
+      // Hold the fake RPC open until the bounded page returns. Releasing it
+      // first would let the normal completion path hide a stale timeout page.
+      if (held) page = await pending
+    } finally {
+      release()
+    }
+    page ??= await pending
+    assert.ok(
+      page.items.some((item) => item.text === 'Fresh reply during error probe'),
+      'session.items must include steps written while awaiting errFlight',
+    )
+  })
+}
 
 test('native read reloads via session/resume when GetCascadeTrajectorySteps returns 404 not_found for an unloaded session', async (t) => {
   const { row, calls, items } = await fixture(t, { stepsNotFoundUnlessLoaded: true, nativeErrorRetryMs: 0 })
@@ -1092,4 +1144,19 @@ test('runtime preserves completed live tool outputs when session/prompt fails wi
   assert.equal(page.items.some((item) => item.role === 'user' && item.text === 'Inspect the video metadata.'), true)
   assert.equal(page.items.some((item) => item.kind === 'tool_use' && item.tool_name === 'Bash'), true)
   assert.equal(page.items.some((item) => item.kind === 'tool_result'), true)
+})
+
+test('an execution failure prefers a specific native cause and recognises a standalone warning', () => {
+  const generic = 'Agent execution terminated due to error.'
+  const specific = 'No capacity available'
+  const error = { errorCode: 503, userErrorMessage: generic, shortError: generic, modelErrorMessage: specific }
+  const step = nativeErrorStep({ type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', errorMessage: { error } }, 8)
+  assert.equal(step.turn_error.turn_error, specific)
+  assert.equal(step.turn_error.turn_error_code, 'capacity_unavailable')
+  for (const prefix of ['⚠ ', '⚠️ ']) {
+    assert.deepEqual(streamedErrorInfo(prefix + generic), { turn_error: generic, turn_error_kind: 'user' })
+    assert.equal(streamedErrorInfo('The log says ' + prefix + generic), null)
+    assert.equal(streamedErrorInfo(prefix + generic + '\nNext steps'), null)
+  }
+  assert.equal(streamedErrorInfo(generic), null)
 })
