@@ -1156,7 +1156,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 			return superviseRoundReply{}, false, err
 		}
 	} else if s.isBackground(ctx, to) {
-		s.backgroundModel(ctx, params) // its own model purpose, on every message as the main chat's is (supervise_background.go)
+		s.models().RelayBackgroundModel(ctx, machine, to, params) // its own model purpose, on every message as the main chat's is
 	} else if s.conversationModelPurpose(ctx, machine, to) == models.PurposeMain {
 		s.models().RelayMainModel(ctx, machine, to, params)
 	}
@@ -1659,7 +1659,7 @@ func (s *Service) toolConversationRead(ctx context.Context, self string, args js
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
-	if err := s.call(ctx, c.MachineID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(a.Turns, 10)}, &res); err != nil {
+	if err := s.call(ctx, c.MachineID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(a.Turns, 10), "lazy_images": true}, &res); err != nil {
 		return "", err
 	}
 	head := fmt.Sprintf("「%s」 %s (%s)", conversationName(c, s.settings(ctx).Main), c.SessionID, stateNames[c.State])
