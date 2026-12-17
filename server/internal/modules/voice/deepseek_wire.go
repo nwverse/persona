@@ -125,7 +125,7 @@ func DeepSeekProviderFromConfig(raw json.RawMessage) (Provider, error) {
 		TTSURL:          deepSeekTTSURL,
 		TTSFormat:       SpeechFormatDeepSeek,
 		TTSDefaultVoice: selectedVoice,
-		TTSKey:          key,
+		ttsCredential:   key,
 		ChatHeaders:     deepSeekChatHeaders(c.ChatHeaders),
 		ChatExtra:       extra,
 	}

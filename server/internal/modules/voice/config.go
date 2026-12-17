@@ -415,6 +415,11 @@ type Provider struct {
 	ChatHeaders map[string]string `json:"chat_headers,omitempty"`
 	ChatExtra   json.RawMessage   `json:"chat_extra,omitempty"`
 
+	// ttsCredential is the Bearer credential for this provider's own streaming TTS when it differs from the upstream's
+	// credential (Key, KeyFile or KeyCommand): code sets it for the DeepSeek Speech upstream, whose STT and TTS use
+	// the main DeepSeek key even when chat_key names another chat key. Never read from or written to JSON.
+	ttsCredential string
+
 	// chatHeadersDropped records that decoded chat_headers held a non-string entry, so validation warns.
 	chatHeadersDropped bool
 }

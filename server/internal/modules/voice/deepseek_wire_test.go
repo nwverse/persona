@@ -42,8 +42,8 @@ func TestDeepSeekProviderFromConfig(t *testing.T) {
 		t.Fatalf("stt: url=%q format=%q key=%q", p.STTURL, p.STTFormat, p.STTKey)
 	}
 	if p.TTSURL != "https://api.deepseek.com/v1/tools/tts" || p.TTSFormat != SpeechFormatDeepSeek ||
-		p.TTSDefaultVoice != "tide" || p.TTSKey != key {
-		t.Fatalf("tts: url=%q format=%q voice=%q key=%q", p.TTSURL, p.TTSFormat, p.TTSDefaultVoice, p.TTSKey)
+		p.TTSDefaultVoice != "tide" || p.ttsCredential != key {
+		t.Fatalf("tts: url=%q format=%q voice=%q key=%q", p.TTSURL, p.TTSFormat, p.TTSDefaultVoice, p.ttsCredential)
 	}
 	if len(p.ChatHeaders) != 1 || p.ChatHeaders["x-opencode-session"] != "voice-call" {
 		t.Fatalf("chat headers: %v", p.ChatHeaders)
@@ -52,9 +52,72 @@ func TestDeepSeekProviderFromConfig(t *testing.T) {
 	if err := json.Unmarshal(p.ChatExtra, &extra); err != nil || extra["reasoning_effort"] != "none" {
 		t.Fatalf("chat extra: %s (%v)", p.ChatExtra, err)
 	}
-	if tts := cfg.TTSFor(&p); !tts.Configured() || tts.Format() != SpeechFormatDeepSeek || tts.SpeechURL() != p.TTSURL ||
-		tts.DefaultVoice() != "tide" || tts.Key() != key {
-		t.Fatalf("resolved call tts: %+v", tts)
+	if tts, err := cfg.TTSFor(t.Context(), &p); err != nil || !tts.Configured() || tts.Format() != SpeechFormatDeepSeek ||
+		tts.SpeechURL() != p.TTSURL || tts.DefaultVoice() != "tide" || tts.Key() != key {
+		t.Fatalf("resolved call tts: %+v (%v)", tts, err)
+	}
+}
+
+// With chat_key set (for example an OpenCode Go chat endpoint), synthesis still authenticates with the main DeepSeek
+// key while chat requests carry chat_key.
+func TestDeepSeekChatKeyDiffersFromTTSKey(t *testing.T) {
+	const key = "sk-deepseek-main-key"
+	const chatKey = "sk-chat-provider-key"
+	ttsAuth := make(chan string, 1)
+	ttsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ttsAuth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "audio/pcm")
+		_, _ = w.Write(buildTestPCM(480, 250))
+	}))
+	t.Cleanup(ttsSrv.Close)
+	chatAuth := make(chan string, 1)
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chatAuth <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(chatSrv.Close)
+
+	p, err := DeepSeekProviderFromConfig(json.RawMessage(`{
+		"key": "` + key + `",
+		"chat_key": "` + chatKey + `",
+		"chat_url": "` + chatSrv.URL + `"
+	}`))
+	if err != nil {
+		t.Fatalf("DeepSeekProviderFromConfig: %v", err)
+	}
+	p.TTSURL = ttsSrv.URL + "/v1/tools/tts"
+	cfg := Config{Providers: []Provider{p}}
+
+	ep, err := cfg.TTSFor(t.Context(), &cfg.Providers[0])
+	if err != nil || !ep.Configured() || ep.Key() != key {
+		t.Fatalf("TTSFor = %+v, %v, want the DeepSeek key", ep, err)
+	}
+	client := newTTSClient(ttsClientConfig{
+		speechURL: ep.SpeechURL(), apiKey: ep.Key(), model: ep.Model(), format: ep.Format(),
+		voice: ep.DefaultVoice(), defaultRate: ep.SampleRate(), logf: t.Logf,
+	})
+	defer client.closeIdle()
+	if err := client.streamPCM(t.Context(), "你好", ep.DefaultVoice(), func([]byte, int) error { return nil }); err != nil {
+		t.Fatalf("streamPCM: %v", err)
+	}
+	if got := <-ttsAuth; got != "Bearer "+key {
+		t.Fatalf("TTS Authorization = %q, want the DeepSeek key", got)
+	}
+
+	up, err := newPipelineLink(t.Context(), &cfg.Providers[0], "deepseek-flash")
+	if err != nil {
+		t.Fatalf("newPipelineLink: %v", err)
+	}
+	defer up.CloseNow()
+	res, err := up.(*pipelineLink).doChatRequest(t.Context(), "deepseek-flash",
+		[]pipelineChatMessage{{Role: "user", Content: "hi"}}, nil)
+	if err != nil {
+		t.Fatalf("doChatRequest: %v", err)
+	}
+	_ = res.Body.Close()
+	if got := <-chatAuth; got != "Bearer "+chatKey {
+		t.Fatalf("chat Authorization = %q, want chat_key", got)
 	}
 }
 
@@ -70,8 +133,8 @@ func TestDeepSeekProviderDefaults(t *testing.T) {
 	if p.DefaultModel != "deepseek-flash" || !slices.Equal(p.Models, []string{"deepseek-flash"}) {
 		t.Fatalf("default model: %q %v", p.DefaultModel, p.Models)
 	}
-	if p.TTSDefaultVoice != "stella" || p.STTKey != "sk-only-key" || p.TTSKey != "sk-only-key" {
-		t.Fatalf("defaults: voice=%q sttKey=%q ttsKey=%q", p.TTSDefaultVoice, p.STTKey, p.TTSKey)
+	if p.TTSDefaultVoice != "stella" || p.STTKey != "sk-only-key" || p.ttsCredential != "sk-only-key" {
+		t.Fatalf("defaults: voice=%q sttKey=%q ttsKey=%q", p.TTSDefaultVoice, p.STTKey, p.ttsCredential)
 	}
 	var extra map[string]map[string]string
 	if err := json.Unmarshal(p.ChatExtra, &extra); err != nil || extra["thinking"]["type"] != "disabled" {
