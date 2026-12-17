@@ -62,7 +62,7 @@ func TestUnavailableDoesNotArmForRestingOrStartupGrace(t *testing.T) {
 	if held.AlertState != "healthy" {
 		t.Fatalf("startup grace opened an incident: %+v", held)
 	}
-	opened := Observe(held, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"}, false)
+	opened := Observe(held, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"})
 	if opened.AlertState != "stalled" {
 		t.Fatalf("grace over, want stalled: %+v", opened)
 	}
