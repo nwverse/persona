@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -98,6 +99,21 @@ func TestDiskScanSlowGoesOn(t *testing.T) {
 	if d.Reads != 3 {
 		t.Fatalf("read %d heads for 3 files", d.Reads)
 	}
+}
+
+func TestDiskStoreTimeoutWriteIsSynchronized(t *testing.T) {
+	sessions := filepath.Join(t.TempDir(), "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := NewDiskStore()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() { defer wg.Done(); d.SetTimeout(time.Millisecond) }()
+		go func() { defer wg.Done(); _ = d.Sessions(sessions) }()
+	}
+	wg.Wait()
 }
 
 func TestFullIndexDedupsNewestFirst(t *testing.T) {

@@ -69,6 +69,14 @@ func NewDiskStore() *DiskStore { return &DiskStore{} }
 func (d *DiskStore) Lock()   { d.mu.Lock() }
 func (d *DiskStore) Unlock() { d.mu.Unlock() }
 
+// SetTimeout records the scan time budget under the store lock. The node keeps an overridable package var for tests
+// and applies it on each list; writing it outside the lock would race with a concurrent scan reading it.
+func (d *DiskStore) SetTimeout(t time.Duration) {
+	d.mu.Lock()
+	d.Timeout = t
+	d.mu.Unlock()
+}
+
 func (d *DiskStore) clock() func() time.Time {
 	if d.Now != nil {
 		return d.Now

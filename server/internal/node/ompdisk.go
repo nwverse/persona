@@ -45,7 +45,7 @@ func (n *Node) omps() *ompDiskState {
 // time keeps the last result.
 func (n *Node) ompSessions() []ompDiskSession {
 	d := n.omps()
-	d.Timeout = ompDiskTimeout
+	d.SetTimeout(ompDiskTimeout)
 	dir := filepath.Join(ompAgentDir(n.home), "sessions")
 	return d.Sessions(dir)
 }
