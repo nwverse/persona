@@ -130,6 +130,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.queue-strip",
       "core/conversation.leader-timeline",
     ),
+    {
+      ...items(
+        "core/conversation.checkpoint-fork",
+        "core/conversation.checkpoint-fork-adopt",
+        "core/conversation.checkpoint-fork-discard",
+      ),
+      migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
+    },
     items(
       "core/conversation.task-tray",
       "core/conversation.task-tray-bar",

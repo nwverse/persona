@@ -356,6 +356,7 @@
         "web/src/views/chat/ConversationTopicsBar.tsx": {"containers": ["ConversationTopicsBar"], "bindings": ["TopicActionButton"]},
         "web/src/views/chat/SessionRelationBar.tsx": {"containers": ["SessionRelationBar"], "bindings": ["StepLink"]},
         "web/src/views/chat/PinnedAnchorBar.tsx": {"containers": ["PinnedAnchorBar"]},
+        "web/src/views/chat/CheckpointForkBar.tsx": {"containers": ["CheckpointForkBar"]},
         "web/src/views/chat/PinnedMessagePanel.tsx": {"containers": ["PinnedMessagePanel"], "builders": ["panelActions"]},
         "web/src/views/chat/NavRail.tsx": {"containers": ["NavRail"]},
         "web/src/views/chat/QueuePanel.tsx": {"containers": ["QueuePanelBody"], "bindings": ["QueueRow"]},
