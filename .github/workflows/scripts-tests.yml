@@ -37,8 +37,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: web/.nvmrc
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -46,12 +44,9 @@ jobs:
           cache-dependency-path: scripts/ci/requirements.txt
       - name: Install script validation dependencies
         run: python3 -m pip install -r scripts/ci/requirements.txt
-      # The UI governance Python guards parse TSX with the lockfile-pinned TypeScript compiler. Without
-      # web/node_modules their TS-gated cases skip and the fail-closed suites error, so the shard installs
-      # the locked Web dependencies once; --ignore-scripts keeps the install to the compiler packages.
-      - name: Install pinned Web TypeScript
-        working-directory: web
-        run: npm ci --ignore-scripts
+      # TypeScript-backed UI governance suites run in the dedicated ui-governance-ts job below: installing the
+      # full Web tree in this shard activates the heavy changed_ratchets TS cases and starves the concurrent
+      # probe suites past their per-suite timeout on a loaded runner.
       - name: Expose the Swift toolchain's plist converter
         run: |
           swift_bin="$(dirname "$(readlink -f "$(command -v swift)")")"
