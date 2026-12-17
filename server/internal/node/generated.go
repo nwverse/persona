@@ -26,8 +26,6 @@ var generatedGroups = []string{"claude-settings.json", "claude-hooks", "assistan
 
 const agentPluginGroup = "agent-plugin"
 
-// cuaMCPMatcher is the PreToolUse matcher of Cua Driver's MCP tools, under whatever name with "cua" in it the
-// user gave the server (cuaToolOf decides).
 const cuaMCPMatcher = "mcp__.*cua.*__.*"
 
 // hookSettings is the settings with Persona's hooks for a claude whose program is bin, of the node whose directory is
@@ -54,16 +52,8 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 	} else {
 		permission["command"] = cmd + " " + nodeclient.ResultContextFlag
 	}
-	// Route every Bash call and mutating built-ins through PreToolUse for readonly pre-execution enforcement (Y1).
-	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(readonlyguard.ToolMatcher)}
-	if goos == "darwin" {
-		quick := func(matcher, command string) map[string]any {
-			h := hook(60)
-			h["command"] = command
-			return map[string]any{"matcher": matcher, "hooks": []any{h}}
-		}
-		pre = append(pre, quick(cuaMCPMatcher, cmd))
-	}
+	// Route every tool call through PreToolUse once so readonly dispatches enforce default-deny before execution.
+	pre := []any{blocking(readonlyguard.ToolMatcher)}
 	settings := map[string]any{"hooks": map[string]any{
 		"PreToolUse":         pre,
 		"PostToolUse":        []any{notify},

@@ -2,7 +2,7 @@ package readonlyguard
 
 import (
 	"encoding/json"
-	"strings"
+	"errors"
 	"testing"
 )
 
@@ -36,10 +36,18 @@ func TestShouldDenyMatrix(t *testing.T) {
 	check("PowerShell", "Get-ChildItem", true)
 	check("EnterPlanMode", "", true)
 	check("ExitPlanMode", "", true)
-	check("Read", "", false)
+	for _, allowed := range []string{"Read", "Grep", "Glob", "LS", "NotebookRead", "WebFetch", "WebSearch", "ToolSearch", "AskUserQuestion", "mcp__persona__report_to_supervisor", "mcp__persona__todo_decisions"} {
+		check(allowed, "", false)
+	}
+	for _, denied := range []string{"mcp__github__create_issue", "mcp__cua-driver__click", "mcp__filesystem__write_file", "Agent", "Task", "KillShell", "FutureTool", ""} {
+		check(denied, "", true)
+		if v := Evaluate(denied, nil, "/work/repo", nil); v.Allowed || v.Code != "deny_tool_not_readonly" {
+			t.Fatalf("Evaluate(%q) = %+v, want deny_tool_not_readonly", denied, v)
+		}
+	}
 
-	if !strings.Contains(ToolMatcher, "EnterPlanMode") {
-		t.Fatalf("ToolMatcher %q must include EnterPlanMode", ToolMatcher)
+	if ToolMatcher != "*" {
+		t.Fatalf("ToolMatcher = %q, want wildcard *", ToolMatcher)
 	}
 	if v := Evaluate("EnterPlanMode", nil, "/work/repo", nil); v.Allowed || v.Code != "deny_plan_mode" || v.Subject != "EnterPlanMode" {
 		t.Fatalf("Evaluate(EnterPlanMode) = %+v, want deny_plan_mode", v)
@@ -126,5 +134,57 @@ func TestLoopPaths(t *testing.T) {
 func TestLoopWithLeadingCommentAndTab(t *testing.T) {
 	if !LoopPaths("Bash", json.RawMessage(`{"command":"# inspect\nfor\tf in a b; do head -n 2 $f; done"}`), t.TempDir()) {
 		t.Fatal("fixed loop not recognized")
+	}
+}
+
+func TestResolveAndEvaluateDispatchReadonly(t *testing.T) {
+	// Missing state + non-allowlisted tool waits for await; once loaded as readonly, it enforces.
+	loaded := false
+	awaited := 0
+	lookup := func() (string, bool, bool) {
+		if !loaded {
+			return "", false, false
+		}
+		return "/work/repo", true, true
+	}
+	v, enforced := EvaluateDispatchReadonly("PreToolUse", "s1", "mcp__github__create_issue", nil, "", false, false, lookup, func() error {
+		awaited++
+		loaded = true
+		return nil
+	}, nil)
+	if !enforced || v.Allowed || v.Code != "deny_tool_not_readonly" || awaited != 1 {
+		t.Fatalf("delayed readonly state = (%+v, %v, awaited=%d), want deny_tool_not_readonly after 1 await", v, enforced, awaited)
+	}
+
+	// Missing state + await failure fails closed with unavailable for non-allowlisted tools.
+	v, enforced = EvaluateDispatchReadonly("PreToolUse", "s1", "Write", nil, "", false, false,
+		func() (string, bool, bool) { return "", false, false },
+		func() error { return errors.New("state missed") }, nil)
+	if !enforced || v.Allowed || v.Code != "unavailable" {
+		t.Fatalf("state missed Write = (%+v, %v), want unavailable", v, enforced)
+	}
+
+	// Missing state + allowlisted read-only built-in or Persona MCP does not fail closed.
+	for _, tool := range []string{"Read", "ToolSearch", "mcp__persona__report_to_supervisor"} {
+		v, enforced = EvaluateDispatchReadonly("PreToolUse", "s1", tool, nil, "", false, false,
+			func() (string, bool, bool) { return "", false, false },
+			func() error { return errors.New("state missed") }, nil)
+		if enforced || !v.Allowed {
+			t.Fatalf("state missed %q = (%+v, %v), want pass without waiting", tool, v, enforced)
+		}
+	}
+
+	// Request-level DispatchReadonly enforces even when session state is missing and await fails.
+	v, enforced = EvaluateDispatchReadonly("PreToolUse", "s1", "PowerShell", nil, "/work/repo", false, true,
+		func() (string, bool, bool) { return "", false, false },
+		func() error { return errors.New("state missed") }, nil)
+	if !enforced || v.Allowed || v.Code != "write_denied" {
+		t.Fatalf("reqReadonly PowerShell = (%+v, %v), want write_denied", v, enforced)
+	}
+
+	// SkipOrdinaryPreTool skips non-special tools without touching disk.
+	if !SkipOrdinaryPreTool("PreToolUse", "Read", false, false) || SkipOrdinaryPreTool("PreToolUse", "Bash", false, false) ||
+		SkipOrdinaryPreTool("PreToolUse", "Edit", true, false) || SkipOrdinaryPreTool("PreToolUse", "mcp__cua__click", false, true) {
+		t.Fatal("SkipOrdinaryPreTool misclassified a PreToolUse tool")
 	}
 }

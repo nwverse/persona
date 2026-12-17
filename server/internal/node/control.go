@@ -479,7 +479,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	effectiveMode, planThen, resumeMode, explicitMode, acceptBypass := readonlyguard.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
 	}, permissionModes)
-	lineSpec.Mode = effectiveMode
+	lineSpec.Mode, lineSpec.DispatchReadonly = effectiveMode, enforceReadonly
 	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
@@ -566,8 +566,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	n.bindPane(pane, id)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
-	spec.Mode, spec.PlanThen = resumeMode, planThen // it resumes in the mode it started in (claudeResumeArgv, #18250)
-	n.holdResume(ctx, launch, pane, id, spec)       // herdr's restore resumes it through the launcher (herdrresume.go)
+	spec.Mode, spec.PlanThen, spec.DispatchReadonly = resumeMode, planThen, enforceReadonly // it resumes in the mode it started in (claudeResumeArgv, #18250)
+	n.holdResume(ctx, launch, pane, id, spec)                                               // herdr's restore resumes it through the launcher (herdrresume.go)
 	// The goal goes after the first prompt is in (startgoal.go): only a new Claude's here; a Codex's in startCodex's
 	// caller above.
 	goal := ""

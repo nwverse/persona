@@ -55,8 +55,7 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 			owners.Bind(pid, nodekit.Claude(c.SessionID, func() string { return n.t3codeThreadOf(c, parent) },
 				func() string {
 					return readonlyguard.SourceClaudeMode(n.isDispatchReadonly(c.SessionID), func() string { return peerSessionModeAt(context.Background(), n, c, c.SessionID) })
-				},
-				func() string { return sourceGeneration(pid) }, func(mark string) bool { return sourceRegistryMatches(c, mark) }))
+				}, func() string { return sourceGeneration(pid) }, func(mark string) bool { return sourceRegistryMatches(c, mark) }))
 		}
 	}
 	if n.runtimes != nil {
@@ -90,6 +89,9 @@ func (n *Node) processAttestor(pid int, id string) nodekit.Attestor {
 	switch p.agent {
 	case "claude":
 		return nodekit.Claude(id, nil, func() string {
+			if n.isDispatchReadonly(id) {
+				return proto.ModePlan
+			}
 			if !p.settingsMu.TryLock() {
 				return ""
 			}

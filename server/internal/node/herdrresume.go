@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,11 +65,12 @@ type agentLaunch struct {
 	Mode string
 	// PlanThen is the mode a Claude started in plan mode goes on in once its plan is approved (planthen.go): a resume in
 	// plan mode keeps --allow-dangerously-skip-permissions when that is bypassPermissions.
-	PlanThen        string
-	Display         string // the live replies plugin's directory, "" for none (liveRepliesPlugin)
-	Plugins         bool   // claude loads plugins: Persona's plugin directory and office rule
-	ID              string
-	AgyConversation string // native ID verified for this pane, separate from the Persona row ID
+	PlanThen         string
+	DispatchReadonly bool   // carry PERSONA_DISPATCH_READONLY=1 into Claude so hooks fail closed if node is away
+	Display          string // the live replies plugin's directory, "" for none (liveRepliesPlugin)
+	Plugins          bool   // claude loads plugins: Persona's plugin directory and office rule
+	ID               string
+	AgyConversation  string // native ID verified for this pane, separate from the Persona row ID
 	// Server is the herdr server instance (herdr.Client.ServerID) that last took the resume command, or that was
 	// found too old to keep one (herdrDropsResume); "" before. A pane whose server changed since (a restart, a live
 	// handoff, an upgrade from a herdr older than 0.9.2, which ignored resume_argv) is reported again by
@@ -132,6 +134,9 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 		cmd += " --plugin-dir " + q(spec.Display)
 	}
 	cmd += n.agentMCPCommandSuffix(spec, q)
+	if spec.DispatchReadonly {
+		cmd = localEnvironment(nodeclient.DispatchReadonlyEnv, "1", cmd)
+	}
 	return cmd
 }
 
@@ -617,7 +622,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if n.launches == nil {
 			n.launches = map[string]agentLaunch{}
 		}
-		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: backfillMode(kind, st), PlanThen: backfillPlanThen(kind, st), ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: cloneAgentMCPPolicy(st.MCPPolicy)} // claimed: once
+		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: backfillMode(kind, st), PlanThen: backfillPlanThen(kind, st), DispatchReadonly: st.DispatchReadonly, ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: cloneAgentMCPPolicy(st.MCPPolicy)} // claimed: once
 		work = append(work, todo{a.PaneID, id, st, kind, agy})
 	}
 	n.mu.Unlock()
@@ -687,7 +692,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 				}
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
 					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id,
-					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st), Cwd: w.st.Cwd, MCPPolicy: cloneAgentMCPPolicy(w.st.MCPPolicy)}
+					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st), DispatchReadonly: w.st.DispatchReadonly, Cwd: w.st.Cwd, MCPPolicy: cloneAgentMCPPolicy(w.st.MCPPolicy)}
 				var spaceErr error
 				spec.Settings, spec.AdditionalDirs, spaceErr = n.applySpaceClaudeLaunch(ctx, w.st.Launcher, w.st.Cwd, spec.Settings, spec.AdditionalDirs)
 				if spaceErr != nil {
@@ -721,7 +726,11 @@ func agyBackfillMode(kind, mode string) string {
 	return mode
 }
 
-// backfillMode returns the permission mode to restore into a Persona-started pane's resume_argv.
+// backfillMode is the permission mode a Persona-started agent found in herdr resumes in, from its persisted state: an
+// agy's or Cursor's AppMode, a Claude's when it was recorded as an explicit choice (AppModeExplicit: a start in that
+// mode, a pick from Persona, or the mode such a start was seen in since, #18250) or when DispatchReadonly keeps Claude
+// out of plan mode. A non-readonly Claude record with no mode, or a legacy or default value, stays empty: it resumes
+// in its profile's default, never escalated.
 func backfillMode(kind string, st sessionState) string {
 	switch kind {
 	case "claude", "":
@@ -740,8 +749,11 @@ func backfillPlanThen(kind string, st sessionState) string {
 	return st.PlanThen
 }
 
-// followClaudeResumeMode updates a Persona-started Claude session's resume mode while keeping
-// DispatchReadonly sessions out of plan mode.
+// followClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
+// now (#18250): the owner's pick from Persona (session.modes, pick true), or the mode a hook reports it in after
+// shift+tab or an approved plan (pick false), while keeping DispatchReadonly sessions out of plan mode. A hook never
+// gives a mode to a launch that had none: a Claude started in its default, or one Persona did not start, keeps resuming
+// as before. The record is kept (AppMode, explicit) for a node restart's backfill, and herdr is given the new command.
 func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if mode == "" || !validID(id) || validModes(mode, "") != nil {
 		return

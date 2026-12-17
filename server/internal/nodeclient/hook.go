@@ -245,13 +245,17 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 	}
 	parsed := json.Unmarshal(input, &cached) == nil
 	writeBoundary := cached.HookEventName == "PreToolUse" && os.Getenv("PERSONA_MAIN_WRITE_BOUNDARY") == "1"
-	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary {
+	dispatchReadonly := os.Getenv(DispatchReadonlyEnv) == "1" && (!parsed || cached.HookEventName == "PreToolUse")
+	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary && !dispatchReadonly {
 		return json.RawMessage(`{"continue":true}`)
 	}
-	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, ResultContext: resultContext}
+	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, DispatchReadonly: dispatchReadonly, ResultContext: resultContext}
 	req.AgentPID, req.AgentStart = AgentOf(input)
 	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
+		if dispatchReadonly {
+			return dispatchReadonlyUnavailable(ctx, cached.ToolName)
+		}
 		if writeBoundary {
 			return writeBoundaryUnavailable(ctx, cached.ToolName)
 		}
@@ -262,9 +266,16 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 		Standby bool            `json:"standby"`
 	}
 	_ = json.Unmarshal(line, &resp)
-	if resp.Standby && writeBoundary {
-		if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
-			return out
+	if resp.Standby {
+		if dispatchReadonly {
+			if out := dispatchReadonlyUnavailable(ctx, cached.ToolName); out != nil {
+				return out
+			}
+		}
+		if writeBoundary {
+			if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
+				return out
+			}
 		}
 	}
 	if len(resp.Output) == 0 || string(resp.Output) == "null" {
@@ -284,6 +295,24 @@ func dialHook(ctx context.Context, event string, req Request, dial Dialer) ([]by
 	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
 	defer cancel()
 	return DialResumable(ctx, dial, req)
+}
+
+// dispatchReadonlyUnavailable fails closed for a read-only dispatch when the node is unreachable
+// or in standby: only known read-only built-ins pass; every other tool is denied before execution.
+func dispatchReadonlyUnavailable(ctx context.Context, tool string) json.RawMessage {
+	switch tool {
+	case "Read", "Grep", "Glob", "LS", "NotebookRead", "WebFetch", "WebSearch", "ToolSearch", "AskUserQuestion":
+		return nil
+	}
+	subject := tool
+	if subject == "" {
+		subject = "unknown"
+	}
+	out, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
+		"hookEventName": "PreToolUse", "permissionDecision": "deny",
+		"permissionDecisionReason": i18n.T(i18n.From(ctx), "node-dispatch-readonly.unavailable", i18n.Args{"subject": subject}),
+	}})
+	return out
 }
 
 // writeBoundaryUnavailable is the write boundary's refusal of a write tool that no node could check; nil for any

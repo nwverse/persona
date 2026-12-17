@@ -5,19 +5,43 @@
 package readonlyguard
 
 import (
+	"cmp"
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/readonlycmd"
 	"github.com/nwverse/persona/server/internal/shellread"
 )
 
-// ToolMatcher registers the built-ins that a readonly dispatch must not execute, plus PowerShell.
-const ToolMatcher = "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode"
+// ToolMatcher routes every tool call through PreToolUse once so readonly dispatches enforce
+// default-deny before execution (built-ins, third-party MCPs, and future tools alike).
+const ToolMatcher = "*"
+
+// IsAllowedReadonlyBuiltin reports whether toolName is a known non-mutating Claude Code built-in
+// that a readonly dispatch may run without command inspection.
+func IsAllowedReadonlyBuiltin(toolName string) bool {
+	switch toolName {
+	case "Read", "Grep", "Glob", "LS", "NotebookRead", "WebFetch", "WebSearch", "ToolSearch", "AskUserQuestion":
+		return true
+	}
+	return false
+}
+
+// AllowsWithoutState reports whether toolName is permitted on a readonly dispatch even before hub
+// session state finishes loading (known read-only built-ins and Persona's own MCP tools, which
+// enforce capability checks on the Persona MCP server and hub).
+func AllowsWithoutState(toolName string) bool {
+	if IsAllowedReadonlyBuiltin(toolName) {
+		return true
+	}
+	_, personaMCP := compat.PersonaMCPTool(toolName)
+	return personaMCP
+}
 
 // ShouldDeny reports whether a tool call must be refused before execution on a readonly dispatch.
-// Only provably read-only Bash inspection passes; every mutating built-in and PowerShell fails closed.
+// Only known read-only built-ins, Persona's own MCP tools, and provably read-only Bash inspection pass.
 func ShouldDeny(toolName string, toolInput json.RawMessage, cwd string, stateDirs ...string) bool {
 	return !Evaluate(toolName, toolInput, cwd, nil, stateDirs...).Allowed
 }
@@ -31,7 +55,57 @@ func Evaluate(toolName string, toolInput json.RawMessage, cwd string, external r
 	case "EnterPlanMode":
 		return readonlycmd.Verdict{Code: "deny_plan_mode", Subject: toolName}
 	}
-	return readonlycmd.Verdict{Allowed: true}
+	if AllowsWithoutState(toolName) {
+		return readonlycmd.Verdict{Allowed: true}
+	}
+	return readonlycmd.Verdict{Code: "deny_tool_not_readonly", Subject: cmp.Or(toolName, "unknown")}
+}
+
+// ResolveDispatchReadonly decides whether a PreToolUse hook must be enforced as a read-only
+// dispatch, waiting for hub session state when the session is not yet cached and failing closed
+// if state cannot be loaded for a non-allowlisted tool.
+func ResolveDispatchReadonly(event, sid, tool string, reportOnly, reqReadonly bool, lookup func() (cwd string, readonly, found bool), await func() error) (cwd string, enforce, unavailable bool) {
+	if event != "PreToolUse" || reportOnly {
+		return "", false, false
+	}
+	var ro, ok bool
+	if sid != "" {
+		cwd, ro, ok = lookup()
+	}
+	if !ok && !reqReadonly && !AllowsWithoutState(tool) {
+		if await() != nil {
+			return "", false, true
+		}
+		if sid != "" {
+			cwd, ro, ok = lookup()
+		}
+	}
+	if !reqReadonly && (!ok || !ro) {
+		return "", false, false
+	}
+	if reqReadonly && !ok && await() == nil && sid != "" {
+		cwd, _, _ = lookup()
+	}
+	return cwd, true, false
+}
+
+// EvaluateDispatchReadonly combines state resolution and tool evaluation for a PreToolUse hook.
+func EvaluateDispatchReadonly(event, sid, tool string, input json.RawMessage, cwd string, reportOnly, reqReadonly bool,
+	lookup func() (stCwd string, readonly, found bool), await func() error,
+	external readonlycmd.ExternalClassifier, stateDirs ...string) (verdict readonlycmd.Verdict, enforced bool) {
+	stCwd, enforce, unavailable := ResolveDispatchReadonly(event, sid, tool, reportOnly, reqReadonly, lookup, await)
+	if unavailable {
+		return readonlycmd.Verdict{Code: "unavailable", Subject: cmp.Or(tool, "unknown")}, true
+	}
+	if !enforce {
+		return readonlycmd.Verdict{Allowed: true}, false
+	}
+	return Evaluate(tool, input, cmp.Or(cwd, stCwd), external, stateDirs...), true
+}
+
+// SkipOrdinaryPreTool reports whether a non-readonly PreToolUse hook needs no further handling.
+func SkipOrdinaryPreTool(event, tool string, isFileWrite, isCua bool) bool {
+	return event == "PreToolUse" && tool != "Bash" && tool != "AskUserQuestion" && tool != "PowerShell" && !isFileWrite && !isCua
 }
 
 // ClaudeStartMode returns the Claude CLI permission mode for a start or restore.
