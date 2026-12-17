@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
@@ -1347,7 +1348,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				t.ID, park.Until.In(s.location(ctx)).Format(toolTimeLayout)), nil
 		}
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
-			held, notHeld = false, waitNotKept
+			held, notHeld = false, directionwake.NotKept
 		}
 		// A held decision that blocks the direction's only active work tells main now, without a
 		// phone push (#33596 A). The read fails closed: when state cannot be read, the sweep fallback

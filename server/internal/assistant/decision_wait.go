@@ -23,22 +23,6 @@ import (
 // answers it, and its reversible default is taken at its deadline as any other's (the supervisor's call that it can
 // wait is not overruled by turning briefings off).
 
-// The wait policy constants and pure rules live in the directionwake component; these aliases
-// keep the root call sites and tests on their historical names.
-const (
-	decisionWaitDeadline = directionwake.WaitDeadline
-	decisionWaitNotice   = directionwake.WaitNotice
-	decisionWaitFor      = directionwake.WaitFor
-)
-
-const (
-	waitNoNeverDefault = directionwake.NoWaitNeverDefault
-	waitNoDeadline     = directionwake.NoWaitDeadline
-	waitNoBriefingSoon = directionwake.NoWaitBriefingSoon
-	waitNoBriefingTime = directionwake.NoWaitBriefingTime
-	waitNotKept        = directionwake.NotKept
-)
-
 // decisionWaits says a decision marked can_wait is held for the briefing when raised at now: why
 // only the owner decides (why), its deadline (zero: none) and whether taking its recommendation at
 // the deadline can be undone. Else why not, in the words task_review answers with.
@@ -245,7 +229,14 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 		}
 	}
 	b.mu.Unlock()
-	leaders := s.settings(ctx).Leaders
+	var leaders []string
+	if seats, err := s.supervisors(ctx).ActiveSupervisors(ctx); err == nil {
+		for _, seat := range seats {
+			if seat.IsDirection() {
+				leaders = append(leaders, seat.ID)
+			}
+		}
+	}
 	items := make([]directionwake.Todo, 0)
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {

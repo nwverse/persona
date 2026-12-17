@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -234,7 +235,7 @@ func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
 	if n := deadlinePushes(f, todo.ID); n != 0 {
 		t.Fatalf("pushed while a briefing was still to come")
 	}
-	at := time.Now().Add(decisionWaitFor)
+	at := time.Now().Add(directionwake.WaitFor)
 	if !briefingCompiled() {
 		s.sweepWaitingDecisions(at)
 		if !askOf(s, todo.ID).ForBriefing || deadlinePushes(f, todo.ID) != 0 || len(cardsWith(posts(), rolloutReason)) != 0 {
@@ -280,7 +281,7 @@ func TestHeldDecisionsCardIsRetriedFromThePush(t *testing.T) {
 	s.accept.mu.Lock()
 	s.accept.asks[todo.ID].Deadline = time.Time{}
 	s.accept.mu.Unlock()
-	at := time.Now().Add(decisionWaitFor)
+	at := time.Now().Add(directionwake.WaitFor)
 	s.sweepWaitingDecisions(at)
 	away := true
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
@@ -318,7 +319,7 @@ func TestLeaderConversationHeldDecisionEscalatesWhenPushed(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "immediate held escalation", func() bool { return len(f.noticesTo("conv1")) == 1 })
-			s.sweepWaitingDecisions(time.Now().Add(decisionWaitFor))
+			s.sweepWaitingDecisions(time.Now().Add(directionwake.WaitFor))
 			if n := deadlinePushes(f, todo.ID); n != 1 {
 				t.Fatalf("%d pushes, want 1", n)
 			}
@@ -336,11 +337,11 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	reviewTask(t, s, todo.ID, waitingDecision())
 	sent := len(sentToAgent(f))
 	deadline := askOf(s, todo.ID).Deadline
-	s.sweepDecisionDeadlines(deadline.Add(-decisionWaitNotice - time.Minute))
+	s.sweepDecisionDeadlines(deadline.Add(-directionwake.WaitNotice - time.Minute))
 	if n := deadlinePushes(f, todo.ID); n != 0 {
 		t.Fatalf("pushed %d times with more than 11 hours to its deadline", n)
 	}
-	s.sweepDecisionDeadlines(deadline.Add(-decisionWaitNotice))
+	s.sweepDecisionDeadlines(deadline.Add(-directionwake.WaitNotice))
 	if n := deadlinePushes(f, todo.ID); n != 1 || len(sentToAgent(f)) != sent {
 		t.Fatalf("%d pushes 11 hours before its deadline, want 1; sent %q", n, sentToAgent(f)[sent:])
 	}
@@ -422,10 +423,10 @@ func TestWaitOver(t *testing.T) {
 	}{
 		{"just raised", acceptAsk{AskedAt: now.Add(-time.Hour), Deadline: now.Add(23 * time.Hour)}, true, false},
 		{"the briefing is off", acceptAsk{AskedAt: now.Add(-time.Hour)}, false, false},
-		{"the briefing is off, a day old and near its deadline", acceptAsk{AskedAt: now.Add(-decisionWaitFor), Deadline: now.Add(time.Hour)}, false, false},
-		{"a day old", acceptAsk{AskedAt: now.Add(-decisionWaitFor)}, true, true},
+		{"the briefing is off, a day old and near its deadline", acceptAsk{AskedAt: now.Add(-directionwake.WaitFor), Deadline: now.Add(time.Hour)}, false, false},
+		{"a day old", acceptAsk{AskedAt: now.Add(-directionwake.WaitFor)}, true, true},
 		{"12 hours to its deadline", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(12 * time.Hour)}, true, false},
-		{"11 hours to its deadline", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(decisionWaitNotice)}, true, true},
+		{"11 hours to its deadline", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(directionwake.WaitNotice)}, true, true},
 		{"its deadline already handled", acceptAsk{AskedAt: now.Add(-2 * time.Hour), Deadline: now.Add(time.Minute), DueAt: now}, true, false},
 	} {
 		if got := waitOver(&c.ask, c.briefed, now) != ""; got != c.over {
@@ -460,7 +461,7 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 		if got, _, _ := s.retainedBriefingRunner().ClaimPush("conv-briefing", string(i18n.ZhHans), false); got != "" || !askOf(s, todo.ID).ForBriefing {
 			t.Fatalf("a turn that is not the run's ended the wait (%q)", got)
 		}
-		s.sweepWaitingDecisions(askOf(s, todo.ID).Deadline.Add(-decisionWaitNotice))
+		s.sweepWaitingDecisions(askOf(s, todo.ID).Deadline.Add(-directionwake.WaitNotice))
 		if n := deadlinePushes(f, todo.ID); n != 1 {
 			t.Fatalf("%d pushes after a briefing that failed, want 1", n)
 		}
@@ -518,7 +519,7 @@ func TestBackgroundSupervisorsHeldDecisionEscalatesWhenItIsPushed(t *testing.T) 
 	if n := f.noticesTo("conv1"); len(n) != 1 {
 		t.Fatalf("a held decision added a main message: %q", n)
 	}
-	s.sweepWaitingDecisions(time.Now().Add(decisionWaitFor))
+	s.sweepWaitingDecisions(time.Now().Add(directionwake.WaitFor))
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
@@ -543,7 +544,7 @@ func TestMainConversationsHeldDecisionIsNotEscalated(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || !a.ForBriefing || a.RaisedBy != "" {
 		t.Fatalf("ask %+v", a)
 	}
-	s.sweepWaitingDecisions(time.Now().Add(decisionWaitFor))
+	s.sweepWaitingDecisions(time.Now().Add(directionwake.WaitFor))
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
