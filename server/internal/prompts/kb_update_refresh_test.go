@@ -21,7 +21,7 @@ func TestKBUpdateDeclaresRefresh(t *testing.T) {
 	if schema.Properties["refresh"].Type != "boolean" {
 		t.Fatalf("kb_update has no boolean refresh: %s", tool.InputSchema)
 	}
-	if !strings.Contains(tool.Description, "User only:") || !strings.Contains(tool.Description, "refresh (rewrite summary now)") {
+	if !strings.Contains(tool.Description, "User-only:") || !strings.Contains(tool.Description, "refresh (rewrite now)") {
 		t.Fatalf("kb_update does not say refresh is the owner's: %s", tool.Description)
 	}
 }
