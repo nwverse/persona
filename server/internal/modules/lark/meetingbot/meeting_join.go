@@ -19,16 +19,9 @@ import (
 )
 
 // Joining a meeting the owner picks (#32149, docs/protocol/protocol.md "Joining a Feishu meeting the owner picks"):
-// besides answering an invite from inside a meeting, the bot joins one meeting the owner picks in Persona, by its
-// number or from their Feishu calendar (JoinByNumber), or that the meetings layer hands it (feishuProvider.Join). It
-// joins a meeting only when the owner picked or booked it, or one of the owner's auto-join rules matched it
-// (internal/meetings rules.go, docs/protocol/protocol.md "Auto-join rules": meetings they organize, titles with their
-// keywords, meetings they accepted; off until the owner turns one on): never because the owner is in it.
-//
-//   - A rule reads the owner's answer to each event from the calendar (self_rsvp_status: accepted, tentative, not
-//     answered; occurrenceOf, the organizer's own event counting as accepted) and only events with a Feishu video
-//     meeting that has a number. A rule's meeting is handed over as any booking's, under the same joining generation,
-//     so Join online meetings off, another owner or an unpairing stops it.
+// besides answering an invite from inside a meeting, the bot joins a meeting the owner picks in Persona, by its number
+// or from their Feishu calendar (JoinByNumber), or that the meetings layer hands it: only one the owner picked or
+// booked, or one of their auto-join rules matched (protocol.md "Auto-join rules"), never because the owner is in it.
 //
 //   - The join is the invite's (Service.join) without a call_id, the paired owner as the one who asked, with the same
 //     per-meeting dedup; joined at once, the recording is the meeting's as for an invite (RecordingID).

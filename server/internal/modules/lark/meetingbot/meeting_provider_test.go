@@ -293,10 +293,11 @@ func TestAnOccurrenceSaysTheOwnersAnswer(t *testing.T) {
 		edit func(m *larkmeetingwire.CalendarMeeting)
 		want meetingwire.Answer
 	}{
-		"accepted":     {func(m *larkmeetingwire.CalendarMeeting) { m.Accepted = true }, meetingwire.AnswerAccepted},
-		"tentative":    {func(m *larkmeetingwire.CalendarMeeting) { m.Tentative = true }, meetingwire.AnswerTentative},
+		"accepted":     {func(m *larkmeetingwire.CalendarMeeting) { m.RSVP = "accept" }, meetingwire.AnswerAccepted},
+		"tentative":    {func(m *larkmeetingwire.CalendarMeeting) { m.RSVP = "tentative" }, meetingwire.AnswerTentative},
 		"not answered": {func(*larkmeetingwire.CalendarMeeting) {}, meetingwire.AnswerNone},
 		"organizer":    {func(m *larkmeetingwire.CalendarMeeting) { m.OwnOrganized = true }, meetingwire.AnswerAccepted},
+		"declined":     {func(m *larkmeetingwire.CalendarMeeting) { m.RSVP = " Decline " }, meetingwire.AnswerNone},
 	} {
 		m := base
 		c.edit(&m)
