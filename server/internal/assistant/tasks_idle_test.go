@@ -92,18 +92,17 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	todo := startedTask(t, s, f)
 	now := time.Now()
 	old := now.Add(-13 * time.Hour)
-	wake := now.Add(time.Hour)
-	key := [2]string{"box", "s1"}
+	key := [2]string{"box", "session-a"}
 	s.todos.mu.Lock()
 	td := s.todos.todos[todo.ID]
-	td.Origin = "conversation-a"
+	td.Agents[0].SessionID = "session-a"
+	delete(s.todos.activeBySession, [2]string{"box", "s1"})
+	s.todos.activeBySession[key] = todo.ID
+	td.Origin = "conv1"
 	td.Phase = assistantwire.TaskPhaseDone
 	td.DoneAt = nil
-	td.UpdatedAt = now
-	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: wake}
-	td.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{
-		{At: now, Verdict: reviewParked, Until: wake, WaitingOn: parkExternalEvent},
-	}}
+	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: now.Add(time.Hour)}
+	td.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), WaitingOn: parkExternalEvent}}}
 	s.todos.mu.Unlock()
 
 	if got := s.doneTaskAgents(); len(got) != 0 {
@@ -111,7 +110,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	}
 	open, touched, userCheck := s.openTaskOf(key)
 	row := idleAgent(old)
-	row.Status, row.State = proto.StatusDone, proto.StateIdle
+	row.Status, row.State, row.SessionID = proto.StatusDone, proto.StateIdle, "session-a"
 	if !open || userCheck || idleCloseable(row, old, now, 12*time.Hour, open, touched) {
 		t.Fatal("the 13h-idle session lost the recent open-to-do protection")
 	}
@@ -119,35 +118,36 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	seen := idleSeen{key: old, idlePrimed("box"): now}
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
-		t.Fatalf("done tier retired %v, want s1", got)
+	if got := f.retires(); len(got) != 1 || got[0] != "session-a" {
+		t.Fatalf("done tier retired %v, want session-a", got)
 	}
 
-	cur := todoNow(s, todo.ID)
-	if cur.DoneAt != nil {
-		t.Fatal("closing the Agent completed the parked to-do")
-	}
-	linked := false
-	for _, a := range cur.Agents {
-		if a.SessionID == "s1" && a.ReleasedAt == nil && a.DismissedAt == nil {
-			linked = true
-		}
-	}
-	s.todos.mu.RLock()
-	owner := s.todos.activeBySession[key]
-	s.todos.mu.RUnlock()
-	if !linked || owner != todo.ID {
-		t.Fatalf("retirement cut the resume link: linked=%v owner=%q", linked, owner)
+	cur, ok := s.openTodoOfAgent("box", "session-a")
+	if !ok || cur.ID != todo.ID {
+		t.Fatalf("retirement cut the resume link: todo=%q active=%v", todo.ID, ok)
 	}
 
-	stopped := row
-	stopped.Status, stopped.PaneID = proto.StatusOffline, ""
-	f.setSessions("box", stopped)
+	row.Status, row.PaneID = proto.StatusOffline, ""
+	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
 	if o, ok := s.orphanOf(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
 	if sig, ok := s.orphanSignal(cur); ok {
 		t.Fatalf("false orphan could wake the supervisor and repeat dispatch: %+v", sig)
+	}
+
+	// An explicit resume starts the same session id, not a replacement or a new to-do.
+	resumingNode(f)
+	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{
+		"machine": "box", "session_id": "session-a", "text": "Continue the same investigation",
+		"resume": true, "resume_why": "reuse its transcript and working directory",
+	}); err != nil {
+		t.Fatalf("resume after parked completion close: %v", err)
+	}
+	calls := startCalls(f)
+	if len(calls) == 0 || calls[len(calls)-1]["resume_session_id"] != "session-a" {
+		t.Fatalf("resume did not reuse session-a: %+v", calls)
 	}
 }
