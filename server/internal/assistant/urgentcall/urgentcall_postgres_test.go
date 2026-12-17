@@ -340,9 +340,32 @@ func (f *pgFlakyStore) UrgentCallsSince(ctx context.Context, since time.Time) ([
 type pgFlakyHost struct {
 	*proactiveTestHost
 	store *pgFlakyStore
+	// duringMainConversation runs once, inside the next MainConversation, as the hub resolving the main conversation
+	// while other events go on.
+	duringMainConversation func()
+	// duringPresence runs inside each look-up of a card's presence until it reports that it is done.
+	duringPresence func(key string) (done bool)
+}
+
+func (h *pgFlakyHost) Presence(ctx context.Context, now time.Time, key string) assistantwire.UrgentCallPresence {
+	if during := h.duringPresence; during != nil {
+		h.duringPresence = nil
+		if !during(key) {
+			h.duringPresence = during
+		}
+	}
+	return h.proactiveTestHost.Presence(ctx, now, key)
 }
 
 func (h *pgFlakyHost) Store() platform.Store { return h.store }
+
+func (h *pgFlakyHost) MainConversation(ctx context.Context) (string, string) {
+	if during := h.duringMainConversation; during != nil {
+		h.duringMainConversation = nil
+		during()
+	}
+	return h.proactiveTestHost.MainConversation(ctx)
+}
 
 func bootPGFlaky(t *testing.T, database *db.DB) (*Component, *pgFlakyHost) {
 	t.Helper()
@@ -1398,6 +1421,128 @@ func TestPGObservationOfACardWhoseRetryIsRunningGivesOnePush(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Another observation of a card can get through while the card's retry runs, after the retry has read its state. The
+// retry then makes no push of its own: not the stale push for a card past the freshness window that both found (a
+// stale card leaves no pending escalation for the later one to see), and not the fallback push of a retry whose last
+// read failed, which another observation overtakes while the fallback looks up the main conversation. The card gets
+// the one push the other observation sent. An observation that only finds the escalation the retry itself queued
+// leaves the card to the retry, which still sends its push.
+func TestPGRetryOvertakenByAnotherObservationMakesNoSecondPush(t *testing.T) {
+	t.Run("stale_card_both_reads_work", func(t *testing.T) {
+		ctx := context.Background()
+		database := openUrgentPG(t)
+		seedUrgentPGSettings(t, database, nil)
+		c, h := bootPGFlaky(t, database)
+		t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+		const key = "lark:stale-overtaken"
+		card := freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-(maxOncallCardAge - 20*time.Second)))
+		h.store.mu.Lock()
+		h.store.failSettingsNext = 1
+		h.store.mu.Unlock()
+		c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, t0)
+		if len(c.observeRetry) != 1 {
+			t.Fatalf("setup: queue=%d, want the fresh card queued", len(c.observeRetry))
+		}
+		reading, release := make(chan struct{}), make(chan struct{})
+		h.store.mu.Lock()
+		h.store.holdSettingsRead = func() bool {
+			close(reading)
+			<-release
+			return false
+		}
+		h.store.mu.Unlock()
+		tRetry := t0.Add(observeRetryBackoff)
+		retried := make(chan struct{})
+		go func() {
+			defer close(retried)
+			c.processPendingEscalations(ctx, tRetry)
+		}()
+		<-reading
+		c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, tRetry)
+		close(release)
+		<-retried
+		if got := pushesFor(h.pushes, key); len(got) != 1 || got[0] != "oncall:stale:"+key {
+			t.Fatalf("pushes for a stale card another observation pushed while its retry ran: %q, want only %q", got, "oncall:stale:"+key)
+		}
+	})
+
+	t.Run("fallback_of_an_exhausted_retry", func(t *testing.T) {
+		ctx := context.Background()
+		database := openUrgentPG(t)
+		seedUrgentPGSettings(t, database, nil)
+		c, h := bootPGFlaky(t, database)
+		t0 := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+		const key = "lark:fallback-overtaken"
+		card := freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+		card.Machine, card.Conversation = "", ""
+		h.store.mu.Lock()
+		h.store.failSettingsNext = 1000
+		h.store.mu.Unlock()
+		c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, t0)
+		c.processPendingEscalations(ctx, t0.Add(observeRetryBackoff))
+		if len(c.observeRetry) != 1 || c.observeRetry[0].attempts != 2 {
+			t.Fatalf("setup: want the card queued at its second attempt, got %+v", c.observeRetry)
+		}
+		resolving, release := make(chan struct{}), make(chan struct{})
+		h.duringMainConversation = func() {
+			close(resolving)
+			<-release
+		}
+		tRetry := t0.Add(2 * observeRetryBackoff)
+		retried := make(chan struct{})
+		go func() {
+			defer close(retried)
+			c.processPendingEscalations(ctx, tRetry)
+		}()
+		<-resolving
+		h.store.mu.Lock()
+		h.store.failSettingsNext = 0
+		h.store.mu.Unlock()
+		c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, tRetry)
+		close(release)
+		<-retried
+		if got := pushesFor(h.pushes, key); len(got) != 1 || got[0] != "oncall:"+key {
+			t.Fatalf("pushes for a card another observation pushed during its retry's fallback: %q, want only %q", got, "oncall:"+key)
+		}
+		if pending := pendingKeys(t, c); len(pending) != 1 || pending[0] != key {
+			t.Fatalf("pending escalations %v, want the one the other observation queued", pending)
+		}
+	})
+
+	t.Run("other_observation_finds_the_retrys_escalation", func(t *testing.T) {
+		ctx := context.Background()
+		database := openUrgentPG(t)
+		seedUrgentPGSettings(t, database, nil)
+		c, h := bootPGFlaky(t, database)
+		t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+		const key = "lark:retry-escalation-found"
+		card := freshOncallInput(key, connectorwire.OncallSeverityP0, t0.Add(-time.Minute))
+		h.store.mu.Lock()
+		h.store.failSettingsNext = 1
+		h.store.mu.Unlock()
+		c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, t0)
+		tRetry := t0.Add(observeRetryBackoff)
+		// The retry has written its escalation and looks the card up before its push: the other observation runs then.
+		h.duringPresence = func(k string) bool {
+			if k != key || !slices.Contains(pendingKeys(t, c), key) {
+				return false
+			}
+			c.ObserveOncallInbox(ctx, []assistantwire.UrgentCallOncallInput{card}, tRetry)
+			return true
+		}
+		c.processPendingEscalations(ctx, tRetry)
+		if h.duringPresence != nil {
+			t.Fatal("setup: the other observation never ran")
+		}
+		if got := pushesFor(h.pushes, key); len(got) != 1 || got[0] != "oncall:"+key {
+			t.Fatalf("pushes for a card whose retry queued the escalation the other observation found: %q, want only %q", got, "oncall:"+key)
+		}
+		if pending := pendingKeys(t, c); len(pending) != 1 || pending[0] != key {
+			t.Fatalf("pending escalations %v, want the retry's", pending)
+		}
+	})
 }
 
 // The undo card names a built-in rule it turns back on in the card's language, which need not be the owner's.
