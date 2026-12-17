@@ -225,7 +225,7 @@ import { estimateSegmentHeight } from "./virtual/estimate";
 import { heightCacheKey, setMeasuredHeight } from "./virtual/height-cache";
 import { segmentFoldState } from "./virtual/fold-state";
 import { useWidthBucket } from "./virtual/useWidthBucket";
-import { captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "./virtual/anchors";
+import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "./virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../lib/forward";
 import { pickParts } from "./picking-parts";
 import type { MessagePick } from "../../lib/message-pick";
@@ -439,12 +439,6 @@ const directionPlaces = new Map<string, ReadingPlace & { floor?: number; lastId?
 type ReadingBlock = { element: HTMLElement; text: string; index: number; offset: number };
 type ReadingAnchor = ReadingPlace & { session: string; contentTop: number; readingQuestion: boolean; block?: ReadingBlock };
 const REPLY_BLOCK = "[data-answer] :is(p, li, h1, h2, h3, h4, h5, h6, pre, table)";
-
-function chatLineRow(scroller: HTMLElement | null, line: string): HTMLElement | null {
-  const key = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(line) : line.replace(/["\\]/g, "\\$&");
-  const row = scroller?.querySelector(`[data-line="${key}"]`)?.firstElementChild;
-  return row instanceof HTMLElement ? row : null;
-}
 
 function currentReplyBlock(row: HTMLElement, block: ReadingBlock): HTMLElement | undefined {
   if (row.contains(block.element) && block.element.textContent?.startsWith(block.text) && block.element.getBoundingClientRect().height) {
@@ -1689,7 +1683,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     const viewTop = el.getBoundingClientRect().top;
     const scrollTop = el.scrollTop;
-    const locator = virtualRef.current ? { offsetOfLine: (id: string) => virtualRef.current?.offsetOfLine(id) } : undefined;
+    const locator = virtualRef.current;
     let line: string | undefined;
     let contentTop: number | undefined;
     if (locator) {
@@ -1760,7 +1754,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const question = !block && row?.querySelector("[data-user-bubble]");
     const readingQuestion = !!question && question.getBoundingClientRect().bottom > viewTop;
     readingAnchor.current = { session: sessionKey, line, offset: contentTop - scrollTop, contentTop, block, readingQuestion };
-    semanticAnchor.current = captureSemanticAnchor(el, sessionKey, viewTop, locator);
+    semanticAnchor.current = captureSemanticAnchor(row, readingAnchor.current, scrollTop);
   }, [sessionKey]);
   const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
     // Compare content coordinates so a scroll that precedes its browser event is kept. A windowed row's content top

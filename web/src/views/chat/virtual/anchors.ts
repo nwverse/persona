@@ -5,8 +5,8 @@
 
 export interface SemanticAnchor {
   sessionKey: string;
-  /** Line/segment id (`[data-line]`, `data-segment-identity`); undefined only when no row is in view. */
-  segmentId?: string;
+  /** The reading row’s stable data-line id. */
+  segmentId: string;
   /** Transcript item id (`[data-items]`) under the view's top when one is there. */
   itemId?: string;
   /** Offset from the anchor element's top to the viewport top, in px (negative when the top is scrolled past). */
@@ -21,108 +21,47 @@ export interface AnchorLocator {
   /** Content-coordinate top (px from the scroller's content start) of a row (mounted or not): the virtualizer's
    *  slot cache, which stays accurate while DOM transforms lag a measurement commit. */
   offsetOfLine?: (lineId: string) => number | undefined;
-  /** Estimated intra-row offset for an item inside that row (defaults to the saved intraOffset). */
-  intraOffsetOfItem?: (lineId: string, itemId: string) => number | undefined;
 }
 
-function escapeSelector(value: string): string {
-  return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
+/** Flow wrappers use display: contents. Measure the same inner box in both layouts. */
+export function chatLineRow(scroller: HTMLElement | null, line: string): HTMLElement | null {
+  const key = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(line) : line.replace(/["\\]/g, "\\$&");
+  const row = scroller?.querySelector(`[data-line="${key}"]`)?.firstElementChild;
+  return row instanceof HTMLElement ? row : null;
 }
 
-/** The first element in the scroller whose bottom is below `top`. */
-function firstVisibleIntersection(scroller: HTMLElement, selector: string, top: number): HTMLElement | undefined {
-  for (const el of scroller.querySelectorAll<HTMLElement>(selector)) {
-    const rect = el.getBoundingClientRect();
-    if (rect.height > 0 && rect.bottom > top) return el;
+/** ChatView already found the visible row. Reuse its slot and read only local item offsets:
+ *  a virtual row's transform can still show its previous position during a measurement commit. */
+export function captureSemanticAnchor(
+  row: HTMLElement | null,
+  { session, line, contentTop }: { session: string; line: string; contentTop: number },
+  scrollTop: number,
+): SemanticAnchor {
+  const anchor: SemanticAnchor = { sessionKey: session, segmentId: line, offset: contentTop - scrollTop, intraOffset: 0, scrollTop };
+  if (!row) return anchor;
+  const top = row.getBoundingClientRect().top;
+  for (const item of row.querySelectorAll<HTMLElement>("[data-items]")) {
+    const rect = item.getBoundingClientRect();
+    if (contentTop + (rect.bottom - top) <= scrollTop) continue;
+    if (anchor.itemId && contentTop + (rect.top - top) > scrollTop) continue;
+    anchor.itemId = item.dataset.items?.split(/\s+/)[0];
+    anchor.intraOffset = rect.top - top;
+    anchor.offset = contentTop + anchor.intraOffset - scrollTop;
+    if (anchor.offset <= 0) break;
   }
-  return undefined;
+  return anchor;
 }
 
-export function captureSemanticAnchor(scroller: HTMLElement, sessionKey: string, viewTop = scroller.getBoundingClientRect().top, locator?: AnchorLocator): SemanticAnchor {
-  const scrollTop = scroller.scrollTop;
-  // A row's content top: the virtualizer's slot cache when it knows the row (current even while the row's DOM
-  // transform lags a measurement commit), otherwise the DOM rect. All other values below are derived in the same
-  // content coordinates so cache and DOM never disagree.
-  const rowTop = (el: HTMLElement): number => {
-    const line = el.dataset.line;
-    const slot = line !== undefined ? locator?.offsetOfLine?.(line) : undefined;
-    return slot ?? el.getBoundingClientRect().top - viewTop + scrollTop;
-  };
-  let row: HTMLElement | undefined;
-  let contentTop: number | undefined;
-  for (const el of scroller.querySelectorAll<HTMLElement>("[data-line]")) {
-    const rect = el.getBoundingClientRect();
-    if (!(rect.height > 0)) continue;
-    const slot = locator && el.dataset.line !== undefined ? locator.offsetOfLine?.(el.dataset.line) : undefined;
-    // With a locator (windowed rows) a row whose slot is not yet known is skipped: its DOM transform can lag.
-    if (locator && slot === undefined) continue;
-    const top = slot ?? el.getBoundingClientRect().top - viewTop + scrollTop;
-    if (top + rect.height > scrollTop + 0.5) {
-      row = el;
-      contentTop = top;
-      break;
-    }
-  }
-  if (!row && !locator) {
-    row = firstVisibleIntersection(scroller, "section[data-segment]", viewTop);
-    contentTop = row ? rowTop(row) : undefined;
-  }
-  const segmentId = row?.dataset.line ?? row?.dataset.segmentIdentity;
-  if (!row || contentTop === undefined) return { sessionKey, offset: 0, intraOffset: 0, scrollTop };
-  const domTop = row.getBoundingClientRect().top - viewTop + scrollTop;
-  const shift = contentTop - domTop;
-  let item: { el: HTMLElement; top: number } | undefined;
-  for (const el of row.querySelectorAll<HTMLElement>("[data-items]")) {
-    const r = el.getBoundingClientRect();
-    if (r.bottom - viewTop + shift <= 0) continue;
-    const top = r.top - viewTop + scrollTop + shift;
-    item ??= { el, top };
-    if (top <= scrollTop) {
-      item = { el, top };
-      break;
-    }
-  }
-  const anchorTop = item ? item.top : contentTop;
-  return {
-    sessionKey,
-    segmentId,
-    itemId: item?.el.dataset.items?.split(/\s+/)[0],
-    offset: anchorTop - scrollTop,
-    intraOffset: item ? item.top - contentTop : 0,
-    scrollTop,
-  };
-}
-
-/** Where the content top of the anchor is now. Looks in the live DOM first, then asks the virtualizer for the
- *  unmounted row's slot; undefined when neither can place it. */
+/** The slot wins over a stale DOM transform. An unmounted row keeps its last known local item offset. */
 export function anchorContentTop(scroller: HTMLElement, anchor: SemanticAnchor, locator?: AnchorLocator): number | undefined {
-  const viewTop = scroller.getBoundingClientRect().top;
-  if (anchor.segmentId) {
-    const row = scroller.querySelector<HTMLElement>(`[data-line="${escapeSelector(anchor.segmentId)}"]`)
-      ?? scroller.querySelector<HTMLElement>(`[data-segment-identity="${escapeSelector(anchor.segmentId)}"]`);
-    // The virtualizer's slot cache is the source of truth for where a row sits in the content: the DOM transforms
-    // lag one commit behind when rows are being measured, so a mounted row's rect can still show its old slot.
-    const slot = locator?.offsetOfLine?.(anchor.segmentId);
-    if (slot !== undefined) {
-      let intra = anchor.itemId !== undefined
-        ? (locator?.intraOffsetOfItem?.(anchor.segmentId, anchor.itemId) ?? anchor.intraOffset)
-        : anchor.intraOffset;
-      if (row && anchor.itemId) {
-        const item = [...row.querySelectorAll<HTMLElement>("[data-items]")].find((el) => el.dataset.items?.split(/\s+/).includes(anchor.itemId!));
-        // The offset inside the row is layout-local and stays accurate even when the row's transform is stale.
-        if (item) intra = item.getBoundingClientRect().top - row.getBoundingClientRect().top;
-      }
-      return slot + intra;
-    }
-    if (row) {
-      if (anchor.itemId) {
-        const item = [...row.querySelectorAll<HTMLElement>("[data-items]")].find((el) => el.dataset.items?.split(/\s+/).includes(anchor.itemId!));
-        if (item) return item.getBoundingClientRect().top - viewTop + scroller.scrollTop;
-      }
-      return row.getBoundingClientRect().top - viewTop + scroller.scrollTop + anchor.intraOffset;
-    }
-  }
-  return undefined;
+  const row = chatLineRow(scroller, anchor.segmentId);
+  const slot = locator?.offsetOfLine?.(anchor.segmentId);
+  if (!row) return slot === undefined ? undefined : slot + anchor.intraOffset;
+  const top = row.getBoundingClientRect().top;
+  const item = anchor.itemId && [...row.querySelectorAll<HTMLElement>("[data-items]")].find((el) =>
+    el.dataset.items?.split(/\s+/).includes(anchor.itemId!));
+  const intra = item ? item.getBoundingClientRect().top - top : anchor.intraOffset;
+  return (slot ?? top - scroller.getBoundingClientRect().top + scroller.scrollTop) + intra;
 }
 
 /** Restores the anchor to its captured viewport offset after layout moved its content, while keeping any scroll the
