@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -24,6 +25,7 @@ type admissionLines struct {
 	swap                   CardSide
 	memory, working        CardSide
 	hubMemory, hubWorking  CardSide
+	hubAsWorker            CardSide
 	freeDisk               CardSide
 	runtimeBusyWait        CardSide
 	machines               map[string]assistantwire.MachineAdmission
@@ -55,6 +57,14 @@ func resolveAdmissionLines(l i18n.Lang, cfg assistantwire.AdmissionSettings, hub
 		groups:      map[string]models.LauncherGroup{},
 		hubMachine:  hubMachine,
 		lang:        l,
+	}
+	switch cfg.HubAsWorker {
+	case proto.BoolTrue:
+		v.hubAsWorker = CardOwn(i18n.T(l, "assistant-settings_tool.on"))
+	case proto.BoolFalse:
+		v.hubAsWorker = CardOwn(i18n.T(l, "assistant-settings_tool.off"))
+	default:
+		v.hubAsWorker = builtIn(i18n.T(l, "assistant-settings_tool.off"))
 	}
 	v.runtimeBusyWait = CardCountSide(cfg.RuntimeBusyMaxWaitMinutes, builtIn(strconv.Itoa(DefaultRuntimeBusyWaitMinutes)))
 	if cfg.Enabled != nil {
@@ -187,6 +197,7 @@ func NamedChangeCard(l i18n.Lang, before, after assistantwire.AdmissionSettings,
 	line(i18n.T(l, "assistant-settings_tool.admission_working"), was.working, now.working)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_memory"), was.hubMemory, now.hubMemory)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_working"), was.hubWorking, now.hubWorking)
+	line(i18n.T(l, "assistant-settings_tool.admission_hub_as_worker"), was.hubAsWorker, now.hubAsWorker)
 	line(i18n.T(l, "assistant-settings_tool.admission_disk"), was.freeDisk, now.freeDisk)
 	line(i18n.T(l, "assistant-settings_tool.admission_runtime_busy_wait"), was.runtimeBusyWait, now.runtimeBusyWait)
 	for _, id := range both(slices.Collect(maps.Keys(was.machines)), slices.Collect(maps.Keys(now.machines))) {

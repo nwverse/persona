@@ -195,8 +195,8 @@ func (s *Service) isHubDevice(ctx context.Context, d Device) bool {
 
 // machineMatchesPlacementConstraintsWith checks kernel-enforced hard placement constraints for candidate device d.
 // Unknown capability tags are passed through because custom inventory belongs to the extension layer.
-// When allowHubFallback is true, the default hub exclusion is relaxed because no online non-hub computer satisfies
-// the task's hard constraints (require_hub=true, candidate_machines, os, capabilities, and hub admission still apply).
+// allowHubFallback (no online non-hub computer meets the hard constraints) or assistant.admission.hub_as_worker lifts the
+// default hub exclusion; require_hub=true, candidate_machines, os, capabilities and the hub's admission still apply.
 func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t PlanTask, d Device, allowHubFallback bool) (hitKey string, hitArgs i18n.Args, err error) {
 	var m *proto.Machine
 	if s.devs != nil {
@@ -208,7 +208,7 @@ func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t 
 	}
 	c := t.PlacementConstraints
 	requireHub := c != nil && c.RequireHub
-	if !requireHub && isHub && !allowHubFallback {
+	if !requireHub && isHub && !allowHubFallback && !admissionline.HubAsWorker(s.admissionSettings(ctx)) {
 		return "hub_excluded", nil, errors.New("automatic placement excludes the hub computer unless require_hub is true")
 	}
 	if requireHub && !isHub {
