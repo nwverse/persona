@@ -76,10 +76,20 @@ func HerdrAgentName(kind string) string {
 	return ""
 }
 
+// ClassicHerdrHost marks the classic Herdr driver. Node keeps a thin wrapper
+// around Host that preserves its historical lowercase field surface; the
+// wrapper promotes this marker, so agent naming recognises it across packages.
+type ClassicHerdrHost interface {
+	IsClassicHerdrHost()
+}
+
+// IsClassicHerdrHost marks Host as the classic Herdr driver.
+func (h *Host) IsClassicHerdrHost() {}
+
 // HerdrAgentFor is the HERDR_AGENT value for an agent of kind started in
 // launch's panes: HerdrAgentName on the classic host, "" on other hosts.
 func HerdrAgentFor(launch host.Launcher, kind string) string {
-	if _, ok := launch.(*Host); !ok {
+	if _, ok := launch.(ClassicHerdrHost); !ok {
 		return ""
 	}
 	return HerdrAgentName(kind)

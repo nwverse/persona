@@ -61,17 +61,17 @@ func (n *Node) traexCurrentPane(ctx context.Context, pane string) *host.Agent {
 	if !ok {
 		return nil
 	}
-	t, err := h.target(ctx, ref.ID)
+	t, err := h.Target(ctx, ref.ID)
 	if err != nil {
 		return nil
 	}
-	snap, err := t.c.Snapshot(ctx)
+	snap, err := t.Client().Snapshot(ctx)
 	if err != nil {
 		return nil
 	}
 	for _, raw := range snap.Panes {
-		if raw.PaneID == t.id && raw.RestoreError == "" {
-			p := fromHerdrAgent(t.session, raw)
+		if raw.PaneID == t.PaneID() && raw.RestoreError == "" {
+			p := fromHerdrAgent(t.SessionName(), raw)
 			return &p
 		}
 	}

@@ -103,7 +103,7 @@ func (n *Node) prepareCodexWriterQuit(ctx context.Context, writer codexWriter) (
 		h := n.takeoverScreenHost(host.Herdr)
 		paneID := proc.pane
 		if hh, ok := h.(*herdrHost); ok {
-			paneID = herdr.PaneOf(proc.pane, proc.herdrSession, hh.ownSession())
+			paneID = herdr.PaneOf(proc.pane, proc.herdrSession, hh.OwnSession())
 		} else if n != nil && n.hosts != nil {
 			paneID = n.herdrPaneIn(proc.pane, proc.herdrSession)
 		} else if proc.herdrSession != "" {

@@ -466,7 +466,7 @@ func TestHerdrCoreOldCoreHasNoTerminalStream(t *testing.T) {
 	n, _ := hcSession(t)
 	watchHerdrCore(t, n.hosts.Get(host.HerdrCore).(host.Watcher))
 	// herdr can stream here (the default-binary cache terminal tests use): only herdr-core cannot.
-	observeSupport.set("", true)
+	observeSupport.Set("", true)
 	_, err := request(t, n, "terminal.watch", map[string]any{"session_id": sidA})
 	if err == nil || !strings.HasPrefix(err.Error(), "unsupported") {
 		t.Fatalf("terminal.watch = %v", err)
