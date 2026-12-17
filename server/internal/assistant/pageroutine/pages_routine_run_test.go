@@ -150,8 +150,8 @@ func TestPageRoutineSlotPrompt(t *testing.T) {
 }
 
 // TestPageRoutineKeylessPageRuns: a dashboard drawn without component keys and kept with its routine holds the empty
-// grant Keep recorded then; its scheduled run is prepared with the page's display fields, not skipped for lack of
-// permission.
+// grant Keep recorded then. Its scheduled run gives the page its keys, rewrites that grant once to name exactly them, and
+// is prepared with them rather than skipped for lack of permission; the next run changes nothing.
 func TestPageRoutineKeylessPageRuns(t *testing.T) {
 	ctx := t.Context()
 	url := os.Getenv(dbtest.Env)
@@ -189,12 +189,38 @@ func TestPageRoutineKeylessPageRuns(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	before, err := database.AssistantPage(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	header, err := service.PrepareRun(ctx, task)
 	if err != nil {
 		t.Fatalf("run skipped: %v", err)
 	}
-	if !strings.Contains(header, `"auto.1.2":"stat_grid"`) || strings.Contains(header, "markdown") {
+	if !strings.Contains(header, `"persona.field.`) || !strings.Contains(header, `":"stat_grid"`) || strings.Contains(header, "markdown") {
 		t.Fatalf("run header: %s", header)
+	}
+	state := func() (string, string, int64) {
+		t.Helper()
+		page, err := database.AssistantPage(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grants, err := database.AssistantPageGrants(ctx, id)
+		if err != nil || len(grants) != 1 {
+			t.Fatalf("grants %+v %v", grants, err)
+		}
+		return string(page.View), string(grants[0].Slots), page.Version
+	}
+	view, grant, version := state()
+	if version != before.Version || !strings.Contains(grant, "persona.field.") || !strings.Contains(grant, `"stat_grid"`) {
+		t.Fatalf("after the first run: version %d → %d, grant %s", before.Version, version, grant)
+	}
+	if _, err := service.PrepareRun(ctx, task); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if v2, g2, n2 := state(); v2 != view || g2 != grant || n2 != version {
+		t.Fatalf("the second run changed the page or its grant: %s %s %d", v2, g2, n2)
 	}
 	if _, err := database.RevokeAssistantPageData(ctx, id, db.AssistantPageGrantRoutine, task.ID); err != nil {
 		t.Fatal(err)

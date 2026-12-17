@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// A page drawn only with stat grids, charts and markdown, without keys, as assistants draw one: its stat grid and chart
-// are display fields under their implicit keys (pageItemKey).
+// A draft drawn only with stat grids, charts and markdown, without keys, as assistants drew one before drafts were given
+// keys: its stat grid and chart become display fields when Keep gives them keys (FillPageKeys).
 const sectionsOnlyView = `{"fallback":"Spending","sections":[{"items":[
 	{"type":"stat_grid","stats":[{"label":"This month","value":"120"}]},
 	{"type":"markdown","text":"Mostly shopping"},
@@ -27,7 +28,7 @@ const nothingToUpdateView = `{"fallback":"Spending","sections":[{"items":[
 	{"type":"button","key":"why","title":"Why?","action":{"id":"why","reply":"Why?"}}]}]}`
 
 // keptRoutinePage is a page drafted with view and watch, bound to routine "routine" while a draft and kept as the
-// assistant's Keep does: the routine is granted the page's declared slots.
+// assistant's Keep does: the page's display fields get their keys and the routine is granted the declared slots.
 func keptRoutinePage(t *testing.T, database *db.DB, view, watch string) *db.AssistantPageRow {
 	t.Helper()
 	ctx := context.Background()
@@ -44,7 +45,7 @@ func keptRoutinePage(t *testing.T, database *db.DB, view, watch string) *db.Assi
 		t.Fatal(err)
 	}
 	row, _, err := database.KeepAssistantPage(ctx, db.AssistantPageKeep{OfferView: "view-" + id, Device: "phone", At: time.Now(),
-		RoutineSlots: func(p *db.AssistantPageRow) json.RawMessage { return PageJSON(declaredPageSlots(p)) }})
+		RoutineSlots: func(p *db.AssistantPageRow) json.RawMessage { return PageJSON(declaredPageSlots(p)) }, FillKeys: FillPageKeys})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,8 +96,8 @@ func TestPageRefreshNothingToUpdate(t *testing.T) {
 	}
 }
 
-// A page drawn without keys and kept with its routine offers Refresh now: Keep grants the components under their
-// implicit keys, and the routine may update them.
+// A draft drawn without keys and kept with its routine offers Refresh now: Keep gives its display fields keys and grants
+// them, and the routine may update them.
 func TestPageRefreshKeylessPage(t *testing.T) {
 	_, host, database := pagesTestService(t)
 	page := keptRoutinePage(t, database, sectionsOnlyView, "")
@@ -109,7 +110,8 @@ func TestPageRefreshKeylessPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	slots, err := EffectivePageSlots(stored, grants[0].Slots)
-	if err != nil || len(slots.Items) != 2 || slots.Items["auto.1.1"] != "stat_grid" || slots.Items["auto.1.3"] != "chart" {
+	keys, kinds := generated(t, stored.View)
+	if err != nil || len(slots.Items) != 2 || !slices.Equal(kinds, []string{"stat_grid", "chart"}) || slots.Items[keys[0]] != "stat_grid" || slots.Items[keys[1]] != "chart" {
 		t.Fatalf("Keep granted %s: %+v, %v", grants[0].Slots, slots, err)
 	}
 	service := New(slotHost{host, page.ID})

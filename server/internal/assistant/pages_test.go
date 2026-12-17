@@ -782,6 +782,30 @@ func runPageTool(s *Service, self, name string, args map[string]any) (string, er
 
 // update, get, list and remove: who may, the version check, the refusals, the taps get gives, and what the main
 // conversation reads of the others' pages. A new main conversation writes the old one's pages.
+// TestPageCreateKeysDisplayFields: a draft the assistant writes without component keys is stored with hub-made keys on its
+// display fields, so a routine bound to it can be granted them; a hub-made key the assistant brings is not kept.
+func TestPageCreateKeysDisplayFields(t *testing.T) {
+	s, _, database := pagesToolService(t)
+	view := `{"fallback":"Spending","sections":[{"items":[
+		{"type":"markdown","text":"Mostly shopping"},
+		{"type":"stat_grid","stats":[{"label":"Spent","value":"$420"}]},
+		{"type":"chart","key":"persona.field.mine","kind":"bar","series":[{"name":"Spent","points":[{"label":"Nov","value":1317}]}]}]}]}`
+	out := mustCallPage(t, s, "main-1", map[string]any{"action": "create", "title": "Spending", "view": json.RawMessage(view)})
+	p, err := database.AssistantPage(context.Background(), out["id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := wire.ParseStoredAgentPage(p.View)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := stored.Sections[0].Items
+	if items[0].Key != "" || !strings.HasPrefix(items[1].Key, "persona.field.") || !strings.HasPrefix(items[2].Key, "persona.field.") ||
+		items[2].Key == "persona.field.mine" || items[1].Key == items[2].Key {
+		t.Fatalf("stored keys %q %q %q", items[0].Key, items[1].Key, items[2].Key)
+	}
+}
+
 func TestPageUpdateGetListRemove(t *testing.T) {
 	s, hub, database := pagesToolService(t)
 	ctx := context.Background()

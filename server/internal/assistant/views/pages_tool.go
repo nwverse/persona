@@ -387,6 +387,7 @@ func (s *Component) pageCreate(ctx context.Context, st PageStore, callMachine st
 	if err != nil {
 		return "", err
 	}
+	stored = keyNewPageView(stored, nil)
 	l := s.host.Lang(ctx)
 	preview := PagePreviewWatch(v, watch, s.host.PageRoutineRule(ctx, "", l), title, why, l)
 	card := "view_" + randomHex(8)
@@ -447,6 +448,7 @@ func (s *Component) pageUpdate(ctx context.Context, st PageStore, c PageCaller, 
 		if err != nil {
 			return "", err
 		}
+		storedView = keyNewPageView(storedView, p.View)
 	case clearWatch:
 		if p.Status == db.AssistantPageDraft && (!HasNonNullJSON(p.View) || bytes.Equal(bytes.TrimSpace(p.View), []byte("{}"))) {
 			return "", errors.New("view is required when clearing watch")
@@ -951,6 +953,7 @@ func (c *Component) applyPageOffer(w http.ResponseWriter, r *http.Request, st Vi
 		RoutineSlots: func(page *db.AssistantPageRow) json.RawMessage {
 			return PageJSON(declaredPageSlots(page))
 		},
+		FillKeys:   FillPageKeys,
 		OfferView:  a.Key,
 		Device:     device,
 		Pin:        a.Action == PageOfferKeepPin,
