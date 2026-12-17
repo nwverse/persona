@@ -648,7 +648,7 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	now := time.Now().UTC()
-	c := proto.Session{SessionID: "qchain01", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now}
+	c := proto.Session{SessionID: "qchain01", MachineID: "box", State: proto.StateWorking, Status: proto.StateWorking, UpdatedAt: now}
 	f.setSessions("box", c)
 	_, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "qchain01", "expect_minutes": 30})
 	r3Must(t, err)
@@ -668,7 +668,7 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	}
 	u, si := now.Add(90*time.Minute), now.Add(-30*time.Minute)
 	qt := Todo{ID: "tq", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &u, QuietSince: &si}}
-	sp := proto.Session{SessionID: "sp", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "sleep"}
+	sp := proto.Session{SessionID: "sp1", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "sleep"}
 	told := false
 	for _, off := range []int{-60, -12, -9, -6, -3, 0} {
 		at := now.Add(time.Duration(off) * time.Minute)
