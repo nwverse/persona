@@ -120,6 +120,7 @@ internal/assistant/deploymentwake legacy
 internal/assistant/devicelist legacy
 internal/assistant/devupdate legacy
 internal/assistant/dictationsocket legacy
+internal/assistant/directionwake refactor-split direction state check and can_wait wait policy extracted from the assistant root package decision_wait.go
 internal/assistant/dispatchcap legacy
 internal/assistant/dispatchguard legacy
 internal/assistant/dispatchlimit legacy
@@ -545,6 +546,7 @@ internal/proto legacy
 internal/proxyproto legacy
 internal/publicpage legacy
 internal/pushcrypto legacy
+internal/pushrefuse refactor-split push and channel refusal classification extracted from the assistant root recording host
 internal/quota legacy
 internal/quotacli legacy
 internal/readonlycmd legacy
@@ -603,6 +605,7 @@ internal/toolschema legacy
 internal/transcribejob legacy
 internal/transcript legacy
 internal/tunnel legacy
+internal/turnerr refactor-split turn-error transient/code classification extracted from assistant/models turn_error.go
 internal/update legacy
 internal/updatelayers legacy
 internal/upgrade legacy
