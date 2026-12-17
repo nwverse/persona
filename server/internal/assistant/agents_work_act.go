@@ -26,11 +26,12 @@ import (
 // ---- acting ----
 
 const maxRateLimitRetries = 2
+const repeatedUpstreamStopReason = "repeated no-progress upstream failures"
 
-func stoppedTransientLine(l i18n.Lang, c proto.Session, errText string) string {
+func stoppedTransientLine(l i18n.Lang, c proto.Session, errText string, repeatedNoProgress bool) string {
 	up := sessionTurnErrorCode(c) == proto.TurnErrorUpstreamUnavailable || c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable ||
 		modelretry.GatewayOrUpstreamFailure(c.TurnError)
-	return turnrecovery.StoppedTransientLine(l, c.Assistant, transientRateLimited(c), capacityUnavailableTurn(c), up, errText)
+	return turnrecovery.StoppedTransientLine(l, c.Assistant, transientRateLimited(c), capacityUnavailableTurn(c), up, errText, repeatedNoProgress)
 }
 
 // stopTransientRetry applies the same policy when scheduling and before sending a continuation.
@@ -67,11 +68,11 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 		}
 	case limited && e.RateLimitRetries >= w.Max:
 		reason = fmt.Sprintf("rate-limit retry budget exhausted (sent %d, budget %d)", e.RateLimitRetries, w.Max)
-	case !modelretry.AccountExhausted(fullErr) && turnrecovery.RepeatedUpstreamFailure(sessionTurnErrorCode(c), c.TurnErrorCode):
+	case turnrecovery.EarlyUpstreamStop(sessionTurnErrorCode(c), c.TurnErrorCode, modelretry.AccountExhausted(fullErr), capacityUnavailableTurn(c)):
 		// The node's streak survives a new wake and a reset of e.Retries. After two consecutive no-work failures,
 		// replaying the same context is more likely to repeat a deterministic rejection than to recover; stop now
 		// instead of spending the whole retry budget, and let the configured gateway fallback try another channel.
-		reason = fmt.Sprintf("repeated no-progress upstream failures (sent %d)", e.Retries)
+		reason = repeatedUpstreamStopReason
 	case e.Retries >= maxRetries:
 		reason = fmt.Sprintf("transient retry budget exhausted (sent %d, budget %d)", e.Retries, maxRetries)
 	case c.Launcher != "":
@@ -83,7 +84,7 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 		return false, false
 	}
 	e.WakeAt, w.WakeAt = nil, time.Time{}
-	w.Line = stoppedTransientLine(s.lang(ctx), c, errText)
+	w.Line = stoppedTransientLine(s.lang(ctx), c, errText, reason == repeatedUpstreamStopReason)
 	s.logf("work %s/%s: not continued: %s", machine, short(c.SessionID), reason)
 	return true, turnrecovery.GatewayBackupAllowed(c.Assistant, modelretry.AccountExhausted(c.TurnError),
 		modelretry.LocalNetworkFailure(fullErr), modelretry.GatewayOrUpstreamFailure(c.TurnError), upstreamInvalidArgument(c))

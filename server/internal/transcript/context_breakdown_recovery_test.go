@@ -11,7 +11,8 @@ func TestFailedOnlyWindowDoesNotFillSystemGap(t *testing.T) {
 		ToolOutputBytes:   200000, // a large file/result observed before or among the failures
 		FailedTurns:       8,
 	}
-	got := BuildContextBreakdown(stats, 246000, 0, 0, true)
+	const contextTokens = 120000
+	got := BuildContextBreakdown(stats, contextTokens, 0, 0, true)
 	if got == nil {
 		t.Fatal("expected estimated breakdown")
 	}
@@ -21,36 +22,66 @@ func TestFailedOnlyWindowDoesNotFillSystemGap(t *testing.T) {
 	if got.Conversation == nil || got.ToolOutputs == nil {
 		t.Fatalf("observed categories missing: %+v", got)
 	}
-	if sum := *got.Conversation + *got.ToolOutputs; sum != 246000 {
-		t.Fatalf("observed categories sum = %d, want 246000", sum)
+	if sum := *got.Conversation + *got.ToolOutputs; sum != 51000 {
+		t.Fatalf("observed categories sum = %d, want the measured 51000 without scaling", sum)
 	}
 
 	// Once a real reply or tool call shows progress, the complete-window prefix gap is meaningful again.
 	stats.WorkTurns = 1
-	worked := BuildContextBreakdown(stats, 246000, 0, 0, true)
+	worked := BuildContextBreakdown(stats, contextTokens, 0, 0, true)
 	if worked == nil || worked.SystemAndRules == nil || *worked.SystemAndRules <= 0 {
 		t.Fatalf("worked full window should retain the prefix gap: %+v", worked)
 	}
-	if sum := *worked.SystemAndRules + *worked.Conversation + *worked.ToolOutputs; sum != 246000 {
-		t.Fatalf("worked category sum = %d, want 246000", sum)
+	if sum := *worked.SystemAndRules + *worked.Conversation + *worked.ToolOutputs; sum != contextTokens {
+		t.Fatalf("worked category sum = %d, want %d", sum, contextTokens)
 	}
 }
 
 func TestCompactedErrorTailIsFailureEvidence(t *testing.T) {
+	summary := strings.Repeat("condensed earlier conversation ", 100)
+	rules := strings.Repeat("instruction rule text ", 40)
 	var m Meta
 	ParseLine(1, []byte(`{"type":"system","subtype":"compact_boundary","uuid":"c1","timestamp":"2026-01-01T12:00:00Z"}`), &m)
-	ParseLine(2, []byte(`{"type":"system","subtype":"api_error","uuid":"e1","timestamp":"2026-01-01T12:00:01Z",`+
+	ParseLine(2, []byte(claudeLine(t, map[string]any{
+		"type": "user", "uuid": "summary1", "isCompactSummary": true,
+		"message": map[string]any{"role": "user", "content": summary},
+	})), &m)
+	ParseLine(3, []byte(claudeLine(t, map[string]any{
+		"type": "attachment", "uuid": "rules1",
+		"attachment": map[string]any{"type": "instructions", "files": []any{
+			map[string]any{"type": "file", "path": "CLAUDE.md", "content": rules},
+		}},
+	})), &m)
+	ParseLine(4, []byte(`{"type":"system","subtype":"api_error","uuid":"e1","timestamp":"2026-01-01T12:00:01Z",`+
 		`"retryAttempt":1,"maxRetries":8,"content":"upstream request failed"}`), &m)
-	ParseLine(3, []byte(apiErrorLine(t, "e2", "API Error: Connection closed before the response finished", nil)), &m)
+	ParseLine(5, []byte(apiErrorLine(t, "e2", "API Error: Connection closed before the response finished", nil)), &m)
 	if !m.ContextStats.CompactedInWindow || m.ContextStats.WorkTurns != 0 || m.ContextStats.FailedTurns < 2 {
 		t.Fatalf("error tail evidence = %+v", m.ContextStats)
 	}
 	if !m.ContextStats.NoWorkErrorTail() {
 		t.Fatal("expected a no-work error tail")
 	}
-	got := BuildContextBreakdown(m.ContextStats, 246000, 0, 0, true)
-	if got == nil || got.SystemAndRules != nil {
-		t.Fatalf("compacted error tail must not fill system_and_rules: %+v", got)
+	if m.ContextStats.SystemBytes >= estimateWeightedBytes(summary) {
+		t.Fatalf("compaction summary inflated SystemBytes: %d", m.ContextStats.SystemBytes)
+	}
+	if m.ContextStats.ConversationBytes < estimateWeightedBytes(summary) {
+		t.Fatalf("compaction summary was not counted as conversation: %+v", m.ContextStats)
+	}
+	got := BuildContextBreakdown(m.ContextStats, 120000, 0, 0, true)
+	if got == nil {
+		t.Fatal("expected breakdown")
+	}
+	if got.SystemAndRules == nil || *got.SystemAndRules != EstimateTokens(m.ContextStats.SystemBytes) || *got.SystemAndRules > 1000 {
+		t.Fatalf("system should contain only observed attachment rules, got %+v", got.SystemAndRules)
+	}
+	reported := 0
+	for _, n := range []*int{got.SystemAndRules, got.ToolsAndMCP, got.Conversation, got.ToolOutputs} {
+		if n != nil {
+			reported += *n
+		}
+	}
+	if reported >= 120000 {
+		t.Fatalf("failed-only breakdown amplified observed bytes to %d tokens", reported)
 	}
 }
 

@@ -645,7 +645,23 @@ func BuildContextBreakdown(stats ContextStats, contextTokens, contextWindow, aut
 	}
 
 	out := &proto.ContextBreakdown{Source: proto.ContextBreakdownEstimated}
-	if fullWindow && observed <= contextTokens && !stats.NoWorkErrorTail() {
+	if stats.NoWorkErrorTail() && observed <= contextTokens {
+		// Failed replay lines are sparse evidence about a much larger request. Report only the categories actually
+		// measured and leave the remainder unattributed: scaling observed bytes up to contextTokens would amplify a
+		// heuristic by a large factor, and assigning the gap to system prompt fabricates the biggest category.
+		if estSys > 0 {
+			out.SystemAndRules = proto.Int(estSys)
+		}
+		if estTools > 0 {
+			out.ToolsAndMCP = proto.Int(estTools)
+		}
+		if estConv > 0 {
+			out.Conversation = proto.Int(estConv)
+		}
+		if estToolOut > 0 {
+			out.ToolOutputs = proto.Int(estToolOut)
+		}
+	} else if fullWindow && observed <= contextTokens && !stats.NoWorkErrorTail() {
 		// All transcript turns since session start or last compaction were observed and at least one turn did real
 		// work. The unrecorded prefix (system prompt, rules, and engine-injected context) makes up the gap. A window
 		// containing only failed replays is not trustworthy evidence about that prefix: it takes the proportional

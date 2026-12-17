@@ -25,6 +25,11 @@ func (m *Meta) ClaudeTurnStarted(wake bool) {
 		m.clearModelFallback()
 	}
 	resumes := m.TurnErrorResumes && wake
+	if !wake {
+		// A user message starts a new retry chain even when the previous stop was never followed by a successful
+		// reply. Without this, yesterday's streak could make one fresh 502 stop the new turn immediately.
+		m.resetUpstreamStreak()
+	}
 	m.clearTurnError()
 	m.TurnErrorResumes, m.turnWorked, m.turnProgress, m.turnSucceeded, m.turnErrorCounted = resumes, false, false, false, false
 	m.turnParts = nil

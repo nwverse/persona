@@ -992,7 +992,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			meta.handedBack(agent, report)
 		}
 		if e.IsCompactSummary {
-			meta.ContextStats.SystemBytes += estimateWeightedBytes(rawString(e.Message.Content))
+			// The compaction summary is condensed conversation history, not engine rules. Counting it as system
+			// context made system_and_rules grow with the previous conversation instead of the actual prompt prefix.
+			meta.ContextStats.ConversationBytes += estimateWeightedBytes(rawString(e.Message.Content))
 			it := mk(0, "system", proto.KindNotice)
 			it.Text = CompactSummaryNotice
 			return []proto.Item{it}

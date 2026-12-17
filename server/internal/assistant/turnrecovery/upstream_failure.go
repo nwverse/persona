@@ -8,6 +8,12 @@ func RepeatedUpstreamFailure(derivedCode, recordedCode string) bool {
 	return derivedCode == proto.TurnErrorUpstreamUnavailable || recordedCode == proto.TurnErrorUpstreamUnavailable
 }
 
+// EarlyUpstreamStop reports whether the second consecutive no-progress upstream failure should stop identical
+// continuation now. Account-pool exhaustion and model-capacity queues have their own budgets and wait behavior.
+func EarlyUpstreamStop(derivedCode, recordedCode string, accountExhausted, capacityUnavailable bool) bool {
+	return !accountExhausted && !capacityUnavailable && RepeatedUpstreamFailure(derivedCode, recordedCode)
+}
+
 // GatewayBackupAllowed reports whether a stopped turn may enter the existing main-conversation gateway fallback.
 // Coding-agent sessions are deliberately excluded: moving their conversation would detach the task runtime, so they
 // receive the actionable stopped diagnosis instead. Account-pool and local-network failures have their own recovery.
