@@ -1,9 +1,11 @@
 package spacestore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -20,15 +22,15 @@ func refusal(why string) (int, error) {
 	case w.SpaceMDProvisional:
 		return http.StatusConflict, i18n.Err("assistant-health.space_md_provisional")
 	case w.SpaceMDStale:
-		return http.StatusConflict, errors.New("SPACE.md changed since it was read: read it again")
+		return http.StatusConflict, i18n.Err("assistant-health.space_md_stale")
 	case w.SpaceMDManaged:
-		return http.StatusBadRequest, errors.New("keep the managed blocks and markers in SPACE.md unchanged")
+		return http.StatusBadRequest, i18n.Err("assistant-health.space_md_managed")
 	case w.SpaceMDTooLarge:
-		return http.StatusRequestEntityTooLarge, errors.New("SPACE.md is larger than 64 KB")
+		return http.StatusRequestEntityTooLarge, i18n.Err("assistant-health.space_md_large")
 	case w.SpaceMDNoState:
-		return http.StatusConflict, errors.New("SPACE.md has no unique state block")
+		return http.StatusConflict, i18n.Err("assistant-health.space_md_no_state")
 	case w.SpaceMDMissing:
-		return http.StatusNotFound, errors.New("space not found")
+		return http.StatusNotFound, i18n.Err("assistant-health.space_md_missing")
 	}
 	return http.StatusBadGateway, errUnavailable
 }
@@ -130,10 +132,12 @@ func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			v, why, err = s.adopt(ctx, slug)
 		case http.MethodPut:
 			var in w.SpaceMDPut
-			dec := json.NewDecoder(http.MaxBytesReader(out, r.Body, 512<<10))
+			// The JSON decoder replaces malformed UTF-8. Reject it before decoding to keep edits byte-exact.
+			raw, readErr := io.ReadAll(http.MaxBytesReader(out, r.Body, 512<<10))
+			dec := json.NewDecoder(bytes.NewReader(raw))
 			dec.DisallowUnknownFields()
-			if err = dec.Decode(&in); err != nil || strings.TrimSpace(in.BaseDigest) == "" || !utf8.ValidString(in.Content) {
-				apierr.Write(out, http.StatusBadRequest, errors.New("expected UTF-8 content and base_digest"))
+			if readErr != nil || !utf8.Valid(raw) || dec.Decode(&in) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || strings.TrimSpace(in.BaseDigest) == "" || strings.ContainsRune(in.Content, 0) {
+				apierr.Write(out, http.StatusBadRequest, i18n.Err("assistant-health.space_md_invalid"))
 				return
 			}
 			v, why, err = s.change(ctx, slug, in, nil)

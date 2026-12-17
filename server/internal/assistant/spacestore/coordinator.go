@@ -128,3 +128,18 @@ func (s *Store) BeforePrepare(ctx context.Context, slug, machine string) error {
 	}
 	return nil
 }
+
+// Prepared notices a directory first created after the last delivery pass.
+// A worker's own refresh must never recursively schedule another delivery.
+func (s *Store) Prepared(ctx context.Context, slug, machine, digest string) {
+	if digest == "" || ctx.Value(preparing{}) == slug {
+		return
+	}
+	v, err := s.db.SpaceDoc(ctx, slug)
+	if err != nil || v.Revision == 0 || v.Provisional && !s.spaceSyncMachineAllowed(ctx, machine, slug, true) {
+		return
+	}
+	if v.Digest != digest {
+		s.Signal(slug, true)
+	}
+}

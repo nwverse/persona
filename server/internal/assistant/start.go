@@ -299,6 +299,11 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if err := s.call(ctx, machine, DeviceAssistantPrepare, params, &prep); err != nil {
 		return "", false, err
 	}
+	if tmpl == trackTemplateSpace && prep.SpaceMDDigest != "" {
+		if docs := s.spaceDocs(); docs != nil {
+			docs.Prepared(ctx, space, s.canonical(machine), prep.SpaceMDDigest)
+		}
+	}
 	given.spaceMD = prep.SpaceMDDigest
 	s.preparedMu.Lock()
 	if s.prepared == nil {

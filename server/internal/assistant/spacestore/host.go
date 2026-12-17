@@ -92,12 +92,14 @@ func (s *Store) targets(ctx context.Context, slug string) ([]target, error) {
 		if sensitive && !candidate {
 			continue
 		}
-		online := slices.ContainsFunc(devices, func(d w.Device) bool { return d.ID == id && d.Online })
-		if online {
-			if !s.fleet.Announced(id) {
+		i := slices.IndexFunc(devices, func(d w.Device) bool { return d.ID == id })
+		// Online can include the reconnect grace period. A live connection without
+		// the capability supersedes the previous hello, a lost connection does not.
+		online := i >= 0 && devices[i].Online && s.fleet.Announced(id)
+		if !online {
+			if i >= 0 && devices[i].Reachable {
 				continue
 			}
-		} else {
 			if !candidate {
 				continue
 			}

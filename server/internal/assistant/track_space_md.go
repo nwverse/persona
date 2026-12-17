@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +36,7 @@ func (s *Service) documentHTTP(w http.ResponseWriter, r *http.Request) {
 		docs.ServeHTTP(w, r)
 		return
 	}
-	apierr.Write(w, http.StatusInternalServerError, errors.New("space store unavailable"))
+	apierr.Write(w, http.StatusInternalServerError, i18n.Err("assistant-health.space_md_unavailable"))
 }
 
 type documentFleet struct{ s *Service }
@@ -159,7 +160,7 @@ func (s *Service) toolSpaceStateUpdate(ctx context.Context, machine, self string
 	space, _ := s.selfSpace(ctx, self)
 	docs := s.spaceDocs()
 	if docs == nil {
-		return "", errors.New("space store unavailable")
+		return "", i18n.Err("assistant-health.space_md_unavailable")
 	}
 	if err := docs.PutState(ctx, space, text); err != nil {
 		return "", err

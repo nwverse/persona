@@ -2,14 +2,14 @@ package spacestore
 
 import (
 	"context"
-	"errors"
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
-var errUnavailable = errors.New("space document unavailable")
+var errUnavailable = i18n.Err("assistant-health.space_md_unavailable")
 
 func (s *Store) InitNew(ctx context.Context, slug, initial string) error {
 	l := s.lane(slug)

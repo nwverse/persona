@@ -505,3 +505,50 @@ func TestSpaceDocDeliveryRechecksCandidate(t *testing.T) {
 		t.Fatal(f.ops)
 	}
 }
+
+func TestSpaceDocPreparedDirectory(t *testing.T) {
+	s, f := fixture(t)
+	seed(t, s, original, "node-a")
+	f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+	s.Signal(slug, true)
+	wait(t, s)
+	if _, exists := f.files["node-b"]; exists {
+		t.Fatal("unexpected directory")
+	}
+	f.files["node-b"] = initial
+	s.Prepared(t.Context(), slug, "node-b", doc.Read(initial).Digest)
+	wait(t, s)
+	if f.files["node-b"] != original {
+		t.Fatal(f.ops)
+	}
+}
+
+func TestSpaceDocReconnectGrace(t *testing.T) {
+	s, f := fixture(t)
+	s.Remember(t.Context(), "node-a")
+	f.old = "node-a"
+	request(t, s, "GET", w.SpaceMDPut{}, 200)
+	if !read(t, s).Provisional || len(f.ops) > 0 {
+		t.Fatal(f.ops)
+	}
+	f.devices[0].Reachable = true
+	request(t, s, "GET", w.SpaceMDPut{}, 200)
+	wait(t, s)
+	if read(t, s).Provisional {
+		t.Fatal("live older node still blocks editing")
+	}
+}
+
+func TestSpaceDocRejectsMalformedEdit(t *testing.T) {
+	s, _ := fixture(t)
+	v := seed(t, s, original, "node-a")
+	for _, text := range []string{"\xff", `\u0000`, `x"}{}`} {
+		r := httptest.NewRequestWithContext(t.Context(), "PUT", "/", strings.NewReader(`{"base_digest":"`+v.Digest+`","content":"`+text+`"}`))
+		r.SetPathValue("slug", slug)
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, r)
+		if out.Code != 400 || read(t, s) != v {
+			t.Fatal(out.Code, out.Body)
+		}
+	}
+}
