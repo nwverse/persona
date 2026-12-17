@@ -490,12 +490,14 @@ export function retryJoin(passcode?: string): Promise<"input" | "busy" | void> {
 
 /** Reads a waiting join again: joined, still waiting, failed, or gone (404: the hub no longer follows it; done). An
  *  answer that comes while the owner's cancel of it is out is not taken: the cancel's answer says where the join is,
- *  and Cancel stays busy until then (one DELETE however often it is pressed). */
+ *  and Cancel stays busy until then (one DELETE however often it is pressed). Nor is one that comes after the card
+ *  left waiting (a cancel answered joined, or a later read answered joined or failed): it is older than what shows. */
 export async function pollJoin(): Promise<void> {
   const cur = state.join;
   if (!cur || cur.phase !== "waiting" || !cur.joinId || cur.cancelling) return;
   const mine = joinGen;
-  const stale = () => mine !== joinGen || state.join?.joinId !== cur.joinId || state.join?.cancelling === true;
+  const stale = () =>
+    mine !== joinGen || state.join?.phase !== "waiting" || state.join.joinId !== cur.joinId || state.join.cancelling === true;
   try {
     const answer = await api<MeetingJoin>(`/meetings/joins/${encodeURIComponent(cur.joinId)}`);
     if (stale()) return;

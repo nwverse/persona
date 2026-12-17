@@ -999,6 +999,41 @@ describe("each write is sent once, on what the owner was shown", () => {
     expect(toasts).toEqual([]);
   });
 
+  it("never brings the wait back when a read of the join sent before a late cancel answers after it", async () => {
+    localStorage.setItem("persona.meetings.join", JSON.stringify({
+      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_late",
+    }));
+    const poll = hold("GET /meetings/joins/j_late"); // read at once after the reload
+    answer("DELETE /meetings/joins/j_late", { provider: "feishu", join_id: "j_late", state: "joined", recording_id: "rec-late" });
+    await open();
+    await click('[data-testid="meeting-join-cancel"]');
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
+    await poll({ provider: "feishu", join_id: "j_late", state: "waiting" });
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
+    expect(q('[data-testid="meeting-join"] [role="status"]')?.textContent).toBe(t("recording.meetings_cancel_late"));
+    expect(q('[data-testid="meeting-join-cancel"]')).toBeNull();
+    expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+    expect(calls("DELETE", "/meetings/joins/j_late")).toHaveLength(1);
+  });
+
+  it("still takes a read of the join that answers after a cancel the hub answered still waiting", async () => {
+    localStorage.setItem("persona.meetings.join", JSON.stringify({
+      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_wait",
+    }));
+    const poll = hold("GET /meetings/joins/j_wait"); // read at once after the reload
+    answer("DELETE /meetings/joins/j_wait", { provider: "feishu", join_id: "j_wait", state: "waiting" });
+    await open();
+    await click('[data-testid="meeting-join-cancel"]');
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("waiting");
+    await poll({ provider: "feishu", join_id: "j_wait", state: "joined", recording_id: "rec-wait" });
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
+    expect(q('[data-testid="meeting-join-open"]')).not.toBeNull();
+  });
+
   it("names no other meeting for an overlap when the other booking's next meeting is at another time", async () => {
     // bk_series' next is tomorrow at 10:00; the review it overlaps is in three days at 14:00 (a meeting not read here)
     answer("GET /meetings/upcoming", { ...UPCOMING, events: [LIVE, { ...REVIEW, overlaps: ["bk_series" as never] }] });

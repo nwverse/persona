@@ -4433,9 +4433,11 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   that booking leaves the list and the list is read again, so cancels answered out of order, or a booking made
   meanwhile, never bring back or lose one. The join asked for now shows joining, waiting, in the meeting or failed in
   the hub's words, with what the hub says to offer; a read of a waiting join that answers while its cancel is out is
-  not taken, so Cancel stays busy until the cancel is answered. Once a join is answered or ends, the meetings are read
-  again, so a join that ended never keeps Join now off. While the card is on, the Feishu source leaves **Sound** (the
-  card lists Feishu meetings too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1`
+  not taken, so Cancel stays busy until the cancel is answered, and neither is one that answers after the card left
+  waiting (a cancel answered in the meeting, or a newer read answered joined or failed), so an older answer never
+  brings the wait or Cancel back. Once a join is answered or ends, the meetings are read again, so a join that ended
+  never keeps Join now off. While the card is on, the Feishu source leaves **Sound** (the card lists Feishu meetings
+  too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1`
   (`scripts/mock/meetings_mock.py`); shots at 390 and 1280 px, light and dark: `node web/e2e/meetings-join.mjs <web
   origin> <mock hub origin> <out directory> [en|zh-Hans|ja]` (its header has the commands that start both).
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),

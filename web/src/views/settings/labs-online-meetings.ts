@@ -1,4 +1,4 @@
-// Settings › Labs reversible entry for the Meetings page's Online meetings card (#33037).
+// Settings › Labs › Integrations reversible entry for the Meetings page's Online meetings card (#33037).
 // Directly reads and patches the canonical `module/recording/online-meetings` UI placement under
 // `core/media.online-meetings` (hidden by default), so the switch and the card share one source of truth: nothing else
 // stores whether the card shows.
