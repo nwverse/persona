@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/machinename"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -329,14 +328,14 @@ func (c *Component) normalizeMachines(ctx context.Context, a *ConversationsSwitc
 		if *value == "" {
 			continue
 		}
-		d, matches, err := machinename.Resolve(devices, *value)
+		d, matches, err := assistantwire.ResolveMachine(devices, *value)
 		if err != nil {
 			args := i18n.Args{"machine": *value}
 			key := "assistant-conversation_segments.unknown_machine"
-			candidates := machinename.Candidates(devices)
-			if errors.Is(err, machinename.ErrAmbiguous) {
+			candidates := assistantwire.MachineCandidates(devices)
+			if errors.Is(err, assistantwire.ErrAmbiguousMachine) {
 				key = "assistant-conversation_segments.ambiguous_machine"
-				candidates = machinename.Candidates(matches)
+				candidates = assistantwire.MachineCandidates(matches)
 			}
 			args["machines"] = strings.Join(candidates, ", ")
 			return fmt.Errorf("%w: %w", errConversationSwitchInvalid, i18n.Err(key, args))

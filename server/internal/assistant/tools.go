@@ -32,7 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
-	"github.com/nwverse/persona/server/internal/assistant/machinename"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -2274,7 +2273,7 @@ func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
 
 // machineNamed is machineByName in a machine list already read.
 func machineNamed(devices []Device, id string) (Device, bool) {
-	return machinename.Find(devices, id)
+	return assistantwire.FindMachine(devices, id)
 }
 
 func (s *Service) machineIDs(ctx context.Context) string {

@@ -384,7 +384,6 @@ go server/internal/assistant/localreport core
 go server/internal/assistant/logicalhistory core
 go server/internal/assistant/logicalrow core
 go server/internal/assistant/machinehandoff core
-go server/internal/assistant/machinename core
 go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
@@ -542,6 +541,7 @@ go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/supervisors core
 go server/internal/assistant/supervisors/supervisionstore core
 go server/internal/assistant/supervisors/supervisorsadapt core
+go server/internal/assistant/swarmboard core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
