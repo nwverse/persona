@@ -412,6 +412,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "target",
         defaultVisibility: "hidden",
       },
+      {
+        id: "core/navigation.conversation-organize",
+        titleKey: "settings-ui-layout.item_sidebar_organize",
+        descKey: "settings-ui-layout.item_sidebar_organize_desc",
+        icon: "sparkles",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {

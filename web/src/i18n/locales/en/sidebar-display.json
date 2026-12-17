@@ -1,5 +1,7 @@
 {
   "row_header": "Show on conversation rows",
+  "organize": "Organize chats",
+  "last_hours": "Last {hours} hours",
   "todo_tag": "Row Linked To-do Tag",
   "direction_badge": "Row Direction Badge",
   "directions_max_visible": "Directions visible",
