@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useRef, useState } from "react";
-import { apiBlob, credentialOwner } from "../../lib/api";
+import { ApiError, apiBlob, credentialOwner } from "../../lib/api";
 import { safeWebURL } from "../../lib/format";
 import { defaultManager, MANAGER_HEADER } from "../../lib/manager-choice";
 import { t } from "../../i18n";
@@ -24,9 +24,17 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
   const blobUrlsRef = useRef(new Map<string, string>());
   const inflightRef = useRef(new Set<string>());
   const controllersRef = useRef(new Map<string, AbortController>());
+  // Deterministic failures (400/401/403/404/410, e.g. a rejected or deleted image) never recover,
+  // so they are not refetched on every polling refresh. Transient failures stay absent and retry.
+  const terminalFailedRef = useRef(new Set<string>());
 
   function isLoadablePath(path: string | undefined): path is string {
     return Boolean(path?.startsWith(prefix) && /^[-0-9T:.Z]+$/.test(path.slice(prefix.length)));
+  }
+
+  function isTerminalBlobError(error: unknown): boolean {
+    if (!(error instanceof ApiError)) return false;
+    return error.status === 400 || error.status === 401 || error.status === 403 || error.status === 404 || error.status === 410;
   }
 
   // A change of todo scope, manager or owner invalidates every cached blob and in-flight request.
@@ -39,6 +47,7 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
     controllersRef.current.forEach((controller) => controller.abort());
     controllersRef.current.clear();
     inflightRef.current.clear();
+    terminalFailedRef.current.clear();
     blobUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
     blobUrlsRef.current.clear();
     setFiles({});
@@ -55,6 +64,7 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
       controllers.clear();
       blobUrls.clear();
       inflightRef.current.clear();
+      terminalFailedRef.current.clear();
     };
   }, []);
 
@@ -68,7 +78,7 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
       // The server marks deterministically rejected images unavailable and sends no URL for them.
       if (shot.unavailable || !isLoadablePath(path)) continue;
       wanted.add(path);
-      if (blobUrlsRef.current.has(path) || inflightRef.current.has(path)) continue;
+      if (blobUrlsRef.current.has(path) || inflightRef.current.has(path) || terminalFailedRef.current.has(path)) continue;
 
       const controller = new AbortController();
       controllersRef.current.set(path, controller);
@@ -86,6 +96,7 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
           }
           const url = URL.createObjectURL(blob);
           blobUrlsRef.current.set(path, url);
+          terminalFailedRef.current.delete(path);
           setFiles((previous) => ({ ...previous, [path]: url }));
           setFailed((previous) => {
             if (!previous[path]) return previous;
@@ -94,7 +105,7 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
             return next;
           });
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (controller.signal.aborted || credentialOwner() !== owner) return;
           if (controllersRef.current.get(path) === controller) {
             controllersRef.current.delete(path);
@@ -102,17 +113,22 @@ export function DecisionVisualEvidence({ ask, todo }: { ask: TodoAsk; todo: Pick
           }
           // A rejected path or a vanished file must leave an explicit marker, not just a bare label (#28548).
           setFailed((previous) => (previous[path] ? previous : { ...previous, [path]: true }));
+          // Deterministic statuses never recover on their own: stop refetching them every poll.
+          if (isTerminalBlobError(error)) terminalFailedRef.current.add(path);
         });
     }
 
-    // Revoke blobs for paths that left the list (image_url changed, the shot became unavailable,
-    // or the list shrank), and drop their stale state.
-    for (const [path, url] of blobUrlsRef.current) {
+    // Reclaim every path that left the list (image_url changed, the shot became unavailable, or the
+    // list shrank): revoke loaded blobs and abort requests still in flight.
+    for (const path of new Set([...blobUrlsRef.current.keys(), ...controllersRef.current.keys(), ...terminalFailedRef.current])) {
       if (wanted.has(path)) continue;
-      URL.revokeObjectURL(url);
+      const url = blobUrlsRef.current.get(path);
+      if (url) URL.revokeObjectURL(url);
       blobUrlsRef.current.delete(path);
       controllersRef.current.get(path)?.abort();
       controllersRef.current.delete(path);
+      inflightRef.current.delete(path);
+      terminalFailedRef.current.delete(path);
       setFiles((previous) => {
         if (!(path in previous)) return previous;
         const next = { ...previous };
