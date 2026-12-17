@@ -34,13 +34,10 @@ type taskDetails struct {
 type taskDetailRow struct {
 	assistantwire.TaskSummary
 	Notes           string                           `json:"notes"`
-	CreatedAt       time.Time                        `json:"created_at"`
 	Origin          string                           `json:"origin,omitempty"`
 	PlanID          string                           `json:"plan_id,omitempty"`
-	DoneAt          *time.Time                       `json:"done_at"`
 	DoneBy          string                           `json:"done_by,omitempty"`
 	DoneReason      string                           `json:"done_reason,omitempty"`
-	CancelledAt     *time.Time                       `json:"cancelled_at,omitempty"`
 	CancelledReason string                           `json:"cancelled_reason,omitempty"`
 	ReopenedAt      *time.Time                       `json:"reopened_at,omitempty"`
 	SeenAt          *time.Time                       `json:"seen_at,omitempty"`
@@ -151,8 +148,8 @@ func taskCriteria(t Todo) []BriefCriterion {
 
 func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 	row := taskDetailRow{
-		TaskSummary: *t.taskSummary, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID, DoneAt: t.DoneAt,
-		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
+		TaskSummary: *t.taskSummary, Notes: t.Notes, Origin: t.Origin, PlanID: t.PlanID,
+		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
 		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
