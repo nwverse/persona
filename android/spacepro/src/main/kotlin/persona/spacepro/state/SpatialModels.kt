@@ -273,6 +273,11 @@ data class TerminalSnapshot(
     val rows: Int = TerminalGeometry.DEFAULT_ROWS,
     val lines: List<String> = emptyList(),
     val isLive: Boolean = false,
+    val styledLines: List<TerminalStyledLine> = emptyList(),
+    val scrollbackCount: Int = 0,
+    val droppedScrollbackCount: Int = 0,
+    val cursorRow: Int? = null,
+    val cursorCol: Int? = null,
 )
 
 sealed interface PairingStatus {
