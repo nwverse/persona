@@ -7,13 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type a2aSessionsEnv struct {
@@ -39,7 +38,6 @@ func decodeA2AEnv(t *testing.T, s *Service, from a2aRef, args map[string]any) (a
 	}
 	return env, raw
 }
-
 func launchSpaceSubagent(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, from a2aRef, args map[string]any) (string, a2aRef) {
 	t.Helper()
 	res := spaceA2ACall(t, s, from, "a2a_send", args)
@@ -57,9 +55,7 @@ func launchSpaceSubagent(t *testing.T, s *Service, st *memA2AStore, cfg assistan
 	return view.ID, task.target()
 }
 
-// Space conversations participate in A2A with parity and may launch subagents under <space>/work/:
-// they discover and message non-sensitive peers/main/other spaces, while DenyMainRead spaces stay hidden and
-// another space still cannot inspect or cancel someone else's task.
+// Space conversations use the same A2A parity rules, with sensitive Spaces hidden and isolated to their own data.
 func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 	s, h, st, space, other, main, peer := spaceA2AFixture(t)
 	ctx := t.Context()
@@ -75,9 +71,7 @@ func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 		t.Fatal("a space conversation is not an eligible A2A endpoint")
 	}
 
-	// Peer discovery includes main, other non-sensitive space, and runtime peer, but never DenyMainRead qa-money.
-	// scope=all keeps the legacy cross-space directory for this parity assertion; the default for a Space caller is
-	// space-scoped and is covered by TestA2ASessionsDefaultSpaceScope.
+	// scope=all keeps the legacy cross-space directory; the default is covered separately.
 	listed, listedRaw := decodeA2AEnv(t, s, space, map[string]any{"presets": true, "scope": "all"})
 	if listed.Scope != "all" || listed.Total < 3 || listed.Returned != len(listed.Sessions) {
 		t.Fatalf("scope=all envelope = %+v", listed)
@@ -87,7 +81,6 @@ func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 		strings.Contains(listedRaw, "space-money-0001") {
 		t.Fatalf("space a2a_sessions = %s", listedRaw)
 	}
-	// Peer and main discover qa-notes, never DenyMainRead qa-money.
 	for _, from := range []a2aRef{peer, main} {
 		out := resultText(spaceA2ACall(t, s, from, "a2a_sessions", map[string]any{"scope": "all"}))
 		if !strings.Contains(out, space.Session) || strings.Contains(out, "space-money-0001") {
@@ -105,7 +98,6 @@ func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 	if r := spaceA2ACall(t, s, space, "a2a_read", map[string]any{"machine_id": peer.Machine, "session_id": peer.Session}); r.IsError || !strings.Contains(resultText(r), "Peer reply.") {
 		t.Errorf("space a2a_read peer = %s (err=%v)", resultText(r), r.IsError)
 	}
-	// Assistant conversations remain private to a2a_read (use conversation_read), and DenyMainRead space is opaque.
 	if r := spaceA2ACall(t, s, peer, "a2a_read", map[string]any{"machine_id": space.Machine, "session_id": space.Session}); !r.IsError || resultText(r) != errA2AReadAssistant.Error() {
 		t.Errorf("peer a2a_read space = %q, want %q", resultText(r), errA2AReadAssistant)
 	}
@@ -116,7 +108,7 @@ func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 		t.Errorf("peer a2a_read DenyMainRead = %q, want %q", resultText(r), errA2ANoSession)
 	}
 
-	// Launching a subagent under <space>/work/x succeeds, is visible to the caller, and delivers replies back.
+	// Launch a subagent under <space>/work/x and verify visibility and delivery.
 	workCwd := "/home/me/.persona/tracks/qa-notes/work/sub"
 	taskID, child := launchSpaceSubagent(t, s, st.memA2AStore, cfg, space, map[string]any{"machine_id": "box", "cwd": workCwd, "launcher": "codex",
 		"message_id": "space-launch-work", "text": "Draft a synthetic checklist."})
@@ -143,10 +135,16 @@ func TestA2ASpaceParityAndWorkdirRoot(t *testing.T) {
 	}
 }
 
-// Workdir root refusal and permission cap: assistant/space root folders and non-work subdirs stay refused.
+// Workdir refusal and permission caps.
 func TestA2ASpaceWorkdirAndPermissionGuards(t *testing.T) {
 	s, h, _, space, _, _, _ := spaceA2AFixture(t)
 	h.fakeModel(t)
+	h.devices = []Device{{ID: "box", Home: "/home/me", Online: true}, {ID: "mac", Home: "/home/me", Online: true}}
+	launch := a2aLaunch{}
+	if _, err := validateA2ALaunchTarget(s, t.Context(), s.a2aConfig(t.Context()), space, a2aRef{Machine: "box"}, "", &launch); err != nil ||
+		launch.CWD != "/home/me/.persona/tracks/qa-notes/work" {
+		t.Fatalf("omitted cwd did not resolve to the Space work root: %q %v", launch.CWD, err)
+	}
 	for _, cwd := range []string{"/home/me/.persona/assistant", "/home/me/.persona/tracks/qa-notes", "/home/me/.persona/tracks/qa-other/scratch", "/home/me/.persona/health"} {
 		if res := spaceA2ACall(t, s, space, "a2a_send", map[string]any{"machine_id": "box", "cwd": cwd,
 			"message_id": "space-into-track-" + strings.ReplaceAll(cwd, "/", "_"), "text": "Work in a blocked folder."}); !res.IsError || !strings.Contains(resultText(res), errA2ATrackDir.Error()) {
@@ -214,7 +212,6 @@ type expiringContext struct {
 }
 
 func (c expiringContext) Done() <-chan struct{} { return c.done }
-
 func (c expiringContext) Err() error {
 	select {
 	case <-c.done:
@@ -237,7 +234,6 @@ func nodeRows(h *a2aTestHub, space, other, main a2aRef) {
 		{SessionID: main.Session, Cwd: rawMainCwd, Status: proto.StatusIdle, Agent: "claude"},
 	}
 }
-
 func a2aToolsListed(t *testing.T, s *Service, ref a2aRef, callerCwd string) []string {
 	t.Helper()
 	ctx := withNodeCallerCwd(t.Context(), ref.Machine, ref.Session, callerCwd)

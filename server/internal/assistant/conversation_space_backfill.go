@@ -4,20 +4,18 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/proto"
 	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // was off waits for that one (parked, not kept), and is kept again once every one is on. The conversations are those
 // of every to-do, open or done (its origin, its supervisor and those its history was written in, read once a run of
 // the manager, off the profile's way: spaceBackfillScanSoon), and any a verdict could not tell since
 // (spaceBackfillWant).
-
 // spaceBackfillBatch is how many never noted conversations the computers are asked to list at once.
 const spaceBackfillBatch = 50
 
@@ -30,7 +28,6 @@ const (
 	spaceBackfillGoneKey = "assistant.space_backfill_gone"
 	spaceBackfillRetry   = 7 * 24 * time.Hour
 )
-
 const (
 	// spaceBackfillWait is how long a conversation is kept, every computer it is kept on being on, before it is given
 	// up; with only the assistant's own on, before it is parked.
@@ -149,7 +146,6 @@ func (b *spaceBackfill) machinesLocked(base []string, id string) []string {
 	}
 	return base
 }
-
 func (s *Service) originMachines(ctx context.Context, ids []string) map[string]string {
 	out := map[string]string{}
 	b := &s.origins
@@ -213,7 +209,6 @@ func (s *Service) spaceKeep(ctx context.Context, v Settings) ([]SessionRef, bool
 	})
 	return out, true
 }
-
 func spaceBackfillMachines(v Settings) []string {
 	var out []string
 	add := func(m string) {
@@ -228,7 +223,6 @@ func spaceBackfillMachines(v Settings) []string {
 	}
 	return out
 }
-
 func (s *Service) spaceBackfillScanSoon(v Settings) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -267,14 +261,12 @@ func (s *Service) waitSpaceBackfillScan() {
 		<-done
 	}
 }
-
 func (s *Service) spaceBackfillScanIdle() bool {
 	b := &s.spaceFill
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return !b.scanning
 }
-
 func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	b := &s.spaceFill
 	ctx, cancel := context.WithTimeout(ctx, conversationSpaceTimeout)
@@ -332,10 +324,11 @@ func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 		return false
 	}
 	cands = slices.DeleteFunc(cands, func(c string) bool { _, ok := noted[c]; return ok })
-	deleted := s.deletedConversationsOf(ctx, v.MachineID, cands)
+	far := s.originMachines(ctx, cands)
+	deleted := s.deletedConversationsOf(ctx, v.MachineID, cands, slices.Collect(maps.Values(far))...)
 	cands = slices.DeleteFunc(cands, func(c string) bool { _, ok := deleted[c]; return ok })
 	s.spaceBackfillReadGone(ctx)
-	far := s.originMachines(ctx, cands)
+	far = s.originMachines(ctx, cands)
 	b.mu.Lock()
 	b.scanned = true
 	b.takeLocked(cands, far)
@@ -348,7 +341,6 @@ func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	}
 	return filled
 }
-
 func (s *Service) spaceBackfillWant(ids []string) {
 	if len(ids) == 0 {
 		return
@@ -383,7 +375,6 @@ func (s *Service) spaceBackfillWant(ids []string) {
 		go s.publishSoon() // the profile's keep (a verdict may be read on a write's way)
 	}
 }
-
 func (s *Service) spaceBackfillListed(list []proto.Session) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -419,7 +410,6 @@ func (s *Service) spaceBackfillNoted(ids []string) {
 		go s.publishSoon()
 	}
 }
-
 func (s *Service) spaceBackfillComputers(ctx context.Context, v Settings) (on func(string) bool, read bool) {
 	var res struct {
 		Devices  []Device `json:"devices"`
@@ -436,7 +426,6 @@ func (s *Service) spaceBackfillComputers(ctx context.Context, v Settings) (on fu
 		return m != v.MachineID && res.Complete && !slices.Contains(res.Others, m)
 	}, true
 }
-
 func (s *Service) spaceBackfillCheck() {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -573,7 +562,6 @@ func (s *Service) spaceBackfillReadGone(ctx context.Context) {
 	}
 	b.gone = gone
 }
-
 func (s *Service) spaceBackfillGaveUp(ids []string) {
 	st := s.store()
 	if st == nil {

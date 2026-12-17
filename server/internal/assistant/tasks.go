@@ -71,7 +71,10 @@ type PlanTask struct {
 	ForceReason           string `json:"force_reason,omitempty"`
 	schedulerWarnings     []string
 	schedulerForceAudited bool
-	shareDelegation       *devicewire.ShareDelegationRequest
+	// prepareSpaceFirst marks an ordinary Space task whose selected computer differs from the Space conversation's
+	// host: its Space directory must be prepared there before the managed Space workspace is created.
+	prepareSpaceFirst bool
+	shareDelegation   *devicewire.ShareDelegationRequest
 	// InboxItem explicitly names the handed-off item this task is for, never the conversation's latest item.
 	InboxItem string `json:"inbox_item,omitempty"`
 	// InboxHandoff is the hub-owned operation validated when the plan was made.

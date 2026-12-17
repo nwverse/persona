@@ -38,13 +38,16 @@ func writeTaskExecutionError(w http.ResponseWriter, err error) {
 type TaskExecution struct {
 	SourceTitle *string `json:"source_title,omitempty"` // present even for an untitled source, absent on older views and dedicated runs
 
-	MachineID          string `json:"machine_id"`
-	Launcher           string `json:"launcher"`
-	Agent              string `json:"agent,omitempty"`
-	Model              string `json:"model,omitempty"`
-	Effort             string `json:"effort,omitempty"`
-	Runtime            string `json:"runtime,omitempty"` // legacy Claude execution evidence; new Claude runs use the CLI
-	Cwd                string `json:"cwd,omitempty"`
+	MachineID string `json:"machine_id"`
+	Launcher  string `json:"launcher"`
+	Agent     string `json:"agent,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	Runtime   string `json:"runtime,omitempty"` // legacy Claude execution evidence; new Claude runs use the CLI
+	Cwd       string `json:"cwd,omitempty"`
+	// SpaceTargetWorkdir is the validated optional directory a Space task works in. Cwd remains the Space's own
+	// directory, where the conversation starts and resumes; this is only a working-directory convention for prompts.
+	SpaceTargetWorkdir string `json:"space_target_workdir,omitempty"`
 	PermissionMode     string `json:"permission_mode,omitempty"`
 	BindingFingerprint string `json:"binding_fingerprint,omitempty"` // independent of node discovery
 	Fingerprint        string `json:"fingerprint,omitempty"`         // includes the observed launcher identity
@@ -60,6 +63,15 @@ func (c *Component) TaskMachine(ctx context.Context, t Task) string {
 		return c.host.MachineFallbackScheduleMachine(ctx, def, time.Now())
 	}
 	return def
+}
+
+// taskSpaceMachine is the computer a Space task's directories are resolved on: its explicit execution target, then
+// the source conversation's computer, before the scheduler's default computer.
+func (c *Component) taskSpaceMachine(ctx context.Context, t Task) string {
+	if t.ExecutionMachineID != "" || t.MachineID != "" {
+		return cmp.Or(t.ExecutionMachineID, t.MachineID)
+	}
+	return c.TaskMachine(ctx, t)
 }
 
 func (t Task) startsFresh() bool {
@@ -91,16 +103,21 @@ func (c *Component) checkTaskSourceRestore(ctx context.Context, previous, next T
 	return nil
 }
 
-// A space's task may choose its computer and model, but its directory and instructions belong to the space.
-// Check both edited candidates and stored tasks; validation in the editor alone cannot protect old records.
-func checkTaskExecutionSpace(t Task) error {
-	if t.Space != "" && t.Cwd != "" {
-		if t.Space != identity.SpaceHealth {
-			return i18n.Err("assistant-schedule.execution_space_directory")
-		}
+// A space's task may choose its computer and model, but its conversation starts in the space directory. A non-sensitive
+// space may additionally name a working directory inside its permitted work root (or outside every space); sensitive
+// spaces keep the old "clear the directory" rule. Check edited candidates and stored tasks: validation in the editor
+// alone cannot protect old records.
+func (c *Component) checkTaskExecutionSpace(ctx context.Context, t Task, machine string) error {
+	if t.Space == "" || t.Cwd == "" {
+		return nil
+	}
+	if t.Space == identity.SpaceHealth {
 		return i18n.Err("assistant-schedule.execution_health_directory")
 	}
-	return nil
+	if c.host.CrossSpaceDenied(ctx, "", t.Space) {
+		return i18n.Err("assistant-schedule.execution_space_directory")
+	}
+	return c.host.CheckSpaceTaskCwd(ctx, machine, t.Space, t.Cwd)
 }
 
 // Before continuing a space's assistant, verify its actual cwd against the node's canonical directory of the space
@@ -117,7 +134,7 @@ func (s *Component) taskSourceCwd(ctx context.Context, t Task, ongoing bool) (st
 	if !known || !c.Assistant || c.Space != t.Space {
 		return "", false
 	}
-	machine := t.MachineID
+	machine := s.taskSpaceMachine(ctx, t)
 	if ongoing && c.ExecutionMachineID() != "" {
 		machine = string(c.ExecutionMachineID())
 	}
@@ -179,7 +196,7 @@ func (c *Component) sourceExecutionView(t Task) TaskExecution {
 
 func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string, validate bool, binding ...assistantwire.ModelBinding) (TaskExecution, error) {
 	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, c.host.DefaultPermissionMode(ctx), "bypassPermissions")}
-	if err := checkTaskExecutionSpace(t); err != nil {
+	if err := c.checkTaskExecutionSpace(ctx, t, machine); err != nil {
 		return ex, err
 	}
 	var b assistantwire.ModelBinding
@@ -197,7 +214,14 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	ex.BindingFingerprint, ex.Fingerprint = c.taskExecutionFingerprints(ctx, machine, b)
 	if !validate {
 		ex.Agent = c.host.Models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
-		if ex.Cwd == "" {
+		if t.Space != "" {
+			ex.SpaceTargetWorkdir = ex.Cwd
+			prepared, err := c.host.PrepareSpace(ctx, machine, t.Space)
+			if err != nil {
+				return ex, err
+			}
+			ex.Cwd = prepared
+		} else if ex.Cwd == "" {
 			if d, ok := c.host.Device(ctx, machine); ok {
 				ex.Cwd = c.host.SpaceCwd(ctx, d, t.Space) // "" for a space without a directory, never the assistant's
 			}
@@ -251,6 +275,21 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 			return ex, i18n.Err("assistant-schedule.execution_directory", i18n.Args{"error": "directory validation is unavailable; update this computer"})
 		}
 		ex.Cwd = result.Cwd
+		if t.Space != "" {
+			// The node resolves links; judge the canonical path too before putting it in the run and prompt.
+			if err := c.host.CheckSpaceTaskCwd(ctx, machine, t.Space, ex.Cwd); err != nil {
+				return ex, err
+			}
+		}
+	}
+	if t.Space != "" {
+		// The conversation always starts and resumes in the Space directory. An optional cwd is only the validated
+		// target working directory carried in the prompt and execution identity.
+		ex.SpaceTargetWorkdir = ex.Cwd
+		ex.Cwd, err = c.host.PrepareSpace(ctx, machine, t.Space)
+		if err != nil {
+			return ex, err
+		}
 	}
 	return ex, nil
 }
@@ -290,7 +329,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			changed = true
 		}
 	}
-	if err := checkTaskExecutionSpace(*t); err != nil {
+	if err := c.checkTaskExecutionSpace(ctx, *t, c.taskSpaceMachine(ctx, *t)); err != nil {
 		return nil, err
 	}
 	tierChanged, err := patchTaskTier(t, raw)
@@ -407,6 +446,11 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		}
 		if result.Cwd == "" {
 			return nil, i18n.Err("assistant-schedule.execution_directory", i18n.Args{"error": "directory validation is unavailable; update this computer"})
+		}
+		if t.Space != "" {
+			if err := c.host.CheckSpaceTaskCwd(ctx, p.MachineID, t.Space, result.Cwd); err != nil {
+				return nil, err
+			}
 		}
 		// Keep the path the user chose. Each run resolves symlinks again on that computer.
 	}
@@ -708,7 +752,7 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t = sc.Tasks[i]
 	}
 	sc.Mu.Unlock()
-	if err := checkTaskExecutionSpace(t); err != nil {
+	if err := c.checkTaskExecutionSpace(ctx, t, c.taskSpaceMachine(ctx, t)); err != nil {
 		return t, taskRunModel{}, err
 	}
 	r, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)

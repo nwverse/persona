@@ -5,13 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"net/http"
-	"path"
-	"strings"
-	"sync"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchworkspace/dispatchworkspaceadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -28,6 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
+	"maps"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+	"time"
 )
 
 const (
@@ -47,7 +46,6 @@ const (
 type TaskWorkspace = assistantwire.TaskWorkspace
 type BackendWorkspaceSelection = assistantwire.BackendWorkspaceSelection
 type ContainerWorkspaceSelection = assistantwire.ContainerWorkspaceSelection
-
 type BackendLaunchRepository struct {
 	workspacenaming.RepositoryPlan
 	ResolvedRef    string `json:"resolved_ref,omitempty"`
@@ -74,18 +72,15 @@ type TaskWorkspaceResolved struct {
 func (t *PlanTask) scratchWorkspace() bool {
 	return t.Workspace != nil && t.Workspace.Mode == workspaceScratch
 }
-
 func (t *PlanTask) spaceWorkspace() bool {
 	return t.Workspace != nil && t.Workspace.Mode == workspaceSpace
 }
-
 func scratchUnsupportedError(ctx context.Context, lang i18n.Lang, machine string) error {
 	return &rpc.Error{
 		Code:    "scratch_unsupported",
 		Message: i18n.T(lang, "assistant-tasks_workspace.scratch_unsupported", i18n.Args{"machine": machine}),
 	}
 }
-
 func isUnknownScratchMethodErr(err error) bool {
 	if err == nil {
 		return false
@@ -96,7 +91,6 @@ func isUnknownScratchMethodErr(err error) bool {
 		strings.Contains(msg, "unknown method: "+nodeproto.MethodWorkspaceSpacePrepare) ||
 		strings.Contains(msg, "method not found")
 }
-
 func (s *Service) prepareScratchWorkspace(ctx context.Context, t *PlanTask, dryRun bool) (nodeproto.ScratchWorkspaceResult, error) {
 	id := firstNonEmpty(t.TodoID, t.ReuseTodo, t.ReservedTodoID)
 	if !nodeproto.ValidScratchID(id) {
@@ -152,10 +146,9 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	host := s.conversationMachine(ctx, session, hintMachine)
 	hostMachine, hasHost := s.machineByName(ctx, host)
 	spaceDir := ""
-	if caller != "" && hasHost {
-		if track, ok := s.trackEntryOf(ctx, caller); ok {
-			spaceDir = spaceDirOn(hostMachine, track.DirName)
-		}
+	callerTrack, hasCallerTrack := s.trackEntryOf(ctx, caller)
+	if caller != "" && hasHost && hasCallerTrack {
+		spaceDir = spaceDirOn(hostMachine, callerTrack.DirName)
 	}
 	requested := strings.TrimSpace(t.Machine)
 	m, hasMachine := s.machineByName(ctx, firstNonEmpty(requested, host))
@@ -166,12 +159,25 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		if requested != "" && !hasMachine {
 			return fmt.Errorf("unknown machine %q (machines: %s)", requested, s.machineIDs(ctx))
 		}
+		target := hostMachine
 		if requested != "" && !s.sameMachine(m.ID, hostMachine.ID) {
-			return i18n.Err("assistant-tasks_workspace.space_host_required")
+			if !s.spaceTaskRemoteAllowed(ctx, m, caller) {
+				return i18n.Err("assistant-tasks_workspace.space_host_required")
+			}
+			target = m
+			if hasCallerTrack {
+				spaceDir = spaceDirOn(m, callerTrack.DirName)
+			} else if caller == SpaceHealth {
+				spaceDir = s.healthCwd(m)
+			}
+			t.prepareSpaceFirst = true
+		}
+		if spaceDir == "" {
+			return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
 		}
 		w.SpaceDir = spaceDir
 		t.Cwd, t.Workspace = "", w
-		s.pinSpaceTaskToHost(ctx, hostMachine, t)
+		s.pinSpaceTaskToHost(ctx, target, t)
 		return nil
 	}
 	cwd := t.Cwd
@@ -235,10 +241,14 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		return i18n.Err("assistant-tasks_workspace.space_system_path")
 	}
 	if owner.Slug != "" {
-		if requested != "" && (!hasMachine || !s.sameMachine(m.ID, hostMachine.ID)) {
-			return i18n.Err("assistant-tasks_workspace.space_host_required")
+		target := hostMachine
+		if requested != "" && !s.sameMachine(m.ID, hostMachine.ID) {
+			if !hasMachine || !s.spaceTaskRemoteAllowed(ctx, m, caller) {
+				return i18n.Err("assistant-tasks_workspace.space_host_required")
+			}
+			target = m
 		}
-		s.pinSpaceTaskToHost(ctx, hostMachine, t)
+		s.pinSpaceTaskToHost(ctx, target, t)
 	}
 	switch result.Mode {
 	case "space":
@@ -251,6 +261,19 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	return nil
 }
 
+// spaceTaskRemoteAllowed reports whether an ordinary Space may use another confirmed online computer. Sensitive
+// spaces, Health, pending computers and the retired work-machine designation keep the single-host binding.
+func (s *Service) spaceTaskRemoteAllowed(ctx context.Context, m Device, space string) bool {
+	if space == "" || space == SpaceHealth || !m.Online || s.machinePending(ctx, m.ID) || s.trackPolicy(ctx, space).DenyMainRead {
+		return false
+	}
+	for _, work := range s.hello(ctx).Assistant.WorkMachines {
+		if s.sameMachine(work, m.ID) {
+			return false
+		}
+	}
+	return true
+}
 func (s *Service) pinSpaceTaskToHost(ctx context.Context, m Device, t *PlanTask) {
 	t.Machine, t.MachinePolicy = m.ID, machineFixed
 	if s.isHubDevice(ctx, m) && (t.PlacementConstraints == nil || len(t.PlacementConstraints.CandidateMachines) == 0) {
@@ -260,7 +283,6 @@ func (s *Service) pinSpaceTaskToHost(ctx context.Context, m Device, t *PlanTask)
 		t.PlacementConstraints.RequireHub = true
 	}
 }
-
 func spaceDirOn(m Device, dirName string) string {
 	base := m.DataDir
 	if base == "" && m.Home != "" {
@@ -282,6 +304,16 @@ func (s *Service) prepareSpaceWorkspace(ctx context.Context, t *PlanTask, dryRun
 	m, hasMachine := s.machineByName(ctx, t.Machine)
 	if hasMachine && !m.SpaceWorkspace {
 		return s.prepareSpaceScratchFallback(ctx, t, dryRun)
+	}
+	if t.prepareSpaceFirst {
+		prepared, err := s.prepareSpace(ctx, t.Machine, t.Workspace.Space)
+		if err != nil {
+			return nodeproto.SpaceWorkspaceResult{}, err
+		}
+		t.prepareSpaceFirst = false
+		if prepared != "" {
+			t.Workspace.SpaceDir = prepared
+		}
 	}
 	spaceDir := t.Workspace.SpaceDir
 	if spaceDir == "" && hasMachine {
@@ -327,7 +359,6 @@ func (s *Service) prepareSpaceWorkspace(ctx context.Context, t *PlanTask, dryRun
 	}
 	return res, nil
 }
-
 func (s *Service) prepareSpaceScratchFallback(ctx context.Context, t *PlanTask, dryRun bool) (nodeproto.SpaceWorkspaceResult, error) {
 	scratch, err := s.prepareScratchWorkspace(ctx, t, dryRun)
 	if err != nil {
@@ -350,22 +381,18 @@ func (s *Service) withSpaceTaskPrompt(ctx context.Context, prompt string, ws *Ta
 		Language: answerLanguage(s.hello(ctx).Locale), SpaceDir: res.SpaceDir, TargetDir: res.TargetDir, Readonly: readonly,
 	})
 }
-
 func validWorkspacePreference(v string) bool {
 	return v == preferExisting || v == preferNew
 }
-
 func (s *Service) taskWorkspacePreference(ctx context.Context) string {
 	return workspacePreferenceOf(s.settings(ctx))
 }
-
 func workspacePreferenceOf(cfg Settings) string {
 	if cfg.TaskWorkspacePreference == preferNew {
 		return preferNew
 	}
 	return preferExisting
 }
-
 func (s *Service) taskWorkspaceResolve(ctx context.Context, machine, path string) (proto.Workspace, error) {
 	key := taskDirCacheKey(machine, path)
 	return s.tasks.dirMeta.workspace.getOrFetch(
@@ -392,11 +419,9 @@ func (s *Service) taskWorkspaceResolve(ctx context.Context, machine, path string
 		},
 	)
 }
-
 func (s *Service) resolveTaskWorkspace(ctx context.Context, t *PlanTask) error {
 	return s.resolveTaskWorkspaceForDispatch(ctx, t, true)
 }
-
 func (s *Service) resolveTaskWorkspaceForDispatch(ctx context.Context, t *PlanTask, prepareOnNode bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -602,12 +627,10 @@ func (s *Service) resolveTaskWorkspaceForDispatch(ctx context.Context, t *PlanTa
 	t.WorkspaceResolved = res
 	return nil
 }
-
 func engineCannotPrepare(err error) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && re.Code == proto.CodeWorktreeUnsupported
 }
-
 func repositoryWithoutCommits(err error) bool {
 	if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
 		return p.Code == "no_commits"
@@ -615,12 +638,10 @@ func repositoryWithoutCommits(err error) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && re.Code == proto.CodeWorktreeNoCommits
 }
-
 func (s *Service) taskWorkspaceOwner(ctx context.Context, machine, cwd, except string) *Todo {
 	owner, _ := s.taskWorkspaceOccupant(ctx, machine, cwd, except, false)
 	return owner
 }
-
 func (s *Service) taskWorkspaceOccupant(ctx context.Context, machine, cwd, except string, isolated bool) (*Todo, string) {
 	key, container := s.taskDirScope(ctx, machine)
 	machine, want := s.effectiveBoardMachine(machine), key(cwd)
@@ -678,7 +699,6 @@ func (s *Service) taskWorkspaceOccupant(ctx context.Context, machine, cwd, excep
 	}
 	return nil, ""
 }
-
 func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool {
 	if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
 		return false
@@ -686,7 +706,6 @@ func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool
 	stopped, _ := s.todoAgentStopPresence(ctx, a)
 	return !stopped
 }
-
 func (s *Service) taskDirScope(ctx context.Context, machine string) (key func(string) string, container func(string) bool) {
 	m, ok := s.machineByName(ctx, machine)
 	if effective := s.effectiveBoardMachine(machine); !ok && effective != machine {
@@ -694,14 +713,11 @@ func (s *Service) taskDirScope(ctx context.Context, machine string) (key func(st
 	}
 	return managedworkspace.DirScope(s.settings(ctx).WorkspaceRules, m.Home, m.HomeReal)
 }
-
 func (s *Service) taskDirKey(ctx context.Context, machine string) func(string) string {
 	key, _ := s.taskDirScope(ctx, machine)
 	return key
 }
-
 func homeDirKey(dir, home, real string) string { return managedworkspace.HomeDirKey(dir, home, real) }
-
 func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
@@ -832,14 +848,12 @@ func (s *Service) admitTaskWorkspace(ctx context.Context, t *PlanTask) error {
 	}
 	return nil
 }
-
 func (s *Service) prepareTaskWorktree(ctx context.Context, t *PlanTask, params map[string]any, out *proto.WorktreePrepare) error {
 	if kind := s.taskWorktreeKind(ctx, t); kind != "" {
 		params["kind"] = kind
 	}
 	return s.call(ctx, t.Machine, DeviceWorktreePrepare, params, out)
 }
-
 func (s *Service) findTaskWorktree(ctx context.Context, t *PlanTask) (proto.WorktreeCreateResult, bool, error) {
 	branch, own := t.Workspace.Branch, false
 	if branch == "" {
@@ -872,7 +886,6 @@ func (s *Service) findTaskWorktree(ctx context.Context, t *PlanTask) (proto.Work
 	}
 	return proto.WorktreeCreateResult{}, false, nil
 }
-
 func (s *Service) newTaskWorktree(ctx context.Context, t *PlanTask) (proto.WorktreeCreateResult, bool, error) {
 	if wt, reused, err := s.findTaskWorktree(ctx, t); reused || err != nil {
 		return wt, reused, err
@@ -887,7 +900,6 @@ func (s *Service) newTaskWorktree(ctx context.Context, t *PlanTask) (proto.Workt
 	}
 	return wt, false, err
 }
-
 func ownCheckoutRefusal(err error) error {
 	var re *rpc.Error
 	if !errors.As(err, &re) {
@@ -915,7 +927,6 @@ func ownCheckoutRefusal(err error) error {
 	}
 	return taskCheckoutRefusal{i18n.ErrEnglish("assistant-tasks_workspace."+key, args).(*i18n.Message), err}
 }
-
 func pathTaken(err error) (string, bool) {
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != proto.CodeWorktreePathTaken {
@@ -932,7 +943,6 @@ type taskCheckoutRefusal struct {
 }
 
 func (e taskCheckoutRefusal) Unwrap() []error { return []error{e.Message, e.node} }
-
 func nodePathWithin(p, dir string) bool {
 	if dir == "" {
 		return false
@@ -940,7 +950,6 @@ func nodePathWithin(p, dir string) bool {
 	p, dir = strings.ReplaceAll(proto.NodeKey(p), `\`, "/"), strings.TrimRight(strings.ReplaceAll(proto.NodeKey(dir), `\`, "/"), "/")
 	return p == dir || strings.HasPrefix(p, dir+"/")
 }
-
 func (s *Service) releaseWorkspaceClaimsOnly(todoID string) []workspaceTarget {
 	if todoID == "" {
 		return nil
@@ -958,14 +967,12 @@ func (s *Service) releaseWorkspaceClaimsOnly(todoID string) []workspaceTarget {
 	}
 	return released
 }
-
 func (s *Service) releaseTaskWorkspace(todoID string) {
 	released := s.releaseWorkspaceClaimsOnly(todoID)
 	if len(released) > 0 {
 		s.drainReleasedWorkspaces(released)
 	}
 }
-
 func (s *Service) previewPlanWorkspaces(w http.ResponseWriter, r *http.Request) {
 	if !fullRole(r) {
 		apierr.Write(w, http.StatusForbidden, fmt.Errorf("read-only role cannot edit task workspaces"))

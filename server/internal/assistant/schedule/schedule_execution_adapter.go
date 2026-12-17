@@ -283,11 +283,14 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	c.host.Logf("task %s resolved execution: retried=%t launcher=%q model=%q effort=%q task_model=%t task_effort=%t", t.ID, retried,
 		ex.Launcher, ex.Model, ex.Effort, model.override.Model != "", model.override.Effort != "")
 	here, launcher := ex.MachineID, ex.Launcher
+	t.SpaceTargetWorkdir = ex.SpaceTargetWorkdir
 	ex.LegacyCompatible = legacyExecution && !proto.IsExternalLauncher(launcher)
 	t.PermissionMode = ex.PermissionMode
 	run.Conversation = "new"
 	// With default directories, prepare once per run so the canonical node directory is part of compatibility.
-	if t.Cwd == "" {
+	if t.Space != "" {
+		ex.Cwd = c.resolvedTaskCwd(ctx, here, ex.Cwd)
+	} else if t.Cwd == "" {
 		ex.Cwd, err = c.host.PrepareSpace(ctx, here, t.Space)
 		if err != nil {
 			return taskAttemptResult{task: t, run: run, err: err}

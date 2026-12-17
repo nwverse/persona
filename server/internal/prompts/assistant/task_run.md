@@ -5,7 +5,9 @@
 （这个任务只在你用 notify_user 时才推送到手机：有用户需要知道的事就用 notify_user 推一条，没有就{{if .QuietOK}}调用 schedule_run_quiet 写一句摘要再简短说一句，这次运行不推送、不标未读{{else}}简短说一句，这次运行不会推送{{end}}。）{{else if .QuietOK}}
 （如果任务说明只在某种情况下才要告诉用户（比如失败了、有变化、有新东西），而这次查过没有：调用 schedule_run_quiet 写一句摘要再简短说一句，这次运行不推送、不标未读，运行记录里记为没有要报告的。出了错、没查成、要用户决定的事照常说。）{{end}}{{if .InboxWorthy}}
 （这个任务设了「有值得看的才放进收件箱」：只有发现用户需要看的事（高价值的信息、变化、要他处理的）才用 inbox_post 放一行进收件箱，没有就简短说一句；普通结果不要调用。）{{else if .InboxEvery}}
-（这个任务设了「每次都放进收件箱」：运行结束后 Persona 会自己放一行进收件箱，你不用调用 inbox_post，把结果写清楚就行。）{{end}}{{.State}}{{if .Facts}}
+（这个任务设了「每次都放进收件箱」：运行结束后 Persona 会自己放一行进收件箱，你不用调用 inbox_post，把结果写清楚就行。）{{end}}{{.State}}{{if .SpaceTargetWorkdir}}
+
+Working directory for this task: `{{.SpaceTargetWorkdir}}`. Use that folder for this run's files and work; the conversation itself remains in the Space directory. This is a working-directory convention, not permission to access other Spaces or protected Space control files.{{end}}{{if .Facts}}
 
 {{.Facts}}{{end}}{{if .TodoID}}
 
