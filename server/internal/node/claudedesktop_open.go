@@ -90,7 +90,7 @@ func (n *Node) sendThroughDesktopApp(ctx context.Context, id, text string, image
 			ready := owner && n.ccPluginInput(cur, c.pid)
 			if !slash && !ready {
 				if p, has := peerOf(c); has {
-					ready = peerReachable(p) && peerInboxExists(p.socket)
+					ready = peerReachable(p) && peerInboxExists(p.Socket())
 				} else if noInbox.IsZero() {
 					noInbox = time.Now()
 				} else if time.Since(noInbox) >= desktopInboxGrace {
