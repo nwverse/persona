@@ -121,10 +121,10 @@ func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g sup
 	return g, true
 }
 
-// emitNeedsUserInboxInfo is emitNeedsUserExternalInfo for Inbox item in, never another task's PR, kept for the recheck.
+// emitNeedsUserInboxInfo is emitNeedsUserExternalInfo for Inbox item in, about none of another task's PRs as far as
+// its caller could read them: the wake keeps the item, and its recheck reads them again (under the wake's own key).
 func (s *Service) emitNeedsUserInboxInfo(ctx context.Context, t Todo, in prompts.SuperviseInbox, key string) {
-	foreign, unread := s.inboxForeignPRChecked(ctx, t, in.Item, in.PRs)
-	if source, summary := formatInboxExternalInfo(in); needsUserWakeEligible(t) && (!foreign || unread != nil) {
+	if source, summary := formatInboxExternalInfo(in); needsUserWakeEligible(t) {
 		g := superviseSignal{Key: key, Inbox: &in, ExternalSource: clip(oneLine(source), 160), Detail: clip(oneLine(summary), 500)}
 		s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
 	}

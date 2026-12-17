@@ -1632,8 +1632,10 @@ task no longer delivers the PR it, or its Inbox item, is about. Every check comp
 (`taskapp.PRKey`), the same for a comment anchor, query, trailing slash, page below the PR (`/files`, `/diffs`) and
 the case of its host and path. A pass that cannot read the tasks' repository links forwards nothing; the next one does.
 A signal, or external information for a task waiting for its owner, whose task's repository links cannot be read when
-it is queued or delivered is kept and decided by a later digest, never dropped as moot (`prRolesUnread`); an Inbox
-comment then goes to the supervisor's digest instead of the Agent.
+it is delivered is kept for a later digest, never dropped as moot: the delivery check reads them once and a failed
+read is a retry, in the digest and in a queued message alike (`digestEntryRecheck`). An Inbox item whose task's links
+cannot be read when a pass looks at its new messages is neither told nor counted (nor sent to the Agent): the next pass
+takes it again, so an unchecked item never takes the place of a signal already waiting (`superviseInbox`).
 
 The existing minute PR pass can add this exact source to its bounded sample even for a task with no stage PR.
 It uses the ten-minute attempt/fact throttle. Terminal state can be confirmed on the first fresh read.

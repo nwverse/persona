@@ -1577,14 +1577,18 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			}
 			s.setTaskStage(t.Context(), todo.ID, "review", shape.url)
 			linkPRs(t, store, todo.ID, repository.LinkRoleDelivery, shape.bound)
-			fault.Down.Store(true) // its PR roles unread a moment: the news is queued and kept for a retry, never dropped
-			g, round := queued("c2"), "@round:"+s.needsUserRoundKey(todoNow(s, todo.ID))
+			fault.Down.Store(true) // its PR roles unread a moment: the comment waits uncounted for the next pass, a queued wake to retry
+			unread, round := queued("c2"), "@round:"+s.needsUserRoundKey(todoNow(s, todo.ID))
 			conflict := superviseSignal{Todo: todo.ID, Kind: sigNeedsUserExternalInfo, PRURL: shape.url, Key: "conflict" + round, Detail: "Merge conflicts."}
-			_, _, retried := s.digestEntryChecked(t.Context(), g, "")
 			_, _, conflictRetried := s.digestEntryChecked(t.Context(), conflict, "")
 			fault.Down.Store(false)
-			if _, holds := s.digestEntry(t.Context(), g, ""); !retried || !conflictRetried || !holds {
-				t.Fatalf("news of the PR the task delivers was dropped while its PR roles could not be read: kept %v %v, told after %v", retried, conflictRetried, holds)
+			g := queued("c2")
+			fault.Down.Store(true)
+			_, _, retried := s.digestEntryChecked(t.Context(), g, "")
+			fault.Down.Store(false)
+			if _, holds := s.digestEntry(t.Context(), g, ""); unread.Kind != "" || !retried || !conflictRetried || !holds {
+				t.Fatalf("news of the PR the task delivers was dropped, or queued unread, while its PR roles could not be read: queued %v, kept %v %v, told after %v",
+					unread.Kind != "", retried, conflictRetried, holds)
 			}
 			setPRRole(t, s, store, todo.ID, repository.LinkRoleReference, shape.url)
 			_, told := s.digestEntry(t.Context(), g, "")
@@ -1602,15 +1606,20 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			it := &InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &InboxAgent{TodoID: ids["former"]}}
 			shape.set(it)
 			putItems(s, it)
-			fault.Down.Store(true)
+			fault.Down.Store(true) // the comment waits uncounted, in no queued signal's place, for the next pass
 			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+			unread := pendingKinds(s, ids["former"])
+			fault.Down.Store(false)
+			s.superviseInbox(t.Context(), []*InboxItem{it}, nil)
 			s.supervise.mu.Lock()
 			g, queued := s.supervise.pending[ids["former"]+"|"+sigInbox]
 			s.supervise.mu.Unlock()
+			fault.Down.Store(true)
 			_, _, retried := s.digestEntryChecked(t.Context(), g, "")
 			fault.Down.Store(false)
-			if _, holds := s.digestEntry(t.Context(), g, ""); !queued || !retried || !holds {
-				t.Fatalf("a comment on the PR the task delivers was dropped while its PR roles could not be read: queued %v, kept %v, told after %v", queued, retried, holds)
+			if _, holds := s.digestEntry(t.Context(), g, ""); len(unread) != 0 || !queued || !retried || !holds || g.Inbox.Count != 1 {
+				t.Fatalf("a comment on the PR the task delivers was dropped, or queued unread, while its PR roles could not be read: queued %v then %v, kept %v, told after %v",
+					unread, queued, retried, holds)
 			}
 		})
 	}
@@ -1662,9 +1671,11 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 // A merge conflict notice is the delivering task's alone: it wins over an Agent's own wait on the PR, and with no task
 // delivering the PR (its task closed or removed it) the notice reaches no task at all, the waiting Agent included. Nor
 // does a forward that failed while the task delivered it, or a new comment, once the task only waits on the PR it made a
-// reference.
+// reference. While the task's PR roles cannot be read, a queued notice waits for them and a comment uncounted for the next pass.
 func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	s, f, store, ids := prRoleTasks(t, prWorker("delivery"), prWorker("waiter"))
+	fault := &platformtest.ReposDown{Store: store}
+	s.setStore(func() Store { return overrideRepos(store, fault) })
 	ctx, now, pr := t.Context(), time.Now().UTC(), func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
 	forwardInbox(t, s, f, nil)
 	s.setTaskStage(ctx, ids["delivery"], "review", pr(51))
@@ -1689,12 +1700,31 @@ func TestAConflictNoticeNeverReachesATaskWaitingOnThePR(t *testing.T) {
 	for _, kind := range []string{"review_conflict", KindMention} { // a forward that failed while the task delivered the PR
 		putItems(s, &InboxItem{ID: "github:" + kind, Source: "github", Kind: kind, Last: "h", UpdatedAt: now, Connector: &InboxConnector{URL: pr(51)}})
 		failed := superviseSignal{Todo: ids["delivery"], Kind: sigInbox, Report: inboxForwardFailure, Key: kind, Inbox: &prompts.SuperviseInbox{Item: "github:" + kind, URL: pr(51)}}
-		if _, holds := s.digestEntry(ctx, failed, ""); holds {
-			t.Errorf("a %s whose forward failed reached the task once it only waited on the PR, made a reference", kind)
+		fault.Spare.Store(1) // its queued notice's PR roles unread from the second read on: it waits for them, never moot
+		fault.Down.Store(true)
+		_, stale, kept := s.recheckQueuedDigest(ctx, "conv1", relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{failed}), At: now})
+		fault.Down.Store(false)
+		if _, holds := s.digestEntry(ctx, failed, ""); holds || stale || !kept {
+			t.Errorf("a %s whose forward failed reached the task once it only waited on the PR, made a reference, or was dropped unread (%v)", kind, stale)
 		}
 	}
 	if forwardInboxNow(s); len(sentBySession(f)["delivery"]) != 1 {
 		t.Fatalf("a comment on a PR the task made a reference reached its Agent through its wait: %q", sentBySession(f)["delivery"])
+	}
+	it := &InboxItem{ID: "github:pr51", Source: "github", Kind: KindMention, Last: "c1", Count: 1, UpdatedAt: now, Agent: &InboxAgent{TodoID: ids["delivery"]},
+		Connector: &InboxConnector{Thread: "example/app#51", URL: pr(51) + "#issuecomment-1"}}
+	putItems(s, it)
+	s.inbox.mu.Lock()
+	g, _ := inboxSignalOf(it, true)
+	s.inbox.mu.Unlock()
+	fault.Down.Store(true) // its PR roles unread as the Agent was to hear it: neither sent nor told, and uncounted again
+	s.inboxToAgent(ctx, g)
+	fault.Down.Store(false)
+	s.inbox.mu.Lock()
+	again, ok := inboxSignalOf(it, false)
+	s.inbox.mu.Unlock()
+	if !ok || again.Inbox.Count != 1 || len(sentBySession(f)["delivery"]) != 1 || slices.ContainsFunc(pendingKinds(s, ids["delivery"]), func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
+		t.Fatalf("a comment whose task's PR roles were unread was sent, told, or left counted: next pass %v, sent %q, signals %v", ok, sentBySession(f)["delivery"], pendingKinds(s, ids["delivery"]))
 	}
 }
 

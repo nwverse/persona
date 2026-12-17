@@ -355,15 +355,7 @@ func TestAbsorbedQueuedCommandSupervisionCountsAsDelivered(t *testing.T) {
 	supervisionConfirmDelays = nil
 	t.Cleanup(func() { supervisionConfirmDelays = oldDelays })
 
-	s, f := newQuietServiceOn(t, &memStore{})
-	t.Cleanup(func() { stopRelayTimer(s, "conv2") })
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	ctx := context.Background()
-	conv2 := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		conv2,
-	)
+	_, s, f, ctx, conv2 := conv2RelayHub(t)
 	_, g := directSupervisionTask(t, s, f, "conv2", "Absorbed mid-turn supervision")
 	tries := relayTries(f, "conv2")
 	f.mu.Lock()

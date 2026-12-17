@@ -89,10 +89,13 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 	}
 	b := &s.inbox
 	b.mu.Lock()
-	todos := make([]string, len(items))
+	todos, news := make([]string, len(items)), make([]superviseSignal, len(items))
 	for i, it := range items {
-		if it.Agent != nil {
-			todos[i] = it.Agent.TodoID
+		if a := it.Agent; a != nil {
+			was, wasOf := a.signaled, a.signaledOf
+			todos[i] = a.TodoID
+			news[i], _ = inboxSignalOf(it, linked[it]) // a look: counted below, once its task's PR roles read
+			a.signaled, a.signaledOf = was, wasOf
 		}
 	}
 	b.mu.Unlock()
@@ -117,6 +120,13 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 			}
 		}
 	}
+	foreign, unread := make([]bool, len(items)), make([]bool, len(items))
+	for i, g := range news { // the PR roles of the task that can hear an item's new content, read once
+		if r := tasks[todos[i]]; g.Inbox != nil && (r.active || r.accepted || r.needsUser) {
+			f, err := s.inboxForeignPRChecked(ctx, r.task, g.Inbox.Item, g.Inbox.PRs)
+			foreign[i], unread[i] = f, err != nil
+		}
+	}
 	type needsUserInboxWake struct {
 		task Todo
 		sig  superviseSignal
@@ -128,13 +138,13 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 	for i, it := range items {
 		r := tasks[todos[i]]
 		afterAcceptance := r.accepted && acceptedPRFeedback(r.task, inboxOpenPR(it))
-		if it.Agent == nil || it.Agent.TodoID != todos[i] || !afterAcceptance && !r.active && !r.needsUser {
-			continue // relinked meanwhile, or its task cannot hear it: the messages wait, uncounted
+		if it.Agent == nil || it.Agent.TodoID != todos[i] || !afterAcceptance && !r.active && !r.needsUser || unread[i] || news[i].Key != it.ID+"@"+it.Last {
+			continue // relinked or new meanwhile, or its task cannot hear it (or its PR roles be read): the messages wait, uncounted
 		}
 		if forwarding && it.Agent.TaskMatchOf != "" && it.Agent.TaskMatchOf == it.Last {
 			continue // the existing forwarding ledger owns high-confidence delivery; low confidence is a suggestion
 		}
-		if g, ok := inboxSignalOf(it, linked[it]); ok {
+		if g, ok := inboxSignalOf(it, linked[it]); ok && !foreign[i] { // another task's PR: counted, not told
 			if r.needsUser && !afterAcceptance {
 				needsUserOut = append(needsUserOut, needsUserInboxWake{task: r.task, sig: g})
 				continue
@@ -155,7 +165,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 		it := b.items[g.Inbox.Item]
 		b.mu.Unlock()
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
-		if foreign, unread := s.inboxForeignPRChecked(ctx, tasks[g.Todo].task, g.Inbox.Item, g.Inbox.PRs); err != nil || !allowed || foreign && unread == nil {
+		if err != nil || !allowed {
 			continue
 		}
 		if g.Inbox.AfterAcceptance || !githubThreadURL.MatchString(g.Inbox.URL) || !s.taskHasAgent(g.Todo) {
@@ -188,8 +198,14 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	in := *g.Inbox
 	g.Inbox = &in
 	t, ok := s.todoNow(g.Todo)
-	foreign, unread := s.inboxForeignPRChecked(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL, in.PRs...))
-	if ok && taskOpen(t) && unread == nil { // its PR roles unread: not sent, the supervisor's digest retries it (prRolesUnread)
+	if foreign, unread := s.inboxForeignPRChecked(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL, in.PRs...)); unread != nil {
+		b.mu.Lock() // its PR roles unread: neither sent nor told, and uncounted again, so the next pass takes it
+		if it := b.items[in.Item]; it != nil && it.Agent != nil && g.Key == it.ID+"@"+it.Agent.signaledOf {
+			it.Agent.signaled, it.Agent.signaledOf = max(it.Agent.signaled-in.Count, 0), ""
+		}
+		b.mu.Unlock()
+		return
+	} else if ok && taskOpen(t) {
 		if foreign {
 			return
 		}
