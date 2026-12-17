@@ -356,6 +356,12 @@ func TestSpaceWorkspaceForgedSelectionRejectedWithoutCaller(t *testing.T) {
 	}
 }
 
+type spacePendingTrust struct{ pending []string }
+
+func (s spacePendingTrust) PendingMachineIDs(context.Context) ([]string, error) {
+	return s.pending, nil
+}
+
 func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f, calls := scratchTaskService(t)
@@ -390,7 +396,7 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 		}
 		const target = `"machine":"remote-b","readonly":true,"user_requested":true`
 		wantError(plan(target+`,"workspace":{"none":true}`), "none_requires_cwd")
-		s.trustSrc = &trustStore{pending: []string{remote}}
+		s.trustSrc = spacePendingTrust{pending: []string{remote}}
 		wantError(plan(target), "space_host_required")
 		wantError(plan(target+`,"machine_policy":"flexible","workspace":"none","cwd":"/home/me/.persona/tracks/example-space/work"`), "space_host_required")
 		if err := plan(`"machine":"unknown","readonly":true,"user_requested":true`); err == nil || !strings.Contains(err.Error(), "unknown machine") {
