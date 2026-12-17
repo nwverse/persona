@@ -171,15 +171,16 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		wantLeaderDown(t, r.s, "lead-chat", true)
 	})
-	t.Run("backup takes over stays silent", func(t *testing.T) {
+	t.Run("backup takes over or also fails stays silent", func(t *testing.T) {
 		r := rig()
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		bs, _ := limitFallbackBatches(limitFallbackState(t, r.s))
 		wantLeaderDown(t, r.s, "lead-chat", false)
 		conversationSwitchTestDrive(t, r.s, bs[0].ID, map[string]string{"lead-chat": convswitch.Switched})
+		limitRow(r, "lead-chat", func(row *proto.Session) { row.Launcher = "backup"; row.UpdatedAt = time.Now() })
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
-		wantLeaderDown(t, r.s, "lead-chat", false)
+		wantLeaderDown(t, r.s, "lead-chat", false) // backup-also-down notice paused: no Session failure record id yet
 	})
 	t.Run("queued switch refused after submit notifies", func(t *testing.T) {
 		r := rig()
@@ -218,7 +219,6 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 		wantLeaderDown(t, r.s, "lead-chat", true)
 	})
 }
-
 func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	r, sends := newLimitFallbackRig(t)
 	ctx := context.Background()

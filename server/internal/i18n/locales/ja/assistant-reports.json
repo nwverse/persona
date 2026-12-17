@@ -119,7 +119,6 @@
   "leader_down_off": "方向リーダーが停止しました。起動器 {launcher} が{cause}になりましたが、バックアップ起動器が無効なため、方向は一時停止しています。{reset}",
   "leader_down_no_target": "方向リーダーが停止しました。起動器 {launcher} が{cause}になり、引き継げるバックアップ起動器がありません：{detail}。方向は一時停止しています。{reset}",
   "leader_down_blocked": "方向リーダーが停止しました。起動器 {launcher} が{cause}になりましたが、バックアップ切り替えを完了できませんでした：{detail}。方向は一時停止しています。{reset}",
-  "leader_down_backup": "方向リーダーが停止しました。バックアップ起動器 {launcher} に切り替わりましたが、それも{cause}になり、これ以上引き継げるバックアップがないため、方向は一時停止しています。{reset}",
   "leader_down_reset": "復旧は {time} UTC 頃の見込みです。",
   "leader_down_cause_limit": "利用上限",
   "leader_down_cause_gateway": "モデルルートまたはゲートウェイ障害（HTTP 503）",

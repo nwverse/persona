@@ -43,7 +43,6 @@ const (
 	ReasonOff        = "off"         // backup launchers are disabled by policy/setting
 	ReasonNoTarget   = "no_target"   // the chain has no launcher that can take the conversation
 	ReasonBlocked    = "blocked"     // the switch guard or planner refused this stretch
-	ReasonBackupDown = "backup_down" // a switch landed on a backup that then failed too
 	ReasonShortReset = "short_reset" // the quota resets sooner than the minimum wait: waited out, no notice
 )
 
@@ -291,9 +290,6 @@ func Text(l i18n.Lang, reason, leader, launcher, cause, reasonDetail, reset stri
 	switch reason {
 	case ReasonOff:
 		return i18n.T(l, "assistant-reports.leader_down_off", args)
-	case ReasonBackupDown:
-		args["detail"] = clipOneLine(reasonDetail, 200)
-		return i18n.T(l, "assistant-reports.leader_down_backup", args)
 	case ReasonBlocked:
 		args["detail"] = clipOneLine(reasonDetail, 200)
 		return i18n.T(l, "assistant-reports.leader_down_blocked", args)
@@ -383,10 +379,12 @@ func (n *Notifier) StartedSkips(ctx context.Context, machine, sid string, row pr
 }
 
 // Blocked handles a non-empty LimitFallbackBlocked result. A switch still queued/running stays silent. A refused backup
-// (the queued switch was rejected before it ran) and a completed switch onto a backup that has since failed on a newer
-// stretch are the "primary and backup both unavailable" cases the main conversation must learn about.
+// (the queued switch was rejected before it ran) is the "primary and backup both unavailable" case the main
+// conversation must learn about. A completed switch onto a backup that later fails is deliberately silent for now:
+// without a reliable failed-turn identity the hub cannot tell the backup's own new failure from a repeated settlement
+// of the old one, so that notice is paused until the node reports a failure record id (#33594).
 func (n *Notifier) Blocked(ctx context.Context, machine, sid string, row proto.Session,
-	fb convswitch.ConversationSwitchFallback, batch convswitch.ConversationSwitchBatch, item convswitch.ConversationSwitchItem,
+	fb convswitch.ConversationSwitchFallback, _ convswitch.ConversationSwitchBatch, item convswitch.ConversationSwitchItem,
 ) {
 	info := n.h.LDInfo(ctx, machine, sid)
 	if !info.Leader() || info.Main() == "" {
@@ -397,65 +395,10 @@ func (n *Notifier) Blocked(ctx context.Context, machine, sid string, row proto.S
 		skips := []Skip{{launcher: firstNonEmpty(item.Target.Launcher, item.Before.Launcher), code: ClassifyReason(item.Reason)}}
 		n.emit(ctx, info, machine, sid, row, fb.ResetsAt, ReasonBlocked, SkipsText(info.Lang(), skips))
 	case convswitch.Switched:
-		if !backupAlsoDown(row, fb, batch, item) {
-			return
-		}
-		skips := []Skip{{launcher: firstNonEmpty(row.Launcher, item.Target.Launcher), code: ClassifyReason(limitReasonText(row))}}
-		n.emit(ctx, info, machine, sid, row, fb.ResetsAt, ReasonBackupDown, SkipsText(info.Lang(), skips))
+		// Backup-also-down notice paused: the failure record identity is not on Session yet (#33594 follow-up).
+		return
 	}
 	// Queued/Switching/Ready: the switch is still in flight, so no down line yet.
-}
-
-// backupAlsoDown reports that the completed backup is behind a failure of its own. A repeated settle of the SAME
-// failed turn (the anchor the batch already handled) must not cry backup_down again (Q1). The quota reset is a
-// per-launcher window expiry rather than a generation shared across launchers: the backup can have a shorter or even
-// identical reset and still be a genuinely new failure (Q1R3). Generation is therefore read from the failure-turn
-// anchor, not from ordering the two launchers' reset times.
-func backupAlsoDown(row proto.Session, current convswitch.ConversationSwitchFallback, batch convswitch.ConversationSwitchBatch, item convswitch.ConversationSwitchItem) bool {
-	if row.Launcher != "" && item.Target.Launcher != "" && row.Launcher != item.Target.Launcher {
-		return false // the row still names the primary; the original stretch is being handled
-	}
-	turnAt := backupTurnAt(row, current)
-	if !turnAt.IsZero() {
-		// An explicit stored turn fence identifies the exact handled turn: only a newer turn is a new generation.
-		if batch.Fallback != nil && !batch.Fallback.FailedTurnAt.IsZero() {
-			return turnAt.After(batch.Fallback.FailedTurnAt)
-		}
-		// A reset-bearing primary batch stores no turn fence; the batch was created when that turn was handled, so a
-		// failure turn newer than the batch is the backup launcher's own new turn (even with an earlier/equal reset).
-		if !batch.CreatedAt.IsZero() && turnAt.After(batch.CreatedAt) {
-			return true
-		}
-	}
-	// No usable turn anchor (legacy/reset-only fixture): keep the reset ordering that suppresses the same handled
-	// stretch and admits the strictly-later-reset control.
-	return newerFailureStretch(current, batch.Fallback)
-}
-
-// backupTurnAt is the failure-turn timestamp for the current settlement: the explicit turn fence when present,
-// otherwise the session row's update time.
-func backupTurnAt(row proto.Session, current convswitch.ConversationSwitchFallback) time.Time {
-	if !current.FailedTurnAt.IsZero() {
-		return current.FailedTurnAt
-	}
-	return row.UpdatedAt
-}
-
-// newerFailureStretch compares the current failed-turn anchor with the one the stored batch handled.
-func newerFailureStretch(current convswitch.ConversationSwitchFallback, stored *convswitch.ConversationSwitchFallback) bool {
-	if !current.ResetsAt.IsZero() {
-		return stored == nil || stored.ResetsAt.IsZero() || current.ResetsAt.After(stored.ResetsAt)
-	}
-	if !current.FailedTurnAt.IsZero() {
-		return stored == nil || stored.FailedTurnAt.IsZero() || current.FailedTurnAt.After(stored.FailedTurnAt)
-	}
-	return false
-}
-
-// limitReasonText pulls the raw latest error text for classification.
-func limitReasonText(row proto.Session) string {
-	e, _ := models.LatestTurnError(row)
-	return e
 }
 
 // Switched records that a direction lead moved to a backup launcher. It is routine (the ordinary digest merge),

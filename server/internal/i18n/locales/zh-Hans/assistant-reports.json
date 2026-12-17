@@ -119,7 +119,6 @@
   "leader_down_off": "方向主管挂了：启动器 {launcher} 遇到{cause}，但备用启动器未开启，方向暂时停住。{reset}",
   "leader_down_no_target": "方向主管挂了：启动器 {launcher} 遇到{cause}，没有能接的备用启动器：{detail}。方向暂时停住。{reset}",
   "leader_down_blocked": "方向主管挂了：启动器 {launcher} 遇到{cause}，但备用切换没能完成：{detail}。方向暂时停住。{reset}",
-  "leader_down_backup": "方向主管挂了：已切到备用启动器 {launcher}，但它也遇到{cause}，没有下一级备用可接，方向暂时停住。{reset}",
   "leader_down_reset": "预计 {time}（UTC）左右恢复。",
   "leader_down_cause_limit": "用量额度限制",
   "leader_down_cause_gateway": "模型路由或网关故障（HTTP 503）",

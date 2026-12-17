@@ -119,7 +119,6 @@
   "leader_down_off": "The direction lead is down: launcher {launcher} hit {cause}, and backup launchers are turned off, so the direction is paused.{reset}",
   "leader_down_no_target": "The direction lead is down: launcher {launcher} hit {cause}, and no backup launcher can take over: {detail}. The direction is paused.{reset}",
   "leader_down_blocked": "The direction lead is down: launcher {launcher} hit {cause}, but the fallback switch could not complete: {detail}. The direction is paused.{reset}",
-  "leader_down_backup": "The direction lead is down: after switching to backup launcher {launcher}, it also hit {cause} and no further backup can take over, so the direction is paused.{reset}",
   "leader_down_reset": " It is expected to recover around {time} UTC.",
   "leader_down_cause_limit": "a usage limit",
   "leader_down_cause_gateway": "a model routing or gateway failure (HTTP 503)",
