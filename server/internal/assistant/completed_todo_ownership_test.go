@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -87,7 +89,6 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 	oldCard := now.Add(-time.Hour)
 	freshCard := now.Add(-time.Minute)
 	closedAt := now.Add(-2 * time.Hour)
-
 	type setup struct {
 		id       string
 		status   string
@@ -129,7 +130,6 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 				}
 			}
 			row := listed(t, ft.s, "mac", s.id)
-
 			var round fleetlive.FleetRound
 			agents, ixs, told := ft.s.fleetLive().FleetInputsForRound(nil, nil)
 			_, view := round.LinkAndCounts(i18n.Default, agents, ixs, told, nil, opt.None[assistantwire.TodoCounts]())
@@ -137,7 +137,6 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 			if view.Counts.AgentsNeedsYou != nil {
 				n = view.Counts.AgentsNeedsYou.N
 			}
-
 			if tc.want {
 				if !cardVisible || row.PendingInteractions < 1 || row.State != proto.StateNeedsYou || n < 1 {
 					t.Fatalf("live wait hidden: card=%v pending=%d state=%q count=%d", cardVisible, row.PendingInteractions, row.State, n)
@@ -149,4 +148,143 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 			}
 		})
 	}
+}
+
+// S10: a cutoff-settled wait stops driving awaits_reply/Work/reminders; a fresh one stays.
+func TestAgentsListStaleAwaitsReplySurface(t *testing.T) {
+	cutoff := time.Now().Add(-2 * time.Hour).UTC()
+	old, fresh := cutoff.Add(-time.Hour), time.Now().UTC()
+	closed := Todo{ID: "t", DoneAt: &cutoff, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}
+	for _, c := range []struct{ name, status, kind string }{
+		{"question", proto.StatusIdle, proto.IxQuestion}, {"permission", proto.StatusIdle, proto.IxPermission}, {"blocked terminal", proto.StatusBlocked, ""},
+	} {
+		setup := func(at time.Time) (*fleetTest, proto.Session) {
+			ft := newFleetTestNoStore(t)
+			ft.s.fleet.rep.mu.Lock()
+			ft.s.fleet.rep.workOn = true
+			ft.s.fleet.rep.mu.Unlock()
+			ft.d.setSessions("mac", []proto.Session{{SessionID: "s", Cwd: "/home/u/project", Status: c.status, UpdatedAt: at}})
+			putTodo(ft.s, closed)
+			if c.kind != "" {
+				putPending(ft.s, &pending{told: true, ix: proto.Interaction{ID: "ix", MachineID: "mac", SessionID: "s", Kind: c.kind, CreatedAt: at}})
+			}
+			return ft, listed(t, ft.s, "mac", "s")
+		}
+		t.Run("stale/"+c.name, func(t *testing.T) {
+			ft, row := setup(old)
+			if row.AwaitsReply || row.Work != nil || len(fleetstate.AwaitingReplyRows([]proto.Session{row})) != 0 || ft.s.replyWaits("mac", row, time.Now().UTC()) {
+				t.Fatalf("stale wait drives reply surface: awaits=%v work=%+v cand=%d", row.AwaitsReply, row.Work, len(fleetstate.AwaitingReplyRows([]proto.Session{row})))
+			}
+		})
+		t.Run("fresh/"+c.name, func(t *testing.T) {
+			_, row := setup(fresh)
+			if row.State != proto.StateNeedsYou || row.Work == nil || row.Work.On != proto.WaitUser || c.kind != "" && row.PendingInteractions != 1 {
+				t.Fatalf("fresh wait lost: state=%q pending=%d work=%+v", row.State, row.PendingInteractions, row.Work)
+			}
+		})
+	}
+}
+
+// S8 root half of the h reassigned/dismissed subcases: old card hidden, new kept.
+func TestAgentsListReassignedDismissedCutoff(t *testing.T) {
+	cutoff := time.Now().Add(-2 * time.Hour).UTC()
+	old, fresh := cutoff.Add(-time.Hour), time.Now().UTC()
+	for _, rel := range []bool{true, false} {
+		t.Run(map[bool]string{true: "reassigned", false: "dismissed"}[rel], func(t *testing.T) {
+			ft := newFleetTestNoStore(t)
+			ft.d.setSessions("mac", []proto.Session{{SessionID: "s", Status: proto.StatusWorking, UpdatedAt: fresh}})
+			link := TodoAgent{MachineID: "mac", SessionID: "s"}
+			if rel {
+				link.ReleasedAt = &cutoff
+			} else {
+				link.DismissedAt = &cutoff
+			}
+			putTodo(ft.s, Todo{ID: "t", Agents: []TodoAgent{link, {MachineID: "mac", SessionID: "new", LinkedAt: cutoff}}})
+			putPending(ft.s, &pending{told: true, ix: proto.Interaction{ID: "old", MachineID: "mac", SessionID: "s", Kind: proto.IxPermission, CreatedAt: old}})
+			putPending(ft.s, &pending{told: true, ix: proto.Interaction{ID: "fresh", MachineID: "mac", SessionID: "s", Kind: proto.IxQuestion, CreatedAt: fresh}})
+			row := listed(t, ft.s, "mac", "s")
+			if row.PendingInteractions != 1 || row.State != proto.StateNeedsYou {
+				t.Fatalf("row pending=%d state=%q", row.PendingInteractions, row.State)
+			}
+			cards, _ := ft.s.visiblePendingCards()
+			var ids []string
+			for _, ix := range cards {
+				if ix.SessionID == "s" {
+					ids = append(ids, ix.ID)
+				}
+			}
+			if len(ids) != 1 || ids[0] != "fresh" {
+				t.Fatalf("visible cards=%v, want [fresh]", ids)
+			}
+		})
+	}
+}
+
+// TestAgentsListStaleTurnAsksAndReminder: a superseded row on the close-bound
+// turn drops old Asks/Work/reminders; fresh turns, open tasks and orphans stay.
+func TestAgentsListStaleTurnAsksAndReminder(t *testing.T) {
+	now := time.Now().UTC()
+	cut, old, fresh := now.Add(-2*time.Hour), now.Add(-3*time.Hour), now.Add(-time.Minute)
+	closed := Todo{ID: "t", DoneAt: &cut, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}
+	asks := proto.Session{SessionID: "s", Cwd: "/c", Status: proto.StatusIdle, UpdatedAt: old, AsksRead: true, Asks: "?", LastText: "?"}
+	card := func(at time.Time) *pending {
+		return &pending{told: true, receivedAt: at, ix: proto.Interaction{ID: "ix", MachineID: "mac", SessionID: "s", Kind: proto.IxQuestion, CreatedAt: at}}
+	}
+	work := func(at time.Time) *proto.WorkState {
+		return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: at}
+	}
+	fsess := func(at time.Time) proto.Session { x := asks; x.UpdatedAt = at; return x }
+	cases := []struct {
+		name string
+		todo Todo
+		sess proto.Session
+		card *pending
+		work *proto.WorkState
+		keep bool
+	}{
+		{"asks", closed, asks, nil, nil, false}, {"card+asks", closed, asks, card(old), nil, false}, {"stale work", closed, asks, nil, work(old), false},
+		{"fresh card", closed, fsess(fresh), card(fresh), nil, true}, {"fresh work", closed, fsess(fresh), nil, work(fresh), true},
+		{"open", Todo{ID: "o", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}, asks, nil, nil, true},
+		{"orphan", Todo{ID: "r", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s", ReleasedAt: &cut}}}, asks, nil, nil, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ft := newFleetTestNoStore(t)
+			if c.work != nil {
+				ft.s.fleet.rep.mu.Lock()
+				ft.s.fleet.rep.workOn = true
+				ft.s.fleet.rep.work = map[[2]string]proto.WorkState{{"mac", "s"}: *c.work}
+				ft.s.fleet.rep.mu.Unlock()
+			}
+			ft.d.setSessions("mac", []proto.Session{c.sess})
+			putTodo(ft.s, c.todo)
+			if c.todo.DoneAt != nil {
+				ft.s.putWork(context.Background(), db.SessionWork{MachineID: "mac", SessionID: "s", SettledTurnAt: old})
+			}
+			if c.card != nil {
+				putPending(ft.s, c.card)
+			}
+			r := listed(t, ft.s, "mac", "s")
+			got := r.State == proto.StateNeedsYou || r.AwaitsReply || r.Work != nil && r.Work.On == proto.WaitUser
+			if got != c.keep || !c.keep && len(fleetstate.AwaitingReplyRows([]proto.Session{r})) != 0 {
+				t.Fatalf("keep=%v got=%v awaits=%v work=%+v", c.keep, got, r.AwaitsReply, r.Work)
+			}
+		})
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTest(t)
+		endFleetQueue(t, ft.s)
+		putTodo(ft.s, closed)
+		ft.s.putWork(context.Background(), db.SessionWork{MachineID: "mac", SessionID: "s", SettledTurnAt: old})
+		putPending(ft.s, card(old))
+		ft.sessions("mac", asks)
+		ft.s.markSeen(context.Background(), "mac", "s")
+		ft.s.fleet.mu.Lock()
+		ft.s.fleet.seen[[2]string{"mac", "s"}] = now.Add(-40 * time.Minute)
+		ft.s.fleet.mu.Unlock()
+		ft.s.replyTick(now, replyAfter)
+		if got := ft.pushesOf(assistantwire.NotifyReply, 1, 200*time.Millisecond); len(got) != 0 {
+			t.Fatalf("stale push %d", len(got))
+		}
+	})
 }
