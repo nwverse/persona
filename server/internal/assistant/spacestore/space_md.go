@@ -43,7 +43,14 @@ func (s *Store) PutState(ctx context.Context, slug, text string) error {
 
 func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state *string) (db.SpaceDoc, string, error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		v, why, err := s.ensure(ctx, slug)
+		if dir, _ := s.fleet.Space(ctx, slug); dir == "" {
+			return db.SpaceDoc{}, w.SpaceMDMissing, nil
+		}
+		v, err := s.db.SpaceDoc(ctx, slug)
+		var why string
+		if err == nil && v.Revision == 0 {
+			v, why, err = s.ensure(ctx, slug)
+		}
 		if err != nil || why != "" {
 			return v, why, err
 		}

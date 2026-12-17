@@ -56,6 +56,7 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 		return v, w.SpaceMDMissing, nil
 	}
 	next := db.SpaceDoc{Slug: slug, Content: initial, Source: "template"}
+	var original db.SpaceDoc
 	pending := false
 	for _, m := range targets {
 		if !m.candidate {
@@ -83,9 +84,14 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 		if !doc.Valid(cur.Content) {
 			return v, w.SpaceMDTooLarge, nil
 		}
+		if cur.Digest != doc.Digest(cur.Content) {
+			pending = true
+			continue
+		}
 		if v.Provisional && cur.Content == initial {
 			continue
 		}
+		original.Content, original.Digest = cur.Content, cur.Digest
 		next.Content, next.Source, next.Machine = cur.Content, "imported_node", m.id
 		if v.Provisional && v.Source == "state_update" {
 			merged, why := doc.MergeHumanAndState(cur.Content, v.Content)
@@ -110,7 +116,7 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 		v, err = s.db.ChangeSpaceDoc(ctx, v, v, "adopt", "")
 	default:
 		// Preserve the node input as a known digest if the state merge changed it.
-		v, err = s.db.ChangeSpaceDoc(ctx, v, next, "reconcile", next.Machine)
+		v, err = s.db.MergeSpaceDoc(ctx, v, next, original)
 	}
 	return v, "", err
 }

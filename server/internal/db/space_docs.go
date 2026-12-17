@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -73,6 +74,16 @@ func archiveDoc(ctx context.Context, tx pgx.Tx, v SpaceDoc, actor string) error 
 // ChangeSpaceDoc checks the observed version under the same lock as history and the sync watermark.
 // A late copy after adoption is archived without replacing the document.
 func (d *DB) ChangeSpaceDoc(ctx context.Context, base, next SpaceDoc, actor, machine string) (SpaceDoc, error) {
+	return d.changeSpaceDoc(ctx, base, next, actor, machine, nil)
+}
+
+// MergeSpaceDoc records the original node copy together with the merged watermark.
+// A restart before delivery must not mistake the original state for a rollback edit.
+func (d *DB) MergeSpaceDoc(ctx context.Context, base, next, original SpaceDoc) (SpaceDoc, error) {
+	return d.changeSpaceDoc(ctx, base, next, "reconcile", next.Machine, &original)
+}
+
+func (d *DB) changeSpaceDoc(ctx context.Context, base, next SpaceDoc, actor, machine string, original *SpaceDoc) (SpaceDoc, error) {
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
 		return SpaceDoc{}, err
@@ -101,6 +112,12 @@ func (d *DB) ChangeSpaceDoc(ctx context.Context, base, next SpaceDoc, actor, mac
 	case "state", "human", "reconcile":
 		if next.Content == v.Content && next.Provisional == v.Provisional {
 			return v, nil
+		}
+		if original != nil && original.Digest != next.Digest {
+			original.Revision, original.Slug = v.Revision, v.Slug
+			if err = archiveDoc(ctx, tx, *original, actor); err != nil {
+				return v, err
+			}
 		}
 		if err = archiveDoc(ctx, tx, v, actor); err != nil {
 			return v, err
