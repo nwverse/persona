@@ -209,13 +209,12 @@ if (receipt) {
     watch(path, () => {
       if (!fstatSync(receiptFd).nlink) shutdown();
     }).on("error", () => shutdown());
-  } catch {}
-  // No receipt to pin (or it was unlinked before the watch began): agy started this proxy for a load the companion
-  // already gave up on, after its ACP timeout, and removed the receipt. agy would reuse this proxy for every later
-  // preload of the session, and none could be confirmed (#34063). Exit before discovery, as a retired proxy does.
-  let linked = 0;
-  try { linked = fstatSync(receiptFd).nlink; } catch {}
-  if (!linked) process.exit(0);
+  } catch {
+    // No receipt to pin, or it went before the watch began: agy started this proxy for a load the companion already
+    // gave up on after its ACP timeout, and removed the receipt. agy would reuse this proxy for every later preload of
+    // the session, and none could be confirmed (#34063). Exit before discovery, as a retired proxy does.
+    process.exit(0);
+  }
 }
 const offset = receipt ? 4 : 2;
 const AGENT_MODE = process.argv[offset] === "--agent";
