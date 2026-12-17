@@ -553,6 +553,8 @@ go server/internal/assistant/topicsnapshot core
 go server/internal/assistant/trackapi core
 go server/internal/assistant/trackdispatch core
 go server/internal/assistant/trackdispatch/integration core
+go server/internal/assistant/triagepace core
+go server/internal/assistant/triagepace/integration core
 go server/internal/assistant/translatesegment core
 go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
