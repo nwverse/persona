@@ -15,7 +15,7 @@ import (
 func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	cfg := s.host.HistorySettings(ctx)
 	if !cfg.On() {
-		return []bgjobwire.JobSnapshot{{State: bgjobwire.StateUnavailable}}
+		return []bgjobwire.JobSnapshot{{State: bgjobwire.StateUnavailable, Expected: true, ReasonCode: "intentional_stop"}}
 	}
 	e, err := s.host.Assets(ctx)
 	if err != nil {
@@ -117,6 +117,12 @@ func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now tim
 				if stop.Code != "" {
 					j.ReasonCode += ":" + stop.Code
 				}
+			case !stopped:
+				// The STOP file was removed after an explicit stop, but the
+				// driver has not restarted yet. Do not reinterpret that old
+				// user stop as a driver self-stop.
+				j.Expected = true
+				j.ReasonCode = "intentional_stop"
 			case st.LastStop != nil:
 				j.ReasonCode = "driver_self_stop"
 				if st.LastStop.Code != "" {

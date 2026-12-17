@@ -9,10 +9,10 @@ import (
 )
 
 func TestSourceSyncHealthNamesStoppedLineAndExcludesDisabled(t *testing.T) {
-	now := time.Date(2030, 1, 2, 5, 0, 0, 0, time.UTC)
+	now := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
 	incident := connectorwire.SyncIncident{Source: "connector-a", Category: connectorwire.SyncCategoryLark,
 		Health: connectorwire.SyncHealth{Stage: connectorwire.SyncArchiveBody, State: connectorwire.SyncReconnect,
-			Code: connectorwire.SyncReadTimeout, FailureSince: now.Add(-47 * time.Minute), Failures: 3}}
+			Code: connectorwire.SyncReadTimeout, FailureSince: now.Add(-30 * time.Minute), Failures: 3}}
 	rows := SourceSyncHealth([]connectorwire.SyncIncident{incident}, "conv_main", now)
 	if len(rows) != 1 {
 		t.Fatalf("%+v", rows)

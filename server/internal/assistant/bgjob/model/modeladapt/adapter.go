@@ -29,9 +29,10 @@ func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 
 // Observe uses the manager observation time, never a future probe timestamp.
 // A heartbeat can only reset the stall timer for sources without a cursor requirement.
-func Observe(j w.Job, s w.JobSnapshot) w.Job {
+func Observe(j w.Job, s w.JobSnapshot, grace ...bool) w.Job {
 	now := j.UpdatedAt
 	previousObserved := j.ObservedState
+	inGrace := len(grace) > 0 && grace[0]
 	j.LastPolledAt = &now
 	j.NextPollAt = now.Add(seconds(j.PollIntervalSec))
 	if s.State == w.StateUnknown && s.ReasonCode == "idle" {
@@ -78,15 +79,33 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 	window := model.ParseWindow(int64(now.Sub(*j.CursorChangedAt).Seconds()), until, j.StepTimeoutSec, j.MaxRestSec)
 	alert := model.Decide(observation, window).Wire()
 	expected := s.Expected || s.ReasonCode == "intentional_stop"
+	switch {
+	case expected:
+		j.StoppedAt = nil
+	case s.State == w.StateRunning || s.State == w.StateResting || s.State == w.StateCompleted:
+		j.StoppedAt = nil
+	case s.State == w.StateUnavailable:
+		// Arm the timer only for a line that was actually running. A resting
+		// line's old timestamps are not evidence of a broken running chain.
+		if previousObserved == w.StateRunning && j.StoppedAt == nil {
+			since := now
+			j.StoppedAt = &since
+		}
+	case s.Since != nil && !s.Since.After(now):
+		j.StoppedAt = s.Since
+	case j.StoppedAt == nil:
+		since := now
+		j.StoppedAt = &since
+	}
 	if expected {
 		// An explicit owner/administrator stop is a legal terminal state, not
-		// an incident; activeJob still recognizes the reason as expected.
+		// an incident.
 		alert = "healthy"
 		s.ReasonCode = "intentional_stop"
-	} else if s.State == w.StateUnavailable && unavailableStalled(j, previousObserved, now) {
+	} else if s.State == w.StateUnavailable && (!inGrace || j.AlertState == "stalled") && unavailableStalled(j, previousObserved, now) {
 		// A runtime that disappeared after the line was running is not the
 		// same as a disabled provider. Latch the incident until a real sample
-		// returns, and allow the post-restart scan to recognize a long gap.
+		// returns; the persisted stop interval survives a manager restart.
 		alert = "stalled"
 	}
 	if s.State == w.StateResting && alert == "healthy" && s.ResumeAt.After(now) {
@@ -110,24 +129,10 @@ func Observe(j w.Job, s w.JobSnapshot) w.Job {
 		j.AckedAt, j.AckUntil, j.AckNote = nil, nil, ""
 		if episode.Opens() {
 			j.IncidentSeq++
-			opened := now
-			if s.State == w.StateUnavailable {
-				opened = time.Time{}
-			}
-			if s.Since != nil && !s.Since.After(now) {
-				opened = *s.Since
-			}
-			if s.State == w.StateUnavailable {
-				for _, last := range []*time.Time{j.LastProgressAt, j.CursorChangedAt} {
-					if last != nil && !last.After(now) && last.After(opened) {
-						opened = *last
-					}
-				}
-			}
-			if opened.IsZero() {
-				opened = now
-			}
-			j.IncidentOpenedAt = &opened
+			// Escalation and notification cadence use the real episode start.
+			// StoppedAt is separate display/timer evidence and is never
+			// backdated into IncidentOpenedAt.
+			j.IncidentOpenedAt = &now
 			j.IncidentKey = model.ParseIncident(string(j.ID), alert, reason, j.IncidentSeq).Wire()
 		}
 	}
@@ -139,10 +144,10 @@ func unavailableStalled(j w.Job, previous w.JobState, now time.Time) bool {
 	if j.AlertState == "stalled" && previous == w.StateUnavailable {
 		return true
 	}
-	if previous != w.StateRunning && previous != w.StateResting || j.CursorChangedAt == nil {
+	if j.StoppedAt == nil {
 		return false
 	}
-	return now.Sub(*j.CursorChangedAt) >= time.Duration(j.StepTimeoutSec)*time.Second
+	return now.Sub(*j.StoppedAt) >= time.Duration(j.StepTimeoutSec)*time.Second
 }
 
 func Plan(j w.Job, main, parent string, private bool) Record {

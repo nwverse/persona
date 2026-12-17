@@ -67,7 +67,7 @@ func WakeEntry(ctx context.Context, st WakeReader, id, kind, key, to, main, lang
 	privateFirst := false
 	for i := range rows {
 		row := rows[i]
-		private := view.Route != nil && func() bool { _, _, p, _ := view.Route(ctx, row.Supervisor); return p }()
+		private := view.Route != nil && to != row.Supervisor && func() bool { _, _, p, _ := view.Route(ctx, row.Supervisor); return p }()
 		if private {
 			lines = append(lines, "- private space matter; contact its supervisor there")
 			if first == nil {

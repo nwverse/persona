@@ -6,8 +6,8 @@ import (
 )
 
 func TestJobSnapshotDistinguishesEngineSelfStopFromIntentionalStop(t *testing.T) {
-	now := time.Date(2030, 1, 2, 5, 2, 0, 0, time.UTC)
-	stoppedAt := now.Add(-47 * time.Minute)
+	now := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	stoppedAt := now.Add(-30 * time.Minute)
 	st := sourceStatus{State: "stopped"}
 
 	driver := stopRecord{At: stoppedAt, By: "driver", historyReason: historyReason{Code: "engine_halt"}}

@@ -62,8 +62,18 @@ func DigestEntry(ctx context.Context, h Host, wake w.Wake, kind, to, web string)
 	if source != "" {
 		detail += fmt.Sprintf(" source=%s", source)
 	}
-	if j.IncidentOpenedAt != nil {
-		detail += fmt.Sprintf(" stopped_for=%d minutes", max(0, int(time.Since(*j.IncidentOpenedAt).Minutes())))
+	stoppedAt := j.IncidentOpenedAt
+	if j.StoppedAt != nil {
+		stoppedAt = j.StoppedAt
+	}
+	if stoppedAt != nil {
+		detail += fmt.Sprintf(" stopped_for=%d minutes", max(0, int(time.Since(*stoppedAt).Minutes())))
+	}
+	switch {
+	case j.AlertState == "failed" || j.ObservedState == w.StateFailed:
+		detail += " outcome=failed"
+	case j.AlertState == "stalled":
+		detail += " outcome=stalled"
 	}
 	if web != "" {
 		if j.ProbeKind != "builtin" && j.ProbeTarget != "" {

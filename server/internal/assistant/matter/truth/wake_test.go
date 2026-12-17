@@ -97,3 +97,24 @@ func TestWakeEntryStaleEpisodeIsDroppedAndReadFailureRetries(t *testing.T) {
 		t.Fatal("read failure must retry")
 	}
 }
+
+func TestUnattendedToOwnPrivateSupervisorKeepsTheTaskFacts(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	row := db.MatterWakeRow{ID: "todo_private", Title: "Private review", Supervisor: "conv_private",
+		State: "violation", Minutes: 31, DoneWhen: []string{"private criterion"}}
+	st := &wakeStore{count: 1, rows: []db.MatterWakeRow{row}}
+	got, ok, retry := WakeEntry(t.Context(), st, row.ID, Unattended, at.Format(time.RFC3339Nano),
+		row.Supervisor, "conv_main", "", WakeOptions{
+			Web: "https://hub.example",
+			Route: func(context.Context, string) (string, string, bool, bool) {
+				return "conv_main", "", true, false
+			},
+		})
+	if !ok || retry {
+		t.Fatalf("ok=%t retry=%t", ok, retry)
+	}
+	if got.ID != row.ID || got.Title != row.Title || len(got.DoneWhen) != 1 ||
+		!strings.Contains(got.Detail, "private criterion") || !strings.Contains(got.Detail, "todo_private") {
+		t.Fatalf("own-supervisor wake was redacted: %+v", got)
+	}
+}

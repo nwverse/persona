@@ -33,7 +33,10 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 			continue
 		}
 		task := byID[run.RefID]
-		if task.ID != "" && !task.Enabled && !task.Done() {
+		if task.ID == "" || run.Status == RunSkipped {
+			continue // deleted task or a skipped occurrence has no failure to own
+		}
+		if !task.Enabled && !task.Done() {
 			// A disabled recurring routine was stopped on purpose. A one-off
 			// follow-up disables itself when its run starts, so Done() does
 			// not make its failed outcome expected.

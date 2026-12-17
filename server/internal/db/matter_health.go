@@ -19,7 +19,7 @@ const matterDescendants = ` UNION ALL
  SELECT p.root,n.id,n.done_at FROM nodes n JOIN tree p ON n.part_of=p.id)`
 
 const activeJob = `j.enabled AND NOT j.shadow AND j.alert_state='healthy'
- AND (j.observed_state IN ('running','resting') OR j.reason_code='intentional_stop')`
+ AND j.observed_state IN ('running','resting')`
 
 func (d *DB) MatterJobContinues(ctx context.Context, root, closing string) (bool, error) {
 	var ok bool
@@ -146,9 +146,10 @@ func (d *DB) MatterHealth(ctx context.Context, overdue time.Time) ([]MatterHealt
  WHERE h.acked_at IS NULL AND h.updated_at <= $1
  UNION ALL SELECT 'job',j.id,j.supervisor_id,coalesce(t.origin,''),coalesce(s.supervisor,''),j.title,
  CASE WHEN `+activeJob+` THEN 'ok' WHEN j.alert_state='healthy' THEN j.observed_state ELSE j.alert_state END,
- j.reason_code,coalesce(j.incident_opened_at,j.last_progress_at,j.updated_at)
+ j.reason_code,coalesce(j.stopped_at,j.incident_opened_at,j.last_progress_at,j.updated_at)
  FROM supervised_jobs j LEFT JOIN todos t ON t.id=j.todo_id LEFT JOIN todo_supervision s ON s.todo_id=t.id
  WHERE j.enabled AND NOT j.shadow AND j.observed_state<>'completed' AND j.alert_state<>'completed'
+ AND NOT (j.alert_state='healthy' AND j.reason_code='intentional_stop')
  ORDER BY 9,2`, overdue)
 	if err != nil {
 		return nil, err

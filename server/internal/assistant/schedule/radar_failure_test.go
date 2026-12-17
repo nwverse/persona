@@ -57,6 +57,16 @@ func TestUnresolvedFailuresExcludesRetryInProgressAndIntentionalDisable(t *testi
 	}
 }
 
+func TestUnresolvedFailuresSkipsSkippedOccurrencesAndDeletedTasks(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine", Title: "Review", Enabled: true}
+	skipped := ScheduleRun{ID: "run_skipped", RefID: task.ID, At: base, Status: RunSkipped}
+	deleted := ScheduleRun{ID: "run_deleted", RefID: "deleted_routine", At: base, Status: RunFailed, Error: "502"}
+	if got := UnresolvedFailures([]Task{task}, []ScheduleRun{skipped, deleted}, base.Add(-time.Hour)); len(got) != 0 {
+		t.Fatalf("skipped/deleted runs stayed on the radar: %+v", got)
+	}
+}
+
 func TestFailureReasonDoesNotCopyRawUpstreamText(t *testing.T) {
 	if got := FailureReason("upstream returned 502 Bad Gateway for a private endpoint"); got != "upstream_502" {
 		t.Fatal(got)

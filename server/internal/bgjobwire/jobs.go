@@ -136,6 +136,7 @@ type Job struct {
 	CompletedNotifiedAt *time.Time     `json:"completed_notified_at"`
 	CreatedAt           time.Time      `json:"created_at"`
 	UpdatedAt           time.Time      `json:"updated_at"`
+	StoppedAt           *time.Time     `json:"stopped_at,omitempty"`
 }
 
 // Caller carries the verified conversation and trust verdicts for one tool call.
