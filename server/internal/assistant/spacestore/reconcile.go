@@ -21,11 +21,11 @@ func knownCopy(v db.SpaceDoc, history []db.SpaceDoc, digest, watermark, mid stri
 		if digest == h.Digest {
 			return true
 		}
-		states[doc.State(h.Content)] = true
+		states[doc.Read(h.Content).State] = true
 	}
 	for _, h := range versions {
 		for state := range states {
-			if text, why := doc.ApplyStateUpdate(h.Content, state); why == "" && doc.Digest(text) == digest {
+			if edit := doc.ApplyStateUpdate(h.Content, state); edit.Refused == "" && edit.Digest == digest {
 				return true
 			}
 		}

@@ -55,6 +55,7 @@ func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state 
 			return v, why, err
 		}
 		next := v
+		var edit doc.Record
 		actor := "human"
 		if state == nil {
 			if v.Provisional {
@@ -63,16 +64,16 @@ func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state 
 			if in.BaseDigest != v.Digest || in.BaseRevision > 0 && in.BaseRevision != v.Revision {
 				return v, w.SpaceMDStale, nil
 			}
-			next.Content, why = doc.ApplyHumanEdit(v.Content, in.Content)
+			edit = doc.ApplyHumanEdit(v.Content, in.Content)
 			next.Source = "human_edit"
 		} else {
-			next.Content, why = doc.ApplyStateUpdate(v.Content, *state)
+			edit = doc.ApplyStateUpdate(v.Content, *state)
 			next.Source, actor = "state_update", "state"
 		}
-		if why != "" {
-			return v, why, nil
+		if edit.Refused != "" {
+			return v, edit.Refused, nil
 		}
-		next.Digest = doc.Digest(next.Content)
+		next.Content, next.Digest = edit.Content, edit.Digest
 		saved, err := s.db.ChangeSpaceDoc(ctx, v, next, actor, "")
 		if errors.Is(err, db.ErrSpaceDocChanged) {
 			if state != nil {
@@ -145,7 +146,7 @@ func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		apierr.Write(out, http.StatusInternalServerError, errUnavailable)
 		return
 	}
-	result := w.SpaceMD{Content: v.Content, Digest: v.Digest, Revision: v.Revision, Provisional: v.Provisional, State: doc.State(v.Content)}
+	result := w.SpaceMD{Content: v.Content, Digest: v.Digest, Revision: v.Revision, Provisional: v.Provisional, State: doc.Read(v.Content).State}
 	if why != "" {
 		status, e := refusal(why)
 		body := apierr.CodeBody(out, status, why, e)

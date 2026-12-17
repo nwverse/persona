@@ -111,5 +111,5 @@ func writeIfChanged(path string, b []byte) error {
 
 // digestOf is the hex SHA-256 of s.
 func digestOf(s string) string {
-	return spacedocadapt.Digest(s)
+	return spacedocadapt.Read(s).Digest
 }

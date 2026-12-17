@@ -60,10 +60,11 @@ func ExtractManagedParts(t Text) Text {
 	var parts strings.Builder
 	s := t.text
 	for {
-		_, tail, ok := strings.Cut(s, marker)
-		if !ok {
+		at := strings.Index(s, marker)
+		if at < 0 {
 			break
 		}
+		tail := s[at+len(marker):]
 		s = tail
 		i := 0
 		for i < len(tail) && (tail[i] >= 'a' && tail[i] <= 'z' || tail[i] >= 'A' && tail[i] <= 'Z' || tail[i] >= '0' && tail[i] <= '9' || strings.ContainsRune("_.-", rune(tail[i]))) {
@@ -92,8 +93,8 @@ func ExtractManagedParts(t Text) Text {
 	return ParseText(parts.String())
 }
 
-// ApplyHumanEdit protects every byte managed by Persona.
-func ApplyHumanEdit(old, next Text) (out outcome.Of[Text, Fail]) {
+// EditHuman protects every byte managed by Persona.
+func EditHuman(old, next Text) (out outcome.Of[Text, Fail]) {
 	if !next.Valid() {
 		return out.Err(reject("too_large"))
 	}
@@ -103,8 +104,8 @@ func ApplyHumanEdit(old, next Text) (out outcome.Of[Text, Fail]) {
 	return out.Ok(next)
 }
 
-// ApplyStateUpdate replaces exactly one delimited block without inventing missing markers.
-func ApplyStateUpdate(old, state Text) (out outcome.Of[Text, Fail]) {
+// ReplaceState replaces exactly one delimited block without inventing missing markers.
+func ReplaceState(old, state Text) (out outcome.Of[Text, Fail]) {
 	v := strings.TrimRight(state.text, "\r\n")
 	if len(v) > stateLimit {
 		return out.Err(reject("too_large"))
@@ -128,5 +129,5 @@ func ApplyStateUpdate(old, state Text) (out outcome.Of[Text, Fail]) {
 
 // MergeHumanAndState keeps the original user's bytes around the latest state.
 func MergeHumanAndState(original, latest Text) outcome.Of[Text, Fail] {
-	return ApplyStateUpdate(original, ParseStateBlock(latest.text))
+	return ReplaceState(original, ParseStateBlock(latest.text))
 }

@@ -83,7 +83,7 @@ func spaceMDCall(dir string, c assistantwire.SpaceMDCall) (assistantwire.SpaceMD
 		cur.Refused = why
 		return cur, nil
 	}
-	var next, why string
+	var edit spacedocadapt.Record
 	switch c.Op {
 	case assistantwire.SpaceMDGet:
 		return cur, nil
@@ -91,14 +91,15 @@ func spaceMDCall(dir string, c assistantwire.SpaceMDCall) (assistantwire.SpaceMD
 		if c.BaseDigest != cur.Digest {
 			return refused(assistantwire.SpaceMDStale)
 		}
-		next, why = spacedocadapt.ApplyHumanEdit(old, c.Content)
+		edit = spacedocadapt.ApplyHumanEdit(old, c.Content)
 	case assistantwire.SpaceMDPutState:
-		next, why = spacedocadapt.ApplyStateUpdate(old, c.State)
+		edit = spacedocadapt.ApplyStateUpdate(old, c.State)
 	default:
 		return assistantwire.SpaceMD{}, fmt.Errorf("assistant.space_md: unknown op %q", c.Op)
 	}
-	if why != "" {
-		return refused(why)
+	next := edit.Content
+	if edit.Refused != "" {
+		return refused(edit.Refused)
 	}
 	if next == old {
 		return cur, nil // nothing changes: no write, no backup
@@ -135,7 +136,8 @@ func readSpaceMDWhole(path string) (string, error) {
 
 // spaceMDOf is content as the manager is answered it.
 func spaceMDOf(content string) assistantwire.SpaceMD {
-	return assistantwire.SpaceMD{Content: content, Digest: digestOf(content), State: spacedocadapt.State(content)}
+	r := spacedocadapt.Read(content)
+	return assistantwire.SpaceMD{Content: content, Digest: r.Digest, State: r.State}
 }
 
 // backupSpaceMD keeps old in dir's .space/history/ as SPACE-<UTC time>.md, then the latest spaceHistoryKeep only.

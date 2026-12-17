@@ -15,7 +15,7 @@ func (s *Store) InitNew(ctx context.Context, slug, initial string) error {
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	_, err := s.db.InitSpaceDoc(ctx, db.SpaceDoc{Slug: slug, Content: initial, Digest: doc.Digest(initial), Source: "template"})
+	_, err := s.db.InitSpaceDoc(ctx, db.SpaceDoc{Slug: slug, Content: initial, Digest: doc.Read(initial).Digest, Source: "template"})
 	if err == nil {
 		s.Signal(slug, true)
 	}
@@ -81,10 +81,11 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 			pending = true
 			continue
 		}
-		if !doc.Valid(cur.Content) {
+		parsed := doc.Read(cur.Content)
+		if !parsed.Valid {
 			return v, w.SpaceMDTooLarge, nil
 		}
-		if cur.Digest != doc.Digest(cur.Content) {
+		if cur.Digest != parsed.Digest {
 			pending = true
 			continue
 		}
@@ -94,15 +95,15 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 		original.Content, original.Digest = cur.Content, cur.Digest
 		next.Content, next.Source, next.Machine = cur.Content, "imported_node", m.id
 		if v.Provisional && v.Source == "state_update" {
-			merged, why := doc.MergeHumanAndState(cur.Content, v.Content)
-			if why != "" {
-				return v, why, nil
+			merged := doc.MergeHumanAndState(cur.Content, v.Content)
+			if merged.Refused != "" {
+				return v, merged.Refused, nil
 			}
-			next.Content = merged
+			next.Content = merged.Content
 		}
 		break
 	}
-	next.Digest = doc.Digest(next.Content)
+	next.Digest = doc.Read(next.Content).Digest
 	if next.Machine == "" {
 		next.Provisional = pending
 	}

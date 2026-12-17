@@ -68,21 +68,22 @@ func (f *fleet) Call(_ context.Context, id string, c w.SpaceMDCall) (w.SpaceMD, 
 	if !ok {
 		return w.SpaceMD{Refused: w.SpaceMDMissing}, nil
 	}
-	var why string
+	edit := doc.Read(text)
 	switch c.Op {
 	case w.SpaceMDPutHuman:
-		if c.BaseDigest != doc.Digest(text) {
+		if c.BaseDigest != doc.Read(text).Digest {
 			return w.SpaceMD{Refused: w.SpaceMDStale}, nil
 		}
-		text, why = doc.ApplyHumanEdit(text, c.Content)
+		edit = doc.ApplyHumanEdit(text, c.Content)
 	case w.SpaceMDPutState:
-		text, why = doc.ApplyStateUpdate(text, c.State)
+		edit = doc.ApplyStateUpdate(text, c.State)
 	}
-	if why != "" {
-		return w.SpaceMD{Refused: why}, nil
+	if edit.Refused != "" {
+		return w.SpaceMD{Refused: edit.Refused}, nil
 	}
+	text = edit.Content
 	f.files[id] = text
-	return w.SpaceMD{Content: text, Digest: doc.Digest(text), State: doc.State(text)}, nil
+	return w.SpaceMD{Content: text, Digest: doc.Read(text).Digest, State: doc.Read(text).State}, nil
 }
 
 func fixture(t *testing.T) (*Store, *fleet) {
@@ -106,7 +107,7 @@ func fixture(t *testing.T) (*Store, *fleet) {
 }
 func seed(t *testing.T, s *Store, text, machine string) db.SpaceDoc {
 	t.Helper()
-	v, err := s.db.InitSpaceDoc(t.Context(), db.SpaceDoc{Slug: slug, Content: text, Digest: doc.Digest(text), Machine: machine, Source: "imported_node"})
+	v, err := s.db.InitSpaceDoc(t.Context(), db.SpaceDoc{Slug: slug, Content: text, Digest: doc.Read(text).Digest, Machine: machine, Source: "imported_node"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func seed(t *testing.T, s *Store, text, machine string) db.SpaceDoc {
 func change(t *testing.T, s *Store, v db.SpaceDoc, text string) db.SpaceDoc {
 	t.Helper()
 	next := v
-	next.Content, next.Digest = text, doc.Digest(text)
+	next.Content, next.Digest = text, doc.Read(text).Digest
 	next, err := s.db.ChangeSpaceDoc(t.Context(), v, next, "reconcile", "")
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +164,7 @@ func TestSpaceDocWriteThrough(t *testing.T) {
 	s, f := fixture(t)
 	seed(t, s, latest, "")
 	f.files["node-a"] = strings.Replace(original, "\nold\n", "new", 1)
-	if doc.State(f.files["node-a"]) != doc.State(latest) {
+	if doc.Read(f.files["node-a"]).State != doc.Read(latest).State {
 		t.Fatal("fixture must differ only in framing within the block")
 	}
 	s.Signal(slug, true)
@@ -171,7 +172,7 @@ func TestSpaceDocWriteThrough(t *testing.T) {
 	if !slices.Equal(f.ops, []string{"node-a:get", "node-a:put_state", "node-a:put_human", "node-a:prepare"}) || f.files["node-a"] != latest {
 		t.Fatal(f.ops, f.files)
 	}
-	if d, err := s.db.SpaceNodeSync(t.Context(), slug, "node-a"); err != nil || d != doc.Digest(latest) {
+	if d, err := s.db.SpaceNodeSync(t.Context(), slug, "node-a"); err != nil || d != doc.Read(latest).Digest {
 		t.Fatal(d, err)
 	}
 	for _, why := range []string{w.SpaceMDNoState, w.SpaceMDManaged} {
@@ -266,7 +267,7 @@ func TestSpaceDocReconcileSkipsPartialWriteThroughDigest(t *testing.T) {
 	}
 	s.Signal(slug, true)
 	wait(t, s)
-	if s.lane(slug).intermediate["node-a"] != doc.Digest(f.files["node-a"]) || f.files["node-a"] == latest {
+	if s.lane(slug).intermediate["node-a"] != doc.Read(f.files["node-a"]).Digest || f.files["node-a"] == latest {
 		t.Fatal(f.ops)
 	}
 	f.hook = nil
@@ -321,7 +322,7 @@ func TestSpaceDocProvisionalNoWriteThroughBeforeReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, s)
-	if !read(t, s).Provisional || doc.State(f.files["node-b"]) != "new" {
+	if !read(t, s).Provisional || doc.Read(f.files["node-b"]).State != "new" {
 		t.Fatal(f.ops)
 	}
 	for _, op := range f.ops {

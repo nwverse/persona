@@ -51,7 +51,7 @@ func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target) err
 		if cur.Refused != "" {
 			return fmt.Errorf("read refused: %s", cur.Refused)
 		}
-		if !doc.Valid(cur.Content) || cur.Digest != doc.Digest(cur.Content) {
+		if parsed := doc.Read(cur.Content); !parsed.Valid || cur.Digest != parsed.Digest {
 			return errors.New("invalid node document")
 		}
 		if !v.Provisional && !l.checked[m.id] {
@@ -97,11 +97,11 @@ func (s *Store) write(ctx context.Context, l *lane, v db.SpaceDoc, id string, cu
 	if cur.Digest == v.Digest {
 		return "", nil
 	}
-	if !doc.SameManaged(cur.Content, v.Content) {
+	if doc.Managed(cur.Content) != doc.Managed(v.Content) {
 		if err := s.current(ctx, v); err != nil {
 			return "", err
 		}
-		mid, err := s.call(ctx, id, v.Slug, w.SpaceMDCall{Op: w.SpaceMDPutState, State: doc.State(v.Content)})
+		mid, err := s.call(ctx, id, v.Slug, w.SpaceMDCall{Op: w.SpaceMDPutState, State: doc.Read(v.Content).State})
 		if err != nil || mid.Refused != "" {
 			return mid.Refused, err
 		}

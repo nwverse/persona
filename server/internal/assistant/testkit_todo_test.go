@@ -3734,9 +3734,9 @@ func spaceMDService(t *testing.T) (*Service, *fakeHub, *spaceMDNode) {
 		case assistantwire.SpaceMDPutHuman:
 			n.content = c.Content
 		case assistantwire.SpaceMDPutState:
-			n.content, _ = spacedocadapt.ApplyStateUpdate(n.content, c.State)
+			n.content = spacedocadapt.ApplyStateUpdate(n.content, c.State).Content
 		}
-		return assistantwire.SpaceMD{Content: n.content, Digest: spacedocadapt.Digest(n.content)}, nil
+		return assistantwire.SpaceMD{Content: n.content, Digest: spacedocadapt.Read(n.content).Digest}, nil
 	})
 	return s, f, n
 }
