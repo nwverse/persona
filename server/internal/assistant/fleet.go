@@ -436,12 +436,13 @@ var (
 	awaitsReply                = fleetstate.AwaitsReply
 )
 
-// supersededNeedYouKeys maps the in-memory to-do book onto fleetstate's pure
+// supersededCutoffs maps the in-memory to-do book onto fleetstate's pure
 // supersession rule: sessions whose stale needs-you wait a closed/cancelled to-do
-// or a hand-off has overtaken. Read-only and never loads the book, so the hot list
-// path stays side-effect free. Todo agent machine ids are stored canonical; call
-// sites canonicalize their own keys too.
-func (s *Service) supersededNeedYouKeys() map[[2]string]struct{} {
+// or a hand-off has overtaken, with the latest close/release time as the cutoff.
+// Waits created after that time are fresh activity and stay visible. Read-only and
+// never loads the book, so the hot list path stays side-effect free. Todo agent
+// machine ids are stored canonical; call sites canonicalize their own keys too.
+func (s *Service) supersededCutoffs() map[[2]string]time.Time {
 	s.todos.mu.RLock()
 	tasks := make([]fleetstate.OwnedTask, 0, len(s.todos.todos))
 	for _, t := range s.todos.todos {
@@ -450,12 +451,25 @@ func (s *Service) supersededNeedYouKeys() map[[2]string]struct{} {
 		}
 		agents := make([]fleetstate.OwnedAgent, 0, len(t.Agents))
 		for _, a := range t.Agents {
-			agents = append(agents, fleetstate.NewOwnedAgent(a.MachineID, a.SessionID, a.ReleasedAt == nil && a.DismissedAt == nil))
+			active := a.ReleasedAt == nil && a.DismissedAt == nil
+			var releasedAt time.Time
+			if !active {
+				if a.ReleasedAt != nil {
+					releasedAt = *a.ReleasedAt
+				} else if a.DismissedAt != nil {
+					releasedAt = *a.DismissedAt
+				}
+			}
+			agents = append(agents, fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, active, releasedAt))
 		}
-		tasks = append(tasks, fleetstate.NewOwnedTask(t.DoneAt != nil && !t.failedStart(), agents))
+		var closedAt time.Time
+		if t.DoneAt != nil {
+			closedAt = *t.DoneAt
+		}
+		tasks = append(tasks, fleetstate.NewOwnedTaskAt(t.DoneAt != nil && !t.failedStart(), closedAt, agents))
 	}
 	s.todos.mu.RUnlock()
-	return fleetstate.SupersededKeys(tasks)
+	return fleetstate.SupersededCutoffs(tasks)
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {

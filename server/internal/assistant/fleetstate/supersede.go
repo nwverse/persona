@@ -24,11 +24,13 @@ func Superseded(closed, detached, hasSuccessor bool) bool {
 }
 
 // OwnedAgent is one agent link a to-do's projection needs. Active is false when the
-// link was released or dismissed.
+// link was released or dismissed. releasedAt is when that happened; zero for inputs
+// that only carry the active bit.
 type OwnedAgent struct {
-	machine string
-	session string
-	active  bool
+	machine    string
+	session    string
+	active     bool
+	releasedAt time.Time
 }
 
 // NewOwnedAgent builds an agent link for the supersession rule.
@@ -36,16 +38,28 @@ func NewOwnedAgent(machine, session string, active bool) OwnedAgent {
 	return OwnedAgent{machine: machine, session: session, active: active}
 }
 
+// NewOwnedAgentAt builds an agent link with its release/dismissal time.
+func NewOwnedAgentAt(machine, session string, active bool, releasedAt time.Time) OwnedAgent {
+	return OwnedAgent{machine: machine, session: session, active: active, releasedAt: releasedAt}
+}
+
 // OwnedTask is one to-do's lifecycle state and its agent links. Closed is true for
-// a terminal done/cancelled to-do (not a retryable failed start).
+// a terminal done/cancelled to-do (not a retryable failed start). closedAt is the
+// to-do's done/cancelled time; zero for inputs that only carry the closed bit.
 type OwnedTask struct {
-	closed bool
-	agents []OwnedAgent
+	closed   bool
+	closedAt time.Time
+	agents   []OwnedAgent
 }
 
 // NewOwnedTask builds a to-do's supersession input.
 func NewOwnedTask(closed bool, agents []OwnedAgent) OwnedTask {
 	return OwnedTask{closed: closed, agents: agents}
+}
+
+// NewOwnedTaskAt builds a to-do with its close/cancel time.
+func NewOwnedTaskAt(closed bool, closedAt time.Time, agents []OwnedAgent) OwnedTask {
+	return OwnedTask{closed: closed, closedAt: closedAt, agents: agents}
 }
 
 // SupersededKeys returns the (machine, session) keys whose needs-you wait must
@@ -56,6 +70,21 @@ func NewOwnedTask(closed bool, agents []OwnedAgent) OwnedTask {
 // session can be reused across a closed history row and a current open task, and
 // its live wait must not be suppressed by the old task's closure.
 func SupersededKeys(tasks []OwnedTask) map[[2]string]struct{} {
+	cutoffs := SupersededCutoffs(tasks)
+	out := make(map[[2]string]struct{}, len(cutoffs))
+	for k := range cutoffs {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+// SupersededCutoffs is SupersededKeys with the latest lifecycle time that
+// justifies the supersession. A wait created at or before that cutoff is stale; a
+// wait created after it is new activity (the owner resumed the old session after
+// the close/hand-off) and must stay visible. The cutoff is the latest relevant
+// close/release time across the qualifying tasks, so a wait after any of them is
+// treated as fresh.
+func SupersededCutoffs(tasks []OwnedTask) map[[2]string]time.Time {
 	current := map[[2]string]bool{}
 	for _, t := range tasks {
 		if t.closed {
@@ -67,7 +96,7 @@ func SupersededKeys(tasks []OwnedTask) map[[2]string]struct{} {
 			}
 		}
 	}
-	out := map[[2]string]struct{}{}
+	out := map[[2]string]time.Time{}
 	for _, t := range tasks {
 		active := make([]OwnedAgent, 0, len(t.agents))
 		for _, a := range t.agents {
@@ -86,10 +115,36 @@ func SupersededKeys(tasks []OwnedTask) map[[2]string]struct{} {
 			if !Superseded(t.closed, !a.active, hasSuccessor(a, active)) {
 				continue
 			}
-			out[key] = struct{}{}
+			var cutoff time.Time
+			if t.closed && t.closedAt.After(cutoff) {
+				cutoff = t.closedAt
+			}
+			if !a.active && a.releasedAt.After(cutoff) {
+				cutoff = a.releasedAt
+			}
+			if existing, ok := out[key]; !ok || cutoff.After(existing) {
+				out[key] = cutoff
+			}
 		}
 	}
 	return out
+}
+
+// StaleWait reports whether a wait timestamp is old enough to be hidden by a
+// supersession cutoff. A zero cutoff means the book carried no event time; the
+// safe historical behavior is to treat the wait as stale (callers that always
+// have a real close/release time never hit this).
+func StaleWait(cutoff, waitAt time.Time) bool {
+	if cutoff.IsZero() {
+		return true
+	}
+	return !waitAt.After(cutoff)
+}
+
+// FreshActivity reports whether an activity timestamp is after the cutoff, i.e.
+// new activity on the old session after the close/hand-off.
+func FreshActivity(cutoff, at time.Time) bool {
+	return !cutoff.IsZero() && at.After(cutoff)
 }
 
 // hasSuccessor reports whether a is replaced by a different active agent on the

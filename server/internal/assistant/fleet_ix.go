@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
@@ -1937,9 +1938,10 @@ func (s *Service) pendingCards() ([]proto.Interaction, map[string]bool) {
 // visiblePendingCards is the ambient projection, never the authoritative transport inventory.
 func (s *Service) visiblePendingCards() ([]proto.Interaction, map[string]bool) {
 	out, told := s.pendingCards()
-	superseded := s.supersededNeedYouKeys()
+	cutoffs := s.supersededCutoffs()
 	out = slices.DeleteFunc(out, func(ix proto.Interaction) bool {
-		if _, gone := superseded[[2]string{s.canonical(ix.MachineID), ix.SessionID}]; gone {
+		if cutoff, gone := cutoffs[[2]string{s.canonical(ix.MachineID), ix.SessionID}]; gone &&
+			fleetstate.StaleWait(cutoff, ix.CreatedAt) {
 			delete(told, ix.ID)
 			return true
 		}
