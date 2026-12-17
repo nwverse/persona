@@ -3670,13 +3670,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 				quiet, verifiedQuiet = c.QuietRunTurn(ctx, m.ID, failedSession)
 				verifiedQuiet = verifiedQuiet && quiet.Task == t.ID
 			}
-			// A verified quiet tool result belongs to its live round even when automated messages joined that turn. A
-			// recurring run's current key and terminal evidence independently prove the same result when human input merged
-			// into that turn and correctly blocked quiet. Other phased runs need upstream's native end and exact-input
-			// confirmation. A weak exit alone reaches none of these outcomes: the loop above retains the live round and
-			// draft until evidence arrives or the hard cap expires.
-			currentStateEvidence := t.StateRunKey != "" && settlement.exitReason == "turn_ended" && settlement.terminalEvidence
-			if hardStop || run.Phase != "" && !verifiedQuiet && !currentStateEvidence && (!hasSession || !c.runSucceeded(ctx, run, failedSession, t.StateRunKey)) {
+			// A verified quiet tool result belongs to its live round even when automated messages joined that turn. Every
+			// other phased run uses upstream's native exact-input confirmation or the strong current-key/output path for a
+			// merged turn. A terminal boundary alone, including placeholder or refusal output, never authorizes success.
+			if hardStop || run.Phase != "" && !verifiedQuiet && (!hasSession || !c.runSucceeded(ctx, run, failedSession, t.StateRunKey)) {
 				unconfirmed()
 				cancelVerify()
 				return

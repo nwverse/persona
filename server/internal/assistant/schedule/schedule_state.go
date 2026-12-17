@@ -556,12 +556,12 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 	return schedulewatch.RunPromptAnswered(items, start, TurnDurationKind)
 }
 
-// currentRunTerminalEvidence accepts merged automated continuations and normal replies without turn_duration, but
-// never borrows a later ordinary user turn's answer or end marker. The run must have complete visible output of its own.
-func currentRunTerminalEvidence(items []proto.Item, key string) bool {
+// currentRunEvidenceSlice returns the exact current-run slice. Queued or automated continuations stay in the turn;
+// a later ordinary user turn cuts it off so its answer can never authorize the earlier run.
+func currentRunEvidenceSlice(items []proto.Item, key string) ([]proto.Item, bool) {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
-		return false
+		return nil, false
 	}
 	end := len(items)
 	for i := start + 1; i < len(items); i++ {
@@ -570,8 +570,6 @@ func currentRunTerminalEvidence(items []proto.Item, key string) bool {
 			continue
 		}
 		if it.Queued {
-			// Human or automated input queued into this turn does not start a later turn; the run's own terminal
-			// marker after it is still current evidence. Quiet admission remains stricter for human input.
 			continue
 		}
 		source := prompts.ItemSource(it)
@@ -581,7 +579,21 @@ func currentRunTerminalEvidence(items []proto.Item, key string) bool {
 		end = i
 		break
 	}
-	return schedulewatch.RunHasTerminalOutput(items[:end], start, TurnDurationKind)
+	return items[start:end], true
+}
+
+// currentRunTerminalEvidence accepts merged automated continuations and normal replies without turn_duration, but
+// never borrows a later ordinary user turn's answer or end marker. It is a terminal boundary, not success by itself.
+func currentRunTerminalEvidence(items []proto.Item, key string) bool {
+	turn, ok := currentRunEvidenceSlice(items, key)
+	return ok && schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind)
+}
+
+// currentRunSuccessOutput adds upstream's strong output predicate to the exact current-run boundary. Placeholder,
+// narration, refusal, and error text never become success merely because they ended a turn.
+func currentRunSuccessOutput(items []proto.Item, key string) bool {
+	turn, ok := currentRunEvidenceSlice(items, key)
+	return ok && schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind) && runOutput(turn)
 }
 
 // waitRunBackground waits for a settled, answered page of this run. A page that does not contain the run prompt is
