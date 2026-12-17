@@ -703,7 +703,11 @@ func TestDistBudget(t *testing.T) {
 	// pending meta-dirty set in the rolling-tail append calculation (#34140 review;
 	// `integrations/antigravity/lib/runtime.js`) add 93 B packed (523,170 B -> 523,263 B, exact
 	// measured size with Go 1.27.4).
-	const budget = 523_263
+	// Waiting for the current MCP receipt before reconnecting on discovery_unconfirmed and replacing a
+	// flagged idle worker before a new session/load reuses it (`integrations/antigravity/src/acp.js`,
+	// hand-maintained `integrations/antigravity/lib/runtime.js` guard plus the existing _debug* test accessor)
+	// add 476 B packed (523,263 B -> 523,739 B, exact measured size with Go 1.27.1).
+	const budget = 523_739
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
