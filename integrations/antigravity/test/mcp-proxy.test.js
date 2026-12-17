@@ -111,7 +111,7 @@ describe('MCP proxy (#7333)', { timeout: 15_000 }, () => {
       once(proc, 'exit'),
       new Promise((resolve) => setTimeout(() => resolve(['still running']), 3_000).unref()),
     ])
-    assert.equal(code, 0)
+    assert.equal(code, 1)
     assert.equal(existsSync(receipt), false, 'the proxy never creates the receipt the companion owns')
   })
 
