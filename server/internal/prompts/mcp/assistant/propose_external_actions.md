@@ -1,4 +1,4 @@
-1-8 Lark/Feishu texts, one review; no sends. Exact command/account/path/query/text; path sans /agent/v1, query only ol_account. After approval run once; no extra fields, inferred consent or retry. No other sends.{{template "shared/mcp_language" .}}
+Batch 1-8 Lark/Feishu messages for one owner review; sends nothing. Run each approved command once as given. Rules: persona-work references/conversations.md.{{template "shared/mcp_language" .}}
 
 ```json
 {

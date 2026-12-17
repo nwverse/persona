@@ -20,7 +20,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           },
           "url": {
             "type": "string",
-            "description": "Public HTTP(S) or abs .md/.markdown/.txt (file://) in manager scratch/artifact root/owner .scratch"
+            "description": "HTTP(S) or file:// .md/.txt in scratch/artifact roots"
           }
         }
       }
