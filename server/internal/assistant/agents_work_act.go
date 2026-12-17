@@ -150,7 +150,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	switch w.On {
 	case proto.WaitTransient:
 		if !sw.transientOn() {
-			w.Line = stoppedTransientLine(l, c, w.Wait)
+			w.Line = stoppedTransientLine(l, c, w.Wait, false)
 			return
 		}
 		if stopped, backup := s.stopTransientRetry(ctx, machine, c, e, cfg); stopped {
