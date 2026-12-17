@@ -13,8 +13,8 @@ import (
 )
 
 // CardPrefix names the DecisionInPerson owner cards the Web document route
-// creates. The root resolver owns the mobile answer transaction; this package
-// only defines the document payload and its wire behaviour.
+// creates. The cards use the standard durable persona_settings approval chain,
+// so the generic resolver applies the registered inbox_automation setter.
 const CardPrefix = "ix_inbox_automation_"
 
 // MaxDocumentBytes bounds a Web-submitted document. The caps inside Config
@@ -35,9 +35,6 @@ type (
 		Config Config       `json:"config"`
 		Audit  []AuditEntry `json:"audit"`
 	}
-	proposal struct {
-		Config Config `json:"config"`
-	}
 	httpHandler struct {
 		kv    KV
 		cards CardStore
@@ -47,16 +44,14 @@ type (
 // Document is the GET response body the Web settings surface reads.
 type Document = document
 
-// Proposal is the immutable payload stored on the approval card.
-type Proposal = proposal
-
 // HTTP serves the document route. Construct it with NewHTTP.
 type HTTP = httpHandler
 
 // CardStore is the root-provided approval capability the route needs.
 type CardStore interface {
-	// CreateAutomationCard persists a DecisionInPerson card and returns its id.
-	CreateAutomationCard(ctx context.Context, p Proposal) (string, error)
+	// CreateAutomationCard persists a non-blocking durable owner card for the
+	// validated document and returns its id.
+	CreateAutomationCard(ctx context.Context, configJSON json.RawMessage) (string, error)
 	// AutomationCardOutcome reads the current answer state of one card.
 	AutomationCardOutcome(ctx context.Context, id string) (status string, allowed *bool, err error)
 }
@@ -155,7 +150,12 @@ func (h *httpHandler) Post(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errors.New("approval cards are unavailable"))
 		return
 	}
-	id, err := h.cards.CreateAutomationCard(r.Context(), Proposal{Config: cfg})
+	configJSON, err := json.Marshal(cfg)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	id, err := h.cards.CreateAutomationCard(r.Context(), configJSON)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

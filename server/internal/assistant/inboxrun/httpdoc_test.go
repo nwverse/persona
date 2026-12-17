@@ -35,10 +35,10 @@ type docCards struct {
 	id     string
 	status string
 	allow  *bool
-	got    Proposal
+	got    json.RawMessage
 }
 
-func (c *docCards) CreateAutomationCard(_ context.Context, p Proposal) (string, error) {
+func (c *docCards) CreateAutomationCard(_ context.Context, p json.RawMessage) (string, error) {
 	c.got = p
 	return c.id, nil
 }
@@ -140,8 +140,9 @@ func TestHTTPPostValidatesAndOpensCard(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &receipt); err != nil || receipt["approval_id"] != cards.id || receipt["status"] != "pending" {
 		t.Fatalf("bad receipt %s err=%v", rec.Body.String(), err)
 	}
-	if len(cards.got.Config.Rules) != 1 {
-		t.Fatalf("card proposal missing config: %+v", cards.got)
+	var proposed Config
+	if err := json.Unmarshal(cards.got, &proposed); err != nil || len(proposed.Rules) != 1 {
+		t.Fatalf("card proposal missing config: %s err=%v", cards.got, err)
 	}
 }
 
@@ -154,7 +155,7 @@ func TestHTTPPostInvalidDocumentIs400AndNoCard(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("code=%d want 400 body=%s", rec.Code, rec.Body.String())
 	}
-	if cards.got.Config.Sources != nil || cards.got.Config.Scripts != nil || cards.got.Config.Rules != nil {
+	if cards.got != nil {
 		t.Fatal("no card must be created for invalid config")
 	}
 }
@@ -168,7 +169,7 @@ func TestHTTPPostUnchangedReturnsUnchanged(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"unchanged"`) {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if cards.got.Config.Rules != nil {
+	if cards.got != nil {
 		t.Fatal("unchanged document must not open a card")
 	}
 }
