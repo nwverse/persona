@@ -8491,11 +8491,15 @@ as waiting, so the meetings layer never takes the bot for free meanwhile.
 A meeting the bot records is for one owner: the one paired when the bot joined it. The recording's capture keeps them
 (`capture.owner`, never changed after) once the meeting is theirs for good: an invite's at once, a pick's once Feishu
 let the bot in for it. A meeting the bot joins again after a restart, or a recording a later join goes on with, stays
-that owner's. Everything the bot tells about the meeting (its card, the minutes card, an answer to a caption, the card
-asking to authorize its audio) and every use of the owner's authorization for it (its live audio, a document shared in
-it) goes to that owner only while they are the one paired, Join online meetings is on and the pick that joined it
-still holds, asked right before each. A recording whose owner is not known (kept by a version before this one, or a
-pick revoked before the bot was let in) is told to nobody.
+that owner's: every upload's answer and the live snapshot say whose it is, and a session going on with a recording
+begun for another owner becomes theirs. A join that cannot list the recordings going on leaves the meeting rather than
+take one for new. Everything the bot tells about the meeting (its card, the minutes card, an answer to a caption, the
+card asking to authorize its audio, the card a press on its attendance buttons answers with) and every use of the
+owner's authorization for it (its live audio, a document shared in it, one a meeting room reads with `meeting_read_doc`)
+goes to that owner only while they are the one paired, Join online meetings is on and the pick that joined it still
+holds, asked right before each. The owner's token and authorization page are given only for that owner. While Join
+online meetings is off, or on a member hub, a meeting room reads no document through the bot. A recording whose owner
+is not known (kept by a version before this one, or a pick revoked before the bot was let in) is told to nobody.
 
 A wait that ends `failed` in the background is also told to the owner in the bot's chat.
 
