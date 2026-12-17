@@ -2,6 +2,7 @@ package spacestore
 
 import (
 	"context"
+	"errors"
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -34,19 +35,26 @@ func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, e
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	v, err = s.db.SpaceDoc(ctx, slug)
-	if err != nil || v.Revision > 0 && !v.Provisional {
-		return v, "", err
+	for attempt := 0; attempt < 2; attempt++ {
+		v, err = s.db.SpaceDoc(ctx, slug)
+		if err != nil || v.Revision > 0 && !v.Provisional {
+			return v, "", err
+		}
+		targets, err := s.targets(ctx, slug)
+		if err != nil {
+			return v, "", err
+		}
+		next, why, err := s.probe(ctx, v, slug, targets)
+		if errors.Is(err, db.ErrSpaceDocChanged) {
+			v = next
+			continue
+		}
+		if err == nil && why == "" && !next.Provisional && (v.Provisional || next.Machine == "") {
+			s.Signal(slug, true)
+		}
+		return next, why, err
 	}
-	targets, err := s.targets(ctx, slug)
-	if err != nil {
-		return v, "", err
-	}
-	next, why, err := s.probe(ctx, v, slug, targets)
-	if err == nil && why == "" && !next.Provisional && (v.Provisional || next.Machine == "") {
-		s.Signal(slug, true)
-	}
-	return next, why, err
+	return v, w.SpaceMDStale, nil
 }
 
 // probe runs under the lane lock. Only positive missing replies count as absence.
@@ -90,6 +98,9 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 			pending = true
 			continue
 		}
+		if cur.Content == initial {
+			continue
+		}
 		if v.Provisional {
 			// A previously unrelated computer can become a candidate during import.
 			// Its own temporary copy is not evidence about the original computer.
@@ -97,7 +108,7 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 			if err != nil {
 				return v, "", err
 			}
-			if cur.Content == initial || cur.Digest == watermark {
+			if cur.Digest == watermark {
 				continue
 			}
 		}

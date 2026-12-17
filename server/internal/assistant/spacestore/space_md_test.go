@@ -27,13 +27,13 @@ const original = "before\n" + begin + "\nold\n" + end + "\nafter"
 const latest = "changed\n" + begin + "\nnew\n" + end + "\nrest"
 
 type fleet struct {
-	devices             []w.Device
-	trusted             []string
-	archived, sensitive bool
-	blocked, old        string
-	files               map[string]string
-	ops                 []string
-	hook                func(string, w.SpaceMDCall) string
+	devices              []w.Device
+	trusted              []string
+	archived, sensitive  bool
+	blocked, old, former string
+	files                map[string]string
+	ops                  []string
+	hook                 func(string, w.SpaceMDCall) string
 }
 
 func (f *fleet) Template(context.Context, string) string { return initial }
@@ -46,6 +46,7 @@ func (f *fleet) Directory(context.Context, string) string {
 func (f *fleet) Machines(context.Context, string) (string, []w.Device, []string, bool, error) {
 	return f.trusted[0], f.devices, f.trusted, f.sensitive, nil
 }
+func (f *fleet) Original(_ context.Context, id string) bool   { return id == f.former }
 func (f *fleet) Controlled(_ context.Context, id string) bool { return id != f.blocked }
 func (f *fleet) Announced(id string) bool                     { return id != f.old }
 func (f *fleet) Prepare(_ context.Context, id, slug string) error {
@@ -298,9 +299,7 @@ func TestSpaceDocProvisionalReconcilePreservesHumanContent(t *testing.T) {
 	}
 	wait(t, s)
 	f.devices[0].Online = true
-	if err := s.BeforePrepare(t.Context(), slug, "node-a"); err != nil {
-		t.Fatal(err)
-	}
+	s.BeforePrepare(t.Context(), slug, "node-a")
 	wait(t, s)
 	want := strings.Replace(original, "old", "new", 1)
 	if v := read(t, s); v.Provisional || v.Content != want || f.files["node-a"] != want {
@@ -343,6 +342,9 @@ func TestSpaceDocProvisionalStaleCandidateExpires(t *testing.T) {
 	for _, action := range []string{"expired", "downgraded", "adopt"} {
 		t.Run(action, func(t *testing.T) {
 			s, f := fixture(t)
+			if action != "adopt" {
+				f.trusted = []string{"", "node-a"}
+			} // An incidental host can retire.
 			provisional(t, s, f)
 			switch action {
 			case "expired":
@@ -525,6 +527,7 @@ func TestSpaceDocPreparedDirectory(t *testing.T) {
 
 func TestSpaceDocReconnectGrace(t *testing.T) {
 	s, f := fixture(t)
+	f.trusted = []string{"", "node-a"}
 	s.Remember(t.Context(), "node-a")
 	f.old = "node-a"
 	request(t, s, "GET", w.SpaceMDPut{}, 200)
@@ -542,7 +545,7 @@ func TestSpaceDocReconnectGrace(t *testing.T) {
 func TestSpaceDocRejectsMalformedEdit(t *testing.T) {
 	s, _ := fixture(t)
 	v := seed(t, s, original, "node-a")
-	for _, text := range []string{"\xff", `\u0000`, `x"}{}`} {
+	for _, text := range []string{"\xff", `\ud800`, `\uDc00`, `\ud800\u0041`, `\u0000`, `x"}{}`} {
 		r := httptest.NewRequestWithContext(t.Context(), "PUT", "/", strings.NewReader(`{"base_digest":"`+v.Digest+`","content":"`+text+`"}`))
 		r.SetPathValue("slug", slug)
 		out := httptest.NewRecorder()
@@ -550,5 +553,163 @@ func TestSpaceDocRejectsMalformedEdit(t *testing.T) {
 		if out.Code != 400 || read(t, s) != v {
 			t.Fatal(out.Code, out.Body)
 		}
+	}
+}
+
+func TestSpaceDocOfflineOriginalWithoutHelloStaysProvisional(t *testing.T) {
+	for _, kind := range []string{"primary", "former"} {
+		t.Run(kind, func(t *testing.T) {
+			s, f := fixture(t)
+			if kind == "former" {
+				f.trusted = []string{"node-b", "node-a"}
+				f.former = "node-a"
+				f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+				f.files["node-b"] = initial
+			}
+			f.devices[0].Online = false
+			f.files["node-a"] = "\t  " + original + "\r\n"
+			want := f.files["node-a"]
+			if !strings.Contains(request(t, s, "GET", w.SpaceMDPut{}, 200), `"provisional":true`) {
+				t.Fatal(read(t, s))
+			}
+			b := request(t, s, "PUT", w.SpaceMDPut{BaseDigest: read(t, s).Digest, Content: "unsafe"}, 409)
+			if !strings.Contains(b, "/space-md/adopt") {
+				t.Fatal(b)
+			}
+			wait(t, s)
+			for _, op := range f.ops {
+				if op != "node-b:get" {
+					t.Fatal(f.ops)
+				}
+			}
+			f.devices[0].Online = true
+			s.Signal(slug, true)
+			wait(t, s)
+			if v := read(t, s); v.Provisional || v.Content != want || f.files["node-a"] != want {
+				t.Fatal(v, f.ops)
+			}
+		})
+	}
+}
+
+func TestSpaceDocUnknownHostWindowSurvivesRestart(t *testing.T) {
+	s, f := fixture(t)
+	if s.windowStart.IsZero() {
+		t.Fatal("no startup baseline")
+	}
+	f.trusted = []string{"", "node-a"}
+	f.devices = nil
+	request(t, s, "GET", w.SpaceMDPut{}, 200)
+	if !read(t, s).Provisional {
+		t.Fatal("unseen recent host excluded")
+	}
+	at := time.Now().UTC().Add(-15 * 24 * time.Hour)
+	if err := s.db.PutSetting(t.Context(), windowKey, at); err != nil {
+		t.Fatal(err)
+	}
+	again := New(t.Context(), s.db, f, t.Logf)
+	if !again.windowStart.Equal(at) {
+		t.Fatal(again.windowStart)
+	}
+	f.former = "node-a"
+	request(t, again, "GET", w.SpaceMDPut{}, 200)
+	if !read(t, s).Provisional {
+		t.Fatal("unverified former machine excluded")
+	}
+	f.former = ""
+	request(t, again, "GET", w.SpaceMDPut{}, 200)
+	wait(t, again)
+	if read(t, s).Provisional {
+		t.Fatal("incidental host did not expire")
+	}
+}
+
+func TestSpaceDocProbeConcurrentState(t *testing.T) {
+	for _, conflicts := range []int{1, 2} {
+		s, f := fixture(t)
+		provisional(t, s, f)
+		f.devices[0].Online = true
+		attempts := 0
+		f.hook = func(_ string, c w.SpaceMDCall) string {
+			if c.Op == w.SpaceMDGet && attempts < conflicts {
+				attempts++
+				if err := s.PutState(t.Context(), slug, strings.Repeat("x", attempts)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return ""
+		}
+		status := 200
+		if conflicts == 2 {
+			status = 409
+		}
+		request(t, s, "GET", w.SpaceMDPut{}, status)
+		wait(t, s)
+		if v := read(t, s); v.Provisional || v.Content != strings.Replace(original, "old", strings.Repeat("x", conflicts), 1) {
+			t.Fatal(v)
+		}
+	}
+}
+
+func TestSpaceDocConcurrentRollbackEdits(t *testing.T) {
+	s, f := fixture(t)
+	base := seed(t, s, initial, "node-a")
+	if err := s.db.MarkSpaceSynced(t.Context(), base, "node-b"); err != nil {
+		t.Fatal(err)
+	}
+	f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+	f.files["node-b"] = latest
+	warned := false
+	s.log = func(format string, args ...any) {
+		if strings.Contains(format, "conflicting rollback") {
+			warned = true
+		}
+	}
+	s.Signal(slug, false)
+	wait(t, s)
+	h, err := s.db.SpaceDocHistory(t.Context(), slug)
+	if err != nil || !warned || len(h) != 2 || h[0].Content != latest || read(t, s).Content != original || f.files["node-b"] != original {
+		t.Fatal(err, h, warned, f.ops)
+	}
+}
+
+func TestSpaceDocRequestLimits(t *testing.T) {
+	s, _ := fixture(t)
+	if !pairedEscapes([]byte(`"\ud83d\ude00\\udc00"`)) {
+		t.Fatal("valid unicode refused")
+	}
+	request(t, s, "PUT", w.SpaceMDPut{Content: strings.Repeat("x", 512<<10), BaseDigest: "x"}, 413)
+}
+
+func TestSpaceDocRefusedWritesStayLocal(t *testing.T) {
+	s, f := fixture(t)
+	v := seed(t, s, original, "node-a")
+	for input, status := range map[string]int{
+		`{"content":"x","base_digest":""}`: 400, `{"content":"x","base_digest":"1","extra":true}`: 400, "{": 400,
+		`{"content":"x","base_digest":"stale"}`: 409, `{"content":"x","base_digest":"` + v.Digest + `"}`: 400,
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), "PUT", "/", strings.NewReader(input))
+		r.SetPathValue("slug", slug)
+		out := httptest.NewRecorder()
+		s.ServeHTTP(out, r)
+		if out.Code != status {
+			t.Fatal(input, out.Code, out.Body)
+		}
+	}
+	wait(t, s)
+	if len(f.ops) != 0 || read(t, s) != v {
+		t.Fatal(f.ops)
+	}
+}
+
+func TestSpaceDocReadAfterDisconnect(t *testing.T) {
+	s, f := fixture(t)
+	v := seed(t, s, original, "node-a")
+	request(t, s, "PUT", w.SpaceMDPut{Content: "added notes" + original, BaseDigest: v.Digest}, 200)
+	wait(t, s)
+	f.devices = nil
+	f.ops = nil
+	if body := request(t, s, "GET", w.SpaceMDPut{}, 200); !strings.Contains(body, "added notes") || len(f.ops) != 0 {
+		t.Fatal(body, f.ops)
 	}
 }

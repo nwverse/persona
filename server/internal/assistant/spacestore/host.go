@@ -5,6 +5,7 @@ package spacestore
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -23,6 +24,7 @@ type Repository interface {
 	MarkSpaceSynced(context.Context, db.SpaceDoc, string) error
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
+	UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
 }
 
 // Fleet supplies live trust decisions. An offline member can block import but never receive a call.
@@ -31,6 +33,7 @@ type Fleet interface {
 	Template(context.Context, string) string
 	Machines(context.Context, string) (primary string, devices []w.Device, trusted []string, sensitive bool, err error)
 	Controlled(context.Context, string) bool
+	Original(context.Context, string) bool
 	Announced(string) bool
 	Call(context.Context, string, w.SpaceMDCall) (w.SpaceMD, error)
 	Prepare(context.Context, string, string) error
@@ -42,6 +45,7 @@ type target struct {
 }
 
 const activeWindow = 14 * 24 * time.Hour
+const windowKey = "space_document.candidate_window_started_at"
 const seenKey = "space_document.last_capable."
 
 // Remember records the last hello even when a downgrade removes the capability.
@@ -97,18 +101,35 @@ func (s *Store) targets(ctx context.Context, slug string) ([]target, error) {
 		// the capability supersedes the previous hello, a lost connection does not.
 		online := i >= 0 && devices[i].Online && s.fleet.Announced(id)
 		if !online {
-			if i >= 0 && devices[i].Reachable {
-				continue
-			}
 			if !candidate {
 				continue
 			}
-			var seen time.Time
-			if _, err := s.db.Setting(ctx, seenKey+id, &seen); err != nil {
-				return nil, err
-			}
-			if time.Since(seen) > activeWindow {
-				continue
+			// A missing hello on upgrade is unknown. The global grace period only
+			// retires incidental session hosts. Never infer an original file's absence
+			// from the age of its computer alone.
+			if id == primary || s.fleet.Original(ctx, id) {
+				watermark, err := s.db.SpaceNodeSync(ctx, slug, id)
+				if err != nil {
+					return nil, err
+				}
+				if watermark != "" {
+					continue
+				}
+			} else {
+				if i >= 0 && devices[i].Reachable {
+					continue
+				}
+				var seen time.Time
+				found, err := s.db.Setting(ctx, seenKey+id, &seen)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					seen = s.windowStart
+				}
+				if !seen.IsZero() && time.Since(seen) >= activeWindow || found && seen.IsZero() {
+					continue
+				}
 			}
 		}
 		out = append(out, target{id, candidate, id == primary, online})
@@ -143,5 +164,17 @@ func (s *Store) call(ctx context.Context, id string, v db.SpaceDoc, c w.SpaceMDC
 }
 
 func New(ctx context.Context, d Repository, f Fleet, log func(string, ...any)) *Store {
-	return &Store{ctx: ctx, db: d, fleet: f, log: log}
+	s := &Store{ctx: ctx, db: d, fleet: f, log: log}
+	// UpdateSetting locks the key across overlapping manager starts. Returning
+	// nil preserves the first timestamp even after restarts and rolling upgrades.
+	raw, err := d.UpdateSetting(ctx, windowKey, func(current json.RawMessage) (json.RawMessage, error) {
+		if len(current) > 0 {
+			return nil, nil
+		}
+		return json.Marshal(time.Now().UTC())
+	})
+	if err != nil || json.Unmarshal(raw, &s.windowStart) != nil {
+		log("space document: cannot load candidate window, retaining unknown computers")
+	}
+	return s
 }

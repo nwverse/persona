@@ -21,7 +21,7 @@ func (s *Store) current(ctx context.Context, v db.SpaceDoc) error {
 	return nil
 }
 
-func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target) error {
+func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target, imported *string) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		v, err := s.db.SpaceDoc(ctx, slug)
 		if err != nil || v.Revision == 0 || v.Provisional && m.candidate {
@@ -61,7 +61,7 @@ func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target) err
 				return err
 			}
 			before := v.Revision
-			v, err = s.reconcile(ctx, l, v, m, cur, watermark)
+			v, err = s.reconcile(ctx, l, v, m, cur, watermark, imported)
 			if err != nil {
 				return err
 			}

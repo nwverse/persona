@@ -2,6 +2,7 @@ package spacestore
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,7 +36,7 @@ func knownCopy(v db.SpaceDoc, history []db.SpaceDoc, digest, watermark, mid stri
 
 // reconcile only imports from previously synchronized computers. A first delivery
 // saves a divergent local copy for recovery, including after explicit adoption.
-func (s *Store) reconcile(ctx context.Context, l *lane, v db.SpaceDoc, m target, cur w.SpaceMD, watermark string) (db.SpaceDoc, error) {
+func (s *Store) reconcile(ctx context.Context, l *lane, v db.SpaceDoc, m target, cur w.SpaceMD, watermark string, imported *string) (db.SpaceDoc, error) {
 	if cur.Digest == v.Digest || cur.Digest == watermark || cur.Digest == l.intermediate[m.id] {
 		return v, nil
 	}
@@ -48,11 +49,19 @@ func (s *Store) reconcile(ctx context.Context, l *lane, v db.SpaceDoc, m target,
 	}
 	next := v
 	next.Content, next.Digest = cur.Content, cur.Digest
-	if watermark == "" {
-		return s.db.ChangeSpaceDoc(ctx, v, next, "snapshot", "")
+	if watermark == "" || *imported != "" {
+		saved, err := s.db.ChangeSpaceDoc(ctx, v, next, "snapshot", "")
+		if err == nil && watermark != "" {
+			s.log("space document: slug=%s machine_id=%s conflicting rollback edit saved as snapshot, imported_from=%s", v.Slug, m.id, *imported)
+		}
+		return saved, err
 	}
 	next.Source = "human_edit"
-	return s.db.ChangeSpaceDoc(ctx, v, next, "reconcile", m.id)
+	saved, err := s.db.ChangeSpaceDoc(ctx, v, next, "reconcile", m.id)
+	if err == nil {
+		*imported = m.id
+	}
+	return saved, err
 }
 
 func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force bool) error {
@@ -82,6 +91,7 @@ func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force boo
 	if i := slices.IndexFunc(targets, func(m target) bool { return m.id == v.Machine }); i > 1 {
 		targets[1], targets[i] = targets[i], targets[1]
 	}
+	var imported string
 	for _, m := range targets {
 		if !m.online || v.Provisional && m.candidate || !force && l.checked[m.id] && !l.retry[m.id] {
 			continue
@@ -95,7 +105,10 @@ func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force boo
 				continue
 			}
 		}
-		err := s.deliver(ctx, l, slug, m)
+		err := s.deliver(ctx, l, slug, m, &imported)
+		if errors.Is(err, db.ErrSpaceDocChanged) {
+			return err
+		}
 		l.retry[m.id] = err != nil && l.manual[m.id] == ""
 		if err != nil {
 			s.log("space document: slug=%s machine_id=%s: %v", slug, m.id, err)

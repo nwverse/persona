@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -98,23 +99,31 @@ func (s *Store) adopt(ctx context.Context, slug string) (db.SpaceDoc, string, er
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	if dir := s.fleet.Directory(ctx, slug); dir == "" {
-		return db.SpaceDoc{}, w.SpaceMDMissing, nil
-	}
-	v, err := s.db.SpaceDoc(ctx, slug)
-	if err != nil {
+	var v db.SpaceDoc
+	for attempt := 0; attempt < 2; attempt++ {
+		if s.fleet.Directory(ctx, slug) == "" {
+			return db.SpaceDoc{}, w.SpaceMDMissing, nil
+		}
+		var err error
+		v, err = s.db.SpaceDoc(ctx, slug)
+		if err != nil {
+			return v, "", err
+		}
+		if v.Revision == 0 {
+			return v, w.SpaceMDMissing, nil
+		}
+		if v.Provisional {
+			v, err = s.db.ChangeSpaceDoc(ctx, v, v, "adopt", "")
+			if errors.Is(err, db.ErrSpaceDocChanged) {
+				continue
+			}
+			if err == nil {
+				s.Signal(slug, true)
+			}
+		}
 		return v, "", err
 	}
-	if v.Revision == 0 {
-		return v, w.SpaceMDMissing, nil
-	}
-	if v.Provisional {
-		v, err = s.db.ChangeSpaceDoc(ctx, v, v, "adopt", "")
-		if err == nil {
-			s.Signal(slug, true)
-		}
-	}
-	return v, "", err
+	return v, w.SpaceMDStale, nil
 }
 
 func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
@@ -134,9 +143,14 @@ func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			var in w.SpaceMDPut
 			// The JSON decoder replaces malformed UTF-8. Reject it before decoding to keep edits byte-exact.
 			raw, readErr := io.ReadAll(http.MaxBytesReader(out, r.Body, 512<<10))
+			var oversized *http.MaxBytesError
+			if errors.As(readErr, &oversized) {
+				apierr.WriteCode(out, http.StatusRequestEntityTooLarge, w.SpaceMDTooLarge, i18n.Err("assistant-health.space_md_large"))
+				return
+			}
 			dec := json.NewDecoder(bytes.NewReader(raw))
 			dec.DisallowUnknownFields()
-			if readErr != nil || !utf8.Valid(raw) || dec.Decode(&in) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || strings.TrimSpace(in.BaseDigest) == "" || strings.ContainsRune(in.Content, 0) {
+			if readErr != nil || !utf8.Valid(raw) || !pairedEscapes(raw) || dec.Decode(&in) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || strings.TrimSpace(in.BaseDigest) == "" || strings.ContainsRune(in.Content, 0) {
 				apierr.Write(out, http.StatusBadRequest, i18n.Err("assistant-health.space_md_invalid"))
 				return
 			}
@@ -158,10 +172,45 @@ func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			body["current"] = result
 		}
 		if why == w.SpaceMDProvisional {
+			body["adopt_path"] = "/api/v1/assistant/tracks/" + slug + "/space-md/adopt"
 			body["adopt"] = i18n.T(i18n.FromRequest(r), "assistant-health.space_md_adopt")
 		}
 		apierr.WriteBody(out, status, body)
 		return
 	}
 	apierr.WriteJSON(out, result)
+}
+
+// pairedEscapes rejects lone surrogate escapes before encoding/json replaces
+// them. Skip escaped backslashes so literal text such as \\ud800 is preserved.
+func pairedEscapes(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) || raw[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(raw) {
+			return false
+		}
+		unit, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil {
+			return false
+		}
+		i += 4
+		if unit < 0xd800 || unit > 0xdfff {
+			continue
+		}
+		if unit >= 0xdc00 || i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+			return false
+		}
+		low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+		if err != nil || low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += 6
+	}
+	return true
 }

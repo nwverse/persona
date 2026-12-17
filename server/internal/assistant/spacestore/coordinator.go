@@ -5,15 +5,18 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type Store struct {
-	ctx   context.Context
-	db    Repository
-	fleet Fleet
-	log   func(string, ...any)
-	lanes sync.Map
-	seen  sync.Map
+	ctx         context.Context
+	db          Repository
+	fleet       Fleet
+	log         func(string, ...any)
+	lanes       sync.Map
+	seen        sync.Map
+	windowStart time.Time
 }
 
 type lane struct {
@@ -67,7 +70,9 @@ func (s *Store) drain(slug string, l *lane) {
 		err := s.synchronize(ctx, slug, l, force)
 		cancel()
 		l.serial.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if errors.Is(err, db.ErrSpaceDocChanged) {
+			s.Signal(slug, true)
+		} else if err != nil && !errors.Is(err, context.Canceled) {
 			s.log("space document: slug=%s sync: %v", slug, err)
 		}
 	}
@@ -100,33 +105,18 @@ func (s *Store) prepare(ctx context.Context, id, slug string) error {
 }
 
 // BeforePrepare runs before the directory lock. A refresh from the worker already owns the lane.
-func (s *Store) BeforePrepare(ctx context.Context, slug, machine string) error {
+func (s *Store) BeforePrepare(ctx context.Context, slug, machine string) {
 	if ctx.Value(preparing{}) == slug {
-		return nil
+		return
 	}
-	if !s.fleet.Controlled(ctx, machine) {
-		return errUnavailable
-	}
-	v, why, err := s.ensure(ctx, slug)
+	// Preparing a directory only seeds missing files with exclusive creation.
+	// Sync eligibility and import failures must not gate sessions or tasks.
+	_, why, err := s.ensure(ctx, slug)
 	if err != nil {
-		return err
+		s.log("space document: slug=%s machine_id=%s probe failed: %v", slug, machine, err)
+	} else if why != "" {
+		s.log("space document: slug=%s machine_id=%s probe refused code=%s", slug, machine, why)
 	}
-	if why != "" {
-		_, err = refusal(why)
-		return err
-	}
-	if v.Provisional {
-		targets, err := s.targets(ctx, slug)
-		if err != nil {
-			return err
-		}
-		for _, m := range targets {
-			if m.id == machine && m.candidate {
-				return errUnavailable
-			}
-		}
-	}
-	return nil
 }
 
 // Prepared notices a directory first created after the last delivery pass.

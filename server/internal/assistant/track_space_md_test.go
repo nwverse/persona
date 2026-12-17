@@ -50,52 +50,30 @@ func TestTrackSpaceMDRoutes(t *testing.T) {
 		}
 	}
 
-	calls := len(n.calls)
-	body := func(content, base string) string {
-		b, _ := json.Marshal(assistantwire.SpaceMDPut{Content: content, BaseDigest: base})
-		return string(b)
-	}
 	edited := strings.Replace(n.content, "# QA plain\n", "# QA plain\n\nAnswer with sources.\n", 1)
+	body, _ := json.Marshal(assistantwire.SpaceMDPut{Content: edited, BaseDigest: got.Digest})
 	for _, role := range []string{roleExtension, "scoped"} {
 		for method, suffix := range map[string]string{"POST": "/adopt", "PUT": ""} {
-			if w := serveAs(s, role, method, "/api/v1/assistant/tracks/qa-plain/space-md"+suffix, body(edited, got.Digest)); w.Code != http.StatusForbidden {
+			if w := serveAs(s, role, method, "/api/v1/assistant/tracks/qa-plain/space-md"+suffix, string(body)); w.Code != http.StatusForbidden || len(n.calls) != 1 || len(f.prepared) != 0 {
 				t.Errorf("%s: %d, want 403", role, w.Code)
 			}
 		}
 	}
-	for input, status := range map[string]int{
-		body(edited, ""): 400, `{"content":"x","base_digest":"1","extra":true}`: 400, "{": 400,
-		body(edited, "stale"): 409, body("# Mine\n", got.Digest): 400,
-	} {
-		if w := serve(s, "PUT", "/api/v1/assistant/tracks/qa-plain/space-md", input); w.Code != status {
-			t.Errorf("%q: %d, want %d", input, w.Code, status)
-		}
-	}
-	if len(n.calls) != calls || len(f.prepared) != 0 {
-		t.Fatal("refused write reached node")
-	}
-	w = serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", body(edited, got.Digest))
+	w = serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", string(body))
 	waitDocument(t, s)
 	put := pureCoreJSON[assistantwire.SpaceMD](t, w.Body.Bytes())
 	if w.Code != http.StatusOK || put.Content != edited || n.content != edited {
 		t.Fatalf("put: %d %s", w.Code, w.Body)
 	}
-	if c := n.calls[len(n.calls)-1]; c.Op != assistantwire.SpaceMDPutHuman || c.Dir != trackDir || c.BaseDigest != got.Digest {
-		t.Errorf("node call: %+v", c)
-	}
-	if len(f.prepared) != 1 || f.prepared[0]["dir"] != trackDir {
+	c := n.calls[len(n.calls)-1]
+	if c.Op != assistantwire.SpaceMDPutHuman || c.Dir != trackDir || c.BaseDigest != got.Digest || len(f.prepared) != 1 || f.prepared[0]["dir"] != trackDir {
 		t.Errorf("after the write: prepared %v, want the track", f.prepared)
-	}
-
-	n.offline = true
-	if w := serve(s, http.MethodGet, "/api/v1/assistant/tracks/qa-plain/space-md", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Answer with sources") {
-		t.Fatal(w.Body)
 	}
 }
 
 func TestSpaceStateUpdateTool(t *testing.T) {
-	ctx := context.Background()
 	s, _, n := documentService(t)
+	ctx := t.Context()
 	if toolListed(s.Tools(ctx), spaceStateTool) || !toolListed(s.ToolsFor(ctx, "server", "plain-00-0000"), spaceStateTool) ||
 		!toolListed(s.sessionMCPTools(ctx, "server", "plain-00-0000", true, false), spaceStateTool) {
 		t.Fatal("incorrect state tool visibility")
@@ -136,8 +114,8 @@ func TestSpaceStateUpdateTool(t *testing.T) {
 }
 
 func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
-	ctx := context.Background()
 	s, _, n := documentService(t)
+	ctx := t.Context()
 	const sid = "plain-00-0000"
 	call := func() (string, bool) {
 		out, bad := spaceTool(t, s, sid, spaceStateTool, `{"text":"Migrated: notes and decisions."}`)
@@ -149,11 +127,8 @@ func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
 	if !s.outwardReader(ctx, "server", sid) {
 		t.Fatal("the fixture's conversation is not an outward reader: the test no longer reproduces the refusal")
 	}
-	if out, isErr := call(); isErr || len(n.calls) != 3 {
+	if out, isErr := call(); isErr || len(n.calls) != 3 || n.calls[2].Op != assistantwire.SpaceMDPutState || n.calls[2].State != "Migrated: notes and decisions." || n.calls[2].Slug != "qa-plain" {
 		t.Fatalf("the space's own conversation: %s, %d node calls", out, len(n.calls))
-	}
-	if c := n.calls[2]; c.Op != assistantwire.SpaceMDPutState || c.State != "Migrated: notes and decisions." || c.Slug != "qa-plain" {
-		t.Errorf("node call: %+v", c)
 	}
 
 	for _, tc := range []struct{ name, machine, origin, ext string }{
@@ -215,15 +190,36 @@ type ownerlessTrackKinds struct{}
 
 func (ownerlessTrackKinds) DomainTrackKindsJSON(ctx context.Context) (json.RawMessage, error) {
 	raw, err := testTrackKinds{}.DomainTrackKindsJSON(ctx)
-	if err != nil {
-		return nil, err
+	return json.RawMessage(strings.ReplaceAll(string(raw), testSpaceKindOwner, "")), err
+}
+
+func TestTrackSpaceMDPrepare(t *testing.T) {
+	for _, mode := range []string{"work", "oversize", "provisional", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, n := documentService(t)
+			ctx := t.Context()
+			n.offline = mode == "provisional" || mode == "malformed"
+			switch mode {
+			case "work":
+				f.hello.Assistant.WorkMachines = []string{"server"}
+			case "oversize":
+				n.content = strings.Repeat("x", 65537)
+			case "malformed":
+				if err := s.spaceDocs().PutState(ctx, "qa-plain", "progress"); err != nil {
+					t.Fatal(err)
+				}
+				waitDocument(t, s)
+				n.offline, n.content = false, "handwritten"
+			}
+			if _, err := s.prepareSpace(ctx, "server", "qa-plain"); err != nil || len(f.prepared) != 1 {
+				t.Fatal(err, f.prepared)
+			}
+			waitDocument(t, s)
+			for _, c := range n.calls {
+				if mode == "work" || c.Op != assistantwire.SpaceMDGet {
+					t.Fatal(n.calls)
+				}
+			}
+		})
 	}
-	var items []map[string]any
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return nil, err
-	}
-	for _, it := range items {
-		delete(it, "extension")
-	}
-	return json.Marshal(items)
 }

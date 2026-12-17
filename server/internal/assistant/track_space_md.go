@@ -47,12 +47,9 @@ func (s *Service) spaceDocs() *spacestore.Store {
 		return nil
 	}
 	r := &s.trackReg
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if d != r.documentDB {
-		r.documentDB = d
+	r.documentOnce.Do(func() {
 		r.docs = spacestore.New(s.runCtx(), d, documentFleet{s}, s.logf)
-	}
+	})
 	return r.docs
 }
 
@@ -85,6 +82,10 @@ func (h documentFleet) Machines(ctx context.Context, slug string) (string, []Dev
 		}
 	}
 	return s.canonical(cfg.MachineID), s.devices(ctx), trusted, s.trackPolicy(ctx, slug).DenyMainRead, nil
+}
+
+func (h documentFleet) Original(ctx context.Context, id string) bool {
+	return h.s.isAssistantSpaceMachine(h.s.settings(ctx), id)
 }
 
 func (h documentFleet) Controlled(ctx context.Context, id string) bool {
