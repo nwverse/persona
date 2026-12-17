@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -297,17 +296,16 @@ func (s *Service) directionLeadIDs(ctx context.Context) ([]string, bool) {
 // directionAgentWorking reports whether t has a linked agent working a turn now: a working session, or
 // one whose state cannot be checked (fail closed: the direction may still be pushing it).
 func (s *Service) directionAgentWorking(ctx context.Context, t Todo) bool {
+	if v := t.Supervision; v != nil && v.State == reviewPending {
+		return false // stopped for its supervisor's review: not work the direction is pushing (#33596)
+	}
 	for _, a := range t.Agents {
 		if !a.active() || a.StartError != "" {
 			continue
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			// Unknown state (a lagging list, an unreachable node): fail closed, the agent may be working.
-			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
-				return true
-			}
-			continue
+			return true // unknown state: fail closed, the agent may be working
 		}
 		if c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou {
 			return true

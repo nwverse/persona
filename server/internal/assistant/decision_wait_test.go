@@ -577,12 +577,12 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 		}
 		return res
 	}
-	sibling := func(s *Service, f *fakeHub, status string) {
+	sibling := func(s *Service, f *fakeHub, status, state string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusDone},
 			proto.Session{SessionID: "sib001", MachineID: "box", Status: status})
 		s.todos.mu.Lock()
 		s.todos.todos["todo_sib"] = &Todo{ID: "todo_sib", Title: "sib", Origin: "lead1", Agents: []TodoAgent{{MachineID: "box", SessionID: "sib001"}},
-			Supervision: &Supervision{Supervisor: "lead1", State: reviewPending}}
+			Supervision: &Supervision{Supervisor: "lead1", State: state}}
 		s.todos.mu.Unlock()
 	}
 	t.Run("A blockers: another working task or follow-up blocks; stopped sibling does not", func(t *testing.T) {
@@ -591,7 +591,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 			block bool
 			setup func(*Service, *fakeHub)
 		}{
-			{"another working task", true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking) }},
+			{"another working task", true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking, "") }},
 			{"follow-up this direction", true, func(s *Service, f *fakeHub) {
 				setTasks(s, schedule.Task{ID: "fu1", Title: "fu", Prompt: "p", Repeat: schedule.RepeatOnce,
 					At: time.Now().Add(time.Hour), Enabled: true, SessionID: "lead1"})
@@ -619,7 +619,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 		}
 	})
 	t.Run("stopped sibling is not active after the session list shows it idle", func(t *testing.T) {
-		s, f, todo := newAsk(t, true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusIdle) })
+		s, f, todo := newAsk(t, true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusIdle, reviewPending) })
 		res := review(t, s, f, todo)
 		waitFor(t, "held ask", func() bool { return askOf(s, todo.ID) != nil && !askOf(s, todo.ID).AskedAt.IsZero() })
 		flushSuperviseDigest(t, context.Background(), s)
@@ -628,7 +628,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 		}
 	})
 	t.Run("B 2h01m tells once, no repeat, reload keeps told", func(t *testing.T) {
-		s, f, todo := newAsk(t, false, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking) })
+		s, f, todo := newAsk(t, false, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking, "") })
 		review(t, s, f, todo)
 		waitFor(t, "held ask", func() bool { return askOf(s, todo.ID) != nil && !askOf(s, todo.ID).AskedAt.IsZero() })
 		setAsked(s, todo.ID, time.Now().Add(-directionwake.FallbackAfter-time.Minute))
@@ -652,7 +652,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 		}
 	})
 	t.Run("answered held decision is never told by B", func(t *testing.T) {
-		s, f, todo := newAsk(t, false, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking) })
+		s, f, todo := newAsk(t, false, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusWorking, "") })
 		review(t, s, f, todo)
 		waitFor(t, "held ask", func() bool { return askOf(s, todo.ID) != nil && !askOf(s, todo.ID).AskedAt.IsZero() })
 		if rec := answerAsk(s, todo.ID, map[string]string{}); rec.Code != 200 {
