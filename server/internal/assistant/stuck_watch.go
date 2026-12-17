@@ -269,9 +269,6 @@ func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time
 	if !ok {
 		return stuckCase{}, false
 	}
-	if !ok {
-		return stuckCase{}, false
-	}
 	// A declared quiet window only covers a genuinely working-but-silent Agent. A stopped
 	// Agent, a vanished session (not_started/stopped) and the owner-wait rules still speak.
 	if cause == stuckNoProgress && stallpolicy.Active(v.QuietUntil, now) {

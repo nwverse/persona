@@ -615,7 +615,7 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 func r3Check(t *testing.T, mode string) {
 	s, todo, at := r3Deadline(t, mode)
 	for _, g := range s.stuckWatch(t.Context(), at, nil) {
-		if g.Todo == todo.ID && strings.HasPrefix(g.Key, stuckOverdue+"@") {
+		if g.Todo == todo.ID && (strings.HasPrefix(g.Key, stuckOverdue+"@") || strings.HasPrefix(g.Key, stuckNoProgress+"@")) {
 			t.Fatal(mode + " reset missing")
 		}
 	}
@@ -652,7 +652,7 @@ func TestQuietWindowWiringChain(t *testing.T) {
 		}
 	}
 	s.startSupervisionRound(t.Context(), id)
-	if todoNow(s, id).Supervision.QuietUntil != nil {
+	if z := todoNow(s, id).Supervision; z.QuietUntil != nil || z.QuietSince != nil {
 		t.Fatal("M6")
 	}
 	_, _, err = s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
