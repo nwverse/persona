@@ -2024,6 +2024,13 @@ and the newest page after evicting the parsed export. The list needs native back
 must show the live prompt and tools even before they appear in the export. A raw checkpoint cannot reconstruct
 hidden retries or renumbered steps. Resume the live projection from its immutable prefix.
 
+## Measure Antigravity worker reads after the list has caught up (#34328)
+
+A turn can finish before its session row is published. The delayed list and the export poll can both read the
+transcript independently of a worker check. In a cache test, wait for the row with the reply and the timer, then
+evict the transcript and start counting reads. Keep the export poll outside that window. Advance the clock by an
+offset when testing expiry so that the polling helper can still reach its own deadline.
+
 ## An Antigravity list without transcript rereads still reread its small files
 
 With transcripts reused, every session list still read agy's `settings.json` once per session, its
@@ -2904,7 +2911,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/node/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only
