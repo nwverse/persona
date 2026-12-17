@@ -101,16 +101,17 @@ func TestHoldNoticeLanguageFollowsQuestionScript(t *testing.T) {
 	}
 }
 
-// all_confirm holds a clean draft with no finding: the built-in line must stay neutral and must not claim the
-// message contained sensitive information, in every shipped language.
+// all_confirm holds a clean draft with no finding: the built-in line must stay neutral, must not claim the message
+// contained sensitive information, and must not promise a later reply (the owner may drop the draft or it may
+// expire), in every shipped language.
 func TestHoldNoticeAllConfirmUsesNeutralCopy(t *testing.T) {
 	cases := []struct {
 		question string
 		want     string
 	}{
-		{"项目进展如何？", "已收到，本人确认后"},
-		{"プロジェクトの進捗は？", "本人の確認後"},
-		{"What is the project status?", "queued for the owner's confirmation"},
+		{"项目进展如何？", "正在等待本人确认"},
+		{"プロジェクトの進捗は？", "本人の確認を待っています"},
+		{"What is the project status?", "waiting for the owner's confirmation"},
 	}
 	for _, tc := range cases {
 		got := holdNoticeText(&testHost{}, context.Background(), tc.question, "", "manual_approval_required")
@@ -118,10 +119,13 @@ func TestHoldNoticeAllConfirmUsesNeutralCopy(t *testing.T) {
 			t.Fatalf("neutral notice for %q = %q, want substring %q", tc.question, got, tc.want)
 		}
 	}
-	for _, sensitive := range []string{"需要本人确认的信息", "needs the owner's confirmation, so", "確認が必要な情報を含む"} {
+	for _, forbidden := range []string{
+		"需要本人确认的信息", "会在这里回复", "will reply here", "they will reply",
+		"needs the owner's confirmation, so", "確認が必要な情報を含む", "こちらで返信します",
+	} {
 		got := holdNoticeText(&testHost{}, context.Background(), "project status", "", "manual_approval_required")
-		if strings.Contains(got, sensitive) {
-			t.Fatalf("neutral notice must not claim a sensitive finding, got %q", got)
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("neutral notice must not claim a sensitive finding or promise a reply, got %q (forbidden %q)", got, forbidden)
 		}
 	}
 	// A custom notice still wins over the reason-specific built-in line.
@@ -142,7 +146,7 @@ func TestAllConfirmHoldSendsNeutralBuiltInNotice(t *testing.T) {
 		t.Fatalf("notices = %d, want 1: %+v", len(notices), h.sends)
 	}
 	text, _ := notices[0]["text"].(string)
-	if !strings.Contains(text, "已收到，本人确认后") {
+	if !strings.Contains(text, "正在等待本人确认") {
 		t.Fatalf("all_confirm notice must use the neutral built-in copy, got %q", text)
 	}
 }
@@ -211,13 +215,13 @@ func TestReviewUnavailableConfirmUsesNeutralNotice(t *testing.T) {
 		t.Fatalf("review_unavailable hold must send one notice: %+v", h.sends)
 	}
 	text, _ := notices[0]["text"].(string)
-	if !strings.Contains(text, "已收到，本人确认后") {
+	if !strings.Contains(text, "正在等待本人确认") {
 		t.Fatalf("review_unavailable notice must be neutral, got %q", text)
 	}
 	if strings.Contains(text, "需要本人确认的信息") {
 		t.Fatalf("review_unavailable notice must not imply a sensitive finding, got %q", text)
 	}
-	if got := holdNoticeText(&testHost{}, context.Background(), "project status", "", "review_unavailable"); !strings.Contains(got, "queued for the owner's confirmation") {
+	if got := holdNoticeText(&testHost{}, context.Background(), "project status", "", "review_unavailable"); !strings.Contains(got, "waiting for the owner's confirmation") {
 		t.Fatalf("en review_unavailable notice = %q", got)
 	}
 }
