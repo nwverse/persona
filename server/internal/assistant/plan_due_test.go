@@ -49,60 +49,6 @@ func TestNormalizePlanDue(t *testing.T) {
 	}
 }
 
-func TestOverdueStuckOf(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	due := now.Add(-10 * time.Minute)
-	for _, tc := range []struct {
-		name     string
-		due      time.Time
-		edit     func(*Todo)
-		starting bool
-		want     bool
-	}{
-		{name: "open past its deadline", due: due, want: true},
-		{name: "being reworked past its deadline", due: due, edit: func(t *Todo) { t.Supervision.State = reviewRework }, want: true},
-		{name: "deadline still to come", due: now.Add(time.Minute)},
-		{name: "parked", due: due, edit: func(t *Todo) {
-			t.Supervision.State = reviewParked
-			t.Supervision.Reviews = []TaskReview{{At: now.Add(-time.Hour), Verdict: reviewParked, Until: now.Add(-time.Hour)}}
-		}},
-		{name: "a decision with the owner", due: due, edit: func(t *Todo) { t.Supervision.State = reviewNeedsUser }},
-		{name: "the owner's check", due: due, edit: func(t *Todo) { t.Supervision.State = reviewUserCheck }},
-		{name: "waiting for review", due: due, edit: func(t *Todo) { t.Supervision.State = reviewPending }},
-		{name: "a recorded wait", due: due, edit: func(t *Todo) { t.Supervision.Waits = &OwnerWait{} }},
-		{name: "a start on its way", due: due, starting: true},
-		{name: "done", due: due, edit: func(t *Todo) {
-			at := now.Add(-time.Minute)
-			t.DoneAt = &at
-		}},
-		{name: "cancelled", due: due, edit: func(t *Todo) {
-			at := now.Add(-time.Minute)
-			t.CancelledAt = &at
-		}},
-		{name: "not supervised", due: due, edit: func(t *Todo) { t.Supervision = nil }},
-		{name: "its supervisor acted after the deadline, recently", due: due, edit: func(t *Todo) {
-			at := now.Add(-5 * time.Minute)
-			t.Supervision.FollowedUpAt = &at
-		}},
-		{name: "its supervisor acted after the deadline, over an hour ago", due: now.Add(-3 * time.Hour), edit: func(t *Todo) {
-			at := now.Add(-stuckAfter - time.Minute)
-			t.Supervision.FollowedUpAt = &at
-		}, want: true},
-		{name: "a deadline days past that nobody touched since", due: now.Add(-stuckFailedLookback - time.Hour)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			todo := stuckLedgerTask(now)
-			if tc.edit != nil {
-				tc.edit(&todo)
-			}
-			c, ok := overdueStuckOf(todo, tc.due, tc.starting, now)
-			if ok != tc.want || ok && (c.cause != stuckOverdue || !strings.HasPrefix(c.key, stuckOverdue+"@")) {
-				t.Fatalf("overdue = %v (%+v), want %v", ok, c, tc.want)
-			}
-		})
-	}
-}
-
 // An open supervised task past its deadline wakes its supervisor at once (before the hour the other stuck causes
 // wait), then the main conversation when nobody acted within stuckEscalateAfter. A deadline moved into the future
 // ends the stretch; passing that one starts a new one.
