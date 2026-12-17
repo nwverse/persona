@@ -3,8 +3,8 @@
 // recorded while one is, and the meetings so far. A web recording transcribes on the hub only (the owner's decision):
 // the page says so before the first one, and says why when the hub can't. Above it, a meeting this browser did not finish
 // (a tab closed, the hub out of reach at the end) is being finished, or how that went (recorder.ts finishKeptMeetings).
-// On a hub that lists meetings_join, and once the owner turns the card on in Settings › Labs (it is an optional
-// placement, `module/recording/online-meetings`, hidden until then), Online meetings follows the quick start:
+// On a hub that lists meetings_join, and once the owner turns the card on in Settings › Labs › Integrations (it is an
+// optional placement, `module/recording/online-meetings`, hidden until then), Online meetings follows the quick start:
 // the owner's upcoming online meetings at every provider the hub has, to join now or book ahead, and the bookings
 // (OnlineMeetings.tsx); the assistant joins and this browser records nothing. Otherwise, on a hub that lists
 // lark_meeting_join, Sound offers a Feishu meeting as before (LarkJoin.tsx), whose card takes the quick start's place
@@ -77,7 +77,7 @@ export function MeetingsPage() {
   useEffect(() => void finishKeptMeetings(), []);
   const others = useRecordingsElsewhere(rec?.id);
   const live = rec && (rec.phase === "starting" || rec.phase === "recording" || rec.phase === "paused");
-  // Online meetings is an optional card: hidden until the owner turns it on in Settings › Labs
+  // Online meetings is an optional card: hidden until the owner turns it on in Settings › Labs › Integrations
   const placements = usePublicUIPlacements();
   const phone = useMedia(PHONE);
   const placed = useMemo(() => projectOnlineMeetings(placements, phone ? "compact" : "regular"), [placements, phone]);

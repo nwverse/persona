@@ -483,7 +483,7 @@ describe("bookings", () => {
     await click('[data-testid="meetings-tab-booked"]');
     await click('[data-testid="booking-row"][data-booking="bk_series"] [data-testid="booking-skip"]');
     await flush();
-    expect(calls("POST", "/meetings/bookings/bk_series/skip")[0].body).toEqual({});
+    expect(calls("POST", "/meetings/bookings/bk_series/skip")[0].body).toEqual({ event_id: "ev_standup_1" });
     await click('[data-testid="booking-row"][data-booking="bk_series"] [data-testid="booking-cancel"]');
     expect(calls("DELETE", "/meetings/bookings/bk_series")).toHaveLength(0);
     expect(q('[data-testid="booking-row"][data-booking="bk_series"]')?.textContent).toContain(t("recording.meetings_cancel_series_ask"));
@@ -665,8 +665,11 @@ describe("where the assistant is, and what overlaps", () => {
   it("labels the provider only when meetings come from more than one", async () => {
     const other = ev({ event_id: "ev_x", title: "Elsewhere", start: onDay(2, 9), end: onDay(2, 10), provider: "example" as never });
     answer("GET /meetings/upcoming", { ...UPCOMING, providers: [...UPCOMING.providers, { provider: "example" as never, calendar: "ready" }], events: [LIVE, other] });
+    answer("GET /meetings/bookings", { bookings: [{ ...SERIES, provider: "example" as never }] });
     await open();
     expect(row("ev_x").querySelector('[data-testid="meeting-row-provider"]')?.textContent).toBe("example");
+    await click('[data-testid="meetings-tab-booked"]');
+    expect(q('[data-testid="booking-row"] [data-testid="booking-provider"]')?.textContent).toBe("example");
   });
 
   it("says where a booking's join is: asked, waiting, or in the meeting", async () => {
@@ -701,5 +704,224 @@ describe("long titles", () => {
     await click(title);
     expect(title.className).not.toContain("line-clamp-2");
     expect(title.getAttribute("aria-expanded")).toBe("true");
+  });
+});
+
+describe("each write is sent once, on what the owner was shown", () => {
+  /** A series at the hub, as meetings/bookings.go keeps it: a skip naming a meeting skips that one (once, however often
+   *  it is asked); one naming none skips the booking's next as the hub has it then, and the booking moves on. */
+  function seriesAtHub(meetings: string[], skipped: string[] = []) {
+    const next = () => meetings.find((id) => !skipped.includes(id));
+    const booking = (): MeetingBooking => {
+      const id = next();
+      return { ...SERIES, next: id ? { event_id: id as never, start: STANDUP.start, end: STANDUP.end } : undefined };
+    };
+    answer("POST /meetings/bookings/bk_series/skip", (body) => {
+      const id = typeof body?.event_id === "string" && body.event_id ? body.event_id : next();
+      if (id && !skipped.includes(id)) skipped.push(id);
+      return booking();
+    });
+    return skipped;
+  }
+
+  it("skips the meeting a booking shows, by its id, when the hub has moved on since the list was read", async () => {
+    answer("GET /meetings/bookings", { bookings: [SERIES] }); // shows ev_standup_1
+    // meanwhile the hub skipped ev_standup_1 elsewhere: its next is ev_standup_2
+    const skipped = seriesAtHub(["ev_standup_1", "ev_standup_2", "ev_standup_3"], ["ev_standup_1"]);
+    await open();
+    await click('[data-testid="meetings-tab-booked"]');
+    await click('[data-testid="booking-row"][data-booking="bk_series"] [data-testid="booking-skip"]');
+    await flush();
+    expect(calls("POST", "/meetings/bookings/bk_series/skip").map((c) => c.body)).toEqual([{ event_id: "ev_standup_1" }]);
+    expect(skipped).toEqual(["ev_standup_1"]); // never ev_standup_2, which the owner was not shown
+  });
+
+  it("skips one meeting of a series when Skip is pressed twice before it shows busy, and says so once", async () => {
+    answer("GET /meetings/bookings", { bookings: [SERIES] });
+    const skipped = seriesAtHub(["ev_standup_1", "ev_standup_2", "ev_standup_3"]);
+    await open();
+    await click('[data-testid="meetings-tab-booked"]');
+    const skip = q<HTMLButtonElement>('[data-testid="booking-row"][data-booking="bk_series"] [data-testid="booking-skip"]')!;
+    await act(async () => {
+      skip.click();
+      skip.click();
+    });
+    await flush();
+    expect(calls("POST", "/meetings/bookings/bk_series/skip")).toHaveLength(1);
+    expect(skipped).toEqual(["ev_standup_1"]);
+    expect(toasts).toEqual([t("recording.meetings_skipped_toast")]);
+  });
+
+  type Twice = { route: string; press: () => Promise<HTMLElement>; then: unknown; says: () => string[] };
+  const presses: [string, Twice][] = [
+    ["Join now on a meeting going on", {
+      route: "POST /meetings/join",
+      press: async () => (await open(), row("ev_live").querySelector<HTMLElement>('[data-testid="meeting-row-join"]')!),
+      then: { provider: "feishu", join_id: "j1", state: "waiting" },
+      says: () => [],
+    }],
+    ["Book on a meeting", {
+      route: "POST /meetings/bookings",
+      press: async () => (await open(), row("ev_review").querySelector<HTMLElement>('[data-testid="meeting-row-book"]')!),
+      then: { ...ONCE, overlaps: [] },
+      says: () => [t("recording.meetings_booked_toast")],
+    }],
+    ["Book on a pasted meeting with a time", {
+      route: "POST /meetings/bookings",
+      press: async () => {
+        await open();
+        await type('[data-testid="meetings-input"]', "https://meetings.example.com/j/123456789");
+        await type('[data-testid="meetings-when"]', "2030-01-02T09:30");
+        return q<HTMLElement>('[data-testid="meetings-paste-go"]')!;
+      },
+      then: { ...ONCE, overlaps: [] },
+      says: () => [t("recording.meetings_booked_toast")],
+    }],
+    ["Cancel on a booking", {
+      route: "DELETE /meetings/bookings/bk_once",
+      press: async () => {
+        answer("GET /meetings/bookings", { bookings: [{ ...ONCE, overlaps: [] }] });
+        await open();
+        await click('[data-testid="meetings-tab-booked"]');
+        return q<HTMLElement>('[data-testid="booking-row"][data-booking="bk_once"] [data-testid="booking-cancel"]')!;
+      },
+      then: { bookings: [] },
+      says: () => [],
+    }],
+    ["Cancel on a join that waits", {
+      route: "DELETE /meetings/joins/j_wait",
+      press: async () => {
+        answer("POST /meetings/join", { provider: "feishu", join_id: "j_wait", state: "waiting" });
+        await open();
+        await click(row("ev_live").querySelector<HTMLElement>('[data-testid="meeting-row-join"]')!);
+        await flush();
+        return q<HTMLElement>('[data-testid="meeting-join-cancel"]')!;
+      },
+      then: { provider: "feishu", join_id: "j_wait", state: "cancelled" },
+      says: () => [],
+    }],
+    ["Allow on a provider's calendar", {
+      route: "POST /meetings/calendar-grant",
+      press: async () => {
+        answer("GET /meetings/upcoming", { providers: [{ provider: "feishu", calendar: "needs_grant" }], events: [], until: at(14 * DAY) });
+        await open();
+        return q<HTMLElement>('[data-testid="meetings-grant-allow"]')!;
+      },
+      then: { link: "https://accounts.example.com/verify?code=1" },
+      says: () => [],
+    }],
+  ];
+
+  it.each(presses)("sends %s once when it is pressed twice before it shows busy, and says nothing of the second", async (_name, c) => {
+    const [method, path] = c.route.split(" ");
+    const release = hold(c.route);
+    const button = await c.press();
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    expect(calls(method, path)).toHaveLength(1);
+    await release(c.then);
+    await flush();
+    expect(calls(method, path)).toHaveLength(1);
+    expect(toasts).toEqual(c.says());
+  });
+
+  it("offers Join now again as soon as a waiting join is cancelled, though the meetings were read while it waited", async () => {
+    // a reload while the assistant waits: the join is kept, and the hub's list says it waits for that meeting
+    localStorage.setItem("persona.meetings.join", JSON.stringify({
+      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    }));
+    const other = ev({ event_id: "ev_other_live", title: "Retro", start: at(-5), end: at(40), in_progress: true });
+    answer("GET /meetings/upcoming", { ...UPCOMING, events: [{ ...LIVE, join_state: "waiting" }, other] });
+    answer("GET /meetings/joins/j_kept", { provider: "feishu", join_id: "j_kept", state: "waiting" });
+    answer("DELETE /meetings/joins/j_kept", { provider: "feishu", join_id: "j_kept", state: "cancelled" });
+    await open();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("waiting");
+    const joinOther = () => row("ev_other_live").querySelector<HTMLButtonElement>('[data-testid="meeting-row-join"]')!;
+    expect(joinOther().disabled).toBe(true);
+    const reads = calls("GET", "/meetings/upcoming").length;
+    const reread = hold("GET /meetings/upcoming"); // the hub's list after the cancel, not in yet
+    await click('[data-testid="meeting-join-cancel"]');
+    await flush();
+    expect(q('[data-testid="meeting-join"]')).toBeNull();
+    expect(joinOther().disabled).toBe(false);
+    expect(q('[data-testid="meetings-join-blocked"]')).toBeNull();
+    expect(calls("GET", "/meetings/upcoming")).toHaveLength(reads + 1);
+    await reread({ ...UPCOMING, events: [LIVE, other] });
+    expect(joinOther().disabled).toBe(false);
+  });
+
+  it("offers Join now again once the hub says a waiting join failed, and reads the meetings again", async () => {
+    localStorage.setItem("persona.meetings.join", JSON.stringify({
+      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    }));
+    const other = ev({ event_id: "ev_other_live", title: "Retro", start: at(-5), end: at(40), in_progress: true });
+    let waits = true;
+    answer("GET /meetings/upcoming", () => ({ ...UPCOMING, events: [waits ? { ...LIVE, join_state: "waiting" } : LIVE, other] }));
+    // read at once after the reload: the meeting never started
+    answer("GET /meetings/joins/j_kept", () => {
+      waits = false;
+      return { provider: "feishu", join_id: "j_kept", state: "failed", message: "The meeting never started.", retryable: true };
+    });
+    await open();
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("failed");
+    await click('[data-testid="meeting-join-dismiss"]');
+    expect(row("ev_other_live").querySelector<HTMLButtonElement>('[data-testid="meeting-row-join"]')!.disabled).toBe(false);
+    expect(row("ev_live").querySelector('[data-testid="meeting-row-waiting"]')).toBeNull();
+  });
+
+  it("keeps Join now off after the assistant got into a meeting and its card was closed: the meetings are read again", async () => {
+    const other = ev({ event_id: "ev_other_live", title: "Retro", start: at(-5), end: at(40), in_progress: true });
+    let joined = false;
+    answer("GET /meetings/upcoming", () => ({ ...UPCOMING, events: [joined ? { ...LIVE, join_state: "joined" } : LIVE, other] }));
+    answer("POST /meetings/join", () => {
+      joined = true;
+      return { provider: "feishu", join_id: "j_in", state: "joined", recording_id: "rec-in" };
+    });
+    await open();
+    await click(row("ev_live").querySelector<HTMLElement>('[data-testid="meeting-row-join"]')!);
+    await flush();
+    expect(q('[data-testid="meeting-join"]')?.getAttribute("data-phase")).toBe("joined");
+    await click('[data-testid="meeting-join-dismiss"]');
+    expect(row("ev_live").querySelector('[data-testid="meeting-row-in"]')).not.toBeNull();
+    expect(row("ev_other_live").querySelector<HTMLButtonElement>('[data-testid="meeting-row-join"]')!.disabled).toBe(true);
+  });
+
+  it("never brings back a booking cancelled while the first read of the bookings was still out", async () => {
+    answer("GET /meetings/upcoming", { ...UPCOMING, events: [LIVE, { ...STANDUP, booking_id: "bk_series", booking_repeat: "series" }, REVIEW] });
+    const slow = hold("GET /meetings/bookings");
+    answer("DELETE /meetings/bookings/bk_series", { bookings: [] });
+    await open();
+    await click(row("ev_standup_1").querySelector<HTMLElement>('[data-testid="meeting-row-manage"]')!);
+    await click(menuItem(t("recording.meetings_cancel_series")));
+    await click(menuItem(t("recording.meetings_cancel_series_confirm")));
+    await flush();
+    expect(calls("DELETE", "/meetings/bookings/bk_series")).toHaveLength(1);
+    await slow({ bookings: [SERIES] }); // the list from before the cancel
+    await flush();
+    await click('[data-testid="meetings-tab-booked"]');
+    expect(qa('[data-testid="booking-row"]')).toHaveLength(0);
+    expect(q('[data-testid="bookings-empty"]')).not.toBeNull();
+  });
+
+  it("names no other meeting for an overlap when the other booking's next meeting is at another time", async () => {
+    // bk_series' next is tomorrow at 10:00; the review it overlaps is in three days at 14:00 (a meeting not read here)
+    answer("GET /meetings/upcoming", { ...UPCOMING, events: [LIVE, { ...REVIEW, overlaps: ["bk_series" as never] }] });
+    answer("GET /meetings/bookings", { bookings: [SERIES] });
+    await open();
+    expect(row("ev_review").querySelector('[data-testid="meeting-row-overlap"]')?.textContent).toBe(t("recording.meetings_overlaps_unbooked"));
+  });
+
+  it("reads a source it does not know as the owner's, and offers no cancel of a booking whose scope it does not know", async () => {
+    answer("GET /meetings/bookings", { bookings: [{ ...ONCE, overlaps: [], source: "calendar_sync", repeat: "every_other" }] });
+    await open();
+    await click('[data-testid="meetings-tab-booked"]');
+    const booking = q('[data-testid="booking-row"]')!;
+    expect(booking.querySelector('[data-testid="booking-source"]')?.textContent).toBe(t("recording.meetings_source_owner"));
+    expect(booking.textContent).not.toContain(t("recording.meetings_once"));
+    expect(booking.querySelector<HTMLButtonElement>('[data-testid="booking-cancel"]')!.disabled).toBe(true);
+    expect(booking.querySelector('[data-testid="booking-skip"]')).toBeNull();
   });
 });

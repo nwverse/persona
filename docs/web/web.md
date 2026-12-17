@@ -4415,18 +4415,21 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   `schema/wire/meetings.schema.json`, docs/protocol/protocol.md "Meetings: joining and booking ahead"): an optional card
   under the quick start, one placement, `module/recording/online-meetings` in `core/media.online-meetings`
   (`views/meetings/online-meetings-placements.ts`), hidden in every scope until the owner turns it on with **Settings ›
-  Labs › Online meetings on the Meetings page** (`views/settings/labs-online-meetings.ts`, which writes that placement
-  for the window's size; nothing else stores it). It shows on a hub that lists `meetings_join`, and every control in it
-  is bound to the placement, so none is reachable while it is hidden. The owner's upcoming online meetings at every
-  provider, by day (14 days, then 14 more at a time), each with one action: **Join now** while it goes on, **Book**
-  before it (a repeating one: this meeting or every meeting of the series), or **Manage** a booked one (skip this one,
-  cancel the booking or the series, by the scope the hub says it covers). A meeting link or number pastes with an
-  optional start (none: join now; one: book it then). **Booked** lists the bookings by their next meeting, with Skip and
-  Cancel. The join asked for now shows joining, waiting, in the meeting or failed in the hub's words, with what the hub
-  says to offer. While the card is on, the Feishu source leaves **Sound** (the card lists Feishu meetings too); while it
-  is off, the page is as before. Mock: `MOCK_MEETINGS=1` (`scripts/mock/meetings_mock.py`); shots at 390 and 1280 px,
-  light and dark: `node web/e2e/meetings-join.mjs <web origin> <mock hub origin> <out directory> [en|zh-Hans|ja]` (its
-  header has the commands that start both).
+  Labs › Integrations › Online meetings on the Meetings page** (`views/settings/labs-online-meetings.ts`, which writes
+  that placement for the window's size; nothing else stores it). It shows on a hub that lists `meetings_join`, and every
+  control in it is bound to the placement, so none is reachable while it is hidden. The owner's upcoming online meetings
+  at every provider, by day (14 days, then 14 more at a time), each with one action: **Join now** while it goes on,
+  **Book** before it (a repeating one: this meeting or every meeting of the series), or **Manage** a booked one (skip
+  this one, cancel the booking or the series, by the scope the hub says it covers). A meeting link or number pastes with
+  an optional start (none: join now; one: book it then). **Booked** lists the bookings by their next meeting, with Skip
+  and Cancel; Skip names the meeting shown, so a list behind the hub never skips one the owner did not see. Each write
+  is sent once until it is answered (a second press meanwhile sends nothing), and a read of the bookings sent before a
+  cancel was answered is dropped. The join asked for now shows joining, waiting, in the meeting or failed in the hub's
+  words, with what the hub says to offer; once it is answered or ends, the meetings are read again, so a join that ended
+  never keeps Join now off. While the card is on, the Feishu source leaves **Sound** (the card lists Feishu meetings
+  too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1` (`scripts/mock/meetings_mock.py`); shots at 390
+  and 1280 px, light and dark: `node web/e2e/meetings-join.mjs <web origin> <mock hub origin> <out directory>
+  [en|zh-Hans|ja]` (its header has the commands that start both).
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 

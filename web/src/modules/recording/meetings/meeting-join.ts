@@ -81,7 +81,8 @@ export interface MeetingsState {
   /** The last read of the bookings failed: the list is not shown as empty, and nothing in it may be cancelled. */
   bookingsFailed: boolean;
   join: JoinView | null;
-  /** What a request in flight acts on (bookKey, a booking's id): its button shows busy. */
+  /** What a request in flight acts on (bookKey, a booking's id, grantKey): its button shows busy, and the same request
+   *  is not sent again until it is answered. */
   busy: Record<string, true>;
 }
 
@@ -93,6 +94,9 @@ const listeners = new Set<() => void>();
 let joinGen = 0;
 /** Moves on with every read of the upcoming meetings: an older answer is dropped. */
 let readGen = 0;
+/** Moves on with every read of the bookings, and with a cancel's answer: an answer to a read sent before is dropped (a
+ *  slow first read never brings back a booking cancelled meanwhile). */
+let bookingsGen = 0;
 
 export const meetingsState = () => state;
 export function subscribeMeetings(l: () => void): () => void {
@@ -114,10 +118,25 @@ function busy(key: string, on: boolean) {
   set({ busy: next });
 }
 
+/** Sends a write under `key`, busy until it is answered. A second one under the same key meanwhile (a button pressed
+ *  twice before it shows busy) sends nothing and comes to null: the first one's answer is the one said. The check and
+ *  the mark happen before anything is awaited, so two presses in the same tick still send one. */
+async function once<T>(key: string, write: () => Promise<T>): Promise<T | null> {
+  if (state.busy[key]) return null;
+  busy(key, true);
+  try {
+    return await write();
+  } finally {
+    busy(key, false);
+  }
+}
+
 /** The key a calendar meeting's Book button goes busy under. */
 export const bookKey = (e: Pick<MeetingOccurrence, "provider" | "event_id">) => `book:${e.provider}:${e.event_id}`;
 /** The key the typed meeting's Book goes busy under. */
 export const TYPED_KEY = "book:typed";
+/** The key a provider's calendar Allow goes busy under. */
+export const grantKey = (provider: string) => `grant:${provider}`;
 
 /** A waiting join outlives a reload: until its meeting starts the hub lists no recording for it. */
 function keep(join: JoinView | null) {
@@ -176,6 +195,9 @@ const usable = (e: unknown): e is MeetingOccurrence => {
     && typeof x.start === "string" && Number.isFinite(Date.parse(x.start)) && typeof x.end === "string" && Number.isFinite(Date.parse(x.end)));
 };
 
+/** A meeting as the page keeps it: a title the hub left out reads as none (the row says Untitled). */
+const kept = (e: MeetingOccurrence): MeetingOccurrence => (typeof e.title === "string" ? e : { ...e, title: "" });
+
 /** A provider's calendar as the page reads it: an access this app does not know reads as unavailable, and a pending
  *  grant without a page this app can open as none open (Allow asks for one). */
 function providerStatus(p: Partial<MeetingProviderStatus> | null | undefined): MeetingProviderStatus | null {
@@ -204,7 +226,7 @@ async function readPages(pages: number) {
       const k = `${e.provider}\n${e.event_id}`;
       if (seen.has(k)) continue;
       seen.add(k);
-      events.push(e);
+      events.push(kept(e));
     }
   };
   add(first?.events);
@@ -229,7 +251,9 @@ export async function readUpcoming(quiet = false): Promise<void> {
     if (mine === readGen) set({ upcoming: { state: "ready", ...got, pages, more: false } });
   } catch (e) {
     if (mine !== readGen || goneOff(e)) return;
-    if (!quiet || state.upcoming.state !== "ready") set({ upcoming: { state: "failed" } });
+    const now = state.upcoming;
+    if (!quiet || now.state !== "ready") set({ upcoming: { state: "failed" } });
+    else if (now.more) set({ upcoming: { ...now, more: false } }); // a Show more this read overtook is over too
   }
 }
 
@@ -243,7 +267,7 @@ export async function readMore(): Promise<void> {
     const next = await readPage(cur.until);
     if (mine !== readGen) return;
     const seen = new Set(cur.events.map((e) => `${e.provider}\n${e.event_id}`));
-    const added = (Array.isArray(next?.events) ? next.events : []).filter((e) => usable(e) && !seen.has(`${e.provider}\n${e.event_id}`));
+    const added = (Array.isArray(next?.events) ? next.events : []).filter((e) => usable(e) && !seen.has(`${e.provider}\n${e.event_id}`)).map(kept);
     set({ upcoming: { ...cur, events: [...cur.events, ...added], until: typeof next?.until === "string" ? next.until : cur.until, pages: cur.pages + 1, more: false } });
   } catch (e) {
     if (mine !== readGen || goneOff(e)) return;
@@ -255,23 +279,25 @@ export async function readMore(): Promise<void> {
 
 /** POST …/calendar-grant: the provider's page that lets the assistant read the owner's calendar, shown as a link the
  *  owner taps (a tab opened after the answer comes is one Safari blocks). "unavailable": the hub doesn't offer it;
- *  null: meetings went off. Throws otherwise. */
-export async function askCalendarGrant(provider: string): Promise<string | "unavailable" | null> {
-  try {
-    const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: { provider } });
-    const link = safeWebURL(r?.link, true);
-    if (!link) throw new Error("no link");
-    // the hub has one open now; its next read says so too, with the same page
-    patchProvider(provider, { grant_pending: true, grant_link: link });
-    return link;
-  } catch (e) {
-    if (goneOff(e)) return null;
-    if (refusal(e) === "calendar_grant_unavailable") {
-      patchProvider(provider, { calendar: "unavailable", grant_pending: undefined, grant_link: undefined });
-      return "unavailable";
+ *  null: meetings went off, or one is being asked for already (nothing is sent). Throws otherwise. */
+export function askCalendarGrant(provider: string): Promise<string | "unavailable" | null> {
+  return once(grantKey(provider), async (): Promise<string | "unavailable" | null> => {
+    try {
+      const r = await api<MeetingCalendarGrant>("/meetings/calendar-grant", { method: "POST", json: { provider } });
+      const link = safeWebURL(r?.link, true);
+      if (!link) throw new Error("no link");
+      // the hub has one open now; its next read says so too, with the same page
+      patchProvider(provider, { grant_pending: true, grant_link: link });
+      return link;
+    } catch (e) {
+      if (goneOff(e)) return null;
+      if (refusal(e) === "calendar_grant_unavailable") {
+        patchProvider(provider, { calendar: "unavailable", grant_pending: undefined, grant_link: undefined });
+        return "unavailable";
+      }
+      throw e;
     }
-    throw e;
-  }
+  });
 }
 
 function patchProvider(provider: string, patch: Partial<MeetingProviderStatus>) {
@@ -282,13 +308,14 @@ function patchProvider(provider: string, patch: Partial<MeetingProviderStatus>) 
 
 // ---- bookings ----
 
-/** GET …/bookings. */
+/** GET …/bookings; an answer to an earlier read, or to one sent before a cancel was answered, is dropped. */
 export async function readBookings(): Promise<void> {
+  const mine = ++bookingsGen;
   try {
     const r = await api<MeetingBookings>("/meetings/bookings");
-    set({ bookings: Array.isArray(r?.bookings) ? r.bookings : [], bookingsFailed: false });
+    if (mine === bookingsGen) set({ bookings: Array.isArray(r?.bookings) ? r.bookings : [], bookingsFailed: false });
   } catch (e) {
-    if (goneOff(e)) return;
+    if (mine !== bookingsGen || goneOff(e)) return;
     set({ bookingsFailed: true }); // never shown as an empty list: what shows stays, and nothing in it may be cancelled
   }
 }
@@ -297,67 +324,81 @@ export async function readBookings(): Promise<void> {
  *  (in the hub's words, "" when it gave none). */
 export type BookResult = { ok: true; booking: MeetingBooking } | { ok: false; input: boolean; words: string };
 
-/** POST …/bookings; the bookings and the meetings are read again after it. */
-export async function book(request: MeetingBookingRequest, key: string): Promise<BookResult> {
-  busy(key, true);
-  try {
-    const booking = await api<MeetingBooking>("/meetings/bookings", { method: "POST", json: request });
-    void readBookings();
-    void readUpcoming(true);
-    return { ok: true, booking };
-  } catch (e) {
-    if (goneOff(e)) return { ok: false, input: false, words: refusalWords(e) };
-    return { ok: false, input: refusal(e) === "invalid_request" && Boolean(request.input), words: refusalWords(e) };
-  } finally {
-    busy(key, false);
-  }
+/** POST …/bookings; the bookings and the meetings are read again after it. Null: one under `key` is being asked for
+ *  already, and nothing is sent. */
+export function book(request: MeetingBookingRequest, key: string): Promise<BookResult | null> {
+  return once(key, async (): Promise<BookResult> => {
+    try {
+      const booking = await api<MeetingBooking>("/meetings/bookings", { method: "POST", json: request });
+      void readBookings();
+      void readUpcoming(true);
+      return { ok: true, booking };
+    } catch (e) {
+      if (goneOff(e)) return { ok: false, input: false, words: refusalWords(e) };
+      return { ok: false, input: refusal(e) === "invalid_request" && Boolean(request.input), words: refusalWords(e) };
+    }
+  });
 }
 
 /** What a cancel came to: done, refused because the booking is not what was shown (it is read again), or failed. */
 export type CancelResult = "ok" | "changed" | "failed";
 
-/** DELETE …/bookings/{id}?repeat=: the booking as shown, one meeting (once) or a whole series: the hub refuses one
- *  that is not that (booking_changed), never cancelling wider than the owner was shown. */
-export async function cancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat): Promise<CancelResult> {
-  busy(id, true);
-  try {
-    const r = await api<MeetingBookings>(`/meetings/bookings/${encodeURIComponent(id)}?repeat=${encodeURIComponent(repeat)}`, { method: "DELETE" });
-    set({ bookings: Array.isArray(r?.bookings) ? r.bookings : (state.bookings ?? []).filter((b) => b.id !== id), bookingsFailed: false });
-    void readUpcoming(true);
-    return "ok";
-  } catch (e) {
-    const code = refusal(e);
-    if (code === "not_found") {
-      set({ bookings: (state.bookings ?? []).filter((b) => b.id !== id) });
-      void readUpcoming(true);
-      return "ok";
-    }
-    if (code === "booking_changed") {
-      void readBookings();
-      void readUpcoming(true);
-      return "changed";
-    }
-    goneOff(e);
-    return "failed";
-  } finally {
-    busy(id, false);
-  }
+/** The bookings without one that is gone: the list shown loses it at once, and is read again (a read sent before is
+ *  dropped, so it never brings the booking back). */
+function dropBooking(id: MeetingBookingID) {
+  if (state.bookings) set({ bookings: state.bookings.filter((b) => b.id !== id) });
+  void readBookings();
 }
 
-/** POST …/bookings/{id}/skip: one meeting of a series (the one `event` names, else its next). */
-export async function skipBooking(id: MeetingBookingID, event?: MeetingEventID): Promise<boolean> {
-  busy(id, true);
-  try {
-    await api<MeetingBooking>(`/meetings/bookings/${encodeURIComponent(id)}/skip`, { method: "POST", json: event ? { event_id: event } : {} });
-    void readBookings();
-    void readUpcoming(true);
-    return true;
-  } catch (e) {
-    goneOff(e);
-    return false;
-  } finally {
-    busy(id, false);
-  }
+/** DELETE …/bookings/{id}?repeat=: the booking as shown, one meeting (once) or a whole series: the hub refuses one
+ *  that is not that (booking_changed), never cancelling wider than the owner was shown. Null: a cancel or a skip of
+ *  it is being asked for already, and nothing is sent. */
+export function cancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat): Promise<CancelResult | null> {
+  return once(id, async (): Promise<CancelResult> => {
+    try {
+      const r = await api<MeetingBookings>(`/meetings/bookings/${encodeURIComponent(id)}?repeat=${encodeURIComponent(repeat)}`, { method: "DELETE" });
+      if (Array.isArray(r?.bookings)) {
+        bookingsGen++; // the hub's list after the cancel: a read sent before it is older
+        set({ bookings: r.bookings, bookingsFailed: false });
+      } else {
+        dropBooking(id);
+      }
+      void readUpcoming(true);
+      return "ok";
+    } catch (e) {
+      const code = refusal(e);
+      if (code === "not_found") {
+        dropBooking(id);
+        void readUpcoming(true);
+        return "ok";
+      }
+      if (code === "booking_changed") {
+        void readBookings();
+        void readUpcoming(true);
+        return "changed";
+      }
+      goneOff(e);
+      return "failed";
+    }
+  });
+}
+
+/** POST …/bookings/{id}/skip: one meeting of a series, the one `event` names: the meeting the owner was shown, so a
+ *  list that is behind the hub never skips one they did not see (the hub skips a named meeting once, however often
+ *  it is asked). Without one, the hub skips the booking's next. Null: a skip or a cancel of it is being asked for
+ *  already, and nothing is sent. */
+export function skipBooking(id: MeetingBookingID, event?: MeetingEventID): Promise<boolean | null> {
+  return once(id, async () => {
+    try {
+      await api<MeetingBooking>(`/meetings/bookings/${encodeURIComponent(id)}/skip`, { method: "POST", json: event ? { event_id: event } : {} });
+      void readBookings();
+      void readUpcoming(true);
+      return true;
+    } catch (e) {
+      goneOff(e);
+      return false;
+    }
+  });
 }
 
 // ---- joining now ----
@@ -419,7 +460,9 @@ export async function joinNow(request: MeetingJoinRequest, title: string, provid
   set({ join: { phase: "joining", request, title, provider: request.provider ?? provider, message: "", retryable: false, offer: "none", readAt: Date.now() } });
   try {
     const answer = await api<MeetingJoin>("/meetings/join", { method: "POST", json: request });
-    if (mine === joinGen) take(answer, Date.now());
+    if (mine !== joinGen) return;
+    take(answer, Date.now());
+    joinMoved(request);
   } catch (e) {
     if (mine !== joinGen) return;
     if (refusal(e) === "invalid_request" && request.input) {
@@ -446,21 +489,27 @@ export async function pollJoin(): Promise<void> {
   const mine = joinGen;
   try {
     const answer = await api<MeetingJoin>(`/meetings/joins/${encodeURIComponent(cur.joinId)}`);
-    if (mine === joinGen && state.join?.joinId === cur.joinId) take(answer, Date.now());
+    if (mine !== joinGen || state.join?.joinId !== cur.joinId) return;
+    take(answer, Date.now());
+    if (state.join?.phase !== "waiting") joinMoved(cur.request);
   } catch (e) {
     if (mine !== joinGen || state.join?.joinId !== cur.joinId) return;
     const code = refusal(e);
-    if (code === "not_found") return set({ join: null });
+    if (code === "not_found") {
+      set({ join: null });
+      return joinMoved(cur.request);
+    }
     if (hides(code)) return set({ join: null, off: true });
   }
 }
 
 /** Stops a waiting join (DELETE …/joins/{id}) and shows where it is then: gone when cancelled, joined (with a word that
  *  the meeting had started first, and its notes) when it lost that race. False: the hub refused or could not be
- *  reached, or still waits, and the card stays. */
-export async function cancelJoin(): Promise<boolean> {
+ *  reached, or still waits, and the card stays. Null: a cancel of it is being asked for already, and nothing is sent. */
+export async function cancelJoin(): Promise<boolean | null> {
   const cur = state.join;
   if (!cur) return true;
+  if (cur.cancelling) return null;
   if (!cur.joinId) {
     leaveJoin();
     return true;
@@ -480,6 +529,7 @@ export async function cancelJoin(): Promise<boolean> {
   if (phase === "joined") {
     take(answer, Date.now());
     if (state.join) set({ join: { ...state.join, note: "late" } });
+    joinMoved(cur.request);
     return true;
   }
   if (phase === "waiting") {
@@ -487,7 +537,32 @@ export async function cancelJoin(): Promise<boolean> {
     return false;
   }
   leaveJoin();
+  joinMoved(cur.request);
   return true;
+}
+
+/** The hub answered a join, or one ended (cancelled, failed, joined, no longer followed): where the assistant is in each
+ *  meeting is read again, the hub's to say. A join that ended other than in its meeting no longer holds that meeting
+ *  meanwhile: what the page read of it before (a row's or a booking's join state) would keep every Join now off with no
+ *  card left to cancel. */
+function joinMoved(request: MeetingJoinRequest) {
+  if (!joinActive(state.join) && request.event_id) {
+    const same = (provider: string, event?: string) => event === request.event_id && (!request.provider || provider === request.provider);
+    const up = state.upcoming;
+    const events = up.state === "ready" ? up.events.map((e) => {
+      if (!e.join_state || !same(e.provider, e.event_id)) return e;
+      const { join_state: _gone, ...rest } = e;
+      return rest;
+    }) : [];
+    const bookings = state.bookings?.map((b) => {
+      if (!b.next || !(b.next.join_state || b.next.join_id) || !same(b.provider, b.next.event_id)) return b;
+      const { join_state: _gone, join_id: _id, ...next } = b.next;
+      return { ...b, next };
+    }) ?? null;
+    set({ ...(up.state === "ready" ? { upcoming: { ...up, events } } : {}), bookings });
+  }
+  void readUpcoming(true);
+  void readBookings();
 }
 
 /** The card goes; the meetings show again. */
@@ -572,6 +647,7 @@ export function typedStart(local: string): string | null {
 export function resetMeetingsForTest() {
   joinGen++;
   readGen++;
+  bookingsGen++;
   state = fresh();
   listeners.forEach((l) => l());
 }
