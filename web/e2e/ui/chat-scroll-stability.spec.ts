@@ -1074,6 +1074,7 @@ test.describe("chat-scroll-stability real Chromium regression suite", () => {
         initialTailTurns: 20,
       });
       const scroller = page.locator("[data-chat-scroll]");
+      await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
       await scroller.evaluate((el) => {
         el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
         el.scrollTop = 200;

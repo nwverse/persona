@@ -1733,13 +1733,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     readingAnchor.current = { session: sessionKey, line, offset: contentTop - scrollTop, contentTop, block, readingQuestion };
     semanticAnchor.current = captureSemanticAnchor(el, sessionKey, viewTop, locator);
   }, [sessionKey]);
-  // A windowed transcript commits its rows on its own: refresh the reading anchor from the DOM that commit produced
-  // (a scroll event can arrive before the virtualizer has rendered the new window, so its DOM must not be captured).
-  const captureVirtualAnchor = useCallback(() => {
-    const el = scroller.current;
-    if (!el || atEnd.current || gliding.current || scrollMode.current === "jumping_to_end") return;
-    captureReadingAnchor(el);
-  }, [captureReadingAnchor]);
   const keepReadingRow = useCallback((el: HTMLDivElement, row: HTMLElement, saved: ReadingAnchor, viewTop: number, changes: readonly SizeChange[] = []) => {
     // Compare content coordinates so a scroll that precedes its browser event is kept. A windowed row's content top
     // comes from the virtualizer's slot cache: while rows are being measured the DOM transform can lag one commit
@@ -2110,6 +2103,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (shift) setScrollTop(sc, sc.scrollTop + shift);
     }
   }, [holdLanding, restoreReadingAnchor, setScrollTop, sessionKey]);
+  // A windowed transcript commits its rows on its own: refresh the reading anchor from the DOM that commit produced
+  // (a scroll event can arrive before the virtualizer has rendered the new window, so its DOM must not be captured).
+  const captureVirtualAnchor = useCallback(() => {
+    const el = scroller.current;
+    if (!el || atEnd.current || gliding.current || scrollMode.current === "jumping_to_end") return;
+    // A resize is reported before the wrapper transform changes. Check the actual
+    // jump target again after the new transform commits, before the browser paints.
+    if (landing.current) compensate([]);
+    captureReadingAnchor(el);
+  }, [captureReadingAnchor, compensate]);
   // The bidirectional virtualizer reports each mounted row's slot-to-actual height change here (same compensation path
   // the ResizeObserver used for deferred exchanges before).
   const onVirtualRowSize = useCallback((change: VirtualRowSizeChange) => {

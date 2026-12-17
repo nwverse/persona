@@ -257,6 +257,9 @@ test.describe("chat bidirectional virtual scrolling", () => {
     const question = page.locator("[data-user-bubble]").filter({ hasText: "Question 12:" });
     await expect(question).toBeInViewport();
     await expect(page.locator("[data-jump-pill]")).toBeVisible();
+    // The pinned row may intersect the viewport during seek. Centering and the
+    // highlight mark the actual landing, after which its offset must hold.
+    await expect(page.locator('[data-line="seg:u12#0"] [data-search-hit]')).toBeInViewport();
     const offsets = await question.evaluate(async (el) => {
       const positions = [];
       for (let i = 0; i < 12; i++) {
