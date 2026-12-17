@@ -476,6 +476,7 @@ go server/internal/assistant/saved core
 go server/internal/assistant/savedplaces core
 go server/internal/assistant/sceneuse core
 go server/internal/assistant/schedule core
+go server/internal/assistant/schedule/scheduletest core
 go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/scheduledrun core
 go server/internal/assistant/schedulewatch core
@@ -950,6 +951,7 @@ go server/internal/textlang core
 go server/internal/tmux core
 go server/internal/todocli core
 go server/internal/tokenuse core
+go server/internal/tokenuse/usageparse core
 go server/internal/toolcli core
 go server/internal/toolfold core
 go server/internal/toolschema core
