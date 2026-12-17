@@ -1,11 +1,10 @@
 // Package integrationscompat keeps channel-settings compatibility helpers that
 // older channel editors still rely on. The retired integrations v2 boolean and
 // its write check were removed with the protocol 2 floor
-// (assistant.integrations-v2-boolean / assistant.expected-integrations-v2).
+// (assistant.integrations-v2-boolean / assistant.expected-integrations-v2); the
+// remaining revision helper is pure.
 //
-// It writes the refusals to the request's response, so it is application code.
-//
-//persona:layer application
+//persona:layer library
 package integrationscompat
 
 import "encoding/json"
