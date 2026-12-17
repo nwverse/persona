@@ -680,7 +680,9 @@ func TestDistBudget(t *testing.T) {
 	// (516,893 B -> 516,970 B, exact measured size).
 	// Publishing silent AGY background completion during an open native prompt
 	// (#33980) adds 149 B packed (516,970 B -> 517,119 B, exact measured size).
-	const budget = 517_119
+	// Recovering terminal errors missing from AGY Desktop exports (#33960)
+	// adds 764 B packed (517,119 B -> 517,883 B, exact measured size).
+	const budget = 517_883
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
