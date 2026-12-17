@@ -818,6 +818,23 @@ function discover(source, imports, line, offers, config, facts = {}) {
     }
     return "";
   }
+  // A derived builder such as `const PERSONA_TABS = AGENT_TABS.flatMap(id => cond ? ["tasks","chat"] : [id])`
+  // has no literal array at the declaration; attribute the static items inside the map/flatMap callback to the
+  // outer variable so the catalog-declared builder keeps its live-action coverage.
+  function derivedCollection(node) {
+    for (let p = node.parent; p; p = p.parent) {
+      if (ts.isCallExpression(p)) {
+        const callee = p.expression;
+        const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : ref(callee);
+        if (/^(map|flatMap)$/.test(method)) {
+          let q = p.parent;
+          if (ts.isParenthesizedExpression(q)) q = q.expression;
+          if (ts.isVariableDeclaration(q)) return ref(q.name);
+        }
+      }
+    }
+    return "";
+  }
   // A projected list can be bypassed without adding a button. Keep its source and
   // compare launches separately so a second call in an existing handler counts too.
   function messageAction(node) {
@@ -947,7 +964,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
       }
     } else if (ts.isArrayLiteralExpression(node) || ts.isCallExpression(node) &&
                /^(push|unshift|concat)$/.test(node.expression.name?.text)) {
-      const list = ts.isCallExpression(node) ? ref(node.expression.expression) : collection(node);
+      const list = ts.isCallExpression(node) ? ref(node.expression.expression) : (collection(node) || derivedCollection(node));
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
