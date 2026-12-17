@@ -8,8 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-// Feature is one feature spec/features.yaml registers; its constructors are generated, one per feature. The zero
-// Feature is no feature; ParseFeature never makes one.
+// Feature is one feature spec/features.yaml registers; its constructors are generated, one per feature.
+// The zero Feature is no feature; ParseFeature never makes one.
 type Feature struct{ feature string }
 
 // ParseFeature is the registered feature raw names; empty text, or an id spec/features.yaml does not register, is

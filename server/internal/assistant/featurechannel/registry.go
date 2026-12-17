@@ -6,8 +6,8 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 )
 
-// Entry is one registered feature: which feature it is, its stage, and the features and modules it needs on. The
-// zero Entry is no feature; NewEntry never makes one, and Registry.With raises a defect on it.
+// Entry is one registered feature: which feature it is, its stage, and the features and modules it needs on.
+// The zero Entry is no feature; NewEntry never makes one, and Registry.With raises a defect on it.
 type Entry struct {
 	feature Feature
 	stage   Stage
@@ -47,7 +47,7 @@ func (e Entry) NeedingModule(m Module) Entry {
 	return e
 }
 
-// Registry is every registered feature, in the order they were added. The zero Registry holds no feature.
+// Registry is every registered feature, in the order they were added. The zero Registry is a registry of no feature.
 type Registry struct{ registry []Entry }
 
 // With is r with e added after the others; the zero Entry, or a feature r already holds, is a defect.

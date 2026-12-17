@@ -6,8 +6,8 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 )
 
-// Features is what every registered feature is for one manager, in the registry's order. The zero Features holds no
-// feature, and On raises a defect on it.
+// Features is what every registered feature is for one manager, in the registry's order.
+// The zero Features is no answer at all, and On raises a defect on it.
 type Features struct{ features []decided }
 
 // decided is one feature's answer: its stage, whether it is on and where that came from.

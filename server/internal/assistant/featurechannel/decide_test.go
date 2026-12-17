@@ -44,9 +44,26 @@ func (a *answers) VisitFeature(f fc.Feature, stage fc.Stage, on fc.Toggle, from 
 	on.Accept(&toggle)
 	from.Accept(&source)
 	stage.Accept(&st)
-	a.lines = append(a.lines, f.Wire()+" "+toggle.word+" "+source.word)
+	a.lines = append(a.lines, name(f)+" "+toggle.word+" "+source.word)
 	a.stages = append(a.stages, st.word)
 	a.ons = append(a.ons, toggle.word)
+}
+
+// name is the id of a feature these tests use, by its constructor; any other registered feature is "other".
+func name(f fc.Feature) string {
+	for _, known := range []struct {
+		id string
+		f  fc.Feature
+	}{
+		{"review_report", fc.FeatureReviewReport()}, {"verify_drawer", fc.FeatureVerifyDrawer()},
+		{"code_projects", fc.FeatureCodeProjects()}, {"health_workspace", fc.FeatureHealthWorkspace()},
+		{"health_dashboard", fc.FeatureHealthDashboard()},
+	} {
+		if f == known.f {
+			return known.id
+		}
+	}
+	return "other"
 }
 
 // decided is every answer of Decide(r, c), as lines.
@@ -179,7 +196,8 @@ func TestProgrammerErrorsAreDefects(t *testing.T) {
 	raises(t, "featurechannel.Entry.Needing: the zero Feature", func() { fc.NewEntry(f, fc.StageBeta()).Needing(noFeature) })
 	raises(t, "featurechannel.Entry.NeedingModule: the zero Module",
 		func() { fc.NewEntry(f, fc.StageBeta()).NeedingModule(noModule) })
-	raises(t, "featurechannel.Registry.With: the zero Entry", func() { one(f, fc.StageBeta()).With(fc.Entry{}) })
+	var noEntry fc.Entry
+	raises(t, "featurechannel.Registry.With: the zero Entry", func() { one(f, fc.StageBeta()).With(noEntry) })
 	raises(t, "featurechannel.Registry.With: a feature the registry already holds: review_report",
 		func() { one(f, fc.StageBeta()).With(fc.NewEntry(f, fc.StageDev())) })
 	raises(t, "featurechannel.NewChoices: the zero Channel", func() { fc.NewChoices(noChannel) })
