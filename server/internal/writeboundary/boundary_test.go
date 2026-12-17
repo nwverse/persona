@@ -684,6 +684,11 @@ func TestCheckCommandGrepGitGhAndDateReadOnlyForms(t *testing.T) {
 		`date -z UTC +%Y-%m-%d`,
 		`date -j -f "%Y-%m-%d" "2026-01-01" +%s`,
 		`date -ju -f "%Y-%m-%d" "2026-01-01" +%s`,
+		`date -jf "%Y-%m-%d" "2026-01-01" +%s`,
+		`date -ujf "%Y-%m-%dT%H:%M:%SZ" "2026-01-01T00:00:00Z" +%s`,
+		`date -jv-1d +%Y-%m-%d`,
+		`date -uR`,
+		`date -uIseconds`,
 	}
 	for _, cmd := range allowed {
 		t.Run("allow/"+cmd, func(t *testing.T) {
@@ -716,6 +721,9 @@ func TestCheckCommandGrepGitGhAndDateReadOnlyForms(t *testing.T) {
 		`date --set="2026-01-01"`,
 		`date 010100002026`,
 		`date -f "%Y-%m-%d" "2026-01-01" +%s`,
+		`date -j -f "%Y-%m-%d" +%s`,
+		`date -js "2026-01-01"`,
+		`date -j -f "%Y-%m-%d" "2026-01-01" extra +%s`,
 		`date -d`,
 		`date --date=`,
 		`date -r`,
@@ -1324,6 +1332,61 @@ func TestCheckCommandSedRangeDiffRgBoolFalsePositives(t *testing.T) {
 	} {
 		t.Run("refuse/"+cmd, func(t *testing.T) {
 			if got := b.CheckCommand(f.assistant, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandSortTreeAndGHReadOnlyFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	for _, cmd := range []string{
+		"sort --random-sort README.md",
+		"sort --check=quiet README.md",
+		"sort --check=silent README.md",
+		"sort --check=diagnose-first README.md",
+		"tree --sort mtime .",
+		"tree --sort=size .",
+		"tree --filelimit 50 .",
+		"tree --filelimit=50 .",
+		"tree --charset ascii .",
+		"tree --timefmt=%Y-%m-%d .",
+		"gh project list --owner @me",
+		"gh project view 1 --owner @me",
+		"gh project item-list 1 --owner @me -L 20",
+		"gh project field-list 1 --owner @me",
+		"gh ruleset list -o nwverse",
+		"gh ruleset view 42 -o nwverse",
+		"gh ruleset check main",
+		"gh cache list -R owner/repo",
+		"gh alias list",
+		"gh extension list",
+		"gh api repos/o/r/pulls/1 -H 'Accept: application/vnd.github.diff'",
+	} {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	for _, cmd := range []string{
+		"sort --check=invalid README.md",
+		"sort --random-sort -o " + f.repo + "/out.txt README.md",
+		"tree --sort=size -o " + f.repo + "/out.txt .",
+		"tree --filelimit=50 -R .",
+		"gh project create --owner @me",
+		"gh project list --web",
+		"gh ruleset list -w",
+		"gh cache delete 123",
+		"gh alias set pv 'pr view'",
+		"gh extension install owner/gh-ext",
+		"gh api repos/o/r -H 'Authorization: Bearer secret'",
+	} {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
 				t.Errorf("%q should be denied, got %+v", cmd, got)
 			}
 		})

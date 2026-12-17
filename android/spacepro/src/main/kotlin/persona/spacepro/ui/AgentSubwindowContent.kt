@@ -130,6 +130,8 @@ fun CompanionSubwindowContent(
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
     onCloseSessionReviewPicker: ((SessionKey) -> Unit)? = null,
+    onRefreshSessionFiles: ((SessionKey) -> Unit)? = null,
+    onToggleSessionFileDiff: ((SessionKey, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalSpatialPalette.current
     Column(
@@ -234,6 +236,8 @@ fun CompanionSubwindowContent(
                 onRefreshSessionReview = onRefreshSessionReview,
                 onStartSessionReview = onStartSessionReview,
                 onCloseSessionReviewPicker = onCloseSessionReviewPicker,
+                onRefreshSessionFiles = onRefreshSessionFiles,
+                onToggleSessionFileDiff = onToggleSessionFileDiff,
             )
             is SubwindowMode.NeedsYouReviewer -> NeedsYouSubwindow(
                 state = state,
@@ -271,6 +275,8 @@ private fun ColumnScope.AgentInspectorSubwindow(
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
     onCloseSessionReviewPicker: ((SessionKey) -> Unit)? = null,
+    onRefreshSessionFiles: ((SessionKey) -> Unit)? = null,
+    onToggleSessionFileDiff: ((SessionKey, String, Boolean) -> Unit)? = null,
 ) {
     val palette = LocalSpatialPalette.current
     val session = state.sessions.firstOrNull { it.key == mode.sessionKey }
@@ -302,6 +308,9 @@ private fun ColumnScope.AgentInspectorSubwindow(
             }
             SpatialSegment(stringResource(R.string.spacepro_subwindow_approvals_tab), mode.tab == SubwindowTab.Approvals) {
                 onSwitchTab(SubwindowTab.Approvals)
+            }
+            SpatialSegment(stringResource(R.string.spacepro_subwindow_changes_tab), mode.tab == SubwindowTab.Changes) {
+                onSwitchTab(SubwindowTab.Changes)
             }
         }
     }
@@ -358,6 +367,14 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         onQuickReply = onSendQuickPrompt,
                     )
                 }
+                SubwindowTab.Changes -> {
+                    SpatialSessionFilesPane(
+                        sessionKey = mode.sessionKey,
+                        filesState = state.sessionFilesBySession[mode.sessionKey],
+                        onRefresh = { onRefreshSessionFiles?.invoke(mode.sessionKey) },
+                        onToggleDiff = { path, staged -> onToggleSessionFileDiff?.invoke(mode.sessionKey, path, staged) },
+                    )
+                }
             }
         }
     }
@@ -394,11 +411,16 @@ fun LiveTerminalPanel(
         snapshot?.styledLines?.takeIf { it.isNotEmpty() }
             ?: snapshot?.lines.orEmpty().map { TerminalStyledLine(it) }
     }
+    val firstLineSeq = snapshot?.droppedScrollbackCount ?: 0
     val pinnedToBottom by remember(listState, styledLines.size) {
         derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
             SpatialFollowBottomPolicy.isNearBottom(
                 totalCount = styledLines.size,
-                lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index,
+                lastVisibleIndex = lastVisible?.index,
+                lastVisibleBottomPx = lastVisible?.let { it.offset + it.size },
+                viewportEndPx = layout.viewportEndOffset,
             )
         }
     }
@@ -554,7 +576,7 @@ fun LiveTerminalPanel(
                 .padding(TerminalPanelPadding),
             verticalArrangement = Arrangement.spacedBy(TerminalLineSpacing),
         ) {
-            items(count = styledLines.size) { idx ->
+            items(count = styledLines.size, key = { idx -> firstLineSeq + idx }) { idx ->
                 val line = styledLines[idx]
                 if (line.spans.isEmpty()) {
                     Text(

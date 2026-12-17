@@ -958,6 +958,70 @@ class CoreUIGovernanceTests(CommandCase):
     def ui(self):
         return self.run_main("--head", "change", "--ui-only")
 
+    def test_native_publication_in_all_modes_reads_git_including_unchanged_references(self):
+        project = "apple/project.yml"
+        overlay = "apple/optional.yml"
+        manifest = "android/platform/shortcuts/src/main/AndroidManifest.xml"
+        module = "harmony/entry/src/main/module.json5"
+        profile = "harmony/entry/src/main/resources/base/profile/shortcuts_config.json"
+
+        def seed():
+            self.write(project, "include: [{path: optional.yml, enable: false}]")
+            self.write(overlay, "targets: {NewWidget: {type: app-extension, platform: iOS}}")
+            self.write(module, (ROOT / module).read_text(encoding="utf-8"))
+            self.write(profile, '{"shortcuts":[{"shortcutId":"archive","visible":false}]}')
+            self.write(manifest, '<manifest xmlns:a="http://schemas.android.com/apk/res/android"><application>'
+                       '<receiver a:name=".Alarm" a:enabled="false" a:exported="true"/></application></manifest>')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(project, "enable: false", "enable: true")
+        self.edit(manifest, ' a:enabled="false"', "")
+        self.edit(profile, "false", "true")
+        self.commit("Expose three optional entries")
+        for path in (project, overlay, manifest, module, profile):
+            (self.repo / path).unlink()
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            with self.subTest(mode=mode):
+                code, _, error = self.run_main("--head", "change", *mode)
+                self.assertEqual(code, 1, error)
+                for entry in ("NewWidget", ".Alarm", "archive"):
+                    self.assertIn(entry, error)
+
+    def test_shortcut_resources_follow_the_manifest_in_all_modes(self):
+        root = "android/feature/example/src/main/"
+        resource = root + "res/xml-v25/actions.xml"
+        manifest = root + "AndroidManifest.xml"
+        namespace = 'xmlns:a="http://schemas.android.com/apk/res/android"'
+        host = (f'<manifest {namespace}><application><activity-alias a:name=".Home" a:exported="true">'
+                '<meta-data a:name="android.app.shortcuts" a:resource="@xml/actions"/>'
+                '</activity-alias></application></manifest>')
+        xml = (f'<shortcuts {namespace}><shortcut a:shortcutId="open" a:shortcutShortLabel="@string/title"/>'
+               '<shortcut a:shortcutId="archive" a:enabled="false"/></shortcuts>')
+
+        def seed():
+            self.write(manifest, host)
+            self.write(resource, xml)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(root + "res/xml/unlinked.xml", xml)
+        self.edit(resource, "@string/title", "@string/new_title")
+        self.commit("Restyle and stage unlinked shortcuts")
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            code, _, error = self.run_main("--head", "change", *mode)
+            self.assertEqual(code, 0, error)
+        self.edit(resource, ' a:enabled="false"', "")
+        self.edit(resource, "</shortcuts>", '<shortcut a:shortcutId="save"/></shortcuts>')
+        self.commit("Publish a second shortcut from an unchanged manifest")
+        (self.repo / manifest).unlink()
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            code, _, error = self.run_main("--head", "change", *mode)
+            self.assertEqual(code, 1, error)
+            self.assertIn("archive", error)
+            self.assertIn("save", error)
+            self.assertIn(".Home", error)
+
     def seed_header(self, source=HEADER):
         self.write(HEADER_PATH, source)
         self.write(web.LOCK, (ROOT / web.LOCK).read_text(encoding="utf-8"))
@@ -2050,6 +2114,7 @@ class CoreUIGovernanceTests(CommandCase):
         nested = "scripts/ci/ui_governance/adapters/next.py"
         future = "scripts/ci/ui_placement_next.py"
         paths = [nested, future, "scripts/ci/ui_governance/__init__.py", "scripts/ci/ui_governance/pages.py",
+                 "scripts/ci/ui_governance/system_surfaces.py",
                  "scripts/ci/ui_governance/web_ast.mjs", ".github/workflows/ui-governance.yml"]
 
         def seed():
@@ -2078,6 +2143,10 @@ class CoreUIGovernanceTests(CommandCase):
             (checker, '"spec/ui-governance/page-exemptions.json"', '"unrelated.json"'),
             (checker, "exempt = ui_pages(change, inputs, catalogs, failures)", "exempt = set()"),
             (checker, "native_host_guard.check(", "unrelated.check("),
+            (checker, "system_surfaces.failures(", "unrelated.failures("),
+            ("scripts/ci/ui_governance/system_surfaces.py", "entries = android(path, files)", "entries = []"),
+            ("scripts/ci/ui_governance/system_surfaces.py", "in android_shortcuts(", "in unrelated("),
+            ("scripts/ci/ui_governance/system_surfaces.py", "in profile_entries(", "in unrelated("),
             ("scripts/ci/ui_governance/integrity.py", '"policy.failures"', '"irrelevant"'),
             (workflow, '"$base:scripts/ci"', '"HEAD:scripts/ci"'),
             (workflow, '--base "$base" --head HEAD', '--base HEAD --head HEAD'),
