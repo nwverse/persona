@@ -383,8 +383,8 @@ const admissionRuntimePoolFullKey = "assistant-tasks.admission_runtime_pool_full
 // passing (including the memory floor), lowest working-to-slot ratio, then more available memory and lower
 // load1-per-core. except and the optional suitable filter narrow the field; shadow ordering keeps the legacy
 // ratio while dynamic slots are enforced only when enabled.
-func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool) (Device, bool) {
-	candidates := s.rankedAdmissionCandidates(ctx, except, suitable)
+func (s *Service) recommendMachine(ctx context.Context, except string, suitable func(Device) bool, workload ...string) (Device, bool) {
+	candidates := s.rankedAdmissionCandidates(ctx, except, suitable, workload...)
 	if len(candidates) == 0 {
 		return Device{}, false
 	}
