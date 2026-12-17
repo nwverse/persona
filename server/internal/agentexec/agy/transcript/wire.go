@@ -133,10 +133,13 @@ func (m *AgyMedia) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// agyStepWire mirrors the original exported AgyStep JSON surface. The five
-// bookkeeping fields at the end had no json tags in the original struct, so the
-// checkpoint cache encoded them under their Go field names; they stay untagged
-// here to keep that shape byte-compatible.
+// agyStepWire mirrors the original AgyStep JSON surface. The five bookkeeping
+// values (sequence, key, branch, rendered hash and background start) are
+// unexported on AgyStep and were never part of its JSON: before the accessor
+// refactor they were unexported fields of agyStep, so encoding/json skipped
+// them. The checkpoint cache persists them separately in agyCkptParsed.Meta
+// (see node/agyread.go), which restores them after decoding. They must not be
+// duplicated into every serialized step.
 type agyStepWire struct {
 	Index                    *int                  `json:"step_index"`
 	Type                     string                `json:"type"`
@@ -165,11 +168,6 @@ type agyStepWire struct {
 	TruncatedFields          []string              `json:"truncated_fields"`
 	Media                    json.RawMessage       `json:"media"`
 	ToolCalls                []*agyToolCallWire    `json:"tool_calls"`
-	Seq                      int
-	Key                      string
-	Branch                   string
-	Rendered                 [32]byte
-	BackgroundStart          string
 }
 
 func (s AgyStep) MarshalJSON() ([]byte, error) {
@@ -182,7 +180,6 @@ func (s AgyStep) MarshalJSON() ([]byte, error) {
 		CacheCreationInputTokens: s.cacheCreationInputTokens, CacheWrite1hTokens: s.cacheWrite1hTokens,
 		ContextWindow: s.contextWindow, ModelContextWindow: s.modelContextWindow,
 		TruncatedFields: s.truncatedFields, Media: s.media,
-		Seq: s.seq, Key: s.key, Branch: s.branch, Rendered: s.rendered, BackgroundStart: s.backgroundStart,
 	}
 	if s.turnError != nil {
 		w.TurnError = &agyStepTurnErrorWire{
@@ -244,11 +241,6 @@ func (s *AgyStep) UnmarshalJSON(data []byte) error {
 	s.modelContextWindow = w.ModelContextWindow
 	s.truncatedFields = w.TruncatedFields
 	s.media = w.Media
-	s.seq = w.Seq
-	s.key = w.Key
-	s.branch = w.Branch
-	s.rendered = w.Rendered
-	s.backgroundStart = w.BackgroundStart
 	if w.TurnError != nil {
 		s.turnError = &AgyStepTurnError{
 			turnError: w.TurnError.TurnError, turnErrorKind: w.TurnError.TurnErrorKind,
