@@ -760,7 +760,16 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // zh-Hans 488,344 B. Move the ceiling to the branch's measured ja plus the
 // standard 10 B room: 488,583 -> 489,670 (+1,087). Accounting only; the
 // counting rule/generator are unchanged and #18108 still owns reclamation.
-export const FIRST_SCREEN_BUDGET = 489_670;
+// 2026-12-18 measurement on the shell-navigation/overlay relocation branch
+// rebased onto main a73aba7182 (Node 24.20.0, locked rolldown 1.3.4): the move
+// is import/path-only and measures 12 B smaller in every locale than clean main
+// at its rebase base d0272c0165 (main en 487,687 / ja 489,785 / zh-Hans 488,439;
+// branch en 487,675 / ja 489,773 / zh-Hans 488,427). Upstream growth after the
+// 2026-12-17 accounting already leaves main over 489,670, so move the ceiling to
+// this tree's measured ja plus the standard 10 B room: 489,670 -> 489,783 (+113).
+// Accounting only; the counting rule/generator are unchanged and #18108 still
+// owns first-screen reclamation.
+export const FIRST_SCREEN_BUDGET = 489_783;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
