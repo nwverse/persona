@@ -105,7 +105,7 @@ internal fun composerToolLayout(
     session: SessionKey, enabled: Boolean, compactShell: Boolean, mentions: ComposerMentions?,
     dictation: DictationControl?, expand: Boolean, canAttach: Boolean, hasModel: Boolean, showModel: Boolean, hasCommands: Boolean,
 ): ComposerToolLayout {
-    val placement = rememberChatActionPlacement(ComposerTool.region)
+    val placement = currentConversationShell().composer
     val modelChoice = placement.choice(ComposerTool.Model)
     val otherReferences = mentions?.let { it.roles != null || it.tasks != null || it.skills != null || it.directions.isNotEmpty() } == true
     val nativeTools = ComposerTool.entries.filter { tool ->

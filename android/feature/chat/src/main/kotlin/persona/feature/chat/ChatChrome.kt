@@ -209,7 +209,7 @@ internal fun ChatHeader(
     val worked = workedMinutes(since, now)?.let { m ->
         if (m < 60) stringResource(R.string.chat_chrome_worked_minutes, m) else stringResource(R.string.chat_chrome_worked_hours, m / 60, m % 60)
     }
-    val header = rememberConversationHeaderPlacement()
+    val header = currentConversationShell().header
     val sidesShown = sideRollup.count > 0 && onOpenSide != null
     val subagentsShown = subagentRollup != null && session?.assistant != true
     val terminalInHeader = onTerminal ?: onTerminalHelp
