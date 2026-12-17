@@ -25,8 +25,9 @@ const (
 	ownerOverlapOverrideReason = "Owner confirmed separate start"
 	planOverlapCacheTTL        = 2 * time.Minute
 	planOverlapRefreshDebounce = 150 * time.Millisecond
-	planOverlapRefreshTimeout  = 20 * time.Second
-	justLinkedAgentGrace       = 15 * time.Second
+	// Leaves room for launcher-backed dispatch similarity checks (50 s) in the background refresh.
+	planOverlapRefreshTimeout = time.Minute
+	justLinkedAgentGrace      = 15 * time.Second
 )
 
 type planOverlapCache struct {

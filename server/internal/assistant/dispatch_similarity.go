@@ -10,13 +10,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
-	dispatchSimilarityMax     = 12
-	dispatchSimilarityTimeout = 18 * time.Second
+	dispatchSimilarityMax             = 12
+	dispatchSimilarityMaxTokens       = 1024
+	dispatchSimilarityTimeout         = 18 * time.Second
+	dispatchSimilarityLauncherTimeout = 50 * time.Second
 	// A just-closed task may still have its Agent. Keep immediate follow-ups on that conversation while it remains linked.
 	dispatchRecentClose = 15 * time.Minute
 )
@@ -28,16 +31,43 @@ type dispatchSimilarityCandidate struct {
 	rank    float64
 }
 
+type jsonNoThinkingModel interface {
+	JSONMaxNoThinking(ctx context.Context, system, user string, maxTokens int, out any) error
+}
+
+// dispatchSimilarityModel resolves inbox.judge for dispatch_reuse once and picks the call budget from that same
+// resolution: CLI launchers (model.run) get dispatchSimilarityLauncherTimeout so cold or warm CLI runs are not cut off
+// at the API budget, while direct API connections and direct-API fallbacks keep dispatchSimilarityTimeout.
+func (s *Service) dispatchSimilarityModel(ctx context.Context) (*ai.Client, time.Duration, error) {
+	client, c, err := s.models().ResolvePurposeClient(ctx, "inbox.judge", "dispatch_reuse")
+	if err != nil {
+		return nil, 0, err
+	}
+	timeout := dispatchSimilarityTimeout
+	if c.RunLauncher != "" {
+		timeout = dispatchSimilarityLauncherTimeout
+	}
+	return client, timeout, nil
+}
+
 func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *BriefRequest, todos []Todo) (Todo, bool) {
 	proposed, candidates := s.dispatchSimilarityInput(task, request, todos, time.Now())
 	if len(candidates) == 0 {
 		return Todo{}, false
 	}
-	judgeCtx, cancel := context.WithTimeout(ctx, dispatchSimilarityTimeout)
-	defer cancel()
-	todo, matched, err := judgeDispatchSimilarity(judgeCtx, s.models().PurposeModelFor("inbox.judge", "dispatch_reuse"), proposed, candidates)
+	start := time.Now()
+	resolveCtx, resolveCancel := context.WithTimeout(ctx, dispatchSimilarityTimeout)
+	model, timeout, err := s.dispatchSimilarityModel(resolveCtx)
+	resolveCancel()
 	if err != nil {
-		s.logf("dispatch reuse: similarity check unavailable")
+		s.logf("dispatch reuse: similarity check unavailable: %v", err)
+		return Todo{}, false
+	}
+	judgeCtx, cancel := context.WithDeadline(ctx, start.Add(timeout))
+	defer cancel()
+	todo, matched, err := judgeDispatchSimilarity(judgeCtx, model, proposed, candidates)
+	if err != nil {
+		s.logf("dispatch reuse: similarity check unavailable: %v", err)
 	}
 	return todo, matched
 }
@@ -116,7 +146,13 @@ func judgeDispatchSimilarity(ctx context.Context, model jsonModel, proposed stri
 		ProposedEvidence string `json:"proposed_evidence"`
 		ExistingEvidence string `json:"existing_evidence"`
 	}
-	if err := model.JSON(ctx, prompts.RenderDispatchReuse(), string(raw), &result); err != nil {
+	var err error
+	if nt, ok := model.(jsonNoThinkingModel); ok {
+		err = nt.JSONMaxNoThinking(ctx, prompts.RenderDispatchReuse(), string(raw), dispatchSimilarityMaxTokens, &result)
+	} else {
+		err = model.JSON(ctx, prompts.RenderDispatchReuse(), string(raw), &result)
+	}
+	if err != nil {
 		return Todo{}, false, err
 	}
 	if result.Candidate < 1 || result.Candidate > len(candidates) {

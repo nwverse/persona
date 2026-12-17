@@ -3,10 +3,16 @@
 package assistant
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestDispatchReuseHighOverlapRequiresAChoice(t *testing.T) {
@@ -166,5 +172,77 @@ func TestDispatchChecklistReferenceIsNotScopeEvidence(t *testing.T) {
 		if err := s.checkDispatchReuse(t.Context(), "conv1", task, nil); err != nil {
 			t.Fatalf("declared=%v: checklist falsely blocked repair: %v", declared, err)
 		}
+	}
+}
+
+func TestSimilarDispatchUsesLauncherBudgetAndLogsFailureReason(t *testing.T) {
+	ctx := t.Context()
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	f.hello.Models.AI = ai.Config{BaseURL: "http://127.0.0.1:1", APIKey: "test-key", Model: "relay-model"}
+	s := newServiceOn(t, f, &downStore{memStore: &memStore{}})
+	var logs logBuffer
+	s.logf = logs.logf
+
+	if _, got, err := s.dispatchSimilarityModel(ctx); err != nil || got != dispatchSimilarityTimeout {
+		t.Fatalf("direct API budget = %s err=%v, want %s", got, err, dispatchSimilarityTimeout)
+	}
+
+	devs := &viaDevs{run: true, text: similarityReply}
+	s.devs = devs
+	putLaunchers(t, s, models.StoredLauncher{
+		ManagedLauncher: proto.ManagedLauncher{Name: "anti", Agent: "agy", API: "responses"},
+	})
+	model := fmt.Sprintf("gemini-4-sim-%d", time.Now().UnixNano())
+	cur := purposeOf(t, s, "inbox.triage")
+	body := fmt.Sprintf(`{"revision":%d,"provider":"launcher.anti","model":%q}`, cur.Revision, model)
+	if r := modelRequest(s, "PATCH", "inbox.triage", body); r.Code != 200 {
+		t.Fatalf("pick agy for inbox.triage: %d %s", r.Code, r.Body.String())
+	}
+	if _, got, err := s.dispatchSimilarityModel(ctx); err != nil || got != dispatchSimilarityLauncherTimeout {
+		t.Fatalf("launcher budget = %s err=%v, want %s", got, err, dispatchSimilarityLauncherTimeout)
+	}
+
+	existing := Todo{
+		ID:     "todo-existing",
+		Title:  "Fix the landscape crash on login",
+		Agents: []TodoAgent{{MachineID: "box", SessionID: "previous"}},
+	}
+	task := PlanTask{
+		Title:  "Reproduce the landscape login crash on a rotated phone",
+		Prompt: "Reproduce the landscape login crash on a rotated phone",
+	}
+
+	got, matched := s.similarDispatch(ctx, task, nil, []Todo{existing})
+	if !matched || got.ID != existing.ID {
+		t.Fatalf("similarDispatch matched=%v id=%q, want true %q", matched, got.ID, existing.ID)
+	}
+	devs.viaMu.Lock()
+	if len(devs.runs) != 1 {
+		devs.viaMu.Unlock()
+		t.Fatalf("model.run count = %d, want 1", len(devs.runs))
+	}
+	run := devs.runs[0]
+	devs.viaMu.Unlock()
+	if run.TimeoutMS <= 18_000 || run.TimeoutMS > 50_000 {
+		t.Fatalf("launcher similarity TimeoutMS = %d, want in (18000, 50000]", run.TimeoutMS)
+	}
+	if run.Effort != "low" || !run.EffortOptional {
+		t.Fatalf("agy similarity Effort=%q Optional=%v, want low/true (DisableThinking)", run.Effort, run.EffortOptional)
+	}
+	if planOverlapRefreshTimeout < 50*time.Second {
+		t.Fatalf("planOverlapRefreshTimeout = %s, want >= 50s so background refresh does not clip launcher similarity checks", planOverlapRefreshTimeout)
+	}
+
+	// Failure must log the underlying error reason rather than dropping it silently.
+	devs.viaMu.Lock()
+	devs.err = &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "model.run: no answer in 50s"}
+	devs.viaMu.Unlock()
+	if _, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}); matched {
+		t.Fatal("expected matched=false on model.run timeout")
+	}
+	logged := logs.String()
+	if !strings.Contains(logged, "dispatch reuse: similarity check unavailable:") || !strings.Contains(logged, context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected failure log to include error reason, got %q", logged)
 	}
 }
