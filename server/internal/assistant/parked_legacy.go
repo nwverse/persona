@@ -29,8 +29,10 @@ func (v *Supervision) decisionPark() *TaskReview {
 }
 
 // reconcileLegacyOwnerPriority makes an old owner choice visible without reconstructing a question. Missing
-// details go through undecidableSignal in this watch; actual owner evidence, including a failed read/write, wins.
-func (s *Service) reconcileLegacyOwnerPriority(ctx context.Context, t Todo, ownerEvidencePending bool) Todo {
+// details go through undecidableSignal in this watch; actual owner evidence, including a failed read/write, wins. A
+// move it cannot write is left for the next watch and marked in unmoved: the owner cannot see the choice yet, so the
+// watch's unattended-work check leaves the task out (sweepMatters).
+func (s *Service) reconcileLegacyOwnerPriority(ctx context.Context, t Todo, ownerEvidencePending bool, unmoved map[string]bool) Todo {
 	r := t.Supervision.legacyOwnerPriorityReview()
 	if t.DoneAt != nil || r == nil {
 		return t
@@ -48,6 +50,7 @@ func (s *Service) reconcileLegacyOwnerPriority(ctx context.Context, t Todo, owne
 			return true
 		})
 		if err != nil {
+			unmoved[t.ID] = true
 			s.logf("task %s: reconcile legacy owner-priority wait: %v (retried by the watch)", t.ID, err)
 		}
 	}
