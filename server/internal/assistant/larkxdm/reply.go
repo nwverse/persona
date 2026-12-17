@@ -100,7 +100,9 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
-		if current := b.records[k]; current != nil {
+		// Only clear the delivery lock for this exact request: a newer visitor message may have replaced the record
+		// while this call was blocked in the review/decision RPC, and its own ReplyCall owns the lock now.
+		if current := b.records[k]; current != nil && current.RequestID == requestID {
 			current.Answering = false
 		}
 		b.mu.Unlock()
@@ -127,7 +129,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	turn := auditTurn(requestID, chatID, senderID)
 	if mode == "shadow" {
 		h.Audit(ctx, "shadow_draft", review.Reason, turn, session)
-		finishRecord(ctx, h, b, k, stateSent, "shadow")
+		finishRecord(ctx, h, b, k, requestID, stateSent, "shadow")
 		return proto.TextResult("shadow mode: the draft was recorded for the owner and nothing was sent; end the turn", false)
 	}
 	if mode == "all_confirm" || review.Action == "confirm" {
@@ -138,7 +140,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 		return s.holdDraft(ctx, k, text, holdReason)
 	}
 	if review.Action == "block" {
-		finishRecord(ctx, h, b, k, stateDeclined, review.Reason)
+		finishRecord(ctx, h, b, k, requestID, stateDeclined, review.Reason)
 		h.Audit(ctx, "review_blocked", review.Reason, turn, session)
 		return proto.TextResult("this answer may not be sent; review blocked it: "+ReasonText(h.Lang(ctx), review.Reason)+
 			". Give a brief refusal in the visitor's language and do not reveal the internal reason code.", true)
@@ -146,19 +148,22 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	if err := h.SendAnswer(ctx, chatID, requestID, text, SendClassAnswer); err != nil {
 		return proto.TextResult("the answer could not be delivered; do not retry blindly", true)
 	}
-	finishRecord(ctx, h, b, k, stateSent, review.Reason)
+	finishRecord(ctx, h, b, k, requestID, stateSent, review.Reason)
 	h.Audit(ctx, "sent", review.Reason, turn, session)
 	return proto.TextResult("sent; end the turn now", false)
 }
 
-func finishRecord(ctx context.Context, h Host, b *larkxDMBook, k, state, reason string) {
+// finishRecord terminalizes the record only when it still belongs to the request this ReplyCall handled. The review
+// model and transport calls run unlocked, so a newer visitor message may have replaced the record; writing the
+// terminal state there would clobber the new request.
+func finishRecord(ctx context.Context, h Host, b *larkxDMBook, k, requestID, state, reason string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.load(ctx, h); err != nil {
 		return
 	}
 	rec := b.records[k]
-	if rec == nil {
+	if rec == nil || rec.RequestID != requestID {
 		return
 	}
 	draft := rec.Draft
@@ -221,30 +226,51 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 		h.Logf("larkx dm: raise owner decision: %v", err)
 		return proto.TextResult("the owner approval card could not be created; nothing was sent", true)
 	}
+	// The decision RPC is unlocked: a newer visitor message can replace this request (Start withdraws the previous
+	// card only when its ID was already persisted) or the owner can decide an earlier card while this one is in
+	// flight. Re-check under the book lock before persisting the ID or messaging the visitor, so neither the current
+	// record nor a stale placeholder is touched by this hold.
 	b.mu.Lock()
-	if rec = b.records[k]; rec != nil {
-		rec.DecisionID = decisionID
+	current := b.records[k]
+	stillPending := current != nil && current.RequestID == requestID && current.State == stateReview
+	if stillPending {
+		current.DecisionID = decisionID
 		_ = b.save(ctx, h)
 	}
 	b.mu.Unlock()
+	if !stillPending {
+		// The freshly created card is stale (the slot now belongs to another request, or this one was already
+		// resolved): withdraw it so the owner cannot act on an outdated draft. A card already decided is a no-op.
+		if err := h.WithdrawDecision(ctx, decisionID); err != nil {
+			h.Logf("larkx dm: withdraw stale decision %s: %v", decisionID, err)
+		}
+		h.Audit(ctx, "hold_stale", reason, auditTurn(requestID, chatID, senderID), session)
+		return proto.TextResult("this request was replaced or already decided; do not send anything for it", true)
+	}
 
-	// Only after the owner card exists do we tell the visitor the request is being checked. The placeholder has its
-	// own channel ref and the durable HoldNoticeSent flag, so a repeated hold for the same request sends it at most
-	// once; the approved draft keeps its own ref and is never collapsed with the placeholder. A transport failure is
-	// audited and does not block the card or the later approved draft.
+	// Only after the owner card exists and the request is still the pending one do we tell the visitor it is being
+	// checked. The placeholder has its own channel ref and the durable HoldNoticeSent flag, so a repeated hold for the
+	// same request sends it at most once; the approved draft keeps its own ref and is never collapsed with the
+	// placeholder. A transport failure is audited and does not block the card or the later approved draft.
 	if !noticeAlready {
-		notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom, reason)
-		if err := h.SendAnswer(ctx, chatID, requestID, notice, SendClassHoldNotice); err != nil {
-			h.Logf("larkx dm: hold notice send failed for %s: %v", requestID, err)
-			h.Audit(ctx, "hold_notice_failed", reason, auditTurn(requestID, chatID, senderID), session)
-		} else {
-			b.mu.Lock()
-			if current := b.records[k]; current != nil && current.RequestID == requestID {
-				current.HoldNoticeSent = true
-				_ = b.save(ctx, h)
+		b.mu.Lock()
+		current = b.records[k]
+		noticeOK := current != nil && current.RequestID == requestID && current.State == stateReview && !current.HoldNoticeSent
+		b.mu.Unlock()
+		if noticeOK {
+			notice := holdNoticeText(h, ctx, noticeQuestion, noticeCustom, reason)
+			if err := h.SendAnswer(ctx, chatID, requestID, notice, SendClassHoldNotice); err != nil {
+				h.Logf("larkx dm: hold notice send failed for %s: %v", requestID, err)
+				h.Audit(ctx, "hold_notice_failed", reason, auditTurn(requestID, chatID, senderID), session)
+			} else {
+				b.mu.Lock()
+				if current := b.records[k]; current != nil && current.RequestID == requestID && current.State == stateReview {
+					current.HoldNoticeSent = true
+					_ = b.save(ctx, h)
+				}
+				b.mu.Unlock()
+				h.Audit(ctx, "hold_notice_sent", reason, auditTurn(requestID, chatID, senderID), session)
 			}
-			b.mu.Unlock()
-			h.Audit(ctx, "hold_notice_sent", reason, auditTurn(requestID, chatID, senderID), session)
 		}
 	}
 	h.Audit(ctx, "review_held", reason, assistantwire.LarkxDMGuestTurn{RequestID: assistantwire.LarkxDMRequestID(requestID)}, session)

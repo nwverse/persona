@@ -11,8 +11,9 @@ import (
 // holdNoticeText returns the one-time placeholder shown to the visitor while a draft awaits the owner. A configured
 // custom notice is used verbatim; otherwise the localized built-in line is chosen from the visitor's question script
 // (Japanese kana, Chinese Han, anything else English), falling back to the owner's hub language when the question
-// carries no script signal. A generic all-confirm hold (reason manual_approval_required: no specific rule or model
-// finding) uses a neutral line that does not claim the message contained sensitive information; every other hold
+// carries no script signal. Holds with no concrete sensitive finding use a neutral line that does not claim the
+// message contained sensitive information: the generic all-confirm hold (manual_approval_required) and a review-model
+// outage routed to confirmation (review_unavailable; the deterministic rules already passed). Every other hold
 // reason uses the wording that references information needing confirmation. The larkx extension appends the
 // mandatory AI-reply marker on every guest send.
 func holdNoticeText(h Host, ctx context.Context, question, custom, reason string) string {
@@ -21,8 +22,8 @@ func holdNoticeText(h Host, ctx context.Context, question, custom, reason string
 	}
 	lang := noticeLangFromQuestion(question, h.Lang(ctx))
 	key := "assistant-feishu.larkx_dm_hold_notice"
-	if reason == "manual_approval_required" {
-		key = "assistant-feishu.larkx_dm_hold_notice_all_confirm"
+	if reason == "manual_approval_required" || reason == "review_unavailable" {
+		key = "assistant-feishu.larkx_dm_hold_notice_neutral"
 	}
 	return i18n.T(lang, key)
 }

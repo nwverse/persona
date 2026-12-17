@@ -2,11 +2,15 @@ package larkxdm
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestReviewPromptCarriesBoundaryAndCustomGuidance(t *testing.T) {
@@ -186,6 +190,161 @@ func TestDecisionCardBackgroundShowsReason(t *testing.T) {
 	bg := h.backgrounds[0]
 	if !strings.Contains(bg, "internal_release_details") || !strings.Contains(bg, "未公开") {
 		t.Fatalf("card background must show the reason code and explanation:\n%s", bg)
+	}
+}
+
+// A review-model outage that falls back to confirmation (on_review_error=confirm) has no concrete sensitive finding:
+// the deterministic rules already passed, so the visitor must get the neutral queued wording, not the line claiming
+// the message contains information needing confirmation.
+func TestReviewUnavailableConfirmUsesNeutralNotice(t *testing.T) {
+	s, h, rec := newTestService("auto")
+	rec.Review = "model_and_rules"
+	rec.OnReviewError = "confirm"
+	s.SetReviewForTest(func(context.Context, string, string) (reviewDecision, error) {
+		return reviewDecision{}, errors.New("review model timeout")
+	})
+	if res := call(s, rec, "ordinary project status update"); res.IsError {
+		t.Fatal(res)
+	}
+	notices := h.noticeSends()
+	if len(notices) != 1 {
+		t.Fatalf("review_unavailable hold must send one notice: %+v", h.sends)
+	}
+	text, _ := notices[0]["text"].(string)
+	if !strings.Contains(text, "已收到，本人确认后") {
+		t.Fatalf("review_unavailable notice must be neutral, got %q", text)
+	}
+	if strings.Contains(text, "需要本人确认的信息") {
+		t.Fatalf("review_unavailable notice must not imply a sensitive finding, got %q", text)
+	}
+	if got := holdNoticeText(&testHost{}, context.Background(), "project status", "", "review_unavailable"); !strings.Contains(got, "queued for the owner's confirmation") {
+		t.Fatalf("en review_unavailable notice = %q", got)
+	}
+}
+
+// While RaiseDecision is in flight, a newer visitor message can replace the slot. The in-flight hold must detect the
+// replacement, withdraw its freshly created orphan card, and never send the placeholder for the stale request.
+func TestHoldDraftReplacedDuringDecisionSendsNoStaleNotice(t *testing.T) {
+	s, h, rec := newTestService("all_confirm")
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.raiseHook = func(context.Context, assistantwire.OutsideDecisionRequest) (string, error) {
+		close(entered)
+		<-release
+		h.decisions++
+		return "decision_stale", nil
+	}
+	done := make(chan proto.ToolResult, 1)
+	go func() { done <- s.holdDraft(context.Background(), rec.Key, "stale draft", "possible_credential") }()
+	<-entered
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_2", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: "new question", Mode: "all_confirm", Review: "rules", MaxAnswer: 1000,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.Start(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	res := <-done
+	if !res.IsError {
+		t.Fatalf("replaced hold must return a non-send tool result, got %+v", res)
+	}
+	if len(h.noticeSends()) != 0 {
+		t.Fatalf("stale hold must not send a placeholder: %+v", h.sends)
+	}
+	if len(h.answerSends()) != 0 {
+		t.Fatalf("stale hold must not send an answer: %+v", h.sends)
+	}
+	if len(h.withdrawn) != 1 || h.withdrawn[0] != "decision_stale" {
+		t.Fatalf("orphan card must be withdrawn once, got %+v", h.withdrawn)
+	}
+	current := s.book.records[rec.Key]
+	if current.RequestID != "om_2" || current.State != stateAsked || current.DecisionID != "" {
+		t.Fatalf("new request record must remain untouched: %+v", current)
+	}
+}
+
+// If the owner already resolved the request while RaiseDecision was in flight, the in-flight hold must not send a
+// duplicate waiting notice and must withdraw its own orphan card.
+func TestHoldDraftAlreadyDecidedDuringDecisionSendsNoNotice(t *testing.T) {
+	s, h, rec := newTestService("all_confirm")
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.raiseHook = func(context.Context, assistantwire.OutsideDecisionRequest) (string, error) {
+		close(entered)
+		<-release
+		h.decisions++
+		return "decision_stale", nil
+	}
+	done := make(chan proto.ToolResult, 1)
+	go func() { done <- s.holdDraft(context.Background(), rec.Key, "draft", "manual_approval_required") }()
+	<-entered
+	// The owner approves the pending request (an earlier card) while the new card RPC is still outstanding.
+	s.DecisionDecided(context.Background(), "larkx_dm:om_1", "send")
+	close(release)
+	res := <-done
+	if !res.IsError {
+		t.Fatalf("already-decided hold must return a non-send tool result, got %+v", res)
+	}
+	if len(h.noticeSends()) != 0 {
+		t.Fatalf("already-decided hold must not send a placeholder: %+v", h.sends)
+	}
+	if len(h.answerSends()) != 1 {
+		t.Fatalf("only the owner-approved draft may be sent once: %+v", h.sends)
+	}
+	if len(h.withdrawn) != 1 || h.withdrawn[0] != "decision_stale" {
+		t.Fatalf("orphan card must be withdrawn once, got %+v", h.withdrawn)
+	}
+}
+
+// The deferred Answering clear of an in-flight ReplyCall must not remove the delivery lock of a newer request that
+// replaced the record while the old call was blocked in the decision RPC.
+func TestReplyCallAnsweringLockStaysWithCurrentRequest(t *testing.T) {
+	s, h, rec := newTestService("all_confirm")
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.raiseHook = func(context.Context, assistantwire.OutsideDecisionRequest) (string, error) {
+		close(entered)
+		<-release
+		h.decisions++
+		return "decision_old", nil
+	}
+	done := make(chan proto.ToolResult, 1)
+	go func() { done <- call(s, rec, "old draft") }()
+	<-entered
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_2", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: "new question", Mode: "all_confirm", Review: "rules", MaxAnswer: 1000,
+		ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.Start(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	// The new request's own ReplyCall takes the lock while the old call is still finishing.
+	s.book.mu.Lock()
+	s.book.records[rec.Key].Answering = true
+	s.book.mu.Unlock()
+	close(release)
+	<-done
+	s.book.mu.Lock()
+	got := s.book.records[rec.Key]
+	answering := got.Answering
+	requestID := got.RequestID
+	s.book.mu.Unlock()
+	if requestID != "om_2" || !answering {
+		t.Fatalf("old call's deferred unlock cleared the new request's lock: request=%s answering=%v", requestID, answering)
+	}
+}
+
+// Terminal writes from a ReplyCall must be gated on its request still owning the slot; a replaced record must keep
+// the new request's state.
+func TestFinishRecordDoesNotClobberReplacedRequest(t *testing.T) {
+	s, h, rec := newTestService("auto")
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	rec.RequestID, rec.State = "om_2", stateAsked
+	_ = b.save(context.Background(), h)
+	b.mu.Unlock()
+	finishRecord(context.Background(), h, b, rec.Key, "om_1", stateSent, "model_allow")
+	b.mu.Lock()
+	got := b.records[rec.Key]
+	defer b.mu.Unlock()
+	if got.RequestID != "om_2" || got.State != stateAsked {
+		t.Fatalf("stale finishRecord clobbered the replacement: %+v", got)
 	}
 }
 

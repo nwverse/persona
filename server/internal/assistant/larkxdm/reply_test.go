@@ -66,6 +66,7 @@ type testHost struct {
 	reviewSystems []string
 	nextSessionID func() string
 	startReturnID func(testStartCall) string
+	raiseHook     func(context.Context, assistantwire.OutsideDecisionRequest) (string, error)
 }
 
 func (h *testHost) Store() Store                     { return h.store }
@@ -132,7 +133,10 @@ func (h *testHost) noticeSends() []map[string]any {
 	}
 	return out
 }
-func (h *testHost) RaiseDecision(_ context.Context, req assistantwire.OutsideDecisionRequest) (string, error) {
+func (h *testHost) RaiseDecision(ctx context.Context, req assistantwire.OutsideDecisionRequest) (string, error) {
+	if h.raiseHook != nil {
+		return h.raiseHook(ctx, req)
+	}
 	h.decisions++
 	h.backgrounds = append(h.backgrounds, req.Background)
 	return "decision_1", nil
