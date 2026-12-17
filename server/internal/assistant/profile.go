@@ -430,8 +430,11 @@ type Settings struct {
 	// Sources page's switch for it.
 	InboxPost *bool `json:"inbox_post,omitempty"`
 	// IdleCloseHours: an agent Persona started that has been idle this many hours with nothing going on is closed
-	// (tasks_idle.go); 0 turns it off, nil is 12 (the default).
+	// (tasks_idle.go); 0 turns the ordinary idle tier off, nil is 12 (the default).
 	IdleCloseHours *int `json:"idle_close_hours,omitempty"`
+	// DoneCloseMinutes: a done Agent session with no remaining work is closed after this many quiet minutes, even
+	// when its open to-do was updated recently; 0 turns the completed tier off, nil is 30 (the default).
+	DoneCloseMinutes *int `json:"done_close_minutes,omitempty"`
 	// ArchiveClosedDays: a closed session idle this many days, on no to-do or only on done ones, is archived by itself
 	// (agent_archive_auto.go, #3618); 0 turns it off, nil is 3 (the default).
 	ArchiveClosedDays *int `json:"archive_closed_days,omitempty"`
@@ -1453,8 +1456,10 @@ type assistantView struct {
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
-	// IdleCloseHours is in effect (0: off).
+	// IdleCloseHours is in effect (0: ordinary idle tier off).
 	IdleCloseHours int `json:"idle_close_hours"`
+	// DoneCloseMinutes is in effect (0: completed-session tier off).
+	DoneCloseMinutes int `json:"done_close_minutes"`
 	// ArchiveClosedDays is in effect (0: off).
 	ArchiveClosedDays int `json:"archive_closed_days"`
 	// ReviewSamplePercent is in effect (100: every finished task waits for task_review).
@@ -1656,6 +1661,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
 		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(s.idleCloseAfter(ctx) / time.Hour),
+		DoneCloseMinutes:               int(s.doneCloseAfter(ctx) / time.Minute),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,

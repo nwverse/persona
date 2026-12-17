@@ -7,64 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Closing agents idle for a long time (tasks_idle.go).
-
-func TestIdleCloseable(t *testing.T) {
-	now := time.Now()
-	idle := 12 * time.Hour
-	since := now.Add(-13 * time.Hour)
-	wake := now.Add(time.Hour)
-	cases := []struct {
-		name    string
-		edit    func(*proto.Session)
-		since   time.Time
-		open    bool
-		touched time.Time
-		want    bool
-	}{
-		{"idle long enough", func(*proto.Session) {}, since, false, time.Time{}, true},
-		{"seen only just now (resumed)", func(*proto.Session) {}, now.Add(-time.Minute), false, time.Time{}, false},
-		{"active an hour ago", func(s *proto.Session) { s.UpdatedAt = now.Add(-time.Hour) }, since, false, time.Time{}, false},
-		{"scheduled wake", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: wake} }, since, false, time.Time{}, false},
-		{"blocked on the user", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser} }, since, false, time.Time{}, false},
-		{"blocked on CI", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal} }, since, false, time.Time{}, false},
-		{"work done", func(s *proto.Session) { s.Work = &proto.WorkState{Phase: proto.WorkDone} }, since, false, time.Time{}, true},
-		{"loop", func(s *proto.Session) { s.Loop = &proto.LoopInfo{} }, since, false, time.Time{}, false},
-		{"background shell", func(s *proto.Session) { s.Background = []proto.BackgroundTask{{}} }, since, false, time.Time{}, false},
-		{"waiting for the user", func(s *proto.Session) { s.State = proto.StateNeedsYou }, since, false, time.Time{}, false},
-		{"open task, touched an hour ago", func(*proto.Session) {}, since, true, now.Add(-time.Hour), false},
-		{"open task, stalled", func(*proto.Session) {}, since, true, now.Add(-40 * time.Hour), true},
-		{"not started by Persona", func(s *proto.Session) { s.StartedByPersona = false }, since, false, time.Time{}, false},
-	}
-	for _, c := range cases {
-		s := idleAgent(now.Add(-48 * time.Hour))
-		c.edit(&s)
-		if got := idleCloseable(s, c.since, now, idle, c.open, c.touched); got != c.want {
-			t.Errorf("%s: idleCloseable = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-func TestIdleCloseAfterSetting(t *testing.T) {
-	ctx := context.Background()
-	s, _ := newTaskService(t)
-	if got := s.idleCloseAfter(ctx); got != 12*time.Hour {
-		t.Fatalf("default = %v", got)
-	}
-	for _, c := range []struct {
-		hours int
-		want  time.Duration
-	}{{0, 0}, {6, 6 * time.Hour}, {-1, 12 * time.Hour}} {
-		h := c.hours
-		setSettings(t, s, func(v *Settings) { v.IdleCloseHours = &h })
-		if got := s.idleCloseAfter(ctx); got != c.want {
-			t.Errorf("hours %d = %v, want %v", c.hours, got, c.want)
-		}
-	}
-}
 
 // An agent of no task, still for long enough, is closed; a task's open agent is not; a resumed one waits first; off
 // means never.
@@ -72,6 +19,8 @@ func TestIdleAgentIsClosed(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f) // its agent is s1 of an open task
+	doneOff := 0
+	setSettings(t, s, func(v *Settings) { v.DoneCloseMinutes = &doneOff })
 	free := idleAgent(time.Now().Add(-48 * time.Hour))
 	free.SessionID, free.PaneID = "free", "w2:p1"
 	taskAgent := idleAgent(time.Now().Add(-48 * time.Hour))
@@ -132,5 +81,73 @@ func TestIdleClockSurvivesAHubRestart(t *testing.T) {
 	}
 	if since := seen[[2]string{"box", "resumed"}]; time.Since(since) > time.Minute {
 		t.Fatalf("resumed agent's clock starts at %v, want now", since)
+	}
+}
+
+// A parked to-do's external wake belongs to the supervisor, not to its completed coding session. Projection phase
+// "done" is not completion: DoneAt stays nil and activeBySession remains authoritative while the to-do is open.
+func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
+	ctx := context.Background()
+	s, f := newTaskService(t)
+	todo := startedTask(t, s, f)
+	now := time.Now()
+	old := now.Add(-13 * time.Hour)
+	wake := now.Add(time.Hour)
+	key := [2]string{"box", "s1"}
+	s.todos.mu.Lock()
+	td := s.todos.todos[todo.ID]
+	td.Origin = "conversation-a"
+	td.Phase = assistantwire.TaskPhaseDone
+	td.DoneAt = nil
+	td.UpdatedAt = now
+	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: wake}
+	td.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{
+		{At: now, Verdict: reviewParked, Until: wake, WaitingOn: parkExternalEvent},
+	}}
+	s.todos.mu.Unlock()
+
+	if got := s.doneTaskAgents(); len(got) != 0 {
+		t.Fatalf("phase=done with done_at=null was treated as completed: %+v", got)
+	}
+	open, touched, userCheck := s.openTaskOf(key)
+	row := idleAgent(old)
+	row.Status, row.State = proto.StatusDone, proto.StateIdle
+	if !open || userCheck || idleCloseable(row, old, now, 12*time.Hour, open, touched) {
+		t.Fatal("the 13h-idle session lost the recent open-to-do protection")
+	}
+
+	f.setSessions("box", row)
+	seen := idleSeen{key: old, idlePrimed("box"): now}
+	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
+	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
+		t.Fatalf("done tier retired %v, want s1", got)
+	}
+
+	cur := todoNow(s, todo.ID)
+	if cur.DoneAt != nil {
+		t.Fatal("closing the Agent completed the parked to-do")
+	}
+	linked := false
+	for _, a := range cur.Agents {
+		if a.SessionID == "s1" && a.ReleasedAt == nil && a.DismissedAt == nil {
+			linked = true
+		}
+	}
+	s.todos.mu.RLock()
+	owner := s.todos.activeBySession[key]
+	s.todos.mu.RUnlock()
+	if !linked || owner != todo.ID {
+		t.Fatalf("retirement cut the resume link: linked=%v owner=%q", linked, owner)
+	}
+
+	stopped := row
+	stopped.Status, stopped.PaneID = proto.StatusOffline, ""
+	f.setSessions("box", stopped)
+	s.orphanWatch(ctx, now.Add(3*time.Minute))
+	if o, ok := s.orphanOf(todo.ID); ok {
+		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
+	}
+	if sig, ok := s.orphanSignal(cur); ok {
+		t.Fatalf("false orphan could wake the supervisor and repeat dispatch: %+v", sig)
 	}
 }

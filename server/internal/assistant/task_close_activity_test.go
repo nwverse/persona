@@ -171,6 +171,36 @@ func TestIdlePassDoesNotBypassClosedTaskGrace(t *testing.T) {
 	}
 }
 
+func TestDoneCloseFailsClosedWhenActivityUnknown(t *testing.T) {
+	ctx := context.Background()
+	s, f := newTaskService(t)
+	startedTask(t, s, f)
+	old := time.Now().Add(-2 * time.Hour)
+	row := idleAgent(old)
+	row.Status, row.State = proto.StatusDone, proto.StateIdle
+	f.setSessions("box", row)
+
+	st := newSettingsFaultStore()
+	st.failRead = taskActivityKey
+	s.setStore(func() Store { return st })
+	s.taskActivity.mu.Lock()
+	s.taskActivity.loaded = false
+	clear(s.taskActivity.times)
+	s.taskActivity.mu.Unlock()
+	seen := idleSeen{{"box", "s1"}: old, idlePrimed("box"): time.Now()}
+
+	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
+	if got := f.retires(); len(got) != 0 {
+		t.Fatalf("done tier closed while owner activity was unknown: %v", got)
+	}
+
+	st.failRead = ""
+	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
+	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
+		t.Fatalf("done tier did not resume after activity loaded: %v", got)
+	}
+}
+
 func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {
 	for _, accepted := range []bool{true, false} {
 		t.Run(map[bool]string{true: "completed", false: "cancelled"}[accepted], func(t *testing.T) {

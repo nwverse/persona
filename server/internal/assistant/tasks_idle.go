@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,23 +17,16 @@ import (
 //
 // Left running besides what retirable keeps: an agent with a wake due (Work.WakeAt) or blocked on anything (Work.Phase
 // blocked: the user, another agent, CI or a deploy, a transient error), and one of an open task unless that task has
-// itself been quiet for idleStalledFactor times the idle time.
+// itself been quiet for three times the idle time.
 
-const (
-	// defaultIdleCloseHours is idle_close_hours when unset; 0 turns the pass off.
-	defaultIdleCloseHours = 12
-	maxIdleCloseHours     = 24 * 365
-	// idleStalledFactor: an open task untouched for this many idle times no longer protects its agents.
-	idleStalledFactor = 3
-)
-
-// idleCloseAfter is how long an agent must be idle before it is closed; 0 when the pass is off.
+// idleCloseAfter is the ordinary idle tier's delay; 0 turns only that tier off.
 func (s *Service) idleCloseAfter(ctx context.Context) time.Duration {
-	h := defaultIdleCloseHours
-	if v := s.settings(ctx).IdleCloseHours; v != nil && *v >= 0 && *v <= maxIdleCloseHours {
-		h = *v
-	}
-	return time.Duration(h) * time.Hour
+	return idleclose.IdleAfter(s.settings(ctx).IdleCloseHours)
+}
+
+// doneCloseAfter is the completed-session tier's delay; 0 turns only that tier off.
+func (s *Service) doneCloseAfter(ctx context.Context) time.Duration {
+	return idleclose.DoneAfter(s.settings(ctx).DoneCloseMinutes)
 }
 
 // idleSeen: (machine, session) → when the pass first saw it running in a pane. A resumed agent's last activity can be
@@ -60,21 +54,16 @@ func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userC
 	return true, t.UpdatedAt, t.Supervision.state(*t) == reviewUserCheck
 }
 
-// idleCloseable says whether c, first seen running at since, may be closed for being idle.
+// idleCloseable keeps the original ordinary-idle predicate for root callers and tests.
 func idleCloseable(c proto.Session, since, now time.Time, idle time.Duration, openTask bool, taskTouched time.Time) bool {
-	if c.Work != nil && (c.Work.Phase == proto.WorkBlocked || !c.Work.WakeAt.IsZero()) {
-		return false
-	}
-	if openTask && now.Sub(taskTouched) < idle*idleStalledFactor {
-		return false
-	}
-	return retirableAfter(c, since, now, idle)
+	return idleclose.Closeable(c, since, now, idle, 0, idleclose.NewTaskProtection(openTask, taskTouched, false)).ShouldClose()
 }
 
 // closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleCloseable).
 func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused, completed doneSeen, seen idleSeen) {
 	idle := s.idleCloseAfter(ctx)
-	if idle <= 0 || !s.todosLoaded() {
+	done := s.doneCloseAfter(ctx)
+	if (idle <= 0 && done <= 0) || !s.todosLoaded() {
 		return
 	}
 	now := time.Now()
@@ -128,8 +117,15 @@ func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused,
 				since = w.running // a new run can leave the previous run's idle timestamp behind
 			}
 			seen[key] = since
+			if idleclose.Busy(c) {
+				// The quiet clock starts after the work actually ends, not while it is still running.
+				seen[key] = now
+				continue
+			}
 			open, touched, userCheck := s.openTaskOf(key)
-			if userCheck || !idleCloseable(c, since, now, idle, open, touched) {
+			decision := idleclose.Closeable(c, since, now, idle, done,
+				idleclose.NewTaskProtection(open, touched, userCheck))
+			if !decision.ShouldClose() {
 				continue
 			}
 			if s.sessionActivityReason(ctx, d.ID, c.SessionID, now) != "" {
@@ -139,6 +135,9 @@ func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused,
 				continue
 			}
 			if s.retireAgent(ctx, refused, "idle", d.ID, c, now) {
+				if decision.Tier() == idleclose.TierDone {
+					s.logf("idle close: tier=done machine=%s session=%s quiet=%s", d.ID, c.SessionID, decision.Quiet().Round(time.Second))
+				}
 				delete(seen, key)
 			}
 		}
