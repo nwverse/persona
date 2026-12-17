@@ -26,6 +26,8 @@ var generatedGroups = []string{"claude-settings.json", "claude-hooks", "assistan
 
 const agentPluginGroup = "agent-plugin"
 
+// cuaMCPMatcher is the PreToolUse matcher of Cua Driver's MCP tools, under whatever name with "cua" in it the
+// user gave the server (cuaToolOf decides).
 const cuaMCPMatcher = "mcp__.*cua.*__.*"
 
 // hookSettings is the settings with Persona's hooks for a claude whose program is bin, of the node whose directory is
@@ -36,11 +38,7 @@ func hookSettings(bin, dir string, assistant bool) map[string]any {
 }
 
 func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
-	cmd := shellQuote(bin) + " hook"
-	if dir != "" {
-		cmd = rootAssign(dir, shellQuote) + cmd
-	}
-	return readonlyguard.HookSettingsForOS(goos, bin, dir, cmd, nodeclient.HomeFlag, nodeclient.ResultContextFlag, cuaMCPMatcher, claudePowerShellToolEnv)
+	return readonlyguard.HookSettingsForOS(goos, bin, dir, readonlyguard.HookCmd(bin, dir, "hook", shellQuote, rootAssign), nodeclient.HomeFlag, nodeclient.ResultContextFlag, cuaMCPMatcher, claudePowerShellToolEnv)
 }
 
 func claudeNodeHook(goos, bin, dir, command string, timeout int) map[string]any {
@@ -48,11 +46,7 @@ func claudeNodeHook(goos, bin, dir, command string, timeout int) map[string]any 
 }
 
 func readonlyPreToolEntry(goos, bin, dir string) map[string]any {
-	cmd := shellQuote(bin) + " hook " + nodeclient.DispatchReadonlyFlag
-	if dir != "" {
-		cmd = rootAssign(dir, shellQuote) + cmd
-	}
-	return readonlyguard.ReadonlyPreToolEntry(goos, bin, dir, cmd, nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
+	return readonlyguard.ReadonlyPreToolEntry(goos, bin, dir, readonlyguard.HookCmd(bin, dir, "hook "+nodeclient.DispatchReadonlyFlag, shellQuote, rootAssign), nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
 }
 
 // displayHooks is the MessageDisplay hook of the Agents Persona starts, the live replies plugin's (hooksplugin.go,

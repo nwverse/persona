@@ -480,10 +480,14 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
 	}, permissionModes)
 	if enforceReadonly && lineSpec.Hooks == "" {
-		if lineSpec.Settings, err = n.claudeReadonlyStartSettings(lineSpec.Settings); err != nil {
+		if spec.Settings, err = n.claudeReadonlyStartSettings(spec.Settings); err != nil {
 			return nil, err
 		}
-		spec.Settings = lineSpec.Settings
+		if !execution.FastMode {
+			lineSpec.Settings = spec.Settings
+		} else if lineSpec.Settings, err = n.claudeReadonlyStartSettings(lineSpec.Settings); err != nil {
+			return nil, err
+		}
 	}
 	lineSpec.Mode, lineSpec.DispatchReadonly = effectiveMode, enforceReadonly
 	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)

@@ -170,6 +170,7 @@ type fakeHerdrServer struct {
 
 	mu            sync.Mutex
 	cwd           string
+	agentType     string
 	sessionID     string
 	screen        string
 	started       bool
@@ -179,6 +180,7 @@ type fakeHerdrServer struct {
 	resumeDone    chan struct{}
 	resumeOnce    sync.Once
 	onPrompt      func(text string)
+	onTyped       func(cmd string)
 }
 
 const readyClaudeScreen = `
@@ -262,8 +264,12 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 			result = map[string]any{"ok": true, "server_version": "0.9.5", "server_id": "srv-planstart-test"}
 		case "session.snapshot":
 			if s.started && !s.closed {
+				kind := s.agentType
+				if kind == "" {
+					kind = "claude"
+				}
 				agent := map[string]any{
-					"agent": "claude", "agent_status": proto.StatusIdle,
+					"agent": kind, "agent_status": proto.StatusIdle,
 					"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": s.cwd,
 				}
 				if s.sessionID != "" {
@@ -297,7 +303,11 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 			}
 		case "pane.process_info":
 			if s.started && !s.closed {
-				result = map[string]any{"process_info": map[string]any{"shell_pid": 1001, "foreground_processes": []any{map[string]any{"pid": 1002, "name": "claude", "argv": []string{"claude"}}}}}
+				kind := s.agentType
+				if kind == "" {
+					kind = "claude"
+				}
+				result = map[string]any{"process_info": map[string]any{"shell_pid": 1001, "foreground_processes": []any{map[string]any{"pid": 1002, "name": kind, "argv": []string{kind}}}}}
 			} else {
 				result = map[string]any{"process_info": map[string]any{"shell_pid": 1001, "foreground_processes": []any{map[string]any{"pid": 1001, "name": "sh", "argv": []string{"/bin/sh"}}}}}
 			}
@@ -317,6 +327,9 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 				s.started = false
 			} else {
 				s.started = true
+				if s.onTyped != nil {
+					s.onTyped(cmd)
+				}
 				if cmd == text && s.onPrompt != nil {
 					s.onPrompt(text)
 				}
@@ -341,8 +354,12 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 			}
 		case "agent.get":
 			if s.started && !s.closed {
+				kind := s.agentType
+				if kind == "" {
+					kind = "claude"
+				}
 				result = map[string]any{"agent": map[string]any{
-					"agent": "claude", "agent_status": proto.StatusIdle,
+					"agent": kind, "agent_status": proto.StatusIdle,
 					"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": s.cwd,
 				}}
 			} else {
@@ -1077,7 +1094,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		t.Fatalf("readonly default-mode Write must not attest WorkspaceWriteVerified: %+v", gotAsked[2])
 	}
 
-	// Switching a read-only Claude session to plan mode via session.modes must be refused.
+	// Switching a read-only Claude session to plan mode via session.modes must be refused with a user-facing message.
 	modesCtx, modesCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer modesCancel()
 	if err := h.peer.Call(modesCtx, "session.modes", map[string]any{
@@ -1085,6 +1102,8 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		"permission_mode": "plan",
 	}, nil); err == nil {
 		t.Fatal("session.modes allowed switching a readonly Claude session to plan mode")
+	} else if strings.Contains(err.Error(), "Read, Grep, Glob") || strings.Contains(err.Error(), "report_to_supervisor") {
+		t.Fatalf("session.modes refusal must use user-facing wording, got: %v", err)
 	}
 
 	// Writable plan start (enforce_readonly=false) keeps plan mode, omits PERSONA_DISPATCH_READONLY and readonly plugin, and does not block plan tools.
@@ -1109,7 +1128,8 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		}
 	}
 
-	// Non-plugin older Claude (2.0.50) readonly start writes a merged settings file with wildcard onFailure=block.
+	// Non-plugin older Claude (2.0.50) readonly start with fast mode keeps fastMode only in the initial command
+	// and writes a separate readonly settings file (without fastMode) for herdr's resume_argv.
 	oldSID := "77777777-7777-4777-8777-777777777778"
 	h3 := newPlanTestHarness(t, "2.0.50", "")
 	h3.call(t, "session.start", map[string]any{
@@ -1117,6 +1137,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		"cwd":              h3.herdr.cwd,
 		"launcher":         "claude",
 		"permission_mode":  "plan",
+		"speed":            "fast",
 		"enforce_readonly": true,
 	})
 	oldSettings := extractSettingsArg(h3.herdr.firstTypedCommand())
@@ -1124,8 +1145,60 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		t.Fatalf("non-plugin readonly start --settings = %q, want launcher-settings/readonly-*.json", oldSettings)
 	}
 	oldRaw, err := os.ReadFile(oldSettings)
-	if err != nil || !strings.Contains(string(oldRaw), `"onFailure": "block"`) || !strings.Contains(string(oldRaw), nodeclient.DispatchReadonlyFlag) {
-		t.Fatalf("non-plugin readonly settings missing onFailure/flag: %s (%v)", oldRaw, err)
+	if err != nil || !strings.Contains(string(oldRaw), `"onFailure": "block"`) || !strings.Contains(string(oldRaw), nodeclient.DispatchReadonlyFlag) || !strings.Contains(string(oldRaw), `"fastMode": true`) {
+		t.Fatalf("non-plugin readonly+fast start settings missing onFailure/flag/fastMode: %s (%v)", oldRaw, err)
+	}
+	oldResumeArgv := h3.herdr.waitResumeArgv(t)
+	oldResumeJoined := strings.Join(oldResumeArgv, " ")
+	oldResumeSettings := extractSettingsArg(oldResumeJoined)
+	if !strings.Contains(oldResumeSettings, filepath.Join("launcher-settings", "readonly-")) {
+		t.Fatalf("non-plugin readonly resume_argv --settings = %q, want launcher-settings/readonly-*.json (argv=%v)", oldResumeSettings, oldResumeArgv)
+	}
+	oldResumeRaw, err := os.ReadFile(oldResumeSettings)
+	if err != nil || !strings.Contains(string(oldResumeRaw), `"onFailure": "block"`) || !strings.Contains(string(oldResumeRaw), nodeclient.DispatchReadonlyFlag) {
+		t.Fatalf("non-plugin readonly resume settings missing onFailure/flag: %s (%v)", oldResumeRaw, err)
+	}
+	if strings.Contains(string(oldResumeRaw), `"fastMode"`) {
+		t.Fatalf("non-plugin readonly resume settings must not inherit fastMode: %s", oldResumeRaw)
+	}
+
+	// Non-plugin herdr backfillResume (after node restart) must also attach the readonly wildcard hook settings.
+	backfillSID := "77777777-7777-4777-8777-777777777779"
+	var backfillCwd string
+	h4 := newPlanTestHarnessWithHub(t, "2.0.50", "", func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		if method == "state.load" {
+			return map[string]any{
+				"sessions": map[string]any{
+					backfillSID: map[string]any{
+						"launcher":          "claude",
+						"cwd":               backfillCwd,
+						"pane":              "w1:p1",
+						"app_mode":          "plan",
+						"dispatch_readonly": true,
+					},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	backfillCwd = h4.herdr.cwd
+	h4.herdr.mu.Lock()
+	h4.herdr.started = true
+	h4.herdr.sessionID = backfillSID
+	h4.herdr.mu.Unlock()
+	h4.call(t, "sessions.list", map[string]any{})
+	bfArgv := h4.herdr.waitResumeArgv(t)
+	bfJoined := strings.Join(bfArgv, " ")
+	if !strings.Contains(bfJoined, "--permission-mode default") || !strings.Contains(bfJoined, nodeclient.DispatchReadonlyEnv+"=1") {
+		t.Fatalf("non-plugin backfill resume_argv missing default mode or %s=1: %v", nodeclient.DispatchReadonlyEnv, bfArgv)
+	}
+	bfSettings := extractSettingsArg(bfJoined)
+	if !strings.Contains(bfSettings, filepath.Join("launcher-settings", "readonly-")) {
+		t.Fatalf("non-plugin backfill resume_argv --settings = %q, want launcher-settings/readonly-*.json (argv=%v)", bfSettings, bfArgv)
+	}
+	bfRaw, err := os.ReadFile(bfSettings)
+	if err != nil || !strings.Contains(string(bfRaw), `"matcher": "*"`) || !strings.Contains(string(bfRaw), `"onFailure": "block"`) || !strings.Contains(string(bfRaw), nodeclient.DispatchReadonlyFlag) {
+		t.Fatalf("non-plugin backfill readonly settings missing wildcard/onFailure/flag: %s (%v)", bfRaw, err)
 	}
 }
 
@@ -1600,9 +1673,25 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		}
 	})
 
-	t.Run("engine_switch_from_readonly_claude_to_codex_uses_readonly_sandbox", func(t *testing.T) {
+	t.Run("engine_switch_from_readonly_claude_to_codex_and_back_to_claude", func(t *testing.T) {
 		sid := "15151515-1515-4151-8151-151515151515"
+		codexSID := "16161616-1616-4161-8161-161616161616"
+		var putsMu sync.Mutex
+		puts := map[string]map[string]any{}
 		h := newPlanTestHarness(t, "2.1.332", "")
+		h.peer.OnEvent = func(method string, raw json.RawMessage) {
+			if method == "state.put" {
+				var p struct {
+					SessionID string         `json:"session_id"`
+					State     map[string]any `json:"state"`
+				}
+				if json.Unmarshal(raw, &p) == nil && p.SessionID != "" {
+					putsMu.Lock()
+					puts[p.SessionID] = p.State
+					putsMu.Unlock()
+				}
+			}
+		}
 		cwd := h.herdr.cwd
 
 		// Install a fake codex binary alongside fake claude so engine switch validates the codex launcher.
@@ -1611,6 +1700,62 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o700); err != nil {
 			t.Fatal(err)
 		}
+
+		// Simulate Codex starting up with a completed rollout when codex-start is typed, and Claude taking back over
+		// when switched back to Claude.
+		var codexStartRaw string
+		h.herdr.mu.Lock()
+		h.herdr.onTyped = func(cmd string) {
+			if _, after, ok := strings.Cut(cmd, "codex-start "); ok {
+				startFile := strings.Trim(strings.Fields(after)[0], "'\"")
+				var sf struct {
+					Dir    string `json:"dir"`
+					Prompt string `json:"prompt"`
+				}
+				if b, err := os.ReadFile(startFile); err == nil {
+					codexStartRaw = string(b)
+					_ = json.Unmarshal(b, &sf)
+				}
+				day := time.Now()
+				rolloutDir := filepath.Join(h.home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
+				_ = os.MkdirAll(rolloutDir, 0o700)
+				ts := time.Now().UTC().Format(time.RFC3339Nano)
+				mLine, _ := json.Marshal(map[string]any{
+					"timestamp": ts, "type": "session_meta",
+					"payload": map[string]any{"id": codexSID, "cwd": sf.Dir, "originator": "codex-tui", "source": "cli"},
+				})
+				uLine, _ := json.Marshal(map[string]any{
+					"timestamp": ts, "type": "event_msg",
+					"payload": map[string]any{
+						"type": "item_completed",
+						"item": map[string]any{"type": "UserMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": sf.Prompt}}},
+					},
+				})
+				aLine, _ := json.Marshal(map[string]any{
+					"timestamp": ts, "type": "event_msg",
+					"payload": map[string]any{
+						"type": "item_completed",
+						"item": map[string]any{"type": "AgentMessage", "id": "a1", "content": []any{map[string]any{"type": "Text", "text": "codex findings"}}},
+					},
+				})
+				body := append(append(append(mLine, '\n'), append(uLine, '\n')...), append(aLine, '\n')...)
+				_ = os.WriteFile(filepath.Join(rolloutDir, "rollout-"+day.Format("2006-01-02T15-04-05")+"-"+codexSID+".jsonl"), body, 0o600)
+				h.herdr.agentType = "codex"
+				h.herdr.sessionID = codexSID
+				h.herdr.screen = "› \n"
+			} else if strings.Contains(cmd, "claude") {
+				h.herdr.agentType = "claude"
+				h.herdr.screen = readyClaudeScreen
+				for _, flag := range []string{"--resume ", "--session-id "} {
+					if _, rest, ok := strings.Cut(cmd, flag); ok {
+						if f := strings.Fields(rest); len(f) > 0 {
+							h.herdr.sessionID = strings.Trim(f[0], "'\"")
+						}
+					}
+				}
+			}
+		}
+		h.herdr.mu.Unlock()
 
 		h.call(t, "session.start", map[string]any{
 			"session_id":       sid,
@@ -1644,35 +1789,47 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		_ = os.Chtimes(tPath, past, past)
 		h.call(t, "sessions.list", map[string]any{})
 
-		// Pick codex as pending switch on the readonly Claude session, then apply via session.send.
+		// 1. Switch readonly Claude -> Codex: must use read-only sandbox and persist dispatch_readonly=true.
 		h.call(t, "session.modes", map[string]any{"session_id": sid, "launcher": "codex", "from": "claude"})
-		// Send with apply_switch; even if codex does not spawn a real rollout, inspect the exact codex-start payload.
-		sendCtx, sendCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer sendCancel()
-		var ignored map[string]any
-		_ = h.peer.Call(sendCtx, "session.send", map[string]any{"session_id": sid, "text": "continue audit", "apply_switch": true}, &ignored)
+		h.call(t, "session.send", map[string]any{"session_id": sid, "text": "continue audit", "apply_switch": true})
 
-		// Locate the codex-start JSON file written for the switch and confirm read-only sandbox args.
-		var codexCmd string
+		var rawStart string
 		h.herdr.mu.Lock()
-		for _, c := range h.herdr.typedCommands {
-			if strings.Contains(c, "codex-start") {
-				codexCmd = c
+		rawStart = codexStartRaw
+		beforeBackCount := len(h.herdr.typedCommands)
+		h.herdr.mu.Unlock()
+		if !strings.Contains(rawStart, "read-only") {
+			t.Fatalf("codex engine switch from readonly Claude did not set read-only sandbox: %s", rawStart)
+		}
+		putsMu.Lock()
+		codexState := puts[codexSID]
+		putsMu.Unlock()
+		if codexState["dispatch_readonly"] != true {
+			t.Fatalf("codex switched state missing dispatch_readonly=true: %#v", codexState)
+		}
+
+		// 2. Switch back from readonly Codex -> Claude: must stay in default mode with readonly env and plugin.
+		h.call(t, "sessions.list", map[string]any{})
+		h.call(t, "session.modes", map[string]any{"session_id": codexSID, "launcher": "claude", "from": "codex"})
+		h.call(t, "session.send", map[string]any{"session_id": codexSID, "text": "back to claude", "apply_switch": true})
+
+		var backClaudeCmd string
+		h.herdr.mu.Lock()
+		for _, c := range h.herdr.typedCommands[beforeBackCount:] {
+			if strings.Contains(c, "--permission-mode") {
+				backClaudeCmd = c
 			}
 		}
 		h.herdr.mu.Unlock()
-		if codexCmd == "" {
-			t.Fatalf("engine switch to codex did not type a codex-start command; commands=%v", h.herdr.typedCommands)
+		if backClaudeCmd == "" {
+			t.Fatalf("engine switch back to claude did not type a claude launch command; commands=%v", h.herdr.typedCommands)
 		}
-		// Extract the start file path after "codex-start " and read its argv.
-		_, after, _ := strings.Cut(codexCmd, "codex-start ")
-		startFile := strings.Trim(strings.Fields(after)[0], "'\"")
-		rawStart, err := os.ReadFile(startFile)
-		if err != nil {
-			t.Fatalf("read codex-start file %q: %v (cmd=%s)", startFile, err, codexCmd)
-		}
-		if !strings.Contains(string(rawStart), "read-only") {
-			t.Fatalf("codex engine switch from readonly Claude did not set read-only sandbox: %s", rawStart)
+		if !strings.Contains(backClaudeCmd, "--permission-mode default") ||
+			!strings.Contains(backClaudeCmd, nodeclient.DispatchReadonlyEnv+"=1") ||
+			!strings.Contains(backClaudeCmd, filepath.Join("claude-hooks", "readonly")) ||
+			strings.Contains(backClaudeCmd, "--permission-mode plan") ||
+			strings.Contains(backClaudeCmd, "--permission-mode bypassPermissions") {
+			t.Fatalf("engine switch back to claude lost readonly default-mode protections: %s", backClaudeCmd)
 		}
 	})
 }

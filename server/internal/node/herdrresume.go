@@ -687,13 +687,16 @@ func (n *Node) backfillResume(agents []host.Agent) {
 					profile = []string{w.st.ConfigDir}
 				}
 				_, managed := n.managedLauncher(w.st.Launcher)
-				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
-				settings, policyErr := n.claudePowerShellStartSettings(ctx, w.st.Launcher, w.st.Cwd, settings)
-				if policyErr != nil {
-					n.logf("herdr resume: Claude shell policy could not be prepared: %v", policyErr)
+				refuse := func(what string, err error) {
+					n.logf("herdr resume: %s: %v", what, err)
 					if launchhook.Configured(nil) && managed {
 						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), resumeSource, "claude", w.id, launchhook.RefuseBareResumeArgv())
 					}
+				}
+				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
+				settings, policyErr := n.claudePowerShellStartSettings(ctx, w.st.Launcher, w.st.Cwd, settings)
+				if policyErr != nil {
+					refuse("Claude shell policy could not be prepared", policyErr)
 					continue
 				}
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
@@ -702,11 +705,16 @@ func (n *Node) backfillResume(agents []host.Agent) {
 				var spaceErr error
 				spec.Settings, spec.AdditionalDirs, spaceErr = n.applySpaceClaudeLaunch(ctx, w.st.Launcher, w.st.Cwd, spec.Settings, spec.AdditionalDirs)
 				if spaceErr != nil {
-					n.logf("herdr resume: Space isolation could not be restored for %s: %v", w.id, spaceErr)
-					if launchhook.Configured(nil) && managed {
-						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), resumeSource, "claude", w.id, launchhook.RefuseBareResumeArgv())
-					}
+					refuse("Space isolation could not be restored for "+w.id, spaceErr)
 					continue
+				}
+				if spec.DispatchReadonly && spec.Hooks == "" {
+					if settings, roErr := n.claudeReadonlyStartSettings(spec.Settings); roErr != nil {
+						refuse("readonly hook settings could not be prepared for "+w.id, roErr)
+						continue
+					} else {
+						spec.Settings = settings
+					}
 				}
 			} else {
 				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort, Mode: backfillMode(w.kind, w.st), ID: w.id, AgyConversation: w.agy, TaskInstructions: codexKeptTaskInstructions(w.st)}

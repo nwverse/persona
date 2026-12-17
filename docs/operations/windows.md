@@ -293,8 +293,10 @@ herdr has a native Windows build since 0.9.5 (ConPTY panes, [official notes](htt
   PowerShell PreToolUse calls on ordinary sessions continue without contacting the node or changing Claude's permission decision, with
   no PowerShell AST gate, policy handshake, hook-failure blocking or policy-specific CLI version floor. Enforced read-only dispatches
   (`PERSONA_DISPATCH_READONLY=1`, `--dispatch-readonly`) are the exception: they attach the dedicated wildcard `onFailure: "block"`
-  `PreToolUse` hook, forward `PowerShell` to the node (where it is denied before execution), fail closed when the node is unreachable
-  or in standby, and launch Claude in `default` (ask) mode so `PermissionRequest` remains active. Existing
+  `PreToolUse` hook (where supported by the installed Claude Code version; older versions ignore `onFailure` and fall back to the
+  hook client's own fail-closed denial plus the `PermissionRequest` second gate), forward `PowerShell` to the node (where it is
+  denied before execution), fail closed when the node is unreachable or in standby, and launch Claude in `default` (ask) mode so
+  `PermissionRequest` remains active. Existing
   non-Windows Bash behavior remains. Voice KeyCommand and DSH wake commands use PowerShell syntax on Windows.
 
 - **Herdr restore**: a Windows PowerShell 7 pane receives a short `resume_argv` pointing to a retained private

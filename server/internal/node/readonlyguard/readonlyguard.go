@@ -31,6 +31,9 @@ const (
 
 // IsAllowedReadonlyBuiltin reports whether toolName is a known non-mutating Claude Code built-in
 // that a readonly dispatch may run without command inspection.
+// Tools omitted here — including delegating tools (Skill, Task, Agent), local task-state tools
+// (TodoWrite, TaskCreate, TaskUpdate, TaskList, TaskGet), and background output readers (TaskOutput) —
+// are denied by default-deny.
 func IsAllowedReadonlyBuiltin(toolName string) bool {
 	switch toolName {
 	case "Read", "Grep", "Glob", "LS", "NotebookRead", "WebFetch", "WebSearch", "ToolSearch", "AskUserQuestion":
@@ -90,9 +93,9 @@ func EvaluateWithServer(toolName, mcpServerName string, toolInput json.RawMessag
 // dispatch. Requests carrying the read-only marker always enforce (even if hub state has not
 // loaded); ordinary sessions without the marker check loaded state and never fail closed on state
 // unavailability.
-func ResolveDispatchReadonly(event, sid, tool, mcpServerName string, reportOnly, reqReadonly bool, lookup func() (cwd string, readonly, found bool), await func() error) (cwd string, enforce, unavailable bool) {
+func ResolveDispatchReadonly(event, sid, tool, mcpServerName string, reportOnly, reqReadonly bool, lookup func() (cwd string, readonly, found bool), await func() error) (cwd string, enforce bool) {
 	if event != "PreToolUse" || reportOnly {
-		return "", false, false
+		return "", false
 	}
 	var ro, ok bool
 	if sid != "" {
@@ -102,25 +105,22 @@ func ResolveDispatchReadonly(event, sid, tool, mcpServerName string, reportOnly,
 		if !ok && await != nil && await() == nil && sid != "" {
 			cwd, _, _ = lookup()
 		}
-		return cwd, true, false
+		return cwd, true
 	}
 	if !ok && !AllowsWithoutState(tool, mcpServerName) && await != nil && await() == nil && sid != "" {
 		cwd, ro, ok = lookup()
 	}
 	if !ok || !ro {
-		return "", false, false
+		return "", false
 	}
-	return cwd, true, false
+	return cwd, true
 }
 
 // EvaluateDispatchReadonly combines state resolution and tool evaluation for a PreToolUse hook.
 func EvaluateDispatchReadonly(event, sid, tool, mcpServerName string, input json.RawMessage, cwd string, reportOnly, reqReadonly bool,
 	lookup func() (stCwd string, readonly, found bool), await func() error,
 	external readonlycmd.ExternalClassifier, stateDirs ...string) (verdict readonlycmd.Verdict, enforced bool) {
-	stCwd, enforce, unavailable := ResolveDispatchReadonly(event, sid, tool, mcpServerName, reportOnly, reqReadonly, lookup, await)
-	if unavailable {
-		return readonlycmd.Verdict{Code: "unavailable", Subject: cmp.Or(tool, "unknown")}, true
-	}
+	stCwd, enforce := ResolveDispatchReadonly(event, sid, tool, mcpServerName, reportOnly, reqReadonly, lookup, await)
 	if !enforce {
 		return readonlycmd.Verdict{Allowed: true}, false
 	}
@@ -245,6 +245,15 @@ func ReadonlyPreToolEntry(goos, bin, dir, command, homeFlag, readonlyFlag string
 	}
 	h["onFailure"] = "block"
 	return map[string]any{"matcher": DispatchMatcher, "hooks": []any{h}}
+}
+
+// HookCmd formats a Persona hook shell command, prefixing rootAssign(dir) when dir is set.
+func HookCmd(bin, dir, args string, quote func(string) string, rootAssign func(string, func(string) string) string) string {
+	cmd := quote(bin) + " " + args
+	if dir != "" {
+		return rootAssign(dir, quote) + cmd
+	}
+	return cmd
 }
 
 // ReadonlyPluginFiles builds the manifest and hooks.json for the read-only dispatch hook plugin.

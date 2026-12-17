@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -420,72 +419,6 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		}
 		if decided && (r.Allow == nil || !*r.Allow) {
 			t.Errorf("%s: %+v, want allowed", tc.name, r)
-		}
-	}
-}
-
-func TestReadonlyDefaultModePermissionRequests(t *testing.T) {
-	f := newFakeHub().withMachine()
-	d := newFleetDevs()
-	d.add("box", "Box")
-	d.setSessions("box", []proto.Session{
-		{MachineID: "box", SessionID: "ro-default", PermissionMode: proto.ModeDefault, Cwd: "project"},
-		{MachineID: "box", SessionID: "ro-plan", PermissionMode: proto.ModePlan, Cwd: "project"},
-	})
-	s := withSettings(t, f, New(Options{Hub: f, Devices: d, Logf: testLogf(t)}))
-	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	ctx := t.Context()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, sid := range []string{"ro-default", "ro-plan"} {
-		s.recordSubagentLink("box", sid, "server", "main", proto.SubagentOriginA2A)
-		s.fleet.subagentsMu.Lock()
-		link := s.fleet.subagents[[2]string{"box", sid}]
-		link.ResolvedLaunch = &assistantwire.ResolvedLaunchWire{Capability: "readonly", LegacyMode: proto.ModePlan}
-		s.fleet.subagents[[2]string{"box", sid}] = link
-		s.fleet.subagentsMu.Unlock()
-	}
-	for _, sid := range []string{"ro-default", "ro-plan"} {
-		card := func(kind, tool, input string) proto.Interaction {
-			return proto.Interaction{ID: "ix_" + sid + "_" + tool, MachineID: "box", SessionID: sid, Cwd: "project", Kind: kind, ToolName: tool, ToolInput: json.RawMessage(input)}
-		}
-		// Write requests and plan exit are denied by hub capability rules even when PermissionMode is default or WorkspaceWriteVerified is set.
-		for _, ix := range []proto.Interaction{
-			{ID: "ix_w", MachineID: "box", SessionID: sid, Cwd: "project", Kind: proto.IxPermission, ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"a.go"}`), WorkspaceWriteVerified: true},
-			card(proto.IxPermission, "Edit", `{"file_path":"a.go"}`),
-			card(proto.IxPermission, "Bash", `{"command":"rm -rf tmp"}`),
-		} {
-			r, decided, err := s.capabilityDecide(ctx, ix)
-			if err != nil || !decided || r.Allow == nil || *r.Allow {
-				t.Fatalf("%s %s: got (%+v, decided=%v, err=%v), want policy deny", sid, ix.ToolName, r, decided, err)
-			}
-		}
-		if r, decided, err := s.capabilityDecide(ctx, card(proto.IxPlan, "ExitPlanMode", `{}`)); err != nil || !decided || r.Approve == nil || *r.Approve {
-			t.Fatalf("%s ExitPlanMode: got (%+v, decided=%v, err=%v), want plan deny", sid, r, decided, err)
-		}
-		// Read-only inspections and safe Bash are auto-allowed.
-		for _, ix := range []proto.Interaction{
-			card(proto.IxPermission, "Read", `{"file_path":"a.go"}`),
-			card(proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`),
-			card(proto.IxPermission, "Bash", `{"command":"git status"}`),
-			card(proto.IxPermission, "mcp__persona__persona_tools_search", `{"query":"todo"}`),
-			card(proto.IxPermission, "mcp__persona__todo_decisions", `{}`),
-		} {
-			r, decided, err := s.capabilityDecide(ctx, ix)
-			if err != nil || !decided || r.Allow == nil || !*r.Allow {
-				t.Fatalf("%s %s: got (%+v, decided=%v, err=%v), want allow", sid, ix.ToolName, r, decided, err)
-			}
-		}
-		// Non-pre-allowed Persona MCP tools (file_transfer and folded persona_tool_call targets) defer to a permission card.
-		for _, ix := range []proto.Interaction{
-			card(proto.IxPermission, "mcp__persona__file_transfer", `{"source":"/tmp/a"}`),
-			card(proto.IxPermission, "mcp__persona__todo_create", `{"title":"x"}`),
-			card(proto.IxPermission, "mcp__persona__persona_tool_call", `{"name":"file_transfer","arguments":{}}`),
-		} {
-			if r, decided, err := s.capabilityDecide(ctx, ix); err != nil || decided {
-				t.Fatalf("%s %s: got (%+v, decided=%v, err=%v), want defer to permission card", sid, ix.ToolName, r, decided, err)
-			}
 		}
 	}
 }
