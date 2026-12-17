@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -206,21 +208,22 @@ func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen strin
 }
 
 // The notes the Lark plugin ends a context message with, the time a message starts with ("[MM-DD hh:mm] " from the
-// plugin, an RFC 3339 one from lark-cli), the plugin's older form of a message's start (its sender, its notes in
-// brackets and its time, then "：": "我（MM-DD hh:mm）：", "张三（@了我）（MM-DD hh:mm）："; a sender is a name, never a
-// quote, a list mark or a sentence), and how they write the owner and an @ of the owner: matched, never shown.
+// plugin, an RFC 3339 one from lark-cli), the plugin's older form of a message's start (a sender's name, then its time
+// and @ notes in brackets and "：": "我（MM-DD hh:mm）：", "张三（@了我）（MM-DD hh:mm）："), and how they write the
+// owner and an @ of the owner: matched, never shown.
 var (
 	contextNoteRe = lazyre.New(`\(id=([^,()\s]+)((?:,[^,()]*)*)\)\s*$`)
 	replyNoteRe   = lazyre.New(`^\s*(?:回复|话题)\s+(\S+)$`) // i18n-ignore: the connector's own words, matched, never shown
-	contextTimeRe = lazyre.New(`^\[(?:\d{2}-\d{2} \d{2}:\d{2}|\d{4}-\d{2}-\d{2}T[^\]\s]*)\] `)
-	olderHeadRe   = lazyre.New(`^[^\s：:（）()<>《》「」『』“”"'，。！？；、,.!?;*#-][^：:（）()<>《》「」『』“”"'，。！？；、,.!?;\r\n]{0,59}(?:（[^（）：\r\n]+）)*（\d{2}-\d{2} \d{2}:\d{2}）(?:（[^（）：\r\n]+）)*：`) // i18n-ignore: the plugin's older form
+	contextTimeRe = lazyre.New(`^\[(?:(\d{2}-\d{2} \d{2}:\d{2})|\d{4}-\d{2}-\d{2}T[^\]\s]*)\] `)
+	olderHeadRe   = lazyre.New(`^(.+?)(?:（@(?:了我|所有人)）)*（(\d{2}-\d{2} \d{2}:\d{2})）(?:（@(?:了我|所有人)）)*：`) // i18n-ignore: the plugin's older form
 )
 
 const (
-	ownerSender = "我"     // i18n-ignore: the connector's own words, matched, never shown
-	atOwnerNote = "（@了我）" // i18n-ignore: the connector's own words, matched, never shown
-	senderColon = "："     // i18n-ignore: the connector's own punctuation, matched, never shown
-	senderParen = "（"     // i18n-ignore: the connector's own punctuation, matched, never shown
+	ownerSender = "我"       // i18n-ignore: the connector's own words, matched, never shown
+	atOwnerNote = "（@了我）"   // i18n-ignore: the connector's own words, matched, never shown
+	senderColon = "："       // i18n-ignore: the connector's own punctuation, matched, never shown
+	senderParen = "（"       // i18n-ignore: the connector's own punctuation, matched, never shown
+	notInName   = "：，。！？；、" // i18n-ignore: sentence punctuation, matched, never shown
 )
 
 // SettleToolUnsupported says an error shows a connector has no group.tool / messages_around to read a conversation.
@@ -250,8 +253,8 @@ func KnownReadError(code string) string {
 // wrote in contextText or one in a chain of replies under such a message (the Lark plugin's "(id=…, 回复 …, 话题 …)" at
 // the end of a message, which may span lines; the owner's messages are the ones whose sender is 我), or its sender's
 // note says it @s the owner (我 in "（@了我）", before the plugin's "：" or lark-cli's ": "). Inside a message, a line
-// that starts with a time of its own (a pasted log, a forwarded message) is read for a sender too: a wrong guess there
-// asks the model once more, never less.
+// that starts with a time of its own (a pasted log, a forwarded message) is read for a sender too, and a message that
+// may go on the one before it is read both ways: a wrong guess there asks the model once more, never less.
 func AddressesOwner(contextText, fresh string) bool {
 	if strings.TrimSpace(fresh) == "" {
 		return false
@@ -260,18 +263,22 @@ func AddressesOwner(contextText, fresh string) bool {
 	for _, line := range strings.Split(fresh, "\n") {
 		isFresh[line] = true
 	}
-	ours := map[string]bool{} // the owner's messages and the replies chained under them
+	ours := map[string]bool{}     // the owner's messages and the replies chained under them
+	runNew, runAt := false, false // the messages since the last that surely started one, read as one: new, its @
 	for _, msg := range contextMessages(contextText) {
-		id, targets := contextNote(msg[len(msg)-1])
-		isNew := slices.ContainsFunc(msg, func(line string) bool { return isFresh[line] })
+		id, targets := contextNote(msg.lines[len(msg.lines)-1])
+		isNew := slices.ContainsFunc(msg.lines, func(line string) bool { return isFresh[line] })
 		targeted := slices.ContainsFunc(targets, func(t string) bool { return ours[t] })
 		atOwner, own := false, false
-		for i, line := range msg {
+		for i, line := range msg.lines {
 			if i == 0 || contextTimeRe.MatchString(line) {
 				atOwner, own = atOwner || strings.Contains(contextSender(line), atOwnerNote), own || ownLine(line)
 			}
 		}
-		if isNew && (targeted || atOwner) {
+		if !msg.maybe {
+			runNew, runAt = false, atOwner
+		}
+		if runNew = runNew || isNew; isNew && atOwner || runNew && (targeted || runAt) {
 			return true
 		}
 		if id != "" && (targeted || own) {
@@ -281,32 +288,87 @@ func AddressesOwner(contextText, fresh string) bool {
 	return false
 }
 
-// contextMessages is contextText's messages, each its lines that say something. Where the Lark plugin's notes are, a
-// message runs to the line its "(id=…)" note ends, whatever its other lines start with: it may quote a log or forward
-// messages with times of their own, or be written the plugin's older way, with no time in front. There a line that
-// starts the older way (a sender, then its time: "我（10-30 07:58）：") starts a message of its own after one with no
-// note, unless the message it would go on has a line with a time in front: that one quotes or forwards an older chat.
-// Elsewhere a line that starts with a time starts a message, and a line without one goes on the message before it
-// when that one started with a time (else it is a message of its own).
-func contextMessages(contextText string) [][]string {
+// contextMessage is one of a context's messages, its lines that say something; maybe when it may yet go on the one
+// before it (startsOlder).
+type contextMessage struct {
+	lines []string
+	maybe bool
+}
+
+// contextMessages is contextText's messages. Where the Lark plugin's notes are, a message runs to the line its
+// "(id=…)" note ends, whatever its other lines start with: it may quote a log or forward messages with times of their
+// own, or be written the plugin's older way, with no time in front, where a line that starts as a message does may
+// start one of its own (startsOlder). Elsewhere a line that starts with a time starts a message, and a line without
+// one goes on the message before it when that one started with a time (else it is a message of its own).
+func contextMessages(contextText string) []contextMessage {
 	all := strings.Split(contextText, "\n")
 	noted := slices.ContainsFunc(all, contextNoteRe.MatchString)
-	var out [][]string
+	var out []contextMessage
 	open := false // the last message goes on: its note is still to come
-	for _, line := range all {
+	for i, line := range all {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		n := len(out)
-		older := n > 0 && olderHeadRe.MatchString(line) && !slices.ContainsFunc(out[n-1], contextTimeRe.MatchString)
-		if n > 0 && !older && (open || !noted && !contextTimeRe.MatchString(line) && contextTimeRe.MatchString(out[n-1][0])) {
-			out[n-1] = append(out[n-1], line)
+		n, split, maybe := len(out), false, false
+		if n > 0 && open {
+			split, maybe = startsOlder(out[n-1].lines, line, all[i:], n == 1)
+		}
+		if n > 0 && !split && (open || !noted && !contextTimeRe.MatchString(line) && contextTimeRe.MatchString(out[n-1].lines[0])) {
+			out[n-1].lines = append(out[n-1].lines, line)
 		} else {
-			out = append(out, []string{line})
+			out = append(out, contextMessage{[]string{line}, maybe})
 		}
 		open = noted && !contextNoteRe.MatchString(line)
 	}
 	return out
+}
+
+// startsOlder says whether line, in msg (a message whose note is still to come, the context's first when first; rest
+// is the context from line on), starts a message of its own the plugin's older way, and whether only maybe. It must
+// start as a message does (olderHead), in a message with no line with a time in front (that one quotes or forwards an
+// older chat), and its time must fall from msg's to the next message's, the one after the next note: an earlier time
+// is a message quoted or forwarded, a later one the message's own text (a schedule), and at the owner's message's own
+// time it stays theirs. The context's first line with no time is its title, which nothing goes on. In the context's
+// last message no next one bounds it: a line there starts one maybe, read both ways.
+func startsOlder(msg []string, line string, rest []string, first bool) (split, maybe bool) {
+	_, at := olderHead(line)
+	_, since := olderHead(msg[0])
+	if at == "" || at < since || since == "" && (!first || len(msg) > 1) || slices.ContainsFunc(msg, contextTimeRe.MatchString) {
+		return false, false
+	}
+	note, next := slices.IndexFunc(rest, contextNoteRe.MatchString), -1
+	if note >= 0 {
+		next = slices.IndexFunc(rest[note+1:], func(l string) bool { return strings.TrimSpace(l) != "" })
+	}
+	if next < 0 {
+		return true, true
+	}
+	until := startTime(rest[note+1+next])
+	return until != "" && at <= until && (at > since || !ownLine(msg[0])), false
+}
+
+// olderHead is the sender and time ("MM-DD hh:mm") of a line that starts a message the plugin's older way, "" for
+// others: the name starts with a letter and has no "：", ": " or sentence punctuation in it, so a quoted line, a list
+// item, a bracket tag or a sentence never starts one.
+func olderHead(line string) (name, at string) {
+	m := olderHeadRe.FindStringSubmatch(line)
+	if m == nil {
+		return "", ""
+	}
+	if r, _ := utf8.DecodeRuneInString(m[1]); !unicode.IsLetter(r) || strings.ContainsAny(m[1], notInName) || strings.Contains(m[1], ": ") {
+		return "", ""
+	}
+	return m[1], m[2]
+}
+
+// startTime is the time ("MM-DD hh:mm") a line that starts a message gives, the newer or the older way; "" for none
+// (lark-cli's RFC 3339 time included).
+func startTime(line string) string {
+	if m := contextTimeRe.FindStringSubmatch(line); m != nil {
+		return m[1]
+	}
+	_, at := olderHead(line)
+	return at
 }
 
 // contextSender is who a message's line says wrote it, with the notes after the name: what comes before the plugin's
@@ -337,18 +399,20 @@ func contextNote(line string) (id string, targets []string) {
 	return m[1], targets
 }
 
-// stripTime is a context line without its leading "[MM-DD hh:mm] " time.
+// stripTime is a context line without the time it starts with ("[MM-DD hh:mm] ", lark-cli's RFC 3339 one).
 func stripTime(line string) string {
-	if strings.HasPrefix(line, "[") {
-		if _, rest, ok := strings.Cut(line, "] "); ok {
-			return rest
-		}
+	if loc := contextTimeRe.FindStringIndex(line); loc != nil {
+		return line[loc[1]:]
 	}
 	return line
 }
 
-// ownLine says a context line is the owner's: its sender is 我, with or without a note in brackets after it.
+// ownLine says a context line is the owner's: its sender is 我, with or without a note in brackets after it; in the
+// older form 我 is the whole name ("我（们组的值班同学）（10-30 07:58）：" is not the owner's).
 func ownLine(line string) bool {
+	if name, _ := olderHead(line); name != "" {
+		return name == ownerSender
+	}
 	rest, ok := strings.CutPrefix(stripTime(line), ownerSender)
 	return ok && (strings.HasPrefix(rest, senderColon) || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, senderParen) ||
 		strings.HasPrefix(rest, "("))

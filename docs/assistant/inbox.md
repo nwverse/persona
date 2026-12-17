@@ -437,10 +437,13 @@ a summary up to 40 characters, and a short reason:
     or a reply in a chain under one (the reply and topic notes the Lark plugin ends each context message with: a message
     runs to its note, whatever its lines start with, so a pasted log line, a forwarded message or the plugin's older form
     with no time in front stays one message, and a line in it that starts with a time of its own is read for its sender
-    too; in the older form a line that starts as a message does, with a sender's name, its notes in brackets and its
-    time, then the full-width colon, starts a message of its own after one with no note, so the owner's message right
-    after it is still theirs, unless the message it would go on has a line with a time in front, which quotes or
-    forwards an older chat; a sentence, a quoted line or a list item with a time in it never starts one) or a message
+    too; in the older form, after a message with no note, a line that starts as a message does (a sender's name that
+    starts with a letter and has no sentence punctuation, then only its time and @ notes in brackets and the full-width
+    colon) starts a message of its own when its time falls between that message's time and the next message's, so the
+    owner's message right after it is still theirs: a line with an earlier time is a quote or a forward, a later one is
+    that message's own text, a line at the owner's message's own minute stays in it, and nothing starts a message in one
+    with a time in front; in the last message, which no next one bounds, such a line is read both as a message and as
+    part of the one before, for an @ of the owner or a reply, asking the model once more, never less) or a message
     whose sender carries the full-width @-me note, before the plugin's full-width colon or lark-cli's `: ` (a bare `:`
     may be part of the name; see the tier criteria's markers above); and a message a
     policy of the owner's puts in Needs you, or holds there (its newest sender, chat or repository, "Policies" below). Names and

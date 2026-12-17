@@ -91,8 +91,7 @@ func (b *inboxBook) applyPolicyTier(it *InboxItem) bool {
 	return true
 }
 
-// tierPolicy is p, its policy (nil for none), when p sets its tier, else nil: a main-chat handoff is not a request, even
-// in an otherwise actionable chat.
+// tierPolicy is p, its policy (nil for none), if p sets its tier: never a main-chat handoff's, which is no request.
 func tierPolicy(it *InboxItem, p *InboxPolicy) *InboxPolicy {
 	if p == nil || p.Tier == "" || it.Source == "larkcli" && it.Kind == "bot_handoff" {
 		return nil
@@ -111,7 +110,10 @@ func (b *inboxBook) policyReason(name string) string {
 func (b *inboxBook) applyPolicies() []*inboxWrite {
 	var changed []*inboxWrite
 	for _, it := range b.items {
-		if p := tierPolicy(it, b.policyOf(it)); !it.open() || it.Tier == "" || it.handled() || p == nil || it.Tier == p.Tier {
+		if !it.open() || it.Tier == "" || it.handled() {
+			continue
+		}
+		if p := tierPolicy(it, b.policyOf(it)); p == nil || it.Tier == p.Tier {
 			continue
 		}
 		w := beginWrite(it) // only the items it changes are snapshot

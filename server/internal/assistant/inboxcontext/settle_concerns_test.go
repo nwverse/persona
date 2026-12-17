@@ -184,6 +184,8 @@ func TestAddressesOwnerTakesTheOlderFormOnlyWhereAMessageStarts(t *testing.T) {
 			"张三（10-30 08:01）：是啊 (id=a2, 回复 a1)", false},
 		{"the owner's message under the chat's line", header + "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n",
 			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", true},
+		{"the owner's forward of a line from the same minute", "我（10-30 09:01）：转发一下：\n王五（10-30 09:01）：今天不发布了 (id=a1)\n",
+			"张三（10-30 09:03）：收到 (id=a2, 回复 a1)", true},
 		{"an @ before the time", "李四（10-30 07:50）：大家好\n", "张三（@了我）（10-30 07:58）：请看一下 (id=a1)", true},
 		{"an @ after the time", "李四（10-30 07:50）：大家好\n", "张三（10-30 07:58）（@了我）：请看一下 (id=a1)", true},
 	} {
