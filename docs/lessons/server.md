@@ -1,5 +1,42 @@
 # Lessons: hub / node and networking
 
+## Only an atomic complete session snapshot may prune state marks (#34506)
+
+A session list published right after a node reconnect, during warm/reload grace, while a ready runtime has not yet pushed
+its first list, or while a Codex home is unreadable is a partial view, not proof that unlisted sessions disappeared.
+Coupling "publish marks for listed rows" with "prune every unlisted mark" in `fleetstate.Book.Fill` turned transient
+reconnect partial lists into repeated bulk mark deletions and recreations.
+
+- Read the session list and its completeness verdict under the same machine lock (`Devices.SessionsSnapshot`): checking
+  completeness in a second call after reading the list opens a TOCTOU window where a newer complete list lets an older
+  partial snapshot prune live marks.
+- Store a session list's own completeness separately from `initialListDone` and combine them on read: if a complete
+  `sessions.changed` arrives before the initial `sessions.list` reply and fences that reply by revision, coupling the
+  two on write leaves the machine stuck incomplete until another change arrives.
+- On the node, capture unlisted ready runtimes and the registry's initial-list generation under the same lock as
+  `appendSessions`, then recheck both after assembly so a runtime that either was unlisted during the copy or connected
+  and delivered its first list afterward cannot mark a partial snapshot complete; keep incomplete lists off the
+  `sessions.patch` base, and log state transitions so chronically unavailable sources remain visible.
+
+## Compare an applied Inbox delta with a fresh read (#34634)
+
+A tiny reply can still involve sorting the entire list, hashing each row and encoding the result twice at the Hub. Measure the first page, catch-up, idle refresh and edits separately. Check both bytes and CPU. Test a task change without an Inbox write, an item aging out without a write, and an edit between the first page and catch-up. Compare the resulting rows with a fresh list, including removals and manager identity. A fast empty reply can otherwise hide a missed update.
+
+## Exercise upgrades with rows older than their checks (#33772)
+
+A PostgreSQL check added with `NOT VALID` can reject an update to an unrelated column on an older row.
+Exercise the full migration chain with a mixture of current and historical values, then verify the stored rows,
+new writes and cursor positions. An ordinary later migration cannot run past a failed earlier step.
+Keep the recovery inside the original transaction and confirm that a second, independent failure rolls it back.
+Check the cursor again after subsequent migrations and one incremental write. A newer backfill can reset a stored
+hash when its last row is outside the roles eligible for indexing.
+
+## Include an offline conversation in the next rebuild (#34490)
+
+Exercise the first staged swap after a migration. Copying a valid historical row into a new table is a new write
+and can fail a newer constraint. Compare uncovered live rows and cursors directly, including any historical rows
+hidden by the search API. A covered empty conversation still needs to replace its previous index.
+
 ## An empty first handshake still decides source delivery (2026-12-16, #33387)
 
 Waiting for a non-empty feature list lets the manager announce session list patches after a probe. Applying that
@@ -4005,3 +4042,11 @@ computer.
 Looking up a device token used to schedule a `last_seen` write. A handler-level rejection could therefore change a
 row even on a GET. Keep lookup read-only and touch the credential only after admission. For sockets, exercise a
 valid resume cursor with an event waiting: an empty log cannot tell a rejected handshake from an accidental replay.
+
+## Keep the initial Inbox subset and catch-up distinct (#34622)
+
+A cursor for a partial response must hash only the rows the client received. A cursor for the entire underlying collection
+silently loses every omitted row on an unchanged follow-up. Reconstruct the full list in a test with an edit and an arrival
+between the two requests. Keep the preview in its own localization slot so it cannot evict all the reusable forms for the
+larger response. While reconciling terminal events, use lookup buckets only to narrow candidates. Recheck current rows
+under the same lock and include changes made earlier in that batch.

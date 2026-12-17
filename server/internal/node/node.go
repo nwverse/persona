@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -34,8 +35,10 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/claudediscovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
@@ -101,6 +104,7 @@ type Node struct {
 	skillImports       assistantskills.Importer
 	updater            *nodeupdate.Manager // resident-owned, shared across attach connections
 	reload             *ResidentReload     // admission/draining while the attach transport stays available
+	driverRegistry     *agentexec.Registry // process-level capability dispatch; injected by nodecmd, defaulted for direct construction
 	bundleOS           string
 	launchBundleUpdate func(context.Context, string, string) error
 
@@ -167,6 +171,7 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
+	listIncomplete             atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
 	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
@@ -187,8 +192,7 @@ type Node struct {
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
-	startOps      startOpLog
-	startRequests startRequests
+	startOps startOpLog
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
 	workspaceStarts workspaceStartGuard
 
@@ -287,7 +291,6 @@ type Node struct {
 	processes           assistant.Processes[*assistantProc]
 	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
-	titles              map[string]string                 // session id -> title given before its transcript existed (rename.go retitle)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 
 	lastList         string                     // serialized last sessions.changed payload
@@ -299,7 +302,7 @@ type Node struct {
 	gateDropLogAt    time.Time                  // last rate-limited closed-gate drop log
 	gateDropCount    int                        // suppressed publishes since last closed-gate log
 	gateLoggedDrop   bool                       // whether a closed-gate drop was logged on this connection
-	sent             sentList                   // the last sessions.changed as written, not written twice (sessions_sent.go)
+	sent             nodekit.SentList           // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows         atomic.Int32               // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs         map[string]int64           // session id -> rev as last pushed (sessions.changed or sessions.revs)
 	metas            map[string]quickMeta       // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
@@ -344,14 +347,15 @@ type Node struct {
 	// for folded meta-tool cards (#23568); see fold_grants.go.
 	foldGrants nodekit.FoldGrantTable
 	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
-	profileSeedMu  sync.Mutex
-	hooks          *hooks.Turns // per-session turn counters from Persona's hooks (hookturn.go)
-	live           liveReplies  // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
-	bgWait         bgWatch      // whether background commands only wait (bgwait.go)
-	codices        *codexRegistry
-	codexQueues    codexQueueCache           // short-TTL app-server queue text projection (#21867)
-	codexHooks     map[string]codexHookState // session -> last observation, under mu
-	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
+	profileSeedMu    sync.Mutex
+	hooks            *hooks.Turns // per-session turn counters from Persona's hooks (hookturn.go)
+	live             liveReplies  // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
+	bgWait           bgWatch      // whether background commands only wait (bgwait.go)
+	codices          *codexRegistry
+	codexQueues      codexqueue.WireCache[*codexRemote] // short-TTL app-server queue text projection (#21867)
+	codexWithdrawals codexqueue.Withdrawals             // Codex queued messages removed before entering the transcript (#32509)
+	codexHooks       map[string]codexHookState          // session -> last observation, under mu
+	codexHookPanes   map[string]string                  // pane -> observed Codex session, under mu
 
 	foregroundStall foregroundStallWatch
 
@@ -447,9 +451,9 @@ type Node struct {
 	agyIdleInFlight     int
 	agyAttemptSeq       uint64
 	pendingIxSessions   map[string]bool
-	// recoveries: a conversation's bounded model-failure recovery, surviving the process replaced by a model switch.
-	// recoveryClosed stops the ended connection's Node from starting another attempt while its processes hand over.
-	recoveries     map[string]*assistantTurnRecovery
+	// recovery is the bounded model-failure table with one master lock: the AttachWithTransport Registry shared by
+	// every generation/keeper, or a hand-built Node's lazy private one; recoveryClosed halts the ending Node's attempts.
+	recovery       *assistantrecovery.Registry[*assistantTurnRecovery]
 	recoveryClosed bool
 	// adoptedFailures: failures a handover carried here, resumed once this connection's session state is loaded.
 	adoptedFailures []adoptedFailure
@@ -545,8 +549,6 @@ type Node struct {
 	// workspaceDirs avoids resolving every listed session directory every second.
 	workspaceDirs workspaceDirectoryCache
 
-	// pushLocks: one per session, held from reading its new lines to pushing them (pushLock).
-	pushLocks map[string]*sync.Mutex
 	// fileUse: when each parsed transcript in files was last asked for (a counter), to drop the least recently used.
 	fileUse map[string]uint64
 	useTick uint64
@@ -2305,7 +2307,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
 			return nil, err
 		}
-		return map[string]any{"detail": n.launcherProbeCached(ctx, p.Name)}, nil
+		d, _ := n.launcherProbeCached(ctx, p.Name)
+		return map[string]any{"detail": d}, nil
 	case "launchers.models":
 		if proto.IsExternalLauncher(p.Name) {
 			return n.externalLauncherModels(ctx, p.Name, p.Refresh)
@@ -2349,19 +2352,27 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.sessionConfigReceived() // an older manager can list without sending node.configure
 		n.configured()            // a hub that lists without engine.use keeps herdr (engine.go)
 		n.useBotmux(true, true)   // and one that lists without saying botmux keeps it, as before (hostbotmux.go)
-		n.sent.answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
+		n.sent.Answering(ctx)     // the manager may take this list as its own: the next push goes whatever it is
 		if n.personaStartedSessionsOnly.Load() {
 			if err := n.state.loaded(ctx); err != nil {
 				return nil, err
 			}
 		}
-		list := n.sessionList(ctx, true)
+		list, incomplete := n.sessionListWithCompleteness(ctx, true)
 		visible, filterCounts := n.visibleSessionsWithCounts(list)
 		n.rememberSessionProbeList(visible)
 		// The node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		return map[string]any{"sessions": visible, "persona_filter": filterCounts}, nil
+		reply := map[string]any{"sessions": visible, "persona_filter": filterCounts}
+		if incomplete {
+			reply["incomplete"] = true
+			// Clear lastList so a subsequent complete publish is not suppressed as equal to an earlier pre-reply complete list.
+			n.mu.Lock()
+			n.lastList = ""
+			n.mu.Unlock()
+		}
+		return reply, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -3548,7 +3559,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						if h, _, aerr := n.agyRead(root, filepath.Join(dir, conv), conv, nil); aerr == nil {
 							var ap agyPageParams
 							_ = json.Unmarshal(params, &ap)
-							return h.pageWith(ap, p.SessionID, &n.toolViews), nil
+							return agyHistoryPageWith(h, ap, p.SessionID, &n.toolViews), nil
 						}
 					}
 				}
@@ -4111,6 +4122,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"cwd": dir, "plugin_skills_need": need}, nil
 	case "session.info":
 		return n.sessionInfo(ctx, p.SessionID)
+	case proto.MethodSessionSwarm:
+		return n.sessionSwarm(ctx, p.SessionID, params)
 	case "session.queue.edit":
 		var a struct {
 			Keep []int `json:"keep"`
