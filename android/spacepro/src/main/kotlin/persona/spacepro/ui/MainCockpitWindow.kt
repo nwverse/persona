@@ -502,6 +502,7 @@ private fun CockpitContent(
                 state = state,
                 savedWorkspace = state.savedWorkspace,
                 onDismiss = controller::closeQuickSwitcher,
+                onSearchChats = controller::searchAssistantChats,
                 onSelect = { target ->
                     controller.closeQuickSwitcher()
                     when (target) {
@@ -511,6 +512,13 @@ private fun CockpitContent(
                         is QuickSwitchTarget.AssistantChat -> {
                             controller.selectPrimaryDestination(PrimaryDestination.Assistant)
                             controller.selectAssistantSession(target.session.key)
+                        }
+                        is QuickSwitchTarget.RemoteChatHit -> {
+                            controller.openAssistantSearchResult(
+                                sessionKey = target.sessionKey,
+                                title = target.title,
+                                updatedAt = target.updatedAt,
+                            )
                         }
                         is QuickSwitchTarget.AgentSession -> {
                             controller.openAgentInSubwindow(target.session.key, SubwindowTab.Chat)
