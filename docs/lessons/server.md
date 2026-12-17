@@ -1175,6 +1175,8 @@ A missing client header does not identify a platform: infer only bounded UA/head
 markers plus enrollment evidence, keep the inference basis, and separate diagnostic
 clients sharing a phone credential. Native-default App labels are not proof that a
 widget extension did not use the same UA. Never log raw UAs to solve attribution.
+Keep the traffic report's platform filter in sync with the Hub's `trafficPlatform`. Omitting `harmony` folded
+HarmonyOS requests into the unknown count both across clients and for a single device (#34043).
 
 Foreground suppression must cover the push-to-start branch as well as updates,
 without consuming the start episode before the phone goes to the background.
@@ -1944,6 +1946,10 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
   `docker run --user <uid>`. `docker compose exec` defaults to root; image `personad` wraps privilege dropping to `persona`, or newly generated tailcat keys belong to root and the hub can't read them.
 
 ## Knowledge base (docs/assistant/knowledge.md)
+
+- A saturated match counter says nothing about the rank of unread files (#33752). Check a late title and a
+  missing-body document after the count fills, both with and without the index. Budget navigation rows in encoded
+  bytes including line endings, reserving structured status before clipping free text.
 
 - An ascending GitHub search cursor cannot use `updated_at` alone when a page ends inside one second (#4461). Keep the
   completed thread identities at that boundary, resume an unfinished thread across restarts, and rescan a tied boundary

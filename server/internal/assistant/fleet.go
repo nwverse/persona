@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
@@ -50,6 +51,7 @@ type interactionAdmission struct {
 
 // fleetBook is what the manager keeps of it.
 type fleetBook struct {
+	batchDelivery    actionbatchhost.Deliveries
 	mu               sync.Mutex
 	interactions     map[string]*pending
 	admissions       map[string]*interactionAdmission

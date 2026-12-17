@@ -50,9 +50,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -269,9 +271,10 @@ type Service struct {
 	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
-		briefing    *briefingadapt.Runner
-		schedule    atomic.Pointer[schedule.Component]
-		memoryDream atomic.Pointer[memorydream.Component]
+		briefing        *briefingadapt.Runner
+		schedule        atomic.Pointer[schedule.Component]
+		memoryDream     atomic.Pointer[memorydream.Component]
+		outboundCompose atomic.Pointer[outboundcomposeadapt.Component]
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -402,7 +405,7 @@ type Service struct {
 
 	titles           titleBook                     // titles.go
 	extEvents        extEventBook                  // extension_event.go
-	phoneKept        keptPhoneTools                // fleet_tools.go: the phone's tools as the hub last listed them
+	phoneKept        phonetools.Cache              // fleet_tools.go: the phone's tools as the hub last listed them
 	agentNames       agentNamingRef                // agentnaming_wire.go: the naming component, made at its first use
 	taskActivity     taskActivityBook              // task_close_activity.go: owner input/view activity, not read receipts
 	taskCloseStops   taskCloseStopBook             // tasks_close_stops.go: stopped Agents of completed tasks
@@ -909,8 +912,11 @@ func (s *Service) owner(ctx context.Context) string {
 	return "用户"
 }
 
-// hello is the hub's answer to manager.hello (Hub.Hello); an error leaves it empty.
+// hello is the hub's answer to manager.hello (Hub.Hello); an error or nil hub leaves it empty.
 func (s *Service) hello(ctx context.Context) Hello {
+	if s.hub == nil {
+		return Hello{}
+	}
 	h, err := s.hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)
@@ -969,13 +975,13 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	taken := false // the node took this send (or may have): a direction's notes block it carried counts as given
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || method == DeviceAssistantWarm || sessionSend ||
-		method == assistantwire.DeviceAssistantAnswerAgain) {
+		method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn) {
 		id, _ := p["session_id"].(string)
 		if id != "" {
 			if _, trusted := p["model_source"].(modelhttp.Source); !trusted {
 				p["model_source"] = s.conversationModelSource(ctx, device, id)
 			}
-			if method == DeviceAssistantSend || method == assistantwire.DeviceAssistantAnswerAgain {
+			if method == DeviceAssistantSend || method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn {
 				s.putConversationCategories(ctx, device, id, p)
 			}
 		} else if method == DeviceAssistantWarm {
@@ -992,7 +998,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		if err := s.putSupervisionInstructions(pctx, device, id, p); err != nil {
 			return beforeNodeWrite(method, err)
 		}
-		if method == DeviceAssistantSend || sessionSend {
+		if method == DeviceAssistantSend || sessionSend || method == assistantwire.DeviceAssistantResumeTurn {
 			// Initial assistant.send starts do not pass through SendParams, and Inbox continuations use session.send.
 			// The hub forwards session.send_once to the same node entry, so attest it here before that forwarding too.
 			// Attest the explicit ordinary/unknown decision on every manager-owned node send.
@@ -1092,7 +1098,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			// the manager's attestation, mirroring the pre-change is_main-only behavior.
 			role = "main"
 		}
-		if role == "main" || role == "leader" {
+		if role != "" {
 			p["idle_compaction"] = s.idleCompactionPolicy(ctx)
 			if id != "" {
 				s.noteMainAutoCompactInput(device, id)
@@ -1117,10 +1123,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		// window that comes with any conversation, so only this manager says which ones are held to it.
 		id, _ := p["session_id"].(string)
 		cfg := s.settings(ctx)
-		putMainCompactWindow(cfg, p, s.supervisionRoleOf(ctx, id).IsLeader())
+		role := s.compactRole(ctx, cfg, device, id)
+		putMainCompactWindow(cfg, p, role == "space" || s.supervisionRoleOf(ctx, id).IsLeader())
 		// The manager alone attests the leader role; overwrite any caller-supplied value so a
 		// non-leader conversation cannot open the node's leader idle-compaction gate.
-		if s.compactRole(ctx, cfg, device, id) == "leader" {
+		if role == "leader" {
 			p["is_leader"] = true
 		} else {
 			delete(p, "is_leader")

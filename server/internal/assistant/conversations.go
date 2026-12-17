@@ -430,12 +430,10 @@ type relayBook struct {
 	// drainActive counts drainRelays goroutines still running for each conversation, including post-unlock
 	// callbacks (such as reportSupervisionUnconfirmed) after draining[id] is cleared. In memory.
 	drainActive map[string]int
-	// drainingPhase records a working -> non-working turn transition observed while draining[id] is active so a fast
-	// turn finishing before the drain goroutine completes still triggers the next queued message. In memory.
-	drainingPhase map[string]uint8
-	doubted       map[string]time.Time   // by relayMsgID: when a try that ended in doubt began, its line not found then (relay_once.go)
-	holds         map[string]*time.Timer // by conversation: drains its queue again when the hold for the owner ends
-	stuck         map[string]relayMsg    // by conversation: the message that could not go in at the last drain (pickLocked)
+	drainTurns  supervisequeue.DrainTurns
+	doubted     map[string]time.Time   // by relayMsgID: when a try that ended in doubt began, its line not found then (relay_once.go)
+	holds       map[string]*time.Timer // by conversation: drains its queue again when the hold for the owner ends
+	stuck       map[string]relayMsg    // by conversation: the message that could not go in at the last drain (pickLocked)
 	// failedAt: by conversation, when a delivery into it last failed because it did not take the message (it did not
 	// start, its computer was away): that message, when nothing else may go, waits relayRetryGap for its next try. A
 	// role-change refusal instead holds every message (roleChange below): passing over the last failed message must not
@@ -444,7 +442,8 @@ type relayBook struct {
 	// msgFailedAt: by conversation and relayMsgID, when each queued message last failed with a retryable error. Keeps
 	// multi-message queues from ping-ponging past relayRetryGap once every eligible message has tried and failed (#17592),
 	// while still letting a never-failed message try once without waiting on an earlier failed head (#10194). In memory.
-	msgFailedAt map[string]map[string]time.Time
+	msgFailedAt        map[string]map[string]time.Time
+	deliveredSupervise supervisequeue.DeliveredTracker // guards retirement forwarding against concurrent delivery
 	// msgBackoff: by conversation and relayMsgID, exponential retry backoff overriding relayRetryGap for repeated
 	// permanent RPC errors before relayPermanentMaxRetries retires the message. In memory.
 	msgBackoff map[string]map[string]time.Duration
@@ -486,6 +485,7 @@ type relayBook struct {
 	laterTrack keptwatch.CarryTrack
 	now        func() time.Time
 	setup      supervisequeue.SetupTracker
+	offline    supervisequeue.OfflineTracker
 }
 
 // ownerTurn is one conversation's owner-turn gate (#6394).
@@ -589,7 +589,6 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	// Reloading after an uncertain answer commit must not forget another message's in-flight drain or owner turn.
 	if b.draining == nil {
 		b.sent, b.draining, b.replacing, b.holds = map[[2]string][]time.Time{}, map[string]bool{}, map[string]bool{}, map[string]*time.Timer{}
-		b.drainingPhase = map[string]uint8{}
 		b.doubted = map[string]time.Time{}
 		b.woke = map[string]time.Time{}
 		b.quoted, b.roundsFrom = map[string]time.Time{}, map[string]time.Time{}

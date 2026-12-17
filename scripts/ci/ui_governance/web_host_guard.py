@@ -31,6 +31,7 @@ from ui_governance.lexical import source_without_comments
 PARSER = Path(__file__).with_name("web_ast.mjs")
 LOCK = "web/package-lock.json"
 SIDEBAR = "web/src/views/sidebar-placements.ts"
+CHROME = "web/src/views/chat/conversation-chrome-placements.ts"
 TYPESCRIPT = PARSER.resolve().parents[3] / "web/node_modules/typescript/lib/typescript.js"
 EXTENSIONS = (".tsx", ".ts", ".jsx", ".js")
 MAX_DEPTH = 6
@@ -133,13 +134,21 @@ def locked_parser(change, config):
             yield parse
 
 
+def host_config(config, catalog):
+    return {**config, "rowHosts": catalog.row_hosts, "bannerHosts": catalog.banner_hosts,
+            "messageHosts": catalog.message_hosts, "actionHosts": catalog.action_hosts,
+            "displayHosts": catalog.display_hosts, "composerHosts": catalog.composer_hosts,
+            "essentialControls": catalog.essential_controls, "rootHosts": catalog.root_hosts,
+            "moduleHosts": catalog.module_hosts}
+
+
 @contextmanager
 def parser(compiler=TYPESCRIPT, version="", config=None):
     """One trusted TypeScript process for both trees; never execute code from either tree."""
     if config is None:
         catalog = slots.local()
-        config = {**catalog.web, "rowHosts": catalog.row_hosts}
-    config = {**config, "sidebarPlacements": SIDEBAR}
+        config = host_config(catalog.web, catalog)
+    config = {**config, "sidebarPlacements": SIDEBAR, "chromePlacements": CHROME}
     with subprocess.Popen(["node", str(PARSER), str(compiler), version], cwd=PARSER.parent,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
@@ -340,7 +349,9 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
 # Avoid starting Node for copy, model-only files and plain layout changes. The
 # parser decides whether a signal is real and compares both complete blobs.
 JSX = re.compile(rb"<(?:[A-Z]|button\b|option\b|a\b|input\b)")
-SIGNAL = re.compile(rb"on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
+SIGNAL = re.compile(rb"chatSlots|newAgentSlots|tasksSlots|settingsRows|shellSlots|SlotFillers|settingsRowFillers|"
+                    rb"useModuleSlot|registerModule|shellProjection|moduleSlots|callPlacement|root-overlay|register(?:ContextCommands|SidePanel|Global|Root|Shell)|"
+                    rb"createPortal|createRoot|hydrateRoot|useSidePanelHost|on(?:Click|Select|Press)|\b(?:click|role|action|run|command)\s*[:(]|"
                     rb"contextMenus|addEventListener|createElement|\.concat\(|\.visibility\s*[!=]=|"
                     rb"\b(?:clients|hosts|surfaces|positions|formFactors|platforms)\s*:\s*\[|"
                     rb"\.\.\.(?:ordered|sorted)|\.(?:push|unshift)\(|"
@@ -363,8 +374,23 @@ def row_placements(read, parse):
     return {name: entry for name, entry in parse(SIDEBAR, sources[SIDEBAR])["registered"].items() if entry in live}
 
 
+def banner_placements(read, parse):
+    """A banner needs a Web registration, a hidden default and a projected switch."""
+    sources = read([CHROME, parity.WEB])
+    if CHROME not in sources or parity.WEB not in sources:
+        return {}
+    region = "core/conversation.chrome"
+    live = set(parity.web_registry(source_without_comments(sources[parity.WEB]), {region}))
+    text = source_without_comments(sources[CHROME])
+    for size in ("regular", "compact"):
+        live.intersection_update((area, entry) for area, entry, default in parity.web_runtime({CHROME: text}, size)
+                                 if default.default_visibility == "hidden")
+    return {switch: (entry["id"], entry["symbol"]) for switch, entry in parse(CHROME, sources[CHROME])["registered"].items()
+            if (region, entry["id"]) in live}
+
+
 def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
-                 locate=candidates, prior_locate=candidates, row_ids=None):
+                 locate=candidates, prior_locate=candidates, row_ids=None, banner_ids=None):
     """Unregistered siblings still count when one slot in the file is registered."""
     def binding(path, module, local, resolve):
         if local not in module["imports"]:
@@ -383,18 +409,43 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
     # across a file boundary cannot pay for a second mount or a different target.
     mounts = {}
     for path, module in summaries.items():
+        if path in owners.pages:
+            continue
         for item in module["entries"]:
             local = item["local"]
             if local in module["imports"]:
                 specifier, _ = module["imports"][local]
                 paths = locate(path, specifier)
                 child = next((p for p in paths if p in summaries), None)
-                if child and child != path and not owners.internal(child):
+                if child and child != path and child not in owners.pages and not owners.internal(child):
                     mounts.setdefault(child, []).append((path, item))
 
     extracted = {child: refs[0] for child, refs in mounts.items()
                  if len(refs) == 1 and summaries[child]["entries"]}
+    frames = {child: ref for child, ref in extracted.items()
+              if child in catalog.banner_hosts and ref[1].get("banner")}
     for path, module in summaries.items():
+        slots = catalog.module_hosts.get(path, {})
+        for part in module["contributions"]:
+            name = part["name"]
+            condition = part["condition"]
+            owner = part["owner"]
+            surface = "module-contributions in " + path + (" " + owner if owner else "")
+            registered = name in slots.get("bindings", ()) and (not owner or owner in slots.get("containers", ()) or
+                                                                owner in slots.get("builders", ()))
+            entries.append(Entry(surface, name, bool(condition), path, part["line"], registered=registered,
+                                 target=part["source"], condition=condition))
+        root = catalog.root_hosts.get(path, {})
+        for mount in module["overlays"]:
+            condition = mount["condition"]
+            name, owner = mount["name"], mount["owner"]
+            registered = owner in root.get("containers", ()) and name in root.get("bindings", ())
+            # All declared containers in the file share one mount per binding.
+            surface = catalog.location(path, name if registered else owner) or "root-overlays in " + path
+            entries.append(Entry(surface, name, bool(condition), path, mount["line"], registered=registered,
+                                 target=mount["source"], condition=condition))
+        if path in owners.pages:
+            continue
         existing = Counter()
         previews = set()
         if previous and path in previous:
@@ -410,8 +461,30 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
         filters.update((path, value) for value in module["filters"])
         for item in module["entries"]:
             kind, local, target = item["kind"], item["local"], item["target"]
-            if discovery.atomic(target or kind):
+            # Expand and collapse on a mode switch change the timeline itself.
+            switch = catalog.display_hosts.get(path, {}).get(item["owner"]) == "containers"
+            if discovery.atomic(target or kind) and not switch:
                 continue
+            if (banner := item.get("banner")) and not any(ref is item for _, ref in frames.values()):
+                # Keep looking for ordinary controls below. Passive banners also count, even
+                # when the component has no local import or actionable children.
+                owner, mount = frames[path] if path in frames and previous is not None and path not in previous else (path, {})
+                surface = catalog.location(owner, mount.get("banner", banner))
+                imported = item.get("bannerImport")
+                identity, registered = local, False
+                for gate in item["bannerGates"]:
+                    if not banner_ids or gate not in banner_ids:
+                        continue
+                    wire, symbol = banner_ids[gate]
+                    if (item["id"] == "data-ui-placement=" + wire or
+                            imported and imported[1] == symbol and CHROME in locate(path, imported[0])):
+                        identity, registered = wire, True
+                        break
+                condition = item["condition"]
+                if path in frames:
+                    condition = " && ".join(filter(None, [frames[path][1]["condition"], condition]))
+                entries.append(Entry(surface, f"banner {identity}", bool(condition), path, item["line"],
+                                     registered=registered, target=local if registered else "", condition=condition))
             if mark := item.get("mark"):
                 placement = mark["placement"]
                 imported = module["imports"].get(placement)
@@ -530,7 +603,9 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
 
     prior_locate, locate = resolver(False), resolver(True)
     if catalog:
-        config = {**config, "rowHosts": catalog.row_hosts}
+        config = host_config(config, catalog)
+        if owners:
+            config["pageBodies"] = sorted(owners.pages)
     with locked_parser(change, config) as parse:
         failures = []
         if exact:
@@ -549,10 +624,13 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
 
             prior = read(discover)
             rows = catalog.row_hosts.keys() & set(discover)
+            banners = catalog.banner_hosts.keys() & set(discover)
             old, filters = page_entries(prior, parse, owners, catalog, locate=prior_locate,
+                                        banner_ids=banner_placements(read, parse) if banners else None,
                                         row_ids=row_placements(read, parse) if rows else None)
             new, kept = page_entries(merged(discover), parse, owners, catalog, merged, prior,
                                      locate=locate, prior_locate=prior_locate,
+                                     banner_ids=banner_placements(merged, parse) if banners else None,
                                      row_ids=row_placements(merged, parse) if rows else None)
             failures.extend(violations(old, new, moved))
             failures.extend(f"{path}: lost action visibility filter {value[:80]}" for path, value in filters - kept)
