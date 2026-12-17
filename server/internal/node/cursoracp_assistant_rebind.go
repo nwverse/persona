@@ -155,6 +155,9 @@ func (n *Node) snapshotCursorAssistantRootRecordsLocked() []cursorAssistantRootR
 }
 
 func (n *Node) persistCursorAssistantRoots(recs []cursorAssistantRootRecord) {
+	if n == nil || !n.cursorAssistantAuthorityReady.Load() {
+		return
+	}
 	path := n.cursorAssistantRootsPath()
 	if path == "" {
 		return
@@ -309,8 +312,10 @@ func cursorAssistantRecoveryMessage(reason string, pid int) (msg string, canClos
 // restoreCursorAssistantRoots loads <node-dir>/run/cursor-assistant-roots.json after restart,
 // re-verifies every record against live OS facts + Node sessionState, restores only fully
 // verified roots, prunes dead/invalid entries, and marks verification failures gracefully.
+// It is a no-op until hub session state has been merged (cursorAssistantAuthorityReady) so
+// an early call before state.load never prunes or removes valid persisted bindings.
 func (n *Node) restoreCursorAssistantRoots() {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorAssistantEnabled() || !n.cursorAssistantAuthorityReady.Load() {
 		return
 	}
 	path := n.cursorAssistantRootsPath()
@@ -321,6 +326,13 @@ func (n *Node) restoreCursorAssistantRoots() {
 	raw, err := os.ReadFile(path)
 	n.cursorAssistantPersistMu.Unlock()
 	if err != nil {
+		// If new roots were registered in memory before authority became ready, flush them now.
+		n.mu.Lock()
+		inMem := n.snapshotCursorAssistantRootRecordsLocked()
+		n.mu.Unlock()
+		if len(inMem) > 0 {
+			n.persistCursorAssistantRoots(inMem)
+		}
 		return
 	}
 	if len(raw) == 0 || len(raw) > cursorAssistantRootsMaxSize {
@@ -381,10 +393,10 @@ func (n *Node) restoreCursorAssistantRoots() {
 		n.mu.Unlock()
 	}
 
-	if changed {
-		n.mu.Lock()
-		kept := n.snapshotCursorAssistantRootRecordsLocked()
-		n.mu.Unlock()
+	n.mu.Lock()
+	kept := n.snapshotCursorAssistantRootRecordsLocked()
+	n.mu.Unlock()
+	if changed || len(kept) != len(snap.Roots) {
 		n.persistCursorAssistantRoots(kept)
 	}
 }

@@ -734,3 +734,99 @@ func mustJSONString(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
+	t.Setenv(cursorAssistantEnv, "")
+	t.Setenv(cursorAssistantPoCEnv, "")
+
+	const fixedUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const sid = cursorIDPrefix + fixedUUID
+
+	n, _, _ := setupCursorAssistantSocketNode(t, func(id string) bool { return id == sid })
+	// Simulate pre-fetchState node: hub session state has not been merged yet.
+	n.cursorAssistantAuthorityReady.Store(false)
+
+	assistantDir := n.assistantDirOf(".persona/assistant")
+	if err := os.MkdirAll(assistantDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, pid, realStart := startLiveSleepHelper(t)
+
+	path := writePersistedCursorAssistantRoots(t, n.dir, cursorAssistantRootsSnapshot{
+		Version: cursorAssistantRootsVersion,
+		Roots: []cursorAssistantRootRecord{{
+			SessionID:          sid,
+			AssistantSessionID: sid,
+			PID:                pid,
+			StartMark:          realStart,
+			NodePID:            os.Getpid(),
+			Cwd:                assistantDir,
+		}},
+	})
+	wantBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read persisted roots file before early restore: %v", err)
+	}
+
+	// 1. Early restore before authority is ready (without state.put) MUST be a no-op:
+	//    persisted file stays intact, cursorAssistantRoots remains empty, no recovery banner.
+	n.restoreCursorAssistantRoots()
+
+	gotBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("early restore deleted or broke persisted roots file: %v", err)
+	}
+	if string(gotBytes) != string(wantBytes) {
+		t.Fatalf("early restore modified persisted roots file:\ngot:  %s\nwant: %s", gotBytes, wantBytes)
+	}
+	n.mu.Lock()
+	rootCount := len(n.cursorAssistantRoots)
+	n.mu.Unlock()
+	if rootCount != 0 {
+		t.Fatalf("early restore admitted %d root(s) before authority ready, want 0", rootCount)
+	}
+	if _, marked := n.cursorAssistantRecoveryOf(sid); marked {
+		t.Fatal("early restore must not mark recovery state before authority ready")
+	}
+
+	// 2. Pre-authority register/unregister on another PID must also NOT overwrite/delete the
+	//    unrestored persisted file.
+	_, otherPID, _ := startLiveSleepHelper(t)
+	otherSID := cursorIDPrefix + "12345678-1234-4123-8123-123456789abc"
+	if err := n.registerCursorAssistantRoot(otherPID, otherSID, assistantDir, func() bool { return true }); err != nil {
+		t.Fatalf("registerCursorAssistantRoot(other): %v", err)
+	}
+	n.unregisterCursorAssistantRoot(otherPID)
+	gotAfterOther, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("pre-authority register/unregister deleted persisted roots file: %v", err)
+	}
+	if string(gotAfterOther) != string(wantBytes) {
+		t.Fatalf("pre-authority register/unregister modified persisted roots file:\ngot:  %s\nwant: %s", gotAfterOther, wantBytes)
+	}
+
+	// 3. Once hub state is merged and authority is marked ready, restore adopts the valid root.
+	n.state.put(sid, sessionState{
+		Launcher:         cursorAgent,
+		Cwd:              assistantDir,
+		RuntimeAssistant: true,
+		IsMain:           true,
+	})
+	n.cursorAssistantAuthorityReady.Store(true)
+	n.restoreCursorAssistantRoots()
+
+	n.mu.Lock()
+	root, exists := n.cursorAssistantRoots[pid]
+	n.mu.Unlock()
+	if !exists || !root.adopted || root.sessionID != sid {
+		t.Fatalf("post-authority restore root = (%+v, %v), want adopted root for %s", root, exists, sid)
+	}
+	if gotSID, gotRT, ok := n.mcpAssistantOf(880099, nil, func(p int) (int, error) {
+		if p == 880099 {
+			return pid, nil
+		}
+		return parentPID(p)
+	}, "forged-sid"); !ok || gotRT != nil || gotSID != sid {
+		t.Fatalf("mcpAssistantOf after authority-gated restore = (%q, %v, %v), want (%q, nil, true)", gotSID, gotRT, ok, sid)
+	}
+}

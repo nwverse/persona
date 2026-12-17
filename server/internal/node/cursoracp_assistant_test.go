@@ -557,6 +557,7 @@ func setupCursorAssistantSocketNode(t *testing.T, allowSession func(sessionID st
 	n.logger = log.New(io.Discard, "", 0)
 	n.setCursorHistory(false)
 	n.setCursorACP(true)
+	n.cursorAssistantAuthorityReady.Store(true)
 
 	sockPath := filepath.Join(n.dir, "node.sock")
 	runtimeSock := filepath.Join(n.dir, "runtime.sock")

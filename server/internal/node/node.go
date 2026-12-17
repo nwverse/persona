@@ -469,6 +469,10 @@ type Node struct {
 	// cursorAssistantRecovery: post-restart binding failures requiring close+reload or a new session
 	// (cursoracp_assistant_rebind.go); guarded by mu.
 	cursorAssistantRecovery map[string]cursorAssistantRecoveryState
+	// cursorAssistantAuthorityReady becomes true once hub session state has been merged into n.state
+	// (fetchState), gating restoreCursorAssistantRoots and persistence writes so pre-load calls never
+	// destroy valid persisted bindings.
+	cursorAssistantAuthorityReady atomic.Bool
 	// cursorAssistantPersistMu serializes atomic writes to <node-dir>/run/cursor-assistant-roots.json.
 	cursorAssistantPersistMu sync.Mutex
 
@@ -1171,6 +1175,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		}
 	}
 	n.mu.Unlock()
+	n.cursorAssistantAuthorityReady.Store(true)
 	n.restoreCursorAssistantRoots()
 	return true
 }
