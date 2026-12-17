@@ -4435,7 +4435,8 @@ placement for this screen size; a hub whose catalog lacks the entry shows the sw
 control below is bound to the placement. Hiding it hides the settings only: rules already on keep booking.
 
 - **Join online meetings off** (with the placement on): one inactive row, **Join meetings automatically**, saying to
-  turn it on first; the page asks the hub nothing.
+  turn it on first; the page asks the hub nothing. Join online meetings' own description names the rules only while
+  their placement shows (`feature_meetings_detail_with_rules`); otherwise it reads as before.
 - **On**: the rules read from `GET /api/v1/meetings/rules` (the Feishu set). **Meetings I organize**, **Meetings with
   these words in the title** and **Every meeting I accept**, each a switch, every one off until the owner turns it on.
   The title rule turned on without a word opens its word field first and sends nothing until a word is saved; its
@@ -4450,7 +4451,9 @@ control below is bound to the placement. Hiding it hides the settings only: rule
   first, each with when and why (the rule) and **Skip** (`POST …/bookings/{id}/skip`): it leaves the list at once, comes
   back with a toast when the hub refuses, and no rule books that meeting again. Five show, then **Show all**. With none:
   that none matches yet and that the calendar is checked every 15 minutes; when the hub cannot read the Feishu calendar
-  (`GET /api/v1/meetings/upcoming?days=1`), that it needs allowing from the Meetings page's Feishu meeting option.
+  (`GET /api/v1/meetings/upcoming?days=1`, asked once a rule is on, also right after the first one is turned on here),
+  that it needs allowing from the Meetings page's Feishu meeting option, or that this server cannot read it at all.
+  Skip waits while a change is being saved.
 - A hub without the rules route, or one that answers `meetings_off` or `forbidden`, shows nothing; any other failed read
   says so with **Try again**, never an empty list.
 
