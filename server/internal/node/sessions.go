@@ -956,6 +956,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if st.IsSubagent && !s.Assistant {
 			n.applySubagentState(s, st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin)
 		}
+		if st.DispatchReadonly && (s.Agent == "" || s.Agent == "claude") {
+			s.PermissionMode = proto.ModePlan
+		}
 	} else if managesModel && n.state != nil {
 		if raw, exists := n.state.get(s.SessionID); exists && raw.ExternalResume && raw.Launcher == "" {
 			if model := cmp.Or(n.pickedModel(s.SessionID), raw.Model); model != "" {
@@ -1364,6 +1367,9 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 		if q := n.codexQueuedTexts(ownerThread.id); len(q) > 0 {
 			s.Queued = q
 		}
+	}
+	if withdrawn := n.withdrawnQueuedIDs(id); len(withdrawn) > 0 {
+		s.SetWithdrawnQueuedIDs(withdrawn)
 	}
 	if c, thread, driven := n.codexEffortThread(id); driven {
 		s.Model = n.codexModelNow(id, c, thread, s.Model)
