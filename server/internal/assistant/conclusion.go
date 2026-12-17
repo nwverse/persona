@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -292,7 +293,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	hasVisual := visual.HasAny() && visualEvidenceSummary(l, visual) != ""
 	if hasVisual {
-		visualCue = visualEvidenceMetaCue(l, visual)
+		visualCue = visualevidence.MetaCue(l, visualEvidenceSummary(l, visual))
 	}
 	originShort := decisionOriginShort(l, loc, &a)
 
@@ -350,7 +351,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	switch {
 	case hasVisual:
-		detailsTitle = visualEvidencePanelTitle(l, visual, hasFollowUpSection)
+		detailsTitle = visualevidence.PanelTitle(l, visualEvidenceSummary(l, visual), hasFollowUpSection)
 	case hasFollowUpSection:
 		detailsTitle = i18n.T(l, "assistant-reports.decision_details_with_send_title")
 	}
@@ -391,7 +392,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
 		dst.AppendToLinks(todoBtn)
 		for _, link := range normalizedCardLinks(a.Link, a.Links) {
-			if !sameWebURL(link.URL, todoURL) {
+			if !outboundtext.SameWebURL(link.URL, todoURL) {
 				label := link.Label
 				if len(a.Links) == 0 {
 					label = i18n.T(l, "assistant-reports.accept_open")
@@ -933,11 +934,10 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		return acceptResult{}, db.ErrTodoNotFound
 	}
 	l := s.botLang(ctx)
-	msg := i18n.T(l, "assistant-reports.verdict_take_to_agent", i18n.Args{"option": a.Recommend})
+	msg := decisionformat.RelayRecommended(l, cmp.Or(a.Headline, a.Reason), a.Recommend, a.WhyOwner, a.Options, a.OptionLeadsFull, a.ByDefault)
 	row := db.TodoDecisionRow{Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(a.Recommend),
 		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID}
 	if a.ByDefault {
-		msg = i18n.T(l, "assistant-reports.verdict_default_to_agent", i18n.Args{"option": a.Recommend})
 		// The hub's call at the deadline, not the owner's: an agent's source, with the reason saying so.
 		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
@@ -548,7 +549,8 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		}
 
 		// P0-1: runtimehost mcp.tools and mcp.call fail closed on guest @child and corrupted .persona/guest.
-		rh := &RuntimeHost{reg: n.runtimes, node: n}
+		rh := &RuntimeHost{reg: n.runtimes}
+		rh.hub.Bind(n)
 		resTools, err := rh.request(context.Background(), h, "mcp.tools", marshalTestJSON(t, map[string]any{
 			"session_id": subID,
 			"assistant":  true,
@@ -826,16 +828,16 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	// P1-1: Claude hook isolation & mode guards for corrupted guests (st.Guest == nil in guestDir).
 	corruptGuestID := "33333333-4444-5555-6666-777777777777"
 	n.state.put(corruptGuestID, sessionState{Launcher: "claude", Cwd: guestDir})
-	if n.ownWorkspaceCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
+	if n.ownWorkspaceCall(hookInput{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"` + filepath.Join(guestDir, "a.txt") + `"}`)}) {
 		t.Fatal("ownWorkspaceCall returned true for corrupted guest")
 	}
-	if n.readOutsideCall(hookInput{SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"/tmp/x.txt"}`)}) {
+	if n.readOutsideCall(hookInput{SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir, ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"/tmp/x.txt"}`)}) {
 		t.Fatal("readOutsideCall returned true for corrupted guest")
 	}
-	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookInput{HookEventName: "SessionStart", Source: "compact", SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {
+	if out := n.compactRecoveryStart(context.Background(), sockRequest{}, hookInput{HookEventName: "SessionStart", Source: "compact", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir}); out != nil {
 		t.Fatalf("compactRecoveryStart returned %+v for corrupted guest, want nil", out)
 	}
-	if resp, err := n.handleHook(context.Background(), sockRequest{Input: marshalTestJSON(t, hookInput{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: hookwire.SessionID(corruptGuestID), Cwd: guestDir})}); err != nil || resp == nil {
+	if resp, err := n.handleHook(context.Background(), sockRequest{Input: marshalTestJSON(t, hookInput{HookEventName: "PermissionRequest", ToolName: "ExitPlanMode", SessionID: wireids.SessionID(corruptGuestID), Cwd: guestDir})}); err != nil || resp == nil {
 		t.Fatalf("handleHook(ExitPlanMode, guest) = (%+v, %v), want deny decision", resp, err)
 	} else if !strings.Contains(string(marshalTestJSON(t, resp)), `"deny"`) {
 		t.Fatalf("handleHook(ExitPlanMode, guest) = %s, want deny", string(marshalTestJSON(t, resp)))
@@ -861,7 +863,8 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	}
 
 	// P1-4: a2aMCPToken refuses guest; memory tools/dir refuse corrupted guest; assistantCompactRuntime closes worker on escalated mode.
-	rh := &RuntimeHost{node: n}
+	rh := &RuntimeHost{}
+	rh.hub.Bind(n)
 	if _, err := rh.a2aMCPToken(h, marshalTestJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
@@ -1090,7 +1093,8 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 	if _, err := n.assistantSend(shortCtx, loadingGuestID, "", "", "hi", nil, "", ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("assistantSend during state.isLoading() = %v, want DeadlineExceeded", err)
 	}
-	rh := &RuntimeHost{node: n}
+	rh := &RuntimeHost{}
+	rh.hub.Bind(n)
 	if _, err := rh.a2aMCPToken(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID}}, json.RawMessage(`{"session_id":"`+loadingGuestID+`"}`)); err == nil {
 		t.Fatalf("a2aMCPToken during state.isLoading() = nil, want error")
 	}
@@ -1441,7 +1445,8 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	if err := missedNode.awaitStateLoaded(context.Background()); err == nil {
 		t.Fatal("awaitStateLoaded() returned nil when stateMissed is closed and stateReady is open")
 	}
-	rh := &RuntimeHost{node: missedNode, reg: missedNode.runtimes}
+	rh := &RuntimeHost{reg: missedNode.runtimes}
+	rh.hub.Bind(missedNode)
 	if _, err := rh.a2aMCPToken(&runtimeConn{hello: runtimeHello{Runtime: "rt-1", Agent: agyAgent}}, json.RawMessage(`{"session_id":"agy-r9-missed"}`)); err == nil {
 		t.Fatal("a2aMCPToken() succeeded while recordsLoaded() is false (stateMissed)")
 	}
@@ -1550,7 +1555,8 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	n.state.mu.Unlock()
 	const tok = "tok-r10-tombstone"
 	n.runtimes.beginGuestStart(h, tok, guestMeeting, []string{"meeting_say"}, agyAgent, filepath.Join(home, ".persona", "guest"), "", staleTombstoneID)
-	rh := &RuntimeHost{node: n, reg: n.runtimes}
+	rh := &RuntimeHost{reg: n.runtimes}
+	rh.hub.Bind(n)
 	params, _ := json.Marshal(map[string]any{
 		"session_id":  staleTombstoneID,
 		"kind":        guestMeeting,
@@ -1648,7 +1654,8 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	missedNode.stateReady = make(chan struct{})
 	missedNode.stateMissed = make(chan struct{})
 	close(missedNode.stateMissed)
-	missedRH := &RuntimeHost{node: missedNode, reg: missedNode.runtimes}
+	missedRH := &RuntimeHost{reg: missedNode.runtimes}
+	missedRH.hub.Bind(missedNode)
 	if _, err := missedRH.attestSessionOrigin(h, json.RawMessage(`{"session_id":"agy-r10-o","origin":"inbox","origin_token":"tok","worker_pid":1}`)); err == nil || !strings.Contains(err.Error(), "session state is temporarily unavailable") {
 		t.Fatalf("attestSessionOrigin while !recordsLoaded() = %v, want state_loading error", err)
 	}
@@ -2465,7 +2472,8 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		n.runtimes.mu.Lock()
 		n.runtimes.conns[1] = h
 		n.runtimes.mu.Unlock()
-		rh := &RuntimeHost{node: n, reg: n.runtimes}
+		rh := &RuntimeHost{reg: n.runtimes}
+		rh.hub.Bind(n)
 
 		const tok = "tok-r13-existing"
 		rec := n.runtimes.beginGuestStart(h, tok, guestMeeting, []string{"meeting_say"}, agyAgent, guestCwd, "room-keep-alive", guestID)

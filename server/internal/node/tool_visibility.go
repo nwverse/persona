@@ -78,8 +78,6 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 			return st.ModelSource.Routine, true
 		}
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	read := func(p *assistantProc) (string, bool) {
 		if p == nil {
 			return "", false
@@ -91,12 +89,14 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 		}
 		return "", false
 	}
-	if p := n.procs[id]; p != nil {
+	if p := n.processes.Session(id); p != nil {
 		return read(p)
 	}
-	if p := n.akeys[id]; p != nil {
+	if p := n.processes.Provisional(id); p != nil {
 		return read(p)
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if p := n.spare; p != nil && p.id == id {
 		return read(p)
 	}

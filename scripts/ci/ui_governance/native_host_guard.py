@@ -61,7 +61,14 @@ def literal_end(text, match, language):
     offset = match.end()
     while marker := pattern.search(text, offset):
         if marker[0] == quote + raw:
-            return marker.end()
+            end = marker.end()
+            if raw == '' and quote == '"""':
+                # A raw string that ends with a literal quote joins that quote to the
+                # closing delimiter (e.g. Kotlin's """" ): the whole quote run is the
+                # end, with its last three quotes closing the literal.
+                while end < len(text) and text[end] == '"':
+                    end += 1
+            return end
         offset = marker.end()
         if marker[0] == interpolation and (language in ('swift', 'loom', 'kt') or quote == '`'):
             _, offset = scan(text, language, offset, interpolated=True)
@@ -225,6 +232,7 @@ def regions(path, source, builders):
             continue
         previous = words[index - 1] if index else ''
         if word in builders and (previous in ('struct', 'enum', 'func', 'fun', 'var', 'get', 'function', 'component') or
+                                 language == 'kt' and previous == 'class' or
                                  previous == '.' and index >= 3 and words[index - 3] == 'fun' or
                                  language == 'ets' and previous != '.' and words[index + 1] == '('):
             if word == 'navigationItems':
@@ -336,6 +344,17 @@ HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreTo
                  'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
+def kotlin_argument(source, start, name, position):
+    """Kotlin callers can name and reorder arguments after the positional ones."""
+    for number, (first, end) in enumerate(source.arguments(start)):
+        if source.words[first + 1] == '=':
+            if source.words[first] == name:
+                return source.words[first + 2:end]
+        elif number == position:
+            return source.words[first:end]
+    return []
+
+
 def actions(path, source, start, end, scope, binding=''):
     words = source.words
     index = start
@@ -436,6 +455,26 @@ def actions(path, source, start, end, scope, binding=''):
             _, name = control(source, index)
             if name is not None:
                 yield scope, word, name, binding
+        elif source.language == 'kt' and words[index + 1] == '(':
+            # These suppliers forward existing actions. Compare the dispatch key even at equal counts.
+            if word == 'SidebarOrganizerPage':
+                yield scope, word, operation(kotlin_argument(source, index + 1, 'key', 0)), binding
+            elif word == 'actions' and words[index - 4:index] == ['LocalModuleActions', '.', 'current', '.']:
+                yield scope, word, identity(kotlin_argument(source, index + 1, 'slot', 0)), binding
+            elif word == 'StatusLine':
+                click = kotlin_argument(source, index + 1, 'onClick', 2)
+                if click and click != ['null']:
+                    yield scope, word, operation(click), binding
+            elif scope == 'ConversationShell' and word in ('ChatActionPlacement', 'SecondaryPlacement'):
+                # Only class properties own placements, even when a lazy initializer has local variables.
+                owner = scope
+                for i in source.direct(start - 1):
+                    if i >= index:
+                        break
+                    if words[i] in ('val', 'var'):
+                        owner = f'{scope}.{words[i + 1]}'
+                field = 'region' if word == 'ChatActionPlacement' else 'surface'
+                yield owner, word, identity(kotlin_argument(source, index + 1, field, 2)), binding
         index += 1
 
 
