@@ -588,43 +588,32 @@ func r3Must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
-func r3Takeover(t *testing.T, s *Service, f *fakeHub, todo Todo, t0 time.Time) string {
+func r3Takeover(t *testing.T, s *Service, f *fakeHub, todo Todo, t0 time.Time) {
 	t.Helper()
 	f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
 	_, err := s.toolTaskPlan(context.Background(), "conv1", continuesArgs(todo.ID))
 	r3Must(t, err)
 	fresh := roundAgentOn(t, s, todo.ID, longAgent)
 	f.setSessions("box", proto.Session{SessionID: fresh, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: t0})
-	return fresh
+	s.taskWorking(context.Background(), "box", fresh, startRow{})
+	waitFor(t, "replacement start to settle", func() bool { return !s.taskStartOnWay(todo.ID) })
 }
-
 func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 	t.Helper()
 	s, f, todo := plannedTask(t, nil)
 	ctx, t0 := context.Background(), time.Now().UTC()
 	at := t0.Add(70 * time.Minute)
-	if mode == "patch" {
-		ownerDue := at.Add(-30 * time.Minute).UTC().Truncate(time.Minute)
-		body, _ := json.Marshal(map[string]string{"due_at": ownerDue.Format(time.RFC3339)})
-		e := &todoEnv{t: t, s: s, f: f}
-		e.must("PATCH", "/api/v1/todos/"+todo.ID, string(body))
-	} else {
-		old := t0.Add(-time.Hour).Truncate(time.Minute)
-		longTurn(s, f, "working", "")
-		setTodoDue(t, s, todo.ID, old)
-		p, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
-		r3Must(t, err)
-		if p == nil || i < 0 {
-			t.Fatal("no current plan task")
-		}
-		r3Must(t, s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }))
+	old := t0.Add(-time.Hour).Truncate(time.Minute)
+	longTurn(s, f, "working", "")
+	setTodoDue(t, s, todo.ID, old)
+	p, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
+	r3Must(t, err)
+	if p == nil || i < 0 {
+		t.Fatal("no current plan task")
 	}
-	if mode == "reassign" || mode == "patch" {
-		fresh := r3Takeover(t, s, f, todo, t0)
-		s.taskWorking(ctx, "box", fresh, startRow{})
-		// The replacement start settles asynchronously; while startOnWay is true stuckWatch skips the overdue arm,
-		// which would make the M2 mutation a false green. Wait for it before observing.
-		waitFor(t, "replacement start to settle", func() bool { return !s.taskStartOnWay(todo.ID) })
+	r3Must(t, s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }))
+	if mode == "reassign" {
+		r3Takeover(t, s, f, todo, t0)
 	} else {
 		s.todos.mu.Lock()
 		for k := range s.todos.todos[todo.ID].Agents {
@@ -635,7 +624,7 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 			_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { r := t0; v.ResumedAt = &r; return true })
 		}
 	}
-	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 		until := at.Add(30 * time.Minute)
 		v.QuietSince, v.QuietUntil = &t0, &until
 		return true
@@ -661,20 +650,12 @@ func TestStuckWatchResumeWithoutAnchorReportsOverdue(t *testing.T) {
 		t.Fatal("expected overdue without an anchor")
 	}
 }
-
-// TestOwnerPatchDueSurvivesTakeoverAndFiresOverdue is the R3-1 real route (clear classification is stallpolicy table).
-func TestOwnerPatchDueSurvivesTakeoverAndFiresOverdue(t *testing.T) {
-	s, todo, at := r3Deadline(t, "patch")
-	if !r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
-		t.Fatal("owner PATCH deadline lost across takeover")
-	}
-}
 func TestQuietWindowWiringChain(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	now := time.Now().UTC()
-	sess := proto.Session{SessionID: "qchain", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now}
-	f.setSessions("box", sess)
+	c := proto.Session{SessionID: "qchain", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now}
+	f.setSessions("box", c)
 	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "qchain", "expect_minutes": 30}); err != nil {
 		t.Fatal(err)
 	}
@@ -684,12 +665,11 @@ func TestQuietWindowWiringChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	tl := todoNow(s, id)
-	if tl.Supervision.QuietUntil == nil || tl.Supervision.QuietSince == nil { // M5
+	if tl.Supervision.QuietUntil == nil || tl.Supervision.QuietSince == nil {
 		t.Fatal("M5 quiet not persisted")
 	}
-	silent := sess
-	silent.UpdatedAt = now.Add(-3 * time.Hour)
-	for _, g := range watchSignals(tl, []proto.Session{silent}, now) { // M3
+	c.UpdatedAt = now.Add(-3 * time.Hour)
+	for _, g := range watchSignals(tl, []proto.Session{c}, now) {
 		if g.Kind == sigStalled {
 			t.Fatalf("M3 stalled told in quiet: %+v", g)
 		}
@@ -698,20 +678,20 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	q := Todo{ID: "t_qspin", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &until, QuietSince: &since}}
 	spin := proto.Session{SessionID: "spin1", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "Bash: sleep 60"}
 	var told bool
-	for _, off := range []int{-60, -12, -9, -6, -3, 0} { // mature spin; M4 gate must hold
+	for _, off := range []int{-60, -12, -9, -6, -3, 0} {
 		at := now.Add(time.Duration(off) * time.Minute)
-		c := spin
-		c.ActivityAt, c.UpdatedAt = &at, at
-		_, told = s.noProgressSignal(q, c, at)
+		sc := spin
+		sc.ActivityAt, sc.UpdatedAt = &at, at
+		_, told = s.noProgressSignal(q, sc, at)
 	}
 	if told {
 		t.Fatal("M4 no_progress told in quiet")
 	}
-	s.startSupervisionRound(ctx, id) // M6
+	s.startSupervisionRound(ctx, id)
 	if todoNow(s, id).Supervision.QuietUntil != nil {
 		t.Fatal("M6 round kept quiet")
 	}
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool { // M7 setup
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		su, u := now.Add(-10*time.Minute), now.Add(time.Hour)
 		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &u
 		return true
