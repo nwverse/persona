@@ -38,6 +38,7 @@ import persona.core.contracts.api.HubCodedFailure
 import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.domain.sort.canTakeover
 import persona.core.domain.sort.takeoverCapability
 import persona.core.hub.HubFailure
 import java.util.UUID
@@ -833,10 +834,10 @@ fun codexTakeoverMenuActions(
     enabled: Boolean,
     separatorBefore: Boolean = false,
 ): List<JAction> {
-    val cap = coordinator.takeoverFor(session) ?: return emptyList()
+    if (coordinator.takeoverFor(session) == null) return emptyList()
     val actionEnabled = enabled && !coordinator.inFlight
     return buildList {
-        if (cap.canResume) {
+        if (session.canTakeover) {
             add(
                 JAction(
                     label = stringResource(R.string.chat_takeover_action),
@@ -852,7 +853,7 @@ fun codexTakeoverMenuActions(
                 label = stringResource(R.string.chat_takeover_continue_long),
                 icon = PersonaIcons.compose,
                 enabled = actionEnabled,
-                separatorBefore = separatorBefore && !cap.canResume,
+                separatorBefore = separatorBefore && !session.canTakeover,
                 onClick = { coordinator.continueInNewSession(session) },
             ),
         )
