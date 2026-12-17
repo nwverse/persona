@@ -26,9 +26,7 @@ import persona.core.designsystem.JIconButton
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.dismissKeyboard
-import persona.core.moduleapi.LocalModuleActions
-import persona.core.moduleapi.MenuSlot
-import persona.core.moduleapi.ModuleActionTarget
+import persona.core.moduleapi.ConversationMenuSlots
 import persona.core.moduleapi.asMenuActions
 
 internal enum class ComposerToolsMenu { All, AttachLocal }
@@ -124,7 +122,7 @@ internal fun composerToolLayout(
     val toolRow = pinnedTools != nativeTools || pinnedTools.any { it.defaultVisibility == UIPlacementVisibility.More }
     val overflow = ComposerTool.Attachments !in pinnedTools && (!compactShell || enabled) && (
         placement.hasOverflow(mentions != null, otherReferences, dictation != null, expand, hasModel) || hasCommands ||
-            LocalModuleActions.current.actions(MenuSlot.ComposerActions, ModuleActionTarget(session.machineId, session.sessionId)).isNotEmpty()
+            ConversationMenuSlots.composerActions(session).isNotEmpty()
         )
     return ComposerToolLayout(
         placement, pinnedTools, toolRow, otherReferences, placement.referenceShortcut(mentions != null, otherReferences), overflow,
@@ -277,8 +275,7 @@ private fun composerMenuActions(
     tools: List<JAction>,
 ): List<JAction> {
     // The modules' composer actions (#13847), asked only while the menu is open.
-    val moduleActions = LocalModuleActions.current.actions(MenuSlot.ComposerActions,
-        ModuleActionTarget(session.machineId, session.sessionId))
+    val moduleActions = ConversationMenuSlots.composerActions(session)
     val resources = LocalResources.current
     return buildList {
         addAll(tools)
