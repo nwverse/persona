@@ -296,9 +296,10 @@ func (c *catalog) resolve(ctx context.Context, id string) (*Provider, string, er
 	return p, model, nil
 }
 
-// voices is GET /voices?model=: when the model's provider resolves a streaming TTS endpoint (Config.TTSFor), its
-// voice list (GET <voices URL>, #17843); otherwise the realtime service's list (live dialect, GET <url>/voices), else
-// the dialect's built-in one. While the service's list cannot be read it answers with the last good one for that
+// voices is GET /voices?model=: the voices of what a call on the model's provider speaks with
+// (Config.CallVoiceOutputFor): the voice converter's list (#34065), or the list of the streaming TTS endpoint the
+// provider resolves (Config.TTSFor; GET <voices URL>, #17843); otherwise the realtime service's list (live dialect,
+// GET <url>/voices), else the dialect's built-in one. While the service's list cannot be read it answers with the last good one for that
 // model, else the built-in one, marked Stale (#2411): a call can still pick a voice, and the app asks again later.
 // Only a model id that names no provider, or no upstream at all, is an error.
 func (c *catalog) voices(ctx context.Context, id string) (voiceList, error) {
@@ -307,8 +308,11 @@ func (c *catalog) voices(ctx context.Context, id string) (voiceList, error) {
 		var err error
 		p, model, err = c.resolve(ctx, id)
 		if err != nil {
-			if tts := c.cfg.TTS(); tts.Configured() {
-				return c.ttsVoices(ctx, tts), nil
+			switch c.cfg.CallVoiceOutput() {
+			case VoiceOutputConvert: // the character voices a call's speech is converted to (#34065)
+				return c.vcVoices(ctx, c.cfg.VC()), nil
+			case VoiceOutputTTS:
+				return c.ttsVoices(ctx, c.cfg.TTS()), nil
 			}
 			if id != "" || errors.Is(err, errNoUpstream) || errors.Is(err, errNoProvider) {
 				return voiceList{}, err
@@ -322,11 +326,16 @@ func (c *catalog) voices(ctx context.Context, id string) (voiceList, error) {
 			return stale(builtinVoices(p.Dialect)), nil
 		}
 	}
-	tts, err := c.cfg.TTSFor(ctx, p)
-	if err != nil {
-		c.logf("voices: provider %s: %s", p.ID, fetchFailure(fmt.Errorf("%w: %w", errCredential, err)))
-	} else if tts.Configured() {
-		return c.ttsVoices(ctx, tts), nil
+	switch c.cfg.CallVoiceOutputFor(p) {
+	case VoiceOutputConvert:
+		return c.vcVoices(ctx, c.cfg.VC()), nil
+	case VoiceOutputTTS:
+		tts, err := c.cfg.TTSFor(ctx, p)
+		if err != nil {
+			c.logf("voices: provider %s: %s", p.ID, fetchFailure(fmt.Errorf("%w: %w", errCredential, err)))
+		} else if tts.Configured() {
+			return c.ttsVoices(ctx, tts), nil
+		}
 	}
 	switch p.Dialect {
 	case DialectCodex, DialectRealtime, DialectFake, DialectVolc, DialectPipeline:

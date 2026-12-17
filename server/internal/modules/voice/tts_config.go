@@ -98,6 +98,21 @@ func (c *Config) TTSFor(ctx context.Context, p *Provider) (TTSEndpoint, error) {
 	return c.TTS(), nil
 }
 
+// hasTTSFor says whether TTSFor gives a call on provider p (nil: none in particular) an endpoint, without reading p's
+// credential: the call voice is chosen with it (CallVoiceOutputFor), and the endpoint read with TTSFor only to be used.
+func (c *Config) hasTTSFor(p *Provider) bool {
+	if p != nil {
+		if strings.TrimSpace(p.TTSURL) != "" {
+			ep, _ := resolveTTS(p.TTSURL, p.TTSModel, p.TTSDefaultVoice, p.TTSSampleRate, nil, "", p.TTSFormat)
+			return ep.Configured()
+		}
+		if p.ExternalTTS != nil && !*p.ExternalTTS {
+			return false
+		}
+	}
+	return c.HasTTS()
+}
+
 // TTS returns the resolved streaming TTS endpoint, or the zero TTSEndpoint when TTS is not configured.
 func (c *Config) TTS() TTSEndpoint {
 	if c == nil {
