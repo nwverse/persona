@@ -156,3 +156,15 @@ func TestReceiptOnlyOwnsItsOriginalTurn(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiptDoesNotDriveTypingOrWaitingCounts(t *testing.T) {
+	watch := &Run{Channel: "chat", ReceiptPending: true}
+	live := &Run{Channel: "chat"}
+	other := &Run{Channel: "another"}
+	if n := ActiveAnswers([]*Run{watch, live, other}, "chat"); n != 1 {
+		t.Fatalf("a passive status must not stop a live typing indicator: %d", n)
+	}
+	if n := ActiveAnswers([]*Run{watch, other}, "chat"); n != 0 {
+		t.Fatalf("typing must stop with the last live answer: %d", n)
+	}
+}

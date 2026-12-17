@@ -114,3 +114,15 @@ func WatchedInput(items []proto.Item, runs []Run, machine, session string) bool 
 	}
 	return false
 }
+
+// ActiveAnswers counts only runs that can still drive the channel's typing
+// indicator. A passive watch may later deliver a receipt on its own route.
+func ActiveAnswers(runs []*Run, id string) int {
+	n := 0
+	for _, r := range runs {
+		if r.Channel == id && !r.ReceiptPending {
+			n++
+		}
+	}
+	return n
+}

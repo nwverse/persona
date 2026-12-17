@@ -400,7 +400,7 @@ func (s *Service) finishChannelRun(r *channel.Run, res *channel.Result) (unrelat
 			c.answered[[2]string{r.MachineID, r.SessionID}] = now
 		}
 	}
-	others := slices.ContainsFunc(c.st.Runs, func(o *channel.Run) bool { return o.Channel == r.Channel })
+	others := channel.ActiveAnswers(c.st.Runs, r.Channel) > 0
 	s.saveChannelStateLocked()
 	c.mu.Unlock()
 	if res.Held {
