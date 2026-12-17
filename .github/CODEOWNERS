@@ -60,6 +60,7 @@
 /sdk/go/ @chyroc @szupzj18 @zhangqian-silk
 /server/ @chyroc @szupzj18 @zhangqian-silk
 /server/cmd/briefing/
+/server/cmd/deepseek-speech/
 /server/cmd/openai-speech/
 /server/cmd/second-opinion/
 /server/cmd/volc/
@@ -67,6 +68,7 @@
 /server/cmd/weekly-review/
 /server/extensions/briefing/
 /server/extensions/cache-monitor/
+/server/extensions/deepseek-speech/
 /server/extensions/engines-extra/
 /server/extensions/github/
 /server/extensions/imessage/

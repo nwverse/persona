@@ -339,13 +339,13 @@ func TestHeartbeatPongDeadlineNotStarvedByQueuedFrames(t *testing.T) {
 		synctest.Wait()
 
 		// Advance to the first protocol ping (20s), then flood c.out continuously for the 15s pong timeout.
-		time.Sleep(20 * time.Second)
+		synctest.Sleep(20 * time.Second)
 		synctest.Wait()
 		pingCtx := <-s.pings
 		for range cap(c.out) {
 			c.out <- []byte(`{"type":"event"}`)
 		}
-		time.Sleep(15 * time.Second)
+		synctest.Sleep(15 * time.Second)
 		synctest.Wait()
 
 		requireErrorIs(t, <-done, context.DeadlineExceeded)
@@ -380,7 +380,7 @@ func TestHeartbeatPongDeadlineInterruptsBootstrapPending(t *testing.T) {
 		go func() { done <- c.writeWS(ctx, s, func(heartbeatConfig) {}) }()
 
 		// 20s triggers ping during pending drain; 15s later pongDeadline must abort before all 50 frames write.
-		time.Sleep(35 * time.Second)
+		synctest.Sleep(35 * time.Second)
 		synctest.Wait()
 
 		pingCtx := <-s.pings
@@ -403,7 +403,7 @@ func TestHeartbeatPingContextCanceledOnPong(t *testing.T) {
 		go func() { done <- c.writeWS(ctx, s, func(heartbeatConfig) {}) }()
 		synctest.Wait()
 
-		time.Sleep(20 * time.Second)
+		synctest.Sleep(20 * time.Second)
 		synctest.Wait()
 		pingCtx := <-s.pings
 		requireThat(t, pingCtx.Err() == nil, "ping context should stay live while awaiting pong")

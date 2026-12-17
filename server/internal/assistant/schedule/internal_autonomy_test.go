@@ -60,6 +60,8 @@ type modelsTestHost struct {
 
 func (h *modelsTestHost) Store() platform.Store { return h.base.Store() }
 
+func (h *modelsTestHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
+
 func newAutonomyHost(t *testing.T, internalFleetAutonomy bool) *autonomyTestHost {
 	t.Helper()
 	b := platformtest.NewBase(t)

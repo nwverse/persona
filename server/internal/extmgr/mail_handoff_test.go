@@ -71,9 +71,9 @@ func (s *pollSession) Login(user, password string) error {
 	return s.SessionMove.Login(user, password)
 }
 
-func (s *pollSession) List(w *imapserver.ListWriter, ref string, patterns []string, opts *imap.ListOptions) error {
+func (s *pollSession) stallIfArmed() error {
 	if !s.poll.armed.CompareAndSwap(true, false) {
-		return s.SessionMove.List(w, ref, patterns, opts)
+		return nil
 	}
 	close(s.poll.entered)
 	_ = s.socket.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -81,6 +81,20 @@ func (s *pollSession) List(w *imapserver.ListWriter, ref string, patterns []stri
 		close(s.poll.drained)
 	}
 	return io.EOF
+}
+
+func (s *pollSession) List(w *imapserver.ListWriter, ref string, patterns []string, opts *imap.ListOptions) error {
+	if err := s.stallIfArmed(); err != nil {
+		return err
+	}
+	return s.SessionMove.List(w, ref, patterns, opts)
+}
+
+func (s *pollSession) Select(mailbox string, options *imap.SelectOptions) (*imap.SelectData, error) {
+	if err := s.stallIfArmed(); err != nil {
+		return nil, err
+	}
+	return s.SessionMove.Select(mailbox, options)
 }
 
 func startHostedMail(m *Manager) {

@@ -190,7 +190,7 @@ func (h *Hub) relayProjectReviewOwners(ctx context.Context) (retry time.Duration
 			continue
 		}
 		if h.sessionOwner(row.Machine, row.Session) == row.Manager {
-			bound, cancel := context.WithTimeout(ctx, time.Second)
+			bound, cancel := context.WithTimeout(ctx, 5*time.Second)
 			p := assistantwire.ProjectReviewOwnerInput{
 				SessionRef: assistantwire.SessionRef{MachineID: row.Machine, SessionID: row.Session},
 				MessageID:  assistantwire.ProjectReviewMessageID(row.MessageID), At: row.At, Unscoped: row.Unscoped,
