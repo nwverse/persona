@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
@@ -71,8 +72,9 @@ func (s *Service) triageInbox(ctx context.Context) {
 				}
 				continue
 			}
-			p := b.policyTierChange(it) // a policy of the owner's has the last word on the grade: the model sorts what it would change
-			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "" || p != nil || b.policyTwin(it) == TwinFirst).Policy(p != nil && p.Tier == TierAction)
+			q := b.policyOf(it) // a policy of the owner's has the last word: the model sorts a tier it would change, and at once Needs you
+			p := tierPolicy(it, q)
+			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "" || p != nil && p.Tier != it.Tier || policyTwinOf(it, q) == TwinFirst).Policy(p != nil && p.Tier == TierAction)
 			if step := b.pace.Triage(it.ID, move.Rule(b.ruleTier(it), it.Connector != nil && it.Connector.RuleTier == "").Pending(it.RuleOf != ""), owner, cooldown, now); step.Keeps() {
 				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
 				it.TriagedAt, it.RuleOf = it.Last, ""
@@ -455,7 +457,15 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	if ok {
 		if expectedVersion > 0 {
 			g := currentSuggestion(it)
-			if g == nil || g.Kind != SuggestReply || g.Version != expectedVersion {
+			var gv int
+			var gk string
+			var handback bool
+			if g != nil {
+				gv, gk, handback = g.Version, g.Kind, g.Handback
+			}
+			v := inboxsend.CheckDraftVersion(inboxsend.NewDraftVersion(
+				g != nil, gv, gk, handback, expectedVersion, false))
+			if v.Stale() {
 				b.mu.Unlock()
 				return "", errSuggestionStale
 			}
@@ -858,9 +868,11 @@ type inboxReply struct {
 
 // repeated reports whether a reply with key went out last and still stands, so this one is a repeat (pressed on
 // phone and watch, a timed-out request retried): the item filed as replied, or kept open by that reply. Without the
-// second, a retry after new messages came in would go out again (#1828). Under b.mu, with r.mu held.
+// second, a retry after new messages came in would go out again (#1828). Under b.mu, with r.mu held. The predicate
+// lives in inboxsend; this adapts the root item/record.
 func (r *inboxReply) repeated(live *InboxItem, key string) bool {
-	return r.clientID == key && (live.DoneBy == "replied" || r.keptOpen && live.open())
+	return inboxsend.IsRepeat(inboxsend.NewRepeatState(r.clientID, key,
+		live.DoneBy == "replied", r.keptOpen, live.open()))
 }
 
 // inboxReplyReq is one reply: the item as it is in the inbox (live, under b.mu) and a copy taken for the reply, the
@@ -916,13 +928,9 @@ func inboxDraftContextBundle(s *Service, ctx context.Context, owner, language, i
 }
 
 // replyInDoubt: the reply may have gone out though no answer said so: the link to the hub dropped while it was out,
-// the time ran out, or the hub says a send under its id was cut off before (assistantwire.CodeAssistantInDoubt).
-func replyInDoubt(err error) bool {
-	var re *rpc.Error
-	return errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &re) && (re.Code == assistantwire.CodeAssistantInDoubt ||
-			re.Code == assistantwire.CodeChannelSendInDoubt || re.Code == "delivery_unknown" || nodeDelivered(err) == "unknown")
-}
+// the time ran out, or the hub says a send under its id was cut off before (assistantwire.CodeAssistantInDoubt). The
+// classification lives in inboxsend; this root helper keeps the many existing call sites and tests.
+func replyInDoubt(err error) bool { return inboxsend.Doubt(err) }
 
 // replyInboxFrom sends text as the user's reply to the item's source — in the Feishu chat, a document's comments, a
 // Moments (company feed) post (the plugin that took Feishu over), a reply to the newest mail of the thread, a GitHub
@@ -1115,7 +1123,11 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	}
 	if g != nil && (mailUID != nil || mailVersion != nil) {
 		target := g.MailTarget
-		if target == nil || mailUID != nil && *mailUID != target.UID || mailVersion != nil && *mailVersion != target.Version {
+		if target == nil {
+			return InboxItem{}, true, errMailReplyTargetChanged
+		}
+		mailOK := inboxsend.NewMailTarget(&target.UID, &target.Version).Matches(mailUID, mailVersion)
+		if !mailOK {
 			return InboxItem{}, true, errMailReplyTargetChanged
 		}
 	}
