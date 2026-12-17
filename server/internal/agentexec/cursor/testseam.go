@@ -92,3 +92,20 @@ func NewProcForTest2(closed bool, closeErr error, done chan struct{}) *cursorACP
 }
 
 func (b *cursorACPBridge) SetPeerForTest(p any) { b.peer = p.(*rpc.Peer) }
+
+func (s *cursorACPSession) ModelForTest() string            { return s.model }
+func (s *cursorACPSession) EffortForTest() string           { return s.effort }
+func (s *cursorACPSession) SetProcForTest(p *cursorACPProc) { s.proc = p }
+
+// Bridge with home and peer for white-box tests.
+func NewBridgeForTest2(home string, peer *rpc.Peer) *cursorACPBridge {
+	b := newCursorACPBridge(home, nil, func(string, ...any) {})
+	b.peer = peer
+	return b
+}
+func (s *cursorACPSession) SetLoadedForTest(v bool) { s.loaded = v }
+
+func (s *cursorACPSession) SetCwdForTest(v string)                              { s.cwd = v }
+func (s *cursorACPSession) SetModeForTest(v string)                             { s.mode = v }
+func (s *cursorACPSession) SetToolCallsForTest(v map[string]*cursorACPToolCall) { s.toolCalls = v }
+func (s *cursorACPSession) ACPModeForTest() string                              { return s.acpMode }
