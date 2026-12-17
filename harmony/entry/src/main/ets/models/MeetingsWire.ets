@@ -395,10 +395,12 @@ export interface MeetingRule {
  * be (off: never; an accepted rule never joins one). A meeting the owner declined never is. With a rule on, the hub
  * reads the calendar every 15 minutes and books each meeting a rule matches in the next 7 days, starting from now, as
  * a once booking with source rule; one the owner or the chat booked already, one the owner skipped or cancelled, and
- * one the assistant was handed already are never booked again by a rule. A rule turned off takes its bookings with it
- * (a meeting the assistant is in goes on). Turning joining off at the provider, another account or unpairing ends
- * every booking a rule made; the rules of another account are dropped once a different account joins meetings there.
- * PUT replaces the set (rules of a kind this hub does not know are kept) and answers it as kept.
+ * one the assistant was handed already are never booked again by a rule. A rule turned off takes its bookings with
+ * it, and so does any other change for the meetings no rule joins any more; a rule's meeting is matched again right
+ * before its hand-over and while its wait goes on (a meeting the assistant is in goes on). A match skipped for an
+ * overlap, or by the owner, is never booked again. Turning joining off at the provider, another account or unpairing
+ * ends every booking a rule made; the rules of another account are dropped once a different account joins meetings
+ * there. PUT replaces the set (rules of a kind this hub does not know are kept) and answers it as kept.
  */
 export interface MeetingRuleSet {
   provider: MeetingProviderID;
