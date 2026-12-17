@@ -1,6 +1,6 @@
 Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. Normal task_review supervision applies. Older nodes time out (no wrong reply).{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends, cancels. task_review still supervises. Older nodes time out (no wrong reply).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -11,8 +11,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
   "properties": {
     "wait_seconds": {
       "type": "integer",
-      "minimum": 0,
-      "description": "0/omitted: normal receipt"
+      "minimum": 0
     },
     "supervisor": {
       "type": "string",
@@ -20,7 +19,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
     },
     "preview_parents": {
       "type": "boolean",
-      "description": "Parent candidates"
+      "description": "candidates+evidence"
     },
     "tasks": {
       "type": "array",
@@ -40,7 +39,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
+            "description": "{{if eq .Lang "en"}}English title ≤19 chars{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese title ≤19 chars{{end}}"
           },
           "context": {"type": "string"},
           "prompt": {
@@ -62,7 +61,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "machine_policy": {
             "type": "string",
             "enum": ["fixed", "flexible"],
-            "description": "fixed/flexible"
+            "description": "default fixed; flexible=overflow"
           },
           "placement_constraints": {
             "type": "object",
@@ -77,7 +76,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}abs or ~/ dir; optional in Space{{else if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}绝对路径或 ~/；空间可省略{{end}}"
+            "description": "{{if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}abs/~/; Space opt.{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -117,14 +116,14 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "role": {
             "type": "string",
             "enum": ["worker", "leader"],
-            "description": "leader reviews workers"
+            "description": "leader starts/reviews workers"
           },
 {{if .CollaborationRoles}}
           "role_pipeline": {"type": "object", "description": "enabled, stages[{role,prompt,kind?,parallel_roles?}] (parallel_roles: 2-4 unique read-only @roles for review/verify)"},
 {{end}}
           "ultracode": {
             "type": "boolean",
-            "description": "large tasks"
+            "description": "large tasks; not in prompt"
           },
           "agy_mode": {
             "type": "string",
@@ -144,12 +143,12 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "user_requested": {
             "type": "boolean",
-            "description": "user asked"
+            "description": "if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English reason: dir/model.{{else if eq .Lang "ja"}}ディレクトリ・モデルの理由（日本語）。{{else}}Chinese reason: dir/model.{{end}}"
+            "description": "{{if eq .Lang "en"}}English: dir/model{{else if eq .Lang "ja"}}ディレクトリ・モデルの理由（日本語）。{{else}}Chinese: dir/model{{end}}"
           },
           "done_when": {
             "type": "array",
@@ -157,11 +156,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable results ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} required for guided writes."
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} guided writes require"
           },
           "goal": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English outcome; readonly.{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; readonly.{{end}}"
+            "description": "{{if eq .Lang "en"}}English outcome; readonly{{else if eq .Lang "ja"}}得られる結果（日本語）。読み取り専用タスクは必須。{{else}}Chinese outcome; readonly{{end}}"
           },
           "out_of_bounds": {
             "type": "array",
@@ -169,12 +168,12 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "en"}}Forbidden bounds (English).{{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden bounds (Chinese).{{end}}"
+            "description": "{{if eq .Lang "en"}}Forbidden (English){{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden (Chinese){{end}}"
           },
-          "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
+          "due": {"type": "string", "description": "RFC3339/2h/3d"},
           "continues": {
             "type": "string",
-            "description": "prior todo + continues_why"
+            "description": "prior todo+continues_why"
           },
           "scope_revision": {
             "type": "string",
@@ -221,11 +220,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "project": {
             "type": "string",
-            "description": "kb project"
+            "description": "existing kb project"
           },
           "audience": {
             "type": "string",
-            "description": "caller/owner",
+            "description": "autonomous: caller; human: owner",
             "enum": [
               "human",
               "autonomous"
@@ -236,22 +235,22 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "part_of": {
             "type": "string",
-            "description": "matter root"
+            "description": "matter root; own acceptance"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "start prereqs"
+            "description": "start prereqs only"
           },
           "todo_id": {
             "type": "string",
-            "description": "own todo"
+            "description": "own todo, no live Agent"
           },
           "inbox_item": {
             "type": "string",
-            "description": "Inbox id"
+            "description": "Inbox id/none"
           },
           "tier": {
             "type": "string",

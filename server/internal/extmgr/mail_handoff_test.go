@@ -41,7 +41,7 @@ func init() {
 	}
 }
 
-// Stall one LIST on the socket until the retiring process closes it. A
+// Stall one IMAP LIST or SELECT on the socket until the retiring process closes it. A
 // second login before EOF would mean both generations could poll the account.
 type mailPoll struct {
 	armed            atomic.Bool
@@ -298,7 +298,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	select {
 	case <-poll.entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("no in-flight LIST")
+		t.Fatal("no in-flight IMAP LIST/SELECT")
 	}
 	upgrade()
 	retired(first)
