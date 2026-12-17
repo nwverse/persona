@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -511,90 +512,18 @@ func (n *Node) codexPaneExecutable(ctx context.Context, a host.Agent, fresh bool
 	return exe
 }
 
-// codexExecutableOfPIDs picks the running Codex executable from a pane's foreground PIDs: an exact "codex" binary
-// first, then a prefixed binary ("codex-*", "codex_*"), else an interpreter wrapper whose script is codex (or
-// codex.js). Unrelated programs (shells, editors, child tools) are skipped so `--version` is never run on an arbitrary
-// process in the pane.
+// codexExecutableOfPIDs picks the running Codex executable from a pane's foreground PIDs. The pure
+// selection lives in codexdiscovery; the node test hooks feed the process readers at call time.
 func codexExecutableOfPIDs(pids []int) (int, string) {
-	type readable struct {
-		pid int
-		exe string
-	}
-	var prefixed readable
-	var seen []readable
-	for _, pid := range pids {
-		if pid <= 0 {
-			continue
-		}
-		exe := codexProcessExecPath(pid)
-		if exe == "" {
-			continue
-		}
-		if filepath.IsAbs(exe) && progName(exe) == "codex" {
-			return pid, exe
-		}
-		if prefixed.exe == "" && isCodexExecutablePath(exe) {
-			prefixed = readable{pid: pid, exe: exe}
-		}
-		seen = append(seen, readable{pid: pid, exe: exe})
-	}
-	if prefixed.exe != "" {
-		return prefixed.pid, prefixed.exe
-	}
-	for _, p := range seen {
-		args, err := codexProcessArgv(p.pid)
-		if err != nil {
-			continue
-		}
-		if script := codexScriptInArgv(args); script != "" {
-			return p.pid, script
-		}
-	}
-	return 0, ""
+	return codexdiscovery.ExecutableOfPIDs(pids, codexProcessExecPath, codexProcessArgv)
 }
 
 func isCodexExecutablePath(path string) bool {
-	if !filepath.IsAbs(path) {
-		return false
-	}
-	name := progName(path)
-	return name == "codex" || strings.HasPrefix(name, "codex-") || strings.HasPrefix(name, "codex_")
+	return codexdiscovery.IsCodexExecutablePath(path)
 }
 
 func codexScriptInArgv(argv []string) string {
-	if len(argv) < 2 {
-		return ""
-	}
-	switch progName(argv[0]) {
-	case "sh", "bash", "zsh", "dash", "ash", "ksh", "node", "bun":
-	default:
-		return ""
-	}
-	var script string
-	for _, arg := range argv[1:] {
-		if arg == "--" {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			if arg == "-c" || arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" {
-				return ""
-			}
-			continue
-		}
-		script = arg
-		break
-	}
-	if !filepath.IsAbs(script) {
-		return ""
-	}
-	if !isCodexExecutablePath(script) && !strings.EqualFold(filepath.Base(script), "codex.js") {
-		return ""
-	}
-	st, err := os.Stat(script)
-	if err != nil || !st.Mode().IsRegular() {
-		return ""
-	}
-	return script
+	return codexdiscovery.ScriptInArgv(argv)
 }
 
 // codexBinaryVersion returns the version reported by `<exe> --version`, cached by executable path and modification time
