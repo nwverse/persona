@@ -1,4 +1,4 @@
-Start a development Agent with cwd and prompt. Returns session ID and machine. Launcher failure may relocate both Agent and home-relative path. The caller's ceiling and runtime support limit permissions. Presets only select launcher, model, effort and speed. They never raise permissions.
+Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.
 
 Reuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.
 

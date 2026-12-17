@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no wrong reply).",
+  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. Normal task_review supervision applies. Older nodes time out (no wrong reply).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -14,11 +14,11 @@
       },
       "supervisor": {
         "type": "string",
-        "description": "leader id; omit: planner"
+        "description": "leader; omit: self"
       },
       "preview_parents": {
         "type": "boolean",
-        "description": "Parent candidates + evidence"
+        "description": "Parent candidates"
       },
       "tasks": {
         "type": "array",
@@ -87,7 +87,7 @@
             },
             "machine": {
               "type": "string",
-              "description": "omit for auto placement"
+              "description": "omit: auto"
             },
             "machine_policy": {
               "type": "string",
@@ -95,7 +95,7 @@
                 "fixed",
                 "flexible"
               ],
-              "description": "fixed (default) or flexible (overflow)"
+              "description": "fixed/flexible"
             },
             "placement_constraints": {
               "type": "object",
@@ -318,11 +318,11 @@
                 "worker",
                 "leader"
               ],
-              "description": "leader starts/reviews workers"
+              "description": "leader reviews workers"
             },
             "ultracode": {
               "type": "boolean",
-              "description": "large tasks; not in prompt"
+              "description": "large tasks"
             },
             "agy_mode": {
               "type": "string",
@@ -359,7 +359,7 @@
             },
             "user_requested": {
               "type": "boolean",
-              "description": "if user's last message asked"
+              "description": "user asked"
             },
             "owner_step": {
               "type": "string",
@@ -379,7 +379,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable results (Chinese). Guided writes require; model-led optional."
+              "description": "Checkable results (Chinese); required for guided writes."
             },
             "goal": {
               "type": "string",
@@ -399,11 +399,11 @@
             },
             "continues": {
               "type": "string",
-              "description": "original todo id + continues_why"
+              "description": "prior todo + continues_why"
             },
             "scope_revision": {
               "type": "string",
-              "description": "task_scope revision"
+              "description": "scope rev"
             },
             "continues_why": {
               "type": "string"
@@ -427,11 +427,11 @@
                   }
                 }
               },
-              "description": "why each open todo differs"
+              "description": "why distinct"
             },
             "started_why": {
               "type": "string",
-              "description": "why start unrequested"
+              "description": "why unrequested"
             },
             "attachments": {
               "type": "array",
@@ -446,11 +446,11 @@
             },
             "project": {
               "type": "string",
-              "description": "existing kb project"
+              "description": "kb project"
             },
             "audience": {
               "type": "string",
-              "description": "autonomous: caller; human: owner",
+              "description": "caller/owner",
               "enum": [
                 "human",
                 "autonomous"
@@ -461,22 +461,22 @@
             },
             "part_of": {
               "type": "string",
-              "description": "matter root; separate acceptance"
+              "description": "matter root"
             },
             "after": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "start prerequisites only"
+              "description": "start prereqs"
             },
             "todo_id": {
               "type": "string",
-              "description": "own todo, no live Agent"
+              "description": "own todo"
             },
             "inbox_item": {
               "type": "string",
-              "description": "Inbox id or none"
+              "description": "Inbox id"
             },
             "tier": {
               "type": "string",
