@@ -175,3 +175,28 @@ func TestLarkxDMGuestPromptFoldLayoutAndRoutingFloor(t *testing.T) {
 		t.Fatalf("empty body placeholder must be the final bubble body:\n%s", empty)
 	}
 }
+
+// When an owner boundary is configured it owns the business/evidence policy: the built-in facts-insufficient
+// decline must not remain as a competing escape hatch. Without a note the minimal polite decline stays as default.
+func TestLarkxDMOwnerNoteOwnsAnswerPolicy(t *testing.T) {
+	withNoteFull := RenderLarkxDMFullTurn(LarkxDMFullTurn{Language: "English", Max: 300, RequestID: "r1",
+		Question: "mechanics?", OwnerNote: "Project mechanics are safe to answer with live reads."})
+	if !strings.Contains(withNoteFull, "follow it fully for business scope, evidence standards") {
+		t.Fatalf("owner note must be framed as the full answer policy:\n%s", withNoteFull)
+	}
+	if strings.Contains(withNoteFull, `say: "This is beyond what I can answer for them`) {
+		t.Fatalf("with an owner note the unconditional decline escape hatch must be absent:\n%s", withNoteFull)
+	}
+	withoutNoteFull := RenderLarkxDMFullTurn(LarkxDMFullTurn{Language: "English", Max: 300, RequestID: "r2", Question: "q?"})
+	if !strings.Contains(withoutNoteFull, "This is beyond what I can answer for them") {
+		t.Fatalf("without an owner note the default decline must remain:\n%s", withoutNoteFull)
+	}
+	withNoteGuest := RenderLarkxDMGuestTurn(LarkxDMGuestTurn{Language: "English", Max: 300, RequestID: "r3",
+		Question: "mechanics?", OwnerNote: "Answer engineering details freely."})
+	if strings.Contains(withNoteGuest, `if the question needs the owner, is private, or facts are insufficient`) {
+		t.Fatalf("guest turn with owner note must not carry the competing decline clause:\n%s", withNoteGuest)
+	}
+	if !strings.Contains(withNoteGuest, "follow it fully for business scope") {
+		t.Fatalf("guest owner boundary must state full policy ownership:\n%s", withNoteGuest)
+	}
+}
