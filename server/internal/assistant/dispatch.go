@@ -166,7 +166,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	a.Machine, a.Cwd, a.Prompt = strings.TrimSpace(a.Machine), strings.TrimSpace(a.Cwd), strings.TrimSpace(a.Prompt)
+	a.Normalize()
 	if a.Machine == "" || a.Cwd == "" || a.Prompt == "" {
 		return "", errors.New("machine, cwd and prompt are required; nothing was started")
 	}
@@ -176,7 +176,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			return "", errors.New("the calling computer is unknown; nothing was started")
 		}
 		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
-		task.Model, task.Effort, task.Runtime, task.Capability = a.Model, a.Effort, a.Runtime, a.Capability
+		task.Model, task.Effort, task.Runtime, task.Channel, task.Speed, task.Capability = a.Model, a.Effort, a.Runtime, a.Channel, a.Speed, a.Capability
 		task.PlacementConstraints = a.PlacementConstraints
 		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
 			return "", fmt.Errorf("placement_constraints: %v; nothing was started", err)

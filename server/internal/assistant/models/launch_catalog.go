@@ -1358,6 +1358,29 @@ func (c *Component) TaskStartLauncher(ctx context.Context, req LaunchResolveReq,
 	return c.StartLauncher(ctx, sel.launcher()), nil
 }
 
+// TaskStartCompatibility is TaskStartLauncher plus target-side validation of explicit runtime,
+// channel and speed choices. Automatic placement must not judge only the default launcher and then
+// choose a computer where the real start is refused for one of those constraints.
+func (c *Component) TaskStartCompatibility(ctx context.Context, req LaunchResolveReq, machine string) (string, error) {
+	if strings.TrimSpace(req.Draft.Runtime) == "" && strings.TrimSpace(req.Draft.Channel) == "" && strings.TrimSpace(req.Draft.Speed) == "" {
+		return c.TaskStartLauncher(ctx, req, machine)
+	}
+	req.TaskDispatch, req.Target = true, nil
+	req.Draft.Machine = machine
+	req.FailClosedReadonly = true
+	if req.DraftFn == nil {
+		req.DraftFn = launchadapt.DraftFromTaskPlan
+	}
+	if req.Caller.Ceiling == "" {
+		req.Caller.Ceiling, req.Caller.Outbound = "full", "allowed"
+	}
+	resolved, _, err := c.ResolveLaunch(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	return c.StartLauncher(ctx, cmp.Or(resolved.LegacyLauncher, resolved.Runtime)), nil
+}
+
 // FitTaskLaunch rechecks launch compatibility on the destination after placement reroutes a task.
 func (c *Component) FitTaskLaunch(ctx context.Context, req LaunchResolveReq, priorDefault string, explicitLauncher bool, params map[string]any) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
