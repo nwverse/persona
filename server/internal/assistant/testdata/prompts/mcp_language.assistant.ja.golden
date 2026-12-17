@@ -6333,7 +6333,7 @@
   },
   {
     "name": "task_list",
-    "description": "タスクを更新順に一覧表示。既定は未完了。タイトルとメモを検索し、next_cursor で次へ。",
+    "description": "更新順に一覧表示（既定は未完了）。query でタイトルとメモを検索し、next_cursor で次へ。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,

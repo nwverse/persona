@@ -650,7 +650,7 @@
   },
   "task_get/zh-Hans": {
     "Name": "task_get",
-    "Description": "按 ID 查看状态、验收标准和进展。view 默认 summary，full 返回完整备注与历史；task_list 查 ID。",
+    "Description": "按 ID 查看状态与标准；view 默认 summary，full 为完整记录。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
