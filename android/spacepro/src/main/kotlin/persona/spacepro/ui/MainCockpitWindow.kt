@@ -367,6 +367,11 @@ private fun CockpitContent(
                                             controller.openHubWebDestination(null)
                                             controller.startQuickAgentSession(machineId = machineId)
                                         },
+                                        onSelectKnowledgeKind = controller::selectKnowledgeKind,
+                                        onRefreshKnowledge = controller::refreshKnowledge,
+                                        onKnowledgeSearchChange = controller::updateKnowledgeSearch,
+                                        onOpenKnowledgeEntry = controller::openKnowledgeEntry,
+                                        onCloseKnowledgeEntry = controller::closeKnowledgeEntry,
                                     )
                                 } else {
                                     HubParityWebPane(
@@ -561,6 +566,8 @@ private fun CockpitDetail(
         onRefreshSessionReview = controller::refreshSessionReview,
         onStartSessionReview = controller::startSessionReview,
         onCloseSessionReviewPicker = controller::closeSessionReviewPicker,
+        onRefreshSessionFiles = controller::refreshSessionFiles,
+        onToggleSessionFileDiff = controller::toggleSessionFileDiff,
     )
 }
 

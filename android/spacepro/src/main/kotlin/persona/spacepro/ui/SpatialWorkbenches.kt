@@ -78,6 +78,7 @@ val NativeSpatialWorkbenchDestinations: Set<HubWebDestination> = setOf(
     HubWebDestination.Inbox,
     HubWebDestination.Todos,
     HubWebDestination.Machines,
+    HubWebDestination.Knowledge,
 )
 
 enum class InboxWorkbenchFilter { Open, Done, All }
@@ -221,6 +222,11 @@ fun SpatialWorkbenchPane(
     onOpenComputerSessions: (machineId: String) -> Unit,
     onOpenRemoteScreen: (Machine) -> Unit,
     onStartQuickAgentOnMachine: (machineId: String) -> Unit,
+    onSelectKnowledgeKind: (persona.core.contracts.api.KnowledgeKind) -> Unit = {},
+    onRefreshKnowledge: () -> Unit = {},
+    onKnowledgeSearchChange: (String) -> Unit = {},
+    onOpenKnowledgeEntry: (persona.core.contracts.api.KnowledgeKind, String) -> Unit = { _, _ -> },
+    onCloseKnowledgeEntry: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val canOpenWeb = state.hubWebAccess != null && state.workspaceMode is WorkspaceMode.Live
@@ -271,13 +277,25 @@ fun SpatialWorkbenchPane(
                 onStartQuickAgentOnMachine = onStartQuickAgentOnMachine,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
+            HubWebDestination.Knowledge -> SpatialKnowledgeWorkbench(
+                knowledge = state.knowledge,
+                badge = badge,
+                canOpenWeb = canOpenWeb,
+                onSelectKind = onSelectKnowledgeKind,
+                onRefresh = onRefreshKnowledge,
+                onSearchQueryChange = onKnowledgeSearchChange,
+                onOpenEntry = onOpenKnowledgeEntry,
+                onCloseEntry = onCloseKnowledgeEntry,
+                onOpenWebView = onOpenWebView,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
             else -> Unit
         }
     }
 }
 
 @Composable
-private fun WorkbenchActionToolbar(
+internal fun WorkbenchActionToolbar(
     badge: String?,
     loading: Boolean,
     canOpenWeb: Boolean,
@@ -337,7 +355,7 @@ private fun WorkbenchActionToolbar(
 }
 
 @Composable
-private fun WorkbenchFilterRow(
+internal fun WorkbenchFilterRow(
     labels: List<Pair<String, Boolean>>,
     onSelectIndex: (Int) -> Unit,
 ) {
@@ -1015,7 +1033,7 @@ private fun MachineMetricGauge(
 }
 
 @Composable
-private fun WorkbenchTag(
+internal fun WorkbenchTag(
     label: String,
     accent: Color,
 ) {
@@ -1033,7 +1051,7 @@ private fun WorkbenchTag(
 }
 
 @Composable
-private fun WorkbenchEmptyCard(
+internal fun WorkbenchEmptyCard(
     message: String,
 ) {
     val palette = LocalSpatialPalette.current
