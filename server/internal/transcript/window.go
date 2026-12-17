@@ -42,6 +42,12 @@ import (
 // windowBytes is how much of a big file's end a cold open parses (and how much more each step back parses).
 var windowBytes int64 = 8 << 20
 
+// maxWholeFallbackBytes bounds the old fallback that reads and parses the whole file when no useful window can be
+// chosen. A file at or below this size is cheap enough to read whole and keeps the exact parser state; a larger one
+// degrades to the tail window instead of turning a cold read into a full-file parse. With the default windowBytes,
+// openWindow is only called for files over 2*windowBytes, so every fallback in a production-sized file is degraded.
+var maxWholeFallbackBytes int64 = 8 << 20
+
 // window is what a File keeps while lines at its start are not parsed: where each of those lines starts (and where
 // the first parsed one does), and which of them carry state for later lines.
 type window struct {
@@ -117,8 +123,24 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 		return nil, false, err
 	}
 	n := len(starts)
+	wholeOK := size <= maxWholeFallbackBytes
 	if n == 0 {
-		return nil, false, nil
+		if wholeOK {
+			return nil, false, nil
+		}
+		// There is no complete line yet: one line is still being written, possibly a huge tool result. Do not buffer
+		// the whole file waiting for its newline. Skip this truncated prefix; later appends are parsed from the new
+		// bytes, and an explicit page back has no line boundary to start from either.
+		f.refs = nil
+		f.tree = f.freshTree()
+		f.meta = Meta{Sidechain: f.meta.Sidechain, Codex: isCodexLine(first)}
+		f.items = nil
+		f.win = nil
+		f.lines, f.base = 1, 0
+		f.offset, f.partial = size, nil
+		f.partialMeta = false
+		f.firstHash = crc32.ChecksumIEEE(first)
+		return nil, true, nil
 	}
 	w := &window{starts: starts, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
 	// The window starts at the line windowBytes before the end (Codex: the turn starting there or before).
@@ -127,12 +149,47 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	if w.codex {
 		b = f.findTurn(fh, w, b, lastNL, size-4*windowBytes)
 	}
-	if b <= 1 {
-		return nil, false, nil
+	skipData := false
+	if b == 0 {
+		if wholeOK {
+			return nil, false, nil
+		}
+		// No turn start is close enough to the end. Parsing the whole file just to find one turns a cold read of a
+		// large rollout into the full-file parse this window exists to avoid. Start at the first complete line that
+		// begins inside the tail and tolerate the truncated turn before it.
+		b = from + 1
 	}
-	data := make([]byte, lastNL-starts[b-1])
-	if _, err := fh.ReadAt(data, starts[b-1]); err != nil {
-		return nil, false, err
+	if b <= 1 {
+		if wholeOK {
+			return nil, false, nil
+		}
+	}
+	if b > n {
+		// No line start lies inside the tail: a single line crosses the whole window. Mark it read without parsing
+		// its bytes; paging back can still ask for it explicitly.
+		b, skipData = n, true
+	} else if !wholeOK && b >= from && lastNL-starts[b-1] > 2*windowBytes {
+		// The line holding the window edge is itself enormous. Starting at its beginning would read the whole file
+		// again, so skip that truncated line and use only complete lines that begin inside the tail.
+		if from < n {
+			b = from + 1
+		} else {
+			b, skipData = n, true
+		}
+	}
+	if b <= 1 && n > 1 && from <= 1 {
+		// The first line is the one crossing the tail boundary; do not read it from byte zero.
+		b = 2
+	}
+	if b > n {
+		b, skipData = n, true
+	}
+	var data []byte
+	if !skipData {
+		data = make([]byte, lastNL-starts[b-1])
+		if _, err := fh.ReadAt(data, starts[b-1]); err != nil {
+			return nil, false, err
+		}
 	}
 	w.start, w.starts = b, starts[:b]
 	// The tasks the seed read the earlier lines of, notifications and messages (senderTaskId) alike: a new line naming
