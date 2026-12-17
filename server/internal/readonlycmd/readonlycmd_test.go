@@ -1804,3 +1804,108 @@ func TestReadonlyGitBlameLsFilesDuLsFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestReadonlyPipedGrepRGFlags(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git diff | grep -I foo`,
+		`git log --oneline | grep -5 fix`,
+		`git ls-files --cached -z | grep -z foo`,
+		`git log --oneline | rg -o '#([0-9]+)' -r '$1'`,
+		`cat app.log | rg -M 200 --max-columns-preview error`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only pipeline to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`git diff | grep -r foo`,
+		`git diff | rg -z foo`,
+		`git diff | rg -r '$1' foo .env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe pipeline to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyChecksumFreeAndGitAnnotateFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`sha224sum README.md`,
+		`sha384sum --tag README.md`,
+		`b2sum README.md`,
+		`b2sum -l 256 README.md`,
+		`b2sum --length=256 README.md`,
+		`md5 README.md`,
+		`md5 -qr README.md`,
+		`md5 -s hello`,
+		`md5 -p`,
+		`free`,
+		`free -h`,
+		`free -mw`,
+		`free --mebi --wide --total`,
+		`git annotate README.md`,
+		`git annotate -L 1,10 --ignore-rev abc1234 README.md`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only command to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`sha224sum -c sums.txt`,
+		`sha384sum --check sums.txt`,
+		`b2sum -c sums.txt`,
+		`b2sum -l`,
+		`b2sum -l 256 .env`,
+		`md5 -q .env`,
+		`md5 -s hello .env`,
+		`md5 -s`,
+		`md5 -c sums.txt`,
+		`md5 --tag README.md`,
+		`free -s 5`,
+		`free -c 3`,
+		`free --seconds 5`,
+		`free extra`,
+		`git annotate --contents /etc/passwd README.md`,
+		`git annotate --ignore-revs-file=/etc/passwd README.md`,
+		`git annotate -S /etc/passwd README.md`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyPipedExtraChecksumsAndClusteredHeadTail(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`cat README.md | sha224sum`,
+		`cat README.md | sha384sum --tag`,
+		`cat README.md | b2sum -l 256`,
+		`echo hi | md5 -q`,
+		`echo hi | md5 -p`,
+		`git log --oneline | tail -rn 10`,
+		`cat README.md | head -qn 20`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only pipeline to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`cat README.md | sha224sum -c sums.txt`,
+		`cat README.md | b2sum README.md`,
+		`echo hi | md5 .env`,
+		`cat README.md | tail -rf`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe pipeline to be blocked: %q", cmd)
+		}
+	}
+}
