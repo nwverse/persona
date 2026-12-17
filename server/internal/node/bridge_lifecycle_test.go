@@ -458,10 +458,14 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 					gate.hold()
 					return nil, errors.New("test stop")
 				}
+				// Propagate before the bridge goroutine starts; the production
+				// hot path no longer rewrites the adapter globals.
+				syncT3Knobs()
 				t.Cleanup(func() {
 					gate.releaseAll()
 					t3codeAlive = oldAlive
 					t3codeRun = oldRun
+					syncT3Knobs()
 				})
 				return testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 			},

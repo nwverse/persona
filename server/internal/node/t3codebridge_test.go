@@ -979,7 +979,7 @@ func TestT3CodeEngineDetected(t *testing.T) {
 	n, _ := runtimeNode(t)
 	t.Setenv("T3CODE_HOME", t.TempDir())
 	oldBin := t3codeBin
-	t.Cleanup(func() { t3codeBin = oldBin })
+	t.Cleanup(func() { t3codeBin = oldBin; syncT3Knobs() })
 	t3codeBin = func() string { return "" }
 	if e := n.t3codeEngine(context.Background()); e.ID != proto.EngineT3Code || e.Name != "T3 Code" || e.Available {
 		t.Fatalf("without T3 Code: %+v", e)
@@ -1017,8 +1017,9 @@ func TestT3CodeServerStateNeedsLoopbackAndALiveProcess(t *testing.T) {
 		}
 	}
 	oldAlive := t3codeAlive
-	t.Cleanup(func() { t3codeAlive = oldAlive })
+	t.Cleanup(func() { t3codeAlive = oldAlive; syncT3Knobs() })
 	t3codeAlive = func(int) bool { return true }
+	syncT3Knobs()
 	for origin, want := range map[string]bool{
 		"http://127.0.0.1:3773": true,
 		"http://localhost:3773": true,
@@ -1039,6 +1040,7 @@ func TestT3CodeServerStateNeedsLoopbackAndALiveProcess(t *testing.T) {
 	}
 	write("http://127.0.0.1:3773")
 	t3codeAlive = func(int) bool { return false }
+	syncT3Knobs()
 	if _, ok := t3codeServerOf(home); ok {
 		t.Error("a server whose process is gone is still found")
 	}
