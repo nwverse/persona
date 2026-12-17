@@ -658,6 +658,86 @@ func TestEvaluateAgentCardGatedCommandUserMessageSendGuard(t *testing.T) {
 				},
 			},
 		},
+		// Vector (e): comment, reply, reaction, and share-to-chat outbound emits across allowed non-IM domains.
+		{
+			name: "vector_e_task_comment_shortcut",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Task CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli task +comment"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli task +comment --task-id t_1 --content hello"}`),
+			},
+		},
+		{
+			name: "vector_e_task_comment_without_tool_input",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Task CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli task +comment"}},
+			},
+		},
+		{
+			name: "vector_e_task_comment_positional_list_spoof",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Task CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli task +comment"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli task +comment list"}`),
+			},
+		},
+		{
+			name: "vector_e_drive_add_comment",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Drive CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli drive +add-comment"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli drive +add-comment --file-token f_1 --content hi"}`),
+			},
+		},
+		{
+			name: "vector_e_drive_file_comments_create_v2",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Drive CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli drive file.comments create_v2"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli drive file.comments create_v2 --file-token f_1"}`),
+			},
+		},
+		{
+			name: "vector_e_docs_reply_comment",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Docs CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli docs +reply-comment"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli docs +reply-comment --doc-id d_1 --reply-id r_1"}`),
+			},
+		},
+		{
+			name: "vector_e_base_comment_mismatched_tool_input",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Base CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli base +update"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli base +comment --app-token a_1 --content hi"}`),
+			},
+		},
+		{
+			name: "vector_e_drive_share_to_chat",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Drive CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli drive +share-to-chat"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli drive +share-to-chat --chat-id oc_1 --file-token f_1"}`),
+			},
+		},
+		{
+			name: "vector_e_task_add_reaction",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Task CLI", OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli task +add-reaction"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli task +add-reaction --task-id t_1 --emoji THUMBSUP"}`),
+			},
+		},
+		{
+			name: "vector_e_always_keys_send_key_backstop",
+			ix: proto.Interaction{
+				Kind: proto.IxPermission, ToolName: "Docs CLI", OutwardWrite: true,
+				AlwaysKeys:   []string{"lark:CLI /docs/+add-comment"},
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli docs +update"}},
+			},
+		},
 	}
 	for _, tc := range blocked {
 		t.Run("block_"+tc.name, func(t *testing.T) {
@@ -710,6 +790,16 @@ func TestEvaluateAgentCardGatedCommandUserMessageSendGuard(t *testing.T) {
 				OutwardWrite: true,
 				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli calendar +create"}},
 				ToolInput:    json.RawMessage(`{"args":["calendar","+create","--summary","Sync"]}`),
+			},
+		},
+		{
+			name: "gated_command_task_create_non_comment_write",
+			ix: proto.Interaction{
+				Kind:         proto.IxPermission,
+				ToolName:     "Task CLI",
+				OutwardWrite: true,
+				GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, References: []string{"lark-cli task +create"}},
+				ToolInput:    json.RawMessage(`{"command":"lark-cli task +create --summary Followup"}`),
 			},
 		},
 		{

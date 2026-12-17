@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -94,7 +95,10 @@ var allowedGatedCLIDomains = map[string]bool{
 
 func isAllowedNonIMGatedCLIRef(ref string) bool {
 	fields := strings.Fields(strings.ToLower(strings.TrimSpace(ref)))
-	return len(fields) >= 3 && fields[0] == "lark-cli" && allowedGatedCLIDomains[fields[1]]
+	if len(fields) < 3 || fields[0] != "lark-cli" || !allowedGatedCLIDomains[fields[1]] {
+		return false
+	}
+	return !larkfamily.IsSendKey("lark:CLI /" + strings.Join(fields[1:], "/"))
 }
 
 func gatedCommandToolInputConfirmsNonIMCLI(raw json.RawMessage) bool {
@@ -153,19 +157,29 @@ func gatedCommandToolInputConfirmsNonIMCLI(raw json.RawMessage) bool {
 	}
 	domain := strings.ToLower(strings.TrimSpace(words[pos]))
 	subcmd := strings.ToLower(strings.TrimSpace(words[pos+1]))
-	return allowedGatedCLIDomains[domain] && subcmd != "" && !strings.HasPrefix(subcmd, "-")
+	if !allowedGatedCLIDomains[domain] || subcmd == "" || strings.HasPrefix(subcmd, "-") {
+		return false
+	}
+	cliPath := "/" + domain + "/" + subcmd
+	if !strings.HasPrefix(subcmd, "+") && pos+2 < len(words) {
+		if verb := strings.ToLower(strings.TrimSpace(words[pos+2])); verb != "" && !strings.HasPrefix(verb, "-") {
+			cliPath += "/" + verb
+		}
+	}
+	return !larkfamily.IsSendKey("lark:CLI " + cliPath)
 }
 
 // isGatedCommandUserMessageSend reports whether ix is a node command-gate card that could send
-// an outward personal message as the owner. Explicit bot-actor CLI sends carry OutwardWrite=false.
-// For any OutwardWrite=true command-gate card, fail closed unless GatedCommand statically proves
-// a non-script, non-truncated, non-preview/non-editable standalone lark-cli write in an allowed
-// non-IM domain and ToolInput (when present) corroborates that single clean invocation.
+// an outward personal message, comment, reply, reaction, or chat share as the owner. Explicit
+// bot-actor CLI sends carry OutwardWrite=false. For any OutwardWrite=true command-gate card, fail
+// closed unless GatedCommand statically proves a non-script, non-truncated, non-preview/non-editable
+// standalone lark-cli write in an allowed non-IM domain whose CLI route is not an outbound emit
+// under larkfamily.IsSendKey and ToolInput (when present) corroborates that single clean invocation.
 func isGatedCommandUserMessageSend(ix proto.Interaction) bool {
 	if ix.GatedCommand == nil || !ix.OutwardWrite {
 		return false
 	}
-	if ix.MessagePreview != nil || strings.TrimSpace(ix.EditableText) != "" {
+	if ix.MessagePreview != nil || strings.TrimSpace(ix.EditableText) != "" || larkfamily.CardHasSendKey(ix.AlwaysKeys) {
 		return true
 	}
 	if ix.GatedCommand.Risk != proto.GatedCommandWrite ||
