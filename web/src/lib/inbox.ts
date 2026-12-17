@@ -22,6 +22,8 @@ import { onHubEvent } from "./store";
 import type { GatedCommandSummary, Interaction, Session } from "./types";
 import { toast } from "../ui/atoms";
 import { byTime } from "./times";
+import { homeKey } from "./folded-rows";
+import { supervisorHeld } from "./supervisor-held";
 import type { ChainEntry, InboxHandling, InboxRelated, InboxStatus, InboxSuggestion, InboxSuggestionAttempt, SuggestionAction } from "./inbox-events";
 import { actedText, actOnSuggestion, statusOf, type AgentConfirmOptions } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
 import { plainMarkdown } from "./plain-markdown";
@@ -447,12 +449,37 @@ export interface InboxSections {
   done: InboxItem[];
 }
 
+export function hasText(fields: (string | undefined)[], query: string): boolean {
+  const q = query.trim().toLowerCase();
+  return !q || fields.some((f) => f?.toLowerCase().includes(q));
+}
+
 /** The sidebar badge: unread open items in Needs you; reading never completes them. */
 export function badgeCount(items: InboxItem[]): number {
   return items.filter((it) => !isDone(it) && !it.read && statusOf(it) === "action").length;
 }
 
 // ── agents waiting on the user (they head "Needs you") ────────
+
+export function waitingAgents(interactions: Interaction[], sessions: Record<string, Session[]>, mutes: AgentMutes, f: InboxFilter): Interaction[] {
+  if (f.source || f.folder || (f.kind && f.kind !== "agent")) return [];
+  // a card a task's supervisor holds is not the user's yet (lib/supervisor-held.ts)
+  const shown = interactions
+    .filter((ix) => !ix.mirror_of && !supervisorHeld(ix) && !interactionMuted(ix, sessions, mutes) && hasText([ix.session_title, ix.summary, interactionTitle(ix), interactionAsk(ix)], f.query))
+    .sort((a, b) => byTime(a.created_at, b.created_at) || a.id.localeCompare(b.id));
+  return withChildCardsUnderParents(shown);
+}
+
+/** A child session's cards come with its parent's (#5120), where the parent's oldest card (or its first child card) is;
+ *  the rest keep their order. The same list when no card is a child's. */
+function withChildCardsUnderParents(cards: Interaction[]): Interaction[] {
+  if (!cards.some((ix) => ix.folded_under)) return cards;
+  const homes = new Set(cards.filter((ix) => ix.folded_under).map(homeKey));
+  const group = (ix: Interaction) => (ix.session_id && homes.has(homeKey(ix)) ? homeKey(ix) : `card:${ix.id}`);
+  const at = new Map<string, number>();
+  for (const ix of cards) if (!at.has(group(ix))) at.set(group(ix), at.size);
+  return [...cards].sort((a, b) => at.get(group(a))! - at.get(group(b))!);
+}
 
 /** Muted: the agent itself, or its space unless the agent was turned back on there (the hub's rule). A child session's
  *  card goes by its parent's (#5120): the child has no row of its own to mute it from, and the switcher's count
@@ -1113,11 +1140,11 @@ export async function setDone(item: InboxItem, done: boolean): Promise<boolean> 
 // ── Done's history (#2200) ───
 
 /** Where a manager's next page of done history starts: (done_at, id) of the last item it gave. */
-type DoneCursor = { before: string; before_id: string };
+export type DoneCursor = { before: string; before_id: string };
 /** Each manager's next page ("" for the only one): undefined not asked yet, null at its end or on a hub without it. */
 const historyNext = new Map<string, DoneCursor | null>();
 
-function appendDoneHistory(got: InboxItem[]): InboxItem[] {
+export function appendDoneHistory(got: InboxItem[]): InboxItem[] {
   const seen = new Set(state.history.filter(isDone).map(inboxLookupKey));
   const fresh = got.filter((it) => !seen.has(inboxLookupKey(it)));
   const replaced = new Set(fresh.map(inboxLookupKey));
@@ -1169,70 +1196,13 @@ export async function loadOlderDone(managers: (string | undefined)[]): Promise<v
   });
 }
 
+/** Only the Inbox view reads day counts and pages of a group. Keep its updates confined to Done. */
+export function updateDoneHistory(patch: Partial<Pick<InboxState, "doneDays" | "history" | "historyError" | "groupLoading" | "groupComplete">>) {
+  set(patch);
+}
+
 /** Where each Done group's next page starts, once one of its pages has come and the group isn't complete. */
-const groupNext = new Map<string, DoneCursor>();
-
-/**
- * Each manager's done items per day (GET /api/v1/inbox/done/days, #2967) in this device's zone, so Done lists every
- * day's group with its count before any of its items load. A hub without them (404 / 405, or 400 for a zone it doesn't
- * know) gets null: Done pages its history from the newest, as before. An offline manager stays unknown and is asked
- * again next time. Returns the managers that have no counts.
- */
-export async function loadDoneDays(managers: (string | undefined)[]): Promise<(string | undefined)[]> {
-  const q = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, sources: "all" });
-  const got = await Promise.allSettled(managers.map(async (m) => {
-    try {
-      const r = await api<{ days?: { day: string; count: number }[] }>(`/inbox/done/days?${q}`, { headers: itemHeaders(m) });
-      return Object.fromEntries((r.days ?? []).map((d) => [d.day, d.count]));
-    } catch (e) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 405 || e.status === 400)) return null;
-      throw e;
-    }
-  }));
-  const doneDays = { ...state.doneDays };
-  got.forEach((p, i) => {
-    if (p.status === "fulfilled") doneDays[managers[i] ?? ""] = p.value;
-  });
-  set({ doneDays });
-  return managers.filter((m) => doneDays[m ?? ""] === null);
-}
-
-/**
- * One page of a Done group's own items (#2969): from the group's end (`before` alone is a moment: the items done before
- * it), then from where its last page ended. The group is complete when a page reaches its start or the history ends.
- * The items join `history`; those of older groups a page also brings stay there for theirs.
- */
-export async function loadDoneGroup(manager: string | undefined, key: string, range: { start: number; end: number }): Promise<void> {
-  const id = `${manager ?? ""}|${key}`;
-  if (state.groupLoading.includes(id) || state.groupComplete.includes(id)) return;
-  set({ groupLoading: [...state.groupLoading, id] });
-  const q = new URLSearchParams({ sources: "all", limit: "100" });
-  const cur = groupNext.get(id) ?? pastListed(manager, range);
-  if (cur) {
-    q.set("before", cur.before);
-    q.set("before_id", cur.before_id);
-  } else if (Number.isFinite(range.end)) q.set("before", new Date(range.end).toISOString());
-  const m = manager ?? "";
-  try {
-    const r = await api<{ items?: InboxItem[]; next?: DoneCursor }>(`/inbox/done?${q}`, { headers: itemHeaders(manager) });
-    const got = (r.items ?? []).map((it) => (manager && !it.manager ? { ...it, manager } : it));
-    const last = got.at(-1)?.done_at;
-    const complete = !r.next || !last || Date.parse(last) < range.start;
-    if (complete) groupNext.delete(id);
-    else groupNext.set(id, r.next!);
-    const { [m]: _, ...errors } = state.historyError;
-    set({
-      history: appendDoneHistory(got),
-      groupLoading: state.groupLoading.filter((x) => x !== id),
-      groupComplete: complete ? [...state.groupComplete, id] : state.groupComplete,
-      historyError: errors,
-    });
-  } catch (e) {
-    // a manager offline (503) or gone (404) is asked again when the group opens again, without a word
-    const quiet = e instanceof ApiError && (e.status === 503 || e.status === 404);
-    set({ groupLoading: state.groupLoading.filter((x) => x !== id), historyError: quiet ? state.historyError : { ...state.historyError, [m]: errorText(e) } });
-  }
-}
+export const groupNext = new Map<string, DoneCursor>();
 
 /**
  * Where a group's first page starts when the list already holds its newest done items: just past the oldest one the
@@ -1240,7 +1210,7 @@ export async function loadDoneGroup(manager: string | undefined, key: string, ra
  * open item and the newest 200 done within three days, #5549), so a page from the group's end would bring only rows
  * the list has, and its Show older would seem to do nothing.
  */
-function pastListed(manager: string | undefined, range: { start: number; end: number }): DoneCursor | undefined {
+export function pastListed(manager: string | undefined, range: { start: number; end: number }): DoneCursor | undefined {
   // the history's order is done_at, then id, both descending; a mark of this app's is not the hub's done_at
   let oldest: InboxItem | undefined;
   let at = Infinity;

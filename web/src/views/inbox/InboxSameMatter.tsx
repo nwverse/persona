@@ -93,7 +93,7 @@ export function InboxSameMatter({
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [readTree, setReadTree] = useState<InboxTree | null>(null);
-  const [reading, setReading] = useState(false);
+  const [readingTree, setReading] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -123,6 +123,8 @@ export function InboxSameMatter({
     };
   }, [open, item.id, item.manager, tree]);
 
+  const reading = !items || readingTree;
+  const handleRetry = () => void reloadInbox();
   const effectiveTree = tree ?? readTree;
   const children = effectiveTree?.children ?? NO_CHILDREN;
   const candidates = useMemo(() => items ? sameMatterCandidates(items, item, children, query) : [], [items, item, children, query]);
@@ -158,16 +160,17 @@ export function InboxSameMatter({
           className="min-w-0 flex-1 bg-transparent text-meta text-ink outline-none placeholder:text-ink-3"
         />
       </div>
-      {error ? (
-        <div className="flex items-center gap-2 py-6" role="status">
-          <p className="min-w-0 flex-1 break-words text-meta text-red">{error}</p>
-          {/* retries the Inbox read before offering possible parents */}
-          <Button tone="secondary" icon="retry" busy={loading} onClick={() => void reloadInbox()}>
-            {loading ? t("inbox-inboxlist.retrying") : t("inbox-inboxlist.retry")}
-          </Button>
+      {reading || !effectiveTree ? (
+        <div className="py-6">
+          {error ? (
+            <div className="flex items-center gap-2" role="status">
+              <p className="min-w-0 flex-1 break-words text-meta text-red">{error}</p>
+              <Button tone="secondary" icon="retry" className="touch-hit" busy={loading} onClick={handleRetry}>
+                {loading ? t("inbox-inboxlist.retrying") : t("inbox-inboxlist.retry")}
+              </Button>
+            </div>
+          ) : <Loading />}
         </div>
-      ) : !items || reading || !effectiveTree ? (
-        <div className="py-6"><Loading /></div>
       ) : candidates.length ? (
         <SameMatterList items={candidates} busy={busy} onPick={(choice) => void pick(choice)} />
       ) : (

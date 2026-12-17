@@ -101,6 +101,11 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
   useEffect(() => {
     if (id && loaded && !item) void loadRoutedItem(id, manager);
   }, [id, manager, loaded, item]);
+  const retryRouted = !item && fullPending && readError && !routing && !loading;
+  const handleRetry = () => {
+    if (id) void loadRoutedItem(id, manager);
+    void reloadInbox();
+  };
   // a new mail is the current assistant's (docs/assistant/managers.md "Clients"): its own mail accounts, sent through it
   const scope = useScope("installed");
   const showTodoShortcut = canAddInboxTodo(useInboxWorkScope()(item ? item.manager : manager ?? scope.id));
@@ -268,15 +273,12 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
           {!id && <HandOffToasts className="@3xl:hidden" />}
         </section>
         <section ref={detailBox} tabIndex={-1} aria-label={t("inbox-inbox.detail")} className={cx("relative min-h-0 min-w-0 flex-1 flex-col outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent @3xl:flex", id ? "flex" : "hidden")}>
-          {!id ? <DetailPlaceholder /> : !item && fullPending && readError && !routing && !loading ? (
+          {id ? retryRouted ? (
             <div role="status" className="m-auto flex flex-col items-center gap-3 text-muted">
               <p>{t("inbox-inboxlist.failed_title")}</p>
-              <Button tone="secondary" icon="retry" onClick={() => {
-                void loadRoutedItem(id, manager);
-                void reloadInbox();
-              }}>{t("inbox-inboxlist.retry")}</Button>
+              <Button tone="secondary" icon="retry" className="touch-hit" onClick={handleRetry}>{t("inbox-inboxlist.retry")}</Button>
             </div>
-          ) : <InboxDetail item={item} loaded={loaded && !routing && !fullPending} keys={!picking} chatStack={chatStack} />}
+          ) : <InboxDetail item={item} loaded={loaded && !routing && !fullPending} keys={!picking} chatStack={chatStack} /> : <DetailPlaceholder />}
           <HandOffToasts />
         </section>
       </div>

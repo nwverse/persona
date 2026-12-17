@@ -4,8 +4,8 @@ import "./inbox-row-focus.css";
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, isStaleAction, itemKey, itemRoute, liveStaleActionItems, muteItem, sameItem, markInbox, reloadInbox, sendReply, setAllDone, setDone, STALE_ACTION_DAYS, useInbox, type InboxItem, type InboxMute, type SectionKey, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
-import { inboxSourceLabelFilter, matches, sections, TIERS, waitingAgents, doneWithHistory } from "../../lib/inbox-list";
+import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, isStaleAction, itemKey, itemRoute, liveStaleActionItems, muteItem, sameItem, markInbox, reloadInbox, sendReply, setAllDone, setDone, STALE_ACTION_DAYS, useInbox, type InboxItem, type InboxMute, type SectionKey, loadOlderDone } from "../../lib/inbox";
+import { loadDoneDays, loadDoneGroup, inboxSourceLabelFilter, matches, sections, TIERS, waitingAgents, doneWithHistory } from "../../lib/inbox-list";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
 import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
 import { agentWorking, connectorSources, KIND_FILTERS, labelIsUrgent, mailAccounts, repeatsSummary, interactionAgentTitle, listInboxMutes, muteLine, muteShortName, muteTitle, policyMenuTitle, unmuteInbox, BULK_CONFIRM_AT, bulkScope, bulkScopeName, mailShort } from "../../lib/inbox-page";
@@ -169,7 +169,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
     : "inbox-inboxlist.empty_all_done_hint_generic";
   // Only a complete answer may establish counts, empty states or the scope of a bulk operation. The
   // unfiltered first screen can already show usable rows from either source while the other one loads.
-  const ready = loaded && storeLoaded && (!fullPending || Boolean(error && !all.length))
+  const complete = loaded && storeLoaded && (!fullPending || Boolean(error && !all.length))
     && !(scopePick !== null && scopeStatus === "loading");
   const [source, setSource] = useStored("inbox.source");
   const [kind, setKind] = useStored("inbox.kind");
@@ -217,7 +217,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
     [publicPlacements, narrow],
   );
   const foldersShown = useFoldersShown(all);
-  const foldersVisible = foldersShown && toolbarPlacement.showFolders;
+  const foldersVisible = foldersShown && toolbarPlacement.showFolders && !fullPending;
   // folders hidden (turned off, nothing filed, or hidden via placements): a folder picked before does not filter what can't be seen
   const folder = foldersVisible ? storedFolder : "";
   // The agents waiting, picked in the store: the list holds the store's own interaction objects, so a sessions or
@@ -258,11 +258,11 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
       measured.current.rows = true;
       markInbox("rows");
     }
-    if (!measured.current.complete && ready && !error) {
+    if (!measured.current.complete && complete && !error) {
       measured.current.complete = true;
       markInbox("complete");
     }
-  }, [all, ready, error]);
+  }, [all, complete, error]);
 
   const s = useMemo(() => sections(items, { source, kind, query, folder }), [items, source, kind, query, folder]);
   const stacksByTier = useMemo(() => ({
@@ -272,7 +272,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
     noise: undefined,
   }), [s]);
   const selectedSection = routed && barSectionOf(routed);
-  const activeChatStack = ready && !bulkHeld && routed && selectedSection && selectedSection !== "done"
+  const activeChatStack = complete && !bulkHeld && routed && selectedSection && selectedSection !== "done"
     ? stacksByTier[selectedSection]?.get(routed)
     : undefined;
   useLayoutEffect(() => {
@@ -312,17 +312,20 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   const sourceLabel = inboxSourceLabelFilter(source);
   // By channel is offered once some item names its connector's channel
   const channels = useMemo(() => all.some((it) => it.connector?.channel), [all]);
-  const failed = Boolean(error) && !all.length;
+  const failed = Boolean(error) && (!all.length || fullPending);
   const incomplete = fullPending && Boolean(error && all.length);
-  const preview = !ready && !picked && choice === "action" && !scopePick && !storedFolder && !source && !kind && !query;
-  const empty = !s.tiers.action.length && !s.tiers.working.length && !s.tiers.fyi.length && !s.tiers.noise.length && !agents.length;
+  const preview = !complete && !picked && choice === "action" && !scopePick && !storedFolder && !source && !kind && !query;
+  // A preview or a failed catch-up can render rows and the ordinary inline Retry. Only a
+  // complete read can determine empty results, counts, history or group membership.
+  const ready = complete || preview || incomplete;
+  const empty = !incomplete && !s.tiers.action.length && !s.tiers.working.length && !s.tiers.fyi.length && !s.tiers.noise.length && !agents.length;
   // the current assistant offline (several assistants): the hub's merged list leaves it out, so nothing here means it
   // couldn't answer, not that it has nothing; it says so instead of "All caught up" or the first-run page
   const offline = useShownOffline();
-  const away = ready && empty && !failed && Boolean(offline);
+  const away = complete && empty && !failed && Boolean(offline);
   // nothing ever came in, nothing filtered: is anything connected at all? (still unknown: the plain "All caught up")
-  const sources = useInboxSources(ready && empty && !failed && !away && !all.length && !narrowing && !query && !source && !kind && !folder);
-  const unconnected = !narrowing && sources && !sources.connected ? sources : null;
+  const sources = useInboxSources(complete && empty && !failed && !away && !all.length && !narrowing && !query && !source && !kind && !folder);
+  const unconnected = complete && !narrowing && sources && !sources.connected ? sources : null;
   const filtered = Boolean(source || kind || query || folder);
   // what a bulk action's words name: the scope first, then the filters and the search
   const narrowed = filtered || narrowing;
@@ -358,11 +361,11 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   // names them without a count: "Nothing to do" there read as the whole Inbox done (audit item 15). A scope that narrows
   // the list is named first, as the filters are; one whose rows aren't known yet holds Clean up all, which says nothing.
   const bulkNames = narrowedTo ? [narrowedTo.name, ...filterNames] : filterNames;
-  const scope = !ready || failed || bulkHeld ? "" : openInView.length || !narrowed ? bulkScope(bulkNames, query, openInView.length) : bulkScopeName(bulkNames, query);
+  const scope = !complete || failed || bulkHeld ? "" : openInView.length || !narrowed ? bulkScope(bulkNames, query, openInView.length) : bulkScopeName(bulkNames, query);
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
-  const cleanAllDisabled = !ready || picking || bulkHeld || !openInView.length;
+  const cleanAllDisabled = !complete || picking || bulkHeld || !openInView.length;
   // What each manager's sections show (#2059): their groups, titled when there are two or more (or agents above the
   // items), and Done with the hub's history, by when it was done.
   const now = useMemo(() => Date.now(), [items, history]);
@@ -404,14 +407,14 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   };
   const layout = (byManager ?? [{ manager: null, sec: s, ags: agents }]).map(({ manager, sec, ags }) => {
     const tiers = TIERS.map((tier) => {
-      const list = sec.tiers[tier.key];
-      const waiting = tier.key === "action" ? ags : [];
-      const stacks = stacksByTier[tier.key];
+      const list = loaded ? sec.tiers[tier.key] : [];
+      const waiting = storeLoaded && tier.key === "action" ? ags : [];
+      const stacks = complete ? stacksByTier[tier.key] : undefined;
       const rows = stacks?.size ? list.filter((it) => (stacks.get(it)?.items[0] ?? it) === it) : list;
-      const grouped = tier.key === "working" ? [] : grouping === "time" ? groupByTime(rows, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(rows, order, mailName) : groupBySource(rows, order, mailName);
+      const grouped = !complete || tier.key === "working" ? [] : grouping === "time" ? groupByTime(rows, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(rows, order, mailName) : groupBySource(rows, order, mailName);
       // A stack belongs to its latest item's group. Actions and counts in that group cover all of its items.
       const groups = grouped.map((g) => ({ ...g, rows: g.items, items: stacks?.size ? g.items.flatMap((it) => stacks.get(it)?.items ?? [it]) : g.items }));
-      return { tier, list, waiting, groups, rows, stacks, titled: tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
+      return { tier, list, waiting, groups, rows, stacks, titled: complete && tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
     });
     const group = manager?.id ?? "";
     const { groups: dg, next } = doneGroupsOf(group, doneRows);
@@ -430,6 +433,10 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
     doneDays: hereDays ? Object.values(hereDays).reduce((n, c) => n + c, 0) : undefined,
     scoped: narrowing,
   });
+  if (!complete) {
+    sectionBar.bar = sectionBar.bar.map((entry) => ({ ...entry, count: null }));
+    sectionBar.shown = preview ? ["action"] : [];
+  }
   // a section drawn open: under a choice, the one chosen, which doesn't fold; under All, as its title left it (In
   // progress is always open)
   const sectionOpen = (group: string, k: SectionKey | "done") => (choice === "all" ? k === "working" || isOpen(group, k) : k === choice);
@@ -458,17 +465,17 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
   // history instead, and more on "Show older", as before
   useEffect(() => {
     // under a scope Done has only the list's rows: they are read once All channels is back
-    if (!ready || narrowing) return;
+    if (!complete || narrowing) return;
     void loadDoneDays(historyManagers).then((without) => {
       if (without.length && !history.length) void loadOlderDone(without);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, mine.manager?.id, narrowing]);
+  }, [complete, mine.manager?.id, narrowing]);
   // A Done group shown open whose items haven't all come loads its first page by itself, once while the list is up;
   // the next pages come on its "Show older", so opening 1+ month doesn't stream in every item of it
   const autoLoaded = useRef(new Set<string>());
   useEffect(() => {
-    if (!ready || narrowing) return; // Done under a scope has only the list's rows
+    if (!complete || narrowing) return; // Done under a scope has only the list's rows
     for (const { manager, group, doneGroups: dg } of layout) {
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
@@ -568,7 +575,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
     const g = groups.find((x) => x.items.some((y) => sameItem(y, it)));
     return g && !groupOpen(here.group, section, g.key) ? `${here.group}|${section}|${g.key}` : "";
   };
-  if (landedFor !== selectedKey && (!selectedKey || (ready && routed))) {
+  if (landedFor !== selectedKey && (!selectedKey || (complete && routed))) {
     setLandedFor(selectedKey);
     const group = here.group;
     if (!selectedKey) {
@@ -652,8 +659,8 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
 
   // why the list draws nothing under the choice; the whole Inbox's own states (a failed read, the assistant offline,
   // nothing connected) take the place of any of them, as before the bar
-  const emptyKind = ready ? sectionBar.empty : null;
-  const whole = ready && empty && (failed || away || Boolean(unconnected));
+  const emptyKind = complete ? sectionBar.empty : null;
+  const whole = complete && empty && (failed || away || Boolean(unconnected));
   const emptyCleared = emptyKind === "filtered" || emptyKind === "no_match";
 
   // Host-protected Inbox toolbar actions (bulk cleanup + overflow menu for Muted / Rules / Folders / Subscriptions):
@@ -688,7 +695,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
         own side padding (its trailing grouping button's mark, not its box, lines up with the search field's end) */}
     <div className="shrink-0 px-3 pt-3 sm:px-4">
       <div className="mx-auto max-w-[760px]">
-        <InboxBar entries={ready ? sectionBar.bar : sectionBar.bar.map((entry) => ({ ...entry, count: null }))} chosen={choice} onPick={pickChoice} grouping={grouping} groupable={choice !== "done" && choice !== "working"} onGrouping={(g) => setGrouping(g === "source" ? "" : g)} channels={channels} />
+        <InboxBar entries={sectionBar.bar} chosen={choice} onPick={pickChoice} grouping={grouping} groupable={choice !== "done" && choice !== "working"} onGrouping={(g) => setGrouping(g === "source" ? "" : g)} channels={channels} />
       </div>
     </div>
     {/* `overflow-y-auto` alone makes this a scroll container on both axes, so a row or a long chip (a connector's name)
@@ -726,7 +733,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
                 </div>
               );
             }
-            if (controlId === INBOX_FOLDERS && foldersVisible && !fullPending) {
+            if (controlId === INBOX_FOLDERS && foldersVisible) {
               return <FolderBar key={controlId} className="mt-0.5" items={inFilters} folder={folder} onPick={setFolder} />;
             }
             return null;
@@ -768,7 +775,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
         <ScopeNotice />
         {/* never loaded (an error and no items): its own empty state with "Retry", not "All caught up" under the error (#2970);
             with agents waiting the list is not empty, so the reason stays a line over it, with its own Retry (audit item 84) */}
-        {(incomplete || (ready && failed && !empty)) && (
+        {ready && failed && !empty && (
           <div className="mt-4 flex items-start gap-2" data-inbox-read-failed>
             <p className="min-w-0 flex-1 text-[12.5px] break-words text-red">{error}</p>
             {/* retries the Inbox read while rows are visible */}
@@ -777,7 +784,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
             </Button>
           </div>
         )}
-        {!ready && !incomplete && <div className="mt-6 px-1"><Loading /></div>}
+        {!complete && !incomplete && <div className="mt-6 px-1"><Loading /></div>}
         {ready && failed && empty && (
           <div className="mt-10 flex flex-col items-center gap-2 text-center" role="status" data-inbox-failed>
             <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3">
@@ -847,7 +854,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
             const checked = n === 0 ? false : n === members.length ? true : "mixed";
             return (
               <ItemRow key={stack?.key ?? itemKey(it)} it={it} stack={stack} selected={members.some(isSelected)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pickGroup : undefined} picked={checked} off={off && picking}
-                startPick={ready && !bulkHeld && !picking && onPicked && !off && toolbarPlacement.showSelectionActions ? startPick : undefined} pickMenu={picking && !off && toolbarPlacement.showSelectionActions ? openPickMenu : undefined}
+                startPick={complete && !bulkHeld && !picking && onPicked && !off && toolbarPlacement.showSelectionActions ? startPick : undefined} pickMenu={picking && !off && toolbarPlacement.showSelectionActions ? openPickMenu : undefined}
                 offerTodo={!off && canAddInboxTodo(scope)} offerTaskLink={canLinkInboxTask(scope)} personalTodos={scope.personalTodos} />
             );
           };
@@ -868,8 +875,6 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
           };
           return (
             <Fragment key={group}>
-              {preview && storeLoaded && agents.map((ix) => <AgentRow key={ix.id} ix={ix} />)}
-              {preview && loaded && <Rows items={s.tiers.action} row={(it) => row(it, false)} keep={isSelected} all={false} />}
               {ready && tiers.map(({ tier, list, waiting, groups, rows, stacks, titled }) => {
                 if (!sectionBar.shown.includes(tier.key)) return null;
                 const clear = tier.key === "fyi" ? t("inbox-inboxlist.clear_fyi") : tier.key === "noise" ? t("inbox-inboxlist.clear_noise") : undefined;
@@ -887,7 +892,7 @@ export function InboxList({ selected, routed, picked: requestedPick = null, onPi
                 // under a choice its title stays as a heading that doesn't fold, as In progress's always is
                 const folds = choice === "all" && tier.key !== "working";
                 return (
-                  <Section key={tier.key} k={tier.key} title={tier.title} count={sectionCount(list.length, waiting.length)} open={sectionOpen(group, tier.key)} onToggle={folds ? () => toggle(group, tier.key) : undefined}
+                  <Section key={tier.key} k={tier.key} title={tier.title} count={complete ? sectionCount(list.length, waiting.length) : null} open={sectionOpen(group, tier.key)} onToggle={folds ? () => toggle(group, tier.key) : undefined}
                     action={clear && list.length && !picking && !bulkHeld ? { label: clear, run: () => setAllDone(list, true) } : staleAction}>
                     {titled ? (
                       <>
@@ -1066,8 +1071,11 @@ function Rows({ items, row, keep, all }: { items: InboxItem[]; row: (it: InboxIt
 }
 
 /** A section of the list; without `onToggle` it is always open (In progress: what the AI is on never hides). */
-function Section({ k, title, count, open, onToggle, action, menu, children }: { k: SectionKey | "done"; title: string; count: { text: string; label: string }; open: boolean; onToggle?: () => void; action?: { label: string; run: () => void; disabled?: boolean }; /** Done's "Jump to": its groups with their counts. */ menu?: MenuItem[]; children: React.ReactNode }) {
+function Section({ k, title, count, open, onToggle, action, menu, children }: { k: SectionKey | "done"; title: string; count: { text: string; label: string } | null; open: boolean; onToggle?: () => void; action?: { label: string; run: () => void; disabled?: boolean }; /** Done's "Jump to": its groups with their counts. */ menu?: MenuItem[]; children: React.ReactNode }) {
   const jump = useMenu();
+  // lists local Done group navigation choices
+  const jumpMenu = menu && jump.anchor && <Menu anchor={jump.anchor} onClose={jump.close} align="right" width={220} items={menu} />;
+  if (!count) return <>{children}</>; // first rows, while the count and groups are still unknown
   const head = (
     <>
       <span className={cx("text-label font-medium whitespace-nowrap", k === "action" ? "text-ink" : "text-ink-3")} data-section-title>{title}</span>
@@ -1099,9 +1107,7 @@ function Section({ k, title, count, open, onToggle, action, menu, children }: { 
             <Icon name="chevron" size={10} stroke={2.4} />
           </button>
         )}
-        {menu && jump.anchor &&
-          // lists local Done group navigation choices
-          <Menu anchor={jump.anchor} onClose={jump.close} align="right" width={220} items={menu} />}
+        {jumpMenu}
       </div>
       {/* the clip pulled out by 2px with 2px of padding inside: the rows stay put and a focused one's 1.5px ring is not
           cut at the sides; the top 2px stays while closed, so the header keeps its 6px. The rows sit on the list, one
