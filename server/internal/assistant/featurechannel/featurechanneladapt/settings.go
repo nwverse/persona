@@ -14,11 +14,10 @@ type managerField struct {
 	feature featurechannel.Feature
 }
 
-// FromSettings is what every registered feature is for a manager on channel c. The owner's choices are the Labs
-// choices in labs and the other manager settings in stored, by field name, where nil is no choice. A name that stores
-// no registered feature's choice, or a feature managerFields lists that neither holds, is a defect: the manager's
-// settings and spec/features.yaml disagree.
-func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, stored map[string]*bool) featurechannel.Features {
+// FromSettings is what every registered feature is for a manager on channel c, whose owner chose the Labs choices in
+// labs and the settings in r. A field that stores no registered feature's choice, or a feature managerFields lists
+// that neither holds, is a defect: the manager's settings and spec/features.yaml disagree.
+func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record) featurechannel.Features {
 	raw, err := json.Marshal(labs)
 	if err != nil {
 		defect.Raise("featurechanneladapt.FromSettings", "the Labs choices do not encode: "+err.Error())
@@ -27,7 +26,7 @@ func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, stored ma
 	if err := json.Unmarshal(raw, &all); err != nil {
 		defect.Raise("featurechanneladapt.FromSettings", "the Labs choices do not decode: "+err.Error())
 	}
-	for name, choice := range stored {
+	for name, choice := range r.fields() {
 		if _, twice := all[name]; twice {
 			defect.Raise("featurechanneladapt.FromSettings", "a setting given twice: "+name)
 		}
