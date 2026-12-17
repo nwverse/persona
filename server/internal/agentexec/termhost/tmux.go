@@ -1,12 +1,3 @@
-// Package termhost implements the terminal hosts Persona drives on this computer:
-// Herdr, Orca and the tmux panes a user started outside Persona.
-//
-// It owns the host-side process, pane and screen logic that used to live in the
-// node root package. The node kernel supplies the narrow callbacks these hosts
-// need (paths, sessions, notifications and launchers) through the contracts in
-// this package and injects them when it constructs a host.
-//
-//persona:layer application
 package termhost
 
 import (
