@@ -88,7 +88,7 @@ describe("Settings › Labs", () => {
     expect(cards).toEqual([
       ["rpg_role_icons", "assistant-visual-answers", "assistant-readable-work-rows", "graph-narrow"],
       ["focused_directions", "leader-timeline", "hide-leader-view-bar", "sidebar-keep-place", "code-projects", "sidebar-derived-nav", "side-workspace", "todo-detail-layout", "task_detail_tabs", "verify-drawer"],
-      ["assistant-timeline-highlights", "assistant-main-context-menu", "session-insights", "selection-menu"],
+      ["assistant-timeline-highlights", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus"],
       ["kb-topic-tree"],
       ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
       ["assistant-agents-highlights", "terminal", "terminal-local-output"],
