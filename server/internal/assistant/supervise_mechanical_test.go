@@ -280,10 +280,9 @@ func TestScreenMechanicalSignalsDefersIdleWithReportSiblingAndWake(t *testing.T)
 			s.signalReplacing(nil, idle)
 		}
 		g, ok := pendingSuperviseSignal(s, todo.ID, sigIdle)
-		list := []superviseSignal{g} // every scheduler branch and the due filter honour the hold
-		plain, _ := digestWait(now, time.Time{}, list, superviseTimings{})
-		policy, _ := digestWaitForPolicy(now, list, superviseTimings{})
-		batch, _ := digestWaitWithBatchEnabled(now, time.Time{}, list, superviseTimings{}, time.Minute, false)
+		plain, _ := digestWait(now, time.Time{}, []superviseSignal{g}, superviseTimings{}) // each scheduler branch, and the due filter
+		policy, _ := digestWaitForPolicy(now, []superviseSignal{g}, superviseTimings{})
+		batch, _ := digestWaitWithBatchEnabled(now, time.Time{}, []superviseSignal{g}, superviseTimings{}, time.Minute, false)
 		if !ok || min(plain, policy, batch) < supervisequeue.HoldMin || !signalNotBeforePending(g, now) {
 			t.Fatalf("raised again=%v: due in %s, %s (digest policy), %s (batch), want held for at least %s", raise, plain, policy, batch, supervisequeue.HoldMin)
 		}
