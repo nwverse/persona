@@ -2,8 +2,6 @@
 // An id wins, then display names, then ssh aliases (case-insensitive). Ambiguous names are refused rather than
 // resolved to the first row in inventory. Keeping this small rule outside the assistant root lets every entrypoint
 // accept the same names without growing the root package.
-//
-//persona:layer library
 package assistantwire
 
 import (
