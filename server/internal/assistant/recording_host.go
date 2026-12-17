@@ -7,7 +7,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/http"
 	"time"
 
@@ -94,21 +93,6 @@ func (h recordingHost) Hello(ctx context.Context) Hello            { return h.s.
 func (h recordingHost) Event(ctx context.Context, ev map[string]any) {
 	h.s.event(ctx, ev)
 }
-func (h recordingHost) Timings() (map[string]time.Duration, map[string][]time.Duration) {
-	o := &h.s.recOpts
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if len(o.timings) == 0 && len(o.lists) == 0 {
-		return nil, nil
-	}
-	return maps.Clone(o.timings), maps.Clone(o.lists)
-}
-func (h recordingHost) FeedClock() (func() time.Time, func(time.Duration, func()) func() bool) {
-	o := &h.s.recOpts
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.now, o.after
-}
 func (h recordingHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
 func (h recordingHost) AppLang(ctx context.Context, lang string) i18n.Lang {
 	return h.s.appLang(ctx, lang)
@@ -120,15 +104,16 @@ func (h recordingHost) MainSession(ctx context.Context) (machine, session string
 	set := h.s.settings(ctx)
 	return set.MachineID, set.Main
 }
-func (h recordingHost) MeetingGlossary(ctx context.Context) []string {
-	return meetingGlossaryOf(h.s.settings(ctx))
-}
-func (h recordingHost) MeetingGuard(ctx context.Context) (quiet, limit time.Duration, autoEnd bool) {
+func (h recordingHost) MeetingPolicy(ctx context.Context) recordingwire.MeetingPolicy {
 	v := h.s.settings(ctx)
-	return time.Duration(meetingQuietMinutesOf(v)) * time.Minute, time.Duration(meetingLimitMinutesOf(v)) * time.Minute, meetingQuietAutoEndOf(v)
-}
-func (h recordingHost) MeetingRoomWebRead(ctx context.Context) bool {
-	return meetingRoomWebReadOf(h.s.settings(ctx))
+	return recordingwire.MeetingPolicy{
+		Glossary:           meetingGlossaryOf(v),
+		GuardQuiet:         time.Duration(meetingQuietMinutesOf(v)) * time.Minute,
+		GuardLimit:         time.Duration(meetingLimitMinutesOf(v)) * time.Minute,
+		GuardAutoEnd:       meetingQuietAutoEndOf(v),
+		RoomWebRead:        meetingRoomWebReadOf(v),
+		SpeakerTurnsImport: h.s.speakerTurnsImport.Load(),
+	}
 }
 func (h recordingHost) RoomWorkTools() []recordinghost.RoomWorkTool {
 	return meetingtools.RoomWorkTools()
@@ -144,7 +129,6 @@ func (h recordingHost) MeetingStore(ctx context.Context) (recordingwire.MeetingS
 func (h recordingHost) KBWake()                             { h.s.knowledge.Wake() }
 func (h recordingHost) KBReadOnly(ctx context.Context) bool { return h.s.knowledge.ReadOnly(ctx) }
 func (h recordingHost) KBConnected() bool                   { return h.s.knowledge.Connected() }
-func (h recordingHost) SpeakerTurnsImport() bool            { return h.s.speakerTurnsImport.Load() }
 
 // Setting and PutSetting read and write the manager's settings rows; without a store none is read or written.
 func (h recordingHost) Setting(ctx context.Context, key string, out any) (bool, error) {
