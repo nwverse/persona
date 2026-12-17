@@ -674,7 +674,7 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 		}
 		return f.lastSend(t)
 	}
-	if p := relay("lead"); p["launcher"] != nil {
+	if p := relay("lead"); p["launcher"] != nil || p["follows_setting"] != true {
 		t.Fatalf("a leader without a pick is sent as it was: %v", p)
 	}
 	// Out of gw's managed profile a pick takes a switch with a handoff (#33900); on native claude it is a pick.
@@ -693,7 +693,7 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 	if p, err := send(t, s, "bg", map[string]any{}); err != nil || p["launcher"] != "cx" {
 		t.Fatalf("a message typed to the supervisor: %v %v", p, err)
 	}
-	if p := relay("bg"); p["launcher"] != "cx" {
+	if p := relay("bg"); p["launcher"] != "cx" || p["follows_setting"] != true {
 		t.Fatalf("a relayed message to the supervisor: %v", p)
 	}
 	// with a pick, both run on it after a manager restart too; the main conversation still follows its own default
