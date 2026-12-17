@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ownership"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
@@ -114,6 +115,9 @@ type Task struct {
 	WakeOn *TaskWakeOn `json:"wake_on,omitempty"`
 	// WakeText is the run's wake_on block (taskWakeText); set on the copy a run is made from, never stored.
 	WakeText string `json:"-"`
+	// Visitor: a conversation that is not the owner's scheduled it or changed it (ownership.NotOwner), so the
+	// conversation a run starts is noted not the owner's either. Set by the tools only; an app's edit keeps it.
+	Visitor bool `json:"visitor,omitempty"`
 	// Push is what of a run reaches the phone (schedule_push.go): "" every run's answer, "asked" only what the run
 	// pushes itself (notify_user). Set where the request has it; a client that leaves it out keeps it (PUT, the old
 	// app's routines PUT, the tools without push).
@@ -1192,7 +1196,8 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Tags: tags, Prompt: prompt, Repeat: RepeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn}
+		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
+		Visitor: ownership.NotOwner(ctx)}
 	var end time.Time
 	var hasUntil, clearUntil bool
 	if every > 0 || !rule.IsZero() {
@@ -1430,6 +1435,7 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title s
 	}
 	applyToTask := func(applyCtx context.Context, base Task, applyNow time.Time) (Task, string, error) {
 		t := base
+		t.Visitor = t.Visitor || ownership.NotOwner(ctx) // who asked, not who approved a card
 		effectiveEvery := every
 		if tags != nil {
 			var err error
@@ -2038,6 +2044,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	approveNotice := a.Push != nil && *a.Push == "every"
 	applyRoutineArgs := func(applyCtx context.Context, base Task, creating bool, applyNow time.Time, mayBeMain func(string) bool) (Task, error) {
 		t := base
+		t.Visitor = t.Visitor || ownership.NotOwner(ctx) // who asked, not who approved a card
 		if a.Title != "" {
 			t.Title = title
 		}

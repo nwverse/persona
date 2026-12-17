@@ -362,7 +362,7 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
      `refresh_asked` and the next round rewrites it whatever the cooldown, as it does every project a forgotten source touched
      and the projects the owner merges or unmerges. Others may not: an extension's token gets 403, a conversation that writes
      to other people (the Inbox's, Lark `/agent`'s) or a Lark private-DM visitor's full session gets an error (its start
-     notes the visitor with its origin; what it or an outward conversation opens with `conversation_new` is noted too, so it holds
+     notes the visitor with its origin; what it or an outward conversation opens with `conversation_new`, or schedules with `schedule_followup` or `schedule_routine` (the task keeps the note, which an app's edit cannot change, and gives it to the conversation a run starts), is noted too, so it holds
      for the conversation's life; while the origins cannot be read, no conversation may ask), and a
      reference-only project, which has no summary to rewrite, refuses it; their merges and unmerges (an extension's `merge_into` through `kb.extension_update` too) only mark
      the projects, and the background writers' log lines (Agents' turns, to-dos' outcomes) wait for the cooldown. Only a

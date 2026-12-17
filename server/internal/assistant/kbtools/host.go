@@ -43,21 +43,6 @@ type Host interface {
 	ListRank(importance string, relevance int) string
 }
 
-// notOwnerKey marks the context of a tool call from a conversation that is not the owner's (WithNotOwner).
-type notOwnerKey struct{}
-
-// WithNotOwner marks ctx as that of a tool call from a conversation someone else holds though it runs as the owner's
-// own does (a Lark private-DM visitor's full session, or one it or an outward one opened): kb_update takes it for one
-// not the owner's.
-func WithNotOwner(ctx context.Context) context.Context {
-	return context.WithValue(ctx, notOwnerKey{}, true)
-}
-
-func notOwner(ctx context.Context) bool {
-	v, _ := ctx.Value(notOwnerKey{}).(bool)
-	return v
-}
-
 // Component is the kb tools on a Host. It holds no state.
 type Component struct {
 	host       Host

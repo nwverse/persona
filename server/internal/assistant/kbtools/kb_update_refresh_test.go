@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownership"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -40,7 +41,7 @@ func TestKBUpdateRefreshIsTheOwnersConversations(t *testing.T) {
 		ctx     context.Context
 	}{
 		{"Outward", true, context.Background()},
-		{"Visitor", false, WithNotOwner(context.Background())}, // not outward: it runs as the owner's own conversation does
+		{"Visitor", false, ownership.With(context.Background(), true)}, // not outward: it runs as the owner's own conversation does
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t)

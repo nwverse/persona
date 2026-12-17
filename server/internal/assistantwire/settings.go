@@ -212,7 +212,7 @@ type StartParams struct {
 	// GuestLarkxDM: a private-DM visitor's sender/chat key (larkx_dm_guest.go); never over the bus.
 	GuestLarkxDM string `json:"-"`
 	// Visitor: someone else holds it though it runs as the owner's own conversation does (a Lark private-DM visitor's
-	// full session, or one it or an outward conversation opened). Noted with its origin for good; never over the bus.
+	// full session, or one it or an outward conversation opened or scheduled). Noted with its origin for good; never over the bus.
 	Visitor bool `json:"-"`
 	// NewSessionID: start it under this session id (a meeting's follow-up, made once also across a restart); a node
 	// that cannot picks its own. Never over the bus.

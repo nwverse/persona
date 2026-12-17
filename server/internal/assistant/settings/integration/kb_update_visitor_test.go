@@ -24,6 +24,7 @@ type kbVisitorHub struct {
 	*trustSettingsTestHub
 	mu      sync.Mutex
 	started []string
+	gone    map[string]bool // conversations a message can no longer go into
 }
 
 func (h *kbVisitorHub) Hello(ctx context.Context) (assistant.Hello, error) {
@@ -45,6 +46,9 @@ func (h *kbVisitorHub) DeviceCall(ctx context.Context, call assistant.DeviceCall
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.gone[a.SessionID] {
+		return nil, goneErr(a.SessionID)
+	}
 	id := cmp.Or(a.SessionID, a.NewSessionID, fmt.Sprintf("spawned-%d", len(h.started)))
 	h.started = append(h.started, id)
 	return json.Marshal(map[string]string{"session_id": id})

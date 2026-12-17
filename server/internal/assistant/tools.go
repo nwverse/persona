@@ -30,12 +30,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
-	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownership"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -251,6 +251,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
+	if ownership.Marks(name) { // what a conversation not the owner's asks of these is not the owner's either; unknown: refused
+		notOwner, known := s.notOwnerSession(ctx, self)
+		if !known {
+			return "", i18n.Err("assistant-aside.source_unverified")
+		}
+		ctx = ownership.With(ctx, notOwner)
+	}
 	switch name {
 	case checkpointfork.ToolName:
 		return s.checkpointFork().Tool(ctx, machine, self, args)
@@ -358,13 +365,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return nil
 		})
-		// A Lark private-DM visitor's full session, and what it or an outward conversation opens, runs as the owner's
-		// own does but is not the owner's. Unknown while the origins cannot be read, when every named one is outward too.
-		if name == "kb_update" {
-			if notOwner, known := s.notOwnerSession(ctx, self); notOwner || !known {
-				ctx = kbtools.WithNotOwner(ctx)
-			}
-		}
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
 		return s.toolInteractionAnswer(ctx, self, args)

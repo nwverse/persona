@@ -30,15 +30,8 @@ func (s *Service) outwardReader(ctx context.Context, machine, session string) bo
 	if session == "" {
 		return false
 	}
-	b := &s.origins
-	b.mu.Lock()
-	if !s.originsLocked(ctx) {
-		b.mu.Unlock()
-		return true
-	}
-	o := b.m[session]
-	b.mu.Unlock()
-	return outwardOrigin(o) || o == nil && s.assistantStarting(machine)
+	o, known := s.originOf(ctx, session)
+	return !known || outwardOrigin(o) || o == nil && s.assistantStarting(machine)
 }
 
 // outwardOrigin says whether o is the origin of a conversation that writes to other people: one of outwardOrigins, or
@@ -47,17 +40,13 @@ func outwardOrigin(o *convOrigin) bool {
 	return o != nil && (slices.Contains(outwardOrigins, o.Origin) || o.Ext != "")
 }
 
-// notOwnerSession says whether conversation session is not the owner's, so neither is one it opens: a Lark private-DM
-// visitor's full session or one such a conversation opened (convOrigin.Visitor), one that writes to other people
-// (outwardOrigin), or, started before Visitor was noted, the visitor's full session in larkx's book. known is false
-// while the origins cannot be read.
+// notOwnerSession says whether conversation session is not the owner's, so neither is what it opens or schedules
+// (ownership): one that writes to other people (outwardOrigin), one noted someone else's (convOrigin.Visitor), or,
+// started before that was noted, a visitor's full session in larkx's book. known is false while the origins cannot be
+// read; the hub's own call (no conversation) is the owner's.
 func (s *Service) notOwnerSession(ctx context.Context, session string) (notOwner, known bool) {
-	b := &s.origins
-	b.mu.Lock()
-	known = session == "" || s.originsLocked(ctx)
-	o := b.m[session]
-	b.mu.Unlock()
-	return o != nil && o.Visitor || outwardOrigin(o) || larkxComponent(s).HasFullSession(ctx, session), known
+	o, known := s.originOf(ctx, session)
+	return o != nil && o.Visitor || outwardOrigin(o) || larkxComponent(s).HasFullSession(ctx, session), known || session == ""
 }
 
 // assistantStarting says whether a conversation is being started on machine (beginAssistantStart).
