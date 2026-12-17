@@ -30,6 +30,19 @@ func TestScopedReport(t *testing.T) {
 		t.Fatal("cross-session delivery")
 	}
 	in.SessionID = "parent"
+	if q.Observe(in, nil, nil) != nil {
+		t.Fatal("stop must not restart the child")
+	}
+	in = hookwire.Input{SessionID: "parent", HookEventName: "PostToolUse", ToolName: "Agent", ToolResponse: hookwire.Payload(`{"agentId":"other"}`)}
+	if q.Observe(in, nil, nil) != nil {
+		t.Fatal("wrong child")
+	}
+	in.ToolResponse = hookwire.Payload(`{"agentId":"child","status":"completed"}`)
+	in.SessionID = "other"
+	if q.Observe(in, nil, nil) != nil {
+		t.Fatal("wrong parent session")
+	}
+	in.SessionID = "parent"
 	got := q.Observe(in, nil, nil).(result).Output
 	var v struct{ Reports []document }
 	if got.Event != in.HookEventName || json.Unmarshal([]byte(got.Text), &v) != nil || len(v.Reports) != 1 {
@@ -54,7 +67,7 @@ func TestToolVolumeAndInTurn(t *testing.T) {
 	}
 	rows[0].ContextTokens = 60
 	in.ToolName, in.ToolUseID, in.ToolResponse = "Bash", "two", hookwire.Payload(`{}`)
-	out := q.Observe(in, rows, result{contextText{"PostToolUse", "receipt"}})
+	out := q.Observe(in, rows, result{contextText{Event: "PostToolUse", Text: "receipt"}})
 	msg := out.(result).Output.Text
 	for _, want := range []string{"receipt", "notes.md", "turn_output_bytes", "context_percent_at_least"} {
 		if !strings.Contains(msg, want) {
@@ -106,5 +119,96 @@ func TestHistoricalBashReference(t *testing.T) {
 	q.Boundary("SessionStart", "chat", "", false)
 	if q.Observe(in, rows, nil) != nil {
 		t.Fatal("stale handle after restart")
+	}
+}
+
+func TestBackgroundReportParent(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	var q Queue
+	parent := hookwire.Input{SessionID: "session", HookEventName: "PostToolUse", ToolName: "Agent", ToolResponse: hookwire.Payload(`{"agentId":"worker","status":"async_launched"}`)}
+	if q.Observe(parent, nil, nil) != nil {
+		t.Fatal("early delivery")
+	}
+	child := hookwire.Input{SessionID: "session", AgentID: "worker", HookEventName: "PostToolUse", ToolName: "Write", ToolInput: hookwire.Payload(`{"file_path":"result.md","content":"## Result"}`)}
+	q.Observe(child, nil, nil)
+	child.HookEventName = "SubagentStop"
+	if q.Observe(child, nil, nil) != nil {
+		t.Fatal("restarted child")
+	}
+	parent.ToolName = "Grep"
+	parent.AgentID = "sibling"
+	if q.Observe(parent, nil, nil) != nil {
+		t.Fatal("sibling received another report")
+	}
+	parent.AgentID = ""
+	if !strings.Contains(q.Observe(parent, nil, nil).(result).Output.Text, "result.md") {
+		t.Fatal("missing report")
+	}
+	if q.Observe(parent, nil, nil) != nil {
+		t.Fatal("duplicate report")
+	}
+}
+
+func TestFoldAtWatermark(t *testing.T) {
+	var q Queue
+	large := strings.Repeat("z", 70000)
+	in := hookwire.Input{SessionID: "chat", HookEventName: "PostToolUse", ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"notes.md","offset":5}`),
+		ToolResponse: hookwire.Payload(`{"type":"text","file":{"filePath":"notes.md","startLine":5,"numLines":200,"totalLines":500,"content":"` + large + `"}}`)}
+	rows := []proto.Session{{SessionID: "chat", ContextTokens: 59, ContextWindow: 100}}
+	if got := q.Observe(in, rows, nil).(result).Output; len(got.Updated) != 0 {
+		t.Fatal("early fold")
+	}
+	q.Boundary("Stop", "chat", "", false)
+	rows[0].ContextTokens = 60
+	out := q.Observe(in, rows, result{contextText{Event: "PostToolUse", Text: "receipt"}})
+	q.mark("chat", true)
+	out, done := q.Attach(t.Context(), "chat", "Read", out, func(string) bool { return true }, func(_ context.Context, _ string, p, r any) error {
+		if p.(assistantwire.InTurnQuery).Receipt == "" {
+			*r.(*assistantwire.InTurnReply) = assistantwire.InTurnReply{Block: "update", Receipt: "ok"}
+		}
+		return nil
+	})
+	if done == nil {
+		t.Fatal("missing receipt callback")
+	}
+	done()
+	got := out.(result).Output
+	if !strings.Contains(got.Text, "receipt") || !strings.Contains(got.Text, "turn_output_bytes") || !strings.Contains(got.Text, "update") {
+		t.Fatal(got.Text)
+	}
+	var read struct {
+		File struct {
+			Content               string
+			StartLine, TotalLines int
+		}
+	}
+	if len(got.Updated) > 4096 || json.Unmarshal(got.Updated, &read) != nil || read.File.StartLine != 5 || read.File.TotalLines != 500 || !strings.Contains(read.File.Content, "notes.md") || !strings.Contains(read.File.Content, "limit=100") {
+		t.Fatal("bad read handle")
+	}
+	in.ToolInput = hookwire.Payload(`{"file_path":"notes.md","limit":100}`)
+	if q.Observe(in, rows, nil) != nil {
+		t.Fatal("bounded reread folded again")
+	}
+	in.ToolName = "Bash"
+	in.TranscriptPath = "history.jsonl"
+	in.ToolUseID = "command"
+	path := filepath.Join(t.TempDir(), "output.txt")
+	if err := os.WriteFile(path, []byte(large), 0600); err != nil {
+		t.Fatal(err)
+	}
+	name, _ := json.Marshal(path)
+	in.ToolResponse = hookwire.Payload(`{"stdout":"` + large + `","stderr":"warning","interrupted":false,"isImage":false,"persistedOutputPath":` + string(name) + `}`)
+	got = q.Observe(in, rows, nil).(result).Output
+	var bash struct{ Stdout, Stderr, PersistedOutputPath string }
+	if len(got.Updated) > 4096 || json.Unmarshal(got.Updated, &bash) != nil || bash.Stderr != "warning" || bash.PersistedOutputPath != path || !strings.Contains(bash.Stdout, "output.txt") {
+		t.Fatal("bad bash handle")
+	}
+	if b, err := os.ReadFile(bash.PersistedOutputPath); err != nil || string(b) != large {
+		t.Fatal("lost output")
+	}
+	in.ToolUseID = "volatile"
+	in.ToolResponse = hookwire.Payload(`{"stdout":"` + large + `","stderr":"","interrupted":false,"isImage":false}`)
+	if q.Observe(in, rows, nil) != nil {
+		t.Fatal("replaced volatile output")
 	}
 }

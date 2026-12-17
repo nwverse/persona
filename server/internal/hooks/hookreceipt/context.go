@@ -49,6 +49,9 @@ type pressureNotice struct {
 type history struct {
 	touched        time.Time
 	docs           []document
+	ready          []document
+	background     bool
+	parent         hookwire.AgentID
 	handles        []handle
 	seen           []hookwire.ToolUseID
 	total          int
@@ -64,41 +67,95 @@ func (q *Queue) Observe(in hookwire.Input, rows []proto.Session, out any) any {
 	key := scope{in.SessionID, in.AgentID}
 	switch in.HookEventName {
 	case "SubagentStop":
-		return q.finish(key, in, out)
+		q.finish(key)
+		return out
 	case "PostToolUse":
 		if in.AgentID != "" && (in.ToolName == "Write" || in.ToolName == "Edit") {
 			q.noteDocument(key, in)
 		}
+		out = q.deliver(key, in, out)
 		return q.pressure(key, in, rows, out)
 	default:
 		return out
 	}
 }
 
-func (q *Queue) finish(key scope, in hookwire.Input, out any) any {
-	if in.AgentID == "" {
-		return out
+// SubagentStop additionalContext would restart the child. Stage the index
+// here and deliver it only on a result hook in the parent.
+func (q *Queue) finish(key scope) {
+	if key.agent == "" {
+		return
 	}
 	q.mu.Lock()
 	h := q.history[key]
-	delete(q.history, key)
-	q.mu.Unlock()
 	if h == nil || len(h.docs) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	docs := h.docs
+	h.docs = nil
+	q.mu.Unlock()
+	for i := range docs {
+		d := &docs[i]
+		dir, err := os.MkdirTemp("", "report-*")
+		if err != nil {
+			continue
+		}
+		file := filepath.Join(dir, "MANIFEST.json")
+		cleanup := func() { _ = os.Remove(file); _ = os.Remove(dir) }
+		if os.WriteFile(file, d.Index, 0600) != nil {
+			cleanup()
+			continue
+		}
+		d.File = file
+		time.AfterFunc(24*time.Hour, cleanup)
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.history[key] == h {
+		h.ready = docs
+		h.touched = time.Now()
+	}
+}
+
+// A foreground Agent result identifies the child directly. Background
+// launches return first, so retain their parent until its next tool result
+// after completion. Do not guess a parent from the most recent write.
+func (q *Queue) deliver(parent scope, in hookwire.Input, out any) any {
+	var agent struct {
+		ID     hookwire.AgentID `json:"agentId"`
+		Async  bool             `json:"isAsync"`
+		Status string           `json:"status"`
+	}
+	launch := in.ToolName == "Agent" || in.ToolName == "Task"
+	if launch && (json.Unmarshal(in.ToolResponse, &agent) != nil || agent.ID == "" || agent.ID == parent.agent) {
 		return out
 	}
-	for i := range h.docs {
-		d := &h.docs[i]
-		if dir, err := os.MkdirTemp("", "report-*"); err == nil {
-			file := filepath.Join(dir, "MANIFEST.json")
-			if os.WriteFile(file, d.Index, 0600) == nil {
-				d.File = file
-				time.AfterFunc(24*time.Hour, func() { _ = os.Remove(file); _ = os.Remove(dir) })
-			} else {
-				_ = os.Remove(dir)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	child := scope{parent.session, agent.ID}
+	if launch && (agent.Async || agent.Status == "async_launched") {
+		h := q.entryFor(child)
+		h.background, h.parent = true, parent.agent
+	}
+	if !launch {
+		var oldest time.Time
+		for id, h := range q.history {
+			if id.session == parent.session && h.background && h.parent == parent.agent && len(h.ready) > 0 && (oldest.IsZero() || h.touched.Before(oldest)) {
+				child, oldest = id, h.touched
 			}
 		}
 	}
-	return extend(out, in.HookEventName, handoff{Reports: h.docs, Read: "Read(source, offset=from, limit=to-from+1)"})
+	if child.agent == "" {
+		return out
+	}
+	h := q.history[child]
+	if h == nil || len(h.ready) == 0 || h.background && h.parent != parent.agent {
+		return out
+	}
+	delete(q.history, child)
+	return extend(out, in.HookEventName, handoff{Reports: h.ready, Read: "Read(source, offset=from, limit=to-from+1)"})
 }
 
 // Successful writes carry the actual content. An edit without its original
@@ -162,6 +219,13 @@ func reference(in hookwire.Input) handle {
 			ref.Offset = max(1, r.Offset)
 			ref.Result = ""
 		}
+	} else if in.ToolName == "Bash" {
+		var b struct {
+			Path string `json:"persistedOutputPath"`
+		}
+		if json.Unmarshal(in.ToolResponse, &b) == nil && filepath.IsAbs(b.Path) {
+			ref.Path, ref.Offset, ref.Result = b.Path, 1, ""
+		}
 	}
 
 	if len(ref.Path) == 0 || len(ref.Path) > 512 || len(ref.Result) > 128 || ref.Result == "" && ref.Offset == 0 {
@@ -189,6 +253,10 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 			high = known && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
 			break
 		}
+	}
+	// Keep potentially large JSON parsing outside the receipt lock.
+	if high && ref.Offset > 0 {
+		out = foldResult(in, ref, out)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

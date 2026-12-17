@@ -79,8 +79,9 @@ func (q *Queue) Boundary(event, session, agent string, resume bool) {
 }
 
 type contextText struct {
-	Event string `json:"hookEventName"`
-	Text  string `json:"additionalContext"`
+	Event   string          `json:"hookEventName"`
+	Text    string          `json:"additionalContext,omitempty"`
+	Updated json.RawMessage `json:"updatedToolOutput,omitempty"`
 }
 type result struct {
 	Output contextText `json:"hookSpecificOutput"`
@@ -100,7 +101,7 @@ func (q *Queue) Result(event, scope, call, key string) any {
 			continue
 		}
 		q.pending = slices.Delete(q.pending, i, i+1)
-		return result{contextText{event, e.text}}
+		return result{contextText{Event: event, Text: e.text}}
 	}
 	return nil
 }
