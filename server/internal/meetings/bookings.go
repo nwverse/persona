@@ -109,6 +109,9 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 			taken := same.byRule() && !b.byRule()
 			if taken {
 				same.Source, same.Rule = b.Source, "" // the owner (or the chat) asked for it now: theirs, never a rule's to drop
+				if h := next.holder; h != nil && h.Booking == same.ID {
+					h.ByRule = false // its wait is the owner's now too: it never gives way as a rule's
+				}
 			}
 			if b.passcode == "" {
 				if taken {

@@ -767,6 +767,17 @@ func (sw *sweep) lookup(id meetingwire.MeetingBookingID) bool {
 			}
 			delete(next.bookings, id)
 		default:
+			if cur.byRule() {
+				// A rule's meeting as the calendar says it now: one no rule joins any more (made private, an excluded
+				// word in its title, no longer matching, the owner's answer changed) goes, quietly.
+				k, ok := ruleMatch(next, cur.Provider, cur.Owner, o)
+				if !ok {
+					delete(next.bookings, id)
+					s.logf("booking %s no longer matches its rule; dropped", id)
+					return nil
+				}
+				cur.Rule = k
+			}
 			cur.Next = instanceOf(o, now)
 			s.remember(calKey{cur.Provider, cur.Owner}, o, now)
 		}
@@ -883,7 +894,13 @@ func (sw *sweep) checkHold() {
 		return
 	}
 	same := found && !o.Declined && o.Start.Equal(h.Inst.Start) && o.Meeting == h.Inst.Meeting
-	if same {
+	// A rule's wait goes on only while a rule still joins its meeting as the calendar says it now.
+	unmatched := false
+	if same && h.ByRule {
+		_, ok := ruleMatch(snap, h.Provider, h.Account, o)
+		unmatched = !ok
+	}
+	if same && !unmatched {
 		sw.wrote(s.commit(sw.ctx, func(next *state) error {
 			if next.holder == nil || next.holder.Key != h.Key || next.holder.State != holdWaiting {
 				return errUnchanged
@@ -919,10 +936,16 @@ func (sw *sweep) checkHold() {
 			return nil
 		}
 		switch {
+		case unmatched:
+			if !b.series() {
+				delete(next.bookings, b.ID) // no rule joins it any more: quietly
+			}
 		case !found:
 			if !b.series() {
 				delete(next.bookings, b.ID)
-				next.tell(b, noticeKey(b, "gone", cur.Inst), noticeText(lang, "booking_event_gone", cur.Inst, instance{}), now)
+				if !b.byRule() { // a rule's goes quietly: the owner never booked it
+					next.tell(b, noticeKey(b, "gone", cur.Inst), noticeText(lang, "booking_event_gone", cur.Inst, instance{}), now)
+				}
 			}
 		case o.Declined || !o.End.After(now):
 			if !b.series() {
@@ -966,6 +989,16 @@ func (sw *sweep) handOvers() {
 		snap := s.snapshot()
 		if !snap.free() && snap.holder == nil {
 			return // a hold out of sight (revoked meanwhile, or its provider cannot tell): let go or asked first
+		}
+		if h := snap.holder; h != nil && h.State == holdWaiting && h.Booking != "" && h.ByRule {
+			// A rule's wait gives way to a meeting the owner asked for that overlaps it as soon as that is booked,
+			// before either starts: never only once the owner's turns due, by when the rule's may be under way.
+			if o := ownerAgainst(snap, h); o != nil {
+				if !sw.preempt(*h, o) {
+					return
+				}
+				continue
+			}
 		}
 		var due []*booking
 		for _, b := range snap.bookings {
@@ -1133,6 +1166,23 @@ func ownerOver(st *state, c *booking) (instance, bool) {
 	return instance{}, false
 }
 
+// ownerAgainst is a booking the owner (or the chat) made whose meeting overlaps rule hold h's (another meeting than
+// h's own); nil when none does.
+func ownerAgainst(st *state, h *hold) *booking {
+	ids := slices.Sorted(maps.Keys(st.bookings))
+	for _, id := range ids {
+		o := st.bookings[id]
+		if o.byRule() || o.ID == h.Booking || !st.shown(o) {
+			continue
+		}
+		m := shownOf(st, o)
+		if m.known() && m.overlaps(h.span()) && !(o.Provider == h.Provider && o.Owner == h.Account && m.Event != "" && m.Event == h.Inst.Event) {
+			return o
+		}
+	}
+	return nil
+}
+
 // missedBehind is the meeting that held the assistant while b's meeting m went by: the one m's turn waited behind (also
 // when m moved since, unless it was over before that meeting began), or the hold kept since before m ended (another
 // meeting's).
@@ -1270,6 +1320,9 @@ func (sw *sweep) pass(c *booking, notice string, other *hold) {
 		}
 		if !b.series() {
 			delete(next.bookings, b.ID)
+			if m.Event != "" {
+				next.passFor(b.Provider, b.Owner, mark{Event: m.Event, Start: m.Start}, now) // passed: no rule books it again
+			}
 			return nil
 		}
 		b.Behind = nil

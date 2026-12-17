@@ -89,6 +89,8 @@ func TestARuleMatches(t *testing.T) {
 		{"accepted: only maybe", rulesOn(nil, meetingwire.MeetingRuleKindAccepted), answered(plain, meetingwire.AnswerTentative), ""},
 		{"first rule in order", rulesOn([]string{"budget"}, meetingwire.MeetingRuleKindTitle, meetingwire.MeetingRuleKindOrganizer), mine(plain), meetingwire.MeetingRuleKindOrganizer},
 		{"all off", meetingwire.MeetingRuleSet{Provider: "fake"}, mine(plain), ""},
+		{"title words across a run of spaces", rulesOn([]string{"weekly sync"}, meetingwire.MeetingRuleKindTitle),
+			answered(occ("e_0", "", "Weekly  \tSync review", start, time.Hour, "123456789"), meetingwire.AnswerAccepted), meetingwire.MeetingRuleKindTitle},
 	}
 	exclusions := []struct {
 		name string
@@ -615,4 +617,79 @@ func TestRuleBookingsAreBounded(t *testing.T) {
 	if _, err := r.svc.Book(t.Context(), OwnerBooking(meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "own_0"})); err != nil {
 		t.Fatalf("the owner's booking with the rules' room full: %v", err)
 	}
+}
+
+// Without a recent calendar view, editing the rules drops at once what no rule joins any more, judged on the meeting as
+// last read, and the next sweep reads the calendar for the rules.
+func TestEditingTheRulesWithoutARecentViewJudgesOnWhatWasRead(t *testing.T) {
+	r := newRig(t)
+	r.setCalendar(mine(occ("a_0", "", "Planning", base.Add(26*time.Hour), time.Hour, "111111111")))
+	r.setRules(t, rulesOn(nil, meetingwire.MeetingRuleKindOrganizer))
+	r.at(base.Add(time.Minute))
+	if got := r.ruleBookings(t); len(got) != 1 {
+		t.Fatalf("rule bookings = %v", eventsOf(got))
+	}
+	r.clock.set(base.Add(ruleViewAge + 2*time.Minute)) // the view read then is no longer recent
+	set := rulesOn(nil, meetingwire.MeetingRuleKindOrganizer)
+	set.ExcludeKeywords = []string{"planning"}
+	r.setRules(t, set)
+	if got := r.ruleBookings(t); len(got) != 0 {
+		t.Fatalf("a booking an exclusion now leaves out is kept until the next read: %v", eventsOf(got))
+	}
+	asked := r.p.calendarAsk
+	r.at(base.Add(ruleViewAge + 3*time.Minute))
+	if r.p.calendarAsk != asked+1 {
+		t.Fatalf("the calendar was read %d times after the rules changed, want once", r.p.calendarAsk-asked)
+	}
+	if got := r.ruleBookings(t); len(got) != 0 {
+		t.Fatalf("rule bookings after the read = %v", eventsOf(got))
+	}
+}
+
+// A rule's wait whose meeting is cancelled ends quietly (the owner never booked it); one the owner booked themselves
+// while it waits is theirs, and never gives way as a rule's.
+func TestARuleWaitTakenOverOrCancelled(t *testing.T) {
+	t.Run("cancelled", func(t *testing.T) {
+		r := newRig(t)
+		soon := base.Add(time.Hour)
+		a := mine(occ("a_0", "", "Planning", soon, time.Hour, "111111111"))
+		r.setCalendar(a)
+		r.p.set(func(p *fakeProvider) { p.joinState = meetingwire.MeetingJoinStateWaiting })
+		r.setRules(t, rulesOn(nil, meetingwire.MeetingRuleKindOrganizer))
+		r.at(soon.Add(-4 * time.Minute))
+		if len(r.p.joined()) != 1 {
+			t.Fatalf("joins = %+v", r.p.joined())
+		}
+		r.setCalendar()
+		r.at(soon.Add(-4*time.Minute + refresh))
+		if n := r.p.notices(); len(n) != 0 {
+			t.Fatalf("the owner was told of a rule's meeting that went: %q", n)
+		}
+		if !slices.Contains(r.p.stops(), r.p.joined()[0].JoinID) {
+			t.Fatalf("the wait of a cancelled meeting was not stopped: %v", r.p.stops())
+		}
+	})
+	t.Run("taken over by the owner", func(t *testing.T) {
+		r := newRig(t)
+		soon := base.Add(time.Hour)
+		r.setCalendar(
+			mine(occ("a_0", "", "Planning", soon, time.Hour, "111111111")),
+			answered(occ("b_0", "", "Interview", soon.Add(20*time.Minute), time.Hour, "222222222"), meetingwire.AnswerAccepted),
+		)
+		r.p.set(func(p *fakeProvider) { p.joinState = meetingwire.MeetingJoinStateWaiting })
+		r.setRules(t, rulesOn(nil, meetingwire.MeetingRuleKindOrganizer))
+		r.at(soon.Add(-4 * time.Minute))
+		first := r.p.joined()
+		if len(first) != 1 {
+			t.Fatalf("joins = %+v", first)
+		}
+		if b := r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "a_0"}); b.Source != meetingwire.MeetingBookingSourceOwner {
+			t.Fatalf("booking a rule's meeting = %+v", b)
+		}
+		r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "b_0"})
+		r.at(soon.Add(-3 * time.Minute))
+		if slices.Contains(r.p.stops(), first[0].JoinID) {
+			t.Fatal("the owner's own wait gave way as a rule's")
+		}
+	})
 }

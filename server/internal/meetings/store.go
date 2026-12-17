@@ -129,6 +129,8 @@ type instance struct {
 	Title     string                     `json:"title,omitempty"`
 	Private   bool                       `json:"private,omitempty"`
 	Organizer bool                       `json:"organizer,omitempty"`
+	// Answer is the owner's answer to it as the calendar last said it (what a rule decides on).
+	Answer meetingwire.Answer `json:"answer,omitempty"`
 	// Read is when the calendar last said this (zero: a typed meeting, or never read).
 	Read time.Time `json:"read,omitzero"`
 }
@@ -168,7 +170,13 @@ func (m instance) overlaps(o instance) bool {
 // instanceOf is o as a booking keeps it, read at read.
 func instanceOf(o meetingwire.Occurrence, read time.Time) instance {
 	return instance{Event: o.Event, Start: o.Start.UTC(), End: o.End.UTC(), Meeting: o.Meeting, Display: o.Display,
-		Title: o.Title, Private: o.Private, Organizer: o.IsOrganizer, Read: read.UTC()}
+		Title: o.Title, Private: o.Private, Organizer: o.IsOrganizer, Answer: o.Answer, Read: read.UTC()}
+}
+
+// occurrence is m as the calendar said it when last read (what a rule decides on when no fresher view is read).
+func (m instance) occurrence() meetingwire.Occurrence {
+	return meetingwire.Occurrence{Event: m.Event, Title: m.Title, Start: m.Start, End: m.End, Meeting: m.Meeting,
+		Display: m.Display, IsOrganizer: m.Organizer, Private: m.Private, Answer: m.Answer}
 }
 
 func (b *booking) calendar() bool { return b.Event != "" || b.series() }

@@ -138,9 +138,10 @@ func (rs *ruleSet) match(o meetingwire.Occurrence) (meetingwire.MeetingRuleKind,
 	return "", false
 }
 
-// titleHas reports whether title contains one of keywords, whatever their case.
+// titleHas reports whether title contains one of keywords, whatever their case and however its spaces run (keywords
+// are kept one-spaced).
 func titleHas(title string, keywords []string) bool {
-	t := strings.ToLower(title)
+	t := strings.ToLower(oneSpaced(title))
 	return slices.ContainsFunc(keywords, func(k string) bool {
 		k = strings.ToLower(strings.TrimSpace(k))
 		return k != "" && strings.Contains(t, k)
@@ -243,6 +244,46 @@ func covered(st *state, provider meetingwire.MeetingProviderID, account string, 
 		((h.Inst.Event != "" && h.Inst.Event == o.Event) || (h.Inst.Event == "" && h.Inst.Meeting == o.Meeting && h.span().overlaps(m)))
 }
 
+// ruleMatch is the rule of account at provider in st that joins occurrence o as the calendar says it now; false when
+// none does (or the account has no rules).
+func ruleMatch(st *state, provider meetingwire.MeetingProviderID, account string, o meetingwire.Occurrence) (meetingwire.MeetingRuleKind, bool) {
+	rs := st.ruleSet(provider, account)
+	if rs == nil {
+		return "", false
+	}
+	return rs.match(o)
+}
+
+// dropUnmatched drops the rule bookings of account at provider in next that no rule joins any more, judged on their
+// meeting as last read (the one a wait was handed, while it has not begun): a wait one was handed is stopped (a meeting
+// the assistant is in goes on). It answers how many went.
+func dropUnmatched(next *state, provider meetingwire.MeetingProviderID, account string, now time.Time) int {
+	dropped := 0
+	h := next.holder
+	for id, b := range next.bookings {
+		if b.Provider != provider || b.Owner != account || !b.byRule() || b.series() {
+			continue
+		}
+		m := b.Next
+		held := h != nil && h.Booking == id
+		if !m.known() {
+			if !held || (h.State != holdWaiting && h.State != holdPending) {
+				continue // handed over and in its meeting, or nothing to judge on
+			}
+			m = h.Inst
+		}
+		if _, ok := ruleMatch(next, provider, account, m.occurrence()); ok {
+			continue
+		}
+		delete(next.bookings, id)
+		if held && h.State != holdJoined {
+			next.addStop(h.Provider, h.Account, h.Join, h.givesUp(), now)
+		}
+		dropped++
+	}
+	return dropped
+}
+
 // applyRules brings the rule bookings of account at provider (under generation gen) in next up to date with view, the
 // calendar as read at read: every meeting a rule on matches that has not started and starts within ruleHorizon is
 // booked, unless a booking covers it, the rules passed it or their room is full; a rule booking whose meeting is gone
@@ -274,8 +315,22 @@ func (s *Service) applyRules(next *state, provider meetingwire.MeetingProviderID
 		if b.Provider != provider || b.Owner != account || !b.byRule() {
 			continue
 		}
-		if b.series() || !b.Next.known() || b.Event == "" {
-			kept++ // handed over: it ends with its join
+		if b.series() || b.Event == "" {
+			kept++
+			continue
+		}
+		if !b.Next.known() {
+			// Handed over: it ends with its join, unless its wait has not begun and no rule joins the meeting as the
+			// calendar says it now (an exclusion or a keyword changed meanwhile): then the wait is stopped.
+			_, inView := byEvent[b.Event]
+			_, ok := matched[b.Event]
+			if h := next.holder; inView && !ok && h != nil && h.Booking == id && (h.State == holdWaiting || h.State == holdPending) {
+				delete(next.bookings, id)
+				next.addStop(h.Provider, h.Account, h.Join, h.givesUp(), now)
+				dropped++
+				continue
+			}
+			kept++
 			continue
 		}
 		_, inView := byEvent[b.Event]
@@ -449,6 +504,10 @@ func (s *Service) SetRules(ctx context.Context, in meetingwire.MeetingRuleSet) (
 			}
 			dropped++
 		}
+		// What no rule joins any more goes at once, waits included, judged on the meetings as last read; with a recent
+		// view the rules are applied to it too. Without one the calendar is due for a read (a view older than
+		// ruleViewAge was read more than refresh ago), which the sweep Kick wakes makes at once.
+		dropped += dropUnmatched(next, provider, account, now)
 		if fresh {
 			_, gone, _ := s.applyRules(next, provider, account, gen, view, read, now)
 			dropped += gone
