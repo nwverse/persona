@@ -7,7 +7,7 @@
 //     Card 5 (LarkSync relocated from top + Knowledge scope), Card 6 (PolicySummaryRow + Subscriptions).
 //   - L3 Related context: non-empty ConnectedWorkGroup + folded Agents driven in Feishu.
 //   - L4 App credentials & danger zone: folded custom Feishu credentials & lark-cli profile switcher + unified DangerZone with Dialog confirmations.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../../features/external-sources/ConnectedWorkGroup";
 import { PolicySummaryGroup } from "../../../features/external-sources/PolicySummaryRow";
 import { isExternalSourcesUnsupported } from "../../../features/external-sources/api";
@@ -47,6 +47,7 @@ import {
 } from "./DetailShell";
 import { FEATURES, STEPS, TopicGroups } from "./FeishuBotControls";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
+import { MeetingRules } from "./MeetingRules";
 import { LarkCLIKeptHint, TokenProviderRows, TokenSourceChoiceRow, UseAnotherApp } from "./FeishuBotTokenSource";
 import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
@@ -793,6 +794,17 @@ export function FeishuBotDetail({
 
   const renderFeatureRow = (f: (typeof FEATURES)[number]) => {
     const off = isFeatureDisabled(f.key, features);
+    const row = renderFeatureSwitch(f, off);
+    // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off).
+    if (f.key !== "meetings" || !botEditable || !status?.owner) return row;
+    return (
+      <Fragment key={f.key}>
+        {row}
+        <MeetingRules joinOn={features.meetings ?? false} busy={saving} />
+      </Fragment>
+    );
+  };
+  const renderFeatureSwitch = (f: (typeof FEATURES)[number], off: boolean) => {
     return (
       <div key={f.key} className={cx("flex items-start gap-3 px-4 py-2.5", off && "opacity-50")}>
         <Icon name={f.icon} size={15} className="mt-0.5 shrink-0 text-accent" />

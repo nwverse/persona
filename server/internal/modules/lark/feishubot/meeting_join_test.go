@@ -206,7 +206,7 @@ func TestCalendarSeriesAndOccurrenceIDs(t *testing.T) {
 	if err != nil || len(got) != 2 || next != "" {
 		t.Fatalf("CalendarSeriesAsUser = %+v, %q, %v", got, next, err)
 	}
-	if got[0].Series != "uid-1_0" || got[0].Declined || got[1].Series != "uid-1_0" || !got[1].Declined {
+	if got[0].Series != "uid-1_0" || got[0].Declined || !got[0].Accepted || got[1].Series != "uid-1_0" || !got[1].Declined || got[1].Accepted {
 		t.Fatalf("series and RSVP = %+v", got)
 	}
 	if want := "/open-apis/calendar/v4/calendars/cal_owner/events/uid-1_0/instances"; !strings.HasPrefix(paths[0], want+"?") ||
