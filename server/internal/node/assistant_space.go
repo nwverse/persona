@@ -2,10 +2,10 @@ package node
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/spacedoc"
+	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,7 +32,7 @@ type spacePrepare struct {
 var spaceFolders = []string{"inbox", "recordings", filepath.Join(".space", "history")}
 
 // spaceMDLimit bounds the SPACE.md that goes into the instructions; a longer one is cut there, saying so.
-const spaceMDLimit = 64 << 10
+const spaceMDLimit = spacedoc.Limit
 
 // prepareSpaceDir keeps track directory dir (made already) as sp names it and answers its SPACE.md.
 func prepareSpaceDir(dir string, sp spacePrepare) (string, error) {
@@ -111,6 +111,5 @@ func writeIfChanged(path string, b []byte) error {
 
 // digestOf is the hex SHA-256 of s.
 func digestOf(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+	return spacedocadapt.Digest(s)
 }
