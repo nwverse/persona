@@ -4,7 +4,8 @@ import "./inbox-row-focus.css";
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { agentDraft, conversationRoute, interactionAsk, interactionTitle, inboxSourceLabelFilter, isDone, isLark, isStaleAction, itemKey, itemRoute, liveStaleActionItems, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, STALE_ACTION_DAYS, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
+import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, isStaleAction, itemKey, itemRoute, liveStaleActionItems, muteItem, sameItem, markInbox, reloadInbox, sendReply, setAllDone, setDone, STALE_ACTION_DAYS, useInbox, type InboxItem, type InboxMute, type SectionKey, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
+import { inboxSourceLabelFilter, matches, sections, TIERS, waitingAgents, doneWithHistory } from "../../lib/inbox-list";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
 import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
 import { agentWorking, connectorSources, KIND_FILTERS, labelIsUrgent, mailAccounts, repeatsSummary, interactionAgentTitle, listInboxMutes, muteLine, muteShortName, muteTitle, policyMenuTitle, unmuteInbox, BULK_CONFIRM_AT, bulkScope, bulkScopeName, mailShort } from "../../lib/inbox-page";
@@ -121,7 +122,7 @@ const alwaysBeside = () => true;
  *  `onPicked`: selecting, from the page's "Select". `listBeside`: whether the list is drawn beside an opened item (a wide
  *  page) rather than hidden under it; a list on its own is in sight. `onChatStack` gives the detail pane the opened
  *  item's stack from the same filtered section that the list uses. */
-export function InboxList({ selected, routed, picked = null, onPicked, listBeside = alwaysBeside, onChatStack }: {
+export function InboxList({ selected, routed, picked: requestedPick = null, onPicked, listBeside = alwaysBeside, onChatStack }: {
   selected?: { id: string; manager?: string };
   routed?: InboxItem;
   picked?: Picked;
@@ -146,8 +147,12 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const narrowedTo = narrowing ? scopePick : null;
   // and the bulk actions wait for it rather than act on every row while a scope is picked
   const fullPending = useInbox((s) => s.fullPending);
-  const bulkHeld = fullPending || (scopePick !== null && (!scopeAnswered || scopeStatus === "loading"));
+  const storeLoaded = useStore((s) => s.loaded);
   const loaded = useInbox((s) => s.loaded);
+  // A failed scope refresh keeps its previous rows for reading. They cannot authorize a batch, even
+  // when a selection was already active or the last successful scope still has members.
+  const bulkHeld = !loaded || !storeLoaded || fullPending || (scopePick !== null && (!scopeAnswered || scopeStatus !== "ok"));
+  const picked = bulkHeld ? null : requestedPick;
   const loading = useInbox((s) => s.loading);
   const error = useInbox((s) => s.error);
   const triage = useInbox((s) => s.triage);
@@ -162,11 +167,10 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     : sourceVisibility.lark ? "inbox-inboxlist.empty_all_done_hint_lark"
     : sourceVisibility.mail ? "inbox-inboxlist.empty_all_done_hint_mail"
     : "inbox-inboxlist.empty_all_done_hint_generic";
-  const storeLoaded = useStore((s) => s.loaded);
-  // The waiting agents come with the store, often after the items: painting the items first and then the agents over
-  // them pushed every row down (a layout shift of 600px on a phone), so the list waits for both and paints once; with a
-  // scope picked, for its first answer too, so its rows don't come in over every row
-  const ready = loaded && storeLoaded && !(scopePick !== null && scopeStatus === "loading");
+  // Only a complete answer may establish counts, empty states or the scope of a bulk operation. The
+  // unfiltered first screen can already show usable rows from either source while the other one loads.
+  const ready = loaded && storeLoaded && (!fullPending || Boolean(error && !all.length))
+    && !(scopePick !== null && scopeStatus === "loading");
   const [source, setSource] = useStored("inbox.source");
   const [kind, setKind] = useStored("inbox.kind");
   // A hidden source or kind chip must not remain as an invisible persisted filter (#17399, #17814).
@@ -247,7 +251,18 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const selectedKey = selected ? itemKey(selected) : "";
   const listBox = useRef<HTMLDivElement>(null);
   const showSelected = () => listBox.current?.querySelector("[data-item-current]")?.scrollIntoView({ block: "nearest" });
-  useInboxListScroll(listBox, view, selectedKey, loaded, storeLoaded, showSelected);
+  useInboxListScroll(listBox, view, selectedKey, loaded && !fullPending, storeLoaded, showSelected);
+  const measured = useRef({ rows: false, complete: false });
+  useLayoutEffect(() => {
+    if (!measured.current.rows && listBox.current?.querySelector("[data-item]")) {
+      measured.current.rows = true;
+      markInbox("rows");
+    }
+    if (!measured.current.complete && ready && !error) {
+      measured.current.complete = true;
+      markInbox("complete");
+    }
+  }, [all, ready, error]);
 
   const s = useMemo(() => sections(items, { source, kind, query, folder }), [items, source, kind, query, folder]);
   const stacksByTier = useMemo(() => ({
@@ -298,6 +313,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // By channel is offered once some item names its connector's channel
   const channels = useMemo(() => all.some((it) => it.connector?.channel), [all]);
   const failed = Boolean(error) && !all.length;
+  const incomplete = fullPending && Boolean(error && all.length);
+  const preview = !ready && !picked && choice === "action" && !scopePick && !storedFolder && !source && !kind && !query;
   const empty = !s.tiers.action.length && !s.tiers.working.length && !s.tiers.fyi.length && !s.tiers.noise.length && !agents.length;
   // the current assistant offline (several assistants): the hub's merged list leaves it out, so nothing here means it
   // couldn't answer, not that it has nothing; it says so instead of "All caught up" or the first-run page
@@ -345,7 +362,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
-  const cleanAllDisabled = picking || bulkHeld || !openInView.length;
+  const cleanAllDisabled = !ready || picking || bulkHeld || !openInView.length;
   // What each manager's sections show (#2059): their groups, titled when there are two or more (or agents above the
   // items), and Done with the hub's history, by when it was done.
   const now = useMemo(() => Date.now(), [items, history]);
@@ -451,7 +468,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // the next pages come on its "Show older", so opening 1+ month doesn't stream in every item of it
   const autoLoaded = useRef(new Set<string>());
   useEffect(() => {
-    if (narrowing) return; // Done under a scope has only the list's rows
+    if (!ready || narrowing) return; // Done under a scope has only the list's rows
     for (const { manager, group, doneGroups: dg } of layout) {
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
@@ -476,6 +493,16 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // a right click on a row picks it (if it was not) and opens what the bar does, for all that is picked
   const startPick = useCallback((items: InboxItem[]) => onPicked?.(new Set(items.map(itemKey))), [onPicked]);
   const [pickMenu, setPickMenu] = useState<MenuAt | null>(null);
+  // Invalidate open menus and confirmations before paint. A retry must never revive actions on a
+  // snapshot of an earlier scope, even if the same items are present again.
+  if (bulkHeld && (confirm || staleConfirm)) {
+    setConfirm(null);
+    setStaleConfirm(null);
+  }
+  if (!chosen.length && (pickMenu || taskBulkMenu.anchor)) {
+    setPickMenu(null);
+    taskBulkMenu.close();
+  }
   const openPickMenu = useCallback((items: InboxItem[], at: MenuAt) => {
     onPicked?.((p) => (p ? new Set([...p, ...items.map(itemKey)]) : p));
     setPickMenu(at);
@@ -661,7 +688,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         own side padding (its trailing grouping button's mark, not its box, lines up with the search field's end) */}
     <div className="shrink-0 px-3 pt-3 sm:px-4">
       <div className="mx-auto max-w-[760px]">
-        <InboxBar entries={sectionBar.bar} chosen={choice} onPick={pickChoice} grouping={grouping} groupable={choice !== "done" && choice !== "working"} onGrouping={(g) => setGrouping(g === "source" ? "" : g)} channels={channels} />
+        <InboxBar entries={ready ? sectionBar.bar : sectionBar.bar.map((entry) => ({ ...entry, count: null }))} chosen={choice} onPick={pickChoice} grouping={grouping} groupable={choice !== "done" && choice !== "working"} onGrouping={(g) => setGrouping(g === "source" ? "" : g)} channels={channels} />
       </div>
     </div>
     {/* `overflow-y-auto` alone makes this a scroll container on both axes, so a row or a long chip (a connector's name)
@@ -699,7 +726,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                 </div>
               );
             }
-            if (controlId === INBOX_FOLDERS && foldersVisible) {
+            if (controlId === INBOX_FOLDERS && foldersVisible && !fullPending) {
               return <FolderBar key={controlId} className="mt-0.5" items={inFilters} folder={folder} onPick={setFolder} />;
             }
             return null;
@@ -741,7 +768,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         <ScopeNotice />
         {/* never loaded (an error and no items): its own empty state with "Retry", not "All caught up" under the error (#2970);
             with agents waiting the list is not empty, so the reason stays a line over it, with its own Retry (audit item 84) */}
-        {ready && failed && !empty && (
+        {(incomplete || (ready && failed && !empty)) && (
           <div className="mt-4 flex items-start gap-2" data-inbox-read-failed>
             <p className="min-w-0 flex-1 text-[12.5px] break-words text-red">{error}</p>
             {/* retries the Inbox read while rows are visible */}
@@ -750,7 +777,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             </Button>
           </div>
         )}
-        {!ready && <div className="mt-6 px-1"><Loading /></div>}
+        {!ready && !incomplete && <div className="mt-6 px-1"><Loading /></div>}
         {ready && failed && empty && (
           <div className="mt-10 flex flex-col items-center gap-2 text-center" role="status" data-inbox-failed>
             <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3">
@@ -820,13 +847,13 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             const checked = n === 0 ? false : n === members.length ? true : "mixed";
             return (
               <ItemRow key={stack?.key ?? itemKey(it)} it={it} stack={stack} selected={members.some(isSelected)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pickGroup : undefined} picked={checked} off={off && picking}
-                startPick={!picking && onPicked && !off && toolbarPlacement.showSelectionActions ? startPick : undefined} pickMenu={picking && !off && toolbarPlacement.showSelectionActions ? openPickMenu : undefined}
+                startPick={ready && !bulkHeld && !picking && onPicked && !off && toolbarPlacement.showSelectionActions ? startPick : undefined} pickMenu={picking && !off && toolbarPlacement.showSelectionActions ? openPickMenu : undefined}
                 offerTodo={!off && canAddInboxTodo(scope)} offerTaskLink={canLinkInboxTask(scope)} personalTodos={scope.personalTodos} />
             );
           };
           const doneRow = (it: InboxItem) => row(it, true);
           const selectionOf = (items: InboxItem[]): GroupPick | undefined => {
-            if (!picked || fullPending) return undefined;
+            if (!picked || bulkHeld) return undefined;
             const n = items.filter((it) => picked.has(itemKey(it))).length;
             return { state: n === 0 ? "none" : n === items.length ? "all" : "some", picked: n, run: () => pickGroup(items) };
           };
@@ -841,6 +868,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
           };
           return (
             <Fragment key={group}>
+              {preview && storeLoaded && agents.map((ix) => <AgentRow key={ix.id} ix={ix} />)}
+              {preview && loaded && <Rows items={s.tiers.action} row={(it) => row(it, false)} keep={isSelected} all={false} />}
               {ready && tiers.map(({ tier, list, waiting, groups, rows, stacks, titled }) => {
                 if (!sectionBar.shown.includes(tier.key)) return null;
                 const clear = tier.key === "fyi" ? t("inbox-inboxlist.clear_fyi") : tier.key === "noise" ? t("inbox-inboxlist.clear_noise") : undefined;
@@ -932,7 +961,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       <div role="toolbar" aria-label={t("inbox-inboxlist.selection")} data-pick-bar data-ui-placement={INBOX_SELECTION_ACTIONS} className="@container/pick-bar shrink-0 border-t border-line bg-inset px-3 py-2.5 sm:px-4 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">
         <div className="mx-auto flex max-w-[760px] items-center gap-2 @max-2xl/pick-bar:gap-1.5">
           {/* changes the current Inbox selection */}
-          <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length || fullPending}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>
+          <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length || bulkHeld}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>
           <span className="min-w-0 flex-1 truncate text-label text-ink-3 tabular-nums" aria-live="polite">{chosenElsewhere ? t("inbox-inboxlist.picked_hidden", { count: chosen.length, hidden: chosenFolded }) : chosenFolded ? t("inbox-inboxlist.picked_folded", { count: chosen.length, folded: chosenFolded }) : t("inbox-inboxlist.selected_count", { count: chosen.length })}</span>
           {/* Merge, Link task and Add to to-dos: a label where the bar has room for every label, only the icon on a
               narrower bar. By the bar's own width, not the window's: beside an item the bar is the list column's
