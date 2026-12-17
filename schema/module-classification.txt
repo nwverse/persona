@@ -287,6 +287,7 @@ go server/internal/assistant/devicelist core
 go server/internal/assistant/devicelist/integration core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dictationsocket core
+go server/internal/assistant/directionwake core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
