@@ -1,9 +1,17 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A completed send and an observed turn are separate facts (#33974). The session list and the delayed settlement
+  callback can present the same idle conversation twice. Keep a bounded wait after a queued send, release on a
+  working update, and retain working-to-idle changes seen while the send is still in flight.
+
 - Keep the origin of a default alongside its value before replacing a manager hello (#33378). A local launcher
   can match the hub's choice today and mask a different one tomorrow. Bind both the reply and the updates to
   the connection at dial time. Looking up the current connection when an old reply runs gives it the new
   connection's authority.
+
+- A launch failure leaves the original runtime identity intact (#33580). Resolve the original
+  launcher once before retrying so an intervening probe cannot change the permission decision. A fixed task
+  has a dedicated dispatch health check. Refusing its plan earlier can exhaust the task before its next retry.
 
 - Supervisor privacy must cover every projection of the same work (#31969). Redacting only
   `space_supervisors` leaves private tasks, sessions or nested Agents visible through legacy direction,
