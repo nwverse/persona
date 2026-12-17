@@ -23,10 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The schedule's side of the root package (#23799): what the scheduler reads of the rest of the assistant, as
-// methods whose words the schedule can name on its own. Each is a read of a book the root keeps (the fleet's cards,
-// the manager's questions, the settings, the pages, the plan tasks' trust, the sends a person made) or a write the root
-// does for it (a notice kept for a supervisor, a push recorded in the notification log).
+// The scheduler reaches the rest of the assistant through its Host (#23799). The root pairs data from sibling
+// components, such as a workout report and the Health conversation for the day the workout started.
 
 // schedule is the Service's schedule component (internal/assistant/schedule). A Service gets it at its first use, a
 // Service a test builds as a literal too, with the empty books the Service's own fields had before the move (#23799).
@@ -149,10 +147,6 @@ func (h scheduleHost) KeepNoticeLater(to string, src string, title string, text 
 	return h.s.keepNoticeLater(to, src, title, text)
 }
 
-func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref SessionRef, replace bool) {
-	h.s.healthTell().KeepTrainingChat(ctx, day, ref, replace)
-}
-
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
 	return h.s.workouts().KeepReceipt(ctx, t)
 }
@@ -214,6 +208,11 @@ func (h scheduleHost) OwnerHold(now time.Time) func(schedule.Task, time.Time) ti
 
 func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
 	return h.s.prepareSpace(ctx, machine, space)
+}
+
+func (h scheduleHost) PrepareWorkoutRun(ctx context.Context, t schedule.Task) (schedule.Task, schedule.WorkoutRouting, error) {
+	t, day := h.s.workouts().PromptNow(ctx, t)
+	return h.s.healthTell().RouteWorkout(ctx, t, day)
 }
 
 func (h scheduleHost) PublishSessions(machine string) { h.s.publishSessions(machine) }
@@ -326,10 +325,6 @@ func (h scheduleHost) TitleFixed(machine, id string, started time.Time, topic st
 	h.s.titleFixed(machine, id, started, titleTask, topic)
 }
 
-func (h scheduleHost) TrainingChat(ctx context.Context, day string) (SessionRef, bool) {
-	return h.s.healthTell().TrainingChat(ctx, day)
-}
-
 func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.s.transientTriageOn(ctx) }
 
 func (h scheduleHost) UserOpened(ctx context.Context, id string) bool { return h.s.userOpened(ctx, id) }
@@ -351,10 +346,6 @@ func (h scheduleHost) WaitPreparedCard(ctx context.Context, ix proto.Interaction
 }
 
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
-
-func (h scheduleHost) WorkoutPromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
-	return h.s.workouts().PromptNow(ctx, t)
-}
 
 // The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
@@ -514,27 +505,23 @@ func (s *Service) startTaskConversation(ctx context.Context, t schedule.Task, te
 	if err != nil {
 		return sess, err
 	}
+	// A briefing can create its native thread before sending any input.
+	if sess.Agent == "codex" {
+		s.agentNaming().NameCodexTask(sess, t.Label(), t.Title != "", s.cachedSpaceBlocked(runSpace(sess)))
+	}
 	return s.seedTaskConversationPick(ctx, sess, t, ex), nil
 }
 
-// seedTaskConversationPick gives a new task conversation the task's own model as its initial model pick when the task
-// pins launcher / model / effort (a saved task model record) or runs a tier. The composer on every client reads the
-// conversation pick first, so it shows the model the task actually runs; a manual reply typed in the chat keeps it
-// through the normal pick path. The scheduled run itself still sends its explicit task binding on every round and is
-// unaffected by this pick. A task without its own binding keeps the #9296 rule (origin "task" follows Main chat),
-// and an existing pick is never overwritten (e.g. a reconciled start or an owner choice).
+// Seed a new task chat from what actually ran so the composer and manual replies agree.
+// The task's scheduled rounds keep their explicit binding. Never overwrite an existing pick.
 func (s *Service) seedTaskConversationPick(ctx context.Context, sess proto.Session, t schedule.Task, ex schedule.TaskExecution) proto.Session {
 	if sess.SessionID == "" || sess.MachineID == "" || sess.Launcher == "" || ex.Launcher == "" {
 		return sess
 	}
-	explicit := t.Tier != ""
-	if !explicit {
-		record, err := s.models().ModelRecord(ctx, "task."+t.ID)
-		if err != nil {
-			s.logf("task %s: read its model record before seeding the conversation pick: %v", t.ID, err)
-			return sess
-		}
-		explicit = record.Binding != (ModelBinding{})
+	explicit, err := s.schedule().HasOwnModel(ctx, t)
+	if err != nil {
+		s.logf("task %s: read its model record before seeding the conversation pick: %v", t.ID, err)
+		return sess
 	}
 	if !explicit {
 		return sess

@@ -767,7 +767,7 @@ describe("launch handoff pending message state (#16657)", () => {
       // and the inline feedback says "Processing…" rather than "Sending…".
       captured.session = { machine_id: "hub", session_id: "c1", title: "Agent", cwd: "/code", status: "idle", state: "idle", launcher: "agy" } as Session;
       transcript.items = [];
-      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
       await flush();
       const bubble = host.querySelector("[data-user-bubble]");
       expect(bubble?.getAttribute("data-send-state")).toBe("sent");
@@ -776,7 +776,7 @@ describe("launch handoff pending message state (#16657)", () => {
       // Once the session is already working (even before the transcript echoes the prompt):
       // never show a competing "Sending…" spinner underneath the live work state.
       captured.session = { ...captured.session, status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;
-      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
       await flush();
       expect(host.querySelector("[data-user-bubble]")?.getAttribute("data-send-state")).toBe("sent");
       expect(sendFeedback()).toBeNull();
@@ -792,7 +792,7 @@ describe("launch handoff pending message state (#16657)", () => {
         client_msg_id: "msg-launch-16657",
         ts: "2026-11-13T01:00:00Z",
       }];
-      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
       await flush();
       const bubbles = host.querySelectorAll("[data-user-bubble]");
       expect(bubbles).toHaveLength(1);
@@ -951,6 +951,39 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     captured.session = fg;
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
+    expect(stopBtn()?.disabled).toBe(false);
+  });
+
+  it("unlocks Stop as soon as the hub settles the interrupt, even while the row still says working", async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/interrupt") && init?.method === "POST") {
+        return new Response(JSON.stringify({ ok: true, settled: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Agent",
+      agent: "agy",
+      source_kind: "runtime",
+      capabilities: { send: true, interrupt: true },
+      cwd: "/code",
+      status: "working",
+      state: "working",
+      state_since: "2026-11-13T01:00:01Z",
+      background_working: false,
+    } as Session;
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(stopBtn()?.disabled).toBe(false);
+
+    act(() => { stopBtn()!.click(); });
+    await flush();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/interrupt"))).toBe(true);
+    // No status push yet: the settled answer alone ends the stopping lock.
+    expect(stopBtn()?.getAttribute("aria-label")).toBe(t("chat-composer.interrupt"));
     expect(stopBtn()?.disabled).toBe(false);
   });
 

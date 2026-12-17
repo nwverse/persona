@@ -30,7 +30,7 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, expect
 	if c.wire == nil || thread.id == "" || thread.parent != "" {
 		return nil, refusal("queue_edit_unsupported", "This Codex conversation has no writable app-server queue.", nil)
 	}
-	_, entries, err := codexQueueListAll(ctx, c, thread.id)
+	entries, err := codexQueueListAll(ctx, c, thread.id)
 	if err != nil {
 		return nil, err
 	}

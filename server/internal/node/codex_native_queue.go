@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -19,12 +20,28 @@ var codexQueueWithdrawLooks = []time.Duration{400 * time.Millisecond, 1200 * tim
 
 // codexNativeQueue reads per-thread queued display texts from queue_*.sqlite, cached by DB+WAL stamp.
 func codexNativeQueue(home string) (map[string][]string, error) {
-	texts, _, _, err := codexNativeQueueItems(home)
+	return codexNativeQueueIn(home, nil)
+}
+
+func codexNativeQueueIn(home string, pass *codexListPass) (map[string][]string, error) {
+	texts, _, _, err := codexNativeQueueItemsIn(home, pass)
 	return texts, err
 }
 
 func codexNativeQueueItems(home string) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
-	return codexNativeQueueCache.Read(home, codexAppDBRefresh, func(db string) string {
+	return codexNativeQueueItemsIn(home, nil)
+}
+
+func codexNativeQueueItemsIn(home string, pass *codexListPass) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
+	var db string
+	if pass != nil {
+		if names, err := pass.dirNames(home); err == nil {
+			db = nodekit.PickLatestCodexQueueDB(home, names)
+		}
+	} else {
+		db = codexqueue.LatestDB(home)
+	}
+	return codexNativeQueueCache.ReadDB(home, db, codexAppDBRefresh, func(db string) string {
 		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexSQLiteStamp()
 	}, codexNativeQueueQuery)
 }

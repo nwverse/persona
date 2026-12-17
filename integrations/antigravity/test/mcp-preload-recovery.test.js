@@ -14,6 +14,11 @@ const GOOGLE_UNREACHABLE =
   'E1214 05:38:24.137183 33 server.go:871] failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
 const GOOGLE_REACHED =
   'I1214 05:44:13.160385 675 http_helpers.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x1\n'
+// agy 1.5.32 logs its plugin admin controls at start (disabled while it cannot reach Google) and on every change.
+const PLUGINS_DISABLED =
+  'I1217 07:40:15.427151 312 plugin_admin_controls.go:278] [Admin Control] Plugins disabled by admin controls: true\n'
+const PLUGINS_ALLOWED =
+  'I1217 07:41:10.120385 312 plugin_admin_controls.go:278] [Admin Control] Plugins disabled by admin controls: false\n'
 
 function makeFakeAgyScript(dir) {
   const scriptPath = join(dir, 'fake-agy-preload.mjs')
@@ -195,6 +200,7 @@ describe('required Persona MCP discovery', () => {
     await client.prompt('s-blip', [{ type: 'text', text: 'First input' }])
     const resumes = calls().filter((call) => call.method === 'session/resume')
     assert.equal(resumes.length, 2)
+    assert.deepEqual(resumes[1].params.mcpServers, resumes[0].params.mcpServers)
     const waited = resumes[1].at - resumes[0].at
     assert.ok(waited >= 350 && waited < 4_000, `retried ${waited} ms after the unreachable resume`)
     assert.deepEqual(preloadLogs(logs).map(({ outcome, reason }) => [outcome, reason]), [
@@ -227,6 +233,46 @@ describe('required Persona MCP discovery', () => {
     assert.equal(preloadLogs(logs).at(-1)?.reason, 'google_unreachable')
   })
 
+  it('protects a normal resume from late history inspection cleanup', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s', dir, servers, [], { inspectOnly: true })
+    const child = client.proc
+    const call = client._rawCall.bind(client)
+    client._rawCall = async (method, ...args) => {
+      const result = await call(method, ...args)
+      // History finishes after discovery but before the normal resume records ownership.
+      if (method === 'session/resume') assert.equal(client.evictInspectOnlySession('s', child), true)
+      return result
+    }
+    await client.ensureSessionLoaded('s', dir, servers)
+    assert.equal(client.isSessionLoaded('s'), true)
+    assert.equal(client.mcpPromptIssue('s'), undefined)
+  })
+
+  it('keeps the server entry stable across reloads and reconnects but requires fresh discovery', TIMEOUT, async (t) => {
+    const { dir, client, calls, setCfg } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    const load = (id) => client.ensureSessionLoaded(id, dir, servers)
+    const entries = () => calls().filter(({ method }) => method === 'session/resume').map(({ params }) => params.mcpServers)
+    await Promise.all([load('one'), load('two')])
+    const initial = calls().find(({ params }) => params.sessionId === 'one').params.mcpServers
+    assert.notDeepEqual(entries()[0], entries()[1])
+    client.invalidateMcp('one')
+    await Promise.all([load('one'), load('one')])
+    assert.equal(entries().length, 3)
+    assert.deepEqual(entries().at(-1), initial)
+    assert.equal(client.mcpPromptIssue('two'), undefined)
+    setCfg({})
+    await assert.rejects(client.ensureSessionLoaded('one', dir, servers, [dir]), { code: 'agy_mcp_unavailable' })
+    assert.deepEqual(entries().at(-1), initial)
+    setCfg({ preload: true })
+    await client.recycle('capacity')
+    await load('one')
+    assert.deepEqual(entries().at(-1), initial)
+    assert.equal(client.mcpPromptIssue('one'), undefined)
+  })
+
   it('confirms Persona MCP inside the write sandbox before prompting',{ ...TIMEOUT, skip: process.platform !== 'darwin' }, async (t) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'agy-sandbox-mcp-')))
     const runtimeTmp = join(dir, 'runtime-tmp')
@@ -246,7 +292,7 @@ describe('required Persona MCP discovery', () => {
     await client.ensureSessionLoaded(sessionId, dir, servers)
     const attached = calls().find(({ method }) => method === 'session/resume')
     const args = attached.params.mcpServers[0].args
-    const receipt = args[args.indexOf('--receipt') + 1]
+    const receipt = join(client.nativeLogs.get(client.proc).directory, args[args.indexOf('--receipt') + 1])
     assert.ok(receipt.startsWith(runtimeTmp + sep))
     assert.match(readFileSync(receipt, 'utf8'), /^\d+\n$/)
     await client.prompt(sessionId, [{ type: 'text', text: 'First input' }])
@@ -263,6 +309,8 @@ describe('required Persona MCP discovery', () => {
     await client.recycle('capacity')
     await assert.rejects(client.prompt(sessionId, [{ type: 'text', text: 'Second input' }]), { code: 'agy_mcp_unavailable' })
     await client.ensureSessionLoaded(sessionId, dir, servers)
+    const [created, resumed] = calls().filter(({ method }) => ['session/new', 'session/resume'].includes(method))
+    assert.deepEqual(resumed.params.mcpServers, created.params.mcpServers)
     await client.prompt(sessionId, [{ type: 'text', text: 'Retry input' }])
     assert.deepEqual(calls().filter((call) => call.method.startsWith('session/')).map((call) => call.method), [
       'session/new', 'session/prompt', 'session/resume', 'session/prompt',
@@ -502,6 +550,93 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     assert.equal(newEntry?.appliedMode, undefined)
     assert.equal(newEntry?.appliedEffort, undefined)
     assert.equal(newEntry?.appliedOrch, undefined)
+  })
+})
+
+describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () => {
+  it('marks the warm worker stale after bounded resumes and recovers on a replaced process', TIMEOUT, async (t) => {
+    const { dir, client, setCfg } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 1 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-warm-stale', dir, servers)
+    const firstChild = client.proc
+    const receipt = client.loadedSessions.get('s-warm-stale').mcpReceipt
+    assert.ok(receipt, 'the successful first load owns a receipt')
+    assert.match(readFileSync(receipt, 'utf8'), /^\d+\n$/, 'the first discovery wrote the proxy pid')
+
+    // The reconnect cannot read a pid: the receipt was emptied and the warm agy keeps its live connection, so no
+    // new proxy rewrites it. The fake stops driving discovery on resume, matching the reused-connection fixture.
+    writeFileSync(receipt, '')
+    setCfg({})
+    await assert.rejects(client.ensureSessionLoaded('s-warm-stale', dir, servers), { code: 'agy_mcp_unavailable' })
+
+    assert.equal(client.proc, firstChild, 'the current send still refuses and does not kill the worker inline')
+    const staleReason = client.mcpDiscoveryStaleReason()
+    assert.ok(staleReason, 'the warm worker is marked stale for the idle replacement path')
+    assert.match(staleReason, /unconfirmed/)
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+
+    // The runtime's idle-worker path recycles the marked process; a fresh worker rediscovers and confirms tools.
+    await client.recycle('idle replacement for unconfirmed MCP')
+    assert.notEqual(client.proc, firstChild)
+    assert.equal(client.mcpDiscoveryStaleReason(), '', 'the marker is bound to the retired child')
+    setCfg({ preload: true })
+    await client.ensureSessionLoaded('s-warm-stale', dir, servers)
+    assert.equal(client.mcpPromptIssue('s-warm-stale'), undefined)
+    await client.prompt('s-warm-stale', [{ type: 'text', text: 'next send' }])
+  })
+
+  it('does not mark a cold worker when its first discovery never confirms', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    await assert.rejects(client.ensureSessionLoaded('s-cold', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.ok(!client.mcpStaleFor)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+  })
+
+  it('marks a cold worker whose agy skipped plugins while offline once it allows them again', TIMEOUT, async (t) => {
+    const { dir, client, logs, setCfg } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    const load = () => assert.rejects(client.ensureSessionLoaded('s-offline-start', dir, servers), { code: 'agy_mcp_unavailable' })
+    await load()
+    const firstChild = client.proc
+    const nativeLog = client.nativeLogs.get(firstChild).file
+    // agy 1.5.32 started while Google was unreachable: plugins off, so the session's MCP server is never started.
+    appendFileSync(nativeLog, PLUGINS_DISABLED)
+    await load()
+    assert.equal(client.mcpDiscoveryStaleReason(), '', 'plugins still off: a new process could not start the tools either')
+    // Google answers again and the controls allow plugins, but this process still starts no MCP server.
+    appendFileSync(nativeLog, PLUGINS_ALLOWED)
+    await load()
+    assert.equal(client.proc, firstChild, 'the current send still refuses and does not kill the worker inline')
+    assert.match(client.mcpDiscoveryStaleReason(), /unconfirmed/)
+    assert.deepEqual(preloadLogs(logs).at(-2), {
+      event: 'agy_mcp_preload', method: 'session/resume', outcome: 'worker_marked_stale', reason: 'discovery_unconfirmed', cause: 'plugins_skipped_offline',
+    })
+
+    await client.recycle('idle replacement for unconfirmed MCP')
+    assert.notEqual(client.proc, firstChild)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+    setCfg({ preload: true })
+    await client.ensureSessionLoaded('s-offline-start', dir, servers)
+    assert.equal(client.mcpPromptIssue('s-offline-start'), undefined)
+  })
+
+  it('does not mark a cold worker whose plugins are still disabled', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    await assert.rejects(client.ensureSessionLoaded('s-admin-off', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    // Allowed once, then disabled again (an admin switched plugins off): replacing the process would not help.
+    appendFileSync(client.nativeLogs.get(client.proc).file, PLUGINS_DISABLED + PLUGINS_ALLOWED + PLUGINS_DISABLED)
+    await assert.rejects(client.ensureSessionLoaded('s-admin-off', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+  })
+
+  it('does not mark the worker when a normal warm reconnect rediscovers successfully', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-warm-ok', dir, servers)
+    client.invalidateMcp('s-warm-ok')
+    await client.ensureSessionLoaded('s-warm-ok', dir, servers)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+    assert.equal(client.mcpPromptIssue('s-warm-ok'), undefined)
   })
 })
 

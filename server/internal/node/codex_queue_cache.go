@@ -80,7 +80,7 @@ func listCodexQueueSnapshot(c *codexRemote, threadID string) ([]string, []string
 	}
 	ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
 	defer cancel()
-	_, entries, err := codexQueueListAll(ctx, c, threadID)
+	entries, err := codexQueueListAll(ctx, c, threadID)
 	if err != nil {
 		return nil, nil, err
 	}

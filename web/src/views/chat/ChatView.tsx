@@ -3,8 +3,10 @@ import { useAssistantIdentity } from "../../lib/assistant-identity";
 import { useRpgRoleIcons, type RpgRole } from "../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../ManagerParts";
 import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
-import { defaultManager, LinkManager, MANAGER_HEADER, useShownManager } from "../../lib/manager-choice";
+import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, useShownManager } from "../../lib/manager-choice";
 import { ReviewSourceContext } from "../../ui/review-source-context";
+import { taskInConversation } from "../../lib/task-cards";
+import { byTime } from "../../lib/times";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
@@ -13,6 +15,7 @@ import { api, ApiError, errorText, sessionPath } from "../../lib/api";
 import type { TextAnchor } from "../../lib/comments";
 import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../lib/format";
 import { useHerdrTabName } from "../../lib/agents-display";
+import { canAutoRename, startAutoRename, useAgentNaming } from "../../lib/agent-naming";
 import { conversationPage } from "../../lib/conversation-page";
 import { formerMainMenuItems, useFormerMainChats } from "../../lib/former-main";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../lib/router";
@@ -46,7 +49,7 @@ import { spawnedChild, workLineStyle } from "../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../lib/undelivered";
 import { lazyPage } from "../../lib/lazy-page";
-import { acceptOutgoing, discardOutbox, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, placeFailed, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
+import { acceptOutgoing, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
 import { effectiveRequestedModel } from "../../lib/model-change";
 import { apiOp } from "../../lib/ops";
 import { beginMessageSend, markMessageQueued, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback } from "../../lib/message-send";
@@ -55,8 +58,9 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePic
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { backgroundSource, chatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
-import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { collectBlockedReviewIds } from "../../lib/internal-card-review";
+import { relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
 import { orcaChatRenamesSpace } from "../../lib/host-abilities";
@@ -79,10 +83,9 @@ import { Icon } from "../../ui/icons";
 import { subscribe as subscribeLook } from "../../ui/look";
 import { warmMarkdown } from "../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../ui/code-terminal";
-import { useSidebarDerivedNav, workspaceLab } from "../../lib/labs";
+import { workspaceLab } from "../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../lib/shell-entry";
-const SessionRelationBar = lazy(() => import("./SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
 const ArchivedNotice = lazy(() => import("../../ui/ArchivedNotice"));
 const TakeoverAction = lazy(() => import("./TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
@@ -90,14 +93,16 @@ const ClosedTaskNotice = lazy(() => import("./ClosedTaskNotice"));
 const PutInTerminal = lazy(() => import("./PutInTerminal").then((m) => ({ default: m.PutInTerminal })));
 import { scrollBehavior } from "../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "./offscreen";
+import { workHeadCover } from "./work-head";
 import type { GlideOptions } from "./glide";
 import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "./CollapsedComposerModel";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, openPickerCommand } from "../../lib/composer-commands";
-import { CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE } from "../../lib/api-errors";
+import { CONTEXT_STALLED_CODE, MEDIA_BUDGET_CODE, compactResendKind, inlineMediaBudgetError } from "../../lib/api-errors";
 import { COMPACT_FEATURE, compactBody, compactPath } from "../../lib/compaction";
-import { canResendFailedTurn, compactResendSupport, failedTurnToResend, isCompactResendError, resolveFailedTurnPayload, type OutgoingPayload } from "../../lib/compact-resend";
+import { ASSISTANT_SEGMENTS_FEATURE, startFreshSegmentRecovery } from "../../lib/conversation-switch";
+import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, isCompactResendError, resolveFailedTurnPayload, type OutgoingPayload } from "../../lib/compact-resend";
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../lib/main-clear";
 import { splitTurnAsks } from "../../lib/turn-asks";
 import { focusedCardKey, focusedFirst } from "../../lib/card-focus";
@@ -107,9 +112,7 @@ import { LazyCloseoutCard } from "./closeout-chunks";
 import { shownCloseout } from "../../lib/closeout";
 import { AWAIT_MS, awaitingTurn, cardLine, dockMaxHeight, isTaskNoticeStep, pickupStateForWait, RETRY_IDLE_GRACE_MS, turnStart } from "./dock";
 const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.ChatEmptyState));
-// The cards waiting on the user (a question, a plan, an approval) and what was just answered: most chats have none, so
-// they load with a chat's first card, drawn the moment their chunk is in.
-const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
+import { messageStream, preloadInteractiveCards } from "./MessageStream";
 import { FoldRow } from "./FoldRow";
 import { ChatHeaderActions, ChatHeaderContribution, type HeaderContribution } from "./ChatHeaderActions";
 import {
@@ -117,6 +120,7 @@ import {
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_BACKGROUND_ACTIVITY,
   CONVERSATION_CHAT_WIDTH,
+  CONVERSATION_DIRECTION_HANDOFF,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
@@ -134,6 +138,7 @@ import {
   CONVERSATION_PIN,
   CONVERSATION_REVIEW_CHANGES,
   CONVERSATION_RENAME,
+  CONVERSATION_AUTO_RENAME,
   CONVERSATION_SESSION_OVERVIEW,
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
@@ -168,7 +173,7 @@ import { useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
-import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
+import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflow-reads";
 import { backgroundTurn, waitingOnSubagents } from "../../lib/background-work";
 import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, splitSubagentLink, useOverviewSubagentsAsk, useSubagentLink, useSubagentPanelAsk } from "../../lib/subagent-link";
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../lib/child-cards";
@@ -195,7 +200,7 @@ import { permissionsCommand } from "../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
 import { appArchiveDeps, archiveAgent, archiveOffers, offerSessionDelete, useArchived } from "../../lib/agent-archives";
-import { isUltracodeQueued, lostShown, ultracodeQueueDone } from "../../lib/ultracode";
+import { isUltracodeQueued, lostShown, ultracodeQueueDone } from "../../lib/ultracode-reads";
 import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } from "./chat-actions";
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
 import {
@@ -226,6 +231,7 @@ import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
 import { useDirectionName } from "../../lib/direction-names";
 import { canFileSessionToDirection } from "../../lib/direction-sessions-gate";
+import { canHandoffDirection } from "../../lib/direction-handoff-gate";
 import { CHAT_PLACE_BOTTOM_GAP, chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, openTask, type HandoffFrom } from "../../lib/handoff";
 import { mainChatReturnPosition } from "../../lib/main-chat-return";
 import { externalOpening, openerOf } from "../../lib/conversation-origins";
@@ -239,8 +245,9 @@ import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "
 import { FALLBACK_UNAVAILABLE, recoveryExhausted } from "../../lib/model-fallback";
 import { BASE } from "../../lib/base";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { displayLines, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
-import { foldsMainChatBackground } from "../../lib/main-chat-fold";
+import { displayLines, feedClearFloorAt, getFeedState, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, retainFeedConversation, routeTodoId, sendRouted, setFeedClearFloor, setRoute, startOfDay, useEarlierFeed, useFeed, type DisplayLine, type FeedItem } from "../../lib/feed";
+import { useMessageDisplayMode } from "./message-display-mode";
+import { onDemand } from "../../lib/on-demand";
 import { splitBackgroundActivity } from "../../lib/quiet-activity";
 import { CardConversation } from "../../ui/AssistantCard";
 import { CardReplyPlaces, cardReplyPlaces } from "../../lib/card-reply-place";
@@ -256,11 +263,11 @@ import { currentLanguage, t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import type { ReviewDraftInput } from "../../sharing/ReviewShareDialog";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
-import { ConversationTopicsSlot } from "./ConversationTopicsSlot";
+import { ConversationFrame, type LeaderView } from "./ConversationFrame";
 import { BackgroundFoldGroup } from "./BackgroundFoldGroup";
 import { PinnedAnchorSlot } from "./PinnedAnchorSlot";
 import type { ReturnPosition } from "./PinnedAnchorBar";
-import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../lib/message-pins";
+import { registerPinJumper, type MessagePin, type PinJumpTarget } from "../../lib/message-pin-store";
 const PinnedSidePanelAction = lazy(() => import("./PinnedAnchorBar").then((m) => ({ default: m.PinnedSidePanelAction })));
 import { askChoice } from "../../lib/node-ask";
 import type { RewindEditIntent, RewindEditSnapshot } from "./RewindEditController";
@@ -275,6 +282,7 @@ const ChatSearch = lazyDialog(() => import("./ChatSearch").then((m) => m.ChatSea
 const DecisionSourceDialog = lazyDialog(() => import("./DecisionSourceDialog").then((m) => m.DecisionSourceDialog));
 const LinkTodoDialog = lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog));
 const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
+const DirectionHandoffDialog = lazyDialog(() => import("../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../sharing/SharingDialog").then((m) => m.default));
 const ReviewShareDialog = lazyOverlay(() => import("../../sharing/ReviewShareDialog").then((m) => m.default));
 const TerminalPanel = lazy(() => loadTerminal().then((m) => ({ default: m.TerminalPanel })));
@@ -320,6 +328,9 @@ const AutoClassifierBanner = lazyPage(() => import("./AutoClassifierBanner").the
 const BackgroundActivity = lazyDialog(() => import("./BackgroundActivity").then((m) => m.default));
 // In-place editing and read-only history branch viewer load lazily off the first screen (#18238).
 const RewindEditController = lazy(() => import("./RewindEditController"));
+const leaderTimelineModule = onDemand(() => import("./LeaderTimelineBar"));
+// Candidate checkpoint fork bar loads lazily only while the workspace_checkpoint_rewind Labs switch is on.
+const CheckpointForkBar = lazy(() => import("./CheckpointForkBar").then((m) => ({ default: m.CheckpointForkBar })));
 
 const NO_FEED: FeedItem[] = [];
 const NO_DISPLAY_LINES: DisplayLine[] = [];
@@ -460,8 +471,9 @@ const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images:
 
 /** How many times a message held back for an ultracode change goes again before it is taken as not sent. */
 const ULTRACODE_SEND_TRIES = 4;
-/** How long after the hub took a stop the button stays blocked if the agent keeps working: it may have ignored it. */
-const STOP_SETTLE_MS = 15_000;
+/** How long after the hub took a stop the button stays blocked if the agent keeps working and sends no status: it may
+ *  have ignored it. A settled answer ends the block at once and a status change ends it sooner. */
+const STOP_SETTLE_MS = 5_000;
 /** Brief settle window after a working turn goes idle so a final assistant reply arriving shortly after the status push does not flash "No response returned". */
 const EMPTY_TURN_SETTLE_MS = 1000;
 /** Per chat: the messages whose turn this page saw open (`open`) or already showed as "No response returned"
@@ -580,7 +592,7 @@ export function ChatView(props: Parameters<typeof ActiveChatView>[0]) {
   return <ApprovalHostChat.Provider value={props}><ActiveChatView {...props} /></ApprovalHostChat.Provider>;
 }
 
-function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, panel: chrome, terminalAvailable, banner, offline, mainCache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
+function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
   mid: string;
   sid: string;
   assistant?: boolean;
@@ -609,6 +621,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   offline?: string;
   /** Only the main conversation keeps its latest page across browser loads. */
   mainCache?: { scope: string; manager?: string };
+  /** Unified multi-session page cache; main conversations also mirror to `mainCache`'s localStorage page. */
+  cache?: { scope: string; manager?: string; main?: boolean };
   onNewestItemsRequested?: () => void;
   onFirstItemsRead?: () => void;
   refreshError?: string;
@@ -658,7 +672,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const idle = state === "idle" || state === "unread";
   const known = Boolean(syntheticEmbedded) || runtimeKnown || Boolean(heldSubRow);
   // Read the same ask as Needs you. The session's current task link wins after a move, including across managers.
-  const decisionTodo = useStore((s) => {
+  const agentDecision = useStore((s) => {
     if (!inPage || assistant || embedded || !session) return undefined;
     const manager = session.manager || defaultManager();
     const todo = s.todos.find((todo) => !todo.done_at &&
@@ -666,15 +680,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       todo.agents?.some((a) => !a.released_at && !a.dismissed_at && a.machine_id === mid && a.session_id === sid));
     return todo && openAsk(todo)?.outcome === "decide" && !todo.ask?.questions?.length && waitsForOwner(todo) ? todo : undefined;
   });
-  const decisionDeferred = useFeed((s) => decisionTodo ? Boolean(s.later[decisionLaterKey(decisionTodo)]) : false);
   // The main conversation is always Persona (#1313): not its first message, the node's title for it.
   const assistantInfo = useStore((s) => s.assistant);
-  const derivedNav = useSidebarDerivedNav();
   const readOnlySession = useStore((s) => s.readOnlySession);
   // a card waiting anywhere: its chunk comes now, so the chat it is in draws it at once
   const anyCard = useStore((s) => s.interactions.length > 0);
   useEffect(() => {
-    if (anyCard) void PendingCards.preload().catch(() => {});
+    if (anyCard) void preloadInteractiveCards().catch(() => {});
   }, [anyCard]);
   const mainConversation = assistantInfo?.main;
   const isMain = Boolean(assistant && (mainCache || sid === mainConversation));
@@ -777,7 +789,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     warmMarkdown();
   }, [onNewestItemsRequested]);
   const live = useTranscript(mid, sid, {
-    starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, cache: mainCache, assistant,
+    starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
+    cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
   });
@@ -1145,6 +1158,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  const workspaceCheckpointFork = assistantInfo?.workspace_checkpoint_rewind === true;
   const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
     [publicPlacements, phoneViewport, isAssistantChat]);
   // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
@@ -1308,6 +1322,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         editInPlace: editInPlaceCap,
         assistant: isAssistantChat,
         run: (messageId, text, restore) => new Promise<void>((resolve, reject) => dispatchReIntent({ kind: "rewind_to", messageId, text, restore, resolve, reject })),
+        checkpointFork: (turn: number) => {
+          const current = getState().assistant;
+          if (current?.workspace_checkpoint_rewind !== true) return;
+          void import("./CheckpointForkDialog").then(
+            (m) => m.openCheckpointForkDialog({
+              mid, sid, turn,
+              manager: session?.manager ?? mainCache?.manager,
+              assistant: Boolean(assistant),
+              rolesEnabled: current.collaboration_roles === true,
+            }),
+            (e: unknown) => toast(errorText(e), "error"),
+          );
+        },
       } : undefined,
       inPlaceEdit: inPlaceEditActions,
       viewingHistory,
@@ -1370,7 +1397,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Expire sends even when the transcript is quiet. QueuePanel reconciles authoritative rows in a layout
   // effect before this timer, so a queue projection can claim a send at the deadline.
   useEffect(() => {
-    const deadlines = [...expiringPending, ...outbox.filter((e) => e.state === "sent")].map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS);
+    const deadlines = [
+      ...expiringPending.map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
+      ...outbox.filter((e) => e.state === "sent").map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
+      ...outbox.filter((e) => e.state === "failed").map((e) => e.at + FAILED_RETENTION_MS),
+    ];
     if (!deadlines.length) return;
     const timer = setTimeout(() => {
       settleOutbox(mid, sid, []);
@@ -2611,6 +2642,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const send = useCallback((out: Outgoing) => sendNow.current(out), []);
   // Keep one-click /compact aligned with the composer's send preconditions (no active task route, no setup gate block).
   const hasTaskRoute = useFeed((s) => Boolean(s.routes[sid]));
+  useEffect(() => {
+    if (assistant && hasTaskRoute) void preloadRoutedAnswer();
+  }, [assistant, hasTaskRoute]);
   const compactSession = useCallback(async (): Promise<boolean> => {
     if (blockedRef.current) {
       blockedRef.current.onClick?.();
@@ -2630,6 +2664,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     });
     return () => ctl.abort();
   }, [assistant, sid, live.beforeClear, live.history]);
+  useEffect(() => onFeedClearFloor((conversation, floorAt) => {
+    if (conversation === sid) pruneOutboxBefore(mid, sid, floorAt);
+  }), [mid, sid]);
   const feedHistory = live.clearFloorSeq !== undefined ? live.history : undefined;
   useEffect(() => {
     if (!assistant) return;
@@ -2637,7 +2674,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     void loadFeed(sid, { main: isMain });
     if (sid === mainConversation) void loadToday(sid);
     return release;
-  }, [assistant, sid, isMain, mainConversation, feedHistory]);
+  }, [assistant, sid, isMain, mainConversation, feedHistory, live.clearFloorSeq]);
+  // A clear from another tab or device changes the transcript's clear floor without a receipt here: refresh the feed
+  // for the authoritative clear_floor_at and prune abandoned failed outbox entries before it. A floor already known
+  // when the transcript anchors is applied immediately too.
+  useEffect(() => {
+    if (!assistant || live.clearFloorSeq === undefined || !live.firstRead) return;
+    const floorAt = feedClearFloorAt(sid);
+    if (floorAt !== undefined) pruneOutboxBefore(mid, sid, floorAt);
+  }, [assistant, mid, sid, live.clearFloorSeq, live.firstRead]);
   // Its urgent calls (docs/assistant/urgent-call.md), each a row at its time among the feed: read by a module of their own.
   const [calls, setCalls] = useState<FeedItem[]>(NO_FEED);
   useEffect(() => {
@@ -2683,11 +2728,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const cancelledQueuedIds = pendingRef.current.filter((p) => p.queueAccepted).map((p) => p.id);
     for (const qid of cancelledQueuedIds) queuedRemoving(qid, true);
     try {
-      await interruptAgent(mid, sid);
+      const ack = await interruptAgent(mid, sid);
       if (cancelledQueuedIds.length) queuedRemoved(cancelledQueuedIds);
       toast(t("chat-chatview.interrupted"));
       if (waited) setStoppedInput({ chat: `${mid}/${sid}`, id: waited });
-      stopTimer.current = window.setTimeout(stopDone, STOP_SETTLE_MS);
+      // The hub confirmed the turn ended: unlock now, even before its status push draws the idle row.
+      if (ack?.settled === true) stopDone();
+      else stopTimer.current = window.setTimeout(stopDone, STOP_SETTLE_MS);
     } catch (e) {
       for (const qid of cancelledQueuedIds) queuedRemoving(qid, false);
       toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error");
@@ -2739,7 +2786,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     activityAt: session?.activity_at,
   }), [foregroundWorking, canStopForeground, offlineLine, interrupt, session?.activity_summary, session?.activity_at]);
 
-  // The turn can also settle on its own while a stop is in flight.
+  // The turn can also settle on its own while a stop is in flight: a status that already reads idle or unread ends
+  // the wait even before the row's foreground state catches up.
+  useEffect(() => {
+    if (stopping && (state === "idle" || state === "unread")) stopDone();
+  }, [state, stopping, stopDone]);
   useEffect(() => {
     if (!foregroundWorking && !canStopBackgroundRound) stopDone();
   }, [foregroundWorking, canStopBackgroundRound, stopDone]);
@@ -2812,16 +2863,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // a line that comes out the same as last time keeps its object, so a push re-renders only the lines it changed
   // (lib/stable-lines.ts); the task index likewise, or every row reading the context would render again
   const lastLines = useRef<ChatLine[] | undefined>(undefined);
-  // the main conversation and the leader conversations fold rounds their user did not start: another conversation's
-  // relay, a scheduled patrol, a follow-up (docs/assistant/assistant.md "Background rounds", #6595). On a cold load the
-  // AssistantInfo has not arrived but the cached main id has: keep the main chat folded (the absent switch means on).
-  const foldBackground = useStore((s) =>
-    foldsBackgroundRounds(sid, s.assistant ?? (mainCache ? { main: sid } : undefined)));
-  const foldRoutineRelayReplies = useStore((s) => assistant && sid === s.assistant?.main && s.assistant.fold_routine_relay_replies);
-  // The hub's push grading switch (same standard the phone grades pushes by, #7711): with background folding on, the
-  // main chat folds every category lib/main-chat-fold.ts names. Off, only supervision and relayed rounds fold.
   const pushGrading = useStore((s) => s.pushGrading);
-  const inlineBackgroundFold = foldsMainChatBackground({ isMain, foldBackground, pushGrading });
+  const { foldBackground, foldRoutineRelayReplies, leaderTimelineMode, leaderView } = useMessageDisplayMode(sessionKey, {
+    chrome: chromePlacements, assistantInfo, sid, isMain, isDirectionLeader, notFound,
+  });
   const latestReplyNeedsAttention = Boolean(turnFailure || relayNeedsAttention(session));
   // A reload shows the cached page before the hub's newest page comes (a stalled hub held that read across several
   // reloads, #16214), keeps it when the read failed, shows a degraded durable fallback (`live.partial`), or holds the
@@ -2840,10 +2885,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
-  const allLines = useMemo(
-    () => stabilizeLines(lastLines.current, chatLines(displayItems, { live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail, asked: askedModel, replyModelAgent, activeModelFallback })),
-    [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown, compactingTail, askedModel, replyModelAgent, activeModelFallback],
-  );
+  const { allLines, inlineBackgroundFold } = useMemo(() => {
+    const { lines, inlineBackgroundFold } = projectChatLines(displayItems, {
+      live: !viewingHistory && lastLive && !outgoing, background: foldBackground, main: isMain, leaderTimelineMode,
+      collaborationRoles, foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale,
+      needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail,
+      asked: askedModel, replyModelAgent, activeModelFallback,
+    });
+    return { allLines: stabilizeLines(lastLines.current, lines), inlineBackgroundFold };
+  }, [displayItems, viewingHistory, lastLive, outgoing, foldBackground, isMain, leaderTimelineMode, collaborationRoles,
+    foldRoutineRelayReplies, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
+    compactingTail, askedModel, replyModelAgent, activeModelFallback]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
@@ -2851,9 +2903,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Background coverage waits during startup. A reader scrolling back or navigating needs the cards immediately.
   const openingFeed = isMain && !away && feedNavigation !== sessionKey;
   useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime, openingFeed);
-  // While an Assistant transcript is still loading its first page, tr.items is empty and historyFrom is undefined:
-  // hold unanchored timelineFeed cards until items arrive or the first read settles so they do not push the centered <Loading /> out of view.
-  const holdUnanchoredFeed = Boolean(assistant && tr.loading && !tr.firstRead && !displayItems.length);
+  // While a transcript is still loading its first page, tr.items is empty and historyFrom is undefined: hold
+  // unanchored timelineFeed cards for Assistant chats, and keep the same unanchored state for outbox placement in both
+  // chat modes (a send's feedback must not make restored failures look anchored).
+  const unanchoredTranscript = tr.loading && !tr.firstRead && !displayItems.length;
+  const holdUnanchoredFeed = Boolean(assistant && unanchoredTranscript);
   // Unpromoted supervision goes straight to Background activity, including its feed cards and live trace.
   const quiet = useMemo(() => {
     const through = detached && Date.parse(displayItems.at(-1)?.ts ?? "");
@@ -2972,6 +3026,44 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const unconfirmed = withoutEmptyResponses(rawTimeline, new Set(unconfirmedEmpty ? unconfirmedEmpty.split("\n") : []));
     return confirmingEmpty ? withoutTrailingEmptyResponse(unconfirmed) : unconfirmed;
   }, [confirmingEmpty, rawTimeline, unconfirmedEmpty]);
+
+  // --- Derivations shared by grouping and the render-time failed-bubble placement -----------------------------
+  // Moved above groupAssistantLines so grouping breaks at the exact same `placed.before` anchors the render uses
+  // (no loading-window drift). All inputs (lines, outbox, pending sends, session) are available here.
+  const liveSeg = useMemo(() => {
+    const live = lines.flatMap((l) => l.kind === "supervision" ? l.lines : [l]).findLast((l) => l.kind === "segment" && l.live);
+    return live?.kind === "segment" ? live.seg : undefined;
+  }, [lines]);
+  const waitingPending = shownPending.some((p) => p.waits);
+  const postingPending = shownPending.some((p) => p.posting);
+  const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
+  const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
+  const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
+  const feedbackOwnedByLive = Boolean(liveSeg);
+  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
+  const hasFeedback = Boolean(
+    (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
+    (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
+  );
+  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
+  const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
+  // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
+  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
+  // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
+  // and failures from this page stay visible for immediate feedback.
+  const outboxInWindow = useMemo(
+    () => (loadingChat || holdUnanchoredFeed || unanchoredTranscript ? outboxWhileLoading(visibleOutbox) : visibleOutbox),
+    [loadingChat, holdUnanchoredFeed, unanchoredTranscript, visibleOutbox],
+  );
+  // failed messages where they were sent: before the first message written after them, scoped to the loaded history
+  // window (lib/outbox.ts placeFailed)
+  const placed = useMemo(() => placeFailed(lines, outboxInWindow, historyFrom), [lines, outboxInWindow, historyFrom]);
+  const failedAnchorIds = useMemo(() => new Set(placed.before.keys()), [placed]);
+  // Review turns that lack positive closure (answer or successful terminal tool) or sit by an error, computed on the
+  // error-aware raw projection before emptyResponse is cleared. This is state-independent so stale / needs_you /
+  // pending / stateUnknown / compactingTail / idle-no-receipt are all covered by the same root criterion.
+  const blockedReviewIds = useMemo(() => collectBlockedReviewIds(rawTimeline), [rawTimeline]);
+
   const liveRefreshRef = useRef(live.refresh);
   liveRefreshRef.current = live.refresh;
   const latestPageEpochRef = useRef(pageEpoch);
@@ -3059,7 +3151,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
     return section ? section.insertDivider(rows, oldestSectionSeq, section) : rows;
   }, [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom, section, oldestSectionSeq]);
-  const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
+  const groupedAssistantLines = useMemo(
+    () => (assistant
+      ? groupAssistantLines(assistantLines, {
+        internalReviews: inlineBackgroundFold,
+        failedAnchorIds,
+        blockedReviewIds,
+      })
+      : NO_DISPLAY_LINES),
+    [assistant, assistantLines, inlineBackgroundFold, failedAnchorIds, blockedReviewIds],
+  );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
   // must not lock older-page paging in that case (#25188).
@@ -3189,12 +3290,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const linesNow = useRef(lines);
   linesNow.current = lines;
   const limitOn = limitLine ? lines.reduce((id, line) => (line.kind === "apiError" ? line.id : id), "") : "";
-  // failed messages where they were sent: before the first message written after them (lib/outbox.ts placeFailed)
-  const placed = useMemo(() => placeFailed(lines, visibleOutbox), [lines, visibleOutbox]);
-  const failedBefore = (id: string) => {
-    const list = placed.before.get(id);
-    return list ? [<OutboxBubbles key={`failed:${id}`} mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />] : [];
-  };
   const lastTasks = useRef<TaskIndex | undefined>(undefined);
   const tasks = useMemo(() => stableValue(lastTasks.current, buildTaskIndex(tr.items)), [tr.items]);
   lastTasks.current = tasks;
@@ -3217,6 +3312,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       follow(false);
       clearTimeout(jumping.current);
       jumping.current = window.setTimeout(() => (jumping.current = 0), 1200);
+      // a row inside an opened work summary lands below its header stuck at the top (work-head.ts)
+      const at = row instanceof Range ? row.startContainer.parentElement : row;
+      if (at) topOffset -= workHeadCover(at);
       land(row, -topOffset);
       glideTo(() => sc.scrollTop + row.getBoundingClientRect().top - sc.getBoundingClientRect().top + topOffset);
     },
@@ -3539,6 +3637,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       clearTimeout(jumping.current);
       jumping.current = window.setTimeout(() => (jumping.current = 0), 1200);
       el.scrollIntoView({ block: tall ? "start" : "center", behavior: "auto" });
+      const cover = tall ? workHeadCover(el) : 0; // a tall row in an opened summary starts below its stuck header
+      if (cover) sc.scrollTop -= cover;
       scrollWriter.current.lastTop = sc.scrollTop;
       land(el, el.getBoundingClientRect().top - sc.getBoundingClientRect().top);
       lightRow(el);
@@ -3704,10 +3804,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const rounds = useMemo(() => segs.filter((x) => x.user).length, [segs]);
 
   // the newest plan of the chat (PlanCard.tsx planCardStep draws its card): while that card is out of view, a pill above
-  // the composer. The hub sends it with the calls (#29553); from an older node, the session's own plan (Session.plan)
+  // the composer. The hub sends it with the calls (#29553); when the call fell before the loaded tail window or arrived
+  // live ahead of the transcript (or from an older node), fall back to Session.plan.
   const newestPlan = useMemo(() => latestPlan(segs), [segs]);
   const sessionPlan = session?.plan;
-  const plan = useMemo(() => withSessionPlan(newestPlan, sessionPlan), [newestPlan, sessionPlan]);
+  const planActive = Boolean(working || lastLive);
+  const plan = useMemo(
+    () => withSessionPlan(newestPlan, sessionPlan, { segs, hasMore: tr.hasMore, working: planActive }),
+    [newestPlan, sessionPlan, segs, tr.hasMore, planActive],
+  );
   const planOut = usePlanOutOfView(scroller, plan?.id);
   // Close Plan in the pill's flyout hides it until the plan changes (cindy's PinnedPlanPanel)
   const [planClosed, closePlan] = usePlanClosed(`${mid}/${sid}`, plan);
@@ -3748,7 +3853,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const canRetry =
     lastLine?.kind === "apiError" && state !== "working" && !outgoing && sessionCan(session, "send") &&
     session?.turn_error_code !== FALLBACK_UNAVAILABLE && session?.turn_error_code !== "compaction_sealed" &&
-    session?.turn_error_code !== IMAGE_LIMIT_CODE && session?.turn_error_code !== CONTEXT_TOO_LONG_CODE &&
+    compactResendKind(undefined, session?.turn_error_code) === null &&
     session?.turn_error_kind !== "unrecoverable" && !gate.blocked;
   // An exhausted recovery chain (#7824): the last error card names the cause and reset time, and Retry stays offered
   // even for a safeguards-class error the parser calls non-transient. The marker is session-level, so only the last
@@ -3934,32 +4039,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   });
   // the run's time counts from the turn's start, as its "Working…" does (not from the session's last state change)
   const stateSince = session?.state_since;
-  const liveSeg = useMemo(() => {
-    const live = lines.flatMap((l) => l.kind === "supervision" ? l.lines : [l]).findLast((l) => l.kind === "segment" && l.live);
-    return live?.kind === "segment" ? live.seg : undefined;
-  }, [lines]);
-  const waitingPending = shownPending.some((p) => p.waits);
-  const postingPending = shownPending.some((p) => p.posting);
-  const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
-  const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
-  const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
-  const feedbackOwnedByLive = Boolean(liveSeg);
-  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
-  const hasFeedback = Boolean(
-    (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
-    (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
-  );
-  // Newest-page /items load failure when transcript is empty or not yet anchored to the latest tail page.
-  const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
-  const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
   const itemsRetrying = Boolean(tr.reloading || tr.retrying || tr.loading);
   const retryItems = () => {
     if (tr.reloading || tr.retrying || tr.loading) return;
     tr.reload();
     onRefresh?.();
   };
-  // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
-  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
+  const failedBefore = (id: string) => {
+    const list = placed.before.get(id);
+    return list ? [<OutboxBubbles key={`failed:${id}`} mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />] : [];
+  };
   const processing = !hasFeedback && !loadingChat && isAssistantMode && state === "working" && !backgroundOnly && !compactingOnly &&
     !liveSeg && (tr.loading || (opening && !tr.streaming) || outgoing > 0);
   const feedbackProcessing = sendFeedbackShown === "processing" || processing || ((sendFeedback === undefined || prePromoteHandoff) && acceptedPending);
@@ -4166,6 +4255,27 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const stacked = useMemo(() => turnSplit.rest.filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [turnSplit.rest, taskDecisionKeys]);
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
   const actionBarAsks = useMemo(() => (isMain ? docked : trayAsks).filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [isMain, docked, trayAsks, taskDecisionKeys]);
+  // Main watches all tasks in its tray. Only an owning conversation can use the
+  // composer's task slot, and live questions take precedence over a saved ask.
+  const later = useFeed((s) => s.later);
+  const ownerDock = assistant && !isMain && !embedded && !takeover && !picker && !composerLockedByHistory &&
+    !docked.length && !allTaskDecisions.length;
+  const ownedTasks = useStore((s) => ownerDock ? s.todos : undefined);
+  const decisionTodo = useMemo(() => {
+    if (!ownedTasks) return agentDecision;
+    let oldest: typeof agentDecision;
+    for (const todo of ownedTasks) {
+      if (!sameManager(todo.manager, skillManager) || !taskInConversation(todo, sid)) continue;
+      const ask = openAsk(todo);
+      if (ask?.outcome !== "decide" || ask.questions?.length || !waitsForOwner(todo) || later[decisionLaterKey(todo)]) continue;
+      if (!oldest || byTime(ask.asked_at, oldest.ask?.asked_at) < 0) oldest = todo;
+    }
+    return oldest;
+  }, [ownedTasks, agentDecision, skillManager, sid, later]);
+  const decisionKeyHere = decisionTodo && decisionLaterKey(decisionTodo);
+  const decisionDeferred = Boolean(decisionKeyHere && later[decisionKeyHere]);
+  const [trayOpen, setTrayOpen] = useState(false);
+  const [collapsedDecision, setCollapsedDecision] = useState<string>();
   // A card waits in this chat's dock (its own or a child's, a task decision here or in To Decide): the composer offers no
   // suggested reply, so the card stays the one place to answer it (#23226).
   const cardWaits = docked.length > 0 || taskDecisions.length > 0 || Boolean(decisionTodo && !decisionDeferred);
@@ -4235,24 +4345,22 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const answeredHere = teamShown || sideShown || subagentShown ? answered.filter((a) => !elsewhere(a.ix)) : answered;
   const delegatedHere = teamShown || sideShown || subagentShown ? delegated.filter((d) => !elsewhere(d.ix)) : delegated;
   const [pendingCardOpen, setPendingCardOpen] = useState(false);
-  const pendingCards = (stacked.length > 0 || answeredHere.length > 0 || delegatedHere.length > 0) && (
-    <Suspense fallback={null}><PendingCards
-      interactions={focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId)}
-      answered={answeredHere}
-      delegated={delegatedHere}
-      offerNext={inPage && !assistant ? { mid, sid } : undefined}
-      narrow={compactDock}
-      short={short && !cardField}
-      keyboard={keyboard}
-      reveal={commandInSlot && commandReveal?.pending === true}
-      onDismissKeyboard={() => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur()}
-      onOpenChange={setPendingCardOpen}
-    /></Suspense>
-  );
+  const pendingCards = messageStream["core/conversation.interactive-cards"]({
+    interactions: focusedFirst(stacked, commandInSlot ? commandReveal?.id : routeCardId),
+    answered: answeredHere,
+    delegated: delegatedHere,
+    offerNext: inPage && !assistant ? { mid, sid } : undefined,
+    narrow: compactDock,
+    short: short && !cardField,
+    keyboard,
+    reveal: commandInSlot && commandReveal?.pending === true,
+    onDismissKeyboard: () => composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur(),
+    onOpenChange: setPendingCardOpen,
+  });
 
   // One card slot (#23417): the Agent's own cards block it from going on, so they lead; the task decision its linked
   // task waits on opens from a row under them that says what it is. With only one of the two, no row and no extra press.
-  const decisionHere = Boolean(decisionTodo) && !decisionDeferred;
+  const decisionHere = Boolean(decisionTodo) && !decisionDeferred && (!assistant || (!trayOpen && collapsedDecision !== decisionKeyHere));
   const [decisionOpen, setDecisionOpen] = useState(false);
   const bothWait = Boolean(pendingCards) && decisionHere;
   useEffect(() => {
@@ -4274,18 +4382,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
 
   // No room for a card (a short screen, the keyboard up): the decision folds to one line, as the card stack does. The
   // line gives the room back the same way — dismissing the keyboard, or opening it where the screen is merely short.
-  const [decisionUnfolded, setDecisionUnfolded] = useState(false);
-  const noCardRoom = (short || keyboard) && !decisionUnfolded;
+  const [unfoldedDecision, setUnfoldedDecision] = useState<string>();
+  const foldDecision = short || (assistant && narrow);
+  const noCardRoom = keyboard || (foldDecision && unfoldedDecision !== decisionKeyHere);
   useEffect(() => {
-    if (!short && !keyboard) setDecisionUnfolded(false);
-  }, [short, keyboard, decisionTodo?.id, decisionTodo?.ask?.asked_at]);
+    if (!foldDecision && !keyboard) setUnfoldedDecision(undefined);
+  }, [foldDecision, keyboard]);
   const decisionSummary = showDecision && noCardRoom && (
     <FoldRow
       label={t("assistant-tasks.review_needs_user")}
       detail={decisionAsk?.headline || decisionAsk?.question || decisionAsk?.verdict || ""}
       onClick={() => {
         if (keyboard) composerBox.current?.querySelector<HTMLElement>(COMPOSER_INPUT)?.blur();
-        else setDecisionUnfolded(true);
+        else setUnfoldedDecision(decisionKeyHere);
       }}
     />
   );
@@ -4390,9 +4499,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
   } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
+  const hubSupportsAssistantSegments = useStore((s) => hubHas(s.features, ASSISTANT_SEGMENTS_FEATURE));
+  const bannerCompactKind = bannerError ? compactResendKind(bannerError.info.code, session?.turn_error_code) : null;
   const compactResend = compactResendSupport(session, {
     assistant,
     hubSupportsAssistantCompact,
+    hubSupportsAssistantSegments,
+    errorKind: bannerCompactKind,
     blocked: Boolean(gate.blocked),
     offline: Boolean(offlineLine),
     composerDisabled,
@@ -4413,7 +4526,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [isBannerCompactResend, bannerError, lines],
   );
   const canOfferCompactResend = Boolean(
-    isBannerCompactResend && compactResend.supported && canResendFailedTurn(failedTurnCandidate),
+    isBannerCompactResend && compactResend.supported && (compactResend.mode === "assistant-fresh-segment" || canResendFailedTurn(failedTurnCandidate)),
   );
   const compactAndResend = useCallback(async () => {
     if (!bannerError || !session || !compactResend.supported || !compactResend.mode || compactResendCtl.current) return;
@@ -4421,59 +4534,98 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       internalCompactIds: internalCompactIds.current,
       captured: deliveredPayloads.current,
     });
-    if (!canResendFailedTurn(candidate)) return;
+    const isFreshSegmentMode = compactResend.mode === "assistant-fresh-segment";
+    const hasCompletedWork = failedTurnHasCompletedWork(linesNow.current, bannerError.id, session);
+    if (!isFreshSegmentMode && !canResendFailedTurn(candidate)) return;
     const key = tailKey;
     const ctl = new AbortController();
     compactResendCtl.current = ctl;
     setCompactingToResend(true);
     try {
-      // Capture/recover full original payload (raw text + contexts/files + image bytes) BEFORE compaction starts.
-      const resolved = await resolveFailedTurnPayload(candidate, mid, sid, undefined, ctl.signal);
-      if (ctl.signal.aborted) return;
-      if (!resolved.ok) {
-        toast(t("chat-lines.compact_resend_unrecoverable"), "error");
-        return;
+      // Capture/recover full original payload (raw text + contexts/files + image bytes) BEFORE compaction/rotation starts.
+      // When the failed turn already completed tool calls, do NOT resend the prompt so completed actions are never repeated.
+      let resendPayload: OutgoingPayload | null = null;
+      // A timeout leaves delivery unknown even if no tool output was exported.
+      if (bannerCompactKind !== CONTEXT_STALLED_CODE && !hasCompletedWork && canResendFailedTurn(candidate)) {
+        const resolved = await resolveFailedTurnPayload(candidate, mid, sid, undefined, ctl.signal);
+        if (ctl.signal.aborted) return;
+        if (!resolved.ok) {
+          if (!isFreshSegmentMode) {
+            toast(t("chat-lines.compact_resend_unrecoverable"), "error");
+            return;
+          }
+        } else {
+          resendPayload = resolved.payload;
+        }
       }
-      const { waitForAssistantCompaction, snapshotTerminalCompaction, watchTerminalCompaction } = await import("../../lib/wait-for-compaction");
-      if (ctl.signal.aborted) return;
-      if (compactResend.mode === "assistant") {
-        const before = getSession(mid, sid)?.compaction;
-        await api(compactPath(sid), { method: "POST", json: compactBody(mid) });
-        window.dispatchEvent(new CustomEvent("persona:compact-requested", { detail: { mid, sid } }));
-        const outcome = await waitForAssistantCompaction(mid, sid, before, ctl.signal);
-        if (ctl.signal.aborted || outcome !== "done") return;
-      } else {
-        const compactId = uuid();
-        internalCompactIds.current.add(compactId);
-        const snapshot = snapshotTerminalCompaction(items.current, compactId);
-        const watcher = watchTerminalCompaction(
-          mid,
-          sid,
-          snapshot,
-          () => items.current,
-          (fn) => {
-            itemsListeners.current.add(fn);
-            return () => itemsListeners.current.delete(fn);
-          },
-          ctl.signal,
-        );
-        const sent = await deliver({ text: "/compact", images: [] }, compactId);
-        if (!sent || ctl.signal.aborted) {
-          watcher.cancel();
+      if (isFreshSegmentMode) {
+        await startFreshSegmentRecovery(session, ctl.signal);
+        if (ctl.signal.aborted) return;
+        if (hasCompletedWork || !resendPayload) {
+          if (key) setErrorRetried(key);
+          backToComposer();
+          toast(t("chat-lines.clean_context_ready"), "ok");
           return;
         }
-        watcher.markDelivered();
-        const outcome = await watcher.promise;
-        if (ctl.signal.aborted || outcome !== "done") return;
+      } else {
+        const { waitForAssistantCompaction, snapshotTerminalCompaction, watchTerminalCompaction } = await import("../../lib/wait-for-compaction");
+        if (ctl.signal.aborted) return;
+        if (compactResend.mode === "assistant") {
+          const before = getSession(mid, sid)?.compaction;
+          await api(compactPath(sid), { method: "POST", json: compactBody(mid) });
+          window.dispatchEvent(new CustomEvent("persona:compact-requested", { detail: { mid, sid } }));
+          const outcome = await waitForAssistantCompaction(mid, sid, before, ctl.signal);
+          if (ctl.signal.aborted) return;
+          if (outcome !== "done") {
+            const cur = getSession(mid, sid);
+            const compactHitMediaBudget =
+              inlineMediaBudgetError(cur?.compaction?.error) ||
+              inlineMediaBudgetError(cur?.turn_error) ||
+              cur?.turn_error_code === MEDIA_BUDGET_CODE;
+            if (!compactHitMediaBudget || !hubSupportsAssistantSegments) return;
+            await startFreshSegmentRecovery(cur ?? session, ctl.signal);
+            if (ctl.signal.aborted) return;
+            if (hasCompletedWork || !resendPayload) {
+              if (key) setErrorRetried(key);
+              backToComposer();
+              toast(t("chat-lines.clean_context_ready"), "ok");
+              return;
+            }
+          }
+        } else {
+          const compactId = uuid();
+          internalCompactIds.current.add(compactId);
+          const snapshot = snapshotTerminalCompaction(items.current, compactId);
+          const watcher = watchTerminalCompaction(
+            mid,
+            sid,
+            snapshot,
+            () => items.current,
+            (fn) => {
+              itemsListeners.current.add(fn);
+              return () => itemsListeners.current.delete(fn);
+            },
+            ctl.signal,
+          );
+          const sent = await deliver({ text: "/compact", images: [] }, compactId);
+          if (!sent || ctl.signal.aborted) {
+            watcher.cancel();
+            return;
+          }
+          watcher.markDelivered();
+          const outcome = await watcher.promise;
+          if (ctl.signal.aborted || outcome !== "done") return;
+        }
       }
+      if (!resendPayload) return;
       // Local composer picker commands (/model, /permissions) open their picker without marking errorRetried or posting.
-      if (openPickerCommand(draftKey, resolved.payload.text, resolved.payload.images.length)) {
+      if (openPickerCommand(draftKey, resendPayload.text, resendPayload.images.length)) {
         backToComposer();
         return;
       }
       if (key) setErrorRetried(key);
       backToComposer();
-      const went = await sendMessageNow.current(resolved.payload);
+      const went = await sendMessageNow.current(resendPayload);
       if (!went && key) setErrorRetried((k) => (k === key ? undefined : k));
     } catch (error) {
       if (!ctl.signal.aborted) toast(t("assistant-assistantchat.compact_start_failed", { error: errorText(error) }), "error");
@@ -4484,7 +4636,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- backToComposer reads stable refs and fine media state
-  }, [bannerError, session, compactResend.supported, compactResend.mode, tailKey, mid, sid, draftKey, deliver]);
+  }, [bannerError, bannerCompactKind, session, compactResend.supported, compactResend.mode, hubSupportsAssistantSegments, tailKey, mid, sid, draftKey, deliver]);
 
   const locateTarget = useMemo<SidebarLocateTarget | undefined>(() => {
     if (chrome) return undefined;
@@ -4544,27 +4696,26 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onTakeOver={footerTakeover && !footerTakeoverVisible && (claudeTakeover ?? session?.capabilities?.takeover)?.can_resume ? triggerTakeOver : undefined}
         onContinueTakeover={footerTakeover && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
+        leaderView={leaderView}
       />}
-      {chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
-        <Suspense fallback={null}>
-          <SessionRelationBar session={session} assistant={assistantInfo} />
-        </Suspense>
-      )}
-      {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
-      {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {(!topicsLayout || chromePlacements.showTopicsBar) && isAssistant && !embedded && !notFound && (
-        <ConversationTopicsSlot
-          layout={topicsLayout}
-          key={`${mid}/${sid}`}
-          sid={sid}
-          mid={mid}
-          manager={session?.manager ?? assistantManager}
-          persistentFallback={isMain || directionName !== undefined}
-          onJumpToItem={jumpToTopicItem}
-          onOpenTodo={openTask}
-        />
-      )}
+      <ConversationFrame
+        chromePlacements={chromePlacements} session={session} assistantInfo={assistantInfo}
+        embedded={embedded} isMain={isMain} notFound={notFound}
+        topics={isAssistant && !embedded && !notFound && {
+          mid, sid, layout: topicsLayout, manager: session?.manager ?? assistantManager,
+          persistentFallback: isMain || directionName !== undefined, onJumpToItem: jumpToTopicItem, onOpenTodo: openTask,
+        }}
+        leaderView={leaderView} lines={allLines} displayItems={displayItems}
+      >
+        {workspaceCheckpointFork && !embedded && !notFound && session && (
+          <Suspense fallback={null}>
+            <CheckpointForkBar key={`${mid}/${sid}`} mid={mid} sid={sid} />
+          </Suspense>
+        )}
+        {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
+        {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
+        {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
+      </ConversationFrame>
       {!embedded && banner}
       {showAutoClassifierBanner && session && autoClassifierFailure && (
         <Suspense fallback={null}>
@@ -4884,6 +5035,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             lower={Boolean(picked && !search.open)}
           />
         )}
+        {live.cacheRefreshing && !viewingHistory && !embedded && (
+          <div role="status" data-testid="chat-cache-updating"
+            className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-1 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
+            {t("chat-chatview.updating")}
+          </div>
+        )}
       </div>
 
       <div
@@ -4917,7 +5074,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               focusDecision={commandReveal?.pending ? `${commandReveal.id}\0c${commandReveal.seq}` : routeCardKey}
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
-              replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} />
+              replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
@@ -4941,7 +5098,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {decisionSummary}
         {showDecision && !noCardRoom && decisionTodo && (
           <Suspense fallback={null}>
-            <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} dock />
+            <TaskDecision key={`${decisionTodo.manager}/${decisionTodo.id}/${decisionTodo.ask?.asked_at}`} decision={decisionTodo} rowKey={`task:${decisionTodo.id}`} dock
+              aside={assistant} onCollapse={assistant ? () => setCollapsedDecision(decisionKeyHere) : undefined} />
           </Suspense>
         )}
         {!assistant && session?.model_fallback && <Suspense fallback={null}><ModelFallbackCard session={session} headless={false} /></Suspense>}
@@ -5014,6 +5172,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {/* the goal it works toward, right over the composer as cindy's goal indicator (#5421) */}
         {chromePlacements.showGoalBar && session?.goal && !assistant && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
         </div>
+        {/* Host-protected Stop control for an active background round when the optional status bar is hidden or in WaitingView (#33413). */}
+        {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(wait)) && (
+          <div data-background-stop-fallback className="flex shrink-0 items-center justify-end px-2">
+            <StopButton stopping={stopping} onStop={interrupt} />
+          </div>
+        )}
         {composerAction.slot}
         {chatBar.bar("composer")}
         {/* picking messages to forward (#3838): the bar in the composer's place, which stays with its draft */}
@@ -5072,7 +5236,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           hideTopWhenCollapsed={!hasQueue}
           collapsedAction={!isAssistantMode && foregroundWorking && canStopForeground
             ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
-          modelSummary={session ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
+          modelSummary={session && composerLayout.visibility["core/composer.model"] !== "hidden" ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
           {({ autoFocus, top, collapsed }) => (
             <Composer
@@ -5350,6 +5514,7 @@ export const Header = memo(function Header({
   onTakeOver,
   onContinueTakeover,
   takeoverBusy = false,
+  leaderView,
 }: {
   session?: Session;
   locateTarget?: SidebarLocateTarget;
@@ -5405,6 +5570,8 @@ export const Header = memo(function Header({
   onContinueTakeover?: () => void;
   /** Disables top-bar ⋯ takeover items while a takeover request or confirmation dialog is active. */
   takeoverBusy?: boolean;
+  /** Existing direction view controls, available only after the leader-timeline placement is explicitly enabled. */
+  leaderView?: LeaderView;
 }) {
   const preferTab = useHerdrTabName();
   const rpgIcons = useRpgRoleIcons();
@@ -5419,6 +5586,8 @@ export const Header = memo(function Header({
           : undefined;
   const primaryTab = session && !assistant && !direction ? sessionDisplayTab(session, preferTab) : "";
   const title = primaryTab || baseTitle;
+  // Auto Rename asked (#32843): "Renaming…" until the server's new name arrives, as the sidebar row says
+  const naming = useAgentNaming(session?.machine_id, session?.session_id);
   const titleDetail = primaryTab && session ? sessionTitleDetail(session, preferTab) : "";
   const identity = useAssistantIdentity();
   const layout = useLayout();
@@ -5476,7 +5645,10 @@ export const Header = memo(function Header({
   };
   const [linkTodoOpen, setLinkTodoOpen] = useState(false);
   const [moveDirectionOpen, setMoveDirectionOpen] = useState(false);
+  const [directionHandoffOpen, setDirectionHandoffOpen] = useState(false);
   const [sharingOpen, setSharingOpen] = useState(false);
+  const assistantInfo = useStore((s) => s.assistant);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const allowed = session ? sessionMenuActions(session) : [];
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../lib/attach-live").then((m) => m.attachLive(session));
@@ -5731,6 +5903,14 @@ export const Header = memo(function Header({
       onSelect: () => setDialog("rename"),
     });
   }
+  if (session && !main && !builtIn && canAutoRename(session, features)) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_AUTO_RENAME,
+      menuKey: "auto-rename",
+      disabled: naming,
+      onSelect: () => startAutoRename(session),
+    });
+  }
   if (session) {
     offeredHeaderActions.push({
       id: CONVERSATION_EXPORT,
@@ -5878,6 +6058,13 @@ export const Header = memo(function Header({
       onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
     });
   }
+  if (session && assistant && !archived && canHandoffDirection(session, { assistant: assistantInfo, main, leader: direction, builtIn, readOnly: readOnlySession })) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_DIRECTION_HANDOFF,
+      disabled: session.status === "working" || session.compaction?.state === "running",
+      onSelect: () => setDirectionHandoffOpen(true),
+    });
+  }
   const widthControl = chatWidthControl.useModule(!compactHeaderWidth && Boolean(projectedPlacements?.regular.entries.some(
     (entry) => entry.id === CONVERSATION_CHAT_WIDTH && entry.visibility !== "hidden",
   )));
@@ -5912,6 +6099,7 @@ export const Header = memo(function Header({
   });
 
   const menuLayout = agentMenuLayout.useModule(Boolean(session && menu.anchor));
+  const leaderLabels = leaderTimelineModule.useModule(Boolean(menu.anchor && leaderView))?.leaderTimelineLabels();
   const archiveMenuItems = session && menuLayout
     ? menuLayout.chatArchiveItems(session, features, archived, () => setDialog("delete"))
         .filter(({ key }) => key === "archive" ? overflowIds.has(CONVERSATION_ARCHIVE)
@@ -6042,10 +6230,20 @@ export const Header = memo(function Header({
     : panelItems.length && sessionItems.length
       ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
       : [...panelItems, ...sessionItems];
+  if (leaderView && leaderLabels) {
+    if (items.length) items[0] = { ...items[0], divider: true };
+    items.unshift(
+      { key: "leader-view-focused", label: leaderLabels.focused, icon: "list-filter", radio: true, checked: !leaderView.expanded, onSelect: leaderView.collapse },
+      { key: "leader-view-full", label: leaderLabels.fullLog, icon: "list", radio: true, checked: leaderView.expanded, onSelect: leaderView.expand },
+      leaderView.barHidden
+        ? { key: "leader-bar-visibility", label: leaderLabels.showBar, icon: "eye", onSelect: leaderView.restore }
+        : { key: "leader-bar-visibility", label: leaderLabels.hideBar, icon: "eye-off", onSelect: leaderView.dismiss },
+    );
+  }
   // ⋯ sits at the right end of the header toolbar; on the main assistant page desktop uses the title pill on the left,
   // so ⋯ only appears on narrow screens when the shell switch hides the title.
   const assistantTitleMenu = Boolean(assistant && main);
-  const showMore = items.length > 0 && (!assistantTitleMenu || Boolean(topCenter));
+  const showMore = (items.length > 0 || Boolean(leaderView)) && (!assistantTitleMenu || Boolean(topCenter));
   const moreHiddenOnWide = assistantTitleMenu && Boolean(topCenter);
   const showTakeoverButton = Boolean(
     fixed.controls.has("takeover-button") && !assistant && !hideTakeoverButtons && session &&
@@ -6112,7 +6310,7 @@ export const Header = memo(function Header({
             data-chat-title
             className={cx(titleClass, "cursor-default truncate select-none")}
           >
-            {chrome?.title || title}
+            {chrome?.title || (naming ? t("chat-chatview.auto_renaming") : title)}
           </h1>
         )}
         {!editing && fixed.controls.has("panel-beside") && chrome?.beside}
@@ -6247,6 +6445,7 @@ export const Header = memo(function Header({
       {session && <SideChatDialog open={dialog === "side"} onClose={() => setDialog(null)} session={session} />}
       <LinkTodoDialog open={linkTodoOpen} session={session} onClose={() => setLinkTodoOpen(false)} />
       <MoveToDirectionDialog open={moveDirectionOpen} session={session} onClose={() => setMoveDirectionOpen(false)} />
+      <DirectionHandoffDialog open={directionHandoffOpen} session={session} onClose={() => setDirectionHandoffOpen(false)} />
       {/* the link is titled as this header names the chat, not with a placeholder ("New chat", a folder's name) */}
       {session && sharingOpen && <SharingDialog key={`${session.machine_id}/${session.session_id}/${session.manager ?? ""}`} session={session} targetKind={assistant || main ? "assistant" : "agent"}
         title={main || direction || primaryTab || (assistant ? conversationTitle(session) !== t("assistant-conversations.untitled") : session.title?.trim()) ? title : undefined} onClose={() => setSharingOpen(false)} />}

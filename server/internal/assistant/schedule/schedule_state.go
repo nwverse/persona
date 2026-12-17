@@ -119,16 +119,20 @@ func TaskStatePrompt(task Task) string {
 // A recurring task's prompt hands the run its key on a line of its own (taskStatePrompt): taskStateRunHead, the key,
 // taskStateRunTail. That line of a prompt the hub sent for a run is the only place a key is taken from
 // (latestRunPrompt).
-const (
-	taskStateRunHead = "（At the end of this run, if the task state changed, call schedule_state_set with run_key "    // i18n-ignore: English prompt delimiters, not Chinese copy
-	taskStateRunTail = " and the updated state text (up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
-)
+const taskStateRunHead = "（At the end of this run, if the task state changed, call schedule_state_set with run_key " // i18n-ignore: English prompt delimiters, not Chinese copy
+
+const taskStateRunTail = " and text set to the updated state (the parameter is named text, not state; up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
+
+// taskStateRunTailLegacy is the previous wording ("the updated state text"), which models misread as a state
+// parameter. It stays parseable so a hub upgrade still reads the key from a prompt an older hub sent for a run in
+// flight (#33593, rolling upgrade).
+const taskStateRunTailLegacy = " and the updated state text (up to 4096 bytes). Keep cursors and what was already reported.）" // i18n-ignore: English prompt delimiters, not Chinese copy
 
 type TaskStateDraft struct {
 	Machine  string `json:"-"`
 	Session  string `json:"-"`
 	Text     string `json:"-"`
-	openedAt time.Time
+	deadline time.Time
 }
 
 func (c *Component) OpenTaskStateDraft() string {
@@ -138,13 +142,12 @@ func (c *Component) OpenTaskStateDraft() string {
 	if c.sched.StateDrafts == nil {
 		c.sched.StateDrafts = make(map[string]TaskStateDraft)
 	}
-	c.sched.StateDrafts[key] = TaskStateDraft{openedAt: c.scheduleNow()}
+	c.sched.StateDrafts[key] = TaskStateDraft{deadline: c.runWatchCapAt(time.Time{}, c.scheduleNow())}
 	return key
 }
 
-// restoreTaskStateDraft reopens an active scheduled run's state draft after a manager restart,
-// preserving the original run start time so the runWatchTimeout deadline is not extended.
-func (c *Component) restoreTaskStateDraft(key string, openedAt time.Time) {
+// restoreTaskStateDraft reopens a run's state draft up to the recovered watch's cap.
+func (c *Component) restoreTaskStateDraft(key string, capAt time.Time) {
 	if key == "" {
 		return
 	}
@@ -154,7 +157,7 @@ func (c *Component) restoreTaskStateDraft(key string, openedAt time.Time) {
 		c.sched.StateDrafts = make(map[string]TaskStateDraft)
 	}
 	if _, exists := c.sched.StateDrafts[key]; !exists {
-		c.sched.StateDrafts[key] = TaskStateDraft{openedAt: openedAt}
+		c.sched.StateDrafts[key] = TaskStateDraft{deadline: capAt}
 	}
 }
 
@@ -173,14 +176,22 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 	var input struct {
 		RunKey string  `json:"run_key"`
 		Text   *string `json:"text"`
+		// State is a tolerated alias for Text: the old prompt wording ("the updated state text") led models to send
+		// state instead of text (#33593). It is intentionally absent from the tool schema. RawMessage keeps a
+		// non-string state (a model may send an object) from failing the whole decode.
+		State json.RawMessage `json:"state"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
 		return "", err
 	}
-	if input.RunKey == "" || input.Text == nil || machine == "" || session == "" {
-		return "", fmt.Errorf("schedule_state_set requires the current run key and state text")
+	text, err := resolveScheduleStateText(input.Text, input.State)
+	if err != nil {
+		return "", err
 	}
-	if err := validateTaskState(*input.Text); err != nil {
+	if input.RunKey == "" || text == nil || machine == "" || session == "" {
+		return "", fmt.Errorf("schedule_state_set requires the current run key and text")
+	}
+	if err := validateTaskState(*text); err != nil {
 		return "", err
 	}
 	items, ok := c.taskStateItems(ctx, machine, session)
@@ -190,13 +201,46 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
 	draft, ok := c.sched.StateDrafts[input.RunKey]
-	if !ok || (!draft.openedAt.IsZero() && c.scheduleNow().Sub(draft.openedAt) > RunWatchTimeout) {
+	if !ok || (!draft.deadline.IsZero() && !c.scheduleNow().Before(draft.deadline)) {
 		delete(c.sched.StateDrafts, input.RunKey)
 		return "", fmt.Errorf("this scheduled run is no longer accepting state")
 	}
-	draft.Machine, draft.Session, draft.Text = machine, session, *input.Text
+	draft.Machine, draft.Session, draft.Text = machine, session, *text
 	c.sched.StateDrafts[input.RunKey] = draft
 	return "State staged, but not yet saved. The hub attempts to save it after confirming that this run succeeded.", nil
+}
+
+// resolveScheduleStateText picks the state payload from the documented text parameter and the state alias. A nil
+// result with a nil error means neither was supplied; when both are supplied as strings they must agree. An empty
+// string is a real value (it clears the note), so presence is tracked with pointers. A non-string state is ignored
+// when text is valid, and reported clearly when state is the only payload.
+func resolveScheduleStateText(text *string, state json.RawMessage) (*string, error) {
+	stateValue, stateString, statePresent := scheduleStateAlias(state)
+	if text != nil {
+		if statePresent && stateString && *text != stateValue {
+			return nil, fmt.Errorf("schedule_state_set received both text and state with different values; pass text only")
+		}
+		return text, nil
+	}
+	if !statePresent {
+		return nil, nil
+	}
+	if !stateString {
+		return nil, fmt.Errorf("schedule_state_set state must be a string; pass the updated state as the text parameter")
+	}
+	return &stateValue, nil
+}
+
+// scheduleStateAlias decodes the state alias. An absent or JSON-null field reports present=false; a non-string JSON
+// value reports present=true with isString=false.
+func scheduleStateAlias(raw json.RawMessage) (value string, isString, present bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false, false
+	}
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return value, true, true
+	}
+	return "", false, true
 }
 
 // latestRunPrompt is where in items the conversation's latest scheduled run's prompt is, and the run key it hands out:
@@ -225,12 +269,23 @@ func runKeyIn(it proto.Item) string {
 	}
 	for line := range strings.SplitSeq(it.Text, "\n") {
 		if rest, ok := strings.CutPrefix(line, taskStateRunHead); ok {
-			if key, ok := strings.CutSuffix(rest, taskStateRunTail); ok && key != "" {
+			if key, ok := runKeyFromTail(rest); ok && key != "" {
 				return key
 			}
 		}
 	}
 	return ""
+}
+
+// runKeyFromTail reads the key between the head and the line's tail. It accepts the current tail and
+// taskStateRunTailLegacy so a hub upgrade still parses a prompt an older hub sent for a run in flight.
+func runKeyFromTail(rest string) (string, bool) {
+	for _, tail := range []string{taskStateRunTail, taskStateRunTailLegacy} {
+		if key, ok := strings.CutSuffix(rest, tail); ok {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 // TaskStateTurns is how many of a conversation's latest turns the run key is looked for in, as the node pages turns:
@@ -364,9 +419,9 @@ func (c *Component) logWatchSettlement(run ScheduleRun, key string, d watchSettl
 // stop (an assistant conversation does not read as working for its background work, backgroundState, and its row does
 // not list its subagents), and the draft was gone by the time it was staged. So when nothing is staged yet and the run
 // has background work that has not reported back, the draft stays open until it has and the conversation is idle, or
-// the run's watch (ctx) ends. A run that staged its state already, or sent nothing to the background, is saved at its
+// the run's watch window ends. A run that staged its state already, or sent nothing to the background, is saved at its
 // first stop as before. sess is the conversation as its turn ended.
-func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session) (proto.Session, watchSettlement) {
+func (c *Component) finishTaskStateRun(baseCtx context.Context, window *scheduledWatchWindow, t Task, run ScheduleRun, machine string, sess proto.Session) (proto.Session, watchSettlement) {
 	d := watchSettlement{promptStatus: promptStatusNotRead}
 	if schedulewatch.SessionHardStopped(sess) {
 		d.exitReason = "hard_stop"
@@ -380,6 +435,8 @@ func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run Schedule
 		d.exitReason = "needs_you"
 		return sess, d
 	}
+	ctx, cancelVerify := context.WithTimeout(baseCtx, runWatchVerifyTimeout)
+	defer func() { cancelVerify() }()
 	items, read := c.taskStateItems(ctx, machine, run.SessionID)
 	if read {
 		d.observe(items, t.StateRunKey)
@@ -401,10 +458,11 @@ func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run Schedule
 		needWait = true
 	}
 	for {
-		if needWait {
+		if needWait || ctx.Err() != nil {
 			var why string
 			var ok bool
-			items, sess, ok, why = c.waitRunBackground(ctx, machine, run.SessionID, t.StateRunKey)
+			cancelVerify()
+			items, sess, ok, why = c.waitRunBackground(window, machine, run.SessionID, t.StateRunKey)
 			d.exitReason = why
 			if !ok {
 				if items != nil {
@@ -412,12 +470,14 @@ func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run Schedule
 				}
 				return sess, d
 			}
+			ctx, cancelVerify = context.WithTimeout(baseCtx, runWatchVerifyTimeout)
 			d.observe(items, t.StateRunKey)
 		}
 		status := runPromptEvidence(items, t.StateRunKey)
 		d.promptStatus, d.promptFound = status, status == promptStatusCurrent || status == promptStatusSuperseded
 		if status == promptStatusSuperseded {
 			if c.newestItemInPage(ctx, machine, run.SessionID, items) {
+				cancelVerify()
 				d.exitReason = "prompt_superseded"
 				return sess, d
 			}
@@ -433,11 +493,8 @@ func (c *Component) finishTaskStateRun(ctx context.Context, t Task, run Schedule
 			if sess.TurnError == "" && c.LastTurnAPIError(ctx, machine, run.SessionID) == "" {
 				c.FinishTaskState(ctx, t, run)
 			}
+			cancelVerify()
 			d.exitReason = "turn_ended"
-			return sess, d
-		}
-		if ctx.Err() != nil {
-			d.exitReason = "watch_context"
 			return sess, d
 		}
 		needWait = true
@@ -478,7 +535,7 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 // waitRunBackground waits for a settled, answered page of this run. A page that does not contain the run prompt is
 // unknown unless it is fresh and carries a different latest scheduled prompt; unknown reads get a short bounded
 // grace. Active session or transcript work keeps the wait open past that budget until the watch context ends.
-func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool, exitReason string) {
+func (s *Component) waitRunBackground(window *scheduledWatchWindow, machine, sid, key string) (items []proto.Item, sess proto.Session, ok bool, exitReason string) {
 	poll := TurnPollInterval
 	if s.turnPoll > 0 {
 		poll = s.turnPoll
@@ -488,10 +545,18 @@ func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key str
 	looked := ""
 	hasLooked, lookedStaged, lookedCurrent := false, false, false
 	for {
+		ctx := window.ctx
 		select {
 		case <-ctx.Done():
-			return nil, proto.Session{}, false, "watch_context"
 		case <-time.After(poll):
+		}
+		if ctx.Err() != nil {
+			if window.extend == nil || window.extend(true) == nil {
+				return nil, proto.Session{}, false, "watch_context"
+			}
+			quiet, unknown, hasLooked = 0, 0, false
+			needsYou.Reset()
+			continue
 		}
 		c, read := s.ownSession(ctx, machine, sid)
 		if !read {
@@ -499,6 +564,9 @@ func (s *Component) waitRunBackground(ctx context.Context, machine, sid, key str
 			quiet, unknown = 0, 0
 			needsYou.Reset()
 			continue
+		}
+		if window.observe != nil {
+			window.observe(c)
 		}
 		if schedulewatch.SessionHardStopped(c) {
 			return nil, proto.Session{}, false, "hard_stop"

@@ -39,14 +39,8 @@ func (c *NativeCache) Delete(homes ...string) {
 	c.mu.Unlock()
 }
 
-// Read returns per-thread queued display texts and client_msg_ids from the newest queue_*.sqlite
-// database in home, plus whether a queue database exists on disk.
-func (c *NativeCache) Read(
-	home string,
-	errRetry time.Duration,
-	stampFor func(dbPath string) string,
-	query func(ctx context.Context, dbPath, sql string, into any) error,
-) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
+// LatestDB returns the highest-numbered queue_*.sqlite path inside home.
+func LatestDB(home string) string {
 	paths, _ := filepath.Glob(filepath.Join(home, "queue_*.sqlite"))
 	db, version := "", -1
 	for _, path := range paths {
@@ -55,6 +49,28 @@ func (c *NativeCache) Read(
 			db, version = path, v
 		}
 	}
+	return db
+}
+
+// Read returns per-thread queued display texts and client_msg_ids from the newest queue_*.sqlite
+// database in home, plus whether a queue database exists on disk.
+func (c *NativeCache) Read(
+	home string,
+	errRetry time.Duration,
+	stampFor func(dbPath string) string,
+	query func(ctx context.Context, dbPath, sql string, into any) error,
+) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
+	return c.ReadDB(home, LatestDB(home), errRetry, stampFor, query)
+}
+
+// ReadDB returns per-thread queued display texts and client_msg_ids from db for home, plus whether
+// a queue database exists on disk. Passing an empty db clears any cached entry for home.
+func (c *NativeCache) ReadDB(
+	home, db string,
+	errRetry time.Duration,
+	stampFor func(dbPath string) string,
+	query func(ctx context.Context, dbPath, sql string, into any) error,
+) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
 	if db == "" {
 		c.Delete(home)
 		return map[string][]string{}, map[string][]string{}, false, nil

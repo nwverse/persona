@@ -1,11 +1,13 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,5 +244,81 @@ func TestCodexQueueExternalDeleteMarksWithdrawnAndFreesEcho(t *testing.T) {
 	}
 	if ids := n.withdrawnQueuedIDs(sid); len(ids) != 2 || ids[0] != cidDeleted || ids[1] != "cid-restored" {
 		t.Fatalf("repaired id remained in withdrawnQueuedIDs: %v", ids)
+	}
+}
+
+func TestCodexNativeQueueCachesByFileStamp(t *testing.T) {
+	sqlite := sqlite3WithJSON(t)
+	home := t.TempDir()
+	db := filepath.Join(home, "queue_1.sqlite")
+	sql := func(query string) {
+		t.Helper()
+		if out, err := exec.Command(sqlite, db, query).CombinedOutput(); err != nil {
+			t.Fatalf("sqlite: %v: %s", err, out)
+		}
+	}
+	sql(`PRAGMA journal_mode=WAL;
+CREATE TABLE queued_items(id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER, created_at_ms INTEGER);
+INSERT INTO queued_items VALUES ('one','` + remoteRaw + `','{"UserInput":{"content":[{"type":"text","text":"first"}]}}',1,1);`)
+
+	var calls atomic.Int32
+	origQuery := codexNativeQueueQuery
+	codexNativeQueueQuery = func(ctx context.Context, path, q string, into any) error {
+		calls.Add(1)
+		return origQuery(ctx, path, q, into)
+	}
+	t.Cleanup(func() {
+		codexNativeQueueQuery = origQuery
+		codexNativeQueueCache.Delete(home)
+	})
+
+	// First read queries SQLite once.
+	got, err := codexNativeQueue(home)
+	if err != nil || !reflect.DeepEqual(got[remoteRaw], []string{"first"}) {
+		t.Fatalf("first read = %v, %v", got, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after first read = %d, want 1", calls.Load())
+	}
+
+	// Unchanged DB/WAL hits the cache without spawning sqlite3.
+	got, err = codexNativeQueue(home)
+	if err != nil || !reflect.DeepEqual(got[remoteRaw], []string{"first"}) {
+		t.Fatalf("cached read = %v, %v", got, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after cached read = %d, want 1", calls.Load())
+	}
+
+	// Mutating the returned map does not corrupt the cache.
+	got[remoteRaw][0] = "mutated"
+	got2, err := codexNativeQueue(home)
+	if err != nil || !reflect.DeepEqual(got2[remoteRaw], []string{"first"}) {
+		t.Fatalf("cache polluted = %v, %v", got2, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after clone check = %d, want 1", calls.Load())
+	}
+
+	// Updating the DB invalidates the stamp and refreshes the queue.
+	sql(`INSERT INTO queued_items VALUES ('two','` + remoteRaw + `','{"UserInput":{"content":[{"type":"text","text":"second"}]}}',2,2);`)
+	got, err = codexNativeQueue(home)
+	if err != nil || !reflect.DeepEqual(got[remoteRaw], []string{"first", "second"}) {
+		t.Fatalf("refreshed read = %v, %v", got, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls after DB update = %d, want 2", calls.Load())
+	}
+
+	// Removing queue_*.sqlite clears cached entries without spawning sqlite3.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(db + suffix)
+	}
+	got, err = codexNativeQueue(home)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("removed db read = %v, %v", got, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls after DB removal = %d, want 2", calls.Load())
 	}
 }

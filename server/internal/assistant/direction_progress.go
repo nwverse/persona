@@ -190,6 +190,10 @@ func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[str
 
 // directionNames can include ended directions for to-do attribution. Only cfg.Leaders are current leaders.
 func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]shownTitle, includeEnded bool) map[string]string {
+	leaders := cfg.Leaders
+	if !includeEnded && len(leaders) == 0 {
+		return nil
+	}
 	b := &s.directions
 	b.mu.Lock()
 	loaded := s.directionsLocked(ctx)
@@ -200,8 +204,8 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 		b.mu.Unlock()
 		return nil
 	}
-	records := make(map[string]direction, len(cfg.Leaders))
-	for _, id := range cfg.Leaders {
+	records := make(map[string]direction, len(leaders))
+	for _, id := range leaders {
 		if id == "" || id == cfg.Main {
 			continue
 		}
@@ -372,7 +376,10 @@ func (s *Service) privateSpaceName(ctx context.Context) string {
 }
 
 func (s *Service) privateSeats(ctx context.Context, viewer string) map[string]bool {
-	seats, _ := s.supervisors(ctx).Spaces(ctx)
+	seats, err := s.supervisors(ctx).Spaces(ctx)
+	if err != nil {
+		return nil
+	}
 	hidden := map[string]bool{}
 	for _, seat := range seats {
 		if s.privateSupervisor(ctx, seat.Space) {
