@@ -420,12 +420,14 @@ type Provider struct {
 	// the main DeepSeek key even when chat_key names another chat key. Never read from or written to JSON.
 	ttsCredential string
 
-	// chatHeadersDropped records that decoded chat_headers held a non-string entry, so validation warns.
+	// chatHeadersDropped records that decoded chat_headers held a non-string, null or empty entry, so validation
+	// warns.
 	chatHeadersDropped bool
 }
 
-// UnmarshalJSON decodes a provider, reading chat_headers leniently: an entry whose value is not a JSON string is
-// dropped and validation records WarnChatHeaders, instead of a decode error stopping the extension.
+// UnmarshalJSON decodes a provider, reading chat_headers leniently: an entry whose value is not a JSON string, is
+// null, or is empty is dropped and validation records WarnChatHeaders, instead of a decode error stopping the
+// extension.
 func (p *Provider) UnmarshalJSON(data []byte) error {
 	type plain Provider
 	raw := struct {
@@ -447,7 +449,7 @@ func (p *Provider) UnmarshalJSON(data []byte) error {
 	headers := make(map[string]string, len(entries))
 	for k, v := range entries {
 		var s string
-		if err := json.Unmarshal(v, &s); err != nil {
+		if string(bytes.TrimSpace(v)) == "null" || json.Unmarshal(v, &s) != nil || s == "" {
 			p.chatHeadersDropped = true
 			continue
 		}
