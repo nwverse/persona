@@ -260,23 +260,23 @@ func (c *Component) retireMemory(ctx context.Context, e *kb.Engine, kind, id str
 			notRetired = append(notRetired, "(empty id): no record named")
 			continue
 		}
-		res, err := e.RetireProjectMemoryDetailed(project.Slug, id, item.Reason, by, now)
+		tomb, status, err := e.RetireProjectMemoryDetailed(project.Slug, id, item.Reason, by, now)
 		if err != nil {
 			notRetired = append(notRetired, fmt.Sprintf("- %s: %v", id, err))
 			continue
 		}
-		switch res.State {
-		case kb.RetireStateCreated:
-			line := fmt.Sprintf("- %s -> tombstone %s", id, res.Tombstone.ID)
-			if text := clipRetireReceiptText(res.Tombstone.Conclusion); text != "" {
+		switch status {
+		case "created":
+			line := fmt.Sprintf("- %s -> tombstone %s", id, tomb.ID)
+			if text := clipRetireReceiptText(tomb.Conclusion); text != "" {
 				line += ": " + text
 			}
 			retired = append(retired, line)
-		case kb.RetireStateAlready:
-			already = append(already, fmt.Sprintf("- %s: already retired by %s", id, res.Tombstone.ID))
-		case kb.RetireStateTombstone:
+		case "already":
+			already = append(already, fmt.Sprintf("- %s: already retired by %s", id, tomb.ID))
+		case "tombstone":
 			already = append(already, fmt.Sprintf("- %s: that id is itself a retirement tombstone", id))
-		case kb.RetireStateHidden:
+		case "hidden":
 			already = append(already, fmt.Sprintf("- %s: already hidden by a newer record", id))
 		}
 	}

@@ -680,28 +680,14 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	return nil
 }
 
-// RetireState classifies how a retire request resolved its target.
-type RetireState string
-
+// Retire resolution statuses returned as plain strings so the kb package adds no exported named primitive/record
+// type (the internal/kb app-* ratchets only fall). Callers outside kb switch on these literal values.
 const (
-	// RetireStateCreated means a new memory_retired tombstone was appended.
-	RetireStateCreated RetireState = "created"
-	// RetireStateAlready means a tombstone already names the target id; the first tombstone is returned.
-	RetireStateAlready RetireState = "already"
-	// RetireStateTombstone means the requested id is itself a memory_retired tombstone. It is an idempotent no-op
-	// that returns that tombstone and writes nothing.
-	RetireStateTombstone RetireState = "tombstone"
-	// RetireStateHidden means the target is already hidden by a newer record (supersedes_id) and has no tombstone;
-	// retiring it is an idempotent no-op that writes nothing.
-	RetireStateHidden RetireState = "hidden"
+	retireStatusCreated   = "created"   // a new memory_retired tombstone was appended
+	retireStatusAlready   = "already"   // a tombstone already names the target id
+	retireStatusTombstone = "tombstone" // the requested id is itself a memory_retired tombstone
+	retireStatusHidden    = "hidden"    // the target is already hidden by a newer supersedes_id record
 )
-
-// RetireResult is the outcome of one RetireProjectMemoryDetailed call. Tombstone is the newly written or pre-existing
-// tombstone; it is zero for RetireStateHidden, where no tombstone applies.
-type RetireResult struct {
-	Tombstone ProjectMemoryRecord
-	State     RetireState
-}
 
 // RetireProjectMemory appends a memory_retired tombstone for one effective outcome, decision or pitfall of slug. The
 // tombstone names the target through SupersedesID, so every read that already honors supersedes_id stops showing it
@@ -712,23 +698,24 @@ type RetireResult struct {
 // ErrMemoryRecordGone and writes nothing; a lesson id fails with ErrMemoryRetireLesson because lessons have their own
 // owner-only route. by is ProjectMemoryOwner or ProjectMemoryLeader and is stored as Verification.
 func (e *Engine) RetireProjectMemory(slug, id, reason, by string, now time.Time) (ProjectMemoryRecord, error) {
-	res, err := e.RetireProjectMemoryDetailed(slug, id, reason, by, now)
-	return res.Tombstone, err
+	tomb, _, err := e.RetireProjectMemoryDetailed(slug, id, reason, by, now)
+	return tomb, err
 }
 
-// RetireProjectMemoryDetailed is RetireProjectMemory with the resolution state, so callers can count only tombstones
-// this call actually created and report idempotent no-ops separately.
-func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now time.Time) (RetireResult, error) {
+// RetireProjectMemoryDetailed is RetireProjectMemory with a plain-string resolution status (retireStatus*), so callers
+// can count only tombstones this call actually created and report idempotent no-ops separately. The tombstone is zero
+// for retireStatusHidden, where no tombstone applies.
+func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now time.Time) (ProjectMemoryRecord, string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return RetireResult{}, fmt.Errorf("%w: empty id", ErrMemoryRecordGone)
+		return ProjectMemoryRecord{}, "", fmt.Errorf("%w: empty id", ErrMemoryRecordGone)
 	}
 	if by != ProjectMemoryLeader {
 		by = ProjectMemoryOwner
 	}
 	s := e.Store
 	if s.readOnly {
-		return RetireResult{}, ErrReadOnly
+		return ProjectMemoryRecord{}, "", ErrReadOnly
 	}
 	memoryChanged := false
 	// Registered before the unlock defers so the observer runs after both locks are released.
@@ -740,29 +727,29 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	all, _, err := s.projectMemoryRecordsLocked(slug)
 	if err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	for _, r := range all { // idempotent: the first tombstone for the id wins
 		if r.Type == ProjectMemoryRetired && r.SupersedesID == id {
-			return RetireResult{Tombstone: r, State: RetireStateAlready}, nil
+			return r, retireStatusAlready, nil
 		}
 	}
 	target, snapshot, err := findMemoryRetireTarget(all, id)
 	if err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	if target.Type == ProjectMemoryLesson || target.Type == ProjectMemoryLessonRetired {
-		return RetireResult{}, ErrMemoryRetireLesson
+		return ProjectMemoryRecord{}, "", ErrMemoryRetireLesson
 	}
 	if target.Type == ProjectMemoryRetired {
 		// Retiring a tombstone's own id must not stack a second tombstone on the tombstone (S2).
-		return RetireResult{Tombstone: target, State: RetireStateTombstone}, nil
+		return target, retireStatusTombstone, nil
 	}
 	superseded := map[string]bool{}
 	for _, r := range all {
@@ -773,14 +760,14 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	if superseded[id] {
 		// The target is already hidden by a newer version (or its synthesized legacy decision is). Retiring an old
 		// version is idempotent and must not append another line or count a new retirement (S3).
-		return RetireResult{State: RetireStateHidden}, nil
+		return ProjectMemoryRecord{}, retireStatusHidden, nil
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	var idBytes [4]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	tomb := ProjectMemoryRecord{
 		ID:           "memory-retired-" + hex.EncodeToString(idBytes[:]),
@@ -793,13 +780,13 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	}
 	encoded, err := json.Marshal(tomb)
 	if err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	if err := appendProjectMemoryFile(s.path(KindProject, slug, "memory.jsonl"), append(encoded, '\n')); err != nil {
-		return RetireResult{}, err
+		return ProjectMemoryRecord{}, "", err
 	}
 	memoryChanged = true
-	return RetireResult{Tombstone: tomb, State: RetireStateCreated}, nil
+	return tomb, retireStatusCreated, nil
 }
 
 // legacyDecisionIDSuffix marks the synthesized id of an M1 outcome row's inline decision.

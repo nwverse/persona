@@ -403,12 +403,12 @@ func TestRetireTombstoneIDIsIdempotentNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(readProjectMemoryFile(t, e, "persona"))
-	res, err := e.RetireProjectMemoryDetailed("persona", tomb.ID, "undo?", ProjectMemoryOwner, time.Now())
+	tomb2, status, err := e.RetireProjectMemoryDetailed("persona", tomb.ID, "undo?", ProjectMemoryOwner, time.Now())
 	if err != nil {
 		t.Fatalf("retiring tombstone id: %v", err)
 	}
-	if res.State != RetireStateTombstone || res.Tombstone.ID != tomb.ID {
-		t.Fatalf("tombstone target result = %+v, want state %s with the same tombstone", res, RetireStateTombstone)
+	if status != retireStatusTombstone || tomb2.ID != tomb.ID {
+		t.Fatalf("tombstone target result = %+v status %q, want the same tombstone", tomb2, status)
 	}
 	if after := len(readProjectMemoryFile(t, e, "persona")); after != before {
 		t.Fatalf("retiring a tombstone appended a line: %d -> %d", before, after)
@@ -432,12 +432,12 @@ func TestRetireSupersededOldVersionIsIdempotentNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(readProjectMemoryFile(t, e, "persona"))
-	res, err := e.RetireProjectMemoryDetailed("persona", "pit-old", "", ProjectMemoryOwner, time.Now())
+	_, status, err := e.RetireProjectMemoryDetailed("persona", "pit-old", "", ProjectMemoryOwner, time.Now())
 	if err != nil {
 		t.Fatalf("retiring superseded record: %v", err)
 	}
-	if res.State != RetireStateHidden {
-		t.Fatalf("state = %q, want %q", res.State, RetireStateHidden)
+	if status != retireStatusHidden {
+		t.Fatalf("status = %q, want %q", status, retireStatusHidden)
 	}
 	if after := len(readProjectMemoryFile(t, e, "persona")); after != before {
 		t.Fatalf("retiring a superseded record appended a line: %d -> %d", before, after)
