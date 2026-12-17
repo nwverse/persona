@@ -20,6 +20,12 @@ import { nativeNotifications, NativeNotifications } from '../platform/NativeNoti
 import { listScheduleTemplates } from '../core/ScheduleTemplates';
 import type { ScheduleTemplate } from '../core/ScheduleTemplates';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
+import { evaluateDefaultLauncherHealth } from '../core/LauncherFleetHealth';
+import type { DefaultLauncherHealthReport } from '../core/LauncherFleetHealth';
+import {
+  formatExtensionTurnOffWarningMessage,
+  parseExtensionTurnOffWarnings
+} from '../core/LarkBotTokenSource';
 import { SpeedOption, speedOptionsForSession } from '../core/ModelSpeed';
 import {
   applyTriageSwitch,
@@ -801,13 +807,41 @@ export struct SettingsPage {
   private confirmExtensionRemove(): void {
     const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
     const scope = this.model.scope(), owner = this.model.profile.manager, id = this.management.selectedId;
-    this.getUIContext().showAlertDialog({ title: tr('remove'), message: Wire.text(this.management.extensionDetail, 'name', id),
+    const warnings = parseExtensionTurnOffWarnings(this.management.extensionDetail);
+    const message = formatExtensionTurnOffWarningMessage(Wire.text(this.management.extensionDetail, 'name', id), warnings);
+    this.getUIContext().showAlertDialog({ title: tr('remove'), message: message,
       primaryButton: { value: tr('cancel'), action: () => {} }, secondaryButton: { value: tr('remove'), action: () => {
         if (this.mounted && this.active && this.machineRevision === revision && this.model === boundModel && this.model.connectionGeneration() === connection && this.model.scope() === scope && this.model.profile.manager === owner && this.management.selectedId === id)
           this.management.removeExtension(this.model).then((done: boolean) => {
             if (done && this.mounted && this.active && this.machineRevision === revision && this.model === boundModel && this.model.connectionGeneration() === connection && this.model.scope() === scope && this.model.profile.manager === owner && !Object.keys(this.management.operation).length) this.onBack();
           });
       } } });
+  }
+  private handleExtensionToggle(row: ManagementRow, value: boolean): void {
+    if (!value) {
+      const warnings = parseExtensionTurnOffWarnings(row.raw);
+      if (warnings.length > 0) {
+        const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
+        const scope = this.model.scope(), owner = this.model.profile.manager;
+        this.getUIContext().showAlertDialog({
+          title: row.title,
+          message: formatExtensionTurnOffWarningMessage(row.title, warnings),
+          primaryButton: { value: tr('cancel'), action: () => {} },
+          secondaryButton: {
+            value: tr('confirm'),
+            action: () => {
+              if (this.mounted && this.active && this.machineRevision === revision && this.model === boundModel &&
+                this.model.connectionGeneration() === connection && this.model.scope() === scope &&
+                this.model.profile.manager === owner) {
+                void this.management.setExtensionEnabled(this.model, row, false);
+              }
+            }
+          }
+        });
+        return;
+      }
+    }
+    void this.management.setExtensionEnabled(this.model, row, value);
   }
   private confirmConnectorLogout(): void {
     const revision = this.machineRevision, connection = this.model.connectionGeneration(), boundModel = this.model;
@@ -880,6 +914,14 @@ export struct SettingsPage {
     return this.management.modelCatalogRows().find((row: Record<string, Object>): boolean => Wire.text(row, 'id') === 'agent.new');
   }
 
+  private defaultLauncherHealth(): DefaultLauncherHealthReport {
+    return evaluateDefaultLauncherHealth(
+      this.management.catalogPurposes,
+      this.management.providers,
+      this.management.data
+    );
+  }
+
   @Builder modelCatalogPage() {
     List({space:8}) {
       if (this.management.loading) ListItem() { LoadingProgress().height(30).width(30) }
@@ -896,6 +938,57 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>{this.loadSettingsPage();})
       } }
+      if (this.defaultLauncherHealth().state !== 'healthy') {
+        ListItem() {
+          Column({ space: Tokens.spaceXs }) {
+            Row({ space: Tokens.spaceS }) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+                .fontSize('18vp')
+                .fontColor([this.defaultLauncherHealth().state === 'all_blocked' ? Colors.danger : Colors.needs])
+                .accessibilityLevel('no')
+              Text(tr(this.defaultLauncherHealth().state === 'all_blocked'
+                ? 'launcher_health_all_blocked_title'
+                : 'launcher_health_partial_blocked_title').replace('{launcher}', this.defaultLauncherHealth().launcher))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.defaultLauncherHealth().state === 'all_blocked' ? Colors.danger : Colors.needs)
+                .layoutWeight(1)
+            }.width('100%')
+            if (this.defaultLauncherHealth().affectedPurposes.length > 0) {
+              Text(tr('launcher_health_affected_purposes').replace('{purposes}', this.defaultLauncherHealth().affectedPurposes.join(', ')))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.defaultLauncherHealth().blockedSummary?.error) {
+              Text(this.defaultLauncherHealth().blockedSummary?.error || '')
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+            if (this.defaultLauncherHealth().recommendedFallback) {
+              Text(tr('launcher_health_recommended_fallback').replace('{fallback}', this.defaultLauncherHealth().recommendedFallback))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.ink)
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(Tokens.spaceM)
+          .backgroundColor(this.defaultLauncherHealth().state === 'all_blocked' ? Colors.dangerWash : Colors.needsWash)
+          .borderRadius(PhoneStyle.cardRadius)
+        }.id('models.launcher_health_banner')
+      }
       if (this.dailyModelRows.length) {
         ListItem() { PhoneSectionTitle({text:tr('collaboration_daily_models')}) }
         ForEach(this.dailyModelRows,(row:Record<string,Object>)=>{
@@ -2295,6 +2388,30 @@ export struct SettingsPage {
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .padding(Tokens.inset)
+      }
+      if (parseExtensionTurnOffWarnings(this.management.extensionDetail).length > 0) ListItem() {
+        Column({ space: Tokens.spaceXs }) {
+          Text(tr('extension_turn_off_warning_title'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.needs)
+            .width('100%')
+          ForEach(parseExtensionTurnOffWarnings(this.management.extensionDetail), (warningText: string) => {
+            Text(warningText)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }, (warningText: string) => warningText)
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.needsWash)
+        .borderRadius(PhoneStyle.cardRadius)
+        .id('extension.turn_off_warnings')
       }
       this.extensionOperationPanel()
       if (this.management.extensionConfigFields.length > 0 && this.management.extensionSchemaSupported) {
@@ -3796,7 +3913,7 @@ export struct SettingsPage {
                 .onClick(() => this.openDetail(page === 'extensions' ? 'extension_detail' : 'connector_detail', binding.value))
               Toggle({ type: ToggleType.Switch, isOn: this.rowEnabled(binding.value) })
                 .selectedColor(Colors.positive)
-                .onChange((value: boolean) => page === 'extensions' ? this.management.setExtensionEnabled(this.model, binding.value, value) : this.management.setConnectorSetting(this.model, binding.value, 'enabled', value))
+                .onChange((value: boolean) => page === 'extensions' ? this.handleExtensionToggle(binding.value, value) : this.management.setConnectorSetting(this.model, binding.value, 'enabled', value))
                 .accessibilityText(binding.value.title)
             }
 
