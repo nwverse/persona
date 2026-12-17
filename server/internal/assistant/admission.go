@@ -354,7 +354,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	// The health line (#20496): a problem the node would refuse every start for (a full disk holding Persona's data or
 	// the home directory, processes or open files at their limit) waits or moves the task here instead.
 	for _, pr := range facts.Problems() {
-		if key := admissionProblemKeys[pr.Kind]; key != "" && pr.RefusesStarts() { // a newer node's kind: its own refusal
+		if key := admissionline.ProblemKeys[pr.Kind]; key != "" && pr.RefusesStarts() { // a newer node's kind: its own refusal
 			hit(admissionMessage(key, apierr.MachineProblemArgs(pr)))
 		}
 	}
@@ -378,9 +378,6 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 
 // admissionRuntimePoolFullKey is the refusal of a start whose launcher's runtime pool on the computer is full.
 const admissionRuntimePoolFullKey = "assistant-tasks.admission_runtime_pool_full"
-
-// admissionProblemKeys words the health line by the problem's kind.
-var admissionProblemKeys = admissionline.ProblemKeys
 
 // recommendMachine names the reachable computer best able to take work now: fresh metrics, every machine line
 // passing (including the memory floor), lowest working-to-slot ratio, then more available memory and lower

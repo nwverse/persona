@@ -219,7 +219,6 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 	return names
 }
 
-// taskDirectoryExists checks a flexible task's directory, coalescing probes.
 // repoMappedCwd maps the source Git remote to the target's configured path; a miss keeps home re-homing.
 func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt Device) (string, bool) {
 	paths := loadadmit.RepoPaths(s.admissionSettings(ctx).RepoPaths)
@@ -233,6 +232,7 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	return loadadmit.RepoPathForMachines(paths, identity.Origin, alt.ID, alt.Name)
 }
 
+// taskDirectoryExists checks a flexible task's directory, coalescing probes.
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
 	status := s.taskDirectoryStatus(ctx, machine, dir)
 	if status == "" {

@@ -162,23 +162,7 @@ func (s *Service) dispatchTool(ctx context.Context, machine, session, name strin
 
 // dispatchStart starts a new agent on another computer for agent machine/session and records it as that agent's.
 func (s *Service) dispatchStart(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (result string, resultErr error) {
-	var a struct {
-		Machine    string `json:"machine"`
-		Cwd        string `json:"cwd"`
-		Prompt     string `json:"prompt"`
-		Launcher   string `json:"launcher"`
-		Runtime    string `json:"runtime"`
-		Channel    string `json:"channel"`
-		Model      string `json:"model"`
-		Effort     string `json:"effort"`
-		Speed      string `json:"speed"`
-		Capability string `json:"capability"`
-		Tier       string `json:"tier"`
-		MessageID  string `json:"message_id"`
-		Worktree   struct {
-			Branch string `json:"branch"`
-		} `json:"worktree"`
-	}
+	var a assistantwire.DispatchStartArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
@@ -187,12 +171,25 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		return "", errors.New("machine, cwd and prompt are required; nothing was started")
 	}
 	if strings.EqualFold(a.Machine, "auto") {
-		from, _ := s.machineByName(ctx, machine)
-		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
-		suitable := func(alt Device) bool {
-			return !s.isHubDevice(ctx, alt) && s.admissionRerouteCompatible(ctx, task, from, alt, s.models().StartLauncher(ctx, a.Launcher))
+		from, ok := s.machineByName(ctx, machine)
+		if !ok {
+			return "", errors.New("the calling computer is unknown; nothing was started")
 		}
-		alt, ok := s.recommendMachine(ctx, machine, suitable)
+		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
+		task.Model, task.Effort, task.Runtime, task.Capability = a.Model, a.Effort, a.Runtime, a.Capability
+		task.PlacementConstraints = a.PlacementConstraints
+		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
+			return "", fmt.Errorf("placement_constraints: %v; nothing was started", err)
+		}
+		workload := []string(nil)
+		if task.PlacementConstraints != nil {
+			workload = []string{task.PlacementConstraints.Workload}
+		}
+		requireHub := task.PlacementConstraints != nil && task.PlacementConstraints.RequireHub
+		suitable := func(alt Device) bool {
+			return (requireHub || !s.isHubDevice(ctx, alt)) && s.admissionRerouteCompatible(ctx, task, from, alt, s.models().StartLauncher(ctx, a.Launcher))
+		}
+		alt, ok := s.recommendMachine(ctx, machine, suitable, workload...)
 		if !ok {
 			return "", errors.New("no available computer can take this task with its directory and launcher; nothing was started")
 		}

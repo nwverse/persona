@@ -291,12 +291,32 @@ func ValidateDynamic(cfg assistantwire.AdmissionSettings) error {
 			return fmt.Errorf("repo_paths for %q needs at least one computer path", remote)
 		}
 		for machine, path := range machines {
-			if strings.TrimSpace(machine) == "" || strings.TrimSpace(path) == "" {
+			path = strings.TrimSpace(path)
+			if strings.TrimSpace(machine) == "" || path == "" {
 				return fmt.Errorf("repo_paths for %q needs a computer id and a non-empty path", remote)
+			}
+			if !validRepoCheckoutPath(path) {
+				return fmt.Errorf("repo_paths for %q needs absolute checkout paths without .. segments", remote)
 			}
 		}
 	}
 	return nil
+}
+
+// validRepoCheckoutPath accepts POSIX absolute paths, Windows drive paths and UNC shares. The hub
+// stores the path for the target node; it does not expand ~ or resolve symlinks on that node.
+func validRepoCheckoutPath(path string) bool {
+	drive := len(path) >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') &&
+		(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')
+	if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, `\\`) && !drive {
+		return false
+	}
+	for _, part := range strings.Split(strings.ReplaceAll(path, `\`, "/"), "/") {
+		if part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateSettings rejects negative direction_cap and other explicitly non-positive lines rather than letting the
