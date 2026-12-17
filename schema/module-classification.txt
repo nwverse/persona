@@ -337,6 +337,7 @@ go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
+go server/internal/assistant/inboxread core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
 go server/internal/assistant/inboxview/inboxviewtest core
@@ -476,6 +477,8 @@ go server/internal/assistant/relaypriority core
 go server/internal/assistant/relaypriority/integration core
 go server/internal/assistant/remoteimagehttp core
 go server/internal/assistant/repomirrors core
+go server/internal/assistant/reportline core
+go server/internal/assistant/reportline/reportlinetest core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
@@ -541,7 +544,6 @@ go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/supervisors core
 go server/internal/assistant/supervisors/supervisionstore core
 go server/internal/assistant/supervisors/supervisorsadapt core
-go server/internal/assistant/swarmboard core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
@@ -857,6 +859,7 @@ go server/internal/node/machdiag core
 go server/internal/node/machinesexec core
 go server/internal/node/mcpcatalog core
 go server/internal/node/memoryselect core
+go server/internal/node/modelrunreg core
 go server/internal/node/nodekit core
 go server/internal/node/opencodeusage core
 go server/internal/node/peerrelaytest core
