@@ -4425,10 +4425,17 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
 The owner's rules for which Feishu meetings Persona joins without being picked (#34154; the hub's side in
 [protocol.md](../protocol/protocol.md) "Auto-join rules"). They live in Settings › the Feishu bot › Advanced tuning,
 right under **Join online meetings**, which they depend on (`views/settings/integrations/MeetingRules.tsx`,
-`meeting-rules.ts`), on the owner's own hub with the bot paired:
+`meeting-rules.ts`), on the owner's own hub with the bot paired.
 
-- **Join online meetings off**: one inactive row, **Join meetings automatically**, saying to turn it on first; the page
-  asks the hub nothing.
+Their settings are an optional placement, `module/lark/meeting-auto-join` in region `core/settings.meeting-auto-join`
+(`meeting-auto-join-placements.ts`, the hub's catalog in `uiplacementshttp/recommendation_secondary.go`), hidden by
+default in every scope: nothing of them shows, and the page asks the hub nothing about them, until the owner turns on
+**Auto-join rules for the Feishu bot** in Settings › Labs (`views/settings/labs-meeting-auto-join.ts`, which writes that
+placement for this screen size; a hub whose catalog lacks the entry shows the switch off with the reason). Every
+control below is bound to the placement. Hiding it hides the settings only: rules already on keep booking.
+
+- **Join online meetings off** (with the placement on): one inactive row, **Join meetings automatically**, saying to
+  turn it on first; the page asks the hub nothing.
 - **On**: the rules read from `GET /api/v1/meetings/rules` (the Feishu set). **Meetings I organize**, **Meetings with
   these words in the title** and **Every meeting I accept**, each a switch, every one off until the owner turns it on.
   The title rule turned on without a word opens its word field first and sends nothing until a word is saved; its
