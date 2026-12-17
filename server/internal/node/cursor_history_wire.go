@@ -25,7 +25,7 @@ func (n *Node) setCursorHistory(on bool) {
 	}
 	if !on {
 		c.mu.Lock()
-		c.root, c.at, c.titles, c.order, c.byID = "", time.Time{}, nil, nil, nil
+		c.root, c.grokRoot, c.at, c.titles, c.order, c.byID = "", "", time.Time{}, nil, nil, nil
 		c.mu.Unlock()
 		c.smu.Lock()
 		c.snaps, c.lru = nil, nil
@@ -50,25 +50,26 @@ func (n *Node) cursorChats() []cursor.ECursorChat {
 		return nil
 	}
 	root := cursor.ECursorRoot(n.home)
+	gRoot := cursor.GrokRoot(n.home)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.root == root && time.Since(c.at) < cursor.ECursorScanEvery {
+	if c.root == root && c.grokRoot == gRoot && time.Since(c.at) < cursor.ECursorScanEvery {
 		return c.order
 	}
-	if c.root != root {
+	if c.root != root || c.grokRoot != gRoot {
 		c.titles = nil
 	}
-	c.order, c.titles = cursor.EScanCursor(root, c.titles)
+	c.order, c.titles = cursor.EScanCursor(root, gRoot, c.titles)
 	c.byID = make(map[string]cursor.ECursorChat, len(c.order))
 	for _, ch := range c.order {
 		c.byID[ch.ID] = ch
 	}
-	c.root, c.at = root, time.Now()
+	c.root, c.grokRoot, c.at = root, gRoot, time.Now()
 	return c.order
 }
 
 func (n *Node) cursorChat(id string) (cursor.ECursorChat, bool) {
-	if !strings.HasPrefix(id, cursor.ECursorIDPrefix) || !n.cursor.on.Load() {
+	if !cursor.IsHistoryID(id) || !n.cursor.on.Load() {
 		return cursor.ECursorChat{}, false
 	}
 	n.cursorChats()

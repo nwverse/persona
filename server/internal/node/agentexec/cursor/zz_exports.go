@@ -75,6 +75,7 @@ var ECursorApprovalWait = cursorApprovalWait
 var ECursorHookBuild = cursorHookBuild
 
 const ECursorIDPrefix = cursorIDPrefix
+const EGrokIDPrefix = grokIDPrefix
 const ECursorLabel = cursorLabel
 const ECursorScanEvery = cursorScanEvery
 const ECursorRecentDays = cursorRecentDays
@@ -113,6 +114,7 @@ const ECursorHooksOffFile = cursorHooksOffFile
 var ECursorRoot = cursorRoot
 var ECursorSessionID = cursorSessionID
 var EScanCursor = scanCursor
+var ECursorSlugReplacer = cursorSlugReplacer
 var ECursorDirs = cursorDirs
 var EReadCursorMeta = readCursorMeta
 var ECursorTranscriptTitle = cursorTranscriptTitle

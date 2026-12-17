@@ -13,12 +13,13 @@ import (
 type cursorState struct {
 	on atomic.Bool
 
-	mu     sync.Mutex
-	root   string
-	at     time.Time
-	titles map[string]cursor.ECursorTitleEntry
-	order  []cursor.ECursorChat // newest first
-	byID   map[string]cursor.ECursorChat
+	mu       sync.Mutex
+	root     string
+	grokRoot string
+	at       time.Time
+	titles   map[string]cursor.ECursorTitleEntry
+	order    []cursor.ECursorChat // newest first
+	byID     map[string]cursor.ECursorChat
 
 	smu   sync.Mutex
 	snaps map[string]*cursor.ECursorSnapshot

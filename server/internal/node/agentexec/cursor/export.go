@@ -47,8 +47,14 @@ func HooksWanted(bin, dir, home string) map[string]json.RawMessage {
 
 func Root(home string) string { return cursorRoot(home) }
 
-func Scan(root string, titles map[string]TitleEntry) ([]Chat, map[string]TitleEntry) {
-	return scanCursor(root, titles)
+// GrokRoot is the Grok Build/Molten Desktop JSONL mirror the history reader also scans.
+func GrokRoot(home string) string { return grokRoot(home) }
+
+// IsHistoryID reports whether id names a Cursor CLI or Grok Desktop conversation.
+func IsHistoryID(id string) bool { return isCursorHistoryID(id) }
+
+func Scan(root, grokRoot string, titles map[string]TitleEntry) ([]Chat, map[string]TitleEntry) {
+	return scanCursor(root, grokRoot, titles)
 }
 func ReadSnapshot(id, path string, prev *Snapshot) (*Snapshot, error) {
 	return readCursorSnapshot(id, path, prev)
