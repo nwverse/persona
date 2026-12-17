@@ -64,7 +64,7 @@ func TestCollectDeletedGroupsByOrigin(t *testing.T) {
 func TestCollectDeletedStoreErrorSkipsOnlyThatMachine(t *testing.T) {
 	ctx := context.Background()
 	store := fakeDeletionStore{err: errors.New("unavailable")}
-	got := CollectDeleted(ctx, "primary", []string{"a"}, map[string]string{"a": "remote"}, store, nil, nil)
+	got := CollectDeleted[string](ctx, "primary", []string{"a"}, map[string]string{"a": "remote"}, store, nil, nil)
 	if len(got) != 0 {
 		t.Fatalf("got %+v, want no rows", got)
 	}
