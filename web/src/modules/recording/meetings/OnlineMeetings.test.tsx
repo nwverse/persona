@@ -716,7 +716,7 @@ describe("each write is sent once, on what the owner was shown", () => {
       const id = next();
       return { ...SERIES, next: id ? { event_id: id as never, start: STANDUP.start, end: STANDUP.end } : undefined };
     };
-    answer("POST /meetings/bookings/bk_series/skip", (body) => {
+    answer("POST /meetings/bookings/bk_series/skip", (body: Record<string, unknown> | undefined) => {
       const id = typeof body?.event_id === "string" && body.event_id ? body.event_id : next();
       if (id && !skipped.includes(id)) skipped.push(id);
       return booking();
@@ -923,5 +923,26 @@ describe("each write is sent once, on what the owner was shown", () => {
     expect(booking.textContent).not.toContain(t("recording.meetings_once"));
     expect(booking.querySelector<HTMLButtonElement>('[data-testid="booking-cancel"]')!.disabled).toBe(true);
     expect(booking.querySelector('[data-testid="booking-skip"]')).toBeNull();
+  });
+});
+
+describe("the day headings", () => {
+  it("moves Today and Tomorrow on at midnight while the page stays open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const night = new Date();
+    night.setHours(23, 59, 30, 0);
+    vi.setSystemTime(night);
+    const early = new Date(night);
+    early.setDate(early.getDate() + 1);
+    early.setHours(0, 30, 0, 0);
+    const call = ev({ event_id: "ev_early", title: "Early call", start: early.toISOString(), end: new Date(early.getTime() + 30 * 60_000).toISOString() });
+    answer("GET /meetings/upcoming", { ...UPCOMING, events: [call] });
+    // the meetings recorded elsewhere can't be read (the hub out of reach): nothing else on the page draws it again
+    answer("GET /recordings", new Error("offline"));
+    await open();
+    const heading = () => q('[data-testid="meetings-day"] h3')?.firstChild?.textContent;
+    expect(heading()).toBe(t("recording.meetings_tomorrow"));
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(heading()).toBe(t("recording.meetings_today"));
   });
 });

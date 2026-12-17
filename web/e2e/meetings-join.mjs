@@ -6,9 +6,9 @@
 // booked meeting's join holding the assistant, a cancel that came too late and the header's Use a link; at phone
 // (390 px) and desktop (1280 px) width, light and dark.
 // Each moment sets the mock's mode first. The card is an optional placement, hidden until the owner turns it on
-// (Settings › Labs › Online meetings on the Meetings page, which writes `module/recording/online-meetings`); the mock hub
-// keeps no layout, so each shot's browser is given that owner's layout: its hello names the public layout and the layout
-// shows the card.
+// (Settings › Labs › Integrations › Online meetings on the Meetings page, which writes
+// `module/recording/online-meetings`); the mock hub keeps no layout, so each shot's browser is given that owner's
+// layout: its hello names the public layout and the layout shows the card.
 //
 //   PORT=18761 MOCK_MEETINGS=1 python3 scripts/mock/mock_hub.py
 //   (cd web && PERSONA_HUB_URL=http://127.0.0.1:18761 npx vite --host 127.0.0.1 --port 5174)

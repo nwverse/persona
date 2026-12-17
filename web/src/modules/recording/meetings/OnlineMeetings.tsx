@@ -28,7 +28,7 @@ import { useStore } from "../../../lib/store";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { PHONE, useMedia } from "../../../lib/viewport";
-import { Button, cx, IconButton, Menu, Pill, SECRET_INPUT, Spinner, toast, useMenu, type MenuItem } from "../../../ui/atoms";
+import { Button, cx, IconButton, Menu, Pill, SECRET_INPUT, Spinner, toast, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { DisclosureBody, DisclosureHeader } from "../../../ui/DisclosureSection";
 import { Icon } from "../../../ui/icons";
 import { Segmented } from "../../../views/assistant/parts";
@@ -250,11 +250,13 @@ function GrantRow({ p, onTap, tapped }: { p: MeetingProviderStatus; onTap: () =>
 function Days({ s }: { s: MeetingsState }) {
   const [placements, formFactor] = usePlacementInputs();
   const placed = useMemo(() => projectOnlineMeetings(placements, formFactor), [placements, formFactor]);
+  // drawn again each minute: a page left open past midnight moves Today and Tomorrow on
+  const now = new Date(useNow(60_000));
   const up = s.upcoming;
   if (up.state !== "ready") return null;
   const ready = up.providers.some((p) => p.calendar === "ready");
   if (!ready) return null;
-  const days = byDay(up.events);
+  const days = byDay(up.events, now);
   const shownDays = up.pages * PAGE_DAYS;
   const until = up.until ? new Date(up.until) : null;
   // the provider's label only when the meetings come from more than one
@@ -281,7 +283,7 @@ function Days({ s }: { s: MeetingsState }) {
         </div>
       ) : (
         days.map((d) => {
-          const { title, detail } = dayTitle(d.date);
+          const { title, detail } = dayTitle(d.date, now);
           return (
             <section key={d.key} data-testid="meetings-day" aria-label={detail ? `${title}, ${detail}` : title} className="flex flex-col">
               <h3 className="flex items-baseline gap-1.5 px-1 pb-1 text-label font-semibold text-ink-2">
