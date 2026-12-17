@@ -548,8 +548,6 @@ type Node struct {
 	// workspaceDirs avoids resolving every listed session directory every second.
 	workspaceDirs workspaceDirectoryCache
 
-	// pushLocks: one per session, held from reading its new lines to pushing them (pushLock).
-	pushLocks map[string]*sync.Mutex
 	// fileUse: when each parsed transcript in files was last asked for (a counter), to drop the least recently used.
 	fileUse map[string]uint64
 	useTick uint64
@@ -2308,7 +2306,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
 			return nil, err
 		}
-		return map[string]any{"detail": n.launcherProbeCached(ctx, p.Name)}, nil
+		d, _ := n.launcherProbeCached(ctx, p.Name)
+		return map[string]any{"detail": d}, nil
 	case "launchers.models":
 		if proto.IsExternalLauncher(p.Name) {
 			return n.externalLauncherModels(ctx, p.Name, p.Refresh)

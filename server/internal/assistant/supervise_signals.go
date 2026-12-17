@@ -238,6 +238,7 @@ type superviseSignal struct {
 	// a persisted relay payload: once admitted, the existing queue owns delivery.
 	batchTo    string
 	batchUntil time.Time
+	hold       supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	// digestUrgency is the in-memory fail-open urgency verdict for an optional digest Notice. Empty means not judged;
 	// routine permits the window, immediate releases at once. It is deliberately not persisted or sent to briefings.
 	digestUrgency string
@@ -1174,7 +1175,7 @@ func digestWaitWithUrgency(now, last time.Time, pending []superviseSignal, p sup
 	}
 	for _, g := range pending {
 		atOnce := g.immediate() || (digestEnabled && g.digestAtOnce())
-		due.Add(superviseGatherAt(g, p.gather), g.NotBefore, cooldown, g.batchUntil, atOnce)
+		due.Add(superviseGatherAt(g, p.gather), g.hold.Due(g.NotBefore), cooldown, g.batchUntil, atOnce)
 	}
 	return due.Wait(now)
 }
@@ -1388,6 +1389,9 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 		} else if g.Key == cur.Key || (g.Kind != sigParkedSummary && g.Kind != sigAgentSendReplies) {
 			g.At = cur.At // still waiting: it keeps its place; a new summary day or batch keeps its own date
 		}
+		if g.Key == cur.Key {
+			g.hold = cur.hold
+		}
 		if g.Ask == "" {
 			g.Ask = cur.Ask
 		}
@@ -1463,6 +1467,20 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	s.scheduleDigestLocked(time.Now())
 	b.mu.Unlock()
 	return persisted
+}
+
+// releaseHolds lets the signals held for a recipient's turn go once list shows it out of that turn.
+func (s *Service) releaseHolds(list []proto.Session) {
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, g := range b.pending {
+		if h, ok := g.hold.Release(list); ok {
+			g.hold = h
+			b.pending[id] = g
+			s.scheduleDigestLocked(time.Now())
+		}
+	}
 }
 
 // scheduleDigestLocked sets the timer for when the pending signals are due; s.supervise.mu is held.
@@ -1983,6 +2001,9 @@ taskLoop:
 			until = p.Until
 		}
 		working := pendingWake[t.ID] || s.matterReviewActive(t, now)
+		if v := t.Supervision; v != nil && v.Progress != nil && truth.ProgressLive(v.Progress.At, now, stallAfter(v.ExpectMinutes)) {
+			working = true
+		}
 		if !waits.Complete() { // A timed-out scan must not start new unbounded node reads.
 			for _, a := range t.Agents {
 				if _, ok := lists[a.MachineID]; !ok && a.active() {
@@ -1996,20 +2017,8 @@ taskLoop:
 			if silentRow(c) || upstreamRow(c) || unverifiedAgyTurn(c) {
 				continue
 			}
-			if taskapp.CleanlyStoppedAgent(c) {
-				if todoruntime.RecentlyActive(c, now, superviseAllStoppedAfter) {
-					working = true
-					break
-				}
-				continue
-			}
-			_, spin := s.noProgressSignal(t, c, now)
-			moved := taskprojection.LastSessionProgress(c)
-			fresh := !moved.IsZero() && now.Sub(moved) < stallAfter(0)
-			if v := t.Supervision; v != nil {
-				fresh = !moved.IsZero() && v.activeTimeSince(moved, now) < stallAfter(v.ExpectMinutes)
-			}
-			if todoruntime.CarriesWork(c, fresh || taskprojection.AliveBackgroundWork(c, now), spin) {
+			_, _ = s.noProgressSignal(t, c, now)
+			if truth.AgentLive(c, now, superviseAllStoppedAfter) {
 				working = true
 				break
 			}
