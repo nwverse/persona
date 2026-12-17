@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"runtime"
 
-	machineprobe "github.com/nwverse/persona/server/internal/machineops/probe"
 	machinelocal "github.com/nwverse/persona/server/internal/machineops/local"
+	machineprobe "github.com/nwverse/persona/server/internal/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )

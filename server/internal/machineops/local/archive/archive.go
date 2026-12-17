@@ -39,8 +39,8 @@ var (
 	MaxEntries        = proto.ArchiveMaxEntries
 	MaxEntryBytes     = int64(proto.ArchiveMaxEntryBytes)
 	MaxTotalReadBytes = int64(proto.ArchiveMaxTotalReadBytes)
-	archiveStreamTTL         = 30 * time.Second
-	maxArchiveStreams        = 8
+	archiveStreamTTL  = 30 * time.Second
+	maxArchiveStreams = 8
 )
 
 const (
