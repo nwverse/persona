@@ -375,7 +375,11 @@ export interface TaskStartFailure {
 }
 
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
-export interface TaskDetailRow extends TaskSummary {
+// The detail endpoint keeps its own nullable time columns instead of the summary's optional
+// strings: `done_at` is a non-omitempty `*time.Time` (explicit JSON `null` while open) and
+// `cancelled_at` is a nullable `*time.Time` tolerated as `null` by older hubs/fixtures. Omit the
+// two summary members first so the detail contract does not trigger TS2430.
+export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at"> {
   notes: string;
   created_at: string;
   origin?: string;
