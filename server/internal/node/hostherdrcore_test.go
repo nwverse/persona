@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
@@ -558,7 +560,7 @@ func TestHerdrCoreAbsentOrGone(t *testing.T) {
 		logged = append(logged, fmt.Sprintf(format, args...))
 		mu.Unlock()
 	}}
-	n.hosts.Set(&herdrCoreHost{c: c})
+	n.hosts.Set(newHerdrCoreHost(c))
 	start := time.Now()
 	for range 3 {
 		if err := n.refreshHosts(context.Background()); err != nil {
@@ -755,8 +757,14 @@ func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 			wrapperPID + 1: {ppid: wrapperPID, cmd: "bwrap"},
 			agentPID:       {ppid: wrapperPID + 1, cmd: cmd},
 		}
-		return &herdrCoreHost{c: &herdrcore.Client{Socket: hc.sock},
-			listProcs: func(context.Context) (map[int]proc, error) { return procs, nil }}
+		lister := func(context.Context) (map[int]hostproc.Proc, error) {
+			out := make(map[int]hostproc.Proc, len(procs))
+			for pid, p := range procs {
+				out[pid] = hostproc.NewProc(p.ppid, p.tty, p.cmd)
+			}
+			return out, nil
+		}
+		return herdr.NewCoreHost(&herdrcore.Client{Socket: hc.sock}, herdr.WithProcLister(lister))
 	}
 	hch := wrapped("claude")
 	n.hosts = host.NewRegistry(hch)

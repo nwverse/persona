@@ -174,7 +174,7 @@ func (n *Node) takeoverScreenHost(kind string) host.Host {
 	case host.Herdr:
 		return newHerdrHost(herdr.New(), nil)
 	case host.HerdrCore:
-		return &herdrCoreHost{c: herdrcore.New()}
+		return newHerdrCoreHost(herdrcore.New())
 	case host.Tern:
 		return engineDrivers.host(kind, nil)
 	}

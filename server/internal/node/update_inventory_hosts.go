@@ -14,6 +14,6 @@ type updateSnapshotSource interface {
 func (h *herdrHost) SnapshotForUpdate(ctx context.Context) (*host.Layout, error) {
 	return h.Snapshot(ctx)
 }
-func (h *herdrCoreHost) SnapshotForUpdate(ctx context.Context) (*host.Layout, error) {
-	return h.snapshot(ctx, true)
-}
+
+// (*herdrCoreHost).SnapshotForUpdate is provided by the moved
+// agentexec/termhost/herdr.CoreHost (the type alias above inherits it).

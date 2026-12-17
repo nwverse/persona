@@ -195,8 +195,8 @@ func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
 		case *herdrCoreHost:
 			seen++
 			// On Windows herdr-core is a named pipe: HC_SOCKET counts only as one (socket_windows.go).
-			if runtime.GOOS != "windows" && h.c.Socket != noHerdrCoreSocket {
-				t.Errorf("herdr-core host: socket %q", h.c.Socket)
+			if runtime.GOOS != "windows" && h.Socket() != noHerdrCoreSocket {
+				t.Errorf("herdr-core host: socket %q", h.Socket())
 			}
 		}
 	}

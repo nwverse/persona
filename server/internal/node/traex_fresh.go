@@ -350,7 +350,7 @@ func (n *Node) traexStillForeground(ctx context.Context, c traexFreshClient) (bo
 		if !ok {
 			return false, nil
 		}
-		t, err := h.c.Get(ctx, ref.ID)
+		t, err := h.RawTerminal(ctx, ref.ID)
 		if err != nil {
 			return false, err
 		}
