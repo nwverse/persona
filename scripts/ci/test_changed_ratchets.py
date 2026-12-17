@@ -958,9 +958,64 @@ class CoreUIGovernanceTests(CommandCase):
     def ui(self):
         return self.run_main("--head", "change", "--ui-only")
 
+    def test_native_publication_in_all_modes_reads_git_including_unchanged_references(self):
+        project = "apple/project.yml"
+        overlay = "apple/optional.yml"
+        manifest = "android/platform/shortcuts/src/main/AndroidManifest.xml"
+        module = "harmony/entry/src/main/module.json5"
+        profile = "harmony/entry/src/main/resources/base/profile/shortcuts_config.json"
+
+        def seed():
+            self.write(project, "include: [{path: optional.yml, enable: false}]")
+            self.write(overlay, "targets: {NewWidget: {type: app-extension, platform: iOS}}")
+            self.write(module, (ROOT / module).read_text(encoding="utf-8"))
+            self.write(profile, '{"shortcuts":[{"shortcutId":"archive","visible":false}]}')
+            self.write(manifest, '<manifest xmlns:a="http://schemas.android.com/apk/res/android"><application>'
+                       '<receiver a:name=".Alarm" a:enabled="false" a:exported="true"/></application></manifest>')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.edit(project, "enable: false", "enable: true")
+        self.edit(manifest, ' a:enabled="false"', "")
+        self.edit(profile, "false", "true")
+        self.commit("Expose three optional entries")
+        for path in (project, overlay, manifest, module, profile):
+            (self.repo / path).unlink()
+        for mode in ([], ["--ui-only"], ["--pr-static"]):
+            with self.subTest(mode=mode):
+                code, _, error = self.run_main("--head", "change", *mode)
+                self.assertEqual(code, 1, error)
+                for entry in ("NewWidget", ".Alarm", "archive"):
+                    self.assertIn(entry, error)
+
     def seed_header(self, source=HEADER):
         self.write(HEADER_PATH, source)
         self.write(web.LOCK, (ROOT / web.LOCK).read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_module_slots_are_owned_by_the_declared_provider_and_gated_host(self):
+        voice = "web/src/modules/voice/module.ts"
+        host = "web/src/core/SettingsRows.tsx"
+        gate = "useModuleSlot(place, moduleSlots[place], settingsRowFillers)"
+
+        def seed():
+            self.write(host, 'function SettingsRows() {const rows = ' + gate + '; return <Row title="Old" />}')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        self.write(voice, 'const descriptor = {chatSlots: ["chat.tail"], shellSlots: ["shell.live"]}')
+        self.edit(host, 'title="Old"', 'className="wide" title="New"')
+        self.commit("Declare chat and live contributions and edit row copy")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        self.edit(voice, "chat.tail", "chat.extra")
+        self.edit(host, gate, "settingsRowFillers(place)")
+        self.commit("Add an unregistered contribution and bypass its placement")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        for path in (voice, host):
+            self.assertIn(path, error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_global_entries_stay_in_the_shell_even_for_exempt_pages(self):
@@ -2025,6 +2080,7 @@ class CoreUIGovernanceTests(CommandCase):
         nested = "scripts/ci/ui_governance/adapters/next.py"
         future = "scripts/ci/ui_placement_next.py"
         paths = [nested, future, "scripts/ci/ui_governance/__init__.py", "scripts/ci/ui_governance/pages.py",
+                 "scripts/ci/ui_governance/system_surfaces.py",
                  "scripts/ci/ui_governance/web_ast.mjs", ".github/workflows/ui-governance.yml"]
 
         def seed():
@@ -2053,6 +2109,8 @@ class CoreUIGovernanceTests(CommandCase):
             (checker, '"spec/ui-governance/page-exemptions.json"', '"unrelated.json"'),
             (checker, "exempt = ui_pages(change, inputs, catalogs, failures)", "exempt = set()"),
             (checker, "native_host_guard.check(", "unrelated.check("),
+            (checker, "system_surfaces.failures(", "unrelated.failures("),
+            ("scripts/ci/ui_governance/system_surfaces.py", "entries = android(data)", "entries = []"),
             ("scripts/ci/ui_governance/integrity.py", '"policy.failures"', '"irrelevant"'),
             (workflow, '"$base:scripts/ci"', '"HEAD:scripts/ci"'),
             (workflow, '--base "$base" --head HEAD', '--base HEAD --head HEAD'),
