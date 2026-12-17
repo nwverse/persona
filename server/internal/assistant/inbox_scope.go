@@ -163,7 +163,7 @@ func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all b
 		inboxcontext.WriteInboxScopeError(w, errors.Is(err, modapi.ErrInboxScopeUnknown), proto.CodeNotFound)
 		return
 	}
-	visCfg, providerAllowed, ok := inboxcontext.AIVisibleFilterConfig(w, r.Context(), aiVisible, s.inboxVisibilityConfig, s.inboxVisibilityProviders, errInboxUnavailable)
+	visCfg, providerAllowed, ok := inboxVisGate(s).FilterConfig(w, r.Context(), aiVisible)
 	if !ok {
 		return
 	}
@@ -173,10 +173,16 @@ func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all b
 	}
 	matchScope := inboxScopeMatch(scope.Channels)
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
-		return matchScope(it) && filter.Matches(it.Source, it.SourceLabel) && (!aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed))
+		if !matchScope(it) || !filter.Matches(it.Source, it.SourceLabel) {
+			return false
+		}
+		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
 	if s.projectInboxItems(w, r, items) {
-		apierr.WriteJSON(w, inboxScopedResponse{AsOf: asOf, Items: items, Scope: scope, StoredSources: presence, Triage: s.inboxTriage(), AIVisible: aiVisible})
+		apierr.WriteJSON(w, inboxScopedResponse{
+			AsOf: asOf, Items: items, Scope: scope,
+			StoredSources: presence, Triage: s.inboxTriage(), AIVisible: aiVisible,
+		})
 	}
 }
 

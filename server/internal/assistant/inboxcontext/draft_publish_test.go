@@ -119,3 +119,29 @@ func TestItemMentionedAndIsExtensionRequest(t *testing.T) {
 		t.Fatal("request with ExtensionHeader not classified as extension")
 	}
 }
+
+func TestCheckExtensionSuggestionConfirmAndPartitionVisibleTargets(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/id/suggestion", nil)
+	req.Header.Set(assistantwire.RoleHeader, "extension")
+	rec := httptest.NewRecorder()
+	if CheckExtensionSuggestionConfirm(rec, req, "confirm", "confirm") {
+		t.Fatal("extension confirm should be refused")
+	}
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), CodeExtensionConfirmForbidden) ||
+		!strings.Contains(rec.Body.String(), "extensions cannot confirm inbox suggestions") {
+		t.Fatalf("unexpected extension confirm refusal: %d %s", rec.Code, rec.Body.String())
+	}
+
+	kept, hidden, err := PartitionVisibleTargets([]string{"v1", "h1", "h1", "v2"}, func(s string) string { return s },
+		func(id string) (bool, error) { return id != "h1", nil })
+	if err != nil || len(kept) != 2 || kept[0] != "v1" || kept[1] != "v2" || len(hidden) != 1 || hidden[0] != "h1" {
+		t.Fatalf("PartitionVisibleTargets = (%v, %v, %v)", kept, hidden, err)
+	}
+
+	visCfg := &assistantwire.InboxVisibilityConfig{Sources: []string{"lark"}}
+	ctx := WithBulkVisibility(context.Background(), visCfg, map[string]bool{"lark": true})
+	gotCfg, gotAllowed, ok := BulkVisibility(ctx)
+	if !ok || gotCfg != visCfg || !gotAllowed["lark"] {
+		t.Fatalf("BulkVisibility = (%v, %v, %v)", gotCfg, gotAllowed, ok)
+	}
+}

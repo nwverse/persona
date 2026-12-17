@@ -2,12 +2,10 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -196,31 +194,17 @@ func (s *Service) inboxParentRoutes() {
 	// PUT {kind, id} sets the item's parent; null or {} takes it off. (No DELETE: it would clash with
 	// DELETE /api/v1/inbox/mutes/{id}.)
 	s.handle("PUT /api/v1/inbox/{id}/parent", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxItemUp(w, r) {
-			return
-		}
-		var in *InboxParent
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if in != nil && in.Kind == "" && in.ID == "" {
-			in = nil
-		}
-		it, code, err := s.setInboxParent(r.Context(), r.PathValue("id"), in)
-		if err != nil {
-			apierr.Write(w, code, err)
-			return
-		}
-		apierr.WriteJSON(w, it)
+		inboxcontext.ServeSetInboxParent(inboxVisGate(s), w, r,
+			func(p *InboxParent) (string, string) { return p.Kind, p.ID }, s.setInboxParent)
 	})
 	s.handle("GET /api/v1/inbox/tree/{kind}/{id...}", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxTree(w, r, s.inboxUp, s.inboxVisibilityConfig, s.inboxVisibilityProviders, s.inboxTree,
+		inboxcontext.ServeInboxTree(inboxVisGate(s), w, r, s.inboxTree,
 			func(t InboxTree, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (InboxTree, bool) {
 				b := &s.inbox
 				b.mu.Lock()
 				defer b.mu.Unlock()
-				ok, children, ancestors := inboxcontext.FilterInboxTree(t.Item != nil, t.Item != nil && inboxVisibilityAllowedLocked(b, t.Item, visCfg, allowed),
+				ok, children, ancestors := inboxcontext.FilterInboxTree(
+					t.Item != nil, t.Item != nil && inboxVisibilityAllowedLocked(b, t.Item, visCfg, allowed),
 					t.Children, func(it *InboxItem) bool { return inboxVisibilityAllowedLocked(b, it, visCfg, allowed) },
 					t.Ancestors, func(up *InboxTreeUp) bool {
 						return up.Item == nil || inboxVisibilityAllowedLocked(b, up.Item, visCfg, allowed)
@@ -240,6 +224,6 @@ func (s *Service) inboxParentRoutes() {
 				}
 				return s.projectInboxItems(w, r, t.Children, others...)
 			},
-			func(err error) bool { return errors.Is(err, errNoInboxItem) }, errInboxUnavailable, errNoInboxItem)
+			func(err error) bool { return errors.Is(err, errNoInboxItem) })
 	})
 }

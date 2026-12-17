@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -170,34 +170,19 @@ func (s *Service) undoInboxTodos(ctx context.Context, items []inboxTodoUndoItem,
 }
 
 func (s *Service) inboxTodoRoutes() {
+	readOnly := i18n.ErrEnglish("inbox-errors.todo_read_only")
+	noTargets := i18n.ErrEnglish("inbox-errors.todo_targets")
 	// A batch shares a due time and optional section.
 	s.handle("POST /api/v1/inbox/todo", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		if !todoWriter(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.todo_read_only"))
-			return
-		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-			return
-		}
-		var in struct {
+		type todoReq struct {
 			Items   []inboxTodoTarget `json:"items"`
 			Section *string           `json:"section,omitempty"`
 			todoPlanIn
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		switch {
-		case len(in.Items) == 0:
-			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.todo_targets"))
-			return
-		case len(in.Items) > inboxBulkMax:
-			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
+		in, ok := inboxcontext.DecodeInboxTodoBatch(w, r, s.inboxUp, todoWriter, s.ensureTodosLoaded,
+			func(x *todoReq) int { return len(x.Items) }, inboxBulkMax, true,
+			readOnly, errTodosUnavailable, noTargets, errBulkTooMany)
+		if !ok {
 			return
 		}
 		var plan db.TodoEdit
@@ -211,35 +196,24 @@ func (s *Service) inboxTodoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		out, err := s.addInboxTodos(r.Context(), in.Items, plan, fields, time.Now())
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		apierr.WriteJSON(w, out)
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+			func(t inboxTodoTarget) string { return t.ID },
+			func(ctx context.Context, kept []inboxTodoTarget) (inboxTodoReply, error) {
+				return s.addInboxTodos(ctx, kept, plan, fields, time.Now())
+			}, func(out *inboxTodoReply, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
 	})
 	s.handle("POST /api/v1/inbox/todo/undo", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		in, ok := inboxcontext.DecodeInboxTodoBatch(w, r, s.inboxUp, todoWriter, s.ensureTodosLoaded,
+			func(x *inboxTodoUndo) int { return len(x.Items) }, inboxBulkMax, false,
+			readOnly, errTodosUnavailable, noTargets, errBulkTooMany)
+		if !ok {
 			return
 		}
-		if !todoWriter(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.todo_read_only"))
-			return
-		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-			return
-		}
-		var in inboxTodoUndo
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || len(in.Items) == 0 {
-			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.todo_targets"))
-			return
-		}
-		if len(in.Items) > inboxBulkMax {
-			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
-			return
-		}
-		apierr.WriteJSON(w, s.undoInboxTodos(r.Context(), in.Items, time.Now()))
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+			func(t inboxTodoUndoItem) string { return t.ID },
+			func(ctx context.Context, kept []inboxTodoUndoItem) (inboxBulkResult, error) {
+				return s.undoInboxTodos(ctx, kept, time.Now()), nil
+			}, func(out *inboxBulkResult, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
 	})
 }
 

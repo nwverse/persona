@@ -69,9 +69,10 @@ func (s *Service) inboxRoutes() {
 			s.writeInboxScoped(w, r, all, id, filter, inboxcontext.IsExtensionRequest(r) || q.Get("ai_visible") == "1")
 			return
 		}
-		omitFolded, aiVisible := q.Get("folded") == "omit", inboxcontext.IsExtensionRequest(r) || q.Get("ai_visible") == "1"
+		omitFolded := q.Get("folded") == "omit"
+		aiVisible := inboxcontext.IsExtensionRequest(r) || q.Get("ai_visible") == "1"
 		if filtered || aiVisible {
-			s.writeInboxFiltered(w, r, all, omitFolded, filtered, aiVisible, q.Get("chain") == "last", filter)
+			writeInboxFiltered(s, w, r, all, omitFolded, filtered, aiVisible, q.Get("chain") == "last", filter)
 			return
 		}
 		if q.Has("since") { // only what changed since a list it had (inbox_delta.go)
@@ -85,7 +86,7 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		extVis := inboxcontext.IsExtensionRequest(r)
-		visCfg, providerAllowed, visOK := inboxcontext.AIVisibleFilterConfig(w, r.Context(), extVis, s.inboxVisibilityConfig, s.inboxVisibilityProviders, errInboxUnavailable)
+		visCfg, providerAllowed, visOK := inboxVisGate(s).FilterConfig(w, r.Context(), extVis)
 		if !visOK {
 			return
 		}
@@ -102,7 +103,7 @@ func (s *Service) inboxRoutes() {
 			b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true).link(&c)
 		}
 		b.mu.Unlock()
-		if !ok {
+		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
 			var err error
 			if c, ok, err = s.storedInboxItem(r.Context(), r.PathValue("id")); err != nil {
 				s.logf("inbox: read a done item: %v", err)
@@ -119,6 +120,8 @@ func (s *Service) inboxRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
 			return
 		}
+		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
+		// apps: an extension reading the item learns nothing of the user's Agents.
 		var chat *inboxKBChat
 		var handoff *assistantwire.InboxHandoffOffers
 		var unavailable inboxreconcile.UnavailableChats
@@ -138,7 +141,7 @@ func (s *Service) inboxRoutes() {
 		}{c, mailTarget(c), chat, handoff, unavailable})
 	})
 	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxItemUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		done, dismiss, err := inboxcontext.DecodeDoneRequest(r.Body)
@@ -154,7 +157,7 @@ func (s *Service) inboxRoutes() {
 		apierr.WriteJSON(w, it)
 	})
 	s.handle("POST /api/v1/inbox/{id}/draft", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxItemUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		dctx, instruction := inboxcontext.DraftRequestContext(r.Context(), r)
@@ -169,7 +172,7 @@ func (s *Service) inboxRoutes() {
 			errors.Is(err, errDraftWithheld), errors.Is(err, errReplyPolicyBlocked), i18n.Err("assistant-inbox.draft_no_model"))
 	})
 	s.handle("POST /api/v1/inbox/{id}/reply", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		var in struct {
@@ -251,7 +254,7 @@ func (s *Service) inboxRoutes() {
 		}
 	})
 	s.handle("POST /api/v1/inbox/{id}/doc/status", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxItemUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		var in DocChange
@@ -281,20 +284,26 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		if all := r.URL.Query().Get("sources") == "all"; inboxcontext.IsExtensionRequest(r) {
-			s.writeInboxFiltered(w, r, all, false, false, true, false, db.InboxSourceFilter{})
+			writeInboxFiltered(s, w, r, all, false, false, true, false, db.InboxSourceFilter{})
 		} else {
 			s.writeInboxList(w, r, all, false)
 		}
 	})
 }
 
-func (s *Service) writeInboxFiltered(w http.ResponseWriter, r *http.Request, all, omitFolded, filtered, aiVisible, lean bool, filter db.InboxSourceFilter) {
-	visCfg, providerAllowed, ok := inboxcontext.AIVisibleFilterConfig(w, r.Context(), aiVisible, s.inboxVisibilityConfig, s.inboxVisibilityProviders, errInboxUnavailable)
+func writeInboxFiltered(
+	s *Service, w http.ResponseWriter, r *http.Request,
+	all, omitFolded, filtered, aiVisible, lean bool, filter db.InboxSourceFilter,
+) {
+	visCfg, providerAllowed, ok := inboxVisGate(s).FilterConfig(w, r.Context(), aiVisible)
 	if !ok {
 		return
 	}
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
-		return (!omitFolded || it.keepWithoutFoldedNoise()) && (!filtered || filter.Matches(it.Source, it.SourceLabel)) && (!aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed))
+		if (omitFolded && !it.keepWithoutFoldedNoise()) || (filtered && !filter.Matches(it.Source, it.SourceLabel)) {
+			return false
+		}
+		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
 	if lean {
 		for i := range items {

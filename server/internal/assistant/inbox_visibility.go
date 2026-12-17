@@ -173,38 +173,50 @@ func (s *Service) inboxVisibilityProviderAllowed(cfg *assistantwire.InboxVisibil
 	return ok && provider.InboxVisibilityProvider(source)
 }
 
-func (s *Service) inboxVisibilityConfig(ctx context.Context) (*assistantwire.InboxVisibilityConfig, error) {
-	cfg, err := s.inboxConfigFresh(ctx)
-	return cfg.Visibility, err
-}
-
-func (s *Service) inboxItemUp(w http.ResponseWriter, r *http.Request) bool {
-	return s.inboxUp(w, r) && inboxcontext.CheckExtensionItemAccess(w, r, s.inboxVisibilityConfig, s.inboxVisibilityProviders, errInboxUnavailable, errNoInboxItem, func(id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
-		b := &s.inbox
-		b.mu.Lock()
-		c, ok := b.snapshotShownLocked(id)
-		if !ok {
-			b.mu.Unlock()
-			var err error
-			if c, ok, err = s.storedInboxItem(r.Context(), id); err != nil || !ok {
-				return !ok, err
-			}
+func inboxVisGate(s *Service) inboxcontext.VisGate {
+	loadCfg := func(ctx context.Context) (*assistantwire.InboxVisibilityConfig, error) {
+		cfg, err := s.inboxConfigFresh(ctx)
+		return cfg.Visibility, err
+	}
+	return inboxcontext.NewVisGate(
+		s.inboxUp, loadCfg, s.inboxVisibilityProviders,
+		func(ctx context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
+			b := &s.inbox
 			b.mu.Lock()
-		}
-		vis := inboxVisibilityAllowedLocked(b, &c, visCfg, allowed)
-		b.mu.Unlock()
-		return vis, nil
-	})
+			c, ok := b.snapshotShownLocked(id)
+			if !ok {
+				b.mu.Unlock()
+				var err error
+				if c, ok, err = s.storedInboxItem(ctx, id); err != nil || !ok {
+					return !ok, err
+				}
+				b.mu.Lock()
+			}
+			vis := inboxVisibilityAllowedLocked(b, &c, visCfg, allowed)
+			b.mu.Unlock()
+			return vis, nil
+		},
+		errInboxUnavailable, errNoInboxItem,
+	)
 }
 
-func inboxVisibilityAllowedLocked(b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool) bool {
+func inboxItemUp(s *Service, w http.ResponseWriter, r *http.Request) bool {
+	return inboxVisGate(s).ItemUp(w, r)
+}
+
+func inboxVisibilityAllowedLocked(
+	b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool,
+) bool {
 	if it == nil {
 		return false
 	}
 	if stored := b.items[it.ID]; stored != nil {
 		it = stored
 	}
-	return !it.VisibilityExcluded && (providerAllowed == nil || providerAllowed[it.Source]) && !inboxVisibilityWithMembersExcludedLocked(b, it, visCfg)
+	if it.VisibilityExcluded || (providerAllowed != nil && !providerAllowed[it.Source]) {
+		return false
+	}
+	return !inboxVisibilityWithMembersExcludedLocked(b, it, visCfg)
 }
 
 // inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.

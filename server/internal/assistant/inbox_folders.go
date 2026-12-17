@@ -549,7 +549,7 @@ func (s *Service) inboxFolderRoutes() {
 	// {"folder": "a/b"} files the item there by hand, {"folder": ""} in no folder (the model leaves it alone too),
 	// {"folder": null} hands it back to the model.
 	s.handle("PUT /api/v1/inbox/{id}/folder", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxItemUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		var in struct {

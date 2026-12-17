@@ -16,9 +16,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -450,14 +454,16 @@ func TestDraftPublishSuggestionCreatesConfirmCardWithoutSending(t *testing.T) {
 		t.Fatalf("fallback publish draft mismatch: code=%d raw=%s llmCalls=%d->%d stored=%+v", code2, raw2, callsBefore, callsAfter, stored2.Suggestion)
 	}
 
-	// An extension token must never confirm a reply suggestion card (403, nothing sent).
-	confirmCode, _, confirmRaw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+openItem.ID+"/suggestion",
+	// An extension token must never confirm a reply suggestion card (403 with its own code/message, nothing sent).
+	confirmCode, confirmOut, confirmRaw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+openItem.ID+"/suggestion",
 		fmt.Sprintf(`{"version":%d,"action":"confirm"}`, int(ver2)), extHeaders)
 	hub.mu.Lock()
 	sentAfterConfirm := hub.sendCalls
 	hub.mu.Unlock()
-	if confirmCode != http.StatusForbidden || sentAfterConfirm != 0 {
-		t.Fatalf("extension confirm suggestion: code=%d sent=%d raw=%s, want 403 and 0 sends", confirmCode, sentAfterConfirm, confirmRaw)
+	if confirmCode != http.StatusForbidden || sentAfterConfirm != 0 ||
+		confirmOut["code"] != inboxcontext.CodeExtensionConfirmForbidden {
+		t.Fatalf("extension confirm suggestion: code=%d sent=%d raw=%s, want 403 %s and 0 sends",
+			confirmCode, sentAfterConfirm, confirmRaw, inboxcontext.CodeExtensionConfirmForbidden)
 	}
 
 	// Visibility-excluded items must return 404 and never receive a draft or confirmation card.
@@ -572,10 +578,195 @@ func TestExtensionSiblingInboxReadAndWriteRoutesEnforceAIVisible(t *testing.T) {
 		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/retry", ""},
 		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/suggestion", `{"version":1,"action":"reject"}`},
 		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/doc/status", `{"ref":"r","field":"f","value":"v"}`},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/reply", `{"text":"hi"}`},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/task-link/recheck", `{}`},
+		{http.MethodPost, "/api/v1/inbox/done", `{"done":true,"items":[{"id":"` + visibleOpen.ID + `"}]}`},
+		{http.MethodPost, "/api/v1/inbox/bulk", `{"action":"done","ids":["` + visibleOpen.ID + `"]}`},
+		{http.MethodPost, "/api/v1/inbox/todo", `{"items":[{"id":"` + visibleOpen.ID + `"}]}`},
 	} {
 		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
 		if code != http.StatusServiceUnavailable || strings.Contains(raw, "SECRET") || strings.Contains(raw, "Public") {
 			t.Errorf("config outage %s %s: %d %s, want 503", tc.method, tc.path, code, raw)
+		}
+	}
+}
+
+func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL is not set")
+	}
+	own, drop, err := dbtest.Own(t.Context(), base)
+	if err != nil {
+		t.Fatalf("dbtest.Own: %v", err)
+	}
+	t.Cleanup(drop)
+	d, err := db.Open(t.Context(), own, db.ManagerSet)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(d.Close)
+	st := repositorystore.New(d)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	hiddenCfg := w.InboxConfig{
+		Visibility: &w.InboxVisibilityConfig{
+			Sources: []string{"lark"},
+			Chats:   []string{"chat-hidden"},
+		},
+	}
+	kbDir := t.TempDir()
+	if _, err := kb.NewStore(kbDir); err != nil {
+		t.Fatal(err)
+	}
+	hub := &workContextHub{
+		draftServiceHub: draftServiceHub{
+			hello: assistant.Hello{Owner: "Owner", Locale: "en", KB: &w.KBSettings{}},
+			cfg:   hiddenCfg,
+		},
+	}
+	svc := assistant.New(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return st },
+		KB:      &knowledge.Options{Dir: kbDir},
+		Modules: []modapi.Module{},
+		Logf:    func(string, ...any) {},
+	})
+	stopAssistant(t, svc)
+
+	seedPG := func(it *assistant.InboxItem) {
+		t.Helper()
+		raw, err := json.Marshal(it)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutInboxItem(t.Context(), it.ID, raw, it.UpdatedAt, it.DoneAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkItem := func(id, feed, title string, doneAt *time.Time) *assistant.InboxItem {
+		it := &assistant.InboxItem{
+			ID: id, Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+			Title: title, Preview: title + " preview", Tier: assistant.TierAction,
+			StartedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+			Lark: &assistant.InboxLark{FeedID: feed, IsGroup: true, ReplyTo: "om_1"},
+		}
+		if doneAt != nil {
+			cp := *doneAt
+			it.DoneAt, it.DoneBy = &cp, "user"
+		}
+		return it
+	}
+	doneAt := now.Add(-10 * time.Minute)
+	vis := mkItem("lark:pg:vis", "chat-public", "Public Row", nil)
+	hidDoneTarget := mkItem("lark:pg:hid-done-req", "chat-hidden", "PGSECRET_DONE", nil)
+	hidBulkReopen := mkItem("lark:pg:hid-bulk-reopen", "chat-hidden", "PGSECRET_REOPEN", &doneAt)
+	hidBulkFilter := mkItem("lark:pg:hid-bulk-filter", "chat-hidden", "PGSECRET_FILTER", nil)
+	hidTodo := mkItem("lark:pg:hid-todo", "chat-hidden", "PGSECRET_TODO", nil)
+	hidTodoUndo := mkItem("lark:pg:hid-todo-undo", "chat-hidden", "PGSECRET_TODOUNDO", &doneAt)
+	hidRecheck := mkItem("lark:pg:hid-recheck", "chat-hidden", "PGSECRET_RECHECK", nil)
+	hidReply := mkItem("lark:pg:hid-reply", "chat-hidden", "PGSECRET_REPLY", nil)
+	hidParent := mkItem("lark:pg:hid-parent", "chat-hidden", "PGSECRET_PARENT", nil)
+	for _, it := range []*assistant.InboxItem{
+		vis, hidDoneTarget, hidBulkReopen, hidBulkFilter, hidTodo, hidTodoUndo, hidRecheck, hidReply, hidParent,
+	} {
+		seedPG(it)
+	}
+
+	extHeaders := map[string]string{
+		assistant.RoleHeader:      "extension",
+		assistant.ExtensionHeader: "work-context",
+	}
+
+	// Bulk routes put hidden IDs in skipped("missing") without mutating or leaking them.
+	for _, tc := range []struct {
+		name, path, body, hiddenID string
+	}{
+		{"bulk done", "/api/v1/inbox/done", `{"done":true,"items":[{"id":"` + hidDoneTarget.ID + `"}]}`, hidDoneTarget.ID},
+		{"bulk reopen", "/api/v1/inbox/bulk", `{"action":"reopen","ids":["` + hidBulkReopen.ID + `"]}`, hidBulkReopen.ID},
+		{"bulk todo", "/api/v1/inbox/todo", `{"items":[{"id":"` + hidTodo.ID + `"}]}`, hidTodo.ID},
+		{"bulk todo undo", "/api/v1/inbox/todo/undo", `{"items":[{"id":"` + hidTodoUndo.ID + `","todo_id":"todo_x"}]}`, hidTodoUndo.ID},
+	} {
+		code, out, raw := callWorkContext(t, svc, http.MethodPost, tc.path, tc.body, extHeaders)
+		if code != http.StatusOK || strings.Contains(raw, "PGSECRET") {
+			t.Fatalf("%s leaked or bad status: %d %s", tc.name, code, raw)
+		}
+		changed, _ := out["changed"].([]any)
+		skipped, _ := out["skipped"].([]any)
+		if len(changed) != 0 || len(skipped) != 1 {
+			t.Fatalf("%s unexpected changed/skipped: %s", tc.name, raw)
+		}
+		sk, _ := skipped[0].(map[string]any)
+		if sk["id"] != tc.hiddenID || sk["reason"] != "missing" {
+			t.Fatalf("%s skipped entry = %v, want id=%s reason=missing", tc.name, sk, tc.hiddenID)
+		}
+	}
+
+	// Filter-mode bulk dismiss omits hidden items completely while filing visible ones.
+	asOf := now.Add(time.Minute).Format(time.RFC3339Nano)
+	fCode, _, fRaw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/bulk",
+		`{"action":"dismiss","filter":{"sources":"all","source":"lark"},"as_of":"`+asOf+`"}`, extHeaders)
+	if fCode != http.StatusOK || strings.Contains(fRaw, "PGSECRET") || strings.Contains(fRaw, hidBulkFilter.ID) || !strings.Contains(fRaw, vis.ID) {
+		t.Fatalf("bulk dismiss by filter leaked hidden or missed visible: %d %s", fCode, fRaw)
+	}
+
+	// Single-item routes (/reply, /task-link/recheck) and hidden parent target in PUT /{id}/parent return 404.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/inbox/" + hidRecheck.ID + "/task-link/recheck", `{}`},
+		{http.MethodPost, "/api/v1/inbox/" + hidReply.ID + "/reply", `{"text":"should not send"}`},
+		{http.MethodPut, "/api/v1/inbox/" + vis.ID + "/parent", `{"kind":"inbox","id":"` + hidParent.ID + `"}`},
+	} {
+		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
+		if code != http.StatusNotFound || strings.Contains(raw, "PGSECRET") {
+			t.Fatalf("%s %s = %d %s, want 404 without secret", tc.method, tc.path, code, raw)
+		}
+	}
+	hub.mu.Lock()
+	sends := hub.sendCalls
+	hub.mu.Unlock()
+	if sends != 0 {
+		t.Fatalf("hidden /reply sent %d messages, want 0", sends)
+	}
+
+	// Verify none of the hidden items were mutated (read back as owner).
+	for _, tc := range []struct {
+		id       string
+		wantDone bool
+	}{
+		{hidDoneTarget.ID, false},
+		{hidBulkReopen.ID, true},
+		{hidBulkFilter.ID, false},
+		{hidTodo.ID, false},
+		{hidTodoUndo.ID, true},
+		{hidRecheck.ID, false},
+		{hidReply.ID, false},
+	} {
+		code, out, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/"+tc.id, "", nil)
+		if code != http.StatusOK {
+			t.Fatalf("owner load %s: %d %s", tc.id, code, raw)
+		}
+		gotDone := out["done_at"] != nil && out["done_at"] != ""
+		if gotDone != tc.wantDone {
+			t.Fatalf("hidden item %s mutated: done_at=%v wantDone=%v raw=%s", tc.id, out["done_at"], tc.wantDone, raw)
+		}
+	}
+
+	// Unreadable visibility config fails closed (503) on every batch and single-item write route.
+	hub.mu.Lock()
+	hub.cfgErr = errors.New("config unavailable")
+	hub.mu.Unlock()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/inbox/done", `{"done":true,"items":[{"id":"` + vis.ID + `"}]}`},
+		{http.MethodPost, "/api/v1/inbox/bulk", `{"action":"reopen","ids":["` + vis.ID + `"]}`},
+		{http.MethodPost, "/api/v1/inbox/todo", `{"items":[{"id":"` + vis.ID + `"}]}`},
+		{http.MethodPost, "/api/v1/inbox/todo/undo", `{"items":[{"id":"` + vis.ID + `","todo_id":"todo_x"}]}`},
+		{http.MethodPost, "/api/v1/inbox/" + vis.ID + "/task-link/recheck", `{}`},
+		{http.MethodPost, "/api/v1/inbox/" + vis.ID + "/reply", `{"text":"hi"}`},
+		{http.MethodPut, "/api/v1/inbox/" + vis.ID + "/parent", `{"kind":"inbox","id":"` + hidParent.ID + `"}`},
+	} {
+		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
+		if code != http.StatusServiceUnavailable || strings.Contains(raw, "PGSECRET") {
+			t.Errorf("config outage %s %s = %d %s, want 503", tc.method, tc.path, code, raw)
 		}
 	}
 }

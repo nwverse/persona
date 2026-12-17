@@ -2,6 +2,8 @@ package inboxcontext
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -18,7 +20,34 @@ const (
 	visibleDoneMaxPages  = 200
 	visibleDonePageFloor = 50
 	visibleDaysPageSize  = 200
+
+	// CodeExtensionConfirmForbidden is the HTTP error code returned when an extension token attempts to confirm a suggestion.
+	CodeExtensionConfirmForbidden = "extension_confirm_forbidden"
 )
+
+var errExtensionConfirmForbidden = errors.New("extensions cannot confirm inbox suggestions")
+
+type bulkVisibilityKey struct{}
+
+type bulkVisibilityOpt struct {
+	cfg     *assistantwire.InboxVisibilityConfig
+	allowed map[string]bool
+}
+
+// WithBulkVisibility attaches an extension's live visibility snapshot to ctx for filter-mode bulk filing.
+func WithBulkVisibility(
+	ctx context.Context,
+	cfg *assistantwire.InboxVisibilityConfig,
+	allowed map[string]bool,
+) context.Context {
+	return context.WithValue(ctx, bulkVisibilityKey{}, bulkVisibilityOpt{cfg: cfg, allowed: allowed})
+}
+
+// BulkVisibility returns the active extension visibility snapshot attached to ctx, if any.
+func BulkVisibility(ctx context.Context) (*assistantwire.InboxVisibilityConfig, map[string]bool, bool) {
+	v, ok := ctx.Value(bulkVisibilityKey{}).(bulkVisibilityOpt)
+	return v.cfg, v.allowed, ok
+}
 
 // ParseDoneDaysZone validates an IANA timezone name for GET /api/v1/inbox/done/days.
 // Rejects empty and "Local" so day buckets always reflect an explicit client timezone.
@@ -145,11 +174,75 @@ func FilterInboxTree[T any, A any](
 	return true, keptChildren, keptAncestors
 }
 
+// VisGate bundles live visibility callbacks so assistant routes enforce fail-closed ai_visible
+// filtering for extension callers without duplicating closure wiring.
+type VisGate struct {
+	inboxUp     func(http.ResponseWriter, *http.Request) bool
+	loadCfg     func(context.Context) (*assistantwire.InboxVisibilityConfig, error)
+	providers   func(*assistantwire.InboxVisibilityConfig) map[string]bool
+	itemVisible func(context.Context, string, *assistantwire.InboxVisibilityConfig, map[string]bool) (bool, error)
+	unavailErr  error
+	noItemErr   error
+}
+
+// NewVisGate constructs a VisGate for extension inbox visibility enforcement.
+func NewVisGate(
+	inboxUp func(http.ResponseWriter, *http.Request) bool,
+	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
+	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+	itemVisible func(context.Context, string, *assistantwire.InboxVisibilityConfig, map[string]bool) (bool, error),
+	unavailErr, noItemErr error,
+) VisGate {
+	return VisGate{
+		inboxUp:     inboxUp,
+		loadCfg:     loadCfg,
+		providers:   providers,
+		itemVisible: itemVisible,
+		unavailErr:  unavailErr,
+		noItemErr:   noItemErr,
+	}
+}
+
+// FilterConfig loads the live visibility config and provider allow-list when aiVisible is requested.
+func (g VisGate) FilterConfig(
+	w http.ResponseWriter, ctx context.Context, aiVisible bool,
+) (*assistantwire.InboxVisibilityConfig, map[string]bool, bool) {
+	return AIVisibleFilterConfig(w, ctx, aiVisible, g.loadCfg, g.providers, g.unavailErr)
+}
+
+// ItemUp checks inboxUp and enforces fail-closed ai_visible access on r.PathValue("id") for extensions.
+func (g VisGate) ItemUp(w http.ResponseWriter, r *http.Request) bool {
+	return g.ItemIDUp(w, r, r.PathValue("id"))
+}
+
+// ItemIDUp checks inboxUp and enforces fail-closed ai_visible access on id for extensions.
+func (g VisGate) ItemIDUp(w http.ResponseWriter, r *http.Request, id string) bool {
+	return g.inboxUp(w, r) && CheckExtensionItemIDAccess(
+		w, r, id, g.loadCfg, g.providers, g.unavailErr, g.noItemErr,
+		func(target string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
+			return g.itemVisible(r.Context(), target, visCfg, allowed)
+		},
+	)
+}
+
 // CheckExtensionItemAccess enforces fail-closed ai_visible checks on single-item routes for extension
 // callers: unreadable config or lookup errors write 503, excluded items write 404 without mutating state.
 func CheckExtensionItemAccess(
 	w http.ResponseWriter,
 	r *http.Request,
+	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
+	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+	unavailErr, noItemErr error,
+	check func(id string, cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (visible bool, err error),
+) bool {
+	return CheckExtensionItemIDAccess(w, r, r.PathValue("id"), loadCfg, providers, unavailErr, noItemErr, check)
+}
+
+// CheckExtensionItemIDAccess enforces fail-closed ai_visible checks for an explicit inbox item id.
+func CheckExtensionItemIDAccess(
+	w http.ResponseWriter,
+	r *http.Request,
+	id string,
 	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
 	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
 	unavailErr, noItemErr error,
@@ -162,7 +255,7 @@ func CheckExtensionItemAccess(
 	if !ok {
 		return false
 	}
-	visible, err := check(r.PathValue("id"), cfg, allowed)
+	visible, err := check(id, cfg, allowed)
 	if err != nil {
 		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, unavailErr)
 		return false
@@ -174,13 +267,242 @@ func CheckExtensionItemAccess(
 	return true
 }
 
-// CheckExtensionSuggestionConfirm refuses extension tokens trying to confirm a reply suggestion.
-func CheckExtensionSuggestionConfirm(w http.ResponseWriter, r *http.Request, action, confirmAction string, forbiddenErr error) bool {
+// CheckExtensionSuggestionConfirm refuses extension tokens trying to confirm an inbox suggestion.
+func CheckExtensionSuggestionConfirm(w http.ResponseWriter, r *http.Request, action, confirmAction string) bool {
 	if action == confirmAction && IsExtensionRequest(r) {
-		apierr.Write(w, http.StatusForbidden, forbiddenErr)
+		apierr.WriteCode(w, http.StatusForbidden, CodeExtensionConfirmForbidden, errExtensionConfirmForbidden)
 		return false
 	}
 	return true
+}
+
+// PartitionVisibleTargets splits batch targets into visible targets to process and unique hidden IDs
+// that must be reported as skipped("missing") without leaking or mutating them.
+func PartitionVisibleTargets[T any](
+	targets []T,
+	idOf func(T) string,
+	visible func(id string) (bool, error),
+) (kept []T, hidden []string, err error) {
+	kept = make([]T, 0, len(targets))
+	hiddenSeen := map[string]bool{}
+	for _, t := range targets {
+		id := idOf(t)
+		ok, checkErr := visible(id)
+		if checkErr != nil {
+			return nil, nil, checkErr
+		}
+		if !ok {
+			if !hiddenSeen[id] {
+				hiddenSeen[id] = true
+				hidden = append(hidden, id)
+			}
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, hidden, nil
+}
+
+// ServeBulk runs a bulk inbox write route, filtering hidden target IDs to skipped("missing") and
+// restricting filter-mode matches to ai_visible items for extension callers (503 on unreadable config).
+func ServeBulk[T any, R any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	hasFilter bool,
+	targets []T,
+	idOf func(T) string,
+	run func(context.Context, []T) (R, error),
+	addMissing func(*R, []string),
+) {
+	ctx := r.Context()
+	var hidden []string
+	if IsExtensionRequest(r) {
+		visCfg, allowed, ok := g.FilterConfig(w, ctx, true)
+		if !ok {
+			return
+		}
+		if hasFilter {
+			ctx = WithBulkVisibility(ctx, visCfg, allowed)
+		} else {
+			var err error
+			targets, hidden, err = PartitionVisibleTargets(targets, idOf, func(id string) (bool, error) {
+				return g.itemVisible(ctx, id, visCfg, allowed)
+			})
+			if err != nil {
+				apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
+				return
+			}
+		}
+	}
+	res, err := run(ctx, targets)
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	if len(hidden) > 0 {
+		addMissing(&res, hidden)
+	}
+	apierr.WriteJSON(w, res)
+}
+
+// DecodeInboxTodoBatch runs preflight guards, decodes a bounded JSON body, and validates target count.
+func DecodeInboxTodoBatch[In any](
+	w http.ResponseWriter, r *http.Request,
+	inboxUp func(http.ResponseWriter, *http.Request) bool,
+	todoWriter func(*http.Request) bool,
+	ensureTodos func(context.Context) error,
+	count func(*In) int,
+	maxItems int,
+	decodeErrOnInvalid bool,
+	readOnlyErr, unavailErr, targetsErr, tooManyErr error,
+) (In, bool) {
+	var in In
+	if !inboxUp(w, r) {
+		return in, false
+	}
+	if !todoWriter(r) {
+		apierr.Write(w, http.StatusForbidden, readOnlyErr)
+		return in, false
+	}
+	if err := ensureTodos(r.Context()); err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, unavailErr)
+		return in, false
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		if decodeErrOnInvalid {
+			apierr.Write(w, http.StatusBadRequest, err)
+		} else {
+			apierr.Write(w, http.StatusBadRequest, targetsErr)
+		}
+		return in, false
+	}
+	n := count(&in)
+	if n == 0 {
+		apierr.Write(w, http.StatusBadRequest, targetsErr)
+		return in, false
+	}
+	if n > maxItems {
+		apierr.Write(w, http.StatusRequestEntityTooLarge, tooManyErr)
+		return in, false
+	}
+	return in, true
+}
+
+// ServeSetInboxParent handles PUT /api/v1/inbox/{id}/parent, enforcing a single live ai_visible
+// snapshot on both the target item and any inbox parent ID for extension callers.
+func ServeSetInboxParent[P any, I any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	parentRef func(*P) (kind, id string),
+	setParent func(context.Context, string, *P) (I, int, error),
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	ctx, extVis := r.Context(), IsExtensionRequest(r)
+	visCfg, allowed, ok := g.FilterConfig(w, ctx, extVis)
+	if !ok {
+		return
+	}
+	checkVis := func(id string) bool {
+		vis, err := g.itemVisible(ctx, id, visCfg, allowed)
+		if err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
+			return false
+		}
+		if !vis {
+			apierr.Write(w, http.StatusNotFound, g.noItemErr)
+			return false
+		}
+		return true
+	}
+	targetID := r.PathValue("id")
+	if extVis && !checkVis(targetID) {
+		return
+	}
+	var in *P
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if in != nil {
+		kind, parentID := parentRef(in)
+		if kind == "" && parentID == "" {
+			in = nil
+		} else if extVis && kind == "inbox" && parentID != "" && !checkVis(parentID) {
+			return
+		}
+	}
+	it, code, err := setParent(ctx, targetID, in)
+	if err != nil {
+		apierr.Write(w, code, err)
+		return
+	}
+	apierr.WriteJSON(w, it)
+}
+
+// LoadDonePage runs one done-history page query against a batch loader, handling extension multi-page
+// visibility filtering and single-page owner reads uniformly.
+func LoadDonePage[T any](
+	limit int, before time.Time, beforeID string, extVis bool,
+	load func(before time.Time, beforeID string, fetchLimit int) ([]T, time.Time, string, int, error),
+	itemKey func(*T) (time.Time, string),
+) (items []T, nextAt time.Time, nextID string, hasNext bool, err error) {
+	if extVis {
+		return CollectVisibleDone(limit, before, beforeID, load, func(*T) bool { return true }, itemKey)
+	}
+	items, lastAt, lastID, rawCount, err := load(before, beforeID, limit)
+	if err != nil {
+		return nil, time.Time{}, "", false, err
+	}
+	return items, lastAt, lastID, rawCount == limit && !lastAt.IsZero(), nil
+}
+
+// LoadDoneDays loads calendar-day counts from DB or visible-filtered DB batches.
+func LoadDoneDays[T any, D any](
+	extVis bool, loc *time.Location,
+	loadDB func() ([]D, error),
+	loadBatch func(before time.Time, beforeID string, fetchLimit int) ([]T, time.Time, string, int, error),
+	doneAt func(*T) *time.Time,
+	makeDay func(day string, count int) D,
+) ([]D, error) {
+	if !extVis {
+		days, err := loadDB()
+		if days == nil && err == nil {
+			days = []D{}
+		}
+		return days, err
+	}
+	times, err := CollectVisibleDoneTimes(loadBatch, func(*T) bool { return true }, doneAt)
+	if err != nil {
+		return nil, err
+	}
+	return CountDoneDays(times, loc, makeDay), nil
+}
+
+// ServeInboxGroups handles GET /api/v1/inbox/groups with fail-closed live visibility config,
+// applying provider allow-list enforcement for extension callers while keeping owner behavior unchanged.
+func ServeInboxGroups[Q any, R any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	parseQuery func(url.Values) (Q, error),
+	build func(Q, time.Time, *assistantwire.InboxVisibilityConfig, map[string]bool) R,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	q, err := parseQuery(r.URL.Query())
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	visCfg, err := g.loadCfg(r.Context())
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	var providerAllowed map[string]bool
+	if IsExtensionRequest(r) && g.providers != nil {
+		providerAllowed = g.providers(visCfg)
+	}
+	apierr.WriteJSON(w, build(q, time.Now().UTC(), visCfg, providerAllowed))
 }
 
 // ParseDoneQuery parses limit, before, and before_id query parameters for GET /api/v1/inbox/done.
@@ -291,21 +613,17 @@ func SortTreeChildren[T any](children []T, startedAt func(T) time.Time, idOf fun
 
 // ServeInboxDone handles GET /api/v1/inbox/done with fail-closed ai_visible filtering for extension callers.
 func ServeInboxDone[Q any, P any](
-	w http.ResponseWriter, r *http.Request,
-	inboxUp func(http.ResponseWriter, *http.Request) bool,
-	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
-	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+	g VisGate, w http.ResponseWriter, r *http.Request,
 	parseQuery func(url.Values) (Q, error),
 	loadPage func(context.Context, Q, bool, *assistantwire.InboxVisibilityConfig, map[string]bool) (P, error),
 	project func(http.ResponseWriter, *http.Request, P) bool,
 	logErr func(error),
-	unavailErr error,
 ) {
-	if !inboxUp(w, r) {
+	if !g.inboxUp(w, r) {
 		return
 	}
 	extVis := IsExtensionRequest(r)
-	visCfg, allowed, ok := AIVisibleFilterConfig(w, r.Context(), extVis, loadCfg, providers, unavailErr)
+	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), extVis)
 	if !ok {
 		return
 	}
@@ -317,7 +635,7 @@ func ServeInboxDone[Q any, P any](
 	page, err := loadPage(r.Context(), q, extVis, visCfg, allowed)
 	if err != nil {
 		logErr(err)
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, unavailErr)
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
 		return
 	}
 	if project(w, r, page) {
@@ -327,20 +645,17 @@ func ServeInboxDone[Q any, P any](
 
 // ServeInboxDoneDays handles GET /api/v1/inbox/done/days with fail-closed ai_visible filtering for extension callers.
 func ServeInboxDoneDays[D any](
-	w http.ResponseWriter, r *http.Request,
-	inboxUp func(http.ResponseWriter, *http.Request) bool,
-	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
-	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+	g VisGate, w http.ResponseWriter, r *http.Request,
 	loadDays func(context.Context, string, *time.Location, bool, bool, *assistantwire.InboxVisibilityConfig, map[string]bool) ([]D, error),
 	makeResp func(tz string, days []D) any,
 	logErr func(error),
-	zoneErr, unavailErr error,
+	zoneErr error,
 ) {
-	if !inboxUp(w, r) {
+	if !g.inboxUp(w, r) {
 		return
 	}
 	extVis := IsExtensionRequest(r)
-	visCfg, allowed, ok := AIVisibleFilterConfig(w, r.Context(), extVis, loadCfg, providers, unavailErr)
+	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), extVis)
 	if !ok {
 		return
 	}
@@ -353,7 +668,7 @@ func ServeInboxDoneDays[D any](
 	days, err := loadDays(r.Context(), tz, loc, r.URL.Query().Get("sources") == "all", extVis, visCfg, allowed)
 	if err != nil {
 		logErr(err)
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, unavailErr)
+		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
 		return
 	}
 	apierr.WriteJSON(w, makeResp(tz, days))
@@ -361,21 +676,17 @@ func ServeInboxDoneDays[D any](
 
 // ServeInboxTree handles GET /api/v1/inbox/tree/{kind}/{id...} with fail-closed ai_visible filtering for extensions.
 func ServeInboxTree[Tree any](
-	w http.ResponseWriter, r *http.Request,
-	inboxUp func(http.ResponseWriter, *http.Request) bool,
-	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
-	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+	g VisGate, w http.ResponseWriter, r *http.Request,
 	loadTree func(kind, id string) (Tree, error),
 	filterExt func(Tree, *assistantwire.InboxVisibilityConfig, map[string]bool) (Tree, bool),
 	project func(http.ResponseWriter, *http.Request, Tree) bool,
 	isNotFound func(error) bool,
-	unavailErr, noItemErr error,
 ) {
-	if !inboxUp(w, r) {
+	if !g.inboxUp(w, r) {
 		return
 	}
 	extVis := IsExtensionRequest(r)
-	visCfg, allowed, ok := AIVisibleFilterConfig(w, r.Context(), extVis, loadCfg, providers, unavailErr)
+	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), extVis)
 	if !ok {
 		return
 	}
@@ -383,7 +694,7 @@ func ServeInboxTree[Tree any](
 	if err == nil && extVis {
 		var visible bool
 		if t, visible = filterExt(t, visCfg, allowed); !visible {
-			err = noItemErr
+			err = g.noItemErr
 		}
 	}
 	switch {

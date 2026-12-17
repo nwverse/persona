@@ -49,18 +49,18 @@ func (s *Service) inboxHistoryRoutes() {
 	// ?before=<done_at>&before_id=<id> (a page's next; none: from the newest), ?limit= (1 to inboxHistoryMax), and
 	// ?sources=all for the connectors' items, as GET /api/v1/inbox.
 	s.handle("GET /api/v1/inbox/done", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxDone(w, r, s.inboxUp, s.inboxVisibilityConfig, s.inboxVisibilityProviders, inboxHistoryQuery, s.inboxHistory,
+		inboxcontext.ServeInboxDone(inboxVisGate(s), w, r, inboxHistoryQuery, s.inboxHistory,
 			func(w http.ResponseWriter, r *http.Request, p inboxHistoryPage) bool {
 				return s.projectInboxItems(w, r, p.Items)
 			},
-			func(err error) { s.logf("inbox: history: %v", err) }, errInboxUnavailable)
+			func(err error) { s.logf("inbox: history: %v", err) })
 	})
 	// ?tz=<IANA zone> (required) and ?sources=all, as above: how many items each calendar day of the history has
 	// there, so the apps' Done shows every day's count and jumps to one with ?before= (#2967).
 	s.handle("GET /api/v1/inbox/done/days", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxDoneDays(w, r, s.inboxUp, s.inboxVisibilityConfig, s.inboxVisibilityProviders, s.inboxDoneDays,
+		inboxcontext.ServeInboxDoneDays(inboxVisGate(s), w, r, s.inboxDoneDays,
 			func(tz string, days []db.InboxDay) any { return inboxDoneDays{TZ: tz, Days: days} },
-			func(err error) { s.logf("inbox: history days: %v", err) }, errInboxHistoryZone, errInboxUnavailable)
+			func(err error) { s.logf("inbox: history days: %v", err) }, errInboxHistoryZone)
 	})
 }
 
@@ -74,42 +74,36 @@ func makeInboxDay(day string, count int) db.InboxDay { return db.InboxDay{Day: d
 
 // inboxDoneDays counts the done items per calendar day in loc (named tz): the database's, or the ones memory holds
 // when there is none, as the history's pages are.
-func (s *Service) inboxDoneDays(ctx context.Context, tz string, loc *time.Location, connectors, extVis bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) ([]db.InboxDay, error) {
+func (s *Service) inboxDoneDays(
+	ctx context.Context, tz string, loc *time.Location, connectors, extVis bool,
+	visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool,
+) ([]db.InboxDay, error) {
 	if st := s.inboxDB(); st != nil {
-		if !extVis {
-			days, err := st.DoneInboxDays(ctx, tz, connectors)
-			if days == nil && err == nil {
-				days = []db.InboxDay{}
-			}
-			return days, err
-		}
-		times, err := inboxcontext.CollectVisibleDoneTimes(s.doneBatchLoader(ctx, st, db.InboxDoneQuery{Connectors: connectors}, true, visCfg, allowed), func(*InboxItem) bool { return true }, func(it *InboxItem) *time.Time { return it.DoneAt })
-		if err != nil {
-			return nil, err
-		}
-		return inboxcontext.CountDoneDays(times, loc, makeInboxDay), nil
+		return inboxcontext.LoadDoneDays(extVis, loc,
+			func() ([]db.InboxDay, error) { return st.DoneInboxDays(ctx, tz, connectors) },
+			doneBatchLoader(s, ctx, st, db.InboxDoneQuery{Connectors: connectors}, true, visCfg, allowed),
+			func(it *InboxItem) *time.Time { return it.DoneAt }, makeInboxDay)
 	}
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !extVis {
-		return b.doneDays(loc, connectors), nil
-	}
-	var times []time.Time
-	for _, it := range b.items {
-		if it.DoneAt != nil && (connectors || it.Connector == nil) && inboxVisibilityAllowedLocked(b, it, visCfg, allowed) {
-			times = append(times, *it.DoneAt)
-		}
-	}
-	return inboxcontext.CountDoneDays(times, loc, makeInboxDay), nil
+	return b.doneDaysFiltered(loc, connectors, extVis, visCfg, allowed), nil
 }
 
 // doneDays counts the done items memory holds per calendar day in loc, newest day first, as the database counts them
 // (DoneInboxDays). Under b.mu.
 func (b *inboxBook) doneDays(loc *time.Location, connectors bool) []db.InboxDay {
+	return b.doneDaysFiltered(loc, connectors, false, nil, nil)
+}
+
+func (b *inboxBook) doneDaysFiltered(
+	loc *time.Location, connectors, extVis bool,
+	visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool,
+) []db.InboxDay {
 	var times []time.Time
 	for _, it := range b.items {
-		if it.DoneAt != nil && (connectors || it.Connector == nil) {
+		if it.DoneAt != nil && (connectors || it.Connector == nil) &&
+			(!extVis || inboxVisibilityAllowedLocked(b, it, visCfg, allowed)) {
 			times = append(times, *it.DoneAt)
 		}
 	}
@@ -119,15 +113,24 @@ func (b *inboxBook) doneDays(loc *time.Location, connectors bool) []db.InboxDay 
 // inboxHistoryQuery reads a history request's page.
 func inboxHistoryQuery(v url.Values) (db.InboxDoneQuery, error) {
 	filter, err := inboxSourceFilter(v)
-	q := db.InboxDoneQuery{Limit: inboxHistoryLimit, Connectors: v.Get("sources") == "all" || filter != (db.InboxSourceFilter{}), InboxSourceFilter: filter}
+	q := db.InboxDoneQuery{
+		Limit:             inboxHistoryLimit,
+		Connectors:        v.Get("sources") == "all" || filter != (db.InboxSourceFilter{}),
+		InboxSourceFilter: filter,
+	}
 	if err != nil {
 		return q, err
 	}
-	q.Limit, q.Before, q.BeforeID, err = inboxcontext.ParseDoneQuery(v, inboxHistoryLimit, inboxHistoryMax, errInboxHistoryLimit, errInboxHistoryCursor)
+	q.Limit, q.Before, q.BeforeID, err = inboxcontext.ParseDoneQuery(
+		v, inboxHistoryLimit, inboxHistoryMax, errInboxHistoryLimit, errInboxHistoryCursor,
+	)
 	return q, err
 }
 
-func (s *Service) doneBatchLoader(ctx context.Context, st inboxStore, base db.InboxDoneQuery, extVis bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) func(time.Time, string, int) ([]InboxItem, time.Time, string, int, error) {
+func doneBatchLoader(
+	s *Service, ctx context.Context, st inboxStore, base db.InboxDoneQuery, extVis bool,
+	visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool,
+) func(time.Time, string, int) ([]InboxItem, time.Time, string, int, error) {
 	return func(before time.Time, beforeID string, fetchLimit int) ([]InboxItem, time.Time, string, int, error) {
 		q := base
 		q.Before, q.BeforeID, q.Limit = before, beforeID, fetchLimit
@@ -157,7 +160,10 @@ func (s *Service) doneBatchLoader(ctx context.Context, st inboxStore, base db.In
 }
 
 // inboxHistory is one page of the done items: the database's, or the ones memory holds when there is none.
-func (s *Service) inboxHistory(ctx context.Context, q db.InboxDoneQuery, extVis bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (inboxHistoryPage, error) {
+func (s *Service) inboxHistory(
+	ctx context.Context, q db.InboxDoneQuery, extVis bool,
+	visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool,
+) (inboxHistoryPage, error) {
 	page := inboxHistoryPage{Items: []InboxItem{}}
 	b, st := &s.inbox, s.inboxDB()
 	if st == nil {
@@ -172,30 +178,22 @@ func (s *Service) inboxHistory(ctx context.Context, q db.InboxDoneQuery, extVis 
 		}
 		return page, nil
 	}
-	load := s.doneBatchLoader(ctx, st, q, extVis, visCfg, allowed)
-	if extVis {
-		items, nextAt, nextID, hasNext, err := inboxcontext.CollectVisibleDone(q.Limit, q.Before, q.BeforeID, load, func(*InboxItem) bool { return true }, func(it *InboxItem) (time.Time, string) {
+	items, nextAt, nextID, hasNext, err := inboxcontext.LoadDonePage(
+		q.Limit, q.Before, q.BeforeID, extVis,
+		doneBatchLoader(s, ctx, st, q, extVis, visCfg, allowed),
+		func(it *InboxItem) (time.Time, string) {
 			if it.DoneAt == nil {
 				return time.Time{}, it.ID
 			}
 			return *it.DoneAt, it.ID
-		})
-		if err != nil {
-			return page, err
-		}
-		page.Items = items
-		if hasNext && !nextAt.IsZero() {
-			page.Next = historyCursor(nextAt, nextID)
-		}
-		return page, nil
-	}
-	items, lastAt, lastID, rawCount, err := load(q.Before, q.BeforeID, q.Limit)
+		},
+	)
 	if err != nil {
 		return page, err
 	}
 	page.Items = items
-	if rawCount == q.Limit && !lastAt.IsZero() {
-		page.Next = historyCursor(lastAt, lastID)
+	if hasNext && !nextAt.IsZero() {
+		page.Next = historyCursor(nextAt, nextID)
 	}
 	return page, nil
 }
@@ -206,13 +204,18 @@ func (b *inboxBook) doneItems(q db.InboxDoneQuery) []*InboxItem {
 	return b.doneItemsFiltered(q, false, nil, nil)
 }
 
-func (b *inboxBook) doneItemsFiltered(q db.InboxDoneQuery, extVis bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) []*InboxItem {
+func (b *inboxBook) doneItemsFiltered(
+	q db.InboxDoneQuery, extVis bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool,
+) []*InboxItem {
 	all := make([]*InboxItem, 0, len(b.items))
 	for _, it := range b.items {
 		all = append(all, it)
 	}
 	return inboxcontext.SelectDoneItems(all, q.Limit, q.Before, q.BeforeID, func(it *InboxItem) bool {
-		return it.DoneAt != nil && (q.Connectors || it.Connector == nil) && q.Matches(it.Source, it.SourceLabel) && (!extVis || inboxVisibilityAllowedLocked(b, it, visCfg, allowed))
+		if it.DoneAt == nil || (!q.Connectors && it.Connector != nil) || !q.Matches(it.Source, it.SourceLabel) {
+			return false
+		}
+		return !extVis || inboxVisibilityAllowedLocked(b, it, visCfg, allowed)
 	}, func(it *InboxItem) time.Time { return *it.DoneAt }, func(it *InboxItem) string { return it.ID })
 }
 
