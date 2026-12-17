@@ -331,6 +331,12 @@ dialogs available. Never send terminal keys to clear a supposed duplicate.
 
 Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
 
+## Reorder updates when testing withdrawn messages (#34483)
+
+A queue withdrawal and an expectation can reach storage in either order. Read the result on reconnect.
+Cover a confirmed line after an unmatched withdrawal, a stale notice after a matched withdrawal and a
+withdrawal from a previous attempt. Check that a second send claim still returns the original delivery state.
+
 ## Native queue acceptance is not transcript delivery (#21040)
 
 A successful send can carry `queued: true`; move that input into the existing queue presentation rather than a sent
@@ -1922,7 +1928,7 @@ through a queue that nothing reset, so one orphan call shifted every later resul
 newest calls ended with no result, which the hub does not fold and the web draws as running tools. A step whose index
 no retained step has is a late arrival: insert it in step order, keep the branch (item IDs) and change the content
 revision so watchers re-read. A planner step, a prompt or an error closes the calls before it. `integrations/antigravity/lib/map.js`
-and `server/internal/node/agytranscript.go` must stay in step. Test with a real export's shape (the swapped lines,
+and `server/internal/agentexec/agy/transcript/transcript.go` must stay in step. Test with a real export's shape (the swapped lines,
 an interrupted call, a system message between results) and compare each result with its own call, not only the counts.
 
 ## A send is not a history rewrite, even for steps the export has not caught up with (#12014)
@@ -2023,6 +2029,13 @@ smaller size before discarding that snapshot. For a large active conversation, m
 and the newest page after evicting the parsed export. The list needs native background results, while the page
 must show the live prompt and tools even before they appear in the export. A raw checkpoint cannot reconstruct
 hidden retries or renumbered steps. Resume the live projection from its immutable prefix.
+
+## Measure Antigravity worker reads after the list has caught up (#34328)
+
+A turn can finish before its session row is published. The delayed list and the export poll can both read the
+transcript independently of a worker check. In a cache test, wait for the row with the reply and the timer, then
+evict the transcript and start counting reads. Keep the export poll outside that window. Advance the clock by an
+offset when testing expiry so that the polling helper can still reach its own deadline.
 
 ## An Antigravity list without transcript rereads still reread its small files
 
@@ -2904,7 +2917,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/node/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only

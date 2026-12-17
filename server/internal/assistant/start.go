@@ -126,6 +126,12 @@ func (s *Service) prepareSpace(ctx context.Context, machine, space string) (stri
 // build. A new build may embed different built-in skills. Plugin skill files always go through because
 // plugins.assistant hands them out once.
 func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onlyChanged bool) (string, bool, error) {
+	return s.prepareSpaceOnce(ctx, machine, space, onlyChanged, false)
+}
+
+var errSegmentSkillsMissing = errors.New("the node still needs plugin skill files")
+
+func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, onlyChanged, requireSkills bool) (string, bool, error) {
 	if requestDevicesMemo(ctx) == nil {
 		ctx = withRequestDeviceMemo(ctx)
 	}
@@ -322,6 +328,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if len(prep.Need) > 0 {
 		if err := s.appCall(ctx, AppPlugins, PluginsSkillsNeed, map[string]any{"machine_id": machine, "names": prep.Need}, nil); err != nil {
 			s.logf("assistant: plugin skills %v: %v", prep.Need, err)
+		}
+		if requireSkills {
+			return "", false, errSegmentSkillsMissing
 		}
 	}
 	return prep.Cwd, true, nil
@@ -2079,6 +2088,8 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 				}
 			}
 		}
+		// Following a default that would leave the managed profile the session runs in keeps its connection instead.
+		followsSetting = followsSetting && !(known && s.models().DefaultLeavesProfile(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), c.Launcher))
 		if known && !followsSetting {
 			l = c.Launcher // no launcher picked: the one this conversation runs
 			if l != "" {
@@ -2171,8 +2182,8 @@ func (s *Service) sendOnPick(ctx context.Context, machine, sid string, p map[str
 		}
 		pick.MachineID = machine
 	}
-	if err := s.models().OtherKindPick(ctx, machine, sid, pick.Launcher); err != nil {
-		return err
+	if err := errors.Join(s.models().OtherKindPick(ctx, machine, sid, pick.Launcher), s.models().StalePickRefusal(ctx, machine, sid, pick, lang)); err != nil {
+		return err // a pick of another kind, or one out of the session's managed profile: nothing is sent
 	}
 	return preservePermissionMode(p, func() error {
 		return s.models().ApplyAndCheckPickFor(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), p, pick)
