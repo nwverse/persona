@@ -3,27 +3,67 @@ package cursor
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// SetACPCommandForTest overrides the factory that spawns the cursor-agent ACP
+// subprocess and returns a restore function. Node white-box integration tests
+// inject the deterministic in-process fake ACP server through it, since the
+// bridge reads the package-global factory at spawn time.
+func SetACPCommandForTest(fn func(context.Context, string) (*exec.Cmd, error)) func() {
+	orig := cursorACPCommand
+	cursorACPCommand = fn
+	return func() { cursorACPCommand = orig }
+}
+
+// The remaining setters let node white-box tests override package globals the
+// extracted code reads. A node-side `var x = cursor.EX` alias is a value copy,
+// so assigning that alias cannot reach this package; tests must go through the
+// setter for the global the production code actually reads. Each returns a
+// restore function.
+
+func SetHookBuildForTest(fn func(context.Context, string) (string, error)) func() {
+	orig := cursorHookBuild
+	cursorHookBuild = fn
+	return func() { cursorHookBuild = orig }
+}
+
+func SetACPIdleTimeoutForTest(d time.Duration) func() {
+	orig := cursorACPIdleTimeout
+	cursorACPIdleTimeout = d
+	return func() { cursorACPIdleTimeout = orig }
+}
+
+func SetApprovalWaitForTest(d time.Duration) func() {
+	orig := cursorApprovalWait
+	cursorApprovalWait = d
+	return func() { cursorApprovalWait = orig }
+}
+
+func SetWatchEveryForTest(d time.Duration) func() {
+	orig := cursorWatchEvery
+	cursorWatchEvery = d
+	return func() { cursorWatchEvery = orig }
+}
+
 // Test seam exposing unexported Cursor internals to the node-package white-box
 // integration tests. Production code never calls these.
 
-// Session field accessors.
+// Session field accessors. The getters are lock-free so a white-box test can
+// hold MuLockForTest across a consistent multi-field snapshot, matching the
+// pre-extraction direct field reads under s.mu.
 func (s *cursorACPSession) MuLockForTest()   { s.mu.Lock() }
 func (s *cursorACPSession) MuUnlockForTest() { s.mu.Unlock() }
 func (s *cursorACPSession) StatusForTest() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.status
 }
 func (s *cursorACPSession) SetStatusForTest(v string) {
-	s.mu.Lock()
 	s.status = v
-	s.mu.Unlock()
 }
 func (s *cursorACPSession) UUIDForTest() string                             { return s.uuid }
 func (s *cursorACPSession) IDForTest() string                               { return s.id }

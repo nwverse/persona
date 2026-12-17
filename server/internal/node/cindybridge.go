@@ -16,6 +16,12 @@ import (
 
 const cindyRuntimeID = cindy.RuntimeID
 
+// Compatibility aliases for the node white-box tests that predate the Cindy
+// extraction. The implementation lives in server/internal/agentexec/cindy.
+type cindyDBRow = cindy.DBRow
+
+var mapCindySessionRow = cindy.MapSessionRow
+
 // Test and lifecycle knobs. Tests override these to isolate timing and the binary.
 var (
 	cindyBridgePoll    = cindy.PollInterval

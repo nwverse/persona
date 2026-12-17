@@ -224,9 +224,7 @@ func TestCursorACPPermissionModePersistenceResumeAndLoad(t *testing.T) {
 	useFakeCursorACP(t, cursorHome, "normal", uuid, traceFile)
 
 	// Short idle timeout so worker is reclaimed and reloaded via session/load.
-	origIdle := cursorACPIdleTimeout
-	cursorACPIdleTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { cursorACPIdleTimeout = origIdle })
+	t.Cleanup(setCursorACPIdleTimeoutForTest(200 * time.Millisecond))
 
 	n, _, asked, cleanup1 := setupCursorACPTestNode(t, home, func(ix proto.Interaction) proto.Resolution {
 		yes := true

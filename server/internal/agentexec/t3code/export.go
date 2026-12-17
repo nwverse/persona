@@ -30,6 +30,7 @@ func NewBasicBridge(mcp *MCP, conn net.Conn, logf func(string, ...any)) *Bridge 
 
 // ServerState is the running T3 server's server-runtime.json state.
 type ServerState = t3codeServerState
+
 // MCPEndpoint is the parsed loopback MCP endpoint.
 func (s ServerState) MCPEndpoint() string { return s.mcpEndpoint }
 
@@ -48,23 +49,17 @@ func Home() string { return t3codeHome() }
 // ServerOf reads the running server state under home.
 func ServerOf(home string) (ServerState, bool) { return t3codeServerOf(home) }
 
-// BridgeConfig carries the RuntimeHost-owned wiring for a bridge.
-type BridgeConfig struct {
-	Seen     *visit.Visitor
-	Settings string
-	StateDB  string
-	// WaitDir is the RuntimeHost data directory; the kept waiting-session file lives there.
-	WaitDir string
-}
-
-// NewBridge constructs a bridge and restores its kept waiting sessions.
-func NewBridge(mcp *MCP, conn net.Conn, logf func(string, ...any), cfg BridgeConfig) *Bridge {
+// NewBridge constructs a bridge with the RuntimeHost-owned wiring and restores
+// its kept waiting sessions. seen tells T3 Code which threads Persona has seen;
+// settings and stateDB are the T3 Code settings/state paths; waitDir is the
+// RuntimeHost data directory holding the kept-waiting-session file.
+func NewBridge(mcp *MCP, conn net.Conn, logf func(string, ...any), seen *visit.Visitor, settings, stateDB, waitDir string) *Bridge {
 	b := newT3CodeBridge(mcp, conn, logf)
-	b.seen = cfg.Seen
-	b.settings = cfg.Settings
-	b.stateDB = cfg.StateDB
-	if cfg.WaitDir != "" {
-		b.waitFile = filepath.Join(cfg.WaitDir, WaitingFile)
+	b.seen = seen
+	b.settings = settings
+	b.stateDB = stateDB
+	if waitDir != "" {
+		b.waitFile = filepath.Join(waitDir, WaitingFile)
 	}
 	b.loadWaiting()
 	return b
