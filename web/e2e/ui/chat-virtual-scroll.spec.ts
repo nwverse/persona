@@ -406,12 +406,12 @@ test.describe("chat bidirectional virtual scrolling", () => {
     expect(blocks.mounted).toBeGreaterThan(0);
     expect(blocks.mounted).toBeLessThan(48);
     // Scroll from the end of the reply back to its first paragraph: the block window recycles.
-    await page.evaluate(() => {
+    const firstParagraph = await page.evaluate(() => {
       const sc = document.querySelector<HTMLElement>("[data-chat-scroll]")!;
-      const row = sc.querySelector<HTMLElement>('[data-line="seg:u60#0"]');
-      if (row) sc.scrollTop += row.getBoundingClientRect().top - sc.getBoundingClientRect().top;
-      sc.dispatchEvent(new Event("scroll"));
+      const row = sc.querySelector<HTMLElement>('[data-line="seg:u60#0"]')!;
+      return sc.scrollTop + row.getBoundingClientRect().top - sc.getBoundingClientRect().top;
     });
+    await scrollChatTo(page, firstParagraph);
     await expect.poll(async () => page.evaluate(() => document.querySelector<HTMLElement>("[data-chat-scroll] [data-virtual-blocks]")?.textContent?.includes("Paragraph 1:") ?? false), { timeout: 10_000 }).toBe(true);
     const top = await page.evaluate(() => {
       const list = document.querySelector<HTMLElement>("[data-chat-scroll] [data-virtual-blocks]")!;
@@ -419,6 +419,7 @@ test.describe("chat bidirectional virtual scrolling", () => {
     });
     expect(top.mounted).toBeGreaterThan(0);
     expect(top.mounted).toBeLessThan(48);
+    expect(top.text).toContain("Paragraph 1:");
     expect(top.text).not.toContain("Paragraph 48:");
     test.info().annotations.push({ type: "metrics", description: JSON.stringify({
       chars: longReply().length, paragraphs: 48, mounted: [blocks.mounted, top.mounted],
