@@ -1644,3 +1644,77 @@ func TestReadonlyCmdJqPsDockerKubeFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestReadonlyCmdFdStringsGoFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`fd foo`,
+		`fd -e go src`,
+		`fd -t f pattern src internal`,
+		`fd --hidden --exclude .git -e ts web`,
+		`fd --search-path src --extension go pattern`,
+		`fd --base-directory src --regex '^foo'`,
+		`fdfind -t f main src`,
+		`fd --help`,
+		`fd --version`,
+		`strings bin/app`,
+		`strings -n 8 build/out.o`,
+		`strings -8 -a build/out.o`,
+		`strings --bytes=12 --radix=x bin/app`,
+		`cat bin/app | strings -n 8`,
+		`strings --version`,
+		`go doc fmt.Printf`,
+		`go doc -src strings.Cut`,
+		`go doc --all encoding/json`,
+		`go version`,
+		`go version --help`,
+		`go version -m bin/server`,
+		`go version -m -v bin/server`,
+		`go doc --help`,
+		`go help test`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected safe command to be allowed: %q", cmd)
+		}
+		if res := EvaluateForDispatch(raw, cwd, nil); !res.Allowed {
+			t.Errorf("expected EvaluateForDispatch to allow %q, got %+v", cmd, res)
+		}
+	}
+
+	for _, cmd := range []string{
+		`fd -x rm pattern`,
+		`fd -X cat pattern`,
+		`fd --exec cat pattern`,
+		`fd --exec-batch cat pattern`,
+		`fd -L pattern src`,
+		`fd --follow pattern src`,
+		`fd pattern ../.env`,
+		`fd --search-path ../.env pattern`,
+		`fd --ignore-file .env pattern`,
+		`fd --base-directory ../.env pattern`,
+		`fd --base-directory src --search-path ../outside pattern`,
+		`strings .env`,
+		`strings ../.env`,
+		`strings @/etc/passwd`,
+		`strings -n 8 @list.txt`,
+		`cat bin/app | strings .env`,
+		`go doc -http=:6060`,
+		`go doc ../secret`,
+		`go doc /etc/passwd`,
+		`go version -m .env`,
+		`go version -m ../.env`,
+		`go run main.go`,
+		`go test ./...`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+
+	rawEmptyCwd, _ := json.Marshal(map[string]string{"command": `fd --base-directory . --search-path /etc pattern`})
+	if Safe(rawEmptyCwd, "") {
+		t.Error("expected fd --base-directory . --search-path /etc with empty cwd to be blocked")
+	}
+}
