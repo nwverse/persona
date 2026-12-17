@@ -244,12 +244,10 @@ func (s *Service) inboxBulkRoutes() {
 			func(t inboxBulkTarget) string { return t.ID },
 			func(ctx context.Context, kept []inboxBulkTarget) (inboxBulkReply, error) {
 				res := s.setInboxBulk(ctx, action, kept, rf, asOf, now)
-				out := inboxBulkReply{Action: action, inboxBulkResult: res, IDs: make([]string, 0, len(res.Changed))}
-				for _, it := range res.Changed {
-					out.IDs = append(out.IDs, it.ID)
-				}
-				if action != bulkReopen && len(out.IDs) > 0 {
-					out.Undo = &inboxBulkUndo{Action: bulkReopen, IDs: out.IDs}
+				ids, undoAction, undoIDs := inboxcontext.BuildBulkReply(action, bulkReopen, res.Changed, func(it InboxItem) string { return it.ID })
+				out := inboxBulkReply{Action: action, inboxBulkResult: res, IDs: ids}
+				if undoAction != "" {
+					out.Undo = &inboxBulkUndo{Action: undoAction, IDs: undoIDs}
 				}
 				return out, nil
 			}, func(out *inboxBulkReply, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })

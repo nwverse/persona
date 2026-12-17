@@ -280,12 +280,7 @@ func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantw
 }
 
 func outboundChannelFamily(channel string) string {
-	switch strings.TrimSpace(channel) {
-	case "larkcli", "lark":
-		return "lark"
-	default:
-		return strings.TrimSpace(channel)
-	}
+	return inboxcontext.OutboundChannelFamily(channel)
 }
 
 // lookupInboxReplyPreview returns a bounded single-line preview for replyTo in
@@ -346,27 +341,7 @@ func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCf
 }
 
 func unambiguousConnectorSender(tags []connector.Tag) string {
-	senderID := ""
-	ambiguous := false
-	for _, tag := range tags {
-		if tag.Key != connector.TagSender {
-			continue
-		}
-		v := strings.TrimSpace(tag.Value)
-		if v == "" {
-			ambiguous = true
-			continue
-		}
-		if senderID == "" {
-			senderID = v
-		} else if senderID != v {
-			ambiguous = true
-		}
-	}
-	if ambiguous {
-		return ""
-	}
-	return senderID
+	return inboxcontext.UnambiguousConnectorSender(tags)
 }
 
 // ownerStyleTargetLocked captures the conversation coordinates for an inbox item

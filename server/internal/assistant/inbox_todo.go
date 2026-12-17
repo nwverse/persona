@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -170,19 +171,34 @@ func (s *Service) undoInboxTodos(ctx context.Context, items []inboxTodoUndoItem,
 }
 
 func (s *Service) inboxTodoRoutes() {
-	readOnly := i18n.ErrEnglish("inbox-errors.todo_read_only")
-	noTargets := i18n.ErrEnglish("inbox-errors.todo_targets")
 	// A batch shares a due time and optional section.
 	s.handle("POST /api/v1/inbox/todo", func(w http.ResponseWriter, r *http.Request) {
-		type todoReq struct {
+		if !s.inboxUp(w, r) {
+			return
+		}
+		if !todoWriter(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.todo_read_only"))
+			return
+		}
+		if err := s.ensureTodosLoaded(r.Context()); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
+		var in struct {
 			Items   []inboxTodoTarget `json:"items"`
 			Section *string           `json:"section,omitempty"`
 			todoPlanIn
 		}
-		in, ok := inboxcontext.DecodeInboxTodoBatch(w, r, s.inboxUp, todoWriter, s.ensureTodosLoaded,
-			func(x *todoReq) int { return len(x.Items) }, inboxBulkMax, true,
-			readOnly, errTodosUnavailable, noTargets, errBulkTooMany)
-		if !ok {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		switch {
+		case len(in.Items) == 0:
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.todo_targets"))
+			return
+		case len(in.Items) > inboxBulkMax:
+			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
 			return
 		}
 		var plan db.TodoEdit
@@ -203,10 +219,24 @@ func (s *Service) inboxTodoRoutes() {
 			}, func(out *inboxTodoReply, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
 	})
 	s.handle("POST /api/v1/inbox/todo/undo", func(w http.ResponseWriter, r *http.Request) {
-		in, ok := inboxcontext.DecodeInboxTodoBatch(w, r, s.inboxUp, todoWriter, s.ensureTodosLoaded,
-			func(x *inboxTodoUndo) int { return len(x.Items) }, inboxBulkMax, false,
-			readOnly, errTodosUnavailable, noTargets, errBulkTooMany)
-		if !ok {
+		if !s.inboxUp(w, r) {
+			return
+		}
+		if !todoWriter(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.todo_read_only"))
+			return
+		}
+		if err := s.ensureTodosLoaded(r.Context()); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			return
+		}
+		var in inboxTodoUndo
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil || len(in.Items) == 0 {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.todo_targets"))
+			return
+		}
+		if len(in.Items) > inboxBulkMax {
+			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
 			return
 		}
 		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,

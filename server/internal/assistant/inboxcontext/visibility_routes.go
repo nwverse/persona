@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 )
 
 const (
@@ -344,47 +345,74 @@ func ServeBulk[T any, R any](
 	apierr.WriteJSON(w, res)
 }
 
-// DecodeInboxTodoBatch runs preflight guards, decodes a bounded JSON body, and validates target count.
-func DecodeInboxTodoBatch[In any](
-	w http.ResponseWriter, r *http.Request,
-	inboxUp func(http.ResponseWriter, *http.Request) bool,
-	todoWriter func(*http.Request) bool,
-	ensureTodos func(context.Context) error,
-	count func(*In) int,
-	maxItems int,
-	decodeErrOnInvalid bool,
-	readOnlyErr, unavailErr, targetsErr, tooManyErr error,
-) (In, bool) {
-	var in In
-	if !inboxUp(w, r) {
-		return in, false
+// BuildBulkReply builds the changed IDs slice and optional reopen undo handle for POST /api/v1/inbox/bulk.
+func BuildBulkReply[I any](action, reopenAction string, changed []I, idOf func(I) string) (ids []string, undoAction string, undoIDs []string) {
+	ids = make([]string, 0, len(changed))
+	for _, it := range changed {
+		ids = append(ids, idOf(it))
 	}
-	if !todoWriter(r) {
-		apierr.Write(w, http.StatusForbidden, readOnlyErr)
-		return in, false
+	if action != reopenAction && len(ids) > 0 {
+		return ids, reopenAction, ids
 	}
-	if err := ensureTodos(r.Context()); err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, unavailErr)
-		return in, false
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
-		if decodeErrOnInvalid {
-			apierr.Write(w, http.StatusBadRequest, err)
-		} else {
-			apierr.Write(w, http.StatusBadRequest, targetsErr)
+	return ids, "", nil
+}
+
+// DecodeDoneBatch decodes raw stored done-history rows and computes the batch's trailing cursor.
+func DecodeDoneBatch[R any, I any](
+	rows []R,
+	rowMeta func(R) (data []byte, id string, doneAt *time.Time),
+	decode func([]byte) (I, bool),
+) (kept []I, lastAt time.Time, lastID string) {
+	kept = []I{}
+	for _, row := range rows {
+		data, _, _ := rowMeta(row)
+		if it, ok := decode(data); ok {
+			kept = append(kept, it)
 		}
-		return in, false
 	}
-	n := count(&in)
-	if n == 0 {
-		apierr.Write(w, http.StatusBadRequest, targetsErr)
-		return in, false
+	if n := len(rows); n > 0 {
+		_, id, at := rowMeta(rows[n-1])
+		if at != nil {
+			lastAt, lastID = *at, id
+		}
 	}
-	if n > maxItems {
-		apierr.Write(w, http.StatusRequestEntityTooLarge, tooManyErr)
-		return in, false
+	return kept, lastAt, lastID
+}
+
+// OutboundChannelFamily normalizes a channel or inbox source name to its outbound family.
+func OutboundChannelFamily(channel string) string {
+	switch strings.TrimSpace(channel) {
+	case "larkcli", "lark":
+		return "lark"
+	default:
+		return strings.TrimSpace(channel)
 	}
-	return in, true
+}
+
+// UnambiguousConnectorSender returns the single non-empty sender tag value in tags, or "" when
+// missing, blank, or conflicting across multiple sender tags.
+func UnambiguousConnectorSender(tags []connector.Tag) string {
+	senderID := ""
+	ambiguous := false
+	for _, tag := range tags {
+		if tag.Key != connector.TagSender {
+			continue
+		}
+		v := strings.TrimSpace(tag.Value)
+		if v == "" {
+			ambiguous = true
+			continue
+		}
+		if senderID == "" {
+			senderID = v
+		} else if senderID != v {
+			ambiguous = true
+		}
+	}
+	if ambiguous {
+		return ""
+	}
+	return senderID
 }
 
 // ServeSetInboxParent handles PUT /api/v1/inbox/{id}/parent, enforcing a single live ai_visible

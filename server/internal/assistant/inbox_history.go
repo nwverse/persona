@@ -138,23 +138,22 @@ func doneBatchLoader(
 		if err != nil {
 			return nil, time.Time{}, "", 0, err
 		}
-		b, kept := &s.inbox, []InboxItem{}
+		b := &s.inbox
 		b.mu.Lock()
-		for _, row := range rows {
-			var it InboxItem
-			if json.Unmarshal(row.Data, &it) == nil && it.ID != "" {
-				b.stored(&it)
-				if !extVis || inboxVisibilityAllowedLocked(b, &it, visCfg, allowed) {
-					kept = append(kept, it.listed())
+		kept, lastAt, lastID := inboxcontext.DecodeDoneBatch(rows,
+			func(r db.InboxRow) ([]byte, string, *time.Time) { return r.Data, r.ID, r.DoneAt },
+			func(raw []byte) (InboxItem, bool) {
+				var it InboxItem
+				if json.Unmarshal(raw, &it) != nil || it.ID == "" {
+					return InboxItem{}, false
 				}
-			}
-		}
+				b.stored(&it)
+				if extVis && !inboxVisibilityAllowedLocked(b, &it, visCfg, allowed) {
+					return InboxItem{}, false
+				}
+				return it.listed(), true
+			})
 		b.mu.Unlock()
-		var lastAt time.Time
-		var lastID string
-		if n := len(rows); n > 0 && rows[n-1].DoneAt != nil {
-			lastAt, lastID = *rows[n-1].DoneAt, rows[n-1].ID
-		}
 		return kept, lastAt, lastID, len(rows), nil
 	}
 }
