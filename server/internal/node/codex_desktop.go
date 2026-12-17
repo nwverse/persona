@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -275,10 +276,9 @@ type codexAppState struct {
 	places    map[string]int    // a project's folder (real path) → its place in order, from 1; see folderPlace
 }
 
-type codexAppProject struct {
-	Name      string   `json:"name"`
-	RootPaths []string `json:"rootPaths"`
-}
+// codexAppProject is the Desktop App project shape; the authoritative reader and
+// type live in agentexec/codex/appdb so the persistence core is node-free.
+type codexAppProject = appdb.Project
 
 type codexAppStateCache struct {
 	stamp    string
