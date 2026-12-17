@@ -1,6 +1,6 @@
 Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends, cancels. task_review still supervises. Older nodes time out (no wrong reply).{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -15,7 +15,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
     },
     "supervisor": {
       "type": "string",
-      "description": "leader; omit: self"
+      "description": "leader; omit=self"
     },
     "preview_parents": {
       "type": "boolean",
@@ -39,7 +39,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}English title ≤19 chars{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese title ≤19 chars{{end}}"
+            "description": "{{if eq .Lang "en"}}English ≤19 chars{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese ≤19 chars{{end}}"
           },
           "context": {"type": "string"},
           "prompt": {
@@ -56,7 +56,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
 {{end}}          "machine": {
             "type": "string",
-            "description": "omit: auto"
+            "description": "omit=auto"
           },
           "machine_policy": {
             "type": "string",
@@ -156,7 +156,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} guided writes require"
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} only guided writes require"
           },
           "goal": {
             "type": "string",
@@ -201,7 +201,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
                 }
               }
             },
-            "description": "why distinct"
+            "description": "per open todo: why"
           },
           "started_why": {
             "type": "string",
@@ -259,7 +259,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "speed": {
             "type": "string",
             "enum": ["standard", "fast", "ultrafast"],
-            "description": "speed: standard/fast/ultrafast"
+            "description": "standard/fast/ultrafast speed"
           },
           "effort": {
             "type": "string"
