@@ -8,8 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// DispatchStartArgs is the dispatch_start tool's input. PlacementConstraints and Pool narrow
-// automatic machine selection; an explicit Machine already names its target.
+// DispatchMessageID is a caller-supplied idempotency key for a dispatched start.
+type DispatchMessageID string
+
+// DispatchStartArgs is the dispatch_start tool's input. PlacementConstraints narrows automatic
+// machine selection; an explicit Machine already names its target.
 type DispatchStartArgs struct {
 	Machine              string                `json:"machine"`
 	Cwd                  string                `json:"cwd"`
@@ -23,7 +26,7 @@ type DispatchStartArgs struct {
 	Capability           string                `json:"capability"`
 	Tier                 string                `json:"tier"`
 	PlacementConstraints *PlacementConstraints `json:"placement_constraints"`
-	MessageID            string                `json:"message_id"`
+	MessageID            DispatchMessageID     `json:"message_id"`
 	Worktree             struct {
 		Branch string `json:"branch"`
 	} `json:"worktree"`
