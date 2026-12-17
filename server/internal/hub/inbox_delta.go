@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // The merged GET /api/v1/inbox?since=<cursor> (#4740, docs/protocol/protocol.md "Inbox delta"). The cursor the apps
@@ -70,6 +72,7 @@ func inboxCursor(ids, cursors []string, omitFolded bool) string {
 type inboxSinceHead struct {
 	Cursor  string            `json:"cursor"`
 	Delta   bool              `json:"delta"`
+	Partial bool              `json:"partial"`
 	Removed []json.RawMessage `json:"removed"`
 }
 
@@ -109,13 +112,36 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 	q := r.URL.Query()
 	omitFolded := inboxOmitsFolded(q)
 	held := inboxCursors(q.Get("since"), omitFolded, ids)
+	// An older Hub forwards the empty cursor on a cold read. Preserve the explicit
+	// zero only for a single manager, so a merged list cannot hide a partial peer.
+	if q.Has("first") {
+		if len(ids) == 1 && q.Get("first") == "50" && q.Get("since") == "0" && q.Get("sources") == "all" && q.Get("scope") == "" && !omitFolded && q.Get("chain") == "" {
+			held = map[string]string{ids[0]: "0"}
+		} else {
+			q.Del("first")
+			r = withBody(r, nil)
+			r.URL.RawQuery = q.Encode()
+		}
+	}
+	started := time.Now()
+	var relay time.Duration
 	askOne := func(id, since string) (listAnswer, inboxSinceHead, *bufferedWriter) {
 		bw := newBufferedWriter()
+		start := time.Now()
 		ask(bw, sinceSet(r, &since), id)
+		relay += time.Since(start)
 		a := listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes(), localize: bw.localize}
 		var head inboxSinceHead
 		if !a.ok() || json.Unmarshal(a.body, &head) != nil || head.Cursor == "" {
 			return listAnswer{}, inboxSinceHead{}, bw
+		}
+		if head.Partial {
+			if len(ids) != 1 || since != "0" || q.Get("first") != "50" || head.Delta {
+				return listAnswer{}, inboxSinceHead{}, bw
+			}
+			if a.localize != nil {
+				a.localize.slot.initial = true
+			}
 		}
 		return a, head, nil
 	}
@@ -175,6 +201,12 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 	if err != nil {
 		return false
 	}
+	if len(answers) == 1 {
+		for _, v := range answers[0].header.Values("Server-Timing") {
+			w.Header().Add("Server-Timing", v)
+		}
+	}
+	w.Header().Add("Server-Timing", fmt.Sprintf("inbox_relay;dur=%.3f, inbox_merge;dur=%.3f", float64(relay.Microseconds())/1000, float64((time.Since(started)-relay).Microseconds())/1000))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(append(out, '\n'))

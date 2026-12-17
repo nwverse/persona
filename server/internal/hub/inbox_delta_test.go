@@ -271,3 +271,40 @@ func TestInboxCursorsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestMergedInboxInitialSubset(t *testing.T) {
+	for _, tc := range []struct {
+		query   string
+		ids     []string
+		initial bool
+	}{
+		{"sources=all&since=0&first=50", []string{"one"}, true},
+		{"sources=all&since=0&first=50", []string{"one", "two"}, false},
+		{"sources=all&since=0", []string{"one"}, false},
+		{"sources=all&since=invalid&first=50", []string{"one"}, false},
+		{"sources=all&since=0&first=50&folded=omit", []string{"one"}, false},
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/inbox?"+tc.query, nil)
+		w := httptest.NewRecorder()
+		ok := answerSince(w, r, "items", tc.ids, func(w http.ResponseWriter, r *http.Request, id string) {
+			first := r.URL.Query().Get("first") == "50" && r.URL.Query().Get("since") == "0"
+			if tc.initial != first {
+				t.Fatalf("initial=%v for %v", first, tc)
+			}
+			w.Header().Set("Server-Timing", "inbox_wait;dur=1.125")
+			_ = json.NewEncoder(w).Encode(map[string]any{"cursor": "a", "partial": first, "items": []map[string]string{{"id": "x"}}})
+		})
+		var got struct {
+			Partial bool
+			Cursor  string
+			Items   []struct{ Manager string }
+		}
+		if !ok || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Partial != tc.initial || len(got.Items) != len(tc.ids) || got.Items[0].Manager != "one" || inboxCursors(got.Cursor, inboxOmitsFolded(r.URL.Query()), tc.ids)["one"] != "a" {
+			t.Fatalf("%v: %s", tc, w.Body.String())
+		}
+		timing := strings.Join(w.Header().Values("Server-Timing"), ",")
+		if !strings.Contains(timing, "inbox_merge;dur=") || tc.initial && !strings.Contains(timing, "inbox_wait;dur=1.125") {
+			t.Fatalf("timing: %s", timing)
+		}
+	}
+}
