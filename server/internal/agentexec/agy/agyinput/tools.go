@@ -200,74 +200,85 @@ func normalizeArgMap(args map[string]json.RawMessage, truncated, encoded bool) (
 	return out, true
 }
 
-func hasNonNilKey(m map[string]any, keys ...string) bool {
+func hasNonNilKey(m map[string]json.RawMessage, keys ...string) bool {
 	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
+		if v, ok := m[k]; ok && !isNullToken(v) {
 			return true
 		}
 	}
 	return false
 }
 
-func firstStringField(m map[string]any, keys ...string) (string, bool) {
+// firstStringFieldRaw returns the decoded string when the key holds a JSON string token.
+func firstStringFieldRaw(m map[string]json.RawMessage, keys ...string) (string, bool) {
 	for _, k := range keys {
-		if s, ok := m[k].(string); ok {
+		if s, ok := stringToken(m[k]); ok {
 			return s, true
 		}
 	}
 	return "", false
 }
 
-func normalizeMultiEdits(raw any) ([]any, bool) {
-	v := raw
+// normalizeMultiEdits decodes an edits array, unwrapping compact-export JSON
+// string layers up to three times, and projects each entry to canonical
+// old_string/new_string raw JSON objects.
+func normalizeMultiEdits(raw json.RawMessage) ([]json.RawMessage, bool) {
+	v := bytes.TrimSpace(raw)
 	for i := 0; i < 3; i++ {
-		s, ok := v.(string)
-		if !ok {
+		if len(v) == 0 || v[0] != '"' {
 			break
+		}
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return nil, false
 		}
 		trimmed := strings.TrimSpace(s)
 		if trimmed == "" {
 			return nil, false
 		}
-		var parsed any
-		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-			return nil, false
-		}
-		v = parsed
+		v = json.RawMessage(trimmed)
 	}
-	items, ok := v.([]any)
-	if !ok {
+	var items []json.RawMessage
+	if err := json.Unmarshal(v, &items); err != nil {
 		return nil, false
 	}
-	out := make([]any, 0, len(items))
+	out := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(item, &m); err != nil {
 			return nil, false
 		}
-		oldStr, hasOld := firstStringField(m, "TargetContent", "Target", "old_string")
-		newStr, hasNew := firstStringField(m, "ReplacementContent", "Replacement", "new_string")
+		oldStr, hasOld := firstStringFieldRaw(m, "TargetContent", "Target", "old_string")
+		newStr, hasNew := firstStringFieldRaw(m, "ReplacementContent", "Replacement", "new_string")
 		if !hasOld && !hasNew {
 			return nil, false
 		}
-		out = append(out, map[string]any{
-			"old_string": oldStr,
-			"new_string": newStr,
-		})
+		entry, err := json.Marshal(struct {
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+		}{OldString: oldStr, NewString: newStr})
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, entry)
 	}
 	return out, true
 }
 
-func normalizeMultiEditArgs(args map[string]any) {
+func normalizeMultiEditArgs(args map[string]json.RawMessage) {
 	for _, key := range []string{"edits", "Edits", "ReplacementChunks"} {
 		v, ok := args[key]
-		if !ok || v == nil {
+		if !ok || isNullToken(v) {
 			continue
 		}
 		if edits, ok := normalizeMultiEdits(v); ok {
+			encoded, err := json.Marshal(edits)
+			if err != nil {
+				return
+			}
 			delete(args, "ReplacementChunks")
 			delete(args, "Edits")
-			args["edits"] = edits
+			args["edits"] = encoded
 		}
 		return
 	}
