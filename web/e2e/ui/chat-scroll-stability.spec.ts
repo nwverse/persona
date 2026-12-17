@@ -924,11 +924,11 @@ test.describe("chat-scroll-stability real Chromium regression suite", () => {
     const initialTicks = await rail.locator("button[data-tick]").count();
     expect(initialTicks).toBeGreaterThanOrEqual(10);
 
-    // Load older pages and anchor on Question 15 in the viewport.
-    await scroller.evaluate((el) => {
-      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
-      el.scrollTop = 100;
-    });
+    // The rail is also present on the lazy preview. Start the paging gesture on the
+    // settled virtual list so that the requested position refers to all 55 turns.
+    await expect.poll(() => virtualCount(scroller)).toBeGreaterThanOrEqual(55);
+    await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
+    await scrollToReadingPosition(scroller, 100);
     await expect.poll(() => virtualCount(scroller)).toBeGreaterThanOrEqual(65);
 
     await scrollToReadingPosition(scroller, 0);
