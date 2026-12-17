@@ -1,8 +1,9 @@
-package node
+package t3code
 
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,7 +55,7 @@ func (b *t3codeBridge) nameLater(ctx context.Context, th t3codeThreadListed) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t3codeNameWait)
 	go func() {
 		defer cancel()
-		args := map[string]any{"threadId": th.ThreadID, "action": "regenerate_title"}
+		args := agentjson.Object{"threadId": th.ThreadID, "action": "regenerate_title"}
 		if err := b.actInMode(ctx, th.RuntimeMode, "title", "t3_thread_update", args, nil); err != nil {
 			if b.logf != nil {
 				b.logf("t3code bridge: naming thread %s: %v", th.ThreadID, err)
@@ -67,7 +68,7 @@ func (b *t3codeBridge) nameLater(ctx context.Context, th t3codeThreadListed) {
 
 // rename renames the thread threadID in T3 Code to title.
 func (b *t3codeBridge) rename(ctx context.Context, threadID, title string) error {
-	args := map[string]any{"threadId": threadID, "action": "rename", "title": title}
+	args := agentjson.Object{"threadId": threadID, "action": "rename", "title": title}
 	err := b.actOnThread(ctx, threadID, "rename", "t3_thread_update", args, nil)
 	var signIn *t3codeSignInError
 	if errors.As(err, &signIn) || t3codeEscalationDenied(err) {

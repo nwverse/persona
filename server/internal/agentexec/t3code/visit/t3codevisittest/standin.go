@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/agentjson"
 )
 
 // Gone is a thread the stand-in does not have: a visit of it is refused as T3 Code refuses one.
@@ -25,12 +27,12 @@ const Gone = "thr-gone"
 // issued no session and taken no visit.
 type StandIn struct {
 	mu       sync.Mutex
-	calls    []string          // the command line's, without their flags
-	issues   []string          // …and each issue in full
-	live     map[string]string // token by session
-	visits   []map[string]any  // the payload of each visit taken
-	frames   []map[string]any  // each request frame, as sent
-	auth     string            // what the last socket request signed in with
+	calls    []string           // the command line's, without their flags
+	issues   []string           // …and each issue in full
+	live     map[string]string  // token by session
+	visits   []agentjson.Object // the payload of each visit taken
+	frames   []agentjson.Object // each request frame, as sent
+	auth     string             // what the last socket request signed in with
 	status   int
 	redirect string
 	answer   func(id string) string
@@ -74,7 +76,7 @@ func (s *StandIn) Run(_ context.Context, _ string, args ...string) ([]byte, erro
 		}
 		id := fmt.Sprintf("seen-%d", len(s.issues))
 		s.live[id] = "synthetic-token-" + id
-		return json.Marshal(map[string]any{"sessionId": id, "token": s.live[id]})
+		return json.Marshal(agentjson.Object{"sessionId": id, "token": s.live[id]})
 	case strings.HasPrefix(joined, "auth session revoke ") && len(args) == 4:
 		s.calls = append(s.calls, joined)
 		delete(s.live, args[3])
@@ -119,10 +121,10 @@ func (s *StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var frame struct {
-		ID      string         `json:"id"`
-		Payload map[string]any `json:"payload"`
+		ID      string           `json:"id"`
+		Payload agentjson.Object `json:"payload"`
 	}
-	var whole map[string]any
+	var whole agentjson.Object
 	if json.Unmarshal(raw, &frame) != nil || json.Unmarshal(raw, &whole) != nil {
 		return
 	}
@@ -148,8 +150,8 @@ func (s *StandIn) Calls() []string { return get(s, func() []string { return slic
 func (s *StandIn) Issues() []string { return get(s, func() []string { return slices.Clone(s.issues) }) }
 
 // Visits are the payloads of the visits taken so far.
-func (s *StandIn) Visits() []map[string]any {
-	return get(s, func() []map[string]any { return slices.Clone(s.visits) })
+func (s *StandIn) Visits() []agentjson.Object {
+	return get(s, func() []agentjson.Object { return slices.Clone(s.visits) })
 }
 
 // Threads are the threads of the visits taken so far.
@@ -163,8 +165,8 @@ func (s *StandIn) Threads() []string {
 }
 
 // Frames are the request frames the socket was sent so far.
-func (s *StandIn) Frames() []map[string]any {
-	return get(s, func() []map[string]any { return slices.Clone(s.frames) })
+func (s *StandIn) Frames() []agentjson.Object {
+	return get(s, func() []agentjson.Object { return slices.Clone(s.frames) })
 }
 
 // Auth is what the last request to the socket signed in with.

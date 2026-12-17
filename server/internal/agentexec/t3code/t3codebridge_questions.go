@@ -1,10 +1,12 @@
-package node
+package t3code
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"strconv"
 	"strings"
 	"time"
@@ -73,7 +75,7 @@ func t3codeEscalationDenied(err error) bool {
 // (the mode changed since). Otherwise it calls it with a full-access session signed in for it (what names it) and
 // revoked after; a sign-in that fails is a *t3codeSignInError. Reads never come here: the bridge's session reads a
 // thread of any mode.
-func (b *t3codeBridge) actOnThread(ctx context.Context, threadID, what, tool string, args map[string]any, out any) error {
+func (b *t3codeBridge) actOnThread(ctx context.Context, threadID, what, tool string, args agentjson.Object, out any) error {
 	b.mu.Lock()
 	mode := b.threads[threadID].RuntimeMode
 	b.mu.Unlock()
@@ -81,7 +83,7 @@ func (b *t3codeBridge) actOnThread(ctx context.Context, threadID, what, tool str
 }
 
 // actInMode is actOnThread for a thread whose runtime mode is known to be mode ("": not known, as above the ceiling).
-func (b *t3codeBridge) actInMode(ctx context.Context, mode, what, tool string, args map[string]any, out any) error {
+func (b *t3codeBridge) actInMode(ctx context.Context, mode, what, tool string, args agentjson.Object, out any) error {
 	if t3codeWithinCeiling(mode) {
 		if err := b.mcp.call(ctx, tool, args, out); !t3codeEscalationDenied(err) {
 			return err
@@ -111,7 +113,7 @@ func (b *t3codeBridge) readPending(ctx context.Context, threads []t3codeThreadLi
 				PendingRequestCount *int `json:"pendingRequestCount"`
 			} `json:"thread"`
 		}
-		if err := b.mcp.call(ctx, "t3_thread_read", map[string]any{"threadId": threads[i].ThreadID, "limit": 1, "runLimit": 1}, &res); err != nil {
+		if err := b.mcp.call(ctx, "t3_thread_read", agentjson.Object{"threadId": threads[i].ThreadID, "limit": 1, "runLimit": 1}, &res); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -142,7 +144,7 @@ func (b *t3codeBridge) syncQuestions(ctx context.Context, threads []t3codeThread
 		var res struct {
 			RequestIDs []string `json:"requestIds"`
 		}
-		if err := b.mcp.call(ctx, "t3_pending_request", map[string]any{"action": "list", "threadId": th.ThreadID}, &res); err != nil {
+		if err := b.mcp.call(ctx, "t3_pending_request", agentjson.Object{"action": "list", "threadId": th.ThreadID}, &res); err != nil {
 			keep[th.ThreadID] = true
 			continue
 		}
@@ -213,7 +215,7 @@ func (b *t3codeBridge) askQuestion(ctx context.Context, threadID, requestID stri
 	var q struct {
 		Questions []t3codeQuestion `json:"questions"`
 	}
-	if err := b.mcp.call(ctx, "t3_pending_request", map[string]any{"action": "read", "threadId": threadID, "requestId": requestID}, &q); err != nil {
+	if err := b.mcp.call(ctx, "t3_pending_request", agentjson.Object{"action": "read", "threadId": threadID, "requestId": requestID}, &q); err != nil {
 		retry()
 		return
 	}
@@ -234,10 +236,10 @@ func (b *t3codeBridge) askQuestion(ctx context.Context, threadID, requestID stri
 	go func() {
 		defer cancel()
 		var res proto.Resolution
-		err := b.peer.Call(askCtx, "interaction.create", map[string]any{"interaction": ix}, &res)
+		err := b.peer.Call(askCtx, "interaction.create", agentjson.Object{"interaction": ix}, &res)
 		if askCtx.Err() != nil {
 			if ctx.Err() == nil { // the question waits no more: take the card back
-				_ = b.peer.Notify("interaction.cancel", map[string]any{"id": ix.ID})
+				_ = b.peer.Notify("interaction.cancel", agentjson.Object{"id": ix.ID})
 			}
 			return
 		}
@@ -261,8 +263,8 @@ func (b *t3codeBridge) askQuestion(ctx context.Context, threadID, requestID stri
 // answers left (t3codeAnswerTries); after that, or when the sign-in failed, the question is left to T3 Code, and after
 // a failed sign-in so are those of other threads above the ceiling for t3codeFullAccessRetry. Either way the thread
 // stays Needs you, its question in the chat.
-func (b *t3codeBridge) answerQuestion(ctx context.Context, a *t3codeAsk, answers map[string]any) {
-	err := b.actOnThread(ctx, a.threadID, "answer", "t3_pending_request", map[string]any{"action": "respond",
+func (b *t3codeBridge) answerQuestion(ctx context.Context, a *t3codeAsk, answers agentjson.Object) {
+	err := b.actOnThread(ctx, a.threadID, "answer", "t3_pending_request", agentjson.Object{"action": "respond",
 		"threadId": a.threadID, "requestId": a.requestID, "answers": answers}, nil)
 	if err == nil {
 		b.wakeSoon()
@@ -292,7 +294,7 @@ func (b *t3codeBridge) answerQuestion(ctx context.Context, a *t3codeAsk, answers
 
 // text is what a question asks: its question, else its header, else its id. A card's answers are keyed by it.
 func (q t3codeQuestion) text() string {
-	return firstOf(strings.TrimSpace(q.Question), strings.TrimSpace(q.Header), q.ID)
+	return agentutil.FirstNonEmpty(strings.TrimSpace(q.Question), strings.TrimSpace(q.Header), q.ID)
 }
 
 // optionValue is what T3 Code takes for the option labelled label: its value, else its label.
@@ -300,7 +302,7 @@ func (q t3codeQuestion) optionValue(label string) (string, bool) {
 	label = strings.TrimSpace(label)
 	for _, o := range q.Options {
 		if strings.TrimSpace(o.Label) == label && label != "" {
-			return firstOf(o.Value, o.Label), true
+			return agentutil.FirstNonEmpty(o.Value, o.Label), true
 		}
 	}
 	return "", false
@@ -334,8 +336,8 @@ func t3codeInteraction(sessionID string, questions []t3codeQuestion) *proto.Inte
 // t3codeAnswers is a card's answers (question text → option label, a multi-select's labels joined with ", ", or what
 // the user typed) as T3 Code takes them: question id → an option's value (a list for a multi-select) or the typed
 // text. Typed text is left out for a question that takes only its options, so T3 Code says what is missing.
-func t3codeAnswers(questions []t3codeQuestion, answers map[string]string) map[string]any {
-	out := map[string]any{}
+func t3codeAnswers(questions []t3codeQuestion, answers map[string]string) agentjson.Object {
+	out := agentjson.Object{}
 	for _, q := range questions {
 		a, ok := answers[q.text()]
 		if a = strings.TrimSpace(a); !ok || a == "" || q.ID == "" {

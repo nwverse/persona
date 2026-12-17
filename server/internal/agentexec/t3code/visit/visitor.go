@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/agentjson"
 )
 
 const (
@@ -146,8 +148,8 @@ func (v *Visitor) visit(ctx context.Context, thread string, seen time.Time) erro
 	conn.SetReadLimit(answerMost)
 	// One request of T3 Code's RPC protocol: the command its clients dispatch for a thread on screen.
 	const request = "1"
-	frame, _ := json.Marshal(map[string]any{"_tag": "Request", "id": request, "tag": "orchestration.dispatchCommand",
-		"headers": []any{}, "payload": map[string]any{"type": "thread.visit", "commandId": commandID(), "threadId": thread,
+	frame, _ := json.Marshal(agentjson.Object{"_tag": "Request", "id": request, "tag": "orchestration.dispatchCommand",
+		"headers": []any{}, "payload": agentjson.Object{"type": "thread.visit", "commandId": commandID(), "threadId": thread,
 			"visitedAt": seen.UTC().Format("2006-01-02T15:04:05.000Z")}})
 	if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
 		return fmt.Errorf("T3 Code's RPC socket: %w", err)

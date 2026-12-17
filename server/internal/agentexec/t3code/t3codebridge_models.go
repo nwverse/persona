@@ -1,9 +1,11 @@
-package node
+package t3code
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"os"
 	"slices"
 	"strings"
@@ -70,7 +72,7 @@ func (s *t3codeModelSelection) instance() string {
 	if s == nil {
 		return ""
 	}
-	return firstOf(strings.TrimSpace(s.InstanceID), strings.TrimSpace(s.Provider))
+	return agentutil.FirstNonEmpty(strings.TrimSpace(s.InstanceID), strings.TrimSpace(s.Provider))
 }
 
 // usable is s when it names a provider instance and a model, else nil.
@@ -161,7 +163,7 @@ func (p t3codeProvider) model(id string) (t3codeModelListed, bool) {
 
 // providers lists T3 Code's provider instances and their models; search narrows the models to those matching it.
 func (b *t3codeBridge) providers(ctx context.Context, search string) ([]t3codeProvider, error) {
-	args := map[string]any{}
+	args := agentjson.Object{}
 	if search != "" {
 		args["search"] = search
 	}
@@ -230,7 +232,7 @@ func t3codeProviderFor(usable []t3codeProvider, asked t3codeAsked, def *t3codeMo
 	driver := ""
 	switch {
 	case asked.launcher != "" || asked.kind != "":
-		driver = t3codeDrivers[firstOf(asked.kind, launcherAgentType(asked.launcher))]
+		driver = t3codeDrivers[agentutil.FirstNonEmpty(asked.kind, launcherAgentType(asked.launcher))]
 	case def != nil: // a model picked with no launcher: the project's default provider
 		if i := slices.IndexFunc(usable, func(p t3codeProvider) bool { return p.ID == def.instance() }); i >= 0 {
 			return usable[i], true
@@ -291,7 +293,7 @@ func (b *t3codeBridge) listedModel(ctx context.Context, p t3codeProvider, model 
 
 // errT3CodeNoProvider refuses a start whose launcher T3 Code has no usable provider for, naming those it has.
 func errT3CodeNoProvider(asked t3codeAsked, usable []t3codeProvider) error {
-	what := firstOf(asked.launcher, asked.kind, "codex")
+	what := agentutil.FirstNonEmpty(asked.launcher, asked.kind, "codex")
 	names := make([]string, 0, len(usable))
 	for _, p := range usable {
 		names = append(names, p.name())

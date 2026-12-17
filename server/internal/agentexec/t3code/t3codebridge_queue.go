@@ -1,10 +1,11 @@
-package node
+package t3code
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"strings"
 	"sync"
 
@@ -94,7 +95,7 @@ func (b *t3codeBridge) listQueue(ctx context.Context, m *t3codeMCP, threadID str
 			Items      []t3codeQueued `json:"items"`
 			NextCursor *int           `json:"nextCursor"`
 		}
-		args := map[string]any{"action": "list", "threadId": threadID, "cursor": cursor, "limit": 100}
+		args := agentjson.Object{"action": "list", "threadId": threadID, "cursor": cursor, "limit": 100}
 		if err := m.call(ctx, "t3_queue", args, &res); err != nil {
 			return nil, err
 		}
@@ -219,7 +220,7 @@ func (b *t3codeBridge) activeTurn(ctx context.Context, threadID string) (bool, e
 			ActiveRunID json.RawMessage `json:"activeRunId"`
 		} `json:"thread"`
 	}
-	if err := b.mcp.call(ctx, "t3_thread_read", map[string]any{"threadId": threadID, "limit": 1, "runLimit": 1}, &res); err != nil {
+	if err := b.mcp.call(ctx, "t3_thread_read", agentjson.Object{"threadId": threadID, "limit": 1, "runLimit": 1}, &res); err != nil {
 		return false, err
 	}
 	if raw := strings.TrimSpace(string(res.Thread.ActiveRunID)); raw != "" {
@@ -240,7 +241,7 @@ func (b *t3codeBridge) interruptTurn(ctx context.Context, threadID string) (ende
 	var res struct {
 		Status string `json:"status"`
 	}
-	err = b.actOnThread(ctx, threadID, "send-now", "t3_thread_interrupt", map[string]any{"threadId": threadID}, &res)
+	err = b.actOnThread(ctx, threadID, "send-now", "t3_thread_interrupt", agentjson.Object{"threadId": threadID}, &res)
 	if err != nil {
 		return false, t3codeSendNowRefusal(threadID, err, b.logf)
 	}
@@ -315,7 +316,7 @@ func (b *t3codeBridge) sendNow(ctx context.Context, threadID string) (any, error
 	lock.Lock()
 	defer lock.Unlock()
 
-	sent := map[string]any{"sent": true}
+	sent := agentjson.Object{"sent": true}
 	queue, err := b.listQueue(ctx, b.mcp, threadID)
 	if err != nil {
 		return nil, err
@@ -358,7 +359,7 @@ func (b *t3codeBridge) sendNow(ctx context.Context, threadID string) (any, error
 	err = b.onThread(ctx, threadID, "send-now", func(m *t3codeMCP) error {
 		moved = 0
 		for _, q := range queue {
-			if err := m.call(ctx, "t3_queue", map[string]any{"action": "cancel", "threadId": threadID, "queuedRunId": q.RunID}, nil); err != nil {
+			if err := m.call(ctx, "t3_queue", agentjson.Object{"action": "cancel", "threadId": threadID, "queuedRunId": q.RunID}, nil); err != nil {
 				return err
 			}
 			moved++
@@ -410,7 +411,7 @@ func (b *t3codeBridge) movable(ctx context.Context, threadID string, queue []t3c
 		text := q.Text
 		if q.Truncated {
 			var whole t3codeQueued
-			args := map[string]any{"action": "read", "threadId": threadID, "queuedRunId": q.RunID}
+			args := agentjson.Object{"action": "read", "threadId": threadID, "queuedRunId": q.RunID}
 			if err := b.mcp.call(ctx, "t3_queue", args, &whole); err != nil {
 				return nil, err
 			}

@@ -1,4 +1,4 @@
-package node
+package t3code
 
 import (
 	"context"
@@ -45,8 +45,8 @@ import (
 // thread changes only as a run starts (its provider may change with it), and its native session is known once that run
 // is under way.
 
-// t3codeStateDB is the server's state database, beside its runtime state.
-const t3codeStateDB = "statev2.sqlite"
+// StateDB is the server's state database, beside its runtime state.
+const StateDB = "statev2.sqlite"
 
 // t3codeClaudeDriver is T3 Code's driver of Claude Code: its provider instances of Claude, default and custom, run it.
 const t3codeClaudeDriver = "claudeAgent"

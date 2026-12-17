@@ -1,7 +1,8 @@
-package node
+package t3code
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
 	"slices"
 	"strings"
 
@@ -179,7 +180,7 @@ func t3codeModeFor(mode string, supported []string, instance string) (runtime, i
 			return t3codeRuntimeModes[i], interaction, nil
 		}
 	}
-	return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 的 " + firstOf(instance, "这个 provider") +
+	return "", "", &rpc.Error{Code: "unsupported", Message: "unsupported: T3 Code 的 " + agentutil.FirstNonEmpty(instance, "这个 provider") +
 		" 只能以 " + strings.Join(supported, "、") + " 模式运行，都比选的权限模式宽，没有启动。换一个权限模式或启动器再试。"}
 }
 

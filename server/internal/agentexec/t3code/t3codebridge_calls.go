@@ -1,4 +1,4 @@
-package node
+package t3code
 
 import (
 	"bytes"
@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,7 +44,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			return nil, err
 		}
 	}
-	ok := map[string]any{"ok": true}
+	ok := agentjson.Object{"ok": true}
 
 	switch method {
 	case "session.watch", "session.unwatch":
@@ -88,7 +90,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			return nil, err
 		}
 		if queued { // it waits behind the running turn, or the question that turn waits on (docs/integrations/runtimes.md)
-			return map[string]any{"ok": true, "queued": true}, nil
+			return agentjson.Object{"ok": true, "queued": true}, nil
 		}
 		return ok, nil
 	case "session.queue.send_now":
@@ -104,7 +106,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 			Status string `json:"status"`
 		}
 		// Above the bridge's ceiling, with a full-access session signed in for this stop (actOnThread).
-		err := b.actOnThread(ctx, threadID, "stop", "t3_thread_interrupt", map[string]any{"threadId": threadID, "stop": true}, &res)
+		err := b.actOnThread(ctx, threadID, "stop", "t3_thread_interrupt", agentjson.Object{"threadId": threadID, "stop": true}, &res)
 		lock.Unlock()
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
@@ -128,7 +130,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	case "session.close":
 		// Closing archives the thread: above the bridge's ceiling, with a full-access session signed in for this close
 		// (actOnThread), as a stop is. T3 Code refuses the bridge's own session there (runtime_mode_escalation_denied).
-		err := b.actOnThread(ctx, threadID, "close", "t3_thread_organize", map[string]any{"threadId": threadID, "action": "archive"}, nil)
+		err := b.actOnThread(ctx, threadID, "close", "t3_thread_organize", agentjson.Object{"threadId": threadID, "action": "archive"}, nil)
 		var signIn *t3codeSignInError
 		if errors.As(err, &signIn) || t3codeEscalationDenied(err) {
 			b.logf("t3code bridge: closing thread %s: %v", threadID, err)
@@ -182,7 +184,7 @@ func (b *t3codeBridge) send(ctx context.Context, threadID, text string, pics []t
 		}
 	}
 	var said t3codeSendResult
-	out, err := t3codeRun(ctx, text, "thread", "send", "--json", threadID, "-")
+	out, err := Run(ctx, text, "thread", "send", "--json", threadID, "-")
 	if err != nil {
 		return false, err
 	}
@@ -207,7 +209,7 @@ func (b *t3codeBridge) isThreadBusy(threadID string) bool {
 // returns delivered: "unknown" (uncertain) instead of falling back to `t3 thread send`, which could deliver twice.
 func (b *t3codeBridge) sendSteer(ctx context.Context, threadID, text string) (queued bool, fallback bool, err error) {
 	var said t3codeSendResult
-	args := map[string]any{"threadId": threadID, "message": text, "mode": "steer"}
+	args := agentjson.Object{"threadId": threadID, "message": text, "mode": "steer"}
 	err = b.actOnThread(ctx, threadID, "steer", "t3_thread_send", args, &said)
 	if err == nil {
 		if said.Delivery == "" && said.Status == "" {
@@ -316,10 +318,10 @@ func (b *t3codeBridge) resumed(ctx context.Context, sid, threadID, prompt string
 	b.mu.Unlock()
 	row, _ := mapT3CodeThread(th, pr)
 	if row == nil {
-		row = map[string]any{"session_id": sid, "status": proto.StatusIdle, "agent": "codex"}
+		row = agentjson.Object{"session_id": sid, "status": proto.StatusIdle, "agent": "codex"}
 	}
 	b.wakeSoon()
-	return map[string]any{"session": row}, nil
+	return agentjson.Object{"session": row}, nil
 }
 
 // projectFor is the T3 project a new thread in cwd belongs to: the one whose workspace root is the deepest that holds
@@ -366,7 +368,7 @@ func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics
 	b.rememberEffortLocked(th)
 	b.mu.Unlock()
 	b.wakeSoon()
-	return map[string]any{"session": row}, nil
+	return agentjson.Object{"session": row}, nil
 }
 
 // errT3CodeOutsideProjects refuses a start in a folder no T3 project holds: T3 Code starts a thread only in one of its
@@ -409,7 +411,7 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 				args = append(args, "--option", fmt.Sprintf("%s=%v", o.ID, o.Value))
 			}
 		}
-		out, err := t3codeRun(ctx, prompt, append(args, p.ID, "-")...)
+		out, err := Run(ctx, prompt, append(args, p.ID, "-")...)
 		if err != nil {
 			return t3codeThreadListed{}, err
 		}
@@ -462,8 +464,8 @@ func (b *t3codeBridge) launchInMode(ctx context.Context, p t3codeProject, prompt
 // launchArgs are t3_thread_launch's arguments for a thread in project p whose first message is text (may be empty): its
 // launch title, T3 Code asked to name it when st says so, st's provider, model and options, and st's modes when it has
 // them.
-func (st t3codeStart) launchArgs(p t3codeProject, text string) map[string]any {
-	args := map[string]any{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
+func (st t3codeStart) launchArgs(p t3codeProject, text string) agentjson.Object {
+	args := agentjson.Object{"projectId": p.ID, "title": t3codeLaunchTitle(text)}
 	if st.generateTitle {
 		args["generateTitle"] = true
 	}
@@ -471,7 +473,7 @@ func (st t3codeStart) launchArgs(p t3codeProject, text string) map[string]any {
 		args["message"] = text
 	}
 	if sel := st.sel; sel != nil {
-		ms := map[string]any{"instanceId": sel.InstanceID, "model": sel.Model}
+		ms := agentjson.Object{"instanceId": sel.InstanceID, "model": sel.Model}
 		if len(sel.Options) > 0 {
 			ms["options"] = sel.Options
 		}
@@ -544,22 +546,22 @@ func t3codeItem(it t3codeTimelineItem) (proto.Item, bool) {
 	case "reasoning":
 		out.Role, out.Kind, out.Text = "assistant", proto.KindThinking, text
 	case "approval_request":
-		out.Role, out.Kind, out.Text = "assistant", proto.KindNotice, firstOf(text, title)
+		out.Role, out.Kind, out.Text = "assistant", proto.KindNotice, agentutil.FirstNonEmpty(text, title)
 	case "user_input_request":
-		out.Role, out.Kind, out.Text = "assistant", proto.KindNotice, firstOf(t3codeQuestionsText(text), text, title)
+		out.Role, out.Kind, out.Text = "assistant", proto.KindNotice, agentutil.FirstNonEmpty(t3codeQuestionsText(text), text, title)
 	case "error":
-		out.Role, out.Kind, out.Text, out.IsError = "assistant", proto.KindText, firstOf(text, title), true
+		out.Role, out.Kind, out.Text, out.IsError = "assistant", proto.KindText, agentutil.FirstNonEmpty(text, title), true
 	default:
 		name, isTool := t3codeToolTypes[it.Type]
 		if !isTool {
 			return proto.Item{}, false
 		}
-		out.Role, out.Kind, out.ToolName, out.ToolUseID = "assistant", proto.KindToolUse, firstOf(title, name), it.ItemID
+		out.Role, out.Kind, out.ToolName, out.ToolUseID = "assistant", proto.KindToolUse, agentutil.FirstNonEmpty(title, name), it.ItemID
 		out.Text = text
 		out.IsError = it.Status == "failed"
 		if it.Type == "dynamic_tool" {
 			if call, ok := t3codeDynamicTool(text); ok {
-				out.ToolName, out.ToolInput, out.Text = firstOf(call.name, out.ToolName), call.input, call.output
+				out.ToolName, out.ToolInput, out.Text = agentutil.FirstNonEmpty(call.name, out.ToolName), call.input, call.output
 			}
 		}
 	}
@@ -691,11 +693,11 @@ func (b *t3codeBridge) messageText(ctx context.Context, threadID string, it t3co
 		if !it.TextTruncated {
 			return text.String(), nil
 		}
-		if it.NextTextOffset <= offset || page+1 >= t3codeReadPages {
+		if it.NextTextOffset <= offset || page+1 >= ReadPages {
 			break
 		}
 		offset = it.NextTextOffset
-		args := map[string]any{
+		args := agentjson.Object{
 			"threadId": threadID, "itemId": it.ItemID, "textOffset": offset,
 			"view": "activity", "maxCharsPerItem": 20000, "runLimit": 1, "limit": 1,
 		}
@@ -718,7 +720,7 @@ func (b *t3codeBridge) sessionItems(ctx context.Context, threadID string, limit 
 		limit = 200
 	}
 	var head t3codeReadResult
-	if err := b.mcp.call(ctx, "t3_thread_read", map[string]any{"threadId": threadID, "limit": 1, "runLimit": 1}, &head); err != nil {
+	if err := b.mcp.call(ctx, "t3_thread_read", agentjson.Object{"threadId": threadID, "limit": 1, "runLimit": 1}, &head); err != nil {
 		return nil, err
 	}
 	total := head.Thread.ItemCount
@@ -734,8 +736,8 @@ func (b *t3codeBridge) sessionItems(ctx context.Context, threadID string, limit 
 	// updates from the oldest, so reaching the page budget always leaves a resumable range.
 	forward := afterSeq != nil
 	items := []proto.Item{}
-	for page := 0; page < t3codeReadPages && start < end; page++ {
-		args := map[string]any{
+	for page := 0; page < ReadPages && start < end; page++ {
+		args := agentjson.Object{
 			"threadId": threadID, "view": "activity", "limit": min(100, end-start),
 			"maxCharsPerItem": 20000, "runLimit": 1,
 		}
@@ -785,7 +787,7 @@ func (b *t3codeBridge) sessionItems(ctx context.Context, threadID string, limit 
 	} else {
 		slices.Reverse(items)
 	}
-	return map[string]any{
+	return agentjson.Object{
 		"items":    items,
 		"to_seq":   total,
 		"has_more": !forward && end > 0,

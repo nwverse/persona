@@ -1,4 +1,4 @@
-package node
+package t3code
 
 import (
 	"bytes"
@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"io"
 	"net/http"
 	"net/url"
@@ -71,7 +73,7 @@ func t3codePicturesOf(images []proto.Image) ([]t3codePicture, error) {
 		}
 		ext, ok := t3codePictureTypes[mime]
 		if !ok {
-			return nil, errT3CodePictures("T3 Code takes PNG, JPEG, GIF and WebP pictures, not " + firstOf(img.Mime, "this one"))
+			return nil, errT3CodePictures("T3 Code takes PNG, JPEG, GIF and WebP pictures, not " + agentutil.FirstNonEmpty(img.Mime, "this one"))
 		}
 		if len(data) > t3codePictureBytesMost {
 			return nil, errT3CodePictures("T3 Code takes pictures of at most 10 MB")
@@ -89,8 +91,8 @@ func errT3CodePictures(message string) error {
 // T3 Code's t3_thread_send_attachments accepts no mode parameter and hardcodes mode "auto" server-side, so T3 Code
 // itself decides whether a busy thread steers or queues picture messages.
 func (b *t3codeBridge) sendPictures(ctx context.Context, threadID, text string, pics []t3codePicture, out any) error {
-	return b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []map[string]any) error {
-		args := map[string]any{"threadId": threadID, "attachments": attachments}
+	return b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []agentjson.Object) error {
+		args := agentjson.Object{"threadId": threadID, "attachments": attachments}
 		if strings.TrimSpace(text) != "" {
 			args["message"] = text
 		}
@@ -111,7 +113,7 @@ type t3codeLaunched struct {
 func (b *t3codeBridge) launchPictures(ctx context.Context, p t3codeProject, text string, pics []t3codePicture,
 	st t3codeStart) (t3codeLaunched, error) {
 	var launched t3codeLaunched
-	err := b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []map[string]any) error {
+	err := b.withPictures(ctx, pics, func(m *t3codeMCP, attachments []agentjson.Object) error {
 		args := st.launchArgs(p, text)
 		args["attachments"] = attachments
 		return m.call(ctx, "t3_thread_launch", args, &launched)
@@ -146,18 +148,18 @@ func (e *t3codeSignInError) Unwrap() error { return e.err }
 // withPictures signs in at full access, uploads pics and hands their attachments to send. Uploads send did not take
 // are discarded, and the session is revoked however it ends.
 func (b *t3codeBridge) withPictures(ctx context.Context, pics []t3codePicture,
-	send func(m *t3codeMCP, attachments []map[string]any) error) error {
+	send func(m *t3codeMCP, attachments []agentjson.Object) error) error {
 	fa, err := b.signInFullAccess(ctx, "pictures")
 	if err != nil {
 		return &t3codeSignInError{what: "pictures", err: err}
 	}
 	defer fa.end(b.logf)
-	var attachments []map[string]any
+	var attachments []agentjson.Object
 	discard := func() {
 		dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		for _, a := range attachments {
-			_ = fa.mcp.call(dctx, "t3_attachment_discard", map[string]any{"attachmentId": a["id"]}, nil)
+			_ = fa.mcp.call(dctx, "t3_attachment_discard", agentjson.Object{"attachmentId": a["id"]}, nil)
 		}
 	}
 	for _, pic := range pics {
@@ -201,17 +203,17 @@ func (b *t3codeBridge) signInFullAccess(ctx context.Context, what string) (*t3co
 		return nil, err
 	}
 	origin = &url.URL{Scheme: origin.Scheme, Host: origin.Host}
-	fa := &t3codeFullAccess{origin: origin, label: "Persona " + what + " " + newUUID()[:8]}
+	fa := &t3codeFullAccess{origin: origin, label: "Persona " + what + " " + agentutil.NewUUID()[:8]}
 
 	var client struct {
 		ClientID string `json:"client_id"`
 	}
-	if err := fa.postJSON(ctx, "/oauth/mcp/register", map[string]any{"client_name": fa.label,
+	if err := fa.postJSON(ctx, "/oauth/mcp/register", agentjson.Object{"client_name": fa.label,
 		"redirect_uris": []string{t3codeSignInRedirect}, "token_endpoint_auth_method": "none"}, &client); err != nil {
 		return nil, err
 	}
 	// The code grants what a full-access session holds (T3 Code's mcpClientScopes) and no more, for two minutes.
-	out, err := t3codeRun(ctx, "", "auth", "pairing", "create", "--scope", "orchestration:read", "--scope", "orchestration:operate",
+	out, err := Run(ctx, "", "auth", "pairing", "create", "--scope", "orchestration:read", "--scope", "orchestration:operate",
 		"--scope", "settings:write", "--scope", "source-control:write", "--ttl", "2m", "--label", fa.label, "--json")
 	if err != nil {
 		return nil, err
@@ -230,15 +232,15 @@ func (b *t3codeBridge) signInFullAccess(ctx context.Context, what string) (*t3co
 	var approved struct {
 		RedirectTo string `json:"redirectTo"`
 	}
-	err = fa.postJSON(ctx, "/oauth/mcp/decision", map[string]any{
-		"authorization": map[string]any{"response_type": "code", "client_id": client.ClientID,
+	err = fa.postJSON(ctx, "/oauth/mcp/decision", agentjson.Object{
+		"authorization": agentjson.Object{"response_type": "code", "client_id": client.ClientID,
 			"redirect_uri": t3codeSignInRedirect, "code_challenge": base64.RawURLEncoding.EncodeToString(sum[:]),
 			"code_challenge_method": "S256", "state": state, "resource": resource},
-		"decision": map[string]any{"_tag": "pairing-code", "access": "full-access", "code": pairing.Credential},
+		"decision": agentjson.Object{"_tag": "pairing-code", "access": "full-access", "code": pairing.Credential},
 	}, &approved)
 	if err != nil {
 		if pairing.ID != "" { // not taken: it would stay usable until it expires
-			_, _ = t3codeRun(context.Background(), "", "auth", "pairing", "revoke", pairing.ID)
+			_, _ = Run(context.Background(), "", "auth", "pairing", "revoke", pairing.ID)
 		}
 		return nil, err
 	}
@@ -285,12 +287,12 @@ var t3codeUploadPath = lazyre.New(`^/api/attachments/upload/[\w.-]+$`)
 
 // upload uploads pic and answers its attachment as t3_thread_send_attachments and t3_thread_launch take it. The bytes go
 // to the upload address on the server's own origin, never to an address T3 Code names elsewhere.
-func (fa *t3codeFullAccess) upload(ctx context.Context, pic t3codePicture) (map[string]any, error) {
+func (fa *t3codeFullAccess) upload(ctx context.Context, pic t3codePicture) (agentjson.Object, error) {
 	var res struct {
 		AttachmentID string `json:"attachmentId"`
 		RelativeURL  string `json:"relativeUrl"`
 	}
-	err := fa.mcp.call(ctx, "t3_attachment_prepare_upload", map[string]any{"upload": map[string]any{
+	err := fa.mcp.call(ctx, "t3_attachment_prepare_upload", agentjson.Object{"upload": agentjson.Object{
 		"type": "image", "name": pic.name, "mimeType": pic.mime, "sizeBytes": len(pic.data)}}, &res)
 	if err != nil {
 		return nil, err
@@ -298,7 +300,7 @@ func (fa *t3codeFullAccess) upload(ctx context.Context, pic t3codePicture) (map[
 	if res.AttachmentID == "" || !t3codeUploadPath.MatchString(res.RelativeURL) {
 		return nil, errors.New("T3 Code 给出的上传地址用不了")
 	}
-	attachment := map[string]any{"type": "image", "id": res.AttachmentID, "name": pic.name, "mimeType": pic.mime,
+	attachment := agentjson.Object{"type": "image", "id": res.AttachmentID, "name": pic.name, "mimeType": pic.mime,
 		"sizeBytes": len(pic.data)}
 	if err := fa.post(ctx, res.RelativeURL, pic.mime, bytes.NewReader(pic.data), nil); err != nil {
 		return nil, fmt.Errorf("uploading %s: %w", pic.name, err)
@@ -338,7 +340,7 @@ func (fa *t3codeFullAccess) post(ctx context.Context, path, contentType string, 
 		}
 		_ = json.Unmarshal(raw, &refusal)
 		return fmt.Errorf("T3 Code %s: HTTP %d %s", path, resp.StatusCode,
-			firstOf(refusal.Message, refusal.ErrorDescription, refusal.Error))
+			agentutil.FirstNonEmpty(refusal.Message, refusal.ErrorDescription, refusal.Error))
 	}
 	if out == nil {
 		return nil
@@ -354,7 +356,7 @@ func (fa *t3codeFullAccess) end(logf func(string, ...any)) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := t3codeRun(ctx, "", "auth", "session", "list", "--json")
+	out, err := Run(ctx, "", "auth", "session", "list", "--json")
 	var sessions []struct {
 		SessionID string `json:"sessionId"`
 		Client    struct {
@@ -367,7 +369,7 @@ func (fa *t3codeFullAccess) end(logf func(string, ...any)) {
 	revoked := false
 	for _, s := range sessions {
 		if s.Client.Label == fa.label && s.SessionID != "" {
-			if _, rerr := t3codeRun(ctx, "", "auth", "session", "revoke", s.SessionID); rerr != nil {
+			if _, rerr := Run(ctx, "", "auth", "session", "revoke", s.SessionID); rerr != nil {
 				err = rerr
 			} else {
 				revoked = true

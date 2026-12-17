@@ -1,4 +1,4 @@
-package node
+package t3code
 
 import (
 	"bufio"
@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"io"
 	"net/http"
 	"strings"
@@ -125,10 +127,10 @@ func (m *t3codeMCP) send(ctx context.Context, msg any) ([]t3codeEnvelope, error)
 		for _, e := range batch {
 			if len(e.ID) > 0 && e.Method != "" { // the server asks something of the client
 				if e.Method == "ping" {
-					_, _ = m.send(ctx, map[string]any{"jsonrpc": "2.0", "id": e.ID, "result": map[string]any{}})
+					_, _ = m.send(ctx, agentjson.Object{"jsonrpc": "2.0", "id": e.ID, "result": agentjson.Object{}})
 				} else {
-					_, _ = m.send(ctx, map[string]any{"jsonrpc": "2.0", "id": e.ID,
-						"error": map[string]any{"code": -32601, "message": "Method not found"}})
+					_, _ = m.send(ctx, agentjson.Object{"jsonrpc": "2.0", "id": e.ID,
+						"error": agentjson.Object{"code": -32601, "message": "Method not found"}})
 				}
 				continue
 			}
@@ -182,7 +184,7 @@ func (m *t3codeMCP) request(ctx context.Context, method string, params any) (jso
 	id := fmt.Sprintf("persona-%d", m.next)
 	m.mu.Unlock()
 	idRaw, _ := json.Marshal(id)
-	msgs, err := m.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	msgs, err := m.send(ctx, agentjson.Object{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err != nil {
 		return nil, err
 	}
@@ -200,10 +202,10 @@ func (m *t3codeMCP) request(ctx context.Context, method string, params any) (jso
 
 // initialize opens the MCP session.
 func (m *t3codeMCP) initialize(ctx context.Context) error {
-	res, err := m.request(ctx, "initialize", map[string]any{
+	res, err := m.request(ctx, "initialize", agentjson.Object{
 		"protocolVersion": t3codeMCPProtocol,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "persona", "version": "1"},
+		"capabilities":    agentjson.Object{},
+		"clientInfo":      agentjson.Object{"name": "persona", "version": "1"},
 	})
 	if err != nil {
 		return err
@@ -216,7 +218,7 @@ func (m *t3codeMCP) initialize(ctx context.Context) error {
 		m.protocol = init.ProtocolVersion
 		m.mu.Unlock()
 	}
-	_, err = m.send(ctx, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	_, err = m.send(ctx, agentjson.Object{"jsonrpc": "2.0", "method": "notifications/initialized"})
 	return err
 }
 
@@ -230,8 +232,8 @@ type t3codeToolError struct {
 func (e *t3codeToolError) Error() string { return e.Tool + ": " + e.Message }
 
 // call calls a tool and decodes its structured result into out.
-func (m *t3codeMCP) call(ctx context.Context, tool string, args map[string]any, out any) error {
-	res, err := m.request(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
+func (m *t3codeMCP) call(ctx context.Context, tool string, args agentjson.Object, out any) error {
+	res, err := m.request(ctx, "tools/call", agentjson.Object{"name": tool, "arguments": args})
 	if err != nil {
 		return err
 	}
@@ -254,7 +256,7 @@ func (m *t3codeMCP) call(ctx context.Context, tool string, args map[string]any, 
 		}
 	}
 	if r.IsError {
-		te := &t3codeToolError{Tool: tool, Message: firstOf(text, "the tool call failed")}
+		te := &t3codeToolError{Tool: tool, Message: agentutil.FirstNonEmpty(text, "the tool call failed")}
 		var failure struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -285,7 +287,7 @@ const t3codeToolPages = 10
 func (m *t3codeMCP) toolTakes(ctx context.Context, tool, param string) bool {
 	cursor := ""
 	for range t3codeToolPages {
-		params := map[string]any{}
+		params := agentjson.Object{}
 		if cursor != "" {
 			params["cursor"] = cursor
 		}

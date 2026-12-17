@@ -1,9 +1,11 @@
-package node
+package t3code
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/agentexec/agentutil"
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"io/fs"
 	"maps"
 	"os"
@@ -50,7 +52,7 @@ func (b *t3codeBridge) openWaiting(ctx context.Context, cwd string, asked t3code
 	if err != nil && isT3CodeRefusal(err) {
 		return nil, err
 	}
-	sid := t3codeWaitingPrefix + newUUID()
+	sid := t3codeWaitingPrefix + agentutil.NewUUID()
 	w := &t3codeWaiting{project: p, asked: asked, planned: planned, since: time.Now().UTC()}
 	b.mu.Lock()
 	b.waiting[sid] = w
@@ -58,16 +60,16 @@ func (b *t3codeBridge) openWaiting(ctx context.Context, cwd string, asked t3code
 	b.mu.Unlock()
 	row["started_by_persona"] = true
 	b.wakeSoon()
-	return map[string]any{"session": row}, nil
+	return agentjson.Object{"session": row}, nil
 }
 
 // waitingRequest answers a request to a waiting session whose thread has not started: it has nothing to read or stop,
 // its first message (text, pictures or both) starts the thread, and closing it forgets it.
 func (b *t3codeBridge) waitingRequest(ctx context.Context, method, sid, text string, pics []t3codePicture, steer bool) (any, error) {
-	ok := map[string]any{"ok": true}
+	ok := agentjson.Object{"ok": true}
 	switch method {
 	case "session.items":
-		return map[string]any{"items": []proto.Item{}, "to_seq": 0, "has_more": false}, nil
+		return agentjson.Object{"items": []proto.Item{}, "to_seq": 0, "has_more": false}, nil
 	case "session.send":
 		if strings.TrimSpace(text) == "" && len(pics) == 0 {
 			return ok, nil
@@ -77,7 +79,7 @@ func (b *t3codeBridge) waitingRequest(ctx context.Context, method, sid, text str
 			return nil, err
 		}
 		if queued {
-			return map[string]any{"ok": true, "queued": true}, nil
+			return agentjson.Object{"ok": true, "queued": true}, nil
 		}
 		return ok, nil
 	case "session.interrupt":
@@ -143,10 +145,10 @@ func (b *t3codeBridge) openedLocked() map[string]string {
 // waitingRowsLocked are the rows of the waiting sessions T3 Code does not list (yet), in id order, adding the started
 // ones to threadOf and byID (refresh's, holding the threads it listed). A started thread that T3 Code listed and no
 // longer does (archived, deleted) takes its session with it, but only when the list is complete: one cut short at
-// t3codeListMost leaves out older threads that are still there, and such a thread keeps its session, unlisted as the
+// ListMost leaves out older threads that are still there, and such a thread keeps its session, unlisted as the
 // other threads past the cap are, until it is listed again. b.mu held.
-func (b *t3codeBridge) waitingRowsLocked(threadOf map[string]string, byID map[string]t3codeThreadListed, complete bool) []map[string]any {
-	var out []map[string]any
+func (b *t3codeBridge) waitingRowsLocked(threadOf map[string]string, byID map[string]t3codeThreadListed, complete bool) []agentjson.Object {
+	var out []agentjson.Object
 	for _, sid := range slices.Sorted(maps.Keys(b.waiting)) {
 		w := b.waiting[sid]
 		tid := w.thread.ThreadID
@@ -171,7 +173,7 @@ func (b *t3codeBridge) waitingRowsLocked(threadOf map[string]string, byID map[st
 // rowLocked is the waiting session's row: its thread's once started, else an idle one in its project with the agent,
 // model, effort and mode its thread would start with (planned; the agent of the launcher's kind when that could not be
 // told). b.mu held.
-func (w *t3codeWaiting) rowLocked(sid string) map[string]any {
+func (w *t3codeWaiting) rowLocked(sid string) agentjson.Object {
 	th := w.thread
 	if th.ThreadID == "" {
 		pl := w.planned
@@ -179,7 +181,7 @@ func (w *t3codeWaiting) rowLocked(sid string) map[string]any {
 			ProviderInstanceID: pl.instance, Model: pl.model, RuntimeMode: pl.runtimeMode, InteractionMode: pl.interactionMode,
 			effort: pl.effort}
 		if th.ProviderInstanceID == "" && (w.asked.kind != "" || w.asked.launcher != "") {
-			th.ProviderInstanceID = t3codeDrivers[firstOf(w.asked.kind, launcherAgentType(w.asked.launcher))]
+			th.ProviderInstanceID = t3codeDrivers[agentutil.FirstNonEmpty(w.asked.kind, launcherAgentType(w.asked.launcher))]
 		}
 	}
 	row, _ := mapT3CodeThread(th, w.project)
@@ -204,8 +206,8 @@ func (b *t3codeBridge) sessionOf(threadID string) string {
 // id, and whatever pointed at the waiting session's (a task's linked Agent, an open page, a pin) found nothing. So the
 // started waiting sessions are kept in t3code-waiting.json beside the runtime socket and read back when the bridge starts.
 
-// t3codeWaitingFile is the name of that file.
-const t3codeWaitingFile = "t3code-waiting.json"
+// WaitingFile is the name of that file.
+const WaitingFile = "t3code-waiting.json"
 
 // t3codeWaitingKept is a started waiting session as the file keeps it.
 type t3codeWaitingKept struct {
@@ -229,7 +231,7 @@ func (b *t3codeBridge) keptWaitingLocked() []byte {
 			continue
 		}
 		body.Sessions = append(body.Sessions, t3codeWaitingKept{SessionID: sid, ThreadID: w.thread.ThreadID,
-			ProjectID: firstOf(w.thread.ProjectID, w.project.ID), Since: w.since})
+			ProjectID: agentutil.FirstNonEmpty(w.thread.ProjectID, w.project.ID), Since: w.since})
 	}
 	raw, _ := json.Marshal(body)
 	return raw
