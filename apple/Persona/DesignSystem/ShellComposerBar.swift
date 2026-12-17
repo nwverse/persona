@@ -107,6 +107,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @State private var enlargeWidth: CGFloat = Theme.Size.tapTarget
     /// The full-page editor is up (`ComposerPageEditor`), on the same draft.
     @State private var enlarged = false
+    /// Opt-in gesture setting (#32910): touch and hold anywhere on the unfocused input field to dictate.
+    @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
     /// It went down because its Send sent: the keyboard does not come back to the emptied field.
     @State private var sentFromPage = false
     /// What the box's field is bound to while the page is up, so it cannot move the caller's `selection` under the
@@ -324,8 +326,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
                     .onTapGesture {
                         #if os(iOS)
-                        // A held mic ends as the finger lifts: that lift is not a tap that raises the keyboard.
-                        guard !hold.holding else { return }
+                        // A held mic or field hold ends as the finger lifts (or settles on the hub): not a keyboard tap.
+                        guard !hold.holding, !hold.transcribing else { return }
                         #endif
                         if !barOn { focused.wrappedValue = true }
                     }
@@ -477,6 +479,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .padding(.trailing, fieldRightInset)
         .padding(.top, expanded ? Theme.Space.l : 0)
         .scaledFrame(minHeight: fieldMinimumHeight)
+        .overlay {
+            if holdFieldToTranscribe {
+                fieldHoldCatcher
+            }
+        }
         // A long draft's expand button in the field's corner.
         .overlay(alignment: .topTrailing) {
             if offersEnlarge {
@@ -578,6 +585,28 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .accessibilityLabel("Expand the message box")
         .accessibilityIdentifier("shell-composer-expand")
         .transition(.opacity)
+    }
+
+    /// True while the unfocused composer field accepts press-and-hold dictation (`ComposerFieldHoldCatcher`, #32910):
+    /// only when opted in, unfocused, and neither covered by the dictation bar nor open in the full-page editor.
+    private var holdCatches: Bool {
+        holdFieldToTranscribe && !focused.wrappedValue && !barOn && !enlarged
+    }
+
+    @inline(never) private var fieldHoldCatcher: AnyView {
+        ComposerFieldHoldCatcher(
+            enabled: holdCatches,
+            hold: hold,
+            dictation: dictation,
+            text: $text,
+            hints: dictationHints,
+            tap: {
+                guard !hold.holding, !hold.transcribing else { return }
+                focused.wrappedValue = true
+            }
+        )
+        .padding(.vertical, presentation == .line ? -Theme.Space.xxs : 0)
+        .stackSegment()
     }
 
     private func enlarge() {
