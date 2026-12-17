@@ -556,13 +556,11 @@ func (s *Service) stagePRExclusions(ctx context.Context, todoID string) (map[str
 	return s.prExclusions(ctx, todoID, bound)
 }
 
-// stagePRDelivers says task id delivers the PR at url: its stage follows the PR and no saved link role or removal receipt
-// excludes it. A PR the task only waits on or only references never qualifies, and neither does one whose roles are unread.
+// stagePRDelivers says task id delivers the PR at url: its stage follows it and its roles read and do not exclude it.
 func (s *Service) stagePRDelivers(ctx context.Context, id, url string) bool {
 	delivers, _ := s.stageDelivery(ctx, id, url)
 	return delivers
 }
-
 func (s *Service) stageDelivery(ctx context.Context, id, url string) (bool, error) {
 	excluded, err := s.stagePRExclusions(ctx, id)
 	return err == nil && !excluded[normalizePRKey(url)] && s.stageFollows(id, url), err

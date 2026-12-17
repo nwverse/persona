@@ -140,8 +140,7 @@ func extractInboxGitHubURLs(it *InboxItem) (prs, issues, fallbackRepoNums []stri
 	return extractInboxURLs(it, true)
 }
 
-// inboxConnectorLinks is the object links a connector item carries: its address, its open link, then its object, MR and
-// PR tags (none for c nil).
+// inboxConnectorLinks is a connector item's object links: its address, open link, then object, MR and PR tags (c nil: none).
 func inboxConnectorLinks(c *InboxConnector) []string {
 	if c == nil {
 		return nil
@@ -150,17 +149,14 @@ func inboxConnectorLinks(c *InboxConnector) []string {
 }
 
 func extractInboxURLs(it *InboxItem, githubOnly bool) (prs, issues, fallbackRepoNums []string) {
-	direct, mailID, ghThread := inboxConnectorLinks(it.Connector), "", ""
+	direct, ghThread := inboxConnectorLinks(it.Connector), ""
 	if githubOnly && direct != nil {
 		direct = direct[:2] // its address and open link
 	}
 	if it.Source == "github" && it.Connector != nil {
 		ghThread = it.Connector.Thread
 	}
-	if it.Mail != nil {
-		mailID = it.Mail.MessageID
-	}
-	return taskapp.ExtractInboxTaskURLs(direct, mailID, inboxItemTexts(it), ghThread, githubOnly)
+	return taskapp.ExtractInboxTaskURLs(direct, cmp.Or(it.Mail, &InboxMail{}).MessageID, inboxItemTexts(it), ghThread, githubOnly)
 }
 
 // inboxItemTexts is the text an Inbox item's links are read from, for its task (extractInboxURLs) and its PRs (inboxItemPRs).
@@ -254,10 +250,7 @@ func addInboxForwardLink(table map[string][]string, raw, id string) {
 func inboxForwardLink(raw string) string { return taskapp.ForwardLink(raw) }
 
 func inboxForwardSourceLinks(it *InboxItem) []string {
-	if it.Mail != nil {
-		return taskapp.ForwardSourceLinks(inboxConnectorLinks(it.Connector), it.Mail.MessageID)
-	}
-	return taskapp.ForwardSourceLinks(inboxConnectorLinks(it.Connector), "")
+	return taskapp.ForwardSourceLinks(inboxConnectorLinks(it.Connector), cmp.Or(it.Mail, &InboxMail{}).MessageID)
 }
 
 func inboxForwardWait(t Todo) (string, time.Time) {
@@ -337,11 +330,8 @@ func (idx *inboxForwardTodoIndex) matchJudge(it *InboxItem) (todoForwardMatch, b
 	// Unconfirmed judge suggestions live only in task_links and never populate a.TodoID;
 	// DB state is additionally re-verified in forwardInboxToTodos.
 	if a != nil && a.TodoID != "" && a.TaskMatchOf != "" && a.TaskMatchOf == it.Last && a.TaskMatchHigh {
-		// An item about PRs goes only to a task delivering one, or to the task made from this item, whatever was judged.
-		prs, _ := inboxItemPRs(it)
-		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || len(prs) == 0 || slices.ContainsFunc(prs, func(pr string) bool {
-			return slices.Contains(idx.prByURL[pr], t.ID)
-		})) {
+		prs, _ := inboxItemPRs(it) // an item about PRs goes only to a task delivering one or made from it, whatever was judged
+		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || len(prs) == 0 || slices.ContainsFunc(prs, func(pr string) bool { return slices.Contains(idx.prByURL[pr], t.ID) })) {
 			return todoForwardMatch{todo: t, matchKind: todoForwardMatchJudge}, true
 		}
 	}
@@ -355,13 +345,12 @@ type todoForwardMatch struct {
 	wait         bool
 }
 
-// matchWait considers only explicitly registered waits, including current notification text. A merge conflict notice
-// is the delivering task's alone (idx.registered): never a waiting one's, even with no task delivering the PR.
+// matchWait considers only explicitly registered waits, including current notification text; never a conflict notice.
 func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bool, bool) {
 	if it.Kind == "review_conflict" {
 		return todoForwardMatch{}, false, false
-	} else if prs, own := inboxItemPRs(it); own {
-		return idx.matchCandidates(prs, idx.waiting, todoForwardMatchLink) // a PR's own thread is that PR's alone
+	} else if prs, _ := inboxItemPRs(it); len(prs) > 0 {
+		return idx.matchCandidates(prs, idx.waiting, todoForwardMatchLink) // an item about PRs is theirs alone, as in match
 	}
 	links := inboxForwardSourceLinks(it)
 	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
@@ -402,11 +391,10 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 	return idx.matchCandidates(waitLinks, idx.waiting, todoForwardMatchLink)
 }
 
-// match prefers registered task links, the PRs the item is about among them (inboxItemPRs), then explicit waits, before
-// inferred forge hints: a task delivering a PR owns the item before any task waiting on it. Ambiguous matches do not
-// select a task, and a merge conflict notice matches only a registered (delivery) link. A PR's own thread matches by
-// that PR alone (its number too, which an issue shares on GitHub): its tags and text never move it to another task, and
-// a mail about PRs matches by those PRs alone.
+// match prefers registered task links, the PRs the item is about among them, then explicit waits, before inferred forge
+// hints: a task delivering a PR owns the item before one waiting on it, and an item about PRs (inboxItemPRs; a PR's own
+// thread by that PR and number alone) matches by them alone. Ambiguous matches select no task, nor does a merge conflict
+// notice without a registered (delivery) link.
 func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
 	prs, own := inboxItemPRs(it)
 	links := append(inboxForwardSourceLinks(it), prs...)
@@ -1143,10 +1131,10 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	s.inbox.mu.Unlock()
 	if prs := taskapp.PRKeys(s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); it == nil {
 		return prompts.SuperviseEntry{}, false, false
-	} else if s.inboxForeignPR(ctx, t, g.Inbox.Item, prs) { // another task's PR: only one this task waits on now holds
-		excluded, err := s.stagePRExclusions(ctx, t.ID)
-		if wait, _ := inboxForwardWait(t); err != nil || !taskapp.WaitsOnPR(wait, it.Kind, prs, excluded) {
-			return prompts.SuperviseEntry{}, false, err != nil
+	} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, prs); foreign || err != nil { // another task's PR: only one this task waits on now holds
+		excluded, xerr := s.stagePRExclusions(ctx, t.ID)
+		if wait, _ := inboxForwardWait(t); cmp.Or(err, xerr) != nil || !taskapp.WaitsOnPR(wait, it.Kind, prs, excluded) {
+			return prompts.SuperviseEntry{}, false, cmp.Or(err, xerr) != nil
 		}
 	}
 	if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); !allowed || err != nil {

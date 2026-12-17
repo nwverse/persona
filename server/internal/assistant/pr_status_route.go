@@ -94,8 +94,7 @@ func prEventDedupeKey(ev prRoutedEvent) string {
 	return string(raw)
 }
 
-// extractPREvents returns actionable PR events observed on an open to-do for the current status pass. Only a PR the
-// task delivers (cur's current or earlier PR) has them: one it only waits on wakes its park on the requested event.
+// extractPREvents returns actionable PR events observed on a PR an open to-do delivers, for the current status pass.
 func extractPREvents(t Todo, cur todoStage, held *TaskReview, status TodoPRStatus) []prRoutedEvent {
 	// A parked PR's merge or close wakes the supervisor to accept, not the Agent that already reported (the owner,
 	// 2026-12-08); pr_merged / pr_closed envelopes #25098 queued still deliver.

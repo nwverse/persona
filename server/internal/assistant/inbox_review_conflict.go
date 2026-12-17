@@ -28,8 +28,7 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 	if err != nil || excluded[normalizePRKey(status.URL)] {
 		return err
 	}
-	// A PR it delivers, never one its park only waits on.
-	if !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) {
+	if !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) { // its own PR alone
 		return nil
 	}
 	identity, link, err := repository.ParseTaskLink(status.URL)

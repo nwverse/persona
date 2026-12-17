@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -1551,7 +1552,8 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 		})
 		t.Run(shape.name+", a task waiting for its owner", func(t *testing.T) {
 			store := repositorystore.New(todoTestDB(t))
-			s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, store)
+			fault := &platformtest.ReposDown{Store: store}
+			s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, overrideRepos(store, fault))
 			turnInboxSignalsOn(t, s)
 			holdDigest(s)
 			it := linkedItem(s, "item41", todo.ID, "c1", "Please rebase.", 1)
@@ -1575,22 +1577,49 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			}
 			s.setTaskStage(t.Context(), todo.ID, "review", shape.url)
 			linkPRs(t, store, todo.ID, repository.LinkRoleDelivery, shape.bound)
+			fault.Down.Store(true) // its PR roles unread a moment: the news is queued and kept for a retry, never dropped
 			g, round := queued("c2"), "@round:"+s.needsUserRoundKey(todoNow(s, todo.ID))
-			setPRRole(t, s, store, todo.ID, repository.LinkRoleReference, shape.url)
 			conflict := superviseSignal{Todo: todo.ID, Kind: sigNeedsUserExternalInfo, PRURL: shape.url, Key: "conflict" + round, Detail: "Merge conflicts."}
+			_, _, retried := s.digestEntryChecked(t.Context(), g, "")
+			_, _, conflictRetried := s.digestEntryChecked(t.Context(), conflict, "")
+			fault.Down.Store(false)
+			if _, holds := s.digestEntry(t.Context(), g, ""); !retried || !conflictRetried || !holds {
+				t.Fatalf("news of the PR the task delivers was dropped while its PR roles could not be read: kept %v %v, told after %v", retried, conflictRetried, holds)
+			}
+			setPRRole(t, s, store, todo.ID, repository.LinkRoleReference, shape.url)
 			_, told := s.digestEntry(t.Context(), g, "")
 			if _, conflictTold := s.digestEntry(t.Context(), conflict, ""); g.Kind == "" || told || conflictTold {
 				t.Fatalf("news of the PR queued while the task delivered it was told once it made it a reference (queued %v)", g.Kind != "")
+			}
+		})
+		t.Run(shape.name+", the task's PR roles unread a moment", func(t *testing.T) {
+			s, _, store, ids := prRoleTasks(t, prWorker("former"))
+			fault := &platformtest.ReposDown{Store: store}
+			s.setStore(func() Store { return overrideRepos(store, fault) })
+			turnInboxSignalsOn(t, s)
+			s.setTaskStage(t.Context(), ids["former"], "review", shape.url)
+			linkPRs(t, store, ids["former"], repository.LinkRoleDelivery, shape.bound)
+			it := &InboxItem{ID: "item42", Title: "Review", Sender: "maintainer", Last: "c1", Count: 1, UpdatedAt: time.Now(), Agent: &InboxAgent{TodoID: ids["former"]}}
+			shape.set(it)
+			putItems(s, it)
+			fault.Down.Store(true)
+			s.superviseInbox(t.Context(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+			s.supervise.mu.Lock()
+			g, queued := s.supervise.pending[ids["former"]+"|"+sigInbox]
+			s.supervise.mu.Unlock()
+			_, _, retried := s.digestEntryChecked(t.Context(), g, "")
+			fault.Down.Store(false)
+			if _, holds := s.digestEntry(t.Context(), g, ""); !queued || !retried || !holds {
+				t.Fatalf("a comment on the PR the task delivers was dropped while its PR roles could not be read: queued %v, kept %v, told after %v", queued, retried, holds)
 			}
 		})
 	}
 }
 
 // An Inbox item about one PR is that PR's alone: the delivering task hears it whatever else its tags name (and whatever
-// PR a signal queued before named), and neither hears nor is linked to another PR's mail that mentions its own PR or
-// issue. A PR is
-// one PR in any case and on any page below it, and a comment forwarded to a task waiting on its PR leaves the task
-// once the wait ends.
+// PR a signal queued before named); another PR's mail that mentions its PR or issue reaches neither it nor a task waiting
+// on that issue. A PR is one PR in any case and on any page below it, and a comment forwarded to a task waiting on its
+// PR leaves the task once the wait ends.
 func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 	s, f, store, ids := prRoleTasks(t, prWorker("both"), prWorker("waiter"))
 	ctx, now, pr := t.Context(), time.Now().UTC(), func(n int) string { return fmt.Sprintf("https://github.com/example/app/pull/%d", n) }
@@ -1603,10 +1632,11 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 		Mail: &InboxMail{AccountID: "m1", MessageID: "<example/app/pull/62/c2@example.com>"}}
 	putItems(s, mention, ci, &InboxItem{ID: "github:pr61", Source: "github", Kind: KindMention, Last: "c1", UpdatedAt: now,
 		Connector: &InboxConnector{Thread: "example/app#61", URL: pr(61) + "#issuecomment-1", Tags: []connector.Tag{{Key: "pr_url", Value: pr(62)}}}})
+	waitOnPR(s, ids["waiter"], "https://github.com/example/app/issues/60", now.Add(-time.Minute)) // nor to a task waiting on the issue
 	forwardInboxNow(s)
 	if s.linkInboxTaskURLs(ctx); forwardReceipts(s)[KindMail+"@mail:pr62"] != nil || linkedTo(s, mention) != "" || forwardReceipts(s)[KindMail+"@mail:ci64"] != nil || linkedTo(s, ci) != "" ||
 		s.inboxForeignPR(ctx, todoNow(s, ids["both"]), "github:pr61", s.inboxItemLinksNow("github:pr61", "", pr(62))) {
-		t.Errorf("another PR's comment that mentions the task's PR went or linked to it, or a tag (or a stale signal) moved its own: %+v", forwardReceipts(s))
+		t.Errorf("another PR's mail that mentions the task's PR or issue went or linked to it (or to a task waiting on the issue), or a tag (or a stale signal) moved its own: %+v", forwardReceipts(s))
 	}
 	for stage, item := range map[string]string{"https://ghe.example.com/Team/App/pull/945": "https://ghe.example.com/team/app/pull/945#issuecomment-1",
 		"https://ghe.example.com/team/app/pull/946/files": "https://GHE.example.com/team/app/pull/946", "https://github.com/example/app/PULL/947": pr(947) + "#r1"} {

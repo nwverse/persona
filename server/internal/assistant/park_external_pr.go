@@ -135,8 +135,6 @@ func externalParkAcceptsStatus(cur Todo, held *TaskReview, status TodoPRStatus) 
 	return true
 }
 
-// applyExternalParkPRStatus records the park's observation. A PR the task only waits on (delivers false) wakes it only
-// on the event the park asked for; merge conflicts end the wait only on a PR the task delivers.
 func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(superviseSignal)) (bool, error) {
 	source := externalParkPRURL(held)
 	if source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||

@@ -121,31 +121,32 @@ func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g sup
 	return g, true
 }
 
-// emitNeedsUserInboxInfo is emitNeedsUserExternalInfo for Inbox item in, keeping the item and its PRs for the recheck.
+// emitNeedsUserInboxInfo is emitNeedsUserExternalInfo for Inbox item in, never another task's PR, kept for the recheck.
 func (s *Service) emitNeedsUserInboxInfo(ctx context.Context, t Todo, in prompts.SuperviseInbox, key string) {
-	if source, summary := formatInboxExternalInfo(in); needsUserWakeEligible(t) {
+	foreign, unread := s.inboxForeignPRChecked(ctx, t, in.Item, in.PRs)
+	if source, summary := formatInboxExternalInfo(in); needsUserWakeEligible(t) && (!foreign || unread != nil) {
 		g := superviseSignal{Key: key, Inbox: &in, ExternalSource: clip(oneLine(source), 160), Detail: clip(oneLine(summary), 500)}
 		s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
 	}
 }
 
 // needsUserExternalInfoStillHolds revalidates a queued external-info wake right before delivery: the task is still in
-// the same needs_user round and still delivers the PR the wake, or its Inbox item (inboxForeignPR), is about.
-func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g superviseSignal) bool {
-	if !needsUserWakeEligible(t) || g.PRURL != "" && !s.stagePRDelivers(ctx, t.ID, g.PRURL) ||
-		g.Inbox != nil && s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)) {
-		return false
+// the same needs_user round and still delivers the PR the wake, or its Inbox item, is about (the error: roles unread).
+func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g superviseSignal) (bool, error) {
+	delivers, err := needsUserWakeEligible(t), error(nil)
+	if delivers && g.PRURL != "" {
+		delivers, err = s.stageDelivery(ctx, t.ID, g.PRURL)
 	}
-	round := "@round:" + s.needsUserRoundKey(t)
-	if g.PREventID == "" {
-		return strings.HasSuffix(g.Key, round)
+	if foreign := false; delivers && g.Inbox != nil {
+		foreign, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
+		delivers = !foreign && err == nil
 	}
-	p := s.prFeedbackBinding(t, g.PRURL)
-	if p == nil {
-		return false
+	if round := "@round:" + s.needsUserRoundKey(t); !delivers || g.PREventID == "" {
+		return delivers && strings.HasSuffix(g.Key, round), err
+	} else if p := s.prFeedbackBinding(t, g.PRURL); p != nil {
+		return g.Key == (prRoutedEvent{PRURL: p.URL, HeadSHA: p.HeadOID, Kind: g.Report, EventID: g.PREventID}).supervisorKey()+round, nil
 	}
-	ev := prRoutedEvent{PRURL: p.URL, HeadSHA: p.HeadOID, Kind: g.Report, EventID: g.PREventID}
-	return g.Key == ev.supervisorKey()+round
+	return false, nil
 }
 
 // needsUserExternalInfoEntry builds the localized prompt payload for a needs_user_external_info supervision entry.

@@ -145,7 +145,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 	}
 	b.mu.Unlock()
 	for _, w := range needsUserOut {
-		if w.sig.Inbox == nil || s.inboxForeignPR(ctx, w.task, w.sig.Inbox.Item, w.sig.Inbox.PRs) {
+		if w.sig.Inbox == nil {
 			continue
 		}
 		s.emitNeedsUserInboxInfo(ctx, w.task, *w.sig.Inbox, "inbox:"+w.sig.Key)
@@ -155,7 +155,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 		it := b.items[g.Inbox.Item]
 		b.mu.Unlock()
 		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
-		if err != nil || !allowed || s.inboxForeignPR(ctx, tasks[g.Todo].task, g.Inbox.Item, g.Inbox.PRs) {
+		if foreign, unread := s.inboxForeignPRChecked(ctx, tasks[g.Todo].task, g.Inbox.Item, g.Inbox.PRs); err != nil || !allowed || foreign && unread == nil {
 			continue
 		}
 		if g.Inbox.AfterAcceptance || !githubThreadURL.MatchString(g.Inbox.URL) || !s.taskHasAgent(g.Todo) {
@@ -187,8 +187,10 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	}
 	in := *g.Inbox
 	g.Inbox = &in
-	if t, ok := s.todoNow(g.Todo); ok && taskOpen(t) {
-		if s.inboxForeignPR(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL, in.PRs...)) {
+	t, ok := s.todoNow(g.Todo)
+	foreign, unread := s.inboxForeignPRChecked(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL, in.PRs...))
+	if ok && taskOpen(t) && unread == nil { // its PR roles unread: not sent, the supervisor's digest retries it (prRolesUnread)
+		if foreign {
 			return
 		}
 		v := t.Supervision

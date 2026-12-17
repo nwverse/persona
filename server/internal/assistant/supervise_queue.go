@@ -384,7 +384,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				continue
 			}
 		}
-		if live, err := s.todoSignalLive(ctx, g); err != nil {
+		if live, err := s.todoSignalLive(ctx, g); err != nil || live && s.prRolesUnread(ctx, g) {
 			return msg, false, true, false
 		} else if !live {
 			continue

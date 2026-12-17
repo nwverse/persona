@@ -115,7 +115,7 @@ it a reference or removed it, but never its merge conflict notices: those go onl
 task. An item about one pull request (its connector's
 address or tags, a pull request mail's Message-ID) matches by that pull request alone: a link in its text never sends
 it to another task, and a mail about no such object counts the pull and merge requests its subject and text link, a
-task delivering one of them before any task waiting on it (`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request
+task delivering one of them before any task waiting on it, and never reaches a task through an issue its text links (`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request
 or a change from another connector reaches the supervisor for verification while the matched task is parked.
 It does not restart the worker or end parking. Active work may receive relevant updates directly; a stopped Agent
 or failed delivery falls back to the supervisor. If neither delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.

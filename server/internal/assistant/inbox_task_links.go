@@ -154,8 +154,7 @@ func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
 	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags).About(prs)
 }
 
-// inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs). A mail's text is all it is read for (inboxItemTexts);
-// a connector's item, a chat's included, is about the objects its links name.
+// inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs): a mail's by its text (inboxItemTexts), any other's by its links.
 func inboxItemPRs(it *InboxItem) (prs []string, own bool) {
 	if it.Connector != nil || it.Mail == nil {
 		return taskapp.InboxItemPRs(inboxConnectorLinks(it.Connector), "", nil)
@@ -164,14 +163,22 @@ func inboxItemPRs(it *InboxItem) (prs []string, own bool) {
 }
 
 // inboxForeignPR says Inbox item `item`, about pull requests prs (inboxItemLinksNow), is a PR task t neither delivers (none
-// of them) nor came from: another task's business.
+// of them) nor came from, or t's PR roles are unread (inboxForeignPRChecked tells which): another task's business.
 func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, prs []string) bool {
-	prs = taskapp.PRKeys(prs)
-	return t.InboxItem != item && len(prs) > 0 && !slices.ContainsFunc(prs, func(pr string) bool { return s.inboxTaskDeliversPR(ctx, t.ID, pr) })
+	foreign, err := s.inboxForeignPRChecked(ctx, t, item, prs)
+	return foreign || err != nil
+}
+func (s *Service) inboxForeignPRChecked(ctx context.Context, t Todo, item string, prs []string) (bool, error) {
+	if prs = taskapp.PRKeys(prs); t.InboxItem == item || len(prs) == 0 {
+		return false, nil
+	} else if cur, ok := s.todoNow(t.ID); ok {
+		delivery, err := s.todoDeliveryPRs(ctx, cur)
+		return !slices.ContainsFunc(delivery, func(raw string) bool { return slices.Contains(prs, normalizePRKey(raw)) }), err
+	}
+	return true, nil
 }
 
-// inboxItemLinksNow is the PRs Inbox item `item` is about now or, once it left the Inbox (a restart before it was read
-// back), the ones carried with it; with none carried, its link url.
+// inboxItemLinksNow is the PRs Inbox item `item` is about now or, once it left the Inbox, the ones carried (else its url).
 func (s *Service) inboxItemLinksNow(item, url string, carried ...string) []string {
 	s.inbox.mu.Lock()
 	defer s.inbox.mu.Unlock()

@@ -1038,6 +1038,17 @@ func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web
 	return s.digestEntryForCurrentSignal(ctx, g, web)
 }
 
+// prRolesUnread: g's delivery recheck reads its task's PR roles, unreadable now: g waits for a retry, never moot.
+func (s *Service) prRolesUnread(ctx context.Context, g superviseSignal) bool {
+	var err error
+	if t, ok := s.todoNow(g.Todo); ok && g.Kind == sigNeedsUserExternalInfo {
+		_, err = s.needsUserExternalInfoStillHolds(ctx, t, g)
+	} else if ok && g.Kind == sigInbox && g.Inbox != nil {
+		_, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
+	}
+	return err != nil
+}
+
 // digestEntryForCurrentSignal checks whether a signal still applies independently of a delivery pause.
 // A transient store failure returns retry=true so the signal is retained.
 func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
@@ -1053,8 +1064,8 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSi
 			return prompts.SuperviseEntry{}, false, err != nil
 		}
 	}
-	if live, err := s.todoSignalLive(ctx, g); !live || err != nil {
-		return prompts.SuperviseEntry{}, false, err != nil
+	if live, err := s.todoSignalLive(ctx, g); !live || err != nil || s.prRolesUnread(ctx, g) {
+		return prompts.SuperviseEntry{}, false, err != nil || live // live here: its PR roles are unread
 	}
 	if g.todoV2Wake() {
 		return s.todoV2WakeDigestEntry(ctx, g, web)
@@ -1560,7 +1571,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // answered, or asked again, meanwhile
 		}
 	case sigNeedsUserExternalInfo:
-		if !s.needsUserExternalInfoStillHolds(ctx, t, g) {
+		if holds, _ := s.needsUserExternalInfoStillHolds(ctx, t, g); !holds {
 			return prompts.SuperviseEntry{}, false // answered, superseded, or closed meanwhile
 		}
 	case sigOwnerPresent:
