@@ -222,23 +222,23 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 		r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
 		wantLeaderDowns(t, r.s, 0, "main")
 	})
-	t.Run("resetless category re-arms after clean recovery (Q2)", func(t *testing.T) {
+	t.Run("resetless 503 re-arms after clean recovery (Q2)", func(t *testing.T) {
 		r := rig()
 		off(r)
 		r.s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
-		emit := func() {
+		gw := func() {
 			limitRow(r, "lead-chat", gatewayFailureTurn(time.Now(), "503"))
 			row, _ := r.s.session(ctx, "server", "lead-chat")
 			r.s.tryGatewayFallback(ctx, "server", row)
 		}
-		emit()
-		r.s.sendDigest(ctx) // deliver first generation and mark sent
+		gw()
+		r.s.sendDigest(ctx) // first generation told -> sent
 		limitRow(r, "lead-chat", func(row *proto.Session) {
-			row.TurnError, row.TurnErrorKind, row.LastText = "", "", "Recovered."
+			row.TurnError, row.TurnErrorKind, row.LastText = "", "", "ok"
 			row.Status, row.State = proto.StatusIdle, proto.StateIdle
 		})
-		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat") // clean turn clears sent
-		emit()
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		gw()
 		wantLeaderDowns(t, r.s, 1, "after recovery")
 	})
 }
