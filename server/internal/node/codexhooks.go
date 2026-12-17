@@ -4,59 +4,44 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// The hook event names, command line, handler recognition, hooks.json install
+// and ordered-JSON core live in agentexec/codex/codexhooks (node-free). This
+// file keeps the Node/watch orchestration, live hook state and the historical
+// node identifiers as thin aliases/wrappers (#33387, Wave 4).
+
 const (
-	codexHookStart         = "SessionStart"
-	codexHookPrompt        = "UserPromptSubmit"
-	codexHookStop          = "Stop"
-	codexHookInterrupt     = "Interrupt"
-	codexHookSubagentStart = "SubagentStart"
-	codexHookSubagentStop  = "SubagentStop"
-	codexHookPreTool       = "PreToolUse"
-	codexHookPostTool      = "PostToolUse"
-	codexHookQuestion      = "request_user_input"
+	codexHookStart         = codexhooks.EventStart
+	codexHookPrompt        = codexhooks.EventPrompt
+	codexHookStop          = codexhooks.EventStop
+	codexHookInterrupt     = codexhooks.EventInterrupt
+	codexHookSubagentStart = codexhooks.EventSubagentStart
+	codexHookSubagentStop  = codexhooks.EventSubagentStop
+	codexHookPreTool       = codexhooks.EventPreTool
+	codexHookPostTool      = codexhooks.EventPostTool
+	codexHookQuestion      = codexhooks.EventQuestion
 )
 
-var codexHookEvents = [...]string{codexHookStart, codexHookPrompt, codexHookStop, codexHookInterrupt,
-	codexHookSubagentStart, codexHookSubagentStop, codexHookPreTool, codexHookPostTool}
+var codexHookEvents = codexhooks.Events
 var codexHookHomes codexHomeIndex
 
-func codexHookBinary(path string) bool {
-	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
-	return name == "persona-node" || name == "personad" || name == compat.NodeUpgrade || name == compat.DaemonBinary
-}
+func codexHookBinary(path string) bool { return codexhooks.Binary(path) }
 
 func codexHookCommandLine(dir, bin string) string {
 	return codexHookCommandLineFor(dir, bin, CodexHookCommand)
 }
 
 func codexHookCommandLineFor(dir, bin, command string) string {
-	name := "persona-node"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	resolved := filepath.Join(dir, "bin", name)
-	if st, err := os.Stat(resolved); err != nil || !st.Mode().IsRegular() {
-		resolved = bin // selfProgram supplies the stable spelling of monolithic installs too.
-	}
-	quote := shellQuote
-	prefix := "exec " // Keep Codex as the hook's parent when its command shell is POSIX.
-	if runtime.GOOS == "windows" {
-		quote = func(arg string) string { return `"` + arg + `"` } // Codex uses cmd.exe /C on Windows.
-		prefix = ""
-	}
-	return prefix + quote(resolved) + " " + command + " " + nodeclient.HomeFlag + " " + quote(dir)
+	return codexhooks.CommandLineFor(dir, bin, command)
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -89,109 +74,14 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	}
 }
 
-func personaCodexHook(raw json.RawMessage) bool {
-	var hook struct{ Command string }
-	if json.Unmarshal(raw, &hook) != nil {
-		return false
-	}
-	words := shellWords(hook.Command)
-	if len(words) > 0 && (words[0] == "exec" || words[0] == "&") {
-		words = words[1:]
-	}
-	if len(words) < 2 || !codexHookBinary(words[0]) {
-		return false
-	}
-	if words[1] == CodexHookCommand {
-		return true
-	}
-	// Also clean up older entries written like the other Persona hook commands.
-	if words[1] != "hook" {
-		return false
-	}
-	args := words[2:]
-	if len(args) >= 2 && args[0] == nodeclient.HomeFlag {
-		args = args[2:]
-	}
-	return len(args) > 0 && args[0] == "--codex"
-}
+func personaCodexHook(raw json.RawMessage) bool { return codexhooks.IsPersonaHook(raw) }
 
 func installCodexHooks(path, command string) (bool, error) {
-	wanted := make(map[string]json.RawMessage, len(codexHookEvents))
-	for _, event := range codexHookEvents {
-		var group jsonObject
-		if event == codexHookPreTool || event == codexHookPostTool {
-			group.set("matcher", codexHookQuestion)
-		}
-		timeout := 5
-		if event == codexHookInterrupt {
-			timeout = 3
-		}
-		group.set("hooks", []map[string]any{{"type": "command", "command": command, "async": true, "timeout": timeout}})
-		wanted[event], _ = marshalPlain(group)
-	}
-	return editSettings(path, true, func(top *jsonObject) (bool, error) {
-		original, _ := top.get("hooks")
-		events, err := hooksMember(top, true)
-		if err != nil {
-			return false, err
-		}
-		var updatedEvents jsonObject
-		for _, event := range *events {
-			want := wanted[event.Key]
-			delete(wanted, event.Key)
-			var groups []json.RawMessage
-			if json.Unmarshal(event.Val, &groups) != nil {
-				updatedEvents = append(updatedEvents, event)
-				continue
-			}
-			clean := replaceCodexHookGroups(groups, want)
-			if want != nil || len(clean) != 0 {
-				updatedEvents.set(event.Key, clean)
-			} else if len(groups) == 0 {
-				updatedEvents = append(updatedEvents, event)
-			}
-		}
-		for _, event := range codexHookEvents {
-			if raw := wanted[event]; raw != nil {
-				updatedEvents.set(event, []json.RawMessage{raw})
-			}
-		}
-		updated, err := marshalPlain(updatedEvents)
-		if err != nil || sameGroups([]json.RawMessage{original}, []json.RawMessage{updated}) {
-			return false, err
-		}
-		top.set("hooks", json.RawMessage(updated))
-		return true, nil
-	})
+	return codexhooks.InstallHooks(path, command)
 }
 
 func replaceCodexHookGroups(groups []json.RawMessage, want json.RawMessage) []json.RawMessage {
-	clean := make([]json.RawMessage, 0, len(groups))
-	for _, raw := range groups {
-		var group jsonObject
-		_ = json.Unmarshal(raw, &group)
-		entries, _ := group.get("hooks")
-		var handlers []json.RawMessage
-		if json.Unmarshal(entries, &handlers) == nil {
-			kept := slices.DeleteFunc(handlers, personaCodexHook)
-			if len(kept) != len(handlers) {
-				_, matcher := group.get("matcher")
-				if len(kept) == 0 && (len(group) == 1 || len(group) == 2 && matcher) {
-					if want != nil {
-						clean, want = append(clean, want), nil
-					}
-					continue
-				}
-				group.set("hooks", kept)
-				raw, _ = marshalPlain(group)
-			}
-		}
-		clean = append(clean, raw)
-	}
-	if want != nil {
-		clean = append(clean, want)
-	}
-	return clean
+	return codexhooks.ReplaceHookGroups(groups, want)
 }
 
 type codexHookState struct {
