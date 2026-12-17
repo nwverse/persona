@@ -23,6 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -805,9 +807,21 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 }
 
 func (v Settings) restartAutoResumeOn() bool  { return settings.BoolOn(v.RestartAutoResume) }
-func (v Settings) agentsHighlightsOn() bool   { return settings.BoolOn(v.AgentsHighlights) }
-func (v Settings) timelineHighlightsOn() bool { return settings.BoolOn(v.TimelineHighlights) }
-func (v Settings) collaborationRolesOn() bool { return settings.BoolOn(v.CollaborationRoles) }
+func (v Settings) agentsHighlightsOn() bool   { return v.on(featurechannel.FeatureAgentsHighlights()) }
+func (v Settings) timelineHighlightsOn() bool { return v.on(featurechannel.FeatureTimelineHighlights()) }
+func (v Settings) collaborationRolesOn() bool { return v.on(featurechannel.FeatureCollaborationRoles()) }
+
+// on says whether feature f is on for this manager, on the stable channel (spec/features.yaml, #34178).
+func (v Settings) on(f featurechannel.Feature) bool {
+	return featurechanneladapt.FromSettings(featurechannel.ChannelStable(), v.UILabs, map[string]*bool{
+		"timeline_highlights": v.TimelineHighlights, "agents_highlights": v.AgentsHighlights,
+		"covered_by_task": v.CoveredByTask, "collaboration_roles": v.CollaborationRoles,
+		"workspace_checkpoint_rewind": v.WorkspaceCheckpointRewind, "worktree_build_cache": v.WorktreeBuildCache,
+		"readable_work_rows": v.ReadableWorkRows, "sidebar_derived_nav": v.SidebarDerivedNav,
+		"health_strength_atlas": v.HealthStrengthAtlas, "intelligent_ui_v1": v.IntelligentUIV1,
+		"visual_answers_lane2b": v.VisualAnswersLane2B,
+	}).On(f)
+}
 
 // promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
 // under autonomous (autonomy.PromptSlimSetting).
@@ -851,9 +865,7 @@ func (s *Service) autoApproveReversibleSettings(ctx context.Context, v Settings)
 
 // workspaceCheckpointRewindOn is the Labs trial of atomic workspace and conversation rewind, off until the owner
 // turns it on.
-func (v Settings) workspaceCheckpointRewindOn() bool {
-	return v.WorkspaceCheckpointRewind != nil && *v.WorkspaceCheckpointRewind
-}
+func (v Settings) workspaceCheckpointRewindOn() bool { return v.on(featurechannel.FeatureWorkspaceCheckpointRewind()) }
 
 // labsPreference distinguishes an omitted Labs preference from an explicit opt-out.
 type labsPreference struct{ state uint8 }
@@ -1636,15 +1648,15 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		UILabs:                          v.UILabs,
 		TimelineHighlights:              v.timelineHighlightsOn(),
-		ReadableWorkRows:                settings.BoolOn(v.ReadableWorkRows),
+		ReadableWorkRows:                v.on(featurechannel.FeatureReadableWorkRows()),
 		CollaborationRoles:              v.collaborationRolesOn(),
 		WorkspaceCheckpointRewind:       v.workspaceCheckpointRewindOn(),
 		VisualAnswersDensity:            settings.VisualAnswersDensityMode(v.VisualAnswersDensity),
-		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
-		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
-		WorktreeBuildCache:              settings.BoolOn(v.WorktreeBuildCache),
+		IntelligentUIV1:                 v.on(featurechannel.FeatureIntelligentUIV1()),
+		VisualAnswersLane2B:             v.on(featurechannel.FeatureVisualAnswersLane2B()),
+		WorktreeBuildCache:              v.on(featurechannel.FeatureWorktreeBuildCache()),
 		HealthStrengthAtlas:             s.healthStrengthAtlasView(v),
-		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
+		SidebarDerivedNav:               v.on(featurechannel.FeatureSidebarDerivedNav()),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
