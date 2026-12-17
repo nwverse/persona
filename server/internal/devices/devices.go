@@ -911,10 +911,11 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	}
 	if p.Method == "sessions.list" { // the hub had the node list them again (its agent filters): the manager's list
 		var list struct {
-			Sessions []proto.Session `json:"sessions"`
+			Sessions   []proto.Session `json:"sessions"`
+			Incomplete bool            `json:"incomplete"`
 		}
 		if json.Unmarshal(out, &list) == nil && list.Sessions != nil {
-			sessions, accepted := m.acceptSessionsList(snapshot, list.Sessions, true)
+			sessions, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
 			if accepted && m.hasRouteLeaseAnnotations() {
 				if raw, merr := json.Marshal(map[string]any{"sessions": sessions}); merr == nil {
 					out = raw
@@ -1149,13 +1150,14 @@ func (d *Devices) Relist(ctx context.Context, id string) error {
 		return ErrNoMachine
 	}
 	var list struct {
-		Sessions []proto.Session `json:"sessions"`
+		Sessions   []proto.Session `json:"sessions"`
+		Incomplete bool            `json:"incomplete"`
 	}
 	snapshot := new(sessionSnapshot)
 	if err := m.callWithSnapshot(ctx, "sessions.list", json.RawMessage(`{}`), &list, snapshot); err != nil {
 		return err
 	}
-	m.acceptSessionsList(snapshot, list.Sessions, true)
+	m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
 	return nil
 }
 
@@ -1214,6 +1216,29 @@ func (d *Devices) CurrentConnectionListed(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.peer == nil || !m.online || !m.sessionsListed || now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
+		return false
+	}
+	select {
+	case <-m.peer.Done():
+		return false
+	default:
+		return true
+	}
+}
+
+// CurrentConnectionListComplete reports whether id has a live node connection
+// outside warm/reload grace whose initial sessions.list succeeded and whose
+// latest accepted session list is complete.
+func (d *Devices) CurrentConnectionListComplete(id string) bool {
+	m := d.machineByID(id)
+	if m == nil {
+		return false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
+		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
 		return false
 	}
 	select {

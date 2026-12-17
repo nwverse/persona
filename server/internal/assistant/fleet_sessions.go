@@ -508,7 +508,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
 	}
-	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
+	f.shown[machine] = fleetstate.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
 	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
 	if event == "" {
@@ -600,17 +600,6 @@ func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]st
 		MachineID: wireids.MachineID(machine),
 		Sessions:  rows,
 	})
-}
-
-// awaitingReply are the rows of list the reply reminders can pick (replyWaits' first check), copied: only those are read of the list told last, and the whole decorated list is several KB a session. Never nil, even when none qualifies: a machine told once is not decorated again for the reminders (shownList).
-func awaitingReply(list []proto.Session) []proto.Session {
-	out := []proto.Session{}
-	for i := range list {
-		if list[i].AwaitsReply && list[i].State == proto.StateIdle {
-			out = append(out, list[i])
-		}
-	}
-	return out
 }
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
@@ -868,7 +857,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}
-	s.fillStateMarks(machine, list, time.Now(), complete && slices.Contains(opts, markPublishedStates))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && slices.Contains(opts, markPublishedStates), s.canPruneStateMarks(machine)))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
@@ -1035,26 +1024,24 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 	return true
 }
 
-// clearStoppedAgentFromAssistant strips terminal stopped-agent read-only capabilities that an older node mistakenly applied to a non-default manager's offline assistant conversation (when the node's ownPersona.assistantProject did not recognize assistant-m-<hex> / health-m-<hex> directories).
+// canPruneStateMarks reports whether machine's published list is complete enough to prune marks for absent sessions.
+func (s *Service) canPruneStateMarks(machine string) bool {
+	if s.devs == nil || !s.devs.Has(machine) {
+		return true
+	}
+	if !s.currentConnectionListed(machine) {
+		return false
+	}
+	for _, dev := range []Devices{s.devs, s.physicalDevices()} {
+		if check, ok := dev.(completeSessionListState); ok {
+			return check.CurrentConnectionListComplete(machine)
+		}
+	}
+	return true
+}
+
 func clearStoppedAgentFromAssistant(row *proto.Session) {
-	if row == nil || !row.Assistant || row.LogicalPlaceholder || row.PaneID != "" || row.SourceKind != "" {
-		return
-	}
-	if row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted {
-		return
-	}
-	c := row.Capabilities
-	if c == nil || !c.Read || c.Send || !c.Terminal {
-		return
-	}
-	caps := *c
-	caps.Send = true
-	caps.Interrupt = true
-	caps.Approve = true
-	caps.Terminal = false
-	caps.StopCause = ""
-	row.Capabilities = &caps
-	row.ReadOnlyReason = ""
+	fleetstate.ClearStoppedAgentFromAssistant(row)
 }
 
 // applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving Needs you escalations, awaiting-reply questions, and sessions the owner personally replied to.

@@ -1,0 +1,109 @@
+package devices
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+func TestCurrentConnectionListCompleteRequiresInitialListAndCompleteSnapshot(t *testing.T) {
+	oldWait := initialListRetryWait
+	initialListRetryWait = 30 * time.Millisecond
+	t.Cleanup(func() { initialListRetryWait = oldWait })
+
+	d := newTestDevices(t)
+	var listCalls atomic.Int32
+	var nodePeer atomic.Pointer[rpc.Peer]
+	allowInitialList := make(chan struct{})
+	firstListSeen := make(chan struct{}, 1)
+
+	dial := func(context.Context) (net.Conn, error) {
+		managerSide, nodeSide := net.Pipe()
+		p := rpc.New("n", nodeSide)
+		nodePeer.Store(p)
+		p.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+			switch method {
+			case "node.info":
+				return proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Home: "/home/me", Version: "test"}, nil
+			case "sessions.list":
+				call := listCalls.Add(1)
+				if call == 1 {
+					select {
+					case firstListSeen <- struct{}{}:
+					default:
+					}
+					<-allowInitialList
+					return nil, errors.New("transient list failure")
+				}
+				if call == 2 {
+					return map[string]any{"sessions": []proto.Session{{SessionID: "partial"}}, "incomplete": true}, nil
+				}
+				return map[string]any{"sessions": []proto.Session{{SessionID: "full"}}}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		}
+		go func() { _ = p.Serve(context.Background(), nodeSide); nodeSide.Close() }()
+		return managerSide, nil
+	}
+
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	m.dialNode = dial
+	d.addEntry(m)
+	runMachine(t, m)
+
+	select {
+	case <-firstListSeen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial sessions.list did not start")
+	}
+
+	// An early sessions.changed before initial sessions.list succeeds must not mark the connection's list complete.
+	if err := nodePeer.Load().Notify("sessions.changed", map[string]any{"sessions": []proto.Session{{SessionID: "early"}}}); err != nil {
+		t.Fatalf("notify early sessions.changed: %v", err)
+	}
+	eventually(t, 3*time.Second, "early sessions.changed applied", func() bool {
+		list, ok := d.Sessions("box")
+		return ok && len(list) == 1 && list[0].SessionID == "early"
+	})
+	if d.CurrentConnectionListComplete("box") {
+		t.Fatal("early sessions.changed before initial sessions.list marked list complete")
+	}
+
+	// Unblock the failing first sessions.list; retryInitialSessionGate must still retry even though early sessions.changed arrived.
+	// Call 2 returns incomplete: true, so CurrentConnectionListComplete must remain false.
+	close(allowInitialList)
+	eventually(t, 3*time.Second, "retried sessions.list completed with incomplete=true", func() bool {
+		list, ok := d.Sessions("box")
+		return listCalls.Load() >= 2 && ok && len(list) == 1 && list[0].SessionID == "partial"
+	})
+	if d.CurrentConnectionListComplete("box") {
+		t.Fatal("incomplete sessions.list marked list complete")
+	}
+
+	// An incomplete sessions.changed keeps completeness false; a subsequent complete sessions.changed enables it.
+	if err := nodePeer.Load().Notify("sessions.changed", map[string]any{"sessions": []proto.Session{{SessionID: "still-partial"}}, "incomplete": true}); err != nil {
+		t.Fatalf("notify incomplete sessions.changed: %v", err)
+	}
+	eventually(t, 3*time.Second, "incomplete sessions.changed applied", func() bool {
+		list, ok := d.Sessions("box")
+		return ok && len(list) == 1 && list[0].SessionID == "still-partial"
+	})
+	if d.CurrentConnectionListComplete("box") {
+		t.Fatal("incomplete sessions.changed marked list complete")
+	}
+
+	if err := nodePeer.Load().Notify("sessions.changed", map[string]any{"sessions": []proto.Session{{SessionID: "complete"}}}); err != nil {
+		t.Fatalf("notify complete sessions.changed: %v", err)
+	}
+	eventually(t, 3*time.Second, "complete sessions.changed enables CurrentConnectionListComplete", func() bool {
+		return d.CurrentConnectionListComplete("box")
+	})
+}

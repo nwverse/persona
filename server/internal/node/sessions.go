@@ -59,7 +59,18 @@ func (n *Node) hostNoticesIn(id string, s *proto.Session, a host.Agent, pass *co
 // sessionList returns live herdr sessions plus recent offline transcripts. One lookup pass (codexListPass) serves the
 // whole rebuild, sharing rollout stats, Antigravity transcript metadata and the assistant's project name.
 func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Session {
-	return n.sessionListIn(ctx, refreshAgents, newCodexListPass())
+	list, _ := n.sessionListWithCompleteness(ctx, refreshAgents)
+	return list
+}
+
+func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
+	pass := newCodexListPass()
+	list := n.sessionListIn(ctx, refreshAgents, pass)
+	return list, n.sessionListIncomplete(pass)
+}
+
+func (n *Node) sessionListIncomplete(pass *codexListPass) bool {
+	return (pass != nil && len(pass.unavailableHomes) > 0) || n.runtimes.hasUnlistedRuntime()
 }
 
 // sessionListIn is sessionList looking up through pass (nil: each time).
@@ -1141,7 +1152,7 @@ func (n *Node) pollAgents(ctx context.Context) {
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
-		if revs := n.publishGen(list, gen); len(revs) > 0 {
+		if revs := n.publishGenWithCompleteness(list, gen, n.sessionListIncomplete(pass)); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
@@ -1154,16 +1165,24 @@ func (n *Node) pollAgents(ctx context.Context) {
 // has yet to say whether botmux's sessions are listed (botmuxPending), nor a list the manager holds already, byte for
 // byte (sessions_sent.go).
 func (n *Node) publish(list []proto.Session) map[string]int64 {
-	return n.publishChecked(list, false, 0)
+	return n.publishChecked(list, false, false, 0)
+}
+
+func (n *Node) publishWithCompleteness(list []proto.Session, incomplete bool) map[string]int64 {
+	return n.publishChecked(list, incomplete, false, 0)
 }
 
 // publishGen is publish that drops a pollAgents snapshot if outsideListGen advanced while the list was being built or
 // before it reached the wire, preventing a stale Approve=false snapshot from overwriting a freshly flushed list.
 func (n *Node) publishGen(list []proto.Session, gen uint64) map[string]int64 {
-	return n.publishChecked(list, true, gen)
+	return n.publishChecked(list, false, true, gen)
 }
 
-func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) map[string]int64 {
+func (n *Node) publishGenWithCompleteness(list []proto.Session, gen uint64, incomplete bool) map[string]int64 {
+	return n.publishChecked(list, incomplete, true, gen)
+}
+
+func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, gen uint64) map[string]int64 {
 	if n.botmuxPending() || !n.canPublishSessionList() {
 		n.noteSessionGateDrop("publish")
 		return nil
@@ -1177,6 +1196,9 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 	size := len(n.lastList)
 	n.mu.Unlock()
 	key := nodekit.ListKey(list, size)
+	if incomplete {
+		key = "incomplete:" + key
+	}
 	n.mu.Lock()
 	if checkGen && n.outsideListGen.Load() != gen {
 		n.mu.Unlock()
@@ -1190,7 +1212,7 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		return revs
 	}
 	if changed {
-		n.sendSessionsChecked(list, checkGen, gen)
+		n.sendSessionsCheckedWithCompleteness(list, incomplete, checkGen, gen)
 	} else if len(revs) > 0 {
 		n.sendRevs(revs)
 	}

@@ -196,21 +196,32 @@ func (d *logicalDevices) machineSummary(machine string, useLastGood bool) (devic
 	return fleetinventory.ProjectedSummary(rows, machine, d.Devices.Summary)
 }
 
-func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
-	target := machine
+func (d *logicalDevices) liveListTarget(machine string) string {
 	if t, ok := d.liveTarget(machine); ok {
-		target = t
-	} else if !d.Devices.Has(machine) {
+		return t
+	}
+	if !d.Devices.Has(machine) {
 		if rows, _, err := d.s.readLogicalIndex(false); err == nil {
 			for _, c := range rows {
 				if c.MachineID == machine {
 					if a, ok := c.Active(); ok {
-						target = a.MachineID
-						break
+						return a.MachineID
 					}
 				}
 			}
 		}
+	}
+	return machine
+}
+
+func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
+	return currentConnectionFresh(d.Devices, d.liveListTarget(machine))
+}
+
+func (d *logicalDevices) CurrentConnectionListComplete(machine string) bool {
+	target := d.liveListTarget(machine)
+	if check, ok := d.Devices.(completeSessionListState); ok {
+		return check.CurrentConnectionListComplete(target)
 	}
 	return currentConnectionFresh(d.Devices, target)
 }
@@ -219,20 +230,15 @@ func currentConnectionFresh(devs Devices, machine string) bool {
 	if devs == nil || machine == "" {
 		return true
 	}
-	if ld, ok := devs.(*logicalDevices); ok {
-		return ld.CurrentConnectionListed(machine)
-	}
-	if real, ok := devs.(*devices.Devices); ok {
-		return real.CurrentConnectionListed(machine)
+	if live, ok := devs.(currentConnectionListState); ok {
+		return live.CurrentConnectionListed(machine)
 	}
 	sum, ok := devs.Summary(machine)
 	if !ok || !sum.Reachable {
 		return false
 	}
-	if shown, hasShown := devs.Shown(machine); hasShown && (!shown.Listed || !shown.Until.IsZero()) {
-		return false
-	}
-	return true
+	shown, hasShown := devs.Shown(machine)
+	return !hasShown || (shown.Listed && shown.Until.IsZero())
 }
 
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
@@ -627,6 +633,10 @@ type logicalSegmentInputStore interface {
 
 type currentConnectionListState interface {
 	CurrentConnectionListed(string) bool
+}
+
+type completeSessionListState interface {
+	CurrentConnectionListComplete(string) bool
 }
 
 func isMissingTranscriptErr(err error) bool {

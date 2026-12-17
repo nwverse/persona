@@ -96,6 +96,7 @@ type fleetNode struct {
 	// has given no list on this connection yet (Shown's Listed false).
 	shownUntil time.Time
 	unlisted   bool
+	incomplete bool
 	// call answers the node's methods (nil: {}); calls are the ones it got.
 	call  func(method string, params json.RawMessage) (any, error)
 	calls []fleetCall
@@ -253,6 +254,13 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 		return devices.Shown{}, false
 	}
 	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
+}
+
+func (d *fleetDevs) CurrentConnectionListComplete(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.machines[id]
+	return n != nil && !n.away && !n.unlisted && n.shownUntil.IsZero() && !n.incomplete
 }
 
 func (d *fleetDevs) Sessions(id string) ([]proto.Session, bool) {

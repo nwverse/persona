@@ -62,10 +62,14 @@ type sentList struct {
 // sessions.patch that makes the manager's copy list. The wire bytes of a whole list are the ones Notify always wrote
 // for {"sessions": list}.
 func (n *Node) sendSessions(list []proto.Session) {
-	n.sendSessionsChecked(list, false, 0)
+	n.sendSessionsCheckedWithCompleteness(list, false, false, 0)
 }
 
 func (n *Node) sendSessionsChecked(list []proto.Session, checkGen bool, gen uint64) {
+	n.sendSessionsCheckedWithCompleteness(list, false, checkGen, gen)
+}
+
+func (n *Node) sendSessionsCheckedWithCompleteness(list []proto.Session, incomplete, checkGen bool, gen uint64) {
 	peer := n.peer
 	if peer == nil {
 		return
@@ -76,7 +80,7 @@ func (n *Node) sendSessionsChecked(list []proto.Session, checkGen bool, gen uint
 	if checkGen && n.outsideListGen.Load() != gen {
 		return
 	}
-	b, offs, err := appendSessionsRows(s.scratch[:0], s.offs[:0], list)
+	b, offs, err := appendSessionsRowsWithCompleteness(s.scratch[:0], s.offs[:0], list, incomplete)
 	if err != nil { // nothing goes, as from Notify
 		s.unknown()
 		return
@@ -92,7 +96,8 @@ func (n *Node) sendSessionsChecked(list []proto.Session, checkGen bool, gen uint
 	if held && !s.revs && bytes.Equal(s.last, b) {
 		return
 	}
-	indexed := n.managerListPatch.Load() && s.index(list, b, offs)
+	// Incomplete lists never establish or consume a patch base, so the transition back to a complete list always goes whole.
+	indexed := !incomplete && n.managerListPatch.Load() && s.index(list, b, offs)
 	if held && indexed && s.rows != nil {
 		if p := s.encodePatch(len(b)); p != nil {
 			if err := peer.Notify(nodeproto.EventSessionsPatch, rpc.Marshaled(p)); err != nil {
@@ -227,7 +232,14 @@ func appendSessionsParams(b []byte, list []proto.Session) ([]byte, error) {
 // appendSessionsRows is appendSessionsParams that also appends to offs where each row starts and ends in b (two
 // offsets a row); offs is nil for a nil list and for a list json.Marshal encoded whole.
 func appendSessionsRows(b []byte, offs []int, list []proto.Session) ([]byte, []int, error) {
+	return appendSessionsRowsWithCompleteness(b, offs, list, false)
+}
+
+func appendSessionsRowsWithCompleteness(b []byte, offs []int, list []proto.Session, incomplete bool) ([]byte, []int, error) {
 	if list == nil {
+		if incomplete {
+			return append(b, `{"sessions":null,"incomplete":true}`...), nil, nil
+		}
 		return append(b, `{"sessions":null}`...), nil, nil
 	}
 	b = append(b, `{"sessions":[`...)
@@ -241,10 +253,17 @@ func appendSessionsRows(b []byte, offs []int, list []proto.Session) ([]byte, []i
 		start := len(b)
 		var ok bool
 		if b, ok = proto.AppendSession(b, &list[i]); !ok {
-			whole, err := json.Marshal(map[string]any{"sessions": list})
+			payload := map[string]any{"sessions": list}
+			if incomplete {
+				payload["incomplete"] = true
+			}
+			whole, err := json.Marshal(payload)
 			return whole, nil, err
 		}
 		offs = append(offs, start, len(b))
+	}
+	if incomplete {
+		return append(b, `],"incomplete":true}`...), nil, nil
 	}
 	return append(b, "]}"...), offs, nil
 }

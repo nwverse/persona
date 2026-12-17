@@ -430,12 +430,12 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.engLists.Add(1)
 	go func() {
 		defer n.engLists.Done()
-		list := n.sessionList(rpc.ConnContext(ctx), true)
+		list, incomplete := n.sessionListWithCompleteness(rpc.ConnContext(ctx), true)
 		n.mu.Lock()
 		current := n.engEpoch == epoch
 		n.mu.Unlock()
 		if current {
-			n.publish(list)
+			n.publishWithCompleteness(list, incomplete)
 		}
 	}()
 	return nil
