@@ -2,19 +2,23 @@ package extmgr
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/meetingwire"
 )
 
 // routeProvider is a meeting provider for the routes: one meeting tomorrow, joins that wait.
 type routeProvider struct {
-	start time.Time
-	state *meetingwire.BindingState // ready when nil
-	gen   func() uint64             // the joining generation (0 when nil): the bot's, as its settings keep it
+	start  time.Time
+	state  *meetingwire.BindingState // ready when nil
+	gen    func() uint64             // the joining generation (0 when nil): the bot's, as its settings keep it
+	events []meetingwire.Occurrence  // overrides default first() when non-empty
 }
 
 func (p routeProvider) ID() meetingwire.MeetingProviderID { return "fake" }
@@ -29,6 +33,9 @@ func (p routeProvider) Binding() meetingwire.Binding {
 	return meetingwire.Binding{State: meetingwire.BindingReady, Account: "acct", Gen: gen}
 }
 func (p routeProvider) Calendar(context.Context, string, time.Time, time.Time) (meetingwire.CalendarRead, error) {
+	if len(p.events) > 0 {
+		return meetingwire.CalendarRead{Access: meetingwire.MeetingCalendarAccessReady, Occurrences: slices.Clone(p.events)}, nil
+	}
 	return meetingwire.CalendarRead{Access: meetingwire.MeetingCalendarAccessReady, Occurrences: []meetingwire.Occurrence{p.first()}}, nil
 }
 func (p routeProvider) first() meetingwire.Occurrence {
@@ -204,5 +211,87 @@ func TestUnreadBotSettingsAreNeitherOnNorOff(t *testing.T) {
 	w.h.bots.mu.Unlock()
 	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
 		t.Fatalf("Binding with the bot's settings unread = %+v, want unknown (never off)", b)
+	}
+}
+
+func TestMeetingsUpcomingExtensionAccessAndPrivateRedaction(t *testing.T) {
+	w := newBotWorld(t)
+	w.h.meetingsRoutes(w.mux.(*http.ServeMux))
+	w.pair(t)
+	svc := installFakeMeetingService(w.h)
+	start := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	svc.provider = routeProvider{
+		start: start,
+		events: []meetingwire.Occurrence{
+			{
+				Event:     "ev_sync",
+				Title:     "Design Sync",
+				Start:     start,
+				End:       start.Add(time.Hour),
+				Location:  "Room 3B",
+				Attendees: []string{"Jordan Chen", "Marcus Lin"},
+			},
+			{
+				Event:         "ev_priv",
+				Title:         "SECRETEVENT therapy",
+				Start:         start.Add(2 * time.Hour),
+				End:           start.Add(3 * time.Hour),
+				Meeting:       "999888777",
+				Display:       "999 888 777",
+				OrganizerName: "SECRETORG Example",
+				Location:      "SECRETROOM clinic",
+				Attendees:     []string{"SECRETPERSON Example"},
+				Private:       true,
+			},
+		},
+	}
+
+	extAllowed := principal{
+		ID:        "extension:work-context",
+		Role:      roleExtension,
+		Extension: "work-context",
+		Scopes:    []string{extwire.ScopeAppointmentsRead},
+	}
+	code, out := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/upcoming?days=7", "")
+	if code != http.StatusOK {
+		t.Fatalf("extension with appointments.read: %d %v", code, out)
+	}
+	raw, _ := json.Marshal(out)
+	if strings.Contains(string(raw), "SECRET") {
+		t.Fatalf("extension upcoming leaked private event details: %s", raw)
+	}
+	events, _ := out["events"].([]any)
+	if len(events) != 2 {
+		t.Fatalf("events len = %d, want 2: %s", len(events), raw)
+	}
+	pub, _ := events[0].(map[string]any)
+	if pub["location"] != "Room 3B" {
+		t.Fatalf("public event missing location: %v", pub)
+	}
+	atts, _ := pub["attendees"].([]any)
+	if len(atts) != 2 || atts[0] != "Jordan Chen" || atts[1] != "Marcus Lin" {
+		t.Fatalf("public event attendees = %v", atts)
+	}
+	priv, _ := events[1].(map[string]any)
+	if priv["private"] != true || priv["title"] != "" || priv["event_id"] != "" || priv["location"] != nil || priv["attendees"] != nil || priv["organizer_name"] != nil || priv["meeting_display"] != nil {
+		t.Fatalf("private event not redacted to time only: %v", priv)
+	}
+
+	// Extensions without appointments.read, paired tokens, answer devices, and forged roles are refused.
+	for _, p := range []principal{
+		{ID: "extension:other", Role: roleExtension, Extension: "other", Scopes: []string{extwire.ScopeKBRead}},
+		{ID: "extension:empty", Role: roleExtension, Extension: "empty"},
+		{ID: "dev_paired", Role: roleFull, Paired: true},
+		{ID: "dev_watch", Role: roleAnswer},
+		{Role: roleFull},
+	} {
+		if code, out := w.doAsCaller(t, p, "GET", "/api/v1/meetings/upcoming", ""); code != http.StatusForbidden || out["code"] != codeMeetingsForbidden {
+			t.Fatalf("upcoming as %+v: %d %v, want 403", p, code, out)
+		}
+	}
+
+	// Other meetings routes remain closed to extension tokens even with appointments.read.
+	if code, out := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/bookings", ""); code != http.StatusForbidden || out["code"] != codeMeetingsForbidden {
+		t.Fatalf("bookings as extension: %d %v, want 403", code, out)
 	}
 }

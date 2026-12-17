@@ -1,0 +1,118 @@
+package inboxcontext
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+func TestDraftPublishContextAndDecode(t *testing.T) {
+	if pub, txt := DraftPublish(context.Background()); pub || txt != "" {
+		t.Fatalf("bare context = (%v, %q), want (false, \"\")", pub, txt)
+	}
+	ctx := WithDraftPublish(context.Background(), "  I will check after lunch.  ")
+	if pub, txt := DraftPublish(ctx); !pub || txt != "I will check after lunch." {
+		t.Fatalf("WithDraftPublish = (%v, %q), want (true, trimmed)", pub, txt)
+	}
+
+	ins, txt, pub := DecodeDraftRequest(strings.NewReader(`{"instruction":"tell Alex later","text":"  After lunch  ","publish_suggestion":true}`))
+	if ins != "tell Alex later" || txt != "After lunch" || !pub {
+		t.Fatalf("DecodeDraftRequest = (%q, %q, %v)", ins, txt, pub)
+	}
+
+	dctx, gotIns := DraftRequestContext(context.Background(), strings.NewReader(`{"instruction":"later","text":"After lunch","publish_suggestion":true}`))
+	if gotIns != "later" {
+		t.Fatalf("DraftRequestContext instruction = %q", gotIns)
+	}
+	if p, fb := DraftPublish(dctx); !p || fb != "After lunch" {
+		t.Fatalf("DraftRequestContext publish = (%v, %q)", p, fb)
+	}
+}
+
+func TestCompleteOrFallbackDraftAndResponseHelpers(t *testing.T) {
+	errUnconf := errors.New("unconfigured")
+	isUnconf := func(err error) bool { return errors.Is(err, errUnconf) }
+
+	// Direct fallback when no instruction is given and publish_suggestion=true.
+	pctx := WithDraftPublish(context.Background(), "Will check by 2pm.")
+	got, err := CompleteOrFallbackDraft(pctx, "", false, func() (string, error) {
+		t.Fatal("complete should not run when direct fallback applies")
+		return "", nil
+	}, isUnconf)
+	if err != nil || got != "Will check by 2pm." {
+		t.Fatalf("direct fallback = (%q, %v)", got, err)
+	}
+
+	// Model unconfigured falls back to supplied text when publish_suggestion=true.
+	got, err = CompleteOrFallbackDraft(pctx, "tell them 2pm", false, func() (string, error) {
+		return "", errUnconf
+	}, isUnconf)
+	if err != nil || got != "Will check by 2pm." {
+		t.Fatalf("unconfigured fallback = (%q, %v)", got, err)
+	}
+
+	// WriteDraftSuccess encodes text + optional suggestion_version.
+	rec := httptest.NewRecorder()
+	WriteDraftSuccess(rec, "Hello", 3)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"suggestion_version":3`) {
+		t.Fatalf("WriteDraftSuccess = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// AIVisibleFilterConfig fails closed with 503 when config cannot be loaded.
+	rec2 := httptest.NewRecorder()
+	cfg, prov, ok := AIVisibleFilterConfig(rec2, context.Background(), true, func(context.Context) (*assistantwire.InboxVisibilityConfig, error) {
+		return nil, errors.New("db down")
+	}, nil, errors.New("inbox unavailable"))
+	if ok || cfg != nil || prov != nil || rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("AIVisibleFilterConfig failure = (%v, %v, %v, %d)", cfg, prov, ok, rec2.Code)
+	}
+}
+
+func TestItemMentionedAndIsExtensionRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kind   string
+		lark   *assistantwire.InboxLark
+		doc    *assistantwire.InboxDoc
+		moment *assistantwire.InboxMoment
+		want   bool
+	}{
+		{"lark_at_me", "mention", &assistantwire.InboxLark{AtMe: true}, nil, nil, true},
+		{"lark_at_all_only", "mention", &assistantwire.InboxLark{AtAll: true, MentionPosition: "12"}, nil, nil, false},
+		{"lark_at_all_and_at_me", "mention", &assistantwire.InboxLark{AtAll: true, AtMe: true, MentionPosition: "14"}, nil, nil, true},
+		{"lark_mention_pos_without_at_all", "group", &assistantwire.InboxLark{MentionPosition: "15"}, nil, nil, true},
+		{"lark_plain_group", "group", &assistantwire.InboxLark{IsGroup: true}, nil, nil, false},
+		{"doc_mention", "doc", nil, &assistantwire.InboxDoc{Notice: "mention"}, nil, true},
+		{"doc_comment", "doc", nil, &assistantwire.InboxDoc{Notice: "comment"}, nil, false},
+		{"moment_at_in_comment", "moment", nil, nil, &assistantwire.InboxMoment{Notice: "atInComment"}, true},
+		{"moment_comment", "moment", nil, nil, &assistantwire.InboxMoment{Notice: "comment"}, false},
+		{"generic_connector_mention", "mention", nil, nil, nil, true},
+		{"generic_connector_group", "group", nil, nil, nil, false},
+	} {
+		if got := ItemMentioned(tc.kind, tc.lark, tc.doc, tc.moment); got != tc.want {
+			t.Errorf("%s: ItemMentioned() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	reqFull := httptest.NewRequest(http.MethodGet, "/api/v1/inbox", nil)
+	reqFull.Header.Set(assistantwire.RoleHeader, "full")
+	if IsExtensionRequest(reqFull) {
+		t.Fatal("full-role request classified as extension")
+	}
+	reqExtRole := httptest.NewRequest(http.MethodGet, "/api/v1/inbox", nil)
+	reqExtRole.Header.Set(assistantwire.RoleHeader, "extension")
+	if !IsExtensionRequest(reqExtRole) {
+		t.Fatal("extension-role request not classified as extension")
+	}
+	reqExtHeader := httptest.NewRequest(http.MethodGet, "/api/v1/inbox", nil)
+	reqExtHeader.Header.Set(assistantwire.RoleHeader, "full")
+	reqExtHeader.Header.Set(assistantwire.ExtensionHeader, "work-context")
+	if !IsExtensionRequest(reqExtHeader) {
+		t.Fatal("request with ExtensionHeader not classified as extension")
+	}
+}

@@ -937,3 +937,60 @@ func TestNoProviderMeansOff(t *testing.T) {
 		t.Fatalf("Book: %v", err)
 	}
 }
+
+func TestUpcomingDetailedIncludesLocationAttendeesAndRedactsPrivateEvents(t *testing.T) {
+	r := newRig(t)
+	inPerson := meetingwire.Occurrence{
+		Event:       "ev_room",
+		Title:       "Coffee 1:1",
+		Start:       base.Add(30 * time.Minute),
+		End:         base.Add(time.Hour),
+		IsOrganizer: true,
+		Location:    "Building 4 Room 202",
+		Attendees:   []string{"Jordan Chen", "Marcus Lin"},
+	}
+	privateEv := meetingwire.Occurrence{
+		Event:         "ev_private",
+		Title:         "SECRETEVENT therapy",
+		Start:         base.Add(2 * time.Hour),
+		End:           base.Add(3 * time.Hour),
+		Meeting:       "111222333",
+		Display:       "111 222 333",
+		OrganizerName: "SECRETORG Example",
+		Location:      "SECRETROOM clinic",
+		Attendees:     []string{"SECRETPERSON Example"},
+		Private:       true,
+	}
+	r.setCalendar(inPerson, privateEv)
+
+	ownerView, err := r.svc.UpcomingDetailed(context.Background(), time.Time{}, 14, false)
+	if err != nil || len(ownerView.Events) != 2 {
+		t.Fatalf("owner UpcomingDetailed = %+v, %v", ownerView, err)
+	}
+	if ownerView.Events[0].Location != "Building 4 Room 202" || !slices.Equal(ownerView.Events[0].Attendees, []string{"Jordan Chen", "Marcus Lin"}) {
+		t.Fatalf("owner event location/attendees = %+v", ownerView.Events[0])
+	}
+	if ownerView.Events[1].Title != "SECRETEVENT therapy" || !ownerView.Events[1].Private {
+		t.Fatalf("owner private event should stay visible to owner: %+v", ownerView.Events[1])
+	}
+
+	extView, err := r.svc.UpcomingDetailed(context.Background(), time.Time{}, 14, true)
+	if err != nil || len(extView.Events) != 2 {
+		t.Fatalf("extension UpcomingDetailed = %+v, %v", extView, err)
+	}
+	if extView.Events[0].Location != "Building 4 Room 202" || !slices.Equal(extView.Events[0].Attendees, []string{"Jordan Chen", "Marcus Lin"}) {
+		t.Fatalf("extension public event = %+v", extView.Events[0])
+	}
+	ev := extView.Events[1]
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.Private || !ev.Start.Equal(privateEv.Start) || !ev.End.Equal(privateEv.End) || ev.Provider != "fake" {
+		t.Fatalf("redacted private event missing time/provider: %+v", ev)
+	}
+	if strings.Contains(string(raw), "SECRET") || ev.EventID != "" || ev.Title != "" || ev.Location != "" ||
+		ev.OrganizerName != "" || ev.MeetingDisplay != "" || len(ev.Attendees) != 0 {
+		t.Fatalf("redacted private event leaked details: %s", raw)
+	}
+}

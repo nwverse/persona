@@ -436,7 +436,23 @@ func (s *Service) Kick() {
 // (GET /api/v1/meetings/upcoming), with each one's bookings and the assistant's join of it. meetingwire.ErrOff: no
 // provider can join meetings here; ErrNotReady: none can tell yet, or the bookings cannot be read.
 func (s *Service) Upcoming(ctx context.Context, from time.Time, days int) (meetingwire.MeetingsUpcoming, error) {
-	out := meetingwire.MeetingsUpcoming{Providers: []meetingwire.MeetingProviderStatus{}, Events: []meetingwire.MeetingOccurrence{}}
+	detailed, err := s.UpcomingDetailed(ctx, from, days, false)
+	out := meetingwire.MeetingsUpcoming{
+		Providers: detailed.Providers,
+		Events:    make([]meetingwire.MeetingOccurrence, len(detailed.Events)),
+		Until:     detailed.Until,
+	}
+	for i, ev := range detailed.Events {
+		out.Events[i] = ev.MeetingOccurrence
+	}
+	return out, err
+}
+
+// UpcomingDetailed is Upcoming with optional location and attendee fields per event. When redactPrivate is true
+// (for extension callers), private events carry only provider, start, end, in_progress and private=true; all
+// identifying details (title, event_id, location, attendees, organizer, meeting display and booking state) are omitted.
+func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int, redactPrivate bool) (meetingwire.UpcomingResponse, error) {
+	out := meetingwire.UpcomingResponse{Providers: []meetingwire.MeetingProviderStatus{}, Events: []meetingwire.UpcomingEvent{}}
 	bs := s.bindings()
 	ready := readyOf(bs)
 	if len(ready) == 0 {
@@ -500,19 +516,43 @@ func (s *Service) Upcoming(ctx context.Context, from time.Time, days int) (meeti
 	if len(out.Providers) == 0 && failed != nil {
 		return out, fmt.Errorf("%w: %w", errCalendar, failed)
 	}
+	base := make([]meetingwire.MeetingOccurrence, len(listed))
 	for i, o := range listed {
-		out.Events = append(out.Events, meetingwire.MeetingOccurrence{Provider: providerOf[i], EventID: o.Event, Title: o.Title,
+		base[i] = meetingwire.MeetingOccurrence{Provider: providerOf[i], EventID: o.Event, Title: o.Title,
 			Start: o.Start, End: o.End, MeetingDisplay: o.Display, IsOrganizer: o.IsOrganizer, OrganizerName: o.OrganizerName,
-			InProgress: !o.Start.After(now), Private: o.Private, Repeating: o.Series != ""})
+			InProgress: !o.Start.After(now), Private: o.Private, Repeating: o.Series != ""}
 	}
-	s.markBooked(out.Events, listed, now)
-	slices.SortStableFunc(out.Events, func(a, b meetingwire.MeetingOccurrence) int {
+	s.markBooked(base, listed, now)
+	for i, o := range listed {
+		out.Events = append(out.Events, meetingwire.UpcomingEvent{
+			MeetingOccurrence: base[i],
+			Location:          o.Location,
+			Attendees:         slices.Clone(o.Attendees),
+		})
+	}
+	slices.SortStableFunc(out.Events, func(a, b meetingwire.UpcomingEvent) int {
 		if c := a.Start.Compare(b.Start); c != 0 {
 			return c
 		}
 		return strings.Compare(string(a.EventID), string(b.EventID))
 	})
 	out.Events = out.Events[:min(len(out.Events), maxListed)]
+	if redactPrivate {
+		for i, ev := range out.Events {
+			if !ev.Private {
+				continue
+			}
+			out.Events[i] = meetingwire.UpcomingEvent{
+				MeetingOccurrence: meetingwire.MeetingOccurrence{
+					Provider:   ev.Provider,
+					Start:      ev.Start,
+					End:        ev.End,
+					InProgress: ev.InProgress,
+					Private:    true,
+				},
+			}
+		}
+	}
 	return out, nil
 }
 
