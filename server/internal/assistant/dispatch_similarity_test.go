@@ -21,10 +21,7 @@ import (
 
 func seedOverlapTodo(t *testing.T, s *Service, f *fakeHub, title, notes, tab, cwd, match string) Todo {
 	t.Helper()
-	todo, err := s.createTodo(t.Context(), title, notes, "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	todo := mustCreateTodo(t, t.Context(), s, title, notes)
 	if err := s.linkTodoAgent(t.Context(), todo.ID, "box", "previous", tab, cwd, "claude"); err != nil {
 		t.Fatal(err)
 	}
@@ -92,11 +89,8 @@ func TestDispatchReuseOverlapDistinctReasonSurvivesStart(t *testing.T) {
 func TestDispatchReuseChecksOverlapWhenRequestNamesMultipleTodos(t *testing.T) {
 	s, f, _ := briefService(t, "")
 	old := seedOverlapTodo(t, s, f, "Fix the landscape crash on login", "", "login", "/code/app", similarityReply)
-	if other, err := s.createTodo(t.Context(), "Update the billing receipts", "", "conv1", ""); err != nil {
-		t.Fatal(err)
-	} else {
-		f.setItems(proto.Item{ID: "request", Role: "user", Kind: proto.KindText, Text: "Compare " + other.ID + " with " + old.ID + ", then reproduce the landscape login crash."})
-	}
+	other := mustCreateTodo(t, t.Context(), s, "Update the billing receipts", "")
+	f.setItems(proto.Item{ID: "request", Role: "user", Kind: proto.KindText, Text: "Compare " + other.ID + " with " + old.ID + ", then reproduce the landscape login crash."})
 	intent := "Reproduce the landscape login crash on a rotated phone"
 	if got, refused := tool(t, s, "task_plan", briefTask(map[string]any{"title": intent, "prompt": intent, "owner_step": "outward"})); !refused || !strings.Contains(got, old.ID) || !strings.Contains(got, "high overlap") {
 		t.Fatalf("multiple references bypassed the reuse choice for %s: %v %s", old.ID, refused, got)
@@ -132,7 +126,7 @@ func TestSimilarDispatchUsesLauncherBudgetAndLogsFailureReason(t *testing.T) {
 	s.logf = logs.logf
 	existing := seedOverlapTodo(t, s, f, "Fix the landscape crash on login", "", "login", "/code/other-worktree", "")
 	task := PlanTask{Title: "Reproduce the landscape login crash on a rotated phone", Prompt: "Reproduce the landscape login crash on a rotated phone"}
-	if got, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}, true); !matched || got.ID != existing.ID || dispatchSimilarityBudget(true, "") != dispatchSimilarityTimeout || strings.Contains(directReq, `"disabled"`) {
+	if got, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}, true); !matched || got.ID != existing.ID || dispatchSimilarityBudget(true, "") != dispatchSimilarityTimeout || !strings.Contains(directReq, `"effort":"high"`) || strings.Contains(directReq, `"disabled"`) {
 		t.Fatalf("direct API matched=%v id=%q budget=%s req=%q", matched, got.ID, dispatchSimilarityBudget(true, ""), directReq)
 	}
 	s.devs = devs
@@ -140,30 +134,45 @@ func TestSimilarDispatchUsesLauncherBudgetAndLogsFailureReason(t *testing.T) {
 	if r := modelRequest(s, "PATCH", "inbox.triage", fmt.Sprintf(`{"revision":%d,"provider":"launcher.anti","model":%q}`, purposeOf(t, s, "inbox.triage").Revision, fmt.Sprintf("gemini-4-sim-%d", time.Now().UnixNano()))); r.Code != 200 {
 		t.Fatalf("pick agy: %d %s", r.Code, r.Body.String())
 	}
-	if err := s.savePlan(ctx, &TaskPlan{ID: "plan-bg", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task}}); err != nil {
+	if err := s.savePlan(ctx, &TaskPlan{ID: "plan-bg", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task, task}}); err != nil {
 		t.Fatal(err)
 	} else if err := s.checkDispatchReuse(ctx, "conv1", task, nil); err == nil || !strings.Contains(err.Error(), existing.ID) {
 		t.Fatalf("foreground check err=%v, want overlap with %s", err, existing.ID)
 	} else if _, err := s.startPlan(ctx, "plan-bg", nil, false); err == nil || !strings.Contains(err.Error(), existing.ID) {
 		t.Fatalf("foreground Start err=%v, want overlap with %s", err, existing.ID)
 	}
-	s.refreshOpenPlanSuspectedOverlaps(ctx, "conv1", s.currentTodoOverlapVersion())
-	if cached := s.cachedPlanOverlaps("plan-bg"); len(cached) != 1 || string(cached[0].TodoID) != existing.ID {
-		t.Fatalf("background refresh cache = %+v, want %s", cached, existing.ID)
+	bgCtx, cancelBG := context.WithCancel(ctx)
+	devs.onRun = cancelBG
+	s.refreshOpenPlanSuspectedOverlaps(bgCtx, "conv1", s.currentTodoOverlapVersion())
+	if cached := s.cachedPlanOverlaps("plan-bg"); len(cached) != 1 || cached[0].TaskIndex != 0 || string(cached[0].TodoID) != existing.ID {
+		t.Fatalf("background refresh partial cache after timeout = %+v, want task 0 -> %s", cached, existing.ID)
+	}
+	s.clearPlanOverlapCache("plan-bg")
+	ver := s.currentTodoOverlapVersion()
+	devs.onRun = func() { s.bumpTodoOverlapVersion() }
+	s.refreshOpenPlanSuspectedOverlaps(ctx, "conv1", ver)
+	devs.onRun = nil
+	if len(s.tasks.overlapCache) != 0 {
+		t.Fatal("background refresh wrote stale cache after todo version changed")
 	}
 	devs.viaMu.Lock()
 	runs := append([]proto.ModelRunParams(nil), devs.runs...)
 	devs.err = &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "model.run: no answer in 50s"}
 	devs.viaMu.Unlock()
-	if len(runs) != 3 || runs[0].TimeoutMS <= 0 || runs[0].TimeoutMS > 18_000 || runs[1].TimeoutMS <= 0 || runs[1].TimeoutMS > 18_000 || runs[2].TimeoutMS <= 18_000 || runs[2].TimeoutMS > 50_000 || !runs[0].EffortOptional || runs[2].Effort != "low" || !runs[2].EffortOptional || planOverlapRefreshTimeout < 2*dispatchSimilarityLauncherTimeout {
-		t.Fatalf("runs=%+v refreshTimeout=%s, want fg<=18s bg in (18s,50s] low/optional", runs, planOverlapRefreshTimeout)
+	if len(runs) != 5 || planOverlapRefreshTimeout < 2*dispatchSimilarityLauncherTimeout {
+		t.Fatalf("runs=%d (%+v) refreshTimeout=%s", len(runs), runs, planOverlapRefreshTimeout)
+	}
+	for i, r := range runs {
+		if r.Effort != "low" || !r.EffortOptional || (i < 3 && (r.TimeoutMS <= 0 || r.TimeoutMS > 18_000)) || (i >= 3 && (r.TimeoutMS <= 18_000 || r.TimeoutMS > 50_000)) {
+			t.Fatalf("run[%d]=%+v, want fg(0..2)<=18s bg(3..4) in (18s,50s] low/optional", i, r)
+		}
 	}
 	if _, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}, true); matched || !strings.Contains(logs.String(), context.DeadlineExceeded.Error()) {
 		t.Fatalf("timeout matched=%v logs=%q", matched, logs.String())
 	}
 	logs.b.Reset()
 	putLaunchers(t, s)
-	if _, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}, false); matched || !strings.Contains(logs.String(), "dispatch reuse: similarity check unavailable:") || len(devs.runs) != 4 {
+	if _, matched := s.similarDispatch(ctx, task, nil, []Todo{existing}, false); matched || !strings.Contains(logs.String(), "dispatch reuse: similarity check unavailable:") || len(devs.runs) != 6 {
 		t.Fatalf("resolve failure matched=%v runs=%d logs=%q", matched, len(devs.runs), logs.String())
 	}
 }

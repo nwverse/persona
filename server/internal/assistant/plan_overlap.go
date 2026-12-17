@@ -758,7 +758,7 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 		if p == nil || p.State != planOpen || len(p.Tasks) == 0 {
 			continue
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.currentTodoOverlapVersion() != version {
 			return
 		}
 		skip := make(map[int]bool, len(p.Tasks))
@@ -786,8 +786,11 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 			}
 		}
 		for i, t := range p.Tasks {
-			if ctx.Err() != nil {
+			if s.currentTodoOverlapVersion() != version {
 				return
+			}
+			if ctx.Err() != nil {
+				break
 			}
 			if skip[i] || strings.TrimSpace(t.Continues) != "" || strings.TrimSpace(t.ReuseTodo) != "" {
 				continue
