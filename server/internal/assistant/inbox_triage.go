@@ -1122,7 +1122,11 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	}
 	if g != nil && (mailUID != nil || mailVersion != nil) {
 		target := g.MailTarget
-		if target == nil || mailUID != nil && *mailUID != target.UID || mailVersion != nil && *mailVersion != target.Version {
+		if target == nil {
+			return InboxItem{}, true, errMailReplyTargetChanged
+		}
+		mailOK := inboxsend.NewMailTarget(&target.UID, &target.Version).Matches(mailUID, mailVersion)
+		if !mailOK {
 			return InboxItem{}, true, errMailReplyTargetChanged
 		}
 	}
