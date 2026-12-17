@@ -50,25 +50,27 @@ nonisolated struct AgentKind: Equatable, Sendable {
 
     init(_ s: Session) {
         surface = s.agentSurface.flatMap(Surface.init(rawValue:))
-        let driver = s.resolvedDriver
+        let family = s.resolvedFamily
+        let brandAsset = DriverDescriptorBuiltins.brandAsset(for: family)
+        let builtinName = DriverDescriptorBuiltins.displayName(for: family)
         let lower = (s.agent ?? "").lowercased()
-        if driver.isCodex {
-            brand = driver.brandAsset ?? Theme.Brand.openAI
-            name = driver.displayName ?? "Codex"
+        if family == .codex {
+            brand = brandAsset ?? Theme.Brand.openAI
+            name = builtinName ?? "Codex"
         } else if lower == "trae" {
             brand = Theme.Brand.trae
             name = "TRAE"
-        } else if driver.isTraex {
-            brand = driver.brandAsset ?? Theme.Brand.trae
-            name = driver.displayName ?? Session.traeCLIName
-        } else if driver.isClaude {
-            brand = driver.brandAsset ?? Theme.Brand.claude
-            name = driver.displayName ?? "Claude Code"
+        } else if family == .traex {
+            brand = brandAsset ?? Theme.Brand.trae
+            name = builtinName ?? Session.traeCLIName
+        } else if family == .claude {
+            brand = brandAsset ?? Theme.Brand.claude
+            name = builtinName ?? "Claude Code"
         } else {
             // A runtime's agent by the name the row gives it (Paseo's provider label, else its launcher, its provider's
             // id): one the app has a mark for draws it, any other its letter. Never the engine's own name.
             name = s.agentLabel
-            brand = driver.brandAsset
+            brand = brandAsset
                 ?? Self.brand(named: s.agent)
                 ?? Self.brand(named: s.agentLabelHint)
                 ?? (Session.providerEngines.contains(lower) ? Self.brand(named: s.launcher) : nil)
@@ -78,22 +80,24 @@ nonisolated struct AgentKind: Equatable, Sendable {
     init(_ harness: SubagentOverview.HarnessInfo) {
         surface = harness.agentSurface.flatMap(Surface.init(rawValue:))
         let lower = (harness.agent ?? "").lowercased()
-        let driver = resolveDriver(agent: harness.agent, sourceKind: harness.sourceKind, defaultToClaudeWhenEmpty: true)
-        if driver.isCodex {
-            brand = driver.brandAsset ?? Theme.Brand.openAI
-            name = driver.displayName ?? "Codex"
+        let family = resolveDriverFamily(agent: harness.agent, sourceKind: harness.sourceKind, defaultToClaudeWhenEmpty: true)
+        let brandAsset = DriverDescriptorBuiltins.brandAsset(for: family)
+        let builtinName = DriverDescriptorBuiltins.displayName(for: family)
+        if family == .codex {
+            brand = brandAsset ?? Theme.Brand.openAI
+            name = builtinName ?? "Codex"
         } else if lower == "trae" {
             brand = Theme.Brand.trae
             name = "TRAE"
-        } else if driver.isTraex {
-            brand = driver.brandAsset ?? Theme.Brand.trae
-            name = driver.displayName ?? Session.traeCLIName
-        } else if driver.isClaude {
-            brand = driver.brandAsset ?? Theme.Brand.claude
-            name = driver.displayName ?? "Claude Code"
+        } else if family == .traex {
+            brand = brandAsset ?? Theme.Brand.trae
+            name = builtinName ?? Session.traeCLIName
+        } else if family == .claude {
+            brand = brandAsset ?? Theme.Brand.claude
+            name = builtinName ?? "Claude Code"
         } else {
             name = harness.displayName
-            brand = driver.brandAsset
+            brand = brandAsset
                 ?? Self.brand(named: harness.agent)
                 ?? Self.brand(named: harness.agentLabel)
                 ?? Self.brand(named: harness.displayName)

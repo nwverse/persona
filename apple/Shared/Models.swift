@@ -836,6 +836,10 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     var resolvedDriver: ResolvedDriver {
         resolveDriver(descriptor: driver, agent: runtimeAgent, defaultToClaudeWhenEmpty: false)
     }
+    /// Stack-light family resolution for hot predicates.
+    var resolvedFamily: DriverFamily {
+        resolveDriverFamily(descriptor: driver, agent: runtimeAgent, defaultToClaudeWhenEmpty: false)
+    }
     /// What the pickers show: its display name, the driver descriptor's or built-in CLI's name, or its startup name.
     var title: String {
         let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -886,16 +890,16 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     /// a Codex launcher (`agent` codex) whose chat with no folder goes among the App's chats in no project.
     static let codexAppSource = "codex_app"
     /// A Codex start sends its first message with it and waits for the thread Codex makes.
-    var isCodex: Bool { resolvedDriver.isCodex }
+    var isCodex: Bool { resolvedFamily == .codex }
     /// A TRAE CLI launcher, resolved via descriptor first and alias-folded fallback.
-    var isTraex: Bool { resolvedDriver.isTraex }
+    var isTraex: Bool { resolvedFamily == .traex }
     /// Claude Code (or an older launcher that does not name an agent).
     var isClaude: Bool {
         if let family = driver?.family, family.isKnown || !family.rawValue.isEmpty {
             return family == .claude
         }
         let kind = runtimeAgent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return kind.isEmpty || resolvedDriver.isClaude
+        return kind.isEmpty || resolvedFamily == .claude
     }
     /// A CLI launcher discovered on the computer, including the source-less responses of older hubs.
     private var isMachineLauncher: Bool { Self.isMachineSource(source) }
@@ -1546,7 +1550,17 @@ nonisolated struct SessionCapabilities: Codable, Hashable, Sendable {
     /// Projects per-session takeover state through the driver descriptor's unified `DriverTakeoverKind` (`w7-f5`).
     /// A legacy Codex `takeover` block never opts in to Claude takeover, and unrecognized kinds degrade to `nil`.
     func resolvedTakeover(for driver: ResolvedDriver) -> TakeoverCapability? {
-        guard let wireTakeover = driver.takeover, wireTakeover.supported, let kind = wireTakeover.kind else {
+        resolvedTakeover(wire: driver.takeover)
+    }
+
+    /// Projection for a session family, using the built-in descriptor's takeover declaration without constructing
+    /// a full `ResolvedDriver` in view hot paths.
+    func resolvedTakeover(family: DriverFamily) -> TakeoverCapability? {
+        resolvedTakeover(wire: DriverDescriptorBuiltins.takeoverWire(for: family))
+    }
+
+    private func resolvedTakeover(wire wireTakeover: DriverTakeoverWire?) -> TakeoverCapability? {
+        guard let wireTakeover, wireTakeover.supported, let kind = wireTakeover.kind else {
             return nil
         }
         switch kind {
@@ -2286,10 +2300,15 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         resolveDriver(agent: agent, sourceKind: sourceKind, defaultToClaudeWhenEmpty: true)
     }
 
+    /// Stack-light family resolution for hot predicates.
+    var resolvedFamily: DriverFamily {
+        resolveDriverFamily(agent: agent, sourceKind: sourceKind, defaultToClaudeWhenEmpty: true)
+    }
+
     /// Unified per-session takeover capability projected through `resolvedDriver` (`w7-f5`).
     var takeoverCapability: TakeoverCapability? {
         guard !canSend else { return nil }
-        return capabilities?.resolvedTakeover(for: resolvedDriver)
+        return capabilities?.resolvedTakeover(family: resolvedFamily)
     }
 
     /// Whether this session offers an executable in-place takeover flow from the app.
@@ -2304,10 +2323,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         return cap.supportsContinuation
     }
 
-    var isCodex: Bool { resolvedDriver.isCodex }
+    var isCodex: Bool { resolvedFamily == .codex }
     /// Canonical terminal TRAE CLI (`agent == "traex"`), keeping terminal-mark compatibility for share/export.
     var isTraex: Bool { agent == "traex" }
-    var isAgy: Bool { resolvedDriver.isAgy }
+    var isAgy: Bool { resolvedFamily == .agy }
     static let traeCLIName = DriverDescriptorBuiltins.traex.effectiveDisplayName ?? "TRAE CLI"
     /// Display labels sent for this agent during rolling upgrades.
     static func isTraeCLIName(_ label: String) -> Bool {
@@ -2315,7 +2334,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     /// Claude Code (or an older hub that does not name the agent): what the Claude-only controls (modes, /clear,
     /// /model) are for. Any other agent — named or not yet known to this app — does not get them.
-    var isClaude: Bool { resolvedDriver.isClaude }
+    var isClaude: Bool { resolvedFamily == .claude }
     /// Its queue can be sent now (Send Now, #6088, #27885), as on the web (`QueuePanel.tsx` `takesNow`): the node's
     /// `capabilities.queue_send_now` where it says, within what can be sent here at all. An older node that omits it
     /// keeps the web's fallback: a Persona conversation, or a Claude Code, Antigravity CLI or Codex that is not a
@@ -2385,10 +2404,10 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// a Paseo provider's label such as "Grok"). Never the engine of several providers that runs it: a row that names
     /// only Paseo (no label of its own, or the node's "Paseo") names its provider by its launcher instead (#8144).
     var agentLabel: String {
-        let driver = resolvedDriver
-        if driver.isCodex { return driver.displayName ?? "Codex" }
-        if driver.isTraex { return driver.displayName ?? Self.traeCLIName }
-        if driver.isClaude { return "Claude" }
+        let family = resolvedFamily
+        if family == .codex { return DriverDescriptorBuiltins.displayName(for: family) ?? "Codex" }
+        if family == .traex { return DriverDescriptorBuiltins.displayName(for: family) ?? Self.traeCLIName }
+        if family == .claude { return "Claude" }
         let namesOnlyEngine = Self.namesOnlyEngine(agent: agent, label: agentLabelHint)
         if let launcher, !launcher.isEmpty {
             if Self.providerEngines.contains(agent?.lowercased() ?? ""),
@@ -2421,7 +2440,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     }
     /// How to pick the conversation up again on the computer (offered only with a terminal, canTerminal: a runtime's
     /// sessions are picked up in the runtime's own UI).
-    var resumeCommand: String { resolvedDriver.resumeCommand }
+    var resumeCommand: String {
+        switch resolvedFamily {
+        case .codex: "codex resume"
+        case .traex: "traex resume"
+        case .claude, .agy, .unknown: "claude --resume"
+        }
+    }
     /// `cd '<folder>' && claude --resume <id>`: the folder single-quoted, so a space, `;` or `$(…)` in it stays a path.
     /// Without a folder just the command: a bare `cd` would go home and resume in the wrong place.
     static func resumeLine(cwd: String?, command: String, id: String) -> String {

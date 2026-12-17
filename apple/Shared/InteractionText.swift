@@ -227,7 +227,7 @@ nonisolated extension Interaction {
     func canAnswer(session: Session?) -> Bool {
         guard codexSourceBlock == nil else { return false }
         if isSessionless { return true }
-        if kind == .question, resolvedDriver.isCodex, toolName == "request_user_input_async" {
+        if kind == .question, resolveDriverFamily(agent: agent) == .codex, toolName == "request_user_input_async" {
             guard let session, session.key == sessionKey, questions?.isEmpty == false,
                   session.isSubagent != true, (session.parentThreadID ?? "").isEmpty,
                   session.sourceKind != "identity_conflict" else { return false }

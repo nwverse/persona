@@ -1283,16 +1283,64 @@ nonisolated enum DriverDescriptorBuiltins {
         }
     }
 
+    /// Resolves a canonical family ID or alias to its canonical family using case/separator folding, without
+    /// materializing a descriptor (keeps hot view predicates stack-light).
+    static func family(matching raw: String?) -> DriverFamily? {
+        switch normalizeID(raw) {
+        case "claude", "claudecode": .claude
+        case "codex", "codexcli": .codex
+        case "agy", "antigravity": .agy
+        case "traex", "traecli": .traex
+        default: nil
+        }
+    }
+
     /// Resolves a canonical family ID or alias to its built-in descriptor using case/separator folding.
     static func descriptor(matching raw: String?) -> DriverDescriptorWire? {
-        let want = normalizeID(raw)
-        guard !want.isEmpty else { return nil }
-        for d in all {
-            if d.matchesIdentity(want) {
-                return d
-            }
+        guard let family = family(matching: raw) else { return nil }
+        return descriptor(forFamily: family)
+    }
+
+    /// Built-in display name for a family, keeping hot view paths from building a full `ResolvedDriver`.
+    static func displayName(for family: DriverFamily) -> String? {
+        switch family {
+        case .claude: claude.effectiveDisplayName
+        case .codex: codex.effectiveDisplayName
+        case .agy: agy.effectiveDisplayName
+        case .traex: traex.effectiveDisplayName
+        case .unknown: nil
         }
-        return nil
+    }
+
+    /// Built-in brand asset for a family.
+    static func brandAsset(for family: DriverFamily) -> String? {
+        switch family {
+        case .claude: Theme.Brand.claude
+        case .codex: Theme.Brand.openAI
+        case .agy: Theme.Brand.agy
+        case .traex: Theme.Brand.trae
+        case .unknown: nil
+        }
+    }
+
+    /// Built-in takeover declaration for a family.
+    static func takeoverWire(for family: DriverFamily) -> DriverTakeoverWire? {
+        switch family {
+        case .claude: claude.takeover
+        case .codex: codex.takeover
+        case .agy, .traex, .unknown: nil
+        }
+    }
+
+    /// Built-in rewind behavior for a family.
+    static func behaviorsRewind(for family: DriverFamily) -> Bool {
+        switch family {
+        case .claude: claude.behaviors?.rewind ?? false
+        case .codex: codex.behaviors?.rewind ?? false
+        case .agy: agy.behaviors?.rewind ?? false
+        case .traex: traex.behaviors?.rewind ?? false
+        case .unknown: false
+        }
     }
 
     /// Maps a built-in icon key or folded product alias to its bundled `Theme.Brand` asset name.
@@ -1366,6 +1414,26 @@ nonisolated struct ResolvedDriver: Equatable, Hashable, Sendable {
     }
 }
 
+/// Resolves only the driver family with descriptor priority (`descriptor` first) and built-in/static fallback.
+/// View predicates use this instead of building a full `ResolvedDriver`.
+nonisolated func resolveDriverFamily(
+    descriptor: DriverDescriptorWire? = nil,
+    agent: String? = nil,
+    sourceKind: String? = nil,
+    defaultToClaudeWhenEmpty: Bool = false
+) -> DriverFamily {
+    if let wireFamily = descriptor?.family, wireFamily.isKnown || !wireFamily.rawValue.isEmpty {
+        return wireFamily
+    }
+    if sourceKind == "codex_app_server" || sourceKind == "codex_history" {
+        return .codex
+    }
+    if let trimmed = agent?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+        return DriverDescriptorBuiltins.family(matching: trimmed) ?? .unknown(trimmed)
+    }
+    return defaultToClaudeWhenEmpty ? .claude : .unknown("")
+}
+
 /// Resolves a driver with descriptor priority (`descriptor` first) and built-in/static fallback.
 ///
 /// - Older hubs without `descriptor` behave equivalently to the legacy static predicates.
@@ -1377,21 +1445,12 @@ nonisolated func resolveDriver(
     sourceKind: String? = nil,
     defaultToClaudeWhenEmpty: Bool = false
 ) -> ResolvedDriver {
-    let family: DriverFamily
-    if let wireFamily = descriptor?.family, wireFamily.isKnown || !wireFamily.rawValue.isEmpty {
-        family = wireFamily
-    } else if sourceKind == "codex_app_server" || sourceKind == "codex_history" {
-        family = .codex
-    } else if let trimmed = agent?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-        if let matched = DriverDescriptorBuiltins.descriptor(matching: trimmed)?.family {
-            family = matched
-        } else {
-            family = .unknown(trimmed)
-        }
-    } else {
-        family = defaultToClaudeWhenEmpty ? .claude : .unknown("")
-    }
-
+    let family = resolveDriverFamily(
+        descriptor: descriptor,
+        agent: agent,
+        sourceKind: sourceKind,
+        defaultToClaudeWhenEmpty: defaultToClaudeWhenEmpty
+    )
     let builtin = DriverDescriptorBuiltins.descriptor(forFamily: family)
     let displayName = descriptor?.effectiveDisplayName ?? builtin?.effectiveDisplayName
     let icon = descriptor?.icon ?? builtin?.icon

@@ -127,7 +127,7 @@ nonisolated enum Rewind {
         } else if s.capabilities?.rewind != true {
             // Not declared (an older node) or declared off: defer to the resolved driver descriptor / Claude fallback.
             guard s.sourceKind == nil else { return nil }
-            if !s.isClaude && s.resolvedDriver.behaviors?.rewind != true { return String(localized: "Claude only") }
+            if !s.isClaude && !DriverDescriptorBuiltins.behaviorsRewind(for: s.resolvedFamily) { return String(localized: "Claude only") }
             if s.capabilities?.rewind == false { return nil }
         }
         // An idle assistant conversation is listed offline while its headless process is released and still rewinds;
