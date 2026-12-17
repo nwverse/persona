@@ -1840,13 +1840,16 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	visitor, _ := s.visitorSession(ctx, self) // what a visitor's conversation opens is the visitor's too
+	notOwner, known := s.notOwnerSession(ctx, self) // what a conversation not the owner's opens is not the owner's either
+	if !known {
+		return "", i18n.Err("assistant-aside.source_unverified")
+	}
 	event := s.relaySystemEvent(sctx, relayMsgID(relayNewKey, msg), msg)
 	c, err := s.startSystemEvent(sctx, targetMachine, event, func(machine, body string) (proto.Session, error) {
 		delivery := msg
 		delivery.Text, speed = body, s.models().AssistantStartSpeedOf(sctx, cmp.Or(machine, s.settings(sctx).MachineID), preset)
 		return s.startSignedIn(sctx, StartParams{Text: prompts.MessageSourceText(relayText(delivery, words), msg.source()), MachineID: machine, Space: space, Origin: OriginSpawned, OriginRef: self,
-			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: visitor})
+			Launcher: preset.Launcher, Model: preset.Model, Effort: preset.Effort, ServiceTier: speed.ServiceTier(), RequireLauncher: a.Tier != "", Visitor: notOwner})
 	})
 	if err != nil && c.SessionID == "" {
 		return "", err

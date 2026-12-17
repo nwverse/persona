@@ -38,22 +38,26 @@ func (s *Service) outwardReader(ctx context.Context, machine, session string) bo
 	}
 	o := b.m[session]
 	b.mu.Unlock()
-	if o != nil {
-		return slices.Contains(outwardOrigins, o.Origin) || o.Ext != ""
-	}
-	return s.assistantStarting(machine)
+	return outwardOrigin(o) || o == nil && s.assistantStarting(machine)
 }
 
-// visitorSession says whether conversation session is held by someone else though it runs as the owner's own does: a
-// Lark private-DM visitor's full session or one it opened (convOrigin.Visitor), or, started before that was noted, the
-// visitor's current full session in larkx's book. known is false while the origins cannot be read.
-func (s *Service) visitorSession(ctx context.Context, session string) (visitor, known bool) {
+// outwardOrigin says whether o is the origin of a conversation that writes to other people: one of outwardOrigins, or
+// one an extension opened.
+func outwardOrigin(o *convOrigin) bool {
+	return o != nil && (slices.Contains(outwardOrigins, o.Origin) || o.Ext != "")
+}
+
+// notOwnerSession says whether conversation session is not the owner's, so neither is one it opens: a Lark private-DM
+// visitor's full session or one such a conversation opened (convOrigin.Visitor), one that writes to other people
+// (outwardOrigin), or, started before Visitor was noted, the visitor's full session in larkx's book. known is false
+// while the origins cannot be read.
+func (s *Service) notOwnerSession(ctx context.Context, session string) (notOwner, known bool) {
 	b := &s.origins
 	b.mu.Lock()
 	known = session == "" || s.originsLocked(ctx)
 	o := b.m[session]
 	b.mu.Unlock()
-	return o != nil && o.Visitor || larkxComponent(s).HasFullSession(ctx, session), known
+	return o != nil && o.Visitor || outwardOrigin(o) || larkxComponent(s).HasFullSession(ctx, session), known
 }
 
 // assistantStarting says whether a conversation is being started on machine (beginAssistantStart).

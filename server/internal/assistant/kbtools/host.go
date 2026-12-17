@@ -47,7 +47,8 @@ type Host interface {
 type notOwnerKey struct{}
 
 // WithNotOwner marks ctx as that of a tool call from a conversation someone else holds though it runs as the owner's
-// own does (a Lark private-DM visitor's full session, or one it opened): kb_update takes it for one not the owner's.
+// own does (a Lark private-DM visitor's full session, or one it or an outward one opened): kb_update takes it for one
+// not the owner's.
 func WithNotOwner(ctx context.Context) context.Context {
 	return context.WithValue(ctx, notOwnerKey{}, true)
 }

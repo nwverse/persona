@@ -358,10 +358,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return nil
 		})
-		// A Lark private-DM visitor's full session runs as the owner's own conversation does, but is not the owner's.
-		// Unknown while the origins cannot be read, when every named conversation is outward too (outwardReader).
+		// A Lark private-DM visitor's full session, and what it or an outward conversation opens, runs as the owner's
+		// own does but is not the owner's. Unknown while the origins cannot be read, when every named one is outward too.
 		if name == "kb_update" {
-			if visitor, known := s.visitorSession(ctx, self); visitor || !known {
+			if notOwner, known := s.notOwnerSession(ctx, self); notOwner || !known {
 				ctx = kbtools.WithNotOwner(ctx)
 			}
 		}

@@ -172,3 +172,93 @@ func TestKBUpdateRefreshRefusesVisitorSessions(t *testing.T) {
 		refused(t, s, "visitor")
 	})
 }
+
+// A conversation that writes to other people (Lark /agent's, one an extension opened, whatever its origin) is refused
+// a refresh too, and so is every conversation it opens with conversation_new, and what that one opens in turn: the
+// child is a spawned conversation of no extension's, so only the note its start takes from its parent tells it apart.
+// The owner's own conversations, and what they open, still ask.
+func TestKBUpdateRefreshRefusesWhatOutwardConversationsOpen(t *testing.T) {
+	ctx := context.Background()
+	store := &platformtest.MemStore{}
+	hub := &kbVisitorHub{trustSettingsTestHub: newTrustSettingsTestHub(assistant.Device{ID: "server", Online: true, Reachable: true})}
+	dir := t.TempDir()
+	st, err := kb.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&kb.Engine{Store: st}).Apply(kb.KindProject, "alpha", kb.Update{Name: "alpha", Kind: "long", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store },
+		KB: &knowledge.Options{Dir: dir}, Modules: []modapi.Module{}, Logf: t.Logf})
+	tool := func(self, name, args string) error {
+		r := s.Tool(ctx, assistant.ToolCall{Name: name, Arguments: json.RawMessage(args), MachineID: "server", SessionID: self})
+		if !r.IsError {
+			return nil
+		}
+		var b strings.Builder
+		for _, c := range r.Content {
+			b.WriteString(c.Text)
+		}
+		return errors.New(b.String())
+	}
+	refresh := func(self string) error {
+		return tool(self, "kb_update", `{"kind":"projects","id":"alpha","refresh":true}`)
+	}
+	asked := func(t *testing.T) bool {
+		t.Helper()
+		st, err := kb.NewStore(dir) // as the knowledge base has it now
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _ := st.Project("alpha")
+		return p.RefreshAsked
+	}
+	open := func(t *testing.T, self string) string {
+		t.Helper()
+		if err := tool(self, "conversation_new", `{"text":"Refresh alpha's summary now."}`); err != nil {
+			t.Fatalf("%q's conversation_new: %v", self, err)
+		}
+		return hub.last()
+	}
+
+	for _, c := range []struct {
+		name string
+		p    assistant.StartParams
+	}{
+		{"LarkAgent", assistant.StartParams{Origin: assistant.OriginLarkAgent, OriginRef: "lark", OpenedBy: "lark"}},
+		{"Extension", assistant.StartParams{Origin: assistant.OriginExtension, OriginRef: "sample-ext", OpenedBy: "sample-ext"}},
+		{"ExtensionOpenedUserOrigin", assistant.StartParams{OpenedBy: "sample-ext"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.p.Text, c.p.MachineID, c.p.NewSessionID = "hello", "server", "outward-"+c.name
+			if _, err := s.Start(ctx, c.p); err != nil {
+				t.Fatal(err)
+			}
+			child := open(t, c.p.NewSessionID)
+			grandchild := open(t, child)
+			for _, self := range []string{c.p.NewSessionID, child, grandchild} {
+				if err := refresh(self); err == nil || !strings.Contains(err.Error(), kb.ErrNotOwner.Error()) {
+					t.Fatalf("%q's refresh: err=%v, want %q", self, err, kb.ErrNotOwner)
+				}
+			}
+			if asked(t) {
+				t.Fatal("a refused refresh asked for a rewrite")
+			}
+		})
+	}
+	t.Run("Owner", func(t *testing.T) {
+		if _, err := s.Start(ctx, assistant.StartParams{Text: "hello", MachineID: "server", NewSessionID: "owner-main"}); err != nil {
+			t.Fatal(err)
+		}
+		child := open(t, "owner-main")
+		for _, self := range []string{"owner-main", child, open(t, child)} {
+			if err := refresh(self); err != nil {
+				t.Fatalf("%q's refresh: %v", self, err)
+			}
+		}
+		if !asked(t) {
+			t.Fatal("the owner's refresh asked for no rewrite")
+		}
+	})
+}
