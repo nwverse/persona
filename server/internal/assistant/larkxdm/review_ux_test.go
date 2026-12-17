@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 func TestReviewPromptCarriesBoundaryAndCustomGuidance(t *testing.T) {
@@ -179,7 +180,7 @@ func TestReasonTextKnownAndUnknownCodes(t *testing.T) {
 	}
 }
 
-func TestDecisionCardBackgroundShowsReason(t *testing.T) {
+func TestDecisionCardReasonRidesTitleNotClippedBackground(t *testing.T) {
 	s, h, rec := newTestService("auto")
 	rec.Review = "model_and_rules"
 	s.SetReviewForTest(func(context.Context, string, string) (reviewDecision, error) {
@@ -188,12 +189,44 @@ func TestDecisionCardBackgroundShowsReason(t *testing.T) {
 	if res := call(s, rec, "internal release detail draft"); res.IsError {
 		t.Fatal(res)
 	}
+	if h.decisions != 1 || len(h.titles) != 1 || len(h.backgrounds) != 1 {
+		t.Fatalf("decisions=%d titles=%d backgrounds=%d", h.decisions, len(h.titles), len(h.backgrounds))
+	}
+	// The reason + code must stay fully visible on the decision title/verdict channel (the hub splits and keeps
+	// overflow in the detail panel), and must not consume the 500-rune Background budget that carries the draft.
+	title := h.titles[0]
+	if !strings.Contains(title, "internal_release_details") || !strings.Contains(title, "未公开") {
+		t.Fatalf("decision title must show the reason code and explanation:\n%s", title)
+	}
+	if strings.Contains(h.backgrounds[0], "internal_release_details") {
+		t.Fatalf("the reason must not be prepended to the clipped background:\n%s", h.backgrounds[0])
+	}
+}
+
+// The hub clips the decision Background to 500 runes while approval sends the full stored draft. The review reason
+// used to be prepended to that same budget, so a draft that fit without the prefix lost its tail once the reason was
+// added (ma-review P1). The reason now rides the Title channel; this pins the exact budget boundary with the hub's
+// own OneLine + Clip semantics.
+func TestDecisionBackgroundKeepsDraftTailWithoutReasonPrefix(t *testing.T) {
+	s, h, rec := newTestService("auto")
+	rec.Review = "model_and_rules"
+	s.SetReviewForTest(func(context.Context, string, string) (reviewDecision, error) {
+		return reviewDecision{Action: "confirm", Reason: "internal_release_details"}, nil
+	})
+	const tail = "TAIL-MARKER-9F3A7C"
+	// 380 CJK runes plus the marker: with the reason off the Background budget the rendered background is ~448
+	// runes and the hub's 500-rune clip keeps the tail; prepending the reason line (the old behaviour) pushes it
+	// past 500 and the same clip loses the marker.
+	draft := strings.Repeat("草", 380) + tail
+	if res := call(s, rec, draft); res.IsError {
+		t.Fatal(res)
+	}
 	if len(h.backgrounds) != 1 {
 		t.Fatalf("backgrounds = %d", len(h.backgrounds))
 	}
-	bg := h.backgrounds[0]
-	if !strings.Contains(bg, "internal_release_details") || !strings.Contains(bg, "未公开") {
-		t.Fatalf("card background must show the reason code and explanation:\n%s", bg)
+	clipped := textfmt.Clip(textfmt.OneLine(h.backgrounds[0]), 500)
+	if !strings.Contains(clipped, tail) {
+		t.Fatalf("the draft tail must survive the hub's 500-rune background clip once the reason is off the budget:\n%s", clipped)
 	}
 }
 
