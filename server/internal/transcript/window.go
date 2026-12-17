@@ -54,6 +54,7 @@ type window struct {
 	starts    []int64 // starts[i]: offset of line i+1, for the lines before the first window and its first line
 	end       int64   // where the complete lines end (the start of the partial line), for base == len(starts)
 	degraded  bool    // a boundary may cut through a Codex turn, so older and parsed items can repeat an id
+	large     bool    // the file is past the exact whole-file fallback size: paging keeps a byte budget
 	notif     []notifSeed
 	bash      []int // lines mentioning a "! cmd" (input or output)
 	ultracode []int // lines mentioning ultracode attachments or local command output
@@ -144,7 +145,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 		f.firstHash = crc32.ChecksumIEEE(first)
 		return nil, true, nil
 	}
-	w := &window{starts: starts, end: lastNL, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
+	w := &window{starts: starts, end: lastNL, large: !wholeOK, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
 	// The window starts at the line windowBytes before the end (Codex: the turn starting there or before).
 	from := sort.Search(n, func(i int) bool { return starts[i] >= size-windowBytes })
 	b := max(from, 1)
@@ -740,10 +741,11 @@ func (f *File) ensureTurns(beforeSeq, turns, maxItems int) {
 	for spent := int64(0); f.base > 0; {
 		end := f.before(beforeSeq)
 		codex := f.win != nil && f.win.codex
-		// Past the budget a Codex page comes back short, even when it currently has no item: finding a turn start
-		// could otherwise read a whole long turn or a giant line. Other runtimes keep the older "never empty while
-		// more remains" behavior; an explicit item/full lookup can always page farther.
-		if spent >= pageBudget() && (end > 0 || codex) {
+		bounded := codex && f.win.large
+		// Past the budget a large Codex page comes back short, even when it currently has no item: finding a turn
+		// start could otherwise read a whole long turn or a giant line. Small files keep the exact older behavior;
+		// an explicit item/full lookup can always page farther.
+		if spent >= pageBudget() && (end > 0 || bounded) {
 			return
 		}
 		start, seen := end, 0
@@ -758,7 +760,7 @@ func (f *File) ensureTurns(beforeSeq, turns, maxItems int) {
 		}
 		var got int64
 		ok := true
-		if codex {
+		if bounded {
 			got, ok = f.loadOlderWithin(pageBudget() - spent)
 		} else {
 			got = f.loadOlder()
