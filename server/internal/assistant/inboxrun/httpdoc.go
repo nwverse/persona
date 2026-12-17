@@ -111,7 +111,7 @@ func StatusFromOutcome(status string, allowed *bool) string {
 // Get serves GET /assistant/inbox-automation[?approval=<id>].
 func (h *httpHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if id := r.URL.Query().Get("approval"); id != "" {
-		h.approvalStatus(w, id)
+		h.approvalStatus(w, r, id)
 		return
 	}
 	cfg, err := LoadConfig(r.Context(), h.kv)
@@ -163,12 +163,12 @@ func (h *httpHandler) Post(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"approval_id": id, "status": "pending"})
 }
 
-func (h *httpHandler) approvalStatus(w http.ResponseWriter, id string) {
+func (h *httpHandler) approvalStatus(w http.ResponseWriter, r *http.Request, id string) {
 	if !strings.HasPrefix(id, CardPrefix) || h.cards == nil {
 		writeError(w, http.StatusNotFound, ErrCardNotFound)
 		return
 	}
-	status, allowed, err := h.cards.AutomationCardOutcome(context.Background(), id)
+	status, allowed, err := h.cards.AutomationCardOutcome(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return

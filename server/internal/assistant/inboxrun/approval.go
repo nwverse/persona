@@ -97,7 +97,7 @@ func endStatus(r proto.Resolution) string {
 
 // Wire-level sentinel errors the root maps to its existing i18n errors.
 var (
-	ErrOwnerOnly      = errors.New("owner-only approval required")
-	ErrInvalidAnswer  = errors.New("invalid approval answer")
+	ErrOwnerOnly       = errors.New("owner-only approval required")
+	ErrInvalidAnswer   = errors.New("invalid approval answer")
 	ErrSettingsChanged = errors.New("inbox automation settings changed while approving")
 )
