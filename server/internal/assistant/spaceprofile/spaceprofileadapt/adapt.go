@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -109,12 +110,13 @@ func (c *Catalog) OwnerSpaceSlug(cwd string) Record {
 	return owner
 }
 
-// ApplyDefaultWorkdirRoot fills an empty configured root with the shared Space default. It returns nothing so callers
-// that only need the value do not gain an exported string-returning adapter function.
-func ApplyDefaultWorkdirRoot(root *string) {
-	if *root == "" {
-		*root = spaceprofile.WorkdirRootDefault().Wire()
+// WithDefaultWorkdirRoot returns the caller's track configuration with the shared Space workdir root filled in.
+// Returning the contract value keeps this adapter free of exported primitive results and effect pointers.
+func WithDefaultWorkdirRoot(c assistantwire.TrackKindConfig) assistantwire.TrackKindConfig {
+	if c.WorkDirRoot == "" {
+		c.WorkDirRoot = spaceprofile.WorkdirRootDefault().Wire()
 	}
+	return c
 }
 
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that

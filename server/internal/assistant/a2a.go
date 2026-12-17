@@ -412,7 +412,7 @@ func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.
 	autoSpaceWorkdir := false
 	if launch.CWD == "" && ok && callerSpace != "" && callerSpace != SpaceHealth && !s.trackPolicy(ctx, callerSpace).DenyMainRead {
 		if track, tracked := s.spaceTrack(ctx, callerSpace); tracked {
-			spaceprofileadapt.ApplyDefaultWorkdirRoot(&track.Config.WorkDirRoot)
+			track.Config = spaceprofileadapt.WithDefaultWorkdirRoot(track.Config)
 			launch.CWD = spacework.SpaceWorkdir(spacework.SpaceDir(dev.DataDir, dev.Home, track.DirName), track.Config.WorkDirRoot, "")
 			autoSpaceWorkdir = launch.CWD != ""
 		}
