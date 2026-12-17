@@ -3,9 +3,10 @@ package spacestore
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/db"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type Store struct {
@@ -14,6 +15,7 @@ type Store struct {
 	fleet Fleet
 	log   func(string, ...any)
 	lanes sync.Map
+	seen  sync.Map
 }
 
 type lane struct {
@@ -22,6 +24,7 @@ type lane struct {
 	running, dirty, force bool
 	idle                  chan struct{}
 	checked               map[string]bool
+	retry                 map[string]bool
 	intermediate, manual  map[string]string
 }
 
@@ -29,7 +32,7 @@ func (s *Store) lane(slug string) *lane {
 	if v, ok := s.lanes.Load(slug); ok {
 		return v.(*lane)
 	}
-	v, _ := s.lanes.LoadOrStore(slug, &lane{checked: map[string]bool{}, intermediate: map[string]string{}, manual: map[string]string{}})
+	v, _ := s.lanes.LoadOrStore(slug, &lane{checked: map[string]bool{}, retry: map[string]bool{}, intermediate: map[string]string{}, manual: map[string]string{}})
 	return v.(*lane)
 }
 
@@ -91,7 +94,8 @@ func (s *Store) Wait(ctx context.Context, slug string) error {
 type preparing struct{}
 
 func (s *Store) prepare(ctx context.Context, id, slug string) error {
-	if !s.spaceSyncMachineAllowed(ctx, id, slug) {
+	v, err := s.db.SpaceDoc(ctx, slug)
+	if err != nil || v.Revision == 0 || !s.spaceSyncMachineAllowed(ctx, id, slug, v.Provisional) {
 		return errUnavailable
 	}
 	return s.fleet.Prepare(context.WithValue(ctx, preparing{}, slug), id, slug)
@@ -101,6 +105,9 @@ func (s *Store) prepare(ctx context.Context, id, slug string) error {
 func (s *Store) BeforePrepare(ctx context.Context, slug, machine string) error {
 	if ctx.Value(preparing{}) == slug {
 		return nil
+	}
+	if !s.fleet.Controlled(ctx, machine) {
+		return errUnavailable
 	}
 	v, why, err := s.ensure(ctx, slug)
 	if err != nil {

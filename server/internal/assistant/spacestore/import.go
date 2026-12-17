@@ -23,7 +23,7 @@ func (s *Store) InitNew(ctx context.Context, slug, initial string) error {
 }
 
 func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, error) {
-	dir, _ := s.fleet.Space(ctx, slug)
+	dir := s.fleet.Directory(ctx, slug)
 	if dir == "" {
 		return db.SpaceDoc{}, w.SpaceMDMissing, nil
 	}
@@ -51,7 +51,8 @@ func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, e
 
 // probe runs under the lane lock. Only positive missing replies count as absence.
 func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets []target) (db.SpaceDoc, string, error) {
-	dir, initial := s.fleet.Space(ctx, slug)
+	dir := s.fleet.Directory(ctx, slug)
+	initial := s.fleet.Template(ctx, slug)
 	if dir == "" {
 		return v, w.SpaceMDMissing, nil
 	}
@@ -66,7 +67,7 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 			pending = true
 			continue
 		}
-		cur, err := s.call(ctx, m.id, slug, w.SpaceMDCall{Op: w.SpaceMDGet})
+		cur, err := s.get(ctx, m.id, slug)
 		if err != nil {
 			pending = true
 			continue
@@ -89,8 +90,16 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 			pending = true
 			continue
 		}
-		if v.Provisional && cur.Content == initial {
-			continue
+		if v.Provisional {
+			// A previously unrelated computer can become a candidate during import.
+			// Its own temporary copy is not evidence about the original computer.
+			watermark, err := s.db.SpaceNodeSync(ctx, slug, m.id)
+			if err != nil {
+				return v, "", err
+			}
+			if cur.Content == initial || cur.Digest == watermark {
+				continue
+			}
 		}
 		original.Content, original.Digest = cur.Content, cur.Digest
 		next.Content, next.Source, next.Machine = cur.Content, "imported_node", m.id

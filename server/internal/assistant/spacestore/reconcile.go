@@ -56,7 +56,7 @@ func (s *Store) reconcile(ctx context.Context, l *lane, v db.SpaceDoc, m target,
 }
 
 func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force bool) error {
-	if dir, _ := s.fleet.Space(ctx, slug); dir == "" {
+	if dir := s.fleet.Directory(ctx, slug); dir == "" {
 		return nil
 	}
 	v, err := s.db.SpaceDoc(ctx, slug)
@@ -83,10 +83,10 @@ func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force boo
 		targets[1], targets[i] = targets[i], targets[1]
 	}
 	for _, m := range targets {
-		if !m.online || v.Provisional && m.candidate || !force && l.checked[m.id] {
+		if !m.online || v.Provisional && m.candidate || !force && l.checked[m.id] && !l.retry[m.id] {
 			continue
 		}
-		if !force && !v.Provisional {
+		if !force && !v.Provisional && !l.retry[m.id] {
 			watermark, err := s.db.SpaceNodeSync(ctx, slug, m.id)
 			if err != nil {
 				return err
@@ -95,7 +95,9 @@ func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force boo
 				continue
 			}
 		}
-		if err := s.deliver(ctx, l, slug, m); err != nil {
+		err := s.deliver(ctx, l, slug, m)
+		l.retry[m.id] = err != nil && l.manual[m.id] == ""
+		if err != nil {
 			s.log("space document: slug=%s machine_id=%s: %v", slug, m.id, err)
 		}
 	}

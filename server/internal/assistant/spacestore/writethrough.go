@@ -30,7 +30,8 @@ func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target) err
 		if l.manual[m.id] == v.Digest {
 			return nil
 		}
-		cur, err := s.call(ctx, m.id, slug, w.SpaceMDCall{Op: w.SpaceMDGet})
+		delete(l.manual, m.id)
+		cur, err := s.get(ctx, m.id, slug)
 		if err != nil {
 			return err
 		}
@@ -41,7 +42,7 @@ func (s *Store) deliver(ctx context.Context, l *lane, slug string, m target) err
 			if err = s.prepare(ctx, m.id, slug); err != nil {
 				return err
 			}
-			cur, err = s.call(ctx, m.id, slug, w.SpaceMDCall{Op: w.SpaceMDGet})
+			cur, err = s.get(ctx, m.id, slug)
 			if err != nil {
 				return err
 			}
@@ -98,10 +99,8 @@ func (s *Store) write(ctx context.Context, l *lane, v db.SpaceDoc, id string, cu
 		return "", nil
 	}
 	if doc.Managed(cur.Content) != doc.Managed(v.Content) {
-		if err := s.current(ctx, v); err != nil {
-			return "", err
-		}
-		mid, err := s.call(ctx, id, v.Slug, w.SpaceMDCall{Op: w.SpaceMDPutState, State: doc.Read(v.Content).State})
+
+		mid, err := s.call(ctx, id, v, w.SpaceMDCall{Op: w.SpaceMDPutState, State: doc.Read(v.Content).State})
 		if err != nil || mid.Refused != "" {
 			return mid.Refused, err
 		}
@@ -114,10 +113,8 @@ func (s *Store) write(ctx context.Context, l *lane, v db.SpaceDoc, id string, cu
 	if cur.Digest == v.Digest {
 		return "", nil
 	}
-	if err := s.current(ctx, v); err != nil {
-		return "", err
-	}
-	out, err := s.call(ctx, id, v.Slug, w.SpaceMDCall{Op: w.SpaceMDPutHuman, Content: v.Content, BaseDigest: cur.Digest})
+
+	out, err := s.call(ctx, id, v, w.SpaceMDCall{Op: w.SpaceMDPutHuman, Content: v.Content, BaseDigest: cur.Digest})
 	if err == nil && out.Refused == "" && out.Digest != v.Digest {
 		return "", errors.New("unexpected write digest")
 	}

@@ -7,13 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-
 	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 

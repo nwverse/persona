@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-
-	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
 // A track's directory (#13472, nodeproto.TrackSpaces, docs/assistant/health.md "Tracks and kinds"): the manager

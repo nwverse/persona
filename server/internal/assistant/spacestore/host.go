@@ -14,8 +14,9 @@ import (
 
 // Fleet supplies live trust decisions. An offline member can block import but never receive a call.
 type Fleet interface {
-	Space(context.Context, string) (dir, initial string)
-	Machines(context.Context, string) (primary string, devices []w.Device, trusted []string, sensitive bool)
+	Directory(context.Context, string) string
+	Template(context.Context, string) string
+	Machines(context.Context, string) (primary string, devices []w.Device, trusted []string, sensitive bool, err error)
 	Controlled(context.Context, string) bool
 	Announced(string) bool
 	Call(context.Context, string, w.SpaceMDCall) (w.SpaceMD, error)
@@ -41,11 +42,30 @@ func (s *Store) Remember(ctx context.Context, id string) {
 	}
 	if err := s.db.PutSetting(ctx, seenKey+id, seen); err != nil {
 		s.log("space document: record hello machine_id=%s: %v", id, err)
+		return
+	}
+	s.seen.Store(id, seen)
+}
+
+// RefreshSeen keeps a long-lived connection eligible after it disconnects.
+// Only the first observation each hour needs a durable update.
+func (s *Store) RefreshSeen(ctx context.Context, devices []w.Device) {
+	for _, d := range devices {
+		if !d.Online || !s.fleet.Announced(d.ID) {
+			continue
+		}
+		if at, ok := s.seen.Load(d.ID); ok && time.Since(at.(time.Time)) < time.Hour {
+			continue
+		}
+		s.Remember(ctx, d.ID)
 	}
 }
 
 func (s *Store) targets(ctx context.Context, slug string) ([]target, error) {
-	primary, devices, trusted, sensitive := s.fleet.Machines(ctx, slug)
+	primary, devices, trusted, sensitive, err := s.fleet.Machines(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
 	ids := append([]string{primary}, trusted...)
 	for _, d := range devices {
 		ids = append(ids, d.ID)
@@ -81,19 +101,29 @@ func (s *Store) targets(ctx context.Context, slug string) ([]target, error) {
 	return out, nil
 }
 
-func (s *Store) spaceSyncMachineAllowed(ctx context.Context, id, slug string) bool {
+func (s *Store) spaceSyncMachineAllowed(ctx context.Context, id, slug string, provisional bool) bool {
 	targets, err := s.targets(ctx, slug)
-	return err == nil && slices.ContainsFunc(targets, func(m target) bool { return m.id == id && m.online })
+	return err == nil && slices.ContainsFunc(targets, func(m target) bool { return m.id == id && m.online && (!provisional || !m.candidate) })
 }
 
-func (s *Store) call(ctx context.Context, id, slug string, c w.SpaceMDCall) (w.SpaceMD, error) {
-	dir, _ := s.fleet.Space(ctx, slug)
-	if dir == "" || !s.spaceSyncMachineAllowed(ctx, id, slug) {
+func (s *Store) get(ctx context.Context, id, slug string) (w.SpaceMD, error) {
+	return s.call(ctx, id, db.SpaceDoc{Slug: slug}, w.SpaceMDCall{Op: w.SpaceMDGet})
+}
+
+// Recheck trust and version immediately before each mutation, including the second half of a write.
+func (s *Store) call(ctx context.Context, id string, v db.SpaceDoc, c w.SpaceMDCall) (w.SpaceMD, error) {
+	dir := s.fleet.Directory(ctx, v.Slug)
+	if dir == "" || !s.spaceSyncMachineAllowed(ctx, id, v.Slug, v.Provisional) {
 		return w.SpaceMD{}, errUnavailable
+	}
+	if c.Op != w.SpaceMDGet {
+		if err := s.current(ctx, v); err != nil {
+			return w.SpaceMD{}, err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	c.Dir, c.Slug = dir, slug
+	c.Dir, c.Slug = dir, v.Slug
 	return s.fleet.Call(ctx, id, c)
 }
 

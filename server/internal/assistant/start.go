@@ -143,7 +143,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 			return "", false, fmt.Errorf("space %q has no directory on this version", space)
 		}
 		if docs := s.spaceDocs(); docs != nil {
-			if err := docs.BeforePrepare(ctx, space, machine); err != nil {
+			if err := docs.BeforePrepare(ctx, space, s.canonical(machine)); err != nil {
 				return "", false, err
 			}
 		}

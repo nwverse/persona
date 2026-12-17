@@ -12,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
-
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -46,6 +45,9 @@ func (s *Service) spaceDocs() *spacestore.Store {
 	r := &s.trackReg
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if d == nil && r.documentDB != nil {
+		return nil
+	}
 	if d != nil && d != r.documentDB {
 		r.documentDB = d
 		r.docs = spacestore.New(s.runCtx(), d, documentFleet{s}, s.logf)
@@ -53,25 +55,37 @@ func (s *Service) spaceDocs() *spacestore.Store {
 	return r.docs
 }
 
-func (h documentFleet) Space(ctx context.Context, slug string) (string, string) {
-	e, ok := h.s.spaceTrack(ctx, slug)
-	if !ok {
-		return "", ""
+func (h documentFleet) Directory(ctx context.Context, slug string) string {
+	if e, ok := h.s.spaceTrack(ctx, slug); ok {
+		return trackRel(e)
 	}
-	return trackRel(e), h.s.initialSpaceMD(ctx, e)
+	return ""
 }
-func (h documentFleet) Machines(ctx context.Context, slug string) (string, []Device, []string, bool) {
+
+func (h documentFleet) Template(ctx context.Context, slug string) string {
+	e, _ := h.s.spaceTrack(ctx, slug)
+	return h.s.initialSpaceMD(ctx, e)
+}
+
+func (h documentFleet) Machines(ctx context.Context, slug string) (string, []Device, []string, bool, error) {
 	s := h.s
 	cfg := s.settings(ctx)
 	trusted := spaceBackfillMachines(cfg)
-	rows, _ := s.spaceCatalog(ctx)
+	for i, id := range trusted {
+		trusted[i] = s.canonical(id)
+	}
+	rows, ok := s.spaceCatalog(ctx)
+	if !ok {
+		return "", nil, nil, false, errors.New("space catalog unavailable")
+	}
 	for _, r := range rows {
 		if !r.Deleted && !r.Archived && r.Space == slug && s.spaceMachineAllowed(ctx, cfg, r.MachineID, r.SessionID) {
-			trusted = append(trusted, r.MachineID)
+			trusted = append(trusted, s.canonical(r.MachineID))
 		}
 	}
-	return cfg.MachineID, s.devices(ctx), trusted, s.trackPolicy(ctx, slug).DenyMainRead
+	return s.canonical(cfg.MachineID), s.devices(ctx), trusted, s.trackPolicy(ctx, slug).DenyMainRead, nil
 }
+
 func (h documentFleet) Controlled(ctx context.Context, id string) bool {
 	return !h.s.machinePending(ctx, id) && !slices.ContainsFunc(h.s.hello(ctx).Assistant.WorkMachines, func(work string) bool { return h.s.sameMachine(id, work) })
 }
@@ -91,7 +105,9 @@ func (h documentFleet) Prepare(ctx context.Context, id, slug string) error {
 func (s *Service) checkSpaceDocs(ctx context.Context, machine string) {
 	if docs := s.spaceDocs(); docs != nil {
 		if machine != "" {
-			docs.Remember(ctx, machine)
+			docs.Remember(ctx, s.canonical(machine))
+		} else {
+			docs.RefreshSeen(ctx, s.devices(ctx))
 		}
 		for _, slug := range s.spaceTracks(ctx) {
 			docs.Signal(slug, machine != "")

@@ -57,28 +57,17 @@ func TestTrackSpaceMDRoutes(t *testing.T) {
 			}
 		}
 	}
-	for name, b := range map[string]string{
-		"no base digest": body(edited, ""),
-		"unknown field":  `{"content":"x","base_digest":"1","extra":true}`,
-		"not JSON":       `{`,
+	for input, status := range map[string]int{
+		body(edited, ""): 400, `{"content":"x","base_digest":"1","extra":true}`: 400, "{": 400,
+		body(edited, "stale"): 409, body("# Mine\n", got.Digest): 400,
 	} {
-		if w := serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", b); w.Code != http.StatusBadRequest {
-			t.Errorf("%s: %d, want 400", name, w.Code)
+		if w := serve(s, "PUT", "/api/v1/assistant/tracks/qa-plain/space-md", input); w.Code != status {
+			t.Errorf("%q: %d, want %d", input, w.Code, status)
 		}
 	}
-	if len(n.calls) != calls {
-		t.Fatalf("refused writes reached the node: %+v", n.calls[calls:])
+	if len(n.calls) != calls || len(f.prepared) != 0 {
+		t.Fatal("refused write reached node")
 	}
-	if w := serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", body(edited, "stale")); w.Code != http.StatusConflict {
-		t.Errorf("stale: %d, want 409", w.Code)
-	}
-	if w := serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", body("# Mine\n", got.Digest)); w.Code != http.StatusBadRequest {
-		t.Errorf("a managed block dropped: %d, want 400", w.Code)
-	}
-	if len(f.prepared) != 0 {
-		t.Fatalf("a refused write prepared the track: %d", len(f.prepared))
-	}
-
 	w = serve(s, http.MethodPut, "/api/v1/assistant/tracks/qa-plain/space-md", body(edited, got.Digest))
 	waitDocument(t, s)
 	put := pureCoreJSON[assistantwire.SpaceMD](t, w.Body.Bytes())
@@ -96,7 +85,6 @@ func TestTrackSpaceMDRoutes(t *testing.T) {
 	if w := serve(s, http.MethodGet, "/api/v1/assistant/tracks/qa-plain/space-md", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Answer with sources") {
 		t.Fatal(w.Body)
 	}
-
 }
 
 func TestSpaceStateUpdateTool(t *testing.T) {
@@ -140,7 +128,7 @@ func TestSpaceStateUpdateTool(t *testing.T) {
 		t.Error("the main chat's call: not refused")
 	}
 	if len(n.calls) != 3 {
-		t.Errorf("refused calls reached the node: %+v", n.calls[1:])
+		t.Errorf("refused calls reached the node: %+v", n.calls)
 	}
 }
 
@@ -196,6 +184,18 @@ func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
 	s.originSet(ctx, "server", sid, OriginUser, "", "")
 	if out, isErr := call(); isErr || len(n.calls) != calls {
 		t.Errorf("the user's conversation: %s", out)
+	}
+}
+
+func TestIsolatedSpaceTrust(t *testing.T) {
+	s, _, _ := spaceMDService(t)
+	ctx, id, h := t.Context(), "sleep-000-0000", secondOpinionHost{s: s}
+	if h.IsolatedSpace(ctx, "node-b", id) {
+		t.Fatal("untrusted review")
+	}
+	s.originSet(ctx, "node-b", id, OriginUser, "", "")
+	if !h.IsolatedSpace(ctx, "node-b", id) {
+		t.Fatal("trusted review")
 	}
 }
 

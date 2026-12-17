@@ -36,14 +36,15 @@ type fleet struct {
 	hook                func(string, w.SpaceMDCall) string
 }
 
-func (f *fleet) Space(context.Context, string) (string, string) {
+func (f *fleet) Template(context.Context, string) string { return initial }
+func (f *fleet) Directory(context.Context, string) string {
 	if f.archived {
-		return "", ""
+		return ""
 	}
-	return "tracks/" + slug, initial
+	return "tracks/" + slug
 }
-func (f *fleet) Machines(context.Context, string) (string, []w.Device, []string, bool) {
-	return f.trusted[0], f.devices, f.trusted, f.sensitive
+func (f *fleet) Machines(context.Context, string) (string, []w.Device, []string, bool, error) {
+	return f.trusted[0], f.devices, f.trusted, f.sensitive, nil
 }
 func (f *fleet) Controlled(_ context.Context, id string) bool { return id != f.blocked }
 func (f *fleet) Announced(id string) bool                     { return id != f.old }
@@ -407,6 +408,100 @@ func TestSpaceDocArchived404(t *testing.T) {
 	s.Signal(slug, true)
 	wait(t, s)
 	if len(f.ops) != 0 || read(t, s) != v {
+		t.Fatal(f.ops)
+	}
+}
+
+func TestSpaceDocRevisionCompatibility(t *testing.T) {
+	s, f := fixture(t)
+	v := seed(t, s, original, "node-a")
+	in := w.SpaceMDPut{Content: original, BaseDigest: v.Digest}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var older struct {
+		Content    string `json:"content"`
+		BaseDigest string `json:"base_digest"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&older); err != nil || older.BaseDigest != v.Digest {
+		t.Fatal(err, older)
+	}
+	request(t, s, "PUT", in, 200)
+	in.BaseRevision = v.Revision + 1
+	body := request(t, s, "PUT", in, 409)
+	if !strings.Contains(body, v.Digest) || read(t, s) != v || len(f.ops) != 0 {
+		t.Fatal(body, f.ops)
+	}
+}
+
+func TestSpaceDocImportLimitAndMissing(t *testing.T) {
+	s, f := fixture(t)
+	f.hook = func(string, w.SpaceMDCall) string { return w.SpaceMDTooLarge }
+	request(t, s, "GET", w.SpaceMDPut{}, 413)
+	if read(t, s).Revision != 0 {
+		t.Fatal("oversize document replaced")
+	}
+	f.hook = nil
+	delete(f.files, "node-a")
+	f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+	request(t, s, "GET", w.SpaceMDPut{}, 200)
+	wait(t, s)
+	if read(t, s).Provisional || f.files["node-a"] != initial || slices.Contains(f.ops, "node-b:prepare") {
+		t.Fatal(f.ops)
+	}
+}
+
+func TestSpaceDocInitNew(t *testing.T) {
+	s, f := fixture(t)
+	f.devices = nil
+	if err := s.InitNew(t.Context(), slug, initial); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s)
+	if err := s.InitNew(t.Context(), slug, original); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s)
+	if v := read(t, s); v.Content != initial || v.Provisional || v.Revision != 1 || len(v.Epoch) != 32 || len(f.ops) != 0 {
+		t.Fatal(v, f.ops)
+	}
+}
+
+func TestSpaceDocStaleProbeDoesNotAdoptTemporaryCopy(t *testing.T) {
+	s, f := fixture(t)
+	provisional(t, s, f)
+	f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+	f.files["node-b"] = initial
+	if err := s.PutState(t.Context(), slug, "new"); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s)
+	f.trusted = append(f.trusted, "node-b")
+	request(t, s, "GET", w.SpaceMDPut{}, 200)
+	if !read(t, s).Provisional {
+		t.Fatal("temporary delivery treated as original")
+	}
+}
+
+func TestSpaceDocDeliveryRechecksCandidate(t *testing.T) {
+	s, f := fixture(t)
+	provisional(t, s, f)
+	f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+	f.files["node-b"] = original
+	f.hook = func(id string, c w.SpaceMDCall) string {
+		if id == "node-b" && c.Op == w.SpaceMDGet {
+			f.trusted = append(f.trusted, id)
+		}
+		return ""
+	}
+	if err := s.PutState(t.Context(), slug, "new"); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, s)
+	if f.files["node-b"] != original || len(f.ops) != 1 {
 		t.Fatal(f.ops)
 	}
 }

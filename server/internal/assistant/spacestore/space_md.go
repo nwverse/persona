@@ -43,7 +43,7 @@ func (s *Store) PutState(ctx context.Context, slug, text string) error {
 
 func (s *Store) change(ctx context.Context, slug string, in w.SpaceMDPut, state *string) (db.SpaceDoc, string, error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		if dir, _ := s.fleet.Space(ctx, slug); dir == "" {
+		if dir := s.fleet.Directory(ctx, slug); dir == "" {
 			return db.SpaceDoc{}, w.SpaceMDMissing, nil
 		}
 		v, err := s.db.SpaceDoc(ctx, slug)
@@ -96,7 +96,7 @@ func (s *Store) adopt(ctx context.Context, slug string) (db.SpaceDoc, string, er
 	l := s.lane(slug)
 	l.serial.Lock()
 	defer l.serial.Unlock()
-	if dir, _ := s.fleet.Space(ctx, slug); dir == "" {
+	if dir := s.fleet.Directory(ctx, slug); dir == "" {
 		return db.SpaceDoc{}, w.SpaceMDMissing, nil
 	}
 	v, err := s.db.SpaceDoc(ctx, slug)
@@ -120,7 +120,7 @@ func (s *Store) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	var v db.SpaceDoc
 	var why string
 	var err error
-	if dir, _ := s.fleet.Space(ctx, slug); dir == "" {
+	if dir := s.fleet.Directory(ctx, slug); dir == "" {
 		why = w.SpaceMDMissing
 	} else {
 		switch r.Method {

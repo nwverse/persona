@@ -1,9 +1,10 @@
 package spacedoc_test
 
 import (
-	a "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"strings"
 	"testing"
+
+	a "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
 func TestSpaceDocument(t *testing.T) {

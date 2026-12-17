@@ -1,10 +1,9 @@
 package assistantwire
 
-// A track's SPACE.md, read and written on the assistant's machine (#13472, docs/assistant/health.md "Tracks and
-// kinds"): the apps edit the part the user writes; the track's own conversations replace the state block Persona keeps
-// (space_state_update). The node answers either through DeviceAssistantSpaceMD (capability nodeproto.TrackSpaceMD).
+// Clients edit the hub document. The manager uses DeviceAssistantSpaceMD to import
+// existing files and keep compatible nodes current during rolling upgrades.
 
-// trackSpaceMDRoutes read and write a track's SPACE.md: full-access clients only, a write only the user's.
+// trackSpaceMDRoutes read and write a track's SPACE.md: adoption requires full credentials.
 var trackSpaceMDRoutes = []string{
 	"GET /api/v1/assistant/tracks/{slug}/space-md",
 	"PUT /api/v1/assistant/tracks/{slug}/space-md",
