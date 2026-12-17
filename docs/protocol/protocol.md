@@ -8215,8 +8215,8 @@ and listed the meetings it was in: a read that fails is made again, at once when
 taken for nothing kept.
 
 **Contract.** `schema/wire/meetings.schema.json` (samples in `spec/fixtures/meetings`), generated for Go
-(`meetingwire`) and Swift. Kotlin, TypeScript and ArkTS are not generated yet: the change that adds an Android, web or
-HarmonyOS reader adds its language to the schema's `x-out` (dropping it from `x-guard`) and runs
+(`meetingwire`), the web (`web/src/lib/meetings-wire.ts`) and Swift. Kotlin and ArkTS are not generated yet: the change
+that adds an Android or HarmonyOS reader adds its language to the schema's `x-out` (dropping it from `x-guard`) and runs
 `scripts/gen/extension_schema.py`.
 
 | Method | Path | Answer |
