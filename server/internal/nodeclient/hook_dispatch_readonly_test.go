@@ -1,9 +1,11 @@
 package nodeclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,6 +175,79 @@ func TestDispatchReadonlyUnavailableDeniesWithoutNodeAndInStandby(t *testing.T) 
 			}
 		}
 		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestRunHookDispatchReadonlyFlagAndInvalidJSON(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Invalid JSON with PERSONA_DISPATCH_READONLY=1 fails closed.
+	t.Run("invalid_json_with_env", func(t *testing.T) {
+		t.Setenv(DispatchReadonlyEnv, "1")
+		var out bytes.Buffer
+		RunHook(ctx, nil, strings.NewReader("{bad"), &out)
+		dec, reason := decodePreToolDeny(t, out.Bytes())
+		if dec != "deny" || reason == "" {
+			t.Fatalf("RunHook invalid JSON with env = (%q, %q), want deny", dec, reason)
+		}
+	})
+
+	// Invalid JSON with --dispatch-readonly flag fails closed even without env.
+	t.Run("invalid_json_with_flag", func(t *testing.T) {
+		t.Setenv(DispatchReadonlyEnv, "")
+		var out bytes.Buffer
+		RunHook(ctx, []string{DispatchReadonlyFlag}, strings.NewReader("{bad"), &out)
+		dec, reason := decodePreToolDeny(t, out.Bytes())
+		if dec != "deny" || reason == "" {
+			t.Fatalf("RunHook invalid JSON with flag = (%q, %q), want deny", dec, reason)
+		}
+	})
+
+	// Invalid JSON on ordinary session without readonly markers stays silent.
+	t.Run("invalid_json_ordinary_silent", func(t *testing.T) {
+		t.Setenv(DispatchReadonlyEnv, "")
+		var out bytes.Buffer
+		RunHook(ctx, nil, strings.NewReader("{bad"), &out)
+		if out.Len() != 0 {
+			t.Fatalf("ordinary RunHook invalid JSON wrote %q, want empty", out.String())
+		}
+	})
+
+	// --dispatch-readonly flag forwards PowerShell with DispatchReadonly+ReadonlyOnly even without env.
+	t.Run("flag_forwards_powershell_and_marks_readonly_only", func(t *testing.T) {
+		t.Setenv("PERSONA_MAIN_WRITE_BOUNDARY", "")
+		t.Setenv(DispatchReadonlyEnv, "")
+		listener := listenPowerShellHook(t)
+		const wantOut = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"flag blocked"}}`
+		answered := make(chan error, 1)
+		go func() {
+			conn, err := listener.AcceptUnix()
+			if err != nil {
+				answered <- err
+				return
+			}
+			defer conn.Close()
+			var req Request
+			if err := json.NewDecoder(conn).Decode(&req); err != nil {
+				answered <- err
+				return
+			}
+			if !req.DispatchReadonly || !req.ReadonlyOnly {
+				answered <- fmt.Errorf("expected DispatchReadonly+ReadonlyOnly, got %+v", req)
+				return
+			}
+			_, err = fmt.Fprintln(conn, `{"ok":true,"output":`+wantOut+`}`)
+			answered <- err
+		}()
+		var out bytes.Buffer
+		RunHook(ctx, []string{DispatchReadonlyFlag}, strings.NewReader(powerShellHookInput), &out)
+		if strings.TrimSpace(out.String()) != wantOut {
+			t.Fatalf("RunHook(--dispatch-readonly) = %q, want %q", out.String(), wantOut)
+		}
+		if err := <-answered; err != nil {
 			t.Fatal(err)
 		}
 	})

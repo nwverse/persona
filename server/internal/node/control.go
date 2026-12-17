@@ -476,14 +476,21 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	prev, hasPrev := n.state.get(id)
 	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
-	effectiveMode, planThen, resumeMode, explicitMode, acceptBypass := readonlyguard.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
+	effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass := readonlyguard.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
 	}, permissionModes)
+	if enforceReadonly && lineSpec.Hooks == "" {
+		if lineSpec.Settings, err = n.claudeReadonlyStartSettings(lineSpec.Settings); err != nil {
+			return nil, err
+		}
+		spec.Settings = lineSpec.Settings
+	}
 	lineSpec.Mode, lineSpec.DispatchReadonly = effectiveMode, enforceReadonly
 	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
+	line = withDispatchReadonlyEnv(line, enforceReadonly)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
 	if err != nil {
 		return nil, err
@@ -500,7 +507,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
 	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
-		PlanThen: planThen, DispatchReadonly: enforceReadonly, AppMode: effectiveMode, AppModeExplicit: explicitMode, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
+		PlanThen: planThen, DispatchReadonly: enforceReadonly, AppMode: storedMode, AppModeExplicit: explicitMode, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 	if hasPrev && resume != "" {
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
@@ -519,7 +526,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.EngineHistory = legs
 	}
 	n.putAgentState(ctx, launch, id, st)
-	n.noteModes(id, effectiveMode, effort) // shown before the first prompt writes them down
+	n.noteModes(id, storedMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)

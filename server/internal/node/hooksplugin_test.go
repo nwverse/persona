@@ -55,7 +55,7 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 	}
 	bash := func(kind string) (all, gated bool) {
 		for _, m := range readSettings(t, filepath.Join(n.dir, kind+"-hooks", "hooks", "hooks.json"))["hooks"].(map[string]any)["PreToolUse"].([]any) {
-			if matcher := m.(map[string]any)["matcher"]; matcher != "*" && matcher != "Bash" && matcher != "Bash|PowerShell" {
+			if matcher := m.(map[string]any)["matcher"]; matcher != "Bash" && matcher != "Bash|PowerShell" {
 				continue
 			}
 			cmd, _ := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)

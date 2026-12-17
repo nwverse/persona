@@ -40,51 +40,19 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 	if dir != "" {
 		cmd = rootAssign(dir, shellQuote) + cmd
 	}
-	hook := func(timeout int) map[string]any { return claudeNodeHook(goos, bin, dir, cmd, timeout) }
-	blocking := func(matcher string) map[string]any {
-		h := hook(86400)
-		return map[string]any{"matcher": matcher, "hooks": []any{h}}
-	}
-	notify := map[string]any{"hooks": []any{hook(10)}}
-	permission := hook(86400)
-	if args, ok := permission["args"].([]string); ok {
-		permission["args"] = append(args, nodeclient.ResultContextFlag)
-	} else {
-		permission["command"] = cmd + " " + nodeclient.ResultContextFlag
-	}
-	// Route every tool call through PreToolUse once so readonly dispatches enforce default-deny before execution.
-	pre := []any{blocking(readonlyguard.ToolMatcher)}
-	settings := map[string]any{"hooks": map[string]any{
-		"PreToolUse":         pre,
-		"PostToolUse":        []any{notify},
-		"PostToolUseFailure": []any{notify},
-		"PermissionRequest":  []any{map[string]any{"matcher": "*", "hooks": []any{permission}}},
-		"Elicitation":        []any{blocking("*")},
-		"Notification":       []any{notify},
-		"Stop":               []any{notify},
-		"SubagentStop":       []any{notify},
-		"UserPromptSubmit":   []any{notify},
-		"PreCompact":         []any{map[string]any{"hooks": []any{hook(2)}}},
-		"SessionStart":       []any{notify},
-	}}
-	if goos == "windows" {
-		settings["env"] = map[string]any{claudePowerShellToolEnv: "1"}
-		settings["defaultShell"] = "powershell"
-	}
-	return settings
+	return readonlyguard.HookSettingsForOS(goos, bin, dir, cmd, nodeclient.HomeFlag, nodeclient.ResultContextFlag, cuaMCPMatcher, claudePowerShellToolEnv)
 }
 
 func claudeNodeHook(goos, bin, dir, command string, timeout int) map[string]any {
-	h := map[string]any{"type": "command", "command": command, "timeout": timeout}
-	if goos == "windows" {
-		// Native hook argv keeps Git Bash from consuming the quotes around Windows paths.
-		args := []string{"hook"}
-		if dir != "" {
-			args = append(args, nodeclient.HomeFlag, dir)
-		}
-		h["command"], h["args"] = bin, args
+	return readonlyguard.ClaudeNodeHook(goos, bin, dir, command, nodeclient.HomeFlag, timeout)
+}
+
+func readonlyPreToolEntry(goos, bin, dir string) map[string]any {
+	cmd := shellQuote(bin) + " hook " + nodeclient.DispatchReadonlyFlag
+	if dir != "" {
+		cmd = rootAssign(dir, shellQuote) + cmd
 	}
-	return h
+	return readonlyguard.ReadonlyPreToolEntry(goos, bin, dir, cmd, nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
 }
 
 // displayHooks is the MessageDisplay hook of the Agents Persona starts, the live replies plugin's (hooksplugin.go,

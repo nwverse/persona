@@ -528,6 +528,9 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	if observedAt.After(m.effortAt) {
 		effort = confirmed
 	}
+	if n.isDispatchReadonly(id) {
+		mode = proto.ModePlan
+	}
 	return mode, effort
 }
 

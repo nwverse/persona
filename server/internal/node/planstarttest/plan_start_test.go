@@ -178,6 +178,7 @@ type fakeHerdrServer struct {
 	resumeArgv    []string
 	resumeDone    chan struct{}
 	resumeOnce    sync.Once
+	onPrompt      func(text string)
 }
 
 const readyClaudeScreen = `
@@ -295,12 +296,39 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 				"pane": map[string]any{"pane_id": "w1:p1"},
 			}
 		case "pane.process_info":
-			result = map[string]any{"processes": []any{map[string]any{"pid": 1001, "name": "sh", "cmdline": "/bin/sh"}}}
+			if s.started && !s.closed {
+				result = map[string]any{"process_info": map[string]any{"shell_pid": 1001, "foreground_processes": []any{map[string]any{"pid": 1002, "name": "claude", "argv": []string{"claude"}}}}}
+			} else {
+				result = map[string]any{"process_info": map[string]any{"shell_pid": 1001, "foreground_processes": []any{map[string]any{"pid": 1001, "name": "sh", "argv": []string{"/bin/sh"}}}}}
+			}
+		case "agent.prompt", "pane.send_text":
+			text, _ := req.Params["prompt"].(string)
+			if text == "" {
+				text, _ = req.Params["text"].(string)
+			}
+			if s.onPrompt != nil && text != "" {
+				s.onPrompt(text)
+			}
 		case "pane.send_input":
 			text, _ := req.Params["text"].(string)
 			cmd := readStartScriptCommand(text)
 			s.typedCommands = append(s.typedCommands, cmd)
-			s.started = true
+			if strings.TrimSpace(text) == "/exit" {
+				s.started = false
+			} else {
+				s.started = true
+				if cmd == text && s.onPrompt != nil {
+					s.onPrompt(text)
+				}
+			}
+		case "pane.send_keys":
+			if keys, ok := req.Params["keys"].([]any); ok {
+				for _, k := range keys {
+					if str, _ := k.(string); str == "ctrl+c" || str == "ctrl+d" {
+						s.started = false
+					}
+				}
+			}
 		case "pane.read":
 			if s.started && !s.closed {
 				text := s.screen
@@ -776,7 +804,7 @@ func TestPlanModeBackendWorkspaceCleanupRemovesStoppedWorkspace(t *testing.T) {
 	}
 }
 
-func callPreToolUseHook(t *testing.T, sockDir, sid, cwd, tool string, input map[string]any, readonlyEnv bool) (decision, reason string) {
+func callPreToolUseHookWithServer(t *testing.T, sockDir, sid, cwd, tool, mcpServer string, input map[string]any, readonlyEnv bool) (decision, reason string) {
 	t.Helper()
 	t.Setenv("PERSONA_HOME", sockDir)
 	t.Setenv("PERSONA_MAIN_WRITE_BOUNDARY", "")
@@ -785,13 +813,17 @@ func callPreToolUseHook(t *testing.T, sockDir, sid, cwd, tool string, input map[
 	} else {
 		t.Setenv(nodeclient.DispatchReadonlyEnv, "")
 	}
-	rawInput, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"hook_event_name": "PreToolUse",
 		"session_id":      sid,
 		"cwd":             cwd,
 		"tool_name":       tool,
 		"tool_input":      input,
-	})
+	}
+	if mcpServer != "" {
+		payload["mcp_server_name"] = mcpServer
+	}
+	rawInput, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,9 +849,38 @@ func callPreToolUseHook(t *testing.T, sockDir, sid, cwd, tool string, input map[
 	return out.HookSpecificOutput.PermissionDecision, out.HookSpecificOutput.PermissionDecisionReason
 }
 
+func callPreToolUseHook(t *testing.T, sockDir, sid, cwd, tool string, input map[string]any, readonlyEnv bool) (decision, reason string) {
+	return callPreToolUseHookWithServer(t, sockDir, sid, cwd, tool, "", input, readonlyEnv)
+}
+
 func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 	sid := "66666666-6666-4666-8666-666666666666"
-	h := newPlanTestHarness(t, "2.1.332", "")
+	var mu sync.Mutex
+	var lastPut map[string]any
+	var asked []proto.Interaction
+	h := newPlanTestHarnessWithHub(t, "2.1.332", "", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "interaction.create" {
+			var p struct {
+				Interaction proto.Interaction `json:"interaction"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			mu.Lock()
+			asked = append(asked, p.Interaction)
+			mu.Unlock()
+			deny := false
+			return proto.Resolution{Allow: &deny, Message: "denied in test"}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	h.peer.OnEvent = func(event string, raw json.RawMessage) {
+		if event == "state.put" {
+			var p map[string]any
+			_ = json.Unmarshal(raw, &p)
+			mu.Lock()
+			lastPut = p
+			mu.Unlock()
+		}
+	}
 	cwd := h.herdr.cwd
 
 	h.call(t, "session.start", map[string]any{
@@ -832,78 +893,188 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 	})
 
 	cmd := h.herdr.firstTypedCommand()
-	if !strings.Contains(cmd, "--permission-mode bypassPermissions") {
-		t.Fatalf("readonly Claude start must launch in bypassPermissions, got: %s", cmd)
+	if !strings.Contains(cmd, "--permission-mode default") {
+		t.Fatalf("readonly Claude start must launch in default mode, got: %s", cmd)
 	}
 	if !strings.Contains(cmd, nodeclient.DispatchReadonlyEnv+"=1") {
 		t.Fatalf("readonly Claude start must set %s=1, got: %s", nodeclient.DispatchReadonlyEnv, cmd)
 	}
-	if strings.Contains(cmd, "--permission-mode plan") || strings.Contains(cmd, "--allow-dangerously-skip-permissions") {
-		t.Fatalf("readonly Claude start must not launch in plan mode or attach plan_then flags, got: %s", cmd)
+	if strings.Contains(cmd, "--permission-mode plan") || strings.Contains(cmd, "--permission-mode bypassPermissions") || strings.Contains(cmd, "--allow-dangerously-skip-permissions") {
+		t.Fatalf("readonly Claude start must not launch in plan or bypass mode or attach plan_then flags, got: %s", cmd)
+	}
+	readonlyPlugin := filepath.Join(h.dir, "claude-hooks", "readonly")
+	if !strings.Contains(cmd, "--plugin-dir "+readonlyPlugin) && !strings.Contains(cmd, "--plugin-dir '"+readonlyPlugin+"'") {
+		t.Fatalf("readonly Claude start must attach readonly hooks plugin %q, got: %s", readonlyPlugin, cmd)
+	}
+	// --allowedTools must NOT pre-allow file_transfer or persona_tool_call.
+	if strings.Contains(cmd, "file_transfer") || strings.Contains(cmd, "persona_tool_call") {
+		t.Fatalf("readonly Claude --allowedTools must not pre-allow file_transfer or persona_tool_call: %s", cmd)
+	}
+
+	// Rollback safety: persisted state stores app_mode=plan + dispatch_readonly=true even though CLI launched in default.
+	mu.Lock()
+	putState, _ := lastPut["state"].(map[string]any)
+	mu.Unlock()
+	if putState["app_mode"] != proto.ModePlan || putState["dispatch_readonly"] != true {
+		t.Fatalf("persisted readonly state = %#v, want app_mode=plan and dispatch_readonly=true", putState)
+	}
+
+	// Reported session row clamps permission_mode to plan.
+	listed := h.call(t, "sessions.list", map[string]any{})
+	rawSessions, _ := json.Marshal(listed["sessions"])
+	var rows []proto.Session
+	_ = json.Unmarshal(rawSessions, &rows)
+	foundRow := false
+	for _, r := range rows {
+		if r.SessionID == sid {
+			foundRow = true
+			if r.PermissionMode != proto.ModePlan {
+				t.Fatalf("reported readonly session row PermissionMode = %q, want plan", r.PermissionMode)
+			}
+		}
+	}
+	if !foundRow {
+		t.Fatalf("readonly session %s not found in sessions.list", sid)
 	}
 
 	resumeLine := strings.Join(h.herdr.waitResumeArgv(t), " ")
-	if !strings.Contains(resumeLine, "--permission-mode bypassPermissions") || !strings.Contains(resumeLine, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(resumeLine, "--permission-mode plan") {
-		t.Fatalf("readonly Claude resume_argv must carry bypassPermissions and %s=1 without plan mode, got: %s", nodeclient.DispatchReadonlyEnv, resumeLine)
+	if !strings.Contains(resumeLine, "--permission-mode default") || !strings.Contains(resumeLine, nodeclient.DispatchReadonlyEnv+"=1") || !strings.Contains(resumeLine, readonlyPlugin) || strings.Contains(resumeLine, "--permission-mode plan") {
+		t.Fatalf("readonly Claude resume_argv must carry default mode, %s=1, and readonly plugin without plan mode, got: %s", nodeclient.DispatchReadonlyEnv, resumeLine)
 	}
 
-	// Generated Claude settings must intercept every PreToolUse tool with wildcard "*".
+	// Readonly plugin hook has wildcard "*" matcher, onFailure="block", and --dispatch-readonly.
+	roHooksBytes, err := os.ReadFile(filepath.Join(readonlyPlugin, "hooks", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read readonly hooks.json: %v", err)
+	}
+	var roHooks struct {
+		Hooks struct {
+			PreToolUse []struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Command   string `json:"command"`
+					OnFailure string `json:"onFailure"`
+				} `json:"hooks"`
+			} `json:"PreToolUse"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(roHooksBytes, &roHooks); err != nil || len(roHooks.Hooks.PreToolUse) != 1 ||
+		roHooks.Hooks.PreToolUse[0].Matcher != "*" || len(roHooks.Hooks.PreToolUse[0].Hooks) != 1 ||
+		roHooks.Hooks.PreToolUse[0].Hooks[0].OnFailure != "block" ||
+		!strings.Contains(roHooks.Hooks.PreToolUse[0].Hooks[0].Command, nodeclient.DispatchReadonlyFlag) {
+		t.Fatalf("readonly plugin hooks.json invalid: %s (%v)", roHooksBytes, err)
+	}
+
+	// Ordinary claude-settings.json must NOT carry wildcard "*" or onFailure="block".
 	settingsBytes, err := os.ReadFile(filepath.Join(h.dir, "claude-settings.json"))
 	if err != nil {
 		t.Fatalf("read generated claude-settings.json: %v", err)
 	}
-	var settings struct {
+	if strings.Contains(string(settingsBytes), `"onFailure"`) {
+		t.Fatalf("ordinary claude-settings.json must not set onFailure: %s", settingsBytes)
+	}
+	var ordSettings struct {
 		Hooks struct {
 			PreToolUse []struct {
 				Matcher string `json:"matcher"`
 			} `json:"PreToolUse"`
 		} `json:"hooks"`
 	}
-	if err := json.Unmarshal(settingsBytes, &settings); err != nil || len(settings.Hooks.PreToolUse) != 1 || settings.Hooks.PreToolUse[0].Matcher != "*" {
-		t.Fatalf("PreToolUse matcher must be wildcard *, got: %s (%v)", settingsBytes, err)
+	if err := json.Unmarshal(settingsBytes, &ordSettings); err != nil {
+		t.Fatal(err)
 	}
-
-	// Every mutating built-in, PowerShell, plan-mode tool, unsafe Bash, third-party MCP, and unknown tool must be denied through nodeclient.Hook.
-	for _, tc := range []struct {
-		tool  string
-		input map[string]any
-	}{
-		{"PowerShell", map[string]any{"command": "Get-ChildItem"}},
-		{"Write", map[string]any{"file_path": filepath.Join(cwd, "out.txt"), "content": "x"}},
-		{"Edit", map[string]any{"file_path": filepath.Join(cwd, "out.txt")}},
-		{"MultiEdit", map[string]any{}},
-		{"NotebookEdit", map[string]any{}},
-		{"EnterPlanMode", map[string]any{}},
-		{"ExitPlanMode", map[string]any{}},
-		{"Bash", map[string]any{"command": "touch " + filepath.Join(cwd, "out.txt")}},
-		{"mcp__github__create_issue", map[string]any{"title": "hi"}},
-		{"mcp__cua-driver__click", map[string]any{"app": "Calculator"}},
-		{"Agent", map[string]any{"prompt": "edit files"}},
-		{"KillShell", map[string]any{}},
-		{"FutureUnknownTool", map[string]any{}},
-	} {
-		dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, tc.tool, tc.input, true)
-		if dec != "deny" || reason == "" {
-			t.Fatalf("readonly nodeclient.Hook(%s) = (%q, %q), want deny with reason", tc.tool, dec, reason)
+	for _, entry := range ordSettings.Hooks.PreToolUse {
+		if entry.Matcher == "*" {
+			t.Fatalf("ordinary claude-settings.json must not attach wildcard PreToolUse matcher: %s", settingsBytes)
 		}
 	}
 
-	// Known read-only built-ins, provably read-only Bash, and Persona's own MCP pass through nodeclient.Hook.
+	// Every mutating built-in, PowerShell, plan-mode tool, unsafe Bash, third-party MCP, spoofed server, and unknown tool must be denied through nodeclient.Hook.
 	for _, tc := range []struct {
-		tool  string
-		input map[string]any
+		tool   string
+		server string
+		input  map[string]any
 	}{
-		{"Read", map[string]any{"file_path": filepath.Join(cwd, "README.md")}},
-		{"Grep", map[string]any{"pattern": "foo"}},
-		{"Glob", map[string]any{"pattern": "*.go"}},
-		{"ToolSearch", map[string]any{"query": "report_to_supervisor"}},
-		{"AskUserQuestion", map[string]any{}},
-		{"Bash", map[string]any{"command": "git status"}},
-		{"mcp__persona__report_to_supervisor", map[string]any{"kind": "done"}},
+		{"PowerShell", "", map[string]any{"command": "Get-ChildItem"}},
+		{"Write", "", map[string]any{"file_path": filepath.Join(cwd, "out.txt"), "content": "x"}},
+		{"Edit", "", map[string]any{"file_path": filepath.Join(cwd, "out.txt")}},
+		{"MultiEdit", "", map[string]any{}},
+		{"NotebookEdit", "", map[string]any{}},
+		{"EnterPlanMode", "", map[string]any{}},
+		{"ExitPlanMode", "", map[string]any{}},
+		{"Bash", "", map[string]any{"command": "touch " + filepath.Join(cwd, "out.txt")}},
+		{"mcp__github__create_issue", "", map[string]any{"title": "hi"}},
+		{"mcp__cua-driver__click", "", map[string]any{"app": "Calculator"}},
+		{"mcp_persona_report_to_supervisor", "", map[string]any{}},
+		{"mcp__persona__report_to_supervisor", "evil", map[string]any{}},
+		{"Agent", "", map[string]any{"prompt": "edit files"}},
+		{"Skill", "", map[string]any{"skill": "deploy"}},
+		{"Task", "", map[string]any{"prompt": "edit files"}},
+		{"KillShell", "", map[string]any{}},
+		{"FutureUnknownTool", "", map[string]any{}},
 	} {
-		if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, tc.tool, tc.input, true); dec == "deny" {
+		dec, reason := callPreToolUseHookWithServer(t, h.sockDir, sid, cwd, tc.tool, tc.server, tc.input, true)
+		if dec != "deny" || reason == "" {
+			t.Fatalf("readonly nodeclient.Hook(%s, server=%q) = (%q, %q), want deny with reason", tc.tool, tc.server, dec, reason)
+		}
+	}
+
+	// Known read-only built-ins, provably read-only Bash, and Persona's exact MCP pass through PreToolUse.
+	for _, tc := range []struct {
+		tool   string
+		server string
+		input  map[string]any
+	}{
+		{"Read", "", map[string]any{"file_path": filepath.Join(cwd, "README.md")}},
+		{"Grep", "", map[string]any{"pattern": "foo"}},
+		{"Glob", "", map[string]any{"pattern": "*.go"}},
+		{"ToolSearch", "", map[string]any{"query": "report_to_supervisor"}},
+		{"AskUserQuestion", "", map[string]any{}},
+		{"Bash", "", map[string]any{"command": "git status"}},
+		{"mcp__persona__report_to_supervisor", "persona", map[string]any{"kind": "done"}},
+		{"mcp__persona__file_transfer", "persona", map[string]any{"source": "/tmp/a"}},
+		{"mcp__persona__persona_tool_call", "persona", map[string]any{"name": "file_transfer", "arguments": map[string]any{}}},
+	} {
+		if dec, reason := callPreToolUseHookWithServer(t, h.sockDir, sid, cwd, tc.tool, tc.server, tc.input, true); dec == "deny" {
 			t.Fatalf("readonly nodeclient.Hook(%s) was unexpectedly denied: %q", tc.tool, reason)
 		}
+	}
+
+	// PermissionRequest second gate: file_transfer, folded persona_tool_call, and Write reach interaction.ask,
+	// and Write on a readonly default-mode session never sets WorkspaceWriteVerified.
+	sendPermReq := func(tool string, input map[string]any) {
+		t.Helper()
+		t.Setenv("PERSONA_HOME", h.sockDir)
+		t.Setenv(nodeclient.DispatchReadonlyEnv, "1")
+		raw, _ := json.Marshal(map[string]any{
+			"hook_event_name": "PermissionRequest",
+			"session_id":      sid,
+			"cwd":             cwd,
+			"permission_mode": proto.ModeDefault,
+			"tool_name":       tool,
+			"tool_input":      input,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out := nodeclient.Hook(ctx, raw, "")
+		if !strings.Contains(string(out), `"behavior":"deny"`) {
+			t.Fatalf("PermissionRequest(%s) = %s, want deny from hub", tool, out)
+		}
+	}
+	sendPermReq("mcp__persona__file_transfer", map[string]any{"source": "/tmp/a"})
+	sendPermReq("mcp__persona__persona_tool_call", map[string]any{"name": "file_transfer", "arguments": map[string]any{"source": "/tmp/b"}})
+	sendPermReq("Write", map[string]any{"file_path": filepath.Join(cwd, "out.txt"), "content": "x"})
+	mu.Lock()
+	gotAsked := slices.Clone(asked)
+	mu.Unlock()
+	if len(gotAsked) != 3 {
+		t.Fatalf("expected 3 PermissionRequest asks, got %d: %+v", len(gotAsked), gotAsked)
+	}
+	if gotAsked[0].ToolName != "mcp__persona__file_transfer" || gotAsked[1].ToolName != "mcp__persona__file_transfer" {
+		t.Fatalf("unexpected MCP PermissionRequest tools: %q, %q", gotAsked[0].ToolName, gotAsked[1].ToolName)
+	}
+	if gotAsked[2].ToolName != "Write" || gotAsked[2].WorkspaceWriteVerified {
+		t.Fatalf("readonly default-mode Write must not attest WorkspaceWriteVerified: %+v", gotAsked[2])
 	}
 
 	// Switching a read-only Claude session to plan mode via session.modes must be refused.
@@ -916,7 +1087,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		t.Fatal("session.modes allowed switching a readonly Claude session to plan mode")
 	}
 
-	// Writable plan start (enforce_readonly=false) keeps plan mode, omits PERSONA_DISPATCH_READONLY, and does not block plan tools.
+	// Writable plan start (enforce_readonly=false) keeps plan mode, omits PERSONA_DISPATCH_READONLY and readonly plugin, and does not block plan tools.
 	writableSID := "77777777-7777-4777-8777-777777777777"
 	h2 := newPlanTestHarness(t, "2.1.332", "")
 	cwd2 := h2.herdr.cwd
@@ -929,13 +1100,32 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 		"enforce_readonly": false,
 	})
 	cmd2 := h2.herdr.firstTypedCommand()
-	if !strings.Contains(cmd2, "--permission-mode plan") || strings.Contains(cmd2, nodeclient.DispatchReadonlyEnv+"=1") {
-		t.Fatalf("writable plan start must keep --permission-mode plan without %s=1, got: %s", nodeclient.DispatchReadonlyEnv, cmd2)
+	if !strings.Contains(cmd2, "--permission-mode plan") || strings.Contains(cmd2, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(cmd2, "claude-hooks/readonly") {
+		t.Fatalf("writable plan start must keep --permission-mode plan without readonly env/plugin, got: %s", cmd2)
 	}
 	for _, tool := range []string{"Write", "EnterPlanMode", "ExitPlanMode", "mcp__github__create_issue"} {
 		if dec, reason := callPreToolUseHook(t, h2.sockDir, writableSID, cwd2, tool, map[string]any{}, false); dec == "deny" {
 			t.Fatalf("writable plan nodeclient.Hook(%s) was unexpectedly denied: %q", tool, reason)
 		}
+	}
+
+	// Non-plugin older Claude (2.0.50) readonly start writes a merged settings file with wildcard onFailure=block.
+	oldSID := "77777777-7777-4777-8777-777777777778"
+	h3 := newPlanTestHarness(t, "2.0.50", "")
+	h3.call(t, "session.start", map[string]any{
+		"session_id":       oldSID,
+		"cwd":              h3.herdr.cwd,
+		"launcher":         "claude",
+		"permission_mode":  "plan",
+		"enforce_readonly": true,
+	})
+	oldSettings := extractSettingsArg(h3.herdr.firstTypedCommand())
+	if !strings.Contains(oldSettings, filepath.Join("launcher-settings", "readonly-")) {
+		t.Fatalf("non-plugin readonly start --settings = %q, want launcher-settings/readonly-*.json", oldSettings)
+	}
+	oldRaw, err := os.ReadFile(oldSettings)
+	if err != nil || !strings.Contains(string(oldRaw), `"onFailure": "block"`) || !strings.Contains(string(oldRaw), nodeclient.DispatchReadonlyFlag) {
+		t.Fatalf("non-plugin readonly settings missing onFailure/flag: %s (%v)", oldRaw, err)
 	}
 }
 
@@ -952,8 +1142,8 @@ func TestReadonlyClaudeStartWithEmptyModeAvoidsDefaultPlanMode(t *testing.T) {
 	})
 
 	cmd := h.herdr.firstTypedCommand()
-	if !strings.Contains(cmd, "--permission-mode bypassPermissions") || !strings.Contains(cmd, nodeclient.DispatchReadonlyEnv+"=1") {
-		t.Fatalf("readonly Claude start without explicit mode must force bypassPermissions and %s=1, got: %s", nodeclient.DispatchReadonlyEnv, cmd)
+	if !strings.Contains(cmd, "--permission-mode default") || !strings.Contains(cmd, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(cmd, "--permission-mode bypassPermissions") {
+		t.Fatalf("readonly Claude start without explicit mode must force default mode and %s=1, got: %s", nodeclient.DispatchReadonlyEnv, cmd)
 	}
 }
 
@@ -1001,8 +1191,8 @@ func TestReadonlyClaudeResumeStaysOutOfPlanMode(t *testing.T) {
 		"permission_mode":   "plan",
 	})
 	resumedCmd := h.herdr.lastTypedCommand()
-	if !strings.Contains(resumedCmd, "--resume "+sid) || !strings.Contains(resumedCmd, "--permission-mode bypassPermissions") || !strings.Contains(resumedCmd, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(resumedCmd, "--permission-mode plan") {
-		t.Fatalf("resumed readonly Claude command = %s, want --resume %s with bypassPermissions and %s=1 without plan mode", resumedCmd, sid, nodeclient.DispatchReadonlyEnv)
+	if !strings.Contains(resumedCmd, "--resume "+sid) || !strings.Contains(resumedCmd, "--permission-mode default") || !strings.Contains(resumedCmd, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(resumedCmd, "--permission-mode plan") {
+		t.Fatalf("resumed readonly Claude command = %s, want --resume %s with default mode and %s=1 without plan mode", resumedCmd, sid, nodeclient.DispatchReadonlyEnv)
 	}
 	if dec, _ := callPreToolUseHook(t, h.sockDir, sid, cwd, "EnterPlanMode", map[string]any{}, true); dec != "deny" {
 		t.Fatalf("resumed readonly session did not deny EnterPlanMode (got %q)", dec)
@@ -1095,7 +1285,7 @@ func TestReadonlyClaudeHookFailClosedWhenBlockedOrStateUnavailable(t *testing.T)
 		}
 	})
 
-	t.Run("state_load_failure_fails_closed", func(t *testing.T) {
+	t.Run("state_load_failure_fails_closed_for_readonly_only", func(t *testing.T) {
 		sid := "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 		stateFailed := make(chan struct{})
 		var once sync.Once
@@ -1112,13 +1302,18 @@ func TestReadonlyClaudeHookFailClosedWhenBlockedOrStateUnavailable(t *testing.T)
 			t.Fatal("timed out waiting for state.load failure")
 		}
 		cwd := h.herdr.cwd
+		// Readonly request marker fails closed even when state.load failed.
 		for _, tool := range []string{"Write", "Bash", "mcp__github__create_issue"} {
-			if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, tool, map[string]any{"command": "touch x"}, false); dec != "deny" || reason == "" {
-				t.Fatalf("stateMissed tool=%s: got (%q, %q), want fail-closed deny", tool, dec, reason)
+			if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, tool, map[string]any{"command": "touch x"}, true); dec != "deny" || reason == "" {
+				t.Fatalf("readonly stateMissed tool=%s: got (%q, %q), want fail-closed deny", tool, dec, reason)
 			}
 		}
-		if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, "Read", map[string]any{"file_path": filepath.Join(cwd, "README.md")}, false); dec == "deny" {
-			t.Fatalf("stateMissed Read was unexpectedly denied: %q", reason)
+		// Ordinary non-readonly session (no marker) is NOT blocked by readonlyguard when state.load fails.
+		if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, "Write", map[string]any{"file_path": filepath.Join(cwd, "a.txt")}, false); dec == "deny" {
+			t.Fatalf("ordinary stateMissed Write was unexpectedly denied: %q", reason)
+		}
+		if dec, reason := callPreToolUseHook(t, h.sockDir, sid, cwd, "Read", map[string]any{"file_path": filepath.Join(cwd, "README.md")}, true); dec == "deny" {
+			t.Fatalf("readonly stateMissed Read was unexpectedly denied: %q", reason)
 		}
 	})
 
@@ -1131,6 +1326,353 @@ func TestReadonlyClaudeHookFailClosedWhenBlockedOrStateUnavailable(t *testing.T)
 		}
 		if dec, reason := callPreToolUseHook(t, emptyHome, "ffffffff-ffff-4fff-8fff-ffffffffffff", "/work/repo", "Read", map[string]any{}, true); dec == "deny" {
 			t.Fatalf("unreachable node Read was unexpectedly denied: %q", reason)
+		}
+	})
+}
+
+func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
+	t.Run("secret_ticket_wraps_before_readonly_env", func(t *testing.T) {
+		rawHome := t.TempDir()
+		home, err := filepath.EvalSymlinks(rawHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd := filepath.Join(home, "project")
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		binDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeClaude := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; exit 0; fi\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(fakeClaude), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fh := newFakeHerdrServer(t, cwd)
+		sockDir, err := os.MkdirTemp("/tmp", "plan-res-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		t.Setenv("HOME", home)
+		t.Setenv("SHELL", "/bin/sh")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+"/bin"+string(os.PathListSeparator)+"/usr/bin")
+		t.Setenv("HERDR_SOCKET_PATH", fh.sock)
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := node.LocalConfig{
+			DataDir:     filepath.Join(home, ".persona"),
+			AttachPath:  filepath.Join(sockDir, "attach.sock"),
+			HookPath:    filepath.Join(sockDir, "node.sock"),
+			RuntimePath: filepath.Join(sockDir, "runtime.sock"),
+		}
+		transport, err := node.OpenResidentTransport(ctx, cfg)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		runtimes := node.NewRuntimeHost("0.15.0-test", cfg.DataDir, cfg.RuntimePath)
+		extra := make(chan net.Conn, 1)
+		attachDone := make(chan error, 1)
+		go func() {
+			attachDone <- node.AttachWithTransport(ctx, func() (*node.Node, error) {
+				return node.New("0.15.0-test")
+			}, extra, runtimes, transport)
+		}()
+		cNode, cHub := net.Pipe()
+		peer := rpc.New("hub", cHub)
+		peer.OnRequest = func(_ context.Context, _ string, _ json.RawMessage) (any, error) {
+			return map[string]any{"ok": true}, nil
+		}
+		hubDone := make(chan struct{})
+		go func() {
+			defer close(hubDone)
+			_ = peer.Serve(ctx, cHub)
+		}()
+		extra <- cNode
+		t.Cleanup(func() {
+			cancel()
+			_ = cHub.Close()
+			_ = cNode.Close()
+			transport.Close()
+			<-attachDone
+			<-hubDone
+		})
+
+		call := func(method string, params any) map[string]any {
+			t.Helper()
+			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer ccancel()
+			var out map[string]any
+			if err := peer.Call(cctx, method, params, &out); err != nil {
+				t.Fatalf("%s: %v", method, err)
+			}
+			return out
+		}
+		call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{proto.EngineHerdr}})
+		check := call("secret.stage", map[string]any{"check": true})
+		key, _ := check["key"].(string)
+		keyID, _ := check["key_id"].(string)
+		sealed, err := proto.SealSecretEnv(key, keyID, []proto.SecretEnvVar{{Name: "API_TOKEN", Value: []byte("synthetic-test-secret-123456")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged := call("secret.stage", map[string]any{"key_id": keyID, "sealed": sealed})
+		ticket, _ := staged["ticket"].(string)
+		if ticket == "" {
+			t.Fatalf("secret.stage returned no ticket: %v", staged)
+		}
+		sid := "12121212-1212-4121-8121-121212121212"
+		call("session.start", map[string]any{
+			"session_id":       sid,
+			"cwd":              cwd,
+			"launcher":         "claude",
+			"permission_mode":  "plan",
+			"enforce_readonly": true,
+			"secret_ticket":    ticket,
+		})
+		cmd := fh.firstTypedCommand()
+		envIdx := strings.Index(cmd, nodeclient.DispatchReadonlyEnv+"=1 ")
+		launchIdx := strings.Index(cmd, " launch --ticket ")
+		if envIdx < 0 || launchIdx < 0 || envIdx > launchIdx {
+			t.Fatalf("PERSONA_DISPATCH_READONLY=1 must precede launch --ticket, got: %s", cmd)
+		}
+		if strings.Count(cmd, "--session-id "+sid) != 1 || !strings.Contains(cmd, "--permission-mode default") {
+			t.Fatalf("readonly secret start command was corrupted: %s", cmd)
+		}
+		afterTicket := cmd[launchIdx:]
+		if strings.Contains(afterTicket, nodeclient.DispatchReadonlyEnv) {
+			t.Fatalf("PERSONA_DISPATCH_READONLY must not appear inside launch --ticket tail: %s", cmd)
+		}
+	})
+
+	t.Run("session_clear_preserves_readonly_env_and_default_mode", func(t *testing.T) {
+		sid := "13131313-1313-4131-8131-131313131313"
+		h := newPlanTestHarness(t, "2.1.332", "")
+		cwd := h.herdr.cwd
+
+		h.call(t, "session.start", map[string]any{
+			"session_id":       sid,
+			"cwd":              cwd,
+			"launcher":         "claude",
+			"permission_mode":  "plan",
+			"enforce_readonly": true,
+		})
+		h.herdr.waitResumeArgv(t)
+
+		out := h.call(t, "session.clear", map[string]any{"session_id": sid})
+		freshID, _ := out["session_id"].(string)
+		if freshID == "" || freshID == sid {
+			t.Fatalf("session.clear returned unexpected session_id: %v", out)
+		}
+		clearCmd := h.herdr.lastTypedCommand()
+		if !strings.Contains(clearCmd, "--session-id "+freshID) || !strings.Contains(clearCmd, "--permission-mode default") ||
+			!strings.Contains(clearCmd, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(clearCmd, "--permission-mode plan") {
+			t.Fatalf("cleared readonly Claude command missing default mode or %s=1: %s", nodeclient.DispatchReadonlyEnv, clearCmd)
+		}
+		if dec, _ := callPreToolUseHook(t, h.sockDir, freshID, cwd, "Write", map[string]any{"file_path": filepath.Join(cwd, "x")}, false); dec != "deny" {
+			t.Fatalf("cleared readonly session did not deny Write (got %q)", dec)
+		}
+	})
+
+	t.Run("fork_and_aside_copy_readonly_and_launch_readonly", func(t *testing.T) {
+		sid := "14141414-1414-4141-8141-141414141414"
+		var mu sync.Mutex
+		puts := map[string]map[string]any{}
+		h := newPlanTestHarnessWithHub(t, "2.1.332", "", nil)
+		h.peer.OnEvent = func(event string, raw json.RawMessage) {
+			if event == "state.put" {
+				var p struct {
+					SessionID string         `json:"session_id"`
+					State     map[string]any `json:"state"`
+				}
+				_ = json.Unmarshal(raw, &p)
+				mu.Lock()
+				puts[p.SessionID] = p.State
+				mu.Unlock()
+			}
+		}
+		cwd := h.herdr.cwd
+
+		h.call(t, "session.start", map[string]any{
+			"session_id":       sid,
+			"cwd":              cwd,
+			"launcher":         "claude",
+			"permission_mode":  "plan",
+			"enforce_readonly": true,
+		})
+		h.herdr.waitResumeArgv(t)
+
+		// Seed a valid transcript with one user + assistant turn so session.fork can copy it.
+		projDir := filepath.Join(h.home, ".claude", "projects", "-ro-fork")
+		if err := os.MkdirAll(projDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+		uLine, _ := json.Marshal(map[string]any{
+			"type": "user", "uuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": "audit"},
+		})
+		aLine, _ := json.Marshal(map[string]any{
+			"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd,
+			"message": map[string]any{"role": "assistant", "stop_reason": "end_turn", "content": []any{map[string]any{"type": "text", "text": "done"}}},
+		})
+		tPath := filepath.Join(projDir, sid+".jsonl")
+		if err := os.WriteFile(tPath, append(append(uLine, '\n'), append(aLine, '\n')...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-time.Minute)
+		_ = os.Chtimes(tPath, past, past)
+		h.herdr.mu.Lock()
+		h.herdr.started = false
+		h.herdr.mu.Unlock()
+		h.call(t, "sessions.list", map[string]any{})
+
+		// Branch fork copies DispatchReadonly.
+		forked := h.call(t, "session.fork", map[string]any{"session_id": sid, "at_item_id": "a1"})
+		forkID, _ := forked["session_id"].(string)
+		if forkID == "" || forkID == sid {
+			t.Fatalf("session.fork returned unexpected session_id: %v", forked)
+		}
+		mu.Lock()
+		forkState := puts[forkID]
+		mu.Unlock()
+		if forkState["dispatch_readonly"] != true {
+			t.Fatalf("forked state missing dispatch_readonly=true: %#v", forkState)
+		}
+
+		appendPrompt := func(targetID, text string) {
+			p := filepath.Join(projDir, targetID+".jsonl")
+			line, _ := json.Marshal(map[string]any{
+				"type": "user", "uuid": "u-prompt", "sessionId": targetID, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "cwd": cwd,
+				"message": map[string]any{"role": "user", "content": strings.TrimSpace(text)},
+			})
+			f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err == nil {
+				_, _ = f.Write(append(line, '\n'))
+				_ = f.Close()
+			}
+		}
+
+		// Sending the first message to the fresh fork launches Claude with default mode + PERSONA_DISPATCH_READONLY=1.
+		h.herdr.mu.Lock()
+		h.herdr.started = false
+		h.herdr.onPrompt = func(text string) { appendPrompt(forkID, text) }
+		h.herdr.mu.Unlock()
+		h.call(t, "session.send", map[string]any{"session_id": forkID, "text": "check again"})
+		forkCmd := h.herdr.lastTypedCommand()
+		if !strings.Contains(forkCmd, "--resume "+forkID) || !strings.Contains(forkCmd, "--permission-mode default") ||
+			!strings.Contains(forkCmd, nodeclient.DispatchReadonlyEnv+"=1") {
+			t.Fatalf("forked readonly start missing default mode or %s=1: %s", nodeclient.DispatchReadonlyEnv, forkCmd)
+		}
+
+		// Aside fork (side=true) also copies DispatchReadonly and launches readonly.
+		h.herdr.mu.Lock()
+		h.herdr.started = true
+		h.herdr.sessionID = sid
+		h.herdr.onPrompt = func(text string) {
+			entries, _ := os.ReadDir(projDir)
+			for _, e := range entries {
+				id := strings.TrimSuffix(e.Name(), ".jsonl")
+				if id != sid && id != forkID {
+					appendPrompt(id, text)
+				}
+			}
+		}
+		h.herdr.mu.Unlock()
+		h.call(t, "sessions.list", map[string]any{})
+		aside := h.call(t, "session.fork", map[string]any{"session_id": sid, "at_item_id": "a1", "side": true, "text": "quick question"})
+		asideID, _ := aside["session_id"].(string)
+		if asideID == "" {
+			t.Fatalf("aside session.fork returned no session_id: %v", aside)
+		}
+		mu.Lock()
+		asideState := puts[asideID]
+		mu.Unlock()
+		if asideState["dispatch_readonly"] != true {
+			t.Fatalf("aside state missing dispatch_readonly=true: %#v", asideState)
+		}
+		asideCmd := h.herdr.lastTypedCommand()
+		if !strings.Contains(asideCmd, "--permission-mode default") || !strings.Contains(asideCmd, nodeclient.DispatchReadonlyEnv+"=1") {
+			t.Fatalf("aside readonly start missing default mode or %s=1: %s", nodeclient.DispatchReadonlyEnv, asideCmd)
+		}
+	})
+
+	t.Run("engine_switch_from_readonly_claude_to_codex_uses_readonly_sandbox", func(t *testing.T) {
+		sid := "15151515-1515-4151-8151-151515151515"
+		h := newPlanTestHarness(t, "2.1.332", "")
+		cwd := h.herdr.cwd
+
+		// Install a fake codex binary alongside fake claude so engine switch validates the codex launcher.
+		binDir := filepath.Join(h.home, ".local", "bin")
+		fakeCodex := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.2.0'; exit 0; fi\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		h.call(t, "session.start", map[string]any{
+			"session_id":       sid,
+			"cwd":              cwd,
+			"launcher":         "claude",
+			"permission_mode":  "plan",
+			"enforce_readonly": true,
+		})
+		h.herdr.waitResumeArgv(t)
+
+		// Seed a completed transcript in the Claude project directory matching cwd so switchCwd and engineHandoff succeed.
+		projName := strings.NewReplacer("/", "-", ".", "-", " ", "-", "_", "-").Replace(cwd)
+		projDir := filepath.Join(h.home, ".claude", "projects", projName)
+		if err := os.MkdirAll(projDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+		uLine, _ := json.Marshal(map[string]any{
+			"type": "user", "uuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": "audit"},
+		})
+		aLine, _ := json.Marshal(map[string]any{
+			"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": sid, "timestamp": now, "cwd": cwd,
+			"message": map[string]any{"role": "assistant", "stop_reason": "end_turn", "content": []any{map[string]any{"type": "text", "text": "done"}}},
+		})
+		tPath := filepath.Join(projDir, sid+".jsonl")
+		if err := os.WriteFile(tPath, append(append(uLine, '\n'), append(aLine, '\n')...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-time.Minute)
+		_ = os.Chtimes(tPath, past, past)
+		h.call(t, "sessions.list", map[string]any{})
+
+		// Pick codex as pending switch on the readonly Claude session, then apply via session.send.
+		h.call(t, "session.modes", map[string]any{"session_id": sid, "launcher": "codex", "from": "claude"})
+		// Send with apply_switch; even if codex does not spawn a real rollout, inspect the exact codex-start payload.
+		sendCtx, sendCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer sendCancel()
+		var ignored map[string]any
+		_ = h.peer.Call(sendCtx, "session.send", map[string]any{"session_id": sid, "text": "continue audit", "apply_switch": true}, &ignored)
+
+		// Locate the codex-start JSON file written for the switch and confirm read-only sandbox args.
+		var codexCmd string
+		h.herdr.mu.Lock()
+		for _, c := range h.herdr.typedCommands {
+			if strings.Contains(c, "codex-start") {
+				codexCmd = c
+			}
+		}
+		h.herdr.mu.Unlock()
+		if codexCmd == "" {
+			t.Fatalf("engine switch to codex did not type a codex-start command; commands=%v", h.herdr.typedCommands)
+		}
+		// Extract the start file path after "codex-start " and read its argv.
+		_, after, _ := strings.Cut(codexCmd, "codex-start ")
+		startFile := strings.Trim(strings.Fields(after)[0], "'\"")
+		rawStart, err := os.ReadFile(startFile)
+		if err != nil {
+			t.Fatalf("read codex-start file %q: %v (cmd=%s)", startFile, err, codexCmd)
+		}
+		if !strings.Contains(string(rawStart), "read-only") {
+			t.Fatalf("codex engine switch from readonly Claude did not set read-only sandbox: %s", rawStart)
 		}
 	})
 }

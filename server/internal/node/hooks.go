@@ -57,6 +57,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if decision, blocked := n.dispatchReadonlyDecision(ctx, req, in); blocked {
 		return decision, nil
 	}
+	if req.ReadonlyOnly {
+		return nil, nil
+	}
 	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
 		n.noteHerdrSessionID(sid, sess)
 		return nil, nil // a blocked named herdr session (herdrsessions.go): nothing reported, no card; Claude Code asks itself
@@ -171,9 +174,6 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
 	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary {
 		return nil, nil // not a conversation started with the write boundary either: that one is checked below
-	}
-	if readonlyguard.SkipOrdinaryPreTool(in.HookEventName, in.ToolName, writeboundary.ToolKind(in.ToolName) == "file", cuaToolOf(in.ToolName) != "") {
-		return nil, nil
 	}
 
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -415,7 +415,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
 		ix.LoopPathsVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.LoopPaths(in.ToolName, toolInput, in.Cwd)
-		ix.WorkspaceWriteVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
+		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && readonlyguard.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
 		if foldOK {
 			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
 			ix.ToolInput = foldArgs
@@ -576,7 +576,11 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 		stCwd = st.Cwd
 		return st.Cwd, st.DispatchReadonly, ok
 	}
-	if v, enforced := readonlyguard.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced && !v.Allowed {
+	mcpServer := in.MCPServerName
+	if in.MCPServer != nil && in.MCPServer.Name != "" {
+		mcpServer = in.MCPServer.Name
+	}
+	if v, enforced := readonlyguard.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced && !v.Allowed {
 		return preToolDecision("deny", i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject})), true
 	}
 	return nil, false

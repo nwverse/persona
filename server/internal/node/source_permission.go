@@ -89,16 +89,15 @@ func (n *Node) processAttestor(pid int, id string) nodekit.Attestor {
 	switch p.agent {
 	case "claude":
 		return nodekit.Claude(id, nil, func() string {
-			if n.isDispatchReadonly(id) {
-				return proto.ModePlan
-			}
-			if !p.settingsMu.TryLock() {
-				return ""
-			}
-			defer p.settingsMu.Unlock()
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			return p.mode
+			return readonlyguard.SourceClaudeMode(n.isDispatchReadonly(id), func() string {
+				if !p.settingsMu.TryLock() {
+					return ""
+				}
+				defer p.settingsMu.Unlock()
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				return p.mode
+			})
 		}, func() string {
 			if !current() {
 				return ""

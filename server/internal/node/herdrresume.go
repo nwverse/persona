@@ -129,13 +129,19 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	}
 	if spec.Hooks != "" {
 		cmd += " --plugin-dir " + q(spec.Hooks)
+		if spec.DispatchReadonly {
+			cmd += " --plugin-dir " + q(n.readonlyHooksPlugin())
+		}
 	}
 	if spec.Display != "" {
 		cmd += " --plugin-dir " + q(spec.Display)
 	}
-	cmd += n.agentMCPCommandSuffix(spec, q)
-	if spec.DispatchReadonly {
-		cmd = localEnvironment(nodeclient.DispatchReadonlyEnv, "1", cmd)
+	return cmd + n.agentMCPCommandSuffix(spec, q)
+}
+
+func withDispatchReadonlyEnv(cmd string, readonly bool) string {
+	if readonly {
+		return localEnvironment(nodeclient.DispatchReadonlyEnv, "1", cmd)
 	}
 	return cmd
 }
@@ -169,7 +175,7 @@ func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok
 	}
 	args := "--resume " + id + modeFlags(spec.Mode, spec.Effort) + planThenFlags(spec.Mode, spec.PlanThen)
 	return n.resumeArgv(func(q func(string) string) string {
-		return withHerdrAgent(resumeHerdrAgent("claude"), n.claudeCommandLine(spec, args, q))
+		return withHerdrAgent(resumeHerdrAgent("claude"), withDispatchReadonlyEnv(n.claudeCommandLine(spec, args, q), spec.DispatchReadonly))
 	})
 }
 
@@ -758,7 +764,9 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if mode == "" || !validID(id) || validModes(mode, "") != nil {
 		return
 	}
-	mode = readonlyguard.ClaudeStartMode(mode, n.isDispatchReadonly(id))
+	readonly := n.isDispatchReadonly(id)
+	mode = readonlyguard.ClaudeStartMode(mode, readonly)
+	storedMode := readonlyguard.StoredClaudeMode(mode, readonly)
 	n.mu.Lock()
 	pane := ""
 	var spec agentLaunch
@@ -776,8 +784,8 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	n.launches[pane] = spec
 	n.mu.Unlock()
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.Launcher != "" && (st.AppMode != mode || !st.AppModeExplicit) {
-			st.AppMode, st.AppModeExplicit = mode, true
+		if st, ok := n.state.get(id); ok && st.Launcher != "" && (st.AppMode != storedMode || !st.AppModeExplicit) {
+			st.AppMode, st.AppModeExplicit = storedMode, true
 			n.state.put(id, st)
 		}
 	}
