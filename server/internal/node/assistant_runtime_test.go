@@ -22,7 +22,10 @@ import (
 )
 
 func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testing.T) {
-	for _, engine := range []string{"agy", "cursor", "dsh"} {
+	// agy and dsh route through generic caps.assistant runtimes; cursor routes through
+	// the dedicated built-in cursor-acp bridge (cursoracp_assistant.go) and is exercised
+	// in its own subtest below with the same verbatim + no-auto-compact assertions.
+	for _, engine := range []string{"agy", "dsh"} {
 		t.Run(engine, func(t *testing.T) {
 			n, hub := runtimeNode(t)
 			assistantHub(hub)
@@ -80,6 +83,111 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 			}
 		})
 	}
+
+	t.Run("cursor", func(t *testing.T) {
+		t.Setenv(cursorAssistantEnv, "")
+		t.Setenv(cursorAssistantPoCEnv, "")
+
+		const fixedUUID = "c0ffee11-2222-4333-8444-555555555555"
+		const expectedSID = cursorIDPrefix + fixedUUID
+
+		n, home, _ := setupCursorAssistantSocketNode(t, func(sid string) bool {
+			return sid == expectedSID || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
+		})
+		cursorHome := filepath.Join(home, ".cursor")
+		if err := os.MkdirAll(cursorHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+
+		cwd := n.assistantDirOf(".persona/assistant")
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		traceFile := filepath.Join(home, "cursor-verbatim-trace.jsonl")
+		useFakeCursorAssistant(t, cursorHome, fixedUUID, traceFile, "", "", false)
+
+		const first = "Check this provider's usage source.\nKeep the original configuration."
+		raw, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": cursorAgent, "cwd": cwd, "text": first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var startRes struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(raw, &startRes); err != nil {
+			t.Fatal(err)
+		}
+		id := startRes.SessionID
+		if id != expectedSID {
+			t.Fatalf("assistant.send session_id = %q, want %q", id, expectedSID)
+		}
+		waitCursorACPTrace(t, traceFile, "session/new", 1)
+		waitCursorACPTrace(t, traceFile, "session/prompt", 1)
+
+		// Cursor ACP transport has no compact-before-send implementation, even if a caller asks for it.
+		if compactable, why := n.compactableRuntime(id); compactable {
+			t.Fatalf("unexpected automatic compaction support: %s", why)
+		}
+
+		// Mark the Cursor ACP session row nearly full so session.send(..., compact_if_full=true)
+		// exercises the same context-pressure path as agy/dsh.
+		h := n.cursorACPRuntime()
+		if h == nil {
+			t.Fatal("cursor-acp runtime is not connected")
+		}
+		waitFor(t, "cursor-acp session row listed", func() bool {
+			_, _, ok := n.runtimes.rowOf(id)
+			return ok
+		})
+		h.mu.Lock()
+		for i := range h.sessions {
+			if h.sessions[i].SessionID == id {
+				h.sessions[i].ContextTokens = 190000
+				h.sessions[i].ContextWindow = 200000
+				h.sessions[i].Rev++
+			}
+		}
+		h.mu.Unlock()
+		waitFor(t, "nearly full cursor-acp runtime row", func() bool {
+			got, _, ok := n.runtimes.rowOf(id)
+			return ok && proto.ContextNearlyFull(int(got.ContextTokens), int(got.ContextWindow))
+		})
+
+		const next = "Continue with the same request."
+		if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": next, "compact_if_full": true}); err != nil {
+			t.Fatal(err)
+		}
+		waitCursorACPTrace(t, traceFile, "session/prompt", 2)
+
+		news := findCursorACPTraceEntries(t, traceFile, "session/new")
+		if len(news) != 1 {
+			t.Fatalf("session/new count = %d, want 1", len(news))
+		}
+		prompts := findCursorACPTraceEntries(t, traceFile, "session/prompt")
+		if len(prompts) != 2 {
+			t.Fatalf("unexpected command or duplicate send: got %d prompts (%+v)", len(prompts), prompts)
+		}
+		// prompt[0] carries Node's <persona-context>...</persona-context> prefix (via sendParams["context"])
+		// followed by the verbatim user message; prompt[1] is a plain session.send with no context prefix.
+		gotFirst, _ := prompts[0]["text"].(string)
+		if strings.Contains(gotFirst, "/compact") {
+			t.Fatalf("prompt[0] unexpectedly contained /compact: %q", gotFirst)
+		}
+		userFirst := gotFirst
+		if strings.HasPrefix(userFirst, "<persona-context>") {
+			if _, after, ok := strings.Cut(userFirst, "</persona-context>\n\n"); ok {
+				userFirst = after
+			}
+		}
+		if userFirst != first {
+			t.Fatalf("prompt[0] user message changed: %q, want %q", userFirst, first)
+		}
+		gotNext, _ := prompts[1]["text"].(string)
+		if gotNext != next || strings.Contains(gotNext, "/compact") {
+			t.Fatalf("prompt[1] changed: %q, want %q", gotNext, next)
+		}
+	})
 }
 
 func TestRuntimeAssistantQueue(t *testing.T) {
