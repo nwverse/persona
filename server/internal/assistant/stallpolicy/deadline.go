@@ -171,6 +171,18 @@ func CarryDueSource(prev string) string {
 	}
 }
 
+// OwnerDueCommit classifies an owner/API due edit landing on the unified edit path.
+// The hub's own estimate-derived deadline (auto=true) keeps auto provenance so a
+// later round may reset it; every other SetDue is an owner commitment marked
+// explicit and mirrored to the stored deadline string, which is "" when the owner
+// clears the deadline (so a takeover neither carries auto nor re-derives one).
+func OwnerDueCommit(set, auto bool, stored string) (source, due string, commit bool) {
+	if !set || auto {
+		return "", "", false
+	}
+	return SourceExplicit, stored, true
+}
+
 // EffectiveCurrentDue applies the round reset only when the current plan task is
 // the hub-derived auto record carrying the stored deadline. An explicit/kept
 // current record is the owner's latest commitment and is never moved.

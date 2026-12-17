@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -311,13 +312,7 @@ func (s *Service) createPieceTodo(ctx context.Context, conversation, title, note
 // todo it closes has its outcome recorded and a question's to-do answered as dropped. db.ErrTodoNotFound when it is not
 // there.
 func (s *Service) editTodo(ctx context.Context, id string, e db.TodoEdit) (Todo, error) {
-	t, err := s.editTodoWithCloseActivity(ctx, id, e, false)
-	if err == nil && e.SetDue && !e.AutoDue {
-		// Any owner/tool/API due edit is a commitment: record it on the current plan
-		// task so a later takeover does not carry hub-auto lineage into a reset (#33589 R3-1).
-		s.markPlanDueCommitted(ctx, id)
-	}
-	return t, err
+	return s.editTodoWithCloseActivity(ctx, id, e, false)
 }
 
 func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db.TodoEdit, checkActivity bool) (Todo, error) {
@@ -530,6 +525,13 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.resetParentCloseoutWake(ctx, id)
 		s.clearDriftCheck(id)
 		s.clearPlaceholderState(ctx, id, false)
+	}
+	// Unified due-commit point: every owner/API/tool/import/appointment/personal-module due edit lands here on success;
+	// the hub's own estimate-derived edit carries AutoDue and stays resettable. Mark the current plan record committed.
+	if src, due, ok := stallpolicy.OwnerDueCommit(e.SetDue, e.AutoDue, todoDueString(out)); ok {
+		if p, i, perr := s.currentPlanAssignmentIn(ctx, out, nil); perr == nil && p != nil && i >= 0 {
+			_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource, pt.Due = src, due })
+		}
 	}
 	return out, nil
 }

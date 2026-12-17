@@ -26,15 +26,6 @@ var (
 	autoDueMax = stallpolicy.AutoDueMax
 )
 
-// autoDueSpan is the root name for the shared estimate-derived span policy.
-func autoDueSpan(expect int) time.Duration { return stallpolicy.AutoDueSpan(expect) }
-
-// normalizePlanDue reads task_plan's due v as todo_create does, in loc. The time
-// parsing stays root (readToolTime); the rules live in stallpolicy.
-func normalizePlanDue(v string, now time.Time, loc *time.Location) (string, error) {
-	return stallpolicy.NormalizeDue(v, now, loc, readToolTime, dayLayout)
-}
-
 // todoDueString is t's deadline as PlanTask.Due keeps it ("" without one).
 func todoDueString(t Todo) string {
 	if t.DueAt != nil {
@@ -59,7 +50,11 @@ func (s *Service) applyPlanTaskDue(ctx context.Context, todo Todo, t *PlanTask, 
 		t.Due, t.DueSource = todoDueString(todo), stallpolicy.CarryDueSource(t.DueSource)
 		return todo
 	default:
-		at := now.Add(autoDueSpan(t.ExpectMinutes)).UTC().Truncate(time.Minute)
+		if t.DueSource == dueExplicit { // owner clear carried as explicit/empty: stay cleared, do not re-derive auto
+			t.Due = ""
+			return todo
+		}
+		at := now.Add(stallpolicy.AutoDueSpan(t.ExpectMinutes)).UTC().Truncate(time.Minute)
 		t.Due, t.DueSource = at.Format(time.RFC3339), dueAuto
 		e.SetDue, e.DueAt = true, &at
 		e.AutoDue = true
@@ -80,17 +75,4 @@ func taskPlanDueNotes(tasks []PlanTask, loc *time.Location) string {
 		notes = append(notes, stallpolicy.NewDueNote(t.ExpectMinutes, t.DueSource, t.Due, t.TodoID, t.Error))
 	}
 	return stallpolicy.PlanDueNotes(notes, loc, defaultTaskEstimateMinutes)
-}
-
-// markPlanDueCommitted records an owner/tool due edit on the current plan task as explicit so a later
-// takeover carries a commitment instead of the hub auto lineage (#33589 R3-1).
-func (s *Service) markPlanDueCommitted(ctx context.Context, id string) {
-	t, ok := s.todoNow(id)
-	if !ok {
-		return
-	}
-	p, i, err := s.currentPlanAssignmentIn(ctx, t, nil)
-	if err == nil && p != nil && i >= 0 {
-		_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource = dueExplicit })
-	}
 }

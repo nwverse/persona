@@ -212,3 +212,51 @@ func TestOverdueStuck(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnerDueCommitTable(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		set, auto        bool
+		stored           string
+		wantSrc, wantDue string
+		wantCommit       bool
+	}{
+		{"moment", true, false, "2026-12-17T10:00:00Z", SourceExplicit, "2026-12-17T10:00:00Z", true},
+		{"day", true, false, "2026-12-24", SourceExplicit, "2026-12-24", true},
+		{"clear", true, false, "", SourceExplicit, "", true},
+		{"hub auto", true, true, "2026-12-17T10:00:00Z", "", "", false},
+		{"non-due edit", false, false, "2026-12-17T10:00:00Z", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, due, commit := OwnerDueCommit(tc.set, tc.auto, tc.stored)
+			if commit != tc.wantCommit || src != tc.wantSrc || due != tc.wantDue {
+				t.Fatalf("OwnerDueCommit()=(%q,%q,%v) want (%q,%q,%v)", src, due, commit, tc.wantSrc, tc.wantDue, tc.wantCommit)
+			}
+		})
+	}
+}
+
+func TestNormalizeDuePureTable(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	parse := func(v string, _ time.Time, _ *time.Location) (time.Time, bool, error) {
+		if v == "2026-06-03" {
+			return time.Date(2026, 6, 3, 0, 0, 0, 0, time.UTC), true, nil
+		}
+		at, err := time.Parse(time.RFC3339, v)
+		return at, false, err
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"2026-06-03", "2026-06-03"},
+		{"2026-06-01T18:30:00Z", "2026-06-01T18:30:00Z"},
+		{"2026-06-02T09:00:00+02:00", "2026-06-02T07:00:00Z"},
+	} {
+		got, err := NormalizeDue(tc.in, now, time.UTC, parse, "2006-01-02")
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeDue(%q)=%q,%v want %q", tc.in, got, err, tc.want)
+		}
+	}
+	if _, err := NormalizeDue("2026-05-31T09:00:00Z", now, time.UTC, parse, "2006-01-02"); err == nil {
+		t.Fatal("past due accepted")
+	}
+}

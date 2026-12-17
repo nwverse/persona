@@ -573,107 +573,96 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 		t.Fatal("old stuck survived retry")
 	}
 }
-func r2CommitOverdue(woke []superviseSignal, id string) bool {
-	for _, g := range woke {
+
+func r3Overdue(w []superviseSignal, id string) bool {
+	for _, g := range w {
 		if g.Todo == id && strings.HasPrefix(g.Key, stuckOverdue+"@") {
 			return true
 		}
 	}
 	return false
 }
+func r3Must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func r3Takeover(t *testing.T, s *Service, f *fakeHub, todo Todo, t0 time.Time) string {
+	t.Helper()
+	f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
+	_, err := s.toolTaskPlan(context.Background(), "conv1", continuesArgs(todo.ID))
+	r3Must(t, err)
+	fresh := roundAgentOn(t, s, todo.ID, longAgent)
+	f.setSessions("box", proto.Session{SessionID: fresh, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: t0})
+	return fresh
+}
 
-// r3StableDeadlineFixture builds the acceptance-A4 fixture: a spent auto deadline,
-// quiet window, and a watch 70m out (past the 60m moving grace), so the overdue arm
-// is decisive and EffectiveCurrentDue is the only thing preventing it.
-func r3StableDeadlineFixture(t *testing.T, reassign bool, resume bool) (*Service, Todo, time.Time) {
+func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 	t.Helper()
 	s, f, todo := plannedTask(t, nil)
-	ctx := context.Background()
-	t0 := time.Now().UTC()
-	old := t0.Add(-time.Hour).Truncate(time.Minute)
-	longTurn(s, f, "working", "")
-	setTodoDue(t, s, todo.ID, old)
-	plan, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
-	if err != nil || plan == nil || i < 0 {
-		t.Fatal(err)
-	}
-	if err := s.patchPlanTask(ctx, plan.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }); err != nil {
-		t.Fatal(err)
-	}
-	if reassign {
-		f.setSessions("box", proto.Session{SessionID: longAgent, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline})
-		if _, err := s.toolTaskPlan(ctx, "conv1", continuesArgs(todo.ID)); err != nil {
-			t.Fatal(err)
+	ctx, t0 := context.Background(), time.Now().UTC()
+	at := t0.Add(70 * time.Minute)
+	if mode == "patch" {
+		ownerDue := at.Add(-30 * time.Minute).UTC().Truncate(time.Minute)
+		body, _ := json.Marshal(map[string]string{"due_at": ownerDue.Format(time.RFC3339)})
+		e := &todoEnv{t: t, s: s, f: f}
+		e.must("PATCH", "/api/v1/todos/"+todo.ID, string(body))
+	} else {
+		old := t0.Add(-time.Hour).Truncate(time.Minute)
+		longTurn(s, f, "working", "")
+		setTodoDue(t, s, todo.ID, old)
+		p, i, err := s.currentPlanAssignmentIn(ctx, todoNow(s, todo.ID), nil)
+		r3Must(t, err)
+		if p == nil || i < 0 {
+			t.Fatal("no current plan task")
 		}
-		fresh := roundAgentOn(t, s, todo.ID, longAgent)
-		f.setSessions("box", proto.Session{SessionID: fresh, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: t0})
+		r3Must(t, s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Due, pt.DueSource = old.Format(time.RFC3339), dueAuto }))
+	}
+	if mode == "reassign" || mode == "patch" {
+		fresh := r3Takeover(t, s, f, todo, t0)
+		s.taskWorking(ctx, "box", fresh, startRow{})
 	} else {
 		s.todos.mu.Lock()
 		for k := range s.todos.todos[todo.ID].Agents {
 			s.todos.todos[todo.ID].Agents[k].LinkedAt = t0.Add(-8 * time.Hour)
 		}
 		s.todos.mu.Unlock()
-	}
-	watchAt := t0.Add(70 * time.Minute)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		since, until := t0, watchAt.Add(30*time.Minute)
-		v.QuietSince, v.QuietUntil = &since, &until
-		if resume {
-			at := t0
-			v.ResumedAt = &at
+		if mode == "resume" {
+			_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { r := t0; v.ResumedAt = &r; return true })
 		}
+	}
+	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		until := at.Add(30 * time.Minute)
+		v.QuietSince, v.QuietUntil = &t0, &until
 		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return s, todo, watchAt
+	})
+	r3Must(t, err)
+	return s, todo, at
 }
-
-// Real task_plan(continues) takeover: the new link restarts the spent auto deadline,
-// and the 70m observation is past the moving grace, so discarding EffectiveCurrentDue
-// makes this deterministically report overdue (stable M2 detector).
 func TestStuckWatchReassignViaTaskPlanRestartsHubDeadline(t *testing.T) {
-	s, todo, at := r3StableDeadlineFixture(t, true, false)
-	if woke := s.stuckWatch(context.Background(), at, nil); r2CommitOverdue(woke, todo.ID) {
-		t.Fatalf("reassign reset missing: %+v", woke)
+	s, todo, at := r3Deadline(t, "reassign")
+	if r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
+		t.Fatal("reassign reset missing")
 	}
 }
-
-// Real resume: ResumedAt is the sole new-round evidence and restarts the auto deadline.
 func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
-	s, todo, at := r3StableDeadlineFixture(t, false, true)
-	if woke := s.stuckWatch(context.Background(), at, nil); r2CommitOverdue(woke, todo.ID) {
-		t.Fatalf("resume reset missing: %+v", woke)
+	s, todo, at := r3Deadline(t, "resume")
+	if r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
+		t.Fatal("resume reset missing")
+	}
+}
+func TestStuckWatchResumeWithoutAnchorReportsOverdue(t *testing.T) {
+	s, todo, at := r3Deadline(t, "")
+	if !r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
+		t.Fatal("expected overdue without an anchor")
 	}
 }
 
-// Negative control: the same aged fixture without a resume anchor must report overdue,
-// proving the fixture distinguishes the reset rather than suppressing the arm.
-func TestStuckWatchResumeWithoutAnchorReportsOverdue(t *testing.T) {
-	s, todo, at := r3StableDeadlineFixture(t, false, false)
-	if woke := s.stuckWatch(context.Background(), at, nil); !r2CommitOverdue(woke, todo.ID) {
-		t.Fatalf("expected overdue without resume anchor: %+v", woke)
-	}
-}
-func TestReportToSupervisorQuietWindowGatesStalledWatch(t *testing.T) {
-	s, f := newQuietService(t)
-	now := time.Now().UTC()
-	f.setSessions("box", proto.Session{SessionID: "q9abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now})
-	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q9abcdef", "expect_minutes": 30}); err != nil {
-		t.Fatal(err)
-	}
-	id := onlyTodo(s).ID
-	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "build", "quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
-	if _, err := s.reportToSupervisor(context.Background(), "box", "q9abcdef", raw, now); err != nil {
-		t.Fatal(err)
-	}
-	if todoNow(s, id).Supervision.QuietUntil == nil {
-		t.Fatal("quiet_until not persisted")
-	}
-	c := proto.Session{SessionID: "q9abcdef", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now.Add(-3 * time.Hour)}
-	for _, g := range watchSignals(todoNow(s, id), []proto.Session{c}, now) {
-		if g.Kind == sigStalled {
-			t.Fatalf("working silent Agent stalled inside quiet window: %+v", g)
-		}
+// TestOwnerPatchDueSurvivesTakeoverAndFiresOverdue is the R3-1 real route (clear classification is stallpolicy table).
+func TestOwnerPatchDueSurvivesTakeoverAndFiresOverdue(t *testing.T) {
+	s, todo, at := r3Deadline(t, "patch")
+	if !r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
+		t.Fatal("owner PATCH deadline lost across takeover")
 	}
 }

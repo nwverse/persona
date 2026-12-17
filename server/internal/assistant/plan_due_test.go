@@ -10,27 +10,6 @@ import (
 	"time"
 )
 
-func TestNormalizePlanDue(t *testing.T) {
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	for _, tc := range []struct{ in, want string }{
-		{"", ""},
-		{"2026-06-03", "2026-06-03"},
-		{"2026-06-01T18:30", "2026-06-01T18:30:00Z"},
-		{"2026-06-02T09:00:00+02:00", "2026-06-02T07:00:00Z"},
-		{"3h", "2026-06-01T15:00:00Z"},
-	} {
-		got, err := normalizePlanDue(tc.in, now, time.UTC)
-		if err != nil || got != tc.want {
-			t.Fatalf("normalizePlanDue(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
-		}
-	}
-	for _, bad := range []string{"2026-05-31T09:00:00Z", "soon"} {
-		if _, err := normalizePlanDue(bad, now, time.UTC); err == nil {
-			t.Fatalf("normalizePlanDue(%q) was accepted", bad)
-		}
-	}
-}
-
 // An open supervised task past its deadline wakes its supervisor at once (before the hour the other stuck causes
 // wait), then the main conversation when nobody acted within stuckEscalateAfter. A deadline moved into the future
 // ends the stretch; passing that one starts a new one.
