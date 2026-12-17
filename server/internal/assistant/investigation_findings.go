@@ -786,7 +786,7 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 			continue
 		}
 		next := report.Items[idx].Next
-		for _, id := range d.followUpIDs() {
+		for _, id := range []string{d.FollowUp} { // singular follow_up_todo_id auto-binds (#33522); plural follow_up_todo_ids stays #17981 fail-closed
 			target, ok := s.todoNow(id)
 			if !ok {
 				continue
@@ -878,7 +878,7 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 		current, _ = s.todoNow(t.ID)
 		submitted := make([]recordedFinding, 0, len(in.Dispositions))
 		for _, d := range in.Dispositions {
-			if i := slices.IndexFunc(v.Investigation.Items, func(x recordedFinding) bool { return x.ID == d.ID }); i >= 0 {
+			if i := slices.IndexFunc(v.Investigation.Items, func(x recordedFinding) bool { return x.ID == d.ID }); i >= 0 && strings.TrimSpace(d.WaitTarget) == "" {
 				submitted = append(submitted, v.Investigation.Items[i])
 			}
 		}

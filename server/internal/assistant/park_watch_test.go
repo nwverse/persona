@@ -30,6 +30,7 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
 				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
 				if tool == "task_review" {
+					s.todos.todos[task.ID].Supervision.Investigation = &investigationFindings{Version: 1, Items: []recordedFinding{{investigationFinding: investigateLogs}}}
 					a := parkEvidenceArgs("watch")
 					a["waiting_on"] = parkExternalEvent
 					a["evidence"].(map[string]any)["watch"] = condition
@@ -46,9 +47,8 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 						t.Fatal(resultText(res))
 					}
 				}
-				p := todoNow(s, task.ID).Supervision.parking()
-				if p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
-					t.Fatalf("watch %s not persisted", trigger)
+				if p := todoNow(s, task.ID).Supervision.parking(); p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger || tool == "task_review" && len(todoNow(s, task.ID).Supervision.Investigation.Items) != 1 {
+					t.Fatalf("watch %s not persisted or the unconfirmed finding was not retained", trigger)
 				}
 			})
 		}
@@ -646,29 +646,5 @@ func TestParkWakeMarkerSurvivesMergeAndJSON(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"Todo":"t","Kind":"review","Key":"k"}`), &legacy); err != nil || legacy.ParkWake {
 		t.Fatalf("legacy signal must default ParkWake false: %+v err=%v", legacy, err)
-	}
-}
-
-// TestParkWatchAllowsUnconfirmedInvestigationFindings (#33522): an explicit
-// supervisor parked+watch admits a reported-but-unconfirmed finding and keeps it.
-func TestParkWatchAllowsUnconfirmedInvestigationFindings(t *testing.T) {
-	s, _, task := newSupervisedService(t)
-	holdDigest(s)
-	s.setStore(func() Store { return &parkWatchTestStore{memStore: &memStore{}, granted: map[string]bool{"box\ntrue": true}} })
-	enableWaitUntilForTest(t, s)
-	setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "conv1", "server" })
-	_, _, _ = s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
-		v.Supervisor = "conv1"
-		v.Investigation = &investigationFindings{Version: 1, Round: v.Round, ReportedAt: time.Now().UTC(), Items: []recordedFinding{{investigationFinding: investigateLogs}}}
-		return true
-	})
-	a := parkEvidenceArgs("watch")
-	a["waiting_on"] = parkExternalEvent
-	a["evidence"].(map[string]any)["watch"] = map[string]any{"machine": "box", "command": "true", "trigger": "changed"}
-	if _, err := reviewErr(s, task.ID, a); err != nil {
-		t.Fatalf("watch park with open findings: %v", err)
-	}
-	if got := todoNow(s, task.ID); got.Supervision.state(got) != reviewParked || len(got.Supervision.Investigation.Items) != 1 {
-		t.Fatalf("park must retain findings: %+v", got.Supervision.State)
 	}
 }

@@ -176,3 +176,33 @@ func TestAllowParkWithFindings(t *testing.T) {
 		t.Fatal("verified external wait carve-out must hold even with switch off")
 	}
 }
+
+// TestOpenFindingCopySpecifiesWaitTargetRequirements pins the rework clarity
+// fix: the disposition refusal must say what a legal wait_target is (a real
+// external target that exactly matches the park evidence), not just list the
+// field name. The literal internal marker is deliberately absent from the
+// public copy.
+func TestOpenFindingCopySpecifiesWaitTargetRequirements(t *testing.T) {
+	gaps := ForFinding(NewFacts("mem-leak", "Main process memory leak", "Diagnose the leak").Build())
+	if len(gaps) != 1 || gaps[0].Kind() != KindFindingOpen {
+		t.Fatalf("want one open-finding gap, got %+v", gaps)
+	}
+	text := Aggregate(Gap{}, gaps, nil)
+	for _, want := range []string{
+		"wait_target",
+		"exactly equal",
+		"evidence.target",
+		"real external actor, object or date",
+		"not an arbitrary marker",
+		"not an unrelated open todo id",
+		"at most one finding may use wait_target per review",
+		"kind watch/external_event",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("wait_target refusal copy missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "guard-r4.done") {
+		t.Fatal("public copy must not embed the internal incident marker")
+	}
+}
