@@ -169,7 +169,7 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
   return (
     <>
       <Line label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_intro")} />
-      {RULES.map((r) => placed.shown && <RuleSwitch key={r.kind} kind={r.kind} set={set} disabled={off} save={save} />)}
+      {RULES.map((r) => placed.shown && <RuleLine key={r.kind} kind={r.kind} set={set} disabled={off} save={save} />)}
       <div data-rules-exclusions="" className="divide-y divide-line">
         <Line muted label={t("settings-feishubot.rules_never")} hint={t("settings-feishubot.rules_declined")} />
         <KeywordsRow
@@ -223,9 +223,9 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
   );
 }
 
-/** One rule's switch. The title rule is on only with a keyword, so turning it on without one opens the field first and
+/** One rule's line with its switch. The title rule is on only with a keyword, so turning it on without one opens the field first and
  *  sends nothing. */
-function RuleSwitch({ kind, set, disabled, save }: { kind: MeetingRuleKind; set: MeetingRuleSet; disabled: boolean; save: Save }) {
+function RuleLine({ kind, set, disabled, save }: { kind: MeetingRuleKind; set: MeetingRuleSet; disabled: boolean; save: Save }) {
   const [placements, formFactor] = usePlacementInputs();
   const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   const rule = ruleOf(set, kind);
