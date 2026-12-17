@@ -680,9 +680,12 @@ func TestDistBudget(t *testing.T) {
 	// (516,893 B -> 516,970 B, exact measured size).
 	// Publishing silent AGY background completion during an open native prompt
 	// (#33980) adds 149 B packed (516,970 B -> 517,119 B, exact measured size).
+	// Persisting Antigravity automatic-retry markers to a bounded atomic receipt and reloading them in the runtime
+	// (`integrations/antigravity/src/{prompt-notice,prompt-session}.ts`, `lib/{prompt-notice,prompt-session,runtime}.js`)
+	// adds 753 B packed (517,119 B -> 517,872 B, exact measured size with Go 1.27.4).
 	// Recovering terminal errors missing from AGY Desktop exports (#33960)
-	// adds 764 B packed (517,119 B -> 517,883 B, exact measured size).
-	const budget = 517_883
+	// adds 784 B packed (517,872 B -> 518,656 B, exact measured size).
+	const budget = 518_656
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
