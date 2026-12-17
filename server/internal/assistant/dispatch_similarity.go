@@ -6,12 +6,28 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// A just-closed task may still have its Agent. Keep immediate follow-ups on that conversation while it remains linked.
-const dispatchRecentClose = 15 * time.Minute
+const (
+	// A just-closed task may still have its Agent. Keep immediate follow-ups on that conversation while it remains linked.
+	dispatchRecentClose = 15 * time.Minute
 
-func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *BriefRequest, todos []Todo) (Todo, bool) {
+	// Synchronous callers (task_plan, agent_start, plan Start) keep 18 s so interactive requests stay within client
+	// timeouts; background open-plan overlap refresh gives CLI launchers 50 s while direct API and fallback calls keep 18 s.
+	dispatchSimilarityTimeout         = 18 * time.Second
+	dispatchSimilarityLauncherTimeout = 50 * time.Second
+	dispatchSimilarityMaxTokens       = 1024
+)
+
+func dispatchSimilarityBudget(background bool, runLauncher string) time.Duration {
+	if background && runLauncher != "" {
+		return dispatchSimilarityLauncherTimeout
+	}
+	return dispatchSimilarityTimeout
+}
+
+func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *BriefRequest, todos []Todo, background bool) (Todo, bool) {
 	proposed := clip(task.Title, 160) + "\n" + clip(task.Goal, 400) + "\n" + clip(stripContext(task.Prompt), 1200)
 	if request != nil {
 		proposed += "\n" + clip(request.Text, 400)
@@ -38,20 +54,31 @@ func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *B
 		return Todo{}, false
 	}
 	start := time.Now()
-	resolveCtx, resolveCancel := context.WithTimeout(ctx, dispatchmatch.SimilarityTimeout)
+	resolveCtx, resolveCancel := context.WithTimeout(ctx, dispatchSimilarityTimeout)
 	model, cfg, err := s.models().ResolvePurposeClient(resolveCtx, "inbox.judge", "dispatch_reuse")
 	resolveCancel()
 	if err != nil {
 		s.logf("dispatch reuse: similarity check unavailable: %v", err)
 		return Todo{}, false
 	}
-	judgeCtx, cancel := context.WithDeadline(ctx, start.Add(dispatchmatch.SimilarityBudget(cfg.RunLauncher)))
+	judgeCtx, cancel := context.WithDeadline(ctx, start.Add(dispatchSimilarityBudget(background, cfg.RunLauncher)))
 	defer cancel()
-	matchedID, matched, err := dispatchmatch.JudgeSimilarity(judgeCtx, model, proposed, candidates)
+	payload := dispatchmatch.MarshalSimilarityInput(proposed, candidates)
+	var result struct {
+		Candidate        int    `json:"candidate"`
+		ProposedEvidence string `json:"proposed_evidence"`
+		ExistingEvidence string `json:"existing_evidence"`
+	}
+	if cfg.RunLauncher != "" {
+		err = model.JSONMaxNoThinking(judgeCtx, prompts.RenderDispatchReuse(), string(payload), dispatchSimilarityMaxTokens, &result)
+	} else {
+		err = model.JSON(judgeCtx, prompts.RenderDispatchReuse(), string(payload), &result)
+	}
 	if err != nil {
 		s.logf("dispatch reuse: similarity check unavailable: %v", err)
 		return Todo{}, false
 	}
+	matchedID, matched := dispatchmatch.VerifySimilarityMatch(proposed, candidates, result.Candidate, result.ProposedEvidence, result.ExistingEvidence)
 	if !matched {
 		return Todo{}, false
 	}

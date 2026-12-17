@@ -1,7 +1,7 @@
-// Package dispatchmatch holds the matching, separation-coverage, and similarity-evaluation helpers shared by task_plan,
-// agent_start and their Start rechecks: normalized title equality, session-id prefixes, per-candidate distinct_from
-// coverage, candidate ranking, and model-assisted similarity request/response verification via a caller-supplied model.
-// It never reads the store.
+// Package dispatchmatch holds the deterministic matching, separation-coverage, candidate-ranking, and
+// grounded-evidence rules shared by task_plan, agent_start and their Start rechecks: normalized title equality,
+// session-id prefixes, per-candidate distinct_from coverage, inverse-frequency bigram ranking, and exact-quote
+// evidence verification. It never calls a model, reads the store or decides whether two scopes are similar.
 // Every candidate that blocks a new task must be named exactly once with a nonempty reason, and the caller's
 // reasons are then kept on the new task's brief. An unmentioned candidate or an empty reason is missing coverage,
 // not a generic duplicate.

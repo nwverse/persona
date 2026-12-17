@@ -1,87 +1,49 @@
 package dispatchmatch
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 )
 
-type cannedSimilarityModel struct {
-	answer string
-	err    error
-}
-
-func (m *cannedSimilarityModel) JSON(_ context.Context, _, _ string, out any) error {
-	if m.err != nil {
-		return m.err
-	}
-	return json.Unmarshal([]byte(m.answer), out)
-}
-
-type noThinkingSimilarityModel struct {
-	answer     string
-	noThinking bool
-	maxTokens  int
-}
-
-func (m *noThinkingSimilarityModel) JSON(_ context.Context, _, _ string, out any) error {
-	return json.Unmarshal([]byte(m.answer), out)
-}
-
-func (m *noThinkingSimilarityModel) JSONMaxNoThinking(_ context.Context, _, _ string, maxTokens int, out any) error {
-	m.noThinking = true
-	m.maxTokens = maxTokens
-	return json.Unmarshal([]byte(m.answer), out)
-}
-
-func TestSimilarityBudget(t *testing.T) {
-	if got := SimilarityBudget(""); got != SimilarityTimeout {
-		t.Fatalf("direct API budget = %s, want %s", got, SimilarityTimeout)
-	}
-	for _, launcher := range []string{"agy", "claude", "codex"} {
-		if got := SimilarityBudget(launcher); got != SimilarityLauncherTimeout {
-			t.Fatalf("launcher %q budget = %s, want %s", launcher, got, SimilarityLauncherTimeout)
-		}
-	}
-}
-
-func TestJudgeSimilarityRequiresGroundedEvidence(t *testing.T) {
-	const grounded = `{"candidate":1,"proposed_evidence":"landscape login crash","existing_evidence":"landscape crash on login"}`
+func TestVerifySimilarityMatchRequiresGroundedEvidence(t *testing.T) {
 	candidates := []SimilarityCandidate{NewSimilarityCandidate("first", "Fix the landscape crash on login", "")}
 	for _, tt := range []struct {
-		name, answer string
-		matched      bool
+		name             string
+		choice           int
+		proposedEvidence string
+		existingEvidence string
+		matched          bool
 	}{
-		{"grounded", grounded, true},
-		{"weak", `{"candidate":0}`, false},
-		{"out of range", `{"candidate":2,"proposed_evidence":"landscape login crash","existing_evidence":"landscape crash on login"}`, false},
-		{"invented", `{"candidate":1,"proposed_evidence":"unrelated work","existing_evidence":"landscape crash on login"}`, false},
+		{"grounded", 1, "landscape login crash", "landscape crash on login", true},
+		{"weak", 0, "", "", false},
+		{"out of range", 2, "landscape login crash", "landscape crash on login", false},
+		{"invented", 1, "unrelated work", "landscape crash on login", false},
+		{"too short", 1, "the", "the", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			id, found, err := JudgeSimilarity(t.Context(), &cannedSimilarityModel{answer: tt.answer},
-				"Reproduce the landscape login crash", candidates)
-			if err != nil || found != tt.matched || found && id != "first" {
-				t.Fatalf("got %q, found=%t, err=%v", id, found, err)
+			id, found := VerifySimilarityMatch("Reproduce the landscape login crash", candidates, tt.choice, tt.proposedEvidence, tt.existingEvidence)
+			if found != tt.matched || found && id != "first" {
+				t.Fatalf("got %q, found=%t, want matched=%t", id, found, tt.matched)
 			}
 		})
 	}
-	wantErr := errors.New("deadline exceeded")
-	if _, found, err := JudgeSimilarity(t.Context(), &cannedSimilarityModel{err: wantErr}, "Reproduce the landscape login crash", candidates); !errors.Is(err, wantErr) || found {
-		t.Fatalf("error propagation: found=%v err=%v, want false %v", found, err, wantErr)
-	}
 }
 
-func TestJudgeSimilarityPrefersNoThinking(t *testing.T) {
-	model := &noThinkingSimilarityModel{
-		answer: `{"candidate":1,"proposed_evidence":"landscape login crash","existing_evidence":"landscape crash on login"}`,
+func TestMarshalSimilarityInputNumbersCandidates(t *testing.T) {
+	raw := MarshalSimilarityInput("Reproduce login crash", []SimilarityCandidate{
+		NewSimilarityCandidate("first", "Fix login crash", "rotated phone"),
+		NewSimilarityCandidate("second", "Billing cleanup", ""),
+	})
+	var got struct {
+		Proposed   string             `json:"proposed"`
+		Candidates []similarityChoice `json:"candidates"`
 	}
-	id, found, err := JudgeSimilarity(t.Context(), model, "Reproduce the landscape login crash",
-		[]SimilarityCandidate{NewSimilarityCandidate("first", "Fix the landscape crash on login", "")})
-	if err != nil || !found || id != "first" {
-		t.Fatalf("got %q found=%v err=%v", id, found, err)
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
 	}
-	if !model.noThinking || model.maxTokens != SimilarityMaxTokens {
-		t.Fatalf("noThinking=%v maxTokens=%d, want true %d", model.noThinking, model.maxTokens, SimilarityMaxTokens)
+	if got.Proposed != "Reproduce login crash" || len(got.Candidates) != 2 ||
+		got.Candidates[0].Number != 1 || got.Candidates[0].Text != "Fix login crash\nrotated phone" ||
+		got.Candidates[1].Number != 2 || got.Candidates[1].Text != "Billing cleanup\n" {
+		t.Fatalf("unexpected payload: %+v", got)
 	}
 }
