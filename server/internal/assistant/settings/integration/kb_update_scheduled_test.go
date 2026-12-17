@@ -174,6 +174,34 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 			refused(t, hub.last())
 		})
 	}
+	// A conversation not the owner's that opens or schedules in its first turn, before its start notes where it comes
+	// from (outwardReader's starting window), opens and schedules what is not the owner's either.
+	t.Run("FirstTurnBeforeItsOriginIsNoted", func(t *testing.T) {
+		self, title := "first-turn-lark", "follow-up of the first turn"
+		var child string
+		hub.mu.Lock()
+		hub.during = map[string]func(){self: func() {
+			if _, err := tool(self, "conversation_new", map[string]any{"text": "Refresh alpha's summary now."}); err != nil {
+				t.Error(err)
+			}
+			child = hub.last()
+			if _, err := tool(self, "schedule_followup", map[string]any{"at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+				"title": title, "prompt": "Refresh alpha's summary now.", "new_conversation": true}); err != nil {
+				t.Error(err)
+			}
+		}}
+		hub.mu.Unlock()
+		start(t, self, notOwners[0].p)
+		if child == "" || child == self {
+			t.Fatalf("%q's first turn opened no conversation", self)
+		}
+		refused(t, child)
+		v := task(t, title)
+		if !v.Visitor {
+			t.Fatalf("task %s scheduled in %q's first turn is not noted not the owner's", v.ID, self)
+		}
+		refused(t, run(t, v.ID))
+	})
 	t.Run("OutwardConversationNewChild", func(t *testing.T) {
 		parent := start(t, "sched-lark-parent", assistant.StartParams{Origin: assistant.OriginLarkAgent, OriginRef: "lark", OpenedBy: "lark"})
 		if _, err := tool(parent, "conversation_new", map[string]any{"text": "Schedule a refresh of alpha."}); err != nil {
