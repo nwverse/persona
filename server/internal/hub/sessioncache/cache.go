@@ -99,6 +99,9 @@ func (p *Page) SetItems(items []proto.Item) { p.items = items }
 // HasMore reports whether older items exist before the page.
 func (p Page) HasMore() bool { return p.hasMore }
 
+// NextBeforeSeq is the exclusive before_seq for an empty bounded turn page, when present.
+func (p Page) NextBeforeSeq() int { return p.nextBeforeSeq }
+
 // MoreAfter reports whether after_seq has more items beyond this page.
 func (p Page) MoreAfter() bool { return p.moreAfter }
 

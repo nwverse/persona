@@ -581,7 +581,7 @@ func TestPageNextBeforeSeqRoundTrip(t *testing.T) {
 		t.Fatalf("encoded page = %s, err=%v", raw, err)
 	}
 	var p Page
-	if err := json.Unmarshal(raw, &p); err != nil || p.nextBeforeSeq != 9 {
+	if err := json.Unmarshal(raw, &p); err != nil || p.NextBeforeSeq() != 9 {
 		t.Fatalf("decoded cursor = %d, err=%v", p.nextBeforeSeq, err)
 	}
 }

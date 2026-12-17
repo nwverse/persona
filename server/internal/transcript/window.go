@@ -602,36 +602,45 @@ func (f *File) loadOlder() int64 {
 // budget and, when none is found, parsing degrades to a line boundary. If one giant line fills the whole budget,
 // nothing is parsed and false tells the caller to stop rather than allocating that line whole. Callers hold f.mu.
 func (f *File) loadOlderWithin(limit int64) (int64, bool) {
-	got, ok, _ := f.loadOlderBeforeWithin(0, limit)
-	return got, ok
+	block, ok := f.readOlderBlock(f.base, limit, true)
+	return block.bytes, ok
 }
 
-// loadOlderBeforeWithin also honors beforeSeq when no items are cached: a continuation cursor may ask for lines
-// before an oversized line at the boundary, leaving that line to an explicit Page, item lookup or range read. The
-// third result says the next line itself crosses the byte limit. Callers hold f.mu.
-func (f *File) loadOlderBeforeWithin(beforeSeq int, limit int64) (int64, bool, bool) {
-	if f.base == 0 || f.win == nil {
-		return 0, false, false
+// olderBlock is one parsed range immediately before upper line hi. firstLine is its first line (or the oversized
+// line that stopped it), and items are its parsed items in source order.
+type olderBlock struct {
+	items     []proto.Item
+	firstLine int
+	bytes     int64
+	tooLarge  bool
+}
+
+// readOlderBlock parses lines before hi (hi <= f.base). When commit is true, hi is f.base and the range joins the
+// contiguous cached tail: f.items and f.base advance together. When commit is false the call is a detached read for
+// a cursor inside the unparsed prefix; it returns the range without changing f.items, f.base, the branch tree or the
+// item index, so a later explicit Page/Full/After still reads the skipped gap. Callers hold f.mu.
+func (f *File) readOlderBlock(hi int, limit int64, commit bool) (block olderBlock, ok bool) {
+	if hi <= 0 || f.base == 0 || f.win == nil {
+		return block, false
 	}
+	hi = min(hi, f.base)
 	fh, err := openTranscript(f.Path)
 	if err != nil {
-		return 0, false, false
+		return block, false
 	}
 	defer fh.Close()
 	w := f.win
-	end := w.lineStart(f.base+1, w.end) // where the parsed lines start; w.end when the skipped last line is next
-	if beforeSeq > 0 && len(f.items) == 0 {
-		end = min(end, w.lineStart(beforeSeq, w.end))
-	}
+	end := w.lineStart(hi+1, w.end) // where the upper line starts; w.end when hi == f.base == len(starts)
 	if end <= w.starts[0] {
-		return 0, false, false // the cursor excludes every remaining line
+		return block, false // the cursor excludes every remaining line
 	}
 	st, err := statOpenedTranscript(fh)
 	if err != nil || (f.ino != 0 && inode(st) != f.ino) || st.Size() < end {
-		return 0, false, false // replaced or truncated: the next Refresh starts over
+		return block, false // replaced or truncated: the next Refresh starts over
 	}
-	from := sort.Search(f.base, func(i int) bool { return w.starts[i] >= end-windowBytes })
-	b := max(min(from+1, f.base), 1)
+	from := sort.Search(hi, func(i int) bool { return w.starts[i] >= end-windowBytes })
+	b := max(min(from+1, hi), 1)
+	degraded := false
 	if w.codex {
 		floor := int64(0)
 		if limit > 0 {
@@ -641,55 +650,61 @@ func (f *File) loadOlderBeforeWithin(beforeSeq int, limit int64) (int64, bool, b
 			if limit <= 0 {
 				b = 1 // the first line starts everything
 			} else {
-				b = max(min(from+1, f.base), 1)
-				w.degraded = true
+				b = max(min(from+1, hi), 1)
+				degraded = true
 			}
 		}
 	}
 	if limit > 0 && end-w.starts[b-1] > limit {
 		// The chosen block crosses the budget (usually one enormous line at its start). Try the first line start
-		// inside the remaining budget; if none exists, stop with the items already parsed.
+		// inside the remaining budget; if none exists, the upper line itself is too large. Search and clamp with hi,
+		// not f.base: a detached cursor can end before the cached tail.
 		target := end - limit
-		from = sort.Search(f.base, func(i int) bool { return w.starts[i] >= target })
-		b = max(min(from+1, f.base), 1)
-		w.degraded = true
+		from = sort.Search(hi, func(i int) bool { return w.starts[i] >= target })
+		b = max(min(from+1, hi), 1)
+		degraded = true
 		if end-w.starts[b-1] > limit {
-			return 0, false, true
+			block.firstLine, block.tooLarge = hi, true
+			return block, false
 		}
 	}
 	data := make([]byte, end-w.starts[b-1])
 	if nr, err := fh.ReadAt(data, w.starts[b-1]); err != nil || nr != len(data) {
-		return 0, false, false
+		return block, false
 	}
 	meta := f.seeded(fh, w, b, end, seedTaskIDs(data))
 	var older []proto.Item
 	pre := &branchTree{}
 	f.parseLines(data, w.starts[b-1], b, &meta, pre, &older, nil)
-	// A branch can start in the lines before and be abandoned in the lines after: the tree is worked out again over
-	// both, and what it now holds abandoned goes out of the items already there and the ones just read. A client that
-	// had them sees the history token change.
-	if f.tree == nil {
-		f.tree = &branchTree{}
-	}
-	if f.coldInputs != nil || f.coldHighlights != nil {
-		older = withoutLines(older, f.tree.hidden)
-		f.tree.syncWithdrawn(older)
-	} else {
-		if len(f.tree.prepend(pre.recs)) > 0 || len(pre.hidden) > 0 {
+	if commit {
+		// A branch can start in the lines before and be abandoned in the lines after: the tree is worked out again over
+		// both, and what it now holds abandoned goes out of the items already there and the ones just read. A client that
+		// had them sees the history token change.
+		if f.tree == nil {
+			f.tree = &branchTree{}
+		}
+		if f.coldInputs != nil || f.coldHighlights != nil {
 			older = withoutLines(older, f.tree.hidden)
-			f.items = withoutLines(f.items, f.tree.hidden)
-			if f.Path != "" {
+			f.tree.syncWithdrawn(older)
+		} else {
+			if len(f.tree.prepend(pre.recs)) > 0 || len(pre.hidden) > 0 {
+				older = withoutLines(older, f.tree.hidden)
+				f.items = withoutLines(f.items, f.tree.hidden)
+				if f.Path != "" {
+					f.itemIdx().dirty = true
+				}
+			}
+			if len(f.tree.flips) > 0 && f.Path != "" {
 				f.itemIdx().dirty = true
 			}
+			f.tree.syncWithdrawn(older)
+			f.tree.syncWithdrawn(f.items)
+			f.tree.flips = nil
 		}
-		if len(f.tree.flips) > 0 && f.Path != "" {
-			f.itemIdx().dirty = true
-		}
-		f.tree.syncWithdrawn(older)
-		f.tree.syncWithdrawn(f.items)
-		f.tree.flips = nil
+	} else if f.tree != nil {
+		older = withoutLines(older, f.tree.hidden)
 	}
-	if w.codex && w.degraded {
+	if w.codex && (w.degraded || degraded) {
 		// A degraded boundary can cut through a turn whose item is also recorded on the parsed side. The two line
 		// ranges are disjoint, but the native item id is not; do not prepend a second copy of an id already shown.
 		seen := make(map[string]bool, len(f.items))
@@ -700,18 +715,22 @@ func (f *File) loadOlderBeforeWithin(beforeSeq int, limit int64) (int64, bool, b
 		}
 		older = slices.DeleteFunc(older, func(it proto.Item) bool { return it.ID != "" && seen[it.ID] })
 	}
-	f.items = append(older, f.items...)
-	f.base = b - 1
-	if f.base == 0 {
-		f.coldInputs = nil
-		f.coldHighlights = nil
-		f.dropColdScans()
+	if commit {
+		f.items = append(older, f.items...)
+		f.base = b - 1
+		if f.base == 0 {
+			f.coldInputs = nil
+			f.coldHighlights = nil
+			f.dropColdScans()
+		}
+		if f.base == 0 && !f.partialMeta {
+			f.win = nil
+		}
+		w.degraded = w.degraded || degraded
+		f.persistItemIndex(fh, st)
 	}
-	if f.base == 0 && !f.partialMeta {
-		f.win = nil
-	}
-	f.persistItemIndex(fh, st)
-	return int64(len(data)), true, false
+	block.items, block.firstLine, block.bytes = older, b, int64(len(data))
+	return block, true
 }
 
 // pageBudget is how much one page may parse back: a page of a long turn (a subagent's transcript is one prompt and
@@ -760,15 +779,20 @@ func (f *File) ensureTurns(beforeSeq, turns, maxItems int) (nextBefore int) {
 			return 0
 		}
 		var got int64
-		ok, tooLarge := true, false
+		ok, tooLargeLine := true, 0
 		if bounded {
-			got, ok, tooLarge = f.loadOlderBeforeWithin(beforeSeq, pageBudget()-spent)
+			var block olderBlock
+			block, ok = f.readOlderBlock(f.base, pageBudget()-spent, true)
+			got, tooLargeLine = block.bytes, 0
+			if block.tooLarge {
+				tooLargeLine = block.firstLine
+			}
 		} else {
 			got = f.loadOlder()
 		}
 		if !ok || got == 0 {
-			if tooLarge {
-				return f.base
+			if tooLargeLine > 0 {
+				return tooLargeLine
 			}
 			return 0
 		}
@@ -816,7 +840,7 @@ func (f *File) findOlder(id string) (proto.Item, bool, error) {
 			if n <= f.base {
 				return proto.Item{}, false, fmt.Errorf("could not read transcript line %d", n)
 			}
-			it, found := f.item(id)
+			it, found := f.itemForFull(id)
 			return it, found, nil
 		}
 	}
@@ -832,7 +856,7 @@ func (f *File) findOlder(id string) (proto.Item, bool, error) {
 		}
 		base := f.base
 		f.ensureAfter(line - 1)
-		if it, ok := f.item(id); ok {
+		if it, ok := f.itemForFull(id); ok {
 			return it, true, nil
 		}
 		if f.base == base { // the file changed: loadOlder parsed nothing

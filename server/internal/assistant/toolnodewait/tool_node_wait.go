@@ -34,7 +34,11 @@ func isToolCall(ctx context.Context) bool { v, _ := ctx.Value(toolCallKey{}).(bo
 // them where they need to). The map applies only inside a model tool call (AsToolCall) whose context has no deadline
 // of its own. Thus the 45 s session.items entry covers any tool-context history read through that method (agent_read
 // and helpers using the same context), not ordinary hub HTTP paging or background watches, which have their own
-// contexts and timeouts. Tests pass a map of their own instead (toolNodeWaitFor).
+// contexts and timeouts. Transport check: Devices.Call, the hub assistant link/busNode and rpc.Peer forward this context
+// and its cancellation, and devices.read_call propagates cancellation end to end; there is no shorter fixed
+// session.items RPC/bus timeout here. A caller's own deadline or DeviceCall.TimeoutMS can still shorten the wait. The
+// hub's separate sessions.history fan-out has its own 45 s per-machine timeout. Tests pass a map of their own instead
+// (toolNodeWaitFor).
 var toolNodeWait = map[string]time.Duration{
 	assistantwire.DeviceSessionItems:  45 * time.Second, // session.items in a model tool call: large-transcript reads included
 	assistantwire.DeviceSessionSend:   60 * time.Second, // agent_send to a running agent: the node types it in or queues it

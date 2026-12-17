@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -359,6 +360,12 @@ func (f *File) Page(beforeSeq, limit int) ([]proto.Item, bool, Span) {
 func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Span) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if beforeSeq > 0 && f.win != nil && beforeSeq <= f.base {
+		// The cursor is inside the unparsed prefix, usually after next_before_seq skipped a line larger than the
+		// page budget. Read that range without committing it over the contiguous cached tail: f.base and f.items
+		// must still let a later explicit Page/Full/After read the skipped line.
+		return f.pageTurnsDetached(beforeSeq, turns, maxItems)
+	}
 	nextBefore := f.ensureTurns(beforeSeq, turns, maxItems)
 	end := f.before(beforeSeq)
 	start, seen := end, 0
@@ -380,6 +387,43 @@ func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Sp
 	return out, more, sp
 }
 
+// pageTurnsDetached serves a cursor inside the unparsed prefix from one bounded block. It does not advance f.base.
+// The returned next_before_seq is always lower than the request cursor, so repeated empty pages cannot cycle.
+// Callers hold f.mu.
+func (f *File) pageTurnsDetached(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Span) {
+	sp := Span{History: f.history(), To: max(beforeSeq-1, 0)}
+	hi := min(f.base, beforeSeq-1)
+	if hi <= 0 {
+		return nil, false, sp
+	}
+	block, ok := f.readOlderBlock(hi, pageBudget(), false)
+	if !ok {
+		if block.tooLarge && hi > 1 {
+			sp.NextBefore = hi
+			return nil, true, sp
+		}
+		return nil, false, sp
+	}
+	items := block.items
+	end := len(items)
+	start, seen := end, 0
+	for start > 0 && seen < turns && end-start < maxItems {
+		start--
+		if pagePrompt(items[start]) {
+			seen++
+		}
+	}
+	for start > 0 && start < len(items) && items[start].Seq == items[start-1].Seq { // never split one transcript line across pages
+		start--
+	}
+	out := append([]proto.Item(nil), items[start:end]...)
+	more := start > 0 || block.firstLine > 1
+	if len(out) == 0 && more && block.firstLine > 1 {
+		sp.NextBefore = block.firstLine
+	}
+	return out, more, sp
+}
+
 // rememberLine keeps a raw source location while the caller holds f.mu.
 func (f *File) rememberLine(seq int, ref lineRef) {
 	if f.refs == nil {
@@ -396,9 +440,10 @@ var ErrSourceChanged = errors.New("original transcript item no longer present")
 // rather than pass the cut copy off as whole.
 func (f *File) Full(id string) (proto.Item, error) {
 	f.mu.Lock()
-	it, found := f.item(id)
+	it, found := f.itemForFull(id)
 	var err error
 	if found {
+		id = it.ID
 		if full, ok := f.fullFromBlobLocked(id, it); ok {
 			f.mu.Unlock()
 			return full, nil
@@ -410,6 +455,9 @@ func (f *File) Full(id string) (proto.Item, error) {
 			return full, ferr
 		}
 		it, found, err = f.findOlder(id)
+		if found {
+			id = it.ID
+		}
 	}
 	path := f.Path
 	ref, reread := f.refs[it.Seq]
@@ -453,6 +501,17 @@ func (f *File) item(id string) (proto.Item, bool) {
 		if f.items[i].ID == id {
 			return f.items[i], true
 		}
+	}
+	return proto.Item{}, false
+}
+
+// itemForFull also accepts a Codex native id without the parser's "#0" suffix for its first item.
+func (f *File) itemForFull(id string) (proto.Item, bool) {
+	if it, ok := f.item(id); ok {
+		return it, true
+	}
+	if !strings.Contains(id, "#") {
+		return f.item(id + "#0")
 	}
 	return proto.Item{}, false
 }
