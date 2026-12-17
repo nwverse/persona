@@ -1140,6 +1140,7 @@ web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
+web web/src/views/shell core
 web web/src/views/spaces core
 web web/src/views/spaces/entries core
 web web/src/views/subscriptions core
