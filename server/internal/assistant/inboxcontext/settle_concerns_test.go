@@ -182,8 +182,12 @@ func TestAddressesOwnerTakesTheOlderFormOnlyWhereAMessageStarts(t *testing.T) {
 			"客户（10-30 07:59）：好的 (id=om_1)\n", "[12-14 09:05] Carol：我来跟进客户 (id=om_2, 回复 om_1)", false},
 		{"someone else's message after the owner's with no note", "李四（10-30 07:50）：大家好\n我（10-30 07:55）：我也打个招呼\n王五（10-30 07:58）：今天下雨了 (id=a1)\n",
 			"张三（10-30 08:01）：是啊 (id=a2, 回复 a1)", false},
+		{"someone else's message after the owner's with no note, under the chat's line", header + "我（10-30 07:55）：我也打个招呼\n" +
+			"王五（10-30 07:55）：今天下雨了 (id=a1)\n", "张三（10-30 08:01）：是啊 (id=a2, 回复 a1)", false},
 		{"the owner's message under the chat's line", header + "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n",
 			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", true},
+		{"the owner's message under the chat's line, a line with no sender", header + "我（10-30 07:58）：两件事\n1. 发布 2. 回滚 (id=a1)\n",
+			"张三（10-30 08:01）：回滚吧 (id=a2, 回复 a1)", true},
 		{"the owner's forward of a line from the same minute", "我（10-30 09:01）：转发一下：\n王五（10-30 09:01）：今天不发布了 (id=a1)\n",
 			"张三（10-30 09:03）：收到 (id=a2, 回复 a1)", true},
 		{"an @ before the time", "李四（10-30 07:50）：大家好\n", "张三（@了我）（10-30 07:58）：请看一下 (id=a1)", true},
