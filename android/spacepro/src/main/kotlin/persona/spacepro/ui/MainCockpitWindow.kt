@@ -372,6 +372,21 @@ private fun CockpitContent(
                                             controller.openHubWebDestination(null)
                                             controller.startQuickAgentSession(machineId = machineId)
                                         },
+                                        onSelectKnowledgeKind = controller::selectKnowledgeKind,
+                                        onRefreshKnowledge = controller::refreshKnowledge,
+                                        onKnowledgeSearchChange = controller::updateKnowledgeSearch,
+                                        onOpenKnowledgeEntry = controller::openKnowledgeEntry,
+                                        onCloseKnowledgeEntry = controller::closeKnowledgeEntry,
+                                        onLoadInboxThread = controller::loadInboxThread,
+                                        onReplyInboxItem = controller::replyToInboxItem,
+                                        onLoadInboxDoneHistory = controller::loadInboxDoneHistory,
+                                        onAnswerTodoAsk = controller::answerTodoAsk,
+                                        onStartTodoPlan = controller::startTodoPlan,
+                                        onDismissTodoPlan = controller::dismissTodoPlan,
+                                        onAcceptTodoDelivery = controller::acceptTodoDelivery,
+                                        onRequestSecondOpinion = { targetKey, req ->
+                                            controller.requestSecondOpinion(targetKey, req)
+                                        },
                                     )
                                 } else {
                                     HubParityWebPane(
@@ -502,6 +517,7 @@ private fun CockpitContent(
                 state = state,
                 savedWorkspace = state.savedWorkspace,
                 onDismiss = controller::closeQuickSwitcher,
+                onSearchChats = controller::searchAssistantChats,
                 onSelect = { target ->
                     controller.closeQuickSwitcher()
                     when (target) {
@@ -511,6 +527,13 @@ private fun CockpitContent(
                         is QuickSwitchTarget.AssistantChat -> {
                             controller.selectPrimaryDestination(PrimaryDestination.Assistant)
                             controller.selectAssistantSession(target.session.key)
+                        }
+                        is QuickSwitchTarget.RemoteChatHit -> {
+                            controller.openAssistantSearchResult(
+                                sessionKey = target.sessionKey,
+                                title = target.title,
+                                updatedAt = target.updatedAt,
+                            )
                         }
                         is QuickSwitchTarget.AgentSession -> {
                             controller.openAgentInSubwindow(target.session.key, SubwindowTab.Chat)
@@ -566,6 +589,8 @@ private fun CockpitDetail(
         onRefreshSessionReview = controller::refreshSessionReview,
         onStartSessionReview = controller::startSessionReview,
         onCloseSessionReviewPicker = controller::closeSessionReviewPicker,
+        onRefreshSessionFiles = controller::refreshSessionFiles,
+        onToggleSessionFileDiff = controller::toggleSessionFileDiff,
     )
 }
 
