@@ -13,9 +13,10 @@ reconnect partial lists into repeated bulk mark deletions and recreations.
 - Store a session list's own completeness separately from `initialListDone` and combine them on read: if a complete
   `sessions.changed` arrives before the initial `sessions.list` reply and fences that reply by revision, coupling the
   two on write leaves the machine stuck incomplete until another change arrives.
-- On the node, sample unlisted ready runtimes both before and after building the list so a runtime finishing mid-build
-  cannot mark a partial list complete, keep incomplete lists off the `sessions.patch` base, and log state transitions so
-  chronically unavailable sources remain visible.
+- On the node, capture unlisted ready runtimes and the registry's initial-list generation under the same lock as
+  `appendSessions`, then recheck both after assembly so a runtime that either was unlisted during the copy or connected
+  and delivered its first list afterward cannot mark a partial snapshot complete; keep incomplete lists off the
+  `sessions.patch` base, and log state transitions so chronically unavailable sources remain visible.
 
 ## Compare an applied Inbox delta with a fresh read (#34634)
 

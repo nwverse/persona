@@ -64,23 +64,18 @@ func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Sess
 
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
-	// Sample runtime readiness before and after building the list so a runtime that
-	// delivers its first list mid-build cannot make a partial snapshot appear complete.
-	unlistedBefore, hasBefore := n.runtimes.unlistedAnyRuntime()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	return list, n.sessionListIncomplete(pass, unlistedBefore, hasBefore, true)
+	return list, n.sessionListIncomplete(pass, true)
 }
 
-func (n *Node) sessionListIncomplete(pass *codexListPass, unlistedBefore string, hasBefore, recordLog bool) bool {
+func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
 	unavailableHomes := 0
+	var snap runtimeListSnapshot
 	if pass != nil {
 		unavailableHomes = len(pass.unavailableHomes)
+		snap = pass.runtimeSnap
 	}
-	unlistedName, hasAfter := n.runtimes.unlistedAnyRuntime()
-	if !hasAfter && hasBefore {
-		unlistedName = unlistedBefore
-	}
-	unlistedRuntime := hasBefore || hasAfter
+	unlistedName, unlistedRuntime := n.runtimes.incompleteSince(snap)
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
@@ -600,7 +595,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
-	out = n.runtimes.appendSessions(out)
+	if pass != nil {
+		out, pass.runtimeSnap = n.runtimes.appendSessionsWithState(out)
+	} else {
+		out = n.runtimes.appendSessions(out)
+	}
 	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agyassistants_bound.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
@@ -1169,17 +1168,15 @@ func (n *Node) pollAgents(ctx context.Context) {
 		}
 		gen := n.outsideListGen.Load()
 		pass := n.newPollListPass()
-		unlistedBefore, hasBefore := n.runtimes.unlistedAnyRuntime()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
 		if n.outsideListGen.Load() != gen {
 			gen = n.outsideListGen.Load()
 			pass = n.newPollListPass()
-			unlistedBefore, hasBefore = n.runtimes.unlistedAnyRuntime()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
-		if revs := n.publishGen(list, gen, n.sessionListIncomplete(pass, unlistedBefore, hasBefore, true)); len(revs) > 0 {
+		if revs := n.publishGen(list, gen, n.sessionListIncomplete(pass, true)); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)

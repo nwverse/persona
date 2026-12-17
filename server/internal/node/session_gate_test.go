@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"log"
 	"net"
 	"path/filepath"
@@ -195,12 +194,15 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	n, _, _ := herdrNode(t)
 	var logs bytes.Buffer
 	n.logger = log.New(&logs, "", 0)
-	compSide, nodeSide := net.Pipe()
-	t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
 	n.runtimes = newRuntimeRegistry()
-	conn := n.runtimes.add(rpc.New("node", nodeSide))
-	conn.ready, conn.sessionsListed = true, false
-	conn.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}
+	addRuntime := func(h runtimeHello) *runtimeConn {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
+		rc := n.runtimes.add(rpc.New("node", c2))
+		rc.ready, rc.hello = true, h
+		return rc
+	}
+	conn := addRuntime(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 
 	// Non-publishing sessionList must not toggle the transition log state.
 	_ = n.sessionList(context.Background(), false)
@@ -210,12 +212,8 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	n.mu.Lock()
 	n.lastList = "stale-complete-key"
 	n.mu.Unlock()
-	out, err := request(t, n, "sessions.list", map[string]any{})
-	if err != nil {
-		t.Fatalf("sessions.list with unlisted runtime: %v", err)
-	}
-	if incomplete, _ := out["incomplete"].(bool); !incomplete {
-		t.Fatalf("sessions.list with ready unlisted runtime: incomplete=%v, want true (reply=%+v)", out["incomplete"], out)
+	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != true {
+		t.Fatalf("sessions.list with unlisted runtime = (%+v, %v), want incomplete=true", out, err)
 	}
 	n.mu.Lock()
 	cleared := n.lastList == ""
@@ -224,16 +222,23 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 		t.Fatal("incomplete sessions.list reply did not clear n.lastList")
 	}
 
+	// Runtime unlisted during appendSessions that finishes before the post-build check.
+	midPass := newCodexListPass()
+	_ = n.sessionListIn(context.Background(), false, midPass)
 	n.runtimes.setSessions(conn, nil)
-	if !n.sessionListIncomplete(newCodexListPass(), "Antigravity", true, false) {
-		t.Fatal("unlistedBefore=true must keep snapshot incomplete when runtime finishes mid-build")
+	if !n.sessionListIncomplete(midPass, false) {
+		t.Fatal("snapshot copied while runtime was unlisted must stay incomplete after it lists")
 	}
-	out, err = request(t, n, "sessions.list", map[string]any{})
-	if err != nil {
-		t.Fatalf("sessions.list after runtime listed: %v", err)
+	// Runtime that connects and delivers its first list after appendSessions but before post-build check.
+	latePass := newCodexListPass()
+	_ = n.sessionListIn(context.Background(), false, latePass)
+	lateConn := addRuntime(runtimeHello{Runtime: "paseo", Name: "Paseo"})
+	n.runtimes.setSessions(lateConn, []proto.Session{{SessionID: "paseo-1"}})
+	if name, inc := n.runtimes.incompleteSince(latePass.runtimeSnap); !inc || name != "Paseo" || !n.sessionListIncomplete(latePass, false) {
+		t.Fatalf("post-copy first-list runtime = (%q, %v), want (Paseo, true)", name, inc)
 	}
-	if _, present := out["incomplete"]; present {
-		t.Fatalf("sessions.list after runtime listed should omit incomplete, got %v", out["incomplete"])
+	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != nil {
+		t.Fatalf("sessions.list after all runtimes listed = (%+v, %v), want omitted incomplete", out, err)
 	}
 	if !strings.Contains(logs.String(), `unlisted_runtime="Antigravity"`) || !strings.Contains(logs.String(), "session list complete again") {
 		t.Fatalf("expected runtime-named incomplete/complete transition logs, got:\n%s", logs.String())
@@ -253,14 +258,9 @@ func TestSessionsListMarksIncompleteWhenCodexHomeUnavailable(t *testing.T) {
 
 		call := func() map[string]any {
 			t.Helper()
-			raw, err := n.handle(context.Background(), "sessions.list", json.RawMessage(`{}`))
+			out, err := request(t, n, "sessions.list", map[string]any{})
 			if err != nil {
 				t.Fatalf("sessions.list: %v", err)
-			}
-			b, _ := json.Marshal(raw)
-			var out map[string]any
-			if err := json.Unmarshal(b, &out); err != nil {
-				t.Fatal(err)
 			}
 			return out
 		}
