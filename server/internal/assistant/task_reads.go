@@ -42,7 +42,10 @@ func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings) ([]l
 	if err != nil {
 		return nil, todoProjection{}, err
 	}
-	s.populateTodoEffectiveDirections(rows, s.todoDirectionLabels(ctx, cfg))
+	directions := s.todoDirectionLabels(ctx, cfg)
+	observeTodoListInput(ctx, directions, func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, cfg) })
+	s.observeTodoDirectionAliases(ctx, rows)
+	s.populateTodoEffectiveDirections(rows, directions)
 	p := s.projectTodoReads(ctx, rows, s.todoViewNow(), nil, cfg, false, false)
 	if p.err != nil {
 		return nil, todoProjection{}, p.err
