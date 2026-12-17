@@ -375,10 +375,11 @@ if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-
   # CI-only settings for the one offline test build (#11828): no debug info, no index store and larger compile batches
   # cut its compile CPU by about 16 % on 3 cores. Crash logs from these tests lose line numbers; project.yml, local
   # and release builds are unchanged. $(inherited) keeps the project's own Swift flags.
-  # Nine batches per module, three full rounds on the runner's 3 cores (#34374). A size limit made the batch count follow
-  # the file count (11 for the app, 7 for the tests), and the seventh test batch compiled alone for about 6 minutes.
+  # Twelve batches per module (#34374): four full rounds on the runner's 3 cores, and batches of about 135 app and 90 test
+  # files. The size limit of 150 (11 app and 7 test batches) left the seventh test batch compiling alone, and on the
+  # runner's 7 GiB the test batches of about 148 files compiled at less than half the speed of batches of 115.
   IOS_BUILD_SPEED=(GCC_GENERATE_DEBUGGING_SYMBOLS=NO COMPILER_INDEX_STORE_ENABLE=NO
-    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-count 9')
+    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-count 12')
   IOS_COMMON=(xcodebuild -project "$OFFLINE_PROJECT" -configuration Debug \
     -clonedSourcePackagesDirPath "$SPM/SourcePackages" -scheme PersonaOfflineUnitTests -derivedDataPath "$OUTPUT/ios-tests" \
     -parallel-testing-enabled NO -disableAutomaticPackageResolution "${TEST_SIGNING[@]}")
