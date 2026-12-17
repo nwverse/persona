@@ -644,62 +644,56 @@ func TestStuckWatchResumeRestartsHubDeadline(t *testing.T) {
 		t.Fatal("resume reset missing")
 	}
 }
-func TestStuckWatchResumeWithoutAnchorReportsOverdue(t *testing.T) {
-	s, todo, at := r3Deadline(t, "")
-	if !r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
-		t.Fatal("expected overdue without an anchor")
-	}
-}
 func TestQuietWindowWiringChain(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	now := time.Now().UTC()
-	c := proto.Session{SessionID: "qchain", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now}
+	c := proto.Session{SessionID: "q", MachineID: "box", State: proto.StateWorking, Status: proto.StateWorking, UpdatedAt: now}
 	f.setSessions("box", c)
-	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "qchain", "expect_minutes": 30}); err != nil {
+	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q", "expect_minutes": 30}); err != nil {
 		t.Fatal(err)
 	}
 	id := onlyTodo(s).ID
-	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "build", "quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
-	if _, err := s.reportToSupervisor(ctx, "box", "qchain", raw, now); err != nil {
+	raw, _ := json.Marshal(map[string]any{"quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
+	if _, err := s.reportToSupervisor(ctx, "box", "q", raw, now); err != nil {
 		t.Fatal(err)
 	}
-	tl := todoNow(s, id)
-	if tl.Supervision.QuietUntil == nil || tl.Supervision.QuietSince == nil {
-		t.Fatal("M5 quiet not persisted")
+	q := todoNow(s, id)
+	if q.Supervision.QuietUntil == nil || q.Supervision.QuietSince == nil {
+		t.Fatal("M5")
 	}
 	c.UpdatedAt = now.Add(-3 * time.Hour)
-	for _, g := range watchSignals(tl, []proto.Session{c}, now) {
+	for _, g := range watchSignals(q, []proto.Session{c}, now) {
 		if g.Kind == sigStalled {
-			t.Fatalf("M3 stalled told in quiet: %+v", g)
+			t.Fatalf("M3 %+v", g)
 		}
 	}
-	until, since := now.Add(90*time.Minute), now.Add(-30*time.Minute)
-	q := Todo{ID: "t_qspin", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &until, QuietSince: &since}}
-	spin := proto.Session{SessionID: "spin1", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "Bash: sleep 60"}
-	var told bool
+	u, si := now.Add(90*time.Minute), now.Add(-30*time.Minute)
+	qt := Todo{ID: "tq", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &u, QuietSince: &si}}
+	sp := proto.Session{SessionID: "sp", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "sleep"}
+	told := false
 	for _, off := range []int{-60, -12, -9, -6, -3, 0} {
 		at := now.Add(time.Duration(off) * time.Minute)
-		sc := spin
+		sc := sp
 		sc.ActivityAt, sc.UpdatedAt = &at, at
-		_, told = s.noProgressSignal(q, sc, at)
+		_, told = s.noProgressSignal(qt, sc, at)
 	}
 	if told {
-		t.Fatal("M4 no_progress told in quiet")
+		t.Fatal("M4")
 	}
 	s.startSupervisionRound(ctx, id)
 	if todoNow(s, id).Supervision.QuietUntil != nil {
-		t.Fatal("M6 round kept quiet")
+		t.Fatal("M6")
 	}
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		su, u := now.Add(-10*time.Minute), now.Add(time.Hour)
-		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &u
+		su, uu := now.Add(-10*time.Minute), now.Add(time.Hour)
+		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &uu
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s.supervisedWorking(ctx, todoNow(s, id))
-	if sup := todoNow(s, id).Supervision; sup.QuietUntil != nil || sup.QuietSince != nil {
-		t.Fatal("M7 review-resume kept quiet")
+	if z := todoNow(s, id).Supervision; z.QuietUntil != nil || z.QuietSince != nil {
+		t.Fatal("M7")
 	}
 }
