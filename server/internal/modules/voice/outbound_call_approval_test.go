@@ -832,3 +832,30 @@ func TestOutboundApprovalHomeDirectoryPathsStayOnScreen(t *testing.T) {
 		t.Errorf(`Read {"file_path":"docs/~draft.md"} = tier %d, want low (%d)`, got, tierLow)
 	}
 }
+
+// A path that starts with a variable ("$HOME/secrets.txt", "${HOME}/x") stays on screen in every path key of a read
+// tool, and is not a workspace path for a write: a runtime that expands it would read outside the workspace, where the
+// hub would see a folder named "$HOME" inside it. A "$" later in a path is an ordinary character.
+func TestOutboundApprovalVariablePathsStayOnScreen(t *testing.T) {
+	for _, tc := range []struct{ tool, input string }{
+		{"Read", `{"file_path":"$HOME/secrets.txt"}`},
+		{"Read", `{"file_path":"${HOME}/secrets.txt"}`},
+		{"Read", `{"filePath":" $HOME/Desktop/keys.pem"}`},
+		{"Read", `{"notebook_path":"$XDG_DATA_HOME/private.ipynb"}`},
+		{"Grep", `{"pattern":"API_KEY","path":"$HOME"}`},
+		{"Glob", `{"pattern":"*.pem","path":"${HOME}/Downloads"}`},
+		{"LS", `{"path":"$HOME"}`},
+	} {
+		ix := proto.Interaction{ID: "ix_var", Kind: proto.IxPermission, ToolName: tc.tool, ToolInput: json.RawMessage(tc.input), Cwd: "/work/repo"}
+		if got := classifyCallApproval(ix); got != tierHigh {
+			t.Errorf("%s %s = tier %d, want on screen (%d)", tc.tool, tc.input, got, tierHigh)
+		}
+	}
+	if isSafeWorkspaceWritePath("/work/repo", "$HOME/notes.md") {
+		t.Error(`isSafeWorkspaceWritePath("/work/repo", "$HOME/notes.md") = true, want a variable path refused`)
+	}
+	ix := proto.Interaction{ID: "ix_var_ok", Kind: proto.IxPermission, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"docs/price$list.md"}`), Cwd: "/work/repo"}
+	if got := classifyCallApproval(ix); got != tierLow {
+		t.Errorf(`Read {"file_path":"docs/price$list.md"} = tier %d, want low (%d)`, got, tierLow)
+	}
+}
