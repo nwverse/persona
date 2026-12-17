@@ -1067,7 +1067,7 @@ func (s *Service) finishSuggestionReply(ctx context.Context, it *InboxItem, a *I
 		var re *rpc.Error
 		if errors.As(err, &re) {
 			if f, ok := inboxSendFailures[re.Code]; ok {
-				a.Status, a.Code, a.Retryable = suggestionFailed, re.Code, f.retryable
+				a.Status, a.Code, a.Retryable = suggestionFailed, re.Code, f.Retryable()
 				var data struct {
 					RetryAfter int `json:"retry_after"`
 				}
