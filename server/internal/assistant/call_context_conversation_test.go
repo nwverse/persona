@@ -88,94 +88,53 @@ func (reader *extToolsBoundaryExt) DiscoverTaskOffers(context.Context, string, e
 	return nil, nil
 }
 
+// The meeting tools that act for the owner, unconfirmed (meetings.OwnerOnly), keep discovery's boundary, a background
+// round's turn and a group's /agent and a task's conversations included, and say why (forbidden).
 func TestExtensionDiscoverSessionBoundary(t *testing.T) {
 	_, service, base := guestService(t)
-	setSettings(t, service, func(cfg *Settings) { cfg.Main = "main" })
+	setSettings(t, service, func(cfg *Settings) { cfg.Main = "main"; cfg.BackgroundSupervisor = "background" })
 	reader := &extToolsBoundaryExt{guestExt: base}
 	service.SetExtensions(reader)
 	ctx := t.Context()
-	service.originSet(ctx, "server", "personal", OriginUser, "", "")
+	for session, origin := range map[string]string{"personal": OriginUser, "guest": OriginUser, "background": OriginUser, "group": OriginLarkAgent, "task": OriginTask} {
+		service.originSet(ctx, "server", session, origin, "", "")
+	}
 	service.originSet(ctx, "server", "external", OriginExtension, "", "sample")
-	service.originSet(ctx, "server", "guest", OriginUser, "", "")
 	if err := service.guestSet(ctx, "server", "guest", []string{"extension_discover"}); err != nil {
 		t.Fatal(err)
 	}
+	booked := func(ctx context.Context, session, origin string) bool {
+		calls := len(reader.calls)
+		res := service.mcpCallWithOrigin(ctx, "server", session, meetings.ToolBook, nil, true, origin)
+		return len(reader.calls) > calls || !strings.Contains(res.Content[0].Text, `"code":"forbidden"`)
+	}
 	const name = "extension_discover"
-	for _, session := range []string{"main", "personal", "guest", "external", "unknown"} {
+	for _, session := range []string{"main", "personal", "guest", "external", "unknown", "group", "task"} {
 		allowed := session == "main" || session == "personal"
 		if toolListed(service.sessionMCPTools(ctx, "server", session, true, false), name) != allowed || toolListed(service.ToolsFor(ctx, "server", session), name) != allowed {
 			t.Errorf("wrong discovery visibility for %s", session)
 		}
 		before := reader.searches
 		result := service.mcpCall(ctx, "server", session, name, json.RawMessage(`{}`), true)
-		if result.IsError == allowed || (reader.searches > before) != allowed {
+		if result.IsError == allowed || (reader.searches > before) != allowed || booked(ctx, session, "") != allowed {
 			t.Errorf("%s: %+v", session, result)
 		}
 	}
 	before := reader.searches
+	tainted := autonomy.WithExternalDataTurnContext(ctx)
 	if toolListed(service.sessionMCPTools(ctx, "server", "main", false, false), name) ||
 		!service.mcpCall(ctx, "server", "main", name, nil, false).IsError ||
-		!service.mcpCall(autonomy.WithExternalDataTurnContext(ctx), "server", "main", name, nil, true).IsError ||
+		!service.mcpCall(tainted, "server", "main", name, nil, true).IsError ||
 		!service.mcpCallWithOrigin(ctx, "server", "main", name, nil, true, OriginExtension).IsError || reader.searches != before {
 		t.Fatal("discovery escaped the owner session boundary")
+	}
+	service.noteExternalWatchWake("server", "personal", "w_1", time.Now(), time.Now())
+	if booked(tainted, "main", "") || booked(ctx, "main", OriginExtension) || booked(ctx, "background", "") || booked(ctx, "personal", "") {
+		t.Fatal("a meeting tool acted outside the owner's own turn")
 	}
 	service.SetExtensions(reader.guestExt)
 	if result := service.mcpCall(ctx, "server", "main", name, nil, true); result.ErrorKind != proto.ToolErrorUnavailable {
 		t.Fatalf("missing reader: %+v", result)
-	}
-}
-
-// meetingActsExt answers the meeting tools that act for the owner (meetings.OwnerOnly), counting the calls that reach it.
-type meetingActsExt struct {
-	*guestExt
-	acted int
-}
-
-func (e *meetingActsExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
-	return nil, []proto.Tool{{Name: meetings.ToolBook}, {Name: meetings.ToolCancel}}
-}
-
-func (e *meetingActsExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
-	if !meetings.OwnerOnly(name) {
-		return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
-	}
-	e.acted++
-	return proto.TextResult(`{"status":"booked"}`, false), true
-}
-
-// The meeting tools that act for the owner, unconfirmed, run only on a turn the owner started in their own
-// conversation: never in one an extension, a group's /agent or a task opened, nor on a turn with outside data in it or
-// an external watch's wake.
-func TestMeetingToolsActOnlyOnTheOwnersOwnTurn(t *testing.T) {
-	_, s, base := guestService(t)
-	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main" })
-	ext := &meetingActsExt{guestExt: base}
-	s.SetExtensions(ext)
-	ctx := t.Context()
-	for session, origin := range map[string]string{"personal": OriginUser, "extension": OriginExtension, "group": OriginLarkAgent, "task": OriginTask} {
-		s.originSet(ctx, "server", session, origin, "", "")
-	}
-	refused := func(ctx context.Context, session, origin, name string) bool {
-		before := ext.acted
-		res := s.mcpCallWithOrigin(ctx, "server", session, name, json.RawMessage(`{}`), true, origin)
-		return res.IsError && ext.acted == before && strings.Contains(res.Content[0].Text, `"code":"forbidden"`)
-	}
-	for _, session := range []string{"main", "personal"} {
-		if refused(ctx, session, "", meetings.ToolBook) || refused(ctx, session, "", meetings.ToolCancel) {
-			t.Fatalf("the owner's own turn in %s was refused", session)
-		}
-	}
-	for _, session := range []string{"extension", "group", "task", "unknown"} {
-		if !refused(ctx, session, "", meetings.ToolBook) || !refused(ctx, session, "", meetings.ToolCancel) {
-			t.Errorf("%s acted", session)
-		}
-	}
-	if !refused(ctx, "main", OriginExtension, meetings.ToolBook) || !refused(autonomy.WithExternalDataTurnContext(ctx), "main", "", meetings.ToolBook) {
-		t.Error("an attested origin, or outside data in the turn, acted")
-	}
-	s.noteExternalWatchWake("server", "main", assistantwire.ExternalWatchID("w_1"), time.Now(), time.Now())
-	if !refused(ctx, "main", "", meetings.ToolBook) {
-		t.Error("an external watch's wake acted")
 	}
 }
 

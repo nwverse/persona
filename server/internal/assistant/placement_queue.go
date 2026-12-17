@@ -1264,8 +1264,7 @@ func (s *Service) placementRoutes() {
 			return
 		}
 		ctx := r.Context()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		now := s.placementNow()
@@ -1400,8 +1399,7 @@ func (s *Service) placementRoutes() {
 			return
 		}
 		ctx := r.Context()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		if fromExt && s.todosHidden(ctx, []string{todoID}, nil)[todoID] {
@@ -1505,8 +1503,7 @@ func (s *Service) placementRoutes() {
 			return
 		}
 		ctx := r.Context()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		if fromExt && s.todosHidden(ctx, []string{todoID}, nil)[todoID] {

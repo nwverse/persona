@@ -180,14 +180,10 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string)
 		failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
 }
 
-// ownerTurnCaller: the call comes on a turn the owner started in their own conversation (the main one, or one they
-// opened: extensionDiscoveryCaller, and the origin the node attests), no background round, and none of
-// callerRestrictions (a guest, an external watch's wake, a conversation that writes to others, outside data in the
-// turn, or a check that could not be made).
-func (s *Service) ownerTurnCaller(ctx context.Context, machine, session, origin string) bool {
-	canon := s.canonical(machine)
-	return (origin == "" || origin == OriginUser) && s.callerRestrictions(ctx, canon, session) == callerRestrictions{} &&
-		!s.isBackgroundSession(ctx, session) && s.extensionDiscoveryCaller(ctx, canon, session)
+// ownerTurnCaller: a turn the owner started in their own conversation (extensionDiscoveryCaller) with none of
+// callerRestrictions on it, for extension_discover and the meeting tools that act for the owner (meetings.OwnerOnly).
+func (s *Service) ownerTurnCaller(ctx context.Context, machine, session string) bool {
+	return s.extensionDiscoveryCaller(ctx, machine, session) && s.callerRestrictions(ctx, s.canonical(machine), session) == callerRestrictions{}
 }
 
 // autonomyOriginRole: session on machine is, as the origin book noted at its start (never a backfill's guess, no
