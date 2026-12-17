@@ -63,6 +63,7 @@
   "detail.cost": "可核账费用",
   "detail.requested": "请求模型",
   "detail.served": "实际服务",
+  "detail.advice_unavailable": "调度建议：当前详情未提供建议数据",
   "detail.unknown_model": "未知模型",
   "detail.no_receipt": "未知（缺服务端回执）",
   "detail.upgrade": "升级",

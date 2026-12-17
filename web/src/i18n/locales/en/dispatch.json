@@ -63,6 +63,7 @@
   "detail.cost": "Verifiable cost",
   "detail.requested": "Requested",
   "detail.served": "Served",
+  "detail.advice_unavailable": "Dispatch advice: this detail does not include advice data",
   "detail.unknown_model": "Unknown model",
   "detail.no_receipt": "Unknown (no server receipt)",
   "detail.upgrade": "Upgrade",

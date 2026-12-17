@@ -195,6 +195,9 @@ export function TaskDetailBody({ todoId, days, cutoffAt }: { todoId: string; day
 
       <section className="tu-dsec">
         <h2>{t("dispatch.detail.runs_title", { count: detail.attempts.length })}</h2>
+        <p className="mb-2 text-submeta text-ink-3" data-dispatch-advice-note>
+          {t("dispatch.detail.advice_unavailable")}
+        </p>
         {detail.attempts.length ? (
           <div className="flex flex-col gap-2">{detail.attempts.map((a) => <AttemptCard key={a.attemptId} attempt={a} />)}</div>
         ) : (

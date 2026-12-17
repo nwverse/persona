@@ -63,6 +63,7 @@
   "detail.cost": "検証可能な費用",
   "detail.requested": "要求モデル",
   "detail.served": "実際の提供",
+  "detail.advice_unavailable": "スケジュール提案：この詳細には提案データが含まれません",
   "detail.unknown_model": "不明なモデル",
   "detail.no_receipt": "不明（サーバーレシートなし）",
   "detail.upgrade": "昇格",
