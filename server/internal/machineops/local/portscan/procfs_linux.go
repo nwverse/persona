@@ -36,7 +36,7 @@ func ProcfsProcs(root string) (map[int]Proc, error) {
 			continue // the process exited since the directory was read
 		}
 		if ppid, tty, cmd, ok := ParseProcStat(buf); ok {
-			procs[pid] = Proc{PPID: ppid, TTY: tty, Cmd: cmd}
+			procs[pid] = Proc{ppid: ppid, tty: tty, cmd: cmd}
 		}
 	}
 	return procs, nil

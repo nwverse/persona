@@ -36,25 +36,63 @@ var SkipDirs = map[string]bool{
 	".Trash": true,
 }
 
-// Result is one file listing.
+// Result is one file listing. Fields are unexported so the application package adds no exported
+// record; the node projects them onto its JSON wire shape.
 type Result struct {
-	Cwd       string   `json:"cwd"`
-	Files     []string `json:"files"`
-	Truncated bool     `json:"truncated"`
-	Source    string   `json:"source"` // "git" or "walk"
+	cwd       string
+	files     []string
+	truncated bool
+	source    string // "git" or "walk"
 }
+
+// Cwd is the directory the listing was requested for.
+func (r *Result) Cwd() string { return r.cwd }
+
+// Files are the relative paths.
+func (r *Result) Files() []string { return r.files }
+
+// Truncated reports whether the cap or budget cut the listing short.
+func (r *Result) Truncated() bool { return r.truncated }
+
+// Source is "git" or "walk".
+func (r *Result) Source() string { return r.source }
 
 // OffLimits reports whether a canonical path must not be listed. A nil predicate allows everything.
 type OffLimits func(canonical string) error
 
+// Option configures a Scanner.
+type Option func(*Scanner)
+
+// WithGitCommand overrides the git command builder (tests).
+func WithGitCommand(fn func(ctx context.Context, dir string, args ...string) *exec.Cmd) Option {
+	return func(s *Scanner) { s.gitCmd = fn }
+}
+
 // Scanner lists files under one canonical directory.
 type Scanner struct {
-	// Home is the user's home directory; the walk skips ~/Library at its top level.
-	Home string
-	// Guard rejects canonical paths the node's path guard refuses.
-	Guard OffLimits
-	// GitCmd builds the git ls-files command; nil uses the shared local git wrapper.
-	GitCmd func(ctx context.Context, dir string, args ...string) *exec.Cmd
+	home   string
+	guard  OffLimits
+	gitCmd func(ctx context.Context, dir string, args ...string) *exec.Cmd
+}
+
+// NewScanner builds a scanner for the user's home and the node's off-limits predicate.
+func NewScanner(home string, guard OffLimits, opts ...Option) *Scanner {
+	s := &Scanner{home: home, guard: guard}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+func (s *Scanner) guarded(p string) bool {
+	return s.guard != nil && s.guard(p) != nil
+}
+
+func (s *Scanner) gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	if s.gitCmd != nil {
+		return s.gitCmd(ctx, dir, args...)
+	}
+	return local.GitCmd(ctx, dir, args...)
 }
 
 // List returns the git listing when the directory is inside a work tree and git succeeds, otherwise
@@ -64,17 +102,6 @@ func (s *Scanner) List(ctx context.Context, real string, limit int) *Result {
 		return res
 	}
 	return s.WalkFiles(ctx, real, limit)
-}
-
-func (s *Scanner) guarded(p string) bool {
-	return s.Guard != nil && s.Guard(p) != nil
-}
-
-func (s *Scanner) gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	if s.GitCmd != nil {
-		return s.GitCmd(ctx, dir, args...)
-	}
-	return local.GitCmd(ctx, dir, args...)
 }
 
 // GitFiles is git ls-files for a directory inside a work tree, or nil when it is not one (or git is
@@ -90,7 +117,7 @@ func (s *Scanner) GitFiles(ctx context.Context, real string, limit int) *Result 
 	if err := cmd.Start(); err != nil {
 		return nil
 	}
-	res := &Result{Source: "git", Files: []string{}}
+	res := &Result{source: "git", files: []string{}}
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
@@ -117,16 +144,16 @@ func (s *Scanner) GitFiles(ctx context.Context, real string, limit int) *Result 
 		if st, err := os.Lstat(full); err != nil || st.IsDir() {
 			continue
 		}
-		if len(res.Files) >= limit {
-			res.Truncated = true
+		if len(res.files) >= limit {
+			res.truncated = true
 			break
 		}
-		res.Files = append(res.Files, rel)
+		res.files = append(res.files, rel)
 	}
-	if res.Truncated || sc.Err() != nil {
+	if res.truncated || sc.Err() != nil {
 		cancel() // stop git; the rest is not wanted
 	}
-	if err := cmd.Wait(); err != nil && !res.Truncated && sc.Err() == nil {
+	if err := cmd.Wait(); err != nil && !res.truncated && sc.Err() == nil {
 		return nil // not a repository (exit 128), or git failed
 	}
 	return res
@@ -136,13 +163,13 @@ func (s *Scanner) GitFiles(ctx context.Context, real string, limit int) *Result 
 func (s *Scanner) WalkFiles(ctx context.Context, real string, limit int) *Result {
 	ctx, cancel := context.WithTimeout(ctx, WalkBudget)
 	defer cancel()
-	res := &Result{Source: "walk", Files: []string{}}
+	res := &Result{source: "walk", files: []string{}}
 	queue := []string{""}
 	for len(queue) > 0 {
 		rel := queue[0]
 		queue = queue[1:]
 		if ctx.Err() != nil {
-			res.Truncated = true
+			res.truncated = true
 			break
 		}
 		ents, err := os.ReadDir(filepath.Join(real, filepath.FromSlash(rel))) // sorted by name
@@ -161,16 +188,16 @@ func (s *Scanner) WalkFiles(ctx context.Context, real string, limit int) *Result
 				continue
 			}
 			if e.IsDir() { // a link to a directory is not IsDir: listed as a file and not entered
-				if !SkipDirs[name] && !(rel == "" && s.Home != "" && real == filepath.Clean(s.Home) && name == "Library") {
+				if !SkipDirs[name] && !(rel == "" && s.home != "" && real == filepath.Clean(s.home) && name == "Library") {
 					dirs = append(dirs, child)
 				}
 				continue
 			}
-			if len(res.Files) >= limit {
-				res.Truncated = true
+			if len(res.files) >= limit {
+				res.truncated = true
 				return res
 			}
-			res.Files = append(res.Files, child)
+			res.files = append(res.files, child)
 		}
 		queue = append(queue, dirs...)
 	}

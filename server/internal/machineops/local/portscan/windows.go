@@ -35,11 +35,11 @@ func WinProcs() (map[int]Proc, error) {
 		return nil, fmt.Errorf("process snapshot: %w", err)
 	}
 	defer windows.CloseHandle(snap)
-	var entries []WinEntry
+	var entries []winEntry
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		entries = append(entries, WinEntry{PID: int(e.ProcessID), PPID: int(e.ParentProcessID),
-			Name: windows.UTF16ToString(e.ExeFile[:]), Start: ProcessStart(e.ProcessID)})
+		entries = append(entries, winEntry{pid: int(e.ProcessID), ppid: int(e.ParentProcessID),
+			name: windows.UTF16ToString(e.ExeFile[:]), start: ProcessStart(e.ProcessID)})
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return nil, fmt.Errorf("process snapshot: %w", err)

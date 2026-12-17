@@ -17,10 +17,10 @@ func Sys(info os.FileInfo, path string) Owner {
 	if !ok {
 		return Owner{}
 	}
-	o := Owner{UID: int(st.Uid), GID: int(st.Gid), OK: true, ChangeTime: ChangeTime(info)}
+	o := Owner{uid: int(st.Uid), gid: int(st.Gid), ok: true, changeTime: ChangeTime(info)}
 	var sx unix.Statx_t
 	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &sx); err == nil && sx.Mask&unix.STATX_BTIME != 0 {
-		o.Birth, o.BirthKnown = time.Unix(sx.Btime.Sec, int64(sx.Btime.Nsec)), true
+		o.birth, o.birthKnown = time.Unix(sx.Btime.Sec, int64(sx.Btime.Nsec)), true
 	}
 	return o
 }

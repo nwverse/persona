@@ -102,7 +102,7 @@ func (c *procNameCache) table(kps []unix.KinfoProc, now int64, readArgv func(int
 		if kp.Proc.P_stat == DarwinZombie { // exited, not yet reaped: ps names it so, and it is no agent any more
 			name = "<defunct>"
 		}
-		procs[pid] = Proc{PPID: int(kp.Eproc.Ppid), TTY: tty, Cmd: name}
+		procs[pid] = Proc{ppid: int(kp.Eproc.Ppid), tty: tty, cmd: name}
 	}
 	for pid := range c.byPID {
 		if _, ok := procs[pid]; !ok {

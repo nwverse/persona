@@ -15,7 +15,7 @@ func Sys(info os.FileInfo, _ string) Owner {
 	if !ok {
 		return Owner{}
 	}
-	return Owner{Birth: time.Unix(0, d.CreationTime.Nanoseconds()), BirthKnown: true}
+	return Owner{birth: time.Unix(0, d.CreationTime.Nanoseconds()), birthKnown: true}
 }
 
 // ChangeTime is not exposed by the Windows attribute data used here.

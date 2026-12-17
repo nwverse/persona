@@ -17,15 +17,34 @@ import (
 // MaxItems bounds the count of a folder's entries (a folder of millions is "more than 10 000").
 const MaxItems = 10000
 
-// Owner is the uid, gid and the times only the system's own stat has.
+// Owner is the uid, gid and the times only the system's own stat has. Fields are unexported so the
+// application package adds no exported-field record; callers read them through accessors.
 type Owner struct {
-	UID        int
-	GID        int
-	OK         bool
-	ChangeTime time.Time
-	Birth      time.Time // zero where the platform does not keep it
-	BirthKnown bool
+	uid        int
+	gid        int
+	ok         bool
+	changeTime time.Time
+	birth      time.Time // zero where the platform does not keep it
+	birthKnown bool
 }
+
+// UID is the owner user id.
+func (o Owner) UID() int { return o.uid }
+
+// GID is the owner group id.
+func (o Owner) GID() int { return o.gid }
+
+// OK reports whether owner/timestamp metadata was available.
+func (o Owner) OK() bool { return o.ok }
+
+// ChangeTime is the status-change time.
+func (o Owner) ChangeTime() time.Time { return o.changeTime }
+
+// Birth is the creation time (zero when unknown).
+func (o Owner) Birth() time.Time { return o.birth }
+
+// BirthKnown reports whether the platform keeps a creation time.
+func (o Owner) BirthKnown() bool { return o.birthKnown }
 
 // UnixMode returns a FileMode's permission bits as chmod takes them, with setuid/setgid/sticky.
 func UnixMode(m fs.FileMode) int {

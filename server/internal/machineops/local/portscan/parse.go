@@ -112,7 +112,7 @@ func ParsePs(out string) map[int]Proc {
 		if len(f) > 3 {
 			cmd = filepath.Base(strings.Join(f[3:], " "))
 		}
-		procs[pid] = Proc{PPID: ppid, TTY: tty, Cmd: cmd}
+		procs[pid] = Proc{ppid: ppid, tty: tty, cmd: cmd}
 	}
 	return procs
 }
@@ -141,7 +141,7 @@ func ParseLsof(out string) []Listener {
 			if err != nil || port <= 0 {
 				continue
 			}
-			ls = append(ls, Listener{PID: pid, Port: port, Addr: strings.Trim(v[:i], "[]"), Cmd: cmd})
+			ls = append(ls, Listener{pid: pid, port: port, addr: strings.Trim(v[:i], "[]"), cmd: cmd})
 		}
 	}
 	return ls

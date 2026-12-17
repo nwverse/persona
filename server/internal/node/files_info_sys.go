@@ -13,12 +13,12 @@ import (
 func fileInfoSys(info os.FileInfo, path string) fileOwner {
 	o := fileinfo.Sys(info, path)
 	return fileOwner{
-		uid:        o.UID,
-		gid:        o.GID,
-		ok:         o.OK,
-		ctime:      o.ChangeTime,
-		birth:      o.Birth,
-		birthKnown: o.BirthKnown,
+		uid:        o.UID(),
+		gid:        o.GID(),
+		ok:         o.OK(),
+		ctime:      o.ChangeTime(),
+		birth:      o.Birth(),
+		birthKnown: o.BirthKnown(),
 	}
 }
 

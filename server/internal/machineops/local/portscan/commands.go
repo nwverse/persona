@@ -14,23 +14,17 @@ import (
 // ArgvReader returns a process's authoritative argv (used by the macOS sysctl name cache).
 type ArgvReader func(pid int) ([]string, error)
 
-// Options configure the platform process listing.
-type Options struct {
-	// ReadArgv reads a process argv on macOS; nil keeps the fallback that names a process by its
-	// kernel comm. The node injects its shared, platform-specific argv reader.
-	ReadArgv ArgvReader
-}
-
 // ListProcs returns the process table for the current operating system: /proc on Linux, the
 // kern.proc sysctl (with a ps fallback) on macOS, a Toolhelp snapshot on Windows, and ps elsewhere.
-func ListProcs(ctx context.Context, opts Options) (map[int]Proc, error) {
+// readArgv supplies the macOS authoritative argv reader; nil names processes by kernel comm.
+func ListProcs(ctx context.Context, readArgv ArgvReader) (map[int]Proc, error) {
 	switch runtime.GOOS {
 	case "linux":
 		return ProcfsProcs("/proc")
 	case "windows":
 		return WinProcs()
 	case "darwin":
-		if procs, err := SysctlProcs(opts.ReadArgv); err == nil {
+		if procs, err := SysctlProcs(readArgv); err == nil {
 			return procs, nil
 		}
 		return PsProcs(ctx)

@@ -390,7 +390,7 @@ var portDialer = localport.Dial
 // listProcs reads the process table: in-process on Linux (/proc), macOS (the kern.proc sysctl; ps if that fails) and
 // Windows (a Toolhelp snapshot), with ps elsewhere.
 func listProcs(ctx context.Context) (map[int]proc, error) {
-	procs, err := portscan.ListProcs(ctx, portscan.Options{ReadArgv: updateProcessArgv})
+	procs, err := portscan.ListProcs(ctx, updateProcessArgv)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +526,7 @@ func parseProcNet(data string) map[uint64]listener {
 	in := portscan.ParseProcNet(data)
 	out := make(map[uint64]listener, len(in))
 	for ino, l := range in {
-		out[ino] = listener{port: l.Port, addr: l.Addr}
+		out[ino] = listener{port: l.Port(), addr: l.Addr()}
 	}
 	return out
 }

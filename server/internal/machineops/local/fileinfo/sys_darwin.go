@@ -14,8 +14,8 @@ func Sys(info os.FileInfo, _ string) Owner {
 	if !ok {
 		return Owner{}
 	}
-	return Owner{UID: int(st.Uid), GID: int(st.Gid), OK: true,
-		ChangeTime: ChangeTime(info), Birth: time.Unix(st.Birthtimespec.Unix()), BirthKnown: true}
+	return Owner{uid: int(st.Uid), gid: int(st.Gid), ok: true,
+		changeTime: ChangeTime(info), birth: time.Unix(st.Birthtimespec.Unix()), birthKnown: true}
 }
 
 // ChangeTime is the ctime from stat.

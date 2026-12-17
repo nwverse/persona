@@ -44,7 +44,7 @@ func TestParseWinTCP4(t *testing.T) {
 		winTCP4Row(winTCPListen, "0.0.0.0", 8000, 4300),
 		winTCP4Row(5, "127.0.0.1", 50000, 4242), // ESTABLISHED
 	)
-	want := []Listener{{PID: 4242, Port: 5173, Addr: "127.0.0.1"}, {PID: 4300, Port: 8000, Addr: "0.0.0.0"}}
+	want := []Listener{{pid: 4242, port: 5173, addr: "127.0.0.1"}, {pid: 4300, port: 8000, addr: "0.0.0.0"}}
 	if got := ParseWinTCP4(b); !slices.Equal(got, want) {
 		t.Fatalf("ParseWinTCP4:\n got %+v\nwant %+v", got, want)
 	}
@@ -57,7 +57,7 @@ func TestParseWinTCP6(t *testing.T) {
 		winTCP6Row(winTCPListen, "::", 0, 3000, 4401),
 		winTCP6Row(winTCPListen, "fe80::1", 7, 9229, 4500),
 	)
-	want := []Listener{{PID: 4401, Port: 3000, Addr: "::1"}, {PID: 4401, Port: 3000, Addr: "::"}, {PID: 4500, Port: 9229, Addr: "fe80::1"}}
+	want := []Listener{{pid: 4401, port: 3000, addr: "::1"}, {pid: 4401, port: 3000, addr: "::"}, {pid: 4500, port: 9229, addr: "fe80::1"}}
 	if got := ParseWinTCP6(b); !slices.Equal(got, want) {
 		t.Fatalf("ParseWinTCP6:\n got %+v\nwant %+v", got, want)
 	}
@@ -66,7 +66,7 @@ func TestParseWinTCP6(t *testing.T) {
 // A table cut short (or empty) gives the whole rows it has, never a read past the end.
 func TestParseWinTCPShort(t *testing.T) {
 	b := winTable(winTCP4Row(winTCPListen, "127.0.0.1", 5173, 1), winTCP4Row(winTCPListen, "127.0.0.1", 5174, 2))
-	if got := ParseWinTCP4(b[:len(b)-1]); len(got) != 1 || got[0].Port != 5173 {
+	if got := ParseWinTCP4(b[:len(b)-1]); len(got) != 1 || got[0].port != 5173 {
 		t.Fatalf("cut short: %+v", got)
 	}
 	if got := ParseWinTCP4(nil); got != nil {
@@ -80,27 +80,27 @@ func TestParseWinTCPShort(t *testing.T) {
 // The process table from a snapshot: no terminals; a parent link only to a parent that started no later.
 func TestWinProcTable(t *testing.T) {
 	t0 := time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)
-	procs := WinProcTable([]WinEntry{
-		{PID: 4, PPID: 0, Name: "System"},
-		{PID: 900, PPID: 4, Name: "bash.exe", Start: t0},
-		{PID: 950, PPID: 900, Name: "claude.exe", Start: t0.Add(time.Second)},
-		{PID: 960, PPID: 950, Name: "node.exe", Start: t0.Add(2 * time.Second)},
-		{PID: 970, PPID: 980, Name: "python.exe", Start: t0.Add(3 * time.Second)}, // 980 is newer: not its parent
-		{PID: 980, PPID: 4, Name: "notepad.exe", Start: t0.Add(time.Hour)},
-		{PID: 990, PPID: 900, Name: "svc.exe"}, // start unknown
-		{PID: 0, PPID: 0, Name: "[System Process]"},
+	procs := WinProcTable([]winEntry{
+		{pid: 4, ppid: 0, name: "System"},
+		{pid: 900, ppid: 4, name: "bash.exe", start: t0},
+		{pid: 950, ppid: 900, name: "claude.exe", start: t0.Add(time.Second)},
+		{pid: 960, ppid: 950, name: "node.exe", start: t0.Add(2 * time.Second)},
+		{pid: 970, ppid: 980, name: "python.exe", start: t0.Add(3 * time.Second)}, // 980 is newer: not its parent
+		{pid: 980, ppid: 4, name: "notepad.exe", start: t0.Add(time.Hour)},
+		{pid: 990, ppid: 900, name: "svc.exe"}, // start unknown
+		{pid: 0, ppid: 0, name: "[System Process]"},
 	})
 	for pid, ppid := range map[int]int{950: 900, 960: 950, 970: 0, 990: 0, 0: 0, 4: 0} {
-		if got := procs[pid].PPID; got != ppid {
+		if got := procs[pid].ppid; got != ppid {
 			t.Errorf("parent of %d = %d, want %d", pid, got, ppid)
 		}
 	}
 	for pid, p := range procs {
-		if p.TTY != "" {
-			t.Errorf("%d has a terminal %q", pid, p.TTY)
+		if p.tty != "" {
+			t.Errorf("%d has a terminal %q", pid, p.tty)
 		}
 	}
-	if procs[960].Cmd != "node.exe" {
+	if procs[960].cmd != "node.exe" {
 		t.Errorf("960 = %+v", procs[960])
 	}
 	got := Owned([]int{950}, procs)
@@ -114,13 +114,13 @@ func TestWinProcTable(t *testing.T) {
 func TestPaneListenersFindWhatTheTreeLost(t *testing.T) {
 	roots := map[string][]int{"orca:t1:l1": {100, 101}, "w1:p1": {200}}
 	all := []Listener{
-		{PID: 101, Port: 3000, Addr: "127.0.0.1"},
-		{PID: 300, Port: 5173, Addr: "127.0.0.1"},
-		{PID: 300, Port: 5173, Addr: "::1"},
-		{PID: 100, Port: 41000, Addr: "127.0.0.1"},
-		{PID: 400, Port: 8080, Addr: "0.0.0.0"},
-		{PID: 500, Port: 9000, Addr: "127.0.0.1"},
-		{PID: 600, Port: 4000, Addr: "127.0.0.1"},
+		{pid: 101, port: 3000, addr: "127.0.0.1"},
+		{pid: 300, port: 5173, addr: "127.0.0.1"},
+		{pid: 300, port: 5173, addr: "::1"},
+		{pid: 100, port: 41000, addr: "127.0.0.1"},
+		{pid: 400, port: 8080, addr: "0.0.0.0"},
+		{pid: 500, port: 9000, addr: "127.0.0.1"},
+		{pid: 600, port: 4000, addr: "127.0.0.1"},
 	}
 	env := map[int][]string{100: {"orca:t1:l1"}, 300: {"orca:t1:l1"}, 400: {"orca:t9:l9"}, 600: {"w1:p1", "orca:t1:l1"}}
 	asked := map[int]int{}

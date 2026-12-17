@@ -40,12 +40,12 @@ func ProcfsListeners(root string, pids []int) []Listener {
 				continue
 			}
 			if l, ok := socks[ino]; ok {
-				l.PID = pid
+				l.pid = pid
 				ls = append(ls, l)
 			}
 		}
 	}
-	slices.SortFunc(ls, func(a, b Listener) int { return a.Port - b.Port })
+	slices.SortFunc(ls, func(a, b Listener) int { return a.port - b.port })
 	return ls
 }
 
@@ -53,7 +53,7 @@ func ProcfsListeners(root string, pids []int) []Listener {
 func ParseProcNet(data string) map[uint64]Listener {
 	out := map[uint64]Listener{}
 	ParseProcNetListen(data, func(ino uint64, port int, addr string) {
-		out[ino] = Listener{Port: port, Addr: addr}
+		out[ino] = Listener{port: port, addr: addr}
 	})
 	return out
 }

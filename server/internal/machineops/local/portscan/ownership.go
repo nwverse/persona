@@ -9,8 +9,8 @@ import (
 func Children(procs map[int]Proc) map[int][]int {
 	children := map[int][]int{}
 	for pid, p := range procs {
-		if p.PPID > 0 && p.PPID != pid {
-			children[p.PPID] = append(children[p.PPID], pid)
+		if p.ppid > 0 && p.ppid != pid {
+			children[p.ppid] = append(children[p.ppid], pid)
 		}
 	}
 	for _, c := range children {
@@ -43,7 +43,7 @@ func OwnedWithIndex(roots []int, procs map[int]Proc, children map[int][]int, byT
 		if _, ok := procs[r]; !ok {
 			continue
 		}
-		if t := procs[r].TTY; t != "" {
+		if t := procs[r].tty; t != "" {
 			ttys[t] = true
 		}
 		walk(r)
@@ -56,7 +56,7 @@ func OwnedWithIndex(roots []int, procs map[int]Proc, children map[int][]int, byT
 		}
 	} else if len(ttys) > 0 {
 		for pid, p := range procs {
-			if p.TTY != "" && ttys[p.TTY] {
+			if p.tty != "" && ttys[p.tty] {
 				walk(pid)
 			}
 		}

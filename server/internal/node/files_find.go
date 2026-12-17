@@ -36,8 +36,14 @@ const (
 // findTTL is how long a directory's list is reused: the palette is opened again and again while someone works.
 var findTTL = 10 * time.Second
 
-// FindResult is the list fs.find returns. Its shape and JSON tags are owned by the standalone scanner.
-type FindResult = filescan.Result
+// FindResult is the list fs.find returns on the wire. The listing engine lives in
+// machineops/local/filescan and returns an encapsulated result; this is the JSON shape.
+type FindResult struct {
+	Cwd       string   `json:"cwd"`
+	Files     []string `json:"files"`
+	Truncated bool     `json:"truncated"`
+	Source    string   `json:"source"` // "git" or "walk"
+}
 
 type findEntry struct {
 	done chan struct{}
@@ -52,7 +58,7 @@ var finds = struct {
 }{m: map[string]*findEntry{}}
 
 func (n *Node) findScanner() *filescan.Scanner {
-	return &filescan.Scanner{Home: n.home, Guard: n.offLimitsResolved}
+	return filescan.NewScanner(n.home, n.offLimitsResolved)
 }
 
 func (n *Node) findFiles(ctx context.Context, dir string, limit int) (*FindResult, error) {
@@ -139,5 +145,6 @@ func evictFinds(keep string) {
 }
 
 func (n *Node) listFiles(ctx context.Context, real string, limit int) (*FindResult, error) {
-	return n.findScanner().List(ctx, real, limit), nil
+	r := n.findScanner().List(ctx, real, limit)
+	return &FindResult{Files: r.Files(), Truncated: r.Truncated(), Source: r.Source()}, nil
 }
