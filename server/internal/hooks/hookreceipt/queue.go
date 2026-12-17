@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,6 +24,7 @@ type Queue struct {
 	mu      sync.Mutex
 	pending []entry
 	signals map[string]*signal
+	history map[scope]*history
 }
 
 type entry struct {
@@ -62,6 +64,9 @@ func (q *Queue) expire(now time.Time) {
 // Boundary ignores replayed events and queued prompts. Only a fresh main
 // session invalidates all agents. A stop belongs to the agent that emitted it.
 func (q *Queue) Boundary(event, session, agent string, resume bool) {
+	if !resume {
+		q.resetHistory(scope{hookwire.SessionID(session), hookwire.AgentID(agent)}, event)
+	}
 	reset := event == "SessionStart" && agent == ""
 	if resume || (!reset && event != "Stop") {
 		return

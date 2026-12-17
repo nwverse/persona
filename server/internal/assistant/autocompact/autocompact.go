@@ -140,8 +140,8 @@ func (c *Component) tryMainAutoCompact(ctx context.Context, machine, sid string,
 		return false, false
 	}
 	policy := v.policy
-	if role == "leader" {
-		policy = policy.WithTag("leader")
+	if role != "main" {
+		policy = policy.WithTag(role)
 	}
 	return c.book.TryCompact(ctx, bookHost{c: c}, maincompact.NewRef(machine, sid), policy, ignoreQueuedRelays)
 }

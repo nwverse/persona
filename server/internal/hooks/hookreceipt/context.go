@@ -1,0 +1,214 @@
+package hookreceipt
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/hooks/reportindex"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type scope struct {
+	session hookwire.SessionID
+	agent   hookwire.AgentID
+}
+type document struct {
+	Source string          `json:"source"`
+	Index  json.RawMessage `json:"MANIFEST.json"`
+	File   string          `json:"index_path,omitempty"`
+}
+type handle struct {
+	Tool   string             `json:"tool"`
+	Bytes  int                `json:"bytes"`
+	Path   string             `json:"path"`
+	Offset int                `json:"offset,omitempty"`
+	Result hookwire.ToolUseID `json:"tool_use_id,omitempty"`
+}
+type history struct {
+	touched        time.Time
+	docs           []document
+	handles        []handle
+	seen           []hookwire.ToolUseID
+	total          int
+	warned, folded bool
+}
+
+// Observe adds local context before Attach calculates remaining delivery space.
+// Keep only compact indexes and pointers to existing files, never tool bodies.
+func (q *Queue) Observe(in hookwire.Input, rows []proto.Session, out any) any {
+	if in.SessionID == "" {
+		return out
+	}
+	key := scope{in.SessionID, in.AgentID}
+	switch in.HookEventName {
+	case "SubagentStop":
+		if in.AgentID == "" {
+			return out
+		}
+		q.mu.Lock()
+		h := q.history[key]
+		delete(q.history, key)
+		q.mu.Unlock()
+		if h == nil || len(h.docs) == 0 {
+			return out
+		}
+		for i := range h.docs {
+			d := &h.docs[i]
+			if dir, err := os.MkdirTemp("", "report-*"); err == nil {
+				file := filepath.Join(dir, "MANIFEST.json")
+				if os.WriteFile(file, d.Index, 0600) == nil {
+					d.File = file
+					time.AfterFunc(24*time.Hour, func() { _ = os.Remove(file); _ = os.Remove(dir) })
+				} else {
+					_ = os.Remove(dir)
+				}
+			}
+		}
+		return extend(out, in.HookEventName, map[string]any{"reports": h.docs, "read": "Read(source, offset=from, limit=to-from+1)"})
+	case "PostToolUse":
+	default:
+		return out
+	}
+	var doc document
+	if in.ToolName == "Write" && in.AgentID != "" {
+		var w struct {
+			Path    string `json:"file_path"`
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(in.ToolInput, &w) != nil || len(w.Path) > 512 || !strings.EqualFold(filepath.Ext(w.Path), ".md") {
+			return out
+		}
+		doc = document{Source: w.Path, Index: reportindex.Build(w.Content)}
+	} else if in.ToolName != "Read" && in.ToolName != "Bash" {
+		return out
+	}
+	high := false
+	for i := range rows {
+		row := &rows[i]
+		if row.SessionID == string(in.SessionID) {
+			high = row.ContextWindow > 0 && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
+			break
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	h := q.entryFor(key)
+	if doc.Source != "" {
+		h.docs = slices.DeleteFunc(h.docs, func(d document) bool { return d.Source == doc.Source })
+		h.docs = append(h.docs, doc)
+		if len(h.docs) > 4 {
+			h.docs = h.docs[1:]
+		}
+		return out
+	}
+	if in.ToolUseID != "" {
+		if slices.Contains(h.seen, in.ToolUseID) {
+			return out
+		}
+		h.seen = append(h.seen, in.ToolUseID)
+		if len(h.seen) > 128 {
+			h.seen = h.seen[1:]
+		}
+	}
+	size := len(in.ToolResponse)
+	if size == 0 || string(in.ToolResponse) == "null" {
+		return out
+	}
+	h.total += size
+	if size >= 8192 {
+		ref := handle{Tool: in.ToolName, Bytes: size, Path: in.TranscriptPath, Result: in.ToolUseID}
+		if in.ToolName == "Read" {
+			var r struct {
+				Path   string `json:"file_path"`
+				Offset int    `json:"offset"`
+			}
+			if json.Unmarshal(in.ToolInput, &r) == nil && r.Path != "" {
+				ref.Path = r.Path
+				ref.Offset = max(1, r.Offset)
+				ref.Result = ""
+			}
+		}
+		if len(ref.Path) > 0 && len(ref.Path) <= 512 && (ref.Result != "" || ref.Offset > 0) {
+			h.handles = append(h.handles, ref)
+			if len(h.handles) > 4 {
+				h.handles = h.handles[1:]
+			}
+		}
+	}
+	signal := map[string]any{}
+	if !h.warned && h.total > 64<<10 {
+		h.warned = true
+		signal["turn_output_bytes"] = h.total
+		signal["budget_bytes"] = 64 << 10
+		signal["next_read_limit_lines"] = 100
+	}
+	if !high {
+		h.folded = false
+	}
+	if high && !h.folded && len(h.handles) > 0 {
+		h.folded = true
+		signal["context_percent_at_least"] = 60
+		signal["replace_prior_outputs_with"] = h.handles
+		signal["reread"] = "Read(path,offset,limit=100) or filter transcript tool_result by tool_use_id"
+	}
+	if len(signal) == 0 {
+		return out
+	}
+	return extend(out, in.HookEventName, signal)
+}
+
+func (q *Queue) entryFor(k scope) *history {
+	if q.history == nil {
+		q.history = make(map[scope]*history)
+	}
+	h := q.history[k]
+	if h == nil {
+		if len(q.history) >= maxPending {
+			oldest := k
+			t := time.Now()
+			for id, v := range q.history {
+				if v.touched.Before(t) {
+					oldest, t = id, v.touched
+				}
+			}
+			delete(q.history, oldest)
+		}
+		h = &history{}
+		q.history[k] = h
+	}
+	h.touched = time.Now()
+	return h
+}
+
+func (q *Queue) resetHistory(k scope, event string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if event == "SessionStart" && k.agent == "" {
+		for id := range q.history {
+			if id.session == k.session {
+				delete(q.history, id)
+			}
+		}
+	} else if h := q.history[k]; h != nil {
+		h.total, h.warned, h.seen = 0, false, nil
+	}
+}
+
+func extend(out any, event string, value any) any {
+	r, ok := out.(result)
+	if !ok && out != nil {
+		return out
+	}
+	raw, _ := json.Marshal(value)
+	r.Output.Event = event
+	if r.Output.Text != "" {
+		r.Output.Text += "\n\n"
+	}
+	r.Output.Text += string(raw)
+	return r
+}
