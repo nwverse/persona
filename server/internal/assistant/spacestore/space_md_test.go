@@ -27,6 +27,7 @@ const original = "before\n" + begin + "\nold\n" + end + "\nafter"
 const latest = "changed\n" + begin + "\nnew\n" + end + "\nrest"
 
 type fleet struct {
+	template             string
 	devices              []w.Device
 	trusted              []string
 	archived, sensitive  bool
@@ -36,7 +37,7 @@ type fleet struct {
 	hook                 func(string, w.SpaceMDCall) string
 }
 
-func (f *fleet) Template(context.Context, string) string { return initial }
+func (f *fleet) Template(context.Context, string) string { return f.template }
 func (f *fleet) Directory(context.Context, string) string {
 	if f.archived {
 		return ""
@@ -52,7 +53,7 @@ func (f *fleet) Announced(id string) bool                     { return id != f.o
 func (f *fleet) Prepare(_ context.Context, id, slug string) error {
 	f.ops = append(f.ops, id+":prepare")
 	if _, ok := f.files[id]; !ok {
-		f.files[id] = initial
+		f.files[id] = f.template
 	}
 	return nil
 }
@@ -102,7 +103,7 @@ func fixture(t *testing.T) (*Store, *fleet) {
 	if err = d.TruncateForTest(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	f := &fleet{devices: []w.Device{{ID: "node-a", Online: true}}, trusted: []string{"node-a"}, files: map[string]string{"node-a": original}}
+	f := &fleet{template: initial, devices: []w.Device{{ID: "node-a", Online: true}}, trusted: []string{"node-a"}, files: map[string]string{"node-a": original}}
 	s := New(t.Context(), d, f, t.Logf)
 	t.Cleanup(func() { s.Wait(context.Background(), slug) })
 	return s, f
@@ -711,5 +712,51 @@ func TestSpaceDocReadAfterDisconnect(t *testing.T) {
 	f.ops = nil
 	if body := request(t, s, "GET", w.SpaceMDPut{}, 200); !strings.Contains(body, "added notes") || len(f.ops) != 0 {
 		t.Fatal(body, f.ops)
+	}
+}
+
+func TestSpaceDocSeededTemplateDriftStaysProvisional(t *testing.T) {
+	for _, kind := range []string{"primary", "former"} {
+		t.Run(kind, func(t *testing.T) {
+			s, f := fixture(t)
+			ctx := t.Context()
+			f.devices[0].Online = false
+			f.devices = append(f.devices, w.Device{ID: "node-b", Online: true})
+			f.trusted = []string{"node-a", "node-b"}
+			if kind == "former" {
+				// No current primary. The session host appears before the original.
+				f.trusted = []string{"", "node-b", "node-a"}
+				f.former = "node-a"
+			}
+			want := "\t" + original + "\r\n"
+			f.files["node-a"] = want
+			request(t, s, "GET", w.SpaceMDPut{}, 200)
+			if !read(t, s).Provisional {
+				t.Fatal("offline original was not protected")
+			}
+			s.BeforePrepare(ctx, slug, "node-b")
+			if err := f.Prepare(ctx, "node-b", slug); err != nil {
+				t.Fatal(err)
+			}
+			s.Prepared(ctx, slug, "node-b", doc.Read(f.files["node-b"]).Digest)
+			wait(t, s)
+			f.template = "renamed " + initial
+			body := request(t, s, "GET", w.SpaceMDPut{}, 200)
+			if !strings.Contains(body, `"provisional":true`) || f.files["node-b"] != initial {
+				t.Fatal(body, f.ops)
+			}
+			request(t, s, "PUT", w.SpaceMDPut{BaseDigest: read(t, s).Digest, Content: "unsafe"}, 409)
+			s.Signal(slug, true)
+			wait(t, s)
+			if !read(t, s).Provisional || f.files["node-b"] != initial {
+				t.Fatal("seed became authoritative", f.ops)
+			}
+			f.devices[0].Online = true
+			s.Signal(slug, true)
+			wait(t, s)
+			if v := read(t, s); v.Provisional || v.Machine != "node-a" || v.Content != want || f.files["node-a"] != want {
+				t.Fatal(v, f.ops)
+			}
+		})
 	}
 }

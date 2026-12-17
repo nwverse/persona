@@ -66,10 +66,24 @@ func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets [
 	}
 	next := db.SpaceDoc{Slug: slug, Content: initial, Source: "template"}
 	var original db.SpaceDoc
-	pending := false
+	// Probe original computers first, regardless of catalog order. A session
+	// host may have seeded a template before a rename or language change.
+	// Its bytes alone cannot establish ownership while an original is pending.
+	var originals, others []target
 	for _, m := range targets {
 		if !m.candidate {
 			continue
+		}
+		if m.primary || s.fleet.Original(ctx, m.id) {
+			originals = append(originals, m)
+		} else {
+			others = append(others, m)
+		}
+	}
+	pending := false
+	for i, m := range append(originals, others...) {
+		if i == len(originals) && pending {
+			break
 		}
 		if !m.online {
 			pending = true

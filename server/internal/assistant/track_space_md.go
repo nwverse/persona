@@ -41,14 +41,16 @@ func (s *Service) documentHTTP(w http.ResponseWriter, r *http.Request) {
 
 type documentFleet struct{ s *Service }
 
-func (s *Service) spaceDocs() *spacestore.Store {
+func (s *Service) spaceDocs() *spacestore.Store { return s.initSpaceDocs(s.runCtx()) }
+
+func (s *Service) initSpaceDocs(ctx context.Context) *spacestore.Store {
 	d, ok := s.store().(spacestore.Repository)
 	if !ok {
 		return nil
 	}
 	r := &s.trackReg
 	r.documentOnce.Do(func() {
-		r.docs = spacestore.New(s.runCtx(), d, documentFleet{s}, s.logf)
+		r.docs = spacestore.New(ctx, d, documentFleet{s}, s.logf)
 	})
 	return r.docs
 }
