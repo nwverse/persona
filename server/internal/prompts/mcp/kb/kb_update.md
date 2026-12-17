@@ -1,4 +1,4 @@
-dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=root)/milestones/sources/mode user-only; omit milestone id to add; reference/full restore.{{template "shared/mcp_language" .}}
+KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memory tombstones.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -10,16 +10,13 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
       "enum": ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"]
     },
     "id": {
-      "type": "string",
-      "description": "ID/name"
+      "type": "string"
     },
     "create": {
-      "type": "boolean",
-      "description": "create"
+      "type": "boolean"
     },
     "stable_identity": {
       "type": "array",
-      "description": "new people",
       "items": {
         "type": "object",
         "required": ["kind", "value"],
@@ -30,16 +27,14 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
       }
     },
     "op_id": {
-      "type": "string",
-      "description": "replay"
+      "type": "string"
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "end"
+      "description": "timeline end"
     },
     "ack_timeline_hash": {
-      "type": "string",
-      "description": "hash"
+      "type": "string"
     },
     "merge_into": {
       "type": "string"
@@ -60,9 +55,7 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
         "remove": { "type": "boolean" }
       }
     },
-    "name": {
-      "type": "string"
-    },
+    "name": { "type": "string" },
     "project_kind": {
       "type": "string",
       "enum": ["short", "long"]
@@ -80,15 +73,9 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
       "type": "string",
       "enum": ["active", "paused", "done"]
     },
-    "goal": {
-      "type": "string"
-    },
-    "my_role": {
-      "type": "string"
-    },
-    "note": {
-      "type": "string"
-    },
+    "goal": { "type": "string" },
+    "my_role": { "type": "string" },
+    "note": { "type": "string" },
     "communication_style": {
       "type": "string",
       "description": "chats/people"
@@ -97,20 +84,16 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
       "type": "string",
       "enum": ["P0", "P1", "P2", "P3"]
     },
-    "relevance": {
-      "type": "integer"
-    },
+    "relevance": { "type": "integer" },
     "tags": {
       "type": "array",
       "items": { "type": "string" }
     },
     "summary": {
-      "type": "string",
-      "description": "summary"
+      "type": "string"
     },
     "log": {
-      "type": "string",
-      "description": "log"
+      "type": "string"
     },
     "aliases": {
       "type": "array",
@@ -118,10 +101,7 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
     },
     "remove_aliases": {
       "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "description": "projects"
+      "items": { "type": "string" }
     },
     "chats": {
       "type": "array",
@@ -147,17 +127,33 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
       "type": "array",
       "items": { "type": "string" }
     },
+    "remove_projects": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "retire_memory": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
     "relations_add": {
       "type": "array",
-      "description": "owns|reports_to|depends_on|consumes_from|overlaps_with|decides_for",
+      "description": "relation kind",
       "items": {
         "type": "object",
         "required": ["kind", "to"],
         "properties": {
           "kind": { "type": "string" },
-          "to": { "type": "string", "description": "ref" },
+          "to": { "type": "string" },
           "weight": { "type": "integer" },
-          "basis": { "type": "string", "description": "<=160B" },
+          "basis": { "type": "string" },
           "source": { "type": "string" }
         }
       }
@@ -169,7 +165,7 @@ dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(""=ro
         "required": ["kind", "to"],
         "properties": {
           "kind": { "type": "string" },
-          "to": { "type": "string", "description": "ref" }
+          "to": { "type": "string" }
         }
       }
     }

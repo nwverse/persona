@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "dirs=machine:path; merge/unmerge alone; tags win; remove_* unlinks; parent(\"\"=root)/milestones/sources/mode user-only; omit milestone id to add; reference/full restore.",
+  "description": "KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memory tombstones.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -22,16 +22,13 @@
         ]
       },
       "id": {
-        "type": "string",
-        "description": "ID/name"
+        "type": "string"
       },
       "create": {
-        "type": "boolean",
-        "description": "create"
+        "type": "boolean"
       },
       "stable_identity": {
         "type": "array",
-        "description": "new people",
         "items": {
           "type": "object",
           "required": [
@@ -56,16 +53,14 @@
         }
       },
       "op_id": {
-        "type": "string",
-        "description": "replay"
+        "type": "string"
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "end"
+        "description": "timeline end"
       },
       "ack_timeline_hash": {
-        "type": "string",
-        "description": "hash"
+        "type": "string"
       },
       "merge_into": {
         "type": "string"
@@ -166,12 +161,10 @@
         }
       },
       "summary": {
-        "type": "string",
-        "description": "summary"
+        "type": "string"
       },
       "log": {
-        "type": "string",
-        "description": "log"
+        "type": "string"
       },
       "aliases": {
         "type": "array",
@@ -183,8 +176,7 @@
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "projects"
+        }
       },
       "chats": {
         "type": "array",
@@ -222,9 +214,33 @@
           "type": "string"
         }
       },
+      "remove_projects": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "retire_memory": {
+        "type": "array",
+        "maxItems": 10,
+        "items": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "relations_add": {
         "type": "array",
-        "description": "owns|reports_to|depends_on|consumes_from|overlaps_with|decides_for",
+        "description": "relation kind",
         "items": {
           "type": "object",
           "required": [
@@ -236,15 +252,13 @@
               "type": "string"
             },
             "to": {
-              "type": "string",
-              "description": "ref"
+              "type": "string"
             },
             "weight": {
               "type": "integer"
             },
             "basis": {
-              "type": "string",
-              "description": "\u003c=160B"
+              "type": "string"
             },
             "source": {
               "type": "string"
@@ -265,8 +279,7 @@
               "type": "string"
             },
             "to": {
-              "type": "string",
-              "description": "ref"
+              "type": "string"
             }
           }
         }

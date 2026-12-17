@@ -63,8 +63,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
     },
     "quality_defect": {
-      "type": "boolean",
-      "description": "substantive_new: unmet goal/worker fault"
+      "type": "boolean"
     },
     "checks": {
       "type": "array",
@@ -148,6 +147,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           "label": {"type": "string"},
           "leads_to": {"type": "string", "maxLength": 80},
           "grants_execute": {"type": "boolean"},
+          "attests_delivery": {"type": "boolean"},
           "follow_up_message": {
             "type": "object",
             "required": ["channel", "identity", "target", "text"],

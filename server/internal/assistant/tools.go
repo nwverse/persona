@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -2969,19 +2970,11 @@ func unverifiedAgyTurn(c proto.Session) bool {
 	return agyTerminalSession(c) && !c.NativeTurnVerified && (c.State == proto.StateWorking || c.State == proto.StateUnread)
 }
 
-// kbWriteCheckKey carries what a knowledge-base write from a conversation is checked against (withKBWriteCheck).
-type kbWriteCheckKey struct{}
-
-// withKBWriteCheck gives toolKB the check of the words a kb_update writes, for the conversation that calls it.
 func withKBWriteCheck(ctx context.Context, check func(text string) error) context.Context {
-	return context.WithValue(ctx, kbWriteCheckKey{}, check)
+	return kbtools.WithWriteCheck(ctx, check)
 }
 
-// kbWriteCheckOf is the check withKBWriteCheck gave ctx, nil for none.
-func kbWriteCheckOf(ctx context.Context) func(text string) error {
-	check, _ := ctx.Value(kbWriteCheckKey{}).(func(text string) error)
-	return check
-}
+func kbWriteCheckOf(ctx context.Context) func(text string) error { return kbtools.WriteCheckOf(ctx) }
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 

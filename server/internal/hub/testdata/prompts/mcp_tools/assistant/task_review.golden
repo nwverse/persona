@@ -102,8 +102,7 @@
         ]
       },
       "quality_defect": {
-        "type": "boolean",
-        "description": "substantive_new: unmet goal/worker fault"
+        "type": "boolean"
       },
       "checks": {
         "type": "array",
@@ -277,6 +276,9 @@
               "maxLength": 80
             },
             "grants_execute": {
+              "type": "boolean"
+            },
+            "attests_delivery": {
               "type": "boolean"
             },
             "follow_up_message": {

@@ -56,7 +56,7 @@ func TestKBUpdateRelationWriteGateIsUnconditional(t *testing.T) {
 
 func TestKBUpdateRelationBasisPassesThroughSensitivityText(t *testing.T) {
 	args := json.RawMessage(`{"name":"Project","relations_add":[{"basis":"sensitive basis","source":"private-source"}]}`)
-	text := UpdateText(args)
+	text := UpdateWriteText(args)
 	for _, want := range []string{"Project", "sensitive basis", "private-source"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("UpdateText omitted %q: %q", want, text)
