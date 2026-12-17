@@ -7,7 +7,7 @@ func Spaces(rows []db.SpaceConversation, target string, local, public func(strin
 	var ids []string
 	allowed := map[string]bool{}
 	for _, r := range rows {
-		if r.SessionID == "" || target != "" && target != r.SessionID || r.Space == "" || r.Deleted || r.Archived || !local(r.MachineID) {
+		if r.MachineID == "" || r.SessionID == "" || target != "" && target != r.SessionID || r.Space == "" || r.Deleted || r.Archived || !local(r.MachineID) {
 			continue
 		}
 		ok, known := allowed[r.Space]

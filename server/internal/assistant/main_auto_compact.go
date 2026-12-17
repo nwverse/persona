@@ -118,9 +118,12 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 	if machine == "" {
 		return
 	}
-	sids := s.compactSpaces(ctx, machine, "")
-	for _, id := range append(slices.Clone(cfg.Leaders), cfg.Main) {
-		if id != "" && !slices.Contains(sids, id) && (isMainSession(cfg, machine, id) || id != cfg.Main && s.directionMachine(ctx, cfg, id) == machine) {
+	sids := slices.DeleteFunc(s.compactSpaces(ctx, machine, ""), func(id string) bool { return id == cfg.Main || slices.Contains(cfg.Leaders, id) })
+	if isMainSession(cfg, machine, cfg.Main) {
+		sids = append(sids, cfg.Main)
+	}
+	for _, id := range cfg.Leaders {
+		if id != "" && id != cfg.Main && s.directionMachine(ctx, cfg, id) == machine {
 			sids = append(sids, id)
 		}
 	}

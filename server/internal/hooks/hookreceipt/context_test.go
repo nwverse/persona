@@ -20,6 +20,10 @@ func TestScopedReport(t *testing.T) {
 	if q.Observe(in, nil, nil) != nil {
 		t.Fatal("early delivery")
 	}
+	in.ToolName = "Edit"
+	in.ToolInput = hookwire.Payload(`{"file_path":"research.md","old_string":"42%","new_string":"51%"}`)
+	in.ToolResponse = hookwire.Payload(`{"originalFile":"## Findings\n42%"}`)
+	q.Observe(in, nil, nil)
 	in.HookEventName = "SubagentStop"
 	in.SessionID = "other"
 	if q.Observe(in, nil, nil) != nil {
@@ -33,7 +37,7 @@ func TestScopedReport(t *testing.T) {
 	}
 	d := v.Reports[0]
 	b, err := os.ReadFile(d.File)
-	if err != nil || filepath.Base(d.File) != "MANIFEST.json" || len(b) > 1024 || string(b) != string(d.Index) || !strings.Contains(string(b), "42%") {
+	if err != nil || filepath.Base(d.File) != "MANIFEST.json" || len(b) > 1024 || string(b) != string(d.Index) || !strings.Contains(string(b), "51%") {
 		t.Fatal(err, string(b))
 	}
 	if q.Observe(in, nil, nil) != nil {
@@ -43,7 +47,7 @@ func TestScopedReport(t *testing.T) {
 
 func TestToolVolumeAndInTurn(t *testing.T) {
 	var q Queue
-	in := hookwire.Input{SessionID: "chat", HookEventName: "PostToolUse", ToolName: "Read", ToolUseID: "one", ToolInput: hookwire.Payload(`{"file_path":"notes.md"}`), ToolResponse: hookwire.Payload(strings.Repeat("x", 64<<10))}
+	in := hookwire.Input{SessionID: "chat", HookEventName: "PostToolUse", ToolName: "Read", ToolUseID: "one", ToolInput: hookwire.Payload(`{"file_path":"notes.md"}`), ToolResponse: hookwire.Payload(`"` + strings.Repeat("x", (64<<10)-2) + `"`)}
 	rows := []proto.Session{{SessionID: "chat", ContextTokens: 59, ContextWindow: 100}}
 	if q.Observe(in, rows, nil) != nil || q.Observe(in, rows, nil) != nil {
 		t.Fatal("threshold or duplicate")
@@ -77,8 +81,30 @@ func TestToolVolumeAndInTurn(t *testing.T) {
 		t.Fatal("repeated warning")
 	}
 	q.Boundary("Stop", "chat", "", false)
-	in.ToolResponse = hookwire.Payload(strings.Repeat("x", 65537))
+	in.ToolResponse = hookwire.Payload(`"` + strings.Repeat("x", 65535) + `"`)
 	if q.Observe(in, rows, nil) == nil {
 		t.Fatal("missing new turn signal")
+	}
+}
+
+func TestHistoricalBashReference(t *testing.T) {
+	var q Queue
+	in := hookwire.Input{SessionID: "chat", HookEventName: "PostToolUse", ToolName: "Bash", ToolUseID: "first", TranscriptPath: "history.jsonl", ToolResponse: hookwire.Payload(`"` + strings.Repeat("z", 12000) + `"`)}
+	if q.Observe(in, nil, nil) != nil {
+		t.Fatal("missing water level")
+	}
+	q.Boundary("Stop", "chat", "", false)
+	in.ToolName = "Grep"
+	rows := []proto.Session{{SessionID: "chat", ContextTokens: 60, ContextWindow: 100}}
+	msg := q.Observe(in, rows, nil).(result).Output.Text
+	if !strings.Contains(msg, "history.jsonl") || !strings.Contains(msg, "first") || !strings.Contains(msg, "sha256_prefix") || strings.Contains(msg, "zzzz") {
+		t.Fatal(msg)
+	}
+	if q.Observe(in, nil, nil) != nil || q.Observe(in, rows, nil) != nil {
+		t.Fatal("stale inventory reset the signal")
+	}
+	q.Boundary("SessionStart", "chat", "", false)
+	if q.Observe(in, rows, nil) != nil {
+		t.Fatal("stale handle after restart")
 	}
 }

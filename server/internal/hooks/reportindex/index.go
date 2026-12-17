@@ -44,9 +44,17 @@ func Build(body string) json.RawMessage {
 	for raw := range strings.SplitSeq(body, "\n") {
 		lineNo++
 		line := strings.TrimSpace(raw)
+		if current != nil && (fence != "" || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~")) {
+			current.End = lineNo
+		}
 		if fence != "" {
 			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
 				fence = ""
+			} else if line != "" {
+				m.Empty = false
+				if current != nil {
+					current.Empty = false
+				}
 			}
 			continue
 		}

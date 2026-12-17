@@ -1,6 +1,8 @@
 package hookreceipt
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -23,6 +25,7 @@ type document struct {
 	File   string          `json:"index_path,omitempty"`
 }
 type handle struct {
+	Digest string             `json:"sha256_prefix"`
 	Tool   string             `json:"tool"`
 	Bytes  int                `json:"bytes"`
 	Path   string             `json:"path"`
@@ -47,93 +50,154 @@ func (q *Queue) Observe(in hookwire.Input, rows []proto.Session, out any) any {
 	key := scope{in.SessionID, in.AgentID}
 	switch in.HookEventName {
 	case "SubagentStop":
-		if in.AgentID == "" {
-			return out
-		}
-		q.mu.Lock()
-		h := q.history[key]
-		delete(q.history, key)
-		q.mu.Unlock()
-		if h == nil || len(h.docs) == 0 {
-			return out
-		}
-		for i := range h.docs {
-			d := &h.docs[i]
-			if dir, err := os.MkdirTemp("", "report-*"); err == nil {
-				file := filepath.Join(dir, "MANIFEST.json")
-				if os.WriteFile(file, d.Index, 0600) == nil {
-					d.File = file
-					time.AfterFunc(24*time.Hour, func() { _ = os.Remove(file); _ = os.Remove(dir) })
-				} else {
-					_ = os.Remove(dir)
-				}
-			}
-		}
-		return extend(out, in.HookEventName, map[string]any{"reports": h.docs, "read": "Read(source, offset=from, limit=to-from+1)"})
+		return q.finish(key, in, out)
 	case "PostToolUse":
+		if in.AgentID != "" && (in.ToolName == "Write" || in.ToolName == "Edit") {
+			q.noteDocument(key, in)
+		}
+		return q.pressure(key, in, rows, out)
 	default:
 		return out
 	}
-	var doc document
-	if in.ToolName == "Write" && in.AgentID != "" {
-		var w struct {
-			Path    string `json:"file_path"`
-			Content string `json:"content"`
-		}
-		if json.Unmarshal(in.ToolInput, &w) != nil || len(w.Path) > 512 || !strings.EqualFold(filepath.Ext(w.Path), ".md") {
-			return out
-		}
-		doc = document{Source: w.Path, Index: reportindex.Build(w.Content)}
-	} else if in.ToolName != "Read" && in.ToolName != "Bash" {
+}
+
+func (q *Queue) finish(key scope, in hookwire.Input, out any) any {
+	if in.AgentID == "" {
 		return out
 	}
-	high := false
+	q.mu.Lock()
+	h := q.history[key]
+	delete(q.history, key)
+	q.mu.Unlock()
+	if h == nil || len(h.docs) == 0 {
+		return out
+	}
+	for i := range h.docs {
+		d := &h.docs[i]
+		if dir, err := os.MkdirTemp("", "report-*"); err == nil {
+			file := filepath.Join(dir, "MANIFEST.json")
+			if os.WriteFile(file, d.Index, 0600) == nil {
+				d.File = file
+				time.AfterFunc(24*time.Hour, func() { _ = os.Remove(file); _ = os.Remove(dir) })
+			} else {
+				_ = os.Remove(dir)
+			}
+		}
+	}
+	return extend(out, in.HookEventName, map[string]any{"reports": h.docs, "read": "Read(source, offset=from, limit=to-from+1)"})
+}
+
+// Successful writes carry the actual content. An edit without its original
+// text invalidates the old line numbers. Never open an input-supplied path.
+func (q *Queue) noteDocument(key scope, in hookwire.Input) {
+	var w struct {
+		Path    string  `json:"file_path"`
+		Content *string `json:"content"`
+		Old     string  `json:"old_string"`
+		New     string  `json:"new_string"`
+		All     bool    `json:"replace_all"`
+	}
+	if json.Unmarshal(in.ToolInput, &w) != nil || len(w.Path) > 512 || !strings.EqualFold(filepath.Ext(w.Path), ".md") {
+		return
+	}
+	if in.ToolName == "Edit" {
+		var response struct {
+			Original *string `json:"originalFile"`
+		}
+		w.Content = nil
+		if json.Unmarshal(in.ToolResponse, &response) == nil && response.Original != nil && w.Old != "" && strings.Contains(*response.Original, w.Old) {
+			count := 1
+			if w.All {
+				count = -1
+			}
+			body := strings.Replace(*response.Original, w.Old, w.New, count)
+			w.Content = &body
+		}
+	}
+	doc := document{Source: w.Path}
+	if w.Content != nil {
+		doc.Index = reportindex.Build(*w.Content)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	h := q.entryFor(key)
+	h.docs = slices.DeleteFunc(h.docs, func(d document) bool { return d.Source == doc.Source })
+	if doc.Index == nil {
+		return
+	}
+	h.docs = append(h.docs, doc)
+	if len(h.docs) > 4 {
+		h.docs = h.docs[1:]
+	}
+}
+
+func reference(in hookwire.Input) handle {
+	size := len(in.ToolResponse)
+	if size < 8<<10 {
+		return handle{}
+	}
+	digest := sha256.Sum256(in.ToolResponse)
+	ref := handle{Tool: in.ToolName, Bytes: size, Path: in.TranscriptPath, Result: in.ToolUseID}
+	if in.ToolName == "Read" {
+		var r struct {
+			Path   string `json:"file_path"`
+			Offset int    `json:"offset"`
+		}
+		if json.Unmarshal(in.ToolInput, &r) == nil && r.Path != "" {
+			ref.Path = r.Path
+			ref.Offset = max(1, r.Offset)
+			ref.Result = ""
+		}
+	}
+
+	if len(ref.Path) == 0 || len(ref.Path) > 512 || len(ref.Result) > 128 || ref.Result == "" && ref.Offset == 0 {
+		return handle{}
+	}
+	ref.Digest = hex.EncodeToString(digest[:8])
+	return ref
+}
+
+func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out any) any {
+	count := in.ToolName == "Read" || in.ToolName == "Bash"
+	size := len(in.ToolResponse)
+	if size == 0 || string(in.ToolResponse) == "null" || len(in.ToolUseID) > 128 {
+		count = false
+	}
+	var ref handle
+	if count {
+		ref = reference(in)
+	}
+	known, high := false, false
 	for i := range rows {
 		row := &rows[i]
 		if row.SessionID == string(in.SessionID) {
-			high = row.ContextWindow > 0 && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
+			known = row.ContextWindow > 0
+			high = known && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
 			break
 		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	h := q.entryFor(key)
-	if doc.Source != "" {
-		h.docs = slices.DeleteFunc(h.docs, func(d document) bool { return d.Source == doc.Source })
-		h.docs = append(h.docs, doc)
-		if len(h.docs) > 4 {
-			h.docs = h.docs[1:]
-		}
+	h := q.history[key]
+	if count {
+		h = q.entryFor(key)
+	} else if h == nil {
 		return out
 	}
-	if in.ToolUseID != "" {
-		if slices.Contains(h.seen, in.ToolUseID) {
-			return out
-		}
-		h.seen = append(h.seen, in.ToolUseID)
-		if len(h.seen) > 128 {
-			h.seen = h.seen[1:]
-		}
-	}
-	size := len(in.ToolResponse)
-	if size == 0 || string(in.ToolResponse) == "null" {
-		return out
-	}
-	h.total += size
-	if size >= 8192 {
-		ref := handle{Tool: in.ToolName, Bytes: size, Path: in.TranscriptPath, Result: in.ToolUseID}
-		if in.ToolName == "Read" {
-			var r struct {
-				Path   string `json:"file_path"`
-				Offset int    `json:"offset"`
+
+	if count {
+		if in.ToolUseID != "" {
+			if slices.Contains(h.seen, in.ToolUseID) {
+				return out
 			}
-			if json.Unmarshal(in.ToolInput, &r) == nil && r.Path != "" {
-				ref.Path = r.Path
-				ref.Offset = max(1, r.Offset)
-				ref.Result = ""
+			h.seen = append(h.seen, in.ToolUseID)
+			if len(h.seen) > 128 {
+				h.seen = h.seen[1:]
 			}
 		}
-		if len(ref.Path) > 0 && len(ref.Path) <= 512 && (ref.Result != "" || ref.Offset > 0) {
+
+		h.total += size
+		if ref.Path != "" {
 			h.handles = append(h.handles, ref)
 			if len(h.handles) > 4 {
 				h.handles = h.handles[1:]
@@ -147,7 +211,7 @@ func (q *Queue) Observe(in hookwire.Input, rows []proto.Session, out any) any {
 		signal["budget_bytes"] = 64 << 10
 		signal["next_read_limit_lines"] = 100
 	}
-	if !high {
+	if known && !high {
 		h.folded = false
 	}
 	if high && !h.folded && len(h.handles) > 0 {
