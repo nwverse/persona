@@ -92,7 +92,9 @@ func observe(j w.Job, s w.JobSnapshot, inGrace bool) w.Job {
 	case s.State == w.StateUnavailable:
 		// Arm the timer only for a line that was actually running. A resting
 		// line's old timestamps are not evidence of a broken running chain.
-		if previousObserved == w.StateRunning && j.StoppedAt == nil {
+		if previousObserved == w.StateRunning {
+			// A fresh transition from running starts a new outage interval;
+			// never carry a stale stopped_at left by an older manager.
 			since := now
 			j.StoppedAt = &since
 		}
@@ -107,7 +109,7 @@ func observe(j w.Job, s w.JobSnapshot, inGrace bool) w.Job {
 		// an incident.
 		alert = "healthy"
 		s.ReasonCode = "intentional_stop"
-	} else if s.State == w.StateUnavailable && (!inGrace || j.AlertState == "stalled") && unavailableStalled(j, previousObserved, now) {
+	} else if s.State == w.StateUnavailable && (!inGrace || j.AlertState == "stalled") && unavailableStalled(j, now) {
 		// A runtime that disappeared after the line was running is not the
 		// same as a disabled provider. Latch the incident until a real sample
 		// returns; the persisted stop interval survives a manager restart.
@@ -117,7 +119,11 @@ func observe(j w.Job, s w.JobSnapshot, inGrace bool) w.Job {
 		j.NextPollAt = now.Add(min(max(5*time.Minute, seconds(j.PollIntervalSec)), s.ResumeAt.Sub(now)))
 	}
 	reason := model.ParseText(s.ReasonCode).Wire()
-	if alert == "stalled" || alert == "resting_overdue" {
+	if j.AlertState == "stalled" && alert == "stalled" {
+		// Keep the same notification episode across a running→unavailable
+		// transition instead of resetting its escalation clock.
+		reason = j.ReasonCode
+	} else if alert == "stalled" || alert == "resting_overdue" {
 		if s.State != w.StateUnavailable {
 			reason = alert
 		} else if reason == "" {
@@ -145,8 +151,8 @@ func observe(j w.Job, s w.JobSnapshot, inGrace bool) w.Job {
 	return j
 }
 
-func unavailableStalled(j w.Job, previous w.JobState, now time.Time) bool {
-	if j.AlertState == "stalled" && previous == w.StateUnavailable {
+func unavailableStalled(j w.Job, now time.Time) bool {
+	if j.AlertState == "stalled" {
 		return true
 	}
 	if j.StoppedAt == nil {

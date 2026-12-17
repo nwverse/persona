@@ -117,10 +117,9 @@ func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now tim
 				if stop.Code != "" {
 					j.ReasonCode += ":" + stop.Code
 				}
-			case !stopped:
-				// The STOP file was removed after an explicit stop, but the
-				// driver has not restarted yet. Do not reinterpret that old
-				// user stop as a driver self-stop.
+			case st.LastStop != nil && st.LastStop.Code == "asked":
+				// The STOP file was removed after an explicit user stop, but
+				// the driver has not restarted yet.
 				j.Expected = true
 				j.ReasonCode = "intentional_stop"
 			case st.LastStop != nil:
@@ -128,6 +127,8 @@ func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now tim
 				if st.LastStop.Code != "" {
 					j.ReasonCode += ":" + st.LastStop.Code
 				}
+			default:
+				j.ReasonCode = "driver_self_stop"
 			}
 			if !stop.At.IsZero() {
 				j.Since = &stop.At

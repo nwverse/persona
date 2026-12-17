@@ -5,6 +5,34 @@ import (
 	"time"
 )
 
+func TestJobSnapshotWithoutSTOPReadsLastStopCode(t *testing.T) {
+	now := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	at := now.Add(-10 * time.Minute)
+	for _, tc := range []struct {
+		code     string
+		expected bool
+		reason   string
+	}{
+		{"plan_save_failed", false, "driver_self_stop:plan_save_failed"},
+		{"asked", true, "intentional_stop"},
+	} {
+		st := sourceStatus{State: "stopped", LastStop: &statusEvent{At: at, historyReason: historyReason{Code: tc.code}}}
+		j := jobSnapshot("", st, false, time.Time{}, now)
+		if j.Expected != tc.expected || j.ReasonCode != tc.reason {
+			t.Fatalf("%s: expected=%t reason=%q", tc.code, j.Expected, j.ReasonCode)
+		}
+	}
+}
+
+func TestHistoryDisabledSnapshotIsIntentional(t *testing.T) {
+	ht := newHistoryTest(t, &fakeHistory{})
+	ht.cfg.Enabled = false
+	jobs := ht.driver.JobSnapshots(t.Context())
+	if len(jobs) != 1 || !jobs[0].Expected || jobs[0].ReasonCode != "intentional_stop" {
+		t.Fatalf("disabled history snapshots: %+v", jobs)
+	}
+}
+
 func TestJobSnapshotDistinguishesEngineSelfStopFromIntentionalStop(t *testing.T) {
 	now := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
 	stoppedAt := now.Add(-30 * time.Minute)

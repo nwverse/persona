@@ -78,3 +78,19 @@ func TestExpectedStopStaysHealthy(t *testing.T) {
 		t.Fatalf("expected stop raised an incident: %+v", got)
 	}
 }
+
+func TestRunningStalledToUnavailableKeepsTheSameEpisode(t *testing.T) {
+	now := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	opened := now.Add(-10 * time.Minute)
+	staleStop := now.Add(-24 * time.Hour)
+	j := w.Job{UpdatedAt: now, ObservedState: w.StateRunning, AlertState: "stalled", ReasonCode: "stalled",
+		IncidentSeq: 3, IncidentOpenedAt: &opened, StoppedAt: &staleStop,
+		CursorChangedAt: &opened, StepTimeoutSec: 900, MaxRestSec: 86400, PollIntervalSec: 60}
+	got := Observe(j, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"})
+	if got.AlertState != "stalled" || got.IncidentSeq != 3 || got.IncidentOpenedAt == nil || !got.IncidentOpenedAt.Equal(opened) {
+		t.Fatalf("stalled episode was reset: %+v", got)
+	}
+	if got.StoppedAt == nil || !got.StoppedAt.Equal(now) {
+		t.Fatalf("running→unavailable must reset stale stopped_at to now: %v", got.StoppedAt)
+	}
+}
