@@ -198,7 +198,7 @@ func (s *Service) chatUpcoming(ctx context.Context, c chatCall, args json.RawMes
 	list := []meetingwire.MeetingOccurrence{}
 	more := ""
 	for _, m := range found {
-		if !titleHas(m.Title, words) {
+		if !titleHasAll(m.Title, words) {
 			continue
 		}
 		if len(list) == chatListMax {
@@ -295,7 +295,7 @@ func (s *Service) chatBook(ctx context.Context, c chatCall, args json.RawMessage
 	words := titleWords(title)
 	var matches []meetingwire.MeetingOccurrence
 	for _, m := range found {
-		if (provider == "" || m.Provider == provider) && titleHas(m.Title, words) && (start.IsZero() || sameMinute(m.Start, start)) {
+		if (provider == "" || m.Provider == provider) && titleHasAll(m.Title, words) && (start.IsZero() || sameMinute(m.Start, start)) {
 			matches = append(matches, m)
 		}
 	}
@@ -795,8 +795,8 @@ func (c chatCall) window(now time.Time, fromRaw, toRaw string) (from, to time.Ti
 // titleWords are the words a title is looked for by, lower-cased.
 func titleWords(title string) []string { return strings.Fields(strings.ToLower(title)) }
 
-// titleHas reports whether title holds every word.
-func titleHas(title string, words []string) bool {
+// titleHasAll reports whether title holds every word.
+func titleHasAll(title string, words []string) bool {
 	title = strings.ToLower(title)
 	for _, w := range words {
 		if !strings.Contains(title, w) {
