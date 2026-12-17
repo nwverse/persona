@@ -232,6 +232,12 @@ func TestCompletedSilentSupervisionRound(t *testing.T) {
 				ToolInput: json.RawMessage(`{"name":"supervision_finish","arguments":{"visibility":"silent"}}`)}, receipt, close,
 		}, want: true},
 		{name: "ordinary reply remains inside the quiet round", items: []proto.Item{input, finish, receipt, {Role: "assistant", Kind: proto.KindText, Text: "Notes retained in Background activity."}, close}, want: true},
+		{name: "silent receipt with closing hint and the required closing line folds", items: []proto.Item{
+			input, finish,
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"Checked.","level":"triage","hint":"Now output one short closing sentence."}`},
+			{Role: "assistant", Kind: proto.KindText, Text: "Checked the task and everything looks fine."},
+			close,
+		}, want: true},
 		{name: "agy wrapped silent receipt with fallback OK reply", items: []proto.Item{
 			input,
 			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp_persona_supervision_finish"},
