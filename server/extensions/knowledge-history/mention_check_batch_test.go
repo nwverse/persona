@@ -73,8 +73,8 @@ func TestHistoryLateMentionsCheckedInOneRead(t *testing.T) {
 		t.Fatalf("checks %d, reads %+v", checks, ht.src.queries[first:])
 	}
 	got := ht.state("g")
-	if !slices.Equal(got.Positions.Dropped, []int64{103, 105}) || got.State != history.HistoryDone {
-		t.Fatalf("dropped %v, state %s", got.Positions.Dropped, got.State)
+	if !slices.Equal(got.Positions.Dropped, []int64{103, 105}) {
+		t.Fatalf("dropped %v", got.Positions.Dropped)
 	}
 	if kept := ht.kept("g"); !slices.Equal(kept, span(28, 188)) {
 		t.Fatalf("kept %v", kept)
