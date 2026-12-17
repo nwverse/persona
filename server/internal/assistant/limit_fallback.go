@@ -67,8 +67,10 @@ func (s *Service) limitFallbackTurnSettled(ctx context.Context, machine, sid str
 		return
 	}
 	lim := limitOfTurn(sess)
-	if lim.TurnError == "" && s.supervisionRoleOf(ctx, sid).IsLeader() {
-		s.rearmLeaderDownAfterRecovery(machine, sid) // a clean turn starts a new outage generation
+	if lim.TurnError == "" && s.supervisionRoleOf(ctx, sid).IsLeader() { // clean turn re-arms the category key (Q2)
+		s.supervise.mu.Lock()
+		delete(s.supervise.sent, leaderdown.ID(machine, sid))
+		s.supervise.mu.Unlock()
 	}
 	agy := proto.IsAgyAccountLauncher(sess.Launcher)
 	reset, known := usageLimitReset(lim)
@@ -298,8 +300,6 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 		return err
 	})
 	if err != nil {
-		// Only a genuine "every candidate was skipped" is a leader-down notice. A busy switch or a submit/advance
-		// failure leaves a batch live and is handled by the blocked/in-flight paths instead (S6).
 		var noTarget *convswitch.NoEligibleLauncherError
 		if errors.As(err, &noTarget) {
 			s.leaderDown().StartedSkips(ctx, machine, sid, row, fb.ResetsAt, leaderdown.ReasonNoTarget, leaderdown.Skips(noTarget.Skips()))
@@ -323,16 +323,6 @@ func (h leaderDownHost) LDInfo(ctx context.Context, _ string, sid string) leader
 func (h leaderDownHost) LDEmit(ctx context.Context, ev leaderdown.Event) {
 	h.s.signal(superviseSignal{Kind: sigLeaderDown, Report: ev.Report(), To: ev.To(), RaisedBy: ev.RaisedBy(), SpaceSlug: ev.SpaceSlug(),
 		Machine: ev.Machine(), Session: ev.Session(), Launcher: ev.Launcher(), Key: ev.Key(), Detail: ev.Detail(), At: ev.At()})
-}
-
-// rearmLeaderDownAfterRecovery clears the sent marker for a direction on a clean turn so a later same-category
-// outage is a new generation (Q2).
-func (s *Service) rearmLeaderDownAfterRecovery(machine, sid string) {
-	id := leaderdown.ID(machine, sid)
-	s.supervise.mu.Lock()
-	delete(s.supervise.sent, id)
-	delete(s.supervise.taken, id)
-	s.supervise.mu.Unlock()
 }
 
 // conversationSwitchResolver finds a conversation on targetMachine (defaulting to defaultMachine) for a batch the

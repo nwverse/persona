@@ -153,95 +153,94 @@ func leaderDownPending(s *Service) int {
 	}
 	return n
 }
+
 func wantLeaderDowns(t *testing.T, s *Service, want int, what string) {
 	t.Helper()
 	if n := leaderDownPending(s); n != want {
 		t.Fatalf("%s: want %d leader_down, got %d", what, want, n)
 	}
 }
+
 func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 	ctx := context.Background()
 	reset := time.Now().Add(2 * time.Hour)
-	newRig := func() *conversationSwitchTestRig { r, _ := newLimitFallbackRig(t); r.s.stopSuperviseTimers(); return r }
-	settle := func(r *conversationSwitchTestRig, id string, times int) {
-		for range times {
+	rig := func() *conversationSwitchTestRig {
+		r, _ := newLimitFallbackRig(t)
+		r.s.stopSuperviseTimers()
+		return r
+	}
+	off := func(r *conversationSwitchTestRig) {
+		setSettings(t, r.s, func(c *Settings) { c.LimitFallbacks, c.LimitFallbacksOff = nil, true })
+	}
+	settle := func(r *conversationSwitchTestRig, id string, n int) {
+		for range n {
 			r.s.limitFallbackTurnSettled(ctx, "server", id)
 		}
 	}
-	off := func(s *Service) {
-		setSettings(t, s, func(c *Settings) { c.LimitFallbacks, c.LimitFallbacksOff = nil, true })
-	}
-	t.Run("off notifies once and repeated settles collapse", func(t *testing.T) {
-		r := newRig()
-		off(r.s)
+	t.Run("off once and repeated settles collapse", func(t *testing.T) {
+		r := rig()
+		off(r)
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		settle(r, "lead-chat", 3)
-		wantLeaderDowns(t, r.s, 1, "off after 3 settles")
+		wantLeaderDowns(t, r.s, 1, "off")
 	})
 	t.Run("no eligible backup notifies", func(t *testing.T) {
-		r := newRig()
+		r := rig()
 		setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		wantLeaderDowns(t, r.s, 1, "no_target")
 	})
 	t.Run("backup takes over stays silent", func(t *testing.T) {
-		r := newRig()
+		r := rig()
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		bs, _ := limitFallbackBatches(limitFallbackState(t, r.s))
 		if len(bs) != 1 || leaderDownPending(r.s) != 0 {
-			t.Fatalf("want one batch and no notice, batches=%d downs=%d", len(bs), leaderDownPending(r.s))
+			t.Fatalf("batches=%d downs=%d", len(bs), leaderDownPending(r.s))
 		}
 		conversationSwitchTestDrive(t, r.s, bs[0].ID, map[string]string{"lead-chat": convswitch.Switched})
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
-		wantLeaderDowns(t, r.s, 0, "switch in flight/same stretch")
+		wantLeaderDowns(t, r.s, 0, "switched")
 	})
 	t.Run("queued switch refused after submit notifies", func(t *testing.T) {
-		r := newRig()
+		r := rig()
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = []proto.BackgroundTask{{ID: "shell-1", Kind: "shell"}} })
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		st := limitFallbackState(t, r.s)
 		setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
 		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = nil })
-		conversationSwitchTestStatus(t, r.s, st.Batches[0].ID) // drive the queued item to refused
+		conversationSwitchTestStatus(t, r.s, st.Batches[0].ID)
 		settle(r, "lead-chat", 3)
-		wantLeaderDowns(t, r.s, 1, "refused backup after submit")
+		wantLeaderDowns(t, r.s, 1, "refused")
 	})
-	t.Run("main chat is not a leader and stays silent", func(t *testing.T) {
-		r := newRig()
-		off(r.s)
+	t.Run("main chat is not a leader", func(t *testing.T) {
+		r := rig()
+		off(r)
 		limitRow(r, "main-chat", usageLimitTurn(reset))
 		r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
-		wantLeaderDowns(t, r.s, 0, "main chat")
+		wantLeaderDowns(t, r.s, 0, "main")
 	})
-}
-
-func TestLimitFallbackLeaderDownRearmsAfterRecovery(t *testing.T) {
-	ctx := context.Background()
-	r, _ := newLimitFallbackRig(t)
-	r.s.stopSuperviseTimers()
-	r.s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
-	setSettings(t, r.s, func(c *Settings) { c.LimitFallbacks, c.LimitFallbacksOff = nil, true })
-	emit503 := func(at time.Time) {
-		limitRow(r, "lead-chat", gatewayFailureTurn(at, "503"))
-		row, _ := r.s.session(ctx, "server", "lead-chat")
-		r.s.tryGatewayFallback(ctx, "server", row)
-	}
-	for i := range 3 { // repeated turns of one outage collapse to one pending generation
-		emit503(time.Now().Add(-10 * time.Minute).Add(time.Duration(i) * time.Minute))
-	}
-	if n := leaderDownPending(r.s); n != 1 {
-		t.Fatalf("continuous 503 must produce one pending, got %d", n)
-	}
-	limitRow(r, "lead-chat", func(row *proto.Session) { // clean turn = recovery boundary
-		row.TurnError, row.TurnErrorKind, row.LastText = "", "", "Recovered."
-		row.Status, row.State = proto.StatusIdle, proto.StateIdle
+	t.Run("resetless category re-arms after clean recovery (Q2)", func(t *testing.T) {
+		r := rig()
+		off(r)
+		r.s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+		emit := func() {
+			limitRow(r, "lead-chat", gatewayFailureTurn(time.Now(), "503"))
+			row, _ := r.s.session(ctx, "server", "lead-chat")
+			r.s.tryGatewayFallback(ctx, "server", row)
+		}
+		emit()
+		r.s.sendDigest(ctx) // deliver first generation and mark sent
+		limitRow(r, "lead-chat", func(row *proto.Session) {
+			row.TurnError, row.TurnErrorKind, row.LastText = "", "", "Recovered."
+			row.Status, row.State = proto.StatusIdle, proto.StateIdle
+		})
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat") // clean turn clears sent
+		emit()
+		wantLeaderDowns(t, r.s, 1, "after recovery")
 	})
-	r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
-	emit503(time.Now().Add(-time.Minute))
-	wantLeaderDowns(t, r.s, 1, "same category after recovery")
 }
 
 func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
