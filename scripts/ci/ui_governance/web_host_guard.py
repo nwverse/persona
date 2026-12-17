@@ -153,8 +153,11 @@ def parser(compiler=TYPESCRIPT, version="", config=None):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
         @lru_cache(maxsize=None)
-        def parse(path, text, optional=False):
-            request = {"config": config, "files": {path: text}, "optional": optional}
+        def parse(path, text, optional=False, deps=()):
+            # `deps` is a hashable tuple of (repo-relative path, source) seam files loaded from the SAME snapshot.
+            files = {path: text}
+            files.update(dict(deps))
+            request = {"config": config, "path": path, "files": files, "optional": optional}
             print(json.dumps(request), file=process.stdin, flush=True)
             response = process.stdout.readline()
             if not response:
@@ -216,6 +219,38 @@ def relevant(before, changed, config):
                 if any(host in candidates(path, specifier) for specifier in imports):
                     return True
     return False
+
+
+MAX_SEAM_ROUNDS = 6
+
+
+def enrich_seam_module(parse, read, path, text, optional=False):
+    """Resolve typed-seam aliases entirely from the current reviewed snapshot.
+
+    The AST parser never reads disk: it reports the relative candidate modules its import/export walk could not
+    find in the supplied `files` map. Load exactly those candidates through this snapshot's own reader (the base
+    or merged tree) and retry, so the two trees stay strictly isolated even though one Node process serves both.
+    """
+    deps: dict[str, str] = {}
+    tried: set[str] = set()
+    module = parse(path, text, optional)
+    for _ in range(MAX_SEAM_ROUNDS):
+        missing = [candidate for candidate in (module.get("missingSeams") or ()) if candidate not in tried]
+        if not missing:
+            return module
+        tried.update(missing)
+        loaded = read(missing) or {}
+        added = False
+        for candidate in missing:
+            content = loaded.get(candidate)
+            if content is None or candidate in deps:
+                continue
+            deps[candidate] = content
+            added = True
+        if not added:
+            return module
+        module = parse(path, text, optional, tuple(sorted(deps.items())))
+    return module
 
 
 def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=candidates):
@@ -303,7 +338,9 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
                 if owner:
                     surface += " via " + owner
                 target = mount.get("target", "")
-                if not discovery.atomic(target or name):
+                # The shell graph is a managed core host: use the narrow shell-only name rule so a
+                # renamed callback (`onConfirm`/`onStop`/`expand`) cannot wash a new business action.
+                if not discovery.shell_atomic(target or name):
                     entries.append(Entry(surface, identity, guarded, path, mount["line"], bool(registered),
                                          mount.get("hint", ""), target,
                                          mount.get("condition", "") if name != bindings["menu"] else "", via=via))
@@ -338,10 +375,16 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
         # nor the local import alias has to survive a host move.
         if not text:
             continue
-        module = parse(path, text)
+        module = enrich_seam_module(parse, read, path, text)
+        hook_aliases = module.get("hookAliases") or {}
         for supplied in module["supplied"]:
             binding = module["imports"].get(supplied["local"])
-            if (path == host and not binding) or (binding and host in locate(path, binding[0])):
+            # Seam components (e.g. `const { ChatView } = useChatSurface()`) are resolved to their real host module by
+            # the parser, so the supplied header/panel mounts stay reachable through the contract seam.
+            alias_host = hook_aliases.get(supplied["local"])
+            alias_matches = bool(alias_host) and posixpath.normpath(alias_host) == posixpath.normpath(host)
+            if ((path == host and not binding) or (binding and host in locate(path, binding[0]))
+                    or alias_matches):
                 visit(path, module, supplied["mounts"], caller=path, via=(host,))
     return entries
 
@@ -579,6 +622,32 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             continue
         existing = Counter()
         previews = set()
+        # Local composition graph: a mounted local component may own no direct non-atomic action yet still render
+        # governed controls through nested local components (e.g. the redesigned model panel). Follow the mount graph
+        # so a catalog-declared container keeps its real reachability surface instead of being dropped as atomic.
+        local_mounts: dict[str, set[str]] = {}
+        for entry in module["entries"]:
+            if entry.get("kind") == "mount" and entry.get("owner") and entry.get("local"):
+                local_mounts.setdefault(entry["owner"], set()).add(entry["local"])
+        action_cache: dict[str, bool] = {}
+
+        def local_has_action(name: str, stack: tuple[str, ...] = ()) -> bool:
+            if name in action_cache:
+                return action_cache[name]
+            if name in stack:
+                return False
+            direct = any(entry.get("owner") == name and entry.get("kind") != "mount"
+                         and not discovery.atomic(entry.get("target") or entry.get("kind"))
+                         for entry in module["entries"])
+            if direct:
+                action_cache[name] = True
+                return True
+            for child in local_mounts.get(name, ()):
+                if child not in module["imports"] and local_has_action(child, (*stack, name)):
+                    action_cache[name] = True
+                    return True
+            action_cache[name] = False
+            return False
         if previous and path in previous:
             prior = parse(path, previous[path])
             existing.update((item["local"], binding(path, prior, item["local"], prior_locate), item["condition"])
@@ -665,10 +734,9 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             elif kind == "mount":
                 # Same atomic-operation rule as the imported-child path: a component
                 # whose only non-mount entries are atomic actions (retry/close/…) owns
-                # no new governed control. A component with any other action still counts.
-                if not any(e["owner"] == local and e["kind"] != "mount"
-                           and not discovery.atomic(e["target"] or e["kind"])
-                           for e in module["entries"]):
+                # no new governed control. A component with any other action still counts,
+                # including actions reached through nested local composition.
+                if not local_has_action(local):
                     continue
                 kind = "control " + local
             # A stable-key .map() instance of a component whose own definition carries
@@ -776,7 +844,7 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
                 old, new = (parse(binding, read([binding], merged)[binding])["registered"] for merged in (False, True))
                 if not old or old != new:
                     failures.append(f"{binding}: migration changes header placement bindings")
-            original = (lambda p, t: parse(p, t, True)) if extended else parse
+            original = (lambda p, t, optional=False, deps=(): parse(p, t, True, deps)) if extended else parse
             before = snapshot(read, original, callers, config, optional=extended, locate=prior_locate)
             after = snapshot(lambda paths: read(paths, merged=True), parse, callers, config, locate=locate)
             failures.extend(violations(before, after, moved))
