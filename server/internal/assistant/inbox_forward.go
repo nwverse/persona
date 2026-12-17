@@ -240,8 +240,9 @@ func (idx *inboxForwardTodoIndex) add(t Todo, repos []repository.TaskRepository,
 			}
 		}
 	}
-	raw, _ := inboxForwardWait(t)
-	addInboxForwardLink(idx.waiting, raw, t.ID)
+	if raw, _ := inboxForwardWait(t); !taskapp.WaitExcluded(raw, excluded) {
+		addInboxForwardLink(idx.waiting, raw, t.ID)
+	}
 }
 
 func addInboxForwardLink(table map[string][]string, raw, id string) {
@@ -404,7 +405,8 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 // match prefers registered task links, the PRs the item is about among them (inboxItemPRs), then explicit waits, before
 // inferred forge hints: a task delivering a PR owns the item before any task waiting on it. Ambiguous matches do not
 // select a task, and a merge conflict notice matches only a registered (delivery) link. A PR's own thread matches by
-// that PR alone (its number too, which an issue shares on GitHub): its tags and text never move it to another task.
+// that PR alone (its number too, which an issue shares on GitHub): its tags and text never move it to another task, and
+// a mail about PRs matches by those PRs alone.
 func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
 	prs, own := inboxItemPRs(it)
 	links := append(inboxForwardSourceLinks(it), prs...)
@@ -430,7 +432,7 @@ func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) 
 		return m, m.todo.ID != ""
 	}
 	var issues, fallbackRepoNums []string
-	if !own {
+	if len(prs) == 0 { // an item about PRs matches by them alone: never by an issue or number its text names
 		prs, issues, fallbackRepoNums = extractInboxTaskURLs(it)
 	}
 	if len(prs) == 0 && len(issues) == 0 && len(fallbackRepoNums) == 0 {
@@ -992,9 +994,10 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 		return
 	}
-	if m.wait {
+	if m.wait { // still that wait, on a PR the task has not made a reference or removed since (read failing: not now)
 		ref, since := inboxForwardWait(curTodo)
-		if inboxForwardLink(ref) != m.canonicalURL || snap.UpdatedAt.Before(since) {
+		excluded, err := s.stagePRExclusions(ctx, curTodo.ID)
+		if inboxForwardLink(ref) != m.canonicalURL || snap.UpdatedAt.Before(since) || err != nil || taskapp.WaitExcluded(ref, excluded) {
 			_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 			return
 		}
@@ -1010,9 +1013,9 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	s.logf("inbox: legacy external receipt claimed todo=%s item=%s cursor=%s", curTodo.ID, snap.ID, snap.Last)
 
 	envelope := formatInboxTodoForwardEnvelope(&snap, curTodo, m.canonicalURL, m.matchKind)
+	prs, _ := inboxItemPRs(&snap)
 	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending)
 	if res.status == TodoForwardFailed && curTodo.Supervision != nil && !s.reporterStopped(ctx, curTodo.Origin) {
-		prs, _ := inboxItemPRs(&snap)
 		g := superviseSignal{Todo: curTodo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: snap.ID + "@" + snap.Last,
 			Detail: "The Inbox event could not reach the task's Agent. Review the linked event and decide the next step.",
 			Inbox: &prompts.SuperviseInbox{Item: snap.ID, URL: m.canonicalURL, PRs: prs,
@@ -1122,15 +1125,8 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 	// If the task is in reviewNeedsUser and auto-forward delivered to the bound Agent (not already to the supervisor),
 	// also emit a non-destructive external-info wake so supervision can evaluate superseding the pending ask (#13112).
 	if res.commitLedger && res.status != TodoForwardFallback && needsUserWakeEligible(curTodo) {
-		source, summary := formatInboxExternalInfo(prompts.SuperviseInbox{
-			Item:    snap.ID,
-			Title:   clip(oneLine(snap.Title), 80),
-			Sender:  clip(oneLine(snap.Sender), 40),
-			Preview: clip(oneLine(snap.Preview), 140),
-			Count:   max(snap.Count, 1),
-			URL:     m.canonicalURL,
-		})
-		s.emitNeedsUserExternalInfo(ctx, curTodo, source, summary, "inbox_forward:"+snap.ID+"@"+snap.Last)
+		s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
+			Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: m.canonicalURL, PRs: prs}, "inbox_forward:"+snap.ID+"@"+snap.Last)
 	}
 }
 
@@ -1145,7 +1141,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	s.inbox.mu.Lock()
 	it := s.inbox.items[g.Inbox.Item]
 	s.inbox.mu.Unlock()
-	if prs := taskapp.PRKeys(s.inboxSignalPRs(g.Inbox)); it == nil {
+	if prs := taskapp.PRKeys(s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); it == nil {
 		return prompts.SuperviseEntry{}, false, false
 	} else if s.inboxForeignPR(ctx, t, g.Inbox.Item, prs) { // another task's PR: only one this task waits on now holds
 		excluded, err := s.stagePRExclusions(ctx, t.ID)

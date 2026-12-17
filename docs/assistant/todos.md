@@ -1620,11 +1620,15 @@ the PR its connector's address names, else its open link, else its object, MR or
 PR its Message-ID names. Only a mail about no such object (a merge request's notification mail) is about the PRs and
 MRs its text links: its subject, preview, body and the unread mail's text, the same text forwarding reads
 (`inboxItemTexts`); it is the business of a task delivering any of them, and that task gets it before any task
-waiting on one of them. Tags and text never move an item about one PR: a comment on another PR that mentions the
-task's own neither reaches nor is linked to it. A task delivers its stage PRs whatever else it is bound to (an issue,
-another PR). A queued signal is decided by what its item is about now, or by the PRs it carries once the item left
-memory (a restart), and a forward that failed is dropped the same way unless the task still waits on that PR, has not
-made it a reference or removed it, and the item is not a merge conflict notice. Every check compares PRs by one key
+waiting on one of them. An item about PRs is matched and linked by those PRs alone: tags and text never move it, so a
+comment on another PR, or a CI mail about another PR, that mentions the task's PR or issue neither reaches nor is
+linked to it. A task delivers its stage PRs whatever else it is bound to (an issue, another PR). A wait on a PR the
+task made a reference or removed is no wait (`taskapp.WaitExcluded`): nothing about that PR is forwarded through it,
+checked again right before delivery. A queued signal is decided by what its item is about now, or by the PRs it
+carries once the item left memory (a restart), and a forward that failed is dropped the same way unless the task still
+waits on that PR, has not made it a reference or removed it, and the item is not a merge conflict notice
+(`taskapp.WaitsOnPR`). External information queued for a task waiting for its owner is dropped the same way once the
+task no longer delivers the PR it, or its Inbox item, is about. Every check compares PRs by one key
 (`taskapp.PRKey`), the same for a comment anchor, query, trailing slash, page below the PR (`/files`, `/diffs`) and
 the case of its host and path. A pass that cannot read the tasks' repository links forwards nothing; the next one does.
 

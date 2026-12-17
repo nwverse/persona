@@ -25,10 +25,11 @@ func NewMatchTask(id, prURL string, prs []string, title, notes string, matchRepo
 
 // MatchItem is the Inbox item snapshot matched against InboxTaskIndex.
 type MatchItem struct {
-	link, thread, pr string
-	repo             string
-	own              uint64
-	refs             []string
+	link, thread string
+	prs          []string
+	repo         string
+	own          uint64
+	refs         []string
 }
 
 // NewMatchItem extracts the references InboxTaskIndex.Match needs from an Inbox item.
@@ -38,13 +39,13 @@ func NewMatchItem(text, repo string, own uint64, rawURL string) MatchItem {
 		ref, kind := InboxLinkRef(rawURL)
 		item.link = ref
 		if kind == "pull_request" {
-			item.pr = ref
+			item.prs = []string{ref}
 		}
 	}
 	if repo != "" && own != 0 {
 		item.thread = GitHubRef(repo, own)
 	}
-	if item.pr == "" {
+	if len(item.prs) == 0 {
 		item.refs = InboxRefs(text, false)
 	}
 	return item
@@ -175,8 +176,10 @@ func (x *InboxTaskIndex) Match(item MatchItem, closes map[string][]uint64) strin
 			}
 		}
 	}
-	if item.pr != "" {
-		note(item.pr, "", 0, true)
+	if len(item.prs) > 0 { // a task delivering any of them
+		for _, pr := range item.prs {
+			note(pr, "", 0, true)
+		}
 	} else {
 		for _, ref := range item.refs {
 			note(ref, "", 0, false)

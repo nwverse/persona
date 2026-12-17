@@ -148,8 +148,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*InboxItem, linked
 		if w.sig.Inbox == nil || s.inboxForeignPR(ctx, w.task, w.sig.Inbox.Item, w.sig.Inbox.PRs) {
 			continue
 		}
-		source, summary := formatInboxExternalInfo(*w.sig.Inbox)
-		s.emitNeedsUserExternalInfo(ctx, w.task, source, summary, "inbox:"+w.sig.Key)
+		s.emitNeedsUserInboxInfo(ctx, w.task, *w.sig.Inbox, "inbox:"+w.sig.Key)
 	}
 	for _, g := range out {
 		b.mu.Lock()
@@ -189,7 +188,7 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 	in := *g.Inbox
 	g.Inbox = &in
 	if t, ok := s.todoNow(g.Todo); ok && taskOpen(t) {
-		if s.inboxForeignPR(ctx, t, in.Item, s.inboxSignalPRs(&in)) {
+		if s.inboxForeignPR(ctx, t, in.Item, s.inboxItemLinksNow(in.Item, in.URL, in.PRs...)) {
 			return
 		}
 		v := t.Supervision

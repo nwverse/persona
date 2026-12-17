@@ -110,8 +110,9 @@ the task delivering it: not one that links it as a reference or has removed its 
 before the stage cleanup after the removal runs), nor one whose supervisor review merely linked it, and an earlier
 high-confidence judgement forwards a pull request's thread only to a task delivering it or made from that item. A wait
 on a pull request event is left to the PR status pass, which wakes it on that event alone; an Agent's own reported
-wait on a pull request has no event to wait for, so that pull request's comments still reach it, but never its merge conflict
-notices: those go only to the task delivering it, or to no task. An item about one pull request (its connector's
+wait on a pull request has no event to wait for, so that pull request's comments still reach it, unless the task made
+it a reference or removed it, but never its merge conflict notices: those go only to the task delivering it, or to no
+task. An item about one pull request (its connector's
 address or tags, a pull request mail's Message-ID) matches by that pull request alone: a link in its text never sends
 it to another task, and a mail about no such object counts the pull and merge requests its subject and text link, a
 task delivering one of them before any task waiting on it (`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request

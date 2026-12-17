@@ -147,13 +147,11 @@ func inboxItemNumber(it *InboxItem) uint64 {
 	return taskapp.InboxItemNumber(it.Source, it.Connector.Thread)
 }
 
-// inboxTaskLinkInputsOf is what links item it to a task; a PR's own thread (inboxItemPRs) links by that PR alone.
+// inboxTaskLinkInputsOf is what links item it to a task; an item about PRs (inboxItemPRs) links by those PRs alone.
 func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
-	c, url := cmp.Or(it.Connector, &InboxConnector{}), connectorURL(it)
-	if prs, own := inboxItemPRs(it); own {
-		url = prs[0]
-	}
-	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, url, c.Thread, c.Tags)
+	c := cmp.Or(it.Connector, &InboxConnector{})
+	prs, _ := inboxItemPRs(it)
+	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags).About(prs)
 }
 
 // inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs). A mail's text is all it is read for (inboxItemTexts);
@@ -165,16 +163,11 @@ func inboxItemPRs(it *InboxItem) (prs []string, own bool) {
 	return taskapp.InboxItemPRs(nil, it.Mail.MessageID, inboxItemTexts(it))
 }
 
-// inboxForeignPR says Inbox item `item`, about pull requests prs (inboxSignalPRs), is a PR task t neither delivers (none
+// inboxForeignPR says Inbox item `item`, about pull requests prs (inboxItemLinksNow), is a PR task t neither delivers (none
 // of them) nor came from: another task's business.
 func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, prs []string) bool {
 	prs = taskapp.PRKeys(prs)
 	return t.InboxItem != item && len(prs) > 0 && !slices.ContainsFunc(prs, func(pr string) bool { return s.inboxTaskDeliversPR(ctx, t.ID, pr) })
-}
-
-// inboxSignalPRs is the PRs the item of inbox signal in is about (inboxItemLinksNow).
-func (s *Service) inboxSignalPRs(in *prompts.SuperviseInbox) []string {
-	return s.inboxItemLinksNow(in.Item, in.URL, in.PRs...)
 }
 
 // inboxItemLinksNow is the PRs Inbox item `item` is about now or, once it left the Inbox (a restart before it was read

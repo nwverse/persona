@@ -131,7 +131,14 @@ func InboxItemPRs(connectorLinks []string, mailMessageID string, mailTexts []str
 // conflict notice is never a wait's: it is the delivering task's alone.
 func WaitsOnPR(wait, kind string, prs []string, excluded map[string]bool) bool {
 	pr := PRKey(wait)
-	return kind != "review_conflict" && pr != "" && slices.Contains(prs, pr) && !excluded[pr]
+	return kind != "review_conflict" && slices.Contains(prs, pr) && !WaitExcluded(wait, excluded)
+}
+
+// WaitExcluded says wait names a PR its task made a reference or removed (excluded, by PRKey): nothing reaches the
+// task through that wait. A wait on anything else is never excluded.
+func WaitExcluded(wait string, excluded map[string]bool) bool {
+	pr := PRKey(wait)
+	return pr != "" && excluded[pr]
 }
 
 // InboxRefs reads normalized task references from prose.

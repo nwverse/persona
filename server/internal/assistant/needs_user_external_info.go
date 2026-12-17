@@ -121,10 +121,19 @@ func (s *Service) needsUserExternalInfoSignal(ctx context.Context, t Todo, g sup
 	return g, true
 }
 
-// needsUserExternalInfoStillHolds revalidates a queued external-info wake right before delivery: the task must still
-// be open in the same pending needs_user round.
-func (s *Service) needsUserExternalInfoStillHolds(t Todo, g superviseSignal) bool {
-	if !needsUserWakeEligible(t) {
+// emitNeedsUserInboxInfo is emitNeedsUserExternalInfo for Inbox item in, keeping the item and its PRs for the recheck.
+func (s *Service) emitNeedsUserInboxInfo(ctx context.Context, t Todo, in prompts.SuperviseInbox, key string) {
+	if source, summary := formatInboxExternalInfo(in); needsUserWakeEligible(t) {
+		g := superviseSignal{Key: key, Inbox: &in, ExternalSource: clip(oneLine(source), 160), Detail: clip(oneLine(summary), 500)}
+		s.enqueueNeedsUserExternalInfo(ctx, t, g, s.needsUserRoundKey(t))
+	}
+}
+
+// needsUserExternalInfoStillHolds revalidates a queued external-info wake right before delivery: the task is still in
+// the same needs_user round and still delivers the PR the wake, or its Inbox item (inboxForeignPR), is about.
+func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g superviseSignal) bool {
+	if !needsUserWakeEligible(t) || g.PRURL != "" && !s.stagePRDelivers(ctx, t.ID, g.PRURL) ||
+		g.Inbox != nil && s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)) {
 		return false
 	}
 	round := "@round:" + s.needsUserRoundKey(t)

@@ -323,3 +323,32 @@ func TestWaitsOnPRIsTheWaitedPRAlone(t *testing.T) {
 		}
 	}
 }
+
+// A wait on a PR the task made a reference or removed is no wait; a wait on anything else always is.
+func TestWaitExcludedOnlyForAnExcludedPR(t *testing.T) {
+	const pr = "https://github.com/example/app/pull/80"
+	excluded := map[string]bool{pr: true, "": true}
+	if !taskapp.WaitExcluded(pr+"#issuecomment-1", excluded) || taskapp.WaitExcluded("https://deploy.example.com/run/3", excluded) ||
+		taskapp.WaitExcluded("https://github.com/example/app/pull/81", excluded) || taskapp.WaitExcluded("", excluded) {
+		t.Error("a wait was excluded on something other than a PR the task made a reference or removed")
+	}
+}
+
+// An item about PRs links to a task delivering any of them, never by an issue its text names.
+func TestAnItemAboutPRsLinksByThemAlone(t *testing.T) {
+	const base = "https://github.com/example/app"
+	idx := taskapp.NewInboxTaskIndex()
+	idx.Add(taskapp.NewMatchTask("issue-task", "", nil, "", "", nil), []repository.TaskRepository{{Links: []repository.TaskLink{{
+		CanonicalURL: base + "/issues/60", Kind: "issue", Role: repository.LinkRoleDelivery}}}})
+	idx.Add(taskapp.NewMatchTask("pr-task", base+"/pull/65", nil, "", "", nil), nil)
+	in := taskapp.NewInboxTaskLinkInputs("mail", "", "", "CI failed on "+base+"/pull/64, which fixes "+base+"/issues/60", "", "", nil)
+	if got := idx.Match(in.MatchItem(), nil); got != "issue-task" {
+		t.Errorf("an item about no PR did not link by the issue its text names: %q", got)
+	}
+	if got := idx.Match(in.About([]string{base + "/pull/64"}).MatchItem(), nil); got != "" {
+		t.Errorf("an item about a PR no task delivers linked by its text: %q", got)
+	}
+	if got := idx.Match(in.About([]string{base + "/pull/64", base + "/pull/65"}).MatchItem(), nil); got != "pr-task" {
+		t.Errorf("an item about two PRs did not link to the task delivering one: %q", got)
+	}
+}

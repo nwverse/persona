@@ -1560,7 +1560,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // answered, or asked again, meanwhile
 		}
 	case sigNeedsUserExternalInfo:
-		if !s.needsUserExternalInfoStillHolds(t, g) {
+		if !s.needsUserExternalInfoStillHolds(ctx, t, g) {
 			return prompts.SuperviseEntry{}, false // answered, superseded, or closed meanwhile
 		}
 	case sigOwnerPresent:
@@ -1569,7 +1569,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 	case sigInbox:
 		_ = s.inboxReady(ctx) // the item's PRs now when the Inbox reads back; the ones the signal carries when it does not
-		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxSignalPRs(g.Inbox)) {
+		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)) {
 			return prompts.SuperviseEntry{}, false // switch went off meanwhile, or another task's PR
 		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
