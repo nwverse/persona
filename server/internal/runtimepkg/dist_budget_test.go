@@ -687,7 +687,9 @@ func TestDistBudget(t *testing.T) {
 	// adds 784 B packed (517,872 B -> 518,656 B, exact measured size).
 	// Reading a changed AGY export at the native error wait boundary (#33999)
 	// adds 12 B packed (518,656 B -> 518,668 B, exact measured size).
-	const budget = 518_668
+	// Checking the AGY export for already-expired probes (#34045)
+	// adds 6 B packed (518,668 B -> 518,674 B, exact measured size).
+	const budget = 518_674
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
