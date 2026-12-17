@@ -13,6 +13,10 @@
   launcher once before retrying so an intervening probe cannot change the permission decision. A fixed task
   has a dedicated dispatch health check. Refusing its plan earlier can exhaust the task before its next retry.
 
+- A retry can outlive the machine's launcher inventory (#34009). Take the original runtime from the live
+  declaration, overrides or last-seen data first. Only known built-in names remain identifiable without them.
+  An unknown alias cannot establish a same-runtime retry.
+
 - Supervisor privacy must cover every projection of the same work (#31969). Redacting only
   `space_supervisors` leaves private tasks, sessions or nested Agents visible through legacy direction,
   conversation and secretary groups. Filter those groups before deriving the legacy response and recompute
@@ -601,6 +605,11 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
   all. `botUpdateAnswerCard` (`server/internal/modules/lark/turn.go`) waits `answer_card_wait` (5 seconds, the first progress backoff) and
   tries once more before the answer falls back to a card of its own; another refusal still falls back at once. Waiting
   synchronously is the whole fix here: the run is over, so no tick can write that card later.
+
+- **A live input can outlive its projection.** A runtime may accept an input into a native queue, show it in the
+  conversation and then drop the projection when the foreground wait expires. A missing answer cannot prove the worker
+  refused the input. Preserve its ID for readback. A busy session can already be on its next request, so check the
+  original turn's closing marker before declaring the result unknown.
 
 - **A quiet ending says nothing when the run has no card left, so a timeout must carry a note** (#3930). `channel.Run.Check`
   returned the 2-hour held timeout (`HeldMost`) with no note, and `checkChannelRun` turns an empty note into `Quiet`; the
