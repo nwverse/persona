@@ -135,9 +135,19 @@ func DiskHeadroomTier(diskFree *int64) int {
 	return 0
 }
 
-// ScoreCandidate computes a candidate's memory- and disk-aware placement score.
-// It returns false when available memory is non-positive.
+// ScoreCandidate computes a candidate's score. active is used both for the legacy ratio and as the reservation
+// count; callers that know working sessions and unlinked claims separately should use ScoreCandidateWithClaims.
 func ScoreCandidate(machineID string, availableMemoryBytes int64, diskFreeBytes *int64, active int, load1M *float64, cores int) (CandidateScore, bool) {
+	return scoreCandidate(machineID, availableMemoryBytes, diskFreeBytes, active, active, load1M, cores)
+}
+
+// ScoreCandidateWithClaims keeps working agents in the legacy ratio while reserving memory only for claims that
+// are not yet visible in the node's memory sample. Counting working agents as reservations would deduct them twice.
+func ScoreCandidateWithClaims(machineID string, availableMemoryBytes int64, diskFreeBytes *int64, working, claims int, load1M *float64, cores int) (CandidateScore, bool) {
+	return scoreCandidate(machineID, availableMemoryBytes, diskFreeBytes, working+claims, claims, load1M, cores)
+}
+
+func scoreCandidate(machineID string, availableMemoryBytes int64, diskFreeBytes *int64, active, reservations int, load1M *float64, cores int) (CandidateScore, bool) {
 	memSlots := float64(availableMemoryBytes) / float64(SlotMemoryBytes)
 	if memSlots <= 0 {
 		return CandidateScore{}, false
@@ -162,7 +172,7 @@ func ScoreCandidate(machineID string, availableMemoryBytes int64, diskFreeBytes 
 	budget := loadadmit.BudgetFor(loadadmit.WorkloadStandard)
 	slotInput := loadadmit.Input{}.WithCores(cores).WithLoad1(load1M).
 		WithMemory(availableMemoryBytes, 0).WithMemoryFloor(-1).
-		WithReservedMemory(int64(max(active, 0)) * budget.MemoryBytes()).
+		WithReservedMemory(int64(max(reservations, 0)) * budget.MemoryBytes()).
 		WithDiskFree(diskFreeBytes).WithWorkload(loadadmit.WorkloadStandard)
 	freeSlots := loadadmit.Slots(slotInput)
 	return CandidateScore{
@@ -502,11 +512,11 @@ func BuildHeadroomAndScore(machineID string, availMem, totalMem int64, diskFree,
 		Cores:                &coreCount,
 		Load1M:               load1M,
 	}
-	active := max(claims, 0)
-	if working != nil && *working > 0 {
-		active += *working
+	workingCount := 0
+	if working != nil {
+		workingCount = *working
 	}
-	score, ok := ScoreCandidate(machineID, avail, diskFree, active, load1M, cores)
+	score, ok := ScoreCandidateWithClaims(machineID, avail, diskFree, workingCount, claims, load1M, cores)
 	if !ok {
 		return h, nil
 	}
@@ -591,7 +601,7 @@ func BuildScopedRecommendations(inputs []RecommendationInput, lang i18n.Lang, ex
 		}
 	}
 	slices.SortFunc(eligible, func(a, b eligibleRow) int {
-		return CompareScores(a.score, b.score)
+		return CompareLegacyScores(a.score, b.score)
 	})
 	out := make([]assistantwire.MachinePlacementRecommendation, 0, len(inputs))
 	for i, row := range eligible {

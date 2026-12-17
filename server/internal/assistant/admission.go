@@ -438,7 +438,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 		} else if facts.ClaudeProcs() != nil && *facts.ClaudeProcs() > 0 {
 			working = *facts.ClaudeProcs()
 		}
-		score, ok := placementrank.ScoreCandidate(d.ID, facts.Available(), facts.DiskFree(), claims+working, facts.Load1(), facts.Cores())
+		score, ok := placementrank.ScoreCandidateWithClaims(d.ID, facts.Available(), facts.DiskFree(), working, claims, facts.Load1(), facts.Cores())
 		if !ok {
 			continue
 		}

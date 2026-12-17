@@ -145,8 +145,6 @@ func SpillMode(cfg assistantwire.AdmissionSettings) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.Spill)) {
 	case SpillOnRefusal:
 		return SpillOnRefusal
-	case SpillProactive:
-		return SpillProactive
 	default:
 		return SpillOff
 	}
@@ -281,9 +279,9 @@ func ValidateDynamic(cfg assistantwire.AdmissionSettings) error {
 		return fmt.Errorf("dynamic_slots must be one of off, shadow, on")
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Spill)) {
-	case "", SpillOff, SpillOnRefusal, SpillProactive:
+	case "", SpillOff, SpillOnRefusal:
 	default:
-		return fmt.Errorf("spill must be one of off, on_refusal, proactive")
+		return fmt.Errorf("spill must be off or on_refusal; proactive is not available yet")
 	}
 	for remote, machines := range cfg.RepoPaths {
 		if strings.TrimSpace(remote) == "" {

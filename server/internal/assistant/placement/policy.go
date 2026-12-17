@@ -78,14 +78,12 @@ func MachineLocalWorkspace(loc WorkspaceLocality) bool {
 	}
 }
 
-// NormalizeMachinePolicy trims and validates policy, defaulting empty to fixed
-// and pinning local-bound tasks to fixed.
+// NormalizeMachinePolicy trims and validates policy. An empty policy stays empty for a portable task: readers treat
+// it as the conservative fixed default, while spill-only movability can distinguish "not explicitly fixed".
+// Local-bound tasks are always pinned to fixed.
 func NormalizeMachinePolicy(policy string, localBound bool) (string, error) {
 	policy = strings.TrimSpace(policy)
-	if policy == "" {
-		policy = MachinePolicyFixed
-	}
-	if policy != MachinePolicyFixed && policy != MachinePolicyFlexible {
+	if policy != "" && policy != MachinePolicyFixed && policy != MachinePolicyFlexible {
 		return "", fmt.Errorf("unknown machine_policy %q; use fixed or flexible", policy)
 	}
 	if localBound {

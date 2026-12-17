@@ -504,9 +504,7 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 // directionLineClear reports whether the direction line passes for inFlight against limit, matching
 // placementViolationLocked (which refuses whenever running >= lim.directionCap). A non-positive limit therefore
 // returns false rather than pulling a queued start forward into an immediate refusal.
-func directionLineClear(inFlight, limit int) bool {
-	return limit > 0 && inFlight < limit
-}
+var directionLineClear = admissionline.DirectionLineClear
 
 // queueBounded says the generic attempt and time bounds apply. Group, prerequisite, quota, workspace, placement,
 // blocker and busy-runtime waits manage their own.

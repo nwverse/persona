@@ -48,8 +48,11 @@ func TestSpillOnlyActiveWithEnforcement(t *testing.T) {
 		t.Fatalf("spill while on = %q, want on_refusal", got)
 	}
 	cfg.Spill = SpillProactive
-	if got := SpillMode(cfg); got != SpillProactive {
-		t.Fatalf("proactive spill = %q", got)
+	if got := SpillMode(cfg); got != SpillOff {
+		t.Fatalf("unavailable proactive spill = %q, want off", got)
+	}
+	if err := ValidateSettings(cfg); err == nil {
+		t.Fatal("proactive spill must be rejected until a later change wires it")
 	}
 }
 

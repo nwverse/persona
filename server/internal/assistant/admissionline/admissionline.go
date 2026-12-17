@@ -263,6 +263,12 @@ var ProblemKeys = map[proto.MachineProblemKind]string{
 	proto.ProblemOpenFiles: "assistant-tasks.admission_out_of_files",
 }
 
+// DirectionLineClear reports whether an in-flight count is below a positive direction cap. A non-positive cap
+// returns false because the queue's unlimited case is handled by its caller before this check.
+func DirectionLineClear(inFlight, limit int) bool {
+	return limit > 0 && inFlight < limit
+}
+
 // ResourceRefusal reports whether key is a machine resource line whose reading can change while
 // the task waits, so the queue may re-evaluate it before the normal retry time.
 func ResourceRefusal(key string) bool {
