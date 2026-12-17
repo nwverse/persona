@@ -142,6 +142,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		if !ok {
 			return "", false, fmt.Errorf("space %q has no directory on this version", space)
 		}
+		if docs := s.spaceDocs(); docs != nil {
+			docs.BeforePrepare(ctx, space, s.canonical(machine))
+		}
 		dir, tmpl, track = trackRel(e), trackTemplateSpace, e
 	}
 	key := machine + "\x00" + dir
@@ -294,6 +297,11 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if err := s.call(ctx, machine, DeviceAssistantPrepare, params, &prep); err != nil {
 		return "", false, err
 	}
+	if tmpl == trackTemplateSpace && prep.SpaceMDDigest != "" {
+		if docs := s.spaceDocs(); docs != nil {
+			docs.Prepared(ctx, space, s.canonical(machine), prep.SpaceMDDigest)
+		}
+	}
 	given.spaceMD = prep.SpaceMDDigest
 	s.preparedMu.Lock()
 	if s.prepared == nil {
@@ -366,6 +374,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
 	}
+	s.checkSpaceDocs(ctx, "")
 	machine := s.settings(ctx).MachineID
 	if machine == "" {
 		return
@@ -617,6 +626,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		SessionID      string `json:"session_id"`
 		PermissionMode string `json:"permission_mode"`
 		GuestRuntime   bool   `json:"guest_runtime"`
+		CodexTitle     bool   `json:"codex_title"`
 	}
 	if p.GuestTools == nil {
 		s.putCacheKeepalive(ctx, machine, "", main, params)
@@ -681,6 +691,12 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
 				s.logf("record accepted assistant supervision role: %v", err)
 			}
+		}
+	}
+	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
+		sess.Agent = "codex"
+		if main {
+			s.agentNaming().NameCodex(sess, mainTitle)
 		}
 	}
 	return sess, res.GuestRuntime, nil
@@ -867,7 +883,14 @@ func (s *Service) startUserWith(ctx context.Context, p StartParams, start func(c
 		return proto.Session{}, err
 	}
 	if !p.Untitled {
-		s.titleNew(sess.MachineID, sess.SessionID, time.Now())
+		if sess.Agent == "codex" && !p.Main && (p.Origin == "" || p.Origin == OriginUser) && p.GuestTools == nil {
+			space := runSpace(sess)
+			text, _ := titleMessageExcerpts(p.Text, 0)
+			native := s.agentNaming().NewCodexTitle(sess, text, len(p.Images) > 0, p.Public, func() bool { return s.cachedSpaceBlocked(space) })
+			s.insertTitle(context.Background(), sess.SessionID, &convTitle{MachineID: sess.MachineID, By: titlePending, Started: time.Now().UTC(), codex: native})
+		} else {
+			s.titleNew(sess.MachineID, sess.SessionID, time.Now())
+		}
 	}
 	return sess, nil
 }
@@ -2185,9 +2208,8 @@ func (s *Service) isTaskConversation(ctx context.Context, machine, sid string) b
 }
 
 // Rename is assistant.rename: the user renames conversation p.SessionID in the app ({title?, tab_name?}). The main
-// conversation has no title to change; a Codex one keeps the assistant's title (its tab is still renamed). The node
-// renames; a new title is the user's from now on. An extension's (p.Extension, as the hub's auth found it) is only a
-// hint (titleHinted): the hub still names a conversation it started, as it names the others.
+// conversation has no title to change. A new Codex chat follows the saved title through titleSet, with tab
+// changes handled separately. A user's title sticks. An extension's title is only a hint (titleHinted).
 // An active direction updates its canonical name instead, preserving the ordinary title.
 func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, error) {
 	params := p.Params
@@ -2206,7 +2228,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
 		p.MachineID == s.settings(ctx).MachineID && seat.IsDirection()
 	if c, _ := s.session(ctx, p.MachineID, p.SessionID); c.Agent == "codex" || directionTitle {
-		delete(params, "title") // only the assistant's title for Codex (its conversation_rename does the same)
+		delete(params, "title") // keep Codex out of the Claude transcript writer (see titleSet)
 	}
 	out := json.RawMessage(`{"ok":true}`)
 	if params["title"] != nil || params["tab_name"] != nil {
