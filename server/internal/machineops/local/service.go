@@ -46,14 +46,22 @@ func WithUID(uid func() int) ServiceOption {
 	return func(c *ServiceController) { c.uid = uid }
 }
 
-// WithLookPath overrides executable discovery.
+// WithLookPath overrides executable discovery. A nil lookup keeps the real default.
 func WithLookPath(lookPath func(string) (string, error)) ServiceOption {
-	return func(c *ServiceController) { c.lookPath = lookPath }
+	return func(c *ServiceController) {
+		if lookPath != nil {
+			c.lookPath = lookPath
+		}
+	}
 }
 
-// WithCommandRunner overrides command execution.
+// WithCommandRunner overrides command execution. A nil runner keeps the real default.
 func WithCommandRunner(run ServiceCommandRunner) ServiceOption {
-	return func(c *ServiceController) { c.run = run }
+	return func(c *ServiceController) {
+		if run != nil {
+			c.run = run
+		}
+	}
 }
 
 // NewServiceController builds a controller backed by the real operating system.
