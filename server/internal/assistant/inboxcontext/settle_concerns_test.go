@@ -131,6 +131,27 @@ func TestAddressesOwner(t *testing.T) {
 	}
 }
 
+// The plugin's older form writes a message's time after its sender, not in front ("我（10-30 07:58）：…"). A message
+// with no note runs on into the next line, so the owner's message in that form, right after one with no note, is read
+// for its sender all the same: a reply to it is aimed at the owner, and a reply to someone else's is not.
+func TestAddressesOwnerReadsTheOlderFormAfterAMessageWithNoNote(t *testing.T) {
+	for _, tc := range []struct {
+		name, context, fresh string
+		want                 bool
+	}{
+		{"a reply to the owner's message", "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n",
+			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", true},
+		{"a reply to a reply to the owner's message", "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n" +
+			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)\n", "王五（10-30 08:02）：我也在 (id=a3, 回复 a2)", true},
+		{"a reply to someone else's message", "李四（10-30 07:50）：大家好\n王五（10-30 07:58）：在吗 (id=a1)\n",
+			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", false},
+	} {
+		if got := AddressesOwner(tc.context+tc.fresh+"\n", tc.fresh); got != tc.want {
+			t.Errorf("%s: AddressesOwner = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestKnownReadErrorAndToolUnsupported(t *testing.T) {
 	if KnownReadError(assistantwire.ReadTimeout) != assistantwire.ReadTimeout || KnownReadError("brand_new") != assistantwire.ReadFailed {
 		t.Fatal("KnownReadError")

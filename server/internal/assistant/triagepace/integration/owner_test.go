@@ -75,6 +75,47 @@ func TestAPolicyOfTheOwnersOutranksTheRules(t *testing.T) {
 	}
 }
 
+// A policy of the owner's that holds an item in "Needs you" keeps its messages sorted at once (the settings' and
+// docs/assistant/inbox.md's "a message a policy of the owner's puts in Needs you is sorted at once"): once the policy
+// has made the item "Needs you", the sender's next message inside the cooldown is asked about in the round it comes,
+// in a Lark group and in a connector's group with a rule tier of its own, not after the cooldown.
+func TestAPolicysNeedsYouItemIsSortedAtOnce(t *testing.T) {
+	sender := func(source, value string) assistant.InboxPolicy {
+		return assistant.InboxPolicy{ID: source + "-" + value, Source: source, Tag: connector.TagSender, Value: value, Name: value,
+			Tier: "action"}
+	}
+	e := newEnv(t, nil, sender("lark", "ou_ceo"), sender("chatops", "u_ceo"))
+	g := e.larkChat("exec", "group", true)
+	ops := e.thread("chatops", "room", "group", "fyi")
+	g.lark.SenderID, ops.tags = "ou_ceo", []connector.Tag{{Key: connector.TagSender, Value: "u_ceo"}}
+	for _, c := range []*convo{g, ops} {
+		c.say(e.clock.Now(), "CEO", "please have the Q4 numbers ready", msgOpt{})
+	}
+	e.round()
+	for _, c := range []*convo{g, ops} {
+		if row := e.item(c); row.Tier != "action" || row.TriagedAt != row.Last {
+			t.Fatalf("%s, the first message: tier %q triaged_at %q last %q (want the policy's Needs you)", c.thread, row.Tier,
+				row.TriagedAt, row.Last)
+		}
+	}
+	e.clock.Advance(time.Minute)
+	for _, c := range []*convo{g, ops} {
+		c.say(e.clock.Now(), "CEO", "and the board deck by noon, it moved up", msgOpt{})
+	}
+	before, _ := e.model.counts()
+	e.round()
+	after, _ := e.model.counts()
+	if after != before+2 {
+		t.Errorf("the CEO's next messages, inside the cooldown: %d call(s), want 2 (each sorted at once)", after-before)
+	}
+	for _, c := range []*convo{g, ops} {
+		if row := e.item(c); row.Tier != "action" || row.TriagedAt != row.Last {
+			t.Errorf("%s, the next message: tier %q triaged_at %q last %q (want it sorted, still Needs you)", c.thread, row.Tier,
+				row.TriagedAt, row.Last)
+		}
+	}
+}
+
 // An @ of the owner the model was not shown is not taken as seen (R3-2): when a message is edited to @ the owner while
 // the model is answering about the item (the same newest message, its Lark details changed), the answer covers what
 // the prompt showed, and the chatter that comes next is asked about, not kept by rule.

@@ -135,7 +135,7 @@ func (m Move) Pending(pending bool) Move { m.pending = pending; return m }
 // never kept by rule, nor is one in "Needs you" (a teammate's "done, nothing for you" is the model's to downgrade it on).
 func (m Move) Graded(tier string, rules bool) Move { m.grade, m.rules = tier, rules; return m }
 
-// Policy is m for an item a policy of the owner's puts in "Needs you" when it is not there: sorted at once.
+// Policy is m for an item a policy of the owner's puts in "Needs you", or holds there: sorted at once.
 func (m Move) Policy(needsYou bool) Move { m.policy = needsYou; return m }
 
 // mention is the position of the Lark @ of the owner m carries ("" none).

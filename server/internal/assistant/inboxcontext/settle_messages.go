@@ -206,11 +206,13 @@ func SettleConcernsOwner(anchor, contextText, last, start, settledOf, seen strin
 }
 
 // The notes the Lark plugin ends a context message with, the time a message starts with ("[MM-DD hh:mm] " from the
-// plugin, an RFC 3339 one from lark-cli), and how they write the owner and an @ of the owner: matched, never shown.
+// plugin, an RFC 3339 one from lark-cli) or, in the plugin's older form, has after its sender ("我（MM-DD hh:mm）："),
+// and how they write the owner and an @ of the owner: matched, never shown.
 var (
 	contextNoteRe = lazyre.New(`\(id=([^,()\s]+)((?:,[^,()]*)*)\)\s*$`)
 	replyNoteRe   = lazyre.New(`^\s*(?:回复|话题)\s+(\S+)$`) // i18n-ignore: the connector's own words, matched, never shown
 	contextTimeRe = lazyre.New(`^\[(?:\d{2}-\d{2} \d{2}:\d{2}|\d{4}-\d{2}-\d{2}T[^\]\s]*)\] `)
+	olderTimeRe   = lazyre.New(`^[^：]*（\d{2}-\d{2} \d{2}:\d{2}）：`) // i18n-ignore: the plugin's older form, its time after the sender
 )
 
 const (
@@ -247,8 +249,9 @@ func KnownReadError(code string) string {
 // wrote in contextText or one in a chain of replies under such a message (the Lark plugin's "(id=…, 回复 …, 话题 …)" at
 // the end of a message, which may span lines; the owner's messages are the ones whose sender is 我), or its sender's
 // note says it @s the owner (我 in "（@了我）", before the plugin's "：" or lark-cli's ": "). Inside a message, a line
-// that starts with a time of its own (a pasted log, a forwarded message) is read for a sender too: a wrong guess there
-// asks the model once more, never less.
+// that starts with a time of its own (a pasted log, a forwarded message) or carries one after its sender, as the
+// plugin's older form does ("我（10-30 07:58）：", which a message with no note before it runs into), is read for a
+// sender too: a wrong guess there asks the model once more, never less.
 func AddressesOwner(contextText, fresh string) bool {
 	if strings.TrimSpace(fresh) == "" {
 		return false
@@ -264,7 +267,7 @@ func AddressesOwner(contextText, fresh string) bool {
 		targeted := slices.ContainsFunc(targets, func(t string) bool { return ours[t] })
 		atOwner, own := false, false
 		for i, line := range msg {
-			if i == 0 || contextTimeRe.MatchString(line) {
+			if i == 0 || contextTimeRe.MatchString(line) || olderTimeRe.MatchString(line) {
 				atOwner, own = atOwner || strings.Contains(contextSender(line), atOwnerNote), own || ownLine(line)
 			}
 		}
