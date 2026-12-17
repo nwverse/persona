@@ -102,7 +102,8 @@ func TestInboxHandlingVisibilityKeepsInstructions(t *testing.T) {
 			t.Fatal("an instruction brought the processing chat into the default list")
 		}
 	}
-	if code, detail := inboxCall(t, h.routes(), "GET", "/api/v1/inbox/"+it.ID, ""); code != 200 || detail["agent"].(map[string]any)["session_id"] != "s1" {
+	code, detail := inboxCall(t, h.routes(), "GET", "/api/v1/inbox/"+it.ID, "")
+	if agent, _ := detail["agent"].(map[string]any); code != 200 || agent["session_id"] != "s1" {
 		t.Fatalf("item detail: %d %v", code, detail)
 	}
 }
@@ -613,7 +614,9 @@ func TestInboxVisibilityRechecksEachQueuedAgentStart(t *testing.T) {
 			h.f.onAssistantSend = nil
 			h.f.mu.Unlock()
 			starts, wantStarts := conversationStarts(h.f), map[bool]int{false: 2, true: 1}[excludeSecond]
-			if len(starts) != wantStarts || excludeSecond != (second.VisibilityExcluded && second.Agent.SessionID == "") {
+			badState := (excludeSecond && (!second.VisibilityExcluded || second.Agent.SessionID != "")) ||
+				(!excludeSecond && (second.VisibilityExcluded || second.Agent.SessionID == ""))
+			if len(starts) != wantStarts || badState {
 				t.Fatalf("excludeSecond=%v: starts=%d want=%d excluded=%v agent=%+v", excludeSecond, len(starts), wantStarts, second.VisibilityExcluded, second.Agent)
 			}
 			for _, start := range starts {
@@ -788,5 +791,18 @@ func TestInboxVisibilityAmbiguousChatIdentifiersFailClosed(t *testing.T) {
 		if got := inboxVisibilityMatch(tc.item, tc.cfg); got != tc.want {
 			t.Errorf("%s: inboxVisibilityMatch() = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestInboxVisibilityModelAllowedNilItemChecksProviderAndQuarantines(t *testing.T) {
+	h := newInboxHub(t)
+	h.setConfig(func(c *assistantwire.InboxConfig) {
+		c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{""}, DirectChats: true}
+	})
+	it := actionItem("empty:1", time.Now())
+	it.Source, it.Kind = "", KindDM
+	h.Service.inbox.items[it.ID] = it
+	if allowed, err := h.Service.inboxVisibilityModelAllowed(context.Background(), nil); err != nil || allowed || !it.VisibilityExcluded {
+		t.Fatalf("nil item with empty source: allowed=%v err=%v quarantined=%v, want (false, nil, true)", allowed, err, it.VisibilityExcluded)
 	}
 }

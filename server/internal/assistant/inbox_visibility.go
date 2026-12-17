@@ -173,15 +173,18 @@ func inboxVisibilityAllowedLocked(b *inboxBook, it *InboxItem, visCfg *assistant
 
 func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem) (bool, error) {
 	cfg, err := s.inboxConfigFresh(ctx)
-	if err != nil || it == nil {
-		return it == nil && err == nil, err
+	if err != nil {
+		return false, err
 	}
-	s.inbox.mu.Lock()
-	if stored := s.inbox.items[it.ID]; stored != nil {
-		it = stored
+	source, allowed := "", true
+	if it != nil {
+		s.inbox.mu.Lock()
+		if stored := s.inbox.items[it.ID]; stored != nil {
+			it = stored
+		}
+		source, allowed = it.Source, inboxVisibilityAllowedLocked(&s.inbox, it, cfg.Visibility, nil)
+		s.inbox.mu.Unlock()
 	}
-	source, allowed := it.Source, inboxVisibilityAllowedLocked(&s.inbox, it, cfg.Visibility, nil)
-	s.inbox.mu.Unlock()
 	if !s.inboxVisibilityProviderAllowed(cfg.Visibility, source) || !allowed {
 		s.quarantineInboxVisibility(ctx, cfg.Visibility)
 		return false, nil
