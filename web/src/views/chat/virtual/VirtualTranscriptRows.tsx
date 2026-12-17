@@ -5,7 +5,8 @@
 // previous measured height (or estimate) reserves their slot through the virtualizer's total size.
 import { useVirtualizer, type Range as VirtualRange, type VirtualItem } from "@tanstack/react-virtual";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { getMeasuredHeight, setMeasuredHeight } from "./height-cache";
+import { segmentFoldState } from "./fold-state";
+import { getMeasuredHeight, heightCacheKey, setMeasuredHeight } from "./height-cache";
 import { DEFAULT_VIRTUAL_VIEW as DEFAULT_VIEW, observeViewport, observeOffset } from "./scroll-observer";
 import { isPinnedRow, observePinChanges } from "./pins";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "./types";
@@ -54,8 +55,7 @@ interface Props {
   onRowSizeChange?: (change: VirtualRowSizeChange) => void;
   /** Writes scrollTop through ChatView's scroll writer when revealing an unmounted line. */
   scrollToOffset?: (top: number) => void;
-  /** The current measured-height cache key for a segment row (fold state changes without a parent re-render). */
-  heightKeyFor?: (row: VirtualTranscriptRow) => string | undefined;
+  measurements: { sessionKey: string; widthBucket: number; scope?: string; heights?: ReadonlyMap<string, number> };
   /** Called after each commit of the window (layout effect, before paint): ChatView refreshes its reading anchor from
    *  the now-current rows rather than from a scroll event's intermediate DOM. */
   onRowsCommitted?: () => void;
@@ -64,9 +64,17 @@ interface Props {
   className?: string;
 }
 
-function itemKeyFor(row: VirtualTranscriptRow | undefined): string {
-  if (!row) return "row";
-  return row.segment ? `${row.key}\u001f${row.segment.cacheKey}` : row.key;
+function rowHeightKey(row: VirtualTranscriptRow, { sessionKey, widthBucket, scope }: Props["measurements"]) {
+  const segment = row.segment;
+  return heightCacheKey({
+    sessionKey, widthBucket,
+    segmentIdentity: segment?.identity ?? `row:${row.key}`,
+    foldState: segment ? segmentFoldState(scope ?? `${sessionKey}:`, segment.seg, segment.identity) : "",
+  });
+}
+
+function itemKeyFor(row: VirtualTranscriptRow | undefined, heightKey: string | undefined): string {
+  return row ? `${row.key}\u001f${heightKey}` : "row";
 }
 
 export function VirtualTranscriptRows({
@@ -76,7 +84,7 @@ export function VirtualTranscriptRows({
   getReading,
   onRowSizeChange,
   scrollToOffset,
-  heightKeyFor,
+  measurements,
   onRowsCommitted,
   overscan = 2,
   className,
@@ -97,8 +105,14 @@ export function VirtualTranscriptRows({
   onSizeRef.current = onRowSizeChange;
   const scrollToRef = useRef(scrollToOffset);
   scrollToRef.current = scrollToOffset;
-  const heightKeyRef = useRef(heightKeyFor);
-  heightKeyRef.current = heightKeyFor;
+  // Resolve keys once per row list. A fold can change locally before the next parent render,
+  // so a resize must read its live fold state again before saving the new measurement.
+  const keys = useMemo(() => rows.map((row) => rowHeightKey(row, measurements)), [rows, measurements]);
+  const keysRef = useRef(keys);
+  keysRef.current = keys;
+  const measurementRef = useRef(measurements);
+  measurementRef.current = measurements;
+  const [preview] = useState(() => new Map(measurements.heights));
   const onCommitRef = useRef(onRowsCommitted);
   onCommitRef.current = onRowsCommitted;
 
@@ -164,16 +178,16 @@ export function VirtualTranscriptRows({
   const estimateSize = useCallback((index: number) => {
     const row = rowsRef.current[index];
     if (!row) return 0;
+    const cached = preview.get(row.key) ?? getMeasuredHeight(keysRef.current[index]!);
+    if (cached !== undefined) return cached;
     if (row.segment) {
-      const cached = getMeasuredHeight(row.segment.cacheKey);
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
-      return cached ?? Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
+      return Math.max(1, row.estimate ?? estimateSegmentHeight(row.segment.seg, row.segment.collaborationRoles));
     }
-    // A non-segment row (day divider, feed card, ...) keeps a height measured while the transcript was drawn in flow.
-    return getMeasuredHeight(`row:${row.key}`) ?? Math.max(1, row.estimate ?? 40);
-  }, []);
+    return Math.max(1, row.estimate ?? 40);
+  }, [preview]);
 
-  const getItemKey = useCallback((index: number) => itemKeyFor(rows[index]), [rows]);
+  const getItemKey = useCallback((index: number) => itemKeyFor(rows[index], keys[index]), [rows, keys]);
 
   const refreshOffset = useRef<(() => void) | undefined>(undefined);
   const trackOffset = useCallback((instance: Parameters<typeof observeOffset>[0], cb: Parameters<typeof observeOffset>[1]) =>
@@ -230,8 +244,7 @@ export function VirtualTranscriptRows({
     const previousSlot = lastHeightRef.current.get(el);
     lastHeightRef.current.set(el, height);
     measuredKeyRef.current.set(el, key);
-    const cacheKey = row?.segment ? (heightKeyRef.current?.(row) ?? row.segment.cacheKey) : undefined;
-    if (cacheKey) setMeasuredHeight(cacheKey, height);
+    if (row) setMeasuredHeight(rowHeightKey(row, measurementRef.current), height);
     let was: number | undefined;
     if (previousSlot === undefined) {
       // First measurement after a mount: compare with the slot size the virtualizer reserved for this row.
@@ -257,7 +270,7 @@ export function VirtualTranscriptRows({
           const target = entry.target as HTMLElement;
           for (const [i, node] of elementsRef.current) {
             if (node !== target) continue;
-            const key = itemKeyFor(rowsRef.current[i]);
+            const key = itemKeyFor(rowsRef.current[i], keysRef.current[i]);
             const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect?.height ?? target.getBoundingClientRect().height;
             applyRowHeight(i, target, height, key);
             break;
@@ -267,7 +280,7 @@ export function VirtualTranscriptRows({
     }
     if (el) {
       elementsRef.current.set(index, el);
-      const key = itemKeyFor(rowsRef.current[index]);
+      const key = itemKeyFor(rowsRef.current[index], keysRef.current[index]);
       observerRef.current?.observe(el);
       // Initial/baseline measurement runs in the layout effect below, after this commit.
       if (lastHeightRef.current.has(el) && measuredKeyRef.current.get(el) !== key) lastHeightRef.current.delete(el);
@@ -343,6 +356,15 @@ export function VirtualTranscriptRows({
     // Observe order is retained across renders; elementsRef holds the current DOM nodes.
     const containers = containerRef.current;
     if (!containers) return;
+    // Seed once, before mounted measurements supersede the preview. Never carry a preview
+    // estimate to another session, width or fold state.
+    if (preview.size) {
+      rows.forEach((row, index) => {
+        const height = preview.get(row.key);
+        if (height !== undefined) setMeasuredHeight(keys[index]!, height);
+      });
+      preview.clear();
+    }
     // Refresh ChatView's reading anchor from this commit's rows before measurements below move the slots: the DOM and
     // the virtualizer cache agree at this point (the rows were rendered from these measurements).
     // A prepend moves the old viewport off the mounted range. Preserve its anchor until
@@ -354,7 +376,7 @@ export function VirtualTranscriptRows({
     if (!shifted && !transfer?.active) onCommitRef.current?.();
     for (const [index, el] of elementsRef.current) {
       if (!el.isConnected) continue;
-      const key = itemKeyFor(rowsRef.current[index]);
+      const key = itemKeyFor(rowsRef.current[index], keysRef.current[index]);
       if (measuredKeyRef.current.get(el) === key) continue;
       const height = el.getBoundingClientRect().height;
       if (height > 0) applyRowHeight(index, el, height, key, !shifted);

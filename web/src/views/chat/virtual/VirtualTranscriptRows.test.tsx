@@ -11,10 +11,11 @@ import { pinReason } from "./pins";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const measurements = { sessionKey: "mac/s1", widthBucket: 20 };
+
 function rows(count = 40): VirtualTranscriptRow[] {
   return Array.from({ length: count }, (_, index) => {
     const identity = `seg${index}#0`;
-    const cacheKey = heightCacheKey({ sessionKey: "mac/s1", segmentIdentity: identity, widthBucket: 20, foldState: "" });
     return {
       key: identity,
       lineId: identity,
@@ -24,7 +25,6 @@ function rows(count = 40): VirtualTranscriptRow[] {
         identity,
         seg: { id: identity, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] },
         live: index === count - 1,
-        cacheKey,
       },
       node: (
         <div data-test-row={identity}>
@@ -69,7 +69,7 @@ const settle = () => act(async () => {
 async function draw(list = rows()) {
   await act(async () => root.render(<div data-virtual-transcript="" />)); // clear
   const controller = createRef<VirtualTranscriptController>();
-  await act(async () => root.render(<VirtualTranscriptRows rows={list} scroller={scroller} controllerRef={controller} scrollToOffset={(top) => { scroller.scrollTop = top; }} />));
+  await act(async () => root.render(<VirtualTranscriptRows measurements={measurements} rows={list} scroller={scroller} controllerRef={controller} scrollToOffset={(top) => { scroller.scrollTop = top; }} />));
   await settle();
   return controller;
 }
@@ -120,7 +120,7 @@ describe("bidirectional transcript virtualization", () => {
     const controller = createRef<VirtualTranscriptController>();
     let reading = { line: "seg3#0", contentTop: 68 };
     scroller.scrollTop = 40;
-    const windowed = <VirtualTranscriptRows rows={rows()} scroller={scroller} controllerRef={controller}
+    const windowed = <VirtualTranscriptRows measurements={measurements} rows={rows()} scroller={scroller} controllerRef={controller}
       getReading={() => reading} scrollToOffset={(top) => { scroller.scrollTop = top; }} />;
     // The preview loses a 40px divider, compensates, then the reader scrolls another 10px.
     reading = { line: reading.line, contentTop: 28 };
@@ -130,9 +130,25 @@ describe("bidirectional transcript virtualization", () => {
     expect(controller.current!.offsetOfLine(reading.line)! - scroller.scrollTop).toBe(18);
   });
 
+  it("seeds the first window from the preview without carrying its heights across widths or sessions", async () => {
+    const list = rows();
+    const controller = createRef<VirtualTranscriptController>();
+    const heights = new Map([[list[0]!.key, 900]]);
+    const render = async (options: typeof measurements) => {
+      await act(async () => root.render(<VirtualTranscriptRows rows={list} scroller={scroller}
+        controllerRef={controller} measurements={{ ...options, heights }} />));
+      await settle();
+      return controller.current!.offsetOfLine("seg1#0");
+    };
+    expect(await render(measurements)).toBe(914);
+    expect(await render({ ...measurements, widthBucket: 10 })).toBe(134);
+    expect(await render({ ...measurements, sessionKey: "mac/s2" })).toBe(134);
+    expect(await render(measurements)).toBe(914);
+  });
+
   it("uses the measured-height cache for a recycled row's slot", async () => {
     const list = rows();
-    setMeasuredHeight(list[0]!.segment!.cacheKey, 900);
+    setMeasuredHeight(heightCacheKey({ ...measurements, segmentIdentity: list[0]!.segment!.identity, foldState: "" }), 900);
     const controller = await draw(list);
     await settle();
     // At the end the first row is unmounted, but its content offset still carries the cached 900 px plus the rows before it.
@@ -172,7 +188,7 @@ describe("bidirectional transcript virtualization", () => {
     const older = Array.from({ length: 30 }, (_, i) => ({ key: `older-${i}`, node: "Older", estimate: 100 }));
     await act(async () => {
       focused.focus();
-      root.render(<VirtualTranscriptRows rows={[...older, ...list]} scroller={scroller} controllerRef={controller} />);
+      root.render(<VirtualTranscriptRows measurements={measurements} rows={[...older, ...list]} scroller={scroller} controllerRef={controller} />);
     });
     expect(controller.current?.indexOfLine("seg0#0")).toBe(30);
     expect(document.activeElement).toBe(focused);

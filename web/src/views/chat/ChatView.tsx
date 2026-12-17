@@ -59,7 +59,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePic
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type Segment, type UserMessage } from "../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
 import { collectBlockedReviewIds } from "../../lib/internal-card-review";
 import { relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
@@ -221,8 +221,6 @@ import type { LoadOutcome } from "./ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "./search-reveal";
 import type { VirtualRowSizeChange } from "./virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "./virtual/types";
-import { heightCacheKey, setMeasuredHeight } from "./virtual/height-cache";
-import { segmentFoldState } from "./virtual/fold-state";
 import { useWidthBucket } from "./virtual/useWidthBucket";
 import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "./virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../lib/forward";
@@ -4231,18 +4229,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
-  const segmentKey = (identity: string, seg: Segment) => heightCacheKey({
-    sessionKey, segmentIdentity: identity, widthBucket, foldState: segmentFoldState(`${sessionKey}:`, seg, identity),
-  });
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
     if (line.kind === "segment") {
       const identity = line.id;
-      const cacheKey = segmentKey(identity, line.seg);
       transcriptRows.push({
         key,
         lineId: line.id,
         kind: "segment",
-        segment: { identity, seg: line.seg, live: line.live, collaborationRoles, cacheKey },
+        segment: { identity, seg: line.seg, live: line.live, collaborationRoles },
         node,
         ...extra,
       });
@@ -4259,21 +4253,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // before paint, as VirtualTranscriptRows does for windowed rows. Windowed rows are not watched here (no double
   // compensation).
   const flowWatched = useRef(new Map<HTMLElement, () => void>());
-  // While rows are drawn in flow (short chats, and the fallback frame while the virtualizer chunk loads), record each
-  // row's real height in the measured-height cache: the virtualizer then takes over with exact slots and the view
-  // does not jump when a transcript crosses the virtualization threshold.
+  // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
+  const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
   useLayoutEffect(() => {
-    const sc = scrollEl;
-    if (!sc) return;
-    const flow = sc.querySelectorAll<HTMLElement>("[data-flow-row]");
-    if (!flow.length) return;
-    const byKey = new Map(transcriptRows.map((row) => [row.key, row]));
-    for (const wrapper of flow) {
-      const row = byKey.get(wrapper.dataset.flowRow ?? "");
-      if (!row) continue;
-      const h = wrapper.firstElementChild?.getBoundingClientRect().height ?? wrapper.getBoundingClientRect().height;
-      if (!(h > 0)) continue;
-      setMeasuredHeight(row.segment ? row.segment.cacheKey : `row:${row.key}`, h);
+    if (!scrollEl || virtualRef.current) return;
+    preview.heights.clear();
+    for (const wrapper of scrollEl.querySelectorAll<HTMLElement>("[data-flow-row]")) {
+      const height = wrapper.firstElementChild?.getBoundingClientRect().height;
+      if (height && height > 0) preview.heights.set(wrapper.dataset.flowRow!, height);
     }
   });
   useLayoutEffect(() => {
@@ -5241,7 +5228,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}
-                        heightKeyFor={({ segment }) => segment && segmentKey(segment.identity, segment.seg)}
+                        measurements={preview}
                         onRowsCommitted={captureVirtualAnchor}
                       />
                     </Suspense>

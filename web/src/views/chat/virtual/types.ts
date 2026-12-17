@@ -7,8 +7,6 @@ export interface VirtualRowSegment {
   seg: Segment;
   live: boolean;
   collaborationRoles?: boolean;
-  /** `(sessionKey, identity, widthBucket, foldState)` cache key. */
-  cacheKey: string;
 }
 
 /** One top-level transcript row (an exchange, a day divider, a feed notice, …). */

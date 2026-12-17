@@ -10,8 +10,6 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { VirtualTranscriptRows, type VirtualRowSizeChange } from "./virtual/VirtualTranscriptRows";
 import type { VirtualTranscriptRow } from "./virtual/types";
-import { heightCacheKey } from "./virtual/height-cache";
-import { segmentFoldState } from "./virtual/fold-state";
 import { api, errorText, sessionHistoryNotFound, sessionPath } from "../../lib/api";
 import { planStretches, sameItems, splitStretches, stretchWindows, type StretchSource } from "../../lib/engine-stretches";
 import { sessionLoadError } from "../../lib/session-link";
@@ -351,12 +349,6 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
     () => (actions ? { ...actions, canCompose: false, forward: undefined, fork: undefined, rewind: undefined, images: () => items.filter((i) => i.kind === "image") } : null),
     [actions, items],
   );
-  const heightKeyFor = useCallback((row: VirtualTranscriptRow) => row.segment ? heightCacheKey({
-    sessionKey: `${mid}/${sid}`,
-    segmentIdentity: row.segment.identity,
-    widthBucket,
-    foldState: segmentFoldState(`${mid}/${sid}:${key}:`, row.segment.seg, row.segment.identity),
-  }) : undefined, [mid, sid, key, widthBucket]);
   const rows = useMemo<VirtualTranscriptRow[]>(() => {
     const out: VirtualTranscriptRow[] = [];
     for (const row of dayRows) {
@@ -372,18 +364,11 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
       const node = <ChatLineView line={line} mid={mid} sid={sid} expandFold={stretch.expandFold} bare />;
       if (line.kind === "segment") {
         const identity = line.id;
-        const scope = `${mid}/${sid}:${key}:`;
-        const cacheKey = heightCacheKey({
-          sessionKey: `${mid}/${sid}`,
-          segmentIdentity: identity,
-          widthBucket,
-          foldState: segmentFoldState(scope, line.seg, identity),
-        });
         out.push({
           key: line.id,
           lineId: line.id,
           kind: "segment",
-          segment: { identity, seg: line.seg, live: line.live, collaborationRoles: base.collaborationRoles, cacheKey },
+          segment: { identity, seg: line.seg, live: line.live, collaborationRoles: base.collaborationRoles },
           node,
         });
       } else {
@@ -391,14 +376,14 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
       }
     }
     return out;
-  }, [dayRows, renderLine, mid, sid, key, stretch.expandFold, widthBucket, base.collaborationRoles]);
+  }, [dayRows, renderLine, mid, sid, stretch.expandFold, base.collaborationRoles]);
   if (!lines.length) return null;
   return (
     <ChatContext.Provider value={ctx}>
       <ChatActionsContext.Provider value={readOnly}>
         <div className="contents" data-engine-stretch={sid} data-stretch-index={stretch.index} data-stretch-first={items[0]?.seq}>
           {scroller ? (
-            <VirtualTranscriptRows rows={rows} scroller={scroller} onRowSizeChange={onRowSizeChange} heightKeyFor={heightKeyFor} />
+            <VirtualTranscriptRows rows={rows} scroller={scroller} onRowSizeChange={onRowSizeChange} measurements={{ sessionKey: `${mid}/${sid}`, scope: ctx.scope, widthBucket }} />
           ) : (
             rows.map((row) => row.lineId
               ? <div key={row.key} className="contents" data-line={row.lineId}>{row.node}</div>
