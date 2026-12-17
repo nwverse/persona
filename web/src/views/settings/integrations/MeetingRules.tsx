@@ -223,8 +223,8 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
   );
 }
 
-/** One rule's line with its switch. The title rule is on only with a keyword, so turning it on without one opens the field first and
- *  sends nothing. */
+/** One rule's line with its switch. The title rule is on only with a keyword, so turning it on without one opens the
+ *  field first and sends nothing. */
 function RuleLine({ kind, set, disabled, save }: { kind: MeetingRuleKind; set: MeetingRuleSet; disabled: boolean; save: Save }) {
   const [placements, formFactor] = usePlacementInputs();
   const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
