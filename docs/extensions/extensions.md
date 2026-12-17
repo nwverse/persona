@@ -787,7 +787,7 @@ To call the hub's HTTP API, an extension lists the scopes it uses in `permission
 | --- | --- | --- |
 | `sent.read` | Identify messages Persona sent as you in the knowledge base | No HTTP route: adds provenance to `kb.day`; also requires `kb.read` |
 | `kb.import_status` | Read progress for the selected Knowledge import | No HTTP route: the `kb.import_checkpoint` and (with `sent.read`) `kb.sent_markers` RPCs, for the one installation `kb.import_provider` binds ([knowledge.md](../assistant/knowledge.md) "Reading a selected import from an extension"). Granted by name only, not by the legacy `hub_api` or every-scope grant |
-| `kb.read` | Read the knowledge base | `GET /api/v1/kb/…`, `GET /api/v1/kb-search` |
+| `kb.read` | Read the knowledge base | `GET /api/v1/kb/…`, `GET /api/v1/kb-search`, `GET /api/v1/meetings/live`, `GET /api/v1/meetings/live/{id}/context`, plus the `meeting.live` event |
 | `kb.write` | Change entries in the knowledge base | `PUT /api/v1/kb/{kind}/{id}`, not with terminal control characters (see below); with kind `agent-projects` it places an Agent session in projects ([knowledge.md](../assistant/knowledge.md), "Placing Agent sessions in projects") |
 | `kb.put_speaker_turns` | Write speaker timelines to recordings | No HTTP route: the `kb.put_speaker_turns` RPC only. Granted by name only, never by `kb.write`, legacy `hub_api` or the implicit every-scope grant; see "Knowledge base RPC" |
 | `kb.ack_recording_audio` | Delete staged day recording audio | Named grant only. Allows acknowledging a fully consumed recording and deleting its temporary audio. |
@@ -5863,6 +5863,7 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | `leader.report` | `id`, `leader`, `kind`, `todo`, `text`, `link?`, `at`: a direction's task reached its goal, needs the owner's decision or is stuck, or the direction reported progress (needs `leaders.read`) |
 | `placement.pending` | `plan_id`, `todo_id`, `batch_size`: one-way wake notification that a planned task is awaiting machine placement (needs `tasks.schedule`, granted by name only; carries no prompts or private fields and is never emitted for hidden privacy-space tasks) |
 | `lark.messages` | `binding`, `page`, `pages`, `total`, `messages`: batched metadata for new Lark messages committed to the sync outbox in a round (`messages[]` carries `chat_id`, `message_id`, `sender_open_id?`, `at`, `type?`, never message bodies; needs `lark.messages.read`, granted by name only; see "Lark message events") |
+| `meeting.live` | `recording_id`, `provider`, `kind` (`line` \| `interim` \| `state`), `seq`, `sub_seq?`, `start?`, `end?`, `text?`, `speaker?` (`{label?, owner}`), `state?` (`{phase?, attendance?, can_speak}`): provider-neutral live meeting transcript lines, interim captions, and session state teed from the recording capture port (needs `kb.read`; `speaker.owner` is set only by the capture provider from its verified account identity — Core never returns owner names or aliases; see "Live meeting seams") |
 
 SDK programs receive them in `Namespaces["event"]` (method name is the event name).
 
@@ -5901,6 +5902,14 @@ its result lines (`docs/design/proposals/owner-at-a-glance.md` "Contract with a 
 usually a side conversation in `assistant.leaders`; since #8236 it can instead be an outside reporting direction with
 no Persona conversation. Either kind has one stable direction id. Schema: `schema/extension/leaders.schema.json`
 (`wire.LeaderChangedEvent`, `wire.LeaderReportEvent`).
+
+### Live meeting seams
+
+Live meeting extensions subscribe to `meeting.live` and read in-progress captures without touching provider internals:
+
+- **Event stream (`meeting.live`)**: delivered on a dedicated FIFO queue to enabled subscribers granted `kb.read`. Each event carries `{recording_id, provider, kind, seq}` plus `sub_seq?`, `start`/`end`/`text`/`speaker` (`line`), `start`/`text` (`interim`, suppressed while attendance is `off`), or `state: {phase?, attendance?, can_speak}` (`state`). For `line` events, `seq` is the stable 1-based live-log position (`pos + 1`) across restarts; `interim` and `state` events carry the latest line `seq` plus a monotonic `sub_seq` so they never consume line sequence numbers. `speaker.owner` is set only by the capture provider from its verified account identity; Core never exposes owner names or aliases.
+- **Restart recovery and context (`GET /api/v1/meetings/live`, `GET /api/v1/meetings/live/{id}/context?since=&max=`)**: requires `kb.read` (or an owner full device). Lists active captures (`id`, `provider`, `title?`, `started_at`, `attendance?`, `can_speak`, `bot_names?`) and returns lines in `meeting.live` shape from persisted `LiveSnapshot.LiveSegments` plus any in-memory tail so `seq` stays identical across restarts and `since=` catches up across restarts and beyond the in-memory ring buffer.
+- **Approval-bound relay (`POST /api/v1/meetings/live/{id}/relay`, experimental seam)**: requires no ambient hub scope; opened only for an extension granted `kb.read` while its owner-approved `mcp_tools.do` whose approved arguments declare `recording_id`, `delivery` (`"speak"` | `"post"`), and `text` is actively running. Accepts `{delivery: "speak" | "post", text, request_id}` only when extension, `request_id`, path `recording_id`, `delivery`, and the SHA-256 digest of `text` all match the running approval; any missing approval, missing `kb.read`, wrong extension, wrong meeting, wrong delivery, mismatched text, or post-completion replay returns `403`. Calls with the same `request_id` while `mcp_tools.do` is running are idempotent; when no capture provider has registered a relay handler for the meeting, returns `409`. Every attempt that reaches the relay handler (accepted, idempotent, refused, bad input, cancelled wait, or unhandled meeting) is written to `plugin_audit` with `tool_id` and no raw text. Exit plan: promote to a dedicated scope or remove once the generalized outward-write gate and meeting-proxy consumers stabilize.
 
 ```json
 {"permissions":{"hub":["leaders.read","todos.read"]},"activation_events":["on_startup"],

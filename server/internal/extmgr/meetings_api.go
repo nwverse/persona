@@ -107,6 +107,9 @@ func (h *Manager) meetingsRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/meetings/bookings/{id}/skip", h.postMeetingsBookingSkip)
 	api.HandleFunc("GET /api/v1/meetings/rules", h.getMeetingsRules)
 	api.HandleFunc("PUT /api/v1/meetings/rules", h.putMeetingsRules)
+	api.HandleFunc("GET /api/v1/meetings/live", h.getMeetingsLive)
+	api.HandleFunc("GET /api/v1/meetings/live/{id}/context", h.getMeetingLiveContext)
+	api.HandleFunc("POST /api/v1/meetings/live/{id}/relay", h.postMeetingLiveRelay)
 }
 
 // meetingsCaller lets through only the owner's own signed-in apps (no pairing token, no extension, no answer-only

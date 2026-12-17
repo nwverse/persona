@@ -100,6 +100,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	go h.runLoop(ctx, h.extTerminalLoop)
 	go h.runLoop(ctx, h.sentLedgerLoop)
 	go h.runLoop(ctx, h.larkSyncLoop)     // the Lark user sync's daily runs (larksync_host.go)
+	_ = h.RecordingCapture()              // bind the meeting.live event sink before capture loops start
 	_ = h.larkMeeting()                   // register the Lark meeting minutes handler synchronously before loops run
 	go h.runLoop(ctx, h.larkMeetingStart) // the Lark meeting service (larkmeeting_host.go)
 	go h.runLoop(ctx, h.meetingsStart)    // the meetings booked ahead, at any provider (meetings_api.go)
@@ -142,6 +143,7 @@ func (h *Manager) shutdown() {
 	h.pageDropExtension("")
 	h.extTerminalDropExtension("")
 	h.webBundleUses.cancel("")
+	h.detachMeetingLiveSinks()
 	h.stopExtensions()
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
@@ -716,6 +718,14 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 		}
 	}
 	out.OK, out.Scope = e.opens(pattern, a.Path)
+	// POST /api/v1/meetings/live/{id}/relay has no ambient scope; admit an extension token only while that
+	// extension holds kb.read and has a running owner-approved mcp_tools.do relay execution (the handler
+	// additionally verifies request_id, recording_id, delivery, and text digest).
+	if !out.OK && pattern == "POST /api/v1/meetings/live/{id}/relay" &&
+		(e.all || slices.Contains(e.scopes, extwire.ScopeKBRead)) &&
+		h.meetingRelayGate.hasActiveExtension(e.extension) {
+		out.OK = true
+	}
 	if out.OK && out.Scope == extwire.ScopeNotify {
 		out.NotifyInstallation = e.notifyInstallation
 	}

@@ -149,6 +149,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// the same original context the describe/call did.
 	callCC, callCCOK := connector.CallContextOf(ctx)
 
+	isMixedRead := mixedRead(ctx, t, approvedArgs, describeRaw, describe)
 	op := approval.Operation{
 		Replacement: repScope,
 		Denied:      mcpWriteDeniedText,
@@ -177,6 +178,12 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 				RequestID:    requestID,
 			}
 			attachMCPWriteDoContext(callCC, callCCOK, &doParams)
+			if !isMixedRead && extensionHasKBRead(t.ext) {
+				if grant, ok := extractApprovedRelayGrant(string(t.ext.Record.ID), name, string(requestID), doArgs, t.item.VisibleTextFields); ok {
+					releaseRelay := h.meetingRelayGate.begin(grant)
+					defer releaseRelay()
+				}
+			}
 			dctx, cancel := context.WithTimeout(actx, mcpToolCallTimeout)
 			defer cancel()
 			var raw json.RawMessage
@@ -199,7 +206,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	}
 	var outcome approval.Outcome
 	var err error
-	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) {
+	if isMixedRead {
 		outcome.Text, err = op.Apply(ctx, proto.Resolution{})
 	} else {
 		outcome, err = h.waitPrepared(ctx, ix, op)
