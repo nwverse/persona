@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -945,12 +944,12 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
 		return empty, none, false
 	}
-	csrfToken, err := agyNativeCSRFToken()
+	csrfToken, err := quota.NewCSRFToken()
 	if err != nil {
 		return empty, none, false
 	}
 	cmd := agyUsageCommand(ctx, launcher, logPath, dir)
-	cmd.Env = withAgyServerTokenEnv(cmd.Environ(), csrfToken)
+	cmd.Env = quota.WithServerTokenEnv(cmd.Environ(), csrfToken)
 	killGroupOnCancel(cmd)
 	msysCmdLine(cmd)
 	in, err := cmd.StdinPipe()
@@ -1000,13 +999,13 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 	if launcher.profileEnv == nil {
 		gemini = agyWrapperGeminiOf(ctx, cmd.Process.Pid)
 	}
-	client := agyNativeHTTPClient()
-	quota, err := readAgyNativeJSON(ctx, client, port, csrfToken, "RetrieveUserQuotaSummary", `{"request":{"forceRefresh":false}}`, 1<<20)
+	client := quota.NativeHTTPClient()
+	quotaRaw, err := quota.ReadNativeJSON(ctx, client, port, csrfToken, "RetrieveUserQuotaSummary", `{"request":{"forceRefresh":false}}`, 1<<20)
 	if err != nil {
 		return empty, none, false
 	}
 	sampledAt := agyUsageNow().UTC()
-	windows := parseAgyQuotaWindows(quota, sampledAt)
+	windows := parseAgyQuotaWindows(quotaRaw, sampledAt)
 	if len(windows) == 0 {
 		return empty, none, false
 	}
@@ -1298,7 +1297,7 @@ func probeLocalAgyUserStatus() (agyUserIdentity, bool) {
 	if len(logs) == 0 {
 		return agyUserIdentity{}, false
 	}
-	client := agyNativeHTTPClient()
+	client := quota.NativeHTTPClient()
 	for i := len(logs) - 1; i >= 0; i-- {
 		raw, err := os.ReadFile(logs[i])
 		if err != nil {
@@ -1308,55 +1307,15 @@ func probeLocalAgyUserStatus() (agyUserIdentity, bool) {
 		if port == 0 {
 			continue
 		}
-		csrfToken := agyLaunchDirToken(context.Background(), filepath.Dir(logs[i]))
+		csrfToken := ""
+		if pid := quota.LaunchDirChildPID(filepath.Dir(logs[i])); pid > 0 {
+			csrfToken = agyServerToken(context.Background(), pid)
+		}
 		if id, ok := queryAgyUserStatusPort(context.Background(), client, port, csrfToken); ok {
 			return id, true
 		}
 	}
 	return agyUserIdentity{}, false
-}
-
-// agyNativeCSRFToken returns a fresh 256-bit hex token for a private `agy acp` child's local language server.
-func agyNativeCSRFToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
-}
-
-// withAgyServerTokenEnv returns a copy of env with ANTIGRAVITY_SERVER_CSRF_TOKEN set to token,
-// replacing any inherited or empty entry so the spawned `agy acp` process and its caller agree.
-func withAgyServerTokenEnv(env []string, token string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if k, _, ok := strings.Cut(kv, "="); ok && (k == agyServerTokenEnv || (runtime.GOOS == "windows" && strings.EqualFold(k, agyServerTokenEnv))) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, agyServerTokenEnv+"="+token)
-}
-
-// agyLaunchDirToken reads ANTIGRAVITY_SERVER_CSRF_TOKEN for the agy child recorded in dir/.persona-owner.
-// Legacy companions without an owner file or childPid return "" so GetUserStatus still works on older agy versions.
-func agyLaunchDirToken(ctx context.Context, dir string) string {
-	path := filepath.Join(dir, ".persona-owner")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1024 {
-		return ""
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	var owner struct {
-		ChildPID int `json:"childPid"`
-	}
-	if json.Unmarshal(raw, &owner) != nil || owner.ChildPID <= 0 {
-		return ""
-	}
-	return agyServerToken(ctx, owner.ChildPID)
 }
 
 func agyNativeHTTPPort(log []byte) int {
@@ -1371,52 +1330,14 @@ func agyNativeHTTPPort(log []byte) int {
 	return port
 }
 
-func agyNativeHTTPClient() *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
 func queryAgyUserStatusPort(ctx context.Context, client *http.Client, port int, csrfToken string) (agyUserIdentity, bool) {
 	ctx, cancel := context.WithTimeout(ctx, agyStatusTimeout)
 	defer cancel()
-	payload, err := readAgyNativeJSON(ctx, client, port, csrfToken, "GetUserStatus", `{"metadata":{}}`, 64<<10)
+	payload, err := quota.ReadNativeJSON(ctx, client, port, csrfToken, "GetUserStatus", `{"metadata":{}}`, 64<<10)
 	if err != nil {
 		return agyUserIdentity{}, false
 	}
 	return parseAgyUserStatusJSON(payload)
-}
-
-func readAgyNativeJSON(ctx context.Context, client *http.Client, port int, csrfToken, method, body string, limit int64) ([]byte, error) {
-	url := "http://127.0.0.1:" + strconv.Itoa(port) + agyNativeService + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	if csrfToken != "" {
-		req.Header.Set("X-Codeium-Csrf-Token", csrfToken)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("Antigravity native request failed")
-	}
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(payload)) > limit {
-		return nil, errors.New("Antigravity native response exceeds size limit")
-	}
-	return payload, nil
 }
 
 func parseAgyUserStatusJSON(payload []byte) (agyUserIdentity, bool) {
