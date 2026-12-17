@@ -132,6 +132,12 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 					continue
 				}
 				if h != nil && h.Booking == id {
+					if o.byRule() && !b.byRule() {
+						// The owner asked for its series: the occurrence a rule's wait holds is theirs now too, never a
+						// rule's to give way or be dropped.
+						o.Source, o.Rule = b.Source, ""
+						h.ByRule = false
+					}
 					continue // the one that holds the assistant goes on as it is: the series takes over after it
 				}
 				delete(next.bookings, id)

@@ -22,9 +22,12 @@ import (
 //     shows it, and the owner skips it or turns the rule off there. One that a booking covers already (the owner's or
 //     the chat's: its meeting, its series or its number at that time), one the rules passed (the owner skipped or
 //     cancelled it, or the assistant was handed it already) and one beyond the rules' room (maxRuleBookings) is not
-//     booked. A rule booking whose meeting no rule matches any more goes, quietly, unless it was handed over.
+//     booked. A rule booking whose meeting no rule matches any more goes, quietly, unless it was handed over; its meeting
+//     is matched again whenever it is read by its id (right before the hand-over, and while its wait goes on, moved or
+//     not), and that read replaces it in the view the rules decide on (remember), so a dropped one is not booked again.
 //   - What the owner booked beats what a rule booked (handOvers, ownerOver): a rule's meeting that overlaps one the owner
-//     asked for is skipped, and the owner is told in the provider's chat; a rule's wait gives way to the owner's meeting.
+//     asked for is skipped, and the owner is told in the provider's chat; a rule's wait, or its hand-over the provider
+//     has not answered yet (holdState), gives way to the owner's meeting.
 //     Between two rule bookings the store's own order holds.
 //   - A rule booking is a booking like any other: for its account under its generation, so turning joining off, another
 //     account or an unpairing revokes it with the rest. The rules themselves are the account's: kept while joining is
@@ -252,6 +255,12 @@ func ruleMatch(st *state, provider meetingwire.MeetingProviderID, account string
 		return "", false
 	}
 	return rs.match(o)
+}
+
+// ruleMatches reports whether a rule of account at provider in st joins occurrence o as the calendar says it now.
+func ruleMatches(st *state, provider meetingwire.MeetingProviderID, account string, o meetingwire.Occurrence) bool {
+	_, ok := ruleMatch(st, provider, account, o)
+	return ok
 }
 
 // dropUnmatched drops the rule bookings of account at provider in next that no rule joins any more, judged on their

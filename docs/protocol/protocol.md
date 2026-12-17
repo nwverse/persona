@@ -8409,9 +8409,14 @@ them under the Feishu bot's **Join online meetings** ([web.md](../web/web.md) "A
   and the calendar's `booking_id` like any booking, and are handed over 5 minutes before they start the same way. At
   most 50 rule bookings are kept per account, the earliest at the time each is made; they never take the room of the
   owner's 100.
-- **Judged again.** A rule's meeting is matched again on the calendar as it is right before its hand-over and while its
-  wait goes on: one made private, given an excluded word, no longer matching, or whose answer the owner changed is
-  dropped quietly, and its wait stopped (a meeting the assistant is in goes on).
+- **Judged again.** A rule's meeting is matched again on the calendar as it is right before its hand-over (read again
+  by its id unless the calendar was read in the last 2 minutes) and each time its wait is checked (with each calendar
+  read, at least every 15 minutes), also when it was moved or renumbered meanwhile: one made private, given an excluded
+  word, no longer matching, or whose answer the owner changed is dropped quietly, and its wait stopped (a meeting the
+  assistant is in goes on). What such a read says replaces the meeting in the calendar view the rules decide on, so a
+  dropped meeting is not booked again from what was read before; the next calendar read decides again. A change made
+  after the last of these reads is seen at the next one: until then the wait goes on, and a meeting that begins
+  meanwhile is joined.
 - **Never twice.** A rule does not book a meeting that a booking covers already (the owner's or the chat's: that
   meeting, its series whether that occurrence is joined, skipped or handed over, or the same number at that time) or
   that the assistant is at; one the owner skipped or cancelled; one of a series whose booking the owner cancelled; or one
@@ -8423,7 +8428,9 @@ them under the Feishu bot's **Join online meetings** ([web.md](../web/web.md) "A
   the meetings as last read, and the calendar is read at once. A wait one was handed is stopped (a meeting the
   assistant is in goes on).
 - **Overlaps.** What the owner asked for beats what a rule booked ("One meeting at a time" above): a rule's wait that has
-  not begun gives way as soon as the owner books an overlapping meeting, before either starts. The owner is told once in
+  not begun, or a rule's hand-over the provider has not answered yet (asked again later), gives way as soon as the owner
+  books an overlapping meeting, before either starts. A rule's meeting the owner books (that meeting, or its whole
+  series) is theirs from then on, its wait included, and never gives way as a rule's. The owner is told once in
   the provider's chat (Feishu: the bot's chat) when a rule's meeting is skipped for it (`booking_skipped_rule`), and as
   for any booking when one rule's meeting is skipped for another; a skipped match is passed, never booked again.
 - **Joining off, another owner, unpairing.** Rule bookings carry the provider's joining generation like every booking,
