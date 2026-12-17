@@ -777,6 +777,7 @@ go server/internal/jsonsubset core
 go server/internal/kb core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
+go server/internal/kb/kblexicon core
 go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
@@ -904,6 +905,7 @@ go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
 go server/internal/outboundcompose core
 go server/internal/outboundhook core
+go server/internal/outboundhookwire core
 go server/internal/pageruntime core
 go server/internal/passwordpake core
 go server/internal/pgdocker core
