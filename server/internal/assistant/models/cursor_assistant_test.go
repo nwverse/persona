@@ -34,7 +34,7 @@ func (h *cursorAssistantTestHost) Call(ctx context.Context, device, method strin
 	return h.cursorPermModeHost.Call(ctx, device, method, params, out)
 }
 
-func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
+func TestCursorAssistantToggleRemovedAndLegacyIgnored(t *testing.T) {
 	cursorEntry := proto.Launcher{Name: "cursor", Agent: "cursor", Source: "zshrc", DisplayName: "Cursor"}
 	h := &cursorAssistantTestHost{
 		cursorPermModeHost: &cursorPermModeHost{
@@ -46,6 +46,10 @@ func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
 	if err := h.Store().PutSetting(t.Context(), discoveredOptInKey, defaultDiscoveredOptInStore()); err != nil {
 		t.Fatal(err)
 	}
+	// Pre-populate legacy persisted launchers.cursor_assistant=false; hub must ignore it completely.
+	if err := h.Store().PutSetting(t.Context(), "launchers.cursor_assistant", false); err != nil {
+		t.Fatal(err)
+	}
 	c := New(h)
 	c.models.Zshrc = map[string][]proto.Launcher{
 		"server": {cursorEntry},
@@ -53,12 +57,7 @@ func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
 	c.LauncherRoutes()
 	c.MachineLauncherRoutes()
 
-	// Default is true when unset (detected & capable => enabled by default).
-	if !c.CursorAssistantEnabled(t.Context()) {
-		t.Fatal("default CursorAssistantEnabled = false, want true")
-	}
-
-	readCursorLauncherListView := func() LauncherView {
+	readRawCursorLauncher := func() map[string]any {
 		t.Helper()
 		listReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/launchers", nil)
 		listW := httptest.NewRecorder()
@@ -67,93 +66,97 @@ func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
 			t.Fatalf("GET /api/v1/launchers = %d %s, want 200", listW.Code, listW.Body.String())
 		}
 		var listResp struct {
-			Launchers []LauncherView `json:"launchers"`
+			Launchers []map[string]any `json:"launchers"`
 		}
 		if err := json.Unmarshal(listW.Body.Bytes(), &listResp); err != nil {
 			t.Fatalf("decode GET /api/v1/launchers: %v", err)
 		}
 		for _, v := range listResp.Launchers {
-			if v.Name == "cursor" {
+			if v["name"] == "cursor" {
 				return v
 			}
 		}
 		t.Fatalf("cursor launcher missing from GET /api/v1/launchers: %+v", listResp.Launchers)
-		return LauncherView{}
+		return nil
 	}
 
-	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || !*v.AssistantEnabled {
-		t.Fatalf("default GET /api/v1/launchers cursor assistant_enabled = %v, want true", v.AssistantEnabled)
+	rawCursor := readRawCursorLauncher()
+	if _, has := rawCursor["assistant_enabled"]; has {
+		t.Fatalf("GET /api/v1/launchers cursor unexpectedly exposed assistant_enabled: %v", rawCursor)
+	}
+	if got := rawCursor["default_permission_mode"]; got != proto.ModeBypass {
+		t.Fatalf("GET /api/v1/launchers cursor default_permission_mode = %v, want %q", got, proto.ModeBypass)
 	}
 
-	readCursorAssistantCall := func() (found bool, on bool) {
-		for _, call := range c.NodeConnectCalls(t.Context(), "server") {
-			if call.Method != "node.configure" {
-				continue
+	// NodeConnectCalls must never push cursor_assistant, while keeping cursor_default_permission_mode.
+	var sawMode string
+	for _, call := range c.NodeConnectCalls(t.Context(), "server") {
+		if call.Method != "node.configure" {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(call.Params, &payload) == nil {
+			if _, has := payload["cursor_assistant"]; has {
+				t.Fatalf("NodeConnectCalls unexpectedly pushed cursor_assistant: %s", string(call.Params))
 			}
-			var payload map[string]any
-			if json.Unmarshal(call.Params, &payload) == nil {
-				if v, ok := payload[cursorAssistantField].(bool); ok {
-					return true, v
-				}
+			if m, ok := payload[cursorDefaultPermissionModeField].(string); ok {
+				sawMode = m
 			}
 		}
-		return false, false
+	}
+	if sawMode != proto.ModeBypass {
+		t.Fatalf("NodeConnectCalls cursor_default_permission_mode = %q, want %q", sawMode, proto.ModeBypass)
 	}
 
-	if found, on := readCursorAssistantCall(); !found || !on {
-		t.Fatalf("default NodeConnectCalls cursor_assistant = (found=%v, on=%v), want (true, true)", found, on)
+	// Legacy PUT /api/v1/launchers/cursor {"assistant_enabled": false} is ignored without error.
+	legacyReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":false}`))
+	legacyW := httptest.NewRecorder()
+	h.mux.ServeHTTP(legacyW, legacyReq)
+	if legacyW.Code != http.StatusOK {
+		t.Fatalf("legacy PUT /api/v1/launchers/cursor assistant_enabled=false = %d %s, want 200", legacyW.Code, legacyW.Body.String())
+	}
+	var legacyResp struct {
+		Launcher map[string]any `json:"launcher"`
+	}
+	if err := json.Unmarshal(legacyW.Body.Bytes(), &legacyResp); err != nil {
+		t.Fatalf("decode legacy PUT response: %v", err)
+	}
+	if _, has := legacyResp.Launcher["assistant_enabled"]; has {
+		t.Fatalf("legacy PUT response unexpectedly exposed assistant_enabled: %v", legacyResp.Launcher)
+	}
+	if got := legacyResp.Launcher["default_permission_mode"]; got != proto.ModeBypass {
+		t.Fatalf("legacy PUT response default_permission_mode = %v, want %q", got, proto.ModeBypass)
 	}
 
-	// PUT /api/v1/launchers/cursor {"assistant_enabled": false} persists explicit false and pushes false.
-	offReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":false}`))
-	offW := httptest.NewRecorder()
-	h.mux.ServeHTTP(offW, offReq)
-	if offW.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/launchers/cursor false = %d %s, want 200", offW.Code, offW.Body.String())
+	// Combined PUT updates default_permission_mode while ignoring assistant_enabled.
+	comboReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"default_permission_mode":"acceptEdits","assistant_enabled":false}`))
+	comboW := httptest.NewRecorder()
+	h.mux.ServeHTTP(comboW, comboReq)
+	if comboW.Code != http.StatusOK {
+		t.Fatalf("combined PUT /api/v1/launchers/cursor = %d %s, want 200", comboW.Code, comboW.Body.String())
 	}
-	var offResp struct {
-		Launcher LauncherView `json:"launcher"`
+	var comboResp struct {
+		Launcher map[string]any `json:"launcher"`
 	}
-	if err := json.Unmarshal(offW.Body.Bytes(), &offResp); err != nil {
-		t.Fatalf("decode PUT false response: %v", err)
+	if err := json.Unmarshal(comboW.Body.Bytes(), &comboResp); err != nil {
+		t.Fatalf("decode combined PUT response: %v", err)
 	}
-	if offResp.Launcher.AssistantEnabled == nil || *offResp.Launcher.AssistantEnabled {
-		t.Fatalf("PUT false response assistant_enabled = %v, want false", offResp.Launcher.AssistantEnabled)
+	if _, has := comboResp.Launcher["assistant_enabled"]; has {
+		t.Fatalf("combined PUT response unexpectedly exposed assistant_enabled: %v", comboResp.Launcher)
 	}
-	if c.CursorAssistantEnabled(t.Context()) {
-		t.Fatal("CursorAssistantEnabled after PUT false = true, want false")
+	if got := comboResp.Launcher["default_permission_mode"]; got != "acceptEdits" {
+		t.Fatalf("combined PUT response default_permission_mode = %v, want acceptEdits", got)
 	}
-	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || *v.AssistantEnabled {
-		t.Fatalf("GET /api/v1/launchers after PUT false assistant_enabled = %v, want false", v.AssistantEnabled)
-	}
-	if found, on := readCursorAssistantCall(); !found || on {
-		t.Fatalf("NodeConnectCalls after PUT false = (found=%v, on=%v), want (true, false)", found, on)
+	if got := c.CursorDefaultPermissionMode(t.Context()); got != "acceptEdits" {
+		t.Fatalf("CursorDefaultPermissionMode after combined PUT = %q, want acceptEdits", got)
 	}
 
-	// Toggling back on persists true and pushes true.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":true}`))
-	w := httptest.NewRecorder()
-	h.mux.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/launchers/cursor true = %d %s, want 200", w.Code, w.Body.String())
-	}
-	var putResp struct {
-		Launcher LauncherView `json:"launcher"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &putResp); err != nil {
-		t.Fatalf("decode PUT true response: %v", err)
-	}
-	if putResp.Launcher.AssistantEnabled == nil || !*putResp.Launcher.AssistantEnabled {
-		t.Fatalf("PUT true response assistant_enabled = %v, want true", putResp.Launcher.AssistantEnabled)
-	}
-	if !c.CursorAssistantEnabled(t.Context()) {
-		t.Fatal("CursorAssistantEnabled after PUT true = false, want true")
-	}
-	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || !*v.AssistantEnabled {
-		t.Fatalf("GET /api/v1/launchers after PUT true assistant_enabled = %v, want true", v.AssistantEnabled)
-	}
-	if found, on := readCursorAssistantCall(); !found || !on {
-		t.Fatalf("NodeConnectCalls after PUT true = (found=%v, on=%v), want (true, true)", found, on)
+	// Managed-provider edits against an unmanaged Cursor launcher still return 404.
+	managedReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"base_url":"https://example.com","model":"claude-sonnet-4-6"}`))
+	managedW := httptest.NewRecorder()
+	h.mux.ServeHTTP(managedW, managedReq)
+	if managedW.Code != http.StatusNotFound {
+		t.Fatalf("managed PUT against unmanaged cursor = %d %s, want 404", managedW.Code, managedW.Body.String())
 	}
 }
 

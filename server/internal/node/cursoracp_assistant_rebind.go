@@ -86,7 +86,7 @@ func (n *Node) cursorAssistantRootsPath() string {
 // sessionState confirms sessionID is a Cursor ACP Main Chat assistant conversation
 // (never ordinary work sessions, terminal panes, inbox, or guest sessions).
 func (n *Node) isAuthoritativeCursorAssistantSession(sessionID string) bool {
-	if n == nil || !n.cursorAssistantEnabled() || n.state == nil {
+	if n == nil || !n.cursorACPEnabled() || n.state == nil {
 		return false
 	}
 	sessionID = strings.TrimSpace(sessionID)
@@ -262,7 +262,7 @@ func (n *Node) verifyCursorAssistantRootRecord(
 	parentFn func(int) (int, error),
 	selfPID int,
 ) (canonicalStart string, reason string, ok bool) {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorACPEnabled() {
 		return "", "assistant_disabled", false
 	}
 	sid := strings.TrimSpace(rec.SessionID)
@@ -315,7 +315,7 @@ func cursorAssistantRecoveryMessage(reason string, pid int) (msg string, canClos
 // It is a no-op until hub session state has been merged (cursorAssistantAuthorityReady) so
 // an early call before state.load never prunes or removes valid persisted bindings.
 func (n *Node) restoreCursorAssistantRoots() {
-	if n == nil || !n.cursorAssistantEnabled() || !n.cursorAssistantAuthorityReady.Load() {
+	if n == nil || !n.cursorACPEnabled() || !n.cursorAssistantAuthorityReady.Load() {
 		return
 	}
 	path := n.cursorAssistantRootsPath()
@@ -405,7 +405,7 @@ func (n *Node) restoreCursorAssistantRoots() {
 // assistant worker holding store.db so cursorACPBridge can cold-reload the same session
 // via ACP session/load. Never terminates unverified PIDs.
 func (n *Node) reclaimAdoptedCursorAssistantWorker(sessionID string, extPID int) (bool, string) {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorACPEnabled() {
 		return false, "assistant_disabled"
 	}
 	sessionID = strings.TrimSpace(sessionID)

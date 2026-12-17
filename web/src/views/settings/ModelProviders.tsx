@@ -5,7 +5,7 @@ import { api, enc, errorText } from "../../lib/api";
 import { agentName, isTraeCli } from "../../lib/agent-kind";
 import { modeTitle } from "../../lib/session-actions";
 import { useStore } from "../../lib/store";
-import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, Switch, toast, useMenu } from "../../ui/atoms";
+import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Group, Pill } from "./SettingsParts";
 import { MODELS_VIEW_PARAM } from "./models-pages";
@@ -63,8 +63,6 @@ interface LauncherView extends ProviderView {
   versions?: Record<string, string>;
   /** Cursor launcher: default permission mode for new sessions (default: bypassPermissions). */
   default_permission_mode?: string;
-  /** Cursor launcher: whether Cursor is allowed to serve Persona Main Chat on capable nodes. */
-  assistant_enabled?: boolean;
   definitions?: Record<string, string>;
   details?: Record<string, LauncherDetail>;
 }
@@ -336,7 +334,6 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [modelRefreshFailed, setModelRefreshFailed] = useState(false);
   const [savingDefaultMode, setSavingDefaultMode] = useState(false);
-  const [savingAssistantEnabled, setSavingAssistantEnabled] = useState(false);
   const modelRefresh = useRef<AbortController | null>(null);
   const mname = (id: string) => machines.find((m) => m.id === id)?.name ?? id;
   // extensions draw a section here (docs/extensions/extensions.md "Declarative UI" launcher_section)
@@ -410,27 +407,6 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       if (shown.current === asked) setError(errorText(e));
     } finally {
       if (shown.current === asked) setSavingDefaultMode(false);
-    }
-  };
-
-  const saveCursorAssistantEnabled = async (next: boolean) => {
-    if (!l || savingAssistantEnabled) return;
-    const asked = l.name;
-    setSavingAssistantEnabled(true);
-    setError("");
-    try {
-      const { launcher } = await api<{ launcher: LauncherView }>(enLauncher(l.name), {
-        method: "PUT",
-        json: { assistant_enabled: next },
-      });
-      if (shown.current !== asked) return;
-      setL((prev) => (prev ? { ...prev, ...launcher, assistant_enabled: launcher.assistant_enabled ?? next } : launcher));
-      toast(t("settings.cursor_assistant_saved"));
-      onChanged();
-    } catch (e) {
-      if (shown.current === asked) setError(errorText(e));
-    } finally {
-      if (shown.current === asked) setSavingAssistantEnabled(false);
     }
   };
 
@@ -583,20 +559,6 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
               </div>
               <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
                 {t("settings.cursor_default_permission_mode_hint")}
-              </p>
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline py-2">
-                <span className="text-submeta text-ink-2">
-                  {t("settings.cursor_assistant_label")}
-                </span>
-                <Switch
-                  on={Boolean(l.assistant_enabled)}
-                  disabled={savingAssistantEnabled}
-                  label={t("settings.cursor_assistant_label")}
-                  onChange={(next) => void saveCursorAssistantEnabled(next)}
-                />
-              </div>
-              <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
-                {t("settings.cursor_assistant_hint")}
               </p>
             </KV>
           )}

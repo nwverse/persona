@@ -51,8 +51,6 @@ type LauncherInput struct {
 	DisplayName *string `json:"display_name"`
 	// DefaultPermissionMode (PUT on a Cursor launcher): the default permission mode for new Cursor sessions.
 	DefaultPermissionMode *string `json:"default_permission_mode,omitempty"`
-	// AssistantEnabled (PUT on a Cursor launcher): allow Cursor to serve Persona Main Chat on capable nodes.
-	AssistantEnabled *bool `json:"assistant_enabled,omitempty"`
 	// Assign (POST only): the categories (assistant, agent.new) to put on the new provider, each only while it is
 	// still at its default (docs/assistant/onboarding.md 5.4).
 	Assign []string `json:"assign,omitempty"`
@@ -109,6 +107,16 @@ func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// hasManagedPayload reports whether the decoded PUT body carries any managed-provider field beyond
+// Name and DefaultPermissionMode, so legacy Cursor PUT requests carrying only removed fields
+// (such as assistant_enabled) can be ignored cleanly without treating them as managed-provider edits.
+func (in LauncherInput) hasManagedPayload() bool {
+	in.Name = ""
+	in.DefaultPermissionMode = nil
+	in.modelsNamed = nil
+	return !reflect.ValueOf(in).IsZero()
 }
 
 // checkEffort: a thinking level Claude Code takes (CLAUDE_CODE_EFFORT_LEVEL), or none. whose is the error's key

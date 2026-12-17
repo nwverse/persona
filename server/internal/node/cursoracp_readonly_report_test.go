@@ -24,7 +24,6 @@ func TestNodeCursorACPReadonlyReportBoundIdentityVerification(t *testing.T) {
 		state:    newState(),
 		runtimes: newRuntimeRegistry(),
 	}
-	n.setCursorAssistant(true)
 
 	// Attach a fake connected local cursor-acp runtime owning childSID with live worker PID = os.Getpid().
 	childSID := "cursor-cli-11111111-2222-4333-8444-555555555555"
@@ -115,12 +114,12 @@ func TestNodeCursorACPReadonlyReportBoundIdentityVerification(t *testing.T) {
 		t.Fatal("dead assistant root worker must fail closed")
 	}
 	alive = true
-	// Disabled cursor_assistant kill-switch must fail closed.
-	n.setCursorAssistant(false)
+	// Disabled cursor_acp master switch must fail closed.
+	n.setCursorACP(false)
 	if n.cursorACPReadonlyReportBound(asstSID, asstSID, fakePID, true) {
-		t.Fatal("disabled cursor_assistant must fail closed")
+		t.Fatal("disabled cursor_acp must fail closed")
 	}
-	n.setCursorAssistant(true)
+	n.setCursorACP(true)
 	// Unregistered PID must fail closed.
 	n.unregisterCursorAssistantRoot(fakePID)
 	if n.cursorACPReadonlyReportBound(asstSID, asstSID, fakePID, true) {
@@ -141,7 +140,6 @@ func TestCursorACPBridgeReadonlyChildReportEndToEnd(t *testing.T) {
 		state:    newState(),
 		runtimes: newRuntimeRegistry(),
 	}
-	n.setCursorAssistant(true)
 
 	childSID := "cursor-cli-b21aa958-db66-401e-8369-4b5932e0b7ad"
 	asstSID := "cursor-cli-b708e80d-8df5-412c-ab2b-81656866477b"

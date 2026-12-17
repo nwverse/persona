@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -85,11 +86,10 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 	}
 
 	t.Run("cursor", func(t *testing.T) {
-		t.Setenv(cursorAssistantEnv, "")
-		t.Setenv(cursorAssistantPoCEnv, "")
+		t.Setenv("PERSONA_CURSOR_ACP", "")
 
 		const fixedUUID = "c0ffee11-2222-4333-8444-555555555555"
-		const expectedSID = cursorIDPrefix + fixedUUID
+		const expectedSID = cursor.ECursorIDPrefix + fixedUUID
 
 		n, home, _ := setupCursorAssistantSocketNode(t, func(sid string) bool {
 			return sid == expectedSID || strings.HasPrefix(sid, cursorAssistantPendingPrefix)

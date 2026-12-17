@@ -333,8 +333,6 @@ func useFakeCursorAssistant(t *testing.T, cursorHome, uuid, traceFile, forceSpoo
 }
 
 func TestCursorACPAssistantDefaultEnabledAndKillSwitches(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
 	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	home := shortTempDir(t)
@@ -354,10 +352,10 @@ func TestCursorACPAssistantDefaultEnabledAndKillSwitches(t *testing.T) {
 	n, rh, _, _ := setupCursorACPTestNode(t, home, nil)
 	n.bin = "/usr/local/bin/personad-test"
 
-	// 1. Unconfigured node with ACP enabled and cursor-acp bridge connected is enabled by default
+	// 1. Unconfigured node with ACP enabled and cursor-acp bridge connected is capable by default
 	// and advertises Assistant=true on launchers.list without starting any Cursor session first.
-	if !n.cursorAssistantEnabled() || !n.cursorAssistantCapable() {
-		t.Fatal("cursorAssistantEnabled/Capable = false by default with bridge connected, want true")
+	if !n.cursorACPEnabled() || !n.cursorAssistantCapable() {
+		t.Fatal("cursorACPEnabled/cursorAssistantCapable = false by default with bridge connected, want true")
 	}
 	if capped := n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}}); !capped[0].Assistant {
 		t.Fatal("withCursorAssistantCap advertised Assistant=false by default while bridge is connected")
@@ -396,27 +394,49 @@ func TestCursorACPAssistantDefaultEnabledAndKillSwitches(t *testing.T) {
 		t.Fatal("launchers.list did not advertise Assistant=true by default on capable node")
 	}
 
-	// 2. Explicit node.configure {"cursor_assistant": false} disables capability and fails closed everywhere.
+	// 2. Legacy node.configure {"cursor_assistant": false} and legacy env vars are ignored cleanly
+	// without error, without disabling capability, and without wiping knownClaudeDirs.
+	n.cdirs = newClaudeDirs()
+	n.setKnownClaudeDirsWithExplicit([]string{"/keep/me"}, nil)
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": false}); err != nil {
-		t.Fatalf("node.configure cursor_assistant=false: %v", err)
+		t.Fatalf("legacy node.configure cursor_assistant=false: %v", err)
 	}
-	if n.cursorAssistantEnabled() || n.cursorAssistantCapable() {
-		t.Fatal("cursorAssistantEnabled/Capable = true after explicit configure false, want false")
+	n.cdirs.mu.Lock()
+	gotKnown := slices.Clone(n.cdirs.known)
+	n.cdirs.mu.Unlock()
+	if !slices.Equal(gotKnown, []string{"/keep/me"}) {
+		t.Fatalf("knownClaudeDirs wiped on legacy cursor_assistant partial configure: got %v, want [/keep/me]", gotKnown)
+	}
+	t.Setenv("PERSONA_CURSOR_ASSISTANT", "0")
+	t.Setenv("PERSONA_CURSOR_ASSISTANT_POC", "false")
+	if !n.cursorACPEnabled() || !n.cursorAssistantCapable() || !readListedCursorAssistant() {
+		t.Fatal("legacy cursor_assistant configure/env must be ignored while cursor-acp bridge is enabled and connected")
+	}
+	t.Setenv("PERSONA_CURSOR_ASSISTANT", "")
+	t.Setenv("PERSONA_CURSOR_ASSISTANT_POC", "")
+
+	// 3. Disabling the cursor-acp master switch (node.configure {"cursor_acp": false}) disables capability
+	// and fails closed everywhere.
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": false}); err != nil {
+		t.Fatalf("node.configure cursor_acp=false: %v", err)
+	}
+	if n.cursorACPEnabled() || n.cursorAssistantCapable() {
+		t.Fatal("cursorACPEnabled/cursorAssistantCapable = true after cursor_acp=false, want false")
 	}
 	capped := n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc", Assistant: true}})
 	if capped[0].Assistant {
-		t.Fatal("withCursorAssistantCap advertised Assistant=true while explicitly disabled")
+		t.Fatal("withCursorAssistantCap advertised Assistant=true while cursor_acp is disabled")
 	}
 	if readListedCursorAssistant() {
-		t.Fatal("launchers.list advertised Assistant=true while explicitly disabled")
+		t.Fatal("launchers.list advertised Assistant=true while cursor_acp is disabled")
 	}
 
-	// Real assistant.send with launcher=cursor must fail closed when explicitly disabled.
+	// Real assistant.send with launcher=cursor must fail closed when cursor-acp is disabled.
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
 		"launcher": "cursor",
 		"text":     "hello",
 	}); err == nil || !strings.Contains(err.Error(), errCursorAssistantDisabled.Error()) {
-		t.Fatalf("assistant.send(cursor) while disabled = %v, want disabled error", err)
+		t.Fatalf("assistant.send(cursor) while cursor_acp disabled = %v, want disabled error", err)
 	}
 
 	// Direct helper and bridge requests carrying assistant identity must fail closed when disabled.
@@ -436,8 +456,16 @@ func TestCursorACPAssistantDefaultEnabledAndKillSwitches(t *testing.T) {
 	} {
 		rawParams, _ := json.Marshal(payload)
 		if _, err := bridge.HandleStartForTest(context.Background(), rawParams); err == nil || !strings.Contains(err.Error(), errCursorAssistantDisabled.Error()) {
-			t.Fatalf("bridge.HandleStartForTest(%v) when disabled = %v, want disabled error", payload, err)
+			t.Fatalf("bridge.HandleStartForTest(%v) when cursor_acp disabled = %v, want disabled error", payload, err)
 		}
+	}
+
+	// Re-enable cursor-acp master switch and verify ordinary session.start still stays unbound.
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": true}); err != nil {
+		t.Fatalf("node.configure cursor_acp=true: %v", err)
+	}
+	if !n.cursorACPEnabled() || !n.cursorAssistantCapable() || !readListedCursorAssistant() {
+		t.Fatal("expected cursor assistant capable after re-enabling cursor_acp")
 	}
 
 	// Normal Cursor ACP start does not inject PERSONA_ASSISTANT and is denied by mcpAssistantOf.
@@ -464,67 +492,37 @@ func TestCursorACPAssistantDefaultEnabledAndKillSwitches(t *testing.T) {
 		t.Fatalf("mcpAssistantOf on unbound worker = (%q, %v, %v), want (\"\", nil, false)", gotSID, gotRT, ok)
 	}
 
-	// 3. Re-enable explicitly, then verify every env/marker/ACP/bridge kill-switch fails closed.
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
-		t.Fatalf("node.configure cursor_assistant=true: %v", err)
-	}
-	if !n.cursorAssistantCapable() || !readListedCursorAssistant() {
-		t.Fatal("expected cursor assistant capable after re-enabling")
-	}
-
-	// Env kill-switches take precedence over configure=true.
-	t.Setenv(cursorAssistantEnv, "0")
-	if n.cursorAssistantEnabled() || readListedCursorAssistant() {
-		t.Fatal("PERSONA_CURSOR_ASSISTANT=0 must disable cursor assistant")
-	}
-	t.Setenv(cursorAssistantEnv, "")
-
-	t.Setenv(cursorAssistantPoCEnv, "false")
-	if n.cursorAssistantEnabled() || readListedCursorAssistant() {
-		t.Fatal("PERSONA_CURSOR_ASSISTANT_POC=false must disable cursor assistant")
-	}
-	t.Setenv(cursorAssistantPoCEnv, "")
-
-	// ACP kill-switches (PERSONA_CURSOR_ACP=0, configure cursor_acp=false, cursor-acp.off) override even env=1.
-	t.Setenv(cursorAssistantEnv, "1")
+	// 4. Remaining ACP kill-switches (PERSONA_CURSOR_ACP=0, cursor-acp.off) disable capability.
 	t.Setenv("PERSONA_CURSOR_ACP", "0")
-	if n.cursorAssistantEnabled() || n.cursorAssistantCapable() {
+	if n.cursorACPEnabled() || n.cursorAssistantCapable() || readListedCursorAssistant() {
 		t.Fatal("PERSONA_CURSOR_ACP=0 must disable cursor assistant")
 	}
 	t.Setenv("PERSONA_CURSOR_ACP", "")
-
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": false}); err != nil {
-		t.Fatalf("node.configure cursor_acp=false: %v", err)
-	}
-	if n.cursorAssistantEnabled() || n.cursorAssistantCapable() {
-		t.Fatal("node.configure cursor_acp=false must disable cursor assistant")
-	}
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": true}); err != nil {
-		t.Fatalf("node.configure cursor_acp=true: %v", err)
+	if !n.cursorAssistantCapable() || !readListedCursorAssistant() {
+		t.Fatal("cursor assistant should recover once PERSONA_CURSOR_ACP is cleared")
 	}
 
 	offMarker := filepath.Join(n.dir, "cursor-acp.off")
 	if err := os.WriteFile(offMarker, []byte("off\n"), 0o600); err != nil {
 		t.Fatalf("write cursor-acp.off: %v", err)
 	}
-	if n.cursorAssistantEnabled() || n.cursorAssistantCapable() {
+	if n.cursorACPEnabled() || n.cursorAssistantCapable() || readListedCursorAssistant() {
 		t.Fatal("cursor-acp.off marker must disable cursor assistant")
 	}
 	if err := os.Remove(offMarker); err != nil {
 		t.Fatalf("remove cursor-acp.off: %v", err)
 	}
-	t.Setenv(cursorAssistantEnv, "")
-	if !n.cursorAssistantCapable() {
+	if !n.cursorAssistantCapable() || !readListedCursorAssistant() {
 		t.Fatal("cursor assistant should be capable again once cursor-acp.off is removed")
 	}
 
-	// Disconnecting the cursor-acp bridge removes advertised capability even though config remains enabled.
+	// 5. Disconnecting the cursor-acp bridge removes advertised capability even though ACP remains enabled.
 	rh.stopCursorACPBridge("test bridge offline")
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
 		return n.cursorACPRuntime() == nil
 	})
-	if !n.cursorAssistantEnabled() {
-		t.Fatal("cursorAssistantEnabled should remain true when only bridge disconnects")
+	if !n.cursorACPEnabled() {
+		t.Fatal("cursorACPEnabled should remain true when only bridge disconnects")
 	}
 	if n.cursorAssistantCapable() || readListedCursorAssistant() {
 		t.Fatal("cursorAssistantCapable/launchers.list must be false when cursor-acp bridge is disconnected")
@@ -749,20 +747,15 @@ func assertMCPResultText(t *testing.T, raw any, wantSubstr string, wantErr bool)
 }
 
 func TestCursorACPAssistantBindingAndFailClosedRejection(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const wantAssistantSID = "700bc3fd-1c79-42e5-ac90-58d32b90a2a2"
 	n, home, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
 		return sid == wantAssistantSID
 	})
 
-	// Enable via formal node.configure {"cursor_assistant": true}.
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
-		t.Fatalf("node.configure cursor_assistant=true: %v", err)
-	}
-	if !n.cursorAssistantEnabled() || !n.cursorAssistantCapable() {
-		t.Fatal("node should be cursor-assistant enabled and capable after node.configure")
+	if !n.cursorACPEnabled() || !n.cursorAssistantCapable() {
+		t.Fatal("node should be cursor-assistant capable by default when cursor-acp bridge is connected")
 	}
 
 	cursorHome := filepath.Join(home, ".cursor")
@@ -876,7 +869,7 @@ func TestCursorACPAssistantBindingAndFailClosedRejection(t *testing.T) {
 	}
 	unboundWorkerPID := int(unboundEntry["pid"].(float64))
 
-	// mcpAssistantOf MUST reject the unbound worker's lineage even when cursor_assistant is enabled.
+	// mcpAssistantOf MUST reject the unbound worker's lineage even when Cursor ACP assistant mode is active.
 	if sID, rt, authOK := n.mcpAssistantOf(888802, nil, func(pid int) (int, error) {
 		switch pid {
 		case 888802:
@@ -954,15 +947,14 @@ func TestCursorACPAssistantBindingAndFailClosedRejection(t *testing.T) {
 }
 
 // TestCursorACPAssistantSendRouteAndWorkspace exercises the production `assistant.prepare` +
-// `node.configure {"cursor_assistant": true}` + `assistant.send` route end-to-end:
-//   - capability advertisement on launchers (`Assistant: true` only when enabled + connected)
+// `assistant.send` route end-to-end when the cursor-acp bridge is enabled and connected:
+//   - capability advertisement on launchers (`Assistant: true` only when ACP is enabled + connected)
 //   - assistant space cwd (`~/.persona/assistant`), CLAUDE.md/AGENTS.md/skills preparation
 //   - pending startup root PID binding (`cursor-asst-*`) promoted to authoritative `cursor-cli-<uuid>`
 //   - multi-turn resume, `session.close` revocation, cold resume `session/load` rebind
 //   - fail-closed rejection of guest, inbox, and hijacking ordinary Cursor sessions
 func TestCursorACPAssistantSendRouteAndWorkspace(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "33333333-4444-4555-8666-777777777777"
 	const expectedSID = cursor.ECursorIDPrefix + fixedUUID
@@ -976,29 +968,29 @@ func TestCursorACPAssistantSendRouteAndWorkspace(t *testing.T) {
 	}
 	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
 
-	// 1. Default (unconfigured) advertises Assistant=true when bridge is connected; explicit false disables it.
+	// 1. Default (unconfigured) advertises Assistant=true when bridge is connected; cursor_acp master switch disables it.
 	caps := n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})
 	if !caps[0].Assistant {
 		t.Fatal("withCursorAssistantCap should advertise Assistant=true by default when bridge connected")
 	}
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": false}); err != nil {
-		t.Fatalf("node.configure false: %v", err)
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": false}); err != nil {
+		t.Fatalf("node.configure cursor_acp=false: %v", err)
 	}
 	if n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})[0].Assistant {
-		t.Fatal("withCursorAssistantCap advertised Assistant=true after node.configure false")
+		t.Fatal("withCursorAssistantCap advertised Assistant=true after cursor_acp=false")
 	}
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
-		t.Fatalf("node.configure true: %v", err)
+	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_acp": true}); err != nil {
+		t.Fatalf("node.configure cursor_acp=true: %v", err)
 	}
 	if !n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})[0].Assistant {
-		t.Fatal("withCursorAssistantCap should advertise Assistant=true after node.configure true")
+		t.Fatal("withCursorAssistantCap should advertise Assistant=true after cursor_acp=true")
 	}
-	// Emergency env kill-switch overrides node.configure.
-	t.Setenv(cursorAssistantEnv, "0")
-	if n.cursorAssistantEnabled() || n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})[0].Assistant {
-		t.Fatal("PERSONA_CURSOR_ASSISTANT=0 must override node.configure to disable cursor assistant")
+	// Emergency ACP env kill-switch overrides node.configure.
+	t.Setenv("PERSONA_CURSOR_ACP", "0")
+	if n.cursorACPEnabled() || n.withCursorAssistantCap([]proto.Launcher{{Name: "cursor", Agent: "cursor", Source: "zshrc"}})[0].Assistant {
+		t.Fatal("PERSONA_CURSOR_ACP=0 must override node.configure to disable cursor assistant")
 	}
-	t.Setenv(cursorAssistantEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	// 2. Prepare the node's assistant space (assistant.prepare -> ~/.persona/assistant or <PERSONA_HOME>/assistant).
 	assistantDir := n.assistantDirOf(".persona/assistant")
@@ -1237,8 +1229,7 @@ func TestCursorACPAssistantRealLiveRouteTaskList(t *testing.T) {
 		t.Skipf("cursor-agent not installed: %v", err)
 	}
 
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	u, err := user.Current()
 	if err != nil || u.HomeDir == "" {
@@ -1307,11 +1298,6 @@ func TestCursorACPAssistantRealLiveRouteTaskList(t *testing.T) {
 	n, tempHome, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
 		return strings.HasPrefix(sid, cursor.ECursorIDPrefix) || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
 	})
-
-	// Enable via formal node.configure (no PoC env var).
-	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_assistant": true}); err != nil {
-		t.Fatalf("node.configure cursor_assistant=true: %v", err)
-	}
 
 	// Prepare isolated assistant space (<PERSONA_HOME>/assistant).
 	assistantDir := n.assistantDirOf(".persona/assistant")

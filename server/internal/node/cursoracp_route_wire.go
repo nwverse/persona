@@ -39,6 +39,9 @@ func (n *Node) cursorDefaultPermissionMode() string {
 }
 
 func (n *Node) cursorACPEnabled() bool {
+	if n == nil {
+		return false
+	}
 	if n.cursorACPOff.Load() {
 		return false
 	}

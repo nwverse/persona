@@ -237,8 +237,5 @@
   "cursor_default_permission_mode_title": "権限設定",
   "cursor_default_permission_mode_label": "デフォルトの権限モード",
   "cursor_default_permission_mode_hint": "権限モードを明示せずに新しい Cursor セッションを開始するときに適用されます。既存セッションは再開時に元のモードを維持します。",
-  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました",
-  "cursor_assistant_label": "メインチャットでの使用を許可",
-  "cursor_assistant_hint": "Cursor が検出されたコンピューターでは既定で有効になり、「設定 › モデル設定 › メインチャット」から Cursor を選択できます。オフにするとメインチャットでは使用できなくなります。",
-  "cursor_assistant_saved": "Cursor のメインチャット設定を保存しました"
+  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました"
 }

@@ -298,8 +298,7 @@ func (b *cursorACPBridge) assistantEnabled() bool {
 	if b != nil && b.asstEnabled != nil {
 		return b.asstEnabled()
 	}
-	on, set := cursorAssistantEnvOverride()
-	return set && on
+	return false
 }
 
 func (b *cursorACPBridge) bindSessionAssistantRoot(pid int, assistantSessionID, cwd string, alive func() bool) error {

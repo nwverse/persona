@@ -35,7 +35,7 @@ type runtimeEndpoint interface {
 	cursorDefaultPermissionMode() string
 	registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error
 	unregisterCursorAssistantRoot(pid int)
-	cursorAssistantEnabled() bool
+	cursorACPEnabled() bool
 	promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error
 	cursorACPReadonlyReportBound(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
 	isAuthoritativeCursorAssistantSession(sessionID string) bool

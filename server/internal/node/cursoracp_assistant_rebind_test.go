@@ -36,11 +36,11 @@ func startLiveSleepHelper(t *testing.T) (*exec.Cmd, int, string) {
 
 func writeFakeCursorACPDiskSession(t *testing.T, cursorHome, uuid, cwd string) string {
 	t.Helper()
-	dir := filepath.Join(cursorHome, cursorACPSessionsDir, uuid)
+	dir := filepath.Join(cursorHome, cursor.ECursorACPSessionsDir, uuid)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir acp session dir: %v", err)
 	}
-	meta, err := json.Marshal(cursorACPMeta{
+	meta, err := json.Marshal(cursor.ECursorACPMeta{
 		SchemaVersion: 1,
 		Cwd:           cwd,
 		Title:         "Cursor Assistant Rebind Test",
@@ -75,8 +75,7 @@ func writePersistedCursorAssistantRoots(t *testing.T, nodeDir string, snap curso
 }
 
 func TestCursorAssistantRebindSuccessAfterExecRestart(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "44444444-5555-4666-8777-888888888888"
 	const sid = cursor.ECursorIDPrefix + fixedUUID
@@ -203,8 +202,7 @@ func TestCursorAssistantRebindSuccessAfterExecRestart(t *testing.T) {
 }
 
 func TestCursorAssistantPostRestartItemsReadDoesNotCause409(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "55555555-6666-4777-8888-999999999999"
 	const sid = cursor.ECursorIDPrefix + fixedUUID
@@ -251,8 +249,7 @@ func TestCursorAssistantPostRestartItemsReadDoesNotCause409(t *testing.T) {
 }
 
 func TestCursorAssistantRebindRejectsPIDReuseAndLineageMismatch(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 	const sid = cursor.ECursorIDPrefix + fixedUUID
@@ -382,8 +379,7 @@ func TestCursorAssistantRebindRejectsPIDReuseAndLineageMismatch(t *testing.T) {
 }
 
 func TestCursorAssistantOrdinarySessionNeverHotUpgraded(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const ordinaryUUID = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
 	const ordinarySID = cursor.ECursorIDPrefix + ordinaryUUID
@@ -462,8 +458,7 @@ func TestCursorAssistantOrdinarySessionNeverHotUpgraded(t *testing.T) {
 }
 
 func TestCursorAssistantRebindFailureDegradeAndCloseCleanup(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "88888888-9999-4aaa-8bbb-cccccccccccc"
 	const sid = cursor.ECursorIDPrefix + fixedUUID
@@ -550,8 +545,7 @@ func TestCursorAssistantRebindFailureDegradeAndCloseCleanup(t *testing.T) {
 }
 
 func TestCursorAssistantRebindRejectsTamperedAndMalformedPersistence(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "99999999-aaaa-4bbb-8ccc-dddddddddddd"
 	const sid = cursor.ECursorIDPrefix + fixedUUID
@@ -736,11 +730,10 @@ func mustJSONString(t *testing.T, v any) string {
 }
 
 func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
-	t.Setenv(cursorAssistantEnv, "")
-	t.Setenv(cursorAssistantPoCEnv, "")
+	t.Setenv("PERSONA_CURSOR_ACP", "")
 
 	const fixedUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	const sid = cursorIDPrefix + fixedUUID
+	const sid = cursor.ECursorIDPrefix + fixedUUID
 
 	n, _, _ := setupCursorAssistantSocketNode(t, func(id string) bool { return id == sid })
 	// Simulate pre-fetchState node: hub session state has not been merged yet.
@@ -792,7 +785,7 @@ func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
 	// 2. Pre-authority register/unregister on another PID must also NOT overwrite/delete the
 	//    unrestored persisted file.
 	_, otherPID, _ := startLiveSleepHelper(t)
-	otherSID := cursorIDPrefix + "12345678-1234-4123-8123-123456789abc"
+	otherSID := cursor.ECursorIDPrefix + "12345678-1234-4123-8123-123456789abc"
 	if err := n.registerCursorAssistantRoot(otherPID, otherSID, assistantDir, func() bool { return true }); err != nil {
 		t.Fatalf("registerCursorAssistantRoot(other): %v", err)
 	}

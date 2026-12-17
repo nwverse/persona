@@ -177,7 +177,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		params["enforce_readonly"] = true
 	}
 	if p.assistantSessionID != "" {
-		if !n.cursorAssistantEnabled() || h.id() != cursor.ECursorACPRuntimeID {
+		if !n.cursorACPEnabled() || h.id() != cursor.ECursorACPRuntimeID {
 			return nil, nil, errCursorAssistantDisabled
 		}
 		params["assistant_session_id"] = p.assistantSessionID

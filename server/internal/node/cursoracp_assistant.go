@@ -18,16 +18,7 @@ import (
 )
 
 const (
-	cursorAssistantEnv    = cursor.AssistantEnv
-	cursorAssistantPoCEnv = cursor.AssistantPoCEnv
-
 	cursorAssistantPendingPrefix = cursor.AssistantPendingPrefix
-
-	// Tri-state values for Node.cursorAssistantCfg so zero value (unset) is distinguishable
-	// from an explicit node.configure {"cursor_assistant": false}.
-	cursorAssistantUnset int32 = 0
-	cursorAssistantOn    int32 = 1
-	cursorAssistantOff   int32 = -1
 )
 
 var (
@@ -43,37 +34,6 @@ type cursorAssistantRoot struct {
 	adopted   bool
 }
 
-func cursorAssistantEnvOverride() (on bool, set bool) { return cursor.AssistantEnvOverride() }
-
-func (n *Node) setCursorAssistant(on bool) {
-	if n == nil {
-		return
-	}
-	if on {
-		n.cursorAssistantCfg.Store(cursorAssistantOn)
-	} else {
-		n.cursorAssistantCfg.Store(cursorAssistantOff)
-	}
-}
-
-// cursorAssistantEnabled reports whether this node allows Cursor ACP main-assistant sessions.
-// Precedence:
-//  1. Cursor ACP must be enabled (respects node.configure cursor_acp=false, PERSONA_CURSOR_ACP=0,
-//     and <node-dir>/cursor-acp.off).
-//  2. Explicit env PERSONA_CURSOR_ASSISTANT (or legacy PERSONA_CURSOR_ASSISTANT_POC) overrides
-//     configuration as a kill-switch ("0"/"false") or test toggle ("1"/"true").
-//  3. Tri-state node.configure {"cursor_assistant": bool}: explicit false disables; unset or
-//     explicit true enables by default.
-func (n *Node) cursorAssistantEnabled() bool {
-	if n == nil || !n.cursorACPEnabled() {
-		return false
-	}
-	if on, set := cursorAssistantEnvOverride(); set {
-		return on
-	}
-	return n.cursorAssistantCfg.Load() != cursorAssistantOff
-}
-
 func (n *Node) cursorACPRuntime() *runtimeConn {
 	if n == nil || n.runtimes == nil {
 		return nil
@@ -85,9 +45,9 @@ func (n *Node) cursorACPRuntime() *runtimeConn {
 }
 
 // cursorAssistantCapable reports whether this node can currently serve Cursor ACP main-assistant
-// conversations: configuration gate enabled, Cursor ACP enabled, and the cursor-acp bridge connected.
+// conversations: Cursor ACP is enabled and the cursor-acp bridge is connected.
 func (n *Node) cursorAssistantCapable() bool {
-	return n.cursorAssistantEnabled() && n.cursorACPRuntime() != nil
+	return n.cursorACPEnabled() && n.cursorACPRuntime() != nil
 }
 
 // withCursorAssistantCap advertises Assistant=true on the built-in Cursor launcher only when this
@@ -149,7 +109,7 @@ func (n *Node) cursorAssistantRoute(id, launcher string) (*runtimeConn, bool) {
 // registerCursorAssistantRoot binds a live cursor-agent acp worker root PID to an explicit
 // assistant conversation session ID in localAssistantRoots before its MCP child connects.
 func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorACPEnabled() {
 		return errCursorAssistantDisabled
 	}
 	sessionID = strings.TrimSpace(sessionID)
@@ -158,7 +118,7 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 	}
 	start := procStartMarkOf(pid)
 	n.mu.Lock()
-	if !n.cursorAssistantEnabled() {
+	if !n.cursorACPEnabled() {
 		n.mu.Unlock()
 		return errCursorAssistantDisabled
 	}
@@ -193,7 +153,7 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 // (cursor-asst-<hex>) to the authoritative Cursor ACP session ID (cursor-cli-<uuid>)
 // immediately after session/new returns, preserving cwd, start mark, and liveness checks.
 func (n *Node) promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorACPEnabled() {
 		return errCursorAssistantDisabled
 	}
 	fromSessionID = strings.TrimSpace(fromSessionID)
@@ -203,7 +163,7 @@ func (n *Node) promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID st
 	}
 	start := procStartMarkOf(pid)
 	n.mu.Lock()
-	if !n.cursorAssistantEnabled() {
+	if !n.cursorACPEnabled() {
 		n.mu.Unlock()
 		return errCursorAssistantDisabled
 	}
@@ -261,7 +221,7 @@ func (n *Node) isSessionDispatchReadonly(sessionID string) bool {
 //   - Requires a non-empty sessionID and a live worker PID (> 1).
 //   - Requires authoritative read-only dispatch state (enforce_readonly at start or
 //     Node-persisted sessionState.DispatchReadonly; never read from Cursor disk files).
-//   - Assistant-bound sessions (assistantSessionID != "") must pass cursorAssistantEnabled()
+//   - Assistant-bound sessions (assistantSessionID != "") must pass cursorACPEnabled()
 //     and mcpAssistantOf (which checks cursorAssistantRoots, liveness, and start mark) with
 //     the exact matching assistantSessionID.
 //   - Non-assistant dispatched child sessions (assistantSessionID == "") must not masquerade
@@ -281,7 +241,7 @@ func (n *Node) cursorACPReadonlyReportBound(sessionID, assistantSessionID string
 		return false
 	}
 	if assistantSessionID != "" {
-		if !n.cursorAssistantEnabled() {
+		if !n.cursorACPEnabled() {
 			return false
 		}
 		boundID, rt, ok := n.mcpAssistantOf(workerPID, nil, parentPID, assistantSessionID)
@@ -324,7 +284,7 @@ func (n *Node) assistantSendCursorACP(
 	originKnown bool,
 	selected []assistantskills.Entry,
 ) (string, error) {
-	if !n.cursorAssistantEnabled() {
+	if !n.cursorACPEnabled() {
 		return "", refusal(proto.CodeLauncherIncompatible, errCursorAssistantDisabled.Error(), map[string]any{"retryable": false, "reason": "cursor_assistant_disabled"})
 	}
 	if h == nil {
@@ -533,10 +493,10 @@ func (n *Node) assistantSendCursorACP(
 }
 
 // startCursorACPAssistant starts or resumes a Cursor ACP session explicitly bound on this
-// node to assistantSessionID when the Cursor assistant gate is enabled (used for direct
+// node to assistantSessionID when Cursor ACP is enabled (used for direct
 // bridge/binding tests and explicit resume).
 func (n *Node) startCursorACPAssistant(ctx context.Context, assistantSessionID string, rp runtimeStartParams) (*proto.Session, error) {
-	if n == nil || !n.cursorAssistantEnabled() {
+	if n == nil || !n.cursorACPEnabled() {
 		return nil, errCursorAssistantDisabled
 	}
 	assistantSessionID = strings.TrimSpace(assistantSessionID)

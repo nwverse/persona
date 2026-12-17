@@ -109,10 +109,9 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 	})
 	b.SetAssistantEnabled(func() bool {
 		if n := rh.current(); n != nil {
-			return n.cursorAssistantEnabled()
+			return n.cursorACPEnabled()
 		}
-		on, set := cursorAssistantEnvOverride()
-		return set && on
+		return false
 	})
 	b.SetBindAssistantRoot(func(pid int, assistantSessionID, cwd string, alive func() bool) error {
 		n := rh.current()
