@@ -2,13 +2,11 @@ package node
 
 import (
 	"context"
-	"net"
-	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexclaims"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,38 +25,25 @@ import (
 // machine's.
 // docs/integrations/runtimes.md ("Claiming a Codex app-server instance (optional)").
 
+// The claim wire type, limits, cleaning and endpoint canonicalization live in
+// agentexec/codex/codexclaims; the live claim state and RuntimeHost integration
+// stay here as thin aliases/wrappers (#33387).
+
 // codexClaimKeep is how long a runtime's claims stand once its last connection left.
-const codexClaimKeep = time.Minute
+const codexClaimKeep = codexclaims.Keep
 
 // maxCodexClaims bounds what one hello claims; maxCodexClaimText bounds each home and endpoint.
 const (
-	maxCodexClaims    = 16
-	maxCodexClaimText = 4096
+	maxCodexClaims    = codexclaims.MaxClaims
+	maxCodexClaimText = codexclaims.MaxText
 )
 
-// runtimeCodexClaim is one entry of runtime.hello's codex_claims: a Codex home, an app-server endpoint, or both, which
-// then name only the instance that has both. Kept as the runtime wrote them; the node resolves them as it resolves its
-// own instances when it compares (resolveCodexClaims).
-type runtimeCodexClaim struct {
-	Home     string `json:"home,omitempty"`
-	Endpoint string `json:"endpoint,omitempty"`
-}
+// runtimeCodexClaim is one entry of runtime.hello's codex_claims.
+type runtimeCodexClaim = codexclaims.Claim
 
-// cleanCodexClaims is the entries of a hello's codex_claims that name something, trimmed, each once, at most
-// maxCodexClaims of them; nil when none does.
+// cleanCodexClaims is the entries of a hello's codex_claims that name something, trimmed, each once.
 func cleanCodexClaims(in []runtimeCodexClaim) []runtimeCodexClaim {
-	var out []runtimeCodexClaim
-	for _, c := range in {
-		c.Home, c.Endpoint = strings.TrimSpace(c.Home), strings.TrimSpace(c.Endpoint)
-		if c.Home == "" && c.Endpoint == "" || len(c.Home) > maxCodexClaimText || len(c.Endpoint) > maxCodexClaimText || slices.Contains(out, c) {
-			continue
-		}
-		if len(out) == maxCodexClaims {
-			break
-		}
-		out = append(out, c)
-	}
-	return out
+	return codexclaims.Clean(in)
 }
 
 // codexClaimsOf is what a runtime claims, when its last live connection left (zero while a live connection holds it),
@@ -223,22 +208,7 @@ func (n *Node) resolveCodexClaims(held []heldCodexClaim) []heldCodexClaim {
 // absolute with its links followed as far as it exists (an alias, codexSocketPath, comes out as its target either
 // way), a WebSocket's literal IP and port; "" for anything else.
 func canonicalCodexEndpoint(endpoint, base string) string {
-	if rest, ok := strings.CutPrefix(endpoint, "unix://"); ok {
-		p := proto.ExpandHome(rest, base)
-		if !filepath.IsAbs(p) {
-			return ""
-		}
-		return "unix://" + realPath(filepath.Clean(p))
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "ws" || u.Port() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
-		return ""
-	}
-	ip := net.ParseIP(u.Hostname())
-	if ip == nil {
-		return ""
-	}
-	return "ws://" + net.JoinHostPort(ip.String(), u.Port())
+	return codexclaims.CanonicalEndpoint(endpoint, base, realPath)
 }
 
 // codexClaimant is the runtime that claims instance s, "" when none does: the first claim naming its home, its
