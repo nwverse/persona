@@ -15,9 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
-// ThreadRow is one row of the Codex App threads table as the reader decodes it. The
+// threadRow is one row of the Codex App threads table as the reader decodes it. The
 // JSON tags are the exact camelCase column aliases the historical query produced.
-type ThreadRow struct {
+type threadRow struct {
 	ID             string `json:"id"`
 	RolloutPath    string `json:"rolloutPath"`
 	Title          string `json:"title"`
@@ -37,7 +37,7 @@ var dbColsCache sync.Map // db path -> working SELECT variant index
 // ReadThreads runs the threads-table query for the given WHERE clause, probing the
 // column-set variants older/newer Codex schemas need and remembering the winner per
 // database. Paths are Windows-extended-prefix stripped before return.
-func ReadThreads(ctx context.Context, db, where string, resolve Program) (map[string]ThreadRow, error) {
+func ReadThreads(ctx context.Context, db, where string, resolve Program) (map[string]threadRow, error) {
 	sqlite, err := resolve()
 	if err != nil {
 		return nil, err
@@ -84,11 +84,11 @@ func ReadThreads(ctx context.Context, db, where string, resolve Program) (map[st
 	if err != nil {
 		return nil, err
 	}
-	byID := map[string]ThreadRow{}
+	byID := map[string]threadRow{}
 	if len(bytes.TrimSpace(out)) == 0 { // no row: none of the sidebar's chats is in the database
 		return byID, nil
 	}
-	var rows []ThreadRow
+	var rows []threadRow
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return nil, err
 	}

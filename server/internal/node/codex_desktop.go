@@ -278,7 +278,7 @@ type codexAppState struct {
 
 // codexAppProject is the Desktop App project shape; the authoritative reader and
 // type live in agentexec/codex/appdb so the persistence core is node-free.
-type codexAppProject = appdb.Project
+type codexAppProject = appdb.CodexAppProject
 
 type codexAppStateCache struct {
 	stamp    string

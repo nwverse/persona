@@ -19,8 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
-// Project is one Codex Desktop project: its display name and the folder roots it owns.
-type Project struct {
+// CodexAppProject is one Codex Desktop project: its display name and the folder roots it owns.
+type CodexAppProject struct {
 	Name      string   `json:"name"`
 	RootPaths []string `json:"rootPaths"`
 }
@@ -47,7 +47,7 @@ func GlobalStateExists(home string) bool {
 // Snapshot is the merged project/assignment catalog read from the global-state and native
 // databases. Nothing writes to any source; a failed refresh preserves the last snapshot.
 type Snapshot struct {
-	Projects          map[string]Project
+	Projects          map[string]CodexAppProject
 	Order             []string
 	ThreadProjects    map[string]string // active native thread id -> canonical project id; empty means confirmed projectless
 	NativeProjectIDs  map[string]string // native project id -> canonical project id
@@ -59,7 +59,7 @@ type Snapshot struct {
 }
 
 type GlobalState struct {
-	Projects    map[string]Project
+	Projects    map[string]CodexAppProject
 	Order       []string
 	Mapped      map[string]map[string]string
 	Migrations  []map[string]json.RawMessage
@@ -209,7 +209,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 	}
 	projects := maps.Clone(raw.Projects)
 	if projects == nil {
-		projects = map[string]Project{}
+		projects = map[string]CodexAppProject{}
 	}
 	native, nativeOrder, supported, err := ReadNativeProjects(ctx, db, resolve)
 	if err != nil {
@@ -339,7 +339,7 @@ func ReadDesktopSnapshot(ctx context.Context, home, stateDB, stateJSON, db strin
 
 // ReadNativeProjects recognizes an older Codex database with no project tables as an absent source. A schema
 // error in existing tables, a locked database, or malformed data remains an error, not an empty successful refresh.
-func ReadNativeProjects(ctx context.Context, db string, resolve Program) (map[string]Project, []string, bool, error) {
+func ReadNativeProjects(ctx context.Context, db string, resolve Program) (map[string]CodexAppProject, []string, bool, error) {
 	if db == "" {
 		return nil, nil, false, nil
 	}
@@ -412,7 +412,7 @@ func ReadNativeProjects(ctx context.Context, db string, resolve Program) (map[st
 			return nil, nil, false, fmt.Errorf("decode Codex projects: %w", err)
 		}
 	}
-	projects := map[string]Project{}
+	projects := map[string]CodexAppProject{}
 	var order []string
 	for _, row := range rows {
 		if row.ID == "" {
