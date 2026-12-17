@@ -860,7 +860,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	if err = s.bindPageRoutineStart(ctx, pendingPageStart, sess.MachineID, sess.SessionID); err != nil {
 		return sess, err
 	}
-	s.originSet(ctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
+	s.noteOrigin(ctx, sess.SessionID, convOrigin{MachineID: sess.MachineID, Origin: sess.Origin, Ref: sess.OriginRef, Ext: sess.OpenedBy, Visitor: p.Visitor})
 	// Its space, for when no computer lists it (conversation_space.go).
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: p.Space}})
 	s.setConversationOriginDevice(sess.SessionID, string(p.OriginDeviceID))
@@ -876,7 +876,7 @@ func (s *Service) startConversation(ctx context.Context, p startParams) (proto.S
 	}
 	return s.startSignedIn(ctx, StartParams{Text: prompts.MessageSourceText(p.Text, p.Source), PermissionMode: p.PermissionMode, Purpose: p.Purpose, Space: p.Space,
 		Origin: p.Origin, OriginRef: p.OriginRef, MachineID: p.MachineID, Cwd: p.Cwd, TaskExecution: p.TaskExecution,
-		LegacyTaskExecution: p.LegacyTaskExecution, PromptSelections: p.PromptSelections, TaskModel: p.TaskModel, NewSessionID: p.NewSessionID})
+		LegacyTaskExecution: p.LegacyTaskExecution, PromptSelections: p.PromptSelections, TaskModel: p.TaskModel, NewSessionID: p.NewSessionID, Visitor: p.Visitor})
 }
 
 // Start is assistant.start: a conversation one of the hub's features starts (the inbox's AI twin), or the channels'
@@ -2131,7 +2131,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	}
 	pickedLauncher := l != ""
 	// The background supervisor runs under its own purpose (which follows Main chat until it is set apart), whoever
-	// writes to it: the hub's relays already do (backgroundModel), so a message typed to it must too.
+	// writes to it: the hub's relays already do (RelayBackgroundModel), so a message typed to it must too.
 	purpose := s.conversationModelPurpose(ctx, machine, sid)
 	if pickedLauncher {
 		if err := s.models().ApplyPickedModel(ctx, p); err != nil {
@@ -2147,7 +2147,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			return err
 		}
 	}
-	if err := s.models().FinishAndCheckSendModel(ctx, machine, purpose, p, pickedLauncher, picked); err != nil {
+	if err := s.models().FinishAndCheckSendModel(ctx, machine, sid, purpose, p, pickedLauncher, picked); err != nil {
 		return err
 	}
 	if (hasPick || s.larkAgentConversation(ctx, machine, sid)) && (asked || picked) {
