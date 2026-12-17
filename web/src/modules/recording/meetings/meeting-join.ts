@@ -495,7 +495,7 @@ export async function pollJoin(): Promise<void> {
   const cur = state.join;
   if (!cur || cur.phase !== "waiting" || !cur.joinId || cur.cancelling) return;
   const mine = joinGen;
-  const stale = () => mine !== joinGen || state.join?.joinId !== cur.joinId || state.join.cancelling === true;
+  const stale = () => mine !== joinGen || state.join?.joinId !== cur.joinId || state.join?.cancelling === true;
   try {
     const answer = await api<MeetingJoin>(`/meetings/joins/${encodeURIComponent(cur.joinId)}`);
     if (stale()) return;
