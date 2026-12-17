@@ -23,23 +23,17 @@ var (
 	PIDNSUnknown = PIDNSState{kind: 3}
 )
 
-// Deps are the Node/platform capabilities the classic driver needs but cannot
+// deps are the Node/platform capabilities the classic driver needs but cannot
 // own: the platform process scan, PID-namespace translation and the Windows
 // PowerShell guard. Every field is optional; a nil port gets the portable
 // default (same namespace, identity translation, no Windows guard), which is
 // what the non-Linux node and the package tests use.
-type Deps struct {
-	// ProcLister scans the host process table as typed projections.
-	ProcLister hostproc.Lister
-	// ClassifyPIDNS reports the namespace relation of a peer host PID.
-	ClassifyPIDNS func(peerPID int) (PIDNSState, string)
-	// TranslatePIDs maps herdr-reported container PIDs to host PIDs.
-	TranslatePIDs func(c *herdr.Client, pids []int) []int
-	// TranslatePID maps one PID, returning ok=false when unavailable.
-	TranslatePID func(c *herdr.Client, pid int) (int, bool)
-	// WindowsGuard applies/verifies the PowerShell 7 configuration before a
-	// pane is created; nil is a no-op (also on non-Windows).
-	WindowsGuard func(ctx context.Context, c *herdr.Client) error
+type deps struct {
+	procLister    hostproc.Lister
+	classifyPIDNS func(peerPID int) (PIDNSState, string)
+	translatePIDs func(c *herdr.Client, pids []int) []int
+	translatePID  func(c *herdr.Client, pid int) (int, bool)
+	windowsGuard  func(ctx context.Context, c *herdr.Client) error
 }
 
 // Option configures a Host.
@@ -47,26 +41,46 @@ type Option func(*Host)
 
 // WithProcLister injects the platform process scan.
 func WithProcLister(l hostproc.Lister) Option {
-	return func(h *Host) { h.ListProcs = l }
+	return func(h *Host) { h.listProcs = l }
 }
 
-func (d Deps) classifyPIDNS(peerPID int) (PIDNSState, string) {
-	if d.ClassifyPIDNS != nil {
-		return d.ClassifyPIDNS(peerPID)
+// WithClassifyPIDNS injects the PID-namespace relation classifier.
+func WithClassifyPIDNS(f func(peerPID int) (PIDNSState, string)) Option {
+	return func(h *Host) { h.deps.classifyPIDNS = f }
+}
+
+// WithTranslatePIDs injects container-to-host PID translation for many PIDs.
+func WithTranslatePIDs(f func(c *herdr.Client, pids []int) []int) Option {
+	return func(h *Host) { h.deps.translatePIDs = f }
+}
+
+// WithTranslatePID injects single-PID translation.
+func WithTranslatePID(f func(c *herdr.Client, pid int) (int, bool)) Option {
+	return func(h *Host) { h.deps.translatePID = f }
+}
+
+// WithWindowsGuard injects the Windows PowerShell 7 pre-pane guard.
+func WithWindowsGuard(f func(ctx context.Context, c *herdr.Client) error) Option {
+	return func(h *Host) { h.deps.windowsGuard = f }
+}
+
+func (d deps) classify(peerPID int) (PIDNSState, string) {
+	if d.classifyPIDNS != nil {
+		return d.classifyPIDNS(peerPID)
 	}
 	return PIDNSSame, ""
 }
 
-func (d Deps) translatePIDs(c *herdr.Client, pids []int) []int {
-	if d.TranslatePIDs != nil {
-		return d.TranslatePIDs(c, pids)
+func (d deps) translateMany(c *herdr.Client, pids []int) []int {
+	if d.translatePIDs != nil {
+		return d.translatePIDs(c, pids)
 	}
 	return append([]int(nil), pids...)
 }
 
-func (d Deps) translatePID(c *herdr.Client, pid int) (int, bool) {
-	if d.TranslatePID != nil {
-		return d.TranslatePID(c, pid)
+func (d deps) translateOne(c *herdr.Client, pid int) (int, bool) {
+	if d.translatePID != nil {
+		return d.translatePID(c, pid)
 	}
 	if pid <= 0 {
 		return 0, false
@@ -74,9 +88,9 @@ func (d Deps) translatePID(c *herdr.Client, pid int) (int, bool) {
 	return pid, true
 }
 
-func (d Deps) windowsGuard(ctx context.Context, c *herdr.Client) error {
-	if d.WindowsGuard != nil {
-		return d.WindowsGuard(ctx, c)
+func (d deps) guard(ctx context.Context, c *herdr.Client) error {
+	if d.windowsGuard != nil {
+		return d.windowsGuard(ctx, c)
 	}
 	return nil
 }

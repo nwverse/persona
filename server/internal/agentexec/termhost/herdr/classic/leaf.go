@@ -34,8 +34,8 @@ const (
 	traexAgent  = "traex"
 )
 
-// herdrAgentEnv tells herdr which agent a pane runs.
-const herdrAgentEnv = "HERDR_AGENT"
+// HerdrAgentEnv tells herdr which agent a pane runs.
+const HerdrAgentEnv = "HERDR_AGENT"
 
 // herdrPaneEnv / session / socket env names come from nodeclient so wire/env
 // literals never drift.
@@ -52,9 +52,9 @@ var assignShells = map[string]bool{
 	"ksh": true, "mksh": true, "fish": true,
 }
 
-// takesAssign reports whether every shell name (or path, "-zsh" login form) is
+// TakesAssign reports whether every shell name (or path, "-zsh" login form) is
 // one of assignShells and at least one was given.
-func takesAssign(shells ...string) bool {
+func TakesAssign(shells ...string) bool {
 	for _, s := range shells {
 		if !assignShells[strings.TrimPrefix(filepath.Base(s), "-")] {
 			return false
@@ -63,9 +63,9 @@ func takesAssign(shells ...string) bool {
 	return len(shells) > 0
 }
 
-// herdrAgentName is what herdr calls an agent of kind, "" for one it has no
+// HerdrAgentName is what herdr calls an agent of kind, "" for one it has no
 // integration for and on Windows, where herdr does not read HERDR_AGENT.
-func herdrAgentName(kind string) string {
+func HerdrAgentName(kind string) string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
@@ -76,50 +76,53 @@ func herdrAgentName(kind string) string {
 	return ""
 }
 
-// herdrAgentFor is the HERDR_AGENT value for an agent of kind started in
-// launch's panes: herdrAgentName on the classic host, "" on other hosts.
-func herdrAgentFor(launch host.Launcher, kind string) string {
+// HerdrAgentFor is the HERDR_AGENT value for an agent of kind started in
+// launch's panes: HerdrAgentName on the classic host, "" on other hosts.
+func HerdrAgentFor(launch host.Launcher, kind string) string {
 	if _, ok := launch.(*Host); !ok {
 		return ""
 	}
-	return herdrAgentName(kind)
+	return HerdrAgentName(kind)
 }
 
-// typedHerdrAgent is herdrAgentFor for a command typed into a pane whose shell
+// TypedHerdrAgent is HerdrAgentFor for a command typed into a pane whose shell
 // is shells.
-func typedHerdrAgent(launch host.Launcher, kind string, shells ...string) string {
+func TypedHerdrAgent(launch host.Launcher, kind string, shells ...string) string {
 	if powerShellPane(shells...) {
-		return herdrAgentFor(launch, kind)
+		return HerdrAgentFor(launch, kind)
 	}
-	if !takesAssign(shells...) {
+	if !TakesAssign(shells...) {
 		return ""
 	}
-	return herdrAgentFor(launch, kind)
+	return HerdrAgentFor(launch, kind)
 }
 
-// withHerdrAgent is the command line cmd with HERDR_AGENT=agent in front.
-func withHerdrAgent(agent, cmd string) string {
+// WithHerdrAgent is the command line cmd with HERDR_AGENT=agent in front.
+func WithHerdrAgent(agent, cmd string) string {
 	if agent == "" {
 		return cmd
 	}
 	if runtime.GOOS == "windows" {
-		return localEnvironment(herdrAgentEnv, agent, cmd)
+		return localEnvironment(HerdrAgentEnv, agent, cmd)
 	}
-	return herdrAgentEnv + "=" + agent + " " + cmd
+	return HerdrAgentEnv + "=" + agent + " " + cmd
 }
 
 // shellProgram reports whether a foreground program's name or path identifies
 // a shell, delegating to the shared host classifier.
 func shellProgram(name string) bool { return host.ShellProgram(name) }
 
-// shellPromptHelper reports whether a shell's child is a long-lived helper its
+// ShellPromptHelper reports whether a shell's child is a long-lived helper its
 // prompt theme starts (powerlevel10k's gitstatusd).
-func shellPromptHelper(cmd string) bool {
+func ShellPromptHelper(cmd string) bool {
 	return strings.HasPrefix(filepath.Base(cmd), "gitstatusd")
 }
 
-// realPath resolves an existing path through the shared local-path resolver.
-func realPath(p string) string { return localpath.ResolveExisting(p, nil) }
+// realPath resolves an existing path through the shared local-path resolver,
+// using the standard symlink evaluation (the nil pass the node's realPath uses).
+func realPath(p string) string {
+	return localpath.ResolveExisting(p, filepath.EvalSymlinks)
+}
 
 // --- bracketed paste -------------------------------------------------------
 
@@ -238,11 +241,12 @@ const homeSpaceRename = "home_space_rename"
 
 // --- layout helpers ---------------------------------------------------------
 
-// spaceDirectory attributes a workspace to a directory, optionally marked as a
+// SpaceDirectory attributes a workspace to a directory, optionally marked as a
 // fallback derived from a foreground cwd.
-type spaceDirectory struct {
-	workspace, cwd string
-	fallback       bool
+type SpaceDirectory struct {
+	Workspace string
+	Cwd       string
+	Fallback  bool
 }
 
 // fillSpaceDirectories fills empty workspace Cwds from pane cwds when the panes

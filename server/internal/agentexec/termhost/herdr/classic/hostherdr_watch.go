@@ -21,8 +21,8 @@ func (h *Host) Watch(ctx context.Context, panes []host.PaneRef, changed func(urg
 		session, id := herdr.SplitID(p.ID)
 		byServer[session] = append(byServer[session], id)
 	}
-	if h.Named == nil {
-		return watchServer(ctx, h.C, byServer[""], changed)
+	if h.named == nil {
+		return watchServer(ctx, h.c, byServer[""], changed)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -33,7 +33,7 @@ func (h *Host) Watch(ctx context.Context, panes []host.PaneRef, changed func(urg
 		changed(urgent)
 	}
 	own := make(chan error, 1)
-	go func() { own <- watchServer(ctx, h.C, byServer[""], one) }()
+	go func() { own <- watchServer(ctx, h.c, byServer[""], one) }()
 
 	type watched struct {
 		ns   *Session
@@ -43,12 +43,12 @@ func (h *Host) Watch(ctx context.Context, panes []host.PaneRef, changed func(urg
 	var wg sync.WaitGroup
 	reconcile := func() {
 		want := map[string]*Session{}
-		for _, ns := range h.Named.running(ctx, time.Now().Add(namedWait)) {
-			want[ns.Name] = ns
+		for _, ns := range h.named.Running(ctx, time.Now().Add(NamedWait)) {
+			want[ns.name] = ns
 		}
 		for name := range byServer {
 			if name != "" && want[name] == nil {
-				if ns := h.Named.lookup(ctx, name); ns != nil {
+				if ns := h.named.Lookup(ctx, name); ns != nil {
 					want[name] = ns
 				}
 			}
@@ -68,7 +68,7 @@ func (h *Host) Watch(ctx context.Context, panes []host.PaneRef, changed func(urg
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				watchNamed(sctx, ns.C, byServer[name], one)
+				watchNamed(sctx, ns.c, byServer[name], one)
 			}()
 		}
 	}
@@ -121,7 +121,7 @@ func watchNamed(ctx context.Context, c *herdr.Client, panes []string, changed fu
 // watchServer is one events.subscribe on c for panes (herdr's ids there).
 func watchServer(ctx context.Context, c *herdr.Client, panes []string, changed func(urgent bool)) error {
 	var w waits
-	return c.Subscribe(ctx, subscriptions(panes), func(e herdr.Event) {
+	return c.Subscribe(ctx, Subscriptions(panes), func(e herdr.Event) {
 		var d struct {
 			PaneID      string `json:"pane_id"`
 			AgentStatus string `json:"agent_status"`
@@ -138,8 +138,8 @@ var herdrLifecycle = []string{
 	"pane.created", "pane.closed", "pane.exited", "pane.updated", "pane.moved", "pane.agent_detected",
 }
 
-// subscriptions: the lifecycle events plus agent status for each pane (herdr only sends those per pane).
-func subscriptions(panes []string) []herdr.Subscription {
+// Subscriptions: the lifecycle events plus agent status for each pane (herdr only sends those per pane).
+func Subscriptions(panes []string) []herdr.Subscription {
 	subs := make([]herdr.Subscription, 0, len(herdrLifecycle)+len(panes))
 	for _, t := range herdrLifecycle {
 		subs = append(subs, herdr.Subscription{"type": t})
