@@ -668,6 +668,7 @@ go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extwire core
+go server/internal/filemime core
 go server/internal/githubwire core
 go server/internal/guestworkspace core
 go server/internal/imessagewire core
@@ -735,6 +736,8 @@ go server/internal/linkwire core
 go server/internal/localpath core
 go server/internal/localport core
 go server/internal/machineops core
+go server/internal/machineops/local core
+go server/internal/machineops/local/archive core
 go server/internal/machineops/probe core
 go server/internal/mailwire core
 go server/internal/manager core
