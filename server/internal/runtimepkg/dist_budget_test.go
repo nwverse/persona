@@ -699,15 +699,14 @@ func TestDistBudget(t *testing.T) {
 	// and unwatched early exits, async huge-transcript yielded poll path) and replacing unbounded applyTranscriptLine
 	// argument spreads in integrations/antigravity/lib/{map,runtime}.js add 2,723 B packed
 	// (520,447 B -> 523,170 B, exact measured size with Go 1.27.1).
+	// Resolving managed-profile conversationDir in Antigravity work-progress (`quiet`, `activityAt`, `swarmProgress`)
+	// and stripping optional `default_api:` tool prefixes in `integrations/antigravity/lib/map.js` (#34272) add
+	// 171 B packed (523,170 B -> 523,341 B, exact measured size with Go 1.27.4).
 	// Forcing Antigravity meta-dirty removal pushes past the stale append guards and consulting the
 	// pending meta-dirty set in the rolling-tail append calculation (#34140 review;
 	// `integrations/antigravity/lib/runtime.js`) add 93 B packed (523,170 B -> 523,263 B, exact
 	// measured size with Go 1.27.4).
-	// Waiting for the current MCP receipt before reconnecting on discovery_unconfirmed and replacing a
-	// flagged idle worker before a new session/load reuses it (`integrations/antigravity/src/acp.js`,
-	// hand-maintained `integrations/antigravity/lib/runtime.js` guard plus the existing _debug* test accessor)
-	// add 476 B packed (523,263 B -> 523,739 B, exact measured size with Go 1.27.1).
-	const budget = 523_739
+	const budget = 524_041
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
