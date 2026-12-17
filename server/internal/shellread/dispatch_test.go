@@ -1598,3 +1598,111 @@ func TestDateBSDReadOnlyFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamFilterGrepAndRGPipelineFlags(t *testing.T) {
+	allowed := [][]string{
+		{"grep", "-I", "foo"},
+		{"grep", "-iI", "foo"},
+		{"grep", "-z", "foo"},
+		{"grep", "-T", "foo"},
+		{"grep", "-5", "foo"},
+		{"grep", "--null-data", "foo"},
+		{"grep", "--binary-files=without-match", "foo"},
+		{"grep", "--binary-files", "text", "foo"},
+		{"grep", "--files-without-match", "foo"},
+		{"grep", "--no-messages", "foo"},
+		{"grep", "--initial-tab", "foo"},
+		{"grep", "--null", "foo"},
+		{"rg", "-p", "foo"},
+		{"rg", "-0", "foo"},
+		{"rg", "-o", "#([0-9]+)", "-r", "$1"},
+		{"rg", "-o", "foo", "-r", ""},
+		{"rg", "-or$1", "foo"},
+		{"rg", "--replace", "$1", "foo"},
+		{"rg", "--replace=", "foo"},
+		{"rg", "-M", "200", "foo"},
+		{"rg", "-M200", "foo"},
+		{"rg", "--max-columns", "200", "--max-columns-preview", "foo"},
+		{"rg", "--max-columns=120", "foo"},
+		{"rg", "--heading", "--stats", "--multiline-dotall", "foo"},
+		{"rg", "--no-stats", "--vimgrep", "--include-zero", "--pretty", "foo"},
+		{"rg", "--null-data", "--binary", "--files-without-match", "--no-messages", "--null", "--no-config", "foo"},
+		{"rg", "--context-separator", "---", "--field-context-separator", ":", "--field-match-separator", "=", "foo"},
+	}
+	for _, w := range allowed {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+
+	refused := [][]string{
+		{"grep", "-r", "foo"},
+		{"grep", "-M", "200", "foo"},
+		{"grep", "-Z", "foo"},
+		{"grep", "--binary-files=invalid", "foo"},
+		{"grep", "--binary-files"},
+		{"grep", "--replace", "$1", "foo"},
+		{"grep", "--max-columns", "200", "foo"},
+		{"grep", "-I", "foo", "secret.txt"},
+		{"rg", "-z", "foo"},
+		{"rg", "-5", "foo"},
+		{"rg", "-L", "foo"},
+		{"rg", "-r"},
+		{"rg", "--replace"},
+		{"rg", "-M", "abc", "foo"},
+		{"rg", "--max-columns", "abc", "foo"},
+		{"rg", "--binary-files=text", "foo"},
+		{"rg", "--pre", "cat", "foo"},
+		{"rg", "-r", "$1", "foo", "secret.txt"},
+	}
+	for _, w := range refused {
+		if StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestDockerImageRefsAndCatUnbufferedFalsePositives(t *testing.T) {
+	const digest64 = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	allowedDocker := [][]string{
+		{"docker", "images", "alpine:3.19"},
+		{"docker", "image", "ls", "ghcr.io/org/app:v1.2.3"},
+		{"docker", "images", "localhost:5000/org/app:dev"},
+		{"docker", "images", "registry.example.com:5000/team/svc"},
+		{"docker", "images", "alpine@" + digest64},
+		{"docker", "images", "ghcr.io/org/app:v1.2.3@" + digest64},
+		{"docker", "inspect", "--format", "{{.Id}}", "alpine:3.19"},
+		{"docker", "inspect", "--format", "{{.Created}}", "ghcr.io/org/app:v1.2.3"},
+		{"docker", "inspect", "--format", "{{.Id}}", digest64},
+	}
+	for _, w := range allowedDocker {
+		if !ContainerQuery(w) {
+			t.Errorf("ContainerQuery(%q) = false, want true", w)
+		}
+	}
+	refusedDocker := [][]string{
+		{"docker", "images", "/etc/passwd"},
+		{"docker", "images", "../secret"},
+		{"docker", "images", "alpine:"},
+		{"docker", "images", "alpine:3.19:extra"},
+		{"docker", "images", "alpine@sha256:short"},
+		{"docker", "images", "ghcr.io//app:v1"},
+		{"docker", "images", "org/..:v1"},
+		{"docker", "inspect", "--format", "{{.Id}}", "/etc/passwd"},
+		{"docker", "logs", "alpine:3.19"},
+		{"docker", "stats", "--no-stream", "alpine:3.19"},
+	}
+	for _, w := range refusedDocker {
+		if ContainerQuery(w) {
+			t.Errorf("ContainerQuery(%q) = true, want false", w)
+		}
+	}
+	for _, w := range [][]string{{"cat", "-u"}, {"cat", "-nu"}} {
+		if !StreamFilter(w) {
+			t.Errorf("StreamFilter(%q) = false, want true", w)
+		}
+	}
+	if StreamFilter([]string{"cat", "-u", "file.txt"}) {
+		t.Error("StreamFilter(cat -u file.txt) = true, want false")
+	}
+}
