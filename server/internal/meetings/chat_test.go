@@ -3,6 +3,7 @@ package meetings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -534,5 +535,140 @@ func TestChatBookingsSaysWhenTheListIsCut(t *testing.T) {
 	}
 	if a := r.chat(t, ToolBookings, `[1]`); a.Status != chatRefused || a.Code != "invalid_request" {
 		t.Fatalf("bad arguments = %+v", a)
+	}
+}
+
+// A series takes the earliest readable passcode of the once bookings it takes over: one whose key is gone stands only
+// when none can be read.
+func TestChatSeriesTakesAReadablePasscodeOverOneThatCannotBeRead(t *testing.T) {
+	r := newRig(t)
+	w1 := base.Add(26 * time.Hour)
+	r.setCalendar(occ("w_1", "w_0", "Weekly sync", w1, time.Hour, "444444444"),
+		occ("w_2", "w_0", "Weekly sync", w1.Add(7*24*time.Hour), time.Hour, "444444444"))
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "w_1", Passcode: "1111"})
+	r.host.mu.Lock()
+	r.host.settings[bookingsKey] = []byte(strings.ReplaceAll(string(r.host.settings[bookingsKey]), `"sealed:1111"`, `"corrupt:oldkey"`))
+	r.host.mu.Unlock()
+	r.svc = r.restart() // w_1's passcode can no longer be read
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "w_2", Passcode: "5678"})
+
+	a := r.chat(t, ToolBook, `{"title":"weekly sync","repeat":"series"}`)
+	if a.Status != chatBooked || len(a.Replaced) != 2 || a.Booking.PasscodeUnreadable || !strings.Contains(r.host.stored(), "sealed:5678") {
+		t.Fatalf("answer = %+v; want the readable passcode kept: %s", a, r.host.stored())
+	}
+}
+
+// The once booking that holds the assistant goes on as it is; the series after it keeps its passcode.
+func TestChatSeriesKeepsThePasscodeOfTheBookingHoldingTheAssistant(t *testing.T) {
+	r := newRig(t)
+	w1 := base.Add(20 * time.Minute)
+	r.setCalendar(occ("w_1", "w_0", "Ops sync", w1, time.Hour, "333444555"),
+		occ("w_2", "w_0", "Ops sync", w1.Add(7*24*time.Hour), time.Hour, "333444555"))
+	r.p.set(func(p *fakeProvider) { p.joinState = meetingwire.MeetingJoinStateWaiting })
+	held := r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "w_1", Passcode: "1234"})
+	if r.at(w1.Add(-3 * time.Minute)); len(r.p.joined()) != 1 {
+		t.Fatalf("w_1 was not handed over: %+v", r.p.joined())
+	}
+	a := r.chat(t, ToolBook, `{"title":"ops sync","repeat":"series"}`)
+	if a.Status != chatBooked || len(a.Replaced) != 0 || r.svc.kept().bookings[held.ID] == nil || r.svc.kept().bookings[a.Booking.ID].passcode != "1234" {
+		t.Fatalf("answer = %+v; want the holder kept and its passcode in the series", a)
+	}
+}
+
+// A meeting going on that the owner's series left out is joined when asked for once; a series answers the series.
+func TestChatBookOnceJoinsTheMeetingASeriesLeftOut(t *testing.T) {
+	r := newRig(t)
+	r.clock.set(base.Add(10 * time.Minute))
+	r.setCalendar(occ("s_1", "s_0", "Standup", base, 45*time.Minute, "666666666"),
+		occ("s_2", "s_0", "Standup", base.Add(24*time.Hour), 45*time.Minute, "666666666"))
+	owners := r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "s_1", Repeat: meetingwire.MeetingBookingRepeatSeries})
+	if _, err := r.svc.Skip(context.Background(), owners.ID, "s_1"); err != nil {
+		t.Fatal(err)
+	}
+	if a := r.chat(t, ToolBook, `{"title":"standup","repeat":"series"}`); a.Status != chatAlreadyBooked || len(r.p.joined()) != 0 {
+		t.Fatalf("series = %+v, joins %+v", a, r.p.joined())
+	}
+	if a := r.chat(t, ToolBook, `{"title":"standup","repeat":"once"}`); a.Status != chatJoined || len(r.p.joined()) != 1 {
+		t.Fatalf("once = %+v, joins %+v", a, r.p.joined())
+	}
+}
+
+// A booking waiting to try its meeting again after a failed read answers already_booked: the loop retries it, the chat
+// does not join it a second way.
+func TestChatBookAMeetingItsBookingRetriesAnswersTheBooking(t *testing.T) {
+	r := newRig(t)
+	start := base.Add(30 * time.Minute)
+	r.setCalendar(occ("b_1", "", "Incident bridge", start, time.Hour, "555666777"))
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "b_1"})
+	r.clock.set(start.Add(10 * time.Minute))
+	r.p.set(func(p *fakeProvider) { p.calendarErr = errors.New("temporary 503") })
+	r.svc.Sweep(context.Background())
+	r.p.set(func(p *fakeProvider) { p.calendarErr = nil })
+	if a := r.chat(t, ToolBook, `{"event_id":"b_1"}`); a.Status != chatAlreadyBooked || len(r.p.joined()) != 0 {
+		t.Fatalf("answer = %+v, joins %+v", a, r.p.joined())
+	}
+}
+
+// A passcode read back after a restart is compared as it was given: the same one changes nothing, a new one is changed.
+func TestChatPasscodeAfterARestart(t *testing.T) {
+	r := newRig(t)
+	r.setCalendar(occ("p_1", "", "Passcode sync", base.Add(26*time.Hour), time.Hour, "123123123"))
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "p_1", Passcode: "1234"})
+	r.svc = r.restart()
+	if a := r.chat(t, ToolBook, `{"event_id":"p_1","passcode":"1234"}`); a.Status != chatAlreadyBooked {
+		t.Fatalf("the same passcode = %+v", a)
+	}
+	if a := r.chat(t, ToolBook, `{"event_id":"p_1","passcode":"9999"}`); a.Status != chatPasscodeChanged || !strings.Contains(r.host.stored(), "sealed:9999") {
+		t.Fatalf("a new passcode = %+v %s", a, r.host.stored())
+	}
+}
+
+func TestChatCancelRefusesAnEndedMeetingOfTheSeries(t *testing.T) {
+	r := newRig(t)
+	r.setCalendar(occ("d_0", "d_s", "Daily sync", base.Add(-2*time.Hour), time.Hour, "111111111"),
+		occ("d_1", "d_s", "Daily sync", base.Add(24*time.Hour), time.Hour, "111111111"))
+	booked := r.chat(t, ToolBook, `{"title":"daily sync","repeat":"series"}`)
+	before := r.host.stored()
+	if a := r.chat(t, ToolCancel, `{"booking_id":"`+string(booked.Booking.ID)+`","scope":"meeting","event_id":"d_0"}`); a.Code != "not_found" || r.host.stored() != before {
+		t.Fatalf("answer = %+v; stored %s", a, r.host.stored())
+	}
+}
+
+func TestChatTypedMeetingAndArgumentEdges(t *testing.T) {
+	r := newRig(t)
+	if a := r.chat(t, ToolBook, `{"meeting":"888888888","start":"`+stamp(base.Add(-time.Hour))+`"}`); a.Code != "invalid_request" || len(r.p.joined()) != 0 {
+		t.Fatalf("a slot that ended just now = %+v", a)
+	}
+	if a := r.chat(t, ToolBook, `{"meeting":"888888888","start":"`+stamp(base.Add(-59*time.Minute))+`"}`); a.Status != chatJoined || len(r.p.joined()) != 1 {
+		t.Fatalf("a slot still going on = %+v", a)
+	}
+	if a := r.chat(t, ToolBook, `{"title":"   ","start":"   ","from":"   ","to":"   "}`); a.Code != "invalid_request" {
+		t.Fatalf("blank arguments = %+v", a)
+	}
+}
+
+// skipFailHost fails the write that would leave a meeting out of a series.
+type skipFailHost struct{ *fakeHost }
+
+func (h skipFailHost) PutSetting(ctx context.Context, key string, v any) error {
+	if raw, err := json.Marshal(v); err == nil && strings.Contains(string(raw), `"skipped"`) {
+		return context.DeadlineExceeded
+	}
+	return h.fakeHost.PutSetting(ctx, key, v)
+}
+
+// A series whose meeting going on could not be joined, and then not left out of it, says so (skip_refused).
+func TestChatBookSeriesSaysWhenTheMeetingItFailedToJoinCouldNotBeLeftOut(t *testing.T) {
+	r := newRig(t)
+	r.clock.set(base.Add(10 * time.Minute))
+	r.setCalendar(occ("o_1", "o_s", "Ops room", base, time.Hour, "999111222"),
+		occ("o_2", "o_s", "Ops room", base.Add(24*time.Hour), time.Hour, "999111222"))
+	r.p.set(func(p *fakeProvider) { p.joinState = meetingwire.MeetingJoinStateFailed })
+	r.svc = New(skipFailHost{r.host})
+	r.svc.noLoop = true
+	r.svc.SetClock(r.clock.Now)
+	r.svc.Start(context.Background())
+	if a := r.chat(t, ToolBook, `{"title":"ops room","repeat":"series"}`); a.Status != chatJoinFailed || a.Booking == nil || a.SkipRefused == nil || a.SkipRefused.Message == "" {
+		t.Fatalf("answer = %+v", a)
 	}
 }

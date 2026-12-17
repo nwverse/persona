@@ -55,9 +55,10 @@ func (s *Service) Bookings(ctx context.Context) (meetingwire.MeetingBookings, er
 // Book books a meeting (POST /api/v1/meetings/bookings, and the chat's and the rules' sources): a calendar occurrence,
 // every occurrence of its repeating event, or a typed meeting at a start, for the provider's account now. Booking what
 // that account booked already answers that booking (with the passcode given now). A series takes over the once
-// bookings of its occurrences: the earliest booked one's place in the overlap order, and its passcode when none is
-// given. The answer comes once the booking is kept; a meeting that starts within the lead is handed over by the loop at
-// once.
+// bookings of its occurrences: the earliest booked one's place in the overlap order and, when no passcode is given, the
+// earliest readable passcode of them (the one holding the assistant included), one that can no longer be read only
+// when none can. The answer comes once the booking is kept; a meeting that starts within the lead is handed over by
+// the loop at once.
 func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.MeetingBooking, error) {
 	r, err := s.book(ctx, in)
 	return r.booking, err
@@ -134,19 +135,21 @@ func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
 		if next.count() >= maxBookings {
 			return meetingwire.ErrLimit
 		}
-		var folded []*booking
+		var folded, once []*booking // once: every once booking of its occurrences, folded or holding the assistant
 		if b.series() {
 			h := next.holder
 			for id, o := range next.bookings { // the once bookings of its occurrences fold into it
 				if o.series() || o.Provider != b.Provider || o.Owner != b.Owner || o.Series != b.Series {
 					continue
 				}
-				if h != nil && h.Booking == id {
+				if once = append(once, o); h != nil && h.Booking == id {
 					continue // the one that holds the assistant goes on as it is: the series takes over after it
 				}
 				folded = append(folded, o)
 			}
-			slices.SortFunc(folded, func(x, y *booking) int { return cmp.Compare(x.Seq, y.Seq) })
+			bySeq := func(x, y *booking) int { return cmp.Compare(x.Seq, y.Seq) }
+			slices.SortFunc(folded, bySeq)
+			slices.SortFunc(once, bySeq)
 			for _, o := range folded {
 				r.folded = append(r.folded, viewIn(next, o, now))
 			}
@@ -176,8 +179,14 @@ func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
 		if len(folded) > 0 {
 			b.Seq = folded[0].Seq // the series stands where the earliest booked of them stood
 		}
-		if i := slices.IndexFunc(folded, func(o *booking) bool { return o.passcode != "" || o.passcodeLost }); i >= 0 && b.passcode == "" {
-			b.passcode, b.passcodeLost, b.PasscodeEnc = folded[i].passcode, folded[i].passcodeLost, folded[i].PasscodeEnc
+		if b.passcode == "" { // the earliest readable passcode; one that can no longer be read only when none can
+			i := slices.IndexFunc(once, func(o *booking) bool { return o.passcode != "" })
+			if i < 0 {
+				i = slices.IndexFunc(once, func(o *booking) bool { return o.passcodeLost })
+			}
+			if i >= 0 {
+				b.passcode, b.passcodeLost, b.PasscodeEnc = once[i].passcode, once[i].passcodeLost, once[i].PasscodeEnc
+			}
 		}
 		next.bookings[b.ID] = b
 		kept = b.ID

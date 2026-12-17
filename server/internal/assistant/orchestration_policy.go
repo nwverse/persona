@@ -180,8 +180,8 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string)
 		failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
 }
 
-// ownerTurnCaller: a turn the owner started in their own conversation (extensionDiscoveryCaller) with none of
-// callerRestrictions on it, for extension_discover and the meeting tools that act for the owner (meetings.OwnerOnly).
+// ownerTurnCaller: the owner's own conversation (extensionDiscoveryCaller) with none of callerRestrictions on it: all
+// extension_discover asks; meetings.OwnerOnly asks the turn too (a verified owner turn, not a background or unattended round).
 func (s *Service) ownerTurnCaller(ctx context.Context, machine, session string) bool {
 	return s.extensionDiscoveryCaller(ctx, machine, session) && s.callerRestrictions(ctx, s.canonical(machine), session) == callerRestrictions{}
 }

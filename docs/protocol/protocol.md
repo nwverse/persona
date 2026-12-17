@@ -8389,9 +8389,10 @@ for?"). The manager serves four tools (`server/internal/extmgr/meetings_tools.go
   one ahead is booked (`Book`, source `chat`). A series whose meeting goes on now joins that one and is booked from the
   next; when that join fails, that meeting is skipped so it is not tried again behind the owner's back. A series
   booked already is answered as it is, and the meeting going on that it left out (skipped, or tried) is not joined. A
-  series takes over the once bookings of its meetings with the earliest one's place in the overlap order and its
-  passcode when none is given, and names them (`replaced`); a passcode given for a booking that has another answers
-  `passcode_changed`.
+  series takes over the once bookings of its meetings with the earliest one's place in the overlap order and, when no
+  passcode is given, the earliest readable passcode among them and the once booking the assistant is at (one that can
+  no longer be read only when none can), and names the ones it took over (`replaced`); a passcode given for a booking
+  that has another answers `passcode_changed`.
 - `meeting_bookings`: `bookings`, each with its `source` (at most 40; `truncated` when there are more).
 - `meeting_cancel`: a booking cancelled (`scope` `series` cancels only a series booking), or one meeting of a series
   skipped (`scope` `meeting`). An `event_id` must be the once booking's own meeting, or one of the series' meetings not
@@ -8405,10 +8406,14 @@ authorization's link (`grant_link`): the one open, or one started then. The tool
 can join meetings now (not while it cannot tell yet), to the owner's assistant conversations and never to a guest or
 an Agent. They are in no core set, so they are found through tool search and the core prompt does not carry them. The
 owner's request in the chat is the consent: no card is added. So `meeting_book` and `meeting_cancel` run only on a
-turn the owner started in their own conversation (the main one, or one they opened; `meetings.OwnerOnly`, checked by
-the assistant with the callers' restrictions it applies to its other owner-only tools): never in a conversation an
-extension, a group's `/agent`, the Inbox or a task opened, a background round, a guest's or a meeting's, nor on a turn
-that carries outside data or an external watch's wake. Those are refused with `code` `forbidden` and change nothing. Listing reads; booking and cancelling are actions
+turn the owner's own message started in their own conversation (the main one, or one they opened in the app;
+`meetings.OwnerOnly`, checked by the assistant with the callers' restrictions it applies to its other owner-only tools,
+and with the turn check of its other unconfirmed owner acts: every message of the turn one the owner's app sent, as the
+hub vouched): never in a conversation an extension, a channel (a chat app's private chat included: the hub cannot vouch
+for who wrote there), a group's `/agent`, the Inbox or a task opened, a background supervisor's, a guest's, a
+meeting's or a privacy space's, nor on a scheduled or background round in the owner's conversation, a turn whose
+message carries someone else's words (a `persona-context` block), or one that carries outside data or an external
+watch's wake. Those are refused with `code` `forbidden` and change nothing. Listing reads; booking and cancelling are actions
 (`ToolAccess`, the visible-write registry), so an Inbox conversation cannot call them. What they do is audited like the
 routes' requests, with the assistant as the actor and `source: chat`. Turning joining on or off, and the owner pairing or
 leaving, relist the running conversations' tools.
