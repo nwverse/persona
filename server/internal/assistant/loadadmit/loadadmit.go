@@ -357,12 +357,6 @@ func SwapPressureFactor(osName string, available, totalMemory, swapUsed, swapTot
 	return math.Max(0, math.Min(1, f))
 }
 
-// SwapFactor is the percentage-only form of SwapPressureFactor for callers that already resolved
-// the platform's effective swap-used percentage.
-func SwapFactor(available, totalMemory int64, swapUsedPercent, maxSwapPercent float64) float64 {
-	return SwapPressureFactor("", available, totalMemory, 0, 1, swapUsedPercent, maxSwapPercent)
-}
-
 // SmoothLoad returns the exponential moving average of the last three samples, seeded with the
 // oldest sample and smoothed with alpha 0.5. Samples must be oldest first; non-finite and negative
 // values are ignored. It returns 0 when no usable sample exists.
