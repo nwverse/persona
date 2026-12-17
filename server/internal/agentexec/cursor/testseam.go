@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Test seam exposing unexported Cursor internals to the node-package white-box
@@ -79,3 +80,15 @@ func NewBridgeForTest(home string) *cursorACPBridge {
 	b := newCursorACPBridge(home, nil, func(string, ...any) {})
 	return b
 }
+
+// Additional accessors for the node white-box tests.
+func (s *cursorACPSession) LoadedForTest() bool   { return s.loaded }
+func (s *cursorACPSession) StoppingForTest() bool { return s.stopping }
+
+var ErrProcUnavailableForTest = errCursorACPProcUnavailable
+
+func NewProcForTest2(closed bool, closeErr error, done chan struct{}) *cursorACPProc {
+	return &cursorACPProc{closed: closed, closeErr: closeErr, done: done}
+}
+
+func (b *cursorACPBridge) SetPeerForTest(p any) { b.peer = p.(*rpc.Peer) }
