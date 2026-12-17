@@ -636,8 +636,8 @@ func TestUpstreamErrorStreakAndCode(t *testing.T) {
 		t.Fatalf("after recovery + single 503: streak=%d code=%q, want 1 / empty", m.UpstreamErrorStreak, m.TurnErrorCode)
 	}
 
-	// 4. A turn that did work before failing resets the streak instead of triggering >= 2.
-	for i, l := range []string{prompt("u5", "work"), thinkingLine, fail503("e5"), turnEndLine} {
+	// 4. A turn with a visible reply or tool call before failing resets the streak instead of triggering >= 2.
+	for i, l := range []string{prompt("u5", "work"), replyLine, fail503("e5"), turnEndLine} {
 		ParseLine(30+i, []byte(l), &m)
 	}
 	if m.UpstreamErrorStreak != 0 || m.TurnErrorCode != "" || !m.TurnErrorAfterWork {
