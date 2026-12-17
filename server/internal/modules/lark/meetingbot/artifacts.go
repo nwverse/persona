@@ -318,7 +318,7 @@ func (sess *session) persistChatMaterial(
 	// them, while they may be (sess.asOwner).
 	owner, _ := sess.cardOwner()
 	senderIsOwner := owner != "" && strings.TrimSpace(string(chat.SenderOpenID)) == owner
-	var ownerLink func() bool
+	var ownerLink func() (string, bool)
 	if senderIsOwner {
 		ownerLink = sess.asOwner
 	}

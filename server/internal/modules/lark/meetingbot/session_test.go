@@ -485,6 +485,8 @@ type fakeCapturePort struct {
 	liveRooms      map[string]*recordingwire.RoomView
 	attendanceSet  map[string]string
 	waitStopper    recordingwire.CaptureWaitStopper
+	activesErr     error // what ActiveCaptures fails with (nil: it reads)
+	noMeeting      bool  // Put answers without the meeting.json after it (a store that does not say)
 }
 
 func newFakeCapturePort(hubReady bool) *fakeCapturePort {
@@ -518,6 +520,7 @@ func (c *fakeCapturePort) Put(_ context.Context, id string, u recordingwire.Reco
 			Revision:      cur,
 			Transcription: c.effectiveModeLocked(u.Transcription),
 			Stopped:       c.stopped[id],
+			Meeting:       c.meetingLocked(id),
 		}, nil
 	}
 	mode := c.effectiveModeLocked(u.Transcription)
@@ -576,7 +579,17 @@ func (c *fakeCapturePort) Put(_ context.Context, id string, u recordingwire.Reco
 		Revision:      u.Revision,
 		Transcription: mode,
 		Stopped:       c.stopped[id],
+		Meeting:       c.meetingLocked(id),
 	}, nil
+}
+
+// meetingLocked is what a Put answers of the recording's meeting.json after it: its capture's owner, as kept (nil
+// when it keeps none, or noMeeting).
+func (c *fakeCapturePort) meetingLocked(id string) *recordingwire.Meeting {
+	if c.noMeeting || c.owners[id] == "" {
+		return nil
+	}
+	return &recordingwire.Meeting{Capture: &recordingwire.MeetingCapture{Kind: recordingwire.CaptureKindLark, Owner: c.owners[id]}}
 }
 
 func (c *fakeCapturePort) effectiveModeLocked(asked string) string {
@@ -731,6 +744,9 @@ func (c *fakeCapturePort) RegisterDocReader(_ recordingwire.CaptureKind, _ recor
 func (c *fakeCapturePort) ActiveCaptures(_ context.Context, kind recordingwire.CaptureKind) ([]recordingwire.ActiveCapture, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.activesErr != nil {
+		return nil, c.activesErr
+	}
 	out := make([]recordingwire.ActiveCapture, 0, len(c.actives))
 	for _, ac := range c.actives {
 		if kind == "" || ac.Capture.Kind == kind {

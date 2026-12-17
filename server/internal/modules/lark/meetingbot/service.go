@@ -173,11 +173,12 @@ type userSharedDocClient interface {
 }
 
 // readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first. When the bot lacks access
-// to a recognized document and asOwner says the owner's authorization may be used (asked right before it is: a
-// meeting's own owner while they may be told of it, sess.asOwner; a room's own say, readDocForRoom), it falls back once
-// to the owner's read-only user access token if already granted, reporting usedOwner=true so callers apply outward
-// sensitivity filtering. With asOwner nil (arbitrary URLs), only the bot's own token is used.
-func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, asOwner func() bool) (larkmeetingwire.SharedDoc, bool, error) {
+// to a recognized document and asOwner names whose authorization may be used (the gate, toOwner, asked right before it
+// is: a session's meeting's own owner while they may be told of it, sess.asOwner; the owner a room's recording keeps,
+// readDocForRoom), it falls back once to that owner's read-only user access token if already granted, reporting
+// usedOwner=true so callers apply outward sensitivity filtering. The token is asked for that owner only (the host
+// gives none for anyone else). With asOwner nil (arbitrary URLs), only the bot's own token is used.
+func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, asOwner func() (string, bool)) (larkmeetingwire.SharedDoc, bool, error) {
 	doc, err := client.ReadSharedDoc(ctx, rawURL, objType, token)
 	if err == nil && (doc.Content != "" || doc.UnreadableReason == "" || (doc.ObjType == "" && doc.Token == "")) {
 		return doc, false, nil
@@ -187,14 +188,18 @@ func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingC
 	}
 	uc, hasUserClient := client.(userSharedDocClient)
 	gh, hasGrantHost := s.host.(ownerGrantHost)
-	if !hasUserClient || !hasGrantHost || !asOwner() {
+	if !hasUserClient || !hasGrantHost {
 		return doc, false, err
 	}
-	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, "")
+	owner, ok := asOwner()
+	if !ok || owner == "" {
+		return doc, false, err
+	}
+	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, owner, "")
 	if tokErr != nil || !ok || strings.TrimSpace(userTok) == "" {
 		return doc, false, err
 	}
-	if !asOwner() { // asked again: the token's refresh took its time
+	if now, ok := asOwner(); !ok || now != owner { // asked again: the token's refresh took its time
 		return doc, false, err
 	}
 	userDoc, uErr := uc.ReadSharedDocAsUser(ctx, userTok, rawURL, doc.ObjType, doc.Token)
@@ -204,10 +209,14 @@ func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingC
 	return doc, false, err
 }
 
-// readDocForRoom implements recordingwire.CaptureDocReader so a live meeting room can open
-// Feishu / Lark cloud document or wiki URLs in read-only mode on demand.
-func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
-	if s == nil || s.host == nil {
+// readDocForRoom implements recordingwire.CaptureDocReader so a live meeting room can open Feishu / Lark cloud document
+// or wiki URLs in read-only mode on demand, while the bot's meetings are on here (joining on, not a member hub:
+// joinsOn; nothing is read otherwise). The owner's grant is used only for the owner the room's recording is for,
+// through its gate right before it is: the gate of its session going on (sess.asOwner, while the session is for the
+// owner the capture keeps), else toOwner of the owner the capture keeps. Never for the owner paired now when they are
+// not the recording's, nor for a recording whose owner is not known.
+func (s *Service) readDocForRoom(ctx context.Context, in recordingwire.CaptureDocRead) (recordingwire.CaptureDoc, bool, error) {
+	if !s.joinsOn() {
 		return recordingwire.CaptureDoc{}, false, nil
 	}
 	client, _, _, _, ok := s.host.BotClient()
@@ -216,13 +225,22 @@ func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerF
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, materialFetchTimeout)
 	defer cancel()
-	var asOwner func() bool // the room's own say, for no meeting's owner: the documents captured in its meeting
-	if allowOwnerFallback {
-		asOwner = func() bool { return true }
+	var asOwner func() (string, bool)
+	if in.AllowOwnerFallback {
+		sess := s.sessionByRecordingID(string(in.RecordingID))
+		switch {
+		case sess == nil:
+			asOwner = func() (string, bool) {
+				_, ownerOpenID, _, ok := s.toOwner(string(in.Owner), nil)
+				return ownerOpenID, ok
+			}
+		case in.Owner == "" || sess.ownedBy(in.Owner):
+			asOwner = sess.asOwner // a pick's session not let in yet keeps no owner: its own gate says
+		}
 	}
-	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", asOwner)
+	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, in.URL, "", "", asOwner)
 	if err != nil {
-		return recordingwire.CaptureDoc{URL: strings.TrimSpace(rawURL), UnreadableReason: classifyChatError("doc", err)}, true, nil
+		return recordingwire.CaptureDoc{URL: strings.TrimSpace(in.URL), UnreadableReason: classifyChatError("doc", err)}, true, nil
 	}
 	if doc.ObjType == "" && doc.Token == "" {
 		return recordingwire.CaptureDoc{}, false, nil
@@ -687,17 +705,24 @@ func (s *Service) join(ctx context.Context, spec joinSpec) (string, error) {
 	}
 
 	botOpenID := s.resolveBotOpenID(runCtx, client, hostBotOpenID, string(inv.BotOpenID))
+	actives, err := capPort.ActiveCaptures(runCtx, recordingwire.CaptureKindLark)
+	if err != nil {
+		// Whether the meeting's recording goes on, and whose it is, cannot be told: the bot leaves rather than take it
+		// for a new one (its recording may be another owner's). Asked again, it joins afresh.
+		s.logf("meetingbot: reading the recordings going on failed meeting_id=%s: %v; leaving", liveMeetingID, err)
+		s.leaveBestEffort(runCtx, client, liveMeetingID)
+		s.releaseSlot(placeholder)
+		return "", fmt.Errorf("reading the recordings going on: %w", err)
+	}
 	var existing *recordingwire.ActiveCapture
-	if actives, err := capPort.ActiveCaptures(runCtx, recordingwire.CaptureKindLark); err == nil {
-		// The meeting's recording that is still open: the one its meeting id names, or one a join that waited gave
-		// its own id (its capture says the meeting).
-		recID := RecordingID(liveMeetingID)
-		for i := range actives {
-			if string(actives[i].ID) == recID || strings.TrimSpace(string(actives[i].Capture.MeetingID)) == liveMeetingID {
-				ac := actives[i]
-				existing = &ac
-				break
-			}
+	// The meeting's recording that is still open: the one its meeting id names, or one a join that waited gave its own
+	// id (its capture says the meeting).
+	meetingRec := RecordingID(liveMeetingID)
+	for i := range actives {
+		if string(actives[i].ID) == meetingRec || strings.TrimSpace(string(actives[i].Capture.MeetingID)) == liveMeetingID {
+			ac := actives[i]
+			existing = &ac
+			break
 		}
 	}
 	if spec.byOwner {
@@ -1490,7 +1515,13 @@ func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance str
 		}, nil
 	}
 	sess := s.sessionByRecordingID(recordingID)
-	if sess == nil || !sess.SupportsSpeak() {
+	ours := false
+	if sess != nil {
+		// Its meeting is the paired owner's (toOwner), else their press changes nothing of it: the card it answers
+		// with would show it to them.
+		_, ours = sess.asOwner()
+	}
+	if !ours || !sess.SupportsSpeak() {
 		return &botcard.CardResponse{
 			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
 		}, nil
@@ -1501,7 +1532,13 @@ func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance str
 			s.logf("meetingbot: persist attendance recording=%s role=%s failed: %v", sess.recordingID, target, err)
 		}
 	}
-	data, _, _ := sess.buildLiveCardData(ctx, larkmeetingwire.MeetingCardRecording)
+	data, kept := sess.buildLiveCardData(ctx, larkmeetingwire.MeetingCardRecording)
+	if sess.ownedAsCaptured(kept.owner) {
+		// The recording is another owner's than the session said: its card is not shown to the owner paired now.
+		return &botcard.CardResponse{
+			Toast: &botcard.Toast{Type: "error", Content: i18n.T(lang, "botcard-meeting.toast_unavailable")},
+		}, nil
+	}
 	card := botcard.BuildMeetingCard(lang, data)
 	rec := s.cardRec(sess.recordingID)
 	rec.mu.Lock()

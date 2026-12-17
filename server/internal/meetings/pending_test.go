@@ -3,6 +3,7 @@ package meetings
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -140,5 +141,181 @@ func TestAJoinNowLeavesAPendingRevocationsHoldToIt(t *testing.T) {
 	extraWrites := host.count() - writesAfterRevoke
 	if extraWrites > 0 {
 		t.Fatalf("joins now wrote %d times while the revocation was pending, want none", extraWrites)
+	}
+}
+
+// A revocation that cannot be written stays pending, and until its backoff is over neither a provider's own join, a
+// join now nor a sweep writes anything or asks a provider: every join is answered busy. Once the settings can be
+// written and the backoff is over, the revoked hold goes, and joins at either provider racing a booking that falls due
+// and a sweep get the assistant into one meeting.
+func TestJoinsAndSweepsDuringAPendingRevocationWriteNothingThenJoinOneMeeting(t *testing.T) {
+	r := newRig(t)
+	other := newFakeProvider()
+	other.id = "other"
+	r.host.mu.Lock()
+	r.host.providers = []meetingwire.Provider{r.p, other}
+	r.host.mu.Unlock()
+
+	host := &countingHost{fakeHost: r.host}
+	svc := r.over(host)
+
+	start := base.Add(time.Hour)
+	r.setCalendar(
+		occ("ev-ser-1", "ser-1", "Daily Standup", start, 30*time.Minute, "111111111"),
+		occ("ev-ser-2", "ser-1", "Daily Standup", start.Add(24*time.Hour), 30*time.Minute, "111111111"),
+	)
+	r.book(t, meetingwire.MeetingBookingRequest{
+		Provider: "fake",
+		EventID:  "ev-ser-1",
+		Repeat:   meetingwire.MeetingBookingRepeatSeries,
+	})
+
+	// The series' first occurrence is handed over on "fake".
+	r.at(start.Add(-4 * time.Minute))
+	if svc.kept().holder == nil || svc.kept().holder.Provider != "fake" {
+		t.Fatalf("expected active series hold on fake, got %+v", svc.kept().holder)
+	}
+
+	// "fake" is switched off and on again (a new generation) while the settings cannot be written: the revocation
+	// stays pending.
+	r.p.set(func(p *fakeProvider) { p.state = meetingwire.BindingOff })
+	r.p.set(func(p *fakeProvider) { p.state = meetingwire.BindingReady })
+	host.set(func(h *countingHost) { h.failAll = true })
+	t0 := start.Add(-3 * time.Minute)
+	r.clock.set(t0)
+	if err := svc.revoke(t.Context(), "fake"); err == nil {
+		t.Fatal("expected revoke write to fail")
+	}
+	writesAfterRevoke := host.count()
+
+	// Within the revocation's backoff, a provider's own join, a join now and a sweep at once.
+	r.clock.set(t0.Add(10 * time.Second))
+	gate1 := make(chan struct{})
+	var wg1 sync.WaitGroup
+	var askedDuringBackoff atomic.Int32
+
+	wg1.Add(3)
+	go func() {
+		defer wg1.Done()
+		<-gate1
+		busy, err := svc.JoinThrough(t.Context(), "other", meetingwire.JoinOrder{Meeting: "333333333"},
+			func(_ context.Context, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error) {
+				askedDuringBackoff.Add(1)
+				return meetingwire.MeetingJoin{Provider: "other", JoinID: order.JoinID, State: meetingwire.MeetingJoinStateJoined}, nil
+			})
+		if err != nil || !busy {
+			t.Errorf("JoinThrough during pending revocation backoff = busy:%v err:%v, want busy=true err=nil", busy, err)
+		}
+	}()
+	go func() {
+		defer wg1.Done()
+		<-gate1
+		j, err := svc.Join(t.Context(), meetingwire.MeetingJoinRequest{Provider: "other", Input: "444444444"})
+		if err != nil || j.State != meetingwire.MeetingJoinStateFailed || j.Reason != "busy" {
+			t.Errorf("Join during pending revocation backoff = %+v %v, want busy", j, err)
+		}
+	}()
+	go func() {
+		defer wg1.Done()
+		<-gate1
+		svc.Sweep(t.Context())
+	}()
+	close(gate1)
+	wg1.Wait()
+
+	if got := host.count() - writesAfterRevoke; got != 0 {
+		t.Fatalf("extra PutSetting writes during 30s pending revocation backoff = %d, want 0", got)
+	}
+	if askedDuringBackoff.Load() != 0 || len(other.joined()) != 0 {
+		t.Fatalf("provider was asked during pending revocation: through=%d join=%d", askedDuringBackoff.Load(), len(other.joined()))
+	}
+
+	// The settings can be written again and the backoff is over: the next sweep finishes the revocation.
+	host.set(func(h *countingHost) { h.failAll = false })
+	t1 := t0.Add(35 * time.Second)
+	r.clock.set(t1)
+	svc.Sweep(t.Context())
+	if svc.kept().holder != nil {
+		t.Fatalf("expected revoked hold to be released once backoff elapsed and store recovered, got %+v", svc.kept().holder)
+	}
+
+	// A meeting booked on "other" falls due while a provider's own join and joins now at both providers race a sweep.
+	otherStart := t1.Add(3 * time.Minute)
+	if _, err := svc.Book(t.Context(), OwnerBooking(meetingwire.MeetingBookingRequest{
+		Provider: "other",
+		Input:    "555555555",
+		Start:    otherStart,
+	})); err != nil {
+		t.Fatalf("book on other: %v", err)
+	}
+
+	var (
+		activeNow atomic.Int32
+		maxActive atomic.Int32
+		wins      atomic.Int32
+		wg2       sync.WaitGroup
+		gate2     = make(chan struct{})
+	)
+	track := func() func() {
+		cur := activeNow.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		return func() { activeNow.Add(-1) }
+	}
+
+	wg2.Add(4)
+	go func() {
+		defer wg2.Done()
+		<-gate2
+		svc.Sweep(t.Context())
+	}()
+	go func() {
+		defer wg2.Done()
+		<-gate2
+		busy, err := svc.JoinThrough(t.Context(), "other", meetingwire.JoinOrder{Meeting: "666666666"},
+			func(_ context.Context, order meetingwire.JoinOrder) (meetingwire.MeetingJoin, error) {
+				done := track()
+				defer done()
+				other.set(func(p *fakeProvider) { p.holds[order.JoinID] = meetingwire.HoldInMeeting })
+				return meetingwire.MeetingJoin{Provider: "other", JoinID: order.JoinID, State: meetingwire.MeetingJoinStateJoined}, nil
+			})
+		if err == nil && !busy {
+			wins.Add(1)
+		}
+	}()
+	go func() {
+		defer wg2.Done()
+		<-gate2
+		j, err := svc.Join(t.Context(), meetingwire.MeetingJoinRequest{Provider: "fake", Input: "777777777"})
+		if err == nil && (j.State == meetingwire.MeetingJoinStateJoined || j.State == meetingwire.MeetingJoinStateWaiting) {
+			wins.Add(1)
+		}
+	}()
+	go func() {
+		defer wg2.Done()
+		<-gate2
+		j, err := svc.Join(t.Context(), meetingwire.MeetingJoinRequest{Provider: "other", Input: "888888888"})
+		if err == nil && (j.State == meetingwire.MeetingJoinStateJoined || j.State == meetingwire.MeetingJoinStateWaiting) {
+			wins.Add(1)
+		}
+	}()
+	close(gate2)
+	wg2.Wait()
+
+	if maxActive.Load() > 1 {
+		t.Fatalf("concurrent active joins exceeded 1: maxActive=%d", maxActive.Load())
+	}
+	// "fake" joined the series' first occurrence before; a provider's own join is not a provider.Join.
+	newFakeJoins := len(r.p.joined()) - 1
+	otherJoins := len(other.joined())
+	if newFakeJoins+otherJoins > 1 {
+		t.Fatalf("multiple provider.Join calls after recovery: newFakeJoins=%d otherJoins=%d", newFakeJoins, otherJoins)
+	}
+	if svc.kept().holder == nil {
+		t.Fatal("expected exactly one active holder after concurrent race")
 	}
 }

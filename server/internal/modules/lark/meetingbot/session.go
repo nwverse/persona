@@ -174,10 +174,48 @@ func (sess *session) toOwner() (meetingClient, string, string, bool) {
 	return sess.svc.toOwner(owner, admit)
 }
 
-// asOwner reports whether the owner's authorization may be used for this session's meeting now (toOwner).
-func (sess *session) asOwner() bool {
-	_, _, _, ok := sess.toOwner()
-	return ok
+// asOwner is whose authorization may be used for this session's meeting now (toOwner): the owner's open id, ok false
+// when nobody's may.
+func (sess *session) asOwner() (string, bool) {
+	_, ownerOpenID, _, ok := sess.toOwner()
+	return ownerOpenID, ok
+}
+
+// ownedBy reports whether the session's meeting is for owner (as its capture keeps it).
+func (sess *session) ownedBy(owner recordingwire.CaptureOwnerID) bool {
+	current, _ := sess.cardOwner()
+	return owner != "" && string(owner) == current
+}
+
+// ownedAsCaptured makes whom the session's meeting is for the owner its capture keeps (kept: as an upload's answer or
+// the live snapshot reads it; "" when it keeps none or did not say, which changes nothing) and reports whether the
+// session was for someone else. The capture keeps its first owner for good, so a session going on with a recording
+// begun for another owner (one its join could not see as going on) is that owner's from then on, never the one paired
+// as the bot joined: nothing of it is told to anyone else.
+func (sess *session) ownedAsCaptured(kept recordingwire.CaptureOwnerID) bool {
+	if kept == "" {
+		return false
+	}
+	sess.mu.Lock()
+	changed := string(kept) != sess.owner
+	if changed {
+		sess.owner = string(kept)
+	}
+	recID := sess.recordingID
+	sess.mu.Unlock()
+	if changed {
+		sess.svc.logf("meetingbot: recording %s was begun for another owner; it stays theirs", recID)
+	}
+	return changed
+}
+
+// capturedOwner is whom an upload's answer says its recording is for (its meeting.json's capture; "" when it says
+// none).
+func capturedOwner(put recordingwire.RecordingPut) recordingwire.CaptureOwnerID {
+	if put.Meeting == nil || put.Meeting.Capture == nil {
+		return ""
+	}
+	return put.Meeting.Capture.Owner
 }
 
 // letIn ends the pick's say over the session once join let the bot in for good: a meeting the bot is in stays until it
@@ -1212,6 +1250,7 @@ func (sess *session) uploadState(ctx context.Context, complete bool) (recordingw
 	if err != nil {
 		return put, err
 	}
+	sess.ownedAsCaptured(capturedOwner(put))
 	// If a newer revision already exists (for example, re-invite continuing the same recording),
 	// advance past it and re-upload once.
 	if put.Status == recordingwire.RecordingStale && put.Revision >= u.Revision {
@@ -1225,6 +1264,9 @@ func (sess *session) uploadState(ctx context.Context, complete bool) (recordingw
 		retryCtx, cancelRetry := context.WithTimeout(ctx, meetingCallTimeout)
 		put, err = sess.capture.Put(retryCtx, recID, u)
 		cancelRetry()
+		if err == nil {
+			sess.ownedAsCaptured(capturedOwner(put))
+		}
 	}
 	return put, err
 }

@@ -419,7 +419,13 @@ func (sess *session) syncLiveCard(ctx context.Context, state larkmeetingwire.Mee
 		rec.chatID = cardChatID
 	}
 
-	data, snapCardID, snapChatID := sess.buildLiveCardData(ctx, state)
+	data, kept := sess.buildLiveCardData(ctx, state)
+	if sess.ownedAsCaptured(kept.owner) {
+		// The recording is another owner's than the session said (its capture keeps the owner it began for): this card
+		// is neither sent nor taken over; from now on the session is that owner's, told only as the gate lets them be.
+		return false, nil
+	}
+	snapCardID, snapChatID := kept.cardID, kept.chatID
 	if rec.messageID == "" && snapCardID != "" {
 		rec.messageID = snapCardID
 		if rec.chatID == "" {
@@ -442,7 +448,16 @@ func (sess *session) syncLiveCard(ctx context.Context, state larkmeetingwire.Mee
 	return retryable, err
 }
 
-func (sess *session) buildLiveCardData(ctx context.Context, state larkmeetingwire.MeetingCardState) (larkmeetingwire.MeetingCard, string, string) {
+// liveCardKept is what the recording's live snapshot keeps of its card and owner ("" each when not known): the card's
+// message and chat ids, and whom the recording is for (its capture's owner).
+type liveCardKept struct {
+	cardID, chatID string
+	owner          recordingwire.CaptureOwnerID
+}
+
+// buildLiveCardData is the live card's data for state, from the session and the recording's live snapshot, with what
+// the snapshot keeps of the card and the recording's owner.
+func (sess *session) buildLiveCardData(ctx context.Context, state larkmeetingwire.MeetingCardState) (larkmeetingwire.MeetingCard, liveCardKept) {
 	now := sess.svc.clock().UTC()
 
 	sess.mu.Lock()
@@ -528,7 +543,11 @@ func (sess *session) buildLiveCardData(ctx context.Context, state larkmeetingwir
 		}
 		data.Materials = materialsFromArtifacts(snap.Artifacts)
 	}
-	return data, strings.TrimSpace(string(snap.CardMessageID)), strings.TrimSpace(string(snap.CardChatID))
+	return data, liveCardKept{
+		cardID: strings.TrimSpace(string(snap.CardMessageID)),
+		chatID: strings.TrimSpace(string(snap.CardChatID)),
+		owner:  recordingwire.CaptureOwnerID(strings.TrimSpace(string(snap.Owner))),
+	}
 }
 
 func (s *Service) updateRecoveredEndedCard(

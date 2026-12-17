@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/meetingwire"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -326,4 +327,81 @@ func (c activesHeldCapture) ActiveCaptures(ctx context.Context, kind recordingwi
 		return nil, errors.New("the recordings going on cannot be listed now")
 	}
 	return c.Capture.ActiveCaptures(ctx, kind)
+}
+
+// A join that cannot list the recordings going on cannot tell whose the meeting's recording is: Alice's meeting went
+// on past a restart with its card refused, Alice unpaired and Bob paired, and Bob invites the bot into the same
+// meeting while the listing fails. The bot leaves rather than take Alice's recording for Bob's: Bob is shown nothing of
+// it and the recording keeps Alice as its owner and no card of Bob's. Invited again once the listing works, the bot
+// goes on with Alice's recording, still showing Bob nothing (real Postgres, the real meeting service).
+func TestAJoinThatCannotListTheRecordingsGoingOnShowsTheNewOwnerNothing(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	var refuse atomic.Bool
+	refuse.Store(true)
+	next := world.api.extra
+	world.api.mu.Lock()
+	world.api.extra = func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages" && strings.Contains(string(body), `"interactive"`) && refuse.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 230001, "msg": "cannot send the card now"})
+			return true
+		}
+		return next(w, r, body)
+	}
+	world.api.mu.Unlock()
+
+	before := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
+	world.meetings.start("123456789")
+	before.w.h.larkMeeting().OnInvite(t.Context(), larkmeetingwire.Invite{MeetingNo: "123456789", InviterOpenID: "ou_me", Topic: "Planning"})
+	var id string
+	eventually(t, 5*time.Second, "Alice's recording goes on", func() bool {
+		actives, err := world.layer.Capture().ActiveCaptures(t.Context(), recordingwire.CaptureKindLark)
+		if err != nil || len(actives) != 1 {
+			return false
+		}
+		id = string(actives[0].ID)
+		return actives[0].Capture.Owner == "ou_me"
+	})
+	before.stop() // the recording goes on, as kept
+	refuse.Store(false)
+
+	listed := make(chan struct{})
+	close(listed)
+	actives := &activesHeld{Layer: world.layer, hit: make(chan struct{}), go_: listed}
+	actives.fail.Store(true)
+	hub := restartOverUnreadyOn(t, world, world.database, actives)
+	defer hub.stop()
+	if err := hub.w.h.unpairBot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if !hub.w.h.larkMeeting().WaitRestored(ctx) {
+		t.Fatal("the restart never restored")
+	}
+	sent := len(sentPayloads(world.api))
+	pairAnother(t, hub.w, "ou_bob")
+	eventually(t, 5*time.Second, "Bob paired with joining on", func() bool { return hub.w.h.larkMeetingJoinOn() })
+
+	hub.w.h.larkMeeting().OnInvite(t.Context(), larkmeetingwire.Invite{MeetingNo: "123456789", InviterOpenID: "ou_bob"})
+	if joins, leaves := callsTo(world.api, "POST /open-apis/vc/v1/bots/join"), callsTo(world.api, "POST /open-apis/vc/v1/bots/leave"); joins != 2 || leaves != 1 {
+		t.Fatalf("Bob's invite with the recordings unlisted: %d joins, %d leaves; want the bot in and out again", joins, leaves)
+	}
+	actives.fail.Store(false)
+	hub.w.h.larkMeeting().OnInvite(t.Context(), larkmeetingwire.Invite{MeetingNo: "123456789", InviterOpenID: "ou_bob"})
+	if joins := callsTo(world.api, "POST /open-apis/vc/v1/bots/join"); joins != 3 {
+		t.Fatalf("invited again once the listing works: %d joins, want 3", joins)
+	}
+	snap, err := world.layer.Capture().LiveSnapshot(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Owner != "ou_me" || snap.CardMessageID != "" || snap.CardChatID != "" {
+		t.Fatalf("Alice's recording keeps owner %q, card %q in chat %q; want ou_me and no card", snap.Owner, snap.CardMessageID, snap.CardChatID)
+	}
+	for _, m := range sentPayloads(world.api)[sent:] {
+		if m["receive_id"] == "ou_bob" {
+			t.Fatalf("Bob was shown Alice's meeting: %v", m)
+		}
+	}
 }

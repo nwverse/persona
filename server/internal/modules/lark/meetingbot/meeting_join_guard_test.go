@@ -329,17 +329,65 @@ func TestEveryWordToAMeetingsOwnerPassesOneGate(t *testing.T) {
 		}
 	}
 
-	// A document read as the owner for a session's meeting is asked of that meeting's own gate (sess.asOwner, or a value
-	// taken from it); only a room reads for no meeting's owner.
+	// A document read as the owner is asked of its meeting's own gate: a session's (sess.asOwner, or a value taken from
+	// it), or for a room the gate for the owner its recording's capture keeps (toOwner of the capture's Owner). None
+	// reads for whoever is paired now.
 	for key, f := range funcs {
 		for _, c := range callsNamed(f.decl.Body, "readSharedDocWithFallback") {
-			if key == "service.go:readDocForRoom" {
-				continue
-			}
-			if !fromSessionGate(f.decl, c.Args[len(c.Args)-1]) {
-				t.Errorf("%s: %s reads a document as the owner without its meeting's gate (sess.asOwner)", fset.Position(c.Pos()), key)
+			if !fromAGate(f.decl, c.Args[len(c.Args)-1]) {
+				t.Errorf("%s: %s reads a document as the owner without its meeting's gate (sess.asOwner, or toOwner of "+
+					"its capture's owner)", fset.Position(c.Pos()), key)
 			}
 		}
+	}
+
+	// The owner's token and authorization are asked for the owner the gate answered, never for whoever the host has
+	// paired by then: the host gives them for that owner only.
+	for key, f := range funcs {
+		for _, name := range []string{"OwnerMeetingToken", "AskOwnerMeetingGrant", "AwaitOwnerMeetingGrant"} {
+			for _, c := range callsNamed(f.decl.Body, name) {
+				if len(c.Args) < 2 || !gateAnswered(f.decl, c.Args[1]) {
+					t.Errorf("%s: %s asks %s for an owner the gate did not answer", fset.Position(c.Pos()), key, name)
+				}
+			}
+		}
+	}
+
+	// Whose a meeting going on is cannot be guessed: a read of the recordings going on that fails ends what it was for
+	// (a join leaves) rather than reading as none, which would take another owner's recording for a new one.
+	activeReads := 0
+	for key, f := range funcs {
+		for _, c := range callsNamed(f.decl.Body, "ActiveCaptures") {
+			activeReads++
+			if !failureEnds(f.decl, c) {
+				t.Errorf("%s: %s reads the recordings going on and goes on when that fails: return on its error",
+					fset.Position(c.Pos()), key)
+			}
+		}
+	}
+	if activeReads < 3 {
+		t.Errorf("found %d reads of the recordings going on: the check looks at too little", activeReads)
+	}
+
+	// Each upload's answer says whom the recording is for, as its capture keeps it: the session takes that owner from
+	// it (ownedAsCaptured), so a session going on with a recording begun for someone else never tells the owner it
+	// was made for.
+	puts := 0
+	for key, f := range funcs {
+		for _, c := range callsNamed(f.decl.Body, "Put") {
+			sel, ok := c.Fun.(*ast.SelectorExpr)
+			if !ok || receiverName(sel.X) != "capture" {
+				continue // not a session's upload (a recovered recording's wrap-up has no session)
+			}
+			puts++
+			if !rightAfter(f.decl, c, "ownedAsCaptured") {
+				t.Errorf("%s: %s uploads a session's recording without taking its owner from the answer (ownedAsCaptured)",
+					fset.Position(c.Pos()), key)
+			}
+		}
+	}
+	if puts < 2 {
+		t.Errorf("found %d session uploads: the check looks at too little", puts)
 	}
 
 	// Whom a meeting is for is said only where its session is made, and kept only as it was then.
@@ -371,6 +419,7 @@ func TestEveryWordToAMeetingsOwnerPassesOneGate(t *testing.T) {
 				}
 				switch {
 				case key == "session.go:forOwner":
+				case key == "session.go:ownedAsCaptured": // the owner the capture keeps, from an upload or the snapshot
 				case key == "meeting_join.go:forOwnerLocked": // the picks' caches of the owner paired, no meeting's
 				case rhs != nil && (mentionsCaptureOwner(rhs) || isEmptyString(rhs)):
 				default:
@@ -382,14 +431,22 @@ func TestEveryWordToAMeetingsOwnerPassesOneGate(t *testing.T) {
 	}
 }
 
-// fromSessionGate reports whether arg is the session's gate (sess.asOwner), nil, or a variable of fn assigned only those.
-func fromSessionGate(fn *ast.FuncDecl, arg ast.Expr) bool {
+// fromAGate reports whether arg is a meeting's gate: the session's (sess.asOwner), nil, a func literal that asks
+// toOwner of a capture's Owner with no pick (a room's), or a variable of fn assigned only those.
+func fromAGate(fn *ast.FuncDecl, arg ast.Expr) bool {
 	isGate := func(x ast.Expr) bool {
-		if id, ok := x.(*ast.Ident); ok && id.Name == "nil" {
-			return true
+		switch g := x.(type) {
+		case *ast.Ident:
+			return g.Name == "nil"
+		case *ast.SelectorExpr:
+			return g.Sel.Name == "asOwner"
+		case *ast.FuncLit:
+			asks := callsNamed(g.Body, "toOwner")
+			return len(asks) > 0 && !slices.ContainsFunc(asks, func(c *ast.CallExpr) bool {
+				return len(c.Args) != 2 || !mentionsCaptureOwner(c.Args[0]) || !isNil(c.Args[1])
+			})
 		}
-		sel, ok := x.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "asOwner"
+		return false
 	}
 	if isGate(arg) {
 		return true
@@ -413,6 +470,132 @@ func fromSessionGate(fn *ast.FuncDecl, arg ast.Expr) bool {
 		return true
 	})
 	return assigned > 0 && only
+}
+
+// gateAnswered reports whether arg is a variable of fn assigned only the owner a gate answered: the first result of
+// asOwner (a session's, or a func value given as one) or the second of toOwner.
+func gateAnswered(fn *ast.FuncDecl, arg ast.Expr) bool {
+	id, ok := arg.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	assigned, only := 0, true
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for i, lhs := range as.Lhs {
+			l, ok := lhs.(*ast.Ident)
+			if !ok || l.Name != id.Name {
+				continue
+			}
+			assigned++
+			if len(as.Rhs) != 1 {
+				only = false
+				continue
+			}
+			c, ok := as.Rhs[0].(*ast.CallExpr)
+			if !ok {
+				only = false
+				continue
+			}
+			name := ""
+			switch f := c.Fun.(type) {
+			case *ast.SelectorExpr:
+				name = f.Sel.Name
+			case *ast.Ident:
+				name = f.Name
+			}
+			only = only && ((name == "asOwner" && i == 0) || (name == "toOwner" && i == 1))
+		}
+		return true
+	})
+	return assigned > 0 && only
+}
+
+// failureEnds reports whether call c's error is assigned and the statement right after it (past calls with no
+// arguments: a context's cancel) is an if on that error being set whose body ends in a return.
+func failureEnds(fn *ast.FuncDecl, c *ast.CallExpr) bool {
+	found := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		block, ok := n.(*ast.BlockStmt)
+		if !ok || found {
+			return !found
+		}
+		for i, st := range block.List {
+			as, ok := st.(*ast.AssignStmt)
+			if !ok || len(as.Rhs) != 1 || as.Rhs[0] != c || len(as.Lhs) != 2 || i+1 >= len(block.List) {
+				continue
+			}
+			errName, ok := as.Lhs[1].(*ast.Ident)
+			if !ok || errName.Name == "_" {
+				return false
+			}
+			next := i + 1
+			for next < len(block.List) && isBareCall(block.List[next]) {
+				next++
+			}
+			if next >= len(block.List) {
+				return false
+			}
+			ifs, ok := block.List[next].(*ast.IfStmt)
+			if !ok || ifs.Init != nil || len(ifs.Body.List) == 0 {
+				return false
+			}
+			cond, ok := ifs.Cond.(*ast.BinaryExpr)
+			if !ok || cond.Op != token.NEQ || !isNil(cond.Y) {
+				return false
+			}
+			if x, ok := cond.X.(*ast.Ident); !ok || x.Name != errName.Name {
+				return false
+			}
+			_, found = ifs.Body.List[len(ifs.Body.List)-1].(*ast.ReturnStmt)
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// rightAfter reports whether the first call in fn after call c that is named name or takes time (remote) is named
+// name: what c answered is taken before anything else is asked.
+func rightAfter(fn *ast.FuncDecl, c *ast.CallExpr, name string) bool {
+	var first *ast.CallExpr
+	firstName := ""
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		x, ok := n.(*ast.CallExpr)
+		if !ok || x.Pos() <= c.End() {
+			return true
+		}
+		callee := ""
+		switch f := x.Fun.(type) {
+		case *ast.SelectorExpr:
+			callee = f.Sel.Name
+		case *ast.Ident:
+			callee = f.Name
+		}
+		if (callee == name || remote[callee]) && (first == nil || x.Pos() < first.Pos()) {
+			first, firstName = x, callee
+		}
+		return true
+	})
+	return first != nil && firstName == name
+}
+
+// isBareCall reports whether st is a call with no arguments made as a statement (a context's cancel).
+func isBareCall(st ast.Stmt) bool {
+	es, ok := st.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	c, ok := es.X.(*ast.CallExpr)
+	return ok && len(c.Args) == 0
+}
+
+func isNil(x ast.Expr) bool {
+	id, ok := x.(*ast.Ident)
+	return ok && id.Name == "nil"
 }
 
 // mentionsCaptureOwner reports whether x reads a capture's (or its snapshot's) Owner.

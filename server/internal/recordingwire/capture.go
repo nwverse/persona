@@ -312,9 +312,22 @@ type CaptureDoc struct {
 	UsedOwnerToken   bool
 }
 
-// CaptureDocReader reads a cloud document URL in read-only mode on behalf of a capture kind.
-// ok is false when rawURL is not recognized as a document URL for that capture kind.
-// When allowOwnerFallback is true (the URL matches a document or link captured in this meeting), the reader
-// may fall back to the owner's read-only user grant if the bot lacks access. When false, only the bot's own
-// identity is used.
-type CaptureDocReader func(ctx context.Context, rawURL string, allowOwnerFallback bool) (doc CaptureDoc, ok bool, err error)
+// CaptureDocRead is what a live meeting room asks a capture kind's CaptureDocReader to read.
+type CaptureDocRead struct {
+	// URL is the cloud document's link.
+	URL string
+	// RecordingID is the room's recording ("" not known).
+	RecordingID ID
+	// Owner is whom the room's recording was made for, as its capture keeps it (MeetingCapture.Owner; "" none known).
+	// The owner's grant is only ever used for them, and only while the capture kind may still speak for them (its
+	// session's own say while it goes on).
+	Owner CaptureOwnerID
+	// AllowOwnerFallback: the URL matches a document or link captured in this meeting, so the reader may fall back to
+	// Owner's read-only user grant if the bot lacks access. When false, only the bot's own identity is used.
+	AllowOwnerFallback bool
+}
+
+// CaptureDocReader reads a cloud document in read-only mode on behalf of a capture kind (in: CaptureDocRead).
+// ok is false when in.URL is not recognized as a document URL for that capture kind, or the capture kind reads
+// nothing now.
+type CaptureDocReader func(ctx context.Context, in CaptureDocRead) (doc CaptureDoc, ok bool, err error)

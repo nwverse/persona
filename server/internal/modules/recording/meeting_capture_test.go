@@ -2,6 +2,7 @@ package recording
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -632,6 +633,23 @@ func TestCaptureKeepsWhomItsMeetingIsForOnce(t *testing.T) {
 		if a, s := owner(); a != "ou_alice" || s != "ou_alice" {
 			t.Fatalf("after an upload saying %q: %q, %q; want ou_alice kept", who, a, s)
 		}
+	}
+	// An upload's answer says whom the recording is for, as kept (the meeting bot's session takes it from there), and a
+	// document its room reads is read for that owner.
+	u := larkUpload(5, started, false)
+	u.Capture.Owner = "ou_bob"
+	got, err := cap.Put(ctx, meetingRec, u)
+	if err != nil || got.Meeting == nil || got.Meeting.Capture == nil || got.Meeting.Capture.Owner != "ou_alice" {
+		t.Fatalf("an upload's answer = %+v, %v; want its meeting's capture keeping ou_alice", got.Meeting, err)
+	}
+	var reads []recordingwire.CaptureDocRead
+	cap.RegisterDocReader(recordingwire.CaptureKindLark, func(_ context.Context, in recordingwire.CaptureDocRead) (recordingwire.CaptureDoc, bool, error) {
+		reads = append(reads, in)
+		return recordingwire.CaptureDoc{URL: in.URL, Content: "body"}, true, nil
+	})
+	h.s.RoomToolCall(ctx, meetingRec, toolMeetingReadDoc, json.RawMessage(`{"url":"https://docs.example.com/docx/doc1"}`))
+	if len(reads) != 1 || reads[0].Owner != "ou_alice" || string(reads[0].RecordingID) != meetingRec {
+		t.Fatalf("the room's document was read as %+v, want for recording %s and ou_alice", reads, meetingRec)
 	}
 }
 

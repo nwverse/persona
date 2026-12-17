@@ -482,3 +482,106 @@ func TestEveryJoinRouteAndADueBookingAtOnceJoinOneMeeting(t *testing.T) {
 		t.Fatalf("Feishu was asked %d times and the other provider %d: one meeting at a time asks one", feishu, others)
 	}
 }
+
+// A start with the bot not connected yet (its settings read, its client not made) leaves every kept join and booking
+// as it is however often the meetings layer sweeps or asks, and stays unknown to it: a new join through the meetings
+// routes is answered unavailable. Once the bot connects, the password meeting it was in resumes with its password and
+// the booking ahead is kept, once (real Postgres, the real meeting service).
+func TestABotConnectedLateResumesThePasswordMeetingAndKeepsTheBookings(t *testing.T) {
+	world := newJoinE2EWorld(t)
+	next := world.api.extra
+	world.api.mu.Lock()
+	world.api.extra = func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/vc/v1/bots/join" {
+			var in map[string]any
+			_ = json.Unmarshal(body, &in)
+			ident, _ := in["join_identify"].(map[string]any)
+			if ident["meeting_no"] == "123456789" && in["password"] != "2468" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 121009, "msg": "password required"})
+				return true
+			}
+		}
+		return next(w, r, body)
+	}
+	world.api.mu.Unlock()
+	world.meetings.start("123456789")
+
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	before := newJoinE2EHub(t, world.database, world.dir, world.api, world.layer, true)
+	layer := before.w.h.meetings()
+	layer.SetClock(func() time.Time { return now })
+	code, out := before.do(t, "POST", "/api/v1/meetings/lark/join", `{"meeting_no":"123 456 789","password":"2468"}`)
+	if code != http.StatusOK || out["state"] != "joined" {
+		t.Fatalf("the password meeting: %d %v", code, out)
+	}
+	id := out["recording_id"].(string)
+	if _, err := layer.Book(t.Context(), meetings.OwnerBooking(meetingwire.MeetingBookingRequest{
+		Provider: "feishu", Input: "555 666 777", Start: now.Add(2 * time.Hour),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if kept := keptJoinsRaw(t, world.database); len(kept) != 1 {
+		t.Fatalf("kept joins before the restart: %v, want the password meeting's", kept)
+	}
+	before.stop()
+
+	// The restart reads the bot's settings but cannot open its secret: no client.
+	h := newTestManager(t)
+	h.cfg.dir, h.opts.Dir = world.dir, world.dir
+	h.secret = secretkey.NewWithFallback(filepath.Join(t.TempDir(), "another-secret.key"))
+	h.store = world.database
+	h.opts.RecordingCapture = world.layer.Capture
+	_ = withAssistant(h)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.startBots(ctx)
+	h.larkMeetingStart(ctx)
+	after := h.meetings()
+	after.SetClock(func() time.Time { return now.Add(5 * time.Minute) })
+	routes := http.NewServeMux()
+	h.meetingsRoutes(routes)
+	h.larkMeetingJoinRoutes(routes)
+	hub := &joinE2EHub{w: &botWorld{h: h, ctx: ctx}, stop: cancel, routes: routes}
+
+	p := h.larkMeeting().MeetingProvider()
+	if b := p.Binding(); b.State != meetingwire.BindingUnknown {
+		t.Fatalf("binding with the bot not connected = %+v, want unknown", b)
+	}
+	if held := p.Holds(t.Context(), meetingwire.MeetingJoinID(id)); held != meetingwire.HoldUnknown {
+		t.Fatalf("the password meeting's hold with the bot not connected = %s, want unknown", held)
+	}
+	after.Sweep(t.Context())
+	after.Sweep(t.Context())
+	if _, ok := h.larkMeeting().JoinStatus(t.Context(), "any-id"); ok {
+		t.Fatal("a join's status is known with the bot not connected")
+	}
+	if kept := keptJoinsRaw(t, world.database); len(kept) != 1 {
+		t.Fatalf("kept joins with the bot not connected: %v, want the password meeting's", kept)
+	}
+	if code, out := hub.do(t, "POST", "/api/v1/meetings/join", `{"provider":"feishu","input":"999 888 777"}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("a join with the bot not connected: %d %v, want 503", code, out)
+	}
+
+	h.secret = secretkey.NewWithFallback(filepath.Join(world.dir, "secret.key"))
+	h.restartBot()
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer waitCancel()
+	if !h.larkMeeting().WaitRestored(waitCtx) {
+		t.Fatal("the bot connected and nothing was restored")
+	}
+	if b := p.Binding(); b.State != meetingwire.BindingReady {
+		t.Fatalf("binding once connected = %+v, want ready", b)
+	}
+	if held := p.Holds(t.Context(), meetingwire.MeetingJoinID(id)); held != meetingwire.HoldInMeeting {
+		t.Fatalf("the password meeting once connected = %s, want in the meeting", held)
+	}
+	after.Sweep(t.Context())
+	got, err := after.Bookings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Bookings) != 1 || got.Bookings[0].MeetingDisplay != "555 666 777" {
+		t.Fatalf("bookings once connected = %+v, want the one ahead, once", got.Bookings)
+	}
+}
