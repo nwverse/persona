@@ -2,9 +2,11 @@ package assistant
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/inboxvisibility"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -18,11 +20,21 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
-// Visibility boundary bridge to internal/assistant/inboxvisibility and Inbox-side quarantine/reply checks.
+// The visibility boundary's side of the root package: the component on a Service and its Host
+// (internal/assistant/inboxvisibility, the boundary on the model's tool calls), and the Inbox's side of the boundary,
+// which reads and writes the Inbox's book under its lock and so stays with the Inbox: an item's exclusion with its
+// merged members, the quarantine, the check before a model reads an item, the reply preview and the owner style's
+// inbox checks.
+
+// inboxVisibility is the Service's chat visibility boundary on the model's tool calls
+// (internal/assistant/inboxvisibility). It holds no state of its own, so a Service makes it at each use, a Service a
+// test builds as a literal too, and keeps no field for it.
 func (s *Service) inboxVisibility() *inboxvisibility.Component {
 	return inboxvisibility.New(inboxVisibilityHost{s, s})
 }
 
+// inboxVisibilityHost is the visibility boundary's Host: the Service it forwards to, held in a field (platform_host.go
+// says why). It asks the extension manager about a tool itself, so the Host names no root type.
 type inboxVisibilityHost struct {
 	platform.Base
 	s *Service
@@ -166,6 +178,25 @@ func (s *Service) inboxVisibilityConfig(ctx context.Context) (*assistantwire.Inb
 	return cfg.Visibility, err
 }
 
+func (s *Service) inboxItemUp(w http.ResponseWriter, r *http.Request) bool {
+	return s.inboxUp(w, r) && inboxcontext.CheckExtensionItemAccess(w, r, s.inboxVisibilityConfig, s.inboxVisibilityProviders, errInboxUnavailable, errNoInboxItem, func(id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
+		b := &s.inbox
+		b.mu.Lock()
+		c, ok := b.snapshotShownLocked(id)
+		if !ok {
+			b.mu.Unlock()
+			var err error
+			if c, ok, err = s.storedInboxItem(r.Context(), id); err != nil || !ok {
+				return !ok, err
+			}
+			b.mu.Lock()
+		}
+		vis := inboxVisibilityAllowedLocked(b, &c, visCfg, allowed)
+		b.mu.Unlock()
+		return vis, nil
+	})
+}
+
 func inboxVisibilityAllowedLocked(b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool) bool {
 	if it == nil {
 		return false
@@ -176,6 +207,9 @@ func inboxVisibilityAllowedLocked(b *inboxBook, it *InboxItem, visCfg *assistant
 	return !it.VisibilityExcluded && (providerAllowed == nil || providerAllowed[it.Source]) && !inboxVisibilityWithMembersExcludedLocked(b, it, visCfg)
 }
 
+// inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.
+// The display cache is not an authorization input. Existing items are quarantined in the same pass; callers handling
+// a not-yet-admitted item persist the excluded verdict themselves. A configuration error never permits a model read.
 func (s *Service) inboxVisibilityModelAllowed(ctx context.Context, it *InboxItem) (bool, error) {
 	cfg, err := s.inboxConfigFresh(ctx)
 	if err != nil || it == nil {

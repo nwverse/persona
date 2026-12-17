@@ -633,7 +633,7 @@ func (s *Service) sentDraft(ctx context.Context, id, card, text string) *outboun
 // replyModelDrafts are the model's texts a plain reply to it may send (#28305): its reply suggestion as the reply box
 // shows it (old clients' agent.draft too), then the drafts POST /draft handed the composer. Under b.mu.
 func replyModelDrafts(it *InboxItem) []outboundvoice.ModelDraft {
-	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback {
+	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback && g.PublishedByExtension == "" {
 		return outboundvoice.ReplyBoxDrafts(g.Text, g.Owner, g.ToneCard, it.HandedDrafts, it.HandedCards)
 	}
 	return outboundvoice.ReplyBoxDrafts("", nil, proto.ToneCardRef{}, it.HandedDrafts, it.HandedCards)
@@ -661,7 +661,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errCannotReply
 	}
 	applies := replyPolicyItemApplies(cfg.ReplyPolicy, it)
-	publish, _ := inboxcontext.DraftPublish(ctx)
+	publish, _, publishedBy := inboxcontext.DraftPublish(ctx)
 	if !applies && !authorization.applied && !publish {
 		// A legacy transient draft took no authorization snapshot. Unrelated triage/read updates during generation must
 		// not turn the old, policy-disabled endpoint into a stale-suggestion failure.
@@ -732,8 +732,8 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		composeAnnotated = authorization.composeApplied || missingDec || dialectRes
 	}
 	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, Note: composeNote, At: now,
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true,
-		LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card}
+		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: publishedBy == "", PublishedByExtension: publishedBy,
+		ReplyPublicationPending: true, LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card}
 	if it.Agent != nil {
 		g.Owner = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 	}

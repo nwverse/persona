@@ -68,6 +68,7 @@ const (
 	doneKeep         = 48 * time.Hour       // a handed-over or skipped occurrence is remembered this long past its start
 	defaultDays      = 14                   // the calendar page's default length
 	maxDays          = 38                   // and its longest
+	extBusyDays      = 7                    // appointments.read consent window for extension busy blocks
 	maxListed        = 300                  // the most meetings one page lists
 	maxCached        = 1000                 // the most calendar occurrences kept per account
 	callTimeout      = 20 * time.Second     // one provider call
@@ -453,10 +454,11 @@ func (s *Service) Upcoming(ctx context.Context, from time.Time, days int) (meeti
 	return out, err
 }
 
-// UpcomingDetailed is Upcoming with optional location and attendee fields per event. When redactPrivate is true
-// (for extension callers), private events carry only provider, start, end, in_progress and private=true; all
-// identifying details (title, event_id, location, attendees, organizer, meeting display and booking state) are omitted.
-func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int, redactPrivate bool) (meetingwire.UpcomingResponse, error) {
+// UpcomingDetailed is Upcoming with optional location and attendee fields per event for owner apps. When busyOnly is
+// true (extension callers holding appointments.read), the response stays within that scope's consent: providers carry
+// only provider and calendar status (no grant_link or grant_pending), the window is capped at seven days from now, and
+// every event is reduced to a busy block (provider, start, end, in_progress; title and event_id empty).
+func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int, busyOnly bool) (meetingwire.UpcomingResponse, error) {
 	out := meetingwire.UpcomingResponse{Providers: []meetingwire.MeetingProviderStatus{}, Events: []meetingwire.UpcomingEvent{}}
 	bs := s.bindings()
 	ready := readyOf(bs)
@@ -471,10 +473,16 @@ func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int
 	if err := s.ready(ctx); err != nil {
 		return out, err
 	}
-	if days <= 0 {
-		days = defaultDays
+	if busyOnly {
+		if days <= 0 || days > extBusyDays {
+			days = extBusyDays
+		}
+	} else {
+		if days <= 0 {
+			days = defaultDays
+		}
+		days = min(days, maxDays)
 	}
-	days = min(days, maxDays)
 	now := s.clock()
 	first := from.IsZero() || !from.After(now)
 	start := now
@@ -485,6 +493,14 @@ func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int
 		}
 	}
 	horizon := start.Add(time.Duration(days) * 24 * time.Hour)
+	if busyOnly {
+		if limit := now.Add(extBusyDays * 24 * time.Hour); horizon.After(limit) {
+			horizon = limit
+		}
+		if start.After(horizon) {
+			start = horizon
+		}
+	}
 	readFrom := start
 	if first {
 		readFrom = now.Add(-calendarBack)
@@ -504,8 +520,11 @@ func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int
 			s.logf("reading the %s calendar: %v", p.ID(), err)
 			continue
 		}
-		out.Providers = append(out.Providers, meetingwire.MeetingProviderStatus{Provider: p.ID(), Calendar: cal.Access,
-			GrantPending: cal.GrantPending, GrantLink: cal.GrantLink})
+		ps := meetingwire.MeetingProviderStatus{Provider: p.ID(), Calendar: cal.Access}
+		if !busyOnly {
+			ps.GrantPending, ps.GrantLink = cal.GrantPending, cal.GrantLink
+		}
+		out.Providers = append(out.Providers, ps)
 		if cal.Access != meetingwire.MeetingCalendarAccessReady {
 			continue
 		}
@@ -542,18 +561,14 @@ func (s *Service) UpcomingDetailed(ctx context.Context, from time.Time, days int
 		return strings.Compare(string(a.EventID), string(b.EventID))
 	})
 	out.Events = out.Events[:min(len(out.Events), maxListed)]
-	if redactPrivate {
+	if busyOnly {
 		for i, ev := range out.Events {
-			if !ev.Private {
-				continue
-			}
 			out.Events[i] = meetingwire.UpcomingEvent{
 				MeetingOccurrence: meetingwire.MeetingOccurrence{
 					Provider:   ev.Provider,
 					Start:      ev.Start,
 					End:        ev.End,
 					InProgress: ev.InProgress,
-					Private:    true,
 				},
 			}
 		}

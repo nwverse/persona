@@ -19,6 +19,7 @@ type routeProvider struct {
 	state  *meetingwire.BindingState // ready when nil
 	gen    func() uint64             // the joining generation (0 when nil): the bot's, as its settings keep it
 	events []meetingwire.Occurrence  // overrides default first() when non-empty
+	read   *meetingwire.CalendarRead // overrides Calendar() response when non-nil
 }
 
 func (p routeProvider) ID() meetingwire.MeetingProviderID { return "fake" }
@@ -33,6 +34,11 @@ func (p routeProvider) Binding() meetingwire.Binding {
 	return meetingwire.Binding{State: meetingwire.BindingReady, Account: "acct", Gen: gen}
 }
 func (p routeProvider) Calendar(context.Context, string, time.Time, time.Time) (meetingwire.CalendarRead, error) {
+	if p.read != nil {
+		r := *p.read
+		r.Occurrences = slices.Clone(r.Occurrences)
+		return r, nil
+	}
 	if len(p.events) > 0 {
 		return meetingwire.CalendarRead{Access: meetingwire.MeetingCalendarAccessReady, Occurrences: slices.Clone(p.events)}, nil
 	}
@@ -220,6 +226,7 @@ func TestMeetingsUpcomingExtensionAccessAndPrivateRedaction(t *testing.T) {
 	w.pair(t)
 	svc := installFakeMeetingService(w.h)
 	start := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	farStart := time.Now().Add(20 * 24 * time.Hour).UTC().Truncate(time.Second)
 	svc.provider = routeProvider{
 		start: start,
 		events: []meetingwire.Occurrence{
@@ -243,39 +250,100 @@ func TestMeetingsUpcomingExtensionAccessAndPrivateRedaction(t *testing.T) {
 				Attendees:     []string{"SECRETPERSON Example"},
 				Private:       true,
 			},
+			{
+				Event:     "ev_far",
+				Title:     "FARFUTURE Board Meeting",
+				Start:     farStart,
+				End:       farStart.Add(time.Hour),
+				Location:  "FARROOM",
+				Attendees: []string{"FARPERSON"},
+			},
 		},
 	}
 
+	// Owner's own app sees full details including Location, Attendees, and >7d events.
+	ownerApp := principal{ID: "dev_owner_phone", Role: roleFull}
+	ownerCode, ownerOut := w.doAsCaller(t, ownerApp, "GET", "/api/v1/meetings/upcoming?days=30", "")
+	if ownerCode != http.StatusOK {
+		t.Fatalf("owner upcoming: %d %v", ownerCode, ownerOut)
+	}
+	ownerEvents, _ := ownerOut["events"].([]any)
+	if len(ownerEvents) != 3 {
+		t.Fatalf("owner events len = %d, want 3", len(ownerEvents))
+	}
+	ownerPub, _ := ownerEvents[0].(map[string]any)
+	if ownerPub["location"] != "Room 3B" {
+		t.Fatalf("owner event missing location: %v", ownerPub)
+	}
+	ownerAtts, _ := ownerPub["attendees"].([]any)
+	if len(ownerAtts) != 2 || ownerAtts[0] != "Jordan Chen" || ownerAtts[1] != "Marcus Lin" {
+		t.Fatalf("owner event attendees = %v", ownerAtts)
+	}
+
+	// Extension callers with appointments.read get 7-day busy blocks only (no details, no >7d events).
 	extAllowed := principal{
 		ID:        "extension:work-context",
 		Role:      roleExtension,
 		Extension: "work-context",
 		Scopes:    []string{extwire.ScopeAppointmentsRead},
 	}
-	code, out := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/upcoming?days=7", "")
+	code, out := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/upcoming?days=38", "")
 	if code != http.StatusOK {
 		t.Fatalf("extension with appointments.read: %d %v", code, out)
 	}
 	raw, _ := json.Marshal(out)
-	if strings.Contains(string(raw), "SECRET") {
-		t.Fatalf("extension upcoming leaked private event details: %s", raw)
+	for _, forbidden := range []string{"SECRET", "Design Sync", "Room 3B", "Jordan Chen", "FARFUTURE", "FARROOM", "ev_sync", "ev_priv"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("extension upcoming leaked %q: %s", forbidden, raw)
+		}
 	}
 	events, _ := out["events"].([]any)
 	if len(events) != 2 {
-		t.Fatalf("events len = %d, want 2: %s", len(events), raw)
+		t.Fatalf("events len = %d, want 2 (7-day cap): %s", len(events), raw)
 	}
-	pub, _ := events[0].(map[string]any)
-	if pub["location"] != "Room 3B" {
-		t.Fatalf("public event missing location: %v", pub)
+	for i, item := range events {
+		ev, _ := item.(map[string]any)
+		if ev["provider"] != "fake" || ev["start"] == nil || ev["end"] == nil || ev["title"] != "" || ev["event_id"] != "" ||
+			ev["location"] != nil || ev["attendees"] != nil || ev["organizer_name"] != nil || ev["meeting_display"] != nil || ev["private"] != nil {
+			t.Fatalf("event %d not reduced to busy block: %v", i, ev)
+		}
 	}
-	atts, _ := pub["attendees"].([]any)
-	if len(atts) != 2 || atts[0] != "Jordan Chen" || atts[1] != "Marcus Lin" {
-		t.Fatalf("public event attendees = %v", atts)
+
+	// Provider grant_link and grant_pending are stripped for extension callers while kept for owner apps.
+	svc.provider = routeProvider{
+		start: start,
+		read: &meetingwire.CalendarRead{
+			Access:       meetingwire.MeetingCalendarAccessNeedsGrant,
+			GrantPending: true,
+			GrantLink:    "https://calendar.example/authorize?state=OWNERGRANTSTATE",
+		},
 	}
-	priv, _ := events[1].(map[string]any)
-	if priv["private"] != true || priv["title"] != "" || priv["event_id"] != "" || priv["location"] != nil || priv["attendees"] != nil || priv["organizer_name"] != nil || priv["meeting_display"] != nil {
-		t.Fatalf("private event not redacted to time only: %v", priv)
+	grantCode, grantOut := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/upcoming?days=2", "")
+	if grantCode != http.StatusOK {
+		t.Fatalf("extension pending-grant upcoming: %d %v", grantCode, grantOut)
 	}
+	grantRaw, _ := json.Marshal(grantOut)
+	if strings.Contains(string(grantRaw), "OWNERGRANTSTATE") || strings.Contains(string(grantRaw), "grant_link") || strings.Contains(string(grantRaw), "grant_pending") {
+		t.Fatalf("extension received provider grant_link or grant_pending: %s", grantRaw)
+	}
+	providers, _ := grantOut["providers"].([]any)
+	if len(providers) != 1 {
+		t.Fatalf("providers len = %d, want 1: %s", len(providers), grantRaw)
+	}
+	prov, _ := providers[0].(map[string]any)
+	if prov["provider"] != "fake" || prov["calendar"] != string(meetingwire.MeetingCalendarAccessNeedsGrant) {
+		t.Fatalf("provider status = %v", prov)
+	}
+	if _, ownerGrantOut := w.doAsCaller(t, ownerApp, "GET", "/api/v1/meetings/upcoming?days=2", ""); !strings.Contains(func() string { b, _ := json.Marshal(ownerGrantOut); return string(b) }(), "OWNERGRANTSTATE") {
+		t.Fatalf("owner app should still receive grant_link: %v", ownerGrantOut)
+	}
+
+	// A non-owner (member) manager refuses extension tokens with 403.
+	w.h.isMemberNow.Store(true)
+	if code, out := w.doAsCaller(t, extAllowed, "GET", "/api/v1/meetings/upcoming", ""); code != http.StatusForbidden || out["code"] != codeMeetingsForbidden {
+		t.Fatalf("member manager upcoming as extension: %d %v, want 403", code, out)
+	}
+	w.h.isMemberNow.Store(false)
 
 	// Extensions without appointments.read, paired tokens, answer devices, and forged roles are refused.
 	for _, p := range []principal{

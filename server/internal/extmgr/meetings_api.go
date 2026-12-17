@@ -157,14 +157,14 @@ func readMeetingsBody(w http.ResponseWriter, r *http.Request, out any) bool {
 	return false
 }
 
-// meetingsUpcomingCaller lets through the owner's own signed-in apps as well as extension tokens granted
-// appointments.read (read-only upcoming calendar events). Extension callers receive redacted private events.
+// meetingsUpcomingCaller lets through the owner's own signed-in apps as well as extension tokens on the owner's
+// manager granted appointments.read (which receive 7-day busy blocks only, with provider grant links stripped).
 func (h *Manager) meetingsUpcomingCaller(w http.ResponseWriter, r *http.Request) (isExt bool, ok bool) {
 	p := principalOf(r.Context())
 	switch {
 	case byOwnDevice(r.Context()) && p.Extension == "":
 		isExt = false
-	case p.Role == roleExtension && p.Extension != "" && slices.Contains(p.Scopes, extwire.ScopeAppointmentsRead):
+	case p.Role == roleExtension && p.Extension != "" && slices.Contains(p.Scopes, extwire.ScopeAppointmentsRead) && !h.isMember():
 		isExt = true
 	default:
 		writeErrCode(w, http.StatusForbidden, codeMeetingsForbidden, i18n.Err("hub-meetings.forbidden"))

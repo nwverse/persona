@@ -138,7 +138,7 @@ func (s *Service) inboxRoutes() {
 		}{c, mailTarget(c), chat, handoff, unavailable})
 	})
 	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		if !s.inboxItemUp(w, r) {
 			return
 		}
 		done, dismiss, err := inboxcontext.DecodeDoneRequest(r.Body)
@@ -154,10 +154,10 @@ func (s *Service) inboxRoutes() {
 		apierr.WriteJSON(w, it)
 	})
 	s.handle("POST /api/v1/inbox/{id}/draft", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		if !s.inboxItemUp(w, r) {
 			return
 		}
-		dctx, instruction := inboxcontext.DraftRequestContext(r.Context(), r.Body)
+		dctx, instruction := inboxcontext.DraftRequestContext(r.Context(), r)
 		ver := 0
 		text, err := s.draftReplyVersionMode(dctx, r.PathValue("id"), instruction, 0, false, &ver)
 		if err == nil {
@@ -251,7 +251,7 @@ func (s *Service) inboxRoutes() {
 		}
 	})
 	s.handle("POST /api/v1/inbox/{id}/doc/status", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		if !s.inboxItemUp(w, r) {
 			return
 		}
 		var in DocChange

@@ -24,7 +24,7 @@ func TestSearchTieredResultsLooserMatchingAndVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(recDir, "minutes.md"), []byte(
-		"# Q3 Capacity Review\n\n## Decisions\nJordan agreed to raise the cache quota before Friday.\n\n## 容量方案\n李明负责周四前给出扩容评估报告。\n",
+		"# Q3 Capacity Review\n\n## Decisions\nJordan agreed to raise the cache quota before Friday.\n\n## 容量方案\n示例成员甲负责周四前给出扩容评估报告。\n",
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}

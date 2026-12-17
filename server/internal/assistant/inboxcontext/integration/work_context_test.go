@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -428,6 +429,7 @@ func TestDraftPublishSuggestionCreatesConfirmCardWithoutSending(t *testing.T) {
 	if code != http.StatusOK || out["text"] == "" || ver <= 0 || sentCalls != 0 ||
 		stored.Suggestion == nil || stored.Suggestion.Kind != assistant.SuggestReply ||
 		stored.Suggestion.Version != int(ver) || stored.Suggestion.ReplyPublicationPending ||
+		stored.Suggestion.PublishedByExtension != "work-context" || stored.Suggestion.OnDemand ||
 		!strings.Contains(stored.Suggestion.Text, "3pm") {
 		t.Fatalf("publish draft mismatch: code=%d raw=%s sent=%d stored=%+v", code, raw, sentCalls, stored.Suggestion)
 	}
@@ -442,14 +444,138 @@ func TestDraftPublishSuggestionCreatesConfirmCardWithoutSending(t *testing.T) {
 	callsAfter := capLLM.calls
 	capLLM.mu.Unlock()
 	ver2, _ := out2["suggestion_version"].(float64)
-	if code2 != http.StatusOK || callsAfter != callsBefore || ver2 <= ver || out2["text"] != "I will review right after lunch." {
-		t.Fatalf("fallback publish draft mismatch: code=%d raw=%s llmCalls=%d->%d", code2, raw2, callsBefore, callsAfter)
+	stored2 := storedOf(openItem.ID)
+	if code2 != http.StatusOK || callsAfter != callsBefore || ver2 <= ver || out2["text"] != "I will review right after lunch." ||
+		stored2.Suggestion == nil || stored2.Suggestion.PublishedByExtension != "work-context" || stored2.Suggestion.OnDemand {
+		t.Fatalf("fallback publish draft mismatch: code=%d raw=%s llmCalls=%d->%d stored=%+v", code2, raw2, callsBefore, callsAfter, stored2.Suggestion)
 	}
 
-	// Visibility-excluded items must never receive a draft or confirmation card.
+	// An extension token must never confirm a reply suggestion card (403, nothing sent).
+	confirmCode, _, confirmRaw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+openItem.ID+"/suggestion",
+		fmt.Sprintf(`{"version":%d,"action":"confirm"}`, int(ver2)), extHeaders)
+	hub.mu.Lock()
+	sentAfterConfirm := hub.sendCalls
+	hub.mu.Unlock()
+	if confirmCode != http.StatusForbidden || sentAfterConfirm != 0 {
+		t.Fatalf("extension confirm suggestion: code=%d sent=%d raw=%s, want 403 and 0 sends", confirmCode, sentAfterConfirm, confirmRaw)
+	}
+
+	// Visibility-excluded items must return 404 and never receive a draft or confirmation card.
 	code3, _, raw3 := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/"+excludedItem.ID+"/draft",
 		`{"instruction":"say yes","text":"Yes.","publish_suggestion":true}`, extHeaders)
-	if code3 == http.StatusOK || storedOf(excludedItem.ID).Suggestion != nil {
+	if code3 != http.StatusNotFound || storedOf(excludedItem.ID).Suggestion != nil {
 		t.Fatalf("visibility-excluded item got draft/suggestion: code=%d raw=%s stored=%+v", code3, raw3, storedOf(excludedItem.ID).Suggestion)
+	}
+}
+
+func TestExtensionSiblingInboxReadAndWriteRoutesEnforceAIVisible(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	doneAt := now.Add(-time.Hour)
+	hiddenCfg := w.InboxConfig{
+		Visibility: &w.InboxVisibilityConfig{
+			Sources: []string{"lark"},
+			Chats:   []string{"chat-hidden"},
+		},
+	}
+	svc, st, hub, _ := newWorkContextHarness(t, "ok", hiddenCfg)
+
+	visibleOpen := &assistant.InboxItem{
+		ID: "lark:vis-open", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+		Title: "Public Thread", Preview: "Public open", Tier: assistant.TierAction,
+		StartedAt: now, UpdatedAt: now, Lark: &assistant.InboxLark{FeedID: "chat-public", IsGroup: true},
+	}
+	hiddenOpen := &assistant.InboxItem{
+		ID: "lark:hid-open", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+		Title: "SECRETOPEN", Preview: "SECRETOPEN preview", Tier: assistant.TierAction,
+		StartedAt: now, UpdatedAt: now, Lark: &assistant.InboxLark{FeedID: "chat-hidden", IsGroup: true},
+		Parent: &assistant.InboxParent{Kind: assistant.ParentInbox, ID: "lark:vis-open"},
+	}
+	visibleDone := &assistant.InboxItem{
+		ID: "lark:vis-done", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+		Title: "Public Done", Preview: "Public done", Tier: assistant.TierAction,
+		StartedAt: doneAt, UpdatedAt: doneAt, DoneAt: &doneAt, DoneBy: "user",
+		Lark: &assistant.InboxLark{FeedID: "chat-public", IsGroup: true},
+	}
+	hiddenDone := &assistant.InboxItem{
+		ID: "lark:hid-done", Source: "lark", Kind: assistant.KindGroup, Account: "feishu",
+		Title: "SECRETDONE", Preview: "SECRETDONE preview", Tier: assistant.TierAction,
+		StartedAt: doneAt, UpdatedAt: doneAt, DoneAt: &doneAt, DoneBy: "user",
+		Lark: &assistant.InboxLark{FeedID: "chat-hidden", IsGroup: true},
+	}
+	for _, it := range []*assistant.InboxItem{visibleOpen, hiddenOpen, visibleDone, hiddenDone} {
+		seedInboxItem(t, st, it)
+	}
+
+	extHeaders := map[string]string{
+		assistant.RoleHeader:      "extension",
+		assistant.ExtensionHeader: "work-context",
+	}
+
+	// Read routes filter out hidden items and return 404 on hidden tree targets.
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/done?sources=all", "", extHeaders); code != http.StatusOK || strings.Contains(raw, "SECRETDONE") || !strings.Contains(raw, "lark:vis-done") {
+		t.Fatalf("GET /inbox/done leaked or dropped visible: %d %s", code, raw)
+	}
+	if code, out, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/done/days?tz=UTC&sources=all", "", extHeaders); code != http.StatusOK {
+		t.Fatalf("GET /inbox/done/days: %d %s", code, raw)
+	} else {
+		days, _ := out["days"].([]any)
+		if len(days) != 1 || days[0].(map[string]any)["count"] != float64(1) {
+			t.Fatalf("GET /inbox/done/days counted hidden done item: %s", raw)
+		}
+	}
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/tree/inbox/"+hiddenOpen.ID, "", extHeaders); code != http.StatusNotFound || strings.Contains(raw, "SECRETOPEN") {
+		t.Fatalf("GET /inbox/tree on hidden target: %d %s, want 404", code, raw)
+	}
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/tree/inbox/"+visibleOpen.ID, "", extHeaders); code != http.StatusOK || strings.Contains(raw, "SECRETOPEN") {
+		t.Fatalf("GET /inbox/tree on visible parent leaked hidden child: %d %s", code, raw)
+	}
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/groups?sources=all", "", extHeaders); code != http.StatusOK || strings.Contains(raw, "SECRET") {
+		t.Fatalf("GET /inbox/groups leaked hidden item: %d %s", code, raw)
+	}
+
+	// Item-returning inbox.write routes refuse hidden items with 404 and leave them unmodified.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/inbox/" + hiddenOpen.ID + "/done", `{"done":true}`},
+		{http.MethodPut, "/api/v1/inbox/" + hiddenOpen.ID + "/folder", `{"folder":"work"}`},
+		{http.MethodPut, "/api/v1/inbox/" + hiddenOpen.ID + "/parent", `null`},
+		{http.MethodPost, "/api/v1/inbox/" + hiddenOpen.ID + "/retry", ``},
+		{http.MethodPost, "/api/v1/inbox/" + hiddenOpen.ID + "/suggestion", `{"version":1,"action":"reject"}`},
+		{http.MethodPost, "/api/v1/inbox/" + hiddenOpen.ID + "/doc/status", `{"ref":"r","field":"f","value":"v"}`},
+	} {
+		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
+		if code != http.StatusNotFound || strings.Contains(raw, "SECRETOPEN") {
+			t.Errorf("%s %s on hidden item: %d %s, want 404", tc.method, tc.path, code, raw)
+		}
+	}
+	rawHidden, ok, err := st.InboxItem(t.Context(), hiddenOpen.ID)
+	if err != nil || !ok {
+		t.Fatalf("load hidden item: ok=%v err=%v", ok, err)
+	}
+	var afterHidden assistant.InboxItem
+	_ = json.Unmarshal(rawHidden, &afterHidden)
+	if afterHidden.DoneAt != nil || afterHidden.Folder != "" || afterHidden.Parent == nil {
+		t.Fatalf("hidden item was mutated by refused extension write: %+v", afterHidden)
+	}
+
+	// Unreadable visibility config fails closed (503) across all sibling read and write routes.
+	hub.mu.Lock()
+	hub.cfgErr = errors.New("config unavailable")
+	hub.mu.Unlock()
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/v1/inbox/done?sources=all", ""},
+		{http.MethodGet, "/api/v1/inbox/done/days?tz=UTC&sources=all", ""},
+		{http.MethodGet, "/api/v1/inbox/tree/inbox/" + visibleOpen.ID, ""},
+		{http.MethodGet, "/api/v1/inbox/groups?sources=all", ""},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/done", `{"done":true}`},
+		{http.MethodPut, "/api/v1/inbox/" + visibleOpen.ID + "/folder", `{"folder":"work"}`},
+		{http.MethodPut, "/api/v1/inbox/" + visibleOpen.ID + "/parent", `null`},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/retry", ""},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/suggestion", `{"version":1,"action":"reject"}`},
+		{http.MethodPost, "/api/v1/inbox/" + visibleOpen.ID + "/doc/status", `{"ref":"r","field":"f","value":"v"}`},
+	} {
+		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
+		if code != http.StatusServiceUnavailable || strings.Contains(raw, "SECRET") || strings.Contains(raw, "Public") {
+			t.Errorf("config outage %s %s: %d %s, want 503", tc.method, tc.path, code, raw)
+		}
 	}
 }

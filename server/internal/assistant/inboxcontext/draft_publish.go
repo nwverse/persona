@@ -16,6 +16,7 @@ type draftPublishKey struct{}
 
 type draftPublishOpt struct {
 	fallbackText string
+	publishedBy  string
 }
 
 // IsExtensionRequest reports whether r carries an extension token identity.
@@ -25,6 +26,17 @@ func IsExtensionRequest(r *http.Request) bool {
 	}
 	return r.Header.Get(assistantwire.RoleHeader) == "extension" ||
 		strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != ""
+}
+
+// ExtensionID returns the calling extension's identifier when r carries an extension token, or "".
+func ExtensionID(r *http.Request) string {
+	if !IsExtensionRequest(r) {
+		return ""
+	}
+	if id := strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)); id != "" {
+		return id
+	}
+	return "extension"
 }
 
 // ItemMentioned reports whether an inbox item directly mentions the owner in a provider-neutral way.
@@ -44,15 +56,20 @@ func ItemMentioned(kind string, lark *assistantwire.InboxLark, doc *assistantwir
 
 // WithDraftPublish marks a draft request to publish a confirmable SuggestReply card on the inbox item
 // (reusing the existing phone/web confirm path) even when reply-policy mirroring is off. fallbackText,
-// when non-empty, is used if no instruction was given or no draft model is configured.
-func WithDraftPublish(ctx context.Context, fallbackText string) context.Context {
-	return context.WithValue(ctx, draftPublishKey{}, draftPublishOpt{fallbackText: strings.TrimSpace(fallbackText)})
+// when non-empty, is used if no instruction was given or no draft model is configured. publishedBy records
+// the publishing extension id when initiated by an extension token.
+func WithDraftPublish(ctx context.Context, fallbackText, publishedBy string) context.Context {
+	return context.WithValue(ctx, draftPublishKey{}, draftPublishOpt{
+		fallbackText: strings.TrimSpace(fallbackText),
+		publishedBy:  strings.TrimSpace(publishedBy),
+	})
 }
 
-// DraftPublish reports whether ctx asks to publish a confirmable reply suggestion card, and any fallback text.
-func DraftPublish(ctx context.Context) (publish bool, fallbackText string) {
+// DraftPublish reports whether ctx asks to publish a confirmable reply suggestion card, any fallback text,
+// and the publishing extension id (empty for owner/model drafts).
+func DraftPublish(ctx context.Context) (publish bool, fallbackText, publishedBy string) {
 	v, ok := ctx.Value(draftPublishKey{}).(draftPublishOpt)
-	return ok, v.fallbackText
+	return ok, v.fallbackText, v.publishedBy
 }
 
 // DecodeDraftRequest decodes POST /api/v1/inbox/{id}/draft's JSON body.
@@ -67,10 +84,10 @@ func DecodeDraftRequest(r io.Reader) (instruction, text string, publish bool) {
 }
 
 // DraftRequestContext decodes POST /api/v1/inbox/{id}/draft's body and attaches publish-suggestion options to ctx.
-func DraftRequestContext(ctx context.Context, r io.Reader) (context.Context, string) {
-	instruction, draftText, publish := DecodeDraftRequest(r)
+func DraftRequestContext(ctx context.Context, r *http.Request) (context.Context, string) {
+	instruction, draftText, publish := DecodeDraftRequest(r.Body)
 	if publish {
-		ctx = WithDraftPublish(ctx, draftText)
+		ctx = WithDraftPublish(ctx, draftText, ExtensionID(r))
 	}
 	return ctx, instruction
 }
@@ -98,7 +115,7 @@ func WriteDraftQuickError(w http.ResponseWriter, err error, noItem, policyDenied
 // CompleteOrFallbackDraft executes model completion for on-demand drafting, or uses the caller's fallback text
 // when publish_suggestion is set and either no instruction was given or no draft model is configured.
 func CompleteOrFallbackDraft(ctx context.Context, trimmedInstruction string, rewrite bool, complete func() (string, error), isUnconfigured func(error) bool) (string, error) {
-	publish, fallback := DraftPublish(ctx)
+	publish, fallback, _ := DraftPublish(ctx)
 	if publish && trimmedInstruction == "" && fallback != "" && !rewrite {
 		return fallback, nil
 	}

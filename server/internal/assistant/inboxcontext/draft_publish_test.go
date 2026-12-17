@@ -12,12 +12,12 @@ import (
 )
 
 func TestDraftPublishContextAndDecode(t *testing.T) {
-	if pub, txt := DraftPublish(context.Background()); pub || txt != "" {
-		t.Fatalf("bare context = (%v, %q), want (false, \"\")", pub, txt)
+	if pub, txt, by := DraftPublish(context.Background()); pub || txt != "" || by != "" {
+		t.Fatalf("bare context = (%v, %q, %q), want (false, \"\", \"\")", pub, txt, by)
 	}
-	ctx := WithDraftPublish(context.Background(), "  I will check after lunch.  ")
-	if pub, txt := DraftPublish(ctx); !pub || txt != "I will check after lunch." {
-		t.Fatalf("WithDraftPublish = (%v, %q), want (true, trimmed)", pub, txt)
+	ctx := WithDraftPublish(context.Background(), "  I will check after lunch.  ", "work-context")
+	if pub, txt, by := DraftPublish(ctx); !pub || txt != "I will check after lunch." || by != "work-context" {
+		t.Fatalf("WithDraftPublish = (%v, %q, %q), want (true, trimmed, work-context)", pub, txt, by)
 	}
 
 	ins, txt, pub := DecodeDraftRequest(strings.NewReader(`{"instruction":"tell Alex later","text":"  After lunch  ","publish_suggestion":true}`))
@@ -25,12 +25,15 @@ func TestDraftPublishContextAndDecode(t *testing.T) {
 		t.Fatalf("DecodeDraftRequest = (%q, %q, %v)", ins, txt, pub)
 	}
 
-	dctx, gotIns := DraftRequestContext(context.Background(), strings.NewReader(`{"instruction":"later","text":"After lunch","publish_suggestion":true}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/id/draft", strings.NewReader(`{"instruction":"later","text":"After lunch","publish_suggestion":true}`))
+	req.Header.Set(assistantwire.RoleHeader, "extension")
+	req.Header.Set(assistantwire.ExtensionHeader, "work-context")
+	dctx, gotIns := DraftRequestContext(context.Background(), req)
 	if gotIns != "later" {
 		t.Fatalf("DraftRequestContext instruction = %q", gotIns)
 	}
-	if p, fb := DraftPublish(dctx); !p || fb != "After lunch" {
-		t.Fatalf("DraftRequestContext publish = (%v, %q)", p, fb)
+	if p, fb, by := DraftPublish(dctx); !p || fb != "After lunch" || by != "work-context" {
+		t.Fatalf("DraftRequestContext publish = (%v, %q, %q)", p, fb, by)
 	}
 }
 
@@ -39,7 +42,7 @@ func TestCompleteOrFallbackDraftAndResponseHelpers(t *testing.T) {
 	isUnconf := func(err error) bool { return errors.Is(err, errUnconf) }
 
 	// Direct fallback when no instruction is given and publish_suggestion=true.
-	pctx := WithDraftPublish(context.Background(), "Will check by 2pm.")
+	pctx := WithDraftPublish(context.Background(), "Will check by 2pm.", "work-context")
 	got, err := CompleteOrFallbackDraft(pctx, "", false, func() (string, error) {
 		t.Fatal("complete should not run when direct fallback applies")
 		return "", nil

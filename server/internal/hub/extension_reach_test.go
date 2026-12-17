@@ -117,7 +117,7 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"names A by query: a naming preview", "POST", "/api/v1/assistant/workspace-naming/preview?manager=assistant", `{"machine_id":"mb","layout":"root"}`, nil},
 		{"names A: source to-do", "POST", "/api/v1/todos/from-source", `{}`, namesA},
 		{"names A: to-do confirmation", "POST", "/api/v1/bots/feishu/todo-confirmations", `{}`, namesA},
-		{"names A: read to-do confirmation", "GET", "/api/v1/bots/feishu/todo-confirmations/confirmation", "", namesA},
+		{"names A: read to-do confirmation", "GET", "/api/v1/bots/feishu/todo-confirmations/confirmation", "", namesA}, {"names A: upcoming meetings", "GET", "/api/v1/meetings/upcoming", "", namesA}, {"names A by query: upcoming meetings", "GET", "/api/v1/meetings/upcoming?manager=assistant", "", nil},
 		{"names A: an inbox reply", "POST", "/api/v1/inbox/item-1/reply", `{"text":"x"}`, namesA},
 		{"names A: an inbox retry", "POST", "/api/v1/inbox/item-1/retry", "", namesA},
 		{"names A: the knowledge base", "GET", "/api/v1/kb/people", "", namesA},
@@ -164,7 +164,7 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"GET", "/api/v1/assistant", ""},
 		{"POST", "/api/v1/assistant/workspace-naming/preview", `{"machine_id":"mb","layout":"root"}`},
 		{"POST", "/api/v1/assistant/workspace-naming/preview?manager=m-0b0b0b", `{"machine_id":"mb","layout":"root"}`},
-		{"GET", "/api/v1/inbox/done", ""},
+		{"GET", "/api/v1/inbox/done", ""}, {"GET", "/api/v1/meetings/upcoming", ""},
 		{"POST", "/api/v1/notify", `{"title":"t","body":"b","machine_id":"mb","session_id":"b1"}`},
 		{"GET", "/api/v1/push/grading/layer", ""},
 		{"POST", "/api/v1/push/grading/preview", `{"notification":{"kind":"assistant","level":"P1"}}`},
@@ -560,7 +560,7 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/assistant/workspace-naming/preview":              "manager",
 		"POST /api/v1/todos":                                           "manager", "PATCH /api/v1/todos/{id}": "manager", "POST /api/v1/todos/{id}/plans": "manager", "GET /api/v1/todos/{id}/plans/{plan_id}": "manager", "POST /api/v1/tasks/{id}/plans": "manager", "GET /api/v1/tasks/{id}/plans/{plan_id}": "manager",
 		// The paired bot is the owner's; the manager reads its public identity and bounds every handoff (bots_handoff.go).
-		"GET /api/v1/bots/feishu/identity":  "manager",
+		"GET /api/v1/bots/feishu/identity": "manager", "GET /api/v1/meetings/upcoming": "manager",
 		"POST /api/v1/bots/feishu/handoffs": "manager",
 		"POST /api/v1/todos/from-source":    "manager", "POST /api/v1/tasks/from-source": "manager", // Wave 0 S1 twin: the token's own manager, like the to-do route
 		"POST /api/v1/bots/feishu/todo-confirmations":     "manager",

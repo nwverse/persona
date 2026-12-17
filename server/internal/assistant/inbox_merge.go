@@ -458,10 +458,11 @@ func (s *Service) inboxMergeRoutes() {
 		now := time.Now().UTC()
 		cutoff, b := now.Add(-inboxKeepDone), &s.inbox
 		var rows []inboxview.GroupRow
+		providerAllowed := s.inboxVisibilityProviders(fullCfg.Visibility)
 		b.mu.Lock()
 		dups := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, q.AllSources()), q.AllSources())
 		for _, it := range b.items {
-			if it == nil || it.MergedInto != "" || dups.hidden[it.ID] || inboxVisibilityWithMembersExcludedLocked(b, it, fullCfg.Visibility) {
+			if it == nil || it.MergedInto != "" || dups.hidden[it.ID] || !inboxVisibilityAllowedLocked(b, it, fullCfg.Visibility, providerAllowed) {
 				continue
 			}
 			if (!q.AllSources() && it.Connector != nil) || (!it.open() && (!q.IncludeDone() || it.DoneAt.Before(cutoff))) {
