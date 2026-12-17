@@ -15,7 +15,7 @@
     },
     "messages": {
       "type": "boolean",
-      "description": "{{if .Sota}}Archive (default true).{{else}}messages (default true){{end}}"
+      "description": "{{if .Sota}}Archive (default true).{{else}}messages{{end}}"
     },
     "limit": {
       "type": "integer",

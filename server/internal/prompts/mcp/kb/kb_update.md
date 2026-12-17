@@ -1,4 +1,4 @@
-Write; merge/unmerge alone; tags win; remove_*. User-only parent/milestones/sources/mode; retire: projects/lead.{{template "shared/mcp_language" .}}
+Write; merge/unmerge alone; tags win; remove_*. User-only: parent/milestones/sources/mode, refresh (rewrite now); retire: proj/lead.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -40,6 +40,9 @@ Write; merge/unmerge alone; tags win; remove_*. User-only parent/milestones/sour
       "type": "string"
     },
     "unmerge": {
+      "type": "boolean"
+    },
+    "refresh": {
       "type": "boolean"
     },
     "parent": {

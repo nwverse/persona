@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "Write; merge/unmerge alone; tags win; remove_*. User-only parent/milestones/sources/mode; retire: projects/lead.",
+  "description": "Write; merge/unmerge alone; tags win; remove_*. User-only: parent/milestones/sources/mode, refresh (rewrite now); retire: proj/lead.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -66,6 +66,9 @@
         "type": "string"
       },
       "unmerge": {
+        "type": "boolean"
+      },
+      "refresh": {
         "type": "boolean"
       },
       "parent": {

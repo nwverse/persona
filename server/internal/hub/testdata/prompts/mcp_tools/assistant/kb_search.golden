@@ -26,7 +26,7 @@
       },
       "messages": {
         "type": "boolean",
-        "description": "messages (default true)"
+        "description": "messages"
       },
       "limit": {
         "type": "integer",
