@@ -123,6 +123,24 @@ function makeTodoRow(id, fields = {}) {
   };
 }
 
+// Mirror server/internal/assistantwire.TaskWritten: no due/remind/priority/project fields.
+function narrowTaskWritten(row) {
+  const out = {
+    id: row.id,
+    manager: row.manager || 'work',
+    title: row.title,
+    notes: row.notes || '',
+    created_at: row.created_at || '2026-12-04T10:00:00Z',
+    updated_at: row.updated_at
+  };
+  if (row.done_at) out.done_at = row.done_at;
+  if (row.reopened_at) out.reopened_at = row.reopened_at;
+  if (row.seen_at) out.seen_at = row.seen_at;
+  out.quiet = !!row.quiet;
+  if (row.external_run !== undefined) out.external_run = row.external_run;
+  return structuredClone(out);
+}
+
 function makeWorkspaceHarness(todos = [], opts = {}) {
   const state = {
     manager: opts.manager || 'work',
@@ -173,7 +191,11 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
           delete updated.due_at;
         }
         if (idx >= 0) state.todos[idx] = updated;
-        return bare.startsWith('/api/v1/tasks/') ? { task: structuredClone(updated) } : { todo: structuredClone(updated) };
+        if (bare.startsWith('/api/v1/tasks/')) {
+          // Faithful assistantwire.TaskWritten: due/remind/priority/project are absent.
+          return { task: narrowTaskWritten(updated) };
+        }
+        return { todo: structuredClone(updated) };
       }
       if ((bare.startsWith('/api/v1/todos/') || bare.startsWith('/api/v1/tasks/')) && method === 'DELETE') {
         const id = decodeURIComponent(bare.split('/')[4]);
@@ -181,7 +203,7 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
           throw new HttpFailure(403, 'permission_denied');
         }
         state.todos = state.todos.filter((t) => t.id !== id);
-        return { deleted: true, ok: true };
+        return bare.startsWith('/api/v1/tasks/') ? { ok: true } : { deleted: true, ok: true };
       }
       if (bare === '/api/v1/modules/task-workspace/board' && method === 'GET') {
         if (!state.boardProjection && !state.boardDue) return {};
@@ -539,7 +561,7 @@ test('TodoWorkspace batch delete holds rows for Undo, restores on release, and r
   assert.deepEqual(ws.scopedItems().map((t) => t.id), ['d_2', 'd_3']);
   assert.deepEqual(
     harness.state.calls.filter((c) => c.method === 'DELETE').map((c) => c.path),
-    ['/api/v1/tasks/d_1?manager=work', '/api/v1/tasks/d_2?manager=work']
+    ['/api/v1/todos/d_1?manager=work', '/api/v1/todos/d_2?manager=work']
   );
   const dueSecs = ws.sections();
   assert.deepEqual(

@@ -55,6 +55,21 @@ function todo(id, fields = {}) {
   };
 }
 
+// Mirror server/internal/assistantwire.TaskWritten exactly: the bare /tasks/{id} PATCH ack
+// carries identity/content/timestamps only, never due/remind/priority/project or agents/spaces.
+function narrowTaskWritten(row) {
+  const out = {
+    id: row.id, manager: row.manager || 'work', title: row.title, notes: row.notes || '',
+    created_at: row.created_at || '2026-11-11T10:00:00Z', updated_at: row.updated_at
+  };
+  if (row.done_at) out.done_at = row.done_at;
+  if (row.reopened_at) out.reopened_at = row.reopened_at;
+  if (row.seen_at) out.seen_at = row.seen_at;
+  out.quiet = !!row.quiet;
+  if (row.external_run !== undefined) out.external_run = row.external_run;
+  return structuredClone(out);
+}
+
 function session(id, state = 'offline', fields = {}) {
   return ResourceRow.from({ id, session_id: id, machine_id: 'm1', manager: 'work', title: 'Agent ' + id,
     state, status: state, ...fields }, 'session');
@@ -176,13 +191,19 @@ function makeHarness(options = {}) {
         if (body.done === true) { updated.done_at = current.start_error ? '2026-11-11T10:01:00Z' : (current.done_at || '2026-11-11T10:01:00Z'); updated.start_error = ''; }
         if (body.done === false) { updated.done_at = null; updated.start_error = ''; updated.reopened_at = '2026-11-11T10:01:00Z'; }
         state.todos[index] = updated;
-        // The /tasks twin answers {task}; the legacy path answers {todo}.
-        return path.startsWith('/api/v1/tasks/') ? { task: structuredClone(updated) } : { todo: structuredClone(updated) };
+        if (path.startsWith('/api/v1/tasks/')) {
+          // Faithful assistantwire.TaskWritten: id/manager/title/notes/timestamps/quiet/external_run
+          // only. due_at/due_date/remind_at/priority/project are NOT in this envelope; returning the
+          // full row here would mask the P1 ack-shape regression.
+          return { task: narrowTaskWritten(updated) };
+        }
+        return { todo: structuredClone(updated) };
       }
       if ((path.startsWith('/api/v1/todos/') || path.startsWith('/api/v1/tasks/')) && method === 'DELETE') {
         const id = decodeURIComponent(path.split('/')[4].split('?')[0]);
         state.todos = state.todos.filter((item) => item.id !== id);
-        return { ok: true };
+        // /tasks DELETE answers TaskWriteOK {ok:true}; /todos DELETE answers the wide {todo}.
+        return path.startsWith('/api/v1/tasks/') ? { ok: true } : { todo: {} };
       }
       return { ok: true };
     }
@@ -517,9 +538,61 @@ test('a calendar move reads the owner again, shows a provisional position, chang
   assert.equal(e.workspace.items[0].dueDate,'2026-11-22');
   allow.resolve(); assert.equal(await moving,true);
   assert.equal(await e.workspace.undoCalendarMove(),true); assert.equal(e.workspace.undoTodo,'');
-  assert.deepEqual(requests,[{path:'/api/v1/tasks/a?manager=work',body:{due_at:target.at}},
-    {path:'/api/v1/tasks/a?manager=work',body:{due_date:'2026-11-22'}}]);
+  assert.deepEqual(requests,[{path:'/api/v1/todos/a?manager=work',body:{due_at:target.at}},
+    {path:'/api/v1/todos/a?manager=work',body:{due_date:'2026-11-22'}}]);
   assert.equal(e.state.todos[0].notes,'retain me');
+});
+
+test('a narrow TaskWritten ack cannot validate a due move; item writes stay on the wide /todos prefix', async()=>{
+  // Regression for ma-review P1 on #34604: PATCH /api/v1/tasks/{id} answers the narrow
+  // assistantwire.TaskWritten, which has no due_at/due_date/remind_at/priority/project.
+  // The wide /todos {todo} ack is what reschedule()/updateInlineDetail() validate against.
+  const wide = todo('n1', {
+    due_at: '2026-11-24T11:15:00.000Z', remind_at: '2026-11-24T10:15:00.000Z',
+    priority: 'high', project: 'release'
+  });
+  const narrow = narrowTaskWritten(wide);
+  assert.equal('due_at' in narrow, false);
+  assert.equal('due_date' in narrow, false);
+  assert.equal('remind_at' in narrow, false);
+  assert.equal('priority' in narrow, false);
+  assert.equal('project' in narrow, false);
+  assert.equal(todoDetailPatchAccepted({ due_at: wide.due_at }, narrow), false);
+  assert.equal(todoDetailPatchAccepted({ remind_at: wide.remind_at }, narrow), false);
+  assert.equal(todoDetailPatchAccepted({ priority: 'high' }, narrow), false);
+  assert.equal(todoDetailPatchAccepted({ project: 'release' }, narrow), false);
+  assert.equal(todoDetailPatchAccepted({ due_at: wide.due_at }, wide), true);
+  assert.equal(todoDetailPatchAccepted({ priority: 'high' }, wide), true);
+
+  // End-to-end against the faithful server shapes: /todos PATCH answers the wide {todo} row
+  // and the move is accepted; the same persisted move answered with the narrow {task} shape
+  // makes reschedule() report request_updated (the #34604 P1 failure mode).
+  const e = await opened({ todos: [todo('n1', { due_date: '2026-11-22' })] });
+  e.state.request = async ({ method, path: reqPath, body }, state) => {
+    if (method === 'GET') return { todos: structuredClone(state.todos) };
+    if (Object.prototype.hasOwnProperty.call(body, 'due_at')) { state.todos[0].due_at = body.due_at; state.todos[0].due_date = ''; }
+    if (Object.prototype.hasOwnProperty.call(body, 'due_date')) { state.todos[0].due_date = body.due_date; state.todos[0].due_at = ''; }
+    Object.assign(state.todos[0], body);
+    if (reqPath.startsWith('/api/v1/tasks/')) return { task: narrowTaskWritten(state.todos[0]) };
+    return { todo: structuredClone(state.todos[0]) };
+  };
+  const target = { at: '2026-11-24T11:15:00.000Z', day: '' };
+  assert.equal(await e.workspace.reschedule(e.workspace.items[0], target), true);
+  const patch = e.state.calls.find((call) => call.method === 'PATCH');
+  assert.ok(patch, 'expected the reschedule PATCH');
+  assert.equal(patch.path, '/api/v1/todos/n1?manager=work');
+
+  // A server twin that somehow answers the narrow envelope on the write path must surface as
+  // request_updated rather than silently losing the deadline (proves the validator still guards).
+  const narrowEnv = await opened({ todos: [todo('n2', { due_date: '2026-11-22' })] });
+  narrowEnv.state.request = async ({ method, body }, state) => {
+    if (method === 'GET') return { todos: structuredClone(state.todos) };
+    Object.assign(state.todos[0], body);
+    return { task: narrowTaskWritten(state.todos[0]) };
+  };
+  const narrowMoved = await narrowEnv.workspace.reschedule(narrowEnv.workspace.items[0], target);
+  assert.equal(narrowMoved, false);
+  assert.equal(narrowEnv.workspace.error, 'request_updated');
 });
 
 test('read-only, stale or changed-owner calendar gestures preserve the deadline and never submit a second move',async()=>{
@@ -778,12 +851,12 @@ test('create, edit, done, reopen, existing-Agent link, project link, and delete 
   workspace.setNotesDraft('Details');
   assert.equal(await workspace.save(), true);
   assert.deepEqual(state.calls.at(-1), {
-    path: '/api/v1/tasks/t1?manager=work', method: 'PATCH', body: { title: 'Updated title', notes: 'Details' }
+    path: '/api/v1/todos/t1?manager=work', method: 'PATCH', body: { title: 'Updated title', notes: 'Details' }
   });
   assert.equal(await workspace.setDone(workspace.selected, true), true);
-  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/tasks/t1?manager=work', method: 'PATCH', body: { done: true } });
+  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/todos/t1?manager=work', method: 'PATCH', body: { done: true } });
   assert.equal(await workspace.setDone(workspace.selected, false), true);
-  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/tasks/t1?manager=work', method: 'PATCH', body: { done: false } });
+  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/todos/t1?manager=work', method: 'PATCH', body: { done: false } });
 
   assert.equal(await workspace.linkAgent(workspace.selected, agent), true);
   assert.deepEqual(state.calls.at(-1), { path: '/api/v1/tasks/t1/agents/m1/s1?manager=work', method: 'PUT', body: {} });
@@ -800,7 +873,7 @@ test('create, edit, done, reopen, existing-Agent link, project link, and delete 
   assert.equal(await workspace.unlinkSpace(workspace.selected, space), true);
   assert.deepEqual(state.calls.at(-1), { path: '/api/v1/tasks/t1/spaces/m1/persona%20project?manager=work', method: 'DELETE', body: {} });
   assert.equal(await workspace.remove(workspace.selected), true);
-  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/tasks/t1?manager=work', method: 'DELETE', body: {} });
+  assert.deepEqual(state.calls.at(-1), { path: '/api/v1/todos/t1?manager=work', method: 'DELETE', body: {} });
   assert.equal(state.calls.filter((call) => call.method === 'POST' && pathOnly(call.path) === '/api/v1/todos').length, 0);
   workspace.close();
 });
@@ -1385,14 +1458,14 @@ test('the detail title commits once on submit/blur/back, discards an empty edit 
   assert.equal(edit.title,'Todo entry');assert.equal(env.state.calls.filter(c=>c.method==='PATCH').length,0);
   edit.focus(env.workspace);env.workspace.selected.title='Changed elsewhere';edit.commitTitle(env.workspace);await edit.flush(env.workspace);assert.equal(edit.title,'Changed elsewhere');
   edit.focus(env.workspace);edit.type('  New title  ');edit.commitTitle(env.workspace);edit.commitTitle(env.workspace);await edit.finish(env.workspace);
-  const patches=env.state.calls.filter(c=>c.method==='PATCH');assert.deepEqual(patches,[{method:'PATCH',path:'/api/v1/tasks/entry?manager=work',body:{title:'New title'}}]);
+  const patches=env.state.calls.filter(c=>c.method==='PATCH');assert.deepEqual(patches,[{method:'PATCH',path:'/api/v1/todos/entry?manager=work',body:{title:'New title'}}]);
   assert.equal(env.workspace.selected.notes,'preserve me');assert.equal(env.workspace.selected.title,'New title');
 });
 test('the native plan coalesces edits, clears a due date or reminder with null and saves the KB project separately',async()=>{
   const env=await opened({todos:[todo('one',{due_at:'2026-11-25T10:00:00Z'})]});await env.workspace.openRow(env.workspace.items[0]);
   const edit=createTodoEditor();edit.sync(env.workspace);
   env.state.request=({path,method,body},state)=>{
-    assert.equal(method,'PATCH');assert.equal(path,'/api/v1/tasks/one?manager=work');const x=state.todos[0];
+    assert.equal(method,'PATCH');assert.equal(path,'/api/v1/todos/one?manager=work');const x=state.todos[0];
     if ('due_date' in body) delete x.due_at;if ('due_at' in body) delete x.due_date;Object.assign(x,body);return {todo:structuredClone(x)};
   };
   const date=edit.plan.copy();date.allDay=true;edit.change(env.workspace,date,'due');const p=edit.plan.copy();p.hasReminder=true;p.priority='high';edit.change(env.workspace,p,'remind');edit.change(env.workspace,p,'priority');

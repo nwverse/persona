@@ -208,12 +208,17 @@ function itemWrite(owner: TodoDetachedOwner, method: 'POST' | 'PATCH' | 'DELETE'
     return method === 'POST' ? buildPersonalTodoItemsRequest(owner.managerId, method, body)
       : buildPersonalTodoItemRequest(owner.managerId, id, method, body);
   }
-  // Existing-item PATCH/DELETE share the unbranched legacy handler at /tasks/{id} (Core write
-  // API) and are safe to point at the canonical prefix; HubRepository retries /todos on a
-  // verified pre-handler absence for N-1 Hubs. POST create stays on /todos because POST /tasks
-  // forces item_type=task and its {task} ack drops the wide create classification.
-  const prefix = method === 'POST' ? '/api/v1/todos' : '/api/v1/tasks';
-  return { path: prefix + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
+  // All non-personal item writes stay on the wide /todos prefix. The /tasks/{id} twins share
+  // the handler but answer with the narrow assistantwire.TaskWritten / TaskWriteOK envelope,
+  // which omits due_at/due_date/remind_at/priority/project (and agents/spaces). reschedule()
+  // and updateInlineDetail() validate those fields against the acknowledgement, so routing
+  // them to /tasks reports server-accepted writes as request_updated / todo_detail_unsupported.
+  // DELETE's {ok:true} ack is likewise narrower than the wide todo reply. Move these to /tasks
+  // only after TaskWritten carries the wide fields (or the caller re-reads the wide row).
+  // POST create stays on /todos as well: POST /tasks forces item_type=task and its {task} ack
+  // drops the wide create classification. The repository's strict route-signature retry still
+  // covers N-1 Hubs for callers that use the canonical /tasks sub-resource routes.
+  return { path: '/api/v1/todos' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
 }
 
 export class TodoWorkspaceAgent {
@@ -914,21 +919,6 @@ function updateRecord(todo: TodoWorkspaceItem, data: Record<string, Object>, man
   return new TodoWorkspaceItem(merged, manager);
 }
 
-// The migrated /tasks write reply is the narrow TaskWritten (no `todo`) and never echoes the plan
-// fields the wide /todos reply carries. An accepted plan write therefore re-applies the patch the
-// caller sent onto the row already held, keeping the server's at-most-one due (due_at | due_date)
-// invariant (`#34278` W2). A wide reply is authoritative and used as-is.
-function acceptedTodoPatch(row: Record<string, Object>, ack: Record<string, Object>,
-  patch: Record<string, Object>): Record<string, Object> {
-  const merged = Wire.payload([], []);
-  Object.keys(row).forEach((key: string) => { merged[key] = row[key]; });
-  Object.keys(ack).forEach((key: string) => { merged[key] = ack[key]; });
-  Object.keys(patch).forEach((key: string) => { merged[key] = patch[key]; });
-  if (Wire.has(patch, 'due_date')) merged['due_at'] = '';
-  else if (Wire.has(patch, 'due_at')) { merged['due_date'] = ''; if (!Wire.text(patch, 'due_at')) merged['due_at'] = ''; }
-  return merged;
-}
-
 @ObservedV2
 export class TodoWorkspace {
   @Trace items: TodoWorkspaceItem[] = [];
@@ -1431,9 +1421,7 @@ export class TodoWorkspace {
       }
       const updated=this.itemWriteData(result, owner, todo.id);
       if (Wire.text(updated,'id')!==todo.id || Wire.text(updated,'manager',owner.managerId)!==owner.managerId) { this.error='request_updated'; return false; }
-      // The /tasks ack is the narrow TaskWritten: re-apply the intended move so the accepted row
-      // carries the new due instead of a value the reply cannot report (#34278 W2).
-      const accepted=this.upsert(Wire.has(result,'todo') ? updated : acceptedTodoPatch(row.data(),updated,patchBody),owner.managerId);
+      const accepted=this.upsert(updated,owner.managerId);
       if (!sameTodoDue(due,{at:accepted.dueAt,day:accepted.dueDate})) { this.error='request_updated'; return false; }
       this.undoTodo=undo ? '' : todo.id; this.movedManager=owner.managerId; this.movedFrom=old; this.movedTo=due; return true;
     } catch (failure) { if (current()) this.error=this.errorCode(failure as Error); return false;
@@ -1971,7 +1959,10 @@ export class TodoWorkspace {
 
   private itemWriteData(result: Record<string, Object>, owner: TodoOwnerSnapshot, id: string = ''): Record<string, Object> {
     if (owner.source !== 'personal_todos') {
-      // /tasks PATCH answers {"task": TaskWritten}; legacy /todos answers the wide {"todo":…}.
+      // itemWrite keeps ack-validated item writes on the wide /todos prefix, which answers
+      // {"todo":…}. Accept {"task": TaskWritten} too so a canonical /tasks twin reply (or a
+      // future path change) still unwraps; callers that validate due/remind/priority/project
+      // require the wide row and must not be pointed at the narrow envelope.
       return taskAckRow(result) || Wire.object(result, 'todo');
     }
     try { return personalTodoData(parsePersonalTodoItemResponse(result, id)); }
@@ -2133,12 +2124,10 @@ export class TodoWorkspace {
     if (!result) { if (this.error==='permission_denied') this.detailReadOnly=true; return false; }
     const data=this.itemWriteData(result, owner, todo.id);
     if (Wire.text(data,'id')!==todo.id || Wire.text(data,'manager',owner.managerId)!==owner.managerId) { this.error='request_updated'; return false; }
-    // The /tasks ack is the narrow TaskWritten: re-apply the sent patch so the kept row reflects an
-    // accepted plan edit instead of a value the reply cannot report (#34278 W2).
-    const updated=this.upsert(Wire.has(result,'todo') ? data : acceptedTodoPatch(todo.data(),data,body),owner.managerId);
+    const updated=this.upsert(data,owner.managerId);
     this.recordOutOfScopeIfNeeded(updated);
     if (!this.editorOpen && this.titleDraft===todo.title) this.titleDraft=updated.title;
-    if (!todoDetailPatchAccepted(body,updated.data())) { this.error='todo_detail_unsupported'; return false; }
+    if (!todoDetailPatchAccepted(body,data)) { this.error='todo_detail_unsupported'; return false; }
     return true;
   }
 
