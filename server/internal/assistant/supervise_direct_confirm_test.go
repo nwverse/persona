@@ -253,7 +253,8 @@ func TestDirectSpecialDigestUnconfirmedStaysQueued(t *testing.T) {
 		}
 		g, ok := pendingPRConflict(s, task.ID)
 		failSupervisionIf(t, !ok, "no pending PR conflict signal")
-		if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}) {
+		now := time.Now()
+		if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", now, time.Time{}) {
 			t.Fatal("untried special digest should stay pending for revalidation, not queue")
 		}
 		if q := s.queuedFor("conv1"); q != 0 {
@@ -263,8 +264,7 @@ func TestDirectSpecialDigestUnconfirmedStaysQueued(t *testing.T) {
 		for _, status := range []string{proto.StatusWorking, proto.StatusIdle} {
 			s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: status}})
 			g, pending := pendingPRConflict(s, task.ID)
-			if wait, _ := digestWait(time.Now(), time.Time{}, []superviseSignal{g}, superviseTimings{}); !pending ||
-				(wait < supervisequeue.HoldMin-time.Second) != (status == proto.StatusIdle) {
+			if wait, _ := digestWait(now, time.Time{}, []superviseSignal{g}, superviseTimings{}); !pending || (wait < supervisequeue.HoldMin) != (status == proto.StatusIdle) {
 				t.Fatalf("recipient %s: pending=%v, due in %s", status, pending, wait)
 			}
 		}

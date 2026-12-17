@@ -768,7 +768,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
 	if blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
-		s.restoreDeferred(kept, now, prev, supervisequeue.InTurn(c, ok, to))
+		if s.restoreDeferred(kept, now, prev, supervisequeue.InTurn(c, ok, to)) {
+			s.logf("supervise: %d signal(s) put back until conversation %s can take them", len(entries), short(to))
+		}
 		return false
 	}
 	if managed || blocked || result {

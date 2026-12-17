@@ -73,3 +73,32 @@ func TestHoldReleasesWhenTheBusyRecipientIsFree(t *testing.T) {
 		t.Fatal("releasing the hold reset its backoff")
 	}
 }
+
+// The same stretch put back twice keeps the longer wait; only the first put-back and the one that first reaches
+// HoldMax are worth a log line.
+func TestHoldLaterAndNotable(t *testing.T) {
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	short, long := Hold{}.Defer(now, now.Add(time.Second), ""), Hold{}.Defer(now, time.Time{}, "")
+	if !short.Later(long).Due(time.Time{}).Equal(long.Due(time.Time{})) || !long.Later(short).Due(time.Time{}).Equal(long.Due(time.Time{})) {
+		t.Fatal("Later did not keep the longer wait")
+	}
+	var h Hold
+	var notable []int
+	for n := 1; n <= 12; n++ {
+		if h = h.Defer(now, time.Time{}, ""); h.Notable() {
+			notable = append(notable, n)
+		}
+	}
+	if len(notable) != 2 || notable[0] != 1 || notable[1] != 4 { // 15 s, 30 s, 60 s, then 2 min from the fourth
+		t.Fatalf("notable put-backs %v, want [1 4]", notable)
+	}
+}
+
+// A time within the gathering second is due; an exact one (an outage recovery) is held until it has passed.
+func TestHoldsGivesASecondUnlessExact(t *testing.T) {
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	soon := now.Add(500 * time.Millisecond)
+	if Holds(soon, now, false) || !Holds(soon, now, true) || !Holds(now.Add(2*time.Second), now, false) || Holds(now, now, true) {
+		t.Fatal("Holds misjudged the gathering second")
+	}
+}
