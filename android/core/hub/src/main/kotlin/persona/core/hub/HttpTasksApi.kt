@@ -94,7 +94,14 @@ private const val OP_ID_HEADER = "X-Persona-Op-Id"
  *
  * A bare 404 with no JSON code is the older plain ServeMux fallback, which also ran no handler. Domain handlers always
  * emit a code. These are the only write-replay triggers (#34278 ARK P2; docs/protocol/rolling-upgrade-compatibility.md:
- * a side-effecting request must not be retried under the other name after a failure). 405/501 are never replayed.
+ * a side-effecting request must not be retried under the other name after a failure).
+ *
+ * A 405 is replayable only with the same pre-handler proof. On an N-1 hub the literal route `POST /tasks/accept-verifications`
+ * collides with the method-specific wildcard `GET/PATCH/DELETE /tasks/{id}`: ServeMux rejects it before any handler runs.
+ * The raw fallback is the exact plain text "Method Not Allowed"; the JSON router wrapper instead emits code
+ * `method_not_allowed` with the standard status text localized by `apierr` (pinned by the hub's
+ * `TestFallbackRouteLanguage`, identical in v0.20.0 and main). A handler 405 carries a business code or a domain
+ * sentence and is never replayed. 501 stays non-replayable.
  */
 private const val ROUTER_NOT_FOUND_CODE = "not_found"
 private const val ROUTER_METHOD_NOT_ALLOWED_CODE = "method_not_allowed"
@@ -104,6 +111,16 @@ private val ROUTER_STANDARD_NOT_FOUND_MESSAGES = setOf(
     "The requested resource was not found.",
     "找不到请求的内容。", // i18n-ignore: hub router zh-Hans standard status body
     "要求された内容が見つかりません。", // i18n-ignore: hub router ja standard status body
+)
+
+/** ServeMux's raw `http.StatusText(405)` body, which the unwrapped fallback writes verbatim before any handler. */
+private const val ROUTER_PLAIN_METHOD_NOT_ALLOWED = "Method Not Allowed"
+
+private val ROUTER_STANDARD_METHOD_NOT_ALLOWED_MESSAGES = setOf(
+    ROUTER_PLAIN_METHOD_NOT_ALLOWED,
+    "This operation is not supported.",
+    "当前操作不受支持。", // i18n-ignore: hub router zh-Hans standard 405 body
+    "この操作はサポートされていません。", // i18n-ignore: hub router ja standard 405 body
 )
 
 /** Pre-business-handler gates that refuse before the write executes, so the legacy twin may be tried once. */
@@ -176,10 +193,11 @@ class HttpTasksApi internal constructor(
      * handler at both patterns, so the request and response contract is unchanged.
      *
      * This is a WRITE-safe twin call. A side-effecting request may cross prefixes only when the first answer is provably
-     * from the router before any handler ran ([HubFailure.isRouterRouteMissing]) or from a pre-handler capability gate
-     * ([PRE_HANDLER_WRITE_CODES]); a handler business 404/405/501 is rethrown without a second execution. When [manager]
-     * names the recorded owner, the selector is sent both as `X-Persona-Manager` and as the coroutine `RequestManager` so
-     * the connection's `?manager=` agrees with the header (mirrors `ManagerTaskHttp`); it is applied to both attempts.
+     * from the router before any handler ran ([HubFailure.isRouterRouteMissing] / [HubFailure.isRouterMethodNotAllowed])
+     * or from a pre-handler capability gate ([PRE_HANDLER_WRITE_CODES]); a handler business 404/405/501 is rethrown
+     * without a second execution. When [manager] names the recorded owner, the selector is sent both as
+     * `X-Persona-Manager` and as the coroutine `RequestManager` so the connection's `?manager=` agrees with the header
+     * (mirrors `ManagerTaskHttp`); it is applied to both attempts.
      * The last failure (the legacy call when the twin is absent) is what callers map to their unsupported error.
      */
     private suspend fun callTasksTwin(
@@ -215,18 +233,35 @@ class HttpTasksApi internal constructor(
     }
 
     /**
-     * Whether a failed `/tasks` write may be safely re-issued once at `/todos`. Only the router's pre-handler 404
-     * signature and a pre-handler capability gate qualify: 405/501 are never replayed for a side-effecting request,
-     * and neither is any handler business refusal (including a bare `not_found` with a domain message).
+     * Whether a 405 is provably from ServeMux's method mismatch before any handler ran. Two wire shapes qualify:
+     * the unwrapped plain-text fallback (no JSON code and the exact standard "Method Not Allowed" body) and the
+     * `jsonRouteErrors` JSON answer (generic [ROUTER_METHOD_NOT_ALLOWED_CODE] plus the exact standard status text or
+     * its `Accept-Language` translation). A handler 405 — a business code, or `method_not_allowed` with a domain
+     * sentence such as "accept verifications are disabled" — matches neither and is never replayed.
+     */
+    private fun HubFailure.isRouterMethodNotAllowed(): Boolean {
+        if (status != 405) return false
+        if (code.isNullOrEmpty()) {
+            return body?.trim() == ROUTER_PLAIN_METHOD_NOT_ALLOWED
+        }
+        return code == ROUTER_METHOD_NOT_ALLOWED_CODE &&
+            message.trim() in ROUTER_STANDARD_METHOD_NOT_ALLOWED_MESSAGES
+    }
+
+    /**
+     * Whether a failed `/tasks` write may be safely re-issued once at `/todos`: the router's pre-handler 404 or 405
+     * signature, or a pre-handler capability gate. A handler business refusal (including a bare `not_found`/
+     * `method_not_allowed` with a domain message) and 501 are thrown without a second execution.
      */
     private fun HubFailure.allowsLegacyTwinRetry(): Boolean =
-        isRouterRouteMissing() || code in PRE_HANDLER_WRITE_CODES
+        isRouterRouteMissing() || isRouterMethodNotAllowed() || code in PRE_HANDLER_WRITE_CODES
 
     /**
      * Whether a final failure means this Hub/Manager simply does not implement the route (feature detection for the
-     * `*UnsupportedException` mappings). A handler business miss — a domain code or a bare `not_found` with a domain
-     * message — is not route absence and propagates with its real words. 405 is ServeMux-only for these write routes;
-     * 501 is the older "not implemented" answer. Neither is replayed.
+     * `*UnsupportedException` mappings). A handler business miss — a domain code or a generic code with a domain
+     * message — is not route absence and propagates with its real words. 501 is the older "not implemented" answer.
+     * The replay gate [allowsLegacyTwinRetry] is stricter: a router 405 is first retried at `/todos`; this mapping
+     * only sees the failure left after that attempt (or a non-replayable structured 405).
      */
     private fun HubFailure.isUnsupportedTaskRoute(): Boolean = when (status) {
         404 -> isRouterRouteMissing()

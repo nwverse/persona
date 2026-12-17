@@ -942,7 +942,8 @@ class HttpTasksApiTest {
                 assertEquals("/api/v1/todos/todo%2Fone/watch/check", server.takeRequest().path)
             }
 
-            // 405 / 501 are never replayed for a write: only the /tasks request is issued, then mapped unsupported.
+            // A structured/non-standard 405 (a handler refusal, not the router's standard status text) and 501 are
+            // never replayed for a write: only the /tasks request is issued, then mapped unsupported.
             for ((status, code) in listOf(405 to "method_not_allowed", 501 to "not_implemented")) {
                 val before = server.requestCount
                 server.enqueue(
@@ -1037,7 +1038,8 @@ class HttpTasksApiTest {
                 assertEquals("/api/v1/todos/accept-verifications", server.takeRequest().path)
             }
 
-            // 405 / 501 are not replayed for this write either: one /tasks request, then unsupported.
+            // A structured/non-standard 405 (handler refusal) and 501 are not replayed for this write either: one
+            // /tasks request, then unsupported. The provable router 405 signature is covered separately below.
             for ((status, code) in listOf(405 to "method_not_allowed", 501 to "not_implemented")) {
                 val before = server.requestCount
                 server.enqueue(MockResponse().setResponseCode(status).setBody("""{"error":"$code","code":"$code"}"""))
@@ -1266,6 +1268,115 @@ class HttpTasksApiTest {
             assertEquals("/api/v1/tasks/todo_1/spaces/mac/web", server.takeRequest().path)
             assertEquals("/api/v1/todos/todo_1/spaces/mac/web", server.takeRequest().path)
             assertEquals(before + 2, server.requestCount)
+        }
+    }
+
+    /**
+     * ARK P1 (#34278): on an N-1 hub the literal `POST /tasks/accept-verifications` collides with the method-specific
+     * wildcard `GET/PATCH/DELETE /tasks/{id}` and ServeMux rejects it before any handler runs with 405. That provable
+     * pre-handler signature must still twin to `/todos/accept-verifications`, or Accept all breaks during rolling
+     * upgrade. Covers the raw plain-text fallback and the jsonRouteErrors JSON form in every app language.
+     */
+    @Test fun serveMuxPreHandler405OnAcceptVerificationsFallsBackToTodosOnce() = runBlocking {
+        MockWebServer().use { server ->
+            val tasksApi = api(server)
+            val round = "2026-12-03T13:00:00.123Z"
+            val router405Bodies = listOf(
+                "Method Not Allowed",
+                """{"error":"Method Not Allowed","code":"method_not_allowed"}""",
+                """{"error":"This operation is not supported.","code":"method_not_allowed"}""",
+                """{"error":"当前操作不受支持。","code":"method_not_allowed"}""", // i18n-ignore: hub router body
+                """{"error":"この操作はサポートされていません。","code":"method_not_allowed"}""", // i18n-ignore: hub router body
+            )
+            val ok = """{"results":[{"todo_id":"t_1","result":"accepted"}],"accepted":1,"handled":0,"skipped":0,"failed":0}"""
+            for (body in router405Bodies) {
+                val before = server.requestCount
+                server.enqueue(MockResponse().setResponseCode(405).setBody(body))
+                server.enqueue(MockResponse().setBody(ok))
+                val reply = tasksApi.acceptVerifications(
+                    conversation = "main",
+                    items = listOf(persona.core.contracts.api.AcceptVerificationItem("t_1", round)),
+                )
+                assertEquals("${body.take(24)} must decode the legacy reply", 1, reply.accepted)
+                val first = server.takeRequest()
+                assertEquals("POST", first.method)
+                assertEquals("/api/v1/tasks/accept-verifications", first.path)
+                val second = server.takeRequest()
+                assertEquals("POST", second.method)
+                assertEquals("/api/v1/todos/accept-verifications", second.path)
+                assertEquals("$body must issue exactly two requests", before + 2, server.requestCount)
+            }
+        }
+    }
+
+    /**
+     * ARK P1 (#34278): a HANDLER-level structured 405 — a business code, or the generic `method_not_allowed` code with
+     * a domain sentence rather than the router's exact standard text — is a real refusal. The write must be issued
+     * exactly once on `/tasks` and never replayed to `/todos`.
+     */
+    @Test fun handlerLevel405IsNeverReplayedToTodos() = runBlocking {
+        MockWebServer().use { server ->
+            val tasksApi = api(server)
+            val askedAt = "2026-12-03T13:00:00.123Z"
+            data class Case(
+                val path: String,
+                val code: String,
+                val error: String,
+                val action: suspend () -> Unit,
+            )
+            val cases = listOf(
+                // A handler business code on the exact P1 route.
+                Case(
+                    "/api/v1/tasks/accept-verifications",
+                    "verifications_disabled",
+                    "accept verifications are disabled for this manager",
+                ) {
+                    tasksApi.acceptVerifications(
+                        "main",
+                        listOf(persona.core.contracts.api.AcceptVerificationItem("t_1", askedAt)),
+                    )
+                },
+                // The same generic code as the router, but a domain sentence: the message signature must reject it.
+                Case(
+                    "/api/v1/tasks/accept-verifications",
+                    "method_not_allowed",
+                    "accept verifications are disabled for this manager",
+                ) {
+                    tasksApi.acceptVerifications(
+                        "main",
+                        listOf(persona.core.contracts.api.AcceptVerificationItem("t_1", askedAt)),
+                    )
+                },
+                Case("/api/v1/tasks/t_1/retry", "method_not_allowed", "retry is not allowed in this task state") {
+                    tasksApi.retryTask("t_1")
+                },
+                Case("/api/v1/tasks/t_1/spaces/mac/web", "space_method_forbidden", "this space binding rejects the method") {
+                    tasksApi.linkTodoSpace("t_1", "mac", "web")
+                },
+            )
+
+            for (c in cases) {
+                val before = server.requestCount
+                server.enqueue(
+                    MockResponse().setResponseCode(405)
+                        .setBody("""{"error":"${c.error}","code":"${c.code}"}"""),
+                )
+                val thrown = try {
+                    c.action()
+                    null
+                } catch (t: Exception) {
+                    t
+                }
+                assertNotNull("${c.path} [${c.code}] should throw", thrown)
+                val request = server.takeRequest()
+                assertEquals(c.path, request.path)
+                assertTrue("must stay on /tasks, got ${request.path}", request.path!!.startsWith("/api/v1/tasks/"))
+                assertEquals(
+                    "${c.path} [${c.code}] must issue exactly one request (no /todos replay)",
+                    before + 1,
+                    server.requestCount,
+                )
+            }
         }
     }
 }
