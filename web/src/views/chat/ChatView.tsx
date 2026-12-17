@@ -4890,7 +4890,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
 
   const page = (
-    <div className="@container/session flex h-full min-w-0 flex-col">
+    <div className={cx("@container/session flex min-h-0 min-w-0 flex-col", embedded ? "flex-1" : "h-full")}>
       {!embedded && <Header
         session={session}
         locateTarget={locateTarget}
