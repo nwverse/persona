@@ -229,9 +229,10 @@ type pageItemLoc struct {
 	item int
 }
 
-// patchPageViewItems replaces existing components in storedView (root view or detail pages) by key, requiring each
-// replacement to match an existing component's key and type, with at most pagePatchItemsMost replacements, and
-// holding the resulting view to the page floor (wire.ParseAgentPage).
+// patchPageViewItems replaces existing components in storedView (root view or detail pages) by key (pageItemKey: a
+// component drawn without one answers to its implicit key and keeps it once replaced), requiring each replacement to
+// match an existing component's key and type, with at most pagePatchItemsMost replacements, and holding the resulting
+// view to the page floor (wire.ParseAgentPage).
 func patchPageViewItems(storedView json.RawMessage, list []json.RawMessage) (json.RawMessage, int, error) {
 	if len(list) == 0 {
 		return nil, 0, nil
@@ -251,9 +252,8 @@ func patchPageViewItems(storedView json.RawMessage, list []json.RawMessage) (jso
 	indexView := func(pageName string, view *wire.View) {
 		for si, sec := range view.Sections {
 			for ii, item := range sec.Items {
-				if item.Key != "" {
-					locs[item.Key] = append(locs[item.Key], pageItemLoc{page: pageName, sec: si, item: ii})
-				}
+				key := pageItemKey(item.Key, pageName, si, ii)
+				locs[key] = append(locs[key], pageItemLoc{page: pageName, sec: si, item: ii})
 			}
 		}
 	}

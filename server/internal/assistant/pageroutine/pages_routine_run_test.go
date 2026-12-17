@@ -148,3 +148,58 @@ func TestPageRoutineSlotPrompt(t *testing.T) {
 		}
 	}
 }
+
+// TestPageRoutineKeylessPageRuns: a dashboard drawn without component keys and kept with its routine holds the empty
+// grant Keep recorded then; its scheduled run is prepared with the page's display fields, not skipped for lack of
+// permission.
+func TestPageRoutineKeylessPageRuns(t *testing.T) {
+	ctx := t.Context()
+	url := os.Getenv(dbtest.Env)
+	if url == "" {
+		t.Skip(dbtest.Env + " is unset")
+	}
+	database, err := db.Open(ctx, url, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, fake := newFake(t)
+	service := New(promptHost{fake, views.New(promptViewsHost{store: repositorystore.New(database)})})
+	id := db.NewAssistantPageID()
+	if _, err := database.CreateAssistantPage(ctx, db.NewAssistantPage{
+		ID: id, Title: "Spending", Icon: "heart", OwnerKind: db.AssistantPageOwnerMain,
+		CreatedMachine: "server", CreatedSession: "main-1", OfferView: "view-" + id, At: time.Now(),
+		View: json.RawMessage(`{"fallback":"Spending","sections":[{"items":[{"type":"header","title":"Spending"},{"type":"stat_grid","stats":[{"label":"Spent","value":"$420"}]},{"type":"markdown","text":"Updated Monday"}]}]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := database.KeepAssistantPage(ctx, db.AssistantPageKeep{OfferView: "view-" + id, Device: "phone", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	task := schedule.Task{ID: "rt_spending", PageID: id, Title: "Spending", Prompt: "Update dashboard.", Repeat: schedule.RepeatDaily}
+	if _, _, err := database.BindAssistantPageRoutine(ctx, id, task.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.GrantAssistantPageData(ctx, db.AssistantPageGrantRow{
+		PageID: id, GranteeKind: db.AssistantPageGrantRoutine, GranteeRef: task.ID, GrantedBy: "owner",
+		CreatedAt: time.Now(), Slots: json.RawMessage(`{"items":{},"reading":false}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	header, err := service.PrepareRun(ctx, task)
+	if err != nil {
+		t.Fatalf("run skipped: %v", err)
+	}
+	if !strings.Contains(header, `"auto.1.2":"stat_grid"`) || strings.Contains(header, "markdown") {
+		t.Fatalf("run header: %s", header)
+	}
+	if _, err := database.RevokeAssistantPageData(ctx, id, db.AssistantPageGrantRoutine, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if header, err := service.PrepareRun(ctx, task); err == nil || header != "" {
+		t.Fatalf("revoked grant: %s %v", header, err)
+	}
+}
