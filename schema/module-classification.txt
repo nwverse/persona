@@ -119,6 +119,7 @@ go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexdiscovery core
 go server/internal/agentexec/codex/codexhierarchy core
 go server/internal/agentexec/codex/codexhistory core
+go server/internal/agentexec/codex/codexhome core
 go server/internal/agentexec/codex/codexhooks core
 go server/internal/agentexec/codex/codexlivetools core
 go server/internal/agentexec/codex/codexmodel core
