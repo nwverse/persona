@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -21,8 +20,7 @@ type pageSlots struct {
 type pendingPageReading struct{}
 
 // pageDisplayItems are the components of a stored page view (root and detail pages) a bound routine could be given,
-// by key (pageItemKey): the key used once, and in one of the closed shapes of safeSlotFields. A component without a
-// key is given its implicit one, so get shows it and patch sends it back. Numbers stay json.Number.
+// by key: keyed, the key used once, and in one of the closed shapes of safeSlotFields. Numbers stay json.Number.
 func pageDisplayItems(raw json.RawMessage) map[string]map[string]any {
 	type section struct {
 		Items []map[string]any `json:"items"`
@@ -39,47 +37,26 @@ func pageDisplayItems(raw json.RawMessage) map[string]map[string]any {
 	if decoder.Decode(&view) != nil {
 		return nil
 	}
+	sections := view.Sections
+	for _, detail := range view.Pages {
+		sections = append(sections, detail.Sections...)
+	}
 	items := make(map[string]map[string]any)
 	seen := map[string]bool{}
-	add := func(page string, sections []section) {
-		for si, section := range sections {
-			for ii, item := range section.Items {
-				own, _ := item["key"].(string)
-				key := pageItemKey(own, page, si, ii)
-				if seen[key] {
-					delete(items, key)
-					continue
-				}
-				seen[key] = true
-				if own == "" {
-					item["key"] = key
-				}
-				if strings.TrimSpace(key) != "" && safeSlotFields(item) {
-					items[key] = item
-				}
+	for _, section := range sections {
+		for _, item := range section.Items {
+			key, _ := item["key"].(string)
+			if seen[key] {
+				delete(items, key)
+				continue
+			}
+			seen[key] = true
+			if strings.TrimSpace(key) != "" && safeSlotFields(item) {
+				items[key] = item
 			}
 		}
 	}
-	add("", view.Sections)
-	for name, detail := range view.Pages {
-		add(name, detail.Sections)
-	}
 	return items
-}
-
-// pageItemKey is the key a stored component answers to as a routine's slot and in a patch: its own key, or, when it
-// has none, an implicit one from its place (detail page, "" for the root view; section and item, from 0). Assistants
-// draw dashboards without keys, and a kept page's layout is fixed, so the place names the same component on every
-// run; a patch stores the key on the component in place, which keeps it. An own key equal to an implicit one makes
-// both ambiguous, and neither is a slot (pageDisplayItems).
-func pageItemKey(own, page string, sec, item int) string {
-	if own != "" {
-		return own
-	}
-	if page == "" {
-		return fmt.Sprintf("auto.%d.%d", sec+1, item+1)
-	}
-	return fmt.Sprintf("auto.%s.%d.%d", page, sec+1, item+1)
 }
 
 func declaredPageSlots(page *db.AssistantPageRow) pageSlots {
@@ -97,11 +74,6 @@ func pageHasRoutineData(p *db.AssistantPageRow) bool {
 	return slots.Reading || len(slots.Items) > 0
 }
 
-// EffectivePageSlots is what page's routine may update under its grant raw: the declared display fields the grant
-// names. A NULL grant (from before slots) is the watch reading alone. A grant naming nothing is Keep's default on a
-// page that declared nothing when it was kept (the menu never offers an empty choice), so it stands for what Keep
-// grants today, every declared display field; without that, a page kept before its components had keys could never
-// be refreshed without the owner granting again.
 func EffectivePageSlots(page *db.AssistantPageRow, raw json.RawMessage) (pageSlots, error) {
 	declared := declaredPageSlots(page)
 	if len(raw) == 0 {
@@ -113,9 +85,6 @@ func EffectivePageSlots(page *db.AssistantPageRow, raw json.RawMessage) (pageSlo
 	var granted pageSlots
 	if json.Unmarshal(raw, &granted) != nil {
 		return pageSlots{}, db.ErrPageSlotDenied
-	}
-	if !granted.Reading && len(granted.Items) == 0 {
-		granted = declared
 	}
 	declared.Reading = declared.Reading && granted.Reading
 	for key, kind := range declared.Items {

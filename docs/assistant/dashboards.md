@@ -13,11 +13,7 @@ Keeping a dashboard with a bound routine records the watch and eligible display 
 
 A display field is a component whose key appears once on the page (root or detail pages) and that has one of the closed
 data shapes below (#33627). The routine replaces it whole, with the same key and the same type, and only while the
-owner's grant covers that key. A component drawn without a key answers to an implicit one from its place, `auto.<section>.<item>`
-on the root view and `auto.<detail page>.<section>.<item>` on a detail page, counted from 1 (`pageItemKey`, #34121):
-assistants draw dashboards without keys, and a kept page's layout does not change, so the place names the same
-component on every run. `get` shows the implicit key, and a patch stores it on the component in place. A component
-whose own key equals another's implicit key is ambiguous, and neither is a display field:
+owner's grant covers that key:
 
 | Type | Fields the routine may write |
 | --- | --- |
@@ -52,10 +48,7 @@ Grants record keys and types, not fields. A grant saved before these shapes (#33
 named: a NULL grant stays readings only, and a granted `metric` key can now also refresh its `detail`, its `tone`
 (`neutral`, `positive` or `caution`) and its `spark`, with the same key and type. No existing grant covers a
 `progress`, `stat_grid`, `chart`, `table` or `graph` until the owner grants it in **Choose what can refresh** (or keeps
-a new page with a bound routine). The exception is a grant that names nothing (no readings, no field): only Keep writes
-one, on a page that declared nothing when it was kept (before implicit keys, a page drawn without keys), and the menu
-never offers it, so it reads as what Keep grants today: every display field the page declares (`EffectivePageSlots`,
-#34121). Without that, such a page's routine was skipped on every run as having no permission.
+a new page with a bound routine).
 
 The manager locks the kept page and its grant together before using the existing reading and patch writers. Revocation and refresh are serialized. An already committed refresh remains visible. A refresh that reaches the lock after revocation, removal or pause cannot write. Use `expected_version` for a conditional refresh and `get` to inspect the currently authorized values.
 
