@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const superviseDedupKey = "assistant.supervision_dedup"
@@ -671,13 +672,46 @@ func deferSignal(g superviseSignal, now, retry time.Time) superviseSignal {
 }
 
 // restoreDeferred is restoreDigest for signals that could not go at now and must not be retried before their hold
-// (deferSignal): a wake not yet due, or a recipient still busy. retry is the wake to recheck at; zero: none.
-func (s *Service) restoreDeferred(signals []superviseSignal, now, retry, prev time.Time) {
+// (deferSignal): a wake not yet due, or a recipient still busy. retry is the wake to recheck at (zero: none); busyTo
+// is the recipient seen in its turn, whose end releases the hold early (zero: none).
+func (s *Service) restoreDeferred(signals []superviseSignal, now, retry, prev time.Time, busyTo string) {
 	held := make([]superviseSignal, len(signals))
 	for i, g := range signals {
 		held[i] = deferSignal(g, now, retry)
+		held[i].deferredTo = busyTo
 	}
 	s.restoreDigest(held, now, prev)
+}
+
+// releaseBusyHolds lets the signals held for a recipient's turn go as soon as list shows that recipient out of it, so
+// the backoff never delays a message the recipient can now take.
+func (s *Service) releaseBusyHolds(list []proto.Session) {
+	b := &s.supervise
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var free map[string]bool
+	released := false
+	for id, g := range b.pending {
+		if g.deferredTo == "" {
+			continue
+		}
+		if free == nil {
+			free = map[string]bool{}
+			for _, c := range list {
+				if c.Status != proto.StatusWorking && !c.Starting {
+					free[c.SessionID] = true
+				}
+			}
+		}
+		if free[g.deferredTo] {
+			g.deferredUntil, g.deferredTo = time.Time{}, ""
+			b.pending[id] = g
+			released = true
+		}
+	}
+	if released {
+		s.scheduleDigestLocked(time.Now())
+	}
 }
 
 func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
@@ -713,7 +747,7 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 		if cur, newer := b.pending[g.id()]; !newer {
 			b.pending[g.id()] = g
 		} else if cur.Key == g.Key && g.deferredUntil.After(cur.deferredUntil) {
-			cur.deferredUntil, cur.deferrals = g.deferredUntil, g.deferrals // the same stretch raised meanwhile keeps the hold
+			cur.deferredUntil, cur.deferrals, cur.deferredTo = g.deferredUntil, g.deferrals, g.deferredTo // the same stretch raised meanwhile keeps the hold
 			b.pending[g.id()] = cur
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both

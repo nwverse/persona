@@ -768,12 +768,16 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	c, ok := s.session(ctx, toMachine, to)
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
+	busyTo := "" // the recipient in its turn: its end, not only the backoff, releases what is held for it
+	if ok && (c.Status == proto.StatusWorking || c.Starting) {
+		busyTo = to
+	}
 	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
-		s.restoreDeferred(kept, now, time.Time{}, prev) // the recipient is busy: try again after the backoff
+		s.restoreDeferred(kept, now, time.Time{}, prev, busyTo) // the recipient cannot take it now: try again later
 		return false
 	}
 	if managed || blocked || result {
-		if !s.queueDigest(to, msg, kept, now, prev) {
+		if !s.queueDigestFor(to, msg, kept, now, prev, busyTo) {
 			return false
 		}
 		logSent()
@@ -805,7 +809,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				func(g superviseSignal) bool { return g.Kind == sigDecisionReply },
 				func(g *superviseSignal) { g.InterruptAttempted = true })
 		}
-		if s.queueDigest(to, msg, kept, now, prev) {
+		if s.queueDigestFor(to, msg, kept, now, prev, busyTo) {
 			logSent()
 			accepted = true
 			s.publish(ctx)
@@ -884,6 +888,12 @@ func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
 // place), the message still queued for it (supervise.queued) stays as it was, the last message is prev again (nothing went
 // out), and the digest is tried again in the urgent gap, or later when the gap after prev has not passed yet.
 func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, at, prev time.Time) bool {
+	return s.queueDigestFor(to, msg, kept, at, prev, "")
+}
+
+// queueDigestFor is queueDigest knowing busyTo, the recipient seen in its turn (restoreDeferred): signals it holds
+// back for revalidation are released when that turn ends.
+func (s *Service) queueDigestFor(to string, msg relayMsg, kept []superviseSignal, at, prev time.Time, busyTo string) bool {
 	tried := !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()
 	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
@@ -891,7 +901,7 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
 		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567). They
 		// wait out a backoff first: the recipient that could not take them now is not asked again at once.
-		s.restoreDeferred(kept, at, time.Time{}, prev)
+		s.restoreDeferred(kept, at, time.Time{}, prev, busyTo)
 		return false
 	}
 	wasInterject := msg.Interject

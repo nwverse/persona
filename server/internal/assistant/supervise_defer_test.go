@@ -143,4 +143,22 @@ func TestBusyRecipientRevalidationSignalIsHeld(t *testing.T) {
 	if wait := dueIn(t, held, now); wait < superviseDeferMin {
 		t.Fatalf("the put-back signal is due again in %s, want a hold of at least %s", wait, superviseDeferMin)
 	}
+
+	// Listed still in its turn, the recipient keeps the hold; listed out of it, the hold ends at once rather than
+	// after the backoff.
+	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
+	s.drainRelays("server", []proto.Session{busy})
+	if g, _ := pendingPRConflict(s, task.ID); dueIn(t, g, now) < superviseDeferMin {
+		t.Fatal("a recipient still in its turn released the hold")
+	}
+	idle := busy
+	idle.Status = proto.StatusIdle
+	s.drainRelays("server", []proto.Session{idle})
+	released, ok := pendingPRConflict(s, task.ID)
+	if !ok {
+		t.Fatal("the held signal is no longer pending")
+	}
+	if wait := dueIn(t, released, now); wait != 0 {
+		t.Fatalf("the recipient's turn ended but the signal still waits %s", wait)
+	}
 }

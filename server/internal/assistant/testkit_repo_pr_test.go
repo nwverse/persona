@@ -442,6 +442,7 @@ func sendPendingPRConflicts(t testing.TB, s *Service) {
 	for id, g := range b.pending {
 		g.batchTo, g.batchUntil = "", time.Time{}
 		g.At = time.Now().Add(-2 * time.Hour)
+		g.deferredUntil, g.deferredTo = time.Time{}, "" // the clock advanced past any retry hold
 		b.pending[id] = g
 	}
 	b.last = time.Time{}
