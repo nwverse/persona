@@ -517,13 +517,11 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
   let lastResult = previousResult;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw abortError(signal);
-    // A resume retried at once meets the same unreachable Google. Wait for agy's next successful settings fetch, or
-    // for this attempt's even share of what is left of the budget, keeping one share for the last resume itself.
-    if (reason === "google_unreachable") await this._awaitNativeLog(child, GOOGLE_REACHED_MARKER, (deadline - Date.now()) / (maxRetries - attempt + 1), signal);
     // The resume RPC can return before a heavily loaded mcp-proxy finishes tools/list and writes its pid into this
     // attempt's receipt. Poll that receipt first; when it confirms, discovery already succeeded and resending resume
     // would make _prepareMcp unlink the live receipt and kill the half-started proxy. The last resume's result is
-    // still the valid configuration, so return it without another RPC.
+    // still the valid configuration, so return it without another RPC. This check also runs on the final attempt,
+    // because the last resume's proxy can still confirm late even though no further reconnect follows.
     if (reason === "discovery_unconfirmed" && await this._awaitMcpReceiptConfirmation(probe, deadline, signal)) {
       if (!this._sessionSeqValid(sessionId, child, seq)) {
         reason = "session_changed";
@@ -533,7 +531,12 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
       this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "recovered", attempt, waitedReceipt: true }));
       return lastResult;
     }
+    // The final attempt has no following resume. Any wait that only prepares the next reconnect (Google marker or
+    // backoff) would be discarded and could spend the whole remaining budget before the refusal, so stop here.
     if (attempt === maxRetries) break;
+    // A resume retried at once meets the same unreachable Google. Wait for agy's next successful settings fetch, or
+    // for this attempt's share of what is left of the budget, keeping one share for the next resume itself.
+    if (reason === "google_unreachable") await this._awaitNativeLog(child, GOOGLE_REACHED_MARKER, (deadline - Date.now()) / (maxRetries - attempt + 1), signal);
     // Still unconfirmed: back off before reconnecting so a cold proxy gets a fair window instead of the old 50/100 ms
     // burst that accumulated only ~150 ms and could rip a starting proxy down.
     if (reason === "discovery_unconfirmed") {

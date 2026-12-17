@@ -709,6 +709,29 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     assert.equal(client._discoveryBackoffMs(1, now), 0)
   })
 
+  it('does not spend the budget on a Google marker wait after the final retry (ma-review P2)', TIMEOUT, async () => {
+    const client = new AgyAcpClient({ mcpPreloadRetryLimit: 1, mcpPreloadRecoveryBudgetMs: 5_000 })
+    // No native log ever contains the reached marker, so every wait would run to its slice. Count waits and make
+    // _awaitNativeLog record the requested window; the final iteration must not call it at all.
+    let waits = 0
+    const waitWindows = []
+    client._awaitNativeLog = async (_child, _marker, ms) => { waits++; waitWindows.push(ms) }
+    client._sessionSeqValid = () => true
+    client.call = async () => ({ models: {} })
+    client._mcpPreloadIssue = () => 'google_unreachable'
+    const started = Date.now()
+    await assert.rejects(
+      client._recoverMcpPreload({
+        sessionId: 's-google-final', params: { cwd: process.cwd() }, originMethod: 'session/resume',
+        probe: { child: {}, receipt: undefined }, seq: 1, signal: undefined, timeoutMs: 100, reason: 'google_unreachable',
+      }),
+      { code: 'agy_mcp_unavailable' },
+    )
+    const elapsed = Date.now() - started
+    assert.equal(waits, 1, 'only the wait before the one retry resume runs; the discarded final wait is skipped')
+    assert.ok(elapsed < 1_500, `the refusal must not wait the full budget, took ${elapsed} ms`)
+  })
+
   it('polls the current receipt within its window and stops once the window expires', TIMEOUT, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-receipt-wait-'))
     try {
