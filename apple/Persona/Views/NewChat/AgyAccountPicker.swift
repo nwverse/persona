@@ -1,3 +1,4 @@
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 
@@ -168,6 +169,10 @@ struct AgyAccountPicker: View {
     var pick: (AgyAccountChoice) -> Void
     @State private var managing = false
 
+    private var showsManageAccounts: Bool {
+        app.link(profiles.machine.group)?.agyAccountsShellPlacements.showsAgyManageAccounts ?? true
+    }
+
     var body: some View {
         let accounts = profiles.accounts
         let online = profiles.online(app)
@@ -194,8 +199,10 @@ struct AgyAccountPicker: View {
                     .accessibilityIdentifier("agy.account.\(account.id)")
                 }
             }
-            Button("Manage Antigravity accounts") { managing = true }
-                .lineLimit(1)
+            if showsManageAccounts {
+                Button("Manage Antigravity accounts") { managing = true }
+                    .lineLimit(1)
+            }
         }
         .navigationTitle("Choose an account")
         .themedPage()
