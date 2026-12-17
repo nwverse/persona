@@ -2297,7 +2297,7 @@ func wakeRound(s *Service, gs ...superviseSignal) {
 		s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
 	}
 	for id, g := range b.pending {
-		g.deferredUntil = time.Time{} // a round is due: the clock advanced past any retry hold (deferSignal)
+		g.hold = superviseSignal{}.hold // the round is due: past any put-back's hold too
 		b.pending[id] = g
 	}
 	b.last = time.Time{}
