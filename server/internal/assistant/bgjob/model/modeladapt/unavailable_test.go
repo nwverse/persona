@@ -53,12 +53,12 @@ func TestUnavailableDoesNotArmForRestingOrStartupGrace(t *testing.T) {
 	running := j
 	running.ObservedState = w.StateRunning
 	running.StoppedAt = nil
-	armed := Observe(running, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"}, true)
+	armed := ObserveStartup(running, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"})
 	if armed.StoppedAt == nil {
 		t.Fatal("grace must preserve the first-unavailable timestamp for later")
 	}
 	armed.UpdatedAt = base.Add(16 * time.Minute)
-	held := Observe(armed, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"}, true)
+	held := ObserveStartup(armed, w.JobSnapshot{State: w.StateUnavailable, ReasonCode: "extension_unavailable"})
 	if held.AlertState != "healthy" {
 		t.Fatalf("startup grace opened an incident: %+v", held)
 	}

@@ -29,10 +29,15 @@ func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 
 // Observe uses the manager observation time, never a future probe timestamp.
 // A heartbeat can only reset the stall timer for sources without a cursor requirement.
-func Observe(j w.Job, s w.JobSnapshot, grace ...bool) w.Job {
+func Observe(j w.Job, s w.JobSnapshot) w.Job { return observe(j, s, false) }
+
+// ObserveStartup keeps the manager's first-scan grace for probe outages while
+// still recording when an unavailable interval began.
+func ObserveStartup(j w.Job, s w.JobSnapshot) w.Job { return observe(j, s, true) }
+
+func observe(j w.Job, s w.JobSnapshot, inGrace bool) w.Job {
 	now := j.UpdatedAt
 	previousObserved := j.ObservedState
-	inGrace := len(grace) > 0 && grace[0]
 	j.LastPolledAt = &now
 	j.NextPollAt = now.Add(seconds(j.PollIntervalSec))
 	if s.State == w.StateUnknown && s.ReasonCode == "idle" {
