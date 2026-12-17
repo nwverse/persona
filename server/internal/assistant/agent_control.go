@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -1088,6 +1089,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Handoff    *taskHandoffReceipt     `json:"handoff_receipt"`
 		Findings   *[]investigationFinding `json:"findings"`
 		Watch      *agentParkWatchRequest  `json:"watch"`
+		QuietUntil *string                 `json:"quiet_until"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
@@ -1102,6 +1104,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if !a.Kind.Valid() {
 		return "", fmt.Errorf("kind must be progress, question, blocked or done")
 	}
+	quietNow := now // receipt time, before ReportID replay moves `now` to reported_at
+
 	if a.Kind == upReportBlocked {
 		taskapp.FillReportedWaitTime(a.Wait)
 	}
@@ -1259,6 +1263,34 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", supervisequeue.NewReportRateLimitError(reportLimit, reportWindow, supervisequeue.RetryAfterSeconds(retryAfter))
 	}
 	reserved = true
+	// Apply the bounded quiet declaration after validation/rate-limit. An expired or
+	// unparseable value is ignored (Apply=false), never rejecting the replayed report.
+	if a.QuietUntil != nil && t.Supervision != nil {
+		if _, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+			cur := stallpolicy.QuietFromPointers(v.QuietUntil, v.QuietSince)
+			r := stallpolicy.ApplyReport(stallpolicy.NewReportInput(true, *a.QuietUntil, quietNow, cur))
+			if !r.Apply() {
+				return false
+			}
+			if r.Clear() {
+				// Empty declaration ends the window but keeps QuietSince; only a new round clears it.
+				if v.QuietUntil == nil {
+					return false
+				}
+				v.QuietUntil = nil
+				return true
+			}
+			st := r.State()
+			if v.QuietUntil != nil && v.QuietUntil.Equal(st.Until()) && v.QuietSince != nil && v.QuietSince.Equal(st.Since()) {
+				return false
+			}
+			u, sc := st.Until(), st.Since()
+			v.QuietUntil, v.QuietSince = &u, &sc
+			return true
+		}); err != nil {
+			return "", err
+		}
+	}
 	// A blocked update may add findings, but cannot declare a clean completion.
 	if a.Findings != nil && (a.Kind == upReportDone || len(findings) != 0) {
 		version, err := s.recordInvestigationFindings(ctx, t, SessionRef{MachineID: machine, SessionID: session}, findings, now)
