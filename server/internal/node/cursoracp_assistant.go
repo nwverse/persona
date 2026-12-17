@@ -22,6 +22,12 @@ const (
 	cursorAssistantPoCEnv = cursor.AssistantPoCEnv
 
 	cursorAssistantPendingPrefix = cursor.AssistantPendingPrefix
+
+	// Tri-state values for Node.cursorAssistantCfg so zero value (unset) is distinguishable
+	// from an explicit node.configure {"cursor_assistant": false}.
+	cursorAssistantUnset int32 = 0
+	cursorAssistantOn    int32 = 1
+	cursorAssistantOff   int32 = -1
 )
 
 var (
@@ -39,15 +45,24 @@ type cursorAssistantRoot struct {
 func cursorAssistantEnvOverride() (on bool, set bool) { return cursor.AssistantEnvOverride() }
 
 func (n *Node) setCursorAssistant(on bool) {
-	if n != nil {
-		n.cursorAssistantOn.Store(on)
+	if n == nil {
+		return
+	}
+	if on {
+		n.cursorAssistantCfg.Store(cursorAssistantOn)
+	} else {
+		n.cursorAssistantCfg.Store(cursorAssistantOff)
 	}
 }
 
 // cursorAssistantEnabled reports whether this node allows Cursor ACP main-assistant sessions.
-// Default semantics are configuration-driven via node.configure {"cursor_assistant": bool}
-// (off by default); env PERSONA_CURSOR_ASSISTANT (or legacy PERSONA_CURSOR_ASSISTANT_POC)
-// acts as a test/emergency override. Cursor ACP itself must also be enabled.
+// Precedence:
+//  1. Cursor ACP must be enabled (respects node.configure cursor_acp=false, PERSONA_CURSOR_ACP=0,
+//     and <node-dir>/cursor-acp.off).
+//  2. Explicit env PERSONA_CURSOR_ASSISTANT (or legacy PERSONA_CURSOR_ASSISTANT_POC) overrides
+//     configuration as a kill-switch ("0"/"false") or test toggle ("1"/"true").
+//  3. Tri-state node.configure {"cursor_assistant": bool}: explicit false disables; unset or
+//     explicit true enables by default.
 func (n *Node) cursorAssistantEnabled() bool {
 	if n == nil || !n.cursorACPEnabled() {
 		return false
@@ -55,7 +70,7 @@ func (n *Node) cursorAssistantEnabled() bool {
 	if on, set := cursorAssistantEnvOverride(); set {
 		return on
 	}
-	return n.cursorAssistantOn.Load()
+	return n.cursorAssistantCfg.Load() != cursorAssistantOff
 }
 
 func (n *Node) cursorACPRuntime() *runtimeConn {

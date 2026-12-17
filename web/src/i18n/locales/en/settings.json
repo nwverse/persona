@@ -242,6 +242,6 @@
   "cursor_default_permission_mode_hint": "Used when starting a new Cursor session without an explicit mode. Existing sessions keep their own mode when resumed.",
   "cursor_default_permission_mode_saved": "Saved Cursor default permission mode",
   "cursor_assistant_label": "Allow for Main Chat",
-  "cursor_assistant_hint": "Let capable computers use Cursor for Persona Main Chat. Once turned on, choose Cursor under Settings › Model Configuration › Main Chat.",
+  "cursor_assistant_hint": "Enabled by default on computers where Cursor is detected, allowing Cursor under Settings › Model Configuration › Main Chat. Turn off to disallow Cursor for Main Chat.",
   "cursor_assistant_saved": "Saved Cursor Main Chat setting"
 }

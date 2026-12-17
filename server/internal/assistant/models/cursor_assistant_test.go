@@ -15,9 +15,32 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type cursorAssistantTestHost struct {
+	*cursorPermModeHost
+	launchers []proto.Launcher
+}
+
+func (h *cursorAssistantTestHost) Call(ctx context.Context, device, method string, params, out any) error {
+	if device == h.device.ID && method == assistantwire.DeviceLaunchersList {
+		if rawOut, ok := out.(*json.RawMessage); ok {
+			b, err := json.Marshal(map[string]any{"launchers": h.launchers})
+			if err != nil {
+				return err
+			}
+			*rawOut = b
+			return nil
+		}
+	}
+	return h.cursorPermModeHost.Call(ctx, device, method, params, out)
+}
+
 func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
-	h := &cursorPermModeHost{
-		launcherDefaultsHost: &launcherDefaultsHost{launcherInventoryHost: newLauncherInventoryHost()},
+	cursorEntry := proto.Launcher{Name: "cursor", Agent: "cursor", Source: "zshrc", DisplayName: "Cursor"}
+	h := &cursorAssistantTestHost{
+		cursorPermModeHost: &cursorPermModeHost{
+			launcherDefaultsHost: &launcherDefaultsHost{launcherInventoryHost: newLauncherInventoryHost()},
+		},
+		launchers: []proto.Launcher{cursorEntry},
 	}
 	h.device.ExternalInventory = false
 	if err := h.Store().PutSetting(t.Context(), discoveredOptInKey, defaultDiscoveredOptInStore()); err != nil {
@@ -25,16 +48,41 @@ func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
 	}
 	c := New(h)
 	c.models.Zshrc = map[string][]proto.Launcher{
-		"server": {
-			{Name: "cursor", Agent: "cursor", Source: "zshrc", DisplayName: "Cursor"},
-		},
+		"server": {cursorEntry},
 	}
 	c.LauncherRoutes()
 	c.MachineLauncherRoutes()
 
-	// Default is false (opt-in / fail-closed).
-	if c.CursorAssistantEnabled(t.Context()) {
-		t.Fatal("default CursorAssistantEnabled = true, want false")
+	// Default is true when unset (detected & capable => enabled by default).
+	if !c.CursorAssistantEnabled(t.Context()) {
+		t.Fatal("default CursorAssistantEnabled = false, want true")
+	}
+
+	readCursorLauncherListView := func() LauncherView {
+		t.Helper()
+		listReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/launchers", nil)
+		listW := httptest.NewRecorder()
+		h.mux.ServeHTTP(listW, listReq)
+		if listW.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/launchers = %d %s, want 200", listW.Code, listW.Body.String())
+		}
+		var listResp struct {
+			Launchers []LauncherView `json:"launchers"`
+		}
+		if err := json.Unmarshal(listW.Body.Bytes(), &listResp); err != nil {
+			t.Fatalf("decode GET /api/v1/launchers: %v", err)
+		}
+		for _, v := range listResp.Launchers {
+			if v.Name == "cursor" {
+				return v
+			}
+		}
+		t.Fatalf("cursor launcher missing from GET /api/v1/launchers: %+v", listResp.Launchers)
+		return LauncherView{}
+	}
+
+	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || !*v.AssistantEnabled {
+		t.Fatalf("default GET /api/v1/launchers cursor assistant_enabled = %v, want true", v.AssistantEnabled)
 	}
 
 	readCursorAssistantCall := func() (found bool, on bool) {
@@ -52,42 +100,60 @@ func TestCursorAssistantSettingAndNodeConfigure(t *testing.T) {
 		return false, false
 	}
 
-	if found, on := readCursorAssistantCall(); !found || on {
-		t.Fatalf("NodeConnectCalls cursor_assistant = (found=%v, on=%v), want (true, false)", found, on)
-	}
-
-	// PUT /api/v1/launchers/cursor {"assistant_enabled": true} persists and returns true.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":true}`))
-	w := httptest.NewRecorder()
-	h.mux.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/launchers/cursor = %d %s, want 200", w.Code, w.Body.String())
-	}
-	var putResp struct {
-		Launcher LauncherView `json:"launcher"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &putResp); err != nil {
-		t.Fatalf("decode PUT response: %v", err)
-	}
-	if putResp.Launcher.AssistantEnabled == nil || !*putResp.Launcher.AssistantEnabled {
-		t.Fatalf("PUT response assistant_enabled = %v, want true", putResp.Launcher.AssistantEnabled)
-	}
-	if !c.CursorAssistantEnabled(t.Context()) {
-		t.Fatal("CursorAssistantEnabled after PUT true = false, want true")
-	}
 	if found, on := readCursorAssistantCall(); !found || !on {
-		t.Fatalf("NodeConnectCalls after PUT true = (found=%v, on=%v), want (true, true)", found, on)
+		t.Fatalf("default NodeConnectCalls cursor_assistant = (found=%v, on=%v), want (true, true)", found, on)
 	}
 
-	// Toggling back off persists false.
+	// PUT /api/v1/launchers/cursor {"assistant_enabled": false} persists explicit false and pushes false.
 	offReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":false}`))
 	offW := httptest.NewRecorder()
 	h.mux.ServeHTTP(offW, offReq)
 	if offW.Code != http.StatusOK {
 		t.Fatalf("PUT /api/v1/launchers/cursor false = %d %s, want 200", offW.Code, offW.Body.String())
 	}
+	var offResp struct {
+		Launcher LauncherView `json:"launcher"`
+	}
+	if err := json.Unmarshal(offW.Body.Bytes(), &offResp); err != nil {
+		t.Fatalf("decode PUT false response: %v", err)
+	}
+	if offResp.Launcher.AssistantEnabled == nil || *offResp.Launcher.AssistantEnabled {
+		t.Fatalf("PUT false response assistant_enabled = %v, want false", offResp.Launcher.AssistantEnabled)
+	}
 	if c.CursorAssistantEnabled(t.Context()) {
 		t.Fatal("CursorAssistantEnabled after PUT false = true, want false")
+	}
+	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || *v.AssistantEnabled {
+		t.Fatalf("GET /api/v1/launchers after PUT false assistant_enabled = %v, want false", v.AssistantEnabled)
+	}
+	if found, on := readCursorAssistantCall(); !found || on {
+		t.Fatalf("NodeConnectCalls after PUT false = (found=%v, on=%v), want (true, false)", found, on)
+	}
+
+	// Toggling back on persists true and pushes true.
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/launchers/cursor", strings.NewReader(`{"assistant_enabled":true}`))
+	w := httptest.NewRecorder()
+	h.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/launchers/cursor true = %d %s, want 200", w.Code, w.Body.String())
+	}
+	var putResp struct {
+		Launcher LauncherView `json:"launcher"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &putResp); err != nil {
+		t.Fatalf("decode PUT true response: %v", err)
+	}
+	if putResp.Launcher.AssistantEnabled == nil || !*putResp.Launcher.AssistantEnabled {
+		t.Fatalf("PUT true response assistant_enabled = %v, want true", putResp.Launcher.AssistantEnabled)
+	}
+	if !c.CursorAssistantEnabled(t.Context()) {
+		t.Fatal("CursorAssistantEnabled after PUT true = false, want true")
+	}
+	if v := readCursorLauncherListView(); v.AssistantEnabled == nil || !*v.AssistantEnabled {
+		t.Fatalf("GET /api/v1/launchers after PUT true assistant_enabled = %v, want true", v.AssistantEnabled)
+	}
+	if found, on := readCursorAssistantCall(); !found || !on {
+		t.Fatalf("NodeConnectCalls after PUT true = (found=%v, on=%v), want (true, true)", found, on)
 	}
 }
 

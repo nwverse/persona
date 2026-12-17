@@ -453,9 +453,10 @@ type Node struct {
 	// cursorACPOff disables the default Cursor ACP start path so new Cursor starts fall back to terminal mode
 	// (node.configure cursor_acp, cursoracp_route.go); off (ACP enabled) by default.
 	cursorACPOff atomic.Bool
-	// cursorAssistantOn enables Cursor ACP main-assistant sessions (node.configure cursor_assistant,
-	// cursoracp_assistant.go); off by default.
-	cursorAssistantOn atomic.Bool
+	// cursorAssistantCfg holds the tri-state configuration for Cursor ACP main-assistant sessions
+	// (node.configure cursor_assistant, cursoracp_assistant.go): 0 unset (enabled by default when ACP and
+	// bridge are ready), 1 explicitly enabled, -1 explicitly disabled.
+	cursorAssistantCfg atomic.Int32
 	// cursorDefaultMode is the configured default permission mode for new Cursor sessions when no explicit
 	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
 	cursorDefaultMode atomic.Pointer[string]
@@ -2253,7 +2254,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// permission_mode is passed (cursoracp_route.go, cursoracp_bridge.go). Defaults to bypassPermissions.
 			CursorDefaultPermissionMode *string `json:"cursor_default_permission_mode"`
 			// CursorAssistant: allow Cursor ACP to serve Persona Main Chat assistant conversations
-			// (cursoracp_assistant.go). Off by default until opted in.
+			// (cursoracp_assistant.go). Enabled by default when omitted; set false to disable.
 			CursorAssistant *bool `json:"cursor_assistant"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {

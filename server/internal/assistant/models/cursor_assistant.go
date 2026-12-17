@@ -10,27 +10,29 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
-// Cursor main-assistant setting: stored under launchers.cursor_assistant (bool, default false) and pushed to nodes
-// via node.configure {"cursor_assistant": bool} on new connections (NodeConnectCalls) and whenever the user toggles
-// it in Settings › Model Providers. A node advertises Assistant=true on its built-in Cursor launcher only when this
-// gate is enabled and its cursor-acp bridge is connected; the manager then allows Cursor for Main Chat
-// (assistant / assistant.main) on nodes that advertise that capability.
+// Cursor main-assistant setting: stored under launchers.cursor_assistant (bool, default true when unset; only an
+// explicit false disables it) and pushed to nodes via node.configure {"cursor_assistant": bool} on new connections
+// (NodeConnectCalls) and whenever the user toggles it in Settings › Model Providers. A node advertises Assistant=true
+// on its built-in Cursor launcher whenever this gate is enabled, Cursor ACP is enabled, and its cursor-acp bridge is
+// connected; the manager then allows Cursor for Main Chat (assistant / assistant.main) on nodes advertising that
+// capability.
 
 const (
 	LaunchersCursorAssistantKey = "launchers.cursor_assistant"
 	cursorAssistantField        = "cursor_assistant"
 )
 
-// CursorAssistantEnabled reports whether Cursor is enabled for Persona Main Chat (default: false).
+// CursorAssistantEnabled reports whether Cursor is enabled for Persona Main Chat
+// (default: true when unset; only an explicit stored false disables it).
 func (c *Component) CursorAssistantEnabled(ctx context.Context) bool {
 	st := c.host.Store()
 	if st == nil {
-		return false
+		return true
 	}
 	var enabled bool
 	found, err := MemoSetting(ctx, st, LaunchersCursorAssistantKey, &enabled)
 	if err != nil || !found {
-		return false
+		return true
 	}
 	return enabled
 }
