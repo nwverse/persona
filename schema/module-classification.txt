@@ -1153,6 +1153,7 @@ web web/src/views/assistant core
 web web/src/views/chat core
 web web/src/views/chat/composer-layout core
 web web/src/views/chat/sync core
+web web/src/views/chat/virtual core
 web web/src/views/execution core
 web web/src/views/extensions core
 web web/src/views/extensions/testdata core
@@ -1178,6 +1179,7 @@ web web/src/views/settings-v2/layout-workbench/preview core
 web web/src/views/settings-v2/layout-workbench/preview/scenes core
 web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
+web web/src/views/settings/inbox-automation core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
