@@ -15,6 +15,10 @@ func TestDesktopNeedsParent(t *testing.T) {
 	missingParent.SetAgentIntroduced(true)
 	missingFlag := proto.Session{ParentSessionID: "desktop-agy-parent"}
 	missingFlag.SetAgentIntroduced(true)
+	askingRow := proto.Session{Cwd: "/repo", Title: "Waiting", Status: proto.StatusBlocked}
+	askingRow.SetAskingParentSessionID("desktop-agy-parent")
+	askingOnly := proto.Session{Cwd: "/repo", Title: "Asking"}
+	askingOnly.SetAskingParentSessionID("desktop-agy-parent")
 
 	for _, tc := range []struct {
 		name string
@@ -27,6 +31,9 @@ func TestDesktopNeedsParent(t *testing.T) {
 		{name: "missing is_subagent flag", row: missingFlag, want: true},
 		{name: "already fully attributed", row: complete, want: false},
 		{name: "started by persona", row: proto.Session{StartedByPersona: true}, want: false},
+		{name: "blocked waiting for approval", row: proto.Session{Status: proto.StatusBlocked}, want: false},
+		{name: "blocked with asking parent", row: askingRow, want: false},
+		{name: "asking parent set", row: askingOnly, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := DesktopNeedsParent(tc.row); got != tc.want {
@@ -59,19 +66,24 @@ func TestApplyDesktopParent(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores started-by-persona, self-parent, and empty parent", func(t *testing.T) {
+	t.Run("ignores started-by-persona, blocked, asking-parent, self-parent, and empty parent", func(t *testing.T) {
+		asking := proto.Session{Status: proto.StatusBlocked}
+		asking.SetAskingParentSessionID("desktop-agy-root")
 		for _, tc := range []struct {
 			name     string
 			row      proto.Session
 			parentID string
 		}{
 			{name: "started by persona", row: proto.Session{StartedByPersona: true}, parentID: parentID},
+			{name: "blocked status", row: proto.Session{Status: proto.StatusBlocked}, parentID: parentID},
+			{name: "blocked with asking parent", row: asking, parentID: parentID},
 			{name: "self parent", row: proto.Session{}, parentID: "22222222-3333-4444-8555-666666666666"},
 			{name: "empty parent", row: proto.Session{}, parentID: ""},
 		} {
 			s := tc.row
+			wantAsking := s.AskingParentSessionID()
 			ApplyDesktopParent(&s, convID, tc.parentID, prefix)
-			if s.IsSubagent || s.AgentIntroduced() || s.ParentSessionID != "" {
+			if s.IsSubagent || s.AgentIntroduced() || s.ParentSessionID != "" || s.AskingParentSessionID() != wantAsking {
 				t.Fatalf("%s mutated row: %+v", tc.name, s)
 			}
 		}

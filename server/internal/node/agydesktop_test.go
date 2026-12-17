@@ -84,6 +84,7 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 	manualID := "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
 	populatedSubID := "88881111-2222-4333-8444-555566667777"
 	startedSubID := "88882222-3333-4444-8555-666677778888"
+	blockedSubID := "88883333-4444-4555-8666-777788889999"
 
 	repoDir := filepath.Join(n.home, "repos", "persona")
 	otherRepoDir := filepath.Join(n.home, "repos", "other-service")
@@ -111,6 +112,9 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 	agyTestFile(t, desktopRoot, startedSubID,
 		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T04:37:15Z sender=`+rootID+` priority=HIGH content=Persona started task\n</SYSTEM_MESSAGE>"}`+"\n",
 	)
+	agyTestFile(t, desktopRoot, blockedSubID,
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T04:37:15Z sender=`+rootID+` priority=HIGH content=Waiting for approval\n</SYSTEM_MESSAGE>"}`+"\n",
+	)
 
 	n.runtimes = newRuntimeRegistry()
 	rt := n.runtimes.add(nil)
@@ -128,6 +132,7 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 		{SessionID: agyDesktopPrefix + manualID, Agent: agyDesktopRuntimeID, AgentLabel: agyStandIn, Title: agyStandIn, TitleManual: true, TitleSource: proto.TitleSourceManual, Cwd: "/explicit/manual", LastText: "Should not overwrite manual title", Status: proto.StatusIdle, UpdatedAt: now},
 		{SessionID: agyDesktopPrefix + populatedSubID, Agent: agyDesktopRuntimeID, AgentLabel: agyStandIn, Title: "Audit retry loop summary", Cwd: repoDir, Status: proto.StatusDone, UpdatedAt: now},
 		{SessionID: agyDesktopPrefix + startedSubID, Agent: agyDesktopRuntimeID, AgentLabel: agyStandIn, Title: "Persona started summary", Cwd: repoDir, StartedByPersona: true, Status: proto.StatusDone, UpdatedAt: now},
+		{SessionID: agyDesktopPrefix + blockedSubID, Agent: agyDesktopRuntimeID, AgentLabel: agyStandIn, Title: "Approval needed", Cwd: repoDir, IsSubagent: true, ParentSessionID: agyDesktopPrefix + rootID, Status: proto.StatusBlocked, UpdatedAt: now},
 	}
 	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, rawRows))
 
@@ -185,6 +190,12 @@ func TestAgyDesktopEnrichCwdAndTitle(t *testing.T) {
 	startedSub := byID[agyDesktopPrefix+startedSubID]
 	if startedSub.IsSubagent || startedSub.ParentSessionID != "" {
 		t.Fatalf("StartedByPersona row reclassified as subagent: %+v", startedSub)
+	}
+
+	// 9. Blocked subagent rows stay parent-less while waiting for approval (keeping only asking_parent_session_id).
+	blockedSub := byID[agyDesktopPrefix+blockedSubID]
+	if blockedSub.IsSubagent || blockedSub.ParentSessionID != "" || blockedSub.AskingParentSessionID() != agyDesktopPrefix+rootID {
+		t.Fatalf("blocked subagent lost parent-less contract: isSub=%v parent=%q asking=%q", blockedSub.IsSubagent, blockedSub.ParentSessionID, blockedSub.AskingParentSessionID())
 	}
 }
 
