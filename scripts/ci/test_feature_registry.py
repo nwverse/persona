@@ -191,6 +191,7 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(generator.camel("intelligent_ui_v1"), "IntelligentUIV1")
         self.assertEqual(generator.camel("terminal_webgl"), "TerminalWebGL")
         self.assertEqual(generator.camel("execution-pools"), "ExecutionPools")
+        self.assertEqual(generator.camel("visual_answers_lane2b"), "VisualAnswersLane2B")
 
     def test_render_writes_constructors_and_needs(self):
         doc = _doc(_beta("base"), _beta("dependent", requires={"features": ["base"], "modules": ["health"]}), _removed())

@@ -28,8 +28,13 @@ STAGES = {"dev": "StageDev()", "beta": "StageBeta()", "stable": "StageStable()",
 
 
 def camel(ident):
-    """review_report -> ReviewReport; intelligent_ui_v1 -> IntelligentUIV1; execution-pools -> ExecutionPools."""
-    return "".join(INITIALISMS.get(word, word[:1].upper() + word[1:]) for word in re.split(r"[_-]", ident))
+    """review_report -> ReviewReport; intelligent_ui_v1 -> IntelligentUIV1; visual_answers_lane2b -> VisualAnswersLane2B;
+    execution-pools -> ExecutionPools. A letter right after a digit is upper case, as in Go's existing names."""
+    def word(w):
+        if w in INITIALISMS:
+            return INITIALISMS[w]
+        return re.sub(r"(?<=[0-9])[a-z]", lambda m: m.group(0).upper(), w[:1].upper() + w[1:])
+    return "".join(word(w) for w in re.split(r"[_-]", ident))
 
 
 def comment(text):

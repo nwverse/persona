@@ -30,6 +30,6 @@ func managerFields() []managerField {
 		{name: "health_strength_atlas", feature: featurechannel.FeatureHealthStrengthAtlas()},
 		{name: "sidebar_derived_nav", feature: featurechannel.FeatureSidebarDerivedNav()},
 		{name: "intelligent_ui_v1", feature: featurechannel.FeatureIntelligentUIV1()},
-		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2b()},
+		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2B()},
 	}
 }
