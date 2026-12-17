@@ -208,14 +208,15 @@ class HttpTasksApi internal constructor(
         slow: Boolean = false,
         headers: Map<String, String> = emptyMap(),
         manager: String? = null,
+        query: Map<String, String> = emptyMap(),
     ): JsonObject {
         val scopedHeaders = if (manager.isNullOrBlank()) headers else headers + managerHeaders(manager)
         val execute: suspend () -> JsonObject = {
             try {
-                call(path(*newSegments.toTypedArray()), method, body, slow, scopedHeaders)
+                call(path(*newSegments.toTypedArray(), query = query), method, body, slow, scopedHeaders)
             } catch (failure: HubFailure) {
                 if (!failure.allowsLegacyTwinRetry()) throw failure
-                call(path(*legacySegments.toTypedArray()), method, body, slow, scopedHeaders)
+                call(path(*legacySegments.toTypedArray(), query = query), method, body, slow, scopedHeaders)
             }
         }
         return if (manager.isNullOrBlank()) execute() else withContext(RequestManager(manager)) { execute() }
@@ -580,9 +581,14 @@ class HttpTasksApi internal constructor(
     }
 
     override suspend fun todoHandoffs(id: String): List<persona.core.contracts.api.TodoContextHandoff> =
-        streamGet(path("todos", id, "handoffs"), persona.core.contracts.api.TodoHandoffList.serializer()) {
-            persona.core.contracts.api.TodoHandoffList()
-        }.first.handoffs
+        JsonCodec.decodeFromJsonElement<persona.core.contracts.api.TodoHandoffList>(
+            callTasksTwin(
+                listOf("tasks", id, "handoffs"),
+                listOf("todos", id, "handoffs"),
+                method = "GET",
+                manager = taskOwnerSelector(id),
+            ),
+        ).handoffs
 
     override suspend fun requestTodoHandoff(
         id: String,
@@ -591,7 +597,14 @@ class HttpTasksApi internal constructor(
         val body = JsonCodec.encodeToJsonElement(persona.core.contracts.api.TodoHandoffRequest.serializer(), request)
         try {
             return JsonCodec.decodeFromJsonElement<persona.core.contracts.api.TodoHandoffResponse>(
-                call(path("todos", id, "handoff"), "POST", body, slow = true),
+                // The task twin pluralizes the collection (/tasks/{id}/handoffs); the legacy route stays singular.
+                callTasksTwin(
+                    listOf("tasks", id, "handoffs"),
+                    listOf("todos", id, "handoff"),
+                    body = body,
+                    slow = true,
+                    manager = taskOwnerSelector(id),
+                ),
             ).handoff
         } catch (failure: HubFailure) {
             // A start refusal can still return the persisted receipt and its delivery outcome.
@@ -791,20 +804,39 @@ class HttpTasksApi internal constructor(
         if (todo.manager != null) todo else todo.copy(manager = AssistantManagerChoice.itemHeader(listOf("todos", todo.id)))
 
     override suspend fun deleteTodo(id: String) {
-        call(path("todos", id), "DELETE")
+        callTasksTwin(
+            listOf("tasks", id),
+            listOf("todos", id),
+            method = "DELETE",
+            manager = taskOwnerSelector(id),
+        )
     }
 
     override suspend fun todoDecisions(todoId: String): List<TodoDecision> =
-        JsonCodec.decodeFromJsonElement<TodoDecisionsResponse>(call(path("todos", todoId, "decisions", query = mapOf("all" to "1"))))
-            .decisions.orEmpty()
+        JsonCodec.decodeFromJsonElement<TodoDecisionsResponse>(
+            callTasksTwin(
+                listOf("tasks", todoId, "decisions"),
+                listOf("todos", todoId, "decisions"),
+                method = "GET",
+                manager = taskOwnerSelector(todoId),
+                query = mapOf("all" to "1"),
+            ),
+        ).decisions.orEmpty()
 
     override suspend fun addTodoDecision(todoId: String, question: String, choice: String, reason: String, supersedesId: String): TodoDecision =
-        JsonCodec.decodeFromJsonElement<TodoDecisionResponse>(call(path("todos", todoId, "decisions"), "POST", buildJsonObject {
-            put("question", question.trim())
-            put("choice", choice.trim())
-            reason.trim().takeIf { it.isNotEmpty() }?.let { put("reason", it) }
-            supersedesId.takeIf { it.isNotEmpty() }?.let { put("supersedes_id", it) }
-        })).decision
+        JsonCodec.decodeFromJsonElement<TodoDecisionResponse>(
+            callTasksTwin(
+                listOf("tasks", todoId, "decisions"),
+                listOf("todos", todoId, "decisions"),
+                body = buildJsonObject {
+                    put("question", question.trim())
+                    put("choice", choice.trim())
+                    reason.trim().takeIf { it.isNotEmpty() }?.let { put("reason", it) }
+                    supersedesId.takeIf { it.isNotEmpty() }?.let { put("supersedes_id", it) }
+                },
+                manager = taskOwnerSelector(todoId),
+            ),
+        ).decision
 
     override suspend fun todoRepositories(todoId: String): TaskRepositorySet? = try {
         JsonCodec.decodeFromJsonElement(call(path("todos", todoId, "repositories")))
@@ -870,11 +902,22 @@ class HttpTasksApi internal constructor(
     }
 
     override suspend fun linkTodoAgent(todoId: String, machineId: String, sessionId: String) {
-        call(path("todos", todoId, "agents", machineId, sessionId), "PUT", JsonObject(emptyMap()))
+        callTasksTwin(
+            listOf("tasks", todoId, "agents", machineId, sessionId),
+            listOf("todos", todoId, "agents", machineId, sessionId),
+            method = "PUT",
+            body = JsonObject(emptyMap()),
+            manager = taskOwnerSelector(todoId),
+        )
     }
 
     override suspend fun unlinkTodoAgent(todoId: String, machineId: String, sessionId: String) {
-        call(path("todos", todoId, "agents", machineId, sessionId), "DELETE")
+        callTasksTwin(
+            listOf("tasks", todoId, "agents", machineId, sessionId),
+            listOf("todos", todoId, "agents", machineId, sessionId),
+            method = "DELETE",
+            manager = taskOwnerSelector(todoId),
+        )
     }
 
     override suspend fun linkTodoSpace(todoId: String, machineId: String, space: String) {
@@ -1150,7 +1193,7 @@ class HttpTasksApi internal constructor(
     }
 
     override suspend fun removeTask(todoId: String) {
-        call(path("todos", todoId), "DELETE")
+        deleteTodo(todoId)
     }
 
     override suspend fun route(conversation: String, todoId: String, text: String): FeedItem =
