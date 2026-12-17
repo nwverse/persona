@@ -37,7 +37,7 @@ func (d *historyDriver) gate(ctx context.Context) error {
 		return halt(false, "not_listed")
 	}
 	d.pageOverride = src.PageLimit
-	d.runLast = src.RunLast
+	d.runLast = normalizeRunLast(src.RunLast)
 	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
 	if pc := d.remotePacer; pc != nil {
 		defaults := historyProfile(pc.pace.Profile)
@@ -435,6 +435,12 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 	}
 	singlePoint := details.query != nil && details.query.Limit == 1
 	v := pc.observeCall(method, result, n, singlePoint, took, d.now())
+	if v.stop.Code == "very_slow_twice" && err == nil && chatReadTimeout(details.page) {
+		// A connector's coded, single-chat read timeout (deferred with retry) is that chat's
+		// problem: the chat backs off on its own retry schedule. Rest the source once more for the
+		// longest very-slow rest instead of stopping every chat; any other very slow pair still stops.
+		v = pc.restInsteadOfStop(method, took, d.now())
+	}
 	pc.armNextCall(d.now())
 	out.rest = v.rest
 	if v.stop.Code != "" {
@@ -462,6 +468,13 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		d.log(logLine{Event: "slow", historyReason: v.note})
 	}
 	return out, nil
+}
+
+// chatReadTimeout says a history page is a connector's coded single-chat read timeout: deferred with retry and
+// the stable reason read_timeout, nothing written.
+func chatReadTimeout(p *history.HistoryPage) bool {
+	return p != nil && p.Deferred && p.Retry && p.DeferredReason == historyReadTimeoutReason && p.Pace == nil &&
+		!p.Unreadable && len(p.Messages) == 0
 }
 
 // after does what a call's duration asked for, once its answer is handled: stop, or rest.

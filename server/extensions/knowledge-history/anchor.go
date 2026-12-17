@@ -1510,15 +1510,6 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e Assets, w hist
 			ps.Start = parsed[i].At
 		}
 	}
-	// A window that reached the start of the conversation says where it began, as the start probe would
-	// (probeStart takes the oldest message of an at-start page): that probe is then not sent.
-	if ps.Start.IsZero() && page.AtStart() {
-		for _, m := range parsed {
-			if !m.At.IsZero() && (ps.Start.IsZero() || m.At.Before(ps.Start)) {
-				ps.Start = m.At
-			}
-		}
-	}
 	// A page around another anchor can overlap an unverified mention's
 	// context without returning the mention. Neither write nor cover that
 	// context until the mention survives the exclusion check.
@@ -1569,6 +1560,14 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e Assets, w hist
 		}
 		_, done, err := d.outcome(ctx, e, w, st, c, historyDeferred, reason, nil)
 		return done, err
+	}
+	// A window page that went through in its direction and made progress, and that reached the start of the
+	// conversation, says where it began, as the start probe would: that probe is then not sent. Only an earlier
+	// time ever replaces a recorded start.
+	if inDirection {
+		if at, ok := conversationStart(q, page, parsed); ok && (ps.Start.IsZero() || at.Before(ps.Start)) {
+			ps.Start = at
+		}
 	}
 	edges := map[int64]bool{}
 	for _, x := range eligible {
@@ -1829,6 +1828,22 @@ func (d *historyDriver) writeAnchorHits(ctx context.Context, e Assets, w history
 		st.Written += added
 	}
 	return err
+}
+
+// conversationStart is the start of the conversation an at-start window page proves: the oldest message time of a
+// page that has nothing older (HistoryPage.AtStart). A page read forward (after) and a one-message probe of any
+// position but 0 prove nothing about what lies before them, whatever their older flags say.
+func conversationStart(q history.HistoryQuery, page history.HistoryPage, parsed []history.SourceMessage) (time.Time, bool) {
+	if q.After != "" || (q.Limit == 1 && q.Around != "0") || !page.AtStart() {
+		return time.Time{}, false
+	}
+	var oldest time.Time
+	for _, m := range parsed {
+		if !m.At.IsZero() && (oldest.IsZero() || m.At.Before(oldest)) {
+			oldest = m.At
+		}
+	}
+	return oldest, !oldest.IsZero()
 }
 
 // probeStart asks for the start of the conversation (one page around position 0) before any uncovered year is read

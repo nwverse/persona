@@ -1,6 +1,7 @@
 package kbhistory
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -69,12 +70,26 @@ func nextHistoryWork(work []historyWork, start int, now time.Time, last func(his
 	return start, earliest.Sub(now)
 }
 
-// runsLast says whether kb.history run_last lists w's chat: its id, or the id after the source's prefix
-// ("<prefix>-<id>").
+// normalizeRunLast is kb.history run_last as the driver keeps it: trimmed, without empty or repeated entries.
+func normalizeRunLast(list []string) []string {
+	var out []string
+	for _, id := range list {
+		if id = strings.TrimSpace(id); id != "" && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// runsLast says whether a normalized run_last list names w's chat: its whole id, or the id after exactly one
+// source prefix segment ("<prefix>-<id>", the prefix without a dash). A longer id that merely ends in "-<id>"
+// (another account's "<prefix>-<account>-<id>", or a different id) does not match.
 func runsLast(list []string, w historyWork) bool {
 	for _, id := range list {
-		id = strings.TrimSpace(id)
-		if id != "" && (w.chat.ID == id || strings.HasSuffix(w.chat.ID, "-"+id)) {
+		if w.chat.ID == id {
+			return true
+		}
+		if prefix, rest, ok := strings.Cut(w.chat.ID, "-"); ok && prefix != "" && rest == id {
 			return true
 		}
 	}
@@ -88,6 +103,11 @@ func (d *historyDriver) lastFilter() func(historyWork) bool {
 		return nil
 	}
 	return func(w historyWork) bool { return runsLast(list, w) }
+}
+
+// otherReady says whether a chat run_last does not name is ready now: a run_last chat's turn yields to it.
+func otherReady(work []historyWork, now time.Time, last func(historyWork) bool) bool {
+	return last != nil && slices.ContainsFunc(work, func(w historyWork) bool { return !last(w) && !w.retryAt.After(now) })
 }
 
 // Ordinary gaps retain the entire checkpoint, including buffered context. The
