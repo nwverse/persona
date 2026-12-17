@@ -57,7 +57,9 @@ func StripCardFields(ix proto.Interaction) proto.Interaction {
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand, ix.MessagePreview = nil, nil
 	}
-	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand = "", nil, false
+	ix.DecisionClass, ix.ContextView, ix.ReadOnlyCommand, ix.OwnerOnly = "", nil, false, false
+	ix.ReviewReport, ix.ReviewCount, ix.ReviewBlockingCount = "", nil, nil
+	ix.ReviewerSessionID, ix.ReviewerLauncher, ix.ReviewerModel, ix.ReviewKind, ix.ReviewContentHash = "", "", "", "", ""
 	ix = ix.WithoutQuestionBodies()
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	return ix

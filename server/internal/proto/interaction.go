@@ -37,6 +37,10 @@ const AnsweredByDefault = "default"
 // best judgment"). Reason says how long it waited.
 const AnsweredByTimeout = "timeout"
 
+// AnsweredByVoice marks a resolution submitted by a realtime voice call (Resolution.AnsweredBy).
+// The manager inspects it at /resolve ingress to refuse owner-only cards from voice before stripping it.
+const AnsweredByVoice = "voice"
+
 // DismissedInChat is the Reason of a Dismiss for an assistant question taken back because the user wrote in the
 // conversation instead of answering it (#9): channels say "replied in the chat" on its card, not "dismissed".
 const DismissedInChat = "replied_in_chat"
@@ -119,6 +123,20 @@ func (ix Interaction) WithoutQuestionBodies() Interaction {
 // cannotUndo: ix's asker said going ahead cannot be undone (an ask_user's reversible false), the card's twin of a
 // decision that cannot be undone. A card that said nothing can be.
 func (ix Interaction) cannotUndo() bool { return ix.Reversible != nil && !*ix.Reversible }
+
+// OwnerOnlyForVoice reports whether ix carries an owner-only, high-risk, or private classification that must never
+// be asked or answered by voice (only on the phone screen). Honors both the manager-stamped OwnerOnly flag and the
+// underlying decision fields so a newer voice package stays fail-closed against an older hub.
+func (ix Interaction) OwnerOnlyForVoice() bool {
+	if ix.OwnerOnly || ix.Private || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.OutwardWrite || ix.Secret || ix.Elicitation != nil {
+		return true
+	}
+	switch ix.DecisionClass {
+	case DecisionMoney, DecisionIrreversible, DecisionInPerson, DecisionOutward:
+		return true
+	}
+	return ix.cannotUndo()
+}
 
 // QuestionOptionDefer dismisses a triage question without sending an agent reply.
 // Other question runtimes do not interpret this triage-only action.
@@ -456,6 +474,9 @@ type Interaction struct {
 	Deadline *time.Time `json:"deadline,omitempty"`
 	// Reversible: see Deadline.
 	Reversible *bool `json:"reversible,omitempty"`
+	// OwnerOnly marks a card that only the owner on an interactive screen may allow, approve, or answer (never by voice
+	// or a non-owner extension). Stamped by the manager on outgoing interactions; older hubs omit it.
+	OwnerOnly bool `json:"owner_only,omitempty"`
 }
 
 // Delegate is the assistant's context on a question it left to the user (Interaction.Delegate): it is a red line or

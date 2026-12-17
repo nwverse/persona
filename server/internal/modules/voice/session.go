@@ -7,6 +7,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
 	"sync"
@@ -158,11 +159,13 @@ type conversation struct {
 	keptDropped, keptBytes int
 	// askCur is the card the tracker asks by voice (asks.go), askTold whether the model was told it: from then on what
 	// it hands over is the card's answer. askGen is the upstream session (gen) it was last told it in.
+	// askSrc names the remote computer/agent when asking a cross-computer question card (nil for the bound conversation).
 	// askConfirmCard / askReadback* bind medium-risk confirmation to this card id and require the owner's speech
 	// to start strictly after the read-back reply finishes (reply-end), cleared whenever the card changes.
 	askCur             string
 	askTold            bool
 	askGen             int
+	askSrc             *remoteAskSource
 	askConfirmCard     string
 	askReadbackSentAt  time.Time
 	askReadbackReplied bool
@@ -237,6 +240,10 @@ type conversation struct {
 	// (the live dialect) gets the new snapshot with its next commentary.
 	snapTold snapTold
 	snapOwed bool
+	// lastFleetAgents, lastFleetCards, and lastFleetCardsKnown hold the latest observed non-sensitive fleet snapshot for hang-up briefing memory.
+	lastFleetAgents     []proto.Session
+	lastFleetCards      []proto.Interaction
+	lastFleetCardsKnown bool
 	// ls is the call's hybrid listening: its listen-only session and what it counts (avatar_listen.go, #33626).
 	ls avatarListen
 }
@@ -269,6 +276,7 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 	go func() { c.runs.loop(ctx); loopsDone <- struct{}{} }()
 	go func() { c.speaker(); loopsDone <- struct{}{} }()
 	defer func() {
+		c.recordHangup()
 		c.shutdown()
 		// What is queued for the app (a fatal error, its close) goes out before the socket is dropped.
 		select {

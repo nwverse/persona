@@ -128,15 +128,14 @@ type sessionReviewHost struct {
 
 var _ sessionreview.Host = sessionReviewHost{}
 
-// AnswerRefusal: fleet_ix.go's own errors, which the card routes answer with 400 (fleet_routes.go).
-func (h sessionReviewHost) AnswerRefusal(r proto.Resolution) error {
+func (h sessionReviewHost) AnswerRefusal(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
 	if r.EditedText != "" {
 		return errInvalidEditedAnswer
 	}
 	if r.SelectedSender != "" {
 		return errInvalidSenderSelection
 	}
-	return nil
+	return resolveCallerRefusal(ctx, ix, r)
 }
 
 func (h sessionReviewHost) AwaitListed(ctx context.Context, id string) error {

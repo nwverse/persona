@@ -115,6 +115,54 @@ type VoiceTarget struct {
 	// few of each, so the model can answer "what is on my list" without a tool call (#33179).
 	Todos  []VoiceTodo
 	Topics []string
+	// Inbox holds top urgent/@-mentioned open inbox items on a main-conversation call snapshot.
+	Inbox []VoiceInboxItem
+	// Briefing holds what finished and what got stuck since the owner's previous call ended.
+	Briefing *VoiceBriefing
+}
+
+// VoiceBriefing summarizes what changed across the fleet since the owner's last call hang-up.
+type VoiceBriefing struct {
+	Since    string
+	Finished []VoiceBriefingItem
+	Stuck    []VoiceBriefingItem
+}
+
+// VoiceBriefingItem is one agent session that finished or got stuck since the previous call.
+type VoiceBriefingItem struct {
+	Machine, Title, Detail string
+	Card                   *VoiceCard
+}
+
+// VoiceInboxItem is one open inbox item or @-mention formatted for the voice fast layer.
+type VoiceInboxItem struct {
+	Ref, Source, Urgency, Sender, Where, Title, Summary, At string
+	Mentioned, HasDraft                                     bool
+}
+
+// VoicePendingCard is one waiting interaction card across computers for todo_list.
+type VoicePendingCard struct {
+	Machine, Agent, Category, Tool, Question string
+}
+
+// VoiceCalendarEvent is one upcoming calendar meeting (video or in-person) for calendar_upcoming.
+type VoiceCalendarEvent struct {
+	Title, Start, End, Location, Organizer, LastSummary string
+	Attendees                                           []string
+	HasVideo, InProgress, Private                       bool
+}
+
+// VoiceRemoteTarget names an agent on another computer asking a question card during a main-conversation call,
+// formatted in the call's language inside the voice templates rather than concatenated in Go.
+type VoiceRemoteTarget struct {
+	Agent, Machine, Task string
+}
+
+// VoiceDraftResult is the outcome of draft_reply: a confirmable reply card published to the phone.
+type VoiceDraftResult struct {
+	Ref, Recipient, Where, Draft string
+	Warnings                     []string
+	Version                      int
 }
 
 // VoiceTodo is one of the user's to-dos as the voice model is told it: its title, whether it waits on the user
@@ -288,9 +336,10 @@ type VoiceRefused struct {
 	Reason string
 	Plan   bool
 	// Agent: it was for an agent (the send_to_agent tool), not the Persona main conversation; To names who it was for
-	// (a call bound to an agent: its name).
-	Agent bool
-	To    string
+	// (a call bound to an agent: its name). Remote names an agent on another computer when applicable.
+	Agent  bool
+	To     string
+	Remote *VoiceRemoteTarget
 	// Resend: the screen offers to send it anyway (protocol 2's run refused unprompted, #5904: the app's Send Anyway).
 	Resend bool
 }
@@ -342,8 +391,9 @@ func RenderVoiceStatus(d VoiceStatus) string { return render("voice/status", d) 
 // options' meanings and the typing hints in it, and a cut drops the last options. The question and the options are
 // the agent's words: they go inside an <agent_output> block.
 type VoiceAsk struct {
-	Lang string
-	To   string // an agent's name; "" the Persona main conversation
+	Lang   string
+	To     string // an agent's name; "" the Persona main conversation
+	Remote *VoiceRemoteTarget
 	// Tool is what the model hands the answer over with: delegate_task, ask_persona, or "" (a delegation of its own).
 	Tool string
 	// Bound: the call is bound to the conversation (protocol 2): the "status:" and "stop:" prefixes (in Chinese) are not answers.
@@ -375,8 +425,9 @@ func RenderVoiceNeedsYou(d VoiceNeedsYou) string { return render("voice/needs_yo
 
 // VoiceAnswered is what the voice model is told when a question it asked by voice is over (voice/answered).
 type VoiceAnswered struct {
-	Lang string
-	To   string
+	Lang   string
+	To     string
+	Remote *VoiceRemoteTarget
 	// By: voice (the user's answer went to it); elsewhere (answered on the screen or another device while it was being
 	// asked: said by itself); late (an answer the user gave by voice came after it was answered elsewhere); unknown (the
 	// connection broke off while it was passed on, and the question no longer waits); failed (the answer did not get
@@ -422,22 +473,33 @@ type VoiceToolResult struct {
 // VoiceHit is a line the knowledge base search found.
 type VoiceHit struct{ Path, Line string }
 
-// VoiceAgent is one agent as list_agents tells it: ID machine/session (what send_to_agent takes), State its
-// proto.Session state (needs_you, working, unread, idle), Last its last words.
-type VoiceAgent struct{ ID, Title, State, Last string }
+// VoiceAgent is one agent as list_agents or the fleet snapshot tells it: ID machine/session (what send_to_agent
+// takes), Machine its display name, State its proto.Session state (needs_you, working, unread, idle), Activity what
+// step it is on, Work its progress line, Stuck its non-card blocking reason, StuckCard its waiting card (rendered in
+// templates rather than concatenated in Go), Last its last words.
+type VoiceAgent struct {
+	ID, Machine, Title, State, Activity, Work, Stuck, Last string
+	StuckCard                                              *VoiceCard
+}
 
 func RenderVoiceToolResult(d VoiceToolResult) string { return render("voice/tool_result", d) }
 
-// VoiceReadResult is what one of the voice model's quick read-only tools answers it (voice/read_result, #33179):
-// kb_get (Entry), todo_list (Todos) and schedule_list (Followups). Everything read from the user's data sits inside
+// VoiceReadResult is what one of the voice model's quick fast-layer tools answers it (voice/read_result, #33179,
+// #33376): kb_get (Entry), todo_list (Todos + Cards), schedule_list (Followups), inbox_list (Inbox),
+// calendar_upcoming (Events), and draft_reply (Draft). Everything read from the user's data sits inside
 // <agent_output> after the measured framing (docs/lessons/voice.md row 5).
 type VoiceReadResult struct {
-	Tool string // kb_get | todo_list | schedule_list
-	// Code: "" it worked; bad_args; not_found (kb_get); failed (Reason: the hub's words, when it said).
-	Code, Reason string
-	Entry        *VoiceEntry
-	Todos        []VoiceTodo
-	Followups    []VoiceFollowup
+	Tool string // kb_get | todo_list | schedule_list | inbox_list | calendar_upcoming | draft_reply
+	// Code: "" it worked; bad_args; not_found (kb_get/draft_reply); failed (Reason: the hub's words, when it said).
+	Code, Reason   string
+	Entry          *VoiceEntry
+	Todos          []VoiceTodo
+	Cards          []VoicePendingCard
+	Followups      []VoiceFollowup
+	Inbox          []VoiceInboxItem
+	Events         []VoiceCalendarEvent
+	CalendarAccess string // ready | needs_grant | unavailable
+	Draft          *VoiceDraftResult
 }
 
 // VoiceEntry is a knowledge base entry read in full: its kind, title, summary and the start of its text.

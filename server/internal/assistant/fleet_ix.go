@@ -44,9 +44,10 @@ import (
 // relayed route (fleet_routes.go).
 
 type pending struct {
-	ix          proto.Interaction
-	done        chan proto.Resolution
-	nativeCodex *nativeCodexCard // authenticated node request, available before the session inventory catches up
+	ix                         proto.Interaction
+	ownerOnly, ownerOnlyCached bool
+	done                       chan proto.Resolution
+	nativeCodex                *nativeCodexCard // authenticated node request, available before the session inventory catches up
 	// prepared is the authoritative process-local operation behind an assistant-owned approvalops.
 	// Clarification releases only its original caller; the card and this operation stay pending.
 	prepared *preparedApproval
@@ -260,9 +261,9 @@ func (s *Service) tell(ix proto.Interaction) {
 // tellApps makes card ix the user's on the apps (pending.told), named with its task; the card as told.
 func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 	s.taskPlanApproval()
-	ix = s.withTask(ix)
+	ix = s.stampCardOwnerOnly(s.withTask(ix))
 	s.markTold(ix)
-	s.tellCard(ix)
+	s.tellCardStamped(ix)
 	s.publishSessions(ix.MachineID)
 	s.fleetLive().LiveChanged(false) // whether it is told counts for Persona Link's summary, not for the list
 	s.cardStateChanged(ix)
@@ -355,8 +356,8 @@ func (s *Service) firePendingReminder(id string, p *pending) {
 // user's (pending.told): only tell does.
 func (s *Service) show(ix proto.Interaction) {
 	s.taskPlanApproval()
-	shown := s.withTask(ix)
-	s.tellCard(shown)
+	shown := s.stampCardOwnerOnly(s.withTask(ix))
+	s.tellCardStamped(shown)
 	s.publishSessions(ix.MachineID)
 	s.fleetLive().LiveChanged(false) // the card, and whether the assistant decides on it, count for Persona Link's summary
 	s.cardStateChanged(shown)
@@ -371,7 +372,9 @@ func (s *Service) show(ix proto.Interaction) {
 // after the card too. A newer card held under the id (another CreatedAt) is left alone: its own tell settles it, and
 // ending the id would take it off the hub. cardTell keeps a newer card's tell from coming between the check and the
 // end told here; it is not fleet.mu, since a tell is a write on the hub's connection.
-func (s *Service) tellCard(ix proto.Interaction) {
+func (s *Service) tellCard(ix proto.Interaction) { s.tellCardStamped(s.stampCardOwnerOnly(ix)) }
+
+func (s *Service) tellCardStamped(ix proto.Interaction) {
 	s.fleet.cardTell.Lock()
 	defer s.fleet.cardTell.Unlock()
 	if err := s.hub.Tell(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix}); err != nil {
@@ -812,7 +815,8 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 	}
 	nativeCodex, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard)
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex}
+	ix = stampOwnerOnly(ix)
+	p := &pending{ix: ix, ownerOnly: ix.OwnerOnly, ownerOnlyCached: true, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex}
 	if restoredHandoff != nil {
 		p.restoreStandaloneHandoff(*restoredHandoff)
 		ix = p.ix
@@ -1446,8 +1450,22 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		questionSourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
+	var checkedAt time.Time
+	checkedCaller := false
+recheck:
 	s.fleet.mu.Lock()
 	p := s.fleet.interactions[id]
+	if p != nil && !p.claimed && p.persisting == nil && p.answerDelivery.IsOpen() && (!checkedCaller || !checkedAt.Equal(p.ix.CreatedAt)) {
+		if notOwner, fromVoice := cardanswer.ResolveCaller(ctx); (notOwner || fromVoice) && !answerOnlyDeclines(r) {
+			ix, snapAt := p.displayInteraction(), p.ix.CreatedAt
+			s.fleet.mu.Unlock()
+			if err := resolveCallerRefusal(ctx, ix, r); err != nil {
+				return err
+			}
+			checkedCaller, checkedAt = true, snapAt
+			goto recheck
+		}
+	}
 	if p != nil && (p.ix.TerminalOnly || p.nativeTerminalOnly) {
 		s.fleet.mu.Unlock()
 		if p.ix.Kind == proto.IxScreen {
@@ -2193,15 +2211,15 @@ func (s *Service) expireLocalInteractions(now time.Time) {
 // password card, the hand-off card, an approval-display identity or a command-input card: only the assistant's
 // secret_run tool makes the first (secret_run.go), only the manager's Agent start the second, display identity is
 // manager-owned, and only a node's own card list the fourth (fleet_ix_command.go).
-var errReservedCard = errors.New("the tool names " + proto.SecretRunTool + ", " + proto.SecretHandoffTool + " and " +
-	proto.CommandInputTool + ", and approval display IDs, are reserved for manager-owned cards")
+var errReservedCard = errors.New("the tool names " + proto.SecretRunTool + ", " + proto.SecretHandoffTool + ", " +
+	proto.CommandInputTool + " and " + sessionReviewTool + ", and approval display IDs, are reserved for manager-owned cards")
 
-// reservedCard: ix calls itself the password card, the hand-off card, a command-input card, or an
-// authoritative operation inside the display-copy ID namespace.
+// reservedCard: ix calls itself the password card, the hand-off card, a command-input card, a session-review card,
+// or an authoritative operation inside the display-copy ID namespace.
 func reservedCard(ix proto.Interaction) bool {
-	return ix.ToolName == proto.SecretRunTool || ix.ToolName == proto.SecretHandoffTool || ix.ToolName == proto.CommandInputTool ||
-		strings.HasPrefix(ix.ID, proto.ApprovalMirrorIDPrefix) ||
-		ownerSettingsCardID(ix.ID)
+	return ix.ToolName == proto.SecretRunTool || ix.ToolName == proto.SecretHandoffTool ||
+		ix.ToolName == proto.CommandInputTool || ix.ToolName == sessionReviewTool ||
+		strings.HasPrefix(ix.ID, proto.ApprovalMirrorIDPrefix) || ownerSettingsCardID(ix.ID)
 }
 
 // askHub is fleet.ask: a card one of the hub's own features asks (a mail send, Cua's apps, persona_settings),
@@ -2733,6 +2751,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 			s.logf("read restored durable approval %s: %v", ix.ID, durableErr)
 			continue
 		}
+		ix = stampOwnerOnly(ix)
 		releaseAdmission := s.lockInteractionAdmission(ix.ID)
 		s.fleet.mu.Lock()
 		m := s.ixMapLocked()
@@ -2782,7 +2801,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				}
 				continue
 			}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			p := &pending{ix: ix, ownerOnly: ix.OwnerOnly, ownerOnlyCached: true, done: make(chan proto.Resolution, 1)}
 			p.restoreStandaloneHandoff(rec.Interaction)
 			if !s.prepareRestoredDetached(p, rec.Interaction, entry) {
 				s.fleet.mu.Unlock()

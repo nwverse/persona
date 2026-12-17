@@ -18,8 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // hubClient calls the Persona hub's API with the credential the hub hands its plugins (PERSONA_HUB_URL / PERSONA_HUB_TOKEN).
@@ -143,7 +145,7 @@ func localizeVoiceHubError(l i18n.Lang, msg string) (string, bool) {
 // localizeVoiceHubCodeOrError checks structured hub error codes first, then falls back to message matching.
 func localizeVoiceHubCodeOrError(l i18n.Lang, code, msg string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "voice_lint_ack_required", "approved_text_mismatch", "invalid_edit_reason":
+	case "voice_lint_ack_required", "approved_text_mismatch", "invalid_edit_reason", proto.CodeOwnerOnlyCard:
 		return i18n.T(l, "voice-session.outbound_approval_on_screen"), true
 	}
 	return localizeVoiceHubError(l, msg)
@@ -230,13 +232,26 @@ type kbResult struct {
 // before searches every kind, an unknown kind is its 400). A hub from before the ranked mode answers lines (hits):
 // those come back as entries of one line each.
 func (h *hubClient) searchKnowledge(ctx context.Context, query, kind string) ([]kbResult, error) {
+	res, _, err := h.searchKnowledgeWithMeetingNo(ctx, query, kind, "")
+	return res, err
+}
+
+// searchKnowledgeWithMeetingNo calls GET /api/v1/kb-search with an optional server-side meeting_no filter (for
+// kind=recordings) so the server can match or reject capture meeting numbers without exposing them in KB detail meta.
+func (h *hubClient) searchKnowledgeWithMeetingNo(ctx context.Context, query, kind, meetingNo string) ([]kbResult, bool, error) {
 	var out struct {
-		Results []kbResult `json:"results"`
-		Hits    []kbHit    `json:"hits"`
+		Results          []kbResult `json:"results"`
+		Hits             []kbHit    `json:"hits"`
+		MeetingNoMatched bool       `json:"meeting_no_matched"`
 	}
-	q := url.Values{"q": {query}, "results": {"1"}}
+	q := url.Values{"q": {query}, "results": {"1"}, "tiered": {"1"}}
 	if kind != "" {
 		q.Set("kind", kind)
+	}
+	if kind == "recordings" {
+		if no := normalizeMeetingNo(meetingNo); no != "" {
+			q.Set("meeting_no", no)
+		}
 	}
 	err := h.call(ctx, "GET", "/api/v1/kb-search?"+q.Encode(), nil, &out)
 	if err == nil && out.Results == nil {
@@ -246,7 +261,7 @@ func (h *hubClient) searchKnowledge(ctx context.Context, query, kind string) ([]
 			out.Results = append(out.Results, r)
 		}
 	}
-	return out.Results, err
+	return out.Results, out.MeetingNoMatched, err
 }
 
 // kbEntry is a knowledge base entry read whole (GET /api/v1/kb/{kind}/{id}): what the voice model reads of it.
@@ -256,15 +271,29 @@ type kbEntry struct {
 	Meta    json.RawMessage `json:"meta"`
 	Summary string          `json:"summary"`
 	Recent  string          `json:"recent"`
+	Minutes *struct {
+		Summary   string `json:"summary"`
+		Decisions []struct {
+			Text string `json:"text"`
+		} `json:"decisions"`
+	} `json:"minutes"`
 }
 
 // kbGet reads one knowledge base entry (GET /api/v1/kb/{kind}/{id}, #33179).
 func (h *hubClient) kbGet(ctx context.Context, kind, id string) (kbEntry, error) {
-	var out struct {
-		Detail kbEntry `json:"detail"`
+	var raw json.RawMessage
+	if err := h.call(ctx, "GET", "/api/v1/kb/"+url.PathEscape(kind)+"/"+url.PathEscape(id), nil, &raw); err != nil {
+		return kbEntry{}, err
 	}
-	err := h.call(ctx, "GET", "/api/v1/kb/"+url.PathEscape(kind)+"/"+url.PathEscape(id), nil, &out)
-	return out.Detail, err
+	var wrapped struct {
+		Detail *kbEntry `json:"detail"`
+	}
+	if json.Unmarshal(raw, &wrapped) == nil && wrapped.Detail != nil {
+		return *wrapped.Detail, nil
+	}
+	var flat kbEntry
+	_ = json.Unmarshal(raw, &flat)
+	return flat, nil
 }
 
 // kbTopics are the knowledge base's topics as GET /api/v1/kb/topics lists them: their names.
@@ -423,20 +452,126 @@ func (h *hubClient) machineOnline(ctx context.Context, id string) (bool, error) 
 	return m != nil && m.Online, err
 }
 
-// machine is machine id as the hub lists it; nil when it does not know it.
-func (h *hubClient) machine(ctx context.Context, id string) (*proto.Machine, error) {
+// machines lists every computer registered with the hub.
+func (h *hubClient) machines(ctx context.Context) ([]proto.Machine, error) {
 	var out struct {
 		Machines []proto.Machine `json:"machines"`
 	}
 	if err := h.call(ctx, "GET", "/api/v1/machines", nil, &out); err != nil {
 		return nil, err
 	}
-	for i := range out.Machines {
-		if out.Machines[i].ID == id {
-			return &out.Machines[i], nil
+	return out.Machines, nil
+}
+
+// machine is machine id as the hub lists it; nil when it does not know it.
+func (h *hubClient) machine(ctx context.Context, id string) (*proto.Machine, error) {
+	list, err := h.machines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i], nil
 		}
 	}
 	return nil, nil
+}
+
+// errHubNeedsUpdate says the hub did not confirm AI-visibility filtering on GET /api/v1/inbox?ai_visible=1
+// (an older personad build), so inbox reads and voice reply drafting fail closed.
+var errHubNeedsUpdate = errors.New("hub_needs_update")
+
+// voiceInboxRow is one open inbox item read from GET /api/v1/inbox?sources=all&folded=omit&chain=last&ai_visible=1.
+type voiceInboxRow struct {
+	ID          wireids.InboxItemID `json:"id"`
+	Source      string              `json:"source"`
+	SourceLabel string              `json:"source_label"`
+	Title       string              `json:"title"`
+	Sender      string              `json:"sender"`
+	Where       string              `json:"where"`
+	Preview     string              `json:"preview"`
+	Summary     string              `json:"summary"`
+	Recap       string              `json:"recap"`
+	Tier        string              `json:"tier"`
+	Urgent      bool                `json:"urgent"`
+	DoneAt      time.Time           `json:"done_at"`
+	UpdatedAt   time.Time           `json:"updated_at"`
+	Excluded    bool                `json:"visibility_excluded"`
+	Lark        *struct {
+		AtMe            bool   `json:"at_me"`
+		AtAll           bool   `json:"at_all"`
+		MentionPosition string `json:"mention_position"`
+	} `json:"lark"`
+	Suggestion *struct {
+		Text    string `json:"text"`
+		Version int    `json:"version"`
+	} `json:"suggestion"`
+}
+
+func (r voiceInboxRow) mentioned() bool {
+	if r.Lark == nil {
+		return false
+	}
+	if r.Lark.AtMe {
+		return true
+	}
+	return r.Lark.MentionPosition != "" && !r.Lark.AtAll
+}
+
+func (r voiceInboxRow) openVisible() bool {
+	return r.DoneAt.IsZero() && !r.Excluded
+}
+
+// inboxItems reads open, AI-visible inbox items across sources. Fails closed with errHubNeedsUpdate when an older hub
+// does not confirm ai_visible filtering in its response.
+func (h *hubClient) inboxItems(ctx context.Context) ([]voiceInboxRow, error) {
+	var out struct {
+		Items     []voiceInboxRow `json:"items"`
+		AIVisible bool            `json:"ai_visible"`
+	}
+	if err := h.call(ctx, "GET", "/api/v1/inbox?sources=all&folded=omit&chain=last&ai_visible=1", nil, &out); err != nil {
+		return nil, err
+	}
+	if !out.AIVisible {
+		return nil, errHubNeedsUpdate
+	}
+	open := out.Items[:0]
+	for _, it := range out.Items {
+		if it.openVisible() {
+			open = append(open, it)
+		}
+	}
+	return open, nil
+}
+
+// voiceDraftAnswer is what POST /api/v1/inbox/{id}/draft returns when publish_suggestion is set.
+type voiceDraftAnswer struct {
+	Text              string `json:"text"`
+	SuggestionVersion int    `json:"suggestion_version"`
+}
+
+// draftInboxReply asks the hub to draft a reply and publish a confirmable suggestion card on the owner's phone.
+// It never sends the message itself.
+func (h *hubClient) draftInboxReply(ctx context.Context, inboxRef, instruction, draftText string) (voiceDraftAnswer, error) {
+	body := struct {
+		Instruction       string `json:"instruction,omitempty"`
+		Text              string `json:"text,omitempty"`
+		PublishSuggestion bool   `json:"publish_suggestion"`
+	}{
+		Instruction:       strings.TrimSpace(instruction),
+		Text:              strings.TrimSpace(draftText),
+		PublishSuggestion: true,
+	}
+	var out voiceDraftAnswer
+	err := h.call(ctx, "POST", "/api/v1/inbox/"+url.PathEscape(inboxRef)+"/draft", body, &out)
+	return out, err
+}
+
+// upcomingCalendar reads upcoming video and in-person calendar meetings (with location and attendees).
+func (h *hubClient) upcomingCalendar(ctx context.Context) (larkmeetingwire.CalendarUpcomingEvents, error) {
+	var out larkmeetingwire.CalendarUpcomingEvents
+	err := h.call(ctx, "GET", "/api/v1/meetings/lark/upcoming?include_all=1", nil, &out)
+	return out, err
 }
 
 // interactions are the cards waiting on the user, on every machine.

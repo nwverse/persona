@@ -2,7 +2,9 @@ package cardanswer
 
 import (
 	"errors"
+	"strings"
 
+	"github.com/nwverse/persona/server/internal/cardredline"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,6 +58,7 @@ func EndStatus(r proto.Resolution) string {
 
 var ErrMissingAllow = errors.New("permission resolution requires allow")
 var ErrMissingApprove = errors.New("plan resolution requires approve")
+var ErrUndeclaredAnswerKey = errors.New("question resolution contains an undeclared answer key")
 
 // ValidateDecision requires the fields declared by the card and accepts only an isolated supported cancellation.
 func ValidateDecision(ix proto.Interaction, r proto.Resolution) error {
@@ -70,6 +73,9 @@ func ValidateDecision(ix proto.Interaction, r proto.Resolution) error {
 		return ErrMissingAllow
 	case ix.Kind == proto.IxPlan && r.Approve == nil:
 		return ErrMissingApprove
+	case ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 &&
+		((len(r.Answers) > 0 && cardredline.HasUndeclaredAnswerKey(ix, r.Answers)) || strings.TrimSpace(r.Text) != ""):
+		return ErrUndeclaredAnswerKey
 	}
 	return nil
 }

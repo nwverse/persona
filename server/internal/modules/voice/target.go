@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cardredline"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -99,7 +100,8 @@ const (
 	recentMost  = 12 // lines of the target's last turns
 	recentRunes = 300
 	cardsMost   = 5
-	agentsMost  = 10
+	agentsMost  = 20
+	inboxPulse  = 3
 	// The snapshot's extras (#33179), within the same snapshotWait and a budget of their own (about 1k tokens of the
 	// ~3.5k the instructions may grow by, docs/lessons/voice.md "instructions size"): the main conversation's last
 	// lines (a call bound elsewhere), the open to-dos and the knowledge base's topics.
@@ -183,6 +185,7 @@ func (c *conversation) prepare(ctx context.Context, machine, session string, rec
 	defer cancel()
 	var wg sync.WaitGroup
 	var cards []proto.Interaction
+	var cardsErr error
 	var page itemsPage
 	var pageErr error
 	var extras func() snapExtras
@@ -192,7 +195,7 @@ func (c *conversation) prepare(ctx context.Context, machine, session string, rec
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		cards, _ = hub.interactions(opt)
+		cards, cardsErr = hub.interactions(opt)
 	}()
 	if len(recent) == 0 {
 		wg.Add(1)
@@ -221,12 +224,12 @@ func (c *conversation) prepare(ctx context.Context, machine, session string, rec
 			}{res, cerr}
 		}()
 	}
-	var m *proto.Machine
+	var mlist []proto.Machine
 	var merr error
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		m, merr = hub.machine(bctx, machine)
+		mlist, merr = hub.machines(bctx)
 	}()
 	var room chan roomRead
 	var artifacts []prompts.VoiceMeetingArtifact
@@ -298,20 +301,50 @@ func (c *conversation) prepare(ctx context.Context, machine, session string, rec
 		}
 	}
 	var agents []proto.Session
+	var inboxRows []voiceInboxRow
 	if t.Kind == "main" {
-		agents, _ = hub.agents(opt)
+		var mainWG sync.WaitGroup
+		mainWG.Add(2)
+		go func() { defer mainWG.Done(); agents, _ = hub.agents(opt) }()
+		go func() { defer mainWG.Done(); inboxRows, _ = hub.inboxItems(opt) }()
+		mainWG.Wait()
 	}
 	wg.Wait()
+	machines := machineNameMap(mlist)
 	online := true
-	if merr == nil && m != nil {
-		t.MachineName, online = m.Name, m.Online
+	if merr == nil {
+		for i := range mlist {
+			if mlist[i].ID == machine {
+				t.MachineName, online = mlist[i].Name, mlist[i].Online
+				break
+			}
+		}
 	}
 	if len(recent) == 0 && pageErr == nil {
 		recent = c.recentFrom(page.Items)
 	}
-	snap := snapshotOf(t, sess, recent, cardsOf(cards, t), agents)
+	snap := snapshotOf(c.language(), t, sess, recent, cardsOf(cards, t), agents, machines, cards)
+	var extraLoc *time.Location
 	if extras != nil {
-		extras().into(snap, t)
+		ex := extras()
+		extraLoc = ex.loc
+		ex.into(snap, t)
+	}
+	if t.Kind == "main" && recording == "" {
+		if len(inboxRows) > 0 {
+			snap.Inbox = formatVoiceInbox(inboxRows, "needs_you", "", "", inboxPulse, extraLoc)
+		}
+		c.mu.Lock()
+		resumed := c.resumed
+		c.lastFleetAgents = slices.Clone(agents)
+		if cardsErr == nil {
+			c.lastFleetCards = slices.Clone(cards)
+			c.lastFleetCardsKnown = true
+		}
+		c.mu.Unlock()
+		if !resumed && c.pl != nil && c.pl.briefing != nil {
+			snap.Briefing = c.pl.briefing.computeBriefing(c.pl.cfg.Owner, agents, machines, cards, extraLoc)
+		}
 	}
 	return prepared{target: t, snap: snap, artifacts: sanitizeMeetingArtifacts(artifacts), packet: packet, online: online}
 }
@@ -324,9 +357,12 @@ func (c *conversation) refreshSnapshot(ctx context.Context, t *boundTarget) *pro
 	defer cancel()
 	var wg sync.WaitGroup
 	var cards []proto.Interaction
+	var cardsErr error
 	var page itemsPage
 	var pageErr error
 	var agents []proto.Session
+	var mlist []proto.Machine
+	var inboxRows []voiceInboxRow
 	var artifacts []prompts.VoiceMeetingArtifact
 	var artErr error
 	var artGen uint64
@@ -335,14 +371,16 @@ func (c *conversation) refreshSnapshot(ctx context.Context, t *boundTarget) *pro
 		extras = c.readExtras(ctx)
 	}
 	wg.Add(2)
-	go func() { defer wg.Done(); cards, _ = hub.interactions(ctx) }()
+	go func() { defer wg.Done(); cards, cardsErr = hub.interactions(ctx) }()
 	go func() {
 		defer wg.Done()
 		page, pageErr = hub.lastTurns(ctx, t.MachineID, t.SessionID, c.snapshotTurns())
 	}()
 	if t.Kind == "main" {
-		wg.Add(1)
+		wg.Add(3)
 		go func() { defer wg.Done(); agents, _ = hub.agents(ctx) }()
+		go func() { defer wg.Done(); mlist, _ = hub.machines(ctx) }()
+		go func() { defer wg.Done(); inboxRows, _ = hub.inboxItems(ctx) }()
 	}
 	if c.meeting != nil && c.meeting.recording != "" {
 		c.mu.Lock()
@@ -369,11 +407,75 @@ func (c *conversation) refreshSnapshot(ctx context.Context, t *boundTarget) *pro
 	if pageErr == nil {
 		recent = c.recentFrom(page.Items)
 	}
-	snap := snapshotOf(t, sess, recent, cardsOf(cards, t), agents)
+	machines := machineNameMap(mlist)
+	snap := snapshotOf(c.language(), t, sess, recent, cardsOf(cards, t), agents, machines, cards)
+	var extraLoc *time.Location
 	if extras != nil {
-		extras().into(snap, t)
+		ex := extras()
+		extraLoc = ex.loc
+		ex.into(snap, t)
+	}
+	if t.Kind == "main" && c.meeting == nil {
+		if len(inboxRows) > 0 {
+			snap.Inbox = formatVoiceInbox(inboxRows, "needs_you", "", "", inboxPulse, extraLoc)
+		}
+		c.mu.Lock()
+		c.lastFleetAgents = slices.Clone(agents)
+		if cardsErr == nil {
+			c.lastFleetCards = slices.Clone(cards)
+			c.lastFleetCardsKnown = true
+		}
+		c.mu.Unlock()
 	}
 	return snap
+}
+
+// recordHangup persists the per-owner hang-up timestamp and non-sensitive fleet state enums for the next call's
+// post-call briefing (briefing.go). Runs only for full main-conversation calls that started (never meeting, dictation,
+// agent-bound, or non-full calls) so hanging up an agent call does not advance the main call's briefing watermark.
+func (c *conversation) recordHangup() {
+	if c.pl == nil || c.pl.briefing == nil || c.meeting != nil || c.dictation {
+		return
+	}
+	if c.role != "" && c.role != roleFull {
+		return
+	}
+	c.mu.Lock()
+	started := c.started
+	target := c.target
+	agents := slices.Clone(c.lastFleetAgents)
+	cards := slices.Clone(c.lastFleetCards)
+	cardsKnown := c.lastFleetCardsKnown
+	c.mu.Unlock()
+	if !started || target == nil || target.Kind != "main" {
+		return
+	}
+	// Best-effort quick refresh so agents started or settled during the call are reflected accurately at hang-up.
+	if c.pl.hub != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		var rwg sync.WaitGroup
+		var freshAgents []proto.Session
+		var freshCards []proto.Interaction
+		var aerr, cerr error
+		rwg.Add(2)
+		go func() { defer rwg.Done(); freshAgents, aerr = c.pl.hub.agents(rctx) }()
+		go func() { defer rwg.Done(); freshCards, cerr = c.pl.hub.interactions(rctx) }()
+		rwg.Wait()
+		rcancel()
+		if aerr == nil {
+			agents = freshAgents
+		}
+		if cerr == nil {
+			cards = freshCards
+			cardsKnown = true
+		}
+	}
+	if !cardsKnown {
+		cards = nil
+	} else if cards == nil {
+		cards = []proto.Interaction{}
+	}
+	c.pl.briefing.recordHangup(c.pl.cfg.Owner, clock(), agents, cards)
 }
 
 // snapExtras are what the snapshot has besides the bound conversation (#33179): the main conversation (which it is,
@@ -384,6 +486,7 @@ type snapExtras struct {
 	main                     []prompts.VoiceLine
 	todos                    []prompts.VoiceTodo
 	topics                   []string
+	loc                      *time.Location
 }
 
 // readExtras reads the snapshot's extras in the background, within ctx: what it returns waits for them.
@@ -430,6 +533,7 @@ func (c *conversation) readExtras(ctx context.Context) func() snapExtras {
 	}()
 	return func() snapExtras {
 		wg.Wait()
+		x.loc = loc
 		if len(todos) > 0 {
 			x.todos = voiceTodos(todos, "", todosMost, loc)
 		}
@@ -469,11 +573,11 @@ func agentWords(v *prompts.VoiceTarget) string {
 	if v == nil {
 		return ""
 	}
-	b, _ := json.Marshal([]any{v.Title, v.Goal, v.Work, v.Recent, v.Cards, v.Agents, v.MainRecent})
+	b, _ := json.Marshal([]any{v.Title, v.Goal, v.Work, v.Recent, v.Cards, v.Agents, v.MainRecent, v.Inbox, v.Briefing})
 	return string(b)
 }
 
-func snapshotOf(t *boundTarget, s *proto.Session, recent []prompts.VoiceLine, cards []prompts.VoiceCard, agents []proto.Session) *prompts.VoiceTarget {
+func snapshotOf(l i18n.Lang, t *boundTarget, s *proto.Session, recent []prompts.VoiceLine, cards []prompts.VoiceCard, agents []proto.Session, machines map[string]string, allCards []proto.Interaction) *prompts.VoiceTarget {
 	v := &prompts.VoiceTarget{Kind: t.Kind, Label: t.Label, Machine: t.MachineName, State: s.State, Title: clipRunes(oneLine(s.Title), 120),
 		Recent: recent, Cards: cards}
 	if s.Cwd != "" && t.Kind == "agent" {
@@ -485,32 +589,36 @@ func snapshotOf(t *boundTarget, s *proto.Session, recent []prompts.VoiceLine, ca
 	if s.Work != nil {
 		v.Work = clipRunes(oneLine(s.Work.Line), 200)
 	}
-	v.Agents = agentsOverview(agents)
+	v.Agents = agentsOverview(l, agents, machines, allCards)
 	return v
 }
 
-// agentsOverview is the agents that need the user, work or wait to be read, in that order, at most agentsMost.
-func agentsOverview(sessions []proto.Session) []prompts.VoiceAgent {
-	rank := map[string]int{proto.StateNeedsYou: 0, proto.StateWorking: 1, proto.StateUnread: 2}
-	var out []proto.Session
-	for _, s := range sessions {
-		if _, ok := rank[s.State]; ok && !s.Assistant {
-			out = append(out, s)
+// agentsOverview is up to agentsMost (~20) fleet sessions across computers prioritized by needs_you > working > unread > idle,
+// with readable computer name, what each is doing, and where it is stuck, kept within a 3000-rune snapshot budget.
+func agentsOverview(l i18n.Lang, sessions []proto.Session, machines map[string]string, cards []proto.Interaction) []prompts.VoiceAgent {
+	list := formatFleetAgents(l, sessions, machines, cards, "", "", agentsMost)
+	const budgetRunes = 3000
+	used := 0
+	out := make([]prompts.VoiceAgent, 0, len(list))
+	for _, a := range list {
+		a.Last = "" // keep snapshot compact; full list_agents includes Last
+		a.Work = clipRunes(a.Work, 80)
+		a.Stuck = clipRunes(a.Stuck, 80)
+		stuckCost := runeLen(a.Stuck)
+		if a.StuckCard != nil {
+			c := *a.StuckCard
+			c.Text = clipRunes(c.Text, 80)
+			a.StuckCard = &c
+			stuckCost += runeLen(c.Text) + 20
 		}
-	}
-	slices.SortStableFunc(out, func(a, b proto.Session) int { return rank[a.State] - rank[b.State] })
-	var agents []prompts.VoiceAgent
-	for i, s := range out {
-		if i == agentsMost {
+		cost := runeLen(a.Machine) + runeLen(a.Title) + runeLen(a.State) + runeLen(a.Activity) + runeLen(a.Work) + stuckCost + 16
+		if len(out) > 0 && used+cost > budgetRunes {
 			break
 		}
-		title := s.Title
-		if title == "" {
-			title = path.Base(s.Cwd)
-		}
-		agents = append(agents, prompts.VoiceAgent{Title: clipRunes(oneLine(title), 80), State: s.State})
+		used += cost
+		out = append(out, a)
 	}
-	return agents
+	return out
 }
 
 // cardsOf are the cards of interactions waiting in t, oldest first, by their kind (what a question asks; a
@@ -534,30 +642,41 @@ func requiresScreenConfirm(ix proto.Interaction) bool {
 
 const sessionReviewTool = "persona_session_review"
 
-func questionVoiceText(ix proto.Interaction, q proto.Question) string {
-	if ix.ToolName == sessionReviewTool {
-		if s := strings.TrimSpace(ix.Summary); s != "" {
+func sessionReviewSummaryText(ix proto.Interaction, q proto.Question) string {
+	if s := strings.TrimSpace(ix.Summary); s != "" {
+		return s
+	}
+	if h := strings.TrimSpace(q.Header); h != "" {
+		return h
+	}
+	for _, line := range strings.Split(q.Question, "\n") {
+		if s := strings.TrimSpace(line); s != "" {
 			return s
 		}
-		if h := strings.TrimSpace(q.Header); h != "" {
-			return h
-		}
-		for _, line := range strings.Split(q.Question, "\n") {
-			if s := strings.TrimSpace(line); s != "" {
-				return s
-			}
-		}
-		return ""
+	}
+	return ""
+}
+
+func questionVoiceText(ix proto.Interaction, q proto.Question) string {
+	if cardredline.IsTrustedSessionReviewShape(ix) {
+		return sessionReviewSummaryText(ix, q)
 	}
 	return q.Question
 }
 
 func cardOf(ix proto.Interaction) prompts.VoiceCard {
+	if ix.Private {
+		return prompts.VoiceCard{Kind: "private"}
+	}
 	c := prompts.VoiceCard{Kind: ix.Kind}
 	switch ix.Kind {
 	case proto.IxQuestion:
 		if len(ix.Questions) > 0 {
-			c.Text = clipRunes(oneLine(questionVoiceText(ix, ix.Questions[0])), 120)
+			text := ix.Questions[0].Question
+			if cardredline.IsTrustedSessionReviewShape(ix) || (ix.ToolName == sessionReviewTool && ix.NoHandBack && ix.ReviewKind != "" && strings.TrimSpace(ix.ReviewReport) != "") {
+				text = sessionReviewSummaryText(ix, ix.Questions[0])
+			}
+			c.Text = clipRunes(oneLine(text), 120)
 		}
 	case proto.IxPermission:
 		c.Tool = permissionKind(ix.ToolName)

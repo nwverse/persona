@@ -46,6 +46,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			writeBodyErr(w, err, err)
 			return
 		}
+		fromVoice := res.AnsweredBy == proto.AnsweredByVoice
 		res.AnsweredBy, res.Reason = "", ""                         // only the assistant's interaction_answer says it answered
 		res.Remembered = false                                      // only the manager's own "Always allow" answers say so
 		res.Late = false                                            // only the history's record of an answer after expiry says so
@@ -68,24 +69,25 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			by = db.EndedByExtension
 		}
 		answerer, occurrence := cardanswer.Of(r.Header), expected // kept once taken, on the occurrence answered (#22663)
-		if ix, open := s.openForAnswer(id); open && occurrence == nil {
+		ix, open := s.openForAnswer(id)
+		if open && occurrence == nil {
 			occurrence = &ix.CreatedAt
 		}
-		if cardanswer.NotOwner(r.Header) {
-			// An extension's token or a scoped credential makes no standing grant: its "Always" allows this card once
-			// (a kept grant would allow later owner-only cards unseen). It may only decline or dismiss a card the owner
-			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
-			// claimed: the card stays pending for the owner.
+		notOwner := cardanswer.NotOwner(r.Header)
+		if notOwner || fromVoice {
 			res.Always, res.AlwaysAllow = false, nil
-			if ix, open := s.openForAnswer(id); open {
-				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
+			if !open && s.sessionReviewPossible(id) {
+				ix, open = s.sessionReviewComp().PendingInteraction(r.Context(), id)
+			}
+			if open {
+				if card := resolveOwnerOnlyRefused(ix, res, notOwner, fromVoice); card.ownerOnly() {
 					s.refuseOwnerOnly(w, r, ix, card, "resolve")
 					return
 				}
 			}
 		}
-		ctx := r.Context()
-		if !cardanswer.NotOwner(r.Header) {
+		ctx := cardanswer.WithResolveCaller(r.Context(), notOwner, fromVoice)
+		if !notOwner {
 			ctx = actionbatchhost.FromApp(ctx)
 		}
 		if err := s.resolveApprovedAt(db.WithEndedBy(ctx, by), id, res, approver, expected); err != nil {
@@ -125,9 +127,15 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
 			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove), errors.Is(err, errMissingInteractionField):
+				errors.Is(err, errInvalidSenderSelection), errors.Is(err, cardanswer.ErrMissingAllow), errors.Is(err, cardanswer.ErrMissingApprove),
+				errors.Is(err, cardanswer.ErrUndeclaredAnswerKey), errors.Is(err, errMissingInteractionField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
+				var oo *ownerOnlyReanswer
+				if errors.As(err, &oo) {
+					s.refuseOwnerOnly(w, r, oo.ix, oo.card, "resolve")
+					return
+				}
 				var refusal *commandInputRefusal
 				if errors.As(err, &refusal) {
 					// A refused line typed nothing: 409, the card stays answerable. An unconfirmed one may be in: 502,

@@ -209,6 +209,7 @@ type MeetingService interface {
 	WaitRestored(ctx context.Context) bool
 	JoinStatus(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool)
 	Upcoming(ctx context.Context) (larkmeetingwire.LarkUpcomingMeetings, error)
+	UpcomingAll(ctx context.Context) (larkmeetingwire.CalendarUpcomingEvents, error)
 	AskCalendarGrant(ctx context.Context) (larkmeetingwire.LarkCalendarGrant, error)
 	// ForgetOwner ends every join the owner picked that the service keeps, and forgets what it cached of the owner,
 	// telling nobody: the paired owner changed or left.
@@ -355,6 +356,9 @@ func (nopMeetingService) JoinStatus(context.Context, larkmeetingwire.LarkJoinRec
 }
 func (nopMeetingService) Upcoming(context.Context) (larkmeetingwire.LarkUpcomingMeetings, error) {
 	return larkmeetingwire.LarkUpcomingMeetings{}, larkmeetingwire.ErrJoinOff
+}
+func (nopMeetingService) UpcomingAll(context.Context) (larkmeetingwire.CalendarUpcomingEvents, error) {
+	return larkmeetingwire.CalendarUpcomingEvents{}, larkmeetingwire.ErrJoinOff
 }
 func (nopMeetingService) AskCalendarGrant(context.Context) (larkmeetingwire.LarkCalendarGrant, error) {
 	return larkmeetingwire.LarkCalendarGrant{}, larkmeetingwire.ErrJoinOff
