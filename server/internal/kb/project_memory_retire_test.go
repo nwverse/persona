@@ -504,6 +504,98 @@ func TestSettleNewDecisionAfterWholeOutcomeRetiredStillWritten(t *testing.T) {
 	}
 }
 
+// A1: the inline-decision veto is keyed by question+choice, so a new question that happens to share a short choice
+// ("Yes") is still accepted, while the exact old question+choice (with whitespace variants) stays vetoed.
+func TestSettleInlineDecisionVetoUsesQuestionAndChoice(t *testing.T) {
+	t.Run("different-question-same-choice-kept", func(t *testing.T) {
+		e := projectMemoryEngine(t, t.TempDir())
+		putMemoryProject(t, e, "proj")
+		rec := ProjectMemoryRecord{ID: "m-a1", TodoID: "todo-a1", Type: ProjectMemoryOutcome, Conclusion: "out",
+			Question: "Ship on Friday?", Decision: "Yes", Verification: ProjectMemoryAgentReported}
+		if err := e.AppendProjectMemory("proj", rec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.RetireProjectMemory("proj", "m-a1", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		in := NewAcceptedProjectMemoryInput("todo-a1", "a", time.Unix(1700001030, 0).UTC(), "out", nil, nil)
+		in.AddDecision("Use the new icon set?", "Yes", "invented")
+		if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+			t.Fatal(err)
+		}
+		mem, _ := e.ProjectMemoryForDispatch("proj", 20, 20, 20)
+		kept := false
+		for _, d := range mem.Decisions {
+			if strings.Contains(d.Question, "Use the new icon set") && strings.Contains(d.Decision, "Yes") {
+				kept = true
+			}
+		}
+		if !kept {
+			t.Fatal("a different question sharing the choice 'Yes' was over-filtered")
+		}
+	})
+
+	t.Run("same-question-choice-variants-still-vetoed", func(t *testing.T) {
+		e := projectMemoryEngine(t, t.TempDir())
+		putMemoryProject(t, e, "proj")
+		rec := ProjectMemoryRecord{ID: "m-a1b", TodoID: "todo-a1b", Type: ProjectMemoryOutcome, Conclusion: "out",
+			Question: "Ship on Friday?", Decision: "Yes", Verification: ProjectMemoryAgentReported}
+		if err := e.AppendProjectMemory("proj", rec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.RetireProjectMemory("proj", "m-a1b", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		in := NewAcceptedProjectMemoryInput("todo-a1b", "a", time.Unix(1700001031, 0).UTC(), "out", nil, nil)
+		in.AddDecision("  Ship on Friday?  ", "  Yes ", "r") // whitespace variants collapse to the same key
+		if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range readProjectMemoryFile(t, e, "proj") {
+			if r.Type == ProjectMemoryDecision && r.Verification == ProjectMemoryAccepted &&
+				strings.Contains(r.Question, "Ship on Friday") {
+				t.Fatalf("exact old question+choice was written back: %+v", r)
+			}
+		}
+	})
+}
+
+// A2: when the accepted input repeats a retired claim but a newer never-retired worker outcome holds the corrected
+// claim, the seal must adopt that live conclusion instead of blanking and superseding it.
+func TestSettleVetoedInputFallsBackToLiveNewerOutcome(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "proj")
+	if err := e.AppendProjectMemoryBatch("proj", []ProjectMemoryRecord{
+		{ID: "w-e1", TodoID: "td-e", Type: ProjectMemoryOutcome, Conclusion: "Stale claim", Verification: ProjectMemoryAgentReported},
+		{ID: "w-e2", TodoID: "td-e", Type: ProjectMemoryOutcome, Conclusion: "Corrected live claim", Verification: ProjectMemoryAgentReported},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("proj", "w-e1", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("td-e", "a", time.Unix(1700001040, 0).UTC(), "Stale claim", nil, nil)
+	if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+		t.Fatal(err)
+	}
+	mem, _ := e.ProjectMemoryForDispatch("proj", 20, 20, 20)
+	sawCorrected, sawStale := false, false
+	for _, o := range mem.Outcomes {
+		if strings.Contains(o.Conclusion, "Corrected live claim") {
+			sawCorrected = true
+		}
+		if strings.Contains(o.Conclusion, "Stale claim") {
+			sawStale = true
+		}
+	}
+	if !sawCorrected {
+		t.Fatal("the newer live corrected outcome was hidden by a blank seal")
+	}
+	if sawStale {
+		t.Fatal("the retired stale claim resurfaced")
+	}
+}
+
 // S6: memory writes fan out through the existing Store.change observer (the kb.changed channel) with What="memory",
 // after the write locks are released.
 func TestProjectMemoryWritesNotifyChange(t *testing.T) {

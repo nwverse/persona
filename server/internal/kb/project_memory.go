@@ -485,9 +485,12 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	// newer version. Acceptance must not re-create the same content as a fresh visible accepted outcome (S1 outcome
 	// boundary); genuinely new accepted text is not in this set and is written normally.
 	vetoOutcomeTexts := map[string]bool{}
-	// vetoDecisionTexts holds the inline decision text of a whole retired outcome; settlement must not immediately write
-	// that same decision back from the accepted input. A genuinely new decision is not in this set.
-	vetoDecisionTexts := map[string]bool{}
+	// vetoDecisionKeys holds the exact collapsed question+choice keys of inline decisions on retired/hidden outcomes.
+	// Matching both fields avoids dropping a new decision that merely shares a short choice such as "Yes" (A1).
+	vetoDecisionKeys := map[string]bool{}
+	// vetoDecisionChoiceOnly covers legacy M1 outcome rows whose inline decision stored no question: those match by
+	// choice alone so an accepted re-statement still does not resurrect them.
+	vetoDecisionChoiceOnly := map[string]bool{}
 	for _, r := range all {
 		if r.TodoID != in.todoID {
 			continue
@@ -496,8 +499,12 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			if text := collapseMemoryLine(r.Conclusion); text != "" {
 				vetoOutcomeTexts[text] = true
 			}
-			if strings.TrimSpace(r.Decision) != "" {
-				vetoDecisionTexts[collapseMemoryLine(r.Decision)] = true
+			if c := collapseMemoryLine(r.Decision); c != "" {
+				q := collapseMemoryLine(r.Question)
+				vetoDecisionKeys[memoryDecisionVetoKey(q, c)] = true
+				if q == "" {
+					vetoDecisionChoiceOnly[c] = true
+				}
 			}
 		}
 		if retired[r.ID] {
@@ -579,8 +586,11 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			if strings.TrimSpace(d.question) == "" && strings.TrimSpace(d.choice) == "" {
 				continue
 			}
-			if vetoDecisionTexts[collapseMemoryLine(d.choice)] {
-				// Same choice as the inline decision of a whole retired outcome: do not write it back (M1).
+			q, c := collapseMemoryLine(d.question), collapseMemoryLine(d.choice)
+			if vetoDecisionKeys[memoryDecisionVetoKey(q, c)] || vetoDecisionChoiceOnly[c] {
+				// Same question+choice as the inline decision of a retired/hidden outcome is not written back (M1/A1).
+				// The choice-only set covers legacy outcome rows that stored no question; a different question with
+				// the same choice from a question-bearing source has a different exact key and is kept.
 				continue
 			}
 			batch = append(batch, ProjectMemoryRecord{
@@ -671,10 +681,22 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 		seal.SupersedesID = last.ID
 	}
 	if vetoOutcomeTexts[collapseMemoryLine(seal.Conclusion)] {
-		// The seal would restate content from a retired/superseded outcome source. Keep the baseID seal as the
-		// idempotency anchor but drop its text so the vetoed content is not recreated as a visible accepted outcome.
-		// A contentless seal is the same shape pitfall-only acceptance already writes.
-		seal.Conclusion = ""
+		// The accepted input restates content from a retired/hidden outcome source. Prefer the newest live promoted
+		// worker outcome's conclusion when that text is not itself vetoed, so a corrected newer claim is not covered by
+		// an empty seal that still supersedes it (A2). Only blank the seal when no live candidate survives.
+		replaced := false
+		if n := len(promoteOutcomes); n > 0 {
+			last := promoteOutcomes[n-1]
+			if lastText := collapseMemoryLine(last.Conclusion); lastText != "" && !vetoOutcomeTexts[lastText] {
+				seal.Conclusion = last.Conclusion
+				replaced = true
+			}
+		}
+		if !replaced {
+			// Keep the baseID seal as the idempotency anchor but drop its text; a contentless seal is the same shape
+			// pitfall-only acceptance already writes.
+			seal.Conclusion = ""
+		}
 	}
 	batch = append(batch, seal)
 
@@ -1076,6 +1098,12 @@ func FormatLeaderKBMemory(slug string, mem ProjectMemoryDispatch, lessons []Proj
 
 func collapseMemoryLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// memoryDecisionVetoKey is the exact question+choice veto key for an inline decision. The NUL separator cannot occur
+// in collapsed single-line text.
+func memoryDecisionVetoKey(question, choice string) string {
+	return question + "\x00" + choice
 }
 
 func clipUTF8MemoryBytes(s string, maxBytes int) string {
