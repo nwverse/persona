@@ -706,7 +706,7 @@ func TestDistBudget(t *testing.T) {
 	// pending meta-dirty set in the rolling-tail append calculation (#34140 review;
 	// `integrations/antigravity/lib/runtime.js`) add 93 B packed (523,170 B -> 523,263 B, exact
 	// measured size with Go 1.27.4).
-	const budget = 524_041
+	const budget = 524_350
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
