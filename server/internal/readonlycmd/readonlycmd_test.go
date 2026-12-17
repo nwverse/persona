@@ -1645,9 +1645,33 @@ func TestReadonlyCmdJqPsDockerKubeFalsePositives(t *testing.T) {
 	}
 }
 
-func TestReadonlyCmdTreeFlagsAndColumnFalsePositives(t *testing.T) {
+func TestReadonlyCmdFdStringsGoTreeColumnFalsePositives(t *testing.T) {
 	cwd := "/code/app"
 	for _, cmd := range []string{
+		`fd foo`,
+		`fd -e go src`,
+		`fd -t f pattern src internal`,
+		`fd --hidden --exclude .git -e ts web`,
+		`fd --search-path src --extension go pattern`,
+		`fd --base-directory src --regex '^foo'`,
+		`fdfind -t f main src`,
+		`fd --help`,
+		`fd --version`,
+		`strings bin/app`,
+		`strings -n 8 build/out.o`,
+		`strings -8 -a build/out.o`,
+		`strings --bytes=12 --radix=x bin/app`,
+		`cat bin/app | strings -n 8`,
+		`strings --version`,
+		`go doc fmt.Printf`,
+		`go doc -src strings.Cut`,
+		`go doc --all encoding/json`,
+		`go version`,
+		`go version --help`,
+		`go version -m bin/server`,
+		`go version -m -v bin/server`,
+		`go doc --help`,
+		`go help test`,
 		`tree -F src`,
 		`tree -aF -L 2 src`,
 		`tree -J -L 2 src`,
@@ -1672,6 +1696,29 @@ func TestReadonlyCmdTreeFlagsAndColumnFalsePositives(t *testing.T) {
 	}
 
 	for _, cmd := range []string{
+		`fd -x rm pattern`,
+		`fd -X cat pattern`,
+		`fd --exec cat pattern`,
+		`fd --exec-batch cat pattern`,
+		`fd -L pattern src`,
+		`fd --follow pattern src`,
+		`fd pattern ../.env`,
+		`fd --search-path ../.env pattern`,
+		`fd --ignore-file .env pattern`,
+		`fd --base-directory ../.env pattern`,
+		`fd --base-directory src --search-path ../outside pattern`,
+		`strings .env`,
+		`strings ../.env`,
+		`strings @/etc/passwd`,
+		`strings -n 8 @list.txt`,
+		`cat bin/app | strings .env`,
+		`go doc -http=:6060`,
+		`go doc ../secret`,
+		`go doc /etc/passwd`,
+		`go version -m .env`,
+		`go version -m ../.env`,
+		`go run main.go`,
+		`go test ./...`,
 		`tree -F ../.env`,
 		`tree -Fo out.txt src`,
 		`tree -Fl src`,
@@ -1681,6 +1728,151 @@ func TestReadonlyCmdTreeFlagsAndColumnFalsePositives(t *testing.T) {
 		`column -t -s`,
 		`column --table=1 data.tsv`,
 		`cat data.tsv | column -t .env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+
+	rawEmptyCwd, _ := json.Marshal(map[string]string{"command": `fd --base-directory . --search-path /etc pattern`})
+	if Safe(rawEmptyCwd, "") {
+		t.Error("expected fd --base-directory . --search-path /etc with empty cwd to be blocked")
+	}
+}
+
+func TestReadonlyGitBlameLsFilesDuLsFlags(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git blame --ignore-rev HEAD README.md`,
+		`git blame --ignore-rev=abc1234 README.md`,
+		`git blame --no-ignore-rev README.md`,
+		`git ls-files -o --exclude-standard`,
+		`git ls-files -co --exclude-standard`,
+		`git ls-files -x '*.md'`,
+		`git ls-files -ox '*.md'`,
+		`git ls-files '-x*.X'`,
+		`git ls-files --exclude '/dist' --others`,
+		`git ls-files --format '%(objectmode)\t%(path)'`,
+		`du -B 1M .`,
+		`du -BM .`,
+		`du -sB1M src`,
+		`du -t 10M .`,
+		`du -t -10M .`,
+		`du -t-10M .`,
+		`du -I '.git' -d 1 .`,
+		`du -I.git .`,
+		`ls --hide '*.o' src`,
+		`ls --time birth src`,
+		`ls --indicator-style classify src`,
+		`ls --quoting-style escape src`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only command to be allowed: %q", cmd)
+		}
+	}
+
+	for _, cmd := range []string{
+		`git blame --ignore-revs-file=/etc/passwd README.md`,
+		`git blame --ignore-revs-file /etc/passwd README.md`,
+		`git blame --ignore-r /etc/passwd README.md`,
+		`git blame --ignore-revs /etc/passwd README.md`,
+		`git ls-files -X /etc/passwd`,
+		`git ls-files -oX /etc/passwd`,
+		`git ls-files -x`,
+		`git ls-files --exclude`,
+		`git ls-files --format`,
+		`git ls-files --exclude-from=/etc/passwd`,
+		`git ls-files --exclude-per-directory=.env`,
+		`git diff -o /tmp/out`,
+		`git diff -x /etc/passwd`,
+		`du -B`,
+		`du -B -L .`,
+		`du -I`,
+		`du -I -L .`,
+		`du -t`,
+		`du -L .`,
+		`du -X /etc/passwd .`,
+		`ls --hide`,
+		`ls -L src`,
+		`ls --hide '*.o' ../.env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe command to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyPipedGrepRGFlags(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`git diff | grep -I foo`,
+		`git log --oneline | grep -5 fix`,
+		`git ls-files --cached -z | grep -z foo`,
+		`git log --oneline | rg -o '#([0-9]+)' -r '$1'`,
+		`cat app.log | rg -M 200 --max-columns-preview error`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only pipeline to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`git diff | grep -r foo`,
+		`git diff | rg -z foo`,
+		`git diff | rg -r '$1' foo .env`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if Safe(raw, cwd) {
+			t.Errorf("expected unsafe pipeline to be blocked: %q", cmd)
+		}
+	}
+}
+
+func TestReadonlyChecksumFreeAndGitAnnotateFalsePositives(t *testing.T) {
+	cwd := "/code/app"
+	for _, cmd := range []string{
+		`sha224sum README.md`,
+		`sha384sum --tag README.md`,
+		`b2sum README.md`,
+		`b2sum -l 256 README.md`,
+		`b2sum --length=256 README.md`,
+		`md5 README.md`,
+		`md5 -qr README.md`,
+		`md5 -s hello`,
+		`md5 -p`,
+		`free`,
+		`free -h`,
+		`free -mw`,
+		`free --mebi --wide --total`,
+		`git annotate README.md`,
+		`git annotate -L 1,10 --ignore-rev abc1234 README.md`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		if !Safe(raw, cwd) {
+			t.Errorf("expected read-only command to be allowed: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`sha224sum -c sums.txt`,
+		`sha384sum --check sums.txt`,
+		`b2sum -c sums.txt`,
+		`b2sum -l`,
+		`b2sum -l 256 .env`,
+		`md5 -q .env`,
+		`md5 -s hello .env`,
+		`md5 -s`,
+		`md5 -c sums.txt`,
+		`md5 --tag README.md`,
+		`free -s 5`,
+		`free -c 3`,
+		`free --seconds 5`,
+		`free extra`,
+		`git annotate --contents /etc/passwd README.md`,
+		`git annotate --ignore-revs-file=/etc/passwd README.md`,
+		`git annotate -S /etc/passwd README.md`,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": cmd})
 		if Safe(raw, cwd) {

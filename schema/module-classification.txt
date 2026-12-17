@@ -105,6 +105,7 @@ go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
 go server/internal/actionbatch core
 go server/internal/agentexec core
+go server/internal/agentexec/claude core
 go server/internal/agentprompt core
 go server/internal/agentref core
 go server/internal/agentref/agentrefadapt core
@@ -398,6 +399,7 @@ go server/internal/assistant/outboundvoice core
 go server/internal/assistant/ownerwords/pasted core
 go server/internal/assistant/pageroutine core
 go server/internal/assistant/parkconsent core
+go server/internal/assistant/parkwaitguard core
 go server/internal/assistant/parkwatch core
 go server/internal/assistant/phonetools core
 # Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
@@ -418,6 +420,7 @@ go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/prwait core
 go server/internal/assistant/pushgrade core
 go server/internal/assistant/questionreads core
+go server/internal/assistant/quotaroute core
 go server/internal/assistant/readiness core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/reconcile/integration core
@@ -473,6 +476,7 @@ go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/spaceretain core
+go server/internal/assistant/spacestore core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
@@ -653,6 +657,7 @@ go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/hostmodule core
+go server/internal/extmgr/inboxsettings core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
@@ -660,6 +665,7 @@ go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extwire core
+go server/internal/filemime core
 go server/internal/githubwire core
 go server/internal/guestworkspace core
 go server/internal/imessagewire core
@@ -698,6 +704,7 @@ go server/internal/hub/storeguard core
 go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/tunneltest core
 go server/internal/hub/updateprogram core
 go server/internal/hub/upgradetest core
 go server/internal/hubcli core
@@ -726,6 +733,8 @@ go server/internal/linkwire core
 go server/internal/localpath core
 go server/internal/localport core
 go server/internal/machineops core
+go server/internal/machineops/local core
+go server/internal/machineops/local/archive core
 go server/internal/machineops/probe core
 go server/internal/mailwire core
 go server/internal/manager core
@@ -737,6 +746,8 @@ go server/internal/mcpserver core
 go server/internal/mcptoolgolden core
 go server/internal/mcpwait core
 go server/internal/mdns core
+go server/internal/meetings core
+go server/internal/meetingwire core
 go server/internal/memguard core
 go server/internal/memtrim core
 go server/internal/modapi core
@@ -768,6 +779,7 @@ go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
 go server/internal/node/claudediscovery core
 go server/internal/node/clipshare core
+go server/internal/node/codexapptest core
 go server/internal/node/codexdesktop core
 go server/internal/node/codexrewrite core
 go server/internal/node/codexspare core
@@ -778,6 +790,7 @@ go server/internal/node/displays core
 go server/internal/node/echomatch core
 go server/internal/node/engineport core
 go server/internal/node/githunk core
+go server/internal/node/goalpause core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
@@ -797,6 +810,7 @@ go server/internal/node/readonlyguard core
 go server/internal/node/runtimeextras core
 go server/internal/node/screenport core
 go server/internal/node/sessionsearch core
+go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/integration core
 go server/internal/node/t3codestatus core
@@ -884,6 +898,8 @@ go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/shellread core
 go server/internal/slowlinksoak core
+go server/internal/spacedoc core
+go server/internal/spacedoc/spacedocadapt core
 go server/internal/spendcap core
 go server/internal/sqlitecli core
 go server/internal/startdir core
@@ -1131,6 +1147,7 @@ web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
+web web/src/views/shell core
 web web/src/views/spaces core
 web web/src/views/spaces/entries core
 web web/src/views/subscriptions core
