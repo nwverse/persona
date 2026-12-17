@@ -288,8 +288,8 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 		var slot agyBackgroundCall
 		if len(pending) > 0 {
 			var found bool
-			if slot, found = pending[step.seq]; found {
-				delete(pending, step.seq)
+			if slot, found = pending[step.Seq]; found {
+				delete(pending, step.Seq)
 				if len(pending) == 0 {
 					clear(pending)
 				}
@@ -304,7 +304,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 			atParsed := false
 			for offset, call := range step.ToolCalls {
 				// Late results retain their native step index. An overlapping claim makes the slot ambiguous.
-				seq := step.seq + 1 + offset
+				seq := step.Seq + 1 + offset
 				if pending == nil {
 					pending = make(map[int]agyBackgroundCall, 4)
 				}
@@ -426,7 +426,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 				return at
 			}
 			var call *agyToolCall
-			slotMatch := slot.planner != nil && slot.planner.branch == step.branch
+			slotMatch := slot.planner != nil && slot.planner.Branch == step.Branch
 			if slotMatch && slot.tool != nil {
 				toolName := nodekit.AgyToolName(slot.tool.Name)
 				if toolName == "manage_task" || toolName == "manage_subagents" {
@@ -470,7 +470,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 					}
 				}
 			}
-			content := firstNonEmpty(step.backgroundStart, step.Content)
+			content := firstNonEmpty(step.BackgroundStart, step.Content)
 			notice := agyBackgroundNotice(content)
 			if notice == "" {
 				continue

@@ -3,10 +3,10 @@ package node
 import (
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
+	agytext "github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
 )
 
-func (s *agyStep) truncatedText(field string) *string {
+func agyTruncatedText(s *agyStep, field string) *string {
 	switch field {
 	case "content":
 		return &s.Content
@@ -29,7 +29,7 @@ func agyNeedsFullText(step agyStep) bool {
 		if field == "tool_calls" && len(step.ToolCalls) > 0 {
 			return true
 		}
-		if text := step.truncatedText(field); text != nil && (agytext.HasTruncation(*text) || agytext.HasTailTruncation(*text)) {
+		if text := agyTruncatedText(&step, field); text != nil && (agytext.HasTruncation(*text) || agytext.HasTailTruncation(*text)) {
 			return true
 		}
 	}
@@ -56,14 +56,14 @@ func restoreAgyFullText(steps, full []agyStep, memos []agyStepMemo) bool {
 		if !agyNeedsFullText(*step) {
 			continue
 		}
-		for j < len(full) && full[j].seq < step.seq {
+		for j < len(full) && full[j].Seq < step.Seq {
 			j++
 		}
 		if j == len(full) {
 			break
 		}
 		record := &full[j]
-		if step.seq != record.seq || step.CreatedAt == "" || step.CreatedAt != record.CreatedAt || step.Type != record.Type ||
+		if step.Seq != record.Seq || step.CreatedAt == "" || step.CreatedAt != record.CreatedAt || step.Type != record.Type ||
 			step.Source != record.Source || step.Status != record.Status || (step.ClientMsgID != "" && record.ClientMsgID != "" && step.ClientMsgID != record.ClientMsgID) {
 			continue
 		}
@@ -79,7 +79,7 @@ func restoreAgyFullText(steps, full []agyStep, memos []agyStepMemo) bool {
 				step.ToolCalls = slices.Clone(record.ToolCalls)
 				return true
 			}
-			preview, text := step.truncatedText(field), record.truncatedText(field)
+			preview, text := agyTruncatedText(step, field), agyTruncatedText(record, field)
 			if preview == nil || !(agytext.MatchingFullText(*preview, *text) || agytext.MatchingTailTruncation(*preview, *text)) {
 				return false
 			}
@@ -88,8 +88,8 @@ func restoreAgyFullText(steps, full []agyStep, memos []agyStepMemo) bool {
 		})
 		if len(step.TruncatedFields) < count {
 			restored = true
-			step.rendered = step.renderedHash()
-			memos[i].rendered = step.rendered
+			step.Rendered = step.RenderedHash()
+			memos[i].Rendered = step.Rendered
 		}
 	}
 	return restored

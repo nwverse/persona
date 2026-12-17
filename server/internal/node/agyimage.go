@@ -13,21 +13,8 @@ import (
 
 const agyMaxImageBytes = 1152 << 10
 
-type agyMedia struct {
-	Mime string `json:"mime_type"`
-	URI  string `json:"uri"`
-	Data string `json:"data"`
-}
-
-func (media agyMedia) isImage() bool {
-	switch media.Mime {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return media.URI != "" || media.Data != ""
-	}
-	return false
-}
-
-func (media agyMedia) image(brain *os.Root) (*proto.Image, error) {
+// agyMediaImage loads and verifies one referenced image from the rooted export.
+func agyMediaImage(media agyMedia, brain *os.Root) (*proto.Image, error) {
 	var data []byte
 	var err error
 	if media.URI != "" {

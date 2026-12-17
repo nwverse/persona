@@ -21,6 +21,7 @@
 # server/internal/archguard/testdata/domainrules/planted (assistant/fleetcount and its adapter), or start with
 # python3 scripts/gen/new_domain_slice.py.
 cmd/persona-link app-named-primitive 1
+internal/agentexec/agy/transcript app-exported-record 13
 internal/agents app-exported-record 23
 internal/agentsend app-named-primitive 1
 internal/ai app-exported-record 6
@@ -188,7 +189,7 @@ internal/netproxy app-exported-record 1
 internal/netshape app-exported-record 1
 internal/netshape app-named-primitive 1
 internal/node app-exported-record 25
-internal/node app-named-primitive 14
+internal/node app-named-primitive 9
 internal/node/diskmap app-exported-record 1
 internal/nodeclient app-exported-record 13
 internal/nodecmd app-exported-record 1
