@@ -256,6 +256,25 @@ func CheckPlatformConstraints(machineLabel, osName, arch string, isHub bool, req
 	return "", nil, nil
 }
 
+// ProblemKeys words the machine-health line by the problem's kind.
+var ProblemKeys = map[proto.MachineProblemKind]string{
+	proto.ProblemDisk:      "assistant-tasks.admission_disk_full",
+	proto.ProblemProcesses: "assistant-tasks.admission_out_of_processes",
+	proto.ProblemOpenFiles: "assistant-tasks.admission_out_of_files",
+}
+
+// ResourceRefusal reports whether key is a machine resource line whose reading can change while
+// the task waits, so the queue may re-evaluate it before the normal retry time.
+func ResourceRefusal(key string) bool {
+	switch key {
+	case "assistant-tasks.admission_memory", "assistant-tasks.admission_slots",
+		"assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory",
+		"assistant-tasks.admission_load", FreeDiskKey, FreeDiskUnknownKey:
+		return true
+	}
+	return false
+}
+
 // NormalizePlatformConstraints validates and normalizes optional OS, workload, and capability tags.
 func NormalizePlatformConstraints(osName, workload string, capabilities []string, maxCapabilities, maxTagRunes int) (string, string, []string, error) {
 	outOS := strings.ToLower(strings.TrimSpace(osName))

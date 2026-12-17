@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
@@ -80,6 +81,9 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		return true
 	}
 	cwd := models.Rehome(task.Cwd, from, alt)
+	if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
+		cwd = mapped
+	}
 	if strings.HasPrefix(cwd, "~") && alt.Home == "" {
 		p.hit(alt.ID, "directory_unknown", nil)
 		return false
@@ -216,6 +220,19 @@ func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
 }
 
 // taskDirectoryExists checks a flexible task's directory, coalescing probes.
+// repoMappedCwd maps the source Git remote to the target's configured path; a miss keeps home re-homing.
+func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt Device) (string, bool) {
+	paths := loadadmit.RepoPaths(s.admissionSettings(ctx).RepoPaths)
+	if len(paths) == 0 || task.Cwd == "" {
+		return "", false
+	}
+	identity, ok := readStandingIdentity(ctx, s, from.ID, taskRunDir(task))
+	if !ok || identity.Origin == "" {
+		return "", false
+	}
+	return loadadmit.RepoPathForMachines(paths, identity.Origin, alt.ID, alt.Name)
+}
+
 func (s *Service) taskDirectoryExists(ctx context.Context, machine, dir string) bool {
 	status := s.taskDirectoryStatus(ctx, machine, dir)
 	if status == "" {
