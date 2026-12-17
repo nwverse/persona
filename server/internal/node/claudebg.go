@@ -193,7 +193,7 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 				d := readClaudeDesktopIndex(n.home)
 				desktop = &d
 			}
-			desktopArchived = desktop.archived(id)
+			desktopArchived = desktop.Archived(id)
 			if desktopArchived {
 				if status == proto.StatusDone {
 					status = proto.StatusIdle
@@ -317,7 +317,7 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 		}
 		n.setSessionContext(&s, m)
 		n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
-		if m.agentIntroduced || (desktop != nil && desktop.scheduled[id]) ||
+		if m.agentIntroduced || (desktop != nil && desktop.Scheduled[id]) ||
 			(transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop) {
 			s.SetAgentIntroduced(true)
 		}
@@ -641,7 +641,7 @@ func claudeSettingsDefaultMode(args []string, cwd, configDir, home string) strin
 		files = append(files, s)
 	}
 	if cwd != "" {
-		files = append(files, filepath.Join(cwd, ".claude", "settings.local.json"), filepath.Join(cwd, ".claude", "settings.json"))
+		files = append(files, filepath.Join(cwd, ".claude", "settings.Local.json"), filepath.Join(cwd, ".claude", "settings.json"))
 	}
 	if configDir != "" {
 		files = append(files, filepath.Join(configDir, "settings.json"))
