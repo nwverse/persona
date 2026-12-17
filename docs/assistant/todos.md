@@ -1617,12 +1617,16 @@ notice reaches no other task even when no task delivers the PR, and a wait on a 
 review linked is not one it delivers.
 One rule says which PR an Inbox item is about, for forwarding, linking, the judge and every signal (`inboxItemPRs`):
 the PR its connector's address names, else its open link, else its object, MR or PR tag, else, for a mail, the GitHub
-PR its Message-ID names. Only an item about no such object (a merge request's notification mail) is about the PRs and
-MRs its newest message links, and it is the business of a task delivering any of them. Tags and text never move an item
-about one PR: a comment on another PR that mentions the task's own does not reach it. A queued signal keeps the PRs it
-is about, so a restart or the item leaving memory does not let it through, and a forward that failed is dropped the
-same way unless the task still waits on that PR. Every check compares PRs by one key (`taskapp.PRKey`), the same for a
-comment anchor, query, trailing slash, page below the PR (`/files`, `/diffs`) and the case of its host and path.
+PR its Message-ID names. Only a mail about no such object (a merge request's notification mail) is about the PRs and
+MRs its text links: its subject, preview, body and the unread mail's text, the same text forwarding reads
+(`inboxItemTexts`); it is the business of a task delivering any of them, and that task gets it before any task
+waiting on one of them. Tags and text never move an item about one PR: a comment on another PR that mentions the
+task's own neither reaches nor is linked to it. A task delivers its stage PRs whatever else it is bound to (an issue,
+another PR). A queued signal is decided by what its item is about now, or by the PRs it carries once the item left
+memory (a restart), and a forward that failed is dropped the same way unless the task still waits on that PR, has not
+made it a reference or removed it, and the item is not a merge conflict notice. Every check compares PRs by one key
+(`taskapp.PRKey`), the same for a comment anchor, query, trailing slash, page below the PR (`/files`, `/diffs`) and
+the case of its host and path. A pass that cannot read the tasks' repository links forwards nothing; the next one does.
 
 The existing minute PR pass can add this exact source to its bounded sample even for a task with no stage PR.
 It uses the ten-minute attempt/fact throttle. Terminal state can be confirmed on the first fresh read.

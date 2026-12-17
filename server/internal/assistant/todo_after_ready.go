@@ -120,10 +120,6 @@ func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo) ([]stri
 	return prerequisiteMergedPRsExcept(t, bound, excluded), nil
 }
 
-func prerequisiteMergedPRs(t Todo, bound []repository.TaskRepository) []string {
-	return prerequisiteMergedPRsExcept(t, bound, repository.ExcludedPRKeys(bound, nil, normalizePRKey))
-}
-
 func prerequisiteMergedPRsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	if len(bound) > 0 {
 		_, merged := assessRepoDelivery(buildRepoGateInputs(t, bound))

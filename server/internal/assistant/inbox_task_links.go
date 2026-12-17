@@ -146,21 +146,23 @@ func inboxItemNumber(it *InboxItem) uint64 {
 	}
 	return taskapp.InboxItemNumber(it.Source, it.Connector.Thread)
 }
+
+// inboxTaskLinkInputsOf is what links item it to a task; a PR's own thread (inboxItemPRs) links by that PR alone.
 func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
-	if c := it.Connector; c != nil {
-		return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags)
+	c, url := cmp.Or(it.Connector, &InboxConnector{}), connectorURL(it)
+	if prs, own := inboxItemPRs(it); own {
+		url = prs[0]
 	}
-	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, "", "", nil)
+	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, url, c.Thread, c.Tags)
 }
 
-// inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs), a mail's text counting for its newest message.
+// inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs). A mail's text is all it is read for (inboxItemTexts);
+// a connector's item, a chat's included, is about the objects its links name.
 func inboxItemPRs(it *InboxItem) (prs []string, own bool) {
 	if it.Connector != nil || it.Mail == nil {
 		return taskapp.InboxItemPRs(inboxConnectorLinks(it.Connector), "", nil)
-	} else if it.BodyOf == it.Last && it.Last != "" {
-		return taskapp.InboxItemPRs(nil, it.Mail.MessageID, []string{it.Preview, it.Body, it.Context})
 	}
-	return taskapp.InboxItemPRs(nil, it.Mail.MessageID, []string{it.Preview, it.Body})
+	return taskapp.InboxItemPRs(nil, it.Mail.MessageID, inboxItemTexts(it))
 }
 
 // inboxForeignPR says Inbox item `item`, about pull requests prs (inboxSignalPRs), is a PR task t neither delivers (none
@@ -170,20 +172,21 @@ func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, prs [
 	return t.InboxItem != item && len(prs) > 0 && !slices.ContainsFunc(prs, func(pr string) bool { return s.inboxTaskDeliversPR(ctx, t.ID, pr) })
 }
 
-// inboxSignalPRs is the PRs inbox signal in carries or, for one from before it carried them, its item's now.
+// inboxSignalPRs is the PRs the item of inbox signal in is about (inboxItemLinksNow).
 func (s *Service) inboxSignalPRs(in *prompts.SuperviseInbox) []string {
-	if in.PRs != nil {
-		return in.PRs
-	}
-	return s.inboxItemLinksNow(in.Item, in.URL)
+	return s.inboxItemLinksNow(in.Item, in.URL, in.PRs...)
 }
 
-func (s *Service) inboxItemLinksNow(item, url string) []string {
+// inboxItemLinksNow is the PRs Inbox item `item` is about now or, once it left the Inbox (a restart before it was read
+// back), the ones carried with it; with none carried, its link url.
+func (s *Service) inboxItemLinksNow(item, url string, carried ...string) []string {
 	s.inbox.mu.Lock()
 	defer s.inbox.mu.Unlock()
 	if it := s.inbox.items[item]; it != nil {
 		prs, _ := inboxItemPRs(it)
 		return prs
+	} else if carried != nil {
+		return carried
 	}
 	return []string{url}
 }
@@ -265,18 +268,10 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			}
 		}
 	}
-	var repositories map[string][]repository.TaskRepository
-	if st, ok := s.store().(todoRepositoryBatchStore); ok {
-		if repositories, err = st.ListTodoRepositories(ctx, ids); err != nil {
-			s.logf("inbox: task repository bindings could not be read: %v", err)
-			return
-		}
-	} else {
-		repositories = s.loadOpenTodoRepositories(ctx, ids)
-	}
-	seen, err := taskapp.LinkReceipts(ctx, s.store(), ids)
-	if err != nil {
-		s.logf("inbox: task link receipts could not be read: %v", err)
+	repositories, err := s.openTodoRepositories(ctx, ids)
+	seen, seenErr := taskapp.LinkReceipts(ctx, s.store(), ids)
+	if err = errors.Join(err, seenErr); err != nil {
+		s.logf("inbox: task repository links could not be read: %v", err)
 		return
 	}
 	excludedOf := map[string]map[string]bool{}
@@ -311,10 +306,9 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 		if a := it.Agent; a != nil && a.TodoID != "" { // what was forwarded to the task stays, a PR's while it still waits on it
 			prs, _ := inboxItemPRs(it)
-			if t, ok := indexed[a.TodoID]; ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID || len(prs) > 0 && !slices.ContainsFunc(prs, func(pr string) bool {
-				wait, _ := inboxForwardWait(t)
-				return pr == normalizePRKey(wait) && !excludedOf[t.ID][pr]
-			})) {
+			t, ok := indexed[a.TodoID]
+			if wait, _ := inboxForwardWait(t); ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID ||
+				len(prs) > 0 && !taskapp.WaitsOnPR(wait, it.Kind, prs, excludedOf[t.ID])) {
 				repo := inboxScopeOf(it).repo
 				if idx.OutsideTaskScope(t.ID, connectorURL(it), prs, repo, inboxItemNumber(it), t.DoneAt != nil, repo != "" && taskOfRepo(t, repo), repositories[t.ID]) {
 					w := beginWrite(it)

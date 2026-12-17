@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
@@ -280,6 +281,45 @@ func TestInboxItemPRsIsTheItemsOwnObjectFirst(t *testing.T) {
 	} {
 		if prs, own := taskapp.InboxItemPRs(tc.links, tc.mailID, tc.texts); !slices.Equal(prs, tc.want) || own != tc.own {
 			t.Errorf("%s: %v %v, want %v %v", tc.name, prs, own, tc.want, tc.own)
+		}
+	}
+}
+
+// A task's stage PR is its own whatever else it is bound to: a task delivering an issue, or another PR, keeps the
+// Inbox items about the PR it opened.
+func TestATaskKeepsItsStagePRBesideItsBindings(t *testing.T) {
+	const base = "https://github.com/example/app"
+	for bound, kind := range map[string]string{base + "/issues/70": "issue", base + "/pull/72": "pull_request"} {
+		rows := []repository.TaskRepository{{Links: []repository.TaskLink{{CanonicalURL: bound, Kind: kind, Role: repository.LinkRoleDelivery}}}}
+		idx := taskapp.NewInboxTaskIndex()
+		idx.Add(taskapp.NewMatchTask("dev", base+"/pull/71", nil, "", "", nil), rows)
+		ref, _ := taskapp.InboxLinkRef(base + "/pull/71")
+		if !idx.IsStagePR(ref, "dev") || idx.OutsideTaskScope("dev", base+"/pull/71#issuecomment-1", []string{base + "/pull/71"}, "example/app", 71, false, true, rows) {
+			t.Errorf("a task bound to %s lost the stage PR it opened", bound)
+		}
+		if got := idx.Match(taskapp.NewMatchItem("", "example/app", 71, base+"/pull/71"), nil); got != "dev" {
+			t.Errorf("a comment on the stage PR of a task bound to %s matched %q", bound, got)
+		}
+	}
+}
+
+// A task waits on a PR an Inbox item is about while its wait names it and it has not made it a reference or removed it;
+// a merge conflict notice is never a wait's.
+func TestWaitsOnPRIsTheWaitedPRAlone(t *testing.T) {
+	const pr = "https://github.com/example/app/pull/80"
+	for _, tc := range []struct {
+		name, wait, kind string
+		excluded         map[string]bool
+		want             bool
+	}{
+		{"a comment on the PR it waits on", pr + "/files", "mention", nil, true},
+		{"a comment on another PR", "https://github.com/example/app/pull/81", "mention", nil, false},
+		{"a merge conflict notice", pr, "review_conflict", nil, false},
+		{"a PR it made a reference", pr, "mention", map[string]bool{pr: true}, false},
+		{"no wait", "", "mention", nil, false},
+	} {
+		if got := taskapp.WaitsOnPR(tc.wait, tc.kind, []string{pr}, tc.excluded); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

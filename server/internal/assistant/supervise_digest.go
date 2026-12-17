@@ -1559,8 +1559,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // closed, card already active, or no longer waiting on owner
 		}
 	case sigInbox:
-		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxReady(ctx) != nil || s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxSignalPRs(g.Inbox)) {
-			return prompts.SuperviseEntry{}, false // switch went off meanwhile, the inbox is unreadable, or another task's PR
+		_ = s.inboxReady(ctx) // the item's PRs now when the Inbox reads back; the ones the signal carries when it does not
+		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) || s.inboxForeignPR(ctx, t, g.Inbox.Item, s.inboxSignalPRs(g.Inbox)) {
+			return prompts.SuperviseEntry{}, false // switch went off meanwhile, or another task's PR
 		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
 			if needsUserWakeEligible(t) && !s.agentSupervised(t) && g.Inbox.ToAgent != "unhandled" {

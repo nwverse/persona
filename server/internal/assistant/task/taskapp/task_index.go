@@ -86,7 +86,8 @@ func (x *InboxTaskIndex) AddReferences(id string, rows []repository.TaskReposito
 	}
 }
 
-// Add indexes an open task's authoritative delivery bindings or legacy PR/issue references.
+// Add indexes an open task's authoritative delivery bindings and stage PRs, and without a binding its legacy PR/issue
+// references.
 func (x *InboxTaskIndex) Add(t MatchTask, rows []repository.TaskRepository) {
 	x.AddReferences(t.id, rows)
 	hasBinding := false
@@ -103,13 +104,13 @@ func (x *InboxTaskIndex) Add(t MatchTask, rows []repository.TaskRepository) {
 			}
 		}
 	}
-	if hasBinding {
-		return
-	}
-	for _, raw := range append([]string{t.prURL}, t.prs...) {
+	for _, raw := range append([]string{t.prURL}, t.prs...) { // a stage PR is the task's whatever else it is bound to
 		if ref, kind := InboxLinkRef(raw); kind == "pull_request" && !x.references[t.id][ref] && !slices.Contains(x.stagePRs[ref], t.id) {
 			x.stagePRs[ref] = append(x.stagePRs[ref], t.id)
 		}
+	}
+	if hasBinding {
+		return
 	}
 	for _, ref := range InboxRefs(t.title+"\n"+t.notes, true) {
 		if !x.references[t.id][ref] && !slices.Contains(x.byRef[ref], t.id) {

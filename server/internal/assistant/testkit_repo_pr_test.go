@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -636,4 +637,13 @@ func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls .
 	if _, _, err := store.ImportTodoRepositoryLinkDetails(t.Context(), id, links, "explicit"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// waitOnPR puts task id's Agent in its own wait on pr, from since.
+func waitOnPR(s *Service, id, pr string, since time.Time) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	w := s.todos.todos[id]
+	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
+	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }

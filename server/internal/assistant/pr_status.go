@@ -908,7 +908,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 			}
 		}
 	}
-	if terminal && t.PRURL != "" && stageIndex(t.Stage) < stageIndex("merge") && len(prerequisiteMergedPRs(t, bound)) > 0 {
+	if terminal && t.PRURL != "" && stageIndex(t.Stage) < stageIndex("merge") && len(prerequisiteMergedPRsExcept(t, bound, excluded)) > 0 {
 		s.setTaskStageOn(ctx, t.ID, "merge", "", "", false, t.PRURL)
 	}
 	if terminal {

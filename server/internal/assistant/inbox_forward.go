@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -159,7 +160,12 @@ func extractInboxURLs(it *InboxItem, githubOnly bool) (prs, issues, fallbackRepo
 	if it.Mail != nil {
 		mailID = it.Mail.MessageID
 	}
-	return taskapp.ExtractInboxTaskURLs(direct, mailID, []string{it.Title, it.Preview, it.Body, it.Context}, ghThread, githubOnly)
+	return taskapp.ExtractInboxTaskURLs(direct, mailID, inboxItemTexts(it), ghThread, githubOnly)
+}
+
+// inboxItemTexts is the text an Inbox item's links are read from, for its task (extractInboxURLs) and its PRs (inboxItemPRs).
+func inboxItemTexts(it *InboxItem) []string {
+	return []string{it.Title, it.Preview, it.Body, it.Context}
 }
 
 // inboxForwardTodoIndex holds canonical PR and Issue URL bindings for open task to-dos.
@@ -395,13 +401,13 @@ func (idx *inboxForwardTodoIndex) matchWait(it *InboxItem) (todoForwardMatch, bo
 	return idx.matchCandidates(waitLinks, idx.waiting, todoForwardMatchLink)
 }
 
-// match prefers registered task links, then explicit waits, before inferred forge hints.
-// Ambiguous matches do not select a task, and a merge conflict notice matches only a registered (delivery) link.
-// A PR's own thread (inboxItemPRs) matches by that PR alone (its number too, which an issue shares on GitHub): its
-// tags and text never move it to another task.
+// match prefers registered task links, the PRs the item is about among them (inboxItemPRs), then explicit waits, before
+// inferred forge hints: a task delivering a PR owns the item before any task waiting on it. Ambiguous matches do not
+// select a task, and a merge conflict notice matches only a registered (delivery) link. A PR's own thread matches by
+// that PR alone (its number too, which an issue shares on GitHub): its tags and text never move it to another task.
 func (idx *inboxForwardTodoIndex) match(it *InboxItem) (todoForwardMatch, bool) {
-	links := inboxForwardSourceLinks(it)
 	prs, own := inboxItemPRs(it)
+	links := append(inboxForwardSourceLinks(it), prs...)
 	if own {
 		links = prs
 	}
@@ -841,10 +847,10 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		return
 	}
 
-	reposByTodo := s.loadOpenTodoRepositories(ctx, openIDs)
-	seen, err := taskapp.LinkReceipts(ctx, s.store(), openIDs)
-	if err != nil { // a PR a task removed must not come back to it: a later pass forwards
-		s.logf("inbox: task link receipts could not be read: %v", err)
+	reposByTodo, err := s.openTodoRepositories(ctx, openIDs)
+	seen, seenErr := taskapp.LinkReceipts(ctx, s.store(), openIDs)
+	if err = errors.Join(err, seenErr); err != nil { // a PR a task delivers or removed must not go elsewhere: a later pass forwards
+		s.logf("inbox: task repository links could not be read: %v", err)
 		return
 	}
 	idx := newInboxForwardTodoIndex()
@@ -923,26 +929,28 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 }
 
 func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) map[string][]repository.TaskRepository {
-	out := map[string][]repository.TaskRepository{}
-	if len(ids) == 0 {
-		return out
-	}
-	if batch, ok := s.store().(todoRepositoryBatchStore); ok {
-		if loaded, err := batch.ListTodoRepositories(ctx, ids); err == nil {
-			return loaded
-		}
-		rejectTodoListCache(ctx)
-	}
-	if st, ok := s.store().(todoRepositoryStore); ok {
-		for _, id := range ids {
-			if set, err := st.TodoRepositories(ctx, id); err != nil {
-				rejectTodoListCache(ctx)
-			} else if len(set.Repositories) > 0 {
-				out[id] = set.Repositories
-			}
-		}
-	}
+	out, _ := s.openTodoRepositories(ctx, ids)
 	return out
+}
+
+// openTodoRepositories is the repository links of tasks ids, as many as could be read, and why the others could not.
+func (s *Service) openTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
+	if batch, ok := s.store().(todoRepositoryBatchStore); ok && len(ids) > 0 {
+		if loaded, err := batch.ListTodoRepositories(ctx, ids); err == nil {
+			return loaded, nil
+		}
+		rejectTodoListCache(ctx) // read them one by one
+	}
+	out, errs := map[string][]repository.TaskRepository{}, []error(nil)
+	for _, id := range ids {
+		if rows, err := s.todoRepositoryBindings(ctx, id); err != nil {
+			rejectTodoListCache(ctx)
+			errs = append(errs, err)
+		} else if len(rows) > 0 {
+			out[id] = rows
+		}
+	}
+	return out, errors.Join(errs...)
 }
 
 type todoForwardDelivery struct {
@@ -1137,9 +1145,13 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	s.inbox.mu.Lock()
 	it := s.inbox.items[g.Inbox.Item]
 	s.inbox.mu.Unlock()
-	prs := taskapp.PRKeys(s.inboxSignalPRs(g.Inbox))
-	if wait, _ := inboxForwardWait(t); it == nil || s.inboxForeignPR(ctx, t, g.Inbox.Item, prs) && !slices.Contains(prs, taskapp.PRKey(wait)) {
-		return prompts.SuperviseEntry{}, false, false // gone, or another task's PR this task does not wait on now
+	if prs := taskapp.PRKeys(s.inboxSignalPRs(g.Inbox)); it == nil {
+		return prompts.SuperviseEntry{}, false, false
+	} else if s.inboxForeignPR(ctx, t, g.Inbox.Item, prs) { // another task's PR: only one this task waits on now holds
+		excluded, err := s.stagePRExclusions(ctx, t.ID)
+		if wait, _ := inboxForwardWait(t); err != nil || !taskapp.WaitsOnPR(wait, it.Kind, prs, excluded) {
+			return prompts.SuperviseEntry{}, false, err != nil
+		}
 	}
 	if allowed, err := s.inboxVisibilityModelAllowed(ctx, it); !allowed || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil

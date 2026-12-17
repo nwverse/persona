@@ -126,6 +126,14 @@ func InboxItemPRs(connectorLinks []string, mailMessageID string, mailTexts []str
 	return PRKeys(prs), false
 }
 
+// WaitsOnPR says a task whose wait (its parked or runtime wait link) is wait waits on one of prs, the PRs an Inbox item
+// of kind kind is about (InboxItemPRs): a PR it has not made a reference or removed (excluded, by PRKey). A merge
+// conflict notice is never a wait's: it is the delivering task's alone.
+func WaitsOnPR(wait, kind string, prs []string, excluded map[string]bool) bool {
+	pr := PRKey(wait)
+	return kind != "review_conflict" && pr != "" && slices.Contains(prs, pr) && !excluded[pr]
+}
+
 // InboxRefs reads normalized task references from prose.
 func InboxRefs(text string, issuesOnly bool) []string {
 	var refs []string

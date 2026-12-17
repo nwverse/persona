@@ -230,7 +230,7 @@ func (s *Service) taskHasAgent(id string) bool {
 
 // githubThreadURL: a pull request's or an issue's page on github.com (a comment's anchor allowed), the discussions
 // whose new comments and reviews go to the task's agent; not a CI run (/actions…) or any other page.
-var githubThreadURL = lazyre.New(`^https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[1-9][0-9]*(?:[/#?].*)?$`)
+var githubThreadURL = lazyre.New(`(?i)^https://(?:www\.)?github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[1-9][0-9]*(?:[/#?].*)?$`)
 
 // inboxThreadURL is the web address of a GitHub connector item's PR or issue discussion, the only kind whose new
 // messages go to the task's agent as well (#7346); "" for any other item, a GitHub CI item included.
