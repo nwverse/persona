@@ -288,6 +288,45 @@ func TestPushGradingScheduledBriefingDelivery(t *testing.T) {
 	}
 }
 
+// A scheduled briefing's own finished push (NotifyDone with the briefing's counts) is the briefing reaching the owner:
+// push grading lets it through as it does the briefing's notify_user, while every other finished turn stays P2 and
+// silent, and a manager other than the assistant cannot claim the exemption.
+func TestPushGradingScheduledBriefingDonePush(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		from               string
+		briefing, delivers bool
+	}{
+		{name: "briefing finished push", from: assistantwire.AssistantID, briefing: true, delivers: true},
+		{name: "ordinary finished turn", from: assistantwire.AssistantID},
+		{name: "briefing marker from another manager", from: "devices", briefing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, apns := gradingHub(t)
+			if err := hub.push.setPushGrading(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+			notification := assistantwire.Notification{ID: "ntf_" + randomHex(8), Kind: assistantwire.NotifyDone, Subtitle: "Persona",
+				Title: "Morning briefing", Body: "waiting for you 3", ScheduledBriefing: tc.briefing}
+			out, err := hub.deliverPushFrom(tc.from, notification)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := notifyAnswer(out)
+			if !tc.delivers {
+				if !result.Held || result.Reason != interceptReasonP2 || result.GradingBasis != "" {
+					t.Fatalf("a finished turn that is not the briefing should stay silent: %+v", result)
+				}
+				return
+			}
+			if result.Held || result.Devices == nil || *result.Devices == 0 ||
+				result.GradingBasis != assistantwire.GradingBasisScheduledBriefing || len(apns.calls(t, 1)) != 1 {
+				t.Fatalf("the briefing's finished push was not delivered: %+v", result)
+			}
+		})
+	}
+}
+
 // disablePushGradingForTest explicitly turns push grading off for unit tests that exercise
 // non-graded push delivery (e.g. NotifyDone, P1 health reminders, or default-level POST /api/v1/notify)
 // on hubs with or without a backing store.
