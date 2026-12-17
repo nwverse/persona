@@ -83,6 +83,10 @@ func TestAddressesOwner(t *testing.T) {
 		"[12-14 09:03] Carol：plain chatter (id=om_4)":                                    false,
 		"[2026-12-16T09:03:00Z] ReleaseBot（@了我）: please approve the deploy":              true,
 		"[2026-12-16T09:03:00Z] ReleaseBot: the deploy is out, @了我 is not a sender note": false,
+		// A bare ":" may be part of a sender's name: the note before the separator still counts.
+		"[2026-12-16T09:03:00Z] CI:ReleaseBot（@了我）: please approve the deploy": true,
+		"[12-14 09:03] SRE:OnCall（@了我）：please approve the deploy (id=om_4)":    true,
+		"[12-14 09:03] Carol：ratio 1:2（@了我）：not a sender note (id=om_4)":       false,
 		"": false,
 	} {
 		if got := AddressesOwner(ctx+fresh+"\n", fresh); got != want {
@@ -102,6 +106,24 @@ func TestAddressesOwner(t *testing.T) {
 		{"a reply to the owner's message over two lines", "[12-14 09:01] 我：two things:\n1. rollout 2. rollback (id=om_2)\n",
 			"[12-14 09:03] Carol：doing #2 now (id=om_3, 回复 om_2)", true},
 		{"a new message over two lines that replies", ctx, "[12-14 09:04] Dana：see\nabove (id=om_5, 回复 om_2)", true},
+		// The owner's message runs to its note, whatever its lines start with: a pasted log line, a forwarded message,
+		// or the plugin's older form with no time in front.
+		{"a reply to the owner's message with a pasted log line",
+			"[12-14 09:01] 我：checking this prod alert:\n[2026-12-14T08:59:12Z] ERROR db pool exhausted (id=om_2)\n",
+			"[12-14 09:03] Carol：please approve the failover now (id=om_3, 回复 om_2)", true},
+		{"a reply to the owner's forwarded message",
+			"[12-14 09:01] 我：forwarded from on-call:\n[12-14 08:55] AlertBot：DB latency > 2s (id=om_2)\n",
+			"[12-14 09:03] Carol：please approve the failover now (id=om_3, 回复 om_2)", true},
+		{"a reply to the owner's message over two lines in the older form", "我（10-30 07:58）：两件事：\n1. 发布 2. 回滚 (id=a1)\n",
+			"张三：优先处理第2件，马上回滚 (id=a2, 回复 a1)", true},
+		{"an @ after a message with no note", "[12-14 09:02] Bob：a message with no note\n", "[12-14 09:03] Carol（@了我）：hi (id=om_4)",
+			true},
+		{"a reply to the owner's message after one with no note",
+			"[12-14 09:00] Bob：a message with no note\n[12-14 09:01] 我：on it (id=om_2)\n",
+			"[12-14 09:03] Carol：thanks (id=om_3, 回复 om_2)", true},
+		{"a reply to someone else's message with a pasted line",
+			"[12-14 09:01] Bob：see this:\n[2026-12-14T08:59:12Z] ERROR db pool exhausted (id=om_2)\n",
+			"[12-14 09:03] Carol：on it (id=om_3, 回复 om_2)", false},
 	} {
 		if got := AddressesOwner(tc.context+tc.fresh+"\n", tc.fresh); got != tc.want {
 			t.Errorf("%s: AddressesOwner = %v, want %v", tc.name, got, tc.want)

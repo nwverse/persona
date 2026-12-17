@@ -71,7 +71,8 @@ func (s *Service) triageInbox(ctx context.Context) {
 				}
 				continue
 			}
-			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "")
+			p := b.policyTierChange(it) // a policy of the owner's has the last word on the grade: the model sorts what it would change
+			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "" || p != nil || b.policyTwin(it) == TwinFirst).Policy(p != nil && p.Tier == TierAction)
 			if step := b.pace.Triage(it.ID, move.Rule(b.ruleTier(it), it.Connector != nil && it.Connector.RuleTier == "").Pending(it.RuleOf != ""), owner, cooldown, now); step.Keeps() {
 				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
 				it.TriagedAt, it.RuleOf = it.Last, ""
@@ -180,7 +181,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		}
 		return nil
 	case v.state == "":
-		w.paced = b.pace.Sort(it.ID, v.seen, it.Lark) // once saved: the cooldown counts from then, and these lines are seen
+		w.paced = b.pace.Sort(it.ID, v.seen) // once saved: the cooldown counts from then, and what the model was shown is seen
 		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}
@@ -260,8 +261,8 @@ type triageVerdict struct {
 	responseTier          assistantwire.InboxResponseTier
 	urgent                bool   // someone waits, a deadline is near (action only)
 	state                 string // "" when answered
-	asked                 bool   // the model was called; seen is the conversation it was given (askTriage)
-	seen                  string
+	asked                 bool   // the model was called; seen is what it was shown of the item (askTriage)
+	seen                  triagepace.Seen
 	why                   string // the state for people: "model out of quota"
 	err                   error
 }
@@ -288,7 +289,7 @@ func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Dur
 		b.mu.Unlock()
 		return last, v
 	}
-	input, rules, seen := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules), it.Context
+	input, rules, seen := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules), triagepace.Saw(it.Context, it.Lark)
 	b.mu.Unlock()
 	v = s.triageModelIn(ctx, input, rules, timeout, hello)
 	v.seen = seen

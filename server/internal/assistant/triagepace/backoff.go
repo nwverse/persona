@@ -6,7 +6,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // The backoffs of failed asks. Admission: a new item the hub holds back because the model failed on it and it has no
@@ -88,10 +87,10 @@ func (b *Book) Held(id, state, why string, asked bool, now time.Time) {
 }
 
 // Admitted is the commit of new item id's admission, run once its row is saved: its backoff ends, and when sorted (the
-// model answered about seen, the conversation it was given; lark the item's Lark details) that is its first sort
-// (Sort). Admitted by a rule tier or unsorted, it records no sort.
-func (b *Book) Admitted(id, seen string, lark *assistantwire.InboxLark, sorted bool) (commit func()) {
-	sort := b.Sort(id, seen, lark)
+// model answered about seen, what it was shown: Saw) that is its first sort (Sort). Admitted by a rule tier or
+// unsorted, it records no sort.
+func (b *Book) Admitted(id string, seen Seen, sorted bool) (commit func()) {
+	sort := b.Sort(id, seen)
 	return func() {
 		b.mu.Lock()
 		b.held.del(id)
@@ -134,27 +133,48 @@ func (b *Book) RouteRetry(key, stage string, err error, now time.Time) time.Time
 	return h.until
 }
 
-// readTo is how far the grouping model and the rules related a group conversation: the newest position of the last
-// batch the model related and of the last one the rules did, and gap, the newest position of a batch the rules related
-// before the model's last one ("" none).
-type readTo struct{ model, rules, gap string }
+// readTo is how far the grouping model and the rules related a group conversation: the newest position the model
+// related (model) and the rules did (rules), and gap, the newest position the rules related at or before one the model
+// related ("" none). blind: the rules related a batch whose position is not known since the model's last batch.
+type readTo struct {
+	model, rules, gap string
+	blind             bool
+}
 
 // Related records that a batch of group conversation thread of connector, through position last, was related by the
-// grouping model (byModel) or else by rules (the connector's fallback, structural grouping, or none: a batch withheld
-// or waiting for the model).
+// grouping model (byModel: its events were all written) or else by rules (the connector's fallback, structural grouping,
+// or the model's plan whose events could not all be written). The positions only move forward, whatever order the
+// batches come in: a batch the rules related at or before one the model did leaves everything up to it unread by the
+// model, and one with no position everything up to the model's next batch.
 func (b *Book) Related(connector, thread, last string, byModel bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	r, _ := b.groups.get(connector + "\x00" + thread)
+	key := connector + "\x00" + thread
+	r, _ := b.groups.get(key)
 	switch {
+	case !byModel && last == "":
+		r.blind = true
 	case !byModel:
-		r.rules = last
-	case r.rules != "" && !inboxcontext.PositionAfter(r.rules, last):
-		r.model, r.gap = last, r.rules // the rules' batches came before this one
-	default:
-		r.model = last
+		r.rules = newest(r.rules, last)
+		if r.model != "" && !inboxcontext.PositionAfter(last, r.model) {
+			r.gap = newest(r.gap, last) // late: the model's batches after it did not read it
+		}
+	case last != "":
+		r.gap = newest(r.gap, r.rules) // the rules' batches came before this one
+		if r.blind {
+			r.gap, r.blind = newest(r.gap, last), false
+		}
+		r.model = newest(r.model, last)
 	}
-	b.groups.put(connector+"\x00"+thread, r)
+	b.groups.put(key, r)
+}
+
+// newest is the later of positions a and b ("" none).
+func newest(a, b string) string {
+	if a == "" || b != "" && inboxcontext.PositionAfter(b, a) {
+		return b
+	}
+	return a
 }
 
 // ModelRead is whether the grouping model read the message at a position of group conversation thread of connector:

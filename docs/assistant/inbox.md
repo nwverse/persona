@@ -429,22 +429,28 @@ a summary up to 40 characters, and a short reason:
     row could not be written (it is undone) changes nothing, so what it was about is still new. The pacing decides
     without recording anything; what a pass learns is committed after the save.
   - **Sorted at once, inside the cooldown**: a direct message (a chat's `dm`, or a mail addressed to the owner); an @ of
-    the owner (a Lark `at_me` unless its position is provably sorted already, so an empty or unreadable position counts
-    as new; a document or moment mention; a connector's rule tier `action`; a connector's `mention`); a line naming the
-    owner or one of their aliases (`owner_aliases`, NFKC-normalized and case-folded, as whole words); a reply to, or a
-    message in the topic of, a message the owner wrote or a reply in a chain under one (the reply and topic notes the
-    Lark plugin ends each context message with, a message spanning lines) or a message whose sender carries the @-me
-    note, before the plugin's full-width colon or lark-cli's `: ` (see the tier criteria's markers above). Names and notes
-    are looked for in every line that came since the last sort: the item remembers the hashes of the conversation's lines
-    its last sort covered (its newest 1024), in order, so a repeated line does not hide what came between, and an edited
-    line, or one that scrolled off the top of a window and is said again at its bottom, is new.
+    the owner (a Lark `at_me` unless a committed sort was shown that @ or a kept grade covered it: what an ask shows is
+    taken as its prompt is built, so an @ edited in while the model answered, one at an empty or unreadable position, or
+    one the pacing holds nothing about after a restart counts as new; a document or moment mention; a connector's rule
+    tier `action`; a connector's `mention`); a line naming the owner or one of their aliases (`owner_aliases`,
+    NFKC-normalized and case-folded, as whole words); a reply to, or a message in the topic of, a message the owner wrote
+    or a reply in a chain under one (the reply and topic notes the Lark plugin ends each context message with: a message
+    runs to its note, whatever its lines start with, so a pasted log line, a forwarded message or the plugin's older form
+    with no time in front stays one message) or a message whose sender carries the @-me note, before the plugin's
+    full-width colon or lark-cli's `: ` (a bare `:` may be part of the name; see the tier criteria's markers above); and a
+    message a policy of the owner's puts in Needs you (its newest sender, chat or repository, "Policies" below). Names and
+    notes are looked for in every line that came since the last sort: the item remembers the hashes of the conversation's
+    lines its last sort covered (its newest 1024), in order, and reads them both as edited in place and as a window that
+    scrolled, a line either reading finds new being new; so a repeated line does not hide what came between, and an
+    edited line, or one that scrolled off the top of a window and is said again at its bottom, is new.
   - **Group chatter keeps the grade**: in a group chat whose own rules grade the activity FYI or noise (the hub's Lark
     rules, or a connector's own rule tier; a connector that gives none leaves it to the model), with none of the above
     and no `@all`, the item keeps its grade by rule with no model call; that is saved like a sort (`triaged_at`, a stale
     `rule_of` cleared). Not while an earlier failed call left a provisional rule tier (`rule_of`), not for an item in
-    "Needs you" (a teammate's "done, nothing for you" is the model's to downgrade it on), and not under triage rules of
-    the owner's own (`inbox.rules` or the source's): those wait out the cooldown and are asked. A Lark item is kept only
-    in a group chat. The item's first sort always asks the model.
+    "Needs you" (a teammate's "done, nothing for you" is the model's to downgrade it on), and not under rules of the
+    owner's own (`inbox.rules`, the source's, or a policy that would grade the item otherwise or puts it first for the AI
+    twin): those wait out the cooldown and are asked, and a policy then has the last word. A Lark item is kept only in a
+    group chat. The item's first sort always asks the model.
   - **Backoffs**: a held-back new item (above) is asked again the next round once, then after 1, 2, 4 … minutes up to 30;
     a round that held it made no call and counts nothing, an item a rule tier let in records nothing, and an answer ends
     its backoff. An external routing event that failed is retried after 1, 2, 4 … minutes up to 30 (it used to be
@@ -1148,10 +1154,11 @@ Code: `assistant/inbox_settle.go`.
     event's messages, one replying to or in the thread of them or of the owner's messages (following chains of replies),
     or one naming the owner or an alias. Only messages newer than what the model last said `open` to count. The rest of
     a group's talk asks nothing when the group's grouping model read it (it relates each batch and may settle the event
-    there): the pacing keeps, per conversation, the newest position of the model's last batch and of any batch the rules
-    related before it. A message the model did not read (newer than its last batch, in a batch that went by rules because
-    grouping is off or failing, or in a conversation it never related) counts, so a third party closing the event
-    unquoted is still seen. The verdict is `replied`, `over`,
+    there): the pacing keeps, per conversation, the newest position the model related and every batch the rules related
+    at or before it, moving only forward whatever order the batches come in. A message the model did not read (newer
+    than its newest batch, in a batch that went by rules because grouping is off or failing, in one whose events could
+    not all be written so the model's word on it was lost, in one the rules related with no position, or in a
+    conversation it never related) counts, so a third party closing the event unquoted is still seen. The verdict is `replied`, `over`,
     `committed` or `open` (left alone, the default when unsure). The owner's message quoting or in the thread of one of the event's messages, or in a direct chat any message of the owner's, used to file the event without a model
     (2026-12-03, #21483): a reply such as "I'll send the draft tomorrow" moved it to Done. Now `replied` means the reply settles
     the request; `committed` (the owner took on more work) keeps it open and offers a to-do (`SuggestTodo`, with the model's

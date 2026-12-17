@@ -70,9 +70,8 @@ func (t *thread) asMove() Move {
 }
 
 // pass is one triage pass over threads as the Inbox runs it (triageInbox, triage): a thread with an unsorted move gets
-// its Step; Asks call the model and, on an answer, commit it (Sorted with the conversation the model was given); a
-// failure leaves a provisional tier (RuleOf) and records nothing; Keeps stamp the move sorted; Waits leave it. It
-// returns the ids asked.
+// its Step; Asks call the model and, on an answer, commit it (Sort, of what the model was shown); a failure leaves a
+// provisional tier (RuleOf) and records nothing; Keeps stamp the move sorted; Waits leave it. It returns the ids asked.
 func pass(b *Book, model *fakeModel, threads []*thread, owner []string, cooldown time.Duration, now time.Time) []string {
 	var asked []string
 	for _, t := range threads {
@@ -84,9 +83,9 @@ func pass(b *Book, model *fakeModel, threads []*thread, owner []string, cooldown
 			b.Keep(t.id, t.asMove())() // its row saved
 			t.sorted = t.pos
 		case step.Asks():
-			seen := t.context
+			seen := Saw(t.context, t.lark) // what the prompt shows
 			if tier, ok := model.ask(t.answer); ok {
-				b.Sorted(t.id, seen, now)
+				b.sorted(t.id, seen, now) // its row saved
 				t.tier, t.sorted, t.ruleOf = tier, t.pos, false
 			} else {
 				t.ruleOf = true

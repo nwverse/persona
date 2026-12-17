@@ -246,7 +246,9 @@ func KnownReadError(code string) string {
 // is aimed at the owner by the conversation's own notes: it replies to, or sits in the topic of, a message the owner
 // wrote in contextText or one in a chain of replies under such a message (the Lark plugin's "(id=…, 回复 …, 话题 …)" at
 // the end of a message, which may span lines; the owner's messages are the ones whose sender is 我), or its sender's
-// note says it @s the owner (我 in "（@了我）", before the plugin's "：" or lark-cli's ": ").
+// note says it @s the owner (我 in "（@了我）", before the plugin's "：" or lark-cli's ": "). Inside a message, a line
+// that starts with a time of its own (a pasted log, a forwarded message) is read for a sender too: a wrong guess there
+// asks the model once more, never less.
 func AddressesOwner(contextText, fresh string) bool {
 	if strings.TrimSpace(fresh) == "" {
 		return false
@@ -260,42 +262,58 @@ func AddressesOwner(contextText, fresh string) bool {
 		id, targets := contextNote(msg[len(msg)-1])
 		isNew := slices.ContainsFunc(msg, func(line string) bool { return isFresh[line] })
 		targeted := slices.ContainsFunc(targets, func(t string) bool { return ours[t] })
-		if isNew && (targeted || strings.Contains(contextSender(msg[0]), atOwnerNote)) {
+		atOwner, own := false, false
+		for i, line := range msg {
+			if i == 0 || contextTimeRe.MatchString(line) {
+				atOwner, own = atOwner || strings.Contains(contextSender(line), atOwnerNote), own || ownLine(line)
+			}
+		}
+		if isNew && (targeted || atOwner) {
 			return true
 		}
-		if id != "" && (targeted || ownLine(msg[0])) {
+		if id != "" && (targeted || own) {
 			ours[id] = true
 		}
 	}
 	return false
 }
 
-// contextMessages is contextText's messages, each its lines that say something: a line that starts with a time starts
-// a message, and a line without one goes on the message before it when that one started with a time (else it is a
-// message of its own).
+// contextMessages is contextText's messages, each its lines that say something. Where the Lark plugin's notes are, a
+// message runs to the line its "(id=…)" note ends, whatever its other lines start with: it may quote a log or forward
+// messages with times of their own, or be written the plugin's older way, with no time in front. Elsewhere a line that
+// starts with a time starts a message, and a line without one goes on the message before it when that one started
+// with a time (else it is a message of its own).
 func contextMessages(contextText string) [][]string {
+	all := strings.Split(contextText, "\n")
+	noted := slices.ContainsFunc(all, contextNoteRe.MatchString)
 	var out [][]string
-	for _, line := range strings.Split(contextText, "\n") {
+	open := false // the last message goes on: its note is still to come
+	for _, line := range all {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if n := len(out); n > 0 && !contextTimeRe.MatchString(line) && contextTimeRe.MatchString(out[n-1][0]) {
+		if n := len(out); n > 0 && (open || !noted && !contextTimeRe.MatchString(line) && contextTimeRe.MatchString(out[n-1][0])) {
 			out[n-1] = append(out[n-1], line)
-			continue
+		} else {
+			out = append(out, []string{line})
 		}
-		out = append(out, []string{line})
+		open = noted && !contextNoteRe.MatchString(line)
 	}
 	return out
 }
 
-// contextSender is who a message's first line says wrote it, with the notes after the name: what comes before its
-// first colon (the plugin's "：" or lark-cli's ":"), its time left out.
+// contextSender is who a message's line says wrote it, with the notes after the name: what comes before the plugin's
+// "：" or lark-cli's ": ", whichever comes first, its time left out. A bare ":" may be part of a name ("CI:Bot").
 func contextSender(line string) string {
 	rest := stripTime(line)
-	if i := strings.IndexAny(rest, ":"+senderColon); i >= 0 {
-		return rest[:i]
+	end := strings.Index(rest, senderColon)
+	if i := strings.Index(rest, ": "); i >= 0 && (end < 0 || i < end) {
+		end = i
 	}
-	return ""
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 // contextNote is a context line's own id and the messages its note says it replies to or sits in the topic of.

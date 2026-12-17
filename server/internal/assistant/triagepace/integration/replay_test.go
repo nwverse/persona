@@ -108,11 +108,13 @@ func replayMessages() []replayMsg {
 
 // replayCount is what one replay counted: the triage calls with the model up and down, the admission calls, the
 // recheck calls of direct chats and of the grouped chat (and how many the old rule would have made on the same reads),
-// the grouping calls, the messages aimed at the owner and those not sorted in the round they came, and the reads of
-// direct and grouped chats.
+// the recheck calls made while the model was down (they fail, and are tried again a recheck interval later), the
+// grouping calls, the messages aimed at the owner and those not sorted in the round they came, and the reads of direct
+// and grouped chats.
 type replayCount struct {
 	triage, triageOutage, admission, group, aimed, late    int
 	recheckDM, recheckGroup, oldRecheckDM, oldRecheckGroup int
+	recheckOutage                                          int
 	readsDM, readsGroup                                    int
 	lateWhy                                                []string
 }
@@ -255,6 +257,9 @@ func replay(t *testing.T, s settings) replayCount {
 		}
 	}
 	for _, c := range e.model.rechecks {
+		if !c.at.Before(outageFrom) && c.at.Before(outageTo) {
+			count.recheckOutage++
+		}
 		if slices.ContainsFunc(c.tokens, func(tok string) bool { return day[tokenConvo[tok]].grouped }) {
 			count.recheckGroup++
 		} else {
@@ -310,7 +315,8 @@ func TestReplayDayThroughTheInbox(t *testing.T) {
 	t.Logf("%-32s before %4d  after %4d  (%+.0f%%); %d messages aimed at the owner, %d and %d late", total.name,
 		total.before, total.after, pct(total.before, total.after), after.aimed, before.late, after.late)
 	t.Logf("grouping calls (not paced, the same in both) %d and %d; recheck reads of direct chats %d → %d, of the "+
-		"grouped chat %d → %d", before.group, after.group, before.readsDM, after.readsDM, before.readsGroup, after.readsGroup)
+		"grouped chat %d → %d; recheck calls while the model was down %d and %d", before.group, after.group, before.readsDM,
+		after.readsDM, before.readsGroup, after.readsGroup, before.recheckOutage, after.recheckOutage)
 	if after.triage >= before.triage || after.recheckGroup >= before.oldRecheckGroup || total.after >= total.before {
 		t.Errorf("no drop: triage %d → %d, grouped recheck %d → %d, total %d → %d", before.triage, after.triage,
 			before.oldRecheckGroup, after.recheckGroup, total.before, total.after)

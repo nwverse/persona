@@ -119,7 +119,14 @@ func (m *model) serve(rw http.ResponseWriter, r *http.Request) {
 	case strings.Contains(req.System, `"state":"replied`):
 		m.recheck++
 		m.rechecks = append(m.rechecks, call{at: m.clock.Now(), tokens: tokenRe.FindAllString(user, -1)})
+		down := m.down
 		m.mu.Unlock()
+		if down {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusInternalServerError)
+			_, _ = rw.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"example failure"}}`))
+			return
+		}
 	case strings.Contains(req.System, `"assign"`): // the grouping prompt (prompts/inbox/group.md)
 		m.group++
 		m.groups = append(m.groups, call{at: m.clock.Now(), tokens: tokenRe.FindAllString(user, -1)})
@@ -213,7 +220,8 @@ type settleMsg struct {
 
 // hub is the hub as the Inbox needs it here: hello (the owner and the model), the default Inbox settings, and the
 // Lark connector's messages_around for the recheck, answered from the conversations the test holds. The grouping
-// connector has no group.fallback: a batch the model does not relate waits for it.
+// connector has no group.fallback: a batch the model does not relate waits for it; and when it keeps its events' meta
+// (env.meta), writing an event through it (group.append) fails.
 type hub struct {
 	mu      sync.Mutex
 	hello   w.Hello
@@ -233,6 +241,8 @@ func (h *hub) AppCall(_ context.Context, call w.AppCall) (json.RawMessage, error
 	switch call.Method {
 	case w.InboxGroupFallback:
 		return nil, &rpc.Error{Code: "unsupported", Message: "no group.fallback"}
+	case w.InboxGroupAppend: // a grouping connector that keeps its events' meta (env.meta) cannot write them now
+		return nil, errors.New("example failure: the connector's store is down")
 	case w.InboxGroupTool:
 		var p struct {
 			Call connector.GroupToolCall `json:"call"`
@@ -290,12 +300,14 @@ type env struct {
 	model *model
 	clock *clock
 	convs []*convo
+	meta  bool // the grouping connector keeps its events' meta: events are written through it (group.append)
 }
 
 // settings are what the test saves in the assistant's settings before the Service starts.
 type settings map[string]any
 
-func newEnv(t *testing.T, s settings) *env {
+// newEnv is an Inbox over a new database with settings s and the owner's policies.
+func newEnv(t *testing.T, s settings, policies ...assistant.InboxPolicy) *env {
 	t.Helper()
 	if os.Getenv(dbtest.Env) == "" {
 		t.Skip("requires " + dbtest.Env)
@@ -307,6 +319,9 @@ func newEnv(t *testing.T, s settings) *env {
 		doc[k] = v
 	}
 	if err := st.PutSetting(t.Context(), "assistant", doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(t.Context(), "inbox_policies", policies); err != nil {
 		t.Fatal(err)
 	}
 	c := newClock(t)
@@ -386,7 +401,7 @@ func (e *env) collect() {
 // relating them. It says whether there was a batch.
 func (e *env) relate() bool {
 	e.t.Helper()
-	src := w.InboxSource{ID: groupSource, Name: "Lark", Group: true}
+	src := w.InboxSource{ID: groupSource, Name: "Lark", Group: true, Meta: e.meta}
 	for _, c := range e.convs {
 		if t, ok := c.batch(); ok {
 			src.Things = append(src.Things, t)
@@ -447,8 +462,9 @@ const groupSource = "larkg"
 type convo struct {
 	source, thread, kind, title string
 	lark                        *w.InboxLark
-	rule                        string // the connector's fallback rule tier (extra rule_tier)
-	rules                       string // the source's own triage rules for it (the thing's rules)
+	rule                        string          // the connector's fallback rule tier (extra rule_tier)
+	rules                       string          // the source's own triage rules for it (the thing's rules)
+	tags                        []connector.Tag // the thing's tags (its sender, chat, repository)
 	feed, first                 string
 	pos, last                   int // the newest message's position, and the newest from someone else (the move)
 	lines                       []string
@@ -564,7 +580,7 @@ func (c *convo) thing() connector.InboxThing {
 	case c.rule != "":
 		t.Extra = &connector.ThingExtra{RuleTier: c.rule}
 	}
-	t.Rules = c.rules
+	t.Rules, t.Tags = c.rules, c.tags
 	return t
 }
 

@@ -104,6 +104,7 @@ type Move struct {
 	kind, text, context, last, sorted string
 	lark                              *assistantwire.InboxLark
 	direct, ruleless, pending, rules  bool
+	policy                            bool
 	rule, grade                       string
 }
 
@@ -128,10 +129,14 @@ func (m Move) Rule(rule string, ruleless bool) Move { m.rule, m.ruleless = rule,
 // sorted yet, so nothing of it is kept by rule.
 func (m Move) Pending(pending bool) Move { m.pending = pending; return m }
 
-// Graded is m for an item whose grade is tier (its Tier), sorted under triage rules of the owner's own when rules (the
-// item's Rules or inbox.rules): those are the model's to weigh, so such an item is never kept by rule, nor is one in
-// "Needs you" (a teammate's "done, nothing for you" is the model's to downgrade it on).
+// Graded is m for an item whose grade is tier (its Tier), sorted under rules of the owner's own when rules: the item's
+// Rules or inbox.rules, or a policy of theirs on its newest sender, chat or repository that would change its grade or
+// puts it first for the AI twin. Those are the model's to weigh (a policy then has the last word), so such an item is
+// never kept by rule, nor is one in "Needs you" (a teammate's "done, nothing for you" is the model's to downgrade it on).
 func (m Move) Graded(tier string, rules bool) Move { m.grade, m.rules = tier, rules; return m }
+
+// Policy is m for an item a policy of the owner's puts in "Needs you" when it is not there: sorted at once.
+func (m Move) Policy(needsYou bool) Move { m.policy = needsYou; return m }
 
 // mention is the position of the Lark @ of the owner m carries ("" none).
 func (m Move) mention() string {
@@ -142,8 +147,9 @@ func (m Move) mention() string {
 }
 
 // atOwner says the newest activity @s the owner. A Lark item keeps at_me while it is open, so its @ counts as old only
-// when its position is provably sorted already: the position last sorted, one a committed sort or keep covered
-// (covered), or a decimal one not after the position last sorted. An empty or unreadable position counts as new. Any
+// when a committed sort or keep covered its position (covered): the model was shown that @, or the grade was kept with
+// it covered already. An @ at another position, at an empty or unreadable one, or one the Book holds nothing about (the
+// hub restarted) is new: it is asked about once more rather than taken as seen by an ask that was not shown it. Any
 // other source's rule tier action is an @ (a document or moment mention, a connector's rule such as "a human
 // @-mentions you"), as is a connector's kind mention.
 func (m Move) atOwner(covered string) bool {
@@ -151,14 +157,12 @@ func (m Move) atOwner(covered string) bool {
 		return !m.direct && !m.ruleless && m.rule == tierAction || m.kind == kindMention
 	}
 	at := m.lark.MentionPosition
-	old := at != "" && m.sorted != "" && (at == m.sorted || at == covered ||
-		decimal(at) && decimal(m.sorted) && !inboxcontext.PositionAfter(at, m.sorted))
-	return m.lark.AtMe && !old
+	return m.lark.AtMe && (at == "" || at != covered)
 }
 
 // keepable says the rules can keep the item's grade: a group chat whose own rules grade this activity FYI or noise,
 // and not an @all (it is sent to everyone, so the model is asked as before), a connector's mention, an item in "Needs
-// you" or one under the owner's own triage rules (Graded).
+// you" or one under the owner's own rules (Graded).
 func (m Move) keepable() bool {
 	if m.rules || m.grade == tierAction {
 		return false
@@ -207,7 +211,8 @@ func (s Step) Keeps() bool { return s.do == stepKeep }
 func (s Step) Waits() bool { return s.do == stepWait }
 
 // Why is the reason, for logs and tests: first (never sorted), unpaced (a zero cooldown), direct, mention, named (the
-// owner's name or an alias), reply (to or under the owner's own message), group (kept by rule), cooldown, or due.
+// owner's name or an alias), reply (to or under the owner's own message), policy (the owner's policy puts it in "Needs
+// you"), group (kept by rule), cooldown, or due.
 func (s Step) Why() string { return s.why }
 
 // Triage is the step for item id whose newest activity m the model has not sorted. owner is the owner's name and
@@ -233,6 +238,8 @@ func (b *Book) Triage(id string, m Move, owner []string, cooldown time.Duration,
 		return Step{stepAsk, "named"}
 	case inboxcontext.AddressesOwner(m.context, fresh):
 		return Step{stepAsk, "reply"}
+	case m.policy:
+		return Step{stepAsk, "policy"}
 	case m.keepable() && !m.pending:
 		return Step{stepKeep, "group"}
 	case !last.at.IsZero() && now.Before(last.at.Add(cooldown)):
@@ -242,24 +249,33 @@ func (b *Book) Triage(id string, m Move, owner []string, cooldown time.Duration,
 }
 
 // Sorted records that the model sorted item id at now and its answer was committed: context is the conversation the
-// model was given. The item's next sort waits the cooldown from now, and only lines not in context are new to it. A
-// failed, slow, held or discarded call records nothing, so what it was about is still new to the next pass.
-func (b *Book) Sorted(id, context string, now time.Time) {
+// model was given, with no @ of the owner (Sort records what it was shown, @ included). The item's next sort waits the
+// cooldown from now, and only lines not in context are new to it. A failed, slow, held or discarded call records
+// nothing, so what it was about is still new to the next pass.
+func (b *Book) Sorted(id, context string, now time.Time) { b.sorted(id, Saw(context, nil), now) }
+
+// sorted records a committed sort of item id at now, of what the model was shown (seen).
+func (b *Book) sorted(id string, seen Seen, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.sorts.put(id, sorting{at: now, lines: hashLines(context)})
+	b.sorts.put(id, sorting{at: now, lines: hashLines(seen.context), mention: seen.mention})
 }
 
-// Sort is the commit of the model's answer about item id, given the conversation seen and the item's Lark details
-// (nil for another source) as they were when it asked: run once the item's row is saved, it records the sort at the
-// time it runs (Sorted) and the @ of the owner it covered. Taken under the Inbox's lock, it reads lark there.
-func (b *Book) Sort(id, seen string, lark *assistantwire.InboxLark) (commit func()) {
-	mention := NewMove("", "", "", "", "").Lark(lark).mention()
-	return func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.sorts.put(id, sorting{at: Now(), lines: hashLines(seen), mention: mention})
-	}
+// Seen is what the model was shown about an item when it was asked: its conversation, and the @ of the owner its Lark
+// details carried. Take it with Saw.
+type Seen struct{ context, mention string }
+
+// Saw is what an ask shows the model of an item: context its conversation and lark its Lark details (nil for another
+// source), taken under the Inbox's lock as the prompt is built from them. Whatever changes on the item while the model
+// answers (a message edited to @ the owner) was not seen.
+func Saw(context string, lark *assistantwire.InboxLark) Seen {
+	return Seen{context: context, mention: NewMove("", "", "", "", "").Lark(lark).mention()}
+}
+
+// Sort is the commit of the model's answer about item id, given what it was shown (Saw): run once the item's row is
+// saved, it records the sort at the time it runs, the conversation it covered and the @ of the owner it saw.
+func (b *Book) Sort(id string, seen Seen) (commit func()) {
+	return func() { b.sorted(id, seen, Now()) }
 }
 
 // Keep is the commit of a step that keeps item id's grade by rule (Triage) for its activity m: run once the item's row
@@ -306,29 +322,47 @@ func hashLines(context string) []uint64 {
 	return out
 }
 
-// since is the lines of context that seen (hashLines of the context last sorted) does not cover, in order. The two are
-// matched in order: each line of context is matched to the first line of seen after the one matched last that says
-// the same, and one with none such is new. So a line said again after what seen ends with is new (a repeated "ok" does
-// not hide what came between), as is an edited line, and a line that scrolled off the top of a window and is said
-// again at its bottom; lines older than the newest maxLines count as seen. Without seen (never sorted here, or the hub
-// restarted) all of context is new.
+// since is the lines of context that seen (hashLines of the context last sorted) does not cover, in order. Context is
+// read two ways, and a line either reading finds new is new. As edited in place: each line of context is matched to
+// the first line of seen after the one matched last that says the same, and one with none such is new. As a window that
+// scrolled: the longest run of lines seen ends with that context starts with is old, and every line after it new. So a
+// line said again after what seen ends with is new (a repeated "ok" does not hide what came between), as is an edited
+// line, and a line that scrolled off the top of a window and is said again at its bottom, even among lines that repeat;
+// lines older than the newest maxLines count as seen. Without seen (never sorted here, or the hub restarted) all of
+// context is new.
 func since(context string, seen []uint64) string {
 	if seen == nil {
 		return context
 	}
+	cur := lines(context)
+	hashes, isNew := make([]uint64, len(cur)), make([]bool, len(cur))
 	at := make(map[uint64][]int, len(seen)) // where each line is in seen, ascending
 	for i, h := range seen {
 		at[h] = append(at[h], i)
 	}
 	next := 0 // seen's lines before next are matched or passed
-	var out []string
-	for _, l := range lines(context) {
-		where := at[maphash.String(lineSeed, l)]
+	for i, l := range cur {
+		hashes[i] = maphash.String(lineSeed, l)
+		where := at[hashes[i]]
 		if k, _ := slices.BinarySearch(where, next); k < len(where) {
 			next = where[k] + 1
-			continue
+		} else {
+			isNew[i] = true
 		}
-		out = append(out, l)
+	}
+	for k := min(len(seen), len(cur)); k > 0; k-- {
+		if slices.Equal(seen[len(seen)-k:], hashes[:k]) {
+			for i := k; i < len(cur); i++ {
+				isNew[i] = true
+			}
+			break
+		}
+	}
+	var out []string
+	for i, l := range cur {
+		if isNew[i] {
+			out = append(out, l)
+		}
 	}
 	return strings.Join(out, "\n")
 }

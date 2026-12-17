@@ -180,7 +180,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxBatch, todo []*InboxIte
 		b.items[it.ID] = it
 		w := newWrite(it)
 		b.settle(w)
-		w.paced, in = b.pace.Admitted(it.ID, v.seen, it.Lark, v.state == ""), append(in, w) // once its row is saved
+		w.paced, in = b.pace.Admitted(it.ID, v.seen, v.state == ""), append(in, w) // once its row is saved
 	}
 	in = b.reconcileAdmittedExternalEntityStateLocked(in, rc, time.Now())
 	changed := s.recordHeld(batch, held)

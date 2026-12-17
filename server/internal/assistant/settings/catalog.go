@@ -839,10 +839,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "10 by default. When new activity reaches an Inbox item the triage model already sorted, the item waits " +
 				"at least this many minutes after the model's last sort before the model is asked again, and everything that " +
 				"came meanwhile is sorted at once. A direct message, an @ of the owner, a message naming the owner or one of " +
-				"their aliases (owner_aliases), or a reply to or in the thread of the owner's own message is sorted at once. " +
-				"In a group chat whose rules grade the activity FYI or noise, with none of these and no @all, the item keeps " +
-				"its grade by rule with no model call, unless it is in \"Needs you\" or the owner set triage rules of their " +
-				"own (inbox.rules or its source's): those wait out the cooldown and are then sorted. 0 turns this pacing " +
+				"their aliases (owner_aliases), a reply to or in the thread of the owner's own message, or a message a policy " +
+				"of the owner's puts in \"Needs you\" is sorted at once. In a group chat whose rules grade the activity FYI " +
+				"or noise, with none of these and no @all, the item keeps its grade by rule with no model call, unless it is " +
+				"in \"Needs you\" or under rules of the owner's own (inbox.rules, its source's, or a policy that would grade " +
+				"it otherwise): those wait out the cooldown and are then sorted. 0 turns this pacing " +
 				"off: every change is sorted again and nothing is kept by rule. Applies from the next Inbox round",
 			Value: "a whole number from 0 to 1440 minutes",
 		},
@@ -853,7 +854,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"saw concerns the owner: any message of a direct chat; in a group the owner's own, one from whoever wrote " +
 				"the item's messages, a reply to or in the thread of them or of the owner's messages (following reply " +
 				"chains), or one naming the owner or an alias. Any message the group's grouping model did not read (it is " +
-				"off or failing, or the message came after its last batch) counts too, so a third party closing it is seen. " +
+				"off or failing, its word on the message's batch was lost, or the message came after its last batch) counts " +
+				"too, so a third party closing it is seen. " +
 				"Otherwise the item keeps its grade. A recheck the model failed on, including one of the owner's own reply " +
 				"in the source, is tried again after this interval. Applies from the next pass",
 			Value: "a whole number from 5 to 1440 minutes",

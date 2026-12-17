@@ -74,7 +74,7 @@ func TestAdmissionBackoff(t *testing.T) {
 			}
 		}
 		if state == "" && asked {
-			b.Admitted("plugin:1", "Bob: hi\n", nil, true)() // let in, its row saved
+			b.Admitted("plugin:1", Saw("Bob: hi\n", nil), true)() // let in, its row saved
 		} else {
 			b.Held("plugin:1", state, why, asked, clock.Now())
 		}
@@ -277,7 +277,7 @@ func TestOnlyAHeldItemBacksOff(t *testing.T) {
 	clock, b := newClock(), &Book{jitter: func() float64 { return 0.5 }}
 	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
 	b.Held("plugin:1", inboxcontext.TriageFailed, "500", true, clock.Now())
-	b.Admitted("plugin:1", "", nil, false)() // a rule tier let it in, its row saved
+	b.Admitted("plugin:1", Saw("", nil), false)() // a rule tier let it in, its row saved
 	if _, _, held := b.AdmitHeld("plugin:1", clock.Now()); held {
 		t.Fatal("an item let in by its rule tier is still held")
 	}
@@ -285,7 +285,7 @@ func TestOnlyAHeldItemBacksOff(t *testing.T) {
 	if _, _, held := b.AdmitHeld("plugin:1", clock.Now().Add(10*time.Second)); held {
 		t.Fatal("its first failure after it was let in waits: the earlier ones still count")
 	}
-	_ = b.Admitted("plugin:2", "Bob: hi\n", nil, true) // answered, but the row failed: nothing counts
+	_ = b.Admitted("plugin:2", Saw("Bob: hi\n", nil), true) // answered, but the row failed: nothing counts
 	if _, ok := b.sorts.get("plugin:2"); ok {
 		t.Fatal("an admission whose row failed counts as a sort")
 	}
