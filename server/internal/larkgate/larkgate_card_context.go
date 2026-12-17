@@ -542,10 +542,10 @@ func LarkInvalidClientIDReason(c LarkCall) string {
 	if !checkBodyAndQuery {
 		return ""
 	}
-	if !c.fileBody && !c.dataInQuery && strings.TrimSpace(c.Body) != "" && LarkBodyHasInvalidClientID(c.Body) {
+	if !c.FileBody && !c.DataInQuery && strings.TrimSpace(c.Body) != "" && LarkBodyHasInvalidClientID(c.Body) {
 		return LarkInvalidClientIDMsg
 	}
-	if !c.queryUnknown && c.Query != "" {
+	if !c.QueryUnknown && c.Query != "" {
 		q, _ := url.ParseQuery(c.Query)
 		for _, v := range q["clientId"] {
 			if v != "" && !strings.Contains(v, "$") && !IsCanonicalUUID(v) {

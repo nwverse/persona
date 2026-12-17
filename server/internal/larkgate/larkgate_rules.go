@@ -37,13 +37,13 @@ func LarkDecision(cfg proto.AssistantLark, c LarkCall) string {
 	}
 	g := cfg.Gates[c.Gate]
 	route := larkgateport.ForRoute(c.Method, c.Path, g.Rules)
-	if !c.opaqueBody && c.fileBody && g.Auth == nil {
+	if !c.OpaqueBody && c.FileBody && g.Auth == nil {
 		return route.DecideSnapshot(c.MatchesRuleBody, func(want map[string]any) bool {
 			return FileBodyTriggersDeny(want, c)
 		})
 	}
 	read := LarkGateRead(g, c)
-	if c.opaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) {
+	if c.OpaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) {
 		return route.Decide(read, read && LarkDeletionCall(c), nil)
 	}
 	return route.Decide(read, read && LarkDeletionCall(c), c.MatchesRuleBody)
@@ -54,10 +54,10 @@ func (c LarkCall) MatchesRuleBody(want map[string]any) bool {
 }
 
 func FileBodyTriggersDeny(want map[string]any, c LarkCall) bool {
-	if c.fileBodyAmbiguous {
+	if c.FileBodyAmbiguous {
 		return true
 	}
-	if c.fileBodyTruncated || strings.TrimSpace(c.Body) == "" ||
+	if c.FileBodyTruncated || strings.TrimSpace(c.Body) == "" ||
 		strings.HasPrefix(c.Body, "（") || strings.HasPrefix(c.Body, "-d ") {
 		return false
 	}
@@ -78,7 +78,7 @@ func LarkRead(c LarkCall) bool {
 		r := LarkGateRules()
 		return r != nil && r.CLIRead(c.Method, c.Risk)
 	}
-	return c.localQuery || c.Method == "GET" || c.Method == "HEAD"
+	return c.LocalQuery || c.Method == "GET" || c.Method == "HEAD"
 }
 
 // Agent API's NOT_READ_ONLY_GET_ROUTES are shared with the manager's ledger
@@ -107,7 +107,7 @@ func MatchLark(rules []proto.LarkRule, c LarkCall) (string, bool) {
 
 func FirstLarkForGate(g proto.CommandGate, c LarkCall) (proto.LarkRule, bool) {
 	route := larkgateport.ForRoute(c.Method, c.Path, g.Rules)
-	if c.opaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) {
+	if c.OpaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) {
 		return route.First(nil)
 	}
 	return route.First(c.MatchesRuleBody)
@@ -122,7 +122,7 @@ func FirstLark(rules []proto.LarkRule, c LarkCall) (proto.LarkRule, bool) {
 // or uses a case-variant top-level key (e.g. "RECEIVE_ID" for a rule on "receive_id") that case-insensitive
 // upstreams (such as Go's encoding/json) can still bind to the restricted field.
 func HasAmbiguousOrOpaqueRuleBody(g proto.CommandGate, c LarkCall) bool {
-	if c.fileBody || c.dataInQuery || strings.TrimSpace(c.Body) == "" {
+	if c.FileBody || c.DataInQuery || strings.TrimSpace(c.Body) == "" {
 		return false
 	}
 	route := larkgateport.ForRoute(c.Method, c.Path, g.Rules)
@@ -131,11 +131,11 @@ func HasAmbiguousOrOpaqueRuleBody(g proto.CommandGate, c LarkCall) bool {
 	}
 	v, ok := DecodeGateJSON([]byte(c.Body))
 	if !ok {
-		return g.Auth == nil || c.bodyLiteral || !strings.Contains(c.Body, "$")
+		return g.Auth == nil || c.BodyLiteral || !strings.Contains(c.Body, "$")
 	}
 	obj, isObj := v.(map[string]any)
 	if !isObj {
-		return g.Auth == nil || c.bodyLiteral || !strings.Contains(c.Body, "$")
+		return g.Auth == nil || c.BodyLiteral || !strings.Contains(c.Body, "$")
 	}
 	return route.HasBodyRule(func(want map[string]any) bool {
 		return HasCaseVariantRuleKey(want, obj)
@@ -408,8 +408,8 @@ func PrettyBody(body string) string {
 
 // LarkBypassSafe uses the same action classification as the card. Unknown CLI risk is not an ordinary write.
 func LarkBypassSafe(c LarkCall) bool {
-	if c.localQuery {
-		return !c.unverified
+	if c.LocalQuery {
+		return !c.Unverified
 	}
 	if c.CLI {
 		r := LarkGateRules()
@@ -441,7 +441,7 @@ func LarkCallCanBypass(gates []proto.CommandGate, c LarkCall) bool {
 	}
 	g := gates[c.Gate]
 	route := larkgateport.ForRoute(c.Method, c.Path, g.Rules)
-	if c.opaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) || (c.fileBody && g.Auth == nil) {
+	if c.OpaqueBody || HasAmbiguousOrOpaqueRuleBody(g, c) || (c.FileBody && g.Auth == nil) {
 		return route.CanBypass(nil)
 	}
 	return route.CanBypass(c.MatchesRuleBody)
@@ -467,8 +467,8 @@ func WholeCommandOutwardWrite(gates []proto.CommandGate, v LarkVerdict, write bo
 	if title == "" || WholeCommandReads(gates, v, write) {
 		return false
 	}
-	if write || len(v.calls) == 0 || v.unknown || v.dynamic || v.unparsed {
+	if write || len(v.Calls) == 0 || v.Unknown || v.Dynamic || v.Unparsed {
 		return true
 	}
-	return slices.ContainsFunc(v.calls, func(c LarkCall) bool { return LarkCallOutwardWrite(gates, c) })
+	return slices.ContainsFunc(v.Calls, func(c LarkCall) bool { return LarkCallOutwardWrite(gates, c) })
 }

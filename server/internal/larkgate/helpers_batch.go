@@ -135,10 +135,10 @@ func ReadGuarded(path, own, home string, stateDirs []string) bool {
 func RealPath(p string) string { return localpath.ResolveExisting(p, filepath.EvalSymlinks) }
 
 func WholeCommandReads(gates []proto.CommandGate, v LarkVerdict, write bool) bool {
-	if write || v.cliWrite || v.dynamic || len(v.calls) == 0 {
+	if write || v.CliWrite || v.Dynamic || len(v.Calls) == 0 {
 		return false
 	}
-	return !slices.ContainsFunc(v.calls, func(c LarkCall) bool { return !LarkCallRead(gates, c) || !LarkBypassSafe(c) })
+	return !slices.ContainsFunc(v.Calls, func(c LarkCall) bool { return !LarkCallRead(gates, c) || !LarkBypassSafe(c) })
 }
 
 func CallTitle(gates []proto.CommandGate, c LarkCall) string {

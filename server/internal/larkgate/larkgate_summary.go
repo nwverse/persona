@@ -26,12 +26,12 @@ var (
 func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command string) *proto.GatedCommandSummary {
 	s := &proto.GatedCommandSummary{
 		Risk:      proto.GatedCommandUnknown,
-		Script:    v.other,
+		Script:    v.Other,
 		LineCount: 1 + strings.Count(strings.TrimSuffix(command, "\n"), "\n"),
 	}
-	allRead := len(v.calls) > 0 && !v.other && !v.unknown && !v.unparsed && !v.unsure && !v.dynamic && len(v.unread) == 0
+	allRead := len(v.Calls) > 0 && !v.Other && !v.Unknown && !v.Unparsed && !v.Unsure && !v.Dynamic && len(v.Unread) == 0
 	var writes, others []string
-	for _, c := range v.calls {
+	for _, c := range v.Calls {
 		ref := GatedCallReference(gates, c)
 		read := LarkCallRead(gates, c)
 		write := LarkKnownWrite(c) || c.Method != "CLI" && (LarkDeletionCall(c) || LarkRead(c) && !read)
@@ -42,7 +42,7 @@ func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command str
 			others = AddGatedSummaryName(others, ref)
 		}
 		allRead = allRead && read && !write
-		s.LocalFiles = s.LocalFiles || c.fileBody
+		s.LocalFiles = s.LocalFiles || c.FileBody
 	}
 	if allRead {
 		s.Risk = proto.GatedCommandRead
@@ -51,7 +51,7 @@ func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command str
 	for _, ref := range others {
 		s.References = AddGatedSummaryName(s.References, ref)
 	}
-	for _, gate := range v.unread {
+	for _, gate := range v.Unread {
 		s.References = AddGatedSummaryName(s.References, gates[gate].Command)
 	}
 	if s.Script {
@@ -78,13 +78,13 @@ func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command str
 // DescribeLarkDownloadApproval uses the whole submitted command, including any calls that have their own allow
 // rules. A remote write, an opaque program, or a shell redirect with an unknown effect keeps the outward flag.
 func DescribeLarkDownloadApproval(ix *proto.Interaction, gates []proto.CommandGate, v LarkVerdict, command string, gateWrite bool, lang i18n.Lang) {
-	if !slices.ContainsFunc(v.calls, func(c LarkCall) bool {
+	if !slices.ContainsFunc(v.Calls, func(c LarkCall) bool {
 		return c.downloadLocal || c.IsCLIResourceDownload() && !c.CliRead()
 	}) {
 		return
 	}
-	if gateWrite || v.other || v.unknown || v.dynamic || v.unparsed || v.unsure || len(v.unread) > 0 ||
-		slices.ContainsFunc(v.calls, func(c LarkCall) bool { return !c.downloadLocal && !LarkCallRead(gates, c) }) ||
+	if gateWrite || v.Other || v.Unknown || v.Dynamic || v.Unparsed || v.Unsure || len(v.Unread) > 0 ||
+		slices.ContainsFunc(v.Calls, func(c LarkCall) bool { return !c.downloadLocal && !LarkCallRead(gates, c) }) ||
 		!LarkDownloadRedirectsLocal(command) {
 		ix.OutwardWrite = true
 		return

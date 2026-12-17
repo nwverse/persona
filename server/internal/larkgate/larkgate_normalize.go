@@ -58,7 +58,7 @@ func NormalizeLarkCommandRelaxed(cmd, cwd string, gates []proto.CommandGate, res
 		return cmd
 	}
 	state := LarkNormState{
-		vars:     map[string]string{},
+		Vars:     map[string]string{},
 		varsDir:  map[string]string{},
 		textVars: map[string]string{},
 	}
@@ -639,23 +639,23 @@ func LarkHomePath(p string) string {
 }
 
 type LarkNormState struct {
-	vars       map[string]string
+	Vars       map[string]string
 	varsDir    map[string]string
 	textVars   map[string]string
 	currentDir string
 	// moved: a literal cd ran before. It changes nothing an absolute path names, but a relative one, or a bare name with
 	// "." or an empty entry in PATH, is looked up from the new directory: only absolute values resolve after it (#8389).
-	moved  bool
+	Moved  bool
 	unsafe bool
 }
 
 func (s LarkNormState) Clone() LarkNormState {
 	return LarkNormState{
-		vars:       maps.Clone(s.vars),
+		Vars:       maps.Clone(s.Vars),
 		varsDir:    maps.Clone(s.varsDir),
 		textVars:   maps.Clone(s.textVars),
 		currentDir: s.currentDir,
-		moved:      s.moved,
+		Moved:      s.Moved,
 		unsafe:     s.unsafe,
 	}
 }
@@ -663,20 +663,20 @@ func (s LarkNormState) Clone() LarkNormState {
 // IntersectNormState keeps only facts guaranteed to hold along both execution paths a and b.
 func IntersectNormState(a, b LarkNormState) LarkNormState {
 	out := LarkNormState{
-		vars:     map[string]string{},
+		Vars:     map[string]string{},
 		varsDir:  map[string]string{},
 		textVars: map[string]string{},
-		moved:    a.moved || b.moved,
+		Moved:    a.Moved || b.Moved,
 		unsafe:   a.unsafe || b.unsafe,
 	}
 	if a.currentDir != "" && a.currentDir == b.currentDir {
 		out.currentDir = a.currentDir
 	} else if a.currentDir != b.currentDir {
-		out.moved = true
+		out.Moved = true
 	}
-	for k, v := range a.vars {
-		if bv, ok := b.vars[k]; ok && bv == v {
-			out.vars[k] = v
+	for k, v := range a.Vars {
+		if bv, ok := b.Vars[k]; ok && bv == v {
+			out.Vars[k] = v
 			if ad, ok := a.varsDir[k]; ok && ad != "" && b.varsDir[k] == ad {
 				out.varsDir[k] = ad
 			}
@@ -1173,7 +1173,7 @@ func WalkNormStmt(stmt *syntax.Stmt, state LarkNormState, first bool, cmd string
 	after, wasCD, unitCanFail := ApplyNormUnit(unit, state, first, cmd, gates, resolved, segPos, segPosReliable, changed)
 	if wasCD {
 		// If cd failed (entering the right arm of ||), do not assume the target directory was entered.
-		before.moved = true
+		before.Moved = true
 		before.currentDir = ""
 		before.unsafe = after.unsafe
 		return after, before, unitCanFail
@@ -1203,13 +1203,13 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				continue
 			}
 			for _, a := range decl.Args {
-				delete(state.vars, a.Name.Value)
+				delete(state.Vars, a.Name.Value)
 				delete(state.varsDir, a.Name.Value)
 				delete(state.textVars, a.Name.Value)
 				if value, ok := LarkLiteralAssignValue(a.Value, cmd); ok {
 					state.textVars[a.Name.Value] = value
 					if _, ok := LiteralCommandPrefix(value); ok {
-						state.vars[a.Name.Value] = value
+						state.Vars[a.Name.Value] = value
 						state.varsDir[a.Name.Value] = state.currentDir
 					}
 				}
@@ -1229,7 +1229,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				if a.Name == nil {
 					continue
 				}
-				delete(state.vars, a.Name.Value)
+				delete(state.Vars, a.Name.Value)
 				delete(state.varsDir, a.Name.Value)
 				delete(state.textVars, a.Name.Value)
 				if a.Append || a.Index != nil || a.Array != nil || a.Value == nil {
@@ -1238,7 +1238,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				if value, ok := LarkLiteralAssignValue(a.Value, cmd); ok {
 					state.textVars[a.Name.Value] = value
 					if _, ok := LiteralCommandPrefix(value); ok {
-						state.vars[a.Name.Value] = value
+						state.Vars[a.Name.Value] = value
 						state.varsDir[a.Name.Value] = state.currentDir
 					}
 				}
@@ -1273,7 +1273,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				if !LarkScriptWordSafe(arg) {
 					continue
 				}
-				value, replaced, literal := LiteralLoopWord(arg, state.vars)
+				value, replaced, literal := LiteralLoopWord(arg, state.Vars)
 				if !literal || !replaced {
 					// Text bindings also cover literal script fragments. Unquoted field splitting rules still
 					// reject a multiword value; a quoted expansion stays one word.
@@ -1317,11 +1317,11 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 		var usedVars []string
 		var literal bool
 		if paramName, quoted, ok := LiteralExecutableParam(call.Args[index]); ok && !quoted {
-			if value, ok := state.vars[paramName]; ok {
+			if value, ok := state.Vars[paramName]; ok {
 				prefix, literal = LiteralCommandPrefix(value)
 				usedVars = []string{paramName}
 			}
-		} else if combined, varsUsed, ok := ResolveLiteralExecutableWord(call.Args[index], state.vars); ok {
+		} else if combined, varsUsed, ok := ResolveLiteralExecutableWord(call.Args[index], state.Vars); ok {
 			prefix, usedVars, literal = []string{combined}, varsUsed, true
 		}
 		if literal {
@@ -1330,7 +1330,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 			if strings.HasPrefix(prefix[0], "-") {
 				literal = false
 			}
-			resolvable := literal && (!state.moved || filepath.IsAbs(prefix[0]))
+			resolvable := literal && (!state.Moved || filepath.IsAbs(prefix[0]))
 			allVarsAtCurrentDir := state.currentDir != "" && len(usedVars) > 0
 			for _, v := range usedVars {
 				if state.varsDir[v] != state.currentDir {
@@ -1339,7 +1339,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				}
 			}
 			// System binary directories have special filter semantics downstream; keep relative prefixes opaque there.
-			if literal && state.moved && !filepath.IsAbs(prefix[0]) && strings.HasPrefix(prefix[0], "./") &&
+			if literal && state.Moved && !filepath.IsAbs(prefix[0]) && strings.HasPrefix(prefix[0], "./") &&
 				LarkNoParentReference(prefix[0]) && allVarsAtCurrentDir &&
 				filepath.Dir(filepath.Join(state.currentDir, prefix[0])) != "/bin" && filepath.Dir(filepath.Join(state.currentDir, prefix[0])) != "/usr/bin" &&
 				!IsLarkCLI(prefix[0]) && !LarkRelativeGate(gates, prefix[0]) {
@@ -1374,7 +1374,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 		}
 		provenDynamicCD := false
 		if simpleCD && !literalCD && len(call.Args) == 2 {
-			_, _, provenDynamicCD = ResolveLiteralExecutableWord(call.Args[1], state.vars)
+			_, _, provenDynamicCD = ResolveLiteralExecutableWord(call.Args[1], state.Vars)
 		}
 		if dynamicArgs && !LarkIndependentRead(call.Args, words, index) && !independentExternal && !provenDynamicCD {
 			state.unsafe = true
@@ -1389,13 +1389,13 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 		unchanged := inertTail || resolvedAbsolute || independentExternal || safeUnset || stmt != unit[len(unit)-1] || map[string]bool{"echo": true, ":": true, "true": true, "false": true, "ls": true, "git": true, "go": true, "pwd": true, "date": true, "sleep": true, "cat": true, "tee": true, "head": true, "tail": true, "cut": true, "sort": true, "uniq": true, "tr": true, "wc": true, "grep": true, "jq": true, "timeout": true, "env": true, "nice": true, "nohup": true, "setsid": true, "stdbuf": true, "xargs": true, "sudo": true, "ssh": true}[name]
 		if safeUnset {
 			for _, u := range unsetNames {
-				delete(state.vars, u)
+				delete(state.Vars, u)
 				delete(state.varsDir, u)
 				delete(state.textVars, u)
 			}
 		}
 		if literalCD || provenDynamicCD {
-			unchanged, state.moved, wasCD = true, true, true
+			unchanged, state.Moved, wasCD = true, true, true
 			if literalCD {
 				state.currentDir = LarkLiteralDirectory(call.Args, state.currentDir)
 				if len(unit) == 1 && LarkAlwaysSucceeds(stmt, first) {
@@ -1405,7 +1405,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 				state.currentDir = ""
 			}
 			for _, envVar := range []string{"PWD", "OLDPWD"} {
-				delete(state.vars, envVar)
+				delete(state.Vars, envVar)
 				delete(state.varsDir, envVar)
 				delete(state.textVars, envVar)
 			}
@@ -1415,7 +1415,7 @@ func ApplyNormUnit(unit []*syntax.Stmt, state LarkNormState, first bool, cmd str
 			continue
 		}
 		if len(call.Assigns) != 0 || !LarkBindingRedirects(stmt.Redirs) && !LarkKeepBindingsAcrossOutput(stmt.Redirs, &state) {
-			clear(state.vars)
+			clear(state.Vars)
 			clear(state.varsDir)
 			clear(state.textVars)
 		}
@@ -1442,9 +1442,9 @@ func LarkKeepBindingsAcrossOutput(redirs []*syntax.Redirect, state *LarkNormStat
 		targets = append(targets, target)
 	}
 	for _, target := range targets {
-		for name, value := range state.vars {
+		for name, value := range state.Vars {
 			if LarkValueTouchesPath(value, target) {
-				delete(state.vars, name)
+				delete(state.Vars, name)
 				delete(state.varsDir, name)
 			}
 		}

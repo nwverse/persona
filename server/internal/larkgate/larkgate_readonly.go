@@ -15,7 +15,7 @@ func ProveGateReadOnlyArgs(cfg proto.AssistantLark, gateIdx int, args []string, 
 		return false
 	}
 	c, deny, ok := ParseGateCall(gate, args, nil, nil, cwd, literal)
-	if !ok || deny != "" || c.fileBody || c.queryUnknown || c.dataInQuery {
+	if !ok || deny != "" || c.FileBody || c.QueryUnknown || c.DataInQuery {
 		return false
 	}
 	c.Gate = gateIdx

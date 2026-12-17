@@ -65,23 +65,23 @@ const LarkProfileEnvName = "LARKSUITE_CLI_PROFILE"
 
 // LarkDownloadOpts carries local download path policy context for `lark-cli im +messages-resources-download`.
 type LarkDownloadOpts struct {
-	remote      bool
+	Remote      bool
 	relaxedPath bool // enabled only when policy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest
-	cwd         string
-	home        string
+	Cwd         string
+	Home        string
 	stateDirs   []string
-	secretCheck func(rawPath, baseCwd string) bool
+	SecretCheck func(rawPath, baseCwd string) bool
 }
 
 // ParseLarkCLI reads `lark-cli <words…> [flags]`: the words name the command (`im +messages-send`, `api POST
 // /open-apis/…`), the flags are its input. ok is false when the gate cannot tell what the command is.
 func ParseLarkCLI(args []string, risk LarkRisk, remote bool) (c LarkCall, deny string, ok bool) {
-	return ParseLarkCLIWithOpts(args, risk, LarkDownloadOpts{remote: remote})
+	return ParseLarkCLIWithOpts(args, risk, LarkDownloadOpts{Remote: remote})
 }
 
 // ParseLarkCLIArgs skips shell-expansion heuristics only for actual runtime argv.
 func ParseLarkCLIArgs(args []string, risk LarkRisk, remote, actual bool) (c LarkCall, deny string, ok bool) {
-	return ParseLarkCLIArgsWithOpts(args, risk, LarkDownloadOpts{remote: remote}, actual)
+	return ParseLarkCLIArgsWithOpts(args, risk, LarkDownloadOpts{Remote: remote}, actual)
 }
 
 func SplitLarkCLIArgs(args []string) ([]string, []string, bool) {
@@ -159,7 +159,7 @@ func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 		}
 		if len(words) == 2 && c.IsCLIResourceDownload() && (c.Risk == "" || c.Risk == "write" || c.Risk == "read") {
 			safe, local := LarkCLISafeDownloadWithOpts(flags, opts)
-			c.downloadLocal = local && !opts.remote
+			c.downloadLocal = local && !opts.Remote
 			if safe {
 				c.Risk = "read"
 			} else if local || c.Risk == "read" {
@@ -221,7 +221,7 @@ func LarkCLIQRCodeLocal(positional, flags []string, opts LarkDownloadOpts) bool 
 // LarkCLIQRCodeOutputSafe: a .png in /tmp (directly, or in a private directory there) on this machine, or, with the
 // operator's allow_local_download_paths, wherever a local download may go.
 func LarkCLIQRCodeOutputSafe(out string, opts LarkDownloadOpts) bool {
-	if opts.remote || !strings.EqualFold(filepath.Ext(out), ".png") || strings.Contains(out, "..") {
+	if opts.Remote || !strings.EqualFold(filepath.Ext(out), ".png") || strings.Contains(out, "..") {
 		return false
 	}
 	if opts.relaxedPath && SafeRelaxedLarkDownloadOutput(out, opts) {
@@ -264,7 +264,7 @@ func (c LarkCall) IsCLIResourceDownload() bool {
 // CLI may use the attachment's name. Only plain filenames in the two resource directories may skip approval unless
 // the operator has explicitly enabled allow_local_download_paths in manager.json.
 func LarkCLISafeDownload(flags []string, remote bool) (safe, local bool) {
-	return LarkCLISafeDownloadWithOpts(flags, LarkDownloadOpts{remote: remote})
+	return LarkCLISafeDownloadWithOpts(flags, LarkDownloadOpts{Remote: remote})
 }
 
 func LarkCLISafeDownloadWithOpts(flags []string, opts LarkDownloadOpts) (safe, local bool) {
@@ -293,7 +293,7 @@ func LarkCLISafeDownloadWithOpts(flags []string, opts LarkDownloadOpts) (safe, l
 			hasOutput = true
 			defaultSafe := !strings.Contains(val, "..") && larkCLIDownloadOutput.MatchString(val)
 			if defaultSafe && strings.HasPrefix(val, "/tmp/") {
-				defaultSafe = !opts.remote && SafeLarkCLITempOutput(val)
+				defaultSafe = !opts.Remote && SafeLarkCLITempOutput(val)
 			}
 			if defaultSafe {
 				continue
@@ -309,7 +309,7 @@ func LarkCLISafeDownloadWithOpts(flags []string, opts LarkDownloadOpts) (safe, l
 }
 
 func SafeRelaxedLarkDownloadOutput(val string, opts LarkDownloadOpts) bool {
-	if opts.remote {
+	if opts.Remote {
 		return false
 	}
 	// Reject empty, leading/trailing whitespace, control characters, leading "-", file: URIs,
@@ -325,15 +325,15 @@ func SafeRelaxedLarkDownloadOutput(val string, opts LarkDownloadOpts) bool {
 		}
 	}
 	// Reject ~otheruser syntax; allow ~/... only when home is known.
-	if strings.HasPrefix(val, "~") && (!strings.HasPrefix(val, "~/") || opts.home == "") {
+	if strings.HasPrefix(val, "~") && (!strings.HasPrefix(val, "~/") || opts.Home == "") {
 		return false
 	}
-	expanded := proto.ExpandHome(val, opts.home)
+	expanded := proto.ExpandHome(val, opts.Home)
 	if !filepath.IsAbs(expanded) {
-		if opts.cwd == "" || !filepath.IsAbs(opts.cwd) {
+		if opts.Cwd == "" || !filepath.IsAbs(opts.Cwd) {
 			return false
 		}
-		expanded = filepath.Join(opts.cwd, expanded)
+		expanded = filepath.Join(opts.Cwd, expanded)
 	}
 	clean := filepath.Clean(expanded)
 	if clean == "/" || strings.HasSuffix(val, "/") || strings.HasSuffix(val, `\`) {
@@ -348,14 +348,14 @@ func SafeRelaxedLarkDownloadOutput(val string, opts LarkDownloadOpts) bool {
 		if larkgateport.MentionsConfigPath(cand) {
 			return false
 		}
-		if ReadGuarded(cand, "", opts.home, opts.stateDirs) {
+		if ReadGuarded(cand, "", opts.Home, opts.stateDirs) {
 			return false
 		}
-		if IsSystemOrShellStartupPath(cand, opts.home) {
+		if IsSystemOrShellStartupPath(cand, opts.Home) {
 			return false
 		}
 	}
-	if opts.secretCheck != nil && opts.secretCheck(val, opts.cwd) {
+	if opts.SecretCheck != nil && opts.SecretCheck(val, opts.Cwd) {
 		return false
 	}
 	for _, cand := range candidates {
