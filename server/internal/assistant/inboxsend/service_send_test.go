@@ -152,7 +152,10 @@ func TestConcurrentDuplicateSendGoesOutOnce(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first send did not enter the source call")
 	}
-	time.Sleep(100 * time.Millisecond)
+	// Releasing the first send lets both paths finish. Whether the second request
+	// queued on the per-item mutex or arrived after the first reply was filed, the
+	// same-client repeat fence must suppress its physical call; no fixed sleep is
+	// needed because the mutex and repeat check make the outcome deterministic.
 	close(hub.release)
 	wg.Wait()
 	close(codes)
