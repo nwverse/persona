@@ -22,7 +22,8 @@ import (
 // The aliases and wrappers below keep the node call sites and white-box tests
 // unchanged; the deep (*codexRemote).request orchestration stays in this file.
 
-type codexRequest = codexask.Request
+// codexRequest (the union of request params the node reads) remains declared in
+// assistant_codex_approve.go, which is a shared center file and stays untouched.
 type codexRemoteRequest = codexask.RemoteRequest
 type codexNetworkAmendment = codexask.NetworkAmendment
 type codexApprovalAmendments = codexask.ApprovalAmendments

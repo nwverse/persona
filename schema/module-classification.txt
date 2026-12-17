@@ -112,12 +112,16 @@ go server/internal/agentexec/agy/usagedir core
 go server/internal/agentexec/claude core
 go server/internal/agentexec/codex core
 go server/internal/agentexec/codex/appdb core
+go server/internal/agentexec/codex/codexask core
 go server/internal/agentexec/codex/codexclaims core
 go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexdiscovery core
 go server/internal/agentexec/codex/codexhierarchy core
 go server/internal/agentexec/codex/codexhistory core
+go server/internal/agentexec/codex/codexhooks core
+go server/internal/agentexec/codex/codexlivetools core
 go server/internal/agentexec/codex/codexmodel core
+go server/internal/agentexec/codex/codexqueue core
 go server/internal/agentexec/codex/codexrewrite core
 go server/internal/agentexec/codex/codexspare core
 go server/internal/agentexec/codex/traex core
