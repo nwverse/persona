@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node"
 )
 
@@ -74,7 +75,7 @@ func runAgyProfile(ctx context.Context, args []string, in io.Reader, out io.Writ
 	case "login":
 		return node.LoginAgyProfile(ctx, home, id, noBrowser, in, out)
 	case "import":
-		identity, err := node.ImportAgyProfileToken(home, id, tokenFile, replace)
+		identity, err := profile.ImportToken(home, id, tokenFile, replace)
 		if err != nil {
 			return err
 		}
