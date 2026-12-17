@@ -50,9 +50,11 @@ module task-workspace
 module second-opinion
 module web-publishing
 module openai-speech
+module deepseek-speech
 # Module roots, standard extensions and portable driver clients.
 go server/extensions/briefing briefing
 go server/extensions/cache-monitor cache-monitor
+go server/extensions/deepseek-speech deepseek-speech
 go server/extensions/engines-extra/... engines-extra
 go server/extensions/github/... github
 go server/extensions/imessage/... imessage
@@ -79,6 +81,7 @@ go sdk/go/mailwire core
 go sdk/go/textfmt core
 go sdk/go/wire core
 go server/cmd/briefing briefing
+go server/cmd/deepseek-speech deepseek-speech
 go server/cmd/openai-speech openai-speech
 go server/cmd/password-wasm core
 go server/cmd/persona-carrier core
@@ -111,6 +114,7 @@ go server/internal/agentexec/codex core
 go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexrewrite core
 go server/internal/agentexec/codex/codexspare core
+go server/internal/agentexec/light core
 go server/internal/agentexec/termhost core
 go server/internal/agentexec/cursor core
 go server/internal/agentexec/t3code core
