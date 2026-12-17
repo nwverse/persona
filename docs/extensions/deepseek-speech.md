@@ -45,7 +45,7 @@ For OpenCode Go, set the chat server URL to `https://opencode.ai/zen/go`, the mo
 
 ## Connection test
 
-- **Saving settings** runs `settings.check` through the hub's temporary check proxy (`ext.SettingsCheckClient`). It sends one tiny speech synthesis (`"好"` — two billing characters) as the cheaper of a short synthesis and half a second of silence sent to transcription. Only success, failure and a localized reason are reported; the key never appears in an error.
+- **Saving settings** runs `settings.check` through the hub's temporary check proxy (`ext.SettingsCheckClient`). It sends one tiny speech synthesis (a one-character Chinese text, two billing characters) as the cheaper of a short synthesis and half a second of silence sent to transcription. Only success, failure and a localized reason are reported; the key never appears in an error.
 - **Test Connection** on the `status` page probes saved settings at most once every 10 seconds and persists outcomes in `status.json` inside the extension's data directory.
 - HTTP errors (`401`, `403`, `404`, `429`, `5xx`) map to localized messages in `en`, `zh-Hans` and `ja`.
 

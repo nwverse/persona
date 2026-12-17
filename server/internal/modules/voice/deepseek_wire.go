@@ -25,10 +25,10 @@ const (
 	defaultDeepSeekChatExtra = `{"thinking":{"type":"disabled"}}`
 )
 
-// DeepSeekConfig is PERSONA_VOICE_DEEPSEEK_CONFIG: the DeepSeek Speech
+// deepSeekConfig is PERSONA_VOICE_DEEPSEEK_CONFIG: the DeepSeek Speech
 // extension's form plus its sealed keys. chat_headers and chat_extra are either
 // a JSON object or a JSON string holding one (the form stores them as strings).
-type DeepSeekConfig struct {
+type deepSeekConfig struct {
 	Key         string          `json:"key"`
 	ChatKey     string          `json:"chat_key,omitempty"`
 	Voice       string          `json:"voice,omitempty"`
@@ -80,7 +80,7 @@ func deepSeekChatHeaders(raw json.RawMessage) map[string]string {
 // PERSONA_VOICE_DEEPSEEK_CONFIG. The main key goes to STT and TTS; the chat key
 // (or the main key when empty) goes to the chat endpoint.
 func DeepSeekProviderFromConfig(raw json.RawMessage) (Provider, error) {
-	var c DeepSeekConfig
+	var c deepSeekConfig
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return Provider{}, fmt.Errorf("config: %w", err)
 	}
