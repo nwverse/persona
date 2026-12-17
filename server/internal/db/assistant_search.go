@@ -20,6 +20,8 @@ import (
 // content checksum and a rolling prefix hash over its conversation's rows in (seq, item_id) order, so a history-token
 // change can verify the indexed prefix against the source and rewrite only from the first diverged seq. A full rebuild
 // writes a staged generation beside the live index and swaps atomically once caught up.
+// Rows predating the role constraint can remain stored. Exclude other roles from cursor hashes, prefix verification
+// and search hits, just as the source indexer does (#33772).
 
 // SearchItemRow is one message of a conversation as the index keeps it: Body is the text the chat shows of it, Folded
 // the same after NFKC and lower case (what a search matches).
@@ -52,6 +54,17 @@ type SearchRebuildRow struct {
 	Generation  string
 	TargetReset int64
 	StartedAt   time.Time
+}
+
+// ErrSearchRebuildStale is returned by SwapSearchStage when the staged rebuild it was asked to publish is no longer
+// the current generation (a newer search-reindex replaced the rebuild record).
+var ErrSearchRebuildStale = errors.New("db: search rebuild generation is stale")
+
+const searchRebuildLockSQL = `SELECT pg_advisory_xact_lock(hashtext('assistant_search_rebuild')::bigint)`
+
+func lockSearchRebuild(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, searchRebuildLockSQL)
+	return err
 }
 
 // SearchHitRow is a message that holds every word searched for; Hits is how many of its conversation's do.
@@ -99,18 +112,30 @@ func searchItemRowChecksum(r SearchItemRow) string {
 	return SearchRowChecksum(r.Seq, r.ItemID, r.Role, r.Body, r.Folded)
 }
 
-// SearchCursors returns every conversation's cursor.
+// SearchConversationKey identifies one indexed conversation in SwapSearchStage's caught-up set.
+type SearchConversationKey struct {
+	MachineID string
+	SessionID string
+}
+
+// SearchCursors returns every conversation's cursor. The prefix hash it reports is computed through the last indexed
+// row with seq <= after_seq (Go-side self-heal for cursors rewound by 0514 while later rows stayed stored), so a stale
+// stored prefix_hash never becomes the chain base of new incremental rows.
 func (d *DB) SearchCursors(ctx context.Context) ([]SearchCursorRow, error) {
-	return d.searchCursors(ctx, "assistant_search_cursors")
+	return d.searchCursors(ctx, "assistant_search_cursors", "assistant_search_items")
 }
 
-// SearchStageCursors returns every conversation's staged-generation cursor.
+// SearchStageCursors returns every conversation's staged-generation cursor, with the same prefix self-heal.
 func (d *DB) SearchStageCursors(ctx context.Context) ([]SearchCursorRow, error) {
-	return d.searchCursors(ctx, "assistant_search_stage_cursors")
+	return d.searchCursors(ctx, "assistant_search_stage_cursors", "assistant_search_stage_items")
 }
 
-func (d *DB) searchCursors(ctx context.Context, table string) ([]SearchCursorRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT machine_id, session_id, history, after_seq, indexed_at, prefix_hash FROM `+table)
+func (d *DB) searchCursors(ctx context.Context, cursorsTable, itemsTable string) ([]SearchCursorRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT c.machine_id, c.session_id, c.history, c.after_seq, c.indexed_at,
+		COALESCE((SELECT i.prefix_hash FROM `+itemsTable+` i
+			WHERE i.machine_id = c.machine_id AND i.session_id = c.session_id AND i.seq <= c.after_seq AND i.role IN ('user', 'assistant')
+			ORDER BY i.seq DESC, i.item_id DESC LIMIT 1), '')
+		FROM `+cursorsTable+` c`)
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +302,7 @@ func (d *DB) searchIndexRowsAfter(ctx context.Context, table, machine, session s
 	rows, err := d.pool.Query(ctx, `SELECT seq, item_id, role, ts, body, folded, checksum, prefix_hash
 		FROM `+table+`
 		WHERE machine_id = $1 AND session_id = $2
+		  AND role IN ('user', 'assistant')
 		  AND (seq > $3 OR (seq = $3 AND item_id > $4))
 		ORDER BY seq, item_id
 		LIMIT $5`, machine, session, afterSeq, afterItemID, limit)
@@ -317,6 +343,9 @@ func (d *DB) SearchRebuildState(ctx context.Context) (SearchRebuildRow, bool, er
 // records the generation, leaving the live generation untouched so searches keep answering while the stage builds.
 func (d *DB) BeginSearchRebuild(ctx context.Context, generation string, targetReset int64) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := lockSearchRebuild(ctx, tx); err != nil {
+			return err
+		}
 		b := &pgx.Batch{}
 		b.Queue(`DELETE FROM assistant_search_stage_items`)
 		b.Queue(`DELETE FROM assistant_search_stage_cursors`)
@@ -328,72 +357,102 @@ func (d *DB) BeginSearchRebuild(ctx context.Context, generation string, targetRe
 	})
 }
 
-// SwapSearchStage atomically replaces the live generation with the staged one and removes the rebuild record. Each
-// staged conversation is checked against the deletion ledger under the shared settings row lock, so a conversation
-// deleted while the stage was built is never brought back by the swap.
-func (d *DB) SwapSearchStage(ctx context.Context) error {
+// SwapSearchStage atomically replaces the live generation with the staged one and removes the rebuild record. The
+// swap is fenced against the rebuild record: it fails with ErrSearchRebuildStale unless the current record names the
+// expected generation and reset count, so a sweep from before a newer reset cannot publish a stale stage or clear the
+// new generation's record. Only conversations in caughtUp (those the caller proved caught up in this staged rebuild)
+// are covered: partial stage rows/cursors of any other conversation, and of deleted conversations, are discarded, and
+// live conversations not covered (temporarily absent from the inventory, such as an offline machine's chats) are
+// carried over whole from the live generation unless they are deleted.
+func (d *DB) SwapSearchStage(ctx context.Context, generation string, targetReset int64, caughtUp []SearchConversationKey) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT machine_id, session_id FROM assistant_search_stage_cursors
-			UNION SELECT DISTINCT machine_id, session_id FROM assistant_search_stage_items
-			ORDER BY machine_id, session_id`)
+		if err := lockSearchRebuild(ctx, tx); err != nil {
+			return err
+		}
+		var gotGeneration string
+		var gotReset int64
+		err := tx.QueryRow(ctx, `SELECT generation, target_reset FROM assistant_search_rebuild WHERE id = true FOR UPDATE`).
+			Scan(&gotGeneration, &gotReset)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (gotGeneration != generation || gotReset != targetReset)) {
+			return ErrSearchRebuildStale
+		}
 		if err != nil {
 			return err
 		}
-		type convKey struct{ machine, session string }
-		var staged []convKey
-		for rows.Next() {
-			var k convKey
-			if err := rows.Scan(&k.machine, &k.session); err != nil {
-				rows.Close()
-				return err
-			}
-			staged = append(staged, k)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+		live, err := liveSearchConversationKeys(ctx, tx)
+		if err != nil {
 			return err
 		}
-		rows.Close()
-		var drop []convKey
-		for _, k := range staged {
-			err := conversationAvailableTx(ctx, tx, k.machine, k.session)
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, ErrConversationDeleted) {
-				drop = append(drop, k)
-				continue
-			}
-			return err
+		covered := make(map[SearchConversationKey]bool, len(live)+len(caughtUp))
+		for _, k := range live {
+			covered[k] = false
 		}
-		for _, k := range drop {
-			if _, err := tx.Exec(ctx, `DELETE FROM assistant_search_stage_items WHERE machine_id = $1 AND session_id = $2`, k.machine, k.session); err != nil {
+		for _, k := range caughtUp {
+			covered[k] = true
+		}
+
+		// Keep uncovered live rows in place. Reinserting a historical role
+		// into either table would check it as a new write (#34490).
+		var remove, publish searchSwapKeys
+		for k, ready := range covered {
+			err := conversationAvailableTx(ctx, tx, k.MachineID, k.SessionID)
+			switch {
+			case errors.Is(err, ErrConversationDeleted):
+				remove.add(k)
+			case err != nil:
 				return err
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM assistant_search_stage_cursors WHERE machine_id = $1 AND session_id = $2`, k.machine, k.session); err != nil {
-				return err
+			case ready:
+				// An empty caught-up chat must clear its old rows too.
+				remove.add(k)
+				publish.add(k)
 			}
 		}
-		steps := []string{
-			`DELETE FROM assistant_search_items`,
-			`INSERT INTO assistant_search_items (machine_id, session_id, seq, item_id, role, ts, body, folded, checksum, prefix_hash)
+		// Filter the rows at publication, even if a partial conversation
+		// appeared in staging after the coverage snapshot.
+		const pairs = ` WHERE (machine_id, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`
+		b := &pgx.Batch{}
+		if len(remove.machines) > 0 {
+			b.Queue(`DELETE FROM assistant_search_items`+pairs, remove.machines, remove.sessions)
+			b.Queue(`DELETE FROM assistant_search_cursors`+pairs, remove.machines, remove.sessions)
+		}
+		if len(publish.machines) > 0 {
+			b.Queue(`INSERT INTO assistant_search_items (machine_id, session_id, seq, item_id, role, ts, body, folded, checksum, prefix_hash)
 				SELECT machine_id, session_id, seq, item_id, role, ts, body, folded, checksum, prefix_hash
-				FROM assistant_search_stage_items`,
-			`DELETE FROM assistant_search_cursors`,
-			`INSERT INTO assistant_search_cursors (machine_id, session_id, history, after_seq, indexed_at, prefix_hash)
+				FROM assistant_search_stage_items`+pairs, publish.machines, publish.sessions)
+			b.Queue(`INSERT INTO assistant_search_cursors (machine_id, session_id, history, after_seq, indexed_at, prefix_hash)
 				SELECT machine_id, session_id, history, after_seq, indexed_at, prefix_hash
-				FROM assistant_search_stage_cursors`,
-			`DELETE FROM assistant_search_stage_items`,
-			`DELETE FROM assistant_search_stage_cursors`,
-			`DELETE FROM assistant_search_rebuild`,
+				FROM assistant_search_stage_cursors`+pairs, publish.machines, publish.sessions)
 		}
-		for _, q := range steps {
-			if _, err := tx.Exec(ctx, q); err != nil {
-				return err
-			}
-		}
-		return nil
+		b.Queue(`DELETE FROM assistant_search_stage_items`)
+		b.Queue(`DELETE FROM assistant_search_stage_cursors`)
+		b.Queue(`DELETE FROM assistant_search_rebuild`)
+		return tx.SendBatch(ctx, b).Close()
 	})
+}
+
+type searchSwapKeys struct{ machines, sessions []string }
+
+func (s *searchSwapKeys) add(k SearchConversationKey) {
+	s.machines = append(s.machines, k.MachineID)
+	s.sessions = append(s.sessions, k.SessionID)
+}
+
+func liveSearchConversationKeys(ctx context.Context, tx pgx.Tx) ([]SearchConversationKey, error) {
+	rows, err := tx.Query(ctx, `SELECT machine_id, session_id FROM assistant_search_cursors
+		UNION SELECT machine_id, session_id FROM assistant_search_items`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SearchConversationKey
+	for rows.Next() {
+		var k SearchConversationKey
+		if err := rows.Scan(&k.MachineID, &k.SessionID); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }
 
 // DropSearchConversation removes a conversation from the index: its rows and its cursor in both the live and the
@@ -434,6 +493,9 @@ const searchResetKey = "assistant_search.reset"
 // until the rebuilt generation catches up and SwapSearchStage makes it active in one transaction.
 func (d *DB) ResetSearch(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := lockSearchRebuild(ctx, tx); err != nil {
+			return err
+		}
 		var n int64
 		err := tx.QueryRow(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ($1, '1', now())
 			ON CONFLICT (key) DO UPDATE SET value = to_jsonb(COALESCE((settings.value #>> '{}')::bigint, 0) + 1), updated_at = now()
@@ -477,7 +539,8 @@ func (d *DB) SearchAssistantItems(ctx context.Context, machines, sessions, words
 				row_number() OVER (PARTITION BY machine_id, session_id ORDER BY seq DESC, item_id DESC) AS n,
 				count(*) OVER (PARTITION BY machine_id, session_id) AS hits
 			FROM assistant_search_items
-			WHERE (machine_id, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`+match+`
+			WHERE role IN ('user', 'assistant')
+			  AND (machine_id, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`+match+`
 		) m WHERE n <= $3 ORDER BY ts DESC NULLS LAST, seq DESC, item_id DESC`, args...)
 	if err != nil {
 		return nil, err

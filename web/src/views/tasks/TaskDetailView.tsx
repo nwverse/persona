@@ -7,7 +7,7 @@
 // progressive disclosure for empty secondary sections.
 
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { TaskDetailSlot } from "../../core/TasksSlots";
+import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { answerTaken, blockedChoice, recordedRefusal } from "../../lib/answer-taken";
@@ -17,7 +17,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { TaskDetailSections, type DetailTab } from "./TaskDetailSections";
 import { useUILab } from "../../lib/ui-lab-preferences";
 import { announceRolePipelineChange, startRolePipeline, type RolePipelineStage } from "../../lib/role-pipeline";
-import { defaultManager } from "../../lib/manager-choice";
+import { defaultManager, sameManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import {
   deleteExternalBinding,
@@ -38,7 +38,7 @@ import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, 
 import {
   deliveryGateSettingsHref,
   findPRAuthReadFailure,
-  repositoriesSettingsHref,
+  githubAuthSettingsHref,
 } from "../../lib/delivery-verification";
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
@@ -348,28 +348,33 @@ function causeLabel(kind: string): string {
   }
 }
 
-function DecisionRichText({ text }: { text: string }) {
-  const segments = useMemo(() => tokenizeDecisionText(text), [text]);
+// A linked session is a typed source reference. Untrusted receipt text still goes through
+// the task's web-only URL tokenizer and can never manufacture an internal navigation target.
+function DecisionRichText({ text, session }: { text: string; session?: never } | { text?: never; session: TodoAgent }) {
+  const segments = useMemo(() => session
+    ? [{ kind: "link" as const, session, href: href({ name: "session", mid: session.machine_id, sid: session.session_id }) }]
+    : tokenizeDecisionText(text), [text, session]);
   return (
     <>
       {segments.map((seg, idx) => {
         if (seg.kind !== "link") return <span key={idx}>{seg.text}</span>;
-        // Keep the trailing character paired with the external icon so the icon never orphans on its own line.
-        const head = seg.label.slice(0, -1);
-        const tail = seg.label.slice(-1);
+        // Keep the trailing character paired with its icon.
+        const label = "session" in seg ? t("tasks-core.agent_open") : seg.label;
+        const head = label.slice(0, -1);
+        const tail = label.slice(-1);
         return (
           <a
             key={`${idx}-${seg.href}`}
             href={seg.href}
-            target="_blank"
+            target={session ? undefined : "_blank"}
             rel="noopener noreferrer"
-            title={seg.href}
+            title={session ? session.title : seg.href}
             className="tasks-core-decision-link"
           >
             {head}
             <span className="whitespace-nowrap">
               {tail}
-              <Icon name="external" size={11} stroke={2} className="tasks-core-decision-link-icon" />
+              <Icon name={session ? "chat" : "external"} size={11} stroke={2} className="tasks-core-decision-link-icon" />
             </span>
           </a>
         );
@@ -550,6 +555,7 @@ export function TaskDetailView({
   onToggleRail,
   panes,
 }: TaskDetailViewProps) {
+  const { TaskDetailSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const roster = useRoster();
   const agentLookup = useTodoLookup();
@@ -811,6 +817,8 @@ export function TaskDetailView({
   const task = detail?.task;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const targetManager = task?.manager || requestedManager || undefined;
+  const assistantDeliveryGate = useStore((s) =>
+    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.delivery_gate : undefined);
   // Hand to an Agent (D4, #24893): the To-dos page's own dialog, on the to-do with the task's id (one ledger, one id)
   const [handingOver, setHandingOver] = useState(false);
   // its chunk once there is a button to press, off the first screen
@@ -1846,10 +1854,10 @@ export function TaskDetailView({
   const terminal = isTerminalTaskPhase(task.phase);
   const parsedPhase = parseCoreTaskPhase(task.phase);
   const tone = taskPhaseTone(task.phase);
-  const prAuthFailure = findPRAuthReadFailure(task);
+  const prAuthFailure = findPRAuthReadFailure(task, assistantDeliveryGate);
   const settingsManager = isMultiAssistant ? targetManager : undefined;
   const automationSettingsUrl = deliveryGateSettingsHref(settingsManager);
-  const repositoriesSettingsUrl = repositoriesSettingsHref(settingsManager);
+  const githubAuthSettingsUrl = githubAuthSettingsHref(settingsManager);
   const openSettings = (url: string) => navigate(url);
   const waitKey = taskWaitKey(task.wait);
   const waitReasonText = taskWaitWords(task.wait);
@@ -2205,12 +2213,6 @@ export function TaskDetailView({
               </div>
             )}
 
-            {rolesOn && task.role_pipeline && (
-              <Suspense fallback={null}>
-                <RolePipelineRail todoId={task.id} manager={task.manager} />
-              </Suspense>
-            )}
-
             {/* Structured Hero: Title, concise single-line meta & prominent wait banner */}
             <section className="task-detail-hero">
               <div className="flex flex-col gap-1">
@@ -2398,16 +2400,16 @@ export function TaskDetailView({
                   >
                     {t("tasks-core.delivery_pr_auth_open_automation")}
                   </Button>
-                  {/* opens Repositories settings to configure Hub GitHub authentication */}
+                  {/* opens the GitHub connector detail to configure authentication */}
                   <Button
                     tone="secondary"
                     size="sm"
                     icon="git"
                     testId="task-delivery-auth-repositories"
                     className="pointer-coarse:min-h-11"
-                    onClick={() => openSettings(repositoriesSettingsUrl)}
+                    onClick={() => openSettings(githubAuthSettingsUrl)}
                   >
-                    {t("tasks-core.delivery_pr_auth_open_repositories")}
+                    {t("tasks-core.delivery_pr_auth_open_connector")}
                   </Button>
                 </div>
               </section>
@@ -2553,6 +2555,17 @@ export function TaskDetailView({
                   </>
                 )}
               </section>
+            )}
+
+            {rolesOn && task.role_pipeline && (
+              <Suspense fallback={null}>
+                <RolePipelineRail key={paneTaskKey} todoId={task.id} manager={task.manager} workflow={{
+                  summary: task.role_pipeline,
+                  userCheck: task.supervision?.state === "user_check" && !task.done_at,
+                  linkedAgents,
+                  EvidenceText: DecisionRichText,
+                }} />
+              </Suspense>
             )}
             </>}
             stage={tabbed && stageBar}

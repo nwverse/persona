@@ -3,6 +3,7 @@ package managedworkspace
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -63,12 +64,33 @@ func TestAgentDirectoryMissingSuffix(t *testing.T) {
 
 func TestAgentDirectorySpaceBoundaries(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "custom-state")
-	for _, rel := range []string{"health", "health-m-ab12", "tracks/space-a", "tracks/space-ab", "tracks-m-ab12/space-a"} {
+	for _, rel := range []string{"tracks/space-a", "tracks/space-ab", "tracks-m-ab12/space-a"} {
 		for child, wantBlocked := range map[string]bool{"": true, "notes/new": true, "work": false, "WoRk/sub": false, "work-old": true, "runners": true} {
 			path := filepath.Join(state, rel, child)
 			if _, _, blocked := CheckAgentDirectory(path, state, state); blocked != wantBlocked {
 				t.Errorf("%s blocked=%v, want %v", path, blocked, wantBlocked)
 			}
 		}
+	}
+	// The health space's runs live below its own directory (charts, reports, wherever a shell went since), so only
+	// the health directory itself is refused (#33582); a track space keeps the work-only rule above.
+	for _, rel := range []string{"health", "health-m-ab12"} {
+		for child, wantBlocked := range map[string]bool{"": true, "notes/new": false, "work": false, "work-old": false, "runners": false} {
+			path := filepath.Join(state, rel, child)
+			if _, _, blocked := CheckAgentDirectory(path, state, state); blocked != wantBlocked {
+				t.Errorf("%s blocked=%v, want %v", path, blocked, wantBlocked)
+			}
+		}
+	}
+}
+
+func TestAgentDirectoryLinkedRoot(t *testing.T) {
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "assistant-m-ab")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if !ProtectedAlias(filepath.Join(strings.ToUpper(root), "missing", "child"), alias, filepath.Base(alias)) || !ProtectedAlias(filepath.Join(root, "nested", "child"), alias, filepath.Base(alias)) || ProtectedAlias(root+"-other", alias, filepath.Base(alias)) {
+		t.Fatal("incorrect assistant subtree boundary")
 	}
 }

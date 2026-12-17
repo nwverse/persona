@@ -261,6 +261,8 @@ export interface Todo {
   other_prs?: PRFacts[];
   /** How far its finished work went out; short of live, where it is held and who can unhold it (docs/assistant/todos.md "Delivery"). */
   delivery?: TodoDelivery;
+  /** Task-level delivery closeout override; when present it wins over the assistant-wide setting. */
+  delivery_gate?: string;
   /** The hub's latest automatic completion check of its work, while still current (#3180, docs/assistant/todos.md
    *  "Automatic completion"); unset before one, after a reopen or a new turn, and from hubs without it. */
   check?: TodoCheck;
@@ -879,7 +881,7 @@ export function interruptedAgent(s?: Session): boolean {
 /** The hub's own word on a turn that had no output at all (#10187): `no_output` (the model service answered nothing) or
  *  `stopped` (Persona's Stop interrupted it with its conversation). Not a model API error: its turn_error is a sentence
  *  in the user's language, said as it is. */
-const SILENT_TURN_KINDS: ReadonlySet<string> = new Set(["no_output", "stopped"]);
+const SILENT_TURN_KINDS: ReadonlySet<string> = new Set(["no_output", "stopped", "user_stopped"]);
 
 /** Why the model service cut the agent off (#1516), in words, and whether "Continue" can help (a login or a bad request is
  *  not fixed by going on); undefined when it was not cut off. A turn with no output says the hub's sentence for it. */

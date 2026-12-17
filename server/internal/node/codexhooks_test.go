@@ -186,7 +186,11 @@ func TestCodexHooksTrustRejectsUnsafeMetadata(t *testing.T) {
 				hook[key] = value
 			}
 			raw, _ = json.Marshal(hook)
-			entries := []codexHooksListEntry{{Hooks: []json.RawMessage{raw}}}
+			var entry codexHooksListEntry
+			if err := json.Unmarshal([]byte(`{"hooks":[`+string(raw)+`]}`), &entry); err != nil {
+				t.Fatal(err)
+			}
+			entries := []codexHooksListEntry{entry}
 			if issues := codexHooksTrustIssues(entries, t.TempDir(), "en", true); len(issues) == 0 {
 				t.Fatalf("unsafe metadata was accepted: %s", raw)
 			}
@@ -295,7 +299,7 @@ func TestCodexHookInstallKeepsUserHooks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const command = `exec '/new directory/bin/persona-node' codex-hook`
+	const command = `exec '/new directory/bin/persona-codex-hook' codex-hook`
 	if changed, err := installCodexHooks(path, command); err != nil || !changed {
 		t.Fatalf("initial install = %v, %v", changed, err)
 	}
