@@ -25,6 +25,7 @@ if __name__ == "__main__":
 
 import ui_placement_parity as parity
 from ui_governance import discovery, slots
+from ui_governance.slots import web_paths as web_graph_paths
 from ui_governance.lexical import source_without_comments
 
 
@@ -338,7 +339,9 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
                 if owner:
                     surface += " via " + owner
                 target = mount.get("target", "")
-                if not discovery.atomic(target or name):
+                # The shell graph is a managed core host: use the narrow shell-only name rule so a
+                # renamed callback (`onConfirm`/`onStop`/`expand`) cannot wash a new business action.
+                if not discovery.shell_atomic(target or name):
                     entries.append(Entry(surface, identity, guarded, path, mount["line"], bool(registered),
                                          mount.get("hint", ""), target,
                                          mount.get("condition", "") if name != bindings["menu"] else "", via=via))
@@ -558,6 +561,10 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
         return specifier, symbol
 
     row_ids = row_ids or {}
+    # Registered managed core shell/conversation hosts (slot-role hosts plus the Web header graph)
+    # use the narrow dismiss-only name rule. Ordinary unregistered pages keep the broad verb-name
+    # exemption because their bodies are governed by the page policy/page_roots instead.
+    managed_web = set(catalog.roles) | web_graph_paths(catalog.web)
     summaries = {path: parse(path, text) for path, text in files.items()}
     entries, filters = [], Counter()
 
@@ -618,6 +625,10 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                                  target=mount["source"], condition=condition))
         if path in owners.pages:
             continue
+        # One predicate per host: a managed shell/conversation host cannot wash a real action
+        # through a broad verb-shaped callback name, including actions reached via local or
+        # imported child components (the sub-action checks below).
+        is_atomic = discovery.shell_atomic if path in managed_web else discovery.atomic
         existing = Counter()
         previews = set()
         # Local composition graph: a mounted local component may own no direct non-atomic action yet still render
@@ -635,7 +646,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             if name in stack:
                 return False
             direct = any(entry.get("owner") == name and entry.get("kind") != "mount"
-                         and not discovery.atomic(entry.get("target") or entry.get("kind"))
+                         and not is_atomic(entry.get("target") or entry.get("kind"))
                          for entry in module["entries"])
             if direct:
                 action_cache[name] = True
@@ -661,7 +672,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             kind, local, target = item["kind"], item["local"], item["target"]
             # Expand and collapse on a mode switch change the timeline itself.
             switch = catalog.display_hosts.get(path, {}).get(item["owner"]) == "containers"
-            if discovery.atomic(target or kind) and not switch:
+            if is_atomic(target or kind) and not switch:
                 continue
             if (banner := item.get("banner")) and not any(ref is item for _, ref in frames.values()):
                 # Keep looking for ordinary controls below. Passive banners also count, even
@@ -722,7 +733,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                         child_module = parse(*child)
                         exported = child_module["exports"].get(symbol, (None, symbol))[1]
                         if not any(e["owner"] == exported and e["kind"] != "mount" and
-                                   not discovery.atomic(e["target"] or e["kind"]) for e in child_module["entries"]):
+                                   not is_atomic(e["target"] or e["kind"]) for e in child_module["entries"]):
                             continue
                         kind = "control " + local
                     else:
