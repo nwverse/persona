@@ -121,6 +121,7 @@ go server/internal/agentexec/termhost core
 go server/internal/agentexec/termhost/hostproc core
 go server/internal/agentexec/termhost/herdr core
 go server/internal/agentexec/termhost/herdr/classic core
+go server/internal/agentexec/termhost/orca core
 go server/internal/agentexec/termhost/orcahost core
 go server/internal/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/agentexec/termhost/orcahost/orcawire core

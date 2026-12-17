@@ -55,3 +55,41 @@ type SessionRow struct {
 type RefusalData struct {
 	Delivered string `json:"delivered,omitempty"`
 }
+
+// BookEntry is one structured chat the Orca bridge listed, persisted in the node's private chat book and projected
+// into a closed SessionRow once Orca no longer lists it.
+type BookEntry struct {
+	Orca     string `json:"orca"`
+	Persona  string `json:"persona"`
+	Agent    string `json:"agent"`
+	Provider string `json:"provider,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	Space    string `json:"space,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Parent   string `json:"parent,omitempty"`
+	Title    string `json:"title,omitempty"`
+	// Updated is the chat's last change (epoch ms), Seen when the bridge last saw it open in Orca.
+	Updated int64 `json:"updated,omitempty"`
+	Seen    int64 `json:"seen"`
+}
+
+// EngineMissingData is the rpc.Error.Data of an engine_missing refusal: the engine id, the machine-facing reason and
+// Orca's own detail.
+type EngineMissingData struct {
+	Engine    string `json:"engine"`
+	Reason    string `json:"reason"`
+	Detail    string `json:"detail,omitempty"`
+	Delivered string `json:"delivered,omitempty"`
+}
+
+// TerminalChangedData is the rpc.Error.Data of an agent_busy refusal whose terminal changed or is in use.
+type TerminalChangedData struct {
+	Reason    string `json:"reason"`
+	Delivered string `json:"delivered"`
+}
+
+// TaskSpaceCloseResult is the result of retiring a task's Orca terminals: whether at least one stopped terminal was
+// closed. Its JSON is the historical {"closed": bool} map.
+type TaskSpaceCloseResult struct {
+	Closed bool `json:"closed"`
+}
