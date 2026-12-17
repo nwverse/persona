@@ -14,10 +14,11 @@ import (
 // The fields the node keys a conversation's process by (node processKey: every encoded modelExecution field but the
 // model and effort) as they reach it with a send. A supervision digest or relay into a lead or the background
 // supervisor and the owner's own message carry the same values, or every turn between the two restarts the
-// conversation on the same model (each restart a cold start that writes the whole prompt cache again).
+// conversation on the same model (each restart a cold start that writes the whole prompt cache again). The role
+// policy (supervision_instructions) is left out: its text follows the supervision policy's own rules for each send.
 var processKeyParams = []string{"model", "effort", "model_fingerprint", "proc_fingerprint", "model_source", "is_main",
 	"is_leader", "main_compact_window", "follows_setting", "cache_keepalive", "claude_interactive", "origin",
-	"supervision_instructions", "style_instructions", "task_execution", "external"}
+	"style_instructions", "task_execution", "external"}
 
 func TestRelayCarriesTheProcessFieldsOfTheOwnersMessage(t *testing.T) {
 	s, f := pickFixture(t)
@@ -37,9 +38,9 @@ func TestRelayCarriesTheProcessFieldsOfTheOwnersMessage(t *testing.T) {
 			t.Fatalf("PUT %s pick: %d %s", id, r.Code, r.Body.String())
 		}
 	}
-	reached := func(t *testing.T) map[string]any {
+	decoded := func(t *testing.T, sent map[string]any) map[string]any {
 		t.Helper()
-		raw, err := json.Marshal(f.lastSend(t)) // as the node decodes it
+		raw, err := json.Marshal(sent) // as the node decodes it
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,21 +52,19 @@ func TestRelayCarriesTheProcessFieldsOfTheOwnersMessage(t *testing.T) {
 	}
 	for _, id := range []string{"lead", "bg"} {
 		t.Run(id, func(t *testing.T) {
+			// The hub sends the owner's message with what SendParams answers (bus.go), not through Service.call.
 			owner, err := send(t, s, id, map[string]any{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.call(ctx, "server", DeviceAssistantSend, owner, nil); err != nil {
-				t.Fatal(err)
-			}
-			typed := reached(t)
+			typed := decoded(t, owner)
 			if typed["follows_setting"] != true {
 				t.Fatalf("the owner's message to %s does not follow the setting: %v", id, typed)
 			}
 			if err := s.deliverRelay(ctx, "server", id, relayMsg{Tool: superviseTool, Text: "a digest"}); err != nil {
 				t.Fatal(err)
 			}
-			relayed := reached(t)
+			relayed := decoded(t, f.lastSend(t))
 			for _, k := range processKeyParams {
 				a, _ := json.Marshal(typed[k])
 				b, _ := json.Marshal(relayed[k])

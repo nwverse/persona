@@ -191,8 +191,8 @@ func TestProcessKeyDiffNamesTheExecutionFields(t *testing.T) {
 	if got := n.processKeyDiff("claude", before, after); got != "execution_fields: FollowsSetting" {
 		t.Fatalf("processKeyDiff = %q", got)
 	}
-	after.Strict, after.MainCompactWindow = true, 200000
-	if got := n.processKeyDiff("claude", before, after); got != "execution_fields: FollowsSetting,MainCompactWindow,Strict" {
+	after.MainCompactWindow = 200000
+	if got := n.processKeyDiff("claude", before, after); got != "execution_fields: FollowsSetting,MainCompactWindow" {
 		t.Fatalf("processKeyDiff = %q", got)
 	}
 	if got := n.processKeyDiff("claude", before, before); got == "" || strings.HasPrefix(got, "execution_fields") {
