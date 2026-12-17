@@ -1809,9 +1809,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     saved.offset = contentTop - el.scrollTop;
     // A windowed row's paragraph offset follows the scrollTop just settled (layout and reader movement included).
     if (slot !== undefined && saved.block && blockContentTop !== undefined) saved.block.offset = blockContentTop - el.scrollTop;
-    // A reader can move before the scroll event is delivered. If this write absorbed the event's
-    // delta, record the new reading position now.
-    if (moved && movement) captureReadingAnchor(el);
+    // A plain reply can become rich during this resize. Capture its paragraph now: an
+    // attachment can arrive before the scroll event for the compensation is delivered.
+    // Also account for any reader movement the write absorbed.
+    if (moved && (movement || (!block && slot === undefined && changes.length))) captureReadingAnchor(el);
   }, [captureReadingAnchor, setScrollTop]);
   const follow = useCallback((on: boolean) => {
     atEnd.current = on;

@@ -644,6 +644,42 @@ test.describe("main chat history scroll anchor", () => {
     await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThan(1);
   });
 
+  test("anchors a newly rendered paragraph before the first compensated scroll event", async ({ page, openLongChat }) => {
+    const markdown = holdResponse();
+    await page.context().route(/\/assets\/Markdown-[^/]+\.js$/, async (route) => {
+      await markdown.ready;
+      await route.continue();
+    });
+    await openLongChat({ totalTurns: 5, initialTailTurns: 5 });
+    const scroller = page.locator("[data-chat-scroll]");
+    await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
+    await scrollToReadingPosition(scroller, 180);
+    const turn = scroller.locator('[data-line="seg:u1#0"] > section');
+    await turn.evaluate((section) => {
+      const view = section.closest<HTMLElement>("[data-chat-scroll]")!;
+      // The chat's resize observer compensates for the plain-to-rich transition.
+      // Model an attachment arriving before the browser delivers that scroll event.
+      const observer = new ResizeObserver(() => {
+        const paragraph = section.querySelector("[data-answer] p:last-of-type");
+        if (!paragraph) return;
+        observer.disconnect();
+        const attachment = document.createElement("div");
+        attachment.dataset.beforeAttachment = String(paragraph.getBoundingClientRect().top);
+        attachment.style.flex = "0 0 160px";
+        section.prepend(attachment);
+        view.dispatchEvent(new Event("scroll"));
+      });
+      observer.observe(section);
+    });
+    markdown.release();
+    const attachment = turn.locator("[data-before-attachment]");
+    await expect(attachment).toBeAttached();
+    await expect.poll(() => attachment.evaluate((el) => Math.abs(
+      el.parentElement!.querySelector("[data-answer] p:last-of-type")!.getBoundingClientRect().top
+      - Number(el.getAttribute("data-before-attachment")),
+    ))).toBeLessThan(1);
+  });
+
   test("fills a short first page while keeping the latest messages in view", async ({ page, openLongChat }) => {
     const older = holdResponse();
     const ctrl = await openLongChat({
