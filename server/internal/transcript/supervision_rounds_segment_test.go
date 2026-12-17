@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -625,6 +626,23 @@ func TestSupervisionRoundsCoalescedMultiSendLines(t *testing.T) {
 		if !IsSupervisionRoundInput(items, 0) || IsSupervisionRoundInput(items, 1) || !IsSupervisionRoundInput(items, 2) {
 			t.Fatalf("boundaries = (%v, %v, %v), want (true, false, true)",
 				IsSupervisionRoundInput(items, 0), IsSupervisionRoundInput(items, 1), IsSupervisionRoundInput(items, 2))
+		}
+	})
+
+	t.Run("same-source supervision relays with different relay IDs on one line stay separate", func(t *testing.T) {
+		sharedSrc := &proto.MessageSource{Kind: proto.SourceSupervision}
+		items := []proto.Item{
+			{ID: "line10#0", Seq: 10, TS: after.Add(time.Minute), Role: "user", Kind: proto.KindText,
+				Text: prompts.RelayMessageText("first supervise wake", sharedSrc, "relay-1"), Source: sharedSrc},
+			{ID: "line10#1", Seq: 10, TS: after.Add(time.Minute), Role: "user", Kind: proto.KindText,
+				Text: prompts.RelayMessageText("second supervise wake", sharedSrc, "relay-2"), Source: sharedSrc},
+		}
+		if !IsSupervisionRoundInput(items, 0) || !IsSupervisionRoundInput(items, 1) {
+			t.Fatalf("same-source distinct relays = (%v, %v), want (true, true)",
+				IsSupervisionRoundInput(items, 0), IsSupervisionRoundInput(items, 1))
+		}
+		if id, ok := SupervisionRoundRelayID(SupervisionRoundOpeningInput(items, 1)); !ok || id != "relay-2" {
+			t.Fatalf("second relay opening = (%q, %v), want (%q, true)", id, ok, "relay-2")
 		}
 	})
 }

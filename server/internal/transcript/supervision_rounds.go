@@ -152,7 +152,20 @@ func sameSupervisionInputBase(prev, cur proto.Item) bool {
 	return pp != "" && pp == cp && cur.ID != prev.ID
 }
 
-func sameSupervisionInputSource(groupSrc *proto.MessageSource, groupHasNonImage bool, cur proto.Item) bool {
+func sameSupervisionInputSource(groupSrc *proto.MessageSource, groupRelayID string, groupHasNonImage bool, cur proto.Item) bool {
+	curRelayID := prompts.RelayMessageID(cur.Text)
+	if groupRelayID != "" && curRelayID != "" {
+		if groupRelayID != curRelayID {
+			return false
+		}
+	} else if cur.ClientMsgID == "" {
+		if groupRelayID != "" && cur.Kind != proto.KindImage {
+			return false
+		}
+		if curRelayID != "" && groupHasNonImage {
+			return false
+		}
+	}
 	curSrc := prompts.ItemSource(cur)
 	if groupSrc != nil && curSrc != nil {
 		return *groupSrc == *curSrc
@@ -176,12 +189,16 @@ func supervisionRoundOpeningEnd(items []proto.Item, start int) int {
 		return start
 	}
 	groupSrc := prompts.ItemSource(items[start])
+	groupRelayID := prompts.RelayMessageID(items[start].Text)
 	groupHasNonImage := items[start].Kind != proto.KindImage
 	end := start + 1
 	for end < len(items) && sameSupervisionInputBase(items[end-1], items[end]) &&
-		sameSupervisionInputSource(groupSrc, groupHasNonImage, items[end]) {
+		sameSupervisionInputSource(groupSrc, groupRelayID, groupHasNonImage, items[end]) {
 		if groupSrc == nil {
 			groupSrc = prompts.ItemSource(items[end])
+		}
+		if groupRelayID == "" {
+			groupRelayID = prompts.RelayMessageID(items[end].Text)
 		}
 		if items[end].Kind != proto.KindImage {
 			groupHasNonImage = true

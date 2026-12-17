@@ -623,4 +623,19 @@ func TestSupervisionWakeCallersMultipartOpeningGroup(t *testing.T) {
 			t.Fatalf("ownerResultRoundReply = (%q, %v), want (%q, true)", replyID, ok, "a1#0")
 		}
 	})
+
+	t.Run("currentSupervisionRelayID returns latest relay when same-source relays share a line", func(t *testing.T) {
+		s, f := newQuietServiceWithOpts(t, nil, heldSuperviseTimings(), Options{})
+		sharedSrc := &proto.MessageSource{Kind: proto.SourceSupervision}
+		ownerDeliveryHistory(f, conv,
+			proto.Item{ID: "w1#0", Seq: 10, TS: after.Add(time.Minute), Role: "user", Kind: proto.KindText,
+				Text: prompts.RelayMessageText("first supervise wake", sharedSrc, "relay-1"), Source: sharedSrc},
+			proto.Item{ID: "w1#1", Seq: 10, TS: after.Add(time.Minute), Role: "user", Kind: proto.KindText,
+				Text: prompts.RelayMessageText("second supervise wake", sharedSrc, "relay-2"), Source: sharedSrc},
+		)
+		relayID, ok := s.currentSupervisionRelayID(t.Context(), "server", conv)
+		if !ok || relayID != "relay-2" {
+			t.Fatalf("currentSupervisionRelayID = (%q, %v), want (%q, true)", relayID, ok, "relay-2")
+		}
+	})
 }
