@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/spacedoc"
+
 	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"io"
 	"os"
@@ -32,7 +32,7 @@ type spacePrepare struct {
 var spaceFolders = []string{"inbox", "recordings", filepath.Join(".space", "history")}
 
 // spaceMDLimit bounds the SPACE.md that goes into the instructions; a longer one is cut there, saying so.
-const spaceMDLimit = spacedoc.Limit
+const spaceMDLimit = 64 << 10
 
 // prepareSpaceDir keeps track directory dir (made already) as sp names it and answers its SPACE.md.
 func prepareSpaceDir(dir string, sp spacePrepare) (string, error) {

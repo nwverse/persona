@@ -1,14 +1,13 @@
 package spacedoc_test
 
 import (
-	"github.com/nwverse/persona/server/internal/spacedoc"
 	a "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"strings"
 	"testing"
 )
 
 func TestSpaceDocument(t *testing.T) {
-	b, e := spacedoc.Begin, spacedoc.End
+	b, e := "<!-- persona:managed:state:begin -->", "<!-- persona:managed:state:end -->"
 	old := "notes" + b + "\nold\n" + e + "after"
 	if got, why := a.MergeHumanAndState(old, b+"\nnew\n"+e); why != "" || got != "notes"+b+"\nnew\n"+e+"after" {
 		t.Fatal(got, why)

@@ -10,11 +10,11 @@ import (
 )
 
 const (
-	Limit      = 64 << 10
-	StateLimit = 2048
+	limit      = 64 << 10
+	stateLimit = 2048
 	marker     = "<!-- persona:managed:"
-	Begin      = marker + "state:begin -->"
-	End        = marker + "state:end -->"
+	begin      = marker + "state:begin -->"
+	end        = marker + "state:end -->"
 )
 
 // Text is an exact sequence of document bytes. The zero Text is empty.
@@ -28,7 +28,7 @@ func (t Text) Wire() string { return t.text }
 
 // Valid reports whether the document fits PostgreSQL text and the node file limit.
 func (t Text) Valid() bool {
-	return len(t.text) <= Limit && utf8.ValidString(t.text) && !strings.ContainsRune(t.text, 0)
+	return len(t.text) <= limit && utf8.ValidString(t.text) && !strings.ContainsRune(t.text, 0)
 }
 
 // Fail describes a rejected edit. The zero Fail is absent.
@@ -42,8 +42,8 @@ func (refusal) documentFailure() {}
 func reject(code string) Fail    { return refusal{fail.NewRefusal(fail.NewCode(code))} }
 
 func block(s string) (int, int, bool) {
-	a, b := strings.Index(s, Begin)+len(Begin), strings.Index(s, End)
-	return a, b, strings.Count(s, Begin) == 1 && strings.Count(s, End) == 1 && b >= a
+	a, b := strings.Index(s, begin)+len(begin), strings.Index(s, end)
+	return a, b, strings.Count(s, begin) == 1 && strings.Count(s, end) == 1 && b >= a
 }
 
 // ParseStateBlock reads the inner state with the node's framing removed.
@@ -106,7 +106,7 @@ func ApplyHumanEdit(old, next Text) (out outcome.Of[Text, Fail]) {
 // ApplyStateUpdate replaces exactly one delimited block without inventing missing markers.
 func ApplyStateUpdate(old, state Text) (out outcome.Of[Text, Fail]) {
 	v := strings.TrimRight(state.text, "\r\n")
-	if len(v) > StateLimit {
+	if len(v) > stateLimit {
 		return out.Err(reject("too_large"))
 	}
 	if strings.Contains(v, marker) {

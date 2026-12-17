@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/spacedoc"
+
 	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
@@ -26,8 +26,8 @@ import (
 
 func init() { nodeRPC(assistantwire.DeviceAssistantSpaceMD, (*Node).assistantSpaceMD) }
 
-const spaceStateBegin = spacedoc.Begin
-const spaceStateEnd = spacedoc.End
+const spaceStateBegin = "<!-- persona:managed:state:begin -->"
+const spaceStateEnd = "<!-- persona:managed:state:end -->"
 
 // spaceHistoryKeep is how many earlier SPACE.md files .space/history/ keeps.
 const spaceHistoryKeep = 20

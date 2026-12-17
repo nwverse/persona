@@ -1,0 +1,116 @@
+package spacestore
+
+import (
+	"context"
+	"errors"
+
+	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
+)
+
+var errUnavailable = errors.New("space document unavailable")
+
+func (s *Store) InitNew(ctx context.Context, slug, initial string) error {
+	l := s.lane(slug)
+	l.serial.Lock()
+	defer l.serial.Unlock()
+	_, err := s.db.InitSpaceDoc(ctx, db.SpaceDoc{Slug: slug, Content: initial, Digest: doc.Digest(initial), Source: "template"})
+	if err == nil {
+		s.Signal(slug, true)
+	}
+	return err
+}
+
+func (s *Store) ensure(ctx context.Context, slug string) (db.SpaceDoc, string, error) {
+	dir, _ := s.fleet.Space(ctx, slug)
+	if dir == "" {
+		return db.SpaceDoc{}, w.SpaceMDMissing, nil
+	}
+	v, err := s.db.SpaceDoc(ctx, slug)
+	if err != nil || v.Revision > 0 && !v.Provisional {
+		return v, "", err
+	}
+	l := s.lane(slug)
+	l.serial.Lock()
+	defer l.serial.Unlock()
+	v, err = s.db.SpaceDoc(ctx, slug)
+	if err != nil || v.Revision > 0 && !v.Provisional {
+		return v, "", err
+	}
+	targets, err := s.targets(ctx, slug)
+	if err != nil {
+		return v, "", err
+	}
+	next, why, err := s.probe(ctx, v, slug, targets)
+	if err == nil && why == "" && !next.Provisional && (v.Provisional || next.Machine == "") {
+		s.Signal(slug, true)
+	}
+	return next, why, err
+}
+
+// probe runs under the lane lock. Only positive missing replies count as absence.
+func (s *Store) probe(ctx context.Context, v db.SpaceDoc, slug string, targets []target) (db.SpaceDoc, string, error) {
+	dir, initial := s.fleet.Space(ctx, slug)
+	if dir == "" {
+		return v, w.SpaceMDMissing, nil
+	}
+	next := db.SpaceDoc{Slug: slug, Content: initial, Source: "template"}
+	pending := false
+	for _, m := range targets {
+		if !m.candidate {
+			continue
+		}
+		if !m.online {
+			pending = true
+			continue
+		}
+		cur, err := s.call(ctx, m.id, slug, w.SpaceMDCall{Op: w.SpaceMDGet})
+		if err != nil {
+			pending = true
+			continue
+		}
+		switch cur.Refused {
+		case w.SpaceMDMissing:
+			continue
+		case w.SpaceMDTooLarge:
+			return v, cur.Refused, nil
+		case "":
+		default:
+			pending = true
+			continue
+		}
+		if !doc.Valid(cur.Content) {
+			return v, w.SpaceMDTooLarge, nil
+		}
+		if v.Provisional && cur.Content == initial {
+			continue
+		}
+		next.Content, next.Source, next.Machine = cur.Content, "imported_node", m.id
+		if v.Provisional && v.Source == "state_update" {
+			merged, why := doc.MergeHumanAndState(cur.Content, v.Content)
+			if why != "" {
+				return v, why, nil
+			}
+			next.Content = merged
+		}
+		break
+	}
+	next.Digest = doc.Digest(next.Content)
+	if next.Machine == "" {
+		next.Provisional = pending
+	}
+	var err error
+	switch {
+	case v.Revision == 0:
+		v, err = s.db.InitSpaceDoc(ctx, next)
+	case next.Provisional:
+		return v, "", nil
+	case next.Machine == "":
+		v, err = s.db.ChangeSpaceDoc(ctx, v, v, "adopt", "")
+	default:
+		// Preserve the node input as a known digest if the state merge changed it.
+		v, err = s.db.ChangeSpaceDoc(ctx, v, next, "reconcile", next.Machine)
+	}
+	return v, "", err
+}

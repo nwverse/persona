@@ -1,4 +1,6 @@
 {
+  "space_md_provisional": "The original computer has not finished syncing. Wait for it to reconnect before editing, or confirm that you want to keep this copy.",
+  "space_md_adopt": "The original computer will stay offline. Keep this copy.",
   "notice_title": "Health",
   "notice_body": "New in your health space. Open Persona to see it.",
   "outbound": "Hand content from your health space to somewhere outside it (once handed over, the copy there is not deleted with the health space):\n\n{what}",

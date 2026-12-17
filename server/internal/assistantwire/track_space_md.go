@@ -8,6 +8,7 @@ package assistantwire
 var trackSpaceMDRoutes = []string{
 	"GET /api/v1/assistant/tracks/{slug}/space-md",
 	"PUT /api/v1/assistant/tracks/{slug}/space-md",
+	"POST /api/v1/assistant/tracks/{slug}/space-md/adopt",
 }
 
 func init() { Routes = append(Routes, trackSpaceMDRoutes...) }
@@ -17,6 +18,8 @@ const DeviceAssistantSpaceMD = "assistant.space_md"
 
 // SpaceMDStateMax is the most bytes a SPACE.md's state block may hold (space_state_update).
 const SpaceMDStateMax = 2048
+
+const SpaceMDProvisional = "space_md_provisional"
 
 // What a SpaceMDCall does.
 const (
@@ -58,7 +61,9 @@ type SpaceMDCall struct {
 // SpaceMD is a track's SPACE.md as it is now (after a write, the one written): the routes' answer and
 // DeviceAssistantSpaceMD's.
 type SpaceMD struct {
-	Content string `json:"content"`
+	Revision    int64  `json:"revision,omitempty"`
+	Provisional bool   `json:"provisional,omitempty"`
+	Content     string `json:"content"`
 	// Digest is the hex SHA-256 of Content: a write names it as its base_digest.
 	Digest string `json:"digest"`
 	// State is the inner text of the state block, "" when it is empty or missing.
@@ -69,6 +74,8 @@ type SpaceMD struct {
 
 // SpaceMDPut is PUT /api/v1/assistant/tracks/{slug}/space-md's body.
 type SpaceMDPut struct {
-	Content    string `json:"content"`
-	BaseDigest string `json:"base_digest"`
+	// Only send this after reading a positive revision from the same hub.
+	BaseRevision int64  `json:"base_revision,omitempty"`
+	Content      string `json:"content"`
+	BaseDigest   string `json:"base_digest"`
 }

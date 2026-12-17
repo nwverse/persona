@@ -114,6 +114,7 @@ func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
 		s.models().InvalidateLauncherListCache(machine)
 		s.startNodeReachable(ctx, machine)
+		s.checkSpaceDocs(ctx, machine)
 		go s.reconcileCodexGoalsForMachine(ctx, machine)
 		if at := s.models().DeviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
 			// Use the initial session event if it arrived; reconnect also wakes the sender when it did not.

@@ -142,6 +142,11 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		if !ok {
 			return "", false, fmt.Errorf("space %q has no directory on this version", space)
 		}
+		if docs := s.spaceDocs(); docs != nil {
+			if err := docs.BeforePrepare(ctx, space, machine); err != nil {
+				return "", false, err
+			}
+		}
 		dir, tmpl, track = trackRel(e), trackTemplateSpace, e
 	}
 	key := machine + "\x00" + dir
@@ -366,6 +371,7 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
 	}
+	s.checkSpaceDocs(ctx, "")
 	machine := s.settings(ctx).MachineID
 	if machine == "" {
 		return
