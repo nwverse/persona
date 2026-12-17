@@ -38,7 +38,7 @@ export type NeedsYouItem =
   /** A message card waiting for Send. */
   | { kind: "message"; key: string; item: FeedItem }
   /** An owner decision card with no asking session, homed to the main conversation (D18). */
-  | { kind: "card"; key: string; card: Interaction };
+  | { kind: "card"; key: string; card: Interaction; asks: Interaction[] };
 
 /** An open to-do in the drawer. `countsOpen`: see NeedsYouItem. */
 export type RunningTask = { kind: "task"; key: string; card: TaskCardMetadata; todo: Todo; status: TodoStatus; activity?: BackgroundWork; countsOpen: boolean };
@@ -527,18 +527,18 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     ? interactions
         .filter((ix) => !ix.session_id && !ix.delegating && !ix.mirror_of)
         .sort((a, b) => byTime(a.created_at, b.created_at) || a.id.localeCompare(b.id))
-        .map((card) => ({ kind: "card" as const, key: `card:${card.id}`, card }))
+        .map((card) => ({ kind: "card" as const, key: `card:${card.id}`, card, asks: [card] }))
     : [];
 
   const newest = (a: { at: string; rank?: number }, b: { at: string; rank?: number }) => (a.rank ?? 0) - (b.rank ?? 0) || byTime(b.at, a.at);
   const firstAsk = (item: NeedsYouItem) => (item.kind === "task" || item.kind === "agent" ? item.asks[0]?.created_at : undefined);
-  const needsYou = [
-    ...[...asking, ...agentsAsking].sort((a, b) => byTime(firstAsk(a), firstAsk(b))),
-    ...sessionlessCards,
-    ...plansWaiting,
-    ...deciding.sort(newest).map((row) => row.item),
-    ...messages,
-  ].filter((item) => {
+  const sortedAsking = [...asking, ...agentsAsking].sort((a, b) => byTime(firstAsk(a), firstAsk(b)));
+  const needsYou: NeedsYouItem[] = [...sortedAsking];
+  needsYou.push(...sessionlessCards);
+  needsYou.push(...plansWaiting);
+  needsYou.push(...deciding.sort(newest).map((row) => row.item));
+  needsYou.push(...messages);
+  const needsYouFiltered = needsYou.filter((item) => {
     if (item.kind !== "task") return true;
     const steps = stepRows.get(item.todo.id);
     if (!steps) return true;
@@ -550,7 +550,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const shelvedItems = shelved.sort(newest).map((row) => row.item);
   const runningRoots = trayTaskRoots([...running, ...shelvedItems], todos);
   return {
-    needsYou,
+    needsYou: needsYouFiltered,
     verify: verify.sort(newest).map((row) => row.item),
     running,
     runningRoots,
