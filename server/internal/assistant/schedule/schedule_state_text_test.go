@@ -125,7 +125,7 @@ func TestScheduleStateSetStateAlias(t *testing.T) {
 }
 
 // TestScheduleStateSetStateAliasHonoursByteLimit locks that the state alias goes through the same 4096-byte
-// validation as text: a second input path must not bypass the limit (#33593 review M4).
+// validation as text: a second input path must not bypass the limit.
 func TestScheduleStateSetStateAliasHonoursByteLimit(t *testing.T) {
 	ctx := context.Background()
 	node := newFakeHubL4().withMachine()
@@ -152,7 +152,7 @@ func TestScheduleStateSetStateAliasHonoursByteLimit(t *testing.T) {
 }
 
 // TestScheduleStateSetStateAliasKeepsRunOnlyGuards locks that the state alias does not bypass the
-// current-scheduled-turn key check or the open-draft window (#33593 review M7).
+// current-scheduled-turn key check or the open-draft window.
 func TestScheduleStateSetStateAliasKeepsRunOnlyGuards(t *testing.T) {
 	ctx := context.Background()
 
@@ -191,7 +191,7 @@ func scheduledDraftText(t *testing.T, s *Component, key string) string {
 // TestTaskStateRunTailNamesTextParameter locks the exact run-prompt line against a hard-coded literal: it must name
 // text as the parameter and must not carry the misleading "state text" phrase that made models send state. The
 // expected line is written out, not built from taskStateRunTail, so mutating the constant (dropping a clause or
-// padding it) fails the test (#33593 review suggestion 1).
+// padding it) fails the test.
 func TestTaskStateRunTailNamesTextParameter(t *testing.T) {
 	const key = "runkey123"
 	const wantLine = "（At the end of this run, if the task state changed, call schedule_state_set with run_key " + key +
