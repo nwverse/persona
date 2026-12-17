@@ -339,9 +339,15 @@ def snapshot(read, parse, touched=(), config=None, optional=False, *, locate=can
         if not text:
             continue
         module = parse(path, text)
+        hook_aliases = module.get("hookAliases") or {}
         for supplied in module["supplied"]:
             binding = module["imports"].get(supplied["local"])
-            if (path == host and not binding) or (binding and host in locate(path, binding[0])):
+            # Seam components (e.g. `const { ChatView } = useChatSurface()`) are resolved to their real host module by
+            # the parser, so the supplied header/panel mounts stay reachable through the contract seam.
+            alias_host = hook_aliases.get(supplied["local"])
+            alias_matches = bool(alias_host) and posixpath.normpath(alias_host) == posixpath.normpath(host)
+            if ((path == host and not binding) or (binding and host in locate(path, binding[0]))
+                    or alias_matches):
                 visit(path, module, supplied["mounts"], caller=path, via=(host,))
     return entries
 
