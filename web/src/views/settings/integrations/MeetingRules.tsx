@@ -85,9 +85,10 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
     return <Row muted label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_loading")} />;
   }
   if (read.state === "failed") {
+    const retry = () => void load(false);
     return (
       <Row wrapHint label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_failed")}>
-        <Button icon="retry" onClick={() => void load(false)}>{t("settings-feishubot.rules_retry")}</Button>
+        <Button icon="retry" onClick={retry}>{t("settings-feishubot.rules_retry")}</Button>
       </Row>
     );
   }
@@ -275,6 +276,7 @@ function Matches({ matches, calendar, skip }: {
   skip: (b: MeetingBooking) => Promise<void>;
 }) {
   const [all, setAll] = useState(false);
+  const expand = () => setAll(true);
   const shown = all ? matches : matches.slice(0, SHOWN_MATCHES);
   const more = matches.length - shown.length;
   return (
@@ -296,7 +298,7 @@ function Matches({ matches, calendar, skip }: {
       })}
       {more > 0 && (
         <Row label={t("settings-feishubot.rules_more", { count: more })} muted>
-          <Button onClick={() => setAll(true)}>{t("settings-feishubot.rules_show_all")}</Button>
+          <Button onClick={expand}>{t("settings-feishubot.rules_show_all")}</Button>
         </Row>
       )}
     </div>
