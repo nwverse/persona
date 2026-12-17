@@ -2,18 +2,31 @@
 // Persona joins without the owner picking each one. Every rule is off until the owner turns it on; with Join online
 // meetings off the rows stay, inactive, saying why. A change shows at once and is sent whole (PUT
 // /api/v1/meetings/rules); a refusal puts back what the hub keeps. The meetings the rules booked are listed with Skip.
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+// The whole block is an optional placement (`module/lark/meeting-auto-join`, meeting-auto-join-placements.ts), hidden
+// until the owner turns it on in Settings › Labs: every row and control here is bound to it and shows only under it.
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { clock } from "../../../lib/format";
 import type { MeetingBooking, MeetingRuleKind, MeetingRuleSet } from "../../../lib/meetings-wire";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
+import { usePublicUIPlacements, type PublicPlacements } from "../../../lib/ui-placements-client";
+import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
+import { PHONE, useMedia } from "../../../lib/viewport";
 import { Button, cx, toast } from "../../../ui/atoms";
 import { Row, settingsInputClass, Switch } from "../SettingsParts";
 import {
   anyRuleOn, keywordsProblem, keywordsText, parseKeywords, readMatches, readRules, ruleOf, saveRules, SHOWN_MATCHES, skipMatch,
   withRule, type RulesRead,
 } from "./meeting-rules";
+import { MEETING_AUTO_JOIN, projectMeetingAutoJoin } from "./meeting-auto-join-placements";
+
+/** What the rules' placement is read from: the owner's layout and this window's form factor. */
+function usePlacementInputs(): [PublicPlacements | undefined, UIPlacementFormFactor] {
+  const placements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  return [placements, phone ? "compact" : "regular"];
+}
 
 /** How long after a change the matches are read again: the hub may read the calendar first. */
 const REREAD_MS = 4_000;
@@ -37,17 +50,22 @@ const MATCH_WHY: Record<MeetingRuleKind, string> = {
 };
 
 export function MeetingRules({ client, joinOn, busy }: { client: ScopedAssistantClient; joinOn: boolean; busy?: boolean }) {
+  const [placements, formFactor] = usePlacementInputs();
+  const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   // Indented under Join online meetings: the rows start where its text does.
-  return (
+  return placed.shown ? (
     <div data-meeting-rules="" className="divide-y divide-line pl-7">
-      {joinOn ? <RulesEditor client={client} busy={busy} /> : (
-        <Row muted wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_needs_join")} />
+      {placed.shown && joinOn && <RulesEditor data-ui-placement={MEETING_AUTO_JOIN} client={client} busy={busy} />}
+      {placed.shown && !joinOn && (
+        <Row data-ui-placement={MEETING_AUTO_JOIN} muted wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_needs_join")} />
       )}
     </div>
-  );
+  ) : null;
 }
 
 function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: boolean }) {
+  const [placements, formFactor] = usePlacementInputs();
+  const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   const [read, setRead] = useState<RulesRead | { state: "loading" }>({ state: "loading" });
   const [saving, setSaving] = useState(false);
   const alive = useRef(true);
@@ -82,15 +100,17 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
 
   if (read.state === "hidden") return null;
   if (read.state === "loading") {
-    return <Row muted label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_loading")} />;
+    return placed.shown ? (
+      <Row data-ui-placement={MEETING_AUTO_JOIN} muted label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_loading")} />
+    ) : null;
   }
   if (read.state === "failed") {
     const retry = () => void load(false);
-    return (
-      <Row wrapHint label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_failed")}>
-        <Button icon="retry" onClick={retry}>{t("settings-feishubot.rules_retry")}</Button>
+    return placed.shown ? (
+      <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_failed")}>
+        <Button data-ui-placement={MEETING_AUTO_JOIN} icon="retry" onClick={retry}>{t("settings-feishubot.rules_retry")}</Button>
       </Row>
-    );
+    ) : null;
   }
 
   const set = read.set;
@@ -125,14 +145,16 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
   };
   const off = busy || saving;
 
-  return (
+  return placed.shown ? (
     <>
-      <Row wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_intro")} />
-      <RuleRow kind="organizer" set={set} disabled={off} save={save} />
-      <TitleRule set={set} disabled={off} save={save} />
-      <RuleRow kind="accepted" set={set} disabled={off} save={save} />
+      {placed.shown && <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_intro")} />}
+      {placed.shown && <RuleRow data-ui-placement={MEETING_AUTO_JOIN} kind="organizer" set={set} disabled={off} save={save} />}
+      {placed.shown && <TitleRule data-ui-placement={MEETING_AUTO_JOIN} set={set} disabled={off} save={save} />}
+      {placed.shown && <RuleRow data-ui-placement={MEETING_AUTO_JOIN} kind="accepted" set={set} disabled={off} save={save} />}
       <div data-rules-exclusions="" className="divide-y divide-line">
-        <Row muted label={t("settings-feishubot.rules_never")} hint={t("settings-feishubot.rules_declined")} wrapHint wrapLabel />
+        {placed.shown && (
+          <Row data-ui-placement={MEETING_AUTO_JOIN} muted label={t("settings-feishubot.rules_never")} hint={t("settings-feishubot.rules_declined")} wrapHint wrapLabel />
+        )}
         <KeywordsRow
           label={t("settings-feishubot.rules_exclude")}
           hint={t("settings-feishubot.rules_exclude_hint")}
@@ -141,18 +163,22 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
           disabled={off}
           save={(words) => save({ ...set, exclude_keywords: words })}
         />
-        <Row wrapHint label={t("settings-feishubot.rules_skip_private")} hint={t("settings-feishubot.rules_skip_private_hint")}>
-          <Switch on={!set.include_private} disabled={off} label={t("settings-feishubot.rules_skip_private")}
-            onChange={(skipIt) => void save({ ...set, include_private: !skipIt })} />
-        </Row>
-        <Row wrapHint label={t("settings-feishubot.rules_skip_unanswered")} hint={t("settings-feishubot.rules_skip_unanswered_hint")}>
-          <Switch on={!set.include_unanswered} disabled={off} label={t("settings-feishubot.rules_skip_unanswered")}
-            onChange={(skipIt) => void save({ ...set, include_unanswered: !skipIt })} />
-        </Row>
+        {placed.shown && (
+          <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint label={t("settings-feishubot.rules_skip_private")} hint={t("settings-feishubot.rules_skip_private_hint")}>
+            <Switch data-ui-placement={MEETING_AUTO_JOIN} on={!set.include_private} disabled={off} label={t("settings-feishubot.rules_skip_private")}
+              onChange={(skipIt) => void save({ ...set, include_private: !skipIt })} />
+          </Row>
+        )}
+        {placed.shown && (
+          <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint label={t("settings-feishubot.rules_skip_unanswered")} hint={t("settings-feishubot.rules_skip_unanswered_hint")}>
+            <Switch data-ui-placement={MEETING_AUTO_JOIN} on={!set.include_unanswered} disabled={off} label={t("settings-feishubot.rules_skip_unanswered")}
+              onChange={(skipIt) => void save({ ...set, include_unanswered: !skipIt })} />
+          </Row>
+        )}
       </div>
-      {anyRuleOn(set) && <Matches matches={read.matches} calendar={read.calendar} skip={skip} />}
+      {placed.shown && anyRuleOn(set) && <Matches data-ui-placement={MEETING_AUTO_JOIN} matches={read.matches} calendar={read.calendar} skip={skip} />}
     </>
-  );
+  ) : null;
 }
 
 function RuleRow({ kind, set, disabled, save }: {
@@ -161,30 +187,37 @@ function RuleRow({ kind, set, disabled, save }: {
   disabled: boolean;
   save: (next: MeetingRuleSet) => Promise<boolean | undefined>;
 }) {
+  const [placements, formFactor] = usePlacementInputs();
+  const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   const title = t(RULE_TITLE[kind]);
-  return (
-    <Row wrapHint label={title} hint={t(RULE_HINT[kind])}>
-      <Switch on={ruleOf(set, kind).on ?? false} disabled={disabled} label={title} onChange={(on) => void save(withRule(set, kind, { on }))} />
+  return placed.shown ? (
+    <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint label={title} hint={t(RULE_HINT[kind])}>
+      <Switch data-ui-placement={MEETING_AUTO_JOIN} on={ruleOf(set, kind).on ?? false} disabled={disabled} label={title}
+        onChange={(on) => void save(withRule(set, kind, { on }))} />
     </Row>
-  );
+  ) : null;
 }
 
 /** The title rule: on only with a keyword, so turning it on without one opens the field first and sends nothing. */
 function TitleRule({ set, disabled, save }: { set: MeetingRuleSet; disabled: boolean; save: (next: MeetingRuleSet) => Promise<boolean | undefined> }) {
+  const [placements, formFactor] = usePlacementInputs();
+  const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   const rule = ruleOf(set, "title");
   const words = rule.keywords ?? [];
   const [wanted, setWanted] = useState(false); // turned on, waiting for its first keyword
   const on = (rule.on ?? false) || wanted;
   const title = t(RULE_TITLE.title);
-  return (
+  return placed.shown ? (
     <>
-      <Row wrapHint label={title} hint={t(RULE_HINT.title)}>
-        <Switch on={on} disabled={disabled} label={title} onChange={(next) => {
-          if (next && words.length === 0) return setWanted(true);
-          setWanted(false);
-          void save(withRule(set, "title", { on: next }));
-        }} />
-      </Row>
+      {placed.shown && (
+        <Row data-ui-placement={MEETING_AUTO_JOIN} wrapHint label={title} hint={t(RULE_HINT.title)}>
+          <Switch data-ui-placement={MEETING_AUTO_JOIN} on={on} disabled={disabled} label={title} onChange={(next) => {
+            if (next && words.length === 0) return setWanted(true);
+            setWanted(false);
+            void save(withRule(set, "title", { on: next }));
+          }} />
+        </Row>
+      )}
       {on && (
         <div className="pl-7">
           <KeywordsRow
@@ -207,7 +240,7 @@ function TitleRule({ set, disabled, save }: { set: MeetingRuleSet; disabled: boo
         </div>
       )}
     </>
-  );
+  ) : null;
 }
 
 /** A keyword list typed in one field, sent with Save (or Enter) once it differs from what is kept. */
@@ -275,32 +308,36 @@ function Matches({ matches, calendar, skip }: {
   calendar: "ready" | "needs_grant" | "unknown";
   skip: (b: MeetingBooking) => Promise<void>;
 }) {
+  const [placements, formFactor] = usePlacementInputs();
+  const placed = useMemo(() => projectMeetingAutoJoin(placements, formFactor), [placements, formFactor]);
   const [all, setAll] = useState(false);
   const expand = () => setAll(true);
-  const shown = all ? matches : matches.slice(0, SHOWN_MATCHES);
-  const more = matches.length - shown.length;
-  return (
+  const listed = all ? matches : matches.slice(0, SHOWN_MATCHES);
+  const more = matches.length - listed.length;
+  return placed.shown ? (
     <div data-rules-matches="" className="divide-y divide-line">
-      <Row muted label={t("settings-feishubot.rules_coming_up")} wrapHint
-        hint={calendar === "needs_grant" ? <span className="text-orange">{t("settings-feishubot.rules_calendar_needed")}</span>
-          : matches.length === 0 ? t("settings-feishubot.rules_no_matches") : t("settings-feishubot.rules_coming_up_hint")} />
-      {shown.map((b) => {
+      {placed.shown && (
+        <Row data-ui-placement={MEETING_AUTO_JOIN} muted label={t("settings-feishubot.rules_coming_up")} wrapHint
+          hint={calendar === "needs_grant" ? <span className="text-orange">{t("settings-feishubot.rules_calendar_needed")}</span>
+            : matches.length === 0 ? t("settings-feishubot.rules_no_matches") : t("settings-feishubot.rules_coming_up_hint")} />
+      )}
+      {listed.map((b) => {
         const name = b.title?.trim() || b.meeting_display || t("settings-feishubot.rules_unnamed");
         const why = b.rule ? t(MATCH_WHY[b.rule]) : "";
         const when = clock(b.next?.start);
-        return (
-          <Row key={b.id} label={name} hint={why ? t("settings-feishubot.rules_match_line", { when, why }) : when} wrapHint>
-            <Button onClick={() => void skip(b)} title={t("settings-feishubot.rules_skip_hint")}>
+        return placed.shown && (
+          <Row data-ui-placement={MEETING_AUTO_JOIN} key={b.id} label={name} hint={why ? t("settings-feishubot.rules_match_line", { when, why }) : when} wrapHint>
+            <Button data-ui-placement={MEETING_AUTO_JOIN} onClick={() => void skip(b)} title={t("settings-feishubot.rules_skip_hint")}>
               {t("settings-feishubot.rules_skip")}
             </Button>
           </Row>
         );
       })}
-      {more > 0 && (
-        <Row label={t("settings-feishubot.rules_more", { count: more })} muted>
-          <Button onClick={expand}>{t("settings-feishubot.rules_show_all")}</Button>
+      {placed.shown && more > 0 && (
+        <Row data-ui-placement={MEETING_AUTO_JOIN} label={t("settings-feishubot.rules_more", { count: more })} muted>
+          <Button data-ui-placement={MEETING_AUTO_JOIN} onClick={expand}>{t("settings-feishubot.rules_show_all")}</Button>
         </Row>
       )}
     </div>
-  );
+  ) : null;
 }

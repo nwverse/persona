@@ -11,6 +11,9 @@ import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import type { MeetingBooking, MeetingRuleSet } from "../../../lib/meetings-wire";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
+import type { PublicPlacements } from "../../../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, type UIPlacementVisibility } from "../../../lib/ui-placements-wire";
+import { MEETING_AUTO_JOIN, MEETING_AUTO_JOIN_REGION } from "./meeting-auto-join-placements";
 import { keywordsProblem, parseKeywords, ruleMatches, withRule } from "./meeting-rules";
 
 type Route = (body: Record<string, unknown> | undefined) => unknown;
@@ -32,6 +35,21 @@ const client = {
   read: (path: string) => call("GET", path),
   request: (path: string, mutation?: { method: string; json?: unknown }) => call(mutation?.method ?? "GET", path, mutation?.json),
 } as unknown as ScopedAssistantClient;
+/** The owner's layout as the hub serves it: the rules' placement shown (pinned) or hidden, or none read yet. */
+const layout = vi.hoisted(() => ({ placements: undefined as unknown }));
+function placements(visibility: UIPlacementVisibility | null): PublicPlacements | undefined {
+  if (visibility === null) return undefined;
+  return {
+    layout: { owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") }, revision: uIPlacementRevision("one"), baseline: [], overrides: [] },
+    recommendation: { digest: "test", baseline: [] },
+    effective: [{ scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID(MEETING_AUTO_JOIN_REGION),
+      entries: [{ id: uIPlacementID(MEETING_AUTO_JOIN), visibility, binding: { hosts: ["web"] } }] }],
+  };
+}
+vi.mock("../../../lib/ui-placements-client", async (orig) => ({
+  ...(await orig<typeof import("../../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => layout.placements,
+}));
 vi.mock("../../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../../ui/atoms")>()), toast: (text: string) => void toasts.push(text) }));
 
 const { MeetingRules } = await import("./MeetingRules");
@@ -72,6 +90,7 @@ function typeInto(input: HTMLInputElement, value: string) {
 }
 
 beforeEach(() => {
+  layout.placements = placements("pinned"); // the owner turned the rules on in Settings › Labs
   hub.routes.clear();
   hub.calls.length = 0;
   toasts.length = 0;
@@ -90,6 +109,34 @@ afterEach(() => {
 });
 
 describe("auto-join rules", () => {
+  it("shows nothing and asks the hub nothing while the placement is hidden, and everything once it is on", async () => {
+    for (const hidden of [null, "hidden"] as const) {
+      layout.placements = placements(hidden);
+      await show();
+      expect(host.textContent).toBe("");
+      expect(q("[data-meeting-rules]")).toBeNull();
+      expect(hub.calls).toEqual([]);
+      await show(false);
+      expect(host.textContent).toBe("");
+    }
+    layout.placements = placements("pinned");
+    await show();
+    expect(sw(t("settings-feishubot.rules_organizer"))).not.toBeNull();
+    expect(host.textContent).toContain(t("settings-feishubot.rules_intro"));
+    expect(hub.calls.map((c) => `${c.method} ${c.path}`)).toContain("GET /meetings/rules");
+  });
+
+  it("lists the rules' meetings with Skip only under the placement", async () => {
+    answer("GET /meetings/rules", { sets: [withRule(OFF, "organizer", { on: true })] });
+    answer("GET /meetings/bookings", { bookings: [match("b1", "Planning", 2)] });
+    await show();
+    expect(button(t("settings-feishubot.rules_skip"))).toBeDefined();
+    layout.placements = placements("hidden");
+    await show();
+    expect(button(t("settings-feishubot.rules_skip"))).toBeUndefined();
+    expect(host.textContent).not.toContain("Planning");
+  });
+
   it("is inactive and says why while Join online meetings is off, asking the hub nothing", async () => {
     await show(false);
     expect(host.textContent).toContain(t("settings-feishubot.rules_needs_join"));

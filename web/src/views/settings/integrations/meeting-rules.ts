@@ -22,12 +22,12 @@ export const SHOWN_MATCHES = 5;
 
 /** The keywords typed in one field: split at commas (any script's) and semicolons, trimmed, without repeats in any case. */
 export function parseKeywords(text: string): string[] {
-  const out: string[] = [];
+  const words: string[] = [];
   for (const raw of text.split(/[,，、;；\n]/)) {
     const w = raw.trim().replace(/\s+/g, " ");
-    if (w && !out.some((x) => x.toLowerCase() === w.toLowerCase())) out.push(w);
+    if (w && !words.some((x) => x.toLowerCase() === w.toLowerCase())) words.push(w);
   }
-  return out;
+  return words;
 }
 
 /** Keywords as one field shows them. */

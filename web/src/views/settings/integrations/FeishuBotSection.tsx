@@ -48,6 +48,9 @@ import {
 import { FEATURES, STEPS, TopicGroups } from "./FeishuBotControls";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
 import { MeetingRules } from "./MeetingRules";
+import { MEETING_AUTO_JOIN, projectMeetingAutoJoin } from "./meeting-auto-join-placements";
+import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../../lib/viewport";
 import { LarkCLIKeptHint, TokenProviderRows, TokenSourceChoiceRow, UseAnotherApp } from "./FeishuBotTokenSource";
 import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
@@ -542,6 +545,10 @@ export function FeishuBotDetail({
   const [deletedNotice, setDeletedNotice] = useState("");
   const [configuringMeetings, setConfiguringMeetings] = useState(false);
   const [meetingConfigResult, setMeetingConfigResult] = useState<MeetingConfigureResult | null>(null);
+  // The auto-join rules are an optional placement, hidden until the owner turns them on in Settings › Labs.
+  const rulesPlacements = usePublicUIPlacements();
+  const rulesPhone = useMedia(PHONE);
+  const rulesPlaced = useMemo(() => projectMeetingAutoJoin(rulesPlacements, rulesPhone ? "compact" : "regular"), [rulesPlacements, rulesPhone]);
   // Where the app's tokens come from (FeishuBotTokenSource.tsx): the choice follows the hub's until the user picks the other.
   const tokenView = useMemo(() => tokenSourceOf(status), [status]);
   const [sourceChoice, setSourceChoice] = useState<TokenSource>(tokenView.source);
@@ -795,12 +802,13 @@ export function FeishuBotDetail({
   const renderFeatureRow = (f: (typeof FEATURES)[number]) => {
     const off = isFeatureDisabled(f.key, features);
     const row = renderFeatureSwitch(f, off);
-    // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off).
+    // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off),
+    // once the owner turned their optional placement on in Settings › Labs.
     if (f.key !== "meetings" || !botEditable || !status?.owner) return row;
     return (
       <Fragment key={f.key}>
         {row}
-        <MeetingRules client={client} joinOn={features.meetings ?? false} busy={saving} />
+        {rulesPlaced.shown && <MeetingRules data-ui-placement={MEETING_AUTO_JOIN} client={client} joinOn={features.meetings ?? false} busy={saving} />}
       </Fragment>
     );
   };
