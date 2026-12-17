@@ -2,6 +2,7 @@ package readonlyguard
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -33,8 +34,16 @@ func TestShouldDenyMatrix(t *testing.T) {
 	check("MultiEdit", "", true)
 	check("NotebookEdit", "", true)
 	check("PowerShell", "Get-ChildItem", true)
+	check("EnterPlanMode", "", true)
 	check("ExitPlanMode", "", true)
 	check("Read", "", false)
+
+	if !strings.Contains(ToolMatcher, "EnterPlanMode") {
+		t.Fatalf("ToolMatcher %q must include EnterPlanMode", ToolMatcher)
+	}
+	if v := Evaluate("EnterPlanMode", nil, "/work/repo", nil); v.Allowed || v.Code != "deny_plan_mode" || v.Subject != "EnterPlanMode" {
+		t.Fatalf("Evaluate(EnterPlanMode) = %+v, want deny_plan_mode", v)
+	}
 }
 
 func TestCapabilityPlanThenIsANodePermissionMode(t *testing.T) {
@@ -49,6 +58,52 @@ func TestCapabilityPlanThenIsANodePermissionMode(t *testing.T) {
 	}
 	if got := PlanThenFlags("plan", "bypassPermissions", allowed); got != " --allow-dangerously-skip-permissions" {
 		t.Fatalf("PlanThenFlags(plan, bypassPermissions) = %q", got)
+	}
+}
+
+func TestClaudeStartModeAndBackfill(t *testing.T) {
+	if got := ClaudeStartMode("plan", true); got != "bypassPermissions" {
+		t.Fatalf("ClaudeStartMode(plan, true) = %q, want bypassPermissions", got)
+	}
+	if got := ClaudeStartMode("", true); got != "bypassPermissions" {
+		t.Fatalf("ClaudeStartMode('', true) = %q, want bypassPermissions", got)
+	}
+	if got := ClaudeStartMode("plan", false); got != "plan" {
+		t.Fatalf("ClaudeStartMode(plan, false) = %q, want plan", got)
+	}
+	if got := ClaudeStartMode("default", true); got != "default" {
+		t.Fatalf("ClaudeStartMode(default, true) = %q, want default", got)
+	}
+	if got := BackfillClaudeMode("plan", true, true, true); got != "bypassPermissions" {
+		t.Fatalf("BackfillClaudeMode(plan, explicit, ro) = %q, want bypassPermissions", got)
+	}
+	if got := BackfillClaudeMode("", false, true, true); got != "bypassPermissions" {
+		t.Fatalf("BackfillClaudeMode('', !explicit, ro) = %q, want bypassPermissions", got)
+	}
+	if got := BackfillClaudeMode("plan", true, false, true); got != "plan" {
+		t.Fatalf("BackfillClaudeMode(plan, explicit, !ro) = %q, want plan", got)
+	}
+	if got := BackfillClaudeMode("bad", true, true, false); got != "" {
+		t.Fatalf("BackfillClaudeMode(bad, explicit, ro, invalid) = %q, want empty", got)
+	}
+	if got := SourceClaudeMode(true, func() string { return "bypassPermissions" }); got != "plan" {
+		t.Fatalf("SourceClaudeMode(true) = %q, want plan", got)
+	}
+	if got := SourceClaudeMode(false, func() string { return "bypassPermissions" }); got != "bypassPermissions" {
+		t.Fatalf("SourceClaudeMode(false) = %q, want bypassPermissions", got)
+	}
+	allowed := []string{"default", "acceptEdits", "plan", "auto", "bypassPermissions"}
+	eff, then, res, exp, bypass := ResolveClaudeStart("plan", "bypassPermissions", true, true, nil, allowed)
+	if eff != "bypassPermissions" || then != "" || res != "bypassPermissions" || !exp || !bypass {
+		t.Fatalf("ResolveClaudeStart(readonly plan) = (%q, %q, %q, %v, %v)", eff, then, res, exp, bypass)
+	}
+	eff, then, res, exp, bypass = ResolveClaudeStart("plan", "acceptEdits", false, true, nil, allowed)
+	if eff != "plan" || then != "acceptEdits" || res != "plan" || !exp || bypass {
+		t.Fatalf("ResolveClaudeStart(writable plan) = (%q, %q, %q, %v, %v)", eff, then, res, exp, bypass)
+	}
+	eff, then, res, exp, bypass = ResolveClaudeStart("", "", false, true, func() string { return "default" }, allowed)
+	if eff != "default" || then != "" || res != "" || exp || bypass {
+		t.Fatalf("ResolveClaudeStart(gateway default) = (%q, %q, %q, %v, %v)", eff, then, res, exp, bypass)
 	}
 }
 

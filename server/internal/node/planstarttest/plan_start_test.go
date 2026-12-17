@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -36,10 +37,14 @@ const (
 	probeSIDEnv  = "PERSONA_PLAN_HOOK_PROBE_SID"
 	probeHomeEnv = "PERSONA_PLAN_HOOK_PROBE_HOME"
 	probeCwdEnv  = "PERSONA_PLAN_HOOK_PROBE_CWD"
+	probeModeEnv = "PERSONA_PLAN_HOOK_PROBE_MODE"
 )
 
 func TestMain(m *testing.M) {
 	if sock := os.Getenv(probeSockEnv); sock != "" {
+		if os.Getenv(probeModeEnv) == "mcp_dispatch" {
+			os.Exit(runMCPDispatchProbe(sock, os.Getenv(probeSIDEnv), os.Getenv(probeHomeEnv), os.Getenv(probeCwdEnv)))
+		}
 		os.Exit(runPluginPollProbe(sock, os.Getenv(probeSIDEnv), os.Getenv(probeHomeEnv), os.Getenv(probeCwdEnv)))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "launch" {
@@ -121,12 +126,51 @@ func runPluginPollProbe(sock, sid, home, cwd string) int {
 	return 0
 }
 
+// runMCPDispatchProbe acts as a Claude process carrying --permission-mode bypassPermissions and
+// invokes mcp.call dispatch_start over the node's Unix socket so the node runs real peer-PID
+// sourcePermission attestation.
+func runMCPDispatchProbe(sock, sid, home, cwd string) int {
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		return 2
+	}
+	pid := os.Getpid()
+	meta, _ := json.Marshal(map[string]any{
+		"pid":        pid,
+		"sessionId":  sid,
+		"cwd":        cwd,
+		"kind":       "interactive",
+		"entrypoint": "cli",
+		"startedAt":  time.Now().UnixMilli(),
+	})
+	metaPath := filepath.Join(sessDir, strconv.Itoa(pid)+".json")
+	if err := os.WriteFile(metaPath, meta, 0o600); err != nil {
+		return 3
+	}
+	defer os.Remove(metaPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := nodeclient.DialAt(ctx, sock, nodeclient.Request{
+		Kind:      "mcp.call",
+		SessionID: sid,
+		Name:      "dispatch_start",
+		Args:      json.RawMessage(`{"machine":"box","cwd":"/tmp","prompt":"inspect"}`),
+	})
+	if err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		return 4
+	}
+	return 0
+}
+
 type fakeHerdrServer struct {
 	sock string
 
 	mu            sync.Mutex
 	cwd           string
 	sessionID     string
+	screen        string
 	started       bool
 	closed        bool
 	typedCommands []string
@@ -145,6 +189,17 @@ const readyClaudeScreen = `
 ❯ Try "how do I log an error?"
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   ⏵⏵ plan mode on (shift+tab to cycle) · ← for agents`
+
+const readyBypassClaudeScreen = `
+ ▐▛███▛█   Claude Code v2.1.312
+▝▜██████▀  Sonnet 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/project
+
+                                                                                                                                              ◐ medium · /effort
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "how do I log an error?"
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents`
 
 func newFakeHerdrServer(t *testing.T, cwd string) *fakeHerdrServer {
 	t.Helper()
@@ -247,7 +302,11 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 			s.started = true
 		case "pane.read":
 			if s.started && !s.closed {
-				result = map[string]any{"read": map[string]any{"text": readyClaudeScreen}}
+				text := s.screen
+				if text == "" {
+					text = readyClaudeScreen
+				}
+				result = map[string]any{"read": map[string]any{"text": text}}
 			} else {
 				result = map[string]any{"read": map[string]any{"text": "$ "}}
 			}
@@ -321,6 +380,15 @@ func (s *fakeHerdrServer) firstTypedCommand() string {
 		return ""
 	}
 	return s.typedCommands[0]
+}
+
+func (s *fakeHerdrServer) lastTypedCommand() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.typedCommands) == 0 {
+		return ""
+	}
+	return s.typedCommands[len(s.typedCommands)-1]
 }
 
 func (s *fakeHerdrServer) waitResumeArgv(t *testing.T) []string {
@@ -694,5 +762,233 @@ func TestPlanModeBackendWorkspaceCleanupRemovesStoppedWorkspace(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("workspace root %q still exists after cleanup (stat err=%v)", root, err)
+	}
+}
+
+func callPreToolUseHook(t *testing.T, sock, sid, cwd, tool string, input map[string]any) (decision, reason string) {
+	t.Helper()
+	rawInput, err := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse",
+		"session_id":      sid,
+		"cwd":             cwd,
+		"tool_name":       tool,
+		"tool_input":      input,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	raw, err := nodeclient.DialAt(ctx, sock, nodeclient.Request{
+		Kind:  "hook",
+		Input: rawInput,
+	})
+	if err != nil {
+		t.Fatalf("hook %s: %v", tool, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", ""
+	}
+	var out struct {
+		Output struct {
+			HookSpecificOutput struct {
+				PermissionDecision       string `json:"permissionDecision"`
+				PermissionDecisionReason string `json:"permissionDecisionReason"`
+			} `json:"hookSpecificOutput"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode hook response %q: %v", raw, err)
+	}
+	return out.Output.HookSpecificOutput.PermissionDecision, out.Output.HookSpecificOutput.PermissionDecisionReason
+}
+
+func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
+	sid := "66666666-6666-4666-8666-666666666666"
+	h := newPlanTestHarness(t, "2.1.332", "")
+	cwd := h.herdr.cwd
+
+	h.call(t, "session.start", map[string]any{
+		"session_id":       sid,
+		"cwd":              cwd,
+		"launcher":         "claude",
+		"permission_mode":  "plan",
+		"plan_then":        "bypassPermissions",
+		"enforce_readonly": true,
+	})
+
+	cmd := h.herdr.firstTypedCommand()
+	if !strings.Contains(cmd, "--permission-mode bypassPermissions") {
+		t.Fatalf("readonly Claude start must launch in bypassPermissions, got: %s", cmd)
+	}
+	if strings.Contains(cmd, "--permission-mode plan") || strings.Contains(cmd, "--allow-dangerously-skip-permissions") {
+		t.Fatalf("readonly Claude start must not launch in plan mode or attach plan_then flags, got: %s", cmd)
+	}
+
+	resumeLine := strings.Join(h.herdr.waitResumeArgv(t), " ")
+	if !strings.Contains(resumeLine, "--permission-mode bypassPermissions") || strings.Contains(resumeLine, "--permission-mode plan") {
+		t.Fatalf("readonly Claude resume_argv must stay out of plan mode, got: %s", resumeLine)
+	}
+
+	for _, tool := range []string{"Write", "Edit", "EnterPlanMode", "ExitPlanMode"} {
+		dec, reason := callPreToolUseHook(t, h.hookSock, sid, cwd, tool, map[string]any{})
+		if dec != "deny" || reason == "" {
+			t.Fatalf("readonly PreToolUse(%s) = (%q, %q), want deny with reason", tool, dec, reason)
+		}
+	}
+	if dec, _ := callPreToolUseHook(t, h.hookSock, sid, cwd, "Read", map[string]any{"file_path": filepath.Join(cwd, "README.md")}); dec == "deny" {
+		t.Fatalf("readonly PreToolUse(Read) was unexpectedly denied")
+	}
+
+	// Writable plan start (enforce_readonly=false) keeps plan mode and does not block plan tools.
+	writableSID := "77777777-7777-4777-8777-777777777777"
+	h2 := newPlanTestHarness(t, "2.1.332", "")
+	cwd2 := h2.herdr.cwd
+	h2.call(t, "session.start", map[string]any{
+		"session_id":       writableSID,
+		"cwd":              cwd2,
+		"launcher":         "claude",
+		"permission_mode":  "plan",
+		"plan_then":        "acceptEdits",
+		"enforce_readonly": false,
+	})
+	cmd2 := h2.herdr.firstTypedCommand()
+	if !strings.Contains(cmd2, "--permission-mode plan") {
+		t.Fatalf("writable plan start must keep --permission-mode plan, got: %s", cmd2)
+	}
+	for _, tool := range []string{"Write", "EnterPlanMode", "ExitPlanMode"} {
+		if dec, reason := callPreToolUseHook(t, h2.hookSock, writableSID, cwd2, tool, map[string]any{}); dec == "deny" {
+			t.Fatalf("writable plan PreToolUse(%s) was unexpectedly denied: %q", tool, reason)
+		}
+	}
+}
+
+func TestReadonlyClaudeStartWithEmptyModeAvoidsDefaultPlanMode(t *testing.T) {
+	sid := "88888888-8888-4888-8888-888888888888"
+	h := newPlanTestHarness(t, "2.1.332", "")
+	cwd := h.herdr.cwd
+
+	h.call(t, "session.start", map[string]any{
+		"session_id":       sid,
+		"cwd":              cwd,
+		"launcher":         "claude",
+		"enforce_readonly": true,
+	})
+
+	cmd := h.herdr.firstTypedCommand()
+	if !strings.Contains(cmd, "--permission-mode bypassPermissions") {
+		t.Fatalf("readonly Claude start without explicit mode must force bypassPermissions to avoid profile defaultMode=plan, got: %s", cmd)
+	}
+}
+
+func TestReadonlyClaudeResumeStaysOutOfPlanMode(t *testing.T) {
+	sid := "99999999-9999-4999-8999-999999999999"
+	h := newPlanTestHarness(t, "2.1.332", "")
+	cwd := h.herdr.cwd
+
+	h.call(t, "session.start", map[string]any{
+		"session_id":       sid,
+		"cwd":              cwd,
+		"launcher":         "claude",
+		"permission_mode":  "plan",
+		"enforce_readonly": true,
+	})
+	h.herdr.waitResumeArgv(t)
+
+	// Simulate the previous terminal pane having exited and seed a transcript so resume launches a fresh process.
+	projDir := filepath.Join(h.home, ".claude", "projects", "-ro-resume")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := json.Marshal(map[string]any{
+		"type":      "user",
+		"uuid":      "u1",
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		"cwd":       cwd,
+		"message":   map[string]any{"role": "user", "content": "hi"},
+	})
+	if err := os.WriteFile(filepath.Join(projDir, sid+".jsonl"), append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.herdr.mu.Lock()
+	h.herdr.started = false
+	h.herdr.closed = false
+	h.herdr.mu.Unlock()
+	h.call(t, "sessions.list", map[string]any{})
+
+	// Resume with permission_mode=plan and without repeating enforce_readonly:
+	// persisted DispatchReadonly must still keep the resumed Claude process out of plan mode.
+	h.call(t, "session.start", map[string]any{
+		"resume_session_id": sid,
+		"cwd":               cwd,
+		"launcher":          "claude",
+		"permission_mode":   "plan",
+	})
+	resumedCmd := h.herdr.lastTypedCommand()
+	if !strings.Contains(resumedCmd, "--resume "+sid) || !strings.Contains(resumedCmd, "--permission-mode bypassPermissions") || strings.Contains(resumedCmd, "--permission-mode plan") {
+		t.Fatalf("resumed readonly Claude command = %s, want --resume %s with bypassPermissions and no plan mode", resumedCmd, sid)
+	}
+	if dec, _ := callPreToolUseHook(t, h.hookSock, sid, cwd, "EnterPlanMode", map[string]any{}); dec != "deny" {
+		t.Fatalf("resumed readonly session did not deny EnterPlanMode (got %q)", dec)
+	}
+}
+
+func TestReadonlyClaudeDoesNotAttestBypassSourcePermission(t *testing.T) {
+	roSID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	rwSID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	h := newPlanTestHarness(t, "2.1.332", "")
+	h.herdr.mu.Lock()
+	h.herdr.screen = readyBypassClaudeScreen
+	h.herdr.mu.Unlock()
+	cwd := h.herdr.cwd
+
+	var callsMu sync.Mutex
+	seen := map[string]string{}
+	h.peer.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "mcp.call" {
+			var p struct {
+				SessionID        string                 `json:"session_id"`
+				SourcePermission proto.SourcePermission `json:"source_permission"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			callsMu.Lock()
+			seen[p.SessionID] = p.SourcePermission.Class
+			callsMu.Unlock()
+			return proto.TextResult("ok", false), nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	h.call(t, "session.start", map[string]any{
+		"session_id":       roSID,
+		"cwd":              cwd,
+		"launcher":         "claude",
+		"permission_mode":  "plan",
+		"enforce_readonly": true,
+	})
+
+	runProbe := func(sid string) string {
+		t.Helper()
+		c := exec.Command(os.Args[0], "--permission-mode", "bypassPermissions")
+		c.Env = append(os.Environ(),
+			probeSockEnv+"="+h.hookSock,
+			probeSIDEnv+"="+sid,
+			probeHomeEnv+"="+h.home,
+			probeCwdEnv+"="+cwd,
+			probeModeEnv+"=mcp_dispatch",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("mcp dispatch probe(%s) failed (%v): %s", sid, err, out)
+		}
+		callsMu.Lock()
+		defer callsMu.Unlock()
+		return seen[sid]
+	}
+
+	if class := runProbe(roSID); class != "" {
+		t.Fatalf("DispatchReadonly Claude attested source_permission class %q, want empty (never bypass)", class)
+	}
+	if class := runProbe(rwSID); class != "bypass" {
+		t.Fatalf("negative control non-readonly Claude attested %q, want bypass", class)
 	}
 }

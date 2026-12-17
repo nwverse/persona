@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -720,40 +721,32 @@ func agyBackfillMode(kind, mode string) string {
 	return mode
 }
 
-// backfillMode is the permission mode a Persona-started agent found in herdr resumes in, from its persisted state: an
-// agy's or Cursor's AppMode, a Claude's only when it was recorded as an explicit choice (AppModeExplicit: a
-// start in that mode, a pick from Persona, or the mode such a start was seen in since, #18250). A Claude record with no
-// mode, or a legacy or default value, stays empty: it resumes in its profile's default, never escalated.
+// backfillMode returns the permission mode to restore into a Persona-started pane's resume_argv.
 func backfillMode(kind string, st sessionState) string {
-	if kind == "claude" || kind == "" {
-		if !st.AppModeExplicit || validModes(st.AppMode, "") != nil {
-			return ""
-		}
-		return st.AppMode
-	}
-	if kind == cursorAgent {
+	switch kind {
+	case "claude", "":
+		return readonlyguard.BackfillClaudeMode(st.AppMode, st.AppModeExplicit, st.DispatchReadonly, validModes(st.AppMode, "") == nil)
+	case cursorAgent:
 		return st.AppMode
 	}
 	return agyBackfillMode(kind, st.AppMode)
 }
 
-// backfillPlanThen is a Claude's PlanThen for its resume, "" for every other agent.
+// backfillPlanThen is a Claude's PlanThen for its resume, "" for every other agent or readonly dispatch.
 func backfillPlanThen(kind string, st sessionState) string {
-	if kind != "claude" && kind != "" {
+	if kind != "claude" && kind != "" || st.DispatchReadonly {
 		return ""
 	}
 	return st.PlanThen
 }
 
-// followClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
-// now (#18250): the owner's pick from Persona (session.modes, pick true), or the mode a hook reports it in after
-// shift+tab or an approved plan (pick false). A hook never gives a mode to a launch that had none: a Claude started in
-// its default, or one Persona did not start, keeps resuming as before. The record is kept (AppMode, explicit) for a
-// node restart's backfill, and herdr is given the new command.
+// followClaudeResumeMode updates a Persona-started Claude session's resume mode while keeping
+// DispatchReadonly sessions out of plan mode.
 func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if mode == "" || !validID(id) || validModes(mode, "") != nil {
 		return
 	}
+	mode = readonlyguard.ClaudeStartMode(mode, n.isDispatchReadonly(id))
 	n.mu.Lock()
 	pane := ""
 	var spec agentLaunch

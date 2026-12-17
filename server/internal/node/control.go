@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
@@ -473,11 +474,11 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	effectiveMode := mode
-	if resume == "" && effectiveMode == "" {
-		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
-	}
-	planThen := planThenOf(effectiveMode, execution.PlanThen)
+	prev, hasPrev := n.state.get(id)
+	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
+	effectiveMode, planThen, resumeMode, explicitMode, acceptBypass := readonlyguard.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
+		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	}, permissionModes)
 	lineSpec.Mode = effectiveMode
 	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
@@ -499,17 +500,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
 	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
-		PlanThen: planThen, DispatchReadonly: execution.EnforceReadonly, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
+		PlanThen: planThen, DispatchReadonly: enforceReadonly, AppMode: effectiveMode, AppModeExplicit: explicitMode, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
-	if mode != "" {
-		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
-		// one records none: it resumes in its profile's default, as it started.
-		st.AppMode, st.AppModeExplicit = mode, true
-	} else if effectiveMode != "" {
-		st.AppMode = effectiveMode
-	}
-	if prev, ok := n.state.get(id); ok && resume != "" {
-		st.DispatchReadonly = st.DispatchReadonly || prev.DispatchReadonly
+	if hasPrev && resume != "" {
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
 			st.StartedAt = prev.StartedAt
 		}
@@ -546,7 +539,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	probe := n.probeFor(ctx, id, launcher, shells)
 	probe.typed(typed)
-	probe.acceptBypass = mode == proto.ModeBypass || planThen == proto.ModeBypass
+	probe.acceptBypass = acceptBypass
 	probe.declineExternalImports = n.pluginWorktreeCwd(cwd)
 	a, err := n.waitReady(ctx, pane, probe)
 	if rejected := (*startLineRejected)(nil); errors.As(err, &rejected) {
@@ -573,8 +566,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	n.bindPane(pane, id)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
-	spec.Mode, spec.PlanThen = mode, planThen // it resumes in the mode it started in (claudeResumeArgv, #18250)
-	n.holdResume(ctx, launch, pane, id, spec) // herdr's restore resumes it through the launcher (herdrresume.go)
+	spec.Mode, spec.PlanThen = resumeMode, planThen // it resumes in the mode it started in (claudeResumeArgv, #18250)
+	n.holdResume(ctx, launch, pane, id, spec)       // herdr's restore resumes it through the launcher (herdrresume.go)
 	// The goal goes after the first prompt is in (startgoal.go): only a new Claude's here; a Codex's in startCodex's
 	// caller above.
 	goal := ""

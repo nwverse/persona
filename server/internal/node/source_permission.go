@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +53,9 @@ func (n *Node) sourcePermissionWith(pids []int, parent func(int) (int, error), s
 			owners.Bind(pid, n.processAttestor(pid, id))
 		} else if listed {
 			owners.Bind(pid, nodekit.Claude(c.SessionID, func() string { return n.t3codeThreadOf(c, parent) },
-				func() string { return peerSessionModeAt(context.Background(), n, c, c.SessionID) },
+				func() string {
+					return readonlyguard.SourceClaudeMode(n.isDispatchReadonly(c.SessionID), func() string { return peerSessionModeAt(context.Background(), n, c, c.SessionID) })
+				},
 				func() string { return sourceGeneration(pid) }, func(mark string) bool { return sourceRegistryMatches(c, mark) }))
 		}
 	}

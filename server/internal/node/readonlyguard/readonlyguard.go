@@ -14,7 +14,7 @@ import (
 )
 
 // ToolMatcher registers the built-ins that a readonly dispatch must not execute, plus PowerShell.
-const ToolMatcher = "PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode"
+const ToolMatcher = "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode"
 
 // ShouldDeny reports whether a tool call must be refused before execution on a readonly dispatch.
 // Only provably read-only Bash inspection passes; every mutating built-in and PowerShell fails closed.
@@ -28,8 +28,57 @@ func Evaluate(toolName string, toolInput json.RawMessage, cwd string, external r
 		return readonlycmd.EvaluateForDispatch(toolInput, cwd, external, stateDirs...)
 	case "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
 		return readonlycmd.Verdict{Code: "write_denied", Subject: toolName}
+	case "EnterPlanMode":
+		return readonlycmd.Verdict{Code: "deny_plan_mode", Subject: toolName}
 	}
 	return readonlycmd.Verdict{Allowed: true}
+}
+
+// ClaudeStartMode returns the Claude CLI permission mode for a start or restore.
+// Enforced read-only dispatches must not launch Claude in plan mode (or leave the mode unset where
+// user settings may default to plan), because plan mode requires writing a plan file and calling
+// ExitPlanMode, both of which Evaluate denies before execution. Running in bypassPermissions keeps
+// Claude out of plan mode while DispatchReadonly enforces read-only restrictions in PreToolUse.
+func ClaudeStartMode(mode string, enforceReadonly bool) string {
+	if enforceReadonly && (mode == "" || mode == proto.ModePlan) {
+		return proto.ModeBypass
+	}
+	return mode
+}
+
+// ResolveClaudeStart computes the effective launch mode, post-approval plan mode, herdr resume mode,
+// explicit-mode flag, and bypass-confirmation flag for a Claude terminal start.
+func ResolveClaudeStart(mode, planThen string, enforceReadonly, fresh bool, defaultMode func() string, allowed []string) (effective, then, resumeMode string, explicit, acceptBypass bool) {
+	effective = mode
+	if fresh && effective == "" && defaultMode != nil {
+		effective = defaultMode()
+	}
+	effective = ClaudeStartMode(effective, enforceReadonly)
+	then = PlanThenOf(effective, planThen, allowed)
+	acceptBypass = effective == proto.ModeBypass || then == proto.ModeBypass
+	if mode != "" || enforceReadonly {
+		explicit, resumeMode = true, effective
+	}
+	return effective, then, resumeMode, explicit, acceptBypass
+}
+
+// BackfillClaudeMode returns the permission mode to restore into a Claude pane's resume command
+// after a node restart, keeping enforced read-only sessions out of plan mode without escalating
+// invalid persisted values.
+func BackfillClaudeMode(appMode string, explicit, readonly, valid bool) string {
+	if !explicit && !readonly || appMode != "" && !valid {
+		return ""
+	}
+	return ClaudeStartMode(appMode, readonly)
+}
+
+// SourceClaudeMode clamps a live Claude session's attested mode to plan whenever the node enforces
+// DispatchReadonly, so running Claude in bypassPermissions cannot attest bypass authority.
+func SourceClaudeMode(readonly bool, liveMode func() string) string {
+	if readonly {
+		return proto.ModePlan
+	}
+	return liveMode()
 }
 
 // PlanThenOf returns the post-approval mode to record for a plan-mode start when then is a known non-plan mode.
