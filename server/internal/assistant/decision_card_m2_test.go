@@ -675,19 +675,6 @@ func TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate(t *testing.T) {
 		}
 	})
 
-	t.Run("truncated headline with equal reason replaces prefix from full first paragraph", func(t *testing.T) {
-		fullSentence := "Should we proceed with activating the Region-B automated nightly pipeline on cluster-b for service-alpha?"
-		head, overflow := splitDecisionText(fullSentence, 60)
-		a := &acceptAsk{
-			Headline: head, Reason: head, EvidenceDetail: overflow + "\n\nExtra metrics: 100% green.",
-		}
-		got := decisionFullQuestion(a)
-		want := fullSentence + "\n\nExtra metrics: 100% green."
-		if got != want {
-			t.Fatalf("decisionFullQuestion =\n%q\nwant:\n%q", got, want)
-		}
-	})
-
 	t.Run("distinct headline, distinct reason, and evidence_detail all preserved without duplication", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "Ready for review.")
@@ -852,20 +839,6 @@ func TestDecisionM2CollapsibleMarkdownIntegrity(t *testing.T) {
 		}
 	})
 
-	t.Run("clipMultilineWordSafe strictly enforces maxRunes when raw clip stops short before closing fence", func(t *testing.T) {
-		// Construct a fenced block where clipMultilineRaw stops a couple runes short of maxRunes
-		// (because the next line/token does not fit) and closeOpenMarkdown adds "\n```" (+4 runes).
-		input := "Intro summary.\n```json\n{\"cluster\": \"cluster-b\"}\n{\"rows\": 1516}\n{\"status\": \"verified_green\"}\n```"
-		for maxRunes := 35; maxRunes <= 75; maxRunes++ {
-			got := clipMultilineWordSafe(input, maxRunes)
-			if n := utf8.RuneCountInString(got); n > maxRunes {
-				t.Fatalf("maxRunes=%d: clipMultilineWordSafe returned %d runes (> %d):\n%q", maxRunes, n, maxRunes, got)
-			}
-			if countMarkdownFences(got)%2 != 0 {
-				t.Fatalf("maxRunes=%d: unclosed fence after clipMultilineWordSafe:\n%q", maxRunes, got)
-			}
-		}
-	})
 }
 
 func countMarkdownFences(s string) int {

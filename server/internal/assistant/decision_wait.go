@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -302,7 +303,11 @@ func (s *Service) directionAgentWorking(ctx context.Context, t Todo) bool {
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			return true
+			// Unknown state (a lagging list, an unreachable node): fail closed, the agent may be working.
+			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
+				return true
+			}
+			continue
 		}
 		if c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou {
 			return true

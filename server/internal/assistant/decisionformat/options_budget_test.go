@@ -86,3 +86,38 @@ func TestFitOptionsBudgets(t *testing.T) {
 		t.Fatalf("budget=0 = (%q, %v)", block, trimmed)
 	}
 }
+
+func dfCountFences(s string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestClipMultilineWordSafeEnforcesBudget(t *testing.T) {
+	input := "Intro summary.\n```json\n{\"cluster\": \"cluster-b\"}\n{\"rows\": 1516}\n{\"status\": \"verified_green\"}\n```"
+	for maxRunes := 35; maxRunes <= 75; maxRunes++ {
+		got := ClipMultilineWordSafe(input, maxRunes)
+		if n := utf8.RuneCountInString(got); n > maxRunes {
+			t.Fatalf("maxRunes=%d: ClipMultilineWordSafe returned %d runes (> %d):\n%q", maxRunes, n, maxRunes, got)
+		}
+		if dfCountFences(got)%2 != 0 {
+			t.Fatalf("maxRunes=%d: unclosed fence:\n%q", maxRunes, got)
+		}
+	}
+}
+
+func TestSplitPrefixMatchesFullSentence(t *testing.T) {
+	fullSentence := "Should we proceed with activating the Region-B automated nightly pipeline on cluster-b for service-alpha?"
+	head, overflow := Split(fullSentence, 60)
+	if head == "" || !strings.HasPrefix(fullSentence, strings.TrimSuffix(head, "…")) {
+		t.Fatalf("Split head = %q, not a prefix of the sentence", head)
+	}
+	if got := FullQuestion(head, head, overflow+"\n\nExtra metrics: 100% green."); got != fullSentence+"\n\nExtra metrics: 100% green." {
+		t.Fatalf("FullQuestion = %q, want full sentence plus the extra detail", got)
+	}
+}
