@@ -1234,19 +1234,9 @@ func (d *Devices) CurrentConnectionListComplete(id string) bool {
 	if m == nil {
 		return false
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
-		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
-		return false
-	}
-	select {
-	case <-m.peer.Done():
-		return false
-	default:
-		return true
-	}
+	return m.currentConnectionListCompleteLocked(time.Now())
 }
 
 // Has reports whether id is one of the machines (an entry another one absorbed included).
@@ -1410,6 +1400,17 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 	return m.sessionList(), true
 }
 
+// SessionsSnapshot returns machine id's sessions together with whether that exact snapshot
+// is complete enough to prune absent state marks, read under the same machine lock.
+func (d *Devices) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return nil, false, false
+	}
+	list, complete := m.sessionListSnapshot(time.Now())
+	return list, true, complete
+}
+
 // AppendSessions is Sessions appended to dst, the rows copied under the machine's lock; false, and dst as it came,
 // when there is no such machine. A reader that copies the same machine's list again and again passes its last copy
 // as dst[:0] and keeps one array, allocating only when the list outgrew it.
@@ -1419,6 +1420,17 @@ func (d *Devices) AppendSessions(dst []proto.Session, id string) ([]proto.Sessio
 		return dst, false
 	}
 	return m.appendSessions(dst), true
+}
+
+// AppendSessionsSnapshot appends machine id's sessions to dst and returns whether that exact
+// snapshot is complete enough to prune absent state marks, read under the same machine lock.
+func (d *Devices) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return dst, false, false
+	}
+	list, complete := m.appendSessionListSnapshot(dst, time.Now())
+	return list, true, complete
 }
 
 // SessionsWhere are those of a machine's sessions keep accepts, copied out without the rest; false when there is no

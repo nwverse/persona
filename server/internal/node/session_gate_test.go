@@ -193,12 +193,13 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 
 func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) {
 	n, _, _ := herdrNode(t)
+	var logs bytes.Buffer
+	n.logger = log.New(&logs, "", 0)
 	compSide, nodeSide := net.Pipe()
 	t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
 	n.runtimes = newRuntimeRegistry()
 	conn := n.runtimes.add(rpc.New("node", nodeSide))
-	conn.ready = true
-	conn.sessionsListed = false
+	conn.ready, conn.sessionsListed = true, false
 	conn.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}
 
 	out, err := request(t, n, "sessions.list", map[string]any{})
@@ -210,12 +211,18 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	}
 
 	n.runtimes.setSessions(conn, nil)
+	if !n.sessionListIncomplete(newCodexListPass(), true) {
+		t.Fatal("unlistedBefore=true must keep snapshot incomplete when runtime finishes mid-build")
+	}
 	out, err = request(t, n, "sessions.list", map[string]any{})
 	if err != nil {
 		t.Fatalf("sessions.list after runtime listed: %v", err)
 	}
 	if _, present := out["incomplete"]; present {
 		t.Fatalf("sessions.list after runtime listed should omit incomplete, got %v", out["incomplete"])
+	}
+	if !strings.Contains(logs.String(), "session list incomplete") || !strings.Contains(logs.String(), "session list complete again") {
+		t.Fatalf("expected incomplete/complete transition logs, got:\n%s", logs.String())
 	}
 }
 

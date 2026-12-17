@@ -65,12 +65,29 @@ func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Sess
 
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
+	// Sample runtime readiness before and after building the list so a runtime that
+	// delivers its first list mid-build cannot make a partial snapshot appear complete.
+	unlistedBefore := n.runtimes.hasUnlistedRuntime()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	return list, n.sessionListIncomplete(pass)
+	return list, n.sessionListIncomplete(pass, unlistedBefore)
 }
 
-func (n *Node) sessionListIncomplete(pass *codexListPass) bool {
-	return (pass != nil && len(pass.unavailableHomes) > 0) || n.runtimes.hasUnlistedRuntime()
+func (n *Node) sessionListIncomplete(pass *codexListPass, unlistedBefore bool) bool {
+	unavailableHomes := 0
+	if pass != nil {
+		unavailableHomes = len(pass.unavailableHomes)
+	}
+	unlistedRuntime := unlistedBefore || n.runtimes.hasUnlistedRuntime()
+	incomplete := unavailableHomes > 0 || unlistedRuntime
+	if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
+		if incomplete {
+			n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%v): keeping hub state marks and sending whole lists until complete",
+				unavailableHomes, unlistedRuntime)
+		} else {
+			n.logf("session list complete again: resuming incremental session patches and hub state-mark pruning")
+		}
+	}
+	return incomplete
 }
 
 // sessionListIn is sessionList looking up through pass (nil: each time).
@@ -1144,15 +1161,17 @@ func (n *Node) pollAgents(ctx context.Context) {
 		}
 		gen := n.outsideListGen.Load()
 		pass := n.newPollListPass()
+		unlistedBefore := n.runtimes.hasUnlistedRuntime()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
 		if n.outsideListGen.Load() != gen {
 			gen = n.outsideListGen.Load()
 			pass = n.newPollListPass()
+			unlistedBefore = n.runtimes.hasUnlistedRuntime()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
-		if revs := n.publishGenWithCompleteness(list, gen, n.sessionListIncomplete(pass)); len(revs) > 0 {
+		if revs := n.publishGenWithCompleteness(list, gen, n.sessionListIncomplete(pass, unlistedBefore)); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)

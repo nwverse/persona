@@ -604,9 +604,12 @@ func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]st
 
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
 func (s *Service) decoratedUnarchived(machine string, useLastGood bool, opts ...inventoryOption) ([]proto.Session, bool) {
-	list, known := s.nodeSessions(machine, nil, useLastGood)
+	list, known, listComplete := nodeSessionsSnapshot(s, machine, nil, useLastGood)
 	if !known {
 		return nil, false
+	}
+	if listComplete {
+		opts = append(slices.Clip(opts), completeSessionSnapshot)
 	}
 	return s.decorateInventory(machine, list, true, opts...), true
 }
@@ -656,11 +659,13 @@ func (s *Service) addHeldRows(machine string, list []proto.Session, held map[str
 	return list
 }
 
-type inventoryOption struct{ publish, spacesResolved bool }
+type inventoryOption struct{ publish, pruneComplete, spacesResolved bool }
 
-var resolvedAssistantSpaces = inventoryOption{spacesResolved: true} // assistantSessions verified this snapshot
-
-var markPublishedStates = inventoryOption{publish: true} // used only by publishListAtArchiveMark
+var (
+	resolvedAssistantSpaces = inventoryOption{spacesResolved: true} // assistantSessions verified this snapshot
+	markPublishedStates     = inventoryOption{publish: true}        // used only by publishListAtArchiveMark
+	completeSessionSnapshot = inventoryOption{pruneComplete: true}  // list was read atomically as complete
+)
 
 // decorateInventory owns list. Both full and partial reads reuse the publisher's marks.
 func (s *Service) decorateInventory(machine string, list []proto.Session, complete bool, opts ...inventoryOption) []proto.Session {
@@ -857,7 +862,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}
-	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && slices.Contains(opts, markPublishedStates), s.canPruneStateMarks(machine)))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && slices.Contains(opts, markPublishedStates), slices.Contains(opts, completeSessionSnapshot)))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
@@ -1020,22 +1025,6 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 	s.fleet.mu.Unlock()
 	if !eng.LastUserMsgAt.IsZero() && (link.LinkedAt.IsZero() || !eng.LastUserMsgAt.Before(link.LinkedAt)) {
 		return false
-	}
-	return true
-}
-
-// canPruneStateMarks reports whether machine's published list is complete enough to prune marks for absent sessions.
-func (s *Service) canPruneStateMarks(machine string) bool {
-	if s.devs == nil || !s.devs.Has(machine) {
-		return true
-	}
-	if !s.currentConnectionListed(machine) {
-		return false
-	}
-	for _, dev := range []Devices{s.devs, s.physicalDevices()} {
-		if check, ok := dev.(completeSessionListState); ok {
-			return check.CurrentConnectionListComplete(machine)
-		}
 	}
 	return true
 }

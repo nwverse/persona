@@ -16,24 +16,38 @@ import (
 
 // SentList tracks what the manager holds of this node's session list: the params of the last
 // sessions.changed written, or the state produced by sessions.patch events written since.
-// Lists with identical wire bytes are not written again, and incomplete lists never establish
-// or consume a patch base so returning to a complete list always goes whole.
+// Lists with identical wire bytes are not written again. Whatever may leave the manager holding
+// something else (a sessions.list answer, an engine switch, another peer, a failed write, or a
+// sessions.resync) invalidates the cached base so the next list goes whole; sessions.revs keeps
+// the patch base but forces the next list to go out even if its bytes match last.
+// Incomplete lists never establish or consume a patch base so returning to a complete list always
+// goes whole.
 type SentList struct {
-	mu      sync.Mutex // held while encoding and writing so wire order matches last
-	peer    *rpc.Peer  // connection last was written to
-	last    []byte     // nil when the manager's copy is unknown
-	at      uint64     // epoch when last was written
-	revs    bool       // sessions.revs went since last, so next list goes even if bytes match
-	scratch []byte     // reusable encoding buffer; swapped with last on write
+	mu   sync.Mutex // held while encoding and writing so wire order matches last
+	peer *rpc.Peer  // connection last was written to
+	last []byte     // nil when the manager's copy is unknown
+	at   uint64     // epoch when last was written
+	// revs: a sessions.revs went since last, so the manager's copy has revs last does not have.
+	// The next list goes even with last's bytes; last stays the patch base because a patch carries
+	// the rows whose revs moved.
+	revs bool
+	// scratch holds the next encoded list for comparison with last; a sent list swaps scratch and
+	// last so identical lists are encoded and dropped without allocating.
+	scratch []byte
 
-	rows      map[string][]byte
-	order     []string
-	patches   int
+	// Patch base against last: slices of last by session id, ids in order, and patch count since
+	// the last full send. rows is nil when patching is disabled or a list had an empty/duplicate id.
+	rows    map[string][]byte
+	order   []string
+	patches int
+	// Reusable per-send scratch buffers for row offsets, indexed rows, order, and encoded patch.
 	offs      []int
 	next      map[string][]byte
 	nextOrder []string
 	patch     []byte
 
+	// epoch advances after any out-of-band write applied by the manager (sessions.list answer,
+	// engine switch); pending counts in-flight sessions.list answers, blocking dedupe while non-zero.
 	epoch   atomic.Uint64
 	pending atomic.Int32
 }
@@ -54,7 +68,11 @@ func (s *SentList) Send(peer *rpc.Peer, list []proto.Session, incomplete, allowP
 		s.unknown()
 		return
 	}
-	s.scratch, s.offs = b, offs
+	s.scratch, s.offs = b, offs // kept for the next list unless this one goes and becomes last
+	// Read pending before epoch, never the reverse: the skip is decided as of the pending read.
+	// An answer that starts after it lists sessions later than list was built, and one that ends
+	// between the two reads advances the epoch read below. Reading epoch first could miss an answer
+	// that starts and finishes in between, wrongly skipping list behind it on the wire.
 	idle := s.pending.Load() == 0
 	epoch := s.epoch.Load()
 	held := s.last != nil && s.peer == peer && s.at == epoch && idle
@@ -62,6 +80,7 @@ func (s *SentList) Send(peer *rpc.Peer, list []proto.Session, incomplete, allowP
 		return
 	}
 	// Incomplete lists never establish or consume a patch base, so the transition back to a complete list always goes whole.
+	// While a source stays persistently unavailable, incremental patching remains paused until a complete list succeeds.
 	indexed := !incomplete && allowPatch && s.index(list, b, offs)
 	if held && indexed && s.rows != nil {
 		if p := s.encodePatch(len(b)); p != nil {
@@ -103,12 +122,13 @@ func (s *SentList) Reset() {
 	s.mu.Unlock()
 }
 
-// Answering marks a sessions.list answer in flight until ctx ends, advancing the epoch before
-// decrementing pending so concurrent compares never skip behind the answer.
+// Answering marks a sessions.list answer in flight until ctx ends (after the reply is written on
+// the wire or the request/connection cancels). It advances epoch before decrementing pending so
+// concurrent comparisons never skip a list behind the answer; a ctx that never ends disables skips.
 func (s *SentList) Answering(ctx context.Context) {
 	s.pending.Add(1)
 	context.AfterFunc(ctx, func() {
-		s.epoch.Add(1)
+		s.epoch.Add(1) // before the count drops: a list compared after it sees the new epoch
 		s.pending.Add(-1)
 	})
 }
@@ -116,16 +136,19 @@ func (s *SentList) Answering(ctx context.Context) {
 // PendingCounter exposes the in-flight sessions.list answer counter for tests.
 func (s *SentList) PendingCounter() *atomic.Int32 { return &s.pending }
 
+// wrote installs b as last (swapping the old last into scratch) and swaps the patch index maps
+// when indexed is true. Notify has already copied b onto the wire.
 func (s *SentList) wrote(peer *rpc.Peer, epoch uint64, b []byte, indexed bool) {
 	s.peer, s.at, s.revs = peer, epoch, false
 	s.last, s.scratch = b, s.last[:0]
-	if cap(s.scratch) > 1<<20 {
+	if cap(s.scratch) > 1<<20 { // avoid retaining two oversized buffers
 		s.scratch = nil
 	}
 	if !indexed {
 		s.rows = nil
 		return
 	}
+	// Old rows slice into the buffer that just became scratch and are overwritten on the next index.
 	s.rows, s.next = s.next, s.rows
 	s.order, s.nextOrder = s.nextOrder, s.order
 }

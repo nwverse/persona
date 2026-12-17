@@ -196,49 +196,27 @@ func (d *logicalDevices) machineSummary(machine string, useLastGood bool) (devic
 	return fleetinventory.ProjectedSummary(rows, machine, d.Devices.Summary)
 }
 
-func (d *logicalDevices) liveListTarget(machine string) string {
+func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
+	target := machine
 	if t, ok := d.liveTarget(machine); ok {
-		return t
-	}
-	if !d.Devices.Has(machine) {
+		target = t
+	} else if !d.Devices.Has(machine) {
 		if rows, _, err := d.s.readLogicalIndex(false); err == nil {
 			for _, c := range rows {
 				if c.MachineID == machine {
 					if a, ok := c.Active(); ok {
-						return a.MachineID
+						target = a.MachineID
+						break
 					}
 				}
 			}
 		}
 	}
-	return machine
-}
-
-func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
-	return currentConnectionFresh(d.Devices, d.liveListTarget(machine))
-}
-
-func (d *logicalDevices) CurrentConnectionListComplete(machine string) bool {
-	target := d.liveListTarget(machine)
-	if check, ok := d.Devices.(completeSessionListState); ok {
-		return check.CurrentConnectionListComplete(target)
-	}
-	return currentConnectionFresh(d.Devices, target)
+	return fleetinventory.CurrentConnectionFresh(d.Devices, target)
 }
 
 func currentConnectionFresh(devs Devices, machine string) bool {
-	if devs == nil || machine == "" {
-		return true
-	}
-	if live, ok := devs.(currentConnectionListState); ok {
-		return live.CurrentConnectionListed(machine)
-	}
-	sum, ok := devs.Summary(machine)
-	if !ok || !sum.Reachable {
-		return false
-	}
-	shown, hasShown := devs.Shown(machine)
-	return !hasShown || (shown.Listed && shown.Until.IsZero())
+	return fleetinventory.CurrentConnectionFresh(devs, machine)
 }
 
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
@@ -443,27 +421,27 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return list, found && err == nil
 }
 
-// readSessions distinguishes an index read error from a successful projection with no such machine.
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
-	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
-	if err != nil {
-		return nil, false, err
-	}
-	list, known := d.projectSessions(dst, machine, rows, index)
-	return list, known, nil
+	list, found, _, err := d.readSessionsSnapshot(dst, machine, useLastGood)
+	return list, found, err
 }
 
-func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool) {
-	out := dst
-	known := false
+// readSessionsSnapshot distinguishes an index read error from a successful projection and returns list completeness atomically with the physical snapshot.
+func (d *logicalDevices) readSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, bool, error) {
+	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
+	if err != nil {
+		return nil, false, false, err
+	}
+	list, known, complete := d.projectSessions(dst, machine, rows, index)
+	return list, known, complete, nil
+}
+
+func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool, bool) {
+	out, known, complete := dst, false, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
-		if dst == nil {
-			physical, known = d.Devices.Sessions(machine)
-		} else {
-			physical, known = d.Devices.AppendSessions(dst, machine)
-		}
+		physical, known, complete = fleetinventory.SnapshotDeviceSessions(d.Devices, dst, machine)
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.
 		out = physical[:len(dst)]
 		aliases := d.s.physicalAliases(machine)
@@ -488,7 +466,7 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		}
 	}
 	d.s.fillPlaceholderSpaces(machine, out[start:], index)
-	return out, known
+	return out, known, complete
 }
 
 func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {
@@ -633,10 +611,6 @@ type logicalSegmentInputStore interface {
 
 type currentConnectionListState interface {
 	CurrentConnectionListed(string) bool
-}
-
-type completeSessionListState interface {
-	CurrentConnectionListComplete(string) bool
 }
 
 func isMissingTranscriptErr(err error) bool {

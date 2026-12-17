@@ -256,33 +256,36 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
 }
 
-func (d *fleetDevs) CurrentConnectionListComplete(id string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	return n != nil && !n.away && !n.unlisted && n.shownUntil.IsZero() && !n.incomplete
+func (d *fleetDevs) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
+	return d.snapshot(nil, id, true)
 }
 
-func (d *fleetDevs) Sessions(id string) ([]proto.Session, bool) {
+func (d *fleetDevs) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	return d.snapshot(dst, id, false)
+}
+
+func (d *fleetDevs) snapshot(dst []proto.Session, id string, count bool) ([]proto.Session, bool, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.machines[id]
 	if n == nil {
-		return nil, false
+		return dst, false, false
 	}
-	n.lists++
-	return append([]proto.Session(nil), n.sessions...), true
+	if count {
+		n.lists++
+	}
+	return append(dst, n.sessions...), true, !n.away && !n.unlisted && n.shownUntil.IsZero() && !n.incomplete
+}
+
+func (d *fleetDevs) Sessions(id string) ([]proto.Session, bool) {
+	list, ok, _ := d.snapshot(nil, id, true)
+	return list, ok
 }
 
 // AppendSessions copies the list into dst's array, as the devices do.
 func (d *fleetDevs) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil {
-		return dst, false
-	}
-	return append(dst, n.sessions...), true
+	list, ok, _ := d.snapshot(dst, id, false)
+	return list, ok
 }
 
 // SessionsWhere copies out only what keep accepts, as the devices do: a benchmark of a view then counts no copy of the
@@ -1189,6 +1192,16 @@ func (o *devsOver) Follow(ctx context.Context, machine, session string, on bool)
 }
 func (o *devsOver) List() []devices.Summary                    { return o.list() }
 func (o *devsOver) Sessions(id string) ([]proto.Session, bool) { return o.sessions(id) }
+func (o *devsOver) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {
+	list, ok := o.sessions(id)
+	_, _, complete := o.fleetDevs.AppendSessionsSnapshot(nil, id)
+	return list, ok, ok && complete
+}
+func (o *devsOver) AppendSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	list, ok := o.appendSessions(dst, id)
+	_, _, complete := o.fleetDevs.AppendSessionsSnapshot(nil, id)
+	return list, ok, ok && complete
+}
 func (o *devsOver) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 	return o.usageAccounts(ctx)
 }

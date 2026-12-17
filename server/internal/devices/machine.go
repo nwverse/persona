@@ -120,7 +120,7 @@ type Machine struct {
 	sessions            []proto.Session
 	sessionsListed      bool                     // the current connection has really supplied a snapshot, successful empty ones included
 	initialListDone     bool                     // at least one sessions.list RPC succeeded on the current connection
-	sessionsComplete    bool                     // the current connection's latest accepted session list is complete and safe for pruning
+	sessionsComplete    bool                     // the latest accepted session list itself is complete (combined with initialListDone on read)
 	sessionsReady       chan struct{}            // closed once the current connection's first sessions.list has been handled
 	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
 	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
@@ -1147,7 +1147,7 @@ func (m *Machine) setSessionsState(list []proto.Session, markInitial, complete b
 	if markInitial {
 		m.initialListDone = true
 	}
-	m.sessionsComplete = m.initialListDone && complete
+	m.sessionsComplete = complete
 	m.sessionRevision++
 	m.sessionsUnforwarded = false
 	m.lastSeen = time.Now().UTC()
@@ -1168,10 +1168,29 @@ func (m *Machine) takeRows(list []proto.Session) {
 	}
 }
 
+func (m *Machine) currentConnectionListCompleteLocked(now time.Time) bool {
+	if m.peer == nil || !m.online || !m.sessionsListed || !m.initialListDone || !m.sessionsComplete ||
+		now.Before(m.warmUntil) || now.Before(m.reloadUntil) {
+		return false
+	}
+	select {
+	case <-m.peer.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 func (m *Machine) sessionList() []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.sessions)
+}
+
+func (m *Machine) sessionListSnapshot(now time.Time) ([]proto.Session, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.sessions), m.currentConnectionListCompleteLocked(now)
 }
 
 // appendSessions appends the machine's sessions to dst (Devices.AppendSessions).
@@ -1179,6 +1198,12 @@ func (m *Machine) appendSessions(dst []proto.Session) []proto.Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append(dst, m.sessions...)
+}
+
+func (m *Machine) appendSessionListSnapshot(dst []proto.Session, now time.Time) ([]proto.Session, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append(dst, m.sessions...), m.currentConnectionListCompleteLocked(now)
 }
 
 // sessionsWhere copies out the sessions keep accepts (Devices.SessionsWhere).

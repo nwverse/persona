@@ -104,6 +104,103 @@ func TestCurrentConnectionListCompleteRequiresInitialListAndCompleteSnapshot(t *
 		t.Fatalf("notify complete sessions.changed: %v", err)
 	}
 	eventually(t, 3*time.Second, "complete sessions.changed enables CurrentConnectionListComplete", func() bool {
-		return d.CurrentConnectionListComplete("box")
+		list, ok, complete := d.SessionsSnapshot("box")
+		return ok && complete && len(list) == 1 && list[0].SessionID == "complete"
 	})
+}
+
+func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		earlyIncomplete bool
+		wantComplete    bool
+	}{
+		{name: "complete_early_event", earlyIncomplete: false, wantComplete: true},
+		{name: "incomplete_early_event", earlyIncomplete: true, wantComplete: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDevices(t)
+			var nodePeer atomic.Pointer[rpc.Peer]
+			allowInitialList := make(chan struct{})
+			firstListSeen := make(chan struct{}, 1)
+			initialReplySent := make(chan struct{}, 1)
+
+			dial := func(context.Context) (net.Conn, error) {
+				managerSide, nodeSide := net.Pipe()
+				p := rpc.New("n", nodeSide)
+				nodePeer.Store(p)
+				p.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+					switch method {
+					case "node.info":
+						return proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Home: "/home/me", Version: "test"}, nil
+					case "sessions.list":
+						select {
+						case firstListSeen <- struct{}{}:
+						default:
+						}
+						<-allowInitialList
+						defer func() {
+							select {
+							case initialReplySent <- struct{}{}:
+							default:
+							}
+						}()
+						return map[string]any{"sessions": []proto.Session{{SessionID: "stale-initial"}}}, nil
+					default:
+						return map[string]any{"ok": true}, nil
+					}
+				}
+				go func() { _ = p.Serve(context.Background(), nodeSide); nodeSide.Close() }()
+				return managerSide, nil
+			}
+
+			m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+			m.dialNode = dial
+			d.addEntry(m)
+			runMachine(t, m)
+
+			select {
+			case <-firstListSeen:
+			case <-time.After(3 * time.Second):
+				t.Fatal("initial sessions.list did not start")
+			}
+
+			payload := map[string]any{"sessions": []proto.Session{{SessionID: "early-event"}}}
+			if tc.earlyIncomplete {
+				payload["incomplete"] = true
+			}
+			if err := nodePeer.Load().Notify("sessions.changed", payload); err != nil {
+				t.Fatalf("notify early sessions.changed: %v", err)
+			}
+			eventually(t, 3*time.Second, "early sessions.changed applied", func() bool {
+				list, ok, complete := d.SessionsSnapshot("box")
+				return ok && !complete && len(list) == 1 && list[0].SessionID == "early-event"
+			})
+
+			close(allowInitialList)
+			select {
+			case <-initialReplySent:
+			case <-time.After(3 * time.Second):
+				t.Fatal("initial sessions.list did not reply")
+			}
+
+			eventually(t, 3*time.Second, "initialListDone marked after revision-fenced sessions.list", func() bool {
+				m.mu.Lock()
+				done := m.initialListDone
+				m.mu.Unlock()
+				return done
+			})
+
+			list, ok, complete := d.SessionsSnapshot("box")
+			if !ok || len(list) != 1 || list[0].SessionID != "early-event" {
+				t.Fatalf("snapshot after revision-fenced initial list = (%+v, ok=%v), want [early-event]", list, ok)
+			}
+			if complete != tc.wantComplete {
+				t.Fatalf("snapshot complete=%v after revision-fenced initial list, want %v", complete, tc.wantComplete)
+			}
+			if d.CurrentConnectionListComplete("box") != tc.wantComplete {
+				t.Fatalf("CurrentConnectionListComplete=%v, want %v", d.CurrentConnectionListComplete("box"), tc.wantComplete)
+			}
+		})
+	}
 }

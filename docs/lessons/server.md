@@ -1,5 +1,22 @@
 # Lessons: hub / node and networking
 
+## Only an atomic complete session snapshot may prune state marks (#34506)
+
+A session list published right after a node reconnect, during warm/reload grace, while a ready runtime has not yet pushed
+its first list, or while a Codex home is unreadable is a partial view, not proof that unlisted sessions disappeared.
+Coupling "publish marks for listed rows" with "prune every unlisted mark" in `fleetstate.Book.Fill` turned transient
+reconnect partial lists into repeated bulk mark deletions and recreations.
+
+- Read the session list and its completeness verdict under the same machine lock (`Devices.SessionsSnapshot`): checking
+  completeness in a second call after reading the list opens a TOCTOU window where a newer complete list lets an older
+  partial snapshot prune live marks.
+- Store a session list's own completeness separately from `initialListDone` and combine them on read: if a complete
+  `sessions.changed` arrives before the initial `sessions.list` reply and fences that reply by revision, coupling the
+  two on write leaves the machine stuck incomplete until another change arrives.
+- On the node, sample unlisted ready runtimes both before and after building the list so a runtime finishing mid-build
+  cannot mark a partial list complete, keep incomplete lists off the `sessions.patch` base, and log state transitions so
+  chronically unavailable sources remain visible.
+
 ## Exercise upgrades with rows older than their checks (#33772)
 
 A PostgreSQL check added with `NOT VALID` can reject an update to an unrelated column on an older row.

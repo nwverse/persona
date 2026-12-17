@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -359,24 +360,20 @@ func TestPublishedStateMarksTrackPublish(t *testing.T) {
 }
 
 func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
-	cases := []struct {
-		name  string
-		apply func(*fleetNode)
-		clear func(*fleetNode)
+	full := []proto.Session{{SessionID: "keep", Status: proto.StatusIdle}, {SessionID: "changed", Status: proto.StatusIdle}, {SessionID: "missing", Status: proto.StatusOffline}}
+	partial := []proto.Session{{SessionID: "keep", Status: proto.StatusIdle}, {SessionID: "changed", Status: proto.StatusWorking}}
+	mutate := func(d *fleetDevs, fn func(*fleetNode)) { d.mu.Lock(); fn(d.machines["mac"]); d.mu.Unlock() }
+	for _, tc := range []struct {
+		name         string
+		apply, clear func(*fleetNode)
 	}{
 		{"reconnecting_unlisted", func(n *fleetNode) { n.unlisted = true }, func(n *fleetNode) { n.unlisted = false }},
 		{"offline", func(n *fleetNode) { n.away = true }, func(n *fleetNode) { n.away = false }},
 		{"grace_window", func(n *fleetNode) { n.shownUntil = time.Now().Add(time.Minute) }, func(n *fleetNode) { n.shownUntil = time.Time{} }},
 		{"node_incomplete", func(n *fleetNode) { n.incomplete = true }, func(n *fleetNode) { n.incomplete = false }},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTestNoStore(t)
-			full := []proto.Session{
-				{SessionID: "keep", Status: proto.StatusIdle},
-				{SessionID: "changed", Status: proto.StatusIdle},
-				{SessionID: "missing", Status: proto.StatusOffline},
-			}
 			ft.d.setSessions("mac", full)
 			ft.s.publishListAtArchiveMark("mac")
 			ft.s.fleet.hooked = map[[2]string]bool{{"mac", "missing"}: true}
@@ -384,36 +381,54 @@ func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
 			if !ok {
 				t.Fatal("first publish did not mark missing")
 			}
-			ft.d.mu.Lock()
-			tc.apply(ft.d.machines["mac"])
-			ft.d.mu.Unlock()
-			ft.d.setSessions("mac", []proto.Session{
-				{SessionID: "keep", Status: proto.StatusIdle},
-				{SessionID: "changed", Status: proto.StatusWorking},
-			})
+			mutate(ft.d, tc.apply)
+			ft.d.setSessions("mac", partial)
 			ft.s.publishListAtArchiveMark("mac")
 			if got, ok := ft.s.fleet.stateMarks.Get("mac", "changed"); !ok || got.State() != proto.StateWorking {
 				t.Fatalf("listed session mark not updated during %s: %+v ok=%v", tc.name, got, ok)
 			}
 			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing || !ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
-				t.Fatalf("incomplete publish during %s pruned unlisted session: mark=%+v ok=%v want=%+v hooked=%v",
-					tc.name, got, ok, wantMissing, ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}))
+				t.Fatalf("incomplete publish during %s pruned unlisted session: mark=%+v ok=%v want=%+v", tc.name, got, ok, wantMissing)
 			}
-			ft.d.mu.Lock()
-			tc.clear(ft.d.machines["mac"])
-			ft.d.mu.Unlock()
+			mutate(ft.d, tc.clear)
 			ft.d.setSessions("mac", full)
 			ft.s.publishListAtArchiveMark("mac")
 			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing {
 				t.Fatalf("recovery reset unlisted session mark: got=%+v ok=%v want=%+v", got, ok, wantMissing)
 			}
-			ft.d.setSessions("mac", []proto.Session{{SessionID: "keep", Status: proto.StatusIdle}})
+			ft.d.setSessions("mac", full[:1])
 			ft.s.publishListAtArchiveMark("mac")
 			if _, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); ok || ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
 				t.Fatal("complete publish after recovery did not prune removed session")
 			}
 		})
 	}
+	t.Run("atomic_snapshot_ignores_later_complete_flip", func(t *testing.T) {
+		ft := newFleetTestNoStore(t)
+		ft.d.setSessions("mac", full)
+		ft.s.publishListAtArchiveMark("mac")
+		wantMissing, _ := ft.s.fleet.stateMarks.Get("mac", "missing")
+		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
+		ft.d.setSessions("mac", partial)
+		ft.s.devs = &toctouHeldDevs{ft.d, func() { mutate(ft.d, func(n *fleetNode) { n.incomplete, n.sessions = false, full }) }}
+		ft.s.publishListAtArchiveMark("mac")
+		if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing {
+			t.Fatalf("stale incomplete snapshot pruned mark after concurrent complete flip: got=%+v ok=%v want=%+v", got, ok, wantMissing)
+		}
+	})
+}
+
+type toctouHeldDevs struct {
+	*fleetDevs
+	onHeld func()
+}
+
+func (d *toctouHeldDevs) HeldMessages(m string, lang i18n.Lang) map[string][]proto.UndeliveredMessage {
+	if fn := d.onHeld; fn != nil {
+		d.onHeld = nil
+		fn()
+	}
+	return d.fleetDevs.HeldMessages(m, lang)
 }
 
 func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
