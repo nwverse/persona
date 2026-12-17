@@ -648,13 +648,13 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	now := time.Now().UTC()
-	c := proto.Session{SessionID: "q", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now}
+	c := proto.Session{SessionID: "qchain01", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: now}
 	f.setSessions("box", c)
-	_, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "q", "expect_minutes": 30})
+	_, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "qchain01", "expect_minutes": 30})
 	r3Must(t, err)
 	id := onlyTodo(s).ID
-	raw, _ := json.Marshal(map[string]any{"quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
-	_, err = s.reportToSupervisor(ctx, "box", "q", raw, now)
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "build", "quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
+	_, err = s.reportToSupervisor(ctx, "box", "qchain01", raw, now)
 	r3Must(t, err)
 	q := todoNow(s, id)
 	if q.Supervision.QuietUntil == nil || q.Supervision.QuietSince == nil {
