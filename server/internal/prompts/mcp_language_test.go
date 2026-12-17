@@ -35,12 +35,14 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceProgressTools...)
 	newTools = append(newTools, "resource_lane", "resource_lane_control")
 	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "wait_until")
-	newTools = append(newTools, "extension_discover")
+	newTools = append(newTools, "extension_discover", "propose_external_actions")
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
 	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
+	// The listen-only session's one tool (hybrid listening, #33626).
+	newTools = append(newTools, "avatar_motion")
 	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
@@ -431,4 +433,108 @@ func TestSuperviseBackgroundJobsGolden(t *testing.T) {
 	if want, err := os.ReadFile(path); err != nil || string(want) != got {
 		t.Fatalf("supervision golden: %q", got)
 	}
+}
+
+func TestListScopeSchemaAndBudget(t *testing.T) {
+	for name, limit := range map[string]int{"conversations_list": 902, "list_followups": 245} {
+		tool := Tool(name, "")
+		var schema struct {
+			Properties map[string]struct {
+				Type string
+				Enum []string
+			}
+			Required []string
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		for _, variant := range []MCPTool{tool, SOTATool(name, "")} {
+			if !strings.Contains(variant.Description, "scope=space") && !strings.Contains(string(variant.InputSchema), "scope=space") {
+				t.Errorf("%s lacks space guidance", name)
+			}
+		}
+		scope := schema.Properties["scope"]
+		if scope.Type != "string" || !slices.Equal(scope.Enum, []string{"own", "space", "main", "all"}) || schema.Properties["space"].Type != "string" || slices.Contains(schema.Required, "scope") || slices.Contains(schema.Required, "space") {
+			t.Errorf("%s: invalid optional filters: %s", name, tool.InputSchema)
+		}
+		raw, err := json.Marshal(map[string]any{"name": name, "description": tool.Description, "input_schema": tool.InputSchema})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: %d bytes", name, len(raw))
+		if len(raw) > limit {
+			t.Errorf("%s exceeds %d bytes", name, limit)
+		}
+	}
+}
+
+// Pin the contract including both watch bounds, independent of localized guidance.
+func TestTaskReviewSchemaContract(t *testing.T) {
+	const want = "545d85680e94c65e0d7b2670f3c502ff6799f376d1ea22248bbdb3f26c21d076"
+	var strip func(any)
+	strip = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			delete(x, "description")
+			for _, item := range x {
+				strip(item)
+			}
+		case []any:
+			for _, item := range x {
+				strip(item)
+			}
+		}
+	}
+	for _, lang := range []string{"", "en", "zh-Hans", "ja"} {
+		var schema any
+		tool := Tool("task_review", lang)
+		if !strings.HasPrefix(tool.Description, "Review tasks.") || !strings.Contains(tool.Description, "Rules: persona-work references/task-review.md") {
+			t.Errorf("%s: missing review instructions", lang)
+		}
+		var fields struct {
+			Properties map[string]struct{ Description string }
+		}
+		if err := json.Unmarshal(tool.InputSchema, &fields); err != nil {
+			t.Fatal(err)
+		}
+		props := fields.Properties
+		fallback := "else note"
+		if lang == "ja" {
+			fallback = "他はメモ"
+		}
+		if !strings.Contains(props["note"].Description, fallback) || props["reason"].Description != "one sentence" || props["deadline"].Description != "needs reversible" {
+			t.Errorf("%s: note, reason or deadline guidance lost", lang)
+		}
+		for _, text := range []string{"watch: read-only check", "match_regex=Go RE2", "max_wait_s", "stall_after_s"} {
+			if !strings.Contains(props["evidence"].Description, text) {
+				t.Errorf("%s: missing %q", lang, text)
+			}
+		}
+		if lang == "" {
+			raw, err := json.Marshal(map[string]any{"name": tool.Name, "description": tool.Description, "input_schema": tool.InputSchema})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("task_review: %d bytes", len(raw))
+			if len(raw) > 7120 {
+				t.Errorf("task_review exceeds 7120 bytes")
+			}
+		}
+		if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		strip(schema)
+		raw, err := json.Marshal(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := sha256.Sum256(raw)
+		if hex.EncodeToString(got[:]) != want {
+			t.Errorf("task_review/%s: schema changed beyond descriptions: %x", lang, got)
+		}
+	}
+}
+
+func TestMCPDelegatedReadGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_delegated_reads.json", "agent_start", "task_plan", "leader_task_plan", "a2a_send", "task_spawn")
 }

@@ -21,6 +21,7 @@ import (
 
 // modelExecution is non-secret per-turn execution metadata supplied by the hub.
 type modelExecution struct {
+	startEcho     *echoRecord
 	ModelAliases  *proto.ModelAliases `json:"-"`
 	ExplicitModel string              `json:"-"`
 	Source        modelhttp.Source    `json:"ModelSource,omitzero"`
@@ -55,7 +56,7 @@ type modelExecution struct {
 	EnforceReadonly bool   `json:"-"` // hub-resolved readonly capability; enforced in PreToolUse regardless of mode
 	// Runtime preserves an external request's raw value for admission only. Ordinary conversations always use the CLI.
 	Runtime string `json:"-"`
-	// StartupContext belongs to the current external send only and is cleared before recording a process model.
+	// StartupContext belongs to the current send's startup only and is cleared before recording a process model.
 	StartupContext context.Context               `json:"-"`
 	CacheKeepalive *assistantwire.CacheKeepalive `json:",omitempty"`
 	IsMain         bool                          `json:",omitempty"`
@@ -95,7 +96,8 @@ type modelExecution struct {
 	Origin string `json:",omitempty"`
 	// OriginKnown distinguishes a manager's explicit ordinary (empty-origin) decision from a pre-upgrade record whose
 	// origin is unknown. It is likewise authorization metadata and never changes the execution fingerprint.
-	OriginKnown bool `json:"-"`
+	OriginKnown             bool `json:"-"`
+	TurnResumeToolsDisabled bool `json:"-"`
 	// InboxPermissionMode is the manager-only AI-twin choice, carried separately from caller-controlled mode. It is
 	// per-send authorization metadata, never a model fingerprint or a persisted process setting.
 	InboxPermissionMode string `json:"-"`

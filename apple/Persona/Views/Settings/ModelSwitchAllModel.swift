@@ -97,6 +97,10 @@ nonisolated enum ModelSwitchAllLogic {
         skip.code == .pinnedDirection || skip.code == .pinnedConversation
     }
 
+    static func isBackgroundKeptSkip(_ skip: ModelSwitchSkipped) -> Bool {
+        skip.code == .backgroundKept
+    }
+
     static func roleLabel(_ role: ModelConversationRole) -> String? {
         switch role {
         case .main: String(localized: "Main conversation [Switch All]")
@@ -252,6 +256,7 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var groupedSources: [SourceGroupSection] = []
     private(set) var pinSources: [ModelSwitchSource] = []
     private(set) var balancedSupported = false
+    private(set) var backgroundOptInSupported = false
     /// True when the Hub/Manager answers 404 for switch-sources so the entry hides cleanly.
     private(set) var unavailable = false
     private(set) var loadingSources = false
@@ -263,6 +268,8 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var balancedPicks: [BalancedPick] = []
 
     /// All options start off by default (`model-switch-all`).
+    private(set) var includeBackground = false
+    private(set) var legacyBackgroundConfirmed = false
     private(set) var includeOverrides = false
     private(set) var includeTiers = false
     private(set) var replaceBalancedTiers = false
@@ -287,6 +294,7 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var previewReplacesBalanced = false
     private(set) var previewChangeRows: [PreviewChangeRow] = []
     private(set) var previewConversationRows: [PreviewConversationRow] = []
+    private(set) var previewBackgroundSkips: [PreviewSkipRow] = []
     private(set) var previewPinnedSkips: [PreviewSkipRow] = []
     private(set) var previewOtherSkips: [PreviewSkipRow] = []
 
@@ -297,10 +305,17 @@ nonisolated enum ModelSwitchAllLogic {
     private(set) var undoError: String? = nil
 
     @ObservationIgnored private let injectedDeps: Deps?
-    @ObservationIgnored var owner: ModelSettingsOwner = .current
+    @ObservationIgnored var owner: ModelSettingsOwner = .current {
+        didSet {
+            guard oldValue != owner else { return }
+            requestAPI = nil
+            resetForManagerChange()
+        }
+    }
     @ObservationIgnored var revisionProvider: (() -> String?)? = nil
     @ObservationIgnored var catalogReloader: (() async -> Void)? = nil
     @ObservationIgnored private var requestAPI: APIClient? = nil
+    @ObservationIgnored private var requestGeneration: UInt64 = 0
 
     /// Trivial init (P3: `@State` initial values must do zero work).
     init(deps: Deps? = nil) {
@@ -359,8 +374,14 @@ nonisolated enum ModelSwitchAllLogic {
         return !provider.isEmpty
     }
 
+    var needsLegacyBackgroundConfirmation: Bool {
+        sources != nil && !backgroundOptInSupported
+    }
+
     var canApply: Bool {
-        guard busy == nil, let preview else { return false }
+        guard busy == nil, canPreview,
+              !needsLegacyBackgroundConfirmation || legacyBackgroundConfirmed,
+              let preview else { return false }
         return !preview.changes.isEmpty || !preview.conversations.isEmpty || preview.willCreateProfile == true
     }
 
@@ -404,27 +425,40 @@ nonisolated enum ModelSwitchAllLogic {
             error = String(localized: "Not connected to the hub yet")
             return
         }
+        legacyBackgroundConfirmed = false
+        invalidatePreview()
+        requestGeneration &+= 1
+        let generation = requestGeneration
         loadingSources = true
-        defer { loadingSources = false }
+        defer { if requestGeneration == generation { loadingSources = false } }
         do {
             let reply = try await api.modelSwitchSources()
+            guard requestGeneration == generation else { return }
             unavailable = false
             sources = reply.sources
             balancedSupported = reply.balanced == true
             if !balancedSupported && mode == .balanced {
                 mode = .single
             }
+            backgroundOptInSupported = reply.backgroundOptIn == true
+            if !backgroundOptInSupported && includeBackground {
+                includeBackground = false
+            }
             error = nil
             rebuildSourceGroups()
             rebuildPinState()
         } catch let apiError as APIError where apiError.status == 404 {
+            guard requestGeneration == generation else { return }
             unavailable = true
             sources = nil
+            balancedSupported = false
+            backgroundOptInSupported = false
+            includeBackground = false
             groupedSources = []
             pinSources = []
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            if requestGeneration == generation { self.error = error.localizedDescription }
         }
     }
 
@@ -443,13 +477,53 @@ nonisolated enum ModelSwitchAllLogic {
     // MARK: Choice mutations
 
     private func invalidatePreview() {
+        requestGeneration &+= 1
         preview = nil
         previewReplacesBalanced = false
         previewChangeRows = []
         previewConversationRows = []
+        previewBackgroundSkips = []
         previewPinnedSkips = []
         previewOtherSkips = []
+        busy = nil
         error = nil
+    }
+
+    private func resetForManagerChange() {
+        requestGeneration &+= 1
+        sources = nil
+        groupedSources = []
+        pinSources = []
+        balancedSupported = false
+        backgroundOptInSupported = false
+        unavailable = false
+        loadingSources = false
+        mode = .single
+        provider = ""
+        model = ""
+        effort = ""
+        balancedPicks = []
+        includeBackground = false
+        legacyBackgroundConfirmed = false
+        includeOverrides = false
+        includeTiers = false
+        replaceBalancedTiers = false
+        clearRoutines = false
+        followDefaults = false
+        across = nil
+        pins = nil
+        picks = nil
+        applied = nil
+        undone = false
+        undoError = nil
+        pinDraft = nil
+        invalidatePreview()
+    }
+
+    /// A dismissed page invalidates outstanding previews/applies and clears the legacy-risk acknowledgment.
+    func close() {
+        legacyBackgroundConfirmed = false
+        invalidatePreview()
     }
 
     func pickMode(_ next: Mode) {
@@ -493,6 +567,19 @@ nonisolated enum ModelSwitchAllLogic {
     func pickBalancedModel(provider targetProvider: String, model nextModel: String) {
         guard let idx = balancedPicks.firstIndex(where: { $0.provider == targetProvider }) else { return }
         balancedPicks[idx].model = nextModel
+        invalidatePreview()
+    }
+
+    func setIncludeBackground(_ on: Bool) {
+        guard !on || backgroundOptInSupported else { return }
+        guard includeBackground != on else { return }
+        includeBackground = on
+        invalidatePreview()
+    }
+
+    func confirmLegacyBackgroundSwitch(_ confirmed: Bool) {
+        guard needsLegacyBackgroundConfirmation, legacyBackgroundConfirmed != confirmed else { return }
+        legacyBackgroundConfirmed = confirmed
         invalidatePreview()
     }
 
@@ -627,10 +714,14 @@ nonisolated enum ModelSwitchAllLogic {
     // MARK: Request builder, Preview, Apply, Undo
 
     func buildRequest(dryRun: Bool, revision: String) -> ModelSwitchAllRequest {
+        // Omit include_background (nil) unless the selected Manager advertised background_opt_in and the user opted in,
+        // so older Managers decoding strictly (RejectUnknownMembers) accept requests during rolling upgrades.
+        let includeBackgroundParam: Bool? = (backgroundOptInSupported && includeBackground) ? true : nil
         if isBalanced, !balancedPicks.isEmpty {
             return ModelSwitchAllRequest(
                 provider: balancedPicks[0].provider,
                 sources: balancedPicks.map { ModelSwitchSourceTarget(provider: $0.provider, model: $0.model.isEmpty ? nil : $0.model) },
+                includeBackground: includeBackgroundParam,
                 includeOverrides: includeOverrides,
                 includeTiers: true,
                 tiersMode: nil,
@@ -644,6 +735,7 @@ nonisolated enum ModelSwitchAllLogic {
             provider: provider,
             model: model.isEmpty ? nil : model,
             effort: effort.isEmpty ? nil : effort,
+            includeBackground: includeBackgroundParam,
             includeOverrides: includeOverrides,
             includeTiers: includeTiers,
             tiersMode: includeTiers ? (replaceBalancedTiers ? .allValue : .keepBalanced) : nil,
@@ -663,18 +755,21 @@ nonisolated enum ModelSwitchAllLogic {
     }
 
     private func submit(dryRun: Bool) async -> Bool {
-        guard busy == nil, canPreview, (dryRun || preview != nil) else { return false }
+        guard busy == nil, canPreview, (dryRun || canApply) else { return false }
         guard let rev = currentRevision(), let api = client() else {
             error = String(localized: "Not connected to the hub yet")
             return false
         }
         busy = dryRun ? .preview : .apply
+        requestGeneration &+= 1
+        let generation = requestGeneration
         error = nil
         if dryRun { applied = nil; undone = false } else { undoError = nil }
-        defer { busy = nil }
+        defer { if requestGeneration == generation { busy = nil } }
         let req = buildRequest(dryRun: dryRun, revision: rev)
         do {
             let result = try await api.switchAllModels(req)
+            guard requestGeneration == generation else { return false }
             if dryRun {
                 preview = result
                 previewReplacesBalanced = !isBalanced && req.tiersMode == .allValue
@@ -689,11 +784,13 @@ nonisolated enum ModelSwitchAllLogic {
                 return true
             }
         } catch let apiError as APIError where apiError.status == 409 {
+            guard requestGeneration == generation else { return false }
             invalidatePreview()
             error = String(localized: "The models changed since they were loaded. They are up to date now: preview again. [Switch All]")
             await reloadCatalog()
             return false
         } catch {
+            guard requestGeneration == generation else { return false }
             self.error = error.localizedDescription
             return false
         }
@@ -780,6 +877,7 @@ nonisolated enum ModelSwitchAllLogic {
         guard let preview else {
             previewChangeRows = []
             previewConversationRows = []
+            previewBackgroundSkips = []
             previewPinnedSkips = []
             previewOtherSkips = []
             return
@@ -849,7 +947,9 @@ nonisolated enum ModelSwitchAllLogic {
                 reason: skip.reason
             )
         }
+        let nonPinnedSkips = preview.skipped.filter { !ModelSwitchAllLogic.isPinnedSkip($0) }
+        previewBackgroundSkips = nonPinnedSkips.filter(ModelSwitchAllLogic.isBackgroundKeptSkip).map(toSkipRow)
         previewPinnedSkips = preview.skipped.filter(ModelSwitchAllLogic.isPinnedSkip).map(toSkipRow)
-        previewOtherSkips = preview.skipped.filter { !ModelSwitchAllLogic.isPinnedSkip($0) }.map(toSkipRow)
+        previewOtherSkips = nonPinnedSkips.filter { !ModelSwitchAllLogic.isBackgroundKeptSkip($0) }.map(toSkipRow)
     }
 }

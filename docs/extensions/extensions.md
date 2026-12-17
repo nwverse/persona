@@ -194,6 +194,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `track_kinds` (version 1, #14574) | `track_kinds.` | `id`, `title`, `config` (`schema: 1`, the declarative `assistantwire.TrackKindConfig`: template, context, categories, rhythms, attention, supervision, usage, assembly, capture target, channels and sidebar) | Declarative only; the manager validates every field and option | The headless assistant track registry and execution policy. The optional `space-conversations` extension contributes the `space` kind. An extension-provided kind is read-only through the custom-kind API; disabling its provider hides its surface but preserves existing records and conversations. |
 | `web_shells` (version 1, #15396) | — | `id` (`a-z0-9_-`, not `builtin` / `default`), `name` (1–40 characters), `description?` (≤ 200 characters), `dir` (a directory in the package containing `index.html`) | Declarative is enough; every file stays inside `dir` (no symlinks or hidden files, ≤ 512 files, ≤ 8 MiB per file, ≤ 16 MiB total) | Opt-in custom Web/Desktop frontend shells served on the hub origin (**Settings › Appearance**, `GET /api/v1/extensions/-/web-shells`), with a guaranteed `?shell=builtin` escape hatch and `/pake/*` fallback to the built-in OPAQUE assets; see "Web shells" below |
 | `web_surfaces` (version 1, #23336) | — | `id`, `name`, `description?`, `dir` | Declarative is enough. The bundle directory and its contents are link-free | [Read-only Web surfaces](#read-only-web-surfaces) for Settings v2 |
+| `terminal_sessions` (version 1, #16741) | `terminal.` | `id`, `title`, `description?` | Process speaks the protocol | Interactive PTY sessions provided by the extension (`terminal.open`, `terminal.input`, `terminal.resize`, `terminal.close`; events `terminal.frame`, `terminal.closed`; `schema/extension/terminal.schema.json`), transported over isolated `ext_terminal_*` WebSocket frames for `roleFull` devices only. |
 
 Extension points the hub doesn't know: the extension still installs (it may be written for a newer hub), that item has no effect, and the preview and list show a warning. When adding extension points later (knowledge base sources, link recognition…), add a row to this table.
 
@@ -488,6 +489,11 @@ is checked against the schema (and, for the built-in Messages extension, its one
 and the field's `x-confirm` sentence when the change turns it on). Only once approved is it saved, through the same path as Settings › Extensions (the extension restarts); a field the card showed that changed meanwhile
 (on another device) is not overwritten: nothing is saved and the assistant is told to read it again. A trusted caller (`docs/assistant/todos.md` "Autonomous trusted callers") that changes only declared scalar fields (a boolean, a number, or a string with listed choices; no secret, connection-section, `x-confirm` or formatted field, no `enabled`, nothing that would unbind a credential, and not in an extension with a meeting switch) gets no card under either orchestration policy, unless a privacy space confirms what leaves the conversation: the change is saved after its autonomy audit entry (`GET /api/v1/assistant/autonomy/audit`), whose rollback restores the previous values only while the extension's configuration is unchanged. Secrets never pass through it; manager.json's extensions and development installs are not listed.
 
+Assistant can read and replace bounded plain object lists with a nonempty schema of string, boolean, integer or number fields.
+A credential-like list or column name, a secret binding, a secret-clearing field or a reserved row ID hides the entire list.
+The registry restores hidden lists from the saved revision and tolerates missing required fields introduced by upgrades only on those lists.
+Legacy string rows are converted before comparison. The save compares against the original stored configuration so migration can commit.
+
 **Switching an extension on or off in a conversation**: every extension the user can switch is also `extension.<id>.enabled` in `persona_settings`, with or without a form.
 `get` says whether it is on, which pack members it would take with it and which enabled extensions depend on it. `set` takes `true` / `false`, or `{"enabled": false, "cascade": true}`
 to switch the dependents off too (without `cascade` a disable with dependents is refused before any card). It is always a phone card (`before → after`, plus the members and dependents it also switches);
@@ -507,12 +513,12 @@ Every extension that uses the Inbox (its connector declares `inbox`) must follow
    **Checked on install and upgrade** (at the preview step: CLI, App, admin UI, browser upload, marketplace, including auto-upgrades of marketplace extensions): without it, it can't be installed ("settings have no triage_rules … can't be installed").
    Already installed ones are not rechecked and run as usual; rolling back to a previously installed version is not checked either. Built-in extensions are exempt.
 3. **Its own fallback (optional)**: add `fallback` to the connector's `capabilities`, promising every Inbox item carries a fallback tier `extra.rule_tier` (`action` / `fyi` / `noise`):
-   when the model can't triage, the item enters the Inbox by that tier (`docs/assistant/inbox.md` ("AI triage")); the model still triages first. **Without `fallback`, a working triage model is required** (**Message triage** in **Settings › Models**, `inbox.triage`):
+   when the model can't triage, the item enters the Inbox by that tier (`docs/assistant/inbox.md` ("AI triage")); the model still triages first. **Without `fallback`, a working triage model is required** (**Message triage** in **Settings › Models**, `inbox.triage`; what is checked is the model that sorts each item, `inbox.triage.item`, which is Message triage's unless it was given one of its own, `docs/assistant/model-config.md` "Sorting's operations"):
    - **Enabling**: when turning it on (`PUT /api/v1/extensions/{id}/-/enabled`, likewise in the admin UI and the toggle on the channels page), and on install (installed means on) and upgrade while on (including auto-upgrade),
      if **Message triage** can't be called (resolution yields no URL, model or key: not set there, not in the manager's `manager.json` `ai` / `inbox.triage_ai`, and no keyed provider that can be picked automatically),
      it returns **409 `needs_triage_model`**: "Set up “Message triage” in Settings › Models first, then turn on this extension". A refused install or upgrade doesn't use up the preview; once the model is set, try again with the same preview.
      When an auto-upgrade is refused, the extension records an "Upgrade failed" with that sentence as the reason.
-   - **Changing the model**: while such an extension is on, changing **Message triage** to something that can't be called (`PATCH /api/v1/model-config/purposes/inbox.triage`) returns **422 `triage_model_in_use`** (not 409: the App treats a 409 on model settings as "changed elsewhere" and would hide the reason),
+   - **Changing the model**: while such an extension is on, changing **Message triage** (or single-item sorting or routing, `inbox.triage.item` / `inbox.triage.route`, by an edit, a reset or an undo) to something that can't be called (`PATCH /api/v1/model-config/purposes/inbox.triage`) returns **422 `triage_model_in_use`** (not 409: the App treats a 409 on model settings as "changed elsewhere" and would hide the reason),
      with `extensions` listing which extensions, and `error` asking to disable them first. Removing your own choice and falling back to a `manager.json` config (`ai` / `inbox.triage_ai`) or automatic pick that still works doesn't count as clearing it, and saves normally.
    - **Extensions in manager.json** have no toggle, so the hub can't block them: they start as usual, but while the model can't be called **their Inbox items are not accepted**; in **Settings › Extensions** the status is `needs_setup`,
      and `needs_setup` says "Needs a triage model"; it recovers once the model works. (manager.json can currently configure only HTTP extensions, not connectors; this rule is implemented ahead of time.)
@@ -4091,7 +4097,7 @@ A direct contribution can declare `remote_address` and `remote_key` naming its U
 1. checks that the extension is enabled, running, granted `launcher_keys`, and that one of its `usage` items names the launcher's gateway host (no `hosts`: any);
 2. sends `usage.query {contribution, query_id, base_url, tz, lang}`: `base_url` is the gateway's root (with `/v1` removed), `tz` the user's time zone, `lang` the user's language (`en`, `zh-Hans`, `ja`), which the extension's text is written in;
 3. the extension reads the gateway with `usage.http {query_id, method, url, headers?, body?}`, exactly as `quota.http` in "Usage quota" (`${launcher_key}` filled in by the side holding the key, the same limits, only for its own running query);
-4. the extension answers `{accounts: [{id?, provider, name, plan?, headline?, notice?, sampled_at?, windows: [{label? or window_minutes, used_percent, resets_at?, model?, group?, title?, note?, protect_percent?}]}]}`.
+4. the extension answers `{accounts: [{id?, provider, name, plan?, headline?, notice?, sampled_at?, windows: [{label? or window_minutes, used_percent, resets_at?, model?, group?, title?, note?, protect_percent?, exclusive?}]}], quota?}`. `quota` is the optional routing document of "The quota/1 document" below.
 
 The manager checks and cuts the answer (`usagesource.FromExtension`): `provider` is `^[a-z0-9][a-z0-9_-]{0,31}$`; a window needs a length (`label` such as `5h`, `7d`, or `window_minutes`) and a number (clamped to 0–100); an account with no window needs a `headline` or a `notice`; at most 500 accounts and 32 windows each; text is plain, one line, cut to 80 (`name`), 40 (`plan`, `model`, `group`, `title`) and 200 characters (`headline`, `notice`, `note`). No colour or icon: the clients choose them. What does not fit is left out. `protect_percent` is the gateway's protection line for that window (the used percentage at which it stops sending work to the account; it can differ per account and per window): kept when it is a number from 0 to 100, otherwise dropped, and forwarded on the window in `GET /api/v1/usage/windows` so clients can mark it on the bar (`docs/server/usage-windows.md` ("Usage extensions")).
 
@@ -4100,6 +4106,75 @@ A supplied account `id` keeps the sidebar row identity stable across polls when 
 Rows from an extension are **not merged** with what the computers or other gateways report: they are drawn as sent, after the merged ones, in the extension's order. `group`, `title`, `note`, `headline` and `notice` are optional fields of the usage answer (`GET /api/v1/usage/windows`); a client that does not know them ignores them and draws the flat windows it always did. A failed query keeps the last answer, faded and marked, like any other source.
 
 The extension's error codes are not shown, only that the read failed. The open-source repo ships no usage extension for any particular gateway.
+
+A window that names a `model` may say `exclusive: true`: for that model the window then stands in for the account's window of the same length instead of applying next to it. It is `false` when left out, and ignored on a window without a `model`. Nothing is assumed exclusive: the hub reads only what the source declares.
+
+### The quota/1 document
+
+A usage answer (direct or launcher-backed) may carry `quota`, a JSON object of at most 4 MiB that tells the hub how the source's accounts are pooled, so that dispatch can spread Agent work by the quota that is left (`docs/assistant/model-profiles.md`, "Quota routing"). It is optional: a source that sends none is routed by its `accounts[].windows`, which the hub turns into one pool of its own (one bucket per account, a model's window as a model bucket). The hub accepts the field from any usage contribution and keeps it with the same read's accounts; a failed read keeps the last document, which then ages out as below.
+
+```json
+{
+  "schema": "quota/1",
+  "sampled_at": "2026-01-05T08:00:00Z",
+  "ttl_seconds": 300,
+  "pools": [
+    {
+      "id": "team-pool",
+      "provider": "example",
+      "pool_kind": "metered",
+      "route_policy": "best_bucket",
+      "launchers": ["coding"],
+      "models": ["standard-*"],
+      "healthy": true,
+      "max_concurrency": 8,
+      "account_buckets": [
+        {
+          "id": "seat-1",
+          "plan": "team",
+          "schedulable": true,
+          "cooldown_until": null,
+          "windows": [
+            { "window_minutes": 300, "used_percent": 12, "resets_at": "2026-01-05T11:00:00Z" },
+            { "window_minutes": 10080, "used_percent": 41, "resets_at": "2026-01-09T00:00:00Z", "protect_percent": 90 }
+          ],
+          "model_buckets": [
+            {
+              "id": "large",
+              "models": ["standard-large*"],
+              "exclusive": false,
+              "windows": [{ "window_minutes": 10080, "used_percent": 70, "resets_at": "2026-01-09T00:00:00Z" }]
+            }
+          ]
+        }
+      ]
+    },
+    { "id": "flat-rate", "provider": "example", "pool_kind": "unlimited", "launchers": ["bulk"], "healthy": true }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `quota/1`. Any other value, or a `quota` that is not an object, is treated as no document. |
+| `sampled_at`, `ttl_seconds` | When the numbers were taken (absent or in the future: the time of the read) and how long they stay fresh: 60 to 3600 seconds, 300 when absent, brought into that range otherwise. |
+| `pools[]` | At most 64. `id` matches `^[a-z0-9][a-z0-9_./-]{0,63}$` and is unique in the document; `provider` matches `^[a-z0-9][a-z0-9_-]{0,31}$`. |
+| `pool_kind` | `metered` (windows that fill up), `unlimited` (flat rate: no window is counted) or `prepaid` (a balance; scored like `metered` from the windows it reports). |
+| `route_policy` | How the source itself picks an account for a request: `best_bucket` (the one with most room), `round_robin`, `sticky` (a conversation stays on its account) or `unknown` (the default). |
+| `launchers`, `models` | The launcher names whose work the pool carries (at most 32; a pool that lists none carries none) and the models it serves, as case-insensitive globs with `*` and `?` (at most 32). No `models`, or the glob `*`, means every model, including a launcher's default model (a candidate that names none); a pool that names specific models is applied only to a candidate whose model is stated and matches. |
+| `healthy`, `max_concurrency` | `healthy: false` takes the whole pool out of routing; `true` when absent. `max_concurrency` is informational. |
+| `account_buckets[]` | At most 500 per pool, unique `id` of the same shape as a pool's. `schedulable: false` or a `cooldown_until` in the future takes the bucket out. `account_id` and `plan` are optional labels; `account_id` is never shown or forwarded by the hub. |
+| `windows[]` | At most 8 per bucket: `window_minutes` (a whole number of minutes), `used_percent` (0 to 100), optional `resets_at` and `protect_percent` (the used percentage at which the source stops sending work; default 85 for windows shorter than a day, 90 otherwise). |
+| `model_buckets[]` | At most 16 per account bucket: `id`, `models` (at most 16 globs, at least one), `windows`, and `exclusive`. With `exclusive: false` (the default) the model's windows apply **together with** the account's; with `exclusive: true` they **replace** the account's windows of the same length for the matching models. |
+| `routing_score` | Optional on a pool, an account bucket or a model bucket: a number from 0 to 100 that can only **lower** the score the hub computes, never raise it. |
+
+**Validation.** The hub never repairs a document and never rejects the whole answer because of it. An element that is malformed, lacks a required field, has a value out of range or repeats an `id` is dropped together with what it contains; elements beyond a limit are dropped; the rest stands. The usage rows (`accounts`) are unaffected by anything in `quota`.
+
+**Freshness.** A document is stale once `now − sampled_at > max(2 × ttl_seconds, 15 minutes)`. Stale pools are scored as unknown, and a stale `unlimited` pool loses its flat-rate score and is no longer added to tiers automatically.
+
+**Which launchers a document speaks for.** A pool is applied to a candidate only when it lists the candidate's launcher (and serves its model) **and** the source is bound to that launcher: the launcher configured on a launcher-backed source, or a launcher whose gateway account pool is read by that source. A pool that names any other launcher is ignored for it, so an extension cannot change the routing of gateways it does not read.
+
+The hub's reading of each pool (state, score, remaining percentage, remaining days, the daily target and the reasons) is shown per candidate by `GET /api/v1/model-profiles/{id}/candidates`. The open-source repo ships no extension that emits this document for any particular gateway.
 
 ## Workspace conversations
 
@@ -4137,12 +4212,32 @@ Extensions **do not run code in the app**: they return a View (a few fixed kinds
 and button actions go back to the extension. Views and components are defined in `schema/extension/view.schema.json` (the types on all four clients are generated from it, see [schema/extension/README.md](../../schema/extension/README.md));
 the hub first checks against the schema (`wire.Validate`, `sdk/go/wire`), then checks what the schema cannot express (item count per page, no duplicate field names, consistent labels across chart series), in `server/internal/extension/ui.go`.
 
-A full page (`nav_page`, `extension_page`) may also use an action's `open` to navigate to an existing Persona **session**
-(`persona://session/<machine>/<session>`) or **to-do** (`persona://task/<id>`). A tap only routes, using the same validated
-targets and in-app routes as assistant cards: it sends no message, changes no destination data, returns no destination
-content to the extension, and Back returns to the page with its state. Every other `open` target (https, knowledge files,
-machine files) and the other assistant-only action fields (`reply`, `pop`, a page `push`) stay unavailable to extensions;
-cards (`overview_card`, `capsule_card`) keep no `open` at all.
+A full page (`nav_page`, `extension_page`, `plugin_page`) may also use an action's `open` to navigate to an existing Persona **session**
+(`persona://session/<machine>/<session>`), **to-do** (`persona://task/<id>`), **machine native terminal**
+(`persona://terminal/<machine_id>`), or the extension's own **interactive PTY terminal**
+(`persona://ext-terminal/<ext_id>/<target_id>`, where `<ext_id>` must match the extension's own ID). A tap only routes,
+using validated targets and in-app routes: it sends no message, changes no destination data, returns no destination
+content to the extension, and Back returns to the page with its state. Navigating to `persona://terminal/<machine_id>`
+or `persona://ext-terminal/<ext_id>/<target_id>` **always requires explicit owner confirmation** on the client (even
+when the action omits `confirm`), and native terminal streams or credentials never pass through the extension. Every
+other `open` target (https, knowledge files, machine files) and the other assistant-only action fields (`reply`, `pop`,
+a page `push`) stay unavailable to extensions; cards (`overview_card`, `capsule_card`), `inbox_item`, and `*_section`
+slots strip all `open` actions.
+
+### Extension WebShell: `machines.exec` and `terminal_sessions` (#16741)
+
+1. **Confirmed `machines.exec` RPC** (`schema/extension/machines.schema.json`):
+   - Requires the explicit named hub scope `machines.exec` (never included in legacy full-hub tokens; `InEveryScope("machines.exec")` is `false`).
+   - Parameters (`additionalProperties: false`): `machine_id`, mutually exclusive `argv` (≤ 64 items, ≤ 4096 bytes total, no NUL; executed directly without a shell) or `command` (≤ 1024 chars; executed via `/bin/sh -c`), optional `cwd`, `timeout_ms` (default 20000, max 60000), `max_output_bytes` (default 16384, max 65536), and `reason` (≤ 200 chars).
+   - Every invocation sends an owner approval card (`approveCard`) showing the extension name, target machine, full command/argv, cwd, and reason. Denied or timed-out approvals are rejected before reaching the hub or node, and redacted audit records are written.
+   - The hub verifies manager ownership, machine confirmation (not pending), online status, and node `machines_exec` capability (returning `node_outdated` for older nodes). The node executes with `Stdin = nil`, kills the entire process group on timeout/cancel, and truncates merged output cleanly at `max_output_bytes`.
+
+2. **Interactive PTY streaming (`contributes.terminal_sessions`, `schema/extension/terminal.schema.json`)**:
+   - Extensions declare `contributes.terminal_sessions` (`[{id, title, description?}]`) and implement the `terminal.*` RPC namespace: `terminal.open { session_id, target, cols, rows }`, `terminal.input { session_id, data_b64 }`, `terminal.resize { session_id, cols, rows }`, and `terminal.close { session_id, reason? }`.
+   - The extension pushes ordered PTY output via `terminal.frame { session_id, seq, data_b64 }` and exit notifications via `terminal.closed { session_id, exit_code?, reason? }`.
+   - Client transport uses isolated WebSocket messages (`ext_terminal_open`, `ext_terminal_subscribe`, `ext_terminal_input`, `ext_terminal_resize`, `ext_terminal_close`; server pushes `ext_terminal_opened`, `ext_terminal_frame`, `ext_terminal_closed`, `ext_terminal_error`) completely separate from native `machine_id` / `herdr` panes.
+   - Guardrails: `roleFull` devices only (watch-only, scoped, read-only, and extension tokens are refused), explicit owner confirmation (`confirmed: true`) required to open, max 4 concurrent sessions per extension, max 64 KiB per frame, 30-minute idle timeout auto-reap, and automatic `terminal.close` when the last subscriber disconnects.
+   - Web renders interactive extension terminals at `/extension/<ext_id>/terminal/<target_id>` using `@xterm/xterm` with full ANSI, 256-color/truecolor, alternate screen (`vim`/`tmux`/`htop`), and `ResizeObserver` dimension syncing.
 
 **Where it goes** (the `placement` of a `ui` contribution): see the slot table in the next section, "UI slots". The first two:
 

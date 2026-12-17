@@ -14,6 +14,11 @@ const GOOGLE_UNREACHABLE =
   'E1214 05:38:24.137183 33 server.go:871] failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
 const GOOGLE_REACHED =
   'I1214 05:44:13.160385 675 http_helpers.go:816] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x1\n'
+// agy 1.5.32 logs its plugin admin controls at start (disabled while it cannot reach Google) and on every change.
+const PLUGINS_DISABLED =
+  'I1217 07:40:15.427151 312 plugin_admin_controls.go:278] [Admin Control] Plugins disabled by admin controls: true\n'
+const PLUGINS_ALLOWED =
+  'I1217 07:41:10.120385 312 plugin_admin_controls.go:278] [Admin Control] Plugins disabled by admin controls: false\n'
 
 function makeFakeAgyScript(dir) {
   const scriptPath = join(dir, 'fake-agy-preload.mjs')
@@ -545,6 +550,93 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
     assert.equal(newEntry?.appliedMode, undefined)
     assert.equal(newEntry?.appliedEffort, undefined)
     assert.equal(newEntry?.appliedOrch, undefined)
+  })
+})
+
+describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () => {
+  it('marks the warm worker stale after bounded resumes and recovers on a replaced process', TIMEOUT, async (t) => {
+    const { dir, client, setCfg } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 1 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-warm-stale', dir, servers)
+    const firstChild = client.proc
+    const receipt = client.loadedSessions.get('s-warm-stale').mcpReceipt
+    assert.ok(receipt, 'the successful first load owns a receipt')
+    assert.match(readFileSync(receipt, 'utf8'), /^\d+\n$/, 'the first discovery wrote the proxy pid')
+
+    // The reconnect cannot read a pid: the receipt was emptied and the warm agy keeps its live connection, so no
+    // new proxy rewrites it. The fake stops driving discovery on resume, matching the reused-connection fixture.
+    writeFileSync(receipt, '')
+    setCfg({})
+    await assert.rejects(client.ensureSessionLoaded('s-warm-stale', dir, servers), { code: 'agy_mcp_unavailable' })
+
+    assert.equal(client.proc, firstChild, 'the current send still refuses and does not kill the worker inline')
+    const staleReason = client.mcpDiscoveryStaleReason()
+    assert.ok(staleReason, 'the warm worker is marked stale for the idle replacement path')
+    assert.match(staleReason, /unconfirmed/)
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+
+    // The runtime's idle-worker path recycles the marked process; a fresh worker rediscovers and confirms tools.
+    await client.recycle('idle replacement for unconfirmed MCP')
+    assert.notEqual(client.proc, firstChild)
+    assert.equal(client.mcpDiscoveryStaleReason(), '', 'the marker is bound to the retired child')
+    setCfg({ preload: true })
+    await client.ensureSessionLoaded('s-warm-stale', dir, servers)
+    assert.equal(client.mcpPromptIssue('s-warm-stale'), undefined)
+    await client.prompt('s-warm-stale', [{ type: 'text', text: 'next send' }])
+  })
+
+  it('does not mark a cold worker when its first discovery never confirms', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    await assert.rejects(client.ensureSessionLoaded('s-cold', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.ok(!client.mcpStaleFor)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+  })
+
+  it('marks a cold worker whose agy skipped plugins while offline once it allows them again', TIMEOUT, async (t) => {
+    const { dir, client, logs, setCfg } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    const load = () => assert.rejects(client.ensureSessionLoaded('s-offline-start', dir, servers), { code: 'agy_mcp_unavailable' })
+    await load()
+    const firstChild = client.proc
+    const nativeLog = client.nativeLogs.get(firstChild).file
+    // agy 1.5.32 started while Google was unreachable: plugins off, so the session's MCP server is never started.
+    appendFileSync(nativeLog, PLUGINS_DISABLED)
+    await load()
+    assert.equal(client.mcpDiscoveryStaleReason(), '', 'plugins still off: a new process could not start the tools either')
+    // Google answers again and the controls allow plugins, but this process still starts no MCP server.
+    appendFileSync(nativeLog, PLUGINS_ALLOWED)
+    await load()
+    assert.equal(client.proc, firstChild, 'the current send still refuses and does not kill the worker inline')
+    assert.match(client.mcpDiscoveryStaleReason(), /unconfirmed/)
+    assert.deepEqual(preloadLogs(logs).at(-2), {
+      event: 'agy_mcp_preload', method: 'session/resume', outcome: 'worker_marked_stale', reason: 'discovery_unconfirmed', cause: 'plugins_skipped_offline',
+    })
+
+    await client.recycle('idle replacement for unconfirmed MCP')
+    assert.notEqual(client.proc, firstChild)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+    setCfg({ preload: true })
+    await client.ensureSessionLoaded('s-offline-start', dir, servers)
+    assert.equal(client.mcpPromptIssue('s-offline-start'), undefined)
+  })
+
+  it('does not mark a cold worker whose plugins are still disabled', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    await assert.rejects(client.ensureSessionLoaded('s-admin-off', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    // Allowed once, then disabled again (an admin switched plugins off): replacing the process would not help.
+    appendFileSync(client.nativeLogs.get(client.proc).file, PLUGINS_DISABLED + PLUGINS_ALLOWED + PLUGINS_DISABLED)
+    await assert.rejects(client.ensureSessionLoaded('s-admin-off', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+  })
+
+  it('does not mark the worker when a normal warm reconnect rediscovers successfully', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-warm-ok', dir, servers)
+    client.invalidateMcp('s-warm-ok')
+    await client.ensureSessionLoaded('s-warm-ok', dir, servers)
+    assert.equal(client.mcpDiscoveryStaleReason(), '')
+    assert.equal(client.mcpPromptIssue('s-warm-ok'), undefined)
   })
 })
 

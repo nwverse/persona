@@ -2458,10 +2458,16 @@ func (b *runtimeRegistry) setSessions(h *runtimeConn, list []proto.Session) (map
 }
 
 func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, agy agyRowExtras, waits map[runtimeInputKey]runtimeInputReport) (map[string]runtimeWatchAttempt, []string) {
+	return b.takeSessionList(h, slices.Clone(list), agy, waits)
+}
+
+// takeSessionList transfers the rows to the registry. A publisher that keeps
+// reading its snapshot after this call must supply an independent copy.
+func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, agy agyRowExtras, waits map[runtimeInputKey]runtimeInputReport) (map[string]runtimeWatchAttempt, []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
-	h.sessions = slices.Clone(list)
+	h.sessions = list
 	h.sessionsListed = true
 	if len(h.closed) > 0 {
 		keepClosed := make(map[string]bool, len(h.closed))
@@ -2501,8 +2507,8 @@ func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, a
 	rewatch := map[string]runtimeWatchAttempt{}
 	var driven []string
 	now := time.Now()
-	b.agyWorkObserveSessionsLocked(h, agent, list, agyPresenceNow())
 	h.mu.Lock()
+	b.agyWorkObserveSessionsLocked(h, agent, list, agyPresenceNow())
 	isRemoteConn := h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent
 	for _, s := range list {
 		if isRemoteConn {
@@ -3007,7 +3013,7 @@ func (b *runtimeRegistry) markClosed(h *runtimeConn, id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
-	h.sessions = slices.DeleteFunc(h.sessions, func(s proto.Session) bool { return s.SessionID == id })
+	h.sessions = slices.DeleteFunc(slices.Clone(h.sessions), func(s proto.Session) bool { return s.SessionID == id })
 	if h.closed == nil {
 		h.closed = map[string]bool{}
 	}

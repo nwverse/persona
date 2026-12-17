@@ -63,9 +63,9 @@ func TestLarkReadFallbackDefaultMode(t *testing.T) {
 		cwd := t.TempDir()
 		p, c, _ := newFakeCodex(t, n, cwd)
 		p.id, c.threadID = testThread, testThread
-		n.procs[testThread] = p
-		n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour)
-		n.larkCfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
+		n.processes.Register(testThread, "", p)
+		n.setPolicy(olCfg(), time.Now().Add(time.Hour))
+		n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
 		n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
 		n.noteModes(testThread, "default", "")
 		fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
@@ -93,11 +93,11 @@ func TestLarkReadFallbackDefaultMode(t *testing.T) {
 // What lark-cli reports wins over the name: a command it calls a write stays one.
 func TestLarkCLIReportedRiskWinsOverName(t *testing.T) {
 	v := classifyLark(`lark-cli calendar +agenda --start 2026-11-16`, nil, "", func([]string) string { return "write" })
-	if len(v.calls) != 1 || v.calls[0].Risk != "write" || !v.cliWrite {
+	if len(v.Calls) != 1 || v.Calls[0].Risk != "write" || !v.CliWrite {
 		t.Fatalf("verdict = %+v", v)
 	}
 	v = classifyLark(`lark-cli calendar +agenda --start 2026-11-16`, nil, "", func([]string) string { return "" })
-	if len(v.calls) != 1 || v.calls[0].Risk != "read" || v.cliWrite {
+	if len(v.Calls) != 1 || v.Calls[0].Risk != "read" || v.CliWrite {
 		t.Fatalf("verdict = %+v", v)
 	}
 }

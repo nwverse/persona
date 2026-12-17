@@ -1,5 +1,27 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Check approval again at the proxy (#33387)
+
+A confirmation can outlive a connection, and reading a request body can outlive a policy update.
+Capture the generation before asking. At consumption, check it against the live store together with the route, account and confirmed body.
+Exercise both a changed target and an invalidation followed by identical rules. An ordinary refresh of unchanged rules keeps the generation.
+Normalize the configured route prefix before issuing a grant, then compare the full path the proxy will forward.
+When an approval is edited, check the relay's socket selector too. Remote nodes can receive an empty environment for two different relays.
+
+## Read the export at the native wait boundary (#33999)
+
+A slow error probe and a late file write can overlap. A test that always releases the probe before requesting
+the page only covers normal completion. Hold the probe until the page returns and verify that it includes the
+reply already present on disk. A fake worker should also read an existing completion marker when a retry starts.
+A new reader can join a probe with no remaining wait (#34045). Advance the file after a reader captures its first
+bytes to exercise that window without relying on a timer.
+
+## Observe background work after the foreground reply (#33980)
+
+An exported step can change from running to finished without advancing the last sequence. Verify the running
+task on the first published row before changing its status in a test. Otherwise the first list can race ahead
+and include the result, hiding a missing update. Disable periodic refresh for this check.
+
 ## Keep follow-ups behind a pending decision (#32511)
 
 The manager may already show a card when the node still sees a running turn. A local approval can also arrive
@@ -916,6 +938,9 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   other rc files print greetings, and an `EXIT` trap prints after the script. The launcher scan read that as helper output ("To", "See" listed as launchers) and lost the last PATH entry.
   The script now frames its output with begin/end markers and node parses only between them (`launcherOutput`); a test's fake rc file should print noise before and after the definitions.
 
+- Orca can omit blank rows, and Codex hides its shortcuts hint while the composer holds text (#33588). This leaves the model and directory
+  directly below a pasted answer. Keep that ambiguous row in the draft during preflight. After pasting, use `codexBoxShows` to check the
+  expected reply above a possible status row. A closing tag alone cannot identify the answer.
 - Codex has two kinds of questions (source read + measurements on 0.153.4 / 0.163.0, 2026-11-02): in Default mode, current models receive `request_user_input_async`; the call immediately returns
   `{"accepted":true}`, the turn ends normally, and the answer later arrives as a user message carrying `<send_user_message_question_reply>`. "Call without output" can't recognize this;
   inspect the AgentMessage with `delivery: "async"` in `item_completed`. The 0.163 TUI clears the question panel as soon as the turn ends, leaving only text. Only Plan mode uses blocking
@@ -1976,6 +2001,10 @@ from attributable foreground progress. Log growth, transport activity, and a ste
 unconfirmed result needs reconciliation before replay. Classifying it as a transient error would send an automatic
 Continue through Assistant recovery (#25841).
 
+In compact replies, agy inserts one newline on each side of `<truncated N bytes>` (#33494). Counting them adds
+two bytes and prevents the five-second foreground check from matching the stream. Remove only that pair before
+comparing the retained text and UTF-8 byte count. The reply can have its own newlines at either cut.
+
 ## Active Antigravity turns can exhaust the transcript cache (#21350)
 
 An async prefix check is not a cache lease. If eviction wins while the check waits, return the validated snapshot to its
@@ -2771,6 +2800,24 @@ remember it, or every round on an old agy runs two processes. A fake agy used in
 subcommand before its ACP argument parsing: a fake that looks up `--log-file` blindly writes to `argv[0]` when
 the flag is absent.
 
+## A quota read on an account's data directory pays for every conversation in it (#33342)
+
+agy starts its whole backend for `agy usage --json`, and that backend goes through every conversation of the
+directory it starts on, although the quota needs none of them: at 1,800 conversations (agy 1.5.31) a read took about
+1.0 s user and 0.9 s system CPU, against 0.4 s and 0.1 s on a directory holding only the sign-in. Read on a usage-only
+`~/.gemini` (`--gemini_dir`, agy's top-level flag) whose `config` and sign-in files are links. Three facts shape it:
+
+- agy 1.5.31 does not read `ANTIGRAVITY_CLI_CONFIG_DIR` (the name is not in its binary): its data directory is
+  `$HOME/.gemini/antigravity-cli` or the flag's. Setting the variable to redirect a read does nothing; check with
+  `strings` before relying on any agy environment variable.
+- When agy renews an access token, it writes a new file over a linked token instead of writing through the link. The
+  refresh token stays the same, so the source keeps working, but the renewal is lost and a credential file is left
+  beside the links. Read on the source when the token ends soon, place the links again right after each read, and keep
+  the folder secret whole.
+- A wrapper chooses its account's HOME itself. A `--gemini_dir` built from the node's own HOME would read the wrong
+  account, so learn the HOME from the wrapper's agy process (its ACP probe) and give up when that process names a
+  directory by flag or variable.
+
 ## A session started outside Persona has its launcher only in its process (#22976)
 
 The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
@@ -2895,3 +2942,49 @@ hub, which judges host `agy` by the launcher's agent, kept sending them. A retry
 the same way, because `task_retry` keeps the task's host. Tell a companion by its hello (agent `agy` plus
 `companion_source`, `runtimeConn.agyCompanion`), not by its id. Antigravity Desktop runs agy too but declares no
 companion source, and a shell wrapper never resolves to a runtime, so both stay off host `agy`.
+
+## Giving agy a folder of its own without replacing HOME (#33502)
+
+agy's folder flag names its `~/.gemini` (agy reads `<dir>/antigravity-cli` and `<dir>/config` under it), not the
+data directory. It is `--gemini-dir` on `agy acp`, listed by `agy acp --help`, and a hidden `--gemini_dir` at the top
+level for `agy -p`. The top level cannot be probed: `agy --help` does not list the flag, and `--help` and `--version`
+return before flags are checked (`agy --bogus x --help` prints the help and exits 0). model.run therefore asks
+`agy acp --help` once per binary or shell launcher and treats an agy that still answers
+`flags provided but not defined: -gemini_dir` as older than the answer: it drops the answer and runs again under a
+replaced `HOME`. A probe through a wrapper is one more call of the wrapper (`acp --help`); tests that count a fake's
+invocations leave it out. With agy 1.5.32 and the flag, agy keeps the caller's `HOME`, signs in, answers, and loads no
+global hooks, MCP servers, `~/.gemini/config` skills or `~/.agents/skills`, and writes nothing outside the folder.
+
+A marker MCP server for such checks has to exit or answer at once: one that only reads stdin holds `agy -p` before the
+model call ("MCP: 1 server(s) still connecting after 2m0s") until the caller's time runs out.
+
+## A missing Desktop error can look like an unanswered request (#33960)
+
+An idle Desktop trajectory can contain an error immediately after the last exported user input while both local
+transcripts still end at the input. A blank answer does not establish whether that request ran. Check the missing
+step against the native count and the original input before classifying the failure. Keep the check off the session
+list's critical path and discard the result as soon as the transcript, trajectory or session state changes.
+
+Follow the result through the node as well. A native read can change only the diagnosis on a previously
+published idle row. Include that change in the session list key even when no recognized error code is available.
+
+## A `/effort` picker Persona opened must be closed on every way out (2026-12-17, #34199, 2.1.325)
+
+- **The picker can be drawn after the node stops looking for it.** `tuiSetEffort` used to send one Esc when it did not
+  see the picker within 3 s. On a loaded computer Claude drew it later, so that Esc reached the empty box, and the
+  picker held the terminal for 20 minutes. Other failures after `/effort` was typed (keys refused, the confirm key not
+  readable, the caller's context ending) left it open with no Esc at all. Every error after `/effort` now closes it
+  (`closeEffortPicker`): on a context of its own, Esc only while the picker is at the bottom of the screen (a second Esc
+  on Claude's empty box opens its rewind), and done only once the picker has stayed off the screen for a settle window.
+- **Blocked is a dialog, not a turn.** The effort change called a blocked Agent "working" while every send to it was
+  refused for its dialog: the user got two contradicting reasons for one screen. Refuse it as `dialog_open` with the
+  dialog's first line. A settings picker that Esc closes with nothing changed (`/effort` → `Cancelled`) is closed
+  before the change, and by a send with `dismiss_notice`.
+- **herdr's blocked status lags the screen.** After an interrupt's Esc closed the picker, the next instruction passed
+  the node's screen check and was then refused by herdr's `agent.prompt` as `agent_blocked`. When the host refuses a
+  Claude prompt as blocked and the screen shows no dialog, read the screen again and retry for a few seconds
+  (`promptPastStaleBlock`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
+- To see the real picker, start `claude` in a throwaway `tmux` session in an empty directory and type `/effort`. Its
+  footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
+  cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in
+  between.

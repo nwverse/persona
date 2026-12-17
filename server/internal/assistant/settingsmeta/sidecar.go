@@ -65,7 +65,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		"main_auto_compact_turn_end", "prioritize_owner_requests", "main_background_holds_turn",
 		"agent_tasks", "task_lessons", "accept_goal_landing_check", "accept_unlanded_followup_required",
 		"handoff_requires_structure", "supervision_triage", "pr_events_route_to_agent", "urgent_relay",
-		"dashboards",
+		"relay_no_interrupt_owner_turn", "dashboards",
 	)
 	add(account, experimental, medium, off,
 		settings.PromptRuntimeSlimKey, settings.PromptDirectKey, settings.PromptWorkerSlimKey,
@@ -75,8 +75,13 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, high, off, "agent_communication", "agent_cards_to_owner", "inbox_signals")
 	add(account, advanced, high, off,
 		settings.AgentNotesDispatchKey, settings.AgentBackgroundSearchKey, settings.CrossSpaceBorrowKey,
-		settings.DoneNeedsDeliveryKey, settings.ParkWatchAutoApproveKey,
+		settings.DoneNeedsDeliveryKey, settings.ParkWatchAutoApproveKey, settings.VisualEvidenceAnyPathKey,
 	)
+	assistant(advanced, medium, on, "watch_stall_guard")
+	assistant(advanced, medium, "int:240", "watch_max_wait_minutes")
+	assistant(advanced, medium, "int:90", "watch_stall_after_minutes")
+	assistant(advanced, medium, "int:30", "watch_stall_escalate_minutes")
+	assistant(advanced, medium, on, "tui_submit_confirm")
 	add(account, advanced, medium, assistantwire.SettingDefaultID("int:"+strconv.Itoa(settings.AgentNotesDispatchBudget(nil))),
 		settings.AgentNotesDispatchBytesKey,
 	)
@@ -86,13 +91,20 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		"memory_entity_non_main", "memory_applicability", "memory_handoff_standing",
 	)
 	add(account, experimental, high, off, "inbox.todo_forward.enabled")
+	add(account, advanced, medium, "int:10", "inbox.triage_cooldown_minutes")
+	add(account, advanced, medium, "int:60", "inbox.recheck_minutes")
 	assistant(advanced, high, "choice:rules_and_model", "outbound_privacy")
 	assistant(advanced, high, "choice:bot", "outbound_identity")
 	assistant(advanced, high, "choice:off", "outbound_voice_gate")
+	assistant(advanced, high, "choice:off", "outbound_compose_mode")
+	assistant(advanced, high, "choice:off", "outbound_doc_brief_mode")
 	add(account, advanced, medium, "policy:compiled_non_opt_in_modules", "modules")
 	assistant(advanced, high, "empty:list", "standing_authorizations", "factbooks", "machine_fallbacks")
 	assistant(basic, medium, "empty:text", "notes", "todos_v2_quiet_hours")
 	add(account, experimental, medium, "choice:inline", settings.ExtensionInstructionsModeKey)
+	add(account, advanced, medium, "choice:default", settings.CompactInstructionsModeKey)
+	add(account, advanced, medium, "empty:text", settings.CompactInstructionsCustomKey)
+	assistant(advanced, medium, "int:4096", "compact_summary_max_bytes")
 	assistant(basic, medium, on, "main_tasks_quiet", "approval_mirror_main")
 	assistant(advanced, medium, on,
 		"promise_check", "idle_auto_compact", "agy_idle_auto_compact", "kb_topics", "tool_folding",
@@ -117,6 +129,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:2", "max_rework_rounds")
 	add(account, experimental, medium, "empty:object", settings.ReworkEscalationKey)
 	add(account, advanced, medium, "empty:object", settings.TerminalCooldownKey)
+	add(account, advanced, medium, "empty:object", settings.QuotaRoutingKey)
 	assistant(advanced, medium, "choice:prefer-existing", "task_workspace_preference")
 	assistant(basic, high, "int:14", "recording_audio_days")
 	assistant(basic, high, "int:0", "recording_text_days", "minutes_days")
@@ -156,6 +169,13 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:48", "todos_v2_can_wait_sla_hours")
 	assistant(basic, medium, "int:0", "todos_v2_digest_window_minutes")
 	assistant(advanced, medium, "int:4096", "memory_extension_standing_bytes")
+	add(account, basic, medium, off, settings.UrgentCallOncallEnabledKey)
+	add(account, basic, high, off, settings.UrgentCallOncallP0BreakQuietKey)
+	add(account, basic, low, "int:3", settings.UrgentCallOncallPushWindowKey)
+	add(account, basic, medium, "choice:p1", settings.UrgentCallOncallMinSeverityKey)
+	add(account, basic, high, "empty:list", settings.UrgentCallOncallTrustedSendersKey)
+	add(account, advanced, medium, "empty:list", settings.UrgentCallOncallTrustedChatsKey)
+	add(account, basic, medium, "empty:list", settings.UrgentCallAutoTighteningsKey)
 
 	slices.SortFunc(entries, func(a, b assistantwire.SettingMetadata) int { return cmp.Compare(a.Key, b.Key) })
 	return assistantwire.SettingsMetadataCatalog{

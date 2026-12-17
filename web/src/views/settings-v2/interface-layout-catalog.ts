@@ -405,6 +405,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "info",
         defaultVisibility: "pinned",
       },
+      {
+        id: "core/navigation.conversation-row-direction-badge",
+        titleKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge",
+        descKey: "settings-ui-layout.item_sidebar_conv_row_direction_badge_desc",
+        icon: "target",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {
@@ -1029,6 +1036,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/conversation.goal-bar", titleKey: "settings-ui-layout.item_chrome_goal_bar", descKey: "settings-ui-layout.item_chrome_goal_bar_desc", icon: "target", defaultVisibility: "pinned" },
       { id: "core/conversation.running-status-bar", titleKey: "settings-ui-layout.item_chrome_running_status", descKey: "settings-ui-layout.item_chrome_running_status_desc", icon: "sparkles", defaultVisibility: "pinned" },
       { id: "core/conversation.queue-strip", titleKey: "settings-ui-layout.item_chrome_queue_strip", descKey: "settings-ui-layout.item_chrome_queue_strip_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/conversation.leader-timeline", titleKey: "settings-ui-layout.item_chrome_leader_timeline", descKey: "settings-ui-layout.item_chrome_leader_timeline_desc", icon: "sliders", defaultVisibility: "hidden" },
     ],
   },
   {
@@ -1371,7 +1379,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     items: [
       { id: "core/messages.pin", titleKey: "settings-ui-layout.item_messages_pin", descKey: "settings-ui-layout.item_messages_pin_desc", icon: "pin", defaultVisibility: "pinned" },
       { id: "core/messages.refresh", titleKey: "settings-ui-layout.item_messages_refresh", descKey: "settings-ui-layout.item_messages_refresh_desc", icon: "retry", defaultVisibility: "pinned" },
-      { id: "core/messages.new-collaboration", titleKey: "settings-ui-layout.item_messages_new_collab", descKey: "settings-ui-layout.item_messages_new_collab_desc", icon: "users", defaultVisibility: "pinned" },
+      { id: "core/messages.new-collaboration", titleKey: "settings-ui-layout.item_messages_new_collab", descKey: "settings-ui-layout.item_messages_new_collab_desc", icon: "plus", defaultVisibility: "pinned" },
       {
         id: "core/messages.settings",
         titleKey: "settings-ui-layout.item_messages_settings",

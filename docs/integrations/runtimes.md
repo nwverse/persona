@@ -837,6 +837,12 @@ To run the desktop companion manually from a checkout (for development or custom
 node integrations/antigravity/desktop.mjs
 ```
 
+When an idle Desktop trajectory ends one step past an exported user input, the companion checks that single
+native step in the background. A confirmed terminal error uses the existing session error fields. The reader
+limits concurrent probes to two and never resumes or resends a prompt. An unavailable or ambiguous tail leaves
+the existing session state unchanged. When the CLI streams only a generic execution error with its native warning
+prefix, the companion reports an unclassified failure without replaying the request.
+
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or
 sessions), and resumes automatically if the manual companion disconnects while Antigravity Desktop is still
@@ -892,6 +898,12 @@ archived conversations are included with `archived: true` (the live list skips t
 directory carry the assistant mark, real transcript/metadata mtimes and step times fill `updated_at` / `active_at`
 (history never stamps read time as `now`), and the in-memory Persona session registry merges by id. A failed catalog
 scan falls back to the in-memory registry and answers `complete: false`.
+
+The live list holds the newest conversations of the last 14 days, up to 80 (`listDays` / `maxSessions`), plus those
+`rt.recent` always lists. Conversations in the assistant directory are always listed too, but on top of that window
+rather than inside it: however many accumulate, the other conversations still get all 80 places (#33405). Before,
+80 or more assistant conversations left no place for any other conversation, so a coding Agent the hub no longer kept
+(a finished task's) dropped out of the list and could not be opened.
 
 The companion lists the recent conversations in agy's data directory whoever ran them, also those an agy CLI in a
 terminal ran and has since left: its pane closed, agy quit, or another conversation started in it (#21257). A row for a
@@ -1077,6 +1089,10 @@ publishes the foreground turn as done. A task completion message starts a new fo
 reply can settle that round, and the companion can deliver the head of the queue through the loaded worker when its
 options match. The tasks keep running and the hub can deliver relays during this background wait.
 
+A task can also finish by changing the status of an earlier exported step without sending a message (#33980).
+While the native prompt stays open, the companion compares the running and finished tasks on each changed export.
+A change refreshes the session list without reopening the foreground turn or replaying the input.
+
 The companion includes `agy_acp_pid` in its local session update when the foreground is done and background work
 remains. The node checks that the worker belongs to the companion, then samples its command processes and each
 remaining shell's task log. A quiet shell-only session can report `background_waiting`. After ten minutes without
@@ -1172,6 +1188,11 @@ cannot strand it in a deleted generation. The installed `package.json` gives the
 quoted that checks Node.js and the installed scripts with `if exist` and answers `ask` when any is gone (a cmd that cannot find
 the program prints no JSON at all). Pictures attached to a
 message from Persona get the same check: a broken one is left out of the prompt with a line saying so.
+
+A foreground read waits up to 500 ms for an in-flight native error lookup. A reply can reach the export during
+that wait even if the lookup has not returned. At the deadline, reuse the snapshot only if it still matches
+the settled export. Otherwise reload the page without waiting for the native service again (#33999).
+The check also applies when joining an expired probe or when the wait is set to zero (#34045).
 
 Native model errors can be omitted from the JSONL export even when ACP reports a completed prompt. When an idle
 summary has unexported steps among its final eight, the companion reads them with `GetCascadeTrajectorySteps`, starting
@@ -1440,7 +1461,10 @@ agy starts no MCP server while it cannot fetch its account settings from Google,
 log shows `failed to get load code assist response`, the reason is `google_unreachable`: each retry first waits for
 agy's next successful settings fetch (`loadCodeAssist Trace`) or an even share of the remaining budget, and the final
 error says Antigravity can't reach Google (data `reason: "google_unreachable"`, worded by the hub in every language,
-#31745). The next independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
+#31745). An agy process that started offline logs `Plugins disabled by admin controls: true` and never starts the
+session's MCP server later, even after a later `…: false` line (agy 1.5.32): such a worker's unconfirmed discovery
+marks it stale for the idle replacement path, as a warm worker's does (#33248, #34285). The next independent turn
+after compaction checks a fresh list. Guest and Inbox workers complete attestation
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
 
@@ -1500,6 +1524,12 @@ After a restart the queue is visible again. Send Now can resume plain inputs in 
 settings still match. For requests that need fresh context or authorization, including the main Assistant's write
 policy, use Edit to return each input to the composer and resend it with the current settings from the node.
 For several such inputs, take them back and resend them in order, then use Send Now once all are refreshed.
+
+A turn failure or interrupt notice the companion records for a prompt is also written to a bounded, atomic
+`.persona-prompt-notices` receipt in the conversation's brain directory (mode 0600). Each entry keys the notice to the
+explicit input ordinal, start time and prompt digest. The companion and the node's local transcript reader reload the
+receipt after a restart and emit the notice at the tail of that turn, after its tool work and before the next
+non-steered user input, so the client keeps it with the exchange instead of reporting an empty response.
 
 Before writing a queued prompt to ACP, including a steer into a running turn, the companion saves a dispatch
 marker. If delivery is uncertain, the input stays visible for review. Its zero-based index in `Session.queued`

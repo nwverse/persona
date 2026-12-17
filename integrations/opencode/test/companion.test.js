@@ -2281,6 +2281,156 @@ test('companion surfaces OpenCode 2.x background shells on live ACP sessions and
   assert.equal(offRow.background_ended[0].status, 'completed')
 })
 
+test('companion reconciles stale background shells on ACP exit, restart, and dead PIDs while preserving live long-running shells', async (t) => {
+  const n = await startFakeNode(t)
+  const h = 60 * 60 * 1000
+  let clock = Date.parse('2026-12-16T12:00:00.000Z')
+  const v2db = new DatabaseSync(':memory:')
+  v2db.exec(`
+    create table session_v2 (
+      id text primary key, parent_id text, directory text not null, title text, model text,
+      revert text, time_created integer not null, time_updated integer not null, time_archived integer
+    );
+    create table session_message (
+      id text primary key, session_id text not null, seq integer not null, type text not null, data text not null, time_updated integer not null
+    );
+    create table session_part (
+      message_id text not null, session_id text not null, ordinal integer not null, type text not null,
+      data text not null, primary key (message_id, ordinal)
+    );
+    create table job (
+      notification_id text primary key, id text not null, session_id text not null, child_session_id text,
+      kind text not null, title text, status text not null, output text, error text, recovery text not null,
+      time_created integer not null, time_updated integer not null
+    );
+  `)
+  const insertJob = v2db.prepare('insert or replace into job (notification_id, id, session_id, child_session_id, kind, title, status, output, error, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?,?,?,?,?)')
+  const insertPart = v2db.prepare('insert or replace into session_part (message_id, session_id, ordinal, type, data) values (?,?,?,?,?)')
+
+  const alivePids = new Set([5101, 5103])
+  const acp = new FakeAcpClient()
+  const origStart = acp.ensureStarted.bind(acp)
+  acp.ensureStarted = async () => {
+    const wasStopped = !acp.pid
+    const res = await origStart()
+    if (wasStopped) acp.startedAt = clock
+    return res
+  }
+  const origStop = acp.stopChild.bind(acp)
+  acp.stopChild = async () => {
+    await origStop()
+    acp.startedAt = 0
+    acp.emit('process', 0)
+  }
+
+  const companion = createTestCompanion({
+    socketPath: n.path,
+    retryMs: 20,
+    pushDelayMs: 5,
+    home: '/home/u',
+    now: () => clock,
+    openDb: async () => ({ all: (sql, ...p) => v2db.prepare(sql).all(...p), close() {} }),
+    acp,
+    isPidAlive: (pid) => alivePids.has(pid),
+    probePtyPipes: async () => ({ available: false, complete: false, liveDaemons: 0, pipes: new Map() }),
+    discoverModels: async () => [],
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+
+  const started = await n.peer.call('session.start', { cwd: '/w/live' })
+  const liveId = started.session.session_id
+  const startClock = clock
+
+  // 1. Advance clock 6 hours: a long-running shell started after ACP launch with an alive PID stays running;
+  // a sibling shell in the same session whose OS PID died (ESRCH) is filtered out.
+  insertJob.run('n_long', 'sh_long', liveId, null, 'shell', 'Long Gradle build', 'running', null, null, JSON.stringify({ kind: 'shell', sessionID: liveId, shellID: 'sh_long', command: './gradlew assemble' }), startClock + 10_000, startClock + 10_000)
+  insertPart.run('m1', liveId, 0, 'tool', JSON.stringify({ type: 'tool', name: 'shell', state: { status: 'completed', metadata: { shellID: 'sh_long', status: 'running', pid: 5101 } } }))
+  insertJob.run('n_dead', 'sh_dead', liveId, null, 'shell', 'Dead child', 'running', null, null, JSON.stringify({ kind: 'shell', sessionID: liveId, shellID: 'sh_dead', command: 'sleep 60' }), startClock + 20_000, startClock + 20_000)
+  insertPart.run('m1', liveId, 1, 'tool', JSON.stringify({ type: 'tool', name: 'shell', state: { status: 'completed', metadata: { shellID: 'sh_dead', status: 'running', pid: 5102 } } }))
+  insertJob.run('n_done', 'sh_done', liveId, null, 'shell', 'Finished lint', 'completed', null, null, JSON.stringify({ kind: 'shell', sessionID: liveId, shellID: 'sh_done', command: 'npm run lint' }), startClock + 5_000, startClock + 15_000)
+  clock = startClock + 6 * h
+  companion.runtime.sessionsChanged(0)
+
+  await until('6h live job preserved and dead PID filtered', () => {
+    const row = n.last('runtime.sessions')?.sessions?.find((r) => r.session_id === liveId)
+    return row?.background?.length === 1 && row.background[0].id === 'sh_long' && row?.background_ended?.length === 1
+  })
+
+  // 2. When the shared ACP child exits (idle stop or crash -> pid = 0), stale running rows clear immediately
+  // even if the OS reused PID 5101, while background_ended remains intact.
+  await acp.stopChild()
+  await until('ACP stop clears stale background immediately', () => {
+    const row = n.last('runtime.sessions')?.sessions?.find((r) => r.session_id === liveId)
+    return row && row.background === undefined && row.background_ended?.length === 1
+  })
+
+  // 3. After ACP respawns later (startedAt = clock), pre-restart job sh_long stays filtered out even with
+  // reused PID 5101, while a fresh job started after respawn is reported.
+  clock += 60_000
+  await acp.ensureStarted()
+  insertJob.run('n_fresh', 'sh_fresh', liveId, null, 'shell', 'Post-restart test', 'running', null, null, JSON.stringify({ kind: 'shell', sessionID: liveId, shellID: 'sh_fresh', command: 'npm test' }), clock + 1000, clock + 1000)
+  insertPart.run('m2', liveId, 0, 'tool', JSON.stringify({ type: 'tool', name: 'shell', state: { status: 'completed', metadata: { shellID: 'sh_fresh', status: 'running', pid: 5103 } } }))
+  clock += 10_000
+  companion.runtime.sessionsChanged(0)
+
+  await until('only post-restart running shell is surfaced', () => {
+    const row = n.last('runtime.sessions')?.sessions?.find((r) => r.session_id === liveId)
+    return row?.background?.length === 1 && row.background[0].id === 'sh_fresh'
+  })
+
+  // 4. Dedicated assistant session worker: live worker surfaces running shell, retiring/exiting worker clears it.
+  let asstWorker
+  const n2 = await startFakeNode(t)
+  const asstCompanion = createOpencodeCompanion({
+    socketPath: n2.path,
+    retryMs: 20,
+    pushDelayMs: 5,
+    home: '/home/u',
+    now: () => clock,
+    openDb: async () => ({ all: (sql, ...p) => v2db.prepare(sql).all(...p), close() {} }),
+    acp: new FakeAcpClient(),
+    assistantAcpFactory: () => {
+      asstWorker = new FakeAcpClient()
+      const origWStart = asstWorker.ensureStarted.bind(asstWorker)
+      asstWorker.ensureStarted = async () => {
+        const wasStopped = !asstWorker.pid
+        const res = await origWStart()
+        if (wasStopped) asstWorker.startedAt = clock
+        return res
+      }
+      const origWStop = asstWorker.stopChild.bind(asstWorker)
+      asstWorker.stopChild = async () => {
+        await origWStop()
+        asstWorker.startedAt = 0
+        asstWorker.emit('process', 0)
+      }
+      return asstWorker
+    },
+    isPidAlive: (pid) => alivePids.has(pid),
+    probePtyPipes: async () => ({ available: false, complete: false, liveDaemons: 0, pipes: new Map() }),
+    discoverModels: async () => [],
+  })
+  t.after(() => asstCompanion.stop())
+  await asstCompanion.start()
+  await n2.ready
+  const asstStarted = await n2.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+  const asstId = asstStarted.session.session_id
+  insertJob.run('n_asst_run', 'sh_asst_run', asstId, null, 'shell', 'Assistant job', 'running', null, null, JSON.stringify({ kind: 'shell', sessionID: asstId, shellID: 'sh_asst_run', command: 'make report' }), clock + 1000, clock + 1000)
+  insertPart.run('m_asst', asstId, 0, 'tool', JSON.stringify({ type: 'tool', name: 'shell', state: { status: 'completed', metadata: { shellID: 'sh_asst_run', status: 'running', pid: 5103 } } }))
+  asstCompanion.runtime.sessionsChanged(0)
+  await until('assistant live worker surfaces running background shell', () => {
+    const row = n2.last('runtime.sessions')?.sessions?.find((r) => r.session_id === asstId)
+    return row?.background?.length === 1 && row.background[0].id === 'sh_asst_run'
+  })
+  await asstWorker.stopChild()
+  await until('assistant worker exit clears stale background shell', () => {
+    const row = n2.last('runtime.sessions')?.sessions?.find((r) => r.session_id === asstId)
+    return row && row.background === undefined
+  })
+})
+
 test('live user turns with images share a single seq across text and image parts', async (t) => {
   const n = await startFakeNode(t)
   const acp = new FakeAcpClient()
@@ -3936,4 +4086,287 @@ test('rotated chain distinguishes transient SQLite read failures from unflushed 
     ['root question', 'root answer', 'seg2 question'],
   )
   failSeg2Messages = false
+})
+
+test('uncached cold reads return retryable busy instead of not_found on transient SQLite failures and recover cleanly', async (t) => {
+  const n = await startFakeNode(t)
+  const home = mkdtempSync(join(tmpdir(), 'opencode-cold-read-err-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const policyDir = join(home, 'policies')
+  mkdirSync(policyDir, { recursive: true })
+
+  const rootId = 'ses_cold_root'
+  const seg2Id = 'ses_cold_seg2'
+  writeFileSync(join(policyDir, 'natives.json'), JSON.stringify({
+    kind: 'persona-opencode-natives',
+    version: 1,
+    sessions: {
+      [rootId]: { chain: [rootId, seg2Id], current: seg2Id, policy: '0'.repeat(64) },
+    },
+  }))
+
+  const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02])
+  const imgHash = createHash('sha256').update(imgBytes).digest('hex')
+
+  const v2db = new DatabaseSync(':memory:')
+  t.after(() => v2db.close())
+  v2db.exec(`
+    create table session_v2 (
+      id text primary key,
+      parent_id text,
+      directory text not null,
+      title text,
+      model text,
+      revert text,
+      time_created integer not null,
+      time_updated integer not null,
+      time_archived integer
+    );
+    create table session_message (
+      id text primary key,
+      session_id text not null,
+      seq integer not null,
+      type text not null,
+      data text not null,
+      time_updated integer not null
+    );
+    create table session_part (
+      session_id text not null,
+      message_id text not null,
+      ordinal integer not null,
+      type text not null,
+      data text not null
+    );
+    create table blob (
+      hash text primary key,
+      data blob not null
+    );
+    create table blob_ref (
+      hash text not null,
+      session_id text not null,
+      message_id text not null,
+      seq integer not null
+    );
+  `)
+  const ts0 = Date.now() - 10_000
+  v2db.prepare('insert into session_v2 (id, parent_id, directory, title, model, revert, time_created, time_updated, time_archived) values (?,?,?,?,?,?,?,?,?)')
+    .run(rootId, null, '/w/project', 'Cold Read Session', null, null, ts0, ts0, null)
+  v2db.prepare('insert into session_message (id, session_id, seq, type, data, time_updated) values (?,?,?,?,?,?)')
+    .run('r_u1', rootId, 1, 'user', JSON.stringify({ text: 'root q', files: [{ mime: 'image/png', uri: `media:${imgHash}` }] }), ts0)
+  v2db.prepare('insert into blob (hash, data) values (?, ?)').run(imgHash, imgBytes)
+  v2db.prepare('insert into blob_ref (hash, session_id, message_id, seq) values (?,?,?,?)').run(imgHash, rootId, 'r_u1', 1)
+
+  v2db.prepare('insert into session_v2 (id, parent_id, directory, title, model, revert, time_created, time_updated, time_archived) values (?,?,?,?,?,?,?,?,?)')
+    .run(seg2Id, null, '/w/project', 'Cold Read Session', null, null, ts0 + 1000, ts0 + 1000, null)
+  v2db.prepare('insert into session_message (id, session_id, seq, type, data, time_updated) values (?,?,?,?,?,?)')
+    .run('s2_a1', seg2Id, 1, 'assistant', JSON.stringify({ content: [], finish: 'stop' }), ts0 + 1000)
+  v2db.prepare('insert into session_part (session_id, message_id, ordinal, type, data) values (?,?,?,?,?)')
+    .run(seg2Id, 's2_a1', 0, 'text', JSON.stringify({ type: 'text', text: 'hydrated seg2 reply' }))
+
+  let failMode = ''
+  const openDb = async () => {
+    if (failMode === 'cantopen') throw new Error('SQLITE_CANTOPEN: unable to open database file')
+    return {
+      all(sql, ...params) {
+        if (failMode === 'closed') throw new Error('database is closed')
+        if (failMode === 'root_meta' && params.includes(rootId) && sql.includes('from session_v2')) {
+          throw new Error('SQLITE_BUSY: database is locked')
+        }
+        if (failMode === 'seg2_meta' && params.includes(seg2Id) && sql.includes('from session_v2')) {
+          throw new Error('SQLITE_BUSY: database is locked')
+        }
+        if (failMode === 'seg2_msg' && params.includes(seg2Id) && sql.includes('from session_message')) {
+          throw new Error('SQLITE_BUSY: database is locked')
+        }
+        if (failMode === 'seg2_part' && params.includes(seg2Id) && sql.includes('from session_part')) {
+          throw new Error('SQLITE_BUSY: database is locked')
+        }
+        if (failMode === 'blob' && sql.includes('from blob')) {
+          throw new Error('SQLITE_BUSY: database is locked')
+        }
+        return v2db.prepare(sql).all(...params)
+      },
+      close() {},
+    }
+  }
+
+  const acp = new FakeAcpClient()
+  acp.onPrompt = async (sessionId, blocks, client) => {
+    const promptText = blocks.find((b) => b.type === 'text')?.text ?? ''
+    client.emit('update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `reply:${promptText}` } } })
+    return { stopReason: 'end_turn' }
+  }
+
+  const companion = createTestCompanion({
+    socketPath: n.path,
+    retryMs: 20,
+    pushDelayMs: 5,
+    home,
+    policyDir,
+    acpIdleMs: 0,
+    openDb,
+    acp,
+    discoverModels: async () => [],
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+
+  const isBusyDbError = (err) => err?.code === 'busy' && err?.data?.delivered === 'none' && err?.data?.retryable === true
+
+  for (const mode of ['root_meta', 'seg2_meta', 'seg2_msg', 'seg2_part']) {
+    failMode = mode
+    assert.equal(companion.live.has(rootId), false, `${mode}: session must start uncached`)
+    await assert.rejects(n.peer.call('session.items', { session_id: rootId, limit: 20 }), isBusyDbError, `${mode}: session.items`)
+    await assert.rejects(n.peer.call('session.send', { session_id: rootId, text: 'hello' }), isBusyDbError, `${mode}: session.send`)
+    await assert.rejects(n.peer.call('session.rename', { session_id: rootId, title: 'Renamed' }), isBusyDbError, `${mode}: session.rename`)
+    await assert.rejects(n.peer.call('session.modes', { session_id: rootId, permission_mode: 'acceptEdits' }), isBusyDbError, `${mode}: session.modes`)
+    assert.equal(companion.live.has(rootId), false, `${mode}: failed cold read must not cache partial live state`)
+  }
+
+  // Closed DB handle followed by non-ENOENT openDb failure also returns retryable busy, then recovers immediately.
+  failMode = 'closed'
+  await assert.rejects(n.peer.call('session.items', { session_id: rootId, limit: 20 }), isBusyDbError, 'closed handle: session.items')
+  failMode = 'cantopen'
+  await assert.rejects(n.peer.call('session.items', { session_id: rootId, limit: 20 }), isBusyDbError, 'SQLITE_CANTOPEN: session.items')
+  await assert.rejects(n.peer.call('session.send', { session_id: rootId, text: 'hello' }), isBusyDbError, 'SQLITE_CANTOPEN: session.send')
+
+  // Transient SQLITE_BUSY on blob query in session.image returns retryable busy instead of not_found.
+  failMode = 'blob'
+  await assert.rejects(n.peer.call('session.image', { session_id: rootId, item_id: '1#1' }), isBusyDbError, 'blob busy: session.image')
+
+  // Once the transient SQLite failure clears, all operations recover immediately.
+  failMode = ''
+  const recoveredPage = await n.peer.call('session.items', { session_id: rootId, limit: 20 })
+  assert.deepEqual(
+    recoveredPage.items.filter((it) => it.kind === 'text').map((it) => it.text),
+    ['root q', 'hydrated seg2 reply'],
+  )
+  const recoveredImg = await n.peer.call('session.image', { session_id: rootId, item_id: '1#1' })
+  assert.equal(recoveredImg.mime, 'image/png')
+  assert.equal(recoveredImg.data, imgBytes.toString('base64'))
+
+  // Truly missing session with a healthy DB still returns not_found across all endpoints.
+  const isNotFound = (err) => err?.code === 'not_found'
+  await assert.rejects(n.peer.call('session.items', { session_id: 'ses_truly_missing', limit: 20 }), isNotFound)
+  await assert.rejects(n.peer.call('session.send', { session_id: 'ses_truly_missing', text: 'hello' }), isNotFound)
+  await assert.rejects(n.peer.call('session.rename', { session_id: 'ses_truly_missing', title: 'Renamed' }), isNotFound)
+  await assert.rejects(n.peer.call('session.modes', { session_id: 'ses_truly_missing', permission_mode: 'acceptEdits' }), isNotFound)
+
+  // Uncached rename, modes, and send succeed after recovery.
+  await n.peer.call('session.rename', { session_id: rootId, title: 'Recovered Title' })
+  assert.equal(companion.live.get(rootId)?.title, 'Recovered Title')
+  await n.peer.call('session.modes', { session_id: rootId, permission_mode: 'acceptEdits' })
+  assert.equal(companion.live.get(rootId)?.mode, 'acceptEdits')
+  await n.peer.call('session.send', { session_id: rootId, text: 'after recovery' })
+  await until('recovered send settled', () => !companion.live.get(rootId)?.running && companion.live.get(rootId)?.queued === 0)
+  const afterSend = await n.peer.call('session.items', { session_id: rootId, limit: 20 })
+  assert.ok(afterSend.items.some((it) => it.text === 'reply:after recovery'))
+})
+
+test('uncached cold reads still return not_found when the opencode database file has never been created', async (t) => {
+  const n = await startFakeNode(t)
+  const home = mkdtempSync(join(tmpdir(), 'opencode-no-db-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const acp = new FakeAcpClient()
+  const companion = createTestCompanion({
+    socketPath: n.path,
+    retryMs: 20,
+    pushDelayMs: 5,
+    home,
+    dbPath: join(home, 'nonexistent', 'opencode.db'),
+    acpIdleMs: 0,
+    acp,
+    discoverModels: async () => [],
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+
+  const isNotFound = (err) => err?.code === 'not_found'
+  await assert.rejects(n.peer.call('session.items', { session_id: 'ses_unknown', limit: 1 }), isNotFound)
+  await assert.rejects(n.peer.call('session.send', { session_id: 'ses_unknown', text: 'hello' }), isNotFound)
+  await assert.rejects(n.peer.call('session.rename', { session_id: 'ses_unknown', title: 'New' }), isNotFound)
+  await assert.rejects(n.peer.call('session.modes', { session_id: 'ses_unknown', permission_mode: 'acceptEdits' }), isNotFound)
+})
+
+test('resolveSession keeps nativesError assistant guard fail-closed when metadata query hits SQLITE_BUSY', async (t) => {
+  const n = await startFakeNode(t)
+  const home = mkdtempSync(join(tmpdir(), 'opencode-natives-busy-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const policyDir = join(home, 'policies')
+  const asstDir = join(home, '.persona', 'assistant')
+  mkdirSync(policyDir, { recursive: true })
+  mkdirSync(asstDir, { recursive: true })
+  // Corrupt natives.json so startup records nativesError.
+  writeFileSync(join(policyDir, 'natives.json'), '{"kind":"persona-opencode-natives","version":1,"sessions":{"a":{"chain":["b"],"current":"b"}}}')
+
+  const v2db = new DatabaseSync(':memory:')
+  t.after(() => v2db.close())
+  v2db.exec(`
+    create table session_v2 (
+      id text primary key,
+      parent_id text,
+      directory text not null,
+      title text,
+      model text,
+      revert text,
+      time_created integer not null,
+      time_updated integer not null,
+      time_archived integer
+    );
+    create table session_message (
+      id text primary key,
+      session_id text not null,
+      seq integer not null,
+      type text not null,
+      data text not null,
+      time_updated integer not null
+    );
+  `)
+  const ts0 = Date.now() - 5_000
+  v2db.prepare('insert into session_v2 (id, parent_id, directory, title, model, revert, time_created, time_updated, time_archived) values (?,?,?,?,?,?,?,?,?)')
+    .run('ses_asst_disk', null, asstDir, 'Assistant Session', null, null, ts0, ts0, null)
+
+  let failFirstMetaQuery = true
+  const openDb = async () => ({
+    all(sql, ...params) {
+      if (failFirstMetaQuery && params.includes('ses_asst_disk') && sql.includes('from session_v2')) {
+        failFirstMetaQuery = false
+        throw new Error('SQLITE_BUSY: database is locked')
+      }
+      return v2db.prepare(sql).all(...params)
+    },
+    close() {},
+  })
+
+  const acp = new FakeAcpClient()
+  const companion = createTestCompanion({
+    socketPath: n.path,
+    retryMs: 20,
+    pushDelayMs: 5,
+    home,
+    policyDir,
+    assistant: true,
+    acpIdleMs: 0,
+    openDb,
+    acp,
+    discoverModels: async () => [],
+  })
+  t.after(() => companion.stop())
+  await companion.start()
+  await n.ready
+
+  // First send hits SQLITE_BUSY during the nativesError metadata check: must fail closed with busy (not bypass the guard).
+  await assert.rejects(
+    n.peer.call('session.send', { session_id: 'ses_asst_disk', text: 'hello' }),
+    (err) => err?.code === 'busy' && err?.data?.delivered === 'none' && err?.data?.retryable === true,
+  )
+  assert.equal(companion.live.has('ses_asst_disk'), false)
+
+  // Next send (DB healthy) hits the nativesError supervision refusal as expected.
+  await assert.rejects(
+    n.peer.call('session.send', { session_id: 'ses_asst_disk', text: 'hello' }),
+    (err) => err?.code === 'assistant_supervision_runtime',
+  )
 })

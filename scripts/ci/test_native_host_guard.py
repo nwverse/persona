@@ -1,5 +1,6 @@
 """Incremental checks for native conversation, task and navigation hosts (#28869)."""
 from pathlib import Path
+import re
 import sys
 import time
 import unittest
@@ -127,6 +128,55 @@ class NativeHosts(unittest.TestCase):
                 found = {scope for _, _, scope in guard.regions(path, source, scopes)}
                 self.assertLessEqual(scopes, found)
 
+    def test_go_linktray_host_is_recognized_only_as_the_managed_ui_surface(self):
+        # The Windows Link tray is a Go host: its catalog and embedded web sources are valid slot sources.
+        for path in (
+            "server/internal/linktray/action_catalog.go",
+            "server/internal/linktray/tray_panel_windows.go",
+            "server/internal/linktray/tray_pair_windows.go",
+            "server/internal/linktray/model.go",
+            "server/internal/linktray/web/panel.js",
+            "server/internal/linktray/web/pair.html",
+            "server/internal/linktray/web/tokens.css",
+        ):
+            self.assertTrue(slots.valid_source(path), path)
+        # Tests, artwork, the command assembly and ordinary server Go stay out of the UI host recognition.
+        for path in (
+            "server/internal/linktray/action_catalog_test.go",
+            "server/internal/linktray/icons_test.go",
+            "server/internal/linktray/art/helper-48.png",
+            "server/cmd/persona-link/tray_windows.go",
+            "server/internal/linktray/model.go.bak",
+            "server/internal/link.go",
+        ):
+            self.assertFalse(slots.valid_source(path), path)
+        # The registered Windows row is additive and every declared source exists in the tree.
+        windows = [row for row in CATALOG.entries if row[0] == "persona-link" and row[1] == "windows-tray-menu"]
+        self.assertTrue(windows)
+        for path in CATALOG.source_paths:
+            if path.startswith(discovery.GO_UI_HOST_PREFIX):
+                self.assertTrue((ROOT / path).is_file(), path)
+
+    def test_go_linktray_slot_declarations_are_live(self):
+        # The lexical native guard parses only swift/kt/ets, so enforce Go liveness explicitly: every builder or
+        # binding registered for the Windows Link row must still be declared in its source, or a rename/delete leaves
+        # a stale slot (#34050 review P2).
+        go_func = re.compile(r"func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\b")
+        js_func = re.compile(r"\bfunction\s+([A-Za-z_]\w*)\b")
+        for entry in CATALOG.entries:
+            if len(entry) < 6:
+                continue
+            client, surface, _adapter, path, role, name = entry[:6]
+            if client != "persona-link" or surface != "windows-tray-menu":
+                continue
+            source = read(path)
+            if path.endswith(".go"):
+                self.assertIn(name, set(go_func.findall(source)),
+                              f"{path}: registered {role} {name!r} has no Go function/method declaration")
+            elif path.endswith(".js"):
+                self.assertIn(name, set(js_func.findall(source)),
+                              f"{path}: registered {role} {name!r} has no JS function declaration")
+
     def test_declared_native_hosts_supply_actions_without_page_discovery(self):
         sources = {path: read(path) for path in CATALOG.builders}
         exact = guard.snapshot(sources, CATALOG, guard.Source, set())
@@ -134,7 +184,17 @@ class NativeHosts(unittest.TestCase):
         self.assertEqual(set(sources) - covered, set())
 
     def test_production_bindings_without_page_discovery(self):
+        assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         cases = [
+            (assistant, 'if (showDirectionMark) {', 'JIcon(extra, null)\nif (showDirectionMark) {', 'ConversationRow'),
+            (assistant, 'isLeader && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
+            (assistant, '.pinned(SecondaryAction.ConversationDirectionMark)', '', 'secondary placement'),
+            (ETS + 'components/AssistantChatMarks.ets', 'this.showDirectionBadges && this.isDirection',
+             'this.isDirection', 'showDirectionBadges'),
+            (ETS + 'components/SidebarDirectionEntry.ets', 'SymbolGlyph(this.showsDirectionBadge',
+             'SymbolGlyph(extra)\nSymbolGlyph(this.showsDirectionBadge', 'SidebarConversationLabel'),
+            (ETS + 'components/SidebarDirectionEntry.ets', 'this.showsDirectionBadge ?', 'true ?', 'showsDirectionBadge'),
+            (INDEX, 'showDirectionBadges: this.showDirectionBadges', 'showDirectionBadges: true', 'showDirectionBadges'),
             (SCREEN, 'onFiles = chrome.onFiles', 'onFiles = null', 'ChatPageTopBar'),
             (TASKS + 'CoreTasksPanes.kt', 'onClick = onToggle', 'onClick = open', 'TasksSessionPaneToggle'),
             (ETS + 'components/ShellHoverDeck.ets', "'fold.hover.prev'", "'fold.hover.jump'", 'hoverDeckPill'),
@@ -158,6 +218,65 @@ class NativeHosts(unittest.TestCase):
                 self.assertIn(old, source)
                 failures = guard.compare({path: source}, {path: source.replace(old, new, 1)}, discover=set())
                 self.assertIn(expected, '\n'.join(failures))
+
+    def test_registered_row_icons_ignore_artwork_but_count_an_extra_mount(self):
+        path = ETS + 'components/AssistantChatMarks.ets'
+        before = read(path)
+        icon = "SymbolGlyph($r('sys.symbol.compass'))"
+        self.assertIn(icon, before)
+        after = before.replace(icon, 'SymbolGlyph(otherSymbol)')
+        self.assertEqual(guard.compare({path: before}, {path: after}, discover=set()), [])
+        self.mutate(path, icon, '\nSymbolGlyph(otherSymbol)', 'AssistantChatTitle')
+
+    def test_conversation_row_marks_use_the_host_and_condition_not_an_icon_name(self):
+        android = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
+        for path, anchor, mark in (
+            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', 'if directionMarkVisible {',
+             'DirectionRowIndicator(tinted: selected)'),
+            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if directionMarkVisible {',
+             'DirectionRowIndicator()'),
+            (android, 'if (showDirectionMark) {', 'JIcon(extra, null)'),
+            (ETS + 'components/AssistantChatMarks.ets', 'if (this.showDirectionBadges && this.isDirection)',
+             "SymbolGlyph($r('sys.symbol.compass'))"),
+        ):
+            source = read(path)
+            self.assertEqual(source.count(anchor), 1)
+            for replacement in (anchor + ' ' + mark + '\n', 'PrioritySignal()\n' + anchor):
+                with self.subTest(path=path, replacement=replacement):
+                    self.blocked(path, source, source.replace(anchor, replacement), 'conversation-row')
+
+    def test_conversation_mark_inherits_all_preceding_branch_conditions(self):
+        path = guard.VIEWS + 'Assistant/AssistantSidebar.swift'
+        source = read(path)
+        branch = 'else if isShell {'
+        self.assertEqual(source.count(branch), 1)
+        self.blocked(path, source, source.replace(branch, branch.replace('isShell', 'false')), 'ConversationMark')
+        restyled = source.replace('ConversationMark(id: s.sessionID)', 'ConversationMark(id: s.sessionID).padding(2)')
+        self.assertNotEqual(source, restyled)
+        self.assertEqual(guard.compare({path: source}, {path: restyled}), [])
+
+    def test_nested_inline_else_preserves_both_conditions(self):
+        source = guard.Source('{ if (outer) { if (first) EmptyView() else if (second) EmptyView() else Mark() } }', 'kt')
+        marks = list(guard.row_marks(source, 0, {}))
+        self.assertEqual(len(marks), 1)
+        _, condition = marks[0]
+        for name in ('outer', 'first', 'second'):
+            self.assertIn(name, condition)
+        self.assertEqual(condition.count('!'), 2)
+
+    def test_loom_conversation_symbol_tracks_selection_and_extra_mounts(self):
+        path = LOOM + 'sidebar.loom'
+        source = read(path)
+        for old, new in (
+            ('displaySymbol(row, "pin")', 'row.isDirection == true ? "compass" : "pin"'),
+            ('WorkIcon(symbol: symbol,', 'WorkIcon(symbol: row.isDirection ? "compass" : symbol,'),
+            ('row.external == true || directionMarkVisible', 'true'),
+            ('WorkIcon(symbol: symbol,', 'Image("star")\nWorkIcon(symbol: symbol,'),
+        ):
+            self.assertIn(old, source)
+            self.blocked(path, source, source.replace(old, new), 'conversation-row')
+        edited = source.replace('"pin"', '"other"').replace('spacing: 6', 'spacing: 9')
+        self.assertEqual(guard.compare({path: source}, {path: edited}), [])
 
     def test_outer_chat_and_assistant_top_bars_and_page_content(self):
         for path in (SCREEN, 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'):
@@ -394,6 +513,8 @@ class NativeHosts(unittest.TestCase):
             (CHAT, toolbar, 'let regex = #/\nButton()\n[")]\n/#'),
             (SCREEN, app_bar, 'val title = """ }\nIconButton(onClick = {}) { } """ // }\n'),
             (INDEX, collection, "let title = `} \n Button().onClick(f)`; /* sheets.push({ action: f }) */"),
+            (INDEX, collection, r"""const p = /['"`({]Button()\/[^/]*\/\*|$/g; /* glob foo/* Button() */"""),
+            (INDEX, collection, r'''const q = `x ${/["`}]Button()/.test(y) ? a / b : /^[a-z]:\//i.test(z)}`;'''),
             (CHAT, toolbar, r'let title = "\(localized("Button { action() }") )"'),
             (SCREEN, app_bar, 'val title = "${localized("IconButton(onClick = run)")}"'),
             (INDEX, collection, 'const copy = `text ${format(`Button().onClick(run)`)}`;'),
@@ -405,6 +526,32 @@ class NativeHosts(unittest.TestCase):
             guard.compare({}, {SCREEN: 'TopAppBar(actions = { IconButton() }) {'})
         with self.assertRaisesRegex(ValueError, 'unterminated regex'):
             guard.Source('let regex = ##/missing/#', 'swift')
+
+    def test_harmony_sources_parse_with_js_regex_literals_and_non_nested_comments(self):
+        # Division stays division while regex literals in expression positions skip quotes, backticks,
+        # escaped slashes, character-class slashes, and /* sequences cleanly.
+        division = guard.Source('const ratio = total / count + (a + b) / c;', 'ets')
+        self.assertEqual(division.words.count('/'), 2)
+        for sample in (
+            r'''const tok = /(?:[\w./]+|'[^']*'|"[^"\\$`]*")+/gy;''',
+            r"const path = !v.startsWith('//') && (/^[a-z]:\//i.test(v) || !/^[^/]+:/.test(v));",
+            r"/* matches glob foo/* cleanly */ const cleaned = raw.replace(/^\.\//, '');",
+            r"if (ok) { run(); } /[\"'`]/.test(text);",
+        ):
+            with self.subTest(sample=sample):
+                guard.Source(sample, 'ets')
+        root = ROOT / 'harmony' / 'entry' / 'src' / 'main' / 'ets'
+        failures = []
+        count = 0
+        for path in sorted(root.rglob('*')):
+            if path.suffix in ('.ts', '.ets'):
+                count += 1
+                try:
+                    guard.Source(path.read_text(encoding='utf-8'), path.suffix.lstrip('.'))
+                except ValueError as error:
+                    failures.append(f'{path.relative_to(ROOT)}: {error}')
+        self.assertGreater(count, 0)
+        self.assertEqual(failures, [])
 
     def test_conditional_content_controls_31079_and_31324(self):
         form = ETS + 'components/InteractionDecisionForm.ets'
@@ -522,6 +669,62 @@ class NativeHosts(unittest.TestCase):
         self.blocked(CHAT, toolbar('Button { open() }'), toolbar('Button { export() }'), 'export')
         self.blocked(SCREEN, 'if (enabled) { Switch(checked, onCheckedChange = setMode) }',
                      'Switch(checked, onCheckedChange = setMode)', 'Switch')
+
+    def test_extra_control_camel_case_regex(self):
+        # An extra control is an uppercase-leading class name ending in a known
+        # control suffix. LowerCamel call sites and ordinary views do not match.
+        for word in ('CapsuleControl', 'FooButton', 'BarToggle'):
+            with self.subTest(word=word):
+                self.assertTrue(guard.extra_control(word))
+        for word in ('fooButton', 'NormalView'):
+            with self.subTest(word=word):
+                self.assertFalse(guard.extra_control(word))
+
+    def _positional_entries(self, source):
+        parsed = guard.Source(source, 'kt')
+        return list(guard.actions('android/platform/capsule/Probe.kt', parsed, 0,
+                                  len(parsed.words), 'probe'))
+
+    def test_positional_actions_extract_key_and_dispatch_by_position(self):
+        self.assertEqual(guard.POSITIONAL_ACTIONS['CapsuleControl'], (1, 2))
+        self.assertEqual(guard.POSITIONAL_ACTIONS['setOnClickPendingIntent'], (0, 1))
+        # CapsuleControl(label, stableTag, onClick): the stable ID is argument 1
+        # and the dispatch is argument 2; the presentation label is ignored.
+        capsule = (
+            'fun probe() {\n'
+            '    CapsuleControl(label, "capsule.more", { showMenu(CapsuleMenu.More) })\n'
+            '}'
+        )
+        self.assertEqual(self._positional_entries(capsule),
+                         [('probe', 'CapsuleControl', 'capsule.more', 'showMenu')])
+        capsule_atomic = 'fun probe() { CapsuleControl(label, "capsule.close", onClose) }'
+        self.assertEqual(self._positional_entries(capsule_atomic),
+                         [('probe', 'CapsuleControl', 'capsule.close', 'onClose')])
+        # setOnClickPendingIntent(viewId, pendingIntent): the view ID is argument
+        # 0 and the PendingIntent dispatch is argument 1.
+        pending = (
+            'fun probe() {\n'
+            '    setOnClickPendingIntent(R.id.quota_card, '
+            'PendingIntent.getActivity(context, 0, open, 0))\n'
+            '}'
+        )
+        self.assertEqual(self._positional_entries(pending),
+                         [('probe', 'setOnClickPendingIntent', 'R.id.quota_card', 'getActivity')])
+        pending_bare = 'fun probe() { setOnClickPendingIntent(R.id.refresh, pendingIntent) }'
+        self.assertEqual(self._positional_entries(pending_bare),
+                         [('probe', 'setOnClickPendingIntent', 'R.id.refresh', 'pendingIntent')])
+
+    def test_positional_actions_reject_short_and_lookalike_sources(self):
+        for source in (
+            # Fewer arguments than the key/target positions require.
+            'fun probe() { CapsuleControl(label, "capsule.more") }',
+            'fun probe() { setOnClickPendingIntent(R.id.only) }',
+            # Membership is exact and case-sensitive, not a substring or lowerCamel match.
+            'fun probe() { capsuleControl(label, "tag", { go() }) }',
+            'fun probe() { setOnClickPendingIntentExtra(R.id.x, y) }',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self._positional_entries(source), [])
 
 
 if __name__ == '__main__':

@@ -23,7 +23,7 @@ import { OpencodeAcpClient, opencodeCliMajorOf, privateAcpArgs } from './acp.js'
 import { createAssistantWorkers } from './assistant-workers.js'
 import { isMemoryWritePath } from './memory-write.js'
 import { createSupervisionStore, policyEnvironment, policyFingerprint, supportsSystemPrompt } from './supervision.js'
-import { defaultDbPath, openReadOnly } from './db.js'
+import { defaultDbPath, defaultPtyDir, openReadOnly } from './db.js'
 import {
   COMPACT_NOTICE,
   acpPermissionCard,
@@ -34,10 +34,12 @@ import {
   hydrateSessionParts,
   imageOf,
   isCompactCommand,
+  isProcessAlive,
   lastText,
   loadBackgroundShells,
   loadBlobImage,
   messageItems,
+  probeOpencodePtyPipes,
   promptWithContext,
   toolInput,
   toolName,
@@ -191,6 +193,12 @@ export function createOpencodeCompanion(options = {}) {
   const displayName = typeof options.displayName === 'string' && options.displayName.trim() ? options.displayName.trim() : label
   const assistantEnabled = options.assistant !== false
   const openDb = options.openDb || (() => openReadOnly(options.dbPath || defaultDbPath(env, home)))
+  const ptyEnv = options.env || (options.home ? {} : process.env)
+  const ptyDir = options.ptyDir ?? defaultPtyDir(ptyEnv, home)
+  const isPidAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : isProcessAlive
+  const probePtyPipes = typeof options.probePtyPipes === 'function'
+    ? options.probePtyPipes
+    : (ptyDir ? () => probeOpencodePtyPipes(ptyDir, { isPidAlive }) : undefined)
   const discoverModelsFn = options.discoverModels || (() => discoverCliModels({ bin, env }))
 
   const explicitDefaultModel = typeof options.model === 'string' && options.model.trim()
@@ -214,6 +222,7 @@ export function createOpencodeCompanion(options = {}) {
 
   let db
   let dbFailedAt = 0
+  let dbMissing = false
   let schemaKind = '' // 'v2' | 'v1' | ''
   let listCache = { at: 0, rows: [] }
   let stopped = false
@@ -222,7 +231,7 @@ export function createOpencodeCompanion(options = {}) {
   let assistantWorkers
   let assistantReaper
   const acpEnv = buildAcpEnv(env)
-  const acpOptions = { bin, args: options.args, cwd: home, env: acpEnv, log, cliMajor: options.cliMajor || (() => opencodeCliMajorOf(bin, acpEnv)) }
+  const acpOptions = { bin, args: options.args, cwd: home, env: acpEnv, log, now, cliMajor: options.cliMajor || (() => opencodeCliMajorOf(bin, acpEnv)) }
   const policyStore = options.policyStore || createSupervisionStore({ home, bin, env: acpOptions.env, directory: options.policyDir })
   let supervisionReady = null
   let nativesError = null
@@ -266,7 +275,16 @@ export function createOpencodeCompanion(options = {}) {
           session.abort?.abort()
           for (const ask of session.asks) ask.abort()
           rt.sessionsChanged(0)
+        } else if (!stopped) {
+          listCache.at = 0
+          rt.sessionsChanged(0)
         }
+      }
+    })
+    else client.on('process', (pid) => {
+      if (!pid && !stopped) {
+        listCache.at = 0
+        rt.sessionsChanged(0)
       }
     })
     return client
@@ -413,6 +431,10 @@ export function createOpencodeCompanion(options = {}) {
       session.loadedGeneration = 0
       session.mcpRoute?.release()
       session.mcpRoute = null
+      if (!stopped) {
+        listCache.at = 0
+        rt.sessionsChanged(0)
+      }
     },
   })
 
@@ -684,19 +706,37 @@ export function createOpencodeCompanion(options = {}) {
   let jobsFor
   let jobsPresent = false
 
-  async function database() {
+  const DB_READ_ERROR = Symbol('db_read_error')
+  const DB_MISSING = Symbol('db_missing')
+
+  function isDbNotFoundError(err) {
+    return err?.code === 'ENOENT' || /^opencode database not found:/i.test(String(err?.message))
+  }
+
+  function dbUnavailableError() {
+    return new RpcError('OpenCode database is temporarily unavailable; try again shortly', 'busy', { delivered: 'none', retryable: true })
+  }
+
+  async function database(forceRetry = false) {
     if (db) return db
-    if (dbFailedAt && now() - dbFailedAt < 60_000) return null
+    if (!forceRetry && dbFailedAt && now() - dbFailedAt < 60_000) return null
     try {
-      db = await openDb()
-      dbFailedAt = 0
-      schemaKind = ''
-      partsFor = undefined
-      partsPresent = false
-      jobsFor = undefined
-      jobsPresent = false
+      const opened = await openDb()
+      if (opened) {
+        db = opened
+        dbFailedAt = 0
+        dbMissing = false
+        schemaKind = ''
+        partsFor = undefined
+        partsPresent = false
+        jobsFor = undefined
+        jobsPresent = false
+      } else {
+        dbMissing = false
+      }
     } catch (err) {
       dbFailedAt = now()
+      dbMissing = isDbNotFoundError(err)
       log(`persona: opencode db: ${err.message}`)
     }
     return db ?? null
@@ -705,6 +745,8 @@ export function createOpencodeCompanion(options = {}) {
   function resetDbIfClosed(err) {
     if (/not an? (database|open)|closed/i.test(String(err?.message))) {
       db = undefined
+      dbFailedAt = 0
+      dbMissing = false
       schemaKind = ''
       partsFor = undefined
       partsPresent = false
@@ -713,29 +755,24 @@ export function createOpencodeCompanion(options = {}) {
     }
   }
 
-  const DB_READ_ERROR = Symbol('db_read_error')
-
-  async function queryRowsOrNull(sql, ...params) {
-    const d = await database()
-    if (!d) return null
+  async function runQuery(strict, sql, params) {
+    const d = await database(strict && !dbMissing)
+    if (!d) {
+      if (strict) throw dbMissing ? DB_MISSING : DB_READ_ERROR
+      return []
+    }
     try {
       return d.all(sql, ...params)
     } catch (err) {
       log(`persona: opencode query: ${err.message}`)
       resetDbIfClosed(err)
-      return null
+      if (strict) throw DB_READ_ERROR
+      return []
     }
   }
 
-  async function queryRows(sql, ...params) {
-    return (await queryRowsOrNull(sql, ...params)) ?? []
-  }
-
-  async function queryRowsStrict(sql, ...params) {
-    const rows = await queryRowsOrNull(sql, ...params)
-    if (rows === null) throw DB_READ_ERROR
-    return rows
-  }
+  const queryRows = (sql, ...params) => runQuery(false, sql, params)
+  const queryRowsStrict = (sql, ...params) => runQuery(true, sql, params)
 
   async function detectSchema(strict = false) {
     if (schemaKind) return schemaKind
@@ -758,9 +795,9 @@ export function createOpencodeCompanion(options = {}) {
   }
 
   async function hasSessionPartTable(strict = false) {
-    const d = await database()
+    const d = await database(strict && !dbMissing)
     if (!d) {
-      if (strict) throw DB_READ_ERROR
+      if (strict) throw dbMissing ? DB_MISSING : DB_READ_ERROR
       return false
     }
     if (partsFor === d && partsPresent) return true
@@ -881,7 +918,7 @@ export function createOpencodeCompanion(options = {}) {
 
   // A conversation that moved to new native sessions (rotateNative) reads as one transcript: each native session's
   // items follow the previous one's, their seq numbers shifted past it. `segments` maps a seq back to its session.
-  async function readChainItems(id, clientMsgIdFor) {
+  async function readChainItems(id, clientMsgIdFor, { throwOnDbError = false } = {}) {
     const chain = policyStore.chainOf(id)
     try {
       if (chain.length === 1) return await readDbItems(id, clientMsgIdFor)
@@ -919,7 +956,11 @@ export function createOpencodeCompanion(options = {}) {
       }
       return merged
     } catch (err) {
-      if (err === DB_READ_ERROR) return null
+      if (err === DB_MISSING) return null
+      if (err === DB_READ_ERROR) {
+        if (throwOnDbError) throw dbUnavailableError()
+        return null
+      }
       throw err
     }
   }
@@ -965,7 +1006,7 @@ export function createOpencodeCompanion(options = {}) {
         revert = appendRevertKey(revert, native, meta.revert)
       }
     } catch (err) {
-      if (err === DB_READ_ERROR) return null
+      if (err === DB_READ_ERROR || err === DB_MISSING) return null
       throw err
     }
     return found ? { toSeq, revert } : null
@@ -1339,6 +1380,22 @@ export function createOpencodeCompanion(options = {}) {
       rows.map((r) => live.get(r.session_id)?.native || r.session_id),
       hasJobTable,
       now(),
+      {
+        hasPartTable: () => hasSessionPartTable(false),
+        checkMessages: true,
+        isPidAlive,
+        probePtyPipes,
+        includeRunning: (nativeId) => {
+          const id = ownerOf(nativeId)
+          return live.has(id) && !closedSessions.has(id)
+        },
+        sessionProcess: (nativeId) => {
+          const s = live.get(ownerOf(nativeId))
+          if (!s || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
+          const acp = s.assistant ? s.worker?.acp : sharedAcp
+          return { alive: Boolean(acp?.pid), startedAt: Number(acp?.startedAt) || 0 }
+        },
+      },
     )
     for (const r of rows) {
       const bg = bgMap.get(live.get(r.session_id)?.native || r.session_id)
@@ -1510,7 +1567,7 @@ export function createOpencodeCompanion(options = {}) {
         dbData: null,
       }
     }
-    const dbData = await readChainItems(id)
+    const dbData = await readChainItems(id, undefined, { throwOnDbError: true })
     if (dbData) {
       return {
         items: dbData.items,
@@ -1547,7 +1604,7 @@ export function createOpencodeCompanion(options = {}) {
     const [seqText, idxText] = String(params.item_id).split('#')
     const seq = Number(seqText)
     const idx = Number(idxText)
-    const dbData = c.dbData ?? await readChainItems(params.session_id, clientMsgIdLookup(live.get(params.session_id)))
+    const dbData = c.dbData ?? await readChainItems(params.session_id, clientMsgIdLookup(live.get(params.session_id)), { throwOnDbError: true })
     if (dbData?.meta?._schema === 'v1' && Number.isSafeInteger(seq) && seq >= 1) {
       const msg = dbData.messages?.[seq - 1]
       const rawParts = msg ? (dbData.partsByMessage.get(msg.id) ?? []).map((p) => {
@@ -1557,11 +1614,16 @@ export function createOpencodeCompanion(options = {}) {
       if (img) return img
     } else if (dbData?.meta?._schema === 'v2' && Number.isSafeInteger(seq) && seq >= 1) {
       const at = segmentOf(dbData, seq) ?? { native: params.session_id, seq }
-      const [r] = await queryRows('select id, seq, type, data from session_message where session_id = ? and seq = ?', at.native, at.seq)
-      if (r) {
-        const msg = fromRow(r)
-        const img = imageOf(msg, idx) || await loadBlobImage(queryRows, { sessionId: at.native, msg, seq: at.seq, idx })
-        if (img) return img
+      try {
+        const [r] = await queryRowsStrict('select id, seq, type, data from session_message where session_id = ? and seq = ?', at.native, at.seq)
+        if (r) {
+          const msg = fromRow(r)
+          const img = imageOf(msg, idx) || await loadBlobImage(queryRowsStrict, { sessionId: at.native, msg, seq: at.seq, idx })
+          if (img) return img
+        }
+      } catch (err) {
+        if (err === DB_READ_ERROR) throw dbUnavailableError()
+        if (err !== DB_MISSING) throw err
       }
     }
     throw new RpcError(`no image ${params.item_id}`, 'not_found')
@@ -2094,11 +2156,17 @@ export function createOpencodeCompanion(options = {}) {
     if (s) return s
     if (nativesError && assistantEnabled) {
       // Without the native-session map a rotated conversation would resume the session it left, and its old policy.
-      const meta = await readDbSessionMeta(id)
+      let meta = null
+      try {
+        meta = await readDbSessionMeta(id, true)
+      } catch (err) {
+        if (err === DB_READ_ERROR) throw dbUnavailableError()
+        if (err !== DB_MISSING) throw err
+      }
       if (meta && isAssistantDir(meta.directory || home, home)) throw new RpcError('OpenCode could not read which session this conversation runs on. Nothing was sent.', SUPERVISION_ERROR_CODE)
     }
     if (nativeOwner.has(id) || checkSessions.has(id) || policyStore.absorbed().has(id)) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
-    const dbData = await readChainItems(id)
+    const dbData = await readChainItems(id, undefined, { throwOnDbError: true })
     if (!dbData) throw new RpcError(`opencode 里没有这个会话（${id}）`, 'not_found')
     const cwd = dbData.meta.directory || home
     s = createLiveState(id, cwd, {
@@ -2651,6 +2719,8 @@ export function createOpencodeCompanion(options = {}) {
     rt.stop()
     try { db?.close() } catch {}
     db = undefined
+    dbFailedAt = 0
+    dbMissing = false
   }
 
   return {

@@ -418,7 +418,8 @@ function compatibleFullRecord(
   if (!compactStep.created_at || fullCandidate.created_at !== compactStep.created_at) return false;
   if (fullCandidate.type !== "USER_INPUT" || (compactStep.type && fullCandidate.type !== compactStep.type)) return false;
   if (!explicitInput(fullCandidate)) return false;
-  if (fullCandidate.status === "CANCELLED" || fullCandidate.status === "CANCELED") return false;
+  const fullStatus = fullCandidate.status?.replace(/^CORTEX_STEP_STATUS_/, "");
+  if (fullStatus === "CANCELLED" || fullStatus === "CANCELED") return false;
   if (compactStep.status && fullCandidate.status !== compactStep.status) return false;
   if (compactStep.source && fullCandidate.source && fullCandidate.source !== compactStep.source) return false;
   if (compactStep.client_msg_id && compactStep.client_msg_id !== expectedClientMsgId) return false;
@@ -867,7 +868,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     return false;
   }
 
-  async function reconcile(rawId: string, steps: readonly NativeStep[], stopped: () => boolean) {
+  async function reconcile(rawId: string, steps: readonly NativeStep[], stopped: () => boolean, readCtrl?: unknown) {
     const state = journal.state(rawId);
     if (!state || isCheckedFresh(state, steps)) return;
     const byId = new Map<string, QueuedInput>(), byOrdinal = new Map<number, QueuedInput | null>();
@@ -1109,7 +1110,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     async function loadFullSteps() {
       if (fullCache === undefined) {
         fullSig = companionSig(fullPath);
-        const res = await readTranscriptAsync(brain, true);
+        const res = await readTranscriptAsync(brain, true, readCtrl ? { priority: "low", _parentCtrl: readCtrl } : { priority: "low" });
         fullCache = res.compact ? null : (res.steps as readonly NativeStep[]);
       }
       return fullCache;
@@ -1117,7 +1118,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     async function loadCompactSteps() {
       if (compactCache === undefined) {
         compactSig = companionSig(compactPath);
-        const res = await readTranscriptAsync(brain, false);
+        const res = await readTranscriptAsync(brain, false, readCtrl ? { priority: "low", _parentCtrl: readCtrl } : { priority: "low" });
         compactCache = res.steps.length ? (res.steps as readonly NativeStep[]) : null;
       }
       return compactCache;

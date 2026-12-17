@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -52,15 +51,39 @@ func HistorySegments(c *db.LogicalConversation, includeBeforeClear bool) []logwi
 	return segs
 }
 
+// equivalentSourceHistoryStore is the optional narrow hook a store may implement to record
+// an equivalent transport-only source history token without rotating the logical
+// conversation's history. Stores without it simply ignore the equivalent observation on
+// the read path; the authoritative sweep still updates the literal token later.
+type equivalentSourceHistoryStore interface {
+	ObserveConversationSourceEquivalent(ctx context.Context, machine, session, history string) error
+}
+
 // ObserveReadSource records a newly discovered source history generation during a read path.
 // Unchanged generations skip Postgres entirely to avoid needless transactions and NOWAIT locks;
 // transient ErrConversationSwitchBusy contention during read-path metadata updates is treated
 // as non-fatal because CheckRead enforces snapshot consistency at the end of the read.
+// Equivalent transport-only suffix changes are recorded without rotating the conversation
+// history, and a retired frozen segment's pinned generation is never rewritten by a live
+// source observation.
 func (c *Component) ObserveReadSource(ctx context.Context, st ports.LogicalConversationStore, seg logwire.Segment, history string) error {
 	if history == "" {
 		return c.host.Refusal(ctx, "missing_generation")
 	}
 	if seg.SourceHistory == history {
+		return nil
+	}
+	if seg.FrozenEnd != nil && seg.State == "retired" && seg.SourceHistory != "" && db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		return nil
+	}
+	if db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		if narrow, ok := st.(equivalentSourceHistoryStore); ok {
+			err := narrow.ObserveConversationSourceEquivalent(ctx, seg.MachineID, seg.SessionID, history)
+			if errors.Is(err, db.ErrConversationSwitchBusy) {
+				return nil
+			}
+			return err
+		}
 		return nil
 	}
 	err := st.ObserveConversationSource(ctx, seg.MachineID, seg.SessionID, history)
@@ -560,6 +583,27 @@ func (s *Component) CheckRead(ctx context.Context, st ports.LogicalConversationS
 	return nil
 }
 
+// segmentStarredItemIDs projects public stars onto one physical history. The first
+// segment accepts both legacy bare IDs and stars explicitly scoped to that segment.
+func segmentStarredItemIDs(seg logwire.Segment, starred []string) []string {
+	var out []string
+	for _, id := range starred {
+		if seg.Ordinal > 1 {
+			if source, ok := seg.SourceItemID(id); ok {
+				out = append(out, source)
+			}
+			continue
+		}
+		segment, source, scoped := proto.ParseSegmentItemID(id)
+		if !scoped {
+			out = append(out, id)
+		} else if segment == seg.ID {
+			out = append(out, source)
+		}
+	}
+	return out
+}
+
 func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (json.RawMessage, error) {
 	out := proto.UserInputIndex{History: c.History, Inputs: []proto.UserInputPosition{}, ClearFloorSeq: c.ClearFloorSeq}
 	for _, seg := range HistorySegments(c, p.IncludeBeforeClear) {
@@ -575,7 +619,7 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 			if len(p.PendingToolUseIDs) > 0 {
 				params["pending_tool_use_ids"] = p.PendingToolUseIDs
 			}
-			if segStars := views.SegmentStarredItemIDs(seg, p.StarredItemIDs); len(segStars) > 0 {
+			if segStars := segmentStarredItemIDs(seg, p.StarredItemIDs); len(segStars) > 0 {
 				params["starred_item_ids"] = segStars
 			}
 		}

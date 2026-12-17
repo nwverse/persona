@@ -1123,14 +1123,39 @@ describe('antigravity transcript and tool mapping', () => {
     const cpMapped = stepsToItems(withCheckpoint, { turnEnded: true })
     assert.deepEqual(cpMapped.items.map((it) => [it.seq, it.kind]), [[1, 'text'], [2, 'text'], [2, 'turn_duration'], [3, 'notice']])
 
-    // Open tool calls, tool results, and errors never emit turn_duration even with turnEnded: true.
+    // Open tool calls and tool results never emit turn_duration even with turnEnded: true.
     for (const openSteps of [
       [turn1[0], { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Running', tool_calls: [{ name: 'run_command', args: {} }] }],
       [turn1[0], { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at, content: 'Output' }],
-      [turn1[0], { step_index: 1, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', created_at: at, content: 'Boom' }],
     ]) {
       assert.equal(stepsToItems(openSteps, { turnEnded: true }).items.some((it) => it.kind === 'turn_duration'), false)
     }
+
+    // Error-ended turns emit agy_turn_end when turnEnded: true (and omit it while turnEnded is unset/false).
+    const errTurn = [turn1[0], { step_index: 1, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', created_at: at, content: 'Boom' }]
+    assert.equal(stepsToItems(errTurn).items.some((it) => it.kind === 'turn_duration'), false)
+    const errEnded = stepsToItems(errTurn, { turnEnded: true })
+    assert.equal(errEnded.items.at(-1).kind, 'turn_duration')
+    assert.equal(errEnded.items.at(-1).turn_duration.source, 'agy_turn_end')
+    assert.equal(errEnded.turnError?.turn_error, 'Boom')
+
+    // Stream interruption after partial assistant text still emits the native "已中断" notice.
+    const interruptedAfterText = stepsToItems([
+      turn1[0],
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Half done' },
+      { step_index: 2, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', created_at: at, content: 'The stream was interrupted.' },
+    ], { turnEnded: true })
+    assert.equal(interruptedAfterText.items.at(-1).kind, 'notice')
+    assert.equal(interruptedAfterText.items.at(-1).text, '已中断')
+
+    // Cancelled tool or planner step emits "已中断" when turnEnded: true.
+    const cancelledTool = stepsToItems([
+      turn1[0],
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Run', tool_calls: [{ name: 'run_command', args: {} }] },
+      { step_index: 2, source: 'MODEL', type: 'RUN_COMMAND', status: 'CORTEX_STEP_STATUS_CANCELLED', created_at: at, content: '' },
+    ], { turnEnded: true })
+    assert.equal(cancelledTool.items.at(-1).kind, 'notice')
+    assert.equal(cancelledTool.items.at(-1).text, '已中断')
 
     // Starting turn 2 keeps turn 1's turn_duration stable while turn 2 stays open until turnEnded: true.
     const turn2Open = [
@@ -1739,5 +1764,101 @@ describe('antigravity transcript and tool mapping', () => {
     const fifoResults = fifo.items.filter((it) => it.kind === 'tool_result')
     assert.equal(fifoResults[0].tool_use_id, fifoUses[0].tool_use_id)
     assert.equal(fifoResults[1].tool_use_id, fifoUses[1].tool_use_id)
+  })
+
+  it('normalizes default_api:-prefixed built-in and Persona MCP tools while preserving unmapped names and spoof guards', () => {
+    assert.equal(mapToolName('default_api:run_command'), 'Bash')
+    assert.equal(mapToolName(' default_api:view_file '), 'Read')
+    assert.equal(mapToolName('default_api:write_file'), 'Write')
+    assert.equal(mapToolName('default_api:multi_replace_file_content'), 'MultiEdit')
+    assert.equal(mapToolName('default_api:notebook_edit'), 'NotebookEdit')
+    assert.equal(mapToolName('default_api:invoke_subagent'), 'Agent')
+    assert.equal(mapToolName('default_api:mcp_persona_notify_user'), 'mcp__persona__notify_user')
+    // Unmapped default_api: names and Run-title spoofs must remain untouched.
+    assert.equal(mapToolName('default_api:custom_tool'), 'default_api:custom_tool')
+    assert.equal(mapToolName('default_api:Run mcp_persona_todo_decisions'), 'default_api:Run mcp_persona_todo_decisions')
+
+    assert.deepEqual(
+      mapToolCall('default_api:run_command', { CommandLine: 'go test ./...', toolSummary: 'Run tests' }),
+      { toolName: 'Bash', toolInput: { command: 'go test ./...', description: 'Run tests' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:view_file', { AbsolutePath: '/repo/a.go' }),
+      { toolName: 'Read', toolInput: { file_path: '/repo/a.go' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:multi_replace_file_content', {
+        TargetFile: '/repo/b.go',
+        ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }],
+      }),
+      {
+        toolName: 'MultiEdit',
+        toolInput: {
+          file_path: '/repo/b.go',
+          ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }],
+        },
+      },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:notebook_edit', { TargetFile: '/repo/n.ipynb', cell_number: 1 }),
+      { toolName: 'NotebookEdit', toolInput: { TargetFile: '/repo/n.ipynb', cell_number: 1, notebook_path: '/repo/n.ipynb' } },
+    )
+    assert.deepEqual(
+      mapToolCall('default_api:mcp_persona_persona_call', { name: 'kb_get', arguments: { id: 'doc-9' } }),
+      { toolName: 'mcp__persona__kb_get', toolInput: { id: 'doc-9' } },
+    )
+
+    assert.deepEqual(
+      mapPermissionToolCall({ name: 'default_api:run_command', kind: 'execute', title: 'git status', rawInput: {} }),
+      { toolName: 'Bash', toolInput: { command: 'git status', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'default_api:run_command',
+        kind: 'execute',
+        title: 'default_api:run_command',
+        rawInput: { CommandLine: 'ls' },
+      }),
+      { toolName: 'Bash', toolInput: { command: 'ls', description: '' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        _meta: { toolName: 'default_api:write_file' },
+        kind: 'edit',
+        title: 'File /repo/out.txt',
+        rawInput: { Content: 'hello' },
+      }),
+      { toolName: 'Write', toolInput: { file_path: '/repo/out.txt', content: 'hello' } },
+    )
+    assert.deepEqual(
+      mapPermissionToolCall({
+        name: 'default_api:view_file',
+        kind: 'read',
+        title: 'File /repo/in.txt',
+        rawInput: {},
+      }),
+      { toolName: 'Read', toolInput: { file_path: '/repo/in.txt' } },
+    )
+
+    const { items } = stepsToItems([
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-10T10:00:00Z',
+        tool_calls: [
+          { name: 'default_api:run_command', args: { CommandLine: 'echo ok' } },
+          { name: 'default_api:view_file', args: { AbsolutePath: '/repo/main.go' } },
+        ],
+      },
+    ])
+    assert.deepEqual(
+      items.map((it) => [it.tool_name, it.tool_input]),
+      [
+        ['Bash', { command: 'echo ok', description: '' }],
+        ['Read', { file_path: '/repo/main.go' }],
+      ],
+    )
   })
 })

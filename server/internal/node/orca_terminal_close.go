@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -368,17 +368,7 @@ func orcaCloseProcessTree(procs map[int]proc, shell, agent int) bool {
 }
 
 func orcaCloseEnvMatches(env, pane string) bool {
-	var agent, key string
-	for entry := range strings.SplitSeq(env, "\x00") {
-		name, value, _ := strings.Cut(entry, "=")
-		switch name {
-		case "PERSONA_AGENT":
-			agent = value
-		case orcaPaneEnv:
-			key = value
-		}
-	}
-	return agent == "1" && key == pane
+	return termhost.OrcaCloseEnvMatches(env, pane)
 }
 
 // closeOrcaTaskSpace retires the task's stopped terminals individually. The
@@ -436,12 +426,12 @@ func (n *Node) closeOrcaTaskSpace(ctx context.Context, task, workspace string) (
 }
 
 func (n *Node) closeStoppedOrcaTaskTab(ctx context.Context, h *orcaHost, id string, st sessionState) (bool, error) {
-	unlock, ok := n.recovery.tryLock(id)
+	unlock, ok := n.execution().Recovery().TryTake(id)
 	if !ok {
 		return false, orcaTerminalRefusal()
 	}
 	defer unlock()
-	unlockTyping, ok := n.typing.tryLock(id)
+	unlockTyping, ok := n.execution().Writes().TryTake(id)
 	if !ok {
 		return false, orcaTerminalRefusal()
 	}

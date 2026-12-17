@@ -38,7 +38,7 @@ func TestLarkCLIResourceDownloadIsRead(t *testing.T) {
 	for _, risk := range []string{"write", ""} {
 		for _, out := range safeOutputs {
 			v := classifyLark(dl+out, nil, "", func([]string) string { return risk })
-			if len(v.calls) != 1 || v.calls[0].Risk != "read" || v.cliWrite {
+			if len(v.Calls) != 1 || v.Calls[0].Risk != "read" || v.CliWrite {
 				t.Fatalf("risk %q, %q: verdict = %+v", risk, out, v)
 			}
 		}
@@ -60,13 +60,13 @@ func TestLarkCLIResourceDownloadIsRead(t *testing.T) {
 			" --output lark-im-resources/safe -- .zshrc", " --output lark-im-resources/safe stray",
 			" --output lark-im-resources/safe -qo .zshrc", " --output lark-im-resources/safe --unknown x"} {
 			v := classifyLark(dl+out, nil, "", func([]string) string { return risk })
-			if len(v.calls) != 1 || v.calls[0].Risk == "read" || !v.cliWrite {
+			if len(v.Calls) != 1 || v.Calls[0].Risk == "read" || !v.CliWrite {
 				t.Fatalf("risk %q, %q: verdict = %+v, want a write", risk, out, v)
 			}
 		}
 	}
 	v := classifyLark(dl+" --output lark-im-resources/x.png", nil, "", func([]string) string { return "high-risk-write" })
-	if len(v.calls) != 1 || v.calls[0].Risk != "high-risk-write" {
+	if len(v.Calls) != 1 || v.Calls[0].Risk != "high-risk-write" {
 		t.Fatalf("a high-risk rating: verdict = %+v", v)
 	}
 	// Other downloads and the writes next to it stay writes.
@@ -77,7 +77,7 @@ func TestLarkCLIResourceDownloadIsRead(t *testing.T) {
 		`ssh host.example 'sh -c "` + dl + ` --output /tmp/lark-im-resources/x.png"'`,
 	} {
 		v := classifyLark(cmd, nil, "", func([]string) string { return "write" })
-		if len(v.calls) != 1 || v.calls[0].Risk != "write" || !v.cliWrite {
+		if len(v.Calls) != 1 || v.Calls[0].Risk != "write" || !v.CliWrite {
 			t.Fatalf("%s: verdict = %+v", cmd, v)
 		}
 	}
@@ -134,9 +134,9 @@ func TestLarkReadGroupCommandsDefaultMode(t *testing.T) {
 			cwd := t.TempDir()
 			p, c, _ := newFakeCodex(t, n, cwd)
 			p.id, c.threadID = testThread, testThread
-			n.procs[testThread] = p
-			n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour)
-			n.larkCfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
+			n.processes.Register(testThread, "", p)
+			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
+			n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
 			n.larkRisks = map[string]string{"\x00im +messages-resources-download": "write", "\x00im +chat-messages-list": "read",
 				"\x00im +threads-messages-list": "read"}
 			n.noteModes(testThread, "default", "")

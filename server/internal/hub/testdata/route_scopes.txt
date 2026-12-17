@@ -134,6 +134,8 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/machines/{mid}/held-starts/{op}
 -                    DELETE /api/v1/machines/{mid}/launchers/{name}/models/custom
 -                    DELETE /api/v1/managers/{id}
+-                    DELETE /api/v1/meetings/bookings/{id}
+-                    DELETE /api/v1/meetings/joins/{id}
 -                    DELETE /api/v1/model-config/direction-pins/{direction}
 -                    DELETE /api/v1/model-profiles
 -                    DELETE /api/v1/model-profiles/{id}
@@ -560,8 +562,11 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/machines/{mid}/toolchain
 -                    GET /api/v1/managers
 -                    GET /api/v1/managers/{id}/navigation/placements
+-                    GET /api/v1/meetings/bookings
+-                    GET /api/v1/meetings/joins/{id}
 -                    GET /api/v1/meetings/lark/join/{id}
 -                    GET /api/v1/meetings/lark/upcoming
+-                    GET /api/v1/meetings/upcoming
 -                    GET /api/v1/messaging
 -                    GET /api/v1/messaging/{source}/conversations/{id}/senders
 -                    GET /api/v1/metrics
@@ -814,11 +819,14 @@ agents.control       POST /api/v1/agents/sessions/{id}/read
 -                    POST /api/v1/assistant/ai-search
 -                    POST /api/v1/assistant/approvals/{id}/explanation
 -                    POST /api/v1/assistant/autonomy/audit/{id}/rollback
+-                    POST /api/v1/assistant/calls/{id}/feedback
 -                    POST /api/v1/assistant/calls/{id}/state
 -                    POST /api/v1/assistant/captures
+-                    POST /api/v1/assistant/conversation-groups/apply
 -                    POST /api/v1/assistant/conversation-groups/rename
 -                    POST /api/v1/assistant/conversation-switches
 assistant.ask        POST /api/v1/assistant/conversations
+-                    POST /api/v1/assistant/conversations/organize
 -                    POST /api/v1/assistant/conversations/{id}/archive
 -                    POST /api/v1/assistant/conversations/{id}/aside
 -                    POST /api/v1/assistant/conversations/{id}/aside/promote
@@ -909,7 +917,9 @@ assistant.start_defaults POST /api/v1/assistant/start-defaults/preview
 -                    POST /api/v1/assistant/track-kinds
 spaces               POST /api/v1/assistant/tracks
 spaces               POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages
+-                    POST /api/v1/assistant/tracks/{slug}/space-md/adopt
 -                    POST /api/v1/assistant/urgent-call/test
+-                    POST /api/v1/assistant/urgent-call/undo-tighten
 -                    POST /api/v1/assistant/warm
 -                    POST /api/v1/assistant/watches/{id}/pause
 -                    POST /api/v1/assistant/watches/{id}/resume
@@ -942,6 +952,7 @@ decisions.raise      POST /api/v1/bots/feishu/todo-confirmations
 -                    POST /api/v1/collab/groups/{id}/roundtable
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/pause
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/stop
+-                    POST /api/v1/collab/groups/{id}/runs/{run}/summary
 -                    POST /api/v1/collab/groups/{id}/takeover
 -                    POST /api/v1/connectors/sent/auto-allow-rules
 -                    POST /api/v1/connectors/sent/chat-rules
@@ -1125,6 +1136,10 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/managers/{id}/machines
 -                    POST /api/v1/managers/{id}/restart
 -                    POST /api/v1/managers/{id}/sources
+-                    POST /api/v1/meetings/bookings
+-                    POST /api/v1/meetings/bookings/{id}/skip
+-                    POST /api/v1/meetings/calendar-grant
+-                    POST /api/v1/meetings/join
 -                    POST /api/v1/meetings/lark/calendar-grant
 -                    POST /api/v1/meetings/lark/join
 -                    POST /api/v1/messaging/{source}/conversations/{id}/outbound
@@ -1262,6 +1277,7 @@ todos.write          POST /api/v1/todos/{id}/decisions
 -                    POST /api/v1/todos/{id}/merge
 -                    POST /api/v1/todos/{id}/pipeline
 -                    POST /api/v1/todos/{id}/pipeline/cancel
+-                    POST /api/v1/todos/{id}/pipeline/dispatch
 -                    POST /api/v1/todos/{id}/pipeline/hot-swap
 -                    POST /api/v1/todos/{id}/pipeline/receipt
 tasks.plan           POST /api/v1/todos/{id}/plans

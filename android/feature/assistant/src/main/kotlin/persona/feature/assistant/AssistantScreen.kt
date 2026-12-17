@@ -1,12 +1,13 @@
 package persona.feature.assistant
 
+import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.serves
 import persona.feature.chat.ConversationHeaderAction as HeaderAction
 import persona.feature.chat.ConversationHeaderPlacement
 import persona.feature.chat.ConversationTopicsBadge
 import persona.feature.chat.ConversationTopicsEntryButton
 import persona.feature.chat.ConversationTopicsUiState
-import persona.feature.chat.rememberConversationHeaderPlacement
+import persona.feature.chat.rememberConversationShell
 import persona.feature.chat.toBadge
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.border
@@ -1377,7 +1378,7 @@ private class AssistantHeaderActions(
 
 @Composable
 private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderActions {
-    val placement = rememberConversationHeaderPlacement()
+    val placement = rememberConversationShell().header
     val topics = (ctx.topicsController?.state?.collectAsStateWithLifecycle()?.value ?: ConversationTopicsUiState.Hidden).toBadge()
     val health = ctx.onHealthChat || ctx.healthPage
     val inSpace = ctx.frontSpace.takeUnless { health }
@@ -2381,6 +2382,8 @@ internal fun AssistantDrawer(
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
     // "All chats" opens the rest of the conversations in place: this app has no all-conversations page.
     var showAllChats by rememberSaveable { mutableStateOf(false) }
+    val showDirectionBadges = orthogonalPins && rememberConversationShell().sidebar
+        .pinned(SecondaryAction.ConversationDirectionMark)
     var directionsOnly by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(showAllChats, orthogonalPins) {
         if (!showAllChats || !orthogonalPins) directionsOnly = false
@@ -2627,7 +2630,7 @@ internal fun AssistantDrawer(
                     compact = narrowDrawer, disclosure = disclosure,
                     working = if (isLeader) groups.counts[session.sessionId]?.running == true else node?.running == true,
                     reserveLeadingSlot = narrowDrawer && reserveSlot,
-                    showDirectionMark = isLeader && orthogonalPins,
+                    showDirectionMark = isLeader && showDirectionBadges,
                     orthogonalPins = orthogonalPins)
             }
         }
@@ -2858,7 +2861,7 @@ internal fun AssistantDrawer(
                         showState = external == null,
                         said = row.hit?.takeIf { external == null }?.let(::markedSnippet),
                         compact = narrowDrawer,
-                        showDirectionMark = isLeader && orthogonalPins,
+                        showDirectionMark = isLeader && showDirectionBadges,
                         orthogonalPins = orthogonalPins)
                 }
                 if (rows.isEmpty() && !showFoundMain) item {
