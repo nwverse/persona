@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -309,6 +309,21 @@ func (s *Service) InboxUnmute(ctx context.Context, id string) error {
 
 var errNoMuteOption = i18n.ErrEnglish("inbox-errors.cannot_mute")
 
+func inboxItemMuteOpt(b *inboxBook, itemID, tag string) (string, MuteOption, bool, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it, ok := b.items[itemID]
+	if !ok {
+		return "", MuteOption{}, false, false
+	}
+	for _, o := range mutesOf(it) {
+		if o.Tag == tag {
+			return it.Source, o, true, true
+		}
+	}
+	return it.Source, MuteOption{}, true, false
+}
+
 func (s *Service) inboxMuteRoutes() {
 	s.handle("GET /api/v1/inbox/mutes", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -318,47 +333,22 @@ func (s *Service) inboxMuteRoutes() {
 	})
 	// Mute what an item has under a tag ({"item_id", "tag"}): the value is read off the item.
 	s.handle("POST /api/v1/inbox/mutes", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		var in struct {
+		type muteIn struct {
 			ItemID string `json:"item_id"`
 			Tag    string `json:"tag"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		b := &s.inbox
-		b.mu.Lock()
-		it, ok := b.items[in.ItemID]
-		var source string
-		var opt *MuteOption
-		if ok {
-			source = it.Source
-			for _, o := range mutesOf(it) {
-				if o.Tag == in.Tag {
-					opt = &o
-					break
+		inboxcontext.ServeInboxItemRule(inboxVisGate(s), w, r,
+			func(in muteIn) string { return in.ItemID }, nil,
+			func(in muteIn) (string, MuteOption, bool, bool) { return inboxItemMuteOpt(&s.inbox, in.ItemID, in.Tag) },
+			errNoMuteOption,
+			func(ctx context.Context, _ muteIn, src string, opt MuteOption) (any, error) {
+				m, settled, err := s.addMute(ctx, InboxMute{Source: src, Tag: opt.Tag, Value: opt.Value, Name: opt.Name})
+				if err != nil {
+					return nil, err
 				}
-			}
-		}
-		b.mu.Unlock()
-		if !ok {
-			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
-			return
-		}
-		if opt == nil {
-			apierr.Write(w, http.StatusBadRequest, errNoMuteOption)
-			return
-		}
-		m, settled, err := s.addMute(r.Context(), InboxMute{Source: source, Tag: opt.Tag, Value: opt.Value, Name: opt.Name})
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		m.SourceName = b.sourceName(m.Source)
-		apierr.WriteJSON(w, map[string]any{"mute": m, "settled": settled})
+				m.SourceName = s.inbox.sourceName(m.Source)
+				return map[string]any{"mute": m, "settled": settled}, nil
+			})
 	})
 	s.handle("DELETE /api/v1/inbox/mutes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {

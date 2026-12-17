@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -313,9 +312,13 @@ type inboxMergeReply struct {
 func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now time.Time) (inboxMergeReply, error) {
 	b := &s.inbox
 	out := inboxMergeReply{Members: []string{}, Skipped: []inboxBulkSkip{}}
-	fullCfg, configErr := s.inboxConfigFresh(ctx)
-	if configErr != nil {
-		return out, configErr
+	visCfg, allowed, extVis := inboxcontext.BulkVisibility(ctx)
+	if !extVis {
+		fullCfg, configErr := s.inboxConfigFresh(ctx)
+		if configErr != nil {
+			return out, configErr
+		}
+		visCfg = fullCfg.Visibility
 	}
 	b.mu.Lock()
 	var items []*InboxItem
@@ -329,7 +332,9 @@ func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now
 		switch {
 		case !ok:
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipMissing})
-		case inboxVisibilityWithMembersExcludedLocked(b, it, fullCfg.Visibility):
+		case extVis && !inboxVisibilityWithMembersAllowedLocked(b, it, visCfg, allowed):
+			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipMissing})
+		case !extVis && inboxVisibilityWithMembersExcludedLocked(b, it, visCfg):
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
 		case !it.open() || it.MergedInto != "" || b.filing[t.ID] != nil && b.holdsFiling(b.filing[t.ID]):
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
@@ -409,41 +414,34 @@ func (s *Service) unmergeInbox(ctx context.Context, id string, now time.Time) ([
 
 func (s *Service) inboxMergeRoutes() {
 	s.handle("POST /api/v1/inbox/merge", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		raw, ok := inboxview.DecodeMergeRequest(w, r, mergeMax, errBulkTooMany)
-		if !ok {
-			return
-		}
-		items := make([]inboxBulkTarget, len(raw))
-		for i, t := range raw {
-			items[i] = inboxBulkTarget{ID: t.ID(), Version: t.Version()}
-		}
-		out, err := s.mergeInbox(r.Context(), items, time.Now())
-		switch err {
-		case nil:
-			apierr.WriteJSON(w, out)
-		case errMergeNone:
-			apierr.Write(w, http.StatusConflict, err)
-		default:
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-		}
+		inboxcontext.ServeInboxMerge(inboxVisGate(s), w, r,
+			func(w http.ResponseWriter, r *http.Request) ([]inboxview.MergeItemTarget, bool) {
+				return inboxview.DecodeMergeRequest(w, r, mergeMax, errBulkTooMany)
+			},
+			func(ctx context.Context, raw []inboxview.MergeItemTarget) (inboxMergeReply, error) {
+				items := make([]inboxBulkTarget, len(raw))
+				for i, t := range raw {
+					items[i] = inboxBulkTarget{ID: t.ID(), Version: t.Version()}
+				}
+				return s.mergeInbox(ctx, items, time.Now())
+			},
+			func(err error) bool { return err == errMergeNone })
 	})
 	s.handle("POST /api/v1/inbox/merge/undo", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		if id, ok := inboxview.DecodeUnmergeRequest(w, r, errNoInboxItem); ok {
-			if !inboxVisGate(s).ItemIDUp(w, r, id) {
-				return
-			}
-			if changed, err := s.unmergeInbox(r.Context(), id, time.Now()); err != nil {
-				apierr.Write(w, http.StatusNotFound, err)
-			} else {
-				apierr.WriteJSON(w, map[string]any{"changed": changed})
-			}
-		}
+		inboxcontext.ServeInboxUnmerge(inboxVisGate(s), w, r,
+			func(w http.ResponseWriter, r *http.Request) (string, bool) {
+				return inboxview.DecodeUnmergeRequest(w, r, errNoInboxItem)
+			},
+			func(_ context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+				b := &s.inbox
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				sv := b.items[id]
+				return sv == nil || inboxVisibilityWithMembersAllowedLocked(b, sv, visCfg, allowed)
+			},
+			func(ctx context.Context, id string) ([]InboxItem, error) {
+				return s.unmergeInbox(ctx, id, time.Now())
+			})
 	})
 	s.handle("GET /api/v1/inbox/groups", func(w http.ResponseWriter, r *http.Request) {
 		inboxcontext.ServeInboxGroups(inboxVisGate(s), w, r, inboxview.ParseGroupQuery,

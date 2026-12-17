@@ -144,4 +144,16 @@ func TestCheckExtensionSuggestionConfirmAndPartitionVisibleTargets(t *testing.T)
 	if !ok || gotCfg != visCfg || !gotAllowed["lark"] {
 		t.Fatalf("BulkVisibility = (%v, %v, %v)", gotCfg, gotAllowed, ok)
 	}
+
+	type skip struct{ id string }
+	skips := []skip{{id: "missing-2"}, {id: "stale-3"}, {id: "hidden-1"}, {id: "hidden-4"}}
+	OrderSkips(skips, func(s skip) string { return s.id }, map[string]int{
+		"hidden-1": 0, "missing-2": 1, "stale-3": 2, "hidden-4": 3,
+	})
+	wantOrder := []string{"hidden-1", "missing-2", "stale-3", "hidden-4"}
+	for i, w := range wantOrder {
+		if skips[i].id != w {
+			t.Fatalf("OrderSkips[%d] = %q, want %q (all=%v)", i, skips[i].id, w, skips)
+		}
+	}
 }

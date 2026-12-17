@@ -215,7 +215,9 @@ func (s *Service) inboxTodoRoutes() {
 			func(t inboxTodoTarget) string { return t.ID },
 			func(ctx context.Context, kept []inboxTodoTarget) (inboxTodoReply, error) {
 				return s.addInboxTodos(ctx, kept, plan, fields, time.Now())
-			}, func(out *inboxTodoReply, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
+			}, func(out *inboxTodoReply, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	})
 	s.handle("POST /api/v1/inbox/todo/undo", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -241,7 +243,9 @@ func (s *Service) inboxTodoRoutes() {
 			func(t inboxTodoUndoItem) string { return t.ID },
 			func(ctx context.Context, kept []inboxTodoUndoItem) (inboxBulkResult, error) {
 				return s.undoInboxTodos(ctx, kept, time.Now()), nil
-			}, func(out *inboxBulkResult, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
+			}, func(out *inboxBulkResult, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	})
 }
 

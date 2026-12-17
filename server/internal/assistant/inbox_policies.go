@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -273,48 +274,31 @@ func (s *Service) inboxPolicyRoutes() {
 		}
 	})
 	s.handle("POST /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
-		var in struct {
+		type policyIn struct {
 			ItemID    string `json:"item_id"`
 			Tag       string `json:"tag"`
 			Tier      string `json:"tier"`
 			Twin      string `json:"twin"`
 			AutoAgent string `json:"auto_agent"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := validatePolicyFields(in.Tier, in.Twin, in.AutoAgent); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		b := &s.inbox
-		b.mu.Lock()
-		it, ok := b.items[in.ItemID]
-		var source string
-		var opt *MuteOption
-		if ok {
-			source = it.Source
-			for _, o := range mutesOf(it) {
-				if o.Tag == in.Tag {
-					opt = &o
-					break
+		inboxcontext.ServeInboxItemRule(inboxVisGate(s), w, r,
+			func(in policyIn) string { return in.ItemID },
+			func(in policyIn) error { return validatePolicyFields(in.Tier, in.Twin, in.AutoAgent) },
+			func(in policyIn) (string, MuteOption, bool, bool) {
+				return inboxItemMuteOpt(&s.inbox, in.ItemID, in.Tag)
+			},
+			errNoPolicyOption,
+			func(ctx context.Context, in policyIn, src string, opt MuteOption) (any, error) {
+				saved, applied, err := s.setPolicy(ctx, InboxPolicy{
+					Source: src, Tag: opt.Tag, Value: opt.Value, Name: opt.Name,
+					Tier: in.Tier, Twin: in.Twin, AutoAgent: in.AutoAgent,
+				})
+				if err != nil {
+					return nil, err
 				}
-			}
-		}
-		b.mu.Unlock()
-		if !ok {
-			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
-			return
-		}
-		if opt == nil {
-			apierr.Write(w, http.StatusBadRequest, errNoPolicyOption)
-			return
-		}
-		savePolicy(w, r, InboxPolicy{Source: source, Tag: opt.Tag, Value: opt.Value, Name: opt.Name, Tier: in.Tier, Twin: in.Twin, AutoAgent: in.AutoAgent})
+				saved.SourceName = s.inbox.sourceName(saved.Source)
+				return map[string]any{"policy": saved, "applied": applied}, nil
+			})
 	})
 	s.handle("PATCH /api/v1/inbox/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {

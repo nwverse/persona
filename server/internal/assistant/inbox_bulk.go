@@ -220,10 +220,11 @@ type inboxBulkUndo struct {
 	IDs    []string `json:"ids"`
 }
 
-func appendMissingSkips(dst *[]inboxBulkSkip, ids []string) {
+func appendMissingSkips(dst *[]inboxBulkSkip, ids []string, order map[string]int) {
 	for _, id := range ids {
 		*dst = append(*dst, inboxBulkSkip{ID: id, Reason: bulkSkipMissing})
 	}
+	inboxcontext.OrderSkips(*dst, func(s inboxBulkSkip) string { return s.ID }, order)
 }
 
 func (s *Service) inboxBulkRoutes() {
@@ -234,7 +235,9 @@ func (s *Service) inboxBulkRoutes() {
 			func(t inboxBulkTarget) string { return t.ID },
 			func(ctx context.Context, kept []inboxBulkTarget) (inboxBulkResult, error) {
 				return s.setInboxDoneBulk(ctx, kept, done, now), nil
-			}, func(out *inboxBulkResult, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
+			}, func(out *inboxBulkResult, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	}))
 	s.handle("POST /api/v1/inbox/bulk", inboxreconcile.BulkHandler(s.inboxUp, func(
 		w http.ResponseWriter, r *http.Request, action string, raw []inboxreconcile.BulkTarget,
@@ -250,7 +253,9 @@ func (s *Service) inboxBulkRoutes() {
 					out.Undo = &inboxBulkUndo{Action: undoAction, IDs: undoIDs}
 				}
 				return out, nil
-			}, func(out *inboxBulkReply, hidden []string) { appendMissingSkips(&out.Skipped, hidden) })
+			}, func(out *inboxBulkReply, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	}))
 }
 

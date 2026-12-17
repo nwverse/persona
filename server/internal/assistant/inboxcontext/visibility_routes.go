@@ -218,7 +218,12 @@ func (g VisGate) ItemUp(w http.ResponseWriter, r *http.Request) bool {
 
 // ItemIDUp checks inboxUp and enforces fail-closed ai_visible access on id for extensions.
 func (g VisGate) ItemIDUp(w http.ResponseWriter, r *http.Request, id string) bool {
-	return g.inboxUp(w, r) && CheckExtensionItemIDAccess(
+	return g.inboxUp(w, r) && g.CheckItemID(w, r, id)
+}
+
+// CheckItemID enforces fail-closed ai_visible access on id for extensions when inboxUp already ran.
+func (g VisGate) CheckItemID(w http.ResponseWriter, r *http.Request, id string) bool {
+	return CheckExtensionItemIDAccess(
 		w, r, id, g.loadCfg, g.providers, g.unavailErr, g.noItemErr,
 		func(target string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) (bool, error) {
 			return g.itemVisible(r.Context(), target, visCfg, allowed)
@@ -304,6 +309,23 @@ func PartitionVisibleTargets[T any](
 	return kept, hidden, nil
 }
 
+// OrderSkips stably orders skipped entries by their first-seen position in the request so
+// extension-hidden IDs are indistinguishable in position from nonexistent IDs.
+func OrderSkips[S any](skips []S, idOf func(S) string, order map[string]int) {
+	if len(skips) < 2 || len(order) == 0 {
+		return
+	}
+	pos := func(id string) int {
+		if idx, ok := order[id]; ok {
+			return idx
+		}
+		return len(order)
+	}
+	slices.SortStableFunc(skips, func(a, b S) int {
+		return pos(idOf(a)) - pos(idOf(b))
+	})
+}
+
 // ServeBulk runs a bulk inbox write route, filtering hidden target IDs to skipped("missing") and
 // restricting filter-mode matches to ai_visible items for extension callers (503 on unreadable config).
 func ServeBulk[T any, R any](
@@ -312,10 +334,11 @@ func ServeBulk[T any, R any](
 	targets []T,
 	idOf func(T) string,
 	run func(context.Context, []T) (R, error),
-	addMissing func(*R, []string),
+	addMissing func(*R, []string, map[string]int),
 ) {
 	ctx := r.Context()
 	var hidden []string
+	var order map[string]int
 	if IsExtensionRequest(r) {
 		visCfg, allowed, ok := g.FilterConfig(w, ctx, true)
 		if !ok {
@@ -324,6 +347,13 @@ func ServeBulk[T any, R any](
 		if hasFilter {
 			ctx = WithBulkVisibility(ctx, visCfg, allowed)
 		} else {
+			order = make(map[string]int, len(targets))
+			for i, t := range targets {
+				id := idOf(t)
+				if _, seen := order[id]; !seen {
+					order[id] = i
+				}
+			}
 			var err error
 			targets, hidden, err = PartitionVisibleTargets(targets, idOf, func(id string) (bool, error) {
 				return g.itemVisible(ctx, id, visCfg, allowed)
@@ -340,7 +370,7 @@ func ServeBulk[T any, R any](
 		return
 	}
 	if len(hidden) > 0 {
-		addMissing(&res, hidden)
+		addMissing(&res, hidden, order)
 	}
 	apierr.WriteJSON(w, res)
 }
@@ -521,16 +551,135 @@ func ServeInboxGroups[Q any, R any](
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	ext := IsExtensionRequest(r)
 	visCfg, err := g.loadCfg(r.Context())
 	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, err)
+		if ext {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
+		} else {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+		}
 		return
 	}
 	var providerAllowed map[string]bool
-	if IsExtensionRequest(r) && g.providers != nil {
+	if ext && g.providers != nil {
 		providerAllowed = g.providers(visCfg)
 	}
 	apierr.WriteJSON(w, build(q, time.Now().UTC(), visCfg, providerAllowed))
+}
+
+// ServeInboxItemRule handles item-backed rule creation routes (POST /inbox/mutes and
+// POST /inbox/policies), enforcing fail-closed ai_visible access on item_id for extension callers
+// (404 on hidden item, 503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxItemRule[In any, Opt any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	itemIDOf func(In) string,
+	validate func(In) error,
+	lookup func(In) (source string, opt Opt, found, hasOpt bool),
+	noOptErr error,
+	save func(context.Context, In, string, Opt) (any, error),
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	var in In
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if validate != nil {
+		if err := validate(in); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if !g.CheckItemID(w, r, itemIDOf(in)) {
+		return
+	}
+	src, opt, ok, hasOpt := lookup(in)
+	if !ok {
+		apierr.Write(w, http.StatusNotFound, g.noItemErr)
+		return
+	}
+	if !hasOpt {
+		apierr.Write(w, http.StatusBadRequest, noOptErr)
+		return
+	}
+	out, err := save(r.Context(), in, src, opt)
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	apierr.WriteJSON(w, out)
+}
+
+// ServeInboxMerge handles POST /api/v1/inbox/merge, attaching a live visibility snapshot to ctx
+// for extension callers (503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxMerge[Raw any, Out any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	decode func(http.ResponseWriter, *http.Request) ([]Raw, bool),
+	run func(context.Context, []Raw) (Out, error),
+	isConflict func(error) bool,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	raw, ok := decode(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	if IsExtensionRequest(r) {
+		visCfg, allowed, visOK := g.FilterConfig(w, ctx, true)
+		if !visOK {
+			return
+		}
+		ctx = WithBulkVisibility(ctx, visCfg, allowed)
+	}
+	out, err := run(ctx, raw)
+	switch {
+	case err == nil:
+		apierr.WriteJSON(w, out)
+	case isConflict(err):
+		apierr.Write(w, http.StatusConflict, err)
+	default:
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+	}
+}
+
+// ServeInboxUnmerge handles POST /api/v1/inbox/merge/undo, requiring the survivor and every merged
+// member to be visible under one live visibility snapshot for extension callers (404 when any is
+// hidden, 503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxUnmerge[I any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	decode func(http.ResponseWriter, *http.Request) (string, bool),
+	checkVisible func(context.Context, string, *assistantwire.InboxVisibilityConfig, map[string]bool) bool,
+	run func(context.Context, string) ([]I, error),
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	id, ok := decode(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	if IsExtensionRequest(r) {
+		visCfg, allowed, visOK := g.FilterConfig(w, ctx, true)
+		if !visOK {
+			return
+		}
+		if !checkVisible(ctx, id, visCfg, allowed) {
+			apierr.Write(w, http.StatusNotFound, g.noItemErr)
+			return
+		}
+	}
+	changed, err := run(ctx, id)
+	if err != nil {
+		apierr.Write(w, http.StatusNotFound, err)
+		return
+	}
+	apierr.WriteJSON(w, map[string]any{"changed": changed})
 }
 
 // ParseDoneQuery parses limit, before, and before_id query parameters for GET /api/v1/inbox/done.
