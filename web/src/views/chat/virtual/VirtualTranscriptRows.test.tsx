@@ -116,6 +116,20 @@ describe("bidirectional transcript virtualization", () => {
     controller.current?.unpinLine("seg30#0");
   });
 
+  it("transfers the latest preview position when the day divider disappears during lazy loading", async () => {
+    const controller = createRef<VirtualTranscriptController>();
+    let reading = { line: "seg3#0", contentTop: 68 };
+    scroller.scrollTop = 40;
+    const windowed = <VirtualTranscriptRows rows={rows()} scroller={scroller} controllerRef={controller}
+      getReading={() => reading} scrollToOffset={(top) => { scroller.scrollTop = top; }} />;
+    // The preview loses a 40px divider, compensates, then the reader scrolls another 10px.
+    reading = { line: reading.line, contentTop: 28 };
+    scroller.scrollTop = 10;
+    await act(async () => root.render(windowed));
+    await settle();
+    expect(controller.current!.offsetOfLine(reading.line)! - scroller.scrollTop).toBe(18);
+  });
+
   it("uses the measured-height cache for a recycled row's slot", async () => {
     const list = rows();
     setMeasuredHeight(list[0]!.segment!.cacheKey, 900);

@@ -5237,7 +5237,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                         rows={transcriptRows}
                         scroller={scrollEl}
                         controllerRef={virtualRef}
-                        reading={readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
+                        getReading={() => readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}

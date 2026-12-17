@@ -47,7 +47,7 @@ export interface VirtualRowSizeChange {
 interface Props {
   rows: readonly VirtualTranscriptRow[];
   scroller: HTMLElement | null;
-  reading?: { line: string; offset: number; contentTop: number } | null;
+  getReading?: () => { line: string; contentTop: number } | null;
   controllerRef?: RefObject<VirtualTranscriptController | null>;
   /** Called when a mounted row's height changes from the height its slot had (mount or resize). ChatView turns this
    *  into scroll compensation (`shiftAbove`). */
@@ -73,7 +73,7 @@ export function VirtualTranscriptRows({
   rows,
   scroller,
   controllerRef,
-  reading,
+  getReading,
   onRowSizeChange,
   scrollToOffset,
   heightKeyFor,
@@ -81,11 +81,14 @@ export function VirtualTranscriptRows({
   overscan = 2,
   className,
 }: Props) {
-  // Flow and the lazy preview use ordinary document coordinates. Take a snapshot before
-  // the virtual slots replace them, including any native scroll not delivered to React yet.
-  const [transfer] = useState(() => reading && scroller ? {
-    line: reading.line, offset: reading.contentTop - scroller.scrollTop, top: scroller.scrollTop, active: true,
-  } : null);
+  // A Suspense preview can replace the reading anchor while this module loads. Read the
+  // latest content coordinate at handoff, including scroll events since the parent rendered.
+  const [transfer] = useState(() => {
+    const reading = getReading?.();
+    if (!reading || !scroller) return null;
+    const top = scroller.scrollTop;
+    return { line: reading.line, offset: reading.contentTop - top, top, active: true };
+  });
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const scrollerRef = useRef(scroller);
@@ -346,6 +349,7 @@ export function VirtualTranscriptRows({
     // ChatView's layout effect places it from the newly measured slots in one write.
     const previous = committedLines.current;
     committedLines.current = lineIndex;
+    const reading = getReading?.();
     const shifted = reading && previous.has(reading.line) && previous.get(reading.line) !== lineIndex.get(reading.line);
     if (!shifted && !transfer?.active) onCommitRef.current?.();
     for (const [index, el] of elementsRef.current) {
