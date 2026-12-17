@@ -50,8 +50,10 @@ function useReports<T>(): { values: Record<string, T | undefined>; reportFor: (i
 export function useComposerAction(page: ChatPageProps): { action: ComposerAction | undefined; slot: ReactNode };
 export function useComposerAction(page: StarterPageProps, from: "starter.trailingAction"): { action: ComposerAction | undefined; slot: ReactNode };
 export function useComposerAction(page: ChatPageProps | StarterPageProps, from: "composer.trailingAction" | "starter.trailingAction" = "composer.trailingAction") {
-  // An answered call can arrive before the page opens. Take that request even if Start is hidden.
-  const requested = useSyncExternalStore(onVoiceRequest, () => "sid" in page && hasVoiceRequest(page.mid, page.sid));
+  // An answered call can arrive before the page opens. Take that request even if Start is hidden. The third argument is
+  // the server snapshot: ChatView's tests draw the page with renderToStaticMarkup.
+  const voiceRequested = () => "sid" in page && hasVoiceRequest(page.mid, page.sid);
+  const requested = useSyncExternalStore(onVoiceRequest, voiceRequested, voiceRequested);
   const fillers = useChatSlot(from, requested) as ReturnType<typeof useChatSlot<"composer.trailingAction">>;
   const { values, reportFor } = useReports<ComposerAction>();
   const action = fillers.map((f) => f.visible ? values[f.id] : undefined).find((a) => a?.placementId === callPlacement.id);
