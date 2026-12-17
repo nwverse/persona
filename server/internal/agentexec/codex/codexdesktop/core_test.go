@@ -1,50 +1,10 @@
 package codexdesktop
 
 import (
-	"bufio"
-	"bytes"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func boundaryLine(kind string) []byte {
-	return []byte(`{"type":"event_msg","payload":{"type":"` + kind + `"}}` + "\n")
-}
-
-func TestTurnScanForwardTracksLatestBoundaryAndOffset(t *testing.T) {
-	var buf bytes.Buffer
-	buf.Write(boundaryLine("task_started"))
-	buf.Write([]byte(`{"type":"other"}` + "\n"))
-	buf.Write(boundaryLine("task_complete"))
-
-	wantLen := int64(buf.Len())
-	s := NewTurnScan(proto.StatusDone, 0, false)
-	if err := s.Scan(bufio.NewReader(&buf), 1<<20); err != nil {
-		t.Fatal(err)
-	}
-	if s.Status() != proto.StatusDone {
-		t.Fatalf("status = %q, want done", s.Status())
-	}
-	if s.Offset() != wantLen {
-		t.Fatalf("offset = %d, want %d", s.Offset(), wantLen)
-	}
-}
-
-func TestBackwardTurnStatusFindsLatestBoundary(t *testing.T) {
-	var buf bytes.Buffer
-	buf.Write(boundaryLine("task_started"))
-	buf.Write(boundaryLine("task_complete"))
-	buf.Write([]byte(`{"type":"trailing"}`)) // unfinished last line, no newline
-
-	status, off := BackwardTurnStatus(bytes.NewReader(buf.Bytes()), int64(buf.Len()), 1<<20, proto.StatusDone)
-	if status != proto.StatusDone {
-		t.Fatalf("status = %q, want done", status)
-	}
-	if off <= 0 || off >= int64(buf.Len()) {
-		t.Fatalf("offset = %d out of range [0,%d)", off, buf.Len())
-	}
-}
 
 func TestResolvePlacementIdleAndInterrupt(t *testing.T) {
 	if p := ResolvePlacement(proto.StatusDone, false, true, false, false, true); p.Status() != proto.StatusIdle {

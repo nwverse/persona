@@ -21,6 +21,13 @@ func PlanCodexQueuedNow[T codexSubmission](want string, e []T) (T, *rpc.Error) {
 	return codexqueue.Plan(want, e)
 }
 
+// PlanCodexQueuedStart selects the entry to start intact on an idle interrupted thread via
+// thread/queue/start. The pure decision moved to agentexec/codex/codexqueue; this generic
+// wrapper keeps nodekit callers and tests bound to the local constraint.
+func PlanCodexQueuedStart[T codexSubmission](want string, e []T) (T, *rpc.Error) {
+	return codexqueue.PlanStart(want, e)
+}
+
 // codexQueueTextMatches is a thin wrapper over the leaf matcher so the nodekit unit test keeps
 // covering the normalized prefix rules.
 func codexQueueTextMatches(projected, stored string) bool {

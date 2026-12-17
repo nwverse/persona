@@ -7,10 +7,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/orcahost"
 )
 
 // Test hooks for OS process-environment and tmux-foreground verification.
@@ -74,7 +74,7 @@ func (n *Node) quitPorts(writer codexWriter) codextakeover.QuitPorts {
 		h := n.takeoverScreenHost(host.Herdr)
 		paneID := p.Pane
 		if hh, ok := h.(*herdrHost); ok {
-			paneID = herdr.PaneOf(p.Pane, p.HerdrSession, hh.ownSession())
+			paneID = herdr.PaneOf(p.Pane, p.HerdrSession, hh.OwnSession())
 		} else if n != nil && n.hosts != nil {
 			paneID = n.herdrPaneIn(p.Pane, p.HerdrSession)
 		} else if p.HerdrSession != "" {
@@ -106,7 +106,7 @@ func (n *Node) takeoverScreenHost(kind string) host.Host {
 	case host.Herdr:
 		return newHerdrHost(herdr.New(), nil)
 	case host.HerdrCore:
-		return &herdrCoreHost{c: herdrcore.New()}
+		return newHerdrCoreHost(herdrcore.New())
 	case host.Tern:
 		return engineDrivers.host(kind, nil)
 	}

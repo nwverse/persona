@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,14 +32,21 @@ const codexDesktopTimeout = 60 * time.Second
 
 const (
 	codexDesktopUnavailableKey  = "codex-desktop.control_unavailable"
+	codexDesktopQueuePausedKey  = "codex-desktop.queue_paused_after_interrupt"
 	codexDesktopRecoverableKey  = "codex-desktop.recoverable_resume_or_continue"
 	codexDesktopContinueOnlyKey = "codex-desktop.recoverable_continue_only"
 )
+
+var errCodexDesktopQueuePaused = errors.New("codex desktop queue paused after interrupt")
 
 // This refusal is safe to retry: no turn or settings request reached the App. Keep transport diagnostics out of
 // the user-facing message, including the stale socket's path after an App update removes the bus.
 func codexDesktopUnavailable(ctx context.Context) error {
 	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopUnavailableKey), nil)
+}
+
+func codexDesktopQueuePausedError(ctx context.Context) error {
+	return refusal("codex_read_only", i18n.T(i18n.From(ctx), codexDesktopQueuePausedKey), nil)
 }
 
 // codexDesktopLoadWait: how long a thread the App has not loaded (one a thread just created, one not opened since the
@@ -378,10 +384,11 @@ func (n *Node) placeCodexDesktopIn(s *proto.Session, src codexSource, group stri
 func slotCodexDesktop(list []proto.Session) { codexdesktop.SlotSessions(list) }
 
 type codexTurnMark struct {
-	size   int64
-	status string
-	offset int64
-	mtime  time.Time
+	size        int64
+	status      string
+	interrupted bool
+	offset      int64
+	mtime       time.Time
 }
 
 const codexDesktopTurnLineMax = 1 << 20
@@ -392,64 +399,27 @@ var codexDesktopTurnZstMax int64 = 64 << 20
 // codexDesktopTurn follows turn boundaries across the rollout. Cold uncompressed reads scan backward from EOF
 // until the latest task boundary; subsequent reads scan only appended complete lines from the saved offset.
 func (n *Node) codexDesktopTurn(path string) string {
-	st, err := os.Stat(path)
-	if err != nil {
-		return proto.StatusUnknown
+	s, _ := n.codexDesktopTurnInfo(path)
+	return s
+}
+
+// codexDesktopTurnInfo follows turn boundaries across the rollout and reports whether the latest
+// completed turn ended as interrupted (`turn_aborted`).
+func (n *Node) codexDesktopTurnInfo(path string) (string, bool) {
+	var c codexTurnMark
+	v, ok := codexTurnMarks.Load(path)
+	if ok {
+		c = v.(codexTurnMark)
 	}
-	status := proto.StatusDone
-	var off int64
-	compressed := strings.HasSuffix(path, ".zst")
-	if v, ok := codexTurnMarks.Load(path); ok {
-		c := v.(codexTurnMark)
-		if c.size == st.Size() && c.mtime.Equal(st.ModTime()) {
-			return c.status
-		}
-		if !compressed && st.Size() > c.size {
-			status, off = c.status, c.offset
-		}
+	status, interrupted, off, size, mtime, store := codexdesktop.ScanRolloutTurn(
+		path, ok, c.size, c.mtime, c.status, c.interrupted, c.offset,
+		proto.StatusWorking, proto.StatusDone, proto.StatusUnknown,
+		codexDesktopTurnLineMax, codexDesktopTurnZstMax, eachLineBack, codexRolloutReader,
+	)
+	if store {
+		codexTurnMarks.Store(path, codexTurnMark{size: size, status: status, interrupted: interrupted, offset: off, mtime: mtime})
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return proto.StatusUnknown
-	}
-	defer f.Close()
-	if !compressed && off == 0 {
-		status, off = codexdesktop.BackwardTurnStatus(f, st.Size(), codexDesktopTurnLineMax, status)
-		codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: status, offset: off, mtime: st.ModTime()})
-		return status
-	}
-	var reader *bufio.Reader
-	var zstLimit *io.LimitedReader
-	if compressed {
-		r, closeReader, err := codexRolloutReader(f)
-		if err != nil {
-			codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: proto.StatusUnknown, mtime: st.ModTime()})
-			return proto.StatusUnknown
-		}
-		defer closeReader()
-		zstLimit = &io.LimitedReader{R: r, N: codexDesktopTurnZstMax + 1}
-		reader = bufio.NewReaderSize(zstLimit, 32<<10)
-	} else {
-		if _, err := f.Seek(off, io.SeekStart); err != nil {
-			return proto.StatusUnknown
-		}
-		reader = bufio.NewReaderSize(io.LimitReader(f, st.Size()-off), 32<<10)
-	}
-	scan := codexdesktop.NewTurnScan(status, off, compressed)
-	if err := scan.Scan(reader, codexDesktopTurnLineMax); err != nil {
-		if compressed {
-			codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: proto.StatusUnknown, mtime: st.ModTime()})
-		}
-		return proto.StatusUnknown
-	}
-	status, off = scan.Status(), scan.Offset()
-	if compressed && zstLimit.N == 0 {
-		// Truncated at codexDesktopTurnZstMax before EOF: never report a partial Working/Done state.
-		codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: proto.StatusUnknown, mtime: st.ModTime()})
-		return proto.StatusUnknown
-	}
-	codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), status: status, offset: off, mtime: st.ModTime()})
-	return status
+	return status, interrupted
 }
 
 type codexTurnCache struct {
