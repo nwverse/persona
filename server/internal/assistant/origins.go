@@ -64,6 +64,8 @@ type convOrigin struct {
 	// Ext is the extension whose token opened it (SessionView.OpenedBy): noted by the start only, never backfilled, so
 	// one opened before it was noted has none.
 	Ext string `json:"ext,omitempty"`
+	// Visitor: someone else holds it (StartParams.Visitor); noted by the start only, and kept once noted.
+	Visitor bool `json:"visitor,omitempty"`
 }
 
 type originBook struct {
@@ -115,23 +117,29 @@ func (s *Service) saveOriginsLocked(ctx context.Context) error {
 // originSet records a new conversation's origin and opener (ext, "" for none), replacing any backfill guess.
 // It schedules the snapshot so the start can answer without waiting for the hub.
 func (s *Service) originSet(ctx context.Context, machine, id, origin, ref, ext string) {
+	s.noteOrigin(ctx, id, convOrigin{MachineID: machine, Origin: origin, Ref: ref, Ext: ext})
+}
+
+// noteOrigin is originSet of n (its machine, origin, ref, ext and visitor), which keeps a visitor noted before.
+func (s *Service) noteOrigin(ctx context.Context, id string, n convOrigin) {
 	if id == "" {
 		return
 	}
-	if origin == "" {
-		origin = OriginUser
-	}
+	n.Origin = firstNonEmpty(n.Origin, OriginUser)
 	b := &s.origins
 	b.mu.Lock()
 	if !s.originsLocked(ctx) {
 		b.mu.Unlock()
 		return
 	}
-	if o := b.m[id]; o != nil && o.By == originByStart && o.Origin == origin && o.Ref == ref && o.Ext == ext {
+	o := b.m[id]
+	n.Visitor = n.Visitor || o != nil && o.Visitor
+	if o != nil && o.By == originByStart && o.Origin == n.Origin && o.Ref == n.Ref && o.Ext == n.Ext && o.Visitor == n.Visitor {
 		b.mu.Unlock()
 		return
 	}
-	b.m[id] = &convOrigin{MachineID: machine, Origin: origin, Ref: ref, Ext: ext, By: originByStart, At: time.Now().UTC()}
+	n.By, n.At = originByStart, time.Now().UTC()
+	b.m[id] = &n
 	err := s.saveOriginsLocked(ctx)
 	b.mu.Unlock()
 	if err != nil {

@@ -44,6 +44,18 @@ func (s *Service) outwardReader(ctx context.Context, machine, session string) bo
 	return s.assistantStarting(machine)
 }
 
+// visitorSession says whether conversation session is held by someone else though it runs as the owner's own does: a
+// Lark private-DM visitor's full session or one it opened (convOrigin.Visitor), or, started before that was noted, the
+// visitor's current full session in larkx's book. known is false while the origins cannot be read.
+func (s *Service) visitorSession(ctx context.Context, session string) (visitor, known bool) {
+	b := &s.origins
+	b.mu.Lock()
+	known = session == "" || s.originsLocked(ctx)
+	o := b.m[session]
+	b.mu.Unlock()
+	return o != nil && o.Visitor || larkxComponent(s).HasFullSession(ctx, session), known
+}
+
 // assistantStarting says whether a conversation is being started on machine (beginAssistantStart).
 func (s *Service) assistantStarting(machine string) bool {
 	if machine == "" {

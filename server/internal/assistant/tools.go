@@ -359,8 +359,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return nil
 		})
 		// A Lark private-DM visitor's full session runs as the owner's own conversation does, but is not the owner's.
-		if name == "kb_update" && larkxComponent(s).HasFullSession(ctx, self) {
-			ctx = kbtools.WithNotOwner(ctx)
+		// Unknown while the origins cannot be read, when every named conversation is outward too (outwardReader).
+		if name == "kb_update" {
+			if visitor, known := s.visitorSession(ctx, self); visitor || !known {
+				ctx = kbtools.WithNotOwner(ctx)
+			}
 		}
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
