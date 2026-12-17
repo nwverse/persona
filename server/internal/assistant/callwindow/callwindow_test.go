@@ -1,6 +1,8 @@
 package callwindow_test
 
 import (
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,4 +146,87 @@ func TestWindowShrinkBringsTheWaitingCallForward(t *testing.T) {
 	if len(ran) != 2 || clk.Pending() != 0 {
 		t.Fatalf("the hour's timer ran the call again: %q, %d timers", ran, clk.Pending())
 	}
+}
+
+// Cancel drops the call waiting for key and forgets key's last call: nothing runs at the window's end, and the next
+// call runs at once. Other keys keep theirs.
+func TestWindowCancelForgetsTheKey(t *testing.T) {
+	clk := callwindowtest.New(start)
+	var w callwindow.Window
+	w.SetClock(clk)
+	var ran []string
+	run := func(key, what string) bool {
+		return w.Run(key, time.Minute, func() bool { ran = append(ran, what); return true })
+	}
+	run("k", "k1")
+	run("other", "o1")
+	clk.Advance(10 * time.Second)
+	run("k", "k2")
+	run("other", "o2")
+	w.Cancel("k")
+	if w.Waiting("k") || !w.Waiting("other") || clk.Pending() != 1 {
+		t.Fatalf("after Cancel: k waiting %v, other waiting %v, %d timers", w.Waiting("k"), w.Waiting("other"), clk.Pending())
+	}
+	clk.Advance(5 * time.Second)
+	if !run("k", "k3") || len(ran) != 3 || ran[2] != "k3" {
+		t.Fatalf("the call after Cancel waited: %q", ran)
+	}
+	clk.Advance(time.Minute)
+	if len(ran) != 4 || ran[3] != "o2" {
+		t.Fatalf("ran %q, want only the other key's waiting call at its window's end", ran)
+	}
+}
+
+// RunOrWait runs now when the call runs at once, and waited when it waited for its window to end.
+func TestWindowRunOrWaitRunsEachWay(t *testing.T) {
+	clk := callwindowtest.New(start)
+	var w callwindow.Window
+	w.SetClock(clk)
+	var ran []string
+	call := func(what string) bool {
+		return w.RunOrWait("k", time.Minute, func() bool { ran = append(ran, what+" now"); return true },
+			func() bool { ran = append(ran, what+" waited"); return true })
+	}
+	call("first")
+	clk.Advance(10 * time.Second)
+	call("second")
+	clk.Advance(50 * time.Second)
+	if len(ran) != 2 || ran[0] != "first now" || ran[1] != "second waited" {
+		t.Fatalf("ran %q", ran)
+	}
+}
+
+// Stop returns only once a call that waited and had started when it was called is done, so whatever that call hands
+// work to can be waited for after Stop.
+func TestWindowStopWaitsForTheCallRunning(t *testing.T) {
+	clk := callwindowtest.New(start)
+	var w callwindow.Window
+	w.SetClock(clk)
+	started, release := make(chan struct{}), make(chan struct{})
+	var done atomic.Bool
+	w.Run("k", time.Minute, func() bool { return true })
+	clk.Advance(10 * time.Second)
+	w.Run("k", time.Minute, func() bool { close(started); <-release; done.Store(true); return true })
+	w.Run("probe", time.Minute, func() bool { return true })
+	advanced := make(chan struct{})
+	go func() { clk.Advance(50 * time.Second); close(advanced) }()
+	<-started
+	if w.Run("probe", time.Minute, func() bool { return true }) || clk.Pending() != 1 { // waits, on the clock's only timer
+		t.Fatalf("the probe did not wait: %d timers", clk.Pending())
+	}
+	stopped := make(chan bool)
+	go func() { w.Stop(); stopped <- done.Load() }()
+	for clk.Pending() != 0 { // Stop dropped the probe's timer: it is past its lock
+		runtime.Gosched()
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while the call it let start was running")
+	default:
+	}
+	close(release)
+	if !<-stopped {
+		t.Fatal("Stop returned before the running call was done")
+	}
+	<-advanced
 }

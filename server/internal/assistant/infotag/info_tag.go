@@ -241,7 +241,7 @@ func (c *Component) rows(ctx context.Context, sid string) ([]db.InfoCategory, er
 
 // covers reports whether a tagging of conversation sid, of rows, could add nothing: every category the manager knows
 // is its track's default (floor), already tagged, or taken away by the user, which no tagger but the user adds back.
-// A conversation whose track cannot be told, or a track the registry does not know, covers nothing.
+// A conversation whose track cannot be told, a track the registry does not know, or an empty catalogue covers nothing.
 func (c *Component) covers(ctx context.Context, sid string, rows []db.InfoCategory) (floor []string, covered bool) {
 	space, placed := c.host.ConversationSpace(ctx, sid)
 	floor, registered := c.host.TrackFloor(ctx, space)
@@ -253,6 +253,9 @@ func (c *Component) covers(ctx context.Context, sid string, rows []db.InfoCatego
 		have = append(have, r.Category)
 	}
 	known, _ := c.host.Categories()
+	if len(known) == 0 {
+		return nil, false
+	}
 	for _, cat := range known {
 		if !slices.Contains(have, cat) {
 			return nil, false

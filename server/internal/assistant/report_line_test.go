@@ -7,14 +7,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/callwindow/callwindowtest"
+	"github.com/nwverse/persona/server/internal/assistant/reportline"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -98,34 +98,9 @@ func TestReportLineIsWritten(t *testing.T) {
 	if p := progressOf(t, s, todo.ID); p.Detail != "" || p.Text != "Blocked: the backfill needs a maintenance window." || p.Line != "Waiting on the backfill" {
 		t.Fatalf("short report: %+v", p)
 	}
-}
-
-// The line is in the user's language: Chinese without saying so, another language by name, with its own length.
-func TestReportLineLanguageFollowsLocale(t *testing.T) {
-	for _, tc := range []struct {
-		locale, has, hasNot string
-	}{
-		{"zh-Hans", "不超过 30 个字，只写一句", "个字符"},
-		{"en", "Write in English, at most 60 characters", "不超过 30"},
-	} {
-		t.Run(tc.locale, func(t *testing.T) {
-			s, f := newQuietService(t)
-			f.mu.Lock()
-			f.hello.Locale = tc.locale
-			f.reportLine = "x"
-			f.mu.Unlock()
-			reportingTask(t, s)
-			reportAs(t, s, `{"kind":"progress","text":"在跑迁移"}`)
-			s.supervise.lines.Wait()
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			if len(f.reportLineAsked) != 1 {
-				t.Fatalf("%d calls", len(f.reportLineAsked))
-			}
-			if sys := f.reportLineAsked[0].System; !strings.Contains(sys, tc.has) || strings.Contains(sys, tc.hasNot) {
-				t.Fatalf("system for %s:\n%s", tc.locale, sys)
-			}
-		})
+	reportAs(t, s, `{"kind":"done","text":"Done."}`) // its line waits for the minute: draining the service drops it
+	if !s.drainInflight(time.Minute) || clk.Pending() != 0 {
+		t.Fatalf("a line still waits after the drain: %d", clk.Pending())
 	}
 }
 
@@ -189,22 +164,14 @@ func TestReportLineStaleDropped(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": line}}})
 	}))
 	defer srv.Close()
-	key := filepath.Join(t.TempDir(), "key")
-	if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	f.mu.Lock()
-	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKeyFile: key, Model: "fake"}
+	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKey: "fixture-key", Model: "fake"}
 	f.mu.Unlock()
 	todo, clk := reportingTask(t, s), callwindowtest.New(time.Now())
 	s.supervise.reportLines.SetClock(clk)
 
 	reportAs(t, s, `{"kind":"progress","text":"first report: copying tables"}`)
-	select {
-	case <-arrived:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the model was not asked")
-	}
+	<-arrived // the model is asked for the first report's line
 	reportAs(t, s, `{"kind":"progress","text":"second report: tables copied, checking counts"}`)
 	clk.Advance(time.Minute) // the second report's line is written when the first one's minute ends
 	waitFor(t, "the newer line", func() bool { return progressOf(t, s, todo.ID).Line == "newer line" })
@@ -212,6 +179,42 @@ func TestReportLineStaleDropped(t *testing.T) {
 	s.supervise.lines.Wait()
 	if p := progressOf(t, s, todo.ID); p.Line != "newer line" || p.Text != "second report: tables copied, checking counts" {
 		t.Fatalf("progress: %+v", p)
+	}
+}
+
+// reportLinesHang holds a read of the report lines setting until it is given up.
+type reportLinesHang struct {
+	db      *db.DB
+	reading chan struct{}
+}
+
+func (h reportLinesHang) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == reportline.Key {
+		h.reading <- struct{}{}
+		<-ctx.Done()
+	}
+	return h.db.Setting(ctx, key, out)
+}
+
+// A database that does not answer holds report_to_supervisor only until the setting's read is given up (its timeout,
+// on the lines' clock): the report is kept and its line written under the defaults, in the user's language.
+func TestAHungSettingReadHoldsAReportNoLonger(t *testing.T) {
+	pg := taskRecoveryDatabase(t)
+	hang := reportLinesHang{db: pg, reading: make(chan struct{})}
+	s, f := newQuietServiceOn(t, overrideDB(pg, hang))
+	f.mu.Lock()
+	f.hello.Locale, f.reportLine = "en", "Copying tables"
+	f.mu.Unlock()
+	todo, clk := reportingTask(t, s), callwindowtest.New(time.Now())
+	s.supervise.reportLines.SetClock(clk)
+	go func() { <-hang.reading; clk.Advance(reportline.SettingTimeout) }()
+	reportAs(t, s, `{"kind":"progress","text":"Copying the tables"}`)
+	s.supervise.lines.Wait()
+	f.mu.Lock()
+	asked := append([]modelCall(nil), f.reportLineAsked...)
+	f.mu.Unlock()
+	if p := progressOf(t, s, todo.ID); p.Line != "Copying tables" || len(asked) != 1 || !strings.Contains(asked[0].System, "Write in English, at most 60 characters") {
+		t.Fatalf("progress %+v, asked %+v", p, asked)
 	}
 }
 

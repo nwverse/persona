@@ -38,6 +38,7 @@ type Window struct {
 	clock   Clock
 	keys    map[string]*slot
 	stopped bool
+	firing  sync.WaitGroup // the calls that waited and run now (Stop waits for them)
 }
 
 type slot struct {
@@ -55,14 +56,7 @@ func (w *Window) SetClock(c Clock) {
 	w.clock = c
 }
 
-// Now is the time on w's clock.
-func (w *Window) Now() time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.clockLocked().Now()
-}
-
-// AfterFunc sets a timer on w's clock.
+// AfterFunc sets a timer on w's clock (to give up a read its caller makes, say).
 func (w *Window) AfterFunc(d time.Duration, f func()) Timer {
 	w.mu.Lock()
 	c := w.clockLocked()
@@ -84,10 +78,16 @@ func (w *Window) clockLocked() Clock {
 // a call: one that found nothing left to do when its window ended does not start a new window. Keys that stay quiet
 // for a whole window are forgotten, and with no window none is kept.
 func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
+	return w.RunOrWait(key, window, f, f)
+}
+
+// RunOrWait is Run with a call for each way it can go: now when it runs at once, waited when it waits for the window
+// to end. A caller that has just checked what the call depends on runs now as it is, and has waited check again.
+func (w *Window) RunOrWait(key string, window time.Duration, now, waited func() bool) bool {
 	w.mu.Lock()
 	c := w.clockLocked()
-	now := c.Now()
-	w.forgetLocked(now, window)
+	at := c.Now()
+	w.forgetLocked(at, window)
 	s := w.keys[key]
 	if window <= 0 {
 		if s != nil { // a call waiting for a window that is gone now: this one covers it
@@ -95,10 +95,10 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 			delete(w.keys, key)
 		}
 		w.mu.Unlock()
-		f()
+		now()
 		return true
 	}
-	if s == nil || !now.Before(s.last.Add(window)) {
+	if s == nil || !at.Before(s.last.Add(window)) {
 		if s == nil {
 			if w.keys == nil {
 				w.keys = map[string]*slot{}
@@ -108,10 +108,10 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 		}
 		w.stopLocked(s) // a waiting call is overtaken by this one, which covers it
 		before := s.last
-		s.last = now
+		s.last = at
 		w.mu.Unlock()
-		if !f() {
-			w.unmark(key, s, now, before)
+		if !now() {
+			w.unmark(key, s, at, before)
 		}
 		return true
 	}
@@ -123,9 +123,9 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 		w.stopLocked(s)
 		s.armed++
 		armed := s.armed
-		s.timer, s.due = c.AfterFunc(due.Sub(now), func() { w.fire(key, s, armed) }), due
+		s.timer, s.due = c.AfterFunc(due.Sub(at), func() { w.fire(key, s, armed) }), due
 	}
-	s.f = f
+	s.f = waited
 	w.mu.Unlock()
 	return false
 }
@@ -133,7 +133,7 @@ func (w *Window) Run(key string, window time.Duration, f func() bool) bool {
 // fire runs the call that waited for s's window to end, when timer armed is still the one set for it.
 func (w *Window) fire(key string, s *slot, armed uint64) {
 	w.mu.Lock()
-	if w.keys[key] != s || s.f == nil || s.armed != armed {
+	if w.stopped || w.keys[key] != s || s.f == nil || s.armed != armed {
 		w.mu.Unlock()
 		return
 	}
@@ -141,7 +141,9 @@ func (w *Window) fire(key string, s *slot, armed uint64) {
 	s.timer, s.f = nil, nil
 	before, now := s.last, w.clockLocked().Now()
 	s.last = now
+	w.firing.Add(1) // under the lock and before w is stopped: Stop waits for every call that got this far
 	w.mu.Unlock()
+	defer w.firing.Done()
 	if !f() {
 		w.unmark(key, s, now, before)
 	}
@@ -157,13 +159,27 @@ func (w *Window) unmark(key string, s *slot, now, before time.Time) {
 }
 
 // Stop drops every call waiting for its window to end, and every one asked for later: from now on Run runs only the
-// calls it would run at once. For a process (or a test) that is ending.
+// calls it would run at once. It returns once a call that waited and had already started is done. For a process (or
+// a test) that is ending.
 func (w *Window) Stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.stopped = true
 	for _, s := range w.keys {
 		w.stopLocked(s)
+	}
+	w.mu.Unlock()
+	w.firing.Wait()
+}
+
+// Cancel drops the call for key waiting for its window to end, if one is, and forgets key's last call: the next Run for
+// key runs at once. For a caller whose waiting call no longer stands for anything (it was for a report since replaced,
+// say).
+func (w *Window) Cancel(key string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if s := w.keys[key]; s != nil {
+		w.stopLocked(s)
+		delete(w.keys, key)
 	}
 }
 

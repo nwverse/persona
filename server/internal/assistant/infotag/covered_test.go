@@ -228,6 +228,18 @@ func TestCoveredConversationsAskNoModel(t *testing.T) {
 	}
 }
 
+// An empty catalogue covers nothing: with no categories known, a turn is never taken as one tagging cannot add to.
+func TestAnEmptyCatalogueCoversNothing(t *testing.T) {
+	x := newTagging(t)
+	if _, covered := x.c.covers(t.Context(), "c-all", nil); !covered {
+		t.Fatal("a track whose defaults are every category was not covered")
+	}
+	x.h.noCatalogue = true
+	if floor, covered := x.c.covers(t.Context(), "c-all", nil); covered {
+		t.Fatalf("an empty catalogue covered c-all (floor %q)", floor)
+	}
+}
+
 // A covered conversation's turn that ends behind a newer one at work waits as any turn did before: every use takes it
 // as untagged until it is settled, and a send carries categories_unknown.
 func TestACoveredTurnBehindOneAtWorkStillWaits(t *testing.T) {

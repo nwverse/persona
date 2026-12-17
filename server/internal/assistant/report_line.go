@@ -14,8 +14,9 @@ import (
 // apps show the report's text.
 
 // goReportLine asks for the line of task t's report of kind, said at at (paced by reportline.Lines, each paraphrase in
-// the background, counted in supervise.lines). text is the report as kept for the supervisor (at most 2000
-// characters), not the progress's one clipped line.
+// the background, counted in supervise.lines). The tool call waits for the setting's read alone, given up after
+// reportline.SettingTimeout. text is the report as kept for the supervisor (at most 2000 characters), not the
+// progress's one clipped line.
 func (s *Service) goReportLine(t Todo, at time.Time, kind, text string) {
 	s.supervise.reportLines.Report(context.Background(), s.store(), t.ID, func() {
 		s.supervise.lines.Go(func() {

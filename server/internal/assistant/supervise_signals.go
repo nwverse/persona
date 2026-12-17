@@ -1539,7 +1539,8 @@ func (s *Service) runDigestTimer() {
 }
 
 // stopSuperviseTimers prevents new digest timers from arming, disarms any pending timer, and waits for any in-flight
-// digest callback to finish. Explicit sendDigest calls with a live context still run.
+// digest callback to finish; it drops the report lines waiting for their window the same way. Explicit sendDigest
+// calls with a live context still run.
 func (s *Service) stopSuperviseTimers() {
 	b := &s.supervise
 	b.mu.Lock()
@@ -1557,6 +1558,7 @@ func (s *Service) stopSuperviseTimers() {
 	}
 	b.mu.Unlock()
 	b.digestMu.Unlock()
+	b.reportLines.Stop()
 }
 
 // watchSignals are what t and its agents show now that the supervisor should hear of, by their state alone: a task

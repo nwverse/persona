@@ -1,7 +1,9 @@
 package reportline
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,14 +20,17 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// countingModel is the line's model in these tests: it counts its calls and answers each with the report it was given.
+// countingModel is the line's model in these tests: it counts its calls, keeps what each was asked (the report and the
+// system prompt) and answers each with the same line.
 type countingModel struct {
 	mu      sync.Mutex
 	reports []string
+	systems []string
 }
 
 func (m *countingModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
+		System   string `json:"system"`
 		Messages []struct {
 			Content string `json:"content"`
 		} `json:"messages"`
@@ -37,6 +42,7 @@ func (m *countingModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	m.reports = append(m.reports, report)
+	m.systems = append(m.systems, in.System)
 	m.mu.Unlock()
 	_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": "「Line.」"}}})
 }
@@ -152,6 +158,30 @@ func TestParaphraseCallsTheModelOncePerLine(t *testing.T) {
 	}
 	if Max("en") != 60 || Max("zh-Hans") != 30 || Max("ja") != 30 {
 		t.Fatal("line lengths by language changed")
+	}
+}
+
+// The line is in the user's language: Chinese without saying so, another language by name, with its own length.
+func TestParaphraseFollowsTheLocale(t *testing.T) {
+	model := &countingModel{}
+	srv := httptest.NewServer(model)
+	t.Cleanup(srv.Close)
+	m := ai.New(ai.Config{BaseURL: srv.URL, APIKey: "fixture-key", Model: "qa-triage"})
+	for i, tc := range []struct {
+		locale, has, hasNot string
+	}{
+		{"zh-Hans", "不超过 30 个字，只写一句", "个字符"},
+		{"en", "Write in English, at most 60 characters", "不超过 30"},
+	} {
+		if line := Paraphrase(t.Context(), m, tc.locale, "Migrate", "progress", "在跑迁移", t.Logf); line != "Line" {
+			t.Fatalf("%s: line %q", tc.locale, line)
+		}
+		model.mu.Lock()
+		sys := model.systems[i]
+		model.mu.Unlock()
+		if !strings.Contains(sys, tc.has) || strings.Contains(sys, tc.hasNot) {
+			t.Fatalf("system for %s:\n%s", tc.locale, sys)
+		}
 	}
 }
 
@@ -362,5 +392,119 @@ func TestAShorterWindowBringsTheWaitingLineForward(t *testing.T) {
 	clk.Advance(20 * time.Second)
 	if asked := model.asked(); len(asked) != 2 || !strings.Contains(asked[1], "All checks passed.") {
 		t.Fatalf("45 s after the first line, with a 30 s window: %d calls, want the final report's line", model.calls())
+	}
+}
+
+// A report while report lines are off drops the line still waiting for an older report: turned back on before that
+// line's window would have ended, nothing is written for the older report, and the next report gets its line at once.
+func TestAReportWhileOffDropsTheWaitingLine(t *testing.T) {
+	p := newPaced(t)
+	p.report(t, "task", "r1")
+	p.clk.Advance(10 * time.Second)
+	p.report(t, "task", "r2") // waits for the window to end, at 60s
+	p.set(t, `{"enabled":false}`)
+	p.clk.Advance(20 * time.Second)
+	p.report(t, "task", "r3")
+	p.set(t, `{"enabled":true}`)
+	p.clk.Advance(35 * time.Second) // past where r2's window ended
+	p.report(t, "task", "r4")
+	if got := strings.Join(p.wrote["task"], ","); got != "r1,r4" || p.clk.Pending() != 0 {
+		t.Fatalf("wrote %q with %d timers set, want r1, then r4 at once", got, p.clk.Pending())
+	}
+}
+
+// countedStore is a MemStore that counts the reads of the setting and, while hang is set, holds each until it is given
+// up, as a database that does not answer.
+type countedStore struct {
+	*platformtest.MemStore
+	reading chan struct{}
+	mu      sync.Mutex
+	reads   int
+	hang    bool
+}
+
+func (s *countedStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	s.reads++
+	hang := s.hang
+	s.mu.Unlock()
+	if hang {
+		s.reading <- struct{}{}
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	return s.MemStore.Setting(ctx, key, out)
+}
+
+func (s *countedStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads
+}
+
+// A report waits for the setting's read no longer than SettingTimeout on the lines' clock: one the store does not
+// answer gets its line under the defaults. A line written at once reads the setting once; a line that waited for its
+// window reads it again when the window ends.
+func TestTheSettingIsReadOnceAndNoLongerThanItsTimeout(t *testing.T) {
+	p := newPaced(t)
+	st := &countedStore{MemStore: p.store, reading: make(chan struct{}), hang: true}
+	report := func(text string) {
+		p.lines.Report(t.Context(), st, "task", func() { p.wrote["task"] = append(p.wrote["task"], text) })
+	}
+	returned := make(chan struct{})
+	go func() { defer close(returned); report("r1") }()
+	<-st.reading
+	st.mu.Lock()
+	st.hang = false // the reads after this one answer
+	st.mu.Unlock()
+	p.clk.Advance(SettingTimeout)
+	<-returned
+	if got := p.wrote["task"]; len(got) != 1 || st.count() != 1 || p.clk.Pending() != 0 {
+		t.Fatalf("behind a read that hung: wrote %q after %d reads, %d timers set", got, st.count(), p.clk.Pending())
+	}
+	p.clk.Advance(time.Hour)
+	report("r2")
+	if st.count() != 2 {
+		t.Fatalf("a line written at once read the setting %d times, want once", st.count()-1)
+	}
+	p.clk.Advance(10 * time.Second)
+	report("r3")
+	p.clk.Advance(50 * time.Second)
+	if got := strings.Join(p.wrote["task"], ","); got != "r1,r2,r3" || st.count() != 4 {
+		t.Fatalf("wrote %q with %d reads, want r3 at the window's end after a read at the report and one then", got, st.count())
+	}
+}
+
+// A setting the store fails to read is an error for the owner's get and set, never taken for the defaults to change
+// from; a report still gets its line under the defaults. A stored document that is not one is the defaults, and a set
+// replaces it.
+func TestASettingThatCannotBeRead(t *testing.T) {
+	p := newPaced(t)
+	ctx := t.Context()
+	p.store.FailKey(Key, errors.New("database down"))
+	if doc, err := Document(ctx, p.store); err == nil {
+		t.Fatalf("read through a failing store: %s", doc)
+	}
+	if _, _, _, err := Set(ctx, p.store, json.RawMessage(`{"debounce_seconds":30}`)); err == nil || !strings.Contains(err.Error(), "database down") {
+		t.Fatalf("a set over a setting it could not read: %v", err)
+	}
+	p.report(t, "task", "r1")
+	if len(p.wrote["task"]) != 1 {
+		t.Fatalf("no line under the defaults: %q", p.wrote["task"])
+	}
+	p.store.FailKey(Key, nil)
+	p.set(t, `"corrupt"`)
+	if doc, err := Document(ctx, p.store); err != nil || doc != `{"enabled":true,"debounce_seconds":60}` {
+		t.Fatalf("a corrupt document: %s %v", doc, err)
+	}
+	_, _, apply, err := Set(ctx, p.store, json.RawMessage(`{"enabled":false}`))
+	if err != nil || apply == nil {
+		t.Fatalf("a set over a corrupt document: %v", err)
+	}
+	if _, err := apply(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if doc, _ := Document(ctx, p.store); doc != `{"enabled":false,"debounce_seconds":60}` {
+		t.Fatalf("after the set: %s", doc)
 	}
 }
