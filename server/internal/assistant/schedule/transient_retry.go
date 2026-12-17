@@ -313,8 +313,8 @@ func isTransientPreDeliveryError(err error) bool {
 		return false
 	}
 	if nodePreparationTimeout(err) {
-		// Every kind of dispatch: the node refused before it started a process or wrote anything. Not after a briefing
-		// made its native thread, which a retry would make again.
+		// Every kind of dispatch: the node refused before it wrote any input, also when it had started a process for the
+		// message and stopped it again. Not after a briefing made its native thread, which a retry would make again.
 		return !errors.As(err, new(nativeThreadStartedError))
 	}
 	if errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
@@ -326,10 +326,10 @@ func isTransientPreDeliveryError(err error) bool {
 	return ClassifyTransientErrorText(err.Error()) != ""
 }
 
-// nodePreparationTimeout: the node ran out of time preparing the message (a start's profile or launcher checks) before
-// it started a process or wrote anything, and said so: a coded deadline with delivered:"none" and retryable. Nothing
-// was sent, and a slow login shell on a busy computer is over in seconds, so the same request may go again. A bare
-// deadline proves nothing about delivery and is not this.
+// nodePreparationTimeout: the node ran out of time preparing the message (a start's profile or launcher checks, or its
+// own deadline before the input was written, a process it had started for it stopped again) and said so: a coded
+// deadline with delivered:"none" and retryable. No input reached the agent, and a slow login shell on a busy computer is
+// over in seconds, so the same request may go again. A bare deadline proves nothing about delivery and is not this.
 func nodePreparationTimeout(err error) bool {
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != devicewire.CodeDeadline || len(re.Data) == 0 {
