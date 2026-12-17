@@ -622,6 +622,9 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 	if mode == "reassign" || mode == "patch" {
 		fresh := r3Takeover(t, s, f, todo, t0)
 		s.taskWorking(ctx, "box", fresh, startRow{})
+		// The replacement start settles asynchronously; while startOnWay is true stuckWatch skips the overdue arm,
+		// which would make the M2 mutation a false green. Wait for it before observing.
+		waitFor(t, "replacement start to settle", func() bool { return !s.taskStartOnWay(todo.ID) })
 	} else {
 		s.todos.mu.Lock()
 		for k := range s.todos.todos[todo.ID].Agents {
@@ -664,5 +667,72 @@ func TestOwnerPatchDueSurvivesTakeoverAndFiresOverdue(t *testing.T) {
 	s, todo, at := r3Deadline(t, "patch")
 	if !r3Overdue(s.stuckWatch(context.Background(), at, nil), todo.ID) {
 		t.Fatal("owner PATCH deadline lost across takeover")
+	}
+}
+
+// TestQuietWindowWiringChain guards the five quiet wirings pure stallpolicy tables cannot:
+// report persistence (M5), watchSignals gate (M3), noProgress spin gate (M4), new-round clear (M6),
+// and review-resume clear (M7). Each single mutation leaves this test red.
+func TestQuietWindowWiringChain(t *testing.T) {
+	ctx := context.Background()
+	s, f := newQuietService(t)
+	now := time.Now().UTC()
+	sess := proto.Session{SessionID: "qchain", MachineID: "box", Cwd: "/code/app", Agent: "claude",
+		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now}
+	f.setSessions("box", sess)
+	if _, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "qchain", "expect_minutes": 30}); err != nil {
+		t.Fatal(err)
+	}
+	id := onlyTodo(s).ID
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "build", "quiet_until": now.Add(90 * time.Minute).Format(time.RFC3339)})
+	if _, err := s.reportToSupervisor(ctx, "box", "qchain", raw, now); err != nil {
+		t.Fatal(err)
+	}
+	tl := todoNow(s, id)
+	if tl.Supervision.QuietUntil == nil || tl.Supervision.QuietSince == nil { // M5
+		t.Fatal("M5: report did not persist quiet_until/quiet_since")
+	}
+	silent := sess
+	silent.UpdatedAt = now.Add(-3 * time.Hour)
+	for _, g := range watchSignals(tl, []proto.Session{silent}, now) { // M3
+		if g.Kind == sigStalled {
+			t.Fatalf("M3: stalled told inside quiet: %+v", g)
+		}
+	}
+	until, since := now.Add(90*time.Minute), now.Add(-30*time.Minute)
+	quiet := Todo{ID: "t_qspin", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &until, QuietSince: &since}}
+	plain := quiet
+	plain.Supervision = &Supervision{ExpectMinutes: 30}
+	spin := proto.Session{SessionID: "spin1", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, Activity: "Bash: sleep 60"}
+	var told bool
+	for _, off := range []int{-60, -12, -9, -6, -3, 0} { // mature spin history
+		at := now.Add(time.Duration(off) * time.Minute)
+		c := spin
+		c.ActivityAt, c.UpdatedAt = &at, at
+		_, told = s.noProgressSignal(quiet, c, at)
+	}
+	if told { // M4
+		t.Fatal("M4: no_progress spin told inside quiet")
+	}
+	at := now.Add(time.Minute)
+	c := spin
+	c.ActivityAt, c.UpdatedAt = &at, at
+	if _, ok := s.noProgressSignal(plain, c, at); !ok {
+		t.Fatal("M4 control: mature spin spoke without quiet")
+	}
+	s.startSupervisionRound(ctx, id) // M6
+	if todoNow(s, id).Supervision.QuietUntil != nil {
+		t.Fatal("M6: new supervision round kept quiet window")
+	}
+	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool { // M7 setup
+		su, u := now.Add(-10*time.Minute), now.Add(time.Hour)
+		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &u
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.supervisedWorking(ctx, todoNow(s, id))
+	if sup := todoNow(s, id).Supervision; sup.QuietUntil != nil || sup.QuietSince != nil {
+		t.Fatal("M7: review-resume kept quiet window")
 	}
 }
