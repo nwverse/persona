@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentjson"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -138,10 +139,13 @@ func (s *cursorACPSession) SetLoadedForTest(v bool) { s.loaded = v }
 func (s *cursorACPSession) SetCwdForTest(v string)  { s.cwd = v }
 func (s *cursorACPSession) SetModeForTest(v string) { s.mode = v }
 
-// Read-only report test setters.
+// Read-only report and recovery test setters.
 func (s *cursorACPSession) SetDispatchReadonlyForTest(v bool) { s.dispatchReadonly = v }
 func (s *cursorACPSession) SetAssistantBindingForTest(assistantSessionID string, rootPID int) {
 	s.assistantSessionID, s.assistantRootPID = assistantSessionID, rootPID
+}
+func (s *cursorACPSession) SetAssistantRecoveryForTest(r AssistantRecoveryState) {
+	s.assistantRecovery = r
 }
 
 // NewLiveProcForTest is a running worker with the given PID.
@@ -151,3 +155,5 @@ func NewLiveProcForTest(pid int) *cursorACPProc {
 
 // UpsertToolCallLockedForTest records a tool call update; the caller holds MuLockForTest.
 func (s *cursorACPSession) UpsertToolCallLockedForTest(u acpSessionUpdate) { s.upsertToolCallLocked(u) }
+
+func (s *cursorACPSession) RowMapForTest() agentjson.Object { return s.rowMap() }

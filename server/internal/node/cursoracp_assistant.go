@@ -40,6 +40,7 @@ type cursorAssistantRoot struct {
 	cwd       string
 	start     string
 	alive     func() bool
+	adopted   bool
 }
 
 func cursorAssistantEnvOverride() (on bool, set bool) { return cursor.AssistantEnvOverride() }
@@ -157,15 +158,17 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 	}
 	start := procStartMarkOf(pid)
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if !n.cursorAssistantEnabled() {
+		n.mu.Unlock()
 		return errCursorAssistantDisabled
 	}
 	if !alive() {
+		n.mu.Unlock()
 		return errCursorAssistantInvalid
 	}
 	if prev, exists := n.cursorAssistantRoots[pid]; exists && prev.sessionID != sessionID &&
 		prev.alive != nil && prev.alive() && (prev.start == "" || start == "" || prev.start == start) {
+		n.mu.Unlock()
 		return fmt.Errorf("cursor assistant worker pid %d is already bound to session %s", pid, prev.sessionID)
 	}
 	if n.cursorAssistantRoots == nil {
@@ -176,6 +179,12 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 		cwd:       strings.TrimSpace(cwd),
 		start:     start,
 		alive:     alive,
+	}
+	delete(n.cursorAssistantRecovery, sessionID)
+	recs := n.snapshotCursorAssistantRootRecordsLocked()
+	n.mu.Unlock()
+	if !strings.HasPrefix(sessionID, cursorAssistantPendingPrefix) {
+		n.persistCursorAssistantRoots(recs)
 	}
 	return nil
 }
@@ -194,20 +203,28 @@ func (n *Node) promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID st
 	}
 	start := procStartMarkOf(pid)
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if !n.cursorAssistantEnabled() {
+		n.mu.Unlock()
 		return errCursorAssistantDisabled
 	}
 	prev, exists := n.cursorAssistantRoots[pid]
 	if !exists || prev.sessionID != fromSessionID {
+		n.mu.Unlock()
 		return fmt.Errorf("cursor assistant worker pid %d is not bound to pending session %s", pid, fromSessionID)
 	}
 	if prev.alive == nil || !prev.alive() || (prev.start != "" && start != "" && prev.start != start) {
 		delete(n.cursorAssistantRoots, pid)
+		recs := n.snapshotCursorAssistantRootRecordsLocked()
+		n.mu.Unlock()
+		n.persistCursorAssistantRoots(recs)
 		return errCursorAssistantInvalid
 	}
 	prev.sessionID = toSessionID
 	n.cursorAssistantRoots[pid] = prev
+	delete(n.cursorAssistantRecovery, toSessionID)
+	recs := n.snapshotCursorAssistantRootRecordsLocked()
+	n.mu.Unlock()
+	n.persistCursorAssistantRoots(recs)
 	return nil
 }
 
@@ -216,8 +233,16 @@ func (n *Node) unregisterCursorAssistantRoot(pid int) {
 		return
 	}
 	n.mu.Lock()
+	_, existed := n.cursorAssistantRoots[pid]
 	delete(n.cursorAssistantRoots, pid)
+	var recs []cursorAssistantRootRecord
+	if existed {
+		recs = n.snapshotCursorAssistantRootRecordsLocked()
+	}
 	n.mu.Unlock()
+	if existed {
+		n.persistCursorAssistantRoots(recs)
+	}
 }
 
 func (n *Node) isSessionDispatchReadonly(sessionID string) bool {

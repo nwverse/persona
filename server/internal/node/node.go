@@ -466,6 +466,11 @@ type Node struct {
 	cursorAsk cursorAsks
 	// cursorAssistantRoots: live Cursor ACP assistant worker roots (cursoracp_assistant.go); guarded by mu.
 	cursorAssistantRoots map[int]cursorAssistantRoot
+	// cursorAssistantRecovery: post-restart binding failures requiring close+reload or a new session
+	// (cursoracp_assistant_rebind.go); guarded by mu.
+	cursorAssistantRecovery map[string]cursorAssistantRecoveryState
+	// cursorAssistantPersistMu serializes atomic writes to <node-dir>/run/cursor-assistant-roots.json.
+	cursorAssistantPersistMu sync.Mutex
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1166,6 +1171,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		}
 	}
 	n.mu.Unlock()
+	n.restoreCursorAssistantRoots()
 	return true
 }
 
@@ -4458,6 +4464,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.runtimes.revokeGuestStartsForSession(nil, p.SessionID)
 			if h, _, _ := n.runtimes.belongs(p.SessionID); h != nil && h.id() == cursor.ECursorACPRuntimeID {
 				return ok(n.closeCursorACPAssistantSession(ctx, h, p.SessionID))
+			} else if n.isCursorACPSession(p.SessionID) {
+				if ch := n.cursorACPRuntime(); ch != nil {
+					return ok(n.closeCursorACPAssistantSession(ctx, ch, p.SessionID))
+				}
 			}
 			if s, _, listed := n.runtimes.rowOf(p.SessionID); listed && s.Status == proto.StatusWorking {
 				_ = n.assistantInterruptRuntime(ctx, p.SessionID)

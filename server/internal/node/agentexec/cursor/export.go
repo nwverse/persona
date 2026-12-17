@@ -71,6 +71,23 @@ func (b *ACPBridge) SetPromoteAssistantRoot(f func(pid int, fromSessionID, toSes
 	b.promoteAssistantRoot = f
 }
 func (b *ACPBridge) SetUnbindAssistantRoot(f func(pid int)) { b.unbindAssistantRoot = f }
+
+// Restart-safe Main Chat rebinding: the node owns the bindings and the recovery table.
+func (b *ACPBridge) SetIsRuntimeAssistant(f func(sessionID string) bool) { b.isRuntimeAssistant = f }
+func (b *ACPBridge) SetReclaimAdoptedAssistantWorker(f func(sessionID string, extPID int) (bool, string)) {
+	b.reclaimAdoptedAssistantWorker = f
+}
+func (b *ACPBridge) SetCloseAdoptedAssistantWorker(f func(sessionID string)) {
+	b.closeAdoptedAssistantWorker = f
+}
+func (b *ACPBridge) SetAssistantRecoveryState(f func(sessionID string) (AssistantRecoveryState, bool)) {
+	b.assistantRecoveryState = f
+}
+func (b *ACPBridge) SetMarkAssistantRecovery(f func(sessionID string, st AssistantRecoveryState)) {
+	b.markAssistantRecovery = f
+}
+func (b *ACPBridge) SetClearAssistantRecovery(f func(sessionID string)) { b.clearAssistantRecovery = f }
+
 func (b *ACPBridge) SetVerifyReadonlyReportCaller(f func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool) {
 	b.verifyReadonlyReportCaller = f
 }

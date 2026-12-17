@@ -41,18 +41,24 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 )
 
 type cursorACPBridge struct {
-	home                       string
-	conn                       io.ReadWriteCloser
-	peer                       *rpc.Peer
-	logf                       func(format string, args ...any)
-	nodeInfo                   func() (bin, dir string)
-	asstEnabled                func() bool
-	bindAssistantRoot          func(pid int, assistantSessionID, cwd string, alive func() bool) error
-	promoteAssistantRoot       func(pid int, fromSessionID, toSessionID string) error
-	unbindAssistantRoot        func(pid int)
-	verifyReadonlyReportCaller func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
-	instance                   string
-	version                    string
+	home                          string
+	conn                          io.ReadWriteCloser
+	peer                          *rpc.Peer
+	logf                          func(format string, args ...any)
+	nodeInfo                      func() (bin, dir string)
+	asstEnabled                   func() bool
+	bindAssistantRoot             func(pid int, assistantSessionID, cwd string, alive func() bool) error
+	promoteAssistantRoot          func(pid int, fromSessionID, toSessionID string) error
+	unbindAssistantRoot           func(pid int)
+	verifyReadonlyReportCaller    func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
+	isRuntimeAssistant            func(sessionID string) bool
+	reclaimAdoptedAssistantWorker func(sessionID string, extPID int) (bool, string)
+	closeAdoptedAssistantWorker   func(sessionID string)
+	assistantRecoveryState        func(sessionID string) (cursorAssistantRecoveryState, bool)
+	markAssistantRecovery         func(sessionID string, st cursorAssistantRecoveryState)
+	clearAssistantRecovery        func(sessionID string)
+	instance                      string
+	version                       string
 
 	nextCardSeq atomic.Int64
 	wake        chan struct{}
@@ -98,9 +104,10 @@ type cursorACPSession struct {
 	opMu sync.Mutex
 
 	mu                 sync.Mutex
-	assistantSessionID string // in-memory assistant session binding; never restored from disk
-	assistantRootPID   int    // live worker PID registered in Node.cursorAssistantRoots
-	dispatchReadonly   bool   // in-memory hub-resolved enforce_readonly; never restored from Cursor disk files
+	assistantSessionID string                       // assistant session binding; never trusted from Cursor disk files (rebound only via Node state + OS verification)
+	assistantRootPID   int                          // live worker PID registered in Node.cursorAssistantRoots
+	assistantRecovery  cursorAssistantRecoveryState // post-restart fail-closed recovery banner when rebind verification fails
+	dispatchReadonly   bool                         // in-memory hub-resolved enforce_readonly; never restored from Cursor disk files
 	cwd                string
 	title              string
 	dir                string // <cursorRoot>/acp-sessions/<uuid>
@@ -478,8 +485,13 @@ func (b *cursorACPBridge) refresh(force bool) {
 		if e.storeDB != "" && e.ownPID == 0 {
 			extPID = extByDB[filepath.Clean(e.storeDB)]
 		}
+		var recState cursorAssistantRecoveryState
+		if b.assistantRecoveryState != nil {
+			recState, _ = b.assistantRecoveryState(e.s.id)
+		}
 		e.s.mu.Lock()
 		e.s.externalOpenPID = extPID
+		e.s.assistantRecovery = recState
 		e.s.mu.Unlock()
 	}
 
@@ -585,19 +597,39 @@ func (s *cursorACPSession) rowMap() agentjson.Object {
 	if queued := s.queuedTextsLocked(); len(queued) > 0 {
 		row["queued"] = queued
 	}
+	if s.assistantRecovery.active() {
+		row["assistant_recovery"] = s.assistantRecovery.wireMap()
+	}
 	if s.externalOpenPID > 0 {
 		row["capabilities"] = agentjson.Object{
 			"read":           true,
 			"send":           false,
 			"interrupt":      false,
 			"approve":        false,
-			"close":          false,
+			"close":          s.assistantRecovery.active() && s.assistantRecovery.CanCloseReload,
 			"modes":          false,
 			"model":          false,
 			"queue_edit":     false,
 			"queue_send_now": false,
 		}
-		row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
+		if s.assistantRecovery.active() && s.assistantRecovery.Message != "" {
+			row["read_only_reason"] = s.assistantRecovery.Message
+		} else {
+			row["read_only_reason"] = fmt.Sprintf("Open in another process (pid %d)", s.externalOpenPID)
+		}
+	} else if s.assistantRecovery.active() {
+		row["capabilities"] = agentjson.Object{
+			"read":           true,
+			"send":           false,
+			"interrupt":      false,
+			"approve":        false,
+			"close":          s.assistantRecovery.CanCloseReload,
+			"modes":          false,
+			"model":          false,
+			"queue_edit":     false,
+			"queue_send_now": false,
+		}
+		row["read_only_reason"] = s.assistantRecovery.Message
 	} else {
 		caps := agentjson.Object{
 			"permission_modes": cursorACPPermissionModes,
@@ -956,6 +988,12 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 		if !b.assistantEnabled() || b.bindAssistantRoot == nil {
 			return nil, &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
 		}
+		if b.assistantRecoveryState != nil {
+			if rec, blocked := b.assistantRecoveryState(s.id); blocked {
+				return nil, &rpc.Error{Code: codeCursorAssistantNeedsRecovery, Message: rec.Message}
+			}
+		}
+		isAuthAsst := b.isRuntimeAssistant != nil && b.isRuntimeAssistant(s.id)
 		s.mu.Lock()
 		existingAsst := s.assistantSessionID
 		hadWorker := s.proc != nil && s.proc.Alive()
@@ -966,6 +1004,15 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 		if existingAsst == "" {
 			if hadWorker {
 				s.mu.Unlock()
+				if isAuthAsst && b.markAssistantRecovery != nil {
+					msg, canClose := cursorAssistantRecoveryMessage("ordinary_worker_conflict", 0)
+					b.markAssistantRecovery(s.id, cursorAssistantRecoveryState{
+						Reason:         "ordinary_worker_conflict",
+						Message:        msg,
+						CanCloseReload: canClose,
+					})
+					b.wakeSoon()
+				}
 				return nil, &rpc.Error{Code: "invalid_params", Message: fmt.Sprintf("session %s is already running as an ordinary Cursor session", s.id)}
 			}
 			if reqAsst != s.id {
@@ -1175,13 +1222,51 @@ func (b *cursorACPBridge) handleClose(_ context.Context, params json.RawMessage)
 		return nil, err
 	}
 	b.stopSessionWorker(s)
+	if b.closeAdoptedAssistantWorker != nil {
+		b.closeAdoptedAssistantWorker(s.id)
+	}
 	s.mu.Lock()
+	storeDB := s.storeDB
 	s.status = proto.StatusOffline
 	s.closedExplicitly = true
 	s.mu.Unlock()
+	if b.clearAssistantRecovery != nil {
+		_, stillOpen := checkCursorACPExternalOpen(storeDB, 0)
+		if !stillOpen {
+			b.clearAssistantRecovery(s.id)
+			s.mu.Lock()
+			s.assistantRecovery = cursorAssistantRecoveryState{}
+			s.mu.Unlock()
+		}
+	}
 	b.publishSessionPIDs()
 	b.refresh(true)
 	return agentjson.Object{"ok": true}, nil
+}
+
+// prepareAssistantBindingForColdLoad prevents post-restart read/control calls
+// (session.items, session.item, session.image, session.modes) from spawning an
+// ordinary unbound cursor-agent worker for an authoritative Cursor assistant session,
+// which would otherwise cause subsequent assistant.send calls to fail with 409.
+// Never hot-upgrades an already-live ordinary worker.
+func (b *cursorACPBridge) prepareAssistantBindingForColdLoad(s *cursorACPSession) error {
+	if b == nil || s == nil || b.isRuntimeAssistant == nil || !b.assistantEnabled() || b.bindAssistantRoot == nil {
+		return nil
+	}
+	if !b.isRuntimeAssistant(s.id) {
+		return nil
+	}
+	if b.assistantRecoveryState != nil {
+		if rec, blocked := b.assistantRecoveryState(s.id); blocked {
+			return &rpc.Error{Code: codeCursorAssistantNeedsRecovery, Message: rec.Message}
+		}
+	}
+	s.mu.Lock()
+	if s.assistantSessionID == "" && (s.proc == nil || !s.proc.Alive()) {
+		s.assistantSessionID = s.id
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessage) (any, error) {
@@ -1199,6 +1284,9 @@ func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessag
 	loaded := s.loaded
 	s.mu.Unlock()
 	if !loaded {
+		if err := b.prepareAssistantBindingForColdLoad(s); err != nil {
+			return nil, err
+		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
 		}
@@ -1231,6 +1319,9 @@ func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage
 	loaded := s.loaded
 	s.mu.Unlock()
 	if !loaded {
+		if err := b.prepareAssistantBindingForColdLoad(s); err != nil {
+			return nil, err
+		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
 		}
@@ -1336,6 +1427,9 @@ func (b *cursorACPBridge) handleImage(ctx context.Context, params json.RawMessag
 	loaded := s.loaded
 	s.mu.Unlock()
 	if !loaded {
+		if err := b.prepareAssistantBindingForColdLoad(s); err != nil {
+			return nil, err
+		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
 		}
@@ -1426,6 +1520,9 @@ func (b *cursorACPBridge) handleModes(ctx context.Context, params json.RawMessag
 	reqEffort := strings.TrimSpace(p.Effort)
 	wantModelOrEffort := reqModel != "" || reqEffort != ""
 	if wantModelOrEffort {
+		if err := b.prepareAssistantBindingForColdLoad(s); err != nil {
+			return nil, err
+		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
 			return nil, mapCursorACPError(err)
 		}
@@ -1626,9 +1723,36 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	// Cross-process guard 1: check whether an external process already has store.db open.
 	if storeDB != "" {
 		if extPID, open := checkCursorACPExternalOpen(storeDB, 0); open {
-			return &rpc.Error{
-				Code:    codeCursorACPOpenElsewhere,
-				Message: fmt.Sprintf("Cursor ACP session %s is already open in another process (pid %d)", s.id, extPID),
+			reclaimed := false
+			reclaimReason := ""
+			if asstSID != "" && b.reclaimAdoptedAssistantWorker != nil {
+				reclaimed, reclaimReason = b.reclaimAdoptedAssistantWorker(s.id, extPID)
+				if reclaimed {
+					extPID, open = checkCursorACPExternalOpen(storeDB, 0)
+				}
+			}
+			if open {
+				if asstSID != "" {
+					reason := cmp.Or(reclaimReason, "external_worker_unverified")
+					msg, canClose := cursorAssistantRecoveryMessage(reason, extPID)
+					if b.markAssistantRecovery != nil {
+						b.markAssistantRecovery(s.id, cursorAssistantRecoveryState{
+							Reason:         reason,
+							Message:        msg,
+							StalePID:       extPID,
+							CanCloseReload: canClose,
+						})
+					}
+					b.wakeSoon()
+					return &rpc.Error{
+						Code:    codeCursorAssistantNeedsRecovery,
+						Message: msg,
+					}
+				}
+				return &rpc.Error{
+					Code:    codeCursorACPOpenElsewhere,
+					Message: fmt.Sprintf("Cursor ACP session %s is already open in another process (pid %d)", s.id, extPID),
+				}
 			}
 		}
 	}

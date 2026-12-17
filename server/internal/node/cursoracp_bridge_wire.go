@@ -140,6 +140,45 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 		}
 		return n.cursorACPReadonlyReportBound(sessionID, assistantSessionID, workerPID, dispatchReadonly)
 	})
+	b.SetIsRuntimeAssistant(func(sessionID string) bool {
+		n := rh.current()
+		if n == nil {
+			return false
+		}
+		return n.isAuthoritativeCursorAssistantSession(sessionID)
+	})
+	b.SetReclaimAdoptedAssistantWorker(func(sessionID string, extPID int) (bool, string) {
+		n := rh.current()
+		if n == nil {
+			return false, "assistant_disabled"
+		}
+		return n.reclaimAdoptedCursorAssistantWorker(sessionID, extPID)
+	})
+	b.SetCloseAdoptedAssistantWorker(func(sessionID string) {
+		if n := rh.current(); n != nil {
+			n.closeAdoptedCursorAssistantWorkers(sessionID)
+		}
+	})
+	b.SetAssistantRecoveryState(func(sessionID string) (cursorAssistantRecoveryState, bool) {
+		n := rh.current()
+		if n == nil {
+			return cursorAssistantRecoveryState{}, false
+		}
+		return n.cursorAssistantRecoveryOf(sessionID)
+	})
+	b.SetMarkAssistantRecovery(func(sessionID string, st cursorAssistantRecoveryState) {
+		if n := rh.current(); n != nil {
+			n.setCursorAssistantRecovery(sessionID, st)
+		}
+	})
+	b.SetClearAssistantRecovery(func(sessionID string) {
+		if n := rh.current(); n != nil {
+			n.clearCursorAssistantRecovery(sessionID)
+		}
+	})
+	if n := rh.current(); n != nil {
+		n.restoreCursorAssistantRoots()
+	}
 	rh.cursorACP().mu.Lock()
 	defMode := rh.cursorACP().defaultMode
 	if defMode == "" {
