@@ -1,5 +1,11 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Reconnect a fresh node when testing the first message (#34460)
+
+A runtime can remember the first input ID in memory. A test that reads the same process twice will miss a lost Hub record.
+Start with a new client message ID, then reconnect with an empty runtime cache. Read the same user line with its ID omitted.
+Check the expected and matched records in both arrival orders and verify that the ordinary send ledger still accepts a fresh claim.
+
 ## Check approval again at the proxy (#33387)
 
 A confirmation can outlive a connection, and reading a request body can outlive a policy update.
@@ -330,6 +336,12 @@ dialogs available. Never send terminal keys to clear a supposed duplicate.
 ## A missing queue receipt leaves delivery unknown (#17444)
 
 Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
+
+## Reorder updates when testing withdrawn messages (#34483)
+
+A queue withdrawal and an expectation can reach storage in either order. Read the result on reconnect.
+Cover a confirmed line after an unmatched withdrawal, a stale notice after a matched withdrawal and a
+withdrawal from a previous attempt. Check that a second send claim still returns the original delivery state.
 
 ## Native queue acceptance is not transcript delivery (#21040)
 
