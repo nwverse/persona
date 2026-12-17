@@ -103,6 +103,20 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 	return out
 }
 
+// NextRunOwned reports whether the scheduler still owns a deferred run for
+// this task and no unresolved failed occurrence contradicts that next step.
+func NextRunOwned(t Task, runs []ScheduleRun, now time.Time, loc *time.Location) bool {
+	if !t.NextRunActive(now, loc, true) {
+		return false
+	}
+	for _, failure := range UnresolvedFailures([]Task{t}, runs, time.Time{}) {
+		if string(failure.TaskID) == t.ID {
+			return false
+		}
+	}
+	return true
+}
+
 func runTodoID(run ScheduleRun) string {
 	if id := strings.TrimSpace(run.TodoID); id != "" {
 		return id

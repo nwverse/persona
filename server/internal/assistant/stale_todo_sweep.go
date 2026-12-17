@@ -101,14 +101,10 @@ func (s *Service) staleScheduledTodoIDs(ctx context.Context, now time.Time) (map
 	if err != nil {
 		return nil, err
 	}
-	failed := make(map[string]bool)
-	for _, f := range schedule.UnresolvedFailures(tasks, runs, time.Time{}) {
-		failed[string(f.TaskID)] = true
-	}
 	loc := s.location(ctx)
 	out := make(map[string]bool)
 	for _, t := range tasks {
-		if !failed[t.ID] && t.NextRunActive(now, loc, true) {
+		if schedule.NextRunOwned(t, runs, now, loc) {
 			out[t.TodoID] = true
 		}
 	}

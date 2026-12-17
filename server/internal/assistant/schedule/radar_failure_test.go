@@ -67,6 +67,19 @@ func TestUnresolvedFailuresSkipsSkippedOccurrencesAndDeletedTasks(t *testing.T) 
 	}
 }
 
+func TestNextRunOwnedDoesNotHideUnresolvedFailure(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine", TodoID: "todo_review", Enabled: true, Repeat: RepeatOnce, At: base.Add(time.Hour)}
+	failed := ScheduleRun{ID: "run_failed", RefID: task.ID, TodoID: task.TodoID, At: base, Status: RunFailed, Error: "502"}
+	if NextRunOwned(task, []ScheduleRun{failed}, base, time.UTC) {
+		t.Fatal("an unresolved failed occurrence must not be hidden by the next scheduled run")
+	}
+	success := ScheduleRun{ID: "run_ok", RefID: task.ID, TodoID: task.TodoID, At: base.Add(time.Minute), Status: RunOK}
+	if !NextRunOwned(task, []ScheduleRun{failed, success}, base, time.UTC) {
+		t.Fatal("a later success restores scheduler ownership")
+	}
+}
+
 func TestFailureReasonDoesNotCopyRawUpstreamText(t *testing.T) {
 	if got := FailureReason("upstream returned 502 Bad Gateway for a private endpoint"); got != "upstream_502" {
 		t.Fatal(got)
