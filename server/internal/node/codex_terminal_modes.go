@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -238,11 +239,11 @@ func (n *Node) applyCodexTerminalSettings(ctx context.Context, id string, t code
 			return false, err
 		}
 		if try > 0 {
-			return false, refusal(proto.CodeModesCodexRefused, starting.words, nil)
+			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		}
 		select { // nothing was applied: typed once more after a moment
 		case <-ctx.Done():
-			return false, refusal(proto.CodeModesCodexRefused, starting.words, nil)
+			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		case <-time.After(codexStartingRetry):
 		}
 	}
@@ -318,29 +319,11 @@ func (n *Node) forgetMeta(path string) {
 // lower-case word (whether the model takes it is checked before, codexEffortRefusal). Both empty is no command: a bare
 // /model opens Codex's picker.
 func codexModelArgsCommand(model, effort string) (string, error) {
-	if model == "" && effort == "" {
-		return "", errors.New("no model or effort to switch to")
-	}
-	cmd := "/model"
-	if model != "" {
-		if !proto.ValidModelID(model) {
-			return "", fmt.Errorf("invalid model %q", model)
-		}
-		cmd += " " + model
-	}
-	if effort != "" {
-		if strings.Trim(effort, "abcdefghijklmnopqrstuvwxyz") != "" {
-			return "", fmt.Errorf("invalid effort %q", effort)
-		}
-		cmd += " --reasoning=" + effort
-	}
-	return cmd, nil
+	return codexmodel.ModelArgsCommand(model, effort)
 }
 
 // codexStarting is Codex's answer to a /model typed while its session is still starting: tried once more.
-type codexStarting struct{ words string }
-
-func (e codexStarting) Error() string { return e.words }
+type codexStarting = codexmodel.StartingError
 
 // codexTerminalOutcome is Codex's refusal of the /model typed between the screens before and after: a new line of
 // after that starts with Codex's words that the model or level typed is unavailable, that the command takes no
@@ -352,32 +335,14 @@ func (e codexStarting) Error() string { return e.words }
 // below the first one still on the screen. The words count only at the start of a line, so a tool's output or the
 // agent's text that quotes them is not taken for Codex's answer.
 func codexTerminalOutcome(before, after string, target codexTerminalSettings) error {
-	onScreen := map[string]int{}
-	for _, l := range strings.Split(before, "\n") {
-		onScreen[strings.TrimSpace(l)]++
-	}
-	for _, l := range strings.Split(after, "\n") {
-		line := strings.TrimSpace(l)
-		if line == "" {
-			continue
-		}
-		if onScreen[line] > 0 { // an earlier answer still on the screen is not this command's
-			onScreen[line]--
-			continue
-		}
-		words := strings.TrimSpace(strings.TrimLeft(line, "■•└ "))
-		switch {
-		case strings.HasPrefix(words, "Session is still starting; try /model"):
-			return codexStarting{words}
-		case target.model != "" && (strings.HasPrefix(words, "Model '"+target.model+"' is unavailable") ||
-			strings.HasPrefix(words, "Your ChatGPT model list doesn't include `"+target.model+"`")),
-			target.effort != "" && strings.HasPrefix(words, "Reasoning level '"+target.effort+"' is unavailable"),
-			target.tier != "" && strings.HasPrefix(words, "Speed '") && strings.Contains(words, "' is unavailable"),
-			strings.HasPrefix(words, "Model arguments are unavailable"),
-			strings.HasPrefix(words, "Unexpected argument '"),
-			strings.HasPrefix(words, "'/model' is disabled while a task is in progress"):
-			return refusal(proto.CodeModesCodexRefused, words, nil)
-		}
+	out := codexmodel.ClassifyOutcome(before, after, codexmodel.TerminalSettings{
+		Model: target.model, Effort: target.effort, Tier: target.tier,
+	})
+	switch out.Kind {
+	case codexmodel.OutcomeStarting:
+		return codexStarting{Words: out.Words}
+	case codexmodel.OutcomeRefused:
+		return refusal(proto.CodeModesCodexRefused, out.Words, nil)
 	}
 	return nil
 }
@@ -428,13 +393,7 @@ func codexSettingsUnconfirmed() error {
 }
 
 // codexHomeOf is the Codex home a rollout is in (<home>/sessions/YYYY/MM/DD/rollout-….jsonl), "" for one elsewhere.
-func codexHomeOf(rollout string) string {
-	sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(rollout))))
-	if filepath.Base(sessions) != "sessions" {
-		return ""
-	}
-	return filepath.Dir(sessions)
-}
+func codexHomeOf(rollout string) string { return codexmodel.HomeOf(rollout) }
 
 // codexPanePID caches the running Codex PID found for a terminal pane between session-list passes while the same
 // process keeps running (procStartMark).
