@@ -5,22 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 const (
@@ -64,22 +68,28 @@ type a2aStore interface {
 	A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error)
 	A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error)
 }
+
 type a2aRef = assistantwire.A2AEndpoint
+
 type a2aCaller struct {
 	Ref   a2aRef
 	Owner string
 }
+
 type a2aEvent = assistantwire.A2AEvent
+
 type a2aSendMeta struct {
 	Priority        string `json:"personaPriority,omitempty"`
 	OwnerAuthorized bool   `json:"personaOwnerAuthorized,omitempty"`
 	Interrupt       bool   `json:"personaInterrupt,omitempty"`
 }
+
 type a2aSendOpts struct {
 	Priority        string
 	OwnerAuthorized bool
 	Interrupt       bool
 }
+
 type a2aBody struct {
 	Wake              bool       `json:"wake"`
 	Events            []a2aEvent `json:"events"`
@@ -107,6 +117,7 @@ type a2aBody struct {
 	// AuthCardsCaptured prevents later unrelated-turn cards from joining this auth episode.
 	AuthCardsCaptured bool `json:"auth_cards_captured,omitempty"`
 }
+
 type a2aLaunch struct {
 	ReadRequest    json.RawMessage                   `json:"read_scopes,omitempty"`
 	CWD            string                            `json:"cwd"`
@@ -132,6 +143,7 @@ type a2aLaunch struct {
 	Title               string `json:"title,omitempty"`
 	PromptHash          string `json:"prompt_hash,omitempty"`
 }
+
 type a2aTask struct {
 	db.A2ARow
 	a2aBody
@@ -139,15 +151,18 @@ type a2aTask struct {
 
 func (t a2aTask) target() a2aRef { return a2aRef{t.TargetMachine, t.TargetSession} }
 func (t a2aTask) source() a2aRef { return a2aRef{t.SourceMachine, t.SourceSession} }
+
 func (t a2aTask) participant(c a2aCaller) bool {
 	return t.Owner == c.Owner || c.Ref != (a2aRef{}) && t.target() == c.Ref
 }
+
 func (t *a2aTask) append(e a2aEvent) {
 	t.Events = relaypriority.WithEvent(t.Events, e, time.Now().UTC())
 	if e.State != "" {
 		t.State = e.State
 	}
 }
+
 func decodeA2A(row *db.A2ARow, err error) (*a2aTask, error) {
 	if row == nil || err != nil {
 		return nil, err
@@ -158,6 +173,7 @@ func decodeA2A(row *db.A2ARow, err error) (*a2aTask, error) {
 	}
 	return t, nil
 }
+
 func (s *Service) a2aConfig(ctx context.Context) assistantwire.A2AConfig {
 	cfg := s.hello(ctx)
 	if cfg.Assistant.Standby {
@@ -165,6 +181,7 @@ func (s *Service) a2aConfig(ctx context.Context) assistantwire.A2AConfig {
 	}
 	return cfg.Agents.A2A
 }
+
 func (s *Service) a2aStore() (a2aStore, error) {
 	st, ok := s.store().(a2aStore)
 	if !ok || st == nil {
@@ -172,6 +189,7 @@ func (s *Service) a2aStore() (a2aStore, error) {
 	}
 	return st, nil
 }
+
 func (s *Service) a2aMachineAllowed(ctx context.Context, cfg assistantwire.A2AConfig, machine string) bool {
 	if machine == "" || cfg.Machines != nil && !slices.Contains(cfg.Machines, machine) ||
 		s.machinePending(ctx, machine) {
@@ -205,6 +223,7 @@ func (s *Service) dispatchRetry(ctx context.Context, from a2aRef, messageID stri
 func (s *Service) a2aAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
 	return s.a2aEndpointAllowed(ctx, cfg, ref, false)
 }
+
 func (s *Service) a2aEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, allowSubagent bool) bool {
 	if ref.Session == "" || !s.a2aMachineAllowed(ctx, cfg, ref.Machine) || s.conversationAvailable(ctx, ref.Machine, ref.Session) != nil {
 		return false
@@ -280,16 +299,19 @@ func (s *Service) a2aSpaceOf(ctx context.Context, ref a2aRef) string {
 	sp, _ := s.selfSpace(ctx, ref.Session)
 	return sp
 }
+
 func (s *Service) a2aTargetHiddenByPrivacy(ctx context.Context, from, to a2aRef) bool {
 	targetSpace := s.a2aSpaceOf(ctx, to)
 	return targetSpace != "" && targetSpace != s.a2aSpaceOf(ctx, from) && s.trackPolicy(ctx, targetSpace).DenyMainRead
 }
+
 func a2aTaskSendable(session proto.Session, t *a2aTask, to a2aRef) bool {
 	if t != nil && t.Launch != nil && t.target() == to {
 		return relaypriority.A2AEndpointSendable(session)
 	}
 	return relaypriority.A2ASendable(session)
 }
+
 func (s *Service) a2aSession(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) (proto.Session, error) {
 	if !s.a2aAllowed(ctx, cfg, ref) {
 		return proto.Session{}, s.a2aEndpointRefusal(ctx, cfg, ref)
@@ -318,6 +340,7 @@ func (s *Service) a2aSession(ctx context.Context, cfg assistantwire.A2AConfig, r
 	}
 	return proto.Session{}, errA2ANotFound
 }
+
 func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Session {
 	list, _ := s.sessions(ctx, machine)
 	for i := range list {
@@ -325,6 +348,7 @@ func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Ses
 	}
 	return list
 }
+
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	raw, err := json.Marshal(t.a2aBody)
 	if err != nil {
@@ -358,6 +382,7 @@ func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	}
 	return nil
 }
+
 func a2aActiveDelivery(e a2aEvent) bool {
 	return e.Delivery == a2aQueued || e.Delivery == a2aSending || e.Delivery == a2aUncertain
 }
@@ -366,6 +391,7 @@ func a2aActiveDelivery(e a2aEvent) bool {
 func a2aEarlierDeliveryPending(t *a2aTask, i int) bool {
 	return relaypriority.EarlierPending(t.Events, i)
 }
+
 func (s *Service) a2aValidateSendOpts(ctx context.Context, c a2aCaller, opts a2aSendOpts) (a2aSendOpts, error) {
 	callerIsMain := c.Ref.Session != "" && c.Ref.Session == s.settings(ctx).Main
 	callerIsOwnerDevice := strings.HasPrefix(c.Owner, "device:")
@@ -376,28 +402,25 @@ func (s *Service) a2aValidateSendOpts(ctx context.Context, c a2aCaller, opts a2a
 	opts.Priority = norm
 	return opts, nil
 }
+
 func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.A2AConfig, caller, to a2aRef, contextID string, launch *a2aLaunch) (Device, error) {
 	if caller.Session == "" || to.Session != "" || contextID != "" {
 		return Device{}, errA2AInvalid
 	}
 	dev, ok := s.machineByName(ctx, to.Machine)
 	callerSpace := s.a2aSpaceOf(ctx, caller)
+	autoSpaceWorkdir := false
 	if launch.CWD == "" && ok && callerSpace != "" && callerSpace != SpaceHealth && !s.trackPolicy(ctx, callerSpace).DenyMainRead {
 		if track, tracked := s.spaceTrack(ctx, callerSpace); tracked {
-			root := track.Config.WorkDirRoot
-			if root == "" {
-				root = "work"
-			}
-			if spaceDir := spaceDirOn(dev, track.DirName); spaceDir != "" {
-				launch.CWD = proto.NodeClean(spaceDir + "/" + root)
-			}
+			launch.CWD = spaceprofileadapt.SpaceWorkdir(spacework.SpaceDir(dev, track.DirName), track.Config.WorkDirRoot)
+			autoSpaceWorkdir = launch.CWD != ""
 		}
 	}
 	cwd, perm, err := relaypriority.ValidateA2ALaunchParams(caller.Session, to.Machine, to.Session, contextID, launch.CWD, launch.PermissionMode, dev.ID, dev.Home, ok && s.a2aMachineAllowed(ctx, cfg, to.Machine), errA2AInvalid, errA2AUnavailable)
 	if err != nil {
 		return Device{}, err
 	}
-	launch.CWD, launch.PermissionMode, launch.Subagent = cwd, perm, true
+	launch.CWD, launch.PermissionMode, launch.Subagent = spacework.NormalizeCwd(cwd, dev.Home), perm, true
 	if callerSpace != "" {
 		cat := workdirCatalog(dev, s.tracks(ctx))
 		_, verdict := cat.JudgeWorkdirForCaller(launch.CWD, callerSpace)
@@ -408,8 +431,37 @@ func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.
 	if s.agentWorkdirBlocked(ctx, dev, launch.CWD) {
 		return Device{}, errA2ATrackDir
 	}
+	if autoSpaceWorkdir {
+		if err := s.ensureSpaceWorkdir(ctx, dev, callerSpace, launch.CWD); err != nil {
+			return Device{}, err
+		}
+	}
 	return dev, nil
 }
+
+// ensureSpaceWorkdir creates an omitted A2A target below the Space through the node's managed Space-workspace
+// operation, which makes it 0700 and rejects symbolic links. The isolated sibling cwd allocated by that operation is
+// not used by A2A; the launch continues in the returned Space target directory.
+func (s *Service) ensureSpaceWorkdir(ctx context.Context, dev Device, space, cwd string) error {
+	track, ok := s.spaceTrack(ctx, space)
+	if !ok {
+		return errA2ATrackDir
+	}
+	spaceDir := spacework.SpaceDir(dev, track.DirName)
+	rel := strings.TrimPrefix(cwd, spaceDir+"/")
+	if spaceDir == "" || rel == cwd || rel == "" || strings.HasPrefix(rel, "../") {
+		return errA2ATrackDir
+	}
+	var res nodeproto.SpaceWorkspaceResult
+	err := s.call(ctx, dev.ID, nodeproto.MethodWorkspaceSpacePrepare, nodeproto.SpaceWorkspaceRequest{
+		TodoID: nodeproto.ScratchID("a2a_" + randomHex(12)), Slug: space, SpaceDir: spaceDir, TargetSubpath: rel,
+	}, &res)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errA2AUnavailable, err)
+	}
+	return nil
+}
+
 func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || contextID != "" && !relaypriority.ValidA2AID(contextID) {
 		return nil, errA2AInvalid
@@ -529,7 +581,9 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	}
 	return out, err
 }
+
 func a2aPermissionRank(mode string) (int, bool) { return relaypriority.PermissionRank(mode) }
+
 func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
 	proof := devicewire.SourcePermissionFrom(ctx)
 	mode, err := relaypriority.ResolveLaunchPermissionMode(requested, proof.Valid(), proof.Session, caller.Session, proof.Class, errA2AInvalid)
@@ -542,6 +596,7 @@ func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, re
 	}
 	return mode, nil
 }
+
 func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	if err != nil {
 		return nil, err
@@ -571,6 +626,7 @@ func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wak
 	}
 	return t, nil
 }
+
 func (s *Service) a2aGet(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string) (*a2aTask, error) {
 	t, err := decodeA2A(st.A2AGet(ctx, id))
 	if err != nil {
@@ -581,6 +637,7 @@ func (s *Service) a2aGet(ctx context.Context, st a2aStore, cfg assistantwire.A2A
 	}
 	return t, nil
 }
+
 func (s *Service) a2aTaskVisible(ctx context.Context, cfg assistantwire.A2AConfig, c a2aCaller, t *a2aTask) bool {
 	if !a2ahop.GroupVisible(t.Owner, c.Owner, t.Events) || t.SourceSession != "" && !s.a2aTaskEndpointAllowed(ctx, cfg, t.source(), t) {
 		return false
@@ -589,6 +646,7 @@ func (s *Service) a2aTaskVisible(ctx context.Context, cfg assistantwire.A2AConfi
 		t.Owner == c.Owner && s.a2aMachineAllowed(ctx, cfg, t.TargetMachine) &&
 			(t.TargetClosed || relaypriority.A2ATerminal(t.State) && s.a2aEndpointClosed(ctx, cfg, t.target()))
 }
+
 func (s *Service) a2aMutate(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string, change func(*a2aTask) (bool, error)) (*a2aTask, error) {
 	for range 5 {
 		t, err := s.a2aGet(ctx, st, cfg, c, id)
@@ -605,6 +663,7 @@ func (s *Service) a2aMutate(ctx context.Context, st a2aStore, cfg assistantwire.
 	}
 	return nil, errA2AConflict
 }
+
 func a2aAppendOnce(t *a2aTask, ev a2aEvent) (bool, error) {
 	for _, old := range t.Events {
 		if old.ID == ev.ID {
@@ -624,12 +683,14 @@ func a2aAppendOnce(t *a2aTask, ev a2aEvent) (bool, error) {
 	t.append(ev)
 	return true, nil
 }
+
 func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent {
 	if t.SourceSession != "" && t.Wake && ev.Kind == "status" {
 		ev.Delivery = a2aQueued
 	}
 	return ev
 }
+
 func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id, text string) (bool, error) {
 	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) || t.State != a2aInput {
 		return a2aContinue(t, id, text)
@@ -660,6 +721,7 @@ func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id, text 
 	}
 	return true, nil
 }
+
 func a2aContinue(t *a2aTask, id, text string) (bool, error) {
 	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) {
 		return false, errA2AInvalid
@@ -676,6 +738,7 @@ func a2aContinue(t *a2aTask, id, text string) (bool, error) {
 	}
 	return a2aAppendOnce(t, ev)
 }
+
 func a2aCancel(t *a2aTask) (bool, error) {
 	if t.State == a2aCanceled {
 		return false, nil

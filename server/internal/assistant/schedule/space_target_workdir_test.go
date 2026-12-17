@@ -75,7 +75,7 @@ func TestSpaceTargetWorkdirPromptAndExecutionIdentity(t *testing.T) {
 	task := Task{Title: "Research", Prompt: "Collect sources", Space: "notes", SpaceTargetWorkdir: target}
 	for _, continued := range []bool{false, true} {
 		prompt := TaskPrompt(task, due, due, time.UTC, false, false, continued)
-		if !strings.Contains(prompt, target) || !strings.Contains(prompt, "working-directory convention") {
+		if !strings.Contains(prompt, target) || !strings.Contains(prompt, "工作目录") {
 			t.Fatalf("continued=%v prompt lacks validated target: %s", continued, prompt)
 		}
 	}

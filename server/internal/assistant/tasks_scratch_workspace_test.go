@@ -6,15 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestTaskWorkspaceScratchJSONRoundTrip(t *testing.T) {
@@ -192,6 +193,7 @@ func TestTaskWorkspaceScratchOldNodeCompatibility(t *testing.T) {
 		})
 	}
 }
+
 func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 	for _, tc := range []struct{ name, machine, home string }{
 		{"skips_old_node_and_places_on_capable_node", "linux-heavy", "/home/linux"},
@@ -322,6 +324,7 @@ func TestTaskWorkspaceScratchFlexibleHealthDetour(t *testing.T) {
 		t.Fatalf("expected server to be skipped with scratch_unsupported hit, got %+v", pl.Candidates)
 	}
 }
+
 func TestSpaceWorkspaceFallsBackToScratchOnTheSameHost(t *testing.T) {
 	s, f, calls := scratchTaskService(t)
 	f.devices[0].SpaceWorkspace = false
@@ -342,6 +345,7 @@ func TestSpaceWorkspaceFallsBackToScratchOnTheSameHost(t *testing.T) {
 		t.Fatalf("fallback result = %+v", res)
 	}
 }
+
 func TestSpaceWorkspaceForgedSelectionRejectedWithoutCaller(t *testing.T) {
 	s, _, _ := scratchTaskService(t)
 	task := PlanTask{Machine: "box", Workspace: &TaskWorkspace{
@@ -351,6 +355,7 @@ func TestSpaceWorkspaceForgedSelectionRejectedWithoutCaller(t *testing.T) {
 		t.Fatal("accepted a forged Space selection from a conversation with no Space caller")
 	}
 }
+
 func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f, calls := scratchTaskService(t)
@@ -385,27 +390,17 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 		}
 		const target = `"machine":"remote-b","readonly":true,"user_requested":true`
 		wantError(plan(target+`,"workspace":{"none":true}`), "none_requires_cwd")
-		remoteTask := PlanTask{Machine: remote}
-		if err := s.normalizeDispatchWorkspace(ctx, host, chat, &remoteTask); err != nil || remoteTask.Machine != remote ||
-			!remoteTask.spaceWorkspace() || remoteTask.Workspace.SpaceDir != "/home/me/.persona/tracks/example-space" || !remoteTask.prepareSpaceFirst {
-			t.Fatalf("remote omitted cwd was not bound to its Space: %v %+v", err, remoteTask)
-		}
-		cwdTask := PlanTask{Machine: remote, Cwd: "/home/me/.persona/tracks/example-space/work"}
-		if err := s.normalizeDispatchWorkspace(ctx, host, chat, &cwdTask); err != nil || cwdTask.Machine != remote {
-			t.Fatalf("remote Space work directory rejected: %v %+v", err, cwdTask)
-		}
-		if err := s.checkSpaceTaskCwd(ctx, remote, "example-space", cwdTask.Cwd); err != nil {
-			t.Fatalf("valid target workdir rejected: %v", err)
-		}
-		if err := s.checkSpaceTaskCwd(ctx, remote, "example-space", "/home/me/.persona/tracks/example-space"); err == nil {
-			t.Fatal("Space root accepted as a target workdir")
-		}
+		s.trustSrc = &trustStore{pending: []string{remote}}
+		wantError(plan(target), "space_host_required")
+		wantError(plan(target+`,"machine_policy":"flexible","workspace":"none","cwd":"/home/me/.persona/tracks/example-space/work"`), "space_host_required")
 		if err := plan(`"machine":"unknown","readonly":true,"user_requested":true`); err == nil || !strings.Contains(err.Error(), "unknown machine") {
 			t.Fatalf("unknown machine: %v", err)
 		}
 		if err := plan(target + `,"machine_policy":"invalid"`); err == nil || !strings.Contains(err.Error(), "unknown machine_policy") {
 			t.Fatalf("invalid policy: %v", err)
 		}
+		_, err := s.runTool(ctx, host, chat, "agent_start", json.RawMessage(`{"machine":"remote-b","prompt":"Read docs"}`))
+		wantError(err, "space_host_required")
 		if len(*calls) != 0 || len(f.starts) != 0 {
 			t.Fatal("rejected dispatch prepared or started a workspace")
 		}
@@ -415,6 +410,13 @@ func TestSpaceWorkspaceMachineSelection(t *testing.T) {
 		p := readonlyFeedPlan(t, s, chat)
 		if task := p.Tasks[0]; task.Machine != host || !task.spaceWorkspace() {
 			t.Fatalf("default placement = %+v", task)
+		}
+		_, err = s.startPlan(ctx, p.ID, []PlanTask{{Machine: remote}}, false)
+		wantError(err, "space_host_required")
+		s.trustSrc = nil
+		ordinary := PlanTask{Machine: remote}
+		if err := s.normalizeDispatchWorkspace(ctx, host, chat, &ordinary); err != nil || !ordinary.spaceWorkspace() || !ordinary.prepareSpaceFirst {
+			t.Fatalf("ordinary online remote Space was rejected: %v %+v", err, ordinary)
 		}
 		if err := plan(target + `,"workspace":"scratch","capability":"readonly"`); err != nil {
 			t.Fatal(err)

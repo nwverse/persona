@@ -287,10 +287,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	ex.LegacyCompatible = legacyExecution && !proto.IsExternalLauncher(launcher)
 	t.PermissionMode = ex.PermissionMode
 	run.Conversation = "new"
-	// With default directories, prepare once per run so the canonical node directory is part of compatibility.
-	if t.Space != "" {
-		ex.Cwd = c.resolvedTaskCwd(ctx, here, ex.Cwd)
-	} else if t.Cwd == "" {
+	// Prepare once per run so the canonical node directory is part of compatibility. Space tasks always start in
+	// the Space directory, including when they also carry a separate target work folder.
+	if t.Space != "" || t.Cwd == "" {
 		ex.Cwd, err = c.host.PrepareSpace(ctx, here, t.Space)
 		if err != nil {
 			return taskAttemptResult{task: t, run: run, err: err}

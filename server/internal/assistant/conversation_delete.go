@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,13 +36,7 @@ type durableConversationDeletions interface {
 
 // A tombstone keeps reference identity, never the deleted conversation's words.
 // The computer's transcript, task origins and previously derived records remain.
-type deletedConversation struct {
-	Hidden  bool      `json:"hidden_segment,omitempty"`
-	Machine string    `json:"machine_id"`
-	ID      string    `json:"session_id"`
-	Space   string    `json:"space,omitempty"`
-	At      time.Time `json:"at"`
-}
+type deletedConversation = spacework.DeletedConversation
 
 type conversationDeleteBook struct {
 	mu       sync.Mutex

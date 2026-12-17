@@ -3,6 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -16,14 +21,11 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"slices"
-	"strings"
-	"time"
 )
 
 // The scheduler reaches the rest of the assistant through its Host (#23799). The root pairs data from sibling
 // components, such as a workout report and the Health conversation for the day the workout started.
+
 // schedule is the Service's schedule component (internal/assistant/schedule). A Service gets it at its first use, a
 // Service a test builds as a literal too, with the empty books the Service's own fields had before the move (#23799).
 func (s *Service) schedule() *schedule.Component {
@@ -63,30 +65,38 @@ func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, no
 	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
 	return mark.watchID, ok
 }
+
 func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
 }
+
 func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 	h.s.armReceiptRecheck(w, persisted)
 }
+
 func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
 	return h.s.ask(ctx, ix)
 }
+
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
 	h.s.clearConversationOriginDevice(sid)
 }
+
 func (h scheduleHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
 }
+
 func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool {
 	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
 }
+
 func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
+
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
 	return h.s.directionClearInProgress(ctx, machine, id)
 }

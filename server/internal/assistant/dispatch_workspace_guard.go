@@ -2,13 +2,14 @@ package assistant
 
 import (
 	"context"
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
 )
 
 func (s *Service) autoTaskUsesAssistantWorkspace(ctx context.Context, t *PlanTask) bool {
@@ -30,6 +31,7 @@ func (s *Service) autoTaskUsesAssistantWorkspace(ctx context.Context, t *PlanTas
 	}
 	return false
 }
+
 func workdirCatalog(m Device, tracks []trackEntry) spaceprofileadapt.Catalog {
 	var cat spaceprofileadapt.Catalog
 	cat.AddStateDir(".persona")
@@ -53,20 +55,19 @@ func (s *Service) agentWorkdirBlocked(ctx context.Context, m Device, cwd string)
 	return cat.JudgeWorkdir(identity.NodePath(cwd)).Rejected()
 }
 
-// checkSpaceTaskCwd validates a scheduled Space task's optional target directory. An empty cwd is only the
-// TaskSpaceAllowed registry probe; execution validation returns before calling it. The conversation still starts in
-// the Space directory, so this judges the target as the Space caller without moving the conversation's cwd.
+// checkSpaceTaskCwd validates an optional scheduled-task target directory. Empty cwd is the registry probe used by
+// TaskSpaceAllowed; execution returns before calling it with an empty target.
 func (s *Service) checkSpaceTaskCwd(ctx context.Context, machine, space, cwd string) error {
 	if cwd == "" {
-		_, ok := s.spaceTrack(ctx, space)
-		if !ok {
+		if _, ok := s.spaceTrack(ctx, space); !ok {
 			return i18n.Err("assistant-schedule.unknown_space")
 		}
 		return nil
 	}
 	m, _ := s.machineByName(ctx, machine)
+	cwd = spacework.NormalizeCwd(cwd, m.Home)
 	cat := workdirCatalog(m, s.tracks(ctx))
-	_, verdict := cat.JudgeWorkdirForCaller(proto.ExpandHome(cwd, m.Home), space)
+	_, verdict := cat.JudgeWorkdirForCaller(cwd, space)
 	if !verdict.Rejected() {
 		return nil
 	}
@@ -75,6 +76,7 @@ func (s *Service) checkSpaceTaskCwd(ctx context.Context, machine, space, cwd str
 	}
 	return i18n.Err("assistant-tasks_workspace.space_workdir_required")
 }
+
 func assistantWorkspace(m Device, cwd string) bool {
 	cat := workdirCatalog(m, nil)
 	return cat.JudgeWorkdir(identity.NodePath(cwd)).Rejected()

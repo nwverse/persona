@@ -7,7 +7,7 @@
 （这个任务设了「有值得看的才放进收件箱」：只有发现用户需要看的事（高价值的信息、变化、要他处理的）才用 inbox_post 放一行进收件箱，没有就简短说一句；普通结果不要调用。）{{else if .InboxEvery}}
 （这个任务设了「每次都放进收件箱」：运行结束后 Persona 会自己放一行进收件箱，你不用调用 inbox_post，把结果写清楚就行。）{{end}}{{.State}}{{if .SpaceTargetWorkdir}}
 
-Working directory for this task: `{{.SpaceTargetWorkdir}}`. Use that folder for this run's files and work; the conversation itself remains in the Space directory. This is a working-directory convention, not permission to access other Spaces or protected Space control files.{{end}}{{if .Facts}}
+本次任务的工作目录：`{{.SpaceTargetWorkdir}}`。请把本次运行的文件和工作放在该目录；会话本身仍在 Space 目录中。这只是工作目录约定，不代表可以访问其他 Space 或受保护的 Space 控制文件。{{end}}{{if .Facts}}
 
 {{.Facts}}{{end}}{{if .TodoID}}
 

@@ -115,8 +115,7 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 	t = s.taskInputDestination(ctx, t)
 	if t.ContinuesSource() {
 		c, ok := s.host.Session(ctx, t.MachineID, t.SessionID)
-		sourceMachine := s.taskSpaceMachine(ctx, t)
-		d, online := s.host.Device(ctx, sourceMachine)
+		d, online := s.host.Device(ctx, t.MachineID)
 		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.host.IsGuest(ctx, t.MachineID, t.SessionID) {
 			return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 		}
@@ -130,7 +129,7 @@ func (s *Component) taskInputExecution(ctx context.Context, t Task, record *mode
 			if s.host.SpaceCwd(ctx, d, t.Space) == "" {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
-			if c.Space != t.Space || s.host.Call(ctx, sourceMachine, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.host.SpaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
+			if c.Space != t.Space || s.host.Call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.host.SpaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
 				return TaskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
 			sourceCwd = canonical.Cwd

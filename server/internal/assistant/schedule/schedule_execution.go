@@ -65,15 +65,6 @@ func (c *Component) TaskMachine(ctx context.Context, t Task) string {
 	return def
 }
 
-// taskSpaceMachine is the computer a Space task's directories are resolved on: its explicit execution target, then
-// the source conversation's computer, before the scheduler's default computer.
-func (c *Component) taskSpaceMachine(ctx context.Context, t Task) string {
-	if t.ExecutionMachineID != "" || t.MachineID != "" {
-		return cmp.Or(t.ExecutionMachineID, t.MachineID)
-	}
-	return c.TaskMachine(ctx, t)
-}
-
 func (t Task) startsFresh() bool {
 	return t.FreshEachRun && t.Repeat != RepeatOnce
 }
@@ -134,7 +125,7 @@ func (s *Component) taskSourceCwd(ctx context.Context, t Task, ongoing bool) (st
 	if !known || !c.Assistant || c.Space != t.Space {
 		return "", false
 	}
-	machine := s.taskSpaceMachine(ctx, t)
+	machine := t.MachineID
 	if ongoing && c.ExecutionMachineID() != "" {
 		machine = string(c.ExecutionMachineID())
 	}
@@ -215,12 +206,12 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if !validate {
 		ex.Agent = c.host.Models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
 		if t.Space != "" {
-			ex.SpaceTargetWorkdir = ex.Cwd
-			prepared, err := c.host.PrepareSpace(ctx, machine, t.Space)
-			if err != nil {
-				return ex, err
+			// Task views are read-only: report the stored target and the Space's pure directory projection, never
+			// prepare instructions or ask the node to create anything.
+			ex.SpaceTargetWorkdir = t.Cwd
+			if d, ok := c.host.Device(ctx, machine); ok {
+				ex.Cwd = c.host.SpaceCwd(ctx, d, t.Space)
 			}
-			ex.Cwd = prepared
 		} else if ex.Cwd == "" {
 			if d, ok := c.host.Device(ctx, machine); ok {
 				ex.Cwd = c.host.SpaceCwd(ctx, d, t.Space) // "" for a space without a directory, never the assistant's
@@ -283,13 +274,10 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		}
 	}
 	if t.Space != "" {
-		// The conversation always starts and resumes in the Space directory. An optional cwd is only the validated
-		// target working directory carried in the prompt and execution identity.
+		// The run path prepares the Space exactly once before dispatch. Keep the validated target separately and
+		// leave Cwd empty for runTaskOnce's preparation step.
 		ex.SpaceTargetWorkdir = ex.Cwd
-		ex.Cwd, err = c.host.PrepareSpace(ctx, machine, t.Space)
-		if err != nil {
-			return ex, err
-		}
+		ex.Cwd = ""
 	}
 	return ex, nil
 }
@@ -329,7 +317,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			changed = true
 		}
 	}
-	if err := c.checkTaskExecutionSpace(ctx, *t, c.taskSpaceMachine(ctx, *t)); err != nil {
+	if err := c.checkTaskExecutionSpace(ctx, *t, c.TaskMachine(ctx, *t)); err != nil {
 		return nil, err
 	}
 	tierChanged, err := patchTaskTier(t, raw)
@@ -752,7 +740,7 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t = sc.Tasks[i]
 	}
 	sc.Mu.Unlock()
-	if err := c.checkTaskExecutionSpace(ctx, t, c.taskSpaceMachine(ctx, t)); err != nil {
+	if err := c.checkTaskExecutionSpace(ctx, t, c.TaskMachine(ctx, t)); err != nil {
 		return t, taskRunModel{}, err
 	}
 	r, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)

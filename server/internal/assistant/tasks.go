@@ -71,8 +71,7 @@ type PlanTask struct {
 	ForceReason           string `json:"force_reason,omitempty"`
 	schedulerWarnings     []string
 	schedulerForceAudited bool
-	// prepareSpaceFirst marks an ordinary Space task whose selected computer differs from the Space conversation's
-	// host: its Space directory must be prepared there before the managed Space workspace is created.
+	// prepareSpaceFirst marks an ordinary Space task bound to another computer before its managed workspace is made.
 	prepareSpaceFirst bool
 	shareDelegation   *devicewire.ShareDelegationRequest
 	// InboxItem explicitly names the handed-off item this task is for, never the conversation's latest item.
