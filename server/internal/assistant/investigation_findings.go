@@ -786,7 +786,7 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 			continue
 		}
 		next := report.Items[idx].Next
-		for _, id := range []string{d.FollowUp} { // singular follow_up_todo_id auto-binds (#33522); plural follow_up_todo_ids stays #17981 fail-closed
+		for _, id := range []string{d.FollowUp} {
 			target, ok := s.todoNow(id)
 			if !ok {
 				continue
@@ -808,7 +808,6 @@ func (s *Service) autoBindFindingFollowUps(ctx context.Context, parent Todo, in 
 		}
 	}
 }
-
 func (s *Service) recordCloseoutRejection(ctx context.Context, id, reason string, now time.Time) {
 	reason = cmp.Or(clipOneLine(reason, 500), "closeout check failed")
 	_, _, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
