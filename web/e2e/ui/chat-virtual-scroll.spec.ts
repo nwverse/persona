@@ -346,6 +346,54 @@ test.describe("chat bidirectional virtual scrolling", () => {
     expect(m.mounted).toBeLessThan(m.count);
   });
 
+  test("desktop: nested and multiline definitions resolve in a finished oversized reply", async ({ openVirtualChat }) => {
+    const items = conversation(60);
+    items.at(-1)!.text = [
+      "> [walk]: https://example.com/walk",
+      "[field\nguide]: https://example.com/guide",
+      longReply(),
+      "See [the walk][walk] and [the guide][field guide].",
+    ].join("\n\n");
+    const { page } = await openVirtualChat({ items });
+    const reply = page.locator('[data-line="seg:u60#0"]');
+    await expect(reply.getByRole("link", { name: "the walk" })).toHaveAttribute("href", "https://example.com/walk");
+    await expect(reply.getByRole("link", { name: "the guide" })).toHaveAttribute("href", "https://example.com/guide");
+  });
+
+  for (const theme of ["light", "dark"] as const) {
+    test(`desktop: a virtual gallery reaches an unmounted picture (${theme})`, async ({ openVirtualChat }) => {
+      const items = conversation(60);
+      const photo = (id: number) => `![Landscape ${id}](https://img.example.com/${id}.svg)`;
+      items.at(-1)!.text = [photo(1), longReply(), "Two evening views", photo(2), photo(3)].join("\n\n");
+      const { page } = await openVirtualChat({ items, theme });
+      await page.route("https://img.example.com/**", (route) => {
+        const dusk = route.request().url().endsWith("3.svg");
+        return route.fulfill({
+          contentType: "image/svg+xml",
+          body: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+            <rect width="400" height="400" fill="${dusk ? "#42557a" : "#ecac84"}"/>
+            <circle cx="${dusk ? 115 : 265}" cy="120" r="48" fill="#fff1c2"/>
+            <path d="M0 290L150 145L320 335L400 225V400H0Z" fill="#536d76"/>
+            <path d="M0 325L130 285L310 180L400 285V400H0Z" fill="#203b48"/>
+          </svg>`,
+        });
+      });
+      const gallery = page.locator("[data-virtual-blocks] [data-reply-images]");
+      await expect(gallery).toHaveCount(1);
+      await gallery.locator('[data-reply-picture="asked"]').click();
+      await expect(gallery.locator('[data-reply-picture="loaded"]')).toHaveCount(2);
+      await expect(page.locator('[data-reply-picture-src$="/1.svg"]')).toHaveCount(0);
+      if (SHOTS) {
+        mkdirSync(SHOTS, { recursive: true });
+        await page.screenshot({ path: join(SHOTS, `gallery-${theme}.png`), animations: "disabled" });
+      }
+      await gallery.getByRole("button", { name: "Landscape 2" }).click();
+      await expect(page.getByRole("dialog")).toContainText("2 / 3");
+      await page.keyboard.press("ArrowLeft");
+      await expect(page.getByRole("dialog")).toContainText("1 / 3");
+    });
+  }
+
   test("desktop: an oversized reply windows its top-level Markdown blocks", async ({ openVirtualChat }) => {
     const { page } = await openVirtualChat({ items: conversation(60, { longReplyTurn: 60 }) });
     await countAtLeast(page, 60);
