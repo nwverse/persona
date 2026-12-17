@@ -357,6 +357,153 @@ func TestSettlePromotesNonRetiredPitfall(t *testing.T) {
 	}
 }
 
+// M1: retiring a whole outcome before acceptance must not let settlement recreate the same accepted outcome, and for a
+// legacy outcome with an inline decision it must not rewrite that decision either. New content and other todos keep
+// working. This is the committed counterpart of the independent TestV2_S1WholeOutcomeRetiredBoundary probe.
+func TestSettleRetiredWholeOutcomeDoesNotResurrect(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "standalone"
+		if legacy {
+			name = "legacy-inline-decision"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := projectMemoryEngine(t, t.TempDir())
+			putMemoryProject(t, e, "proj")
+			rec := ProjectMemoryRecord{ID: "m1-whole", TodoID: "todo-whole", Agent: "a", Type: ProjectMemoryOutcome,
+				Conclusion: "WHOLE-OUTCOME-TEXT", Verification: ProjectMemoryAgentReported}
+			if legacy {
+				rec.Decision = "WHOLE-OUTCOME-DEC"
+			}
+			if err := e.AppendProjectMemory("proj", rec); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.RetireProjectMemory("proj", "m1-whole", "outcome stale", ProjectMemoryOwner, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			in := NewAcceptedProjectMemoryInput("todo-whole", "a", time.Unix(1700001003, 0).UTC(),
+				"WHOLE-OUTCOME-TEXT", nil, nil)
+			if legacy {
+				in.AddDecision("Q", "WHOLE-OUTCOME-DEC", "r")
+			}
+			if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range readProjectMemoryFile(t, e, "proj") {
+				if r.Verification == ProjectMemoryAccepted && r.Type == ProjectMemoryOutcome &&
+					strings.Contains(r.Conclusion, "WHOLE-OUTCOME-TEXT") {
+					t.Fatalf("retired outcome rewritten as accepted record %+v", r)
+				}
+				if legacy && r.Verification == ProjectMemoryAccepted && r.Type == ProjectMemoryDecision &&
+					strings.Contains(r.Decision, "WHOLE-OUTCOME-DEC") {
+					t.Fatalf("retired inline decision rewritten as accepted record %+v", r)
+				}
+			}
+			mem, ok := e.ProjectMemoryForDispatch("proj", 20, 20, 20)
+			if !ok {
+				t.Fatal("dispatch not ok")
+			}
+			for _, o := range mem.Outcomes {
+				if strings.Contains(o.Conclusion, "WHOLE-OUTCOME-TEXT") {
+					t.Fatalf("retired outcome still dispatched: %+v", o)
+				}
+			}
+			for _, d := range mem.Decisions {
+				if strings.Contains(d.Decision, "WHOLE-OUTCOME-DEC") {
+					t.Fatalf("retired inline decision still dispatched: %+v", d)
+				}
+			}
+		})
+	}
+
+	// A genuinely new accepted outcome text is not blocked by the old tombstone.
+	t.Run("new-content-still-accepted", func(t *testing.T) {
+		e := projectMemoryEngine(t, t.TempDir())
+		putMemoryProject(t, e, "proj")
+		if err := e.AppendProjectMemory("proj", ProjectMemoryRecord{ID: "m-old", TodoID: "todo-new", Agent: "a",
+			Type: ProjectMemoryOutcome, Conclusion: "OLD-TEXT", Verification: ProjectMemoryAgentReported}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.RetireProjectMemory("proj", "m-old", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		in := NewAcceptedProjectMemoryInput("todo-new", "a", time.Unix(1700001010, 0).UTC(), "NEW-TEXT", nil, nil)
+		if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, r := range readProjectMemoryFile(t, e, "proj") {
+			if r.Verification == ProjectMemoryAccepted && r.Type == ProjectMemoryOutcome && strings.Contains(r.Conclusion, "NEW-TEXT") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("new accepted outcome content was blocked by the old outcome tombstone")
+		}
+	})
+
+	// A tombstone for another todo must not affect this todo's normal acceptance.
+	t.Run("other-todo-unaffected", func(t *testing.T) {
+		e := projectMemoryEngine(t, t.TempDir())
+		putMemoryProject(t, e, "proj")
+		if err := e.AppendProjectMemory("proj", ProjectMemoryRecord{ID: "m-other", TodoID: "todo-other", Agent: "a",
+			Type: ProjectMemoryOutcome, Conclusion: "OTHER-OLD", Verification: ProjectMemoryAgentReported}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.RetireProjectMemory("proj", "m-other", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		in := NewAcceptedProjectMemoryInput("todo-mine", "a", time.Unix(1700001011, 0).UTC(), "MINE-TEXT", nil, nil)
+		if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+			t.Fatal(err)
+		}
+		mem, _ := e.ProjectMemoryForDispatch("proj", 20, 20, 20)
+		ok := false
+		for _, o := range mem.Outcomes {
+			if strings.Contains(o.Conclusion, "MINE-TEXT") {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatal("another todo's tombstone blocked this todo's accepted outcome")
+		}
+	})
+}
+
+// A genuinely new accepted inline decision is not filtered by the retired outcome's old decision.
+func TestSettleNewDecisionAfterWholeOutcomeRetiredStillWritten(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "proj")
+	rec := ProjectMemoryRecord{ID: "m-d", TodoID: "todo-d", Agent: "a", Type: ProjectMemoryOutcome,
+		Conclusion: "OLD-OUT", Decision: "OLD-DEC", Verification: ProjectMemoryAgentReported}
+	if err := e.AppendProjectMemory("proj", rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("proj", "m-d", "stale", ProjectMemoryOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	in := NewAcceptedProjectMemoryInput("todo-d", "a", time.Unix(1700001020, 0).UTC(), "NEW-OUT", nil, nil)
+	in.AddDecision("Q2", "NEW-DEC", "reason")
+	if err := e.SettleAcceptedProjectMemory("proj", in); err != nil {
+		t.Fatal(err)
+	}
+	mem, _ := e.ProjectMemoryForDispatch("proj", 20, 20, 20)
+	seenNew, seenOld := false, false
+	for _, d := range mem.Decisions {
+		if strings.Contains(d.Decision, "NEW-DEC") {
+			seenNew = true
+		}
+		if strings.Contains(d.Decision, "OLD-DEC") {
+			seenOld = true
+		}
+	}
+	if !seenNew {
+		t.Fatal("a genuinely new accepted decision was suppressed by the old inline-decision veto")
+	}
+	if seenOld {
+		t.Fatal("the retired inline decision resurfaced")
+	}
+}
+
 // S6: memory writes fan out through the existing Store.change observer (the kb.changed channel) with What="memory",
 // after the write locks are released.
 func TestProjectMemoryWritesNotifyChange(t *testing.T) {

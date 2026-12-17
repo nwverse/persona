@@ -481,9 +481,24 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	}
 	var promoteOutcomes, promoteDecisions, promotePitfalls []ProjectMemoryRecord
 	var hasDecisionForTodo, hasPitfallForTodo bool
+	// vetoOutcomeTexts holds the collapsed text of this todo's outcome sources that are already retired or hidden by a
+	// newer version. Acceptance must not re-create the same content as a fresh visible accepted outcome (S1 outcome
+	// boundary); genuinely new accepted text is not in this set and is written normally.
+	vetoOutcomeTexts := map[string]bool{}
+	// vetoDecisionTexts holds the inline decision text of a whole retired outcome; settlement must not immediately write
+	// that same decision back from the accepted input. A genuinely new decision is not in this set.
+	vetoDecisionTexts := map[string]bool{}
 	for _, r := range all {
 		if r.TodoID != in.todoID {
 			continue
+		}
+		if (r.Type == "" || r.Type == ProjectMemoryOutcome) && (retired[r.ID] || superseded[r.ID]) {
+			if text := collapseMemoryLine(r.Conclusion); text != "" {
+				vetoOutcomeTexts[text] = true
+			}
+			if strings.TrimSpace(r.Decision) != "" {
+				vetoDecisionTexts[collapseMemoryLine(r.Decision)] = true
+			}
 		}
 		if retired[r.ID] {
 			// A record a tombstone retired before acceptance stays retired: never promote it, and still mark the
@@ -493,10 +508,6 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 				hasDecisionForTodo = true
 			case ProjectMemoryPitfall:
 				hasPitfallForTodo = true
-			case "", ProjectMemoryOutcome:
-				if r.Decision != "" && retired[r.ID+legacyDecisionIDSuffix] {
-					hasDecisionForTodo = true
-				}
 			}
 			continue
 		}
@@ -566,6 +577,10 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	if !hasDecisionForTodo {
 		for i, d := range in.decisions {
 			if strings.TrimSpace(d.question) == "" && strings.TrimSpace(d.choice) == "" {
+				continue
+			}
+			if vetoDecisionTexts[collapseMemoryLine(d.choice)] {
+				// Same choice as the inline decision of a whole retired outcome: do not write it back (M1).
 				continue
 			}
 			batch = append(batch, ProjectMemoryRecord{
@@ -654,6 +669,12 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 		seal.Links = mergeUniqueMemoryLinks(in.links, last.Links)
 		seal.Origin = cmp.Or(last.Origin, OriginAgent)
 		seal.SupersedesID = last.ID
+	}
+	if vetoOutcomeTexts[collapseMemoryLine(seal.Conclusion)] {
+		// The seal would restate content from a retired/superseded outcome source. Keep the baseID seal as the
+		// idempotency anchor but drop its text so the vetoed content is not recreated as a visible accepted outcome.
+		// A contentless seal is the same shape pitfall-only acceptance already writes.
+		seal.Conclusion = ""
 	}
 	batch = append(batch, seal)
 
