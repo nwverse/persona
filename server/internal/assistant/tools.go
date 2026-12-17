@@ -35,10 +35,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/assistant/ownership"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
@@ -252,12 +252,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
-	if ownership.Marks(name) { // what a conversation not the owner's asks of these is not the owner's either
+	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
 		notOwner, known := s.notOwnerSession(ctx, self)
 		if !known && name != "kb_update" { // unknown: what it opens or schedules could not be noted; kb_update is not the owner's
 			return "", i18n.Err("assistant-aside.source_unverified")
 		}
-		ctx = ownership.With(ctx, notOwner || !known)
+		ctx = requestrole.WithNotOwner(ctx, notOwner || !known)
 	}
 	switch name {
 	case checkpointfork.ToolName:

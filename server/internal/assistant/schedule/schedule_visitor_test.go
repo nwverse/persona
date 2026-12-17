@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/ownership"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 )
 
 // A conversation that is not the owner's and changes a task of the owner's takes it over: the task is noted not the
@@ -13,7 +13,7 @@ import (
 // later run goes on in them, not after an edit that reads the latest runtime state, nor after a run that started
 // before the change adopts its conversation. The owner's changes, and a noted task's own, keep them.
 func TestTaskTakenOverLetsGoOfTheOwnersConversations(t *testing.T) {
-	notOwner := ownership.With(context.Background(), true)
+	notOwner := requestrole.WithNotOwner(context.Background(), true)
 	at := time.Now().UTC().Add(time.Hour)
 	owners := Task{ID: "fu_owner", Title: "Check the build", Prompt: "Check the build.", Repeat: RepeatOnce, At: at, Enabled: true,
 		MachineID: "server", SessionID: "owner-chat", RunMachineID: "server", RunSessionID: "owner-run", RunLauncher: "claude",

@@ -1,4 +1,4 @@
-package ownership
+package requestrole
 
 import (
 	"context"
@@ -6,17 +6,17 @@ import (
 )
 
 // The mark is set only for a conversation that is not the owner's, and only the tools that read it are marked.
-func TestMark(t *testing.T) {
+func TestNotOwnerMark(t *testing.T) {
 	ctx := context.Background()
-	if NotOwner(ctx) || NotOwner(With(ctx, false)) || !NotOwner(With(ctx, true)) {
-		t.Fatal("With does not set the mark as asked")
+	if NotOwner(ctx) || NotOwner(WithNotOwner(ctx, false)) || !NotOwner(WithNotOwner(ctx, true)) {
+		t.Fatal("WithNotOwner does not set the mark as asked")
 	}
 	for _, tool := range []string{"kb_update", "conversation_new", "schedule_routine", "schedule_followup"} {
-		if !Marks(tool) {
+		if !MarksNotOwner(tool) {
 			t.Errorf("%s is not marked", tool)
 		}
 	}
-	if Marks("kb_get") || Marks("") {
+	if MarksNotOwner("kb_get") || MarksNotOwner("") {
 		t.Error("a tool that does not read the mark is marked")
 	}
 }

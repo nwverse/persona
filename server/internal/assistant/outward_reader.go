@@ -41,7 +41,7 @@ func outwardOrigin(o *convOrigin) bool {
 }
 
 // notOwnerSession says whether conversation session is not the owner's, so neither is what it opens or schedules
-// (ownership): one that writes to other people (outwardOrigin), one noted someone else's (convOrigin.Visitor), or,
+// (requestrole.NotOwner): one that writes to other people (outwardOrigin), one noted someone else's (convOrigin.Visitor), or,
 // started before that was noted, a visitor's full session in larkx's book. known is false while the origins cannot be
 // read; the hub's own call (no conversation) is the owner's.
 func (s *Service) notOwnerSession(ctx context.Context, session string) (notOwner, known bool) {
