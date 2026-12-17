@@ -109,6 +109,14 @@ func (c *Catalog) OwnerSpaceSlug(cwd string) Record {
 	return owner
 }
 
+// ApplyDefaultWorkdirRoot fills an empty configured root with the shared Space default. It returns nothing so callers
+// that only need the value do not gain an exported string-returning adapter function.
+func ApplyDefaultWorkdirRoot(root *string) {
+	if *root == "" {
+		*root = spaceprofile.WorkdirRootDefault().Wire()
+	}
+}
+
 // CheckSupervisorJSON validates the raw JSON value of a track config_override's "supervisor" field: a JSON string that
 // is empty (none) or a conversation id of at most 200 bytes without whitespace.
 func CheckSupervisorJSON(raw string) error {

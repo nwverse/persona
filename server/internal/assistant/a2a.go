@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -412,7 +412,8 @@ func validateA2ALaunchTarget(s *Service, ctx context.Context, cfg assistantwire.
 	autoSpaceWorkdir := false
 	if launch.CWD == "" && ok && callerSpace != "" && callerSpace != SpaceHealth && !s.trackPolicy(ctx, callerSpace).DenyMainRead {
 		if track, tracked := s.spaceTrack(ctx, callerSpace); tracked {
-			launch.CWD = spacework.SpaceWorkdir(spacework.SpaceDir(dev.DataDir, dev.Home, track.DirName), track.Config.WorkDirRoot, spaceprofile.WorkdirRootDefault().Wire())
+			spaceprofileadapt.ApplyDefaultWorkdirRoot(&track.Config.WorkDirRoot)
+			launch.CWD = spacework.SpaceWorkdir(spacework.SpaceDir(dev.DataDir, dev.Home, track.DirName), track.Config.WorkDirRoot, "")
 			autoSpaceWorkdir = launch.CWD != ""
 		}
 	}
@@ -452,10 +453,9 @@ func (s *Service) ensureSpaceWorkdir(ctx context.Context, dev Device, space, cwd
 	if spaceDir == "" || rel == cwd || rel == "" || strings.HasPrefix(rel, "../") {
 		return errA2ATrackDir
 	}
-	var res nodeproto.SpaceWorkspaceResult
 	err := s.call(ctx, dev.ID, nodeproto.MethodWorkspaceSpacePrepare, nodeproto.SpaceWorkspaceRequest{
 		TodoID: nodeproto.ScratchID("a2a_" + randomHex(12)), Slug: space, SpaceDir: spaceDir, TargetSubpath: rel,
-	}, &res)
+	}, new(nodeproto.SpaceWorkspaceResult))
 	if err != nil {
 		return fmt.Errorf("%w: %v", errA2AUnavailable, err)
 	}
