@@ -1,4 +1,4 @@
-package agyfilelinks_test
+package promptnotice_test
 
 import (
 	"testing"

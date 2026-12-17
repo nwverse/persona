@@ -1,4 +1,4 @@
-package agyusagedir_test
+package profile_test
 
 import (
 	"testing"
