@@ -385,7 +385,7 @@ func ReadNativeProjects(ctx context.Context, db string, resolve Program) (map[st
 		rootColumn = "root"
 	}
 	if !projectColumns["id"] || !projectColumns["name"] || !rootColumns["project_id"] || !rootColumns[rootColumn] {
-		return nil, nil, false, errors.New("read Codex projects: unsupported project GlobalState schema")
+		return nil, nil, false, errors.New("read Codex projects: unsupported project catalog schema")
 	}
 	orderBy := []string{}
 	if projectColumns["position"] {
