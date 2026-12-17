@@ -408,6 +408,7 @@ go server/internal/assistant/privacy core
 go server/internal/assistant/matter/contract core
 go server/internal/assistant/matter/gate core
 go server/internal/assistant/matter/truth core
+go server/internal/assistant/projectreview core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/prwait core
@@ -662,6 +663,7 @@ go server/internal/herdrcore core
 go server/internal/hooks core
 go server/internal/hooks/hookreceipt core
 go server/internal/hooks/hookwire core
+go server/internal/hooks/reportindex core
 go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/clientop core
@@ -760,6 +762,7 @@ go server/internal/node/codexspare core
 go server/internal/node/compactbeforeinput core
 go server/internal/node/diskmap core
 go server/internal/node/displays core
+go server/internal/node/echomatch core
 go server/internal/node/engineport core
 go server/internal/node/githunk core
 go server/internal/node/hubwatch core

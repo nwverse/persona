@@ -635,6 +635,9 @@ func (n *Node) methods() *Methods {
 		for _, bind := range nodeBindings {
 			bind(n, &n.rpcMethods)
 		}
+		BindSession(&n.rpcMethods, assistantwire.DeviceAssistantCodexTitle, func(ctx context.Context, a Admission, p nodeproto.CodexTitleParams) (any, error) {
+			return ok(nodekit.NameCodexThread(ctx, a.SessionID(), p.Title, n.codexAssistantTitle, a.Check))
+		})
 		BindSession(&n.rpcMethods, "session.side_promote", func(ctx context.Context, a Admission, _ struct{}) (map[string]string, error) {
 			return n.promoteSide(ctx, a.SessionID(), false)
 		})
@@ -4056,7 +4059,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				nonClaudeMD = cmp.Or(a.NonClaude.WorkGuide, nonClaudeMD)
 			}
 		}
-		if section, _ := assistantskills.PinnedSection(a.PinnedSkills); section != "" {
+		if section, _ := assistantskills.PinnedSection(a.PinnedSkills, n.skillSelection(dir)); section != "" {
 			for _, instructions := range []*string{&a.ClaudeMD, &fullClaudeMD, &nonClaudeMD, &fullNonClaudeMD} {
 				if *instructions != "" {
 					*instructions += section

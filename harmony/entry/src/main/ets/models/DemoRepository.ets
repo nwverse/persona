@@ -10,135 +10,42 @@ import type { HttpCallHeadersResponse } from './HubRepository';
 import { DemoTransport } from './DemoTransport';
 import { clientLocale } from '../core/ClientLocale';
 import {
+  DEMO_ASIDE_ORIGIN,
   DEMO_BENCHMARKS_TSV,
   DEMO_DIAGRAM_SVG,
+  DEMO_ENGINE_SWITCH_KIND,
   DEMO_HTML_VIEW_BLOCK,
+  DEMO_INFO_CATEGORIES,
   DEMO_METRICS_CSV,
   DEMO_NOTEBOOK_IPYNB,
+  DEMO_PERSONAL_TODO_FIELDS,
   DEMO_PNG_BASE64,
+  DEMO_QUIET_RE,
   DEMO_REPORT_CSS,
   DEMO_REPORT_HTML,
-  DEMO_WAV_BASE64
+  DEMO_SIDE_TEXT_MAX,
+  DEMO_TODOS_V2_AUTO_SEEN,
+  DEMO_TODOS_V2_CAN_WAIT_SLA,
+  DEMO_TODOS_V2_DIGEST_WINDOW,
+  DEMO_TODOS_V2_REVIEW_SLA,
+  DEMO_WAV_BASE64,
+  demoAsideSupportedEngine,
+  demoManagedBlocks,
+  demoNormalizeInboxFolder,
+  demoSameManagedBlocks,
+  demoSha256Hex,
+  demoTranslateSegmentText,
+  demoValidApprovalPhrases,
+  demoValidSpaceSlug,
+  demoWatchWordsMap,
+  mergeDemoLabsSeen,
+  utf8Bytes,
+  validDemoQuietHours
 } from '../core/DemoRichMediaFixtures';
-
-function demoNormalizeInboxFolder(raw: string): string {
-  const segs: string[] = [];
-  let bytes = 0;
-  for (const part of (raw || '').replace(/\\/g, '/').split('/')) {
-    let cleaned = '';
-    for (let i = 0; i < part.length; i++) {
-      const code = part.charCodeAt(i);
-      cleaned += (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) ? ' ' : part.charAt(i);
-    }
-    let seg = cleaned.trim().replace(/\s+/g, ' ');
-    if (!seg || seg === '.' || seg === '..') continue;
-    const runes = Array.from(seg);
-    if (runes.length > 40) seg = runes.slice(0, 40).join('').trim();
-    const segBytes = utf8Bytes(seg);
-    if (segs.length >= 6 || bytes + segBytes + segs.length > 200) break;
-    segs.push(seg);
-    bytes += segBytes;
-  }
-  return segs.join('/');
-}
-
-const DEMO_ASIDE_ORIGIN: string = 'aside';
-const DEMO_SIDE_TEXT_MAX: number = 32000;
-const DEMO_ENGINE_SWITCH_KIND: string = 'engine-switch';
-function demoAsideSupportedEngine(agent: string, launcher: string, sourceKind: string): boolean {
-  if ((sourceKind || '').trim() === 'runtime') return false;
-  const candidate = (agent || launcher || '').trim().toLowerCase().replace(/[\s._-]+/g, '');
-  return !candidate || candidate.startsWith('claude') || candidate.startsWith('codex');
-}
-
-const DEMO_TODOS_V2_AUTO_SEEN: string[] = ['off', 'subtasks', 'all_autonomous'];
-const DEMO_TODOS_V2_REVIEW_SLA: number[] = [0, 12, 24, 48];
-const DEMO_TODOS_V2_CAN_WAIT_SLA: number[] = [0, 24, 48, 72];
-const DEMO_TODOS_V2_DIGEST_WINDOW: number[] = [0, 30, 60, 120];
-const DEMO_QUIET_RE: RegExp = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
-
-interface DemoCronCheck {
-  valid: boolean;
-  normalized: string;
-  error: string;
-}
-
-export interface DemoTodosV2AttentionPrefs {
-  readonly todos_v2_auto_seen: string;
-  readonly todos_v2_pending_review_sla_hours: number;
-  readonly todos_v2_can_wait_sla_hours: number;
-  readonly todos_v2_fold_children: boolean;
-  readonly todos_v2_quiet_hours: string;
-  readonly todos_v2_digest_window_minutes: number;
-}
-
-function validDemoQuietHours(raw: string): boolean {
-  if (raw === '') return true;
-  const m = DEMO_QUIET_RE.exec(raw);
-  return !!m && `${m[1]}:${m[2]}` !== `${m[3]}:${m[4]}`;
-}
-
-function mergeDemoLabsSeen(existing: string[], additions: string[]): string[] {
-  const out = existing.slice();
-  for (const id of additions) {
-    const clean = id.trim();
-    if (clean && !out.includes(clean)) out.push(clean);
-  }
-  return out;
-}
-
-function demoValidSpaceSlug(slug: string): boolean {
-  if (!slug || slug.length < 2 || slug.length > 32) return false;
-  if (!/^[a-z][a-z0-9-]{1,31}$/.test(slug)) return false;
-  return !['main', 'health', 'assistant', 'guest', 'spaces', 'tracks'].includes(slug);
-}
-
-function demoManagedBlocks(content: string): string[] {
-  const blocks: string[] = [];
-  const head = '<!-- persona:managed:';
-  const tail = ':begin -->';
-  let search = 0;
-  while (true) {
-    const begin = content.indexOf(head, search);
-    if (begin < 0) break;
-    let i = begin + head.length;
-    while (i < content.length && /[a-z0-9_-]/.test(content.charAt(i))) i++;
-    if (i <= begin + head.length || !content.startsWith(tail, i)) {
-      search = begin + 1;
-      continue;
-    }
-    const name = content.slice(begin + head.length, i);
-    const endMarker = '<!-- persona:managed:' + name + ':end -->';
-    const endAt = content.indexOf(endMarker, i + tail.length);
-    const stop = endAt >= 0 ? endAt + endMarker.length : content.length;
-    blocks.push(content.slice(begin, stop));
-    search = stop;
-  }
-  return blocks;
-}
-
-function demoSameManagedBlocks(before: string, after: string): boolean {
-  const a = demoManagedBlocks(before);
-  const b = demoManagedBlocks(after);
-  return a.length === b.length && a.every((v: string, idx: number) => v === b[idx]);
-}
-
-function demoValidApprovalPhrases(phrases: string[]): boolean {
-  if (phrases.length > 8) return false;
-  const seen = new Set<string>();
-  for (const phrase of phrases) {
-    if (!phrase || phrase.trim() !== phrase || Array.from(phrase).length > 32 || seen.has(phrase)) return false;
-    seen.add(phrase);
-  }
-  return true;
-}
+import type { DemoCronCheck, DemoTodosV2AttentionPrefs } from '../core/DemoRichMediaFixtures';
+export type { DemoTodosV2AttentionPrefs };
 
 type DemoRecord = Record<string, Object>;
-
-const DEMO_PERSONAL_TODO_FIELDS: string[] = [
-  'id', 'title', 'notes', 'created_at', 'updated_at', 'done_at', 'due_at', 'due_date', 'remind_at', 'reminded_at',
-  'priority', 'someday_until', 'restored_at', 'schedule_only', 'section', 'checklist', 'handoffs', 'linked_tasks'
-];
 
 function demoRecord(keys: string[], values: Object[]): DemoRecord { return Wire.payload(keys, values); }
 
@@ -193,82 +100,6 @@ export class DemoRoster {
   todos: ResourceRow[] = [];
   knowledge: ResourceRow[] = [];
   inbox: ResourceRow[] = [];
-}
-
-function utf8Bytes(value: string): number {
-  let bytes = 0;
-  for (let index = 0; index < value.length; index++) {
-    const code = value.charCodeAt(index);
-    if (code <= 0x7f) bytes++;
-    else if (code <= 0x7ff) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
-      const next = value.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; index++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-}
-
-const DEMO_INFO_CATEGORIES: readonly string[] = ['health', 'finance', 'relationships', 'emotion', 'legal_id'];
-
-const DEMO_SHA256_K: readonly number[] = [
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-];
-
-function demoSha256Hex(text: string): string {
-  const bytes: number[] = [];
-  for (let i = 0; i < text.length; i++) {
-    let cp = text.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00); i++; }
-    }
-    if (cp < 0x80) bytes.push(cp);
-    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-  }
-  const input = new Uint8Array(bytes);
-  const paddedLen = Math.ceil((input.length + 9) / 64) * 64;
-  const msg = new Uint8Array(paddedLen);
-  msg.set(input, 0);
-  msg[input.length] = 0x80;
-  const dv = new DataView(msg.buffer);
-  dv.setUint32(paddedLen - 8, Math.floor((input.length * 8) / 0x100000000) >>> 0, false);
-  dv.setUint32(paddedLen - 4, (input.length * 8) >>> 0, false);
-  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const w = new Uint32Array(64);
-  const rotr = (v: number, b: number): number => ((v >>> b) | (v << (32 - b))) >>> 0;
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(offset + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
-      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (let i = 0; i < 64; i++) {
-      const s1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
-      const ch = ((e & f) ^ (~e & g)) >>> 0;
-      const t1 = (h + s1 + ch + DEMO_SHA256_K[i] + w[i]) >>> 0;
-      const s0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
-      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
-      const t2 = (s0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
-  }
-  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v: number): string => v.toString(16).padStart(8, '0')).join('');
 }
 
 function cloneRecord(value: DemoRecord): DemoRecord {
@@ -458,6 +289,10 @@ export class DemoRepository extends HubRepository {
   private memoryCardSeq: number = 0;
   private urgentCallSettingsData: DemoRecord = {};
   private urgentCallsData: Map<string, DemoRecord> = new Map();
+  private urgentCallAutoTightens: DemoRecord[] = [];
+  private urgentCallCandidates: DemoRecord[] = [];
+  private urgentCallFeedbacks: Map<string, string> = new Map();
+  private urgentCallFeedbackStreaks: Map<string, number> = new Map();
   private liveCallsData: DemoRecord[] = [];
   private weeklyReviewsData: Map<string, DemoRecord> = new Map();
   private weeklyReviewOrder: string[] = [];
@@ -673,8 +508,18 @@ export class DemoRepository extends HubRepository {
         ])
       ])
     ];
+    this.urgentCallAutoTightens = [];
+    this.urgentCallFeedbacks = new Map();
+    this.urgentCallFeedbackStreaks = new Map();
+    this.urgentCallCandidates = [
+      demoRecord(
+        ['app_id', 'name', 'chat_id', 'chat_name', 'last_seen'],
+        ['cli_oncall_bot_1', 'ReleaseOncallBot', 'oc_prod_oncall', '#prod-oncall', new Date().toISOString()]
+      )
+    ];
     this.urgentCallSettingsData = demoRecord(
-      ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers'],
+      ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers',
+        'triggers', 'oncall_p0_break_quiet', 'auto_tightenings'],
       [
         false,
         [
@@ -685,7 +530,18 @@ export class DemoRepository extends HubRepository {
         3,
         Wire.parse('{"v":null}')['v'],
         3,
-        true
+        true,
+        demoRecord(
+          ['oncall'],
+          [
+            demoRecord(
+              ['enabled', 'push_window_minutes', 'min_severity', 'trusted_senders', 'trusted_chats'],
+              [false, 3, 'P1', [], []]
+            )
+          ]
+        ),
+        false,
+        []
       ]
     );
     this.seedDemoCallsAndWeeklyReviews();
@@ -3190,9 +3046,56 @@ export class DemoRepository extends HubRepository {
       this.urgentCallsData.set(id, cloneRecord(call));
       return demoRecord(['call', 'devices', 'reason'], [call, 1, '']);
     }
+    if (parts.length === 3 && parts[2] === 'undo-tighten' && method === 'POST') {
+      const entryId = Wire.text(body, 'id').trim();
+      const ruleId = Wire.text(body, 'rule_id').trim();
+      let idx = -1;
+      if (entryId) {
+        idx = this.urgentCallAutoTightens.findIndex((t: DemoRecord) => Wire.text(t, 'id') === entryId);
+      } else {
+        for (let i = this.urgentCallAutoTightens.length - 1; i >= 0; i--) {
+          if (!ruleId || Wire.text(this.urgentCallAutoTightens[i], 'rule_id') === ruleId) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx < 0) throw new HttpFailure(404, 'urgent_call_not_found');
+      const rec = this.urgentCallAutoTightens[idx];
+      this.urgentCallAutoTightens.splice(idx, 1);
+      const change = Wire.text(rec, 'change');
+      const recRule = Wire.text(rec, 'rule_id');
+      const triggersObj = Wire.object(this.urgentCallSettingsData, 'triggers');
+      const oncallObj = Wire.object(triggersObj, 'oncall');
+      if (change === 'severity_p0_only') {
+        oncallObj['min_severity'] = Wire.text(rec, 'previous_min_severity') || 'P1';
+      } else if (change === 'push_window_extended') {
+        const prevWin = Wire.number(rec, 'previous_push_window_minutes', 3);
+        oncallObj['push_window_minutes'] = prevWin >= 2 && prevWin <= 5 ? prevWin : 3;
+      } else if (change === 'quiet_override_off') {
+        this.urgentCallSettingsData['oncall_p0_break_quiet'] = true;
+      } else if (change === 'trigger_disabled') {
+        oncallObj['enabled'] = true;
+      } else if (change === 'rule_disabled') {
+        const curRules = Wire.rows(this.urgentCallSettingsData, 'rules');
+        const foundRule = curRules.find((r: DemoRecord) => Wire.text(r, 'id') === recRule);
+        if (foundRule) foundRule['disabled'] = false;
+      }
+      if (Object.keys(oncallObj).length > 0) triggersObj['oncall'] = oncallObj;
+      this.urgentCallSettingsData['triggers'] = triggersObj;
+      this.urgentCallSettingsData['auto_tightenings'] = this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t));
+      this.urgentCallFeedbackStreaks.delete(recRule);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
+    }
     if (parts.length !== 2) throw new HttpFailure(404, 'demo_unsupported');
     if (method === 'GET') {
-      return demoRecord(['settings', 'builtin', 'today', 'can_write'], [cloneRecord(this.urgentCallSettingsData), builtins, 0, true]);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
     }
     if (method === 'PUT') {
       const cap = Wire.has(body, 'daily_cap') ? Number(body['daily_cap']) : 3;
@@ -3227,16 +3130,47 @@ export class DemoRepository extends HubRepository {
         seen.add(id);
         const row: DemoRecord = demoRecord(['id', 'builtin'], [id, isBuiltin]);
         if (text) row['text'] = text;
+        if (rRec['disabled'] === true) row['disabled'] = true;
         rules.push(row);
       }
       const ringComputers = typeof body['ring_computers'] === 'boolean'
         ? body['ring_computers'] === true
         : Wire.bool(this.urgentCallSettingsData, 'ring_computers', true);
+      const nextP0Break = typeof body['oncall_p0_break_quiet'] === 'boolean'
+        ? body['oncall_p0_break_quiet'] === true
+        : Wire.bool(this.urgentCallSettingsData, 'oncall_p0_break_quiet', false);
+      let nextTriggers: DemoRecord = cloneRecord(Wire.object(this.urgentCallSettingsData, 'triggers'));
+      if (body['triggers'] && typeof body['triggers'] === 'object' && !Array.isArray(body['triggers'])) {
+        const inTriggers = Wire.record(body['triggers']);
+        if (inTriggers['oncall'] && typeof inTriggers['oncall'] === 'object' && !Array.isArray(inTriggers['oncall'])) {
+          const oncallIn = Wire.record(inTriggers['oncall']);
+          const pushWin = Wire.has(oncallIn, 'push_window_minutes') ? Number(oncallIn['push_window_minutes']) : 3;
+          const minSev = Wire.text(oncallIn, 'min_severity').trim().toUpperCase() || 'P1';
+          if (!Number.isInteger(pushWin) || pushWin < 2 || pushWin > 5 || (minSev !== 'P0' && minSev !== 'P1')) {
+            throw new HttpFailure(400, 'urgent_call_invalid');
+          }
+          const senders = Wire.strings(oncallIn, 'trusted_senders');
+          const chats = Wire.strings(oncallIn, 'trusted_chats');
+          if (senders.length > 32 || chats.length > 32 || senders.some((s: string) => s.startsWith('ou_'))) {
+            throw new HttpFailure(400, 'urgent_call_invalid');
+          }
+          inTriggers['oncall'] = demoRecord(
+            ['enabled', 'push_window_minutes', 'min_severity', 'trusted_senders', 'trusted_chats'],
+            [oncallIn['enabled'] === true, pushWin, minSev, senders, chats]
+          );
+        }
+        nextTriggers = inTriggers;
+      }
       this.urgentCallSettingsData = demoRecord(
-        ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers'],
-        [body['enabled'] === true, rules, cap, quietVal, retry, ringComputers]
+        ['enabled', 'rules', 'daily_cap', 'quiet', 'retry_minutes', 'ring_computers',
+          'triggers', 'oncall_p0_break_quiet', 'auto_tightenings'],
+        [body['enabled'] === true, rules, cap, quietVal, retry, ringComputers,
+          nextTriggers, nextP0Break, this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t))]
       );
-      return demoRecord(['settings', 'builtin', 'today', 'can_write'], [cloneRecord(this.urgentCallSettingsData), builtins, 0, true]);
+      return demoRecord(
+        ['settings', 'builtin', 'today', 'can_write', 'oncall_candidates'],
+        [cloneRecord(this.urgentCallSettingsData), builtins, 0, true, this.urgentCallCandidates.map((c: DemoRecord) => cloneRecord(c))]
+      );
     }
     throw new HttpFailure(405, 'demo_unsupported');
   }
@@ -3245,7 +3179,7 @@ export class DemoRepository extends HubRepository {
     this.urgentCallsData = new Map();
     const urgent1 = demoRecord(
       ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
-        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rule', 'rang_at'],
+        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rule', 'rang_at', 'context_packet'],
       [
         'call_demo_urgent_1',
         'Release v2.4 production approval',
@@ -3257,12 +3191,26 @@ export class DemoRepository extends HubRepository {
         'demo-plan-1',
         'ringing',
         1,
-        '2026-12-04T09:15:00Z',
+        new Date(Date.now() - 45000).toISOString(),
         0,
         '',
         '',
-        demoRecord(['id', 'text'], ['agent_disaster', 'Call before risky production release actions']),
-        '2026-12-04T09:15:02Z'
+        demoRecord(['id', 'text'], ['agent_disaster', 'Call before major production deploys']),
+        new Date(Date.now() - 40000).toISOString(),
+        demoRecord(
+          ['call_id', 'kind', 'purpose', 'rule_id', 'title', 'opening_line', 'severity', 'source_ref', 'fallback_after_ms'],
+          [
+            'call_demo_urgent_1',
+            'urgent',
+            'urgent',
+            'agent_disaster',
+            'Release v2.4 production approval',
+            'ReleaseDesk finished checks and is waiting for your sign-off on release v2.4.',
+            'P1',
+            'plan:demo-plan-1',
+            2000
+          ]
+        )
       ]
     );
     const reviewCall1 = demoRecord(
@@ -3482,7 +3430,15 @@ export class DemoRepository extends HubRepository {
       const matched: DemoRecord[] = [];
       this.urgentCallsData.forEach((call: DemoRecord) => {
         if (Wire.text(call, 'conversation_id') === conv && Wire.text(call, 'why') !== 'test') {
-          matched.push(cloneRecord(call));
+          const item = cloneRecord(call);
+          const cid = Wire.text(item, 'id');
+          if (this.urgentCallFeedbacks.has(cid)) {
+            item['feedback'] = this.urgentCallFeedbacks.get(cid)!;
+          }
+          if (Wire.text(item, 'state') === 'ended') {
+            item['feedback_prompted'] = true;
+          }
+          matched.push(item);
         }
       });
       return demoRecord(['calls'], [matched]);
@@ -3492,7 +3448,61 @@ export class DemoRepository extends HubRepository {
       const id = parts[2];
       const found = this.urgentCallsData.get(id);
       if (!found) throw new HttpFailure(404, 'urgent_call_not_found');
-      return cloneRecord(found);
+      const copy = cloneRecord(found);
+      if (this.urgentCallFeedbacks.has(id)) {
+        copy['feedback'] = this.urgentCallFeedbacks.get(id)!;
+      }
+      if (Wire.text(copy, 'state') === 'ended' && Wire.text(copy, 'why') !== 'test') {
+        copy['feedback_prompted'] = true;
+      }
+      return copy;
+    }
+    // POST /api/v1/assistant/calls/{id}/feedback
+    if (parts.length === 4 && parts[3] === 'feedback' && method === 'POST') {
+      const id = parts[2];
+      const existing = this.urgentCallsData.get(id);
+      if (!existing) throw new HttpFailure(404, 'urgent_call_not_found');
+      const verdict = Wire.text(body, 'verdict').trim();
+      if (verdict !== 'worth_it' && verdict !== 'push_enough') {
+        throw new HttpFailure(400, 'urgent_call_invalid');
+      }
+      if (Wire.text(existing, 'state') !== 'ended') {
+        throw new HttpFailure(409, 'urgent_call_state');
+      }
+      const already = this.urgentCallFeedbacks.get(id);
+      if (already) {
+        return demoRecord(['call_id', 'feedback'], [id, already]);
+      }
+      this.urgentCallFeedbacks.set(id, verdict);
+      const ruleObj = Wire.object(existing, 'rule');
+      const ruleKey = Wire.text(ruleObj, 'id').trim() || Wire.text(existing, 'why').trim();
+      let autoTighten: DemoRecord | undefined = undefined;
+      if (ruleKey && Wire.text(existing, 'why') !== 'test') {
+        if (verdict === 'worth_it') {
+          this.urgentCallFeedbackStreaks.set(ruleKey, 0);
+        } else {
+          const nextStreak = (this.urgentCallFeedbackStreaks.get(ruleKey) || 0) + 1;
+          if (nextStreak >= 2) {
+            this.urgentCallFeedbackStreaks.set(ruleKey, 0);
+            const curRules = Wire.rows(this.urgentCallSettingsData, 'rules');
+            const ruleEntry = curRules.find((r: DemoRecord) => Wire.text(r, 'id') === ruleKey && !Wire.bool(r, 'disabled'));
+            if (ruleEntry) {
+              ruleEntry['disabled'] = true;
+              autoTighten = demoRecord(
+                ['id', 'rule_id', 'change', 'applied_at'],
+                ['t_demo_' + (++this.counter), ruleKey, 'rule_disabled', new Date().toISOString()]
+              );
+              this.urgentCallAutoTightens.push(autoTighten);
+              this.urgentCallSettingsData['auto_tightenings'] = this.urgentCallAutoTightens.map((t: DemoRecord) => cloneRecord(t));
+            }
+          } else {
+            this.urgentCallFeedbackStreaks.set(ruleKey, nextStreak);
+          }
+        }
+      }
+      const res = demoRecord(['call_id', 'feedback'], [id, verdict]);
+      if (autoTighten) res['auto_tightened'] = cloneRecord(autoTighten);
+      return res;
     }
     // POST /api/v1/assistant/calls/{id}/state
     if (parts.length === 4 && parts[3] === 'state' && method === 'POST') {
@@ -3692,75 +3702,7 @@ export class DemoRepository extends HubRepository {
     return clientLocale('');
   }
 
-  private demoWatchWords(lang: string): Record<string, string> {
-    if (lang === 'zh-Hans') {
-      return {
-        't1': 'Alice 发来的发票邮件',
-        't2': '团队群里的账单问题',
-        't3': '发布 PR 的检查结果',
-        't4': '旅行订阅里的降价',
-        'mail': '邮件 · 收件箱',
-        'lark': '飞书聊天 · 团队群',
-        'github': 'GitHub · example/weather-app · PR #42',
-        'sub': '订阅 · feeds.example.com',
-        'from': '发件人：{value}',
-        'kw': '关键词：{value}',
-        'notify': '直接发通知',
-        'wake': '让助手读了再跟进',
-        'standing': '一直有效，直到关掉',
-        'once': '只触发一次',
-        'active': '正在盯',
-        'paused': '已暂停',
-        'completed': '已触发',
-        'travel': '旅行',
-        'do': '总结是谁问的、需要什么'
-      };
-    }
-    if (lang === 'ja') {
-      return {
-        't1': 'Aliceからの請求書メール',
-        't2': 'チームチャットの請求に関する質問',
-        't3': 'リリースPRのチェック結果',
-        't4': '旅行フィードの値下げ情報',
-        'mail': 'メール · 受信トレイ',
-        'lark': 'Larkチャット · チーム',
-        'github': 'GitHub · example/weather-app · PR #42',
-        'sub': '購読 · feeds.example.com',
-        'from': '送信元：{value}',
-        'kw': 'キーワード：{value}',
-        'notify': '直接通知する',
-        'wake': 'アシスタントが確認して対応する',
-        'standing': 'オフにするまでずっと有効',
-        'once': '1 回のみ',
-        'active': '見守り中',
-        'paused': '一時停止',
-        'completed': '通知済み',
-        'travel': '旅行',
-        'do': '誰が何を求めているかをまとめる'
-      };
-    }
-    return {
-      't1': 'Mail from Alice about invoices',
-      't2': 'Billing questions in the team chat',
-      't3': 'Checks on the release pull request',
-      't4': 'Price drops on the travel feed',
-      'mail': 'Mail · Inbox',
-      'lark': 'Lark chat · Team chat',
-      'github': 'GitHub · example/weather-app · PR #42',
-      'sub': 'Subscription · feeds.example.com',
-      'from': 'From {value}',
-      'kw': 'Keywords: {value}',
-      'notify': 'Notify me directly',
-      'wake': 'Ask Persona to read and follow up',
-      'standing': 'Always on until turned off',
-      'once': 'Once',
-      'active': 'Watching',
-      'paused': 'Paused',
-      'completed': 'Triggered',
-      'travel': 'Travel',
-      'do': 'Summarize who asked and what they need'
-    };
-  }
+  private demoWatchWords(lang: string): Record<string, string> { return demoWatchWordsMap(lang); }
 
   private demoWatchView(wid: string, lang: string): DemoRecord {
     const w = this.demoWatchWords(lang);
@@ -8906,38 +8848,5 @@ export class DemoRepository extends HubRepository {
     return out + built.suffix;
   }
 
-  private demoTranslateSegment(source: string, target: string): string {
-    const family = target.split(/[-_]/)[0].toLowerCase();
-    const mapZh: Record<string, string> = {
-      'Ready to explore the local Persona demo. Messages stay on this device and do not reach an agent or service.':
-        '已准备好体验本地 Persona 演示。消息仅保留在此设备上，不会发送至任何智能体或服务。',
-      'What you can preview offline': '离线可预览的功能',
-      '**Agents & Live Workbench** — inspect rich Markdown reports, code blocks, diffs, files, and terminal output':
-        '**智能体与实时工作台** — 查看富文本 Markdown 报告、代码块、Diff、文件与终端输出',
-      '**Needs You Queue** — approve or decline the open release plan in *Review release checks*':
-        '**待你处理队列** — 在「核对发布检查」中批准或拒绝待定发布计划',
-      '**Machines & Quota** — browse live-shaped CPU, memory, per-core load, and subscription windows':
-        '**机器与配额** — 浏览实时形态的 CPU、内存、每核负载与订阅窗口',
-      '**Inbox & To-Dos** — reply to sample threads, hand off items, or complete tasks':
-        '**收件箱与待办** — 回复示例线索、转交事项或完成任务',
-      'Start with the release checks, then confirm the changelog and open issues.':
-        '先检查发布验证项，再确认更新日志与未关闭问题。',
-      'Area': '领域', 'Status': '状态', 'Notes': '说明',
-      'Host tests': '主机测试', 'Pass': '通过', '42/42 suites green': '42/42 套件全部通过',
-      'Diff review': '变更审查', 'Needs You': '待你处理', 'Awaiting plan sign-off': '等待计划签核',
-      'Docs': '文档', 'Working': '处理中', 'Changelog draft in progress': '更新日志草稿编写中'
-    };
-    const mapJa: Record<string, string> = {
-      'Ready to explore the local Persona demo. Messages stay on this device and do not reach an agent or service.':
-        'ローカルの Persona デモを始める準備が整いました。メッセージはこの端末内に留まり、外部には送信されません。',
-      'What you can preview offline': 'オフラインで確認できる項目',
-      'Start with the release checks, then confirm the changelog and open issues.':
-        'リリースチェックから始め、変更履歴と未解決課題を確認してください。'
-    };
-    if (family === 'zh' && mapZh[source]) return mapZh[source];
-    if (family === 'ja' && mapJa[source]) return mapJa[source];
-    if (family === 'zh') return '[译 · ' + target + '] ' + source;
-    if (family === 'ja') return '[訳 · ' + target + '] ' + source;
-    return '[' + target + '] ' + source;
-  }
+  private demoTranslateSegment(source: string, target: string): string { return demoTranslateSegmentText(source, target); }
 }
