@@ -283,13 +283,21 @@ func IsReadonlyRefusal(err error) bool {
 	return errors.As(err, &refusal) && refusal.Code == "readonly_unsupported"
 }
 
+// WithPlacementHealth is for callers that check the selected launcher immediately
+// before dispatch and own a specific retry policy. Normal starts stay fail-closed.
+func (req LaunchResolveReq) WithPlacementHealth() LaunchResolveReq {
+	req.placementHealth = true
+	return req
+}
+
 type LaunchResolveReq struct {
-	Draft         assistantwire.LaunchDraftInput
-	DraftFn       func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
-	Space         string
-	DirectionID   string // the direction lead the start is for, whose pin it follows (direction_pins.go)
-	SpaceDefaults *assistantwire.LaunchDefaultsInput
-	Caller        assistantwire.LaunchCallerInput
+	placementHealth bool
+	Draft           assistantwire.LaunchDraftInput
+	DraftFn         func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
+	Space           string
+	DirectionID     string // the direction lead the start is for, whose pin it follows (direction_pins.go)
+	SpaceDefaults   *assistantwire.LaunchDefaultsInput
+	Caller          assistantwire.LaunchCallerInput
 	// EntryPoint names the dispatch tool for entry-specific refusal wording ("a2a_send", "agent_start", "task_plan").
 	EntryPoint     string
 	Keep           *TierKeep
@@ -299,8 +307,8 @@ type LaunchResolveReq struct {
 	Target         *assistantwire.Device
 	OutAgent       *StartAgent
 
-	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck, DeferUnhealthyCheck bool
-	DeferUnhealthyKinds                                                                                                                                                                                     []string
+	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
+	DeferUnhealthyKinds                                                                                                                                                                []string
 	// KeepLegacyDefaults preserves launch defaults for dedicated review, repair, and recovery starts.
 	KeepLegacyDefaults bool
 	// RequireCompatibleEffort applies task effort preflight to dispatch entries that don't use tier quota routing.
@@ -654,13 +662,12 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 type deferUnhealthyKey struct{}
 
 type deferUnhealthySpec struct {
-	all   bool
 	kinds []string
 }
 
-func (s deferUnhealthySpec) active() bool { return s.all || len(s.kinds) > 0 }
+func (s deferUnhealthySpec) active() bool { return len(s.kinds) > 0 }
 func (s deferUnhealthySpec) allows(kind string) bool {
-	return s.all || slices.Contains(s.kinds, kind)
+	return slices.Contains(s.kinds, kind)
 }
 
 // WithDeferUnhealthyWhen enables UnhealthyPolicyPrefer in ResolveLaunch for retry-deferrable kinds
@@ -693,15 +700,6 @@ func WithDeferUnhealthyKinds(ctx context.Context, kinds ...string) context.Conte
 		return ctx
 	}
 	return context.WithValue(ctx, deferUnhealthyKey{}, deferUnhealthySpec{kinds: slices.Clone(kinds)})
-}
-
-// WithDeferAllUnhealthyForGate enables UnhealthyPolicyPrefer across all non-login failure kinds for non-dispatch
-// previews or callers that run an authoritative LauncherUnusableNow gate immediately afterward.
-func WithDeferAllUnhealthyForGate(ctx context.Context, deferAll bool) context.Context {
-	if !deferAll {
-		return ctx
-	}
-	return context.WithValue(ctx, deferUnhealthyKey{}, deferUnhealthySpec{all: true})
 }
 
 func deferUnhealthyPolicy(ctx context.Context) deferUnhealthySpec {
@@ -1080,11 +1078,10 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	}
+	var deferred proto.ExecutionSpec
 	resolve := func() (assistantwire.ResolvedLaunchWire, launch.Fail) {
 		deferSpec := deferUnhealthyPolicy(ctx)
-		if req.DeferUnhealthyCheck {
-			deferSpec.all = true
-		} else if len(req.DeferUnhealthyKinds) > 0 {
+		if len(req.DeferUnhealthyKinds) > 0 {
 			deferSpec.kinds = append(slices.Clone(deferSpec.kinds), req.DeferUnhealthyKinds...)
 		}
 		var allowDefer func(string) bool
@@ -1092,6 +1089,11 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			allowDefer = deferSpec.allows
 		}
 		snap := d.factsSnapshot(cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher), allowDefer)
+		if deferred.Channel != "" {
+			snap.Unhealthy = slices.DeleteFunc(snap.Unhealthy, func(f assistantwire.LaunchMachineFlagInput) bool {
+				return f.Machine == targetMachine && f.Channel == deferred.Channel && (f.Runtime == "" || f.Runtime == deferred.Runtime)
+			})
+		}
 		snap.SignedInStandIn = standIn
 		snap.EffectiveHost, snap.DeferNoModeExplicitEffort = cmp.Or(strings.TrimSpace(draftIn.Host), defaultHost), personStart(ctx)
 		snap.RequireCompatibleEffort = requireCompatibleEffort
@@ -1102,6 +1104,21 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		}))
 	}
 	wire, rf := resolve()
+	// Let normal selection prefer a healthy candidate first. Only a fixed placement's
+	// own health gate may recheck this blocked pair. Keep sign-in, preset, explicit
+	// channel, capability and model constraints in the ordinary resolver.
+	if rf != nil && req.placementHealth && hasTargetDev && req.Draft.Runtime == "" && req.Draft.Channel == "" &&
+		req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
+		detail := launchadapt.InspectFailure(rf)
+		// A channel refusal need not name a runtime. Recover it from the exact
+		// launcher alias, never from a different pair on the same channel.
+		if alias, found := d.Alias(sel.launcher()); found && detail.BlockReason == "unhealthy" &&
+			detail.Channel != "" && alias.Spec.Channel == detail.Channel && alias.Spec.Runtime != "" &&
+			(detail.Runtime == "" || detail.Runtime == alias.Spec.Runtime) {
+			deferred = alias.Spec
+			wire, rf = resolve()
+		}
+	}
 	if rf == nil && hasTargetDev && wire.Runtime == "agy" && wire.Model != "" && wire.LegacyLauncher != "" {
 		scope := execModelScope{machine: targetMachine, launcher: wire.LegacyLauncher}
 		if len(d.agyCatalogs[scope]) == 0 && c.loadChannelModels(ctx, &d, targetMachine, wire.LegacyLauncher, wire.Channel, effHost) {

@@ -94,20 +94,17 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 			Preset: req.Tier, Model: req.Model, Effort: req.Effort, Speed: req.Speed,
 			LegacyPermissionMode: effectivePerm, ReadonlyWork: effectivePerm == "plan", Todo: todo.ID,
 		},
-		DraftFn:             launchadapt.DraftFromHandoff,
-		SpaceDefaults:       prevDefs,
-		TaskDispatch:        true,
-		DeferUnhealthyCheck: true,
-		Target:              &m,
-		Caller:              assistantwire.LaunchCallerInput{Ceiling: effectivePerm, Outbound: "allowed"},
-	})
+		DraftFn:       launchadapt.DraftFromHandoff,
+		SpaceDefaults: prevDefs,
+		TaskDispatch:  true,
+		Target:        &m,
+		Caller:        assistantwire.LaunchCallerInput{Ceiling: effectivePerm, Outbound: "allowed"},
+	}.WithPlacementHealth())
 	if err != nil {
-		var re *rpc.Error
-		if errors.As(err, &re) && re.Code == "readonly_unsupported" {
+		if re, ok := errors.AsType[*rpc.Error](err); ok && re.Code == "readonly_unsupported" {
 			return ownerTodoHandoffPlan{}, http.StatusConflict, "readonly_unsupported", err
 		}
-		var lr *assistantwire.LaunchRefusalError
-		if errors.As(err, &lr) && (lr.Code == assistantwire.LaunchFailEffortUnsupported || lr.Code == assistantwire.LaunchFailSpeedUnsupported || lr.Code == assistantwire.LaunchFailInvalid) {
+		if lr, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && (lr.Code == assistantwire.LaunchFailEffortUnsupported || lr.Code == assistantwire.LaunchFailSpeedUnsupported || lr.Code == assistantwire.LaunchFailInvalid) {
 			return ownerTodoHandoffPlan{}, http.StatusBadRequest, "unsupported_launch_modes", err
 		}
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "launcher_unavailable", err
