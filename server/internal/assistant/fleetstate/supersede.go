@@ -161,12 +161,14 @@ func hasSuccessor(a OwnedAgent, active []OwnedAgent) bool {
 
 // DowngradeState recomputes a session's unified state without the stale owner-wait
 // triggers (pending cards and a blocked terminal), so a superseded session falls
-// back to its real turn/host state instead of staying needs_you.
+// back to its real turn/host state instead of staying needs_you. A stale blocked
+// terminal settles to idle (a definite resting projection) rather than an
+// unresolved unknown while the raw host status still reads blocked.
 func DowngradeState(sess proto.Session, seenAt time.Time) string {
 	cleared := sess
 	cleared.PendingInteractions = 0
 	if cleared.Status == proto.StatusBlocked {
-		cleared.Status = ""
+		return proto.StateIdle
 	}
 	return AgentState(cleared, seenAt)
 }

@@ -108,4 +108,9 @@ func TestDowngradeStateLeavesNeedsYou(t *testing.T) {
 	if got := DowngradeState(working, seen); got != proto.StateWorking {
 		t.Fatalf("working state changed to %q", got)
 	}
+	// A stale blocked terminal settles to a definite resting state, not unknown.
+	blocked := proto.Session{Status: proto.StatusBlocked, UpdatedAt: seen.Add(-time.Hour)}
+	if got := DowngradeState(blocked, seen); got != proto.StateIdle {
+		t.Fatalf("stale blocked downgrade = %q, want idle", got)
+	}
 }
