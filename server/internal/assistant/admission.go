@@ -490,7 +490,7 @@ func (s *Service) reroutePlanTask(ctx context.Context, t *PlanTask, from, alt De
 	if t.scratchWorkspace() {
 		t.Machine, t.Cwd, t.WorkspaceResolved = alt.ID, "", nil
 	} else {
-		t.Machine, t.Cwd = alt.ID, models.Rehome(t.Cwd, from, alt)
+		t.Machine, t.Cwd = alt.ID, s.rerouteCwd(ctx, *t, from, alt)
 	}
 	t.noteWhy(note)
 }

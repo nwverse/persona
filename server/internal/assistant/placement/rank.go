@@ -532,6 +532,7 @@ func BuildHeadroomAndScore(machineID string, availMem, totalMem int64, diskFree,
 // returns a score carrying the same value for ranking. A nil score stays nil (an ineligible
 // machine), while its headroom can still expose the observation.
 func ApplyFreeSlots(h *assistantwire.MachinePlacementHeadroom, score *CandidateScore, slots int) *CandidateScore {
+	slots = max(slots, 0)
 	if h != nil {
 		h.FreeSlots = &slots
 	}

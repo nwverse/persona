@@ -194,10 +194,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			return "", errors.New("no available computer can take this task with its directory and launcher; nothing was started")
 		}
 		a.Machine = alt.ID
-		a.Cwd = proto.ExpandHome(models.Rehome(a.Cwd, from, alt), alt.Home)
-		if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
-			a.Cwd = mapped
-		}
+		a.Cwd = proto.ExpandHome(s.rerouteCwd(ctx, task, from, alt), alt.Home)
 	}
 	am, ok := s.machineByName(ctx, a.Machine)
 	if !ok {

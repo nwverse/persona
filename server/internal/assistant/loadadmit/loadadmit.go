@@ -446,7 +446,7 @@ type RepoPaths map[string]map[string]string
 // URL and the host/path form reported by git.status match one key. Credentials and a trailing .git
 // suffix are removed.
 func NormalizeRemote(remote string) string {
-	r := strings.TrimSpace(remote)
+	r := strings.ToLower(strings.TrimSpace(remote))
 	if r == "" {
 		return ""
 	}
@@ -462,9 +462,9 @@ func NormalizeRemote(remote string) string {
 		// scp-style SSH remote: host:owner/repo.
 		r = r[:i] + "/" + r[i+1:]
 	}
-	r = strings.TrimSuffix(r, "/")
+	r = strings.TrimRight(r, "/")
 	r = strings.TrimSuffix(r, ".git")
-	return strings.ToLower(r)
+	return strings.TrimRight(r, "/")
 }
 
 // remoteHasHost reports whether the first path segment is a DNS name, IP address or localhost.
@@ -473,9 +473,9 @@ func remoteHasHost(remote string) bool {
 	return strings.ContainsAny(first, ".:") || first == "localhost"
 }
 
-// RepoPath resolves remote for machine from the configured mapping. It tries the normalized
-// remote, the original trimmed remote and a suffix match only when the configured key carries a
-// host, so a short owner/repo key cannot match the same path on another host.
+// RepoPath resolves remote for machine from the configured mapping. Exact normalized keys always
+// win; a host-qualified key may then match a path-only remote, so a short owner/repo key cannot
+// match the same path on another host.
 func RepoPath(paths RepoPaths, remote, machine string) (string, bool) {
 	if len(paths) == 0 || strings.TrimSpace(machine) == "" {
 		return "", false
@@ -489,13 +489,28 @@ func RepoPath(paths RepoPaths, remote, machine string) (string, bool) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	lookup := func(key string) (string, bool) {
+		if p := strings.TrimSpace(paths[key][machine]); p != "" {
+			return p, true
+		}
+		return "", false
+	}
+	for _, key := range keys {
+		if NormalizeRemote(key) == want {
+			if p, ok := lookup(key); ok {
+				return p, true
+			}
+		}
+	}
+	if remoteHasHost(want) {
+		return "", false
+	}
 	for _, key := range keys {
 		nk := NormalizeRemote(key)
-		if nk != want && !(remoteHasHost(nk) && strings.HasSuffix(nk, "/"+want)) {
+		if nk == want || !remoteHasHost(nk) || !strings.HasSuffix(nk, "/"+want) {
 			continue
 		}
-		byMachine := paths[key]
-		if p := strings.TrimSpace(byMachine[machine]); p != "" {
+		if p, ok := lookup(key); ok {
 			return p, true
 		}
 	}

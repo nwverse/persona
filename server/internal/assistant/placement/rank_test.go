@@ -101,6 +101,10 @@ func TestFreeSlotsOnlyComeFromDynamicResolution(t *testing.T) {
 	if h.FreeSlots == nil || *h.FreeSlots != 4 || score.FreeSlots() != 4 {
 		t.Fatalf("ApplyFreeSlots = headroom %v score %d, want 4", h.FreeSlots, score.FreeSlots())
 	}
+	score = ApplyFreeSlots(h, score, -3)
+	if h.FreeSlots == nil || *h.FreeSlots != 0 || score.FreeSlots() != 0 {
+		t.Fatalf("negative slots were not clamped: headroom %v score %d", h.FreeSlots, score.FreeSlots())
+	}
 }
 
 func TestRecommendationOrderKeepsLegacyRatioInShadow(t *testing.T) {

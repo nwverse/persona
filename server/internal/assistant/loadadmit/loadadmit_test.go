@@ -275,6 +275,16 @@ func TestRepoPathMapping(t *testing.T) {
 	if _, ok := RepoPath(hostKey, "", "gpu-box"); ok {
 		t.Fatal("empty remote matched")
 	}
+	if got := NormalizeRemote("GitHub.COM/Example/App.GIT/"); got != "github.com/example/app" {
+		t.Fatalf("NormalizeRemote upper-case .git and slash = %q", got)
+	}
+	shadow := RepoPaths{
+		"a.example/example/app": {"gpu-box": "/srv/host-copy"},
+		"example/app":           {"gpu-box": "/srv/exact-copy"},
+	}
+	if got, ok := RepoPath(shadow, "example/app", "gpu-box"); !ok || got != "/srv/exact-copy" {
+		t.Fatalf("exact key was shadowed by suffix match: %q,%v", got, ok)
+	}
 }
 
 func TestLoadHistoryRejectsOutOfOrderSamples(t *testing.T) {

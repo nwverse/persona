@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -306,12 +307,23 @@ func ValidateDynamic(cfg assistantwire.AdmissionSettings) error {
 // validRepoCheckoutPath accepts POSIX absolute paths, Windows drive paths and UNC shares. The hub
 // stores the path for the target node; it does not expand ~ or resolve symlinks on that node.
 func validRepoCheckoutPath(path string) bool {
-	drive := len(path) >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') &&
-		(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')
-	if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, `\\`) && !drive {
+	if strings.ContainsFunc(path, unicode.IsControl) {
 		return false
 	}
-	for _, part := range strings.Split(strings.ReplaceAll(path, `\`, "/"), "/") {
+	drive := len(path) >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') &&
+		(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')
+	unc := strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//")
+	if !strings.HasPrefix(path, "/") && !unc && !drive {
+		return false
+	}
+	normalized := strings.ReplaceAll(path, `\`, "/")
+	if unc {
+		parts := strings.Split(strings.TrimPrefix(normalized, "//"), "/")
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return false
+		}
+	}
+	for _, part := range strings.Split(normalized, "/") {
 		if part == ".." {
 			return false
 		}

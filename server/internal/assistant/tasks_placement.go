@@ -80,10 +80,7 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 	if task.Cwd == "" || task.backendWorkspace() {
 		return true
 	}
-	cwd := models.Rehome(task.Cwd, from, alt)
-	if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
-		cwd = mapped
-	}
+	cwd := s.rerouteCwd(ctx, task, from, alt)
 	if strings.HasPrefix(cwd, "~") && alt.Home == "" {
 		p.hit(alt.ID, "directory_unknown", nil)
 		return false
@@ -94,6 +91,15 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		return false
 	}
 	return s.taskDirectoryExists(ctx, alt.ID, cwd)
+}
+
+// rerouteCwd keeps the probed repository mapping when a task is persisted on the target machine.
+func (s *Service) rerouteCwd(ctx context.Context, task PlanTask, from, alt Device) string {
+	cwd := models.Rehome(task.Cwd, from, alt)
+	if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
+		return mapped
+	}
+	return cwd
 }
 
 // placeTask names t's machine by its id and makes ~ in its directory that machine's home; false: no such machine.
@@ -147,7 +153,7 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 		if t.scratchWorkspace() {
 			t.Machine, t.Cwd, t.WorkspaceResolved = alt.ID, "", nil
 		} else {
-			t.Machine, t.Cwd = alt.ID, models.Rehome(t.Cwd, m, alt)
+			t.Machine, t.Cwd = alt.ID, s.rerouteCwd(ctx, *t, m, alt)
 		}
 	}
 	return moved
