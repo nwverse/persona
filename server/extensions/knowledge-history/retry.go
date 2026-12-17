@@ -1,6 +1,7 @@
 package kbhistory
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
@@ -41,19 +42,52 @@ func clearRetry(st *history.HistoryState) {
 
 // nextHistoryWork scans one rotation, returning the earliest deadline only if nobody is ready.
 // Deadlines are loaded from the chat checkpoints, never from the best-effort status mirror.
-func nextHistoryWork(work []historyWork, start int, now time.Time) (int, time.Duration) {
+// A chat last says runs last (kb.history run_last) is picked only when no other chat is ready, so the
+// rest are read first; while other chats only wait out a retry, a ready last chat runs rather than idling.
+func nextHistoryWork(work []historyWork, start int, now time.Time, last func(historyWork) bool) (int, time.Duration) {
 	var earliest time.Time
+	lateReady := -1
 	for offset := range work {
 		i := (start + offset) % len(work)
 		at := work[i].retryAt
 		if !at.After(now) {
+			if last != nil && last(work[i]) {
+				if lateReady < 0 {
+					lateReady = i
+				}
+				continue
+			}
 			return i, 0
 		}
 		if earliest.IsZero() || at.Before(earliest) {
 			earliest = at
 		}
 	}
+	if lateReady >= 0 {
+		return lateReady, 0
+	}
 	return start, earliest.Sub(now)
+}
+
+// runsLast says whether kb.history run_last lists w's chat: its id, or the id after the source's prefix
+// ("<prefix>-<id>").
+func runsLast(list []string, w historyWork) bool {
+	for _, id := range list {
+		id = strings.TrimSpace(id)
+		if id != "" && (w.chat.ID == id || strings.HasSuffix(w.chat.ID, "-"+id)) {
+			return true
+		}
+	}
+	return false
+}
+
+// lastFilter is the run_last predicate of the source's current configuration, nil when it lists nothing.
+func (d *historyDriver) lastFilter() func(historyWork) bool {
+	list := d.runLast
+	if len(list) == 0 {
+		return nil
+	}
+	return func(w historyWork) bool { return runsLast(list, w) }
 }
 
 // Ordinary gaps retain the entire checkpoint, including buffered context. The

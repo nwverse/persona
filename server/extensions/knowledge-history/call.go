@@ -37,6 +37,7 @@ func (d *historyDriver) gate(ctx context.Context) error {
 		return halt(false, "not_listed")
 	}
 	d.pageOverride = src.PageLimit
+	d.runLast = src.RunLast
 	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
 	if pc := d.remotePacer; pc != nil {
 		defaults := historyProfile(pc.pace.Profile)

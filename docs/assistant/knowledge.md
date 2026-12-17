@@ -768,7 +768,7 @@ even if delivery fails. Scheduled checks suppress repeat reminders for the same 
   4. A year whose search found nothing is taken as not covered (an index may not reach back that far), and so is a year whose search did not finish (a later page
      refused, or `more` with no new cursor), whatever its first pages found: in that year only, the chat is read backwards through
      `AnchorFilter`, starting below the oldest window already read in a newer year when there is one. Years before the conversation began are skipped: unless a window
-     reached position 0, one page `around` position 0 says when it began. Without it, a long `text_days` would make every empty year stream the whole chat below its
+     reached position 0 or the start of the conversation (`HistoryPage.AtStart`, its oldest message), one page `around` position 0 says when it began. Without it, a long `text_days` would make every empty year stream the whole chat below its
      windows, the cost a personal read is there to avoid.
   5. A legacy `unreadable` page can keep only hits returned again by one paced search for that chat at known positions.
      Cached bodies, prior deferrals and error responses cannot supply this fallback.

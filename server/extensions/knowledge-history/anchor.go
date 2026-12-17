@@ -1510,6 +1510,15 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e Assets, w hist
 			ps.Start = parsed[i].At
 		}
 	}
+	// A window that reached the start of the conversation says where it began, as the start probe would
+	// (probeStart takes the oldest message of an at-start page): that probe is then not sent.
+	if ps.Start.IsZero() && page.AtStart() {
+		for _, m := range parsed {
+			if !m.At.IsZero() && (ps.Start.IsZero() || m.At.Before(ps.Start)) {
+				ps.Start = m.At
+			}
+		}
+	}
 	// A page around another anchor can overlap an unverified mention's
 	// context without returning the mention. Neither write nor cover that
 	// context until the mention survives the exclusion check.

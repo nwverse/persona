@@ -575,7 +575,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 			var next int
 			var delay time.Duration
 			if !needLocalSeed {
-				next, delay = nextHistoryWork(work, i, now)
+				next, delay = nextHistoryWork(work, i, now, d.lastFilter())
 			}
 			remoteAt, remoteHold := d.preparePacer(d.remotePacer, now)
 			localAt, localHold := d.preparePacer(d.localPacer, now)
@@ -648,7 +648,7 @@ func (d *historyDriver) runSource(ctx context.Context, src history.KBHistorySour
 		var next int
 		var delay time.Duration
 		if len(work) > 0 && !anchorTurn {
-			next, delay = nextHistoryWork(work, i, d.now())
+			next, delay = nextHistoryWork(work, i, d.now(), d.lastFilter())
 		}
 		if search != nil && (anchorTurn || len(work) == 0 || delay > 0) {
 			if err := advanceAnchors(); err != nil {
