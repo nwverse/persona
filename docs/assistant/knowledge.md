@@ -763,7 +763,10 @@ even if delivery fails. Scheduled checks suppress repeat reminders for the same 
      search can miss one. Because the around page returns the full `SourceMessage`, it is also the first place a search mention anchor's `sender_type` is known:
      when `ignore_bot_senders` is on and the page proves a mention-class anchor is a `bot`/`agent` sender, that anchor is removed before the windows are rebuilt, so
      it opens no `NearMention` window and is not written as a mention; a same-page human mention or owner window is unaffected, and bot messages inside a `mine`
-     window still keep their context. A page that omits `sender_type` leaves the search anchor in place (fail open). Covered means kept: a position a page returned outside every window is not covered, so when a later anchor widens a window over it, it
+     window still keep their context. A page that omits `sender_type` leaves the search anchor in place (fail open). A mention the search finds only after
+     its position was covered (or a window whose only missing position is its center) is read again for its full message; that read reaches the other
+     unchecked mentions of the chat whose positions are covered within 24 positions of it (`around` it, `limit` up to 49), so one page checks them all
+     with the same exclusions and coverage rules instead of one one-message read each; with nothing pending nearby it stays a one-message read. Covered means kept: a position a page returned outside every window is not covered, so when a later anchor widens a window over it, it
      is read again there (otherwise it would be missing with no omission line for it).
   3. Once every window is read, each gap between two windows gets one omission line with the number of positions it leaves out, stamped with the older window's newest
      message (its time is all that is known of the gap); the gap below the oldest window gets one stamped a minute before it. None is written above the newest window: those
@@ -1795,6 +1798,28 @@ A chat's page leads to the Inbox items that came from it, and an item leads back
   the Inbox page the section and the row marks are left out. An item's **More** menu has **Knowledge Page** when its read
   names a chat, for an item of the current assistant, opening that chat's page over the item as a link to it does.
   Details in [ios.md](../apple/ios.md) ("A chat's Inbox items").
+
+## Alias lexicon and read-time domains
+
+The primary knowledge-base directory may contain a hidden `.lexicon.json` file. It is not an entity and never enters search results, listings or the document index. A read-only shared archive does not load its own copy; the assistant supplies the primary directory explicitly. The file has this shape:
+
+```json
+{
+  "version": 1,
+  "equivalents": [["alpha", "alpha alias", "ALP"]],
+  "domains": [{"id": "platform", "names": ["Platform"], "terms": ["gateway"]}]
+}
+```
+
+The loader keeps at most 2,000 equivalence groups, 12 entries per group and 64 domains. Missing or invalid JSON leaves the built-in vocabulary in place and logs one warning for that state. File statistics are checked at most once every five seconds, and an unchanged file is not parsed again.
+
+Without a readable `.lexicon.json`, direct name, slug and alias lookup still works; equivalence expansion is unavailable rather than reported as a search error. A file over 1 MiB or a non-regular path is ignored with a warning.
+
+`kb.alias_expand` in `manager.json` defaults to `false`. When enabled, a query word in an equivalence group may match up to three alternatives in the same scan. Each original query word remains an AND group whose alternatives are ORed; the existing field weighting, recency decay, entity quotas, shared limit and coverage counters apply. `alias_expanded` appears in the `kb_search` JSON header only when alternatives were added. With the switch off, query and output behavior are unchanged.
+
+`kb_list kind=topics group=domain` groups the current ranked topic page at read time. A top-level ancestor's domain match comes first; otherwise the topic name, aliases and note are scored against domain terms, and the remaining topics form the uncategorized group. With no configured domains, topics instead group by their top-level ancestor. The default `kb_list` output and the stored parent tree are unchanged. When `kb_get` cannot resolve an entity, the joint project/topic/person name index can suggest `kind/id` candidates, including alias-equivalent matches.
+
+Project rewrite prompts name the owner in the third person and can return an optional `my_role` sentence. A non-locked, non-empty generated role is saved on refresh. Compression only fills an empty role when the chat contains owner-authored speech; it never replaces an existing role. Project-input memory lines identify user-written and agent-reported records, and injected project memory states that a residual first-person pronoun in a legacy summary refers to the owner.
 
 ## Search
 
