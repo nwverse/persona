@@ -25,11 +25,6 @@ type Host interface {
 	Hello(ctx context.Context) assistantwire.Hello
 	Event(ctx context.Context, ev map[string]any)
 
-	// The module's times over its defaults, and the attending feeder's clock and timer (nil: the real ones): a test and
-	// tuning knob of the core's (assistant.Options.RecordingTimings), never a user setting.
-	Timings() (one map[string]time.Duration, lists map[string][]time.Duration)
-	FeedClock() (now func() time.Time, after func(time.Duration, func()) func() bool)
-
 	// The owner: language, zone, name, the web app, the main conversation, the meetings' glossary.
 	Lang(ctx context.Context) i18n.Lang
 	AppLang(ctx context.Context, lang string) i18n.Lang
@@ -115,9 +110,6 @@ type Host interface {
 	PutSpaceRecordingRoute(w http.ResponseWriter, r *http.Request, u recordingwire.RecordingUpload, clean recordingwire.UploadCleaner)
 	DeleteSpaceRecording(w http.ResponseWriter, r *http.Request, id string) bool
 	SpaceRecordingStates(ctx context.Context) (kept []recordingwire.RecordingState, deleted []string)
-
-	// Requests.
-	DecodeLargeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
 }
 
 // Origin is a conversation's origin as the core keeps it (ConversationOrigins, OriginsOf).
@@ -288,8 +280,4 @@ func (s *Recordings) putSpaceRecordingRoute(w http.ResponseWriter, r *http.Reque
 }
 func (s *Recordings) spaceRecordingStates(ctx context.Context) (kept []recordingwire.RecordingState, deleted []string) {
 	return s.h.SpaceRecordingStates(ctx)
-}
-
-func (s *Recordings) decodeLargeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
-	return s.h.DecodeLargeBody(w, r, v, limit)
 }
