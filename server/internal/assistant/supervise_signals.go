@@ -1753,7 +1753,6 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.logf("restart recovery: %v", err)
 	}
 	backfilled := 0
-	unmoved := map[string]bool{} // legacy owner-priority parks this watch could not move (parked_legacy.go)
 	for _, t := range tasks {
 		if undispatchedExternalWait(t) || t.Supervision.parking() != nil && t.Supervision.parking().By == todoWaitReviewBy {
 			t = s.reconcileUndispatchedWait(ctx, t, now)
@@ -1858,7 +1857,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			s.signal(g)
 		}
 		ownerEvidencePending := s.parkDecidedRetry(ctx, t) // a stored owner answer outranks legacy reconciliation
-		t = s.reconcileLegacyOwnerPriority(ctx, t, ownerEvidencePending, unmoved)
+		t = s.reconcileLegacyOwnerPriority(ctx, t, ownerEvidencePending)
 		if g, ok := s.automaticParkSummary(ctx, t, now.In(s.location(ctx))); ok {
 			s.signal(g)
 		}
@@ -1880,7 +1879,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.watchTurn(ctx, t, agents)                                         // a turn that ended with no working heard, or was left half handled (task_turns.go)
 		s.maybeSentinelRecoveryDoc(ctx, t, agents, lists, now, sentinelDoc) // #18675 bounded resume for the sentinel
 	}
-	s.sweepMatters(ctx, now, lists, unmoved)
+	s.sweepMatters(ctx, now, lists)
 	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
 	if s.expireSupervisionHolds(ctx, now) {
 		s.publish(ctx)
@@ -1933,9 +1932,7 @@ func sameJobWake(a, b superviseSignal) bool {
 	return a.BgJob == b.BgJob || a.BgJob != nil && b.BgJob != nil && *a.BgJob == *b.BgJob
 }
 
-// sweepMatters is the unattended-work check. It leaves out the tasks in unmoved: what attends them is known once
-// their legacy owner-priority park is moved (reconcileLegacyOwnerPriority).
-func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machineSessions, unmoved map[string]bool) {
+func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machineSessions) {
 	st, ok := s.store().(truth.MatterWriter)
 	if !ok || !s.autoSupervisionOn(ctx) || !s.todosLoaded() {
 		return
@@ -1969,9 +1966,6 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 	}
 taskLoop:
 	for _, t := range tasks {
-		if unmoved[t.ID] {
-			continue // not seen, so its tree starts no incident in this pass
-		}
 		var until time.Time
 		if p := t.Supervision.parking(); p != nil && slices.Contains(parkWaitingOn, p.WaitingOn) && p.Reason != "" {
 			until = p.Until

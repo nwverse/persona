@@ -319,7 +319,7 @@ func checkLegacyOwnerPriorityAcrossRestart(t *testing.T, when string, deliverBef
 func TestLegacyOwnerPriorityRetriesWritesAndReloads(t *testing.T) {
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
 	s, _, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
-	quietDigest(s) // not holdDigest: an immediate signal waits too, so each check sees what its watch raised
+	holdDigest(s)
 	ctx := context.Background()
 	before := legacyOwnerPark(t, s, task.ID)
 	database.down.Store(true)
@@ -330,7 +330,7 @@ func TestLegacyOwnerPriorityRetriesWritesAndReloads(t *testing.T) {
 	}
 	database.down.Store(false)
 	again, _ := restartedOn(t, overrideDB(database.DB, database))
-	quietDigest(again)
+	holdDigest(again)
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}

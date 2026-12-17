@@ -728,7 +728,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	check := func(at time.Time, want string, lists machineSessions) {
 		t.Helper()
 		putTodo(s, root)
-		s.sweepMatters(ctx, at, lists, nil)
+		s.sweepMatters(ctx, at, lists)
 		if got, _, err := st.MatterContract(ctx, root.ID); err != nil || got != want {
 			t.Fatalf("want %s, got %q %v for %+v", want, got, err, root.Supervision)
 		}
