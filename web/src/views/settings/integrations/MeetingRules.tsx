@@ -2,7 +2,7 @@
 // Persona joins without the owner picking each one. Every rule is off until the owner turns it on; with Join online
 // meetings off the rows stay, inactive, saying why. A change shows at once and is sent whole (PUT
 // /api/v1/meetings/rules); a refusal puts back what the hub keeps. The meetings the rules booked are listed with Skip.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { clock } from "../../../lib/format";
@@ -36,12 +36,14 @@ const MATCH_WHY: Record<MeetingRuleKind, string> = {
 };
 
 export function MeetingRules({ joinOn, busy }: { joinOn: boolean; busy?: boolean }) {
-  if (!joinOn) {
-    return (
-      <Row indented muted wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_needs_join")} />
-    );
-  }
-  return <RulesEditor busy={busy} />;
+  // Indented under Join online meetings: the rows start where its text does.
+  return (
+    <div data-meeting-rules="" className="divide-y divide-line pl-7">
+      {joinOn ? <RulesEditor busy={busy} /> : (
+        <Row muted wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_needs_join")} />
+      )}
+    </div>
+  );
 }
 
 function RulesEditor({ busy }: { busy?: boolean }) {
@@ -79,11 +81,11 @@ function RulesEditor({ busy }: { busy?: boolean }) {
 
   if (read.state === "hidden") return null;
   if (read.state === "loading") {
-    return <Row indented muted label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_loading")} />;
+    return <Row muted label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_loading")} />;
   }
   if (read.state === "failed") {
     return (
-      <Row indented wrapHint label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_failed")}>
+      <Row wrapHint label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_failed")}>
         <Button icon="retry" onClick={() => void load(false)}>{t("settings-feishubot.rules_retry")}</Button>
       </Row>
     );
@@ -123,16 +125,17 @@ function RulesEditor({ busy }: { busy?: boolean }) {
 
   return (
     <>
-      <Row indented wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_intro")} />
+      <Row wrapHint wrapLabel label={t("settings-feishubot.rules_heading")} hint={t("settings-feishubot.rules_intro")} />
       <RuleRow kind="organizer" set={set} disabled={off} save={save} />
       <TitleRule set={set} disabled={off} save={save} />
       <RuleRow kind="accepted" set={set} disabled={off} save={save} />
-      <div data-rules-exclusions="" className="divide-y divide-line pl-7">
+      <div data-rules-exclusions="" className="divide-y divide-line">
         <Row muted label={t("settings-feishubot.rules_never")} hint={t("settings-feishubot.rules_declined")} wrapHint wrapLabel />
         <KeywordsRow
           label={t("settings-feishubot.rules_exclude")}
           hint={t("settings-feishubot.rules_exclude_hint")}
           words={set.exclude_keywords ?? []}
+          placeholder={t("settings-feishubot.rules_exclude_placeholder")}
           disabled={off}
           save={(words) => save({ ...set, exclude_keywords: words })}
         />
@@ -158,7 +161,7 @@ function RuleRow({ kind, set, disabled, save }: {
 }) {
   const title = t(RULE_TITLE[kind]);
   return (
-    <Row indented wrapHint label={title} hint={t(RULE_HINT[kind])}>
+    <Row wrapHint label={title} hint={t(RULE_HINT[kind])}>
       <Switch on={ruleOf(set, kind).on ?? false} disabled={disabled} label={title} onChange={(on) => void save(withRule(set, kind, { on }))} />
     </Row>
   );
@@ -173,7 +176,7 @@ function TitleRule({ set, disabled, save }: { set: MeetingRuleSet; disabled: boo
   const title = t(RULE_TITLE.title);
   return (
     <>
-      <Row indented wrapHint label={title} hint={t(RULE_HINT.title)}>
+      <Row wrapHint label={title} hint={t(RULE_HINT.title)}>
         <Switch on={on} disabled={disabled} label={title} onChange={(next) => {
           if (next && words.length === 0) return setWanted(true);
           setWanted(false);
@@ -186,6 +189,7 @@ function TitleRule({ set, disabled, save }: { set: MeetingRuleSet; disabled: boo
             label={t("settings-feishubot.rules_keywords")}
             hint={t(wanted ? "settings-feishubot.rules_keywords_needed" : "settings-feishubot.rules_keywords_hint")}
             words={words}
+            placeholder={t("settings-feishubot.rules_keywords_placeholder")}
             disabled={disabled}
             autoFocus={wanted}
             save={async (next) => {
@@ -205,10 +209,11 @@ function TitleRule({ set, disabled, save }: { set: MeetingRuleSet; disabled: boo
 }
 
 /** A keyword list typed in one field, sent with Save (or Enter) once it differs from what is kept. */
-function KeywordsRow({ label, hint, words, disabled, save, autoFocus }: {
+function KeywordsRow({ label, hint, words, placeholder, disabled, save, autoFocus }: {
   label: string;
   hint: string;
   words: readonly string[];
+  placeholder: string;
   disabled: boolean;
   save: (words: string[]) => Promise<boolean | undefined>;
   autoFocus?: boolean;
@@ -226,31 +231,39 @@ function KeywordsRow({ label, hint, words, disabled, save, autoFocus }: {
     if (!changed || problem || disabled) return;
     if (await save(parsed)) setEditing(false);
   };
+  const id = useId();
+  // The label and its hint above, the field and Save below: the settings column is narrow at every width.
   return (
-    <Row wrapHint stackOnNarrow label={label}
-      hint={problem ? <span className="text-red">{t(`settings-feishubot.rules_keywords_${problem}`)}</span> : hint}>
-      <input
-        aria-label={label}
-        className={cx(settingsInputClass, "sm:w-64")}
-        value={text}
-        disabled={disabled}
-        autoFocus={autoFocus}
-        placeholder={t("settings-feishubot.rules_keywords_placeholder")}
-        onChange={(e) => {
-          setEditing(true);
-          setText(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            void send();
-          }
-        }}
-      />
-      <Button tone="primary" disabled={!changed || Boolean(problem) || disabled} onClick={() => void send()}>
-        {t("settings-feishubot.rules_save")}
-      </Button>
-    </Row>
+    <div data-row="" className="px-4 py-2.5">
+      <label htmlFor={id} className="block text-meta text-ink">{label}</label>
+      <div id={`${id}-hint`} className={cx("mt-0.5 text-submeta leading-snug", problem ? "text-red" : "text-ink-3")}>
+        {problem ? t(`settings-feishubot.rules_keywords_${problem}`) : hint}
+      </div>
+      <div className="mt-2 flex items-center gap-2">
+        <input
+          id={id}
+          aria-describedby={`${id}-hint`}
+          className={cx(settingsInputClass, "min-w-0 flex-1")}
+          value={text}
+          disabled={disabled}
+          autoFocus={autoFocus}
+          placeholder={placeholder}
+          onChange={(e) => {
+            setEditing(true);
+            setText(e.target.value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void send();
+            }
+          }}
+        />
+        <Button tone="primary" disabled={!changed || Boolean(problem) || disabled} onClick={() => void send()}>
+          {t("settings-feishubot.rules_save")}
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -264,7 +277,7 @@ function Matches({ matches, calendar, skip }: {
   const shown = all ? matches : matches.slice(0, SHOWN_MATCHES);
   const more = matches.length - shown.length;
   return (
-    <div data-rules-matches="" className="divide-y divide-line pl-7">
+    <div data-rules-matches="" className="divide-y divide-line">
       <Row muted label={t("settings-feishubot.rules_coming_up")} wrapHint
         hint={calendar === "needs_grant" ? <span className="text-orange">{t("settings-feishubot.rules_calendar_needed")}</span>
           : matches.length === 0 ? t("settings-feishubot.rules_no_matches") : t("settings-feishubot.rules_coming_up_hint")} />

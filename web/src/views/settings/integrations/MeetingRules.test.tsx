@@ -50,6 +50,11 @@ const sw = (label: string) => q<HTMLButtonElement>(`[role="switch"][aria-label="
 const button = (text: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === text) as HTMLButtonElement | undefined;
 const answer = (route: string, out: unknown | Route) => hub.routes.set(route, typeof out === "function" ? (out as Route) : () => out);
 const puts = () => hub.calls.filter((c) => c.method === "PUT");
+/** The field its <label> names. */
+const field = (label: string) => {
+  const l = [...document.querySelectorAll("label")].find((x) => x.textContent === label)!;
+  return document.getElementById(l.htmlFor) as HTMLInputElement;
+};
 
 async function show(joinOn = true) {
   await act(async () => root.render(<MeetingRules joinOn={joinOn} />));
@@ -129,10 +134,10 @@ describe("auto-join rules", () => {
     await act(async () => sw(t("settings-feishubot.rules_title"))!.click());
     expect(puts()).toHaveLength(0);
     expect(host.textContent).toContain(t("settings-feishubot.rules_keywords_needed"));
-    const field = q<HTMLInputElement>(`input[aria-label="${t("settings-feishubot.rules_keywords")}"]`)!;
-    const save = () => [...field.closest("[data-row]")!.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.rules_save"))!;
+    const input = field(t("settings-feishubot.rules_keywords"));
+    const save = () => [...input.closest("[data-row]")!.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.rules_save"))!;
     expect(save().disabled).toBe(true);
-    await act(async () => typeInto(field, "Review, weekly  sync, review"));
+    await act(async () => typeInto(input, "Review, weekly  sync, review"));
     await act(async () => save().click());
     await flush();
     expect(puts()).toHaveLength(1);
@@ -142,14 +147,14 @@ describe("auto-join rules", () => {
 
   it("refuses a keyword list the hub would refuse before sending it", async () => {
     await show();
-    const field = q<HTMLInputElement>(`input[aria-label="${t("settings-feishubot.rules_exclude")}"]`)!;
-    await act(async () => typeInto(field, "x".repeat(41)));
+    const input = field(t("settings-feishubot.rules_exclude"));
+    await act(async () => typeInto(input, "x".repeat(41)));
     expect(host.textContent).toContain(t("settings-feishubot.rules_keywords_too_long"));
-    const save = [...field.closest("[data-row]")!.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.rules_save"))!;
+    const save = [...input.closest("[data-row]")!.querySelectorAll("button")].find((b) => b.textContent === t("settings-feishubot.rules_save"))!;
     expect(save.disabled).toBe(true);
-    await act(async () => typeInto(field, "1:1, Interview"));
+    await act(async () => typeInto(input, "1:1, Interview"));
     await act(async () => {
-      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
     await flush();
     expect(puts()[0].body?.exclude_keywords).toEqual(["1:1", "Interview"]);

@@ -227,6 +227,7 @@
   "rules_declined": "Meetings you declined are never joined automatically. These apply to every rule:",
   "rules_exclude": "Titles containing",
   "rules_exclude_hint": "Meetings whose title contains one of these words.",
+  "rules_exclude_placeholder": "e.g. 1:1, interview",
   "rules_skip_private": "Skip private events",
   "rules_skip_private_hint": "Events marked private in your calendar.",
   "rules_skip_unanswered": "Skip meetings I haven’t answered",

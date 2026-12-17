@@ -227,6 +227,7 @@
   "rules_declined": "辞退した会議には自動で参加しません。以下はすべてのルールに適用されます：",
   "rules_exclude": "タイトルに含む語句",
   "rules_exclude_hint": "タイトルにいずれかの語句を含む会議です。",
+  "rules_exclude_placeholder": "例：1on1, 面接",
   "rules_skip_private": "非公開の予定をスキップ",
   "rules_skip_private_hint": "カレンダーで非公開に設定された予定です。",
   "rules_skip_unanswered": "未返信の会議をスキップ",
