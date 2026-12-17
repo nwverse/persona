@@ -436,18 +436,9 @@ a summary up to 40 characters, and a short reason:
     NFKC-normalized and case-folded, as whole words); a reply to, or a message in the topic of, a message the owner wrote
     or a reply in a chain under one (the reply and topic notes the Lark plugin ends each context message with: a message
     runs to its note, whatever its lines start with, so a pasted log line, a forwarded message or the plugin's older form
-    with no time in front stays one message, and a line in it that starts with a time of its own is read for its sender
-    too; only before the context's first note, where the plugin's messages may have none, does a line start a message
-    of its own: under the chat's first line, a line that starts as a message does in the older form (a sender's name
-    that starts with a letter or a number, with no sentence punctuation in it and no bracket at its end, then only its
-    time and @ notes in brackets and the full-width colon); in someone else's message, such a line with a time from that
-    message's on, read both as a message and as part of the one before, asking the model once more, never less; and in
-    the owner's message that came after one with no note, any line with a sender or a time in front, so a colleague's
-    message after it stays the colleague's. The owner's message at the context's start, any message after a note and
-    one with a time in front stay whole) or a message
-    whose sender carries the full-width @-me note, before the plugin's full-width colon or lark-cli's `: ` (a bare `:`
-    may be part of the name; see the tier criteria's markers above); and a message a
-    policy of the owner's puts in Needs you, or holds there (its newest sender, chat or repository, "Policies" below). Names and
+    with no time in front stays one message) or a message whose sender carries the @-me note, before the plugin's
+    full-width colon or lark-cli's `: ` (a bare `:` may be part of the name; see the tier criteria's markers above); and a
+    message a policy of the owner's puts in Needs you, or holds there (its newest sender, chat or repository, "Policies" below). Names and
     notes are looked for in every line that came since the last sort: the item remembers the hashes of the conversation's
     lines its last sort covered (its newest 1024), in order, and reads them both as edited in place and as a window that
     scrolled, a line either reading finds new being new; so a repeated line does not hide what came between, and an

@@ -2,10 +2,10 @@ package inboxcontext
 
 import "testing"
 
-// The owner's message with no note, right after another's message with no note at the context's start, keeps only
-// what is surely theirs: a colleague's message after it (in the same minute, in the newer form, with no time, with a
-// name that starts with a number or an emoji, or with a time out of order) is the colleague's, so a reply to it is not
-// aimed at the owner. A sender whose name starts with a number @s the owner under the chat's first line.
+// A message runs to its note, so the owner's message with no note, right after another's message with no note at the
+// context's start, does not make a colleague's message after it theirs (in the same minute, in the newer form, with no
+// time, with a name that starts with a number or an emoji, or with a time out of order): a reply to it is not aimed at
+// the owner.
 func TestAddressesOwnerKeepsOnlyWhatIsSurelyTheOwnersInAnUnnotedRun(t *testing.T) {
 	leakCases := []struct {
 		name    string
@@ -86,12 +86,6 @@ func TestAddressesOwnerKeepsOnlyWhatIsSurelyTheOwnersInAnUnnotedRun(t *testing.T
 			fresh: "张三（01-01 00:01）：新年好 (id=a2, 回复 a1)",
 			want:  false,
 		},
-		{
-			name:    "digit_leading_name_at_me_under_chat_header",
-			context: "飞书群「Team」里的一件事：\n",
-			fresh:   "360安全助手（@了我）（10-30 07:58）：请确认告警 (id=a1)",
-			want:    true,
-		},
 	}
 	for _, tc := range leakCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,9 +98,7 @@ func TestAddressesOwnerKeepsOnlyWhatIsSurelyTheOwnersInAnUnnotedRun(t *testing.T
 
 // The owner's message that starts after a note or at the context's start is whole, whatever its lines read like: a
 // schedule line, an English sentence with "!", prose in brackets after 我, or a line forwarded across New Year, so a
-// reply to it is aimed at the owner. So is an edit of the first line of a reply to the owner's message, an owner's
-// message across New Year after a message with no note, and an edit of the second line of an @-me message under the
-// chat's first line.
+// reply to it is aimed at the owner. So is an edit of the first line of a reply to the owner's message.
 func TestAddressesOwnerKeepsAMessageAfterANoteWhole(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -163,22 +155,6 @@ func TestAddressesOwnerKeepsAMessageAfterANoteWhole(t *testing.T) {
 			fresh: "张三（01-01 00:06）：收到 (id=a2, 回复 a1)",
 			want:  true,
 		},
-		{
-			name: "boundary_new_year_unnoted_before_owner",
-			context: "李四（12-31 23:50）：快跨年了\n" +
-				"我（12-31 23:55）：在吗 (id=a1)\n",
-			fresh: "张三（01-01 00:01）：在的 (id=a2, 回复 a1)",
-			want:  true,
-		},
-		{
-			name: "boundary_edited_second_line_of_first_at_me_under_chat_header",
-			context: "飞书群「Team」里的一件事：\n" +
-				"张三（@了我）（10-30 07:58）：请确认发布计划\n" +
-				"灰度时间（10-30 21:00）：改成发 50% (id=a1)\n",
-			fresh:     "灰度时间（10-30 21:00）：改成发 50% (id=a1)",
-			inContext: true,
-			want:      true,
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,8 +171,7 @@ func TestAddressesOwnerKeepsAMessageAfterANoteWhole(t *testing.T) {
 
 // A colleague's message after a note that goes on with a line reading like an @-me message start (an English
 // sentence with "!" or "?", prose in brackets, a message pasted from the same minute, a Chinese sentence) is the
-// colleague's, read as one message with no @ of the owner; a real @-me message after a message with no note at the
-// context's start counts.
+// colleague's, read as one message with no @ of the owner.
 func TestAddressesOwnerTakesNoLineOfAMessageAfterANoteForAnAt(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -245,12 +220,6 @@ func TestAddressesOwnerTakesNoLineOfAMessageAfterANoteForAnAt(t *testing.T) {
 			fresh: "王五（10-30 07:55）：引用一下\n" +
 				"（引用）张三（@了我）（10-30 07:58）：请看一下 (id=a1)",
 			want: false,
-		},
-		{
-			name:    "control_real_at_me_after_unnoted_last_msg",
-			context: "李四（10-30 07:50）：大家好\n",
-			fresh:   "张三（@了我）（10-30 07:58）：请看一下 (id=a1)",
-			want:    true,
 		},
 		{
 			name:    "control_mixed_newer_msg_blocks_older_prose_at_me",

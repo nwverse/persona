@@ -8,10 +8,9 @@ import (
 // A sender's display name in the plugin's older form may have half-width brackets ("张三 (Alex)"), dots
 // ("wang.san"), a bare colon ("SRE:OnCall"), a comma ("Smith, John"), full-width brackets inside it ("研发部（北京）张三")
 // or more than 60 characters: a colleague's message with such a name, right after the owner's message with no note,
-// is the colleague's, not the owner's, and its sender's @-me note counts under the chat's first line.
+// is not taken for the owner's.
 func TestAddressesOwnerTakesAnyDisplayNameInTheOlderForm(t *testing.T) {
 	longName := strings.Repeat("张", 61)
-	header := "飞书群「Team」里的一件事：\n"
 
 	t.Run("unnoted_owner_must_not_leak_onto_colleague_with_real_world_name", func(t *testing.T) {
 		senders := []struct {
@@ -33,27 +32,6 @@ func TestAddressesOwnerTakesAnyDisplayNameInTheOlderForm(t *testing.T) {
 				fresh := "王五（10-30 08:01）：是啊 (id=a2, 回复 a1)"
 				if got := AddressesOwner(ctx+fresh+"\n", fresh); got {
 					t.Errorf("reply to %q's message a1 after unnoted owner line: AddressesOwner = true, want false", tc.sender)
-				}
-			})
-		}
-	})
-
-	t.Run("older_form_at_me_under_chat_header_for_real_world_names", func(t *testing.T) {
-		senders := []struct {
-			name   string
-			sender string
-		}{
-			{"halfwidth_parens_english_alias", "张三 (Alex)"},
-			{"dotted_corporate_username", "wang.san"},
-			{"bare_colon_bot_name", "SRE:OnCall"},
-			{"comma_last_first_name", "Smith, John"},
-			{"over_60_rune_name", longName},
-		}
-		for _, tc := range senders {
-			t.Run(tc.name, func(t *testing.T) {
-				fresh := tc.sender + "（@了我）（10-30 07:58）：请看一下 (id=a1)"
-				if got := AddressesOwner(header+fresh+"\n", fresh); !got {
-					t.Errorf("older-form @-me from %q under chat header: AddressesOwner = false, want true", tc.sender)
 				}
 			})
 		}
@@ -156,9 +134,9 @@ func TestAddressesOwnerTakesNoQuoteListOrTagForAMessageStart(t *testing.T) {
 	}
 }
 
-// A line of an older-form message that reads like a message's start stays in it when its time says it is not one: an
-// earlier message the owner forwards, a schedule line later than the next message, or an edited line of an @-me
-// message, so a reply to the owner's message, or the edit, is aimed at the owner.
+// A line of an older-form message that reads like a message's start stays in it, a message running to its note: an
+// earlier message the owner forwards, a schedule line, or an edited line of an @-me message, so a reply to the owner's
+// message, or the edit, is aimed at the owner.
 func TestAddressesOwnerKeepsAnOlderFormMessageWhole(t *testing.T) {
 	cases := []struct {
 		name      string

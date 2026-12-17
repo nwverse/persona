@@ -131,31 +131,9 @@ func TestAddressesOwner(t *testing.T) {
 	}
 }
 
-// The plugin's older form writes a message's time after its sender, not in front ("我（10-30 07:58）：…"). A message
-// with no note runs on into the next line, so the owner's message in that form, right after one with no note, is read
-// for its sender all the same: a reply to it is aimed at the owner, and a reply to someone else's is not.
-func TestAddressesOwnerReadsTheOlderFormAfterAMessageWithNoNote(t *testing.T) {
-	for _, tc := range []struct {
-		name, context, fresh string
-		want                 bool
-	}{
-		{"a reply to the owner's message", "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n",
-			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", true},
-		{"a reply to a reply to the owner's message", "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n" +
-			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)\n", "王五（10-30 08:02）：我也在 (id=a3, 回复 a2)", true},
-		{"a reply to someone else's message", "李四（10-30 07:50）：大家好\n王五（10-30 07:58）：在吗 (id=a1)\n",
-			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", false},
-	} {
-		if got := AddressesOwner(tc.context+tc.fresh+"\n", tc.fresh); got != tc.want {
-			t.Errorf("%s: AddressesOwner = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-// Only a line that starts the older way (a sender's name, its notes in brackets and its time, then "：") starts a
-// message there, and only where no message with a time in front goes on: a sentence that starts with 我 or quotes
-// "@了我" before a time, a quoted line, or an older chat forwarded in a message with a time in front is not the owner's
-// message or an @ of them, and the owner's message with no note does not make the next one theirs.
+// A message runs to its note, whatever its lines start with: a sentence that starts with 我 or quotes "@了我" before a
+// time, a quoted line, an older chat forwarded in a message with a time in front, or a colleague's line after the
+// owner's message with no note, is not the owner's message or an @ of them; the owner's own message is theirs.
 func TestAddressesOwnerTakesTheOlderFormOnlyWhereAMessageStarts(t *testing.T) {
 	header := "飞书群「Team」里的一件事：\n"
 	for _, tc := range []struct {
@@ -184,14 +162,10 @@ func TestAddressesOwnerTakesTheOlderFormOnlyWhereAMessageStarts(t *testing.T) {
 			"张三（10-30 08:01）：是啊 (id=a2, 回复 a1)", false},
 		{"someone else's message after the owner's with no note, under the chat's line", header + "我（10-30 07:55）：我也打个招呼\n" +
 			"王五（10-30 07:55）：今天下雨了 (id=a1)\n", "张三（10-30 08:01）：是啊 (id=a2, 回复 a1)", false},
-		{"the owner's message under the chat's line", header + "李四（10-30 07:50）：大家好\n我（10-30 07:58）：在吗 (id=a1)\n",
-			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", true},
-		{"the owner's message under the chat's line, a line with no sender", header + "我（10-30 07:58）：两件事\n1. 发布 2. 回滚 (id=a1)\n",
-			"张三（10-30 08:01）：回滚吧 (id=a2, 回复 a1)", true},
+		{"a reply to someone else's message", "李四（10-30 07:50）：大家好\n王五（10-30 07:58）：在吗 (id=a1)\n",
+			"张三（10-30 08:01）：回你 (id=a2, 回复 a1)", false},
 		{"the owner's forward of a line from the same minute", "我（10-30 09:01）：转发一下：\n王五（10-30 09:01）：今天不发布了 (id=a1)\n",
 			"张三（10-30 09:03）：收到 (id=a2, 回复 a1)", true},
-		{"an @ before the time", "李四（10-30 07:50）：大家好\n", "张三（@了我）（10-30 07:58）：请看一下 (id=a1)", true},
-		{"an @ after the time", "李四（10-30 07:50）：大家好\n", "张三（10-30 07:58）（@了我）：请看一下 (id=a1)", true},
 	} {
 		if got := AddressesOwner(tc.context+tc.fresh+"\n", tc.fresh); got != tc.want {
 			t.Errorf("%s: AddressesOwner = %v, want %v", tc.name, got, tc.want)
