@@ -7,7 +7,7 @@ import { ESLint } from "eslint";
 import { describe, expect, it } from "vitest";
 // The flat ESLint config is plain JS and ships no declarations; the runtime exports are tested directly.
 // @ts-expect-error -- eslint.modules.config.mjs has no type declarations
-import { createBoundaryRule, isPageBodyPath, pagePolicyFromDocument } from "../../eslint.modules.config.mjs";
+import { createBoundaryRule, isPageBodyPath, isProtectedPagePath, pagePolicyFromDocument } from "../../eslint.modules.config.mjs";
 
 // web/, where the config lives (kept here, under src, so every path this file names stays inside web/:
 // scripts/ci/paths.py reads quoted relative paths in a test as what it reads)
@@ -233,7 +233,6 @@ describe("the Web shell boundary", () => {
 });
 
 describe("directory page roots", () => {
-  const baseline: string[] = JSON.parse(readFileSync(new URL("../../shell-imports.baseline.json", import.meta.url), "utf8"));
   const policy = (doc: unknown) => pagePolicyFromDocument(doc as Parameters<typeof pagePolicyFromDocument>[0]);
 
   it("keeps exact pages working and matches only the declared root prefix", () => {
@@ -263,6 +262,29 @@ describe("directory page roots", () => {
     expect(isPageBodyPath(p, "apple/Modules/Health/Editor.swift")).toBe(false);
   });
 
+  it("never auto-covers protected shell and entry names under a root", () => {
+    // Mirrors scripts/ci/ui_governance/pages.py:protected_source.
+    for (const path of [
+      "web/src/pages/NavigationBar.tsx",
+      "web/src/pages/navigation/index.tsx",
+      "web/src/pages/index.tsx",
+      "web/src/pages/App.tsx",
+      "web/src/pages/main.tsx",
+      "web/src/pages/RootPage.tsx",
+      "web/src/pages/ConversationBody.tsx",
+      "web/src/pages/MessageComposer.tsx",
+    ]) {
+      expect(isProtectedPagePath(path), path).toBe(true);
+    }
+    for (const path of ["web/src/pages/BillingPage.tsx", "web/src/pages/reports/ReportsPage.tsx"]) {
+      expect(isProtectedPagePath(path), path).toBe(false);
+    }
+    const p = policy({ page_roots: [{ client: "web", root: "web/src/pages/", rationale: "x" }] });
+    expect(isPageBodyPath(p, "web/src/pages/NavigationBar.tsx")).toBe(false);
+    expect(isPageBodyPath(p, "web/src/pages/index.tsx")).toBe(false);
+    expect(isPageBodyPath(p, "web/src/pages/BillingPage.tsx")).toBe(true);
+  });
+
   async function problemsWithPolicy(doc: unknown, file: string, code: string): Promise<number> {
     const eslint = new ESLint({
       cwd,
@@ -277,22 +299,26 @@ describe("directory page roots", () => {
   }
 
   it("locks root-matched files to the page boundary and withholds the debt exemption", async () => {
-    // A recorded shell-import edge is allowed for an ordinary source, but a page may not use it.
-    const edge = baseline.find((entry) => entry.startsWith("modules/health/Health.tsx -> views/chat/ChatView"))
-      ?? baseline[0]!;
-    const [source, target] = edge.split(" -> ");
+    // 6C-1 emptied shell-imports.baseline.json, so a shell host import is no longer debt-exempt for anyone. The page
+    // root must still lock the matched source out; excluding the exact source removes the page classification.
+    const source = "modules/health/Health.tsx";
+    const target = "views/chat/ChatView.tsx";
     const code = `import "/src/${target}";`;
     const root = `web/src/${source.split("/").slice(0, -1).join("/")}/`;
     const doc = { page_roots: [{ client: "web", root, rationale: "directory" }] };
     expect(await problemsWithPolicy(doc, "src/" + source, code)).toBeGreaterThan(0);
-    // Excluding the exact source restores the ordinary (debt-baseline) treatment.
+    // Excluding the exact source removes the page-root classification; an ordinary shared import stays allowed.
     const excluded = { page_roots: [{ client: "web", root, rationale: "directory", exclude: ["web/src/" + source] }] };
-    expect(await problemsWithPolicy(excluded, "src/" + source, code)).toBe(0);
+    expect(await problemsWithPolicy(excluded, "src/" + source, 'import "/src/lib/router";')).toBe(0);
+    // The excluded source is back to ordinary treatment; the now-debt-free shell boundary still rejects the host edge.
+    expect(await problemsWithPolicy(excluded, "src/" + source, code)).toBeGreaterThan(0);
   });
 
   it("treats a root-only directory as standalone for global registration", async () => {
-    const doc = { page_roots: [{ client: "web", root: "web/src/features/rootpages/", rationale: "directory" }] };
-    const file = "src/features/rootpages/Case.tsx";
+    // The directory name must not itself match a protected segment: the SHARED rule treats a
+    // substring such as "root" inside "rootpages" as protected, so use a neutral business-page name.
+    const doc = { page_roots: [{ client: "web", root: "web/src/features/independentpages/", rationale: "directory" }] };
+    const file = "src/features/independentpages/Case.tsx";
     expect(await problemsWithPolicy(doc, file, "createRoot(document.body).render(<Case />);")).toBeGreaterThan(0);
     expect(await problemsWithPolicy(doc, file, 'import "../../views/shell/root-overlays";')).toBeGreaterThan(0);
     // Without the root the same non-page feature file keeps ordinary treatment.

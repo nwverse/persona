@@ -1922,7 +1922,7 @@ through a queue that nothing reset, so one orphan call shifted every later resul
 newest calls ended with no result, which the hub does not fold and the web draws as running tools. A step whose index
 no retained step has is a late arrival: insert it in step order, keep the branch (item IDs) and change the content
 revision so watchers re-read. A planner step, a prompt or an error closes the calls before it. `integrations/antigravity/lib/map.js`
-and `server/internal/node/agytranscript.go` must stay in step. Test with a real export's shape (the swapped lines,
+and `server/internal/agentexec/agy/transcript/transcript.go` must stay in step. Test with a real export's shape (the swapped lines,
 an interrupted call, a system message between results) and compare each result with its own call, not only the counts.
 
 ## A send is not a history rewrite, even for steps the export has not caught up with (#12014)
@@ -2911,7 +2911,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/node/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only
