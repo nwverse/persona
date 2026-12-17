@@ -1,5 +1,10 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A delayed session list can deliver a task's end after the owner has sent another message (#34036).
+  The most recent row's error belongs to the newer turn. Use the original injected run ID and an end
+  tied to its user item, then check the pending record and writer again under the schedule lock.
+  Keep reconnect reads bounded and off the list consumer. Never replay task input to establish an outcome.
+
 - A completed send and an observed turn are separate facts (#33974). The session list and the delayed settlement
   callback can present the same idle conversation twice. Keep a bounded wait after a queued send, release on a
   working update, and retain working-to-idle changes seen while the send is still in flight.
