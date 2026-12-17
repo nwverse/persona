@@ -45,6 +45,24 @@ func TestCategoryKeyStableAcrossTurns(t *testing.T) {
 	}
 }
 
+// E: repeated reset-less 503 turns carry different row timestamps but StretchKey must return one stable category key,
+// so the outage notifies once. A per-turn timestamp key (the category-key-per-turn mutant) would split them into five.
+func TestCategoryKeyStableAcrossDifferentTurnTimestamps(t *testing.T) {
+	base := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	first := StretchKey("lead-chat", proto.Session{TurnErrorKind: proto.TurnErrorTransient, UpdatedAt: base}, time.Time{})
+	for i := 1; i <= 5; i++ {
+		row := proto.Session{TurnErrorKind: proto.TurnErrorTransient, UpdatedAt: base.Add(time.Duration(i) * time.Minute)}
+		if got := StretchKey("lead-chat", row, time.Time{}); got != first {
+			t.Fatalf("turn %d must share the stable stretch key %q, got %q", i, first, got)
+		}
+	}
+	// A known reset still keys on the reset, independent of the row timestamp.
+	reset := base.Add(time.Hour)
+	if got := StretchKey("lead-chat", proto.Session{UpdatedAt: base}, reset); got != Key("lead-chat", reset) {
+		t.Fatalf("reset-bearing stretch must key on reset: %q", got)
+	}
+}
+
 // M1-D: a queued switch the backup refused is reported.
 func TestBlockedRefusedNotifies(t *testing.T) {
 	h := &fakeHost{info: blockedInfo()}
@@ -125,6 +143,97 @@ func TestBlockedBackupSameStretchRepeatSilent(t *testing.T) {
 	n.Blocked(context.Background(), "server", "lead-chat", gwRow, *gwBatch.Fallback, gwBatch, item)
 	if len(h.events) != 0 {
 		t.Fatalf("same gateway turn re-settled on the backup must stay silent: %+v", h.events)
+	}
+}
+
+// Q1R3: after a completed switch, the backup's OWN new failure must notify even when its quota reset is earlier
+// than or exactly equal to the primary's. Reset windows are per-launcher and are not a cross-launcher generation;
+// the failure-turn anchor / batch creation separates a new backup turn from a repeated old turn.
+func TestBackupAlsoDownOwnTurnAcrossResetWindows(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	batchCreated := base.Add(time.Minute)
+	newTurn := base.Add(10 * time.Minute)
+	item := convswitch.ConversationSwitchItem{
+		Before: models.ConversationExecution{Launcher: "sub"}, Target: models.ConversationExecution{Launcher: "backup"},
+	}
+	primaryReset := base.Add(6 * time.Hour)
+	cases := []struct {
+		name    string
+		row     proto.Session
+		current convswitch.ConversationSwitchFallback
+		batch   convswitch.ConversationSwitchBatch
+		want    bool
+	}{
+		{
+			name:    "earlier backup reset on a new turn notifies",
+			row:     proto.Session{Launcher: "backup", UpdatedAt: newTurn},
+			current: convswitch.ConversationSwitchFallback{ResetsAt: base.Add(time.Hour)},
+			batch: convswitch.ConversationSwitchBatch{CreatedAt: batchCreated, Items: []convswitch.ConversationSwitchItem{item},
+				Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: primaryReset}},
+			want: true,
+		},
+		{
+			name:    "equal reset on a new backup turn notifies",
+			row:     proto.Session{Launcher: "backup", UpdatedAt: newTurn},
+			current: convswitch.ConversationSwitchFallback{ResetsAt: primaryReset},
+			batch: convswitch.ConversationSwitchBatch{CreatedAt: batchCreated, Items: []convswitch.ConversationSwitchItem{item},
+				Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: primaryReset}},
+			want: true,
+		},
+		{
+			name:    "same failure turn repeated settlement stays silent",
+			row:     proto.Session{Launcher: "backup", UpdatedAt: base.Add(2 * time.Minute)},
+			current: convswitch.ConversationSwitchFallback{FailedTurnAt: base.Add(2 * time.Minute)},
+			batch: convswitch.ConversationSwitchBatch{CreatedAt: batchCreated, Items: []convswitch.ConversationSwitchItem{item},
+				Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: primaryReset, FailedTurnAt: base.Add(2 * time.Minute)}},
+			want: false,
+		},
+		{
+			name:    "later reset control notifies without a turn anchor",
+			row:     proto.Session{Launcher: "backup"},
+			current: convswitch.ConversationSwitchFallback{ResetsAt: base.Add(3 * time.Hour)},
+			batch: convswitch.ConversationSwitchBatch{CreatedAt: batchCreated, Items: []convswitch.ConversationSwitchItem{item},
+				Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: base.Add(2 * time.Hour)}},
+			want: true,
+		},
+		{
+			name:    "stale primary turn at or before batch creation stays silent",
+			row:     proto.Session{Launcher: "backup", UpdatedAt: base},
+			current: convswitch.ConversationSwitchFallback{ResetsAt: base.Add(time.Hour)},
+			batch: convswitch.ConversationSwitchBatch{CreatedAt: batchCreated, Items: []convswitch.ConversationSwitchItem{item},
+				Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: primaryReset}},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := backupAlsoDown(tc.row, tc.current, tc.batch, item); got != tc.want {
+				t.Fatalf("backupAlsoDown=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Q1R3 end to end at the component boundary: an earlier/equal backup reset on a new turn still emits backup_down.
+func TestBlockedBackupOwnNewTurnEmitsRegardlessOfResetOrder(t *testing.T) {
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	for _, reset := range []time.Time{base.Add(time.Hour), base.Add(6 * time.Hour)} {
+		h := &fakeHost{info: blockedInfo()}
+		n := New(h)
+		item := convswitch.ConversationSwitchItem{
+			Outcome: convswitch.Switched,
+			Before:  models.ConversationExecution{Launcher: "sub"}, Target: models.ConversationExecution{Launcher: "backup"},
+		}
+		batch := convswitch.ConversationSwitchBatch{
+			ID: "b1", CreatedAt: base.Add(time.Minute), Items: []convswitch.ConversationSwitchItem{item},
+			Fallback: &convswitch.ConversationSwitchFallback{ResetsAt: base.Add(6 * time.Hour)},
+		}
+		row := proto.Session{SessionID: "lead-chat", Launcher: "backup", UpdatedAt: base.Add(10 * time.Minute), TurnErrorKind: proto.TurnErrorUsageLimit}
+		fb := convswitch.ConversationSwitchFallback{ResetsAt: reset}
+		n.Blocked(context.Background(), "server", "lead-chat", row, fb, batch, item)
+		if len(h.events) != 1 || h.events[0].Report() != ReportDown || !strings.Contains(h.events[0].Detail(), "backup") {
+			t.Fatalf("reset %v: want one backup_down event naming the backup, got %+v", reset, h.events)
+		}
 	}
 }
 

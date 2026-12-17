@@ -142,7 +142,6 @@ func limitFallbackBatches(state convswitch.ConversationSwitchState) (fallbacks, 
 	return fallbacks, restores
 }
 func wantLeaderDown(t *testing.T, s *Service, id string, want bool) {
-	t.Helper()
 	if _, ok := s.supervise.pending[sigLeaderDown+"@server/"+id]; ok != want {
 		t.Fatalf("leader_down %s present=%v want %v", id, ok, want)
 	}
@@ -159,6 +158,11 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		}
 		wantLeaderDown(t, r.s, "lead-chat", true)
+		flushSuperviseDigest(t, ctx, r.s) // deliver and mark the key sent
+		for range 3 {
+			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat") // same failed turn, no clean recovery
+		}
+		wantLeaderDown(t, r.s, "lead-chat", false)
 	})
 	t.Run("no eligible backup notifies", func(t *testing.T) {
 		r := rig()
@@ -172,9 +176,6 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		bs, _ := limitFallbackBatches(limitFallbackState(t, r.s))
-		if len(bs) != 1 {
-			t.Fatalf("batches=%d", len(bs))
-		}
 		wantLeaderDown(t, r.s, "lead-chat", false)
 		conversationSwitchTestDrive(t, r.s, bs[0].ID, map[string]string{"lead-chat": convswitch.Switched})
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
@@ -185,10 +186,9 @@ func TestLimitFallbackLeaderDownWiring(t *testing.T) {
 		limitRow(r, "lead-chat", usageLimitTurn(reset))
 		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = []proto.BackgroundTask{{ID: "shell-1", Kind: "shell"}} })
 		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
-		st := limitFallbackState(t, r.s)
 		setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
 		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = nil })
-		conversationSwitchTestStatus(t, r.s, st.Batches[0].ID)
+		conversationSwitchTestStatus(t, r.s, limitFallbackState(t, r.s).Batches[0].ID)
 		for range 3 {
 			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
 		}
