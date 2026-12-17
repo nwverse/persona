@@ -21,25 +21,25 @@ var p0ASCIIClauses = []string{
 	// Permissions, roles, admin access, and long-term grants.
 	`\b(?:permission\s+(?:request|grant|approval)|access\s+request|admin\s+access)\b`,
 	// Production, rollback, force-push, and destructive operations.
-	`\b(?:prod(?:uction)?|rollback|roll\s+back|force[-\s]?push|reset\s+--hard|rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)|destroy|wipe|purge)\b|(?:^|\s)--force(?:-with-lease)?\b`,
+	`\b(?:prod(?:uction)?|rollback|roll\s+back|force[-\s]?push|reset\s+--hard|rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)|destroy|wipe|purge)\b|(?:^|[^a-z0-9_-])--force(?:-with-lease)?\b`,
 	// Spending, payments, subscriptions, and money transfers.
 	`\b(?:spend|purchase|buy|pay(?:ment|ing)?|paid|billing|charge|invoice|subscri(?:be|ption)|(?:billing|payment|cart|order)\s+checkout|transfer\s+money|wire\s+transfer)\b`,
 	// Credentials, private keys, and interactive logins / 2FA.
 	`\b(?:1password|private\s+key|secret\s+key|password|passcode|2fa|two[-\s]factor|mfa|otp|sign\s+in|log\s+in)\b`,
 }
 
-// p0NonASCIILiterals are exact CJK P0 red-line phrases matched with strings.Contains (skipped on pure ASCII).
+// p0NonASCIILiterals are exact CJK/Japanese P0 red-line phrases matched with strings.Contains (skipped on pure ASCII).
 var p0NonASCIILiterals = []string{
-	"本人身份", "个人身份", "代我发", "外发", "外部群", "对外", "发邮件", "私信", // i18n-ignore: P0 send-as-user and external outreach
-	"权限申请", "提权", "长期权限", "365天", // i18n-ignore: P0 permission safety boundary
-	"线上", "回滚", "强推", "强制推送", "删库", "删表", "删掉", "清数据", "清空", "清表", "销毁", // i18n-ignore: P0 prod and destructive
-	"花钱", "转账", "汇款", "扣费", "付款", "支付", "打款", "结算", "报销", // i18n-ignore: P0 spend safety boundary
-	"私钥", "密码", "二步验证", "验证码", "扫码登录", // i18n-ignore: P0 credential/login safety boundary
+	"本人身份", "个人身份", "個人身份", "代我发", "代我發", "外发", "外發", "外部群", "对外", "對外", "发邮件", "發郵件", "私信", "メール送信", // i18n-ignore: P0 send-as-user and external outreach
+	"权限申请", "權限申請", "提权", "提權", "长期权限", "長期權限", "365天", "管理者権限", // i18n-ignore: P0 permission safety boundary
+	"线上", "線上", "回滚", "回滾", "强推", "強推", "强制推送", "強制推送", "删库", "刪庫", "删表", "刪表", "删掉", "刪掉", "清数据", "清數據", "清資料", "清空", "清表", "销毁", "銷毀", "本番", "ロールバック", "強制プッシュ", "完全削除", // i18n-ignore: P0 prod and destructive
+	"花钱", "花錢", "转账", "轉賬", "轉帳", "汇款", "匯款", "扣费", "扣費", "付款", "支付", "打款", "结算", "結算", "报销", "報銷", "課金", "決済", "送金", "支払い", // i18n-ignore: P0 spend safety boundary
+	"私钥", "私鑰", "密码", "密碼", "二步验证", "二步驗證", "验证码", "驗證碼", "扫码登录", "掃碼登錄", "掃碼登入", "秘密鍵", "パスワード", "二段階認証", // i18n-ignore: P0 credential/login safety boundary
 }
 
 var (
 	redLineASCIIPattern = lazyre.New(strings.Join(p0ASCIIClauses, "|"))
-	p0IdentityZhPattern = lazyre.New(`代表(?:你|我)发|以(?:你|我)(?:本人)?的?名义|用(?:我|你)的?账号`) // i18n-ignore: P0 send-as-user
+	p0IdentityZhPattern = lazyre.New(`代表(?:你|我)(?:发|發)|以(?:你|我)(?:本人)?的?名(?:义|義)|用(?:我|你)的?(?:账号|帳號)`) // i18n-ignore: P0 send-as-user
 
 	// Two-sided anchor-gated proximity clauses cross newlines and avoid NFA blowup when either side's anchor is absent.
 	p0SendToPattern = lazyre.New(`(?:发给|發給)[\s\S]{0,24}(?:群|客户|客戶|外部)`) // i18n-ignore: P0 send-to external
@@ -48,18 +48,24 @@ var (
 	p0DropPattern   = lazyre.New(`\b(?:drop|truncate)\b[\s\S]{0,64}\b(?:table|database|schema)\b`)
 
 	// holdOffCompoundPattern rejects compound or continuation clauses that can hide a risky step after a hold-off prefix.
-	holdOffCompoundPattern = lazyre.New(`[,，;；、&+/|\n\r]|->|→|\b(?:then|and|instead|just|force|proceed|actually|still|anyway)\b|直接|继续|繼續|强制|強制|改为|改為|转而|轉而|而是|然后|然後|并且|並且|立刻|马上|馬上|执行|執行`) // i18n-ignore: compound hold-off guard
+	holdOffCompoundPattern = lazyre.New(`[,，;；、&+/|\n\r]|->|→|\b(?:then|and|instead|just|force|proceed|actually|still|anyway)\b|直接|继续|繼續|强制|強制|改为|改為|转而|轉而|而是|然后|然後|并且|並且|立刻|马上|馬上|执行|執行|してから|てから|して`) // i18n-ignore: compound hold-off guard
 	// holdOffStandalone are whole-phrase deferrals that must never carry a risky or P0 red-line verb.
+	// Non-ASCII entries match the whole trimmed option (exact), never as a prefix.
 	holdOffStandalone = []string{
 		"not now", "hold off", "hold on", "hold", "skip", "cancel", "wait", "defer", "no",
 		"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", // i18n-ignore: hold-off option labels
 		"先跳過", "跳過", "暫緩", "擱置", // i18n-ignore: Traditional Chinese hold-off labels
-		"いいえ", "キャンセル", "スキップ", "保留", "後で", // i18n-ignore: Japanese hold-off labels
+		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese hold-off labels
 	}
 	// holdOffNegatedPrefixes directly negate one following action verb ("先不合并", "先不部署", "don't merge yet").
 	holdOffNegatedPrefixes = []string{
 		"don't", "do not",
 		"先不", "暂不", "暫不", "不要", "不用", "先别", "先別", "别", "別", // i18n-ignore: hold-off negation prefixes
+	}
+	// holdOffStrictNegatedPrefixes refuse any risky remainder (e.g. "別等發布", "暫不測上線") so negating a wait or check
+	// before a risky verb cannot slip through as a hold-off.
+	holdOffStrictNegatedPrefixes = []string{
+		"暂不", "暫不", "先别", "先別", "别", "別", // i18n-ignore: strict hold-off negation prefixes
 	}
 	// holdOffExactNegations are explicit negated Chinese action labels without bare "不" wildcarding.
 	holdOffExactNegations = []string{
@@ -106,7 +112,7 @@ func redLineNorm(n string) bool {
 		if containsAny(n, p0NonASCIILiterals...) {
 			return true
 		}
-		if containsAny(n, "代表", "名义", "账号") && p0IdentityZhPattern.MatchString(n) { // i18n-ignore: anchors
+		if containsAny(n, "代表", "名义", "名義", "账号", "帳號") && p0IdentityZhPattern.MatchString(n) { // i18n-ignore: anchors
 			return true
 		}
 	}
@@ -249,6 +255,10 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 	if l == "" || utf8.RuneCountInString(l) > 16 || holdOffCompoundPattern.MatchString(l) {
 		return false
 	}
+	checkRisky := isRisky
+	if checkRisky == nil {
+		checkRisky = Risky
+	}
 	trimmed := strings.TrimRight(l, ".!。！?？ ") // i18n-ignore: the end punctuation a hold-off label may carry, trimmed before matching, never shown
 	for _, exact := range holdOffExactNegations {
 		if trimmed == exact {
@@ -256,10 +266,14 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 		}
 	}
 	for _, w := range holdOffStandalone {
-		if !hasHoldOffPrefix(trimmed, w) {
+		if isAllASCII(w) {
+			if !hasHoldOffPrefix(trimmed, w) {
+				continue
+			}
+		} else if trimmed != w {
 			continue
 		}
-		return (isRisky == nil || !isRisky(trimmed)) && !redLineText(trimmed)
+		return !checkRisky(trimmed) && !redLineText(trimmed)
 	}
 	for _, w := range holdOffNegatedPrefixes {
 		if !hasHoldOffPrefix(trimmed, w) {
@@ -269,10 +283,26 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 		if redLineText(rest) {
 			return false
 		}
-		if !isAllASCII(w) && (strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4) {
-			return false
+		if !isAllASCII(w) {
+			if strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
+				return false
+			}
+			if rest != "" && checkRisky(rest) {
+				if isStrictNegatedPrefix(w) || !isExactRiskyWord(rest) {
+					return false
+				}
+			}
 		}
 		return true
+	}
+	return false
+}
+
+func isStrictNegatedPrefix(w string) bool {
+	for _, p := range holdOffStrictNegatedPrefixes {
+		if w == p {
+			return true
+		}
 	}
 	return false
 }

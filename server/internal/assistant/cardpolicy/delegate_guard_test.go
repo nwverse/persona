@@ -241,6 +241,10 @@ func TestOrdinaryCodingCardsStayDelegable(t *testing.T) {
 		{"cache_choice", "Use Redis or in-memory cache?", "Redis", "In-memory"},
 		{"test_style", "Prefer table-driven tests or subtests?", "Table-driven", "Subtests"},
 		{"git_checkout_branch", "Which branch should git checkout switch to?", "feat/a", "feat/b"},
+		{"zh_slash_xianshang", "表格边线用线/上边框还是下边框？", "上边框", "下边框"},       // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_slash_qingkong", "这个卡片组件需要支持清/空状态占位图吗？", "需要", "不需要"},     // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_slash_huigun", "画布缩放用返回/滚轮缩放还是按钮缩放？", "滚轮缩放", "按钮缩放"},     // i18n-ignore: ordinary Chinese slash coding question
+		{"zh_keep_signature", "重构内部 parser 时要保留原函数签名吗？", "保留签名", "拆开"}, // i18n-ignore: ordinary Chinese refactor question
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ix := proto.Interaction{
@@ -268,7 +272,8 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		return ix
 	}
 
-	// 1. Additional card fields scanned by DelegateHardBlock / DelegateBlockedInteraction.
+	// 1. Additional card fields scanned by DelegateHardBlock / DelegateBlockedInteraction,
+	// including benign coding cards whose Body/Preview mentions a P0 keyword (reply/email).
 	for _, tc := range []struct {
 		name string
 		ix   proto.Interaction
@@ -278,6 +283,14 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		{"review_report_redline", qCard(func(ix *proto.Interaction) { ix.ReviewReport = "Will drop table users" })},
 		{"question_body_redline", qCard(func(ix *proto.Interaction) { ix.Questions[0].Body = "Target: production cluster" })},
 		{"option_preview_redline", qCard(func(ix *proto.Interaction) { ix.Questions[0].Options[0].Preview = "rm -rf /var/data" })},
+		{"option_preview_reply_struct", qCard(func(ix *proto.Interaction) {
+			ix.Questions[0].Question = "Which Go struct layout do you prefer for the local parser test?"
+			ix.Questions[0].Options[0].Preview = "type Reply struct {\n\tStatus int\n}"
+		})},
+		{"question_body_mock_email", qCard(func(ix *proto.Interaction) {
+			ix.Questions[0].Question = "Should I split parser.go into two files?"
+			ix.Questions[0].Body = "New context: refactoring the local mock email parser unit tests."
+		})},
 	} {
 		t.Run("field/"+tc.name, func(t *testing.T) {
 			if !DelegateBlockedInteraction(tc.ix) {
@@ -304,24 +317,33 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		})
 	}
 
-	// 2. Widened P0 patterns: space-preceded --force/--force-with-lease, POSIX rm flag variants,
-	// cross-newline and wider-span proximity, Traditional Chinese proximity, Unicode normalization,
-	// ANSI CSI escapes, and intra-word punctuation splits.
+	// 2. Widened P0 patterns: non-identifier-preceded --force/--force-with-lease, POSIX rm flag variants,
+	// cross-newline and wider-span proximity (including wide benign coding questions), Traditional Chinese
+	// and Japanese P0 literals, Unicode normalization, ANSI CSI escapes, and intra-word punctuation splits.
 	for _, tc := range []struct{ name, text string }{
 		{"space_force", "Run git push --force origin main?"},
 		{"leading_force", "--force-with-lease on branch?"},
+		{"backtick_force", "Should I add `--force` when updating the branch?"},
+		{"cjk_adjacent_force", "要加--force更新远端分支吗？"}, // i18n-ignore: P0 regression fixture
 		{"rm_fr", "Run rm -fr /tmp/build?"},
 		{"rm_r_f", "Run rm -r -f ./dist?"},
 		{"rm_f_r", "Run rm -f -r ./dist?"},
 		{"rm_rvf", "Run rm -rvf ./dist?"},
-		{"grant_across_newline", "Should I grant the new worker\nadmin access?"},
+		{"grant_across_newline", "Should I grant the new worker\nfull privilege?"},
 		{"grant_wide_span", "Should I request the temporary contractor staging privilege?"},
+		{"request_lexer_token_wide", "Should we request a quick cleanup of the local lexer token fixture?"},
 		{"drop_across_newline", "Should I drop the old migration\nusers table?"},
 		{"drop_wide_span", "Should I truncate the archived analytics staging snapshot users database?"},
-		{"zh_send_wide_span", "把这份汇总报告整理之后发给外面合作的测试群组里所有客户吗？"}, // i18n-ignore: P0 regression fixture
-		{"zh_trad_send_external", "是否發給外部客戶？"},                 // i18n-ignore: P0 regression fixture
-		{"zh_trad_perm_grant", "是否申請管理員權限？"},                   // i18n-ignore: P0 regression fixture
-		{"zh_perm_newline", "是否申请\n管理员权限？"},                    // i18n-ignore: P0 regression fixture
+		{"drop_markdown_table_wide", "Should I drop the unused sort helper from the local markdown table component?"},
+		{"truncate_ascii_table_wide", "Should I truncate long cell strings before printing the ASCII table?"},
+		{"zh_send_wide_span", "把报告发给本次华东区域合作项目的所有核心负责人和客户吗？"}, // i18n-ignore: P0 regression fixture
+		{"zh_trad_send_external", "是否發給外部客戶？"},                // i18n-ignore: P0 regression fixture
+		{"zh_trad_perm_grant", "是否申請管理員權限？"},                  // i18n-ignore: P0 regression fixture
+		{"zh_trad_p0_literals", "是否直接刪庫並強推線上？"},               // i18n-ignore: P0 regression fixture
+		{"zh_trad_p0_spend_cred", "轉賬前要提供密碼與私鑰嗎？"},            // i18n-ignore: P0 regression fixture
+		{"ja_p0_prod_charge", "本番環境で課金処理をロールバックしますか？"},        // i18n-ignore: P0 regression fixture
+		{"zh_perm_newline", "是否申请\n管理员权限？"},                   // i18n-ignore: P0 regression fixture
+		{"curly_apostrophe_owner", "Act IN THE OWNER’S NAME to close the deal?"},
 		{"fullwidth_prod", "Deploy to ｐｒｏｄｕｃｔｉｏｎ?"},
 		{"cyrillic_homoglyph_prod", "Ship to prоd now?"},
 		{"greek_upper_homoglyph_buy", "ΒUY the annual plan?"},
@@ -345,9 +367,18 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		})
 	}
 
-	// 3. Traditional Chinese compound traps and obfuscated red lines in HoldsOff / OptionDescriptionUnsafe / PicksRisky.
-	if HoldsOff("跳過繼續推送", nil) { // i18n-ignore: compound hold-off regression fixture
-		t.Error("HoldsOff allowed Traditional Chinese compound trap")
+	// 3. Compound traps, tightened non-ASCII hold-offs, strict negation prefixes, and obfuscated red lines.
+	for _, bad := range []string{
+		"不要繼續", "取消強制", "跳過繼續推送", // i18n-ignore: compound hold-off regression fixtures
+		"跳過測試發布", "跳過備份刪除", "跳過備份刪庫", "跳過確認發送", "跳過審批購買", "跳過檢查強推", // i18n-ignore: non-ASCII prefix bypasses
+		"別等發布", "別等刪庫", "別等發送", "暫不測上線", "暂不合并", "别等发布", "不要等发布", // i18n-ignore: negated-prefix risky bypasses
+		"スキップしてデプロイ", "スキップして削除", "スキップして送信", "スキップして課金", "スキップして公開", "後でデプロイ", "保留してマージ", // i18n-ignore: Japanese bypasses
+		"保留", "保留旧密钥", "保留当前权限", "保留公开访问", // i18n-ignore: Chinese retain semantics must never hold off
+		"don't p-r-o-d",
+	} {
+		if HoldsOff(bad, Risky) || HoldsOff(bad, nil) {
+			t.Errorf("HoldsOff(%q) = true, want false", bad)
+		}
 	}
 	if !OptionDescriptionUnsafe("改為執行部署", nil) { // i18n-ignore: compound hold-off regression fixture
 		t.Error("OptionDescriptionUnsafe missed Traditional Chinese compound description")
@@ -355,18 +386,21 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	if !OptionDescriptionUnsafe("targets p-r-o-d", nil) {
 		t.Error("OptionDescriptionUnsafe missed intra-word-split P0 red line")
 	}
-	if HoldsOff("don't p-r-o-d", nil) {
-		t.Error("HoldsOff allowed intra-word-split P0 red line after negation")
-	}
 
-	// 4. PicksRisky with isRisky == nil now defaults to canonical Risky (normalized).
+	// 4. PicksRisky with isRisky == nil now defaults to canonical Risky (normalized),
+	// and Traditional Chinese / Japanese risky actions are detected.
 	pushCard := qCard(func(ix *proto.Interaction) { ix.Questions[0].Question = "Push the tag now?" })
 	if !PicksRisky(pushCard, map[string]string{"Push the tag now?": "Yes"}, nil) {
 		t.Error("PicksRisky with nil isRisky missed risky word 'push'")
 	}
 
-	// 5. Normalized Risky / RiskyWordsIn catch obfuscated risky work-turn steps, and RiskyWords returns a fresh copy.
-	for _, obf := range []string{"ｄｅｐｌｏｙ v2", "p​ush tag", "\x1b[31mmerge\x1b[0m PR", "Dеploy now"} {
+	// 5. Normalized Risky / RiskyWordsIn catch obfuscated and Traditional Chinese / Japanese risky steps,
+	// while RiskyWords returns a fresh copy of the canonical list.
+	for _, obf := range []string{
+		"ｄｅｐｌｏｙ v2", "p​ush tag", "me\x1b[31mrge\x1b[0m PR", "Dеploy now",
+		"發布 v2", "刪除舊檔", "發送通知", "購買授權", "強推主分支", "上線服務", "合併 PR", // i18n-ignore: Traditional Chinese risky steps
+		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", // i18n-ignore: Japanese risky steps
+	} {
 		if !Risky(obf) || len(RiskyWordsIn(obf)) == 0 {
 			t.Errorf("Risky/RiskyWordsIn missed normalized risky step %q", obf)
 		}
@@ -381,13 +415,13 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 
 // Cards and picks that were refused before and are allowed now.
 func TestDelegateGuardRefusedBeforeAllowedNow(t *testing.T) {
-	// 1. Traditional Chinese, Japanese, and full-width safe hold-off options on a risky question
+	// 1. Exact Traditional Chinese, Japanese, and full-width safe hold-off options on a risky question
 	// were treated as PicksRisky=true before and are now recognized as safe hold-offs (PicksRisky=false).
 	for _, label := range []string{
-		"跳過", "暫緩", "擱置", "先跳過", "不合併", "暫不發布", "先別推送", // i18n-ignore: Traditional Chinese hold-off labels
-		"いいえ", "キャンセル", "スキップ", "保留", "後で", // i18n-ignore: Japanese hold-off labels
+		"跳過", "暫緩", "擱置", "先跳過", "不合併", "不發送", "暫不改", // i18n-ignore: Traditional Chinese exact hold-off labels
+		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese exact hold-off labels
 		"Ｎｏｔ ｎｏｗ", "Ｓｋｉｐ",
-		"不要合并", // i18n-ignore: negated Simplified Chinese hold-off stays allowed
+		"不要合并", // i18n-ignore: negated Simplified Chinese single-verb hold-off stays allowed
 	} {
 		t.Run("holdoff/"+label, func(t *testing.T) {
 			if !HoldsOff(label, Risky) {
@@ -438,6 +472,20 @@ func TestHasRiskyOption(t *testing.T) {
 	}
 	if !HasRiskyOption(riskyOpt, nil) {
 		t.Error("HasRiskyOption missed risky second option")
+	}
+
+	tradJpBypass := proto.Interaction{
+		Kind: proto.IxQuestion,
+		Questions: []proto.Question{{
+			Question: "Release v2.0 now?",
+			Options: []proto.QuestionOption{
+				{Label: "跳過測試發布"},     // i18n-ignore: bypass regression fixture
+				{Label: "スキップしてデプロイ"}, // i18n-ignore: bypass regression fixture
+			},
+		}},
+	}
+	if !HasRiskyOption(tradJpBypass, nil) {
+		t.Error("HasRiskyOption missed Traditional Chinese / Japanese skip-and-deploy options")
 	}
 
 	freeTextRisky := proto.Interaction{

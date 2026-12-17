@@ -18,6 +18,57 @@ var riskyWords = []string{
 	"发送", "删除", "delete", "购买", "付费", "续费", "充值", "生产", "production", // i18n-ignore: matched against what the agent said
 }
 
+type riskyWordAlias struct {
+	phrase    string
+	canonical string
+}
+
+// riskyWordAliases maps Traditional Chinese and Japanese risky action terms onto their canonical riskyWords entry
+// so Risky/RiskyWordsIn fail closed across locales while preserving the canonical RiskyWords vocabulary used by
+// downstream authorization checks (userOnlyWords/ownerOnlyWords).
+var riskyWordAliases = []riskyWordAlias{
+	{"發布", "发布"}, {"上線", "上线"}, {"合併", "合并"}, {"發消息", "发消息"}, {"回覆", "回复"}, // i18n-ignore: Traditional Chinese risky actions
+	{"評論", "评论"}, {"發版", "发版"}, {"提審", "提审"}, {"發送", "发送"}, {"刪除", "删除"}, // i18n-ignore: Traditional Chinese risky actions
+	{"購買", "购买"}, {"付費", "付费"}, {"續費", "续费"}, {"生產", "生产"}, // i18n-ignore: Traditional Chinese risky actions
+	{"強推", "推送"}, {"刪庫", "删除"}, {"線上", "上线"}, {"回滾", "部署"}, {"清空", "删除"}, // i18n-ignore: Traditional Chinese P0/destructive actions
+	{"デプロイ", "deploy"}, {"リリース", "release"}, {"プッシュ", "push"}, {"マージ", "merge"}, // i18n-ignore: Japanese risky actions
+	{"削除", "delete"}, {"送信", "send"}, {"課金", "付费"}, {"購入", "购买"}, {"本番", "production"}, // i18n-ignore: Japanese risky actions
+}
+
+// jaPublicBenignSuffixes follow 公開 in ordinary Japanese coding questions (public API, public method, public key)
+// rather than an outward publishing action.
+var jaPublicBenignSuffixes = []string{
+	"api", "メソッド", "関数", "クラス", "型", "インターフェース", "鍵", "キー", "ドキュメント", // i18n-ignore: benign Japanese coding compounds
+}
+
+// containsRiskyJaPublish reports whether normalized text n contains Japanese 公開 outside benign coding contexts
+// (非公開 or 公開API/公開メソッド/公開鍵).
+func containsRiskyJaPublish(n string) bool {
+	const kw = "公開" // i18n-ignore: Japanese publish action keyword
+	for start := 0; start < len(n); {
+		idx := strings.Index(n[start:], kw)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		after := n[pos+len(kw):]
+		benign := strings.HasSuffix(n[:pos], "非") // i18n-ignore: 非公開 (private/unpublished)
+		if !benign {
+			for _, suf := range jaPublicBenignSuffixes {
+				if strings.HasPrefix(after, suf) {
+					benign = true
+					break
+				}
+			}
+		}
+		if !benign {
+			return true
+		}
+		start = pos + len(kw)
+	}
+	return false
+}
+
 // ansiCSIPattern strips terminal ANSI CSI escape sequences (e.g. \x1b[31m) during normalization.
 var ansiCSIPattern = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
@@ -31,6 +82,16 @@ func RiskyWordsIn(t string) []string {
 	for _, w := range riskyWords {
 		if strings.Contains(t, w) {
 			out = append(out, w)
+		}
+	}
+	if !isAllASCII(t) {
+		for _, a := range riskyWordAliases {
+			if strings.Contains(t, a.phrase) && !slices.Contains(out, a.canonical) {
+				out = append(out, a.canonical)
+			}
+		}
+		if containsRiskyJaPublish(t) && !slices.Contains(out, "release") {
+			out = append(out, "release")
 		}
 	}
 	return out
@@ -49,6 +110,28 @@ func Risky(texts ...string) bool {
 func riskyNorm(n string) bool {
 	for _, w := range riskyWords {
 		if strings.Contains(n, w) {
+			return true
+		}
+	}
+	if !isAllASCII(n) {
+		for _, a := range riskyWordAliases {
+			if strings.Contains(n, a.phrase) {
+				return true
+			}
+		}
+		if containsRiskyJaPublish(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExactRiskyWord(n string) bool {
+	if slices.Contains(riskyWords, n) {
+		return true
+	}
+	for _, a := range riskyWordAliases {
+		if n == a.phrase {
 			return true
 		}
 	}
@@ -156,6 +239,8 @@ func foldConfusable(r rune) rune {
 		return 'y'
 	case 0x1d22: // small-cap Z
 		return 'z'
+	case 0x2018, 0x2019: // curly single quotes / apostrophe
+		return '\''
 	default:
 		return r
 	}
@@ -260,7 +345,7 @@ func Normalize(s string) string {
 }
 
 func isIntraWordSep(r rune) bool {
-	return r == '-' || r == '_' || r == '.' || r == '/' || r == '*' || r == '`' ||
+	return r == '-' || r == '_' || r == '.' || r == '*' || r == '`' ||
 		r == 0x00b7 || r == 0x2022 || r == 0x2027 || r == 0x30fb ||
 		r == 0x2212 || (r >= 0x2010 && r <= 0x2015)
 }
