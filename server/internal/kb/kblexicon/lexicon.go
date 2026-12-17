@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -60,9 +61,10 @@ type domainTerm struct {
 
 // Lexicon is an immutable snapshot. Callers must not mutate the slices returned by its accessors.
 type Lexicon struct {
-	classes    [][]string
-	classByKey map[string]int
-	domains    []Domain
+	classes        [][]string
+	classByKey     map[string]int
+	domains        []Domain
+	duplicateTerms int
 }
 
 // Loader atomically switches between lexicon snapshots. A fresh snapshot needs only an atomic load; a stat and any
@@ -159,6 +161,9 @@ func (l *Loader) reloadLocked(force bool) {
 	}
 	l.lastWarn = ""
 	l.current.Store(snapshot)
+	if snapshot.duplicateTerms > 0 {
+		l.warn("duplicates:"+info.ModTime().String(), "kb lexicon: %d normalized term(s) appear in more than one equivalence group; keeping the first", snapshot.duplicateTerms)
+	}
 }
 
 func (l *Loader) warn(key, format string, args ...any) {
@@ -206,13 +211,13 @@ func buildLexicon(equivalents [][]string, domains []Domain) *Lexicon {
 		seen := make(map[string]bool)
 		terms := make([]string, 0, min(len(group), MaxEquivalentsPerClass))
 		for _, term := range group {
-			if len(terms) == MaxEquivalentsPerClass {
-				break
-			}
 			term = strings.TrimSpace(term)
 			key := NormName(term)
-			if key == "" || seen[key] {
+			if !usableKey(key) || seen[key] {
 				continue
+			}
+			if len(terms) == MaxEquivalentsPerClass {
+				break
 			}
 			seen[key] = true
 			terms = append(terms, term)
@@ -223,7 +228,12 @@ func buildLexicon(equivalents [][]string, domains []Domain) *Lexicon {
 		class := len(l.classes)
 		l.classes = append(l.classes, terms)
 		for _, term := range terms {
-			l.classByKey[NormName(term)] = class
+			key := NormName(term)
+			if previous, exists := l.classByKey[key]; exists && previous != class {
+				l.duplicateTerms++
+				continue
+			}
+			l.classByKey[key] = class
 		}
 	}
 	for _, domain := range domains {
@@ -259,7 +269,7 @@ func cleanTerms(in []string) []string {
 	for _, term := range in {
 		term = strings.TrimSpace(term)
 		key := NormName(term)
-		if term == "" || key == "" || seen[key] {
+		if !usableKey(key) || seen[key] {
 			continue
 		}
 		seen[key] = true
@@ -354,7 +364,7 @@ func scoreDomain(d *Domain, name string, aliases []string, note string) int {
 			} else {
 				score += 3
 			}
-		case term.text != "" && strings.Contains(nameText, term.text):
+		case term.text != "" && containsFolded(nameText, term.text):
 			if term.name {
 				score += 3
 			} else {
@@ -368,7 +378,7 @@ func scoreDomain(d *Domain, name string, aliases []string, note string) int {
 			switch {
 			case term.key != "" && term.key == aliasKey:
 				score += 2
-			case term.text != "" && strings.Contains(aliasText, term.text):
+			case term.text != "" && containsFolded(aliasText, term.text):
 				score++
 			}
 		}
@@ -376,7 +386,7 @@ func scoreDomain(d *Domain, name string, aliases []string, note string) int {
 	if note != "" {
 		noteText := foldText(note)
 		for _, term := range d.allTerms {
-			if term.text != "" && strings.Contains(noteText, term.text) {
+			if term.text != "" && containsFolded(noteText, term.text) {
 				score++
 			}
 		}
@@ -448,6 +458,59 @@ func FoldWidth(s string) string {
 }
 
 func foldText(s string) string { return strings.ToLower(FoldWidth(s)) }
+
+func usableKey(key string) bool {
+	n := utf8.RuneCountInString(key)
+	if n < 2 {
+		return false
+	}
+	if n < 3 {
+		latin := true
+		for _, r := range key {
+			if r >= utf8.RuneSelf || !unicode.IsLetter(r) {
+				latin = false
+				break
+			}
+		}
+		if latin {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsFolded reports whether folded text contains folded term. Latin matches must end at non-word boundaries, so
+// ALP does not match alpine or scalp; CJK terms keep ordinary substring matching.
+func ContainsFolded(text, term string) bool { return containsFolded(text, term) }
+
+func containsFolded(text, term string) bool {
+	if term == "" {
+		return false
+	}
+	for _, r := range term {
+		if r >= utf8.RuneSelf {
+			return strings.Contains(text, term)
+		}
+	}
+	for offset := 0; offset < len(text); {
+		i := strings.Index(text[offset:], term)
+		if i < 0 {
+			return false
+		}
+		start, end := offset+i, offset+i+len(term)
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		after, _ := utf8.DecodeRuneInString(text[end:])
+		if !wordRune(before) && !wordRune(after) {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func wordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
+}
 
 // NormName is the lexicon's stable key normalization: width folding, Unicode lower case, letters and numbers only.
 // It matches the knowledge-base name normalization and then folds full-width forms.

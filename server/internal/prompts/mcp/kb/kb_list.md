@@ -1,4 +1,4 @@
-Topics by size, recordings newest. Local time. Sources: kb_get/include_provenance. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
+Browse by importance, relevance and recency. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -23,7 +23,7 @@ Topics by size, recordings newest. Local time. Sources: kb_get/include_provenanc
     "group": {
       "type": "string",
       "enum": ["domain"],
-      "description": "Topics."
+      "description": "Topics only: group by domain, else top-level ancestor; headers show name and count."
     },
     "body_state": {
       "type": "array",
@@ -31,7 +31,7 @@ Topics by size, recordings newest. Local time. Sources: kb_get/include_provenanc
         "type": "string",
         "pattern": "^(complete|pending_sync|truncated|denied_permission|restricted_l4|unsupported_type|no_minutes|not_found|too_large)?$"
       },
-      "description": "Docs/meetings/events; empty unspecified."
+      "description": "Docs/meetings/events."
     },
     "limit": {
       "type": "integer",

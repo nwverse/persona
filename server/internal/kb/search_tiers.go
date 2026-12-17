@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/kb/kblexicon"
 )
 
 // Tier-quota interleaved search for the kb_search tool.
@@ -81,7 +83,7 @@ func (q *aliasQuery) hasAll(lowered string) bool {
 	for _, group := range q.groups {
 		matched := false
 		for _, term := range group {
-			if term != "" && strings.Contains(lowered, term) {
+			if term != "" && kblexicon.ContainsFolded(lowered, term) {
 				matched = true
 				break
 			}
@@ -593,13 +595,13 @@ func (e *Engine) searchTieredCovered(coverage *searchCoverage, query, kindFilter
 	// expansion broadens each word into an OR group inside this same scan; the index filter is an Any union because
 	// requiring every alternative would reject valid synonym-only matches.
 	aliases := e.aliasQueryFor(ws)
-	report.AliasExpanded = aliases != nil
 	andFilter := e.searchFilter(ws)
 	if aliases != nil {
 		andFilter = e.searchFilterAny(aliases.terms)
 	}
 	andHits := e.collectTieredWithAlias(ws, andFilter, extraDirs, messages, limit, fallbackNone, kindFilter, skipPath, skip, coverage, aliases)
 	if len(andHits) > 0 {
+		report.AliasExpanded = aliases != nil
 		report.Hits = andHits
 		return report
 	}

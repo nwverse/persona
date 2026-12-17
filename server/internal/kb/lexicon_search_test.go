@@ -106,3 +106,22 @@ func TestEntityCandidatesUseJointAliasIndex(t *testing.T) {
 		t.Fatalf("joint candidates missing kinds: %+v", got)
 	}
 }
+
+func TestAliasExpansionNotReportedWithoutStageOneHits(t *testing.T) {
+	e := testEngine(t, nil)
+	writeTestLexicon(t, e, `{"version":1,"equivalents":[["阿尔法","alpha"]]}`)
+	text, _, _, _, expanded := e.SearchCoverage("阿尔法", KindDoc, false, 10, nil)
+	if expanded || text != "" {
+		t.Fatalf("empty alias search reported expansion: expanded=%v text=%q", expanded, text)
+	}
+}
+
+func TestLexiconDotfileNeverEntersSearchResults(t *testing.T) {
+	e := testEngine(t, nil)
+	writeTestLexicon(t, e, `{"version":1,"equivalents":[["hiddenmarker","other"]]}`)
+	e.AliasExpand = true
+	text, _, _, _, _ := e.SearchCoverage("hiddenmarker", "", false, 10, nil)
+	if strings.Contains(text, ".lexicon") || strings.Contains(text, "hiddenmarker") {
+		t.Fatalf("lexicon file entered search: %q", text)
+	}
+}

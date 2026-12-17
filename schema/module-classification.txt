@@ -191,7 +191,6 @@ go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/askround/integration core
-go server/internal/assistant/askvalidation core
 go server/internal/assistant/attachments core
 go server/internal/assistant/attentiondecay core
 go server/internal/assistant/attentiondecaypolicy core
@@ -523,7 +522,6 @@ go server/internal/assistant/supervisionrole/supervisionroleadapt core
 go server/internal/assistant/supervisors core
 go server/internal/assistant/supervisors/supervisionstore core
 go server/internal/assistant/supervisors/supervisorsadapt core
-go server/internal/assistant/swarmboard core
 go server/internal/assistant/task core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
@@ -737,8 +735,6 @@ go server/internal/hub/sessioncache core
 go server/internal/hub/setuproutestest core
 go server/internal/hub/startplan core
 go server/internal/hub/storeguard core
-go server/internal/hub/swarmhttp core
-go server/internal/hub/swarmhttptest core
 go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
@@ -810,8 +806,6 @@ go server/internal/node/agygeminidir core
 go server/internal/node/agyplan core
 go server/internal/node/agyprofiletest core
 go server/internal/node/agysubagent core
-go server/internal/node/agyswarm core
-go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core

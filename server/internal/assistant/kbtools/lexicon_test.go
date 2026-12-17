@@ -92,6 +92,25 @@ func writeTopicMeta(t *testing.T, h *fakeHost, slug, name, parent string, points
 	}
 }
 
+func TestKBGetSuggestionWithoutLexiconAndOutwardFilter(t *testing.T) {
+	h := newHost(t)
+	writeTopicMeta(t, h, "alpha-topic", "Alpha", "", 1)
+	args := json.RawMessage(`{"kind":"projects","id":"alpha"}`)
+	_, err := New(h).Tool(context.Background(), "kb_get", args)
+	if err == nil || !strings.Contains(err.Error(), "topics/alpha-topic") {
+		t.Fatalf("owner without lexicon should get a direct joint-index suggestion: %v", err)
+	}
+
+	h.outward = true
+	_, err = New(h).Tool(context.Background(), "kb_get", args)
+	if err == nil {
+		t.Fatal("outward missing entity unexpectedly resolved")
+	}
+	if strings.Contains(err.Error(), "topics/alpha-topic") {
+		t.Fatalf("outward reader received a cross-kind topic suggestion: %v", err)
+	}
+}
+
 func searchHeader(t *testing.T, out string) map[string]any {
 	t.Helper()
 	line, _, ok := strings.Cut(out, "\n")

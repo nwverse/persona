@@ -1800,6 +1800,8 @@ The primary knowledge-base directory may contain a hidden `.lexicon.json` file. 
 
 The loader keeps at most 2,000 equivalence groups, 12 entries per group and 64 domains. Missing or invalid JSON leaves the built-in vocabulary in place and logs one warning for that state. File statistics are checked at most once every five seconds, and an unchanged file is not parsed again.
 
+Without a readable `.lexicon.json`, direct name, slug and alias lookup still works; equivalence expansion is unavailable rather than reported as a search error. A file over 1 MiB or a non-regular path is ignored with a warning.
+
 `kb.alias_expand` in `manager.json` defaults to `false`. When enabled, a query word in an equivalence group may match up to three alternatives in the same scan. Each original query word remains an AND group whose alternatives are ORed; the existing field weighting, recency decay, entity quotas, shared limit and coverage counters apply. `alias_expanded` appears in the `kb_search` JSON header only when alternatives were added. With the switch off, query and output behavior are unchanged.
 
 `kb_list kind=topics group=domain` groups the current ranked topic page at read time. A top-level ancestor's domain match comes first; otherwise the topic name, aliases and note are scored against domain terms, and the remaining topics form the uncategorized group. With no configured domains, topics instead group by their top-level ancestor. The default `kb_list` output and the stored parent tree are unchanged. When `kb_get` cannot resolve an entity, the joint project/topic/person name index can suggest `kind/id` candidates, including alias-equivalent matches.
