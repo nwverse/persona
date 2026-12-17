@@ -661,6 +661,9 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				meta.tree.turnStart = true
 				// A local command (a slash command, "! cmd") is not sent to the model: it does not end a limit.
 				meta.ClaudeTurnStarted(it.Wake)
+				if !it.Wake && !continuesUpstreamStreak(*it) {
+					meta.resetUpstreamStreak() // a real human instruction starts a fresh failure chain; an automatic Continue does not
+				}
 			}
 			meta.TurnOpen, meta.TurnClosed = true, false // a Claude turn starts; parseLine closes it
 		}

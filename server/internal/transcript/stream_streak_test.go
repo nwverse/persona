@@ -3,6 +3,7 @@ package transcript
 import (
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,6 +38,28 @@ func TestThinkingOnlyLineDoesNotClearStreak(t *testing.T) {
 	if m.ContextStats.WorkTurns != 0 {
 		t.Fatalf("thinking counted as model work: %+v", m.ContextStats)
 	}
+	if m.TurnErrorAfterWork {
+		t.Fatal("thinking-only failure must not look like completed work to the hub streak")
+	}
+}
+
+func TestAutomaticContinuationPreservesUpstreamStreak(t *testing.T) {
+	for _, tc := range []struct{ name, text string }{
+		{"source metadata", prompts.MessageSourceText("继续", &proto.MessageSource{Kind: proto.SourceAutoContinue})},
+		{"legacy Chinese wording", "继续"},
+		{"legacy English wording", "continue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m Meta
+			parseStreakUser(t, &m, "u1", "start the task")
+			ParseLine(2, []byte(apiErrorLine(t, "e1", "API Error: 503 Service Unavailable", nil)), &m)
+			parseStreakUser(t, &m, "u2", tc.text)
+			ParseLine(4, []byte(apiErrorLine(t, "e2", "API Error: Connection closed before the response finished", nil)), &m)
+			if m.UpstreamErrorStreak != 2 || m.TurnErrorCode != proto.TurnErrorUpstreamUnavailable {
+				t.Fatalf("automatic continuation reset the chain: streak=%d code=%q", m.UpstreamErrorStreak, m.TurnErrorCode)
+			}
+		})
+	}
 }
 
 func TestUserMessageStartsAFreshUpstreamStreak(t *testing.T) {
@@ -52,14 +75,23 @@ func TestUserMessageStartsAFreshUpstreamStreak(t *testing.T) {
 	if m.UpstreamErrorStreak != 2 {
 		t.Fatalf("setup streak = %d, want 2", m.UpstreamErrorStreak)
 	}
-	m.ClaudeTurnStarted(false) // the user typed a new message, possibly on the next day
+	parseStreakUser(t, &m, "u3", "please investigate this new failure")
 	if m.UpstreamErrorStreak != 0 || m.TurnErrorCode != "" {
-		t.Fatalf("user turn inherited old streak: %+v", m.ContextStats)
+		t.Fatalf("human turn inherited old streak: streak=%d code=%q", m.UpstreamErrorStreak, m.TurnErrorCode)
 	}
 	ParseLine(10, []byte(apiErrorLine(t, "e3", "API Error: 502 upstream request failed", nil)), &m)
 	if m.UpstreamErrorStreak != 1 || m.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
 		t.Fatalf("first failure of the new chain already looks repeated: streak=%d code=%q", m.UpstreamErrorStreak, m.TurnErrorCode)
 	}
+}
+
+func parseStreakUser(t *testing.T, m *Meta, uuid, text string) {
+	t.Helper()
+	line := claudeLine(t, map[string]any{
+		"type": "user", "uuid": uuid,
+		"message": map[string]any{"role": "user", "content": text},
+	})
+	ParseLine(1, []byte(line), m)
 }
 
 func TestSuccessfulWorkClearsStreamCutoffStreak(t *testing.T) {

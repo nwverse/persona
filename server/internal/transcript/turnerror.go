@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,15 +27,30 @@ func (m *Meta) ClaudeTurnStarted(wake bool) {
 		m.clearModelFallback()
 	}
 	resumes := m.TurnErrorResumes && wake
-	if !wake {
-		// A user message starts a new retry chain even when the previous stop was never followed by a successful
-		// reply. Without this, yesterday's streak could make one fresh 502 stop the new turn immediately.
-		m.resetUpstreamStreak()
-	}
 	m.clearTurnError()
 	m.TurnErrorResumes, m.turnWorked, m.turnProgress, m.turnSucceeded, m.turnErrorCounted = resumes, false, false, false, false
 	m.turnParts = nil
 	m.resumesSaid = m.resumesSaid || !wake
+}
+
+// continuesUpstreamStreak reports whether a user line is the manager's automatic continuation rather than a new human
+// instruction. Older managers sent the same bare Continue text without a source block, so the fixed wording remains
+// evidence too; a genuinely new instruction resets the streak.
+func continuesUpstreamStreak(it proto.Item) bool {
+	if source := prompts.ItemSource(it); source != nil && source.Kind == proto.SourceAutoContinue {
+		return true
+	}
+	text := strings.TrimSpace(it.Text)
+	return text == "继续" || strings.EqualFold(text, "continue")
+}
+
+// ClaudeTurnStartedFromLine is ClaudeTurnStarted for a large prompt line skipped before full JSON decoding. Such a
+// line cannot be a bare continuation, so only an explicit auto-continue provenance block preserves the streak.
+func (m *Meta) ClaudeTurnStartedFromLine(wake bool, line []byte) {
+	m.ClaudeTurnStarted(wake)
+	if !wake && !bytes.Contains(line, []byte(proto.SourceAutoContinue)) {
+		m.resetUpstreamStreak()
+	}
 }
 
 // TurnErrorResumesSaid: a line read said whether Claude Code goes on by itself after its limit (its notices, a
@@ -123,6 +140,11 @@ func (m *Meta) claudeReply(e *entry, blocks []block, shown bool) {
 	}
 	m.TurnError, m.TurnErrorKind, m.TurnErrorResetsAt = text, kind, reset
 	m.TurnErrorAfterWork, m.turnErrorLine = m.turnWorked, e.UUID
+	if m.turnWorked && !m.turnProgress && modelretry.UpstreamServerError(text) {
+		// Thinking-only deltas are not usable progress on an upstream stream/5xx failure. The hub's no-progress streak
+		// must survive that turn, while a usage limit after thinking keeps its existing after-work bookkeeping.
+		m.TurnErrorAfterWork = false
+	}
 	m.noteUpstreamTurnError(text, kind, e.UUID)
 }
 
