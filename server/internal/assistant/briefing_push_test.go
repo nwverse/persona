@@ -13,8 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The push of a routine with facts says the counts Persona worked out, not the first words of the model's answer
-// (briefing.go): the same numbers as the card. A conversation that is on no such run is pushed as ever.
+// The push of a routine with facts says the counts Persona worked out (briefing.go) and is marked as the briefing, so
+// push grading does not silence it as a P2 finished turn. A conversation that is on no such run is pushed as ever.
 func TestBriefRoutinePushSaysTheCounts(t *testing.T) {
 	needsBriefingModule(t)
 	ft := newFleetTestNoStore(t)
@@ -34,12 +34,8 @@ func TestBriefRoutinePushSaysTheCounts(t *testing.T) {
 	ft.s.noteReportTurn("s1")
 	turn("s1", "今天先看登录崩溃的验收，其余都不急。")
 	got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second)
-	if len(got) != 1 || got[0].Body != "等你 3 · 没成 1 · 待验收 2" {
+	if len(got) != 1 || got[0].Body != "等你 3 · 没成 1 · 待验收 2" || !got[0].ScheduledBriefing {
 		t.Fatalf("the push of the routine: %+v", got)
-	}
-	// The routine's push is the briefing itself: marked, so push grading does not silence it as a P2 finished turn.
-	if !got[0].ScheduledBriefing {
-		t.Fatalf("the routine's push is not marked as the briefing: %+v", got[0])
 	}
 
 	ft.s.noteReportTurn("s2")

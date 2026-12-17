@@ -465,8 +465,6 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			s.recordNotification(ctx, entry)
 		}
 	}
-	// A claimed briefing receipt makes this the routine's own delivery of its briefing, not background news: the hub
-	// grades every finished turn P2 (silent while push grading is on) unless the push says it is the briefing.
 	s.deliverCardThen("", Notification{ID: notifID, Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
 		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds(), ScheduledBriefing: receipt != ""}, briefing.ObservePush(receipt, recorded))
 	// The same finished turn's one Feishu card (#4674); the sender re-checks the pushes switch and the conversations
