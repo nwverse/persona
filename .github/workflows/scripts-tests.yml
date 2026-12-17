@@ -20,6 +20,9 @@ jobs:
     env:
       CI_PYTHON_SHARD_INDEX: ${{ matrix.shard }}
       CI_PYTHON_SHARD_COUNT: '2'
+      # The lockfile-pinned TypeScript activates the heavier governance/ratchet suites; give them more than the
+      # 180s default per-suite cap on a loaded four-vCPU runner (the launcher still bounds the whole shard).
+      CI_PYTHON_SUITE_SECONDS: '300'
     steps:
       # Full history so a branch dispatch can merge-base origin/main (#11489); file contents only at the tip
       # (blob:none), with the few base files a suite reads fetched on demand from the public repository.
@@ -37,6 +40,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -44,9 +49,12 @@ jobs:
           cache-dependency-path: scripts/ci/requirements.txt
       - name: Install script validation dependencies
         run: python3 -m pip install -r scripts/ci/requirements.txt
-      # TypeScript-backed UI governance suites run in the dedicated ui-governance-ts job below: installing the
-      # full Web tree in this shard activates the heavy changed_ratchets TS cases and starves the concurrent
-      # probe suites past their per-suite timeout on a loaded runner.
+      # The scripts lane contract runs every Python script test, including the TS-gated UI governance suites.
+      # Supply the lockfile-pinned compiler so they execute instead of skipping or failing closed; the dedicated
+      # ui-governance-ts job additionally asserts the named suites finish with zero skips.
+      - name: Install pinned Web TypeScript
+        working-directory: web
+        run: npm ci --ignore-scripts
       - name: Expose the Swift toolchain's plist converter
         run: |
           swift_bin="$(dirname "$(readlink -f "$(command -v swift)")")"
