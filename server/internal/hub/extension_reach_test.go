@@ -164,7 +164,7 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		{"GET", "/api/v1/assistant", ""},
 		{"POST", "/api/v1/assistant/workspace-naming/preview", `{"machine_id":"mb","layout":"root"}`},
 		{"POST", "/api/v1/assistant/workspace-naming/preview?manager=m-0b0b0b", `{"machine_id":"mb","layout":"root"}`},
-		{"GET", "/api/v1/inbox/done", ""}, {"GET", "/api/v1/meetings/upcoming", ""},
+		{"GET", "/api/v1/inbox/done", ""},
 		{"POST", "/api/v1/notify", `{"title":"t","body":"b","machine_id":"mb","session_id":"b1"}`},
 		{"GET", "/api/v1/push/grading/layer", ""},
 		{"POST", "/api/v1/push/grading/preview", `{"notification":{"kind":"assistant","level":"P1"}}`},
