@@ -72,6 +72,8 @@ func TestDevicePrefsAPI(t *testing.T) {
 		t.Helper()
 		req, _ := http.NewRequest(method, srv.URL+"/api/v1/devices/phone-1/prefs", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		req.Header.Set("X-Persona-Client-Protocol", "2")
+		req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("%s: %v %v", method, err, resp.Status)
@@ -86,6 +88,8 @@ func TestDevicePrefsAPI(t *testing.T) {
 	}
 	req, _ := http.NewRequest("GET", srv.URL+"/api/v1/devices/phone-1/prefs", nil)
 	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+	req.Header.Set("X-Persona-Client-Protocol", "2")
+	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

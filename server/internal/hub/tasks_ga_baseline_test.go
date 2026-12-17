@@ -129,24 +129,25 @@ func TestTasksGASettingsConflictEnvelope(t *testing.T) {
 		svc.ServeHTTP(langRecorder{w, lang}, r)
 		return w
 	}
-	t.Run("GET advertises both flags even when stored off", func(t *testing.T) {
+	t.Run("GET keeps task kernel and drops retired flags", func(t *testing.T) {
 		w := request(http.MethodGet, "", i18n.En)
-		var view struct {
-			TodosV2     bool `json:"todos_v2"`
-			TasksKernel bool `json:"tasks_kernel"`
+		var view map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("GET: HTTP %d %s, decode %v", w.Code, w.Body, err)
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || w.Code != http.StatusOK || !view.TodosV2 || !view.TasksKernel {
-			t.Fatalf("GET: HTTP %d, flags %+v, decode %v", w.Code, view, err)
+		if string(view["tasks_kernel"]) != "true" {
+			t.Fatalf("tasks_kernel = %s, want true", view["tasks_kernel"])
+		}
+		for _, key := range []string{"todos_v2", "integrations_v2", "settings_v2"} {
+			if _, ok := view[key]; ok {
+				t.Fatalf("retired key %s still advertised: %s", key, w.Body)
+			}
 		}
 	})
+	// The not-yet-retired Task Kernel keeps its graduated conflict envelope.
 	for _, tc := range []struct{ name, patch, code string }{
-		{"Integrations off before CAS", `"integrations_v2":false,"expected_integrations_v2":false,"todos_v2":true,"expected_todos_v2":false`, "integrations_v2_graduated"},
-		{"Integrations stale", `"integrations_v2":true,"expected_integrations_v2":false`, "configuration_conflict"},
-		{"To-dos off", `"todos_v2":false`, "todos_v2_graduated"},
 		{"Task Kernel off", `"tasks_kernel":false`, "tasks_kernel_graduated"},
-		{"To-dos off before CAS", `"todos_v2":false,"expected_todos_v2":false,"tasks_kernel":true,"expected_tasks_kernel":false`, "todos_v2_graduated"},
 		{"Task Kernel off before CAS", `"tasks_kernel":false,"expected_tasks_kernel":false,"todos_v2":true,"expected_todos_v2":false`, "tasks_kernel_graduated"},
-		{"To-dos stale", `"todos_v2":true,"expected_todos_v2":false`, "configuration_conflict"},
 		{"Task Kernel stale", `"tasks_kernel":true,"expected_tasks_kernel":false`, "configuration_conflict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,9 +171,42 @@ func TestTasksGASettingsConflictEnvelope(t *testing.T) {
 		})
 	}
 	store.mu.Lock()
-	defer store.mu.Unlock()
 	if store.puts != 0 || string(store.vals["assistant"]) != saved || bus.broadcasts.Load() != 0 || bus.snapshots.Load() != 0 {
-		t.Fatalf("rejected patches made %d writes, %d broadcasts and %d snapshots", store.puts, bus.broadcasts.Load(), bus.snapshots.Load())
+		store.mu.Unlock()
+		t.Fatalf("rejected task-kernel patches made %d writes, %d broadcasts and %d snapshots", store.puts, bus.broadcasts.Load(), bus.snapshots.Load())
+	}
+	store.mu.Unlock()
+
+	// The retired todos/integrations shells are accepted as no-ops: no 409 and
+	// the L3 rollback values are preserved untouched.
+	for _, patch := range []string{
+		`{"todos_v2":false}`,
+		`{"todos_v2":false,"expected_todos_v2":false}`,
+		`{"integrations_v2":false,"expected_integrations_v2":false}`,
+		`{"integrations_v2":true,"expected_integrations_v2":false}`,
+	} {
+		w := request(http.MethodPut, patch, i18n.En)
+		if w.Code != http.StatusOK {
+			t.Fatalf("retired patch %s: HTTP %d %s, want 200", patch, w.Code, w.Body)
+		}
+		var view map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"todos_v2", "integrations_v2"} {
+			if _, ok := view[key]; ok {
+				t.Fatalf("retired key %s emitted after %s", key, patch)
+			}
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var kept map[string]json.RawMessage
+	if err := json.Unmarshal(store.vals["assistant"], &kept); err != nil {
+		t.Fatal(err)
+	}
+	if string(kept["todos_v2"]) != "false" || string(kept["integrations_v2"]) != "false" {
+		t.Fatalf("L3 rollback flags changed: %s", store.vals["assistant"])
 	}
 }
 

@@ -119,6 +119,8 @@ func TestA2AScopedCredentialStreamsOnlyA2A(t *testing.T) {
 	req.Header.Set("A2A-Version", "1.0")
 	req.Header.Set(extwire.HeaderRole, roleFull)
 	req.Header.Set(extwire.HeaderDevice, "forged")
+	req.Header.Set("X-Persona-Client-Protocol", "2")
+	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)

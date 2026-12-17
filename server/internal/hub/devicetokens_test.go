@@ -241,6 +241,10 @@ func call(t *testing.T, h http.Handler, method, path, token, body string) (int, 
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Authorization", "Bearer "+token)
+	// Functional hub tests exercise current clients; the admission-specific
+	// old-protocol cases build their own requests.
+	req.Header.Set("X-Persona-Client-Protocol", "2")
+	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	out := map[string]any{}

@@ -24,6 +24,8 @@ func startRequest(t *testing.T, ctx context.Context, handler http.Handler, token
 		strings.NewReader(`{"prompt":"Plan a weekend trip.","main":true}`))
 	r.RemoteAddr = "127.0.0.1:12345"
 	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("X-Persona-Client-Protocol", "2")
+	r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 	if op != "" {
 		r.Header.Set("X-Persona-Op-Id", op)
 	}
@@ -87,6 +89,8 @@ func TestAssistantStartReceipt(t *testing.T) {
 			strings.NewReader(`{"prompt":"Plan a weekend trip.","main":true}`))
 		r.RemoteAddr = "127.0.0.1:12345"
 		r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		r.Header.Set("X-Persona-Client-Protocol", "2")
+		r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 		r.Header.Set("X-Persona-Op-Id", op)
 		mux.ServeHTTP(httptest.NewRecorder(), r)
 	}()

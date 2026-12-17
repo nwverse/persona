@@ -78,6 +78,8 @@ func TestAssistantDefaultPermissionsThroughManagerRouting(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Persona-Client-Protocol", "2")
+		r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 		if owner != "" {
 			r.Header.Set(ManagerHeader, owner)
 		}

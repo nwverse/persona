@@ -67,6 +67,11 @@ func TestAssistantSocketRelayed(t *testing.T) {
 
 	open := func(path string, header http.Header) (map[string]string, *websocket.Conn) {
 		t.Helper()
+		if header == nil {
+			header = http.Header{}
+		}
+		header.Set("X-Persona-Client-Protocol", "2")
+		header.Set("X-Persona-Min-Hub-Protocol", "1")
 		c, _, err := websocket.Dial(ctx, wsURL(srv, path), &websocket.DialOptions{HTTPHeader: header})
 		if err != nil {
 			t.Fatal(err)
@@ -124,7 +129,7 @@ func TestAssistantSocketRelayed(t *testing.T) {
 
 	for name, tok := range map[string]string{"the watch": watch, "an extension": ext} {
 		_, res, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/recordings/r1/audio"),
-			&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
+			&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err == nil || res == nil || res.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s upgraded: %v %v", name, res, err)
 		}
@@ -157,7 +162,7 @@ func TestRevokingEndsTheAudioSocket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	c, _, err := websocket.Dial(ctx, wsURL(srv, "/api/v1/recordings/r1/audio"),
-		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + phone}}})
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + phone}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
