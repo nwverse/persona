@@ -814,6 +814,7 @@ go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
+go server/internal/node/assistantrecovery core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
 go server/internal/node/claudediscovery core
