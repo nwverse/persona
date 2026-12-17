@@ -686,7 +686,7 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 	if r := putPick(t, s, "lead", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
 		t.Fatalf("PUT lead: %d %s", r.Code, r.Body.String())
 	}
-	if p := relay("lead"); p["launcher"] != "claude" || p["model"] != "opus" {
+	if p := relay("lead"); p["launcher"] != "claude" || p["model"] != "opus" || p["follows_setting"] != true { // as typed, or each turn restarts it
 		t.Fatalf("a relayed message runs on the leader's pick: %v", p)
 	}
 	// without a pick the supervisor runs under its own purpose, typed to or relayed
@@ -710,7 +710,7 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 	if p, err := send(t, s, "bg", map[string]any{}); err != nil || p["launcher"] != "claude" || p["model"] != "haiku" {
 		t.Fatalf("typed to the supervisor on its pick after the restart: %v %v", p, err)
 	}
-	if p := relay("bg"); p["launcher"] != "claude" || p["model"] != "haiku" {
+	if p := relay("bg"); p["launcher"] != "claude" || p["model"] != "haiku" || p["follows_setting"] != true {
 		t.Fatalf("relayed to the supervisor on its pick after the restart: %v", p)
 	}
 }

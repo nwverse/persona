@@ -1137,8 +1137,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		id, _ := p["session_id"].(string)
 		cfg := s.settings(ctx)
 		role := s.compactRole(ctx, cfg, device, id)
-		leader := s.supervisionRoleOf(ctx, id).IsLeader()
-		putMainCompactWindow(cfg, p, role == "space" || leader)
+		putMainCompactWindow(cfg, p, role == "space" || s.supervisionRoleOf(ctx, id).IsLeader())
 		// The manager alone attests the leader role; overwrite any caller-supplied value so a
 		// non-leader conversation cannot open the node's leader idle-compaction gate.
 		if role == "leader" {
@@ -1146,16 +1145,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		} else {
 			delete(p, "is_leader")
 		}
-		// Interactive Claude Code (#10058) is part of what a process runs: every send and warm carries it, or the node
-		// restarts a conversation between the two kinds as messages without it come. follows_setting is in the node's
-		// process key too: a lead's or the background supervisor's relay and supervision digest carry it as sendModel
-		// puts it on the owner's message, or each turn between the two restarts the conversation on the same model.
-		// A new conversation (no id yet) keeps what its start put.
-		if id != "" {
-			settings.PutSessionProcessPolicies(s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), leader || s.isBackground(ctx, id), p)
-		} else {
-			settings.PutInteractivePolicies(s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), p)
-		}
+		// Interactive Claude Code (#10058) and follows_setting are part of what a process runs: every send and warm carries
+		// them, or the node restarts a conversation as messages without them come (settings.PutSendProcessPolicies).
+		settings.PutSendProcessPolicies(id, s.claudeInteractive(ctx), settings.SubmitConfirmOn(s.settings(ctx).TUISubmitConfirm), func() bool { return s.supervisionRoleOf(ctx, id).IsLeader() || s.isBackground(ctx, id) }, p)
 	}
 	if p, ok := params.(map[string]any); ok && models.StartScopeMethods[method] {
 		// A Persona-managed provider out of this computer's scope does not run there (models_launchers_scope.go).

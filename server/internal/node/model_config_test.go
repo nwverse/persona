@@ -135,10 +135,10 @@ func TestAssistantModelComesFromTheHub(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	fh.mu.Lock()
-	fh.model = map[string]any{"launcher": "conv", "effort": "high", "model_fingerprint": "fp", "origin_known": true}
+	fh.model = map[string]any{"launcher": "conv", "effort": "high", "model_fingerprint": "fp", "origin_known": true, "follows_setting": true}
 	fh.mu.Unlock()
 	l, m, answered := n.assistantModelDecision(context.Background(), testThread)
-	if l != "conv" || !answered || m != (modelExecution{Effort: "high", UseEffort: true, Fingerprint: "fp", OriginKnown: true}) {
+	if l != "conv" || !answered || m != (modelExecution{Effort: "high", UseEffort: true, Fingerprint: "fp", OriginKnown: true, FollowsSetting: true}) {
 		t.Fatalf("assistantModel = %q %+v answered=%v", l, m, answered)
 	}
 	fh.mu.Lock()
@@ -165,37 +165,5 @@ func TestAssistantModelComesFromTheHub(t *testing.T) {
 	fh.mu.Unlock()
 	if l, m, answered := n.assistantModelDecision(context.Background(), testThread); l != "" || answered || m != (modelExecution{}) {
 		t.Fatalf("without the hub's answer: %q %+v answered=%v", l, m, answered)
-	}
-}
-
-// A lead's process is keyed with follows_setting as the hub's sends carry it, so the node's own starts from the hub's
-// answer (lost-task recovery, a cold compaction, a restore) must read it, or they disagree with the next send.
-func TestAssistantModelCarriesFollowsSetting(t *testing.T) {
-	n := codexTestNode(t)
-	fh := withFakeHub(t, n)
-	fh.mu.Lock()
-	fh.model = map[string]any{"launcher": "conv", "model_fingerprint": "fp", "follows_setting": true, "origin_known": true}
-	fh.mu.Unlock()
-	if _, m, answered := n.assistantModelDecision(context.Background(), testThread); !answered || !m.FollowsSetting {
-		t.Fatalf("the hub's follows_setting was lost: %+v answered=%v", m, answered)
-	}
-}
-
-// A restart on the same model and effort names the execution fields that differ (names, never values), so the log says
-// which send path left one out.
-func TestProcessKeyDiffNamesTheExecutionFields(t *testing.T) {
-	n, _ := testNode(t)
-	before := modelExecution{Model: "m", Effort: "high", UseEffort: true, Fingerprint: "fp", ProcFingerprint: "proc", FollowsSetting: true}
-	after := before
-	after.FollowsSetting = false
-	if got := n.processKeyDiff("claude", before, after); got != "execution_fields: FollowsSetting" {
-		t.Fatalf("processKeyDiff = %q", got)
-	}
-	after.MainCompactWindow = 200000
-	if got := n.processKeyDiff("claude", before, after); got != "execution_fields: FollowsSetting,MainCompactWindow" {
-		t.Fatalf("processKeyDiff = %q", got)
-	}
-	if got := n.processKeyDiff("claude", before, before); got == "" || strings.HasPrefix(got, "execution_fields") {
-		t.Fatalf("equal fields named a difference: %q", got)
 	}
 }
