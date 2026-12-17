@@ -7,12 +7,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// modelListParams is the typed model/list request. It encodes to the same
-// JSON object as the historical map payload (includeHidden always, cursor only
-// while paging).
+// modelListParams is the typed model/list request. Field order matches the
+// historical map encoding (encoding/json sorts map keys: cursor before
+// includeHidden), so paged requests keep the identical wire bytes.
 type modelListParams struct {
-	IncludeHidden bool   `json:"includeHidden"`
 	Cursor        string `json:"cursor,omitempty"`
+	IncludeHidden bool   `json:"includeHidden"`
 }
 
 type modelListReply struct {

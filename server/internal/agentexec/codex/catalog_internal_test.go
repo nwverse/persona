@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 )
 
@@ -38,8 +37,12 @@ func TestReadModelsPagingAndParse(t *testing.T) {
 		t.Fatal("model id alias missing")
 	}
 	raw, _ := json.Marshal(params[1])
-	if !strings.Contains(string(raw), `"cursor":"next"`) || !strings.Contains(string(raw), `"includeHidden":true`) {
-		t.Fatalf("paging params wrong: %s", raw)
+	if string(raw) != `{"cursor":"next","includeHidden":true}` {
+		t.Fatalf("paging params wire bytes changed: %s", raw)
+	}
+	firstPage, _ := json.Marshal(params[0])
+	if string(firstPage) != `{"includeHidden":true}` {
+		t.Fatalf("first-page params wire bytes changed: %s", firstPage)
 	}
 }
 
