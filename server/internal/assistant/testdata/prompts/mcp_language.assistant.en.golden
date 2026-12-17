@@ -6333,7 +6333,7 @@
   },
   {
     "name": "task_list",
-    "description": "List tasks by latest update. The default active filter shows open tasks. Search titles or notes case-insensitively with query. Pass next_cursor as cursor for the next page. Counts cover all visible tasks.",
+    "description": "List tasks by update time. Defaults to open tasks. Search titles and notes, or use next_cursor to continue.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -6366,7 +6366,7 @@
   },
   {
     "name": "task_get",
-    "description": "Read a task's state, runs and review criteria by ID. Use task_list to find the ID.",
+    "description": "Read task state, criteria and progress by ID. view defaults to summary; use full for complete notes or history. Use task_list for IDs.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -6376,6 +6376,13 @@
       "properties": {
         "id": {
           "type": "string"
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ]
         }
       }
     },

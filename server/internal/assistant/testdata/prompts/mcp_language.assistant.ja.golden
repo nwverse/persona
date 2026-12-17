@@ -6333,7 +6333,7 @@
   },
   {
     "name": "task_list",
-    "description": "タスクを更新の新しい順に一覧表示します。既定の active は未完了のタスクを表示します。query はタイトルとメモを大文字・小文字を区別せずに検索します。次のページには next_cursor を cursor に指定します。件数は見える全タスクの集計です。",
+    "description": "タスクを更新順に一覧表示。既定は未完了。タイトルとメモを検索し、next_cursor で次へ。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -6366,7 +6366,7 @@
   },
   {
     "name": "task_get",
-    "description": "ID でタスクの状態、実行状況、レビュー基準を確認します。ID が不明なら task_list を使います。",
+    "description": "ID で状態・基準・進捗を確認。view は既定 summary、full で完全なメモと履歴。ID 不明は task_list。",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -6376,6 +6376,13 @@
       "properties": {
         "id": {
           "type": "string"
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "full"
+          ]
         }
       }
     },
