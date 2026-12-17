@@ -710,8 +710,9 @@ func TestDistBudget(t *testing.T) {
 	// (`integrations/opencode/lib/{companion,db,opencode}.js`, #34549), adds 230 B packed (524,350 B -> 524,580 B,
 	// exact measured size with Go 1.27.1).
 	// Passing a per-process ANTIGRAVITY_SERVER_CSRF_TOKEN and X-Codeium-Csrf-Token header for agy 1.6.0 native RPCs
-	// (`integrations/antigravity/lib/acp.js`, #34579) adds 89 B packed (524,580 B -> 524,669 B, exact measured size).
-	const budget = 524_669
+	// (`integrations/antigravity/lib/acp.js`, #34579) adds 89 B packed on top of main after #34557
+	// (525,888 B -> 525,977 B, exact measured size).
+	const budget = 525_977
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
