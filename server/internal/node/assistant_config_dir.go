@@ -432,6 +432,11 @@ func (n *Node) assistantLauncherProfile(ctx context.Context, launcher string) (s
 
 // Capture the pre-change rules, only for a pre-existing unrecorded session (or
 // an explicit new-session "legacy" request). Never guess the new private path.
+//
+// The login shell's CLAUDE_CONFIG_DIR is read from the kept shell probe (keptProbe), which the start's other checks
+// share and renew in the background, not from a shell of its own on every start: every scheduled task's new
+// conversation asks for this profile, and on a busy machine a login shell takes longer than a start can wait. A probe
+// that runs out of time refuses the start before anything was spawned or written, and says so (delivered:"none").
 func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (string, error) {
 	if own, err := n.assistantLauncherProfile(ctx, launcher); err != nil || own != "" {
 		return own, err
@@ -441,16 +446,13 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 			return proto.ExpandHome(*d, n.home), nil
 		}
 	}
-	// Neither names one: the service's CLAUDE_CONFIG_DIR, or the one a login shell sets.
+	// Neither names one: the one a login shell sets, or the service's CLAUDE_CONFIG_DIR when the shell can't be read.
 	dir := os.Getenv("CLAUDE_CONFIG_DIR")
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_LEGACY_PROFILE__"))
-	killGroupOnCancel(cmd)
-	if out, err := cmd.Output(); err == nil {
-		if value, ok := markedLine(string(out), "__PERSONA_LEGACY_PROFILE__"); ok {
-			dir = value
-		}
+	began := time.Now()
+	if p, err := n.keptProbe(ctx, ""); err == nil {
+		dir = p.Shell["CLAUDE_CONFIG_DIR"]
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		return "", nodekit.PreparationTimeout(ctx, began)
 	} else if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -459,8 +461,6 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 	}
 	return proto.ExpandHome(dir, n.home), nil
 }
-
-func markedLine(out, marker string) (string, bool) { return nodekit.MarkedLine(out, marker) }
 
 func (n *Node) assistantConfigDir(launcher, selected string) string {
 	if n.sessionScope != nil {

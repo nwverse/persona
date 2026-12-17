@@ -92,6 +92,18 @@ A fixed-facts briefing fallback must also cover task/model admission before ordi
 failed run's fresh facts before its early return; a previous run's cached facts are not its snapshot. Keep this
 confirmed pre-delivery path separate from unknown delivery, which must neither resend the turn nor start a fallback.
 
+## A start's own login shell is not a preparation step it can afford (#34479)
+
+Every scheduled task's new conversation asks the node for the `legacy` Claude profile (`startSignedIn`). Resolving it
+ran a login shell of its own on every start, capped at 10 s, while every other check of the same start read the kept,
+background-renewed shell probe (`keptProbe`). On a busy computer a login shell regularly takes 8–16 s, more while a
+deployment restarts processes, so a routine failed about 10 s after dispatch. The node returned the bare
+`context deadline exceeded`, which the hub reads as a lost answer (`sendUnknown`): the run was recorded as unconfirmed
+and the pre-delivery retry never ran, although nothing had been spawned. Read shell-derived values from the kept probe,
+and when preparation still runs out of time, refuse with `nodekit.PreparationTimeout` (coded deadline,
+`delivered:"none"`, retryable), which the scheduler retries. `TestLegacyProfileReadsTheKeptShellProbe` and
+`TestNewConversationPreparationTimeoutIsRetried` keep both halves.
+
 ## A schedule grant must bind to the model record its round consumed (#6800)
 
 Task model overrides live in their own settings record. Hashing only the task row misses model-only and effort-only

@@ -3,6 +3,7 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -310,6 +312,9 @@ func isTransientPreDeliveryError(err error) bool {
 		nodeOutdated(err) || taskConfigurationRefusal(err) || scheduledrun.IsBusyRefusal(err) {
 		return false
 	}
+	if nodePreparationTimeout(err) {
+		return true
+	}
 	if errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
 		// Bare closed-peer or context-deadline sentinels keep the existing one-off retry boundary unless the error
 		// explicitly reports a transient upstream HTTP 401/429/5xx status.
@@ -317,6 +322,22 @@ func isTransientPreDeliveryError(err error) bool {
 		return cls == "401" || cls == "429" || cls == "5xx"
 	}
 	return ClassifyTransientErrorText(err.Error()) != ""
+}
+
+// nodePreparationTimeout: the node ran out of time preparing the message (a start's profile or launcher checks) before
+// it started a process or wrote anything, and said so: a coded deadline with delivered:"none" and retryable. Nothing
+// was sent, and a slow login shell on a busy computer is over in seconds, so the same request may go again. A bare
+// deadline proves nothing about delivery and is not this.
+func nodePreparationTimeout(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != devicewire.CodeDeadline || len(re.Data) == 0 {
+		return false
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+	}
+	return json.Unmarshal(re.Data, &data) == nil && data.Delivered == "none" && data.Retryable
 }
 
 func isPermanentTurnCode(code string) bool {

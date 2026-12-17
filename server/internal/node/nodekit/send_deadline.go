@@ -45,6 +45,22 @@ func (e *preStartContextError) Error() string { return e.rpc.Message }
 
 func (e *preStartContextError) Unwrap() []error { return []error{e.rpc, e.cause} }
 
+// PreparationTimeout is the coded devicewire.CodeDeadline refusal for a start whose preparation ran out of time
+// (began is when it started waiting) before the assistant process started or received input: delivered:"none" and
+// retryable, so the caller knows nothing was sent and may send it again. It also matches context.DeadlineExceeded.
+func PreparationTimeout(ctx context.Context, began time.Time) error {
+	wait := max(0, time.Since(began)).Round(100 * time.Millisecond).String()
+	msg := i18n.T(i18n.From(ctx), "node-assistant-start.preparation_timeout", i18n.Args{"wait": wait})
+	return &preStartContextError{
+		rpc: &rpc.Error{
+			Code:    devicewire.CodeDeadline,
+			Message: msg,
+			Data:    json.RawMessage(`{"delivered":"none","retryable":true,"stage":"preparation_timeout"}`),
+		},
+		cause: context.DeadlineExceeded,
+	}
+}
+
 // PreStartContextError returns a coded devicewire.CodeDeadline refusal when ctx has already ended
 // before the assistant process starts or receives input, preserving delivered:"none" so callers can
 // distinguish definite non-delivery from an uncertain in-flight deadline.
@@ -57,16 +73,7 @@ func PreStartContextError(ctx context.Context, began time.Time) error {
 		return nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		wait := max(0, time.Since(began)).Round(100 * time.Millisecond).String()
-		msg := i18n.T(i18n.From(ctx), "node-assistant-start.preparation_timeout", i18n.Args{"wait": wait})
-		return &preStartContextError{
-			rpc: &rpc.Error{
-				Code:    devicewire.CodeDeadline,
-				Message: msg,
-				Data:    json.RawMessage(`{"delivered":"none","retryable":true,"stage":"preparation_timeout"}`),
-			},
-			cause: context.DeadlineExceeded,
-		}
+		return PreparationTimeout(ctx, began)
 	}
 	return &preStartContextError{
 		rpc: &rpc.Error{
