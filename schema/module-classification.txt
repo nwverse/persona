@@ -191,6 +191,7 @@ go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
 go server/internal/assistant/askround/askroundwire core
 go server/internal/assistant/askround/integration core
+go server/internal/assistant/askvalidation core
 go server/internal/assistant/attachments core
 go server/internal/assistant/attentiondecay core
 go server/internal/assistant/attentiondecaypolicy core
@@ -510,6 +511,8 @@ go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/spaceretain core
 go server/internal/assistant/spacestore core
+go server/internal/assistant/spacework core
+go server/internal/assistant/swarmboard core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
@@ -736,6 +739,8 @@ go server/internal/hub/sessioncache core
 go server/internal/hub/setuproutestest core
 go server/internal/hub/startplan core
 go server/internal/hub/storeguard core
+go server/internal/hub/swarmhttp core
+go server/internal/hub/swarmhttptest core
 go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
@@ -806,6 +811,8 @@ go server/internal/node/agygeminidir core
 go server/internal/node/agyplan core
 go server/internal/node/agyprofiletest core
 go server/internal/node/agysubagent core
+go server/internal/node/agyswarm core
+go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
@@ -1145,6 +1152,7 @@ web web/src/views/assistant core
 web web/src/views/chat core
 web web/src/views/chat/composer-layout core
 web web/src/views/chat/sync core
+web web/src/views/chat/virtual core
 web web/src/views/execution core
 web web/src/views/extensions core
 web web/src/views/extensions/testdata core
@@ -1170,6 +1178,7 @@ web web/src/views/settings-v2/layout-workbench/preview core
 web web/src/views/settings-v2/layout-workbench/preview/scenes core
 web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
+web web/src/views/settings/inbox-automation core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
