@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
@@ -370,6 +371,15 @@ func (s *Service) ensureTodosLoaded(ctx context.Context) error {
 	return err
 }
 
+// todosReadable is ensureTodosLoaded for a route: false once it answered that the to-dos cannot be read.
+func (s *Service) todosReadable(ctx context.Context, w http.ResponseWriter) bool {
+	err := s.ensureTodosLoaded(ctx)
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+	}
+	return err == nil
+}
+
 // loadTodoInventory reads durable state without publishing session lists.
 func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
 	b := &s.todos
@@ -390,6 +400,7 @@ func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
 	if ok {
 		s.reconcileDeploymentPolicy(ctx)
 		s.armRecoveredTodoChanged()
+		s.rearmRolePipelineTimeouts(ctx)
 	}
 	return ok, err
 }
@@ -1252,6 +1263,10 @@ func (s *Service) todoRoutes() {
 	s.criterionEvidenceRefreshRoutes()
 	s.todoCategoryRoutes()
 	s.todoImageRoutes()
+	s.handleTodoAndTask("GET /api/v1/todos/{id}/reports/{report}", assistantwire.RouteTaskReport, cardreport.Handler(func() cardreport.Store {
+		st, _ := s.store().(cardreport.Store)
+		return st
+	}))
 	s.todoRepositoryRoutes()
 	s.workspaceNamingRoutes()
 	s.taskWorkspaceRoutes()
@@ -1259,7 +1274,7 @@ func (s *Service) todoRoutes() {
 	s.taskDecisionLaterRoutes()
 	s.todoDecisionRoutes()
 	s.outsideDecisionRoutes()
-	s.handle(assistantwire.RouteSourceTodo, lifecycle.SourceTodoHandler(func() lifecycle.SettingsReader { return s.store() }, func(ctx context.Context, row db.TodoRow) error {
+	s.handleTodoAndTask(assistantwire.RouteSourceTodo, assistantwire.RouteTaskFromSource, lifecycle.SourceTodoHandler(func() lifecycle.SettingsReader { return s.store() }, func(ctx context.Context, row db.TodoRow) error {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return err
 		}
@@ -1481,8 +1496,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		var in struct {
@@ -1615,8 +1629,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		id := r.PathValue("id")
@@ -1804,8 +1817,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		id := r.PathValue("id")
@@ -1843,13 +1855,12 @@ func (s *Service) todoRoutes() {
 	})
 
 	// PUT /api/v1/todos/{id}/spaces/{mid}/{space...}: link whole space to todo
-	s.handle("PUT /api/v1/todos/{id}/spaces/{mid}/{space...}", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("PUT /api/v1/todos/{id}/spaces/{mid}/{space...}", assistantwire.RouteTaskPutSpace, func(w http.ResponseWriter, r *http.Request) {
 		if !todoWriter(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		todoID := r.PathValue("id")
@@ -1884,13 +1895,12 @@ func (s *Service) todoRoutes() {
 	})
 
 	// DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}: unlink space from todo
-	s.handle("DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}", assistantwire.RouteTaskDeleteSpace, func(w http.ResponseWriter, r *http.Request) {
 		if !todoWriter(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		todoID := r.PathValue("id")
@@ -1911,8 +1921,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		todoID := r.PathValue("id")
@@ -1987,8 +1996,7 @@ func (s *Service) todoRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
 		}
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		todoID := r.PathValue("id")
@@ -2526,6 +2534,9 @@ func (s *Service) linkTodoAgentMembership(ctx context.Context, todoID, mid, sid,
 	if err != nil {
 		return err
 	}
+	// Linking an agent session to a task can change which to-do owns its cards/supervisor. Advance the ownership
+	// generation so an in-flight card migration re-resolves instead of committing a stale route.
+	s.bumpCardOwnershipGen()
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	// A plan-created pipeline waits for its Agent: this is where its current stage's prompt goes out.

@@ -164,7 +164,7 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
-- **Cursor CLI** (`server/internal/node/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+- **Cursor CLI** (`server/internal/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
   Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
   idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
   or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
@@ -200,7 +200,7 @@ A Claude Code session of Claude's desktop app takes its status from its own `ses
 ### Hook turn signals
 
 herdr's state is often wrong (`done` while still working, #2069), and the title glyph and the transcript's latest write are only inference. Claude sessions Persona starts carry Persona's hooks; sessions the user starts themselves, once `claude_global_hooks` is on, get global report-only hooks (`../integrations/claude-integration.md` ("Global report-only hooks"))
-that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/node/hookturn.go`, called by `claudeStatus`).
+that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/hooks/hookturn.go`, called by `claudeStatus`).
 Borrowing moshi-hook's approach, node keeps per session in memory:
 
 | Field | Source | Purpose |

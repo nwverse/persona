@@ -249,6 +249,46 @@ nonisolated struct APIClient: Sendable {
     var extensionsAPI = false
     /// Explicitly advertised by this hub's hello; absent/unknown stays compatible with pre-rename hubs.
     var personaNaming = false
+    /// Task and module route features the hub's authenticated hello aggregates (its default target before a manager
+    /// roster is read, or an older hub's only answer).
+    var helloTaskRouteFeatures = TaskRouteFeatures()
+    /// Each Manager's own route features from `GET /api/v1/managers`, by Manager id. A request targeting a Manager is
+    /// gated by that Manager's entry rather than the hub-wide hello aggregate (#34278).
+    var managerTaskRouteFeatures: [String: TaskRouteFeatures] = [:]
+    /// The roster's default Manager id.
+    var taskRouteDefaultManager: String?
+
+    /// The route features of this client's target Manager: an explicit Manager's roster entry, else the default
+    /// Manager's entry. Before a roster is read the hello aggregate applies to the default target; an explicit Manager
+    /// without a roster entry stays on the legacy route (a 409 `tasks_contracts_unavailable` write cannot be replayed).
+    var taskRouteFeatures: TaskRouteFeatures {
+        if let managerID, !managerID.isEmpty {
+            guard !managerTaskRouteFeatures.isEmpty else { return TaskRouteFeatures() }
+            return managerTaskRouteFeatures[managerID] ?? TaskRouteFeatures()
+        }
+        if !managerTaskRouteFeatures.isEmpty {
+            return taskRouteDefaultManager.flatMap { managerTaskRouteFeatures[$0] } ?? TaskRouteFeatures()
+        }
+        return helloTaskRouteFeatures
+    }
+
+    /// The target Manager advertises `tasks_write_routes_v1`.
+    var taskWriteRoutes: Bool {
+        get { taskRouteFeatures.writeRoutes }
+        set { helloTaskRouteFeatures.writeRoutes = newValue }
+    }
+
+    /// The target Manager advertises `module.personal-todos`.
+    var personalTodosModule: Bool {
+        get { taskRouteFeatures.personalTodos }
+        set { helloTaskRouteFeatures.personalTodos = newValue }
+    }
+
+    /// The target Manager advertises `module.task-workspace`.
+    var taskWorkspaceModule: Bool {
+        get { taskRouteFeatures.taskWorkspace }
+        set { helloTaskRouteFeatures.taskWorkspace = newValue }
+    }
     /// The hub's hello has `sessions_lookup`: one session's complete row can be asked for by machine and id.
     var sessionLookup = false
     /// The hub tracks archived Agents and supports opting them into exact reads and ranked search.
@@ -2102,6 +2142,7 @@ nonisolated struct APIClient: Sendable {
     struct QueueEdit: Encodable {
         var keep: [Int]
         var expected_queue: [String]? = nil
+        var expected_unconfirmed: [Int]? = nil
     }
     struct QueueResponse: Decodable {
         var queue: [String]
@@ -2120,8 +2161,14 @@ nonisolated struct APIClient: Sendable {
         }
     }
     /// Pulls the queued input back out of claude and re-queues the indexes in `keep`; returns what was queued.
-    func editQueue(_ k: SessionKey, keep: [Int], expectedQueue: [String]? = nil) async throws -> QueueResponse {
-        try await post(sp(k) + "/queue", body: QueueEdit(keep: keep, expected_queue: expectedQueue), as: QueueResponse.self)
+    /// When reviewing unconfirmed entries (#31848, #32222), passes `expectedQueue` and `expectedUnconfirmed` so the
+    /// runtime rejects stale edits if a late receipt changed the queue in transit.
+    func editQueue(_ k: SessionKey, keep: [Int], expectedQueue: [String]? = nil, expectedUnconfirmed: [Int]? = nil) async throws -> QueueResponse {
+        try await post(
+            sp(k) + "/queue",
+            body: QueueEdit(keep: keep, expected_queue: expectedQueue, expected_unconfirmed: expectedUnconfirmed),
+            as: QueueResponse.self
+        )
     }
 
     /// Gives the agent what waits in its queue now (#6088, Claude Code's own send-now: a command it runs moves to the
@@ -2243,6 +2290,13 @@ nonisolated struct APIClient: Sendable {
         var meetingGlossary: [String]?
         var meetingTranscriptionExtension: String?
         var meetingTranscriptionReady: Bool?
+        /// Hub dictation (#18439, docs/protocol/protocol.md "Dictation"), all nil from a hub without it: where the
+        /// composer's mic transcribes (`auto`, `hub` or `device`), which contribution (`""` follows the meetings'), and
+        /// whether it can now (read-only). The mic streams to `GET /api/v1/assistant/dictation` only while not `device`
+        /// and ready (`HubDictationWire.available`), else it stays on the device.
+        var dictationTranscriptionMode: String?
+        var dictationTranscriptionExtension: String?
+        var dictationTranscriptionReady: Bool?
         /// The manager that answered (its identity, the default's included): what a write that must name its manager
         /// names (the session-name settings, #7005). nil from an older hub.
         var manager: String?
@@ -2335,6 +2389,9 @@ nonisolated struct APIClient: Sendable {
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case meetingTranscriptionReady = "meeting_transcription_ready"
+            case dictationTranscriptionMode = "dictation_transcription_mode"
+            case dictationTranscriptionExtension = "dictation_transcription_extension"
+            case dictationTranscriptionReady = "dictation_transcription_ready"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
@@ -3224,6 +3281,23 @@ nonisolated struct APIClient: Sendable {
     /// Antigravity's options (~/.gemini/antigravity-cli/settings.json), the same shape as Claude's.
     func agySettings(machine: String) async throws -> [ClaudeSetting] {
         try await get("/api/v1/machines/\(machine)/agy-settings", as: ClaudeSettingsResponse.self).settings
+    }
+    private func agyProfilesPath(_ machine: String) -> String {
+        "/api/v1/machines/\(TodosLogic.pathComponent(machine))/agy-profiles"
+    }
+    func agyProfiles(machine: String) async throws -> AgyProfilesList {
+        try await getDecodedOffMain(agyProfilesPath(machine))
+    }
+    func addAgyProfile(machine: String, body: AgyProfileAddBody) async throws -> AgyProfilesList {
+        try await post(agyProfilesPath(machine), body: body)
+    }
+    func patchAgyProfiles(machine: String, body: AgyProfilesPatchBody) async throws -> AgyProfilesList {
+        let data = try await request("PATCH", agyProfilesPath(machine), body: body)
+        return try JSON.decoder.decode(AgyProfilesList.self, from: data)
+    }
+    func deleteAgyProfile(machine: String, id: String) async throws -> AgyProfilesList {
+        let data = try await request("DELETE", agyProfilesPath(machine), query: ["id": id])
+        return try JSON.decoder.decode(AgyProfilesList.self, from: data)
     }
     func setAgySetting(machine: String, key: String, value: JSONValue) async throws -> [ClaudeSetting] {
         try JSON.decoder.decode(ClaudeSettingsResponse.self, from: try await request("PUT", "/api/v1/machines/\(machine)/agy-settings",

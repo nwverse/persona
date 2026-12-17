@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,11 +20,12 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// hubEnd wires n.peer to a fake hub that records every session.items event.
+// hubEnd wires n.peer to a fake hub that records transcript and live-text events.
 type hubEnd struct {
 	mu      sync.Mutex
 	items   []proto.Item
 	batches []pushed
+	deltas  []string
 }
 
 type pushed struct {
@@ -44,6 +46,12 @@ func (h *hubEnd) got() []proto.Item {
 	return append([]proto.Item(nil), h.items...)
 }
 
+func (h *hubEnd) liveTextEvents() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.deltas...)
+}
+
 func withHub(t *testing.T, n *Node) *hubEnd {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -53,20 +61,25 @@ func withHub(t *testing.T, n *Node) *hubEnd {
 	hub := rpc.New("h", h2nW)
 	end := &hubEnd{}
 	hub.OnEvent = func(event string, params json.RawMessage) {
-		if event != "session.items" {
+		if event != "session.items" && event != "session.delta" {
 			return
 		}
 		var p struct {
 			Items   []proto.Item `json:"items"`
+			Text    string       `json:"text"`
 			History string       `json:"history"`
 			FromSeq int          `json:"from_seq"`
 			ToSeq   int          `json:"to_seq"`
 		}
 		_ = json.Unmarshal(params, &p)
 		end.mu.Lock()
+		defer end.mu.Unlock()
+		if event == "session.delta" {
+			end.deltas = append(end.deltas, p.Text)
+			return
+		}
 		end.items = append(end.items, p.Items...)
 		end.batches = append(end.batches, pushed{len(p.Items), p.History, p.FromSeq, p.ToSeq})
-		end.mu.Unlock()
 	}
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = n.peer.Serve(ctx, h2nR) }()
@@ -172,7 +185,25 @@ func testNode(t testing.TB) (*Node, string) {
 	if err := os.MkdirAll(n.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	writeNodeClaudeSettings(t, n.dir, n.bin)
 	return n, home
+}
+
+// writeNodeClaudeSettings writes the claude- and assistant-settings.json a running node generates (not the hooks
+// plugins, which change how a start loads hooks). A Windows Claude start reads them for its PowerShell policy (#32725).
+func writeNodeClaudeSettings(t testing.TB, dir, bin string) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	files, err := generatedFiles(bin, dir, true)
+	for _, f := range files {
+		if err == nil && strings.HasSuffix(f.Group, "-settings.json") {
+			err = errors.Join(os.MkdirAll(dir, 0o700), os.WriteFile(filepath.Join(dir, f.Rel), f.Content, 0o600))
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // testNodeBeforePrepareHome is testNode with no state directory made in home yet: its data directory is the one
@@ -185,7 +216,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// has stopped, whatever directory a test hands its conversations later.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
@@ -217,7 +248,7 @@ func (n *Node) stopHostedAssistants() {
 		}
 	}
 	n.mu.Lock()
-	for _, p := range n.procs {
+	for _, p := range n.processes.Active() {
 		add(p)
 	}
 	add(n.spare)

@@ -37,7 +37,7 @@ func orDash(s string) string {
 // and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
 // as a literal too.
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.New(kbToolsHost{s}).Tool(ctx, name, args)
+	return kbtools.NewWithSync(kbToolsHost{s}, s.ext).Tool(ctx, name, args)
 }
 
 // kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
@@ -58,11 +58,28 @@ func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardR
 // CheckWrite runs the check withKBWriteCheck gave ctx (tools.go) on the words kb_update args write.
 func (h kbToolsHost) CheckWrite(ctx context.Context, args json.RawMessage) error {
 	if check := kbWriteCheckOf(ctx); check != nil {
-		if text := kbUpdateText(args); text != "" {
+		if text := kbtools.UpdateWriteText(args); text != "" {
 			return check(text)
 		}
 	}
 	return nil
+}
+
+// RetireCallerFacts gathers the caller's role and bound project for the kbtools retire policy (#33599). The decision
+// itself lives in the kbtools component; this is the root's thin fact adapter over its supervision primitives.
+func (h kbToolsHost) RetireCallerFacts(ctx context.Context) (kbtools.CallerFacts, error) {
+	caller, ok := ctx.Value(toolCallerKey{}).(toolCaller)
+	if !ok || caller.conversation == "" {
+		return kbtools.CallerFacts{}, nil
+	}
+	isMain := h.s.isMain(ctx, caller.conversation)
+	var isLeader bool
+	var bound string
+	if h.s.supervisionRoleOf(ctx, caller.conversation).IsLeader() {
+		isLeader = true
+		bound, _ = h.s.leaderBoundProject(ctx, caller.conversation)
+	}
+	return kbtools.NewCallerFacts(caller.conversation, isMain, isLeader, bound), nil
 }
 
 func (h kbToolsHost) MinutesActionLines(ctx context.Context, id string, m *kb.Minutes) string {
@@ -256,7 +273,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", fmt.Errorf("interaction %s is a %s, only the user can answer it in the app", ix.ID, ix.Kind)
 	}
 	if ix.MachineID != am.ID || ix.SessionID != c.SessionID {
-		return "", fmt.Errorf("interaction %s belongs to another agent: machine=%s session_id=%s", ix.ID, ix.MachineID, ix.SessionID)
+		return "", cardpolicy.OwnershipMismatchError(ix)
 	}
 	if time.Now().After(ix.ExpiresAt) {
 		return "", fmt.Errorf("interaction %s expired", ix.ID)

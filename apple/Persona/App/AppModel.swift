@@ -1353,6 +1353,12 @@ final class AppModel {
         }
         agentsDisplay.onChange = { [weak self] in self?.syncHerdrTabNameGroups() }
         let link = HubLink(group: group, config: config, pins: pins, agentsDisplay: agentsDisplay)
+        // Task/module route gating uses each Manager's own roster capability once this group's roster is read; a kept
+        // roster from the last launch does not name requests yet, and another hub's freshness never stands in for it.
+        link.managerRoster = { [weak self] in
+            guard let self, self.rosterAnswered(for: group), let roster = self.managerRosters[group] else { return nil }
+            return roster
+        }
         link.live.onEvent = { [weak self, weak link] ev in
             guard let self, let link, self.link(group) === link else { return }
             self.handle(ev.stamped(group), group: group)
@@ -2651,19 +2657,7 @@ final class AppModel {
         do {
             if let main = assistantMain { // an ended one is resumed by the hub
                 assistantCurrent = main
-                let retryKey = DirectSendRetryKey(key: main, text: text, imageFingerprints: [])
-                let id = directSendID(for: retryKey)
-                let socket = socket(main.group)
-                let steer = followUpSteer(main, text: text)
-                do {
-                    try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
-                        try await api.send(main, text: text, clientMsgID: id.uuidString, opID: id, steer: steer)
-                    }
-                    directSendRetries.sent(retryKey)
-                } catch {
-                    if Self.directSendDidNotDeliver(error) { directSendRetries.sent(retryKey) }
-                    throw error
-                }
+                try await sendDirect(api, main, text: text)
             } else {
                 // Settings not read yet: whether it has a main conversation is unknown, and a plain one replaces none.
                 let makesMain = assistantConfig != nil
@@ -4804,8 +4798,13 @@ final class AppModel {
         // WatchSync drops unchanged content; repeated calls still drive its freshness resend and the widget writer.
         summariesChanged()
         var effortSettled = false
+        var withdrawnSettled = false
         for (old, new) in olds {
             for session in new {
+                if let withdrawn = session.withdrawnQueuedIDs, !withdrawn.isEmpty,
+                   chats[session.key]?.settleWithdrawnQueued(withdrawn) == true {
+                    withdrawnSettled = true
+                }
                 if let effort = session.pendingEffort {
                     if effortRequests[session.key] == nil { updateOutboxEffort(session.key, to: effort) }
                     if session.effortChangeFailed == true, visibleSession == session.key,
@@ -4828,6 +4827,7 @@ final class AppModel {
             notifyTransitions(old: old, new: new)
             AgentSync.shared.sessions(new)
         }
+        if withdrawnSettled { saveOutbox() }
         if effortSettled { flushOutbox() }
         #if canImport(PersonaAgentSwitch)
         if observeAgentSwitch, !olds.isEmpty {
@@ -5827,15 +5827,28 @@ final class AppModel {
     /// A send the computer refused because its input box holds a draft (SendSafety.swift).
     var sendRefusal: SendRefusal?
 
+    /// Snapshot fields required by the runtime's queue edit guard: Codex always binds `expected_queue`, and any session
+    /// with `queued_unconfirmed` entries binds both `expected_queue` and `expected_unconfirmed` (#31848, #32222).
+    nonisolated static func queueEditGuard(for session: Session, ownQueue: [String]) -> (expectedQueue: [String]?, expectedUnconfirmed: [Int]?) {
+        let unconfirmed = session.unconfirmedQueuedIndexes
+        let expectedUnconfirmed = unconfirmed.isEmpty ? nil : unconfirmed
+        let expectedQueue = (session.isCodex || expectedUnconfirmed != nil) ? ownQueue : nil
+        return (expectedQueue, expectedUnconfirmed)
+    }
+
     /// Edit or delete one queued message: everything is pulled back out of claude and the others re-queued. One taken
     /// back to edit goes into the composer as it was written (#3022), not as the text Claude's queue keeps of it.
     func editQueued(_ key: SessionKey, index: Int, delete: Bool) async {
         guard allowSend(key), let api = api(key.group), let session = session(key), let queue = session.queued,
               queue.indices.contains(index), index < session.ownQueuedCount else { return }
+        let ownQueue = Array(queue.prefix(session.ownQueuedCount))
+        let guardSnapshot = Self.queueEditGuard(for: session, ownQueue: ownQueue)
         do {
             let response = try await api.editQueue(
-                key, keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index },
-                expectedQueue: session.isCodex ? Array(queue.prefix(session.ownQueuedCount)) : nil
+                key,
+                keep: queue.indices.filter { $0 < session.ownQueuedCount && $0 != index },
+                expectedQueue: guardSnapshot.expectedQueue,
+                expectedUnconfirmed: guardSnapshot.expectedUnconfirmed
             )
             let pulled = response.queue
             let taken = pulled.indices.contains(index) ? pulled[index] : nil
@@ -5929,10 +5942,17 @@ final class AppModel {
 
     /// Moves a queued message one place up or down (#6088): the queue is pulled back and re-queued in the new order.
     func moveQueued(_ key: SessionKey, index: Int, by step: Int) async {
-        guard allowSend(key), let api = api(key.group), let session = session(key),
+        guard allowSend(key), let api = api(key.group), let session = session(key), let queue = session.queued,
               let keep = QueueOrder.moved(count: session.ownQueuedCount, index: index, by: step) else { return }
+        let ownQueue = Array(queue.prefix(session.ownQueuedCount))
+        let guardSnapshot = Self.queueEditGuard(for: session, ownQueue: ownQueue)
         do {
-            _ = try await api.editQueue(key, keep: keep)
+            _ = try await api.editQueue(
+                key,
+                keep: keep,
+                expectedQueue: guardSnapshot.expectedQueue,
+                expectedUnconfirmed: guardSnapshot.expectedUnconfirmed
+            )
             Haptics.tap()
         } catch {
             show(error)
@@ -6001,8 +6021,10 @@ final class AppModel {
     }
 
     /// Gives the agent its queued messages now instead of at its next tool boundary (#6088).
+    /// Skips dispatching when every own queued entry is delivery-unconfirmed (#32222) so Send Now never triggers
+    /// `"Result unconfirmed"`; mixed queues dispatch to the runtime which skips unconfirmed entries.
     func sendQueuedNow(_ key: SessionKey) async {
-        guard allowSend(key), let api = api(key.group), (session(key)?.ownQueuedCount ?? 0) > 0 else { return }
+        guard allowSend(key), let api = api(key.group), session(key)?.hasSendableQueued == true else { return }
         do {
             try await api.sendQueuedNow(key)
             Haptics.success()
@@ -6024,7 +6046,7 @@ final class AppModel {
         return settings?.interjectBackground
     }
 
-    /// Only the node chooses how to deliver a steer. Check live guards when dispatching, including outbox retries.
+    /// Check live guards before the first dispatch. The hub binds even an omitted steer to the operation ID.
     func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil) -> Bool? {
         guard let row = latest(key), row.canSend, text != "/clear", text != "/compact",
               let preference = followUpPreference(for: row) else { return nil }
@@ -6220,17 +6242,40 @@ final class AppModel {
             }
         }
     }
-    private struct DirectSendRetryKey: Hashable {
-        var key: SessionKey
-        var text: String
-        var imageFingerprints: [String]
+    private enum DirectSendRetryKey: Hashable {
+        case message(SessionKey, String, [String])
+        case explicit(UUID)
     }
-    /// Failed direct sends (`askPersona`, `send`) whose delivery is uncertain keep their id on retry so the hub
-    /// deduplicates delivery; cleared once delivered or definitively refused without typing.
-    @ObservationIgnored private var directSendRetries = RetryIDs<DirectSendRetryKey>()
 
-    private func directSendID(for key: DirectSendRetryKey) -> UUID {
-        UUID(uuidString: directSendRetries.id(for: key)) ?? UUID()
+    private struct DirectSend {
+        let id: UUID
+        let delivery: FollowUpDelivery
+    }
+
+    /// Keep the operation through a lost reply, including when the caller supplied the ID.
+    @ObservationIgnored private var directSendRetries: [DirectSendRetryKey: DirectSend] = [:]
+
+    private func sendDirect(_ api: APIClient, _ key: SessionKey, text: String, images: [ImagePayload] = [],
+                            launcher: String? = nil, model: String? = nil, clientMsgID: UUID? = nil) async throws {
+        let retryKey = clientMsgID.map(DirectSendRetryKey.explicit) ?? .message(key, text, images.map {
+            DeviceCredentialTrade.fingerprint($0.mime + ":" + $0.data)
+        })
+        let op = directSendRetries[retryKey] ?? DirectSend(
+            id: clientMsgID ?? UUID(),
+            delivery: FollowUpDelivery(steer: followUpSteer(key, text: text), launcher: launcher, model: model)
+        )
+        directSendRetries[retryKey] = op
+        let socket = socket(key.group)
+        do {
+            try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
+                try await api.send(key, text: text, images: images, launcher: op.delivery.launcher, model: op.delivery.model,
+                                   clientMsgID: op.id.uuidString, opID: op.id, steer: op.delivery.steer)
+            }
+        } catch {
+            if Self.directSendDidNotDeliver(error) { directSendRetries[retryKey] = nil }
+            throw error
+        }
+        directSendRetries[retryKey] = nil
     }
 
     private nonisolated static func directSendDidNotDeliver(_ error: Error) -> Bool {
@@ -6246,20 +6291,12 @@ final class AppModel {
     func send(_ key: SessionKey, text: String, images: [ImagePayload] = [], haptic: Bool = true, clientMsgID: UUID? = nil) async -> Bool {
         guard allowSend(key), let api = api(key.group) else { return false }
         readiness.failure = nil // the refusal card goes with the next try
-        let retryKey = DirectSendRetryKey(key: key, text: text, imageFingerprints: images.map { DeviceCredentialTrade.fingerprint($0.mime + ":" + $0.data) })
-        let id = clientMsgID ?? directSendID(for: retryKey)
-        let steer = followUpSteer(key, text: text)
-        let socket = socket(key.group)
         do {
-            try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
-                try await api.send(key, text: text, images: images, launcher: assistantLaunchers[key], model: assistantModels[key],
-                                   clientMsgID: id.uuidString, opID: id, steer: steer)
-            }
-            if clientMsgID == nil { directSendRetries.sent(retryKey) }
+            try await sendDirect(api, key, text: text, images: images, launcher: assistantLaunchers[key],
+                                 model: assistantModels[key], clientMsgID: clientMsgID)
             if haptic { Haptics.tap() }
             return true
         } catch {
-            if clientMsgID == nil, Self.directSendDidNotDeliver(error) { directSendRetries.sent(retryKey) }
             show(error)
             return false
         }
@@ -7030,9 +7067,12 @@ final class AppModel {
     /// Keeps a launcher / model / effort pick for the assistant conversation `key` (#5033, PUT
     /// …/assistant/conversations/{id}/model): drawn at once, put back with the hub's words if it says no. The pick
     /// holds from the next message, on every device. A pinned pick stays pinned when another model is picked.
+    /// When the conversation `canSwitch` and the hub asks for an explicit connection switch instead
+    /// (`explicit_switch_required`, delivered `none`), the pick is put back without an error and the answer is
+    /// `.handoffRequired`, so the caller confirms that switch.
     @discardableResult
-    func keepConversationModel(_ key: SessionKey, pick: ModelPick) async -> Bool {
-        guard let api = api(key.group) else { return false }
+    func keepConversationModel(_ key: SessionKey, pick: ModelPick, canSwitch: Bool = false) async -> ConversationModelKeep {
+        guard let api = api(key.group) else { return .failed }
         let before = session(key)?.modelPick
         var next = pick
         if before?.isPinned == true { next.pinned = true }
@@ -7043,12 +7083,15 @@ final class AppModel {
                                                                                       effort: pick.effort, machineID: key.machineID,
                                                                                       runtime: pick.runtime, channel: pick.channel))
             Haptics.success()
-            return true
+            return .saved
         } catch {
             patchSession(key) { $0.modelPick = before }
-            show(error)
-            Haptics.error()
-            return false
+            let outcome = ConversationModelKeep.refused(error, canSwitch: canSwitch)
+            if outcome == .failed {
+                show(error)
+                Haptics.error()
+            }
+            return outcome
         }
     }
 

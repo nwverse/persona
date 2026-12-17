@@ -17,7 +17,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Guest conversations (docs/assistant/assistant.md ("Guest conversations"), #5195): a conversation an extension opens to answer someone else
@@ -495,11 +494,6 @@ func startLarkxDMGuest(s *Service, ctx context.Context, turn assistantwire.Larkx
 	return larkxComponent(s).Start(ctx, turn)
 }
 
-// larkxDMReplyCall dispatches the guest's reply/workspace tool after the root resolved its session key.
-func larkxDMReplyCall(s *Service, ctx context.Context, key, session, name string, args json.RawMessage) proto.ToolResult {
-	return larkxComponent(s).ReplyCall(ctx, key, session, name, args)
-}
-
 // larkxDMDecisionDecided delivers or drops an approved draft.
 func larkxDMDecisionDecided(s *Service, ctx context.Context, ref, option string) {
 	larkxComponent(s).DecisionDecided(ctx, ref, option)
@@ -559,38 +553,28 @@ func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[st
 	}
 	return out, nil
 }
-func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string) error {
+func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
 	s := h.s
-	if err := guestSetLarkxDM(s, ctx, machine, id, key, []string{larkxdm.ReplyTool}); err != nil {
-		return err
+	if fullSession {
+		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true})
+		return sess.SessionID, err
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: []string{larkxdm.ReplyTool},
-		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
-	if err != nil {
-		_ = s.guestDrop(context.WithoutCancel(ctx), id)
-		return err
+	if len(tools) == 0 {
+		tools = []string{larkxdm.ReplyTool}
 	}
-	if sess.SessionID != id {
-		return errors.New("guest session id changed")
-	}
-	return nil
-}
-
-func (h larkxDMHost) StartResearchGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string) error {
-	s := h.s
 	if err := guestSetLarkxDM(s, ctx, machine, id, key, tools); err != nil {
-		return err
+		return "", err
 	}
 	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
 		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 	if err != nil {
 		_ = s.guestDrop(context.WithoutCancel(ctx), id)
-		return err
+		return "", err
 	}
 	if sess.SessionID != id {
-		return errors.New("guest session id changed")
+		return "", errors.New("guest session id changed")
 	}
-	return nil
+	return sess.SessionID, nil
 }
 
 func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, session string) bool {
@@ -611,8 +595,8 @@ func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, sess
 func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
 	_ = h.s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit, larkxdm.AuditPayload(a, reason, turn, session), nil)
 }
-func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text string) error {
-	return h.s.appCall(ctx, AppChannels, ChannelsSend, larkxdm.SendPayload(chatID, requestID, text), nil)
+func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text, class string) error {
+	return h.s.appCall(ctx, AppChannels, ChannelsSend, larkxdm.SendPayload(chatID, requestID, text, class), nil)
 }
 func (h larkxDMHost) caller() *outsideCaller {
 	key, kind := larkxdm.DecisionCaller()
