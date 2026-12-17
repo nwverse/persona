@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Decisions that can wait (#4930, docs/assistant/todos.md "Decisions that can wait"): a supervisor's needs_user review
@@ -120,7 +121,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 		}
 		s.logf("task %s: its decision could wait, but %s: pushed", id, why)
 		if s.heldEscalates(ctx, t, &a) && a.MainToldAt.IsZero() { // held back when it was raised (supervise_review.go); told once already skips
-			s.escalateToMain(ctx, cmp.Or(a.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, a.Reason, a.Recommend, false)
+			s.escalateToMain(ctx, cmp.Or(a.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, a.Reason, a.Recommend, false, false)
 		}
 	}
 }
@@ -192,16 +193,14 @@ func (s *Service) briefListed(f *briefFacts) {
 	}
 }
 
-// heldMainFallbackAfter is how long a held decision with no briefing on waits before the main
-// conversation is told once (#33596 B). The supervisor's can_wait call still governs the phone:
-// nothing is pushed, only main is informed.
-const heldMainFallbackAfter = 2 * time.Hour
-
 // directionWakeCheck reads, without writing, what would wake leader's direction now: running or
 // queued tasks, follow-up schedules sourced from the leader conversation, watches, future parks and
 // open decisions. excludeTodoID removes the decision under review from the scheduled counters (the
-// "remove this task, what remains" check). ok is false when the schedule or the todo ledger cannot
-// be read; callers then fail closed and do not notify (#33595/#33596).
+// "remove this task, what remains" check). ok is false when the schedule, the todo ledger, the
+// acceptance ledger or the supervisor registry cannot be read; callers then fail closed and do not
+// notify (#33595/#33596). A linked agent counts as running only while its session is working a turn;
+// a stopped sibling awaiting review is not running, and a session whose state cannot be checked
+// fails closed as running.
 func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID string, now time.Time) (directionwake.State, bool) {
 	tasks, _, _, err := s.schedule().PeekSchedule(ctx)
 	if err != nil {
@@ -229,21 +228,22 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 		}
 	}
 	b.mu.Unlock()
-	var leaders []string
-	if seats, err := s.supervisors(ctx).ActiveSupervisors(ctx); err == nil {
-		for _, seat := range seats {
-			if seat.IsDirection() {
-				leaders = append(leaders, seat.ID)
-			}
-		}
+	leaders, ok := s.directionLeadIDs(ctx)
+	if !ok {
+		return directionwake.State{}, false
 	}
-	items := make([]directionwake.Todo, 0)
+	var candidates []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t == nil || t.DoneAt != nil || t.Cancelled() || !todoMatchesSupervisorDirection(*t, leader, leader, leaders) {
 			continue
 		}
-		active := t.planPending || !directionIdle(t) && todoHasActiveAgent(*t)
+		candidates = append(candidates, copyTodoLocked(t))
+	}
+	s.todos.mu.RUnlock()
+	items := make([]directionwake.Todo, 0, len(candidates))
+	for _, t := range candidates {
+		active := t.planPending || !directionIdle(&t) && s.directionAgentWorking(ctx, t)
 		watch := false
 		var parkedUntil time.Time
 		if v := t.Supervision; v != nil {
@@ -254,7 +254,7 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 				}
 			}
 		}
-		if pendingAgentWaitReview(*t, now) != nil || undispatchedExternalWait(*t) {
+		if pendingAgentWaitReview(t, now) != nil || undispatchedExternalWait(t) {
 			watch = true
 		}
 		heldAsk, ownerAsk := false, false
@@ -268,7 +268,6 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 		}
 		items = append(items, directionwake.NewTodoFacts(t.ID, active, watch, parkedUntil, heldAsk, ownerAsk))
 	}
-	s.todos.mu.RUnlock()
 	if !acceptOK {
 		return directionwake.State{}, false
 	}
@@ -277,6 +276,39 @@ func (s *Service) directionWakeCheck(ctx context.Context, leader, excludeTodoID 
 	w = w.WithActive(s.admission.directionClaims[leader])
 	s.admission.mu.Unlock()
 	return w, true
+}
+
+// directionLeadIDs are the direction seats in the supervisor registry; false when it cannot be read.
+func (s *Service) directionLeadIDs(ctx context.Context) ([]string, bool) {
+	seats, err := s.supervisors(ctx).ActiveSupervisors(ctx)
+	if err != nil {
+		return nil, false
+	}
+	var ids []string
+	for _, seat := range seats {
+		if seat.IsDirection() {
+			ids = append(ids, seat.ID)
+		}
+	}
+	return ids, true
+}
+
+// directionAgentWorking reports whether t has a linked agent working a turn now: a working session, or
+// one whose state cannot be checked (fail closed: the direction may still be pushing it).
+func (s *Service) directionAgentWorking(ctx context.Context, t Todo) bool {
+	for _, a := range t.Agents {
+		if !a.active() || a.StartError != "" {
+			continue
+		}
+		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
+		if err != nil {
+			return true
+		}
+		if c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou {
+			return true
+		}
+	}
+	return false
 }
 
 // markAskMainTold records that id's held decision was told to main; false when it was already told,
@@ -298,13 +330,13 @@ func (s *Service) markAskMainTold(ctx context.Context, id string) bool {
 }
 
 // heldMainFallbackNotify is the no-briefing fallback (#33596 B): a held leader/background decision
-// that no briefing will bring to the owner is told to main once after heldMainFallbackAfter, still
+// that no briefing will bring to the owner is told to main once after directionwake.FallbackAfter, still
 // without a phone push. The held semantics and the owner's Needs-you answer are unchanged.
 func (s *Service) heldMainFallbackNotify(ctx context.Context, id string, a *acceptAsk, t Todo, now time.Time) {
 	if !s.heldEscalates(ctx, t, a) {
 		return
 	}
-	if !directionwake.HeldFallbackDue(a.AskedAt, a.MainToldAt, now, heldMainFallbackAfter) {
+	if !directionwake.HeldFallbackDue(a.AskedAt, a.MainToldAt, now, directionwake.FallbackAfter) {
 		return
 	}
 	cur, ok := s.askCopy(id)
@@ -322,5 +354,5 @@ func (s *Service) heldMainFallbackNotify(ctx context.Context, id string, a *acce
 	if !s.markAskMainTold(ctx, id) {
 		return
 	}
-	s.escalateToMain(ctx, cmp.Or(cur.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, cur.Reason, cur.Recommend, true)
+	s.escalateToMain(ctx, cmp.Or(cur.RaisedBy, t.Supervision.Supervisor), t, t.Supervision.Round, cur.Reason, cur.Recommend, true, true)
 }
