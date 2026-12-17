@@ -2,9 +2,9 @@ package assistant
 
 import (
 	"context"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -191,14 +191,8 @@ func managerWaits(w *proto.WorkState) bool {
 	return !w.WakeAt.IsZero() || w.On == proto.WaitExternal && w.Wait == "" && w.Agent == nil
 }
 
-// decorateAwaits says whether sess (decorated, its work on it) stopped on a question to the user nobody answered yet
-// (Session.AwaitsReply, docs/protocol/agent-states.md "Awaiting your reply", #5096), and puts on it what it asks when the node could not
-// say (an older node, a host whose words come another way: no AsksRead): the list's last words, when they are the whole
-// reply. A node that read the reply and found no question (or found it answered) is taken at its word. asks reads them
-// (fleetstate.Asks, through fleet_asks.go: again only when they changed since the machine's last list).
+// decorateAwaits is the root reader adapter for the fleetstate projection of the
+// same name (#5096); the ask-text memo stays root-owned.
 func decorateAwaits(sess *proto.Session, asks askReader) {
-	if !sess.AsksRead && sess.Asks == "" && sess.LastText != "" && !strings.HasSuffix(sess.LastText, "…") {
-		sess.Asks = asks.of(sess.SessionID, sess.LastText)
-	}
-	sess.AwaitsReply = awaitsReply(*sess)
+	fleetstate.DecorateAwaits(sess, fleetstate.AskTextFunc(asks.of))
 }

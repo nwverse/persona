@@ -60,3 +60,24 @@ func AwaitsReply(sess proto.Session) bool {
 	}
 	return sess.Asks != ""
 }
+
+// AskTextProvider reads the whole-list ask text for one session.
+type AskTextProvider interface {
+	Of(sessionID, lastText string) string
+}
+
+// AskTextFunc adapts a function to AskTextProvider.
+type AskTextFunc func(sessionID, lastText string) string
+
+// Of implements AskTextProvider.
+func (f AskTextFunc) Of(sessionID, lastText string) string { return f(sessionID, lastText) }
+
+// DecorateAwaits fills Session.Asks from the node's last words when the node sent
+// no asks (older node) and sets AwaitsReply. A node that read the reply and found
+// no question (or found it answered) is taken at its word.
+func DecorateAwaits(sess *proto.Session, asks AskTextProvider) {
+	if !sess.AsksRead && sess.Asks == "" && sess.LastText != "" && !strings.HasSuffix(sess.LastText, "…") {
+		sess.Asks = asks.Of(sess.SessionID, sess.LastText)
+	}
+	sess.AwaitsReply = AwaitsReply(*sess)
+}
