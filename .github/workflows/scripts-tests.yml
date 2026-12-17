@@ -114,15 +114,17 @@ jobs:
             local dir="$1" suite="$2" log rc ran
             log="$(mktemp)"
             echo "::group::$dir/$suite"
-            (cd "$dir" && python3 -B -m unittest -v "$suite" >"$log" 2>&1)
-            rc=$?
+            # GitHub runs bash with -e; keep the failure code instead of aborting so the log is printed
+            # and the remaining suites still run for full failure aggregation.
+            rc=0
+            (cd "$dir" && python3 -B -m unittest -v "$suite" >"$log" 2>&1) || rc=$?
             cat "$log"
             echo "::endgroup::"
             if [ "$rc" -ne 0 ] || grep -Eq 'FAILED|ERROR|skipped=[1-9]' "$log" || ! grep -Eq '^OK$' "$log"; then
               echo "::error::$dir/$suite did not pass with every TS-gated test active (exit $rc)" >&2
               failed=1
             else
-              ran="$(sed -n 's/^Ran \([0-9][0-9]*\) tests.*/\1/p' "$log" | tail -1)"
+              ran="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -1)"
               echo "$dir/$suite: ${ran:-?} tests ran, 0 skipped"
             fi
             rm -f "$log"
