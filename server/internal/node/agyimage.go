@@ -17,16 +17,16 @@ const agyMaxImageBytes = 1152 << 10
 func agyMediaImage(media agyMedia, brain *os.Root) (*proto.Image, error) {
 	var data []byte
 	var err error
-	if media.URI != "" {
-		data, err = agyReadImageFile(brain, media.URI)
-	} else if len(media.Data) <= base64.StdEncoding.EncodedLen(agyMaxImageBytes) {
-		data, err = base64.StdEncoding.Strict().DecodeString(media.Data)
+	if media.URI() != "" {
+		data, err = agyReadImageFile(brain, media.URI())
+	} else if len(media.Data()) <= base64.StdEncoding.EncodedLen(agyMaxImageBytes) {
+		data, err = base64.StdEncoding.Strict().DecodeString(media.Data())
 	}
-	if err != nil || len(data) == 0 || len(data) > agyMaxImageBytes || http.DetectContentType(data) != media.Mime ||
-		(media.Mime == "image/webp" && (len(data) < 15 || string(data[8:15]) != "WEBPVP8")) {
+	if err != nil || len(data) == 0 || len(data) > agyMaxImageBytes || http.DetectContentType(data) != media.Mime() ||
+		(media.Mime() == "image/webp" && (len(data) < 15 || string(data[8:15]) != "WEBPVP8")) {
 		return nil, fmt.Errorf("Antigravity image unavailable")
 	}
-	return &proto.Image{Mime: media.Mime, Data: base64.StdEncoding.EncodeToString(data)}, nil
+	return &proto.Image{Mime: media.Mime(), Data: base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 func agyReadImageFile(brain *os.Root, ref string) ([]byte, error) {

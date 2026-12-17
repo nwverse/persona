@@ -25,118 +25,118 @@ import (
 )
 
 type AgyStepUsage struct {
-	InputTokens              int64 `json:"input_tokens"`
-	OutputTokens             int64 `json:"output_tokens"`
-	CacheReadTokens          int64 `json:"cache_read_tokens"`
-	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	CacheWriteTokens         int64 `json:"cache_write_tokens"`
-	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-	CacheWrite1hTokens       int64 `json:"cache_write_1h_tokens"`
-	ContextWindow            int   `json:"context_window"`
-	ModelContextWindow       int   `json:"model_context_window"`
+	inputTokens              int64
+	outputTokens             int64
+	cacheReadTokens          int64
+	cacheReadInputTokens     int64
+	cacheWriteTokens         int64
+	cacheCreationInputTokens int64
+	cacheWrite1hTokens       int64
+	contextWindow            int
+	modelContextWindow       int
 }
 
 type AgyToolCall struct {
-	Name string          `json:"name"`
-	Args json.RawMessage `json:"args"`
+	name string
+	args json.RawMessage
 }
 
 type AgyStepTurnError struct {
-	TurnError          string `json:"turn_error"`
-	TurnErrorKind      string `json:"turn_error_kind"`
-	TurnErrorCode      string `json:"turn_error_code"`
-	TurnErrorResetsAt  string `json:"turn_error_resets_at"`
-	TurnErrorAfterWork bool   `json:"turn_error_after_work"`
-	TurnErrorResumes   bool   `json:"turn_error_resumes"`
+	turnError          string
+	turnErrorKind      string
+	turnErrorCode      string
+	turnErrorResetsAt  string
+	turnErrorAfterWork bool
+	turnErrorResumes   bool
 }
 
 type AgyStep struct {
-	Index                    *int                 `json:"step_index"`
-	Type                     string               `json:"type"`
-	Source                   string               `json:"source"`
-	Steered                  bool                 `json:"steered"`
-	Status                   string               `json:"status"`
-	CreatedAt                string               `json:"created_at"`
-	UpdatedAt                string               `json:"updated_at"`
-	Content                  string               `json:"content"`
-	ClientMsgID              string               `json:"client_msg_id"`
-	Thinking                 string               `json:"thinking"`
-	Error                    string               `json:"error"`
-	TurnError                *AgyStepTurnError    `json:"turn_error,omitempty"`
-	PromptNotice             *promptnotice.Notice `json:"prompt_notice,omitempty"`
-	Model                    string               `json:"model"`
-	InputTokens              int64                `json:"input_tokens"`
-	OutputTokens             int64                `json:"output_tokens"`
-	CacheReadTokens          int64                `json:"cache_read_tokens"`
-	CacheReadInputTokens     int64                `json:"cache_read_input_tokens"`
-	CacheWriteTokens         int64                `json:"cache_write_tokens"`
-	CacheCreationInputTokens int64                `json:"cache_creation_input_tokens"`
-	CacheWrite1hTokens       int64                `json:"cache_write_1h_tokens"`
-	ContextWindow            int                  `json:"context_window"`
-	ModelContextWindow       int                  `json:"model_context_window"`
-	Usage                    *AgyStepUsage        `json:"usage"`
-	TruncatedFields          []string             `json:"truncated_fields"`
-	Media                    json.RawMessage      `json:"media"`
-	ToolCalls                []*AgyToolCall       `json:"tool_calls"`
-	Seq                      int
-	Key                      string
-	Branch                   string
-	Rendered                 [32]byte
-	BackgroundStart          string
+	index                    *int
+	typ                      string
+	source                   string
+	steered                  bool
+	status                   string
+	createdAt                string
+	updatedAt                string
+	content                  string
+	clientMsgID              string
+	thinking                 string
+	error                    string
+	turnError                *AgyStepTurnError
+	promptNotice             *promptnotice.Notice
+	model                    string
+	inputTokens              int64
+	outputTokens             int64
+	cacheReadTokens          int64
+	cacheReadInputTokens     int64
+	cacheWriteTokens         int64
+	cacheCreationInputTokens int64
+	cacheWrite1hTokens       int64
+	contextWindow            int
+	modelContextWindow       int
+	usage                    *AgyStepUsage
+	truncatedFields          []string
+	media                    json.RawMessage
+	toolCalls                []*AgyToolCall
+	seq                      int
+	key                      string
+	branch                   string
+	rendered                 [32]byte
+	backgroundStart          string
 }
 
 type AgyStepMemo struct {
-	Seq      int
-	Key      string
-	Rendered [32]byte
-	Running  bool
+	seq      int
+	key      string
+	rendered [32]byte
+	running  bool
 }
 
 type AgyTranscriptUsage struct {
-	Model         string
-	ContextTokens int
-	ContextWindow int
-	OutputTokens  int
-	Compactions   int
-	Checkpoints   []AgyCheckpoint // folded transcript identities, populated by ExtractUsage
-	LastInput     string          // last ordinary user input's step key, populated by ExtractUsage
-	Turns         int
-	Compacted     bool
-	HasUsage      bool
-	ContextStats  transcript.ContextStats
-	First         string // the first message the user typed, as shown (agyUserText): an untitled pane's title (agytitle.go)
-	Cwd           string // workspace directory from leading persona-context:///workspace.txt (agydesktop.go)
-	ParentID      string // parent conversation UUID from a subagent's opening SYSTEM_MESSAGE envelope (agydesktop.go)
-	SystemPrompt  string // task prompt from a subagent's opening SYSTEM_MESSAGE envelope (agydesktop.go)
-	Turn          AgyTurnEvidence
-	ModTime       time.Time       // transcript file mtime in UTC, used as fallback UpdatedAt for herdr agy panes
-	Size          int64           // transcript file Size in bytes: a herdr agy pane row's Rev (proto.Session.Rev)
-	Plan          *proto.PlanInfo // latest confirmed update_steps checklist (agyplan)
+	model         string
+	contextTokens int
+	contextWindow int
+	outputTokens  int
+	compactions   int
+	checkpoints   []AgyCheckpoint // folded transcript identities, populated by ExtractUsage
+	lastInput     string          // last ordinary user input's step key, populated by ExtractUsage
+	turns         int
+	compacted     bool
+	hasUsage      bool
+	contextStats  transcript.ContextStats
+	first         string // the first message the user typed, as shown (agyUserText): an untitled pane's title (agytitle.go)
+	cwd           string // workspace directory from leading persona-context:///workspace.txt (agydesktop.go)
+	parentID      string // parent conversation UUID from a subagent's opening SYSTEM_MESSAGE envelope (agydesktop.go)
+	systemPrompt  string // task prompt from a subagent's opening SYSTEM_MESSAGE envelope (agydesktop.go)
+	turn          AgyTurnEvidence
+	modTime       time.Time       // transcript file mtime in UTC, used as fallback UpdatedAt for herdr agy panes
+	size          int64           // transcript file Size in bytes: a herdr agy pane row's Rev (proto.Session.Rev)
+	plan          *proto.PlanInfo // latest confirmed update_steps checklist (agyplan)
 }
 
 type AgyHistory struct {
-	Token                string
-	ObservedWakeRevision string
-	Seq                  int
-	Items                []proto.Item
-	Usage                AgyTranscriptUsage
+	token                string
+	observedWakeRevision string
+	seq                  int
+	items                []proto.Item
+	usage                AgyTranscriptUsage
 	// A compact export can leave full tool output in its step directory.
-	Outputs             map[string]int
-	Media               map[string]AgyMedia
-	StepHashes          map[int][32]byte
-	CheckpointSummary   string
-	CheckpointSeq       int
-	CheckpointSeqLatest bool
+	outputs             map[string]int
+	media               map[string]AgyMedia
+	stepHashes          map[int][32]byte
+	checkpointSummary   string
+	checkpointSeq       int
+	checkpointSeqLatest bool
 }
 
 type AgyRevision struct {
-	Length  int
-	Hash    [32]byte
-	Branch  string
-	Native  string
-	Rewrite string
-	Steps   []AgyStepMemo
-	Full    os.FileInfo // snapshot that supplied restored text
+	length  int
+	hash    [32]byte
+	branch  string
+	native  string
+	rewrite string
+	steps   []AgyStepMemo
+	full    os.FileInfo // snapshot that supplied restored text
 }
 
 // renderedHash hashes only the fields projected into transcript items so
@@ -157,41 +157,41 @@ func (s AgyStep) RenderedHash() [32]byte {
 		writeLen(len(v))
 		_, _ = h.Write(v)
 	}
-	write(s.Type)
-	write(s.Source)
-	if s.Steered {
+	write(s.typ)
+	write(s.source)
+	if s.steered {
 		write("1")
 	} else {
 		write("")
 	}
-	write(s.Content)
-	write(s.ClientMsgID)
-	write(s.Thinking)
-	write(s.Error)
-	write(promptnotice.RenderedStatus(s.Status))
-	if len(s.TruncatedFields) == 0 {
+	write(s.content)
+	write(s.clientMsgID)
+	write(s.thinking)
+	write(s.error)
+	write(promptnotice.RenderedStatus(s.status))
+	if len(s.truncatedFields) == 0 {
 		writeLen(0)
 	} else {
-		n := len(s.TruncatedFields) - 1
-		for _, f := range s.TruncatedFields {
+		n := len(s.truncatedFields) - 1
+		for _, f := range s.truncatedFields {
 			n += len(f)
 		}
 		writeLen(n)
-		for i, f := range s.TruncatedFields {
+		for i, f := range s.truncatedFields {
 			if i > 0 {
 				_, _ = h.Write([]byte{0})
 			}
 			_, _ = io.WriteString(h, f)
 		}
 	}
-	writeBytes(bytes.TrimSpace(s.Media))
-	for _, tc := range s.ToolCalls {
+	writeBytes(bytes.TrimSpace(s.media))
+	for _, tc := range s.toolCalls {
 		if tc == nil {
 			write("")
 			continue
 		}
-		write(tc.Name)
-		writeBytes(bytes.TrimSpace(tc.Args))
+		write(tc.name)
+		writeBytes(bytes.TrimSpace(tc.args))
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])
@@ -207,17 +207,17 @@ func StepsRewritten(oldSteps, newSteps []AgyStepMemo) bool {
 	}
 	bySeq := make(map[int]AgyStepMemo, len(newSteps))
 	for _, s := range newSteps {
-		bySeq[s.Seq] = s
+		bySeq[s.seq] = s
 	}
 	for _, prev := range oldSteps {
-		cur, ok := bySeq[prev.Seq]
+		cur, ok := bySeq[prev.seq]
 		if !ok {
 			return true
 		}
-		if cur.Key != prev.Key {
+		if cur.key != prev.key {
 			return true
 		}
-		if cur.Rendered != prev.Rendered && !prev.Running {
+		if cur.rendered != prev.rendered && !prev.running {
 			return true
 		}
 	}
@@ -272,24 +272,24 @@ func ReadFile(brain *os.Root, path string) ([]byte, error) {
 // A same-step completion replaces its earlier record. A rewind invalidates the
 // abandoned tail and gives replacement steps a new identity.
 func ParseSteps(raw []byte, conversation string) ([]AgyStep, AgyRevision) {
-	f := AgyFold{Conversation: conversation}
+	f := AgyFold{conversation: conversation}
 	f.Add(raw)
-	return f.Steps, f.Revision(len(raw), sha256.Sum256(raw))
+	return f.steps, f.Revision(len(raw), sha256.Sum256(raw))
 }
 
 // parseAgyStepsMeta parses steps for metadata/usage/subagent inspection without full hashes or revision digests.
 func ParseStepsMeta(raw []byte, conversation string) []AgyStep {
-	f := AgyFold{Conversation: conversation}
+	f := AgyFold{conversation: conversation}
 	f.AddWithMode(raw, true)
-	return f.Steps
+	return f.steps
 }
 
 // Fold is parseAgySteps' state after the complete lines it has read: the Steps kept and the Branch and Native
 // revisions so far. Each line folds in on its own, so lines appended later go on from it (agyParse, agypane.go).
 type AgyFold struct {
-	Conversation   string
-	Steps          []AgyStep
-	Branch, Native string
+	conversation   string
+	steps          []AgyStep
+	branch, native string
 }
 
 // add folds raw's lines in, raw starting at a line.
@@ -298,9 +298,9 @@ func (f *AgyFold) Add(raw []byte) {
 }
 
 func (f *AgyFold) AddWithMode(raw []byte, metaOnly bool) {
-	Steps, rev := f.Steps, AgyRevision{Branch: f.Branch, Native: f.Native}
-	conversation := f.Conversation
-	defer func() { f.Steps, f.Branch, f.Native = Steps, rev.Branch, rev.Native }()
+	Steps, rev := f.steps, AgyRevision{branch: f.branch, native: f.native}
+	conversation := f.conversation
+	defer func() { f.steps, f.branch, f.native = Steps, rev.branch, rev.native }()
 	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 || line[0] != '{' {
@@ -311,71 +311,71 @@ func (f *AgyFold) AddWithMode(raw []byte, metaOnly bool) {
 			continue
 		}
 		if !metaOnly {
-			step.Rendered = step.RenderedHash()
+			step.rendered = step.RenderedHash()
 		}
-		if step.Index != nil && *step.Index >= 0 {
-			step.Seq = *step.Index + 1
+		if step.index != nil && *step.index >= 0 {
+			step.seq = *step.index + 1
 		} else if len(Steps) > 0 {
-			step.Seq = Steps[len(Steps)-1].Seq + 1
+			step.seq = Steps[len(Steps)-1].seq + 1
 		} else {
-			step.Seq = 1
+			step.seq = 1
 		}
 		at := len(Steps)
-		if len(Steps) > 0 && step.Seq <= Steps[len(Steps)-1].Seq {
+		if len(Steps) > 0 && step.seq <= Steps[len(Steps)-1].seq {
 			last := Steps[len(Steps)-1]
 			// A step whose sequence nothing retained has is a late arrival, not a rewind: parallel tool calls are
 			// exported as they finish, so a call that fails at once lands before its sibling's result. It takes its
 			// place in order, keeps the Branch (every item ID) and marks the content as changed.
 			floor := len(Steps) - 1
-			for floor >= 0 && Steps[floor].Seq > step.Seq {
+			for floor >= 0 && Steps[floor].seq > step.seq {
 				floor--
 			}
 			updatesRunning := false
 			if floor >= 0 {
 				prev := Steps[floor]
-				if prev.Seq == step.Seq && step.Type == prev.Type && prev.CreatedAt == step.CreatedAt {
-					updatesRunning = liveStatus(prev.Status)
-					if prev.Type == "GENERIC" {
-						step.BackgroundStart = prev.BackgroundStart
-						if step.BackgroundStart == "" && updatesRunning && BackgroundNotice(prev.Content) != "" {
-							step.BackgroundStart = prev.Content
+				if prev.seq == step.seq && step.typ == prev.typ && prev.createdAt == step.createdAt {
+					updatesRunning = liveStatus(prev.status)
+					if prev.typ == "GENERIC" {
+						step.backgroundStart = prev.backgroundStart
+						if step.backgroundStart == "" && updatesRunning && BackgroundNotice(prev.content) != "" {
+							step.backgroundStart = prev.content
 						}
 					}
 				}
 			}
-			if step.Seq < last.Seq && (floor < 0 || Steps[floor].Seq != step.Seq) {
+			if step.seq < last.seq && (floor < 0 || Steps[floor].seq != step.seq) {
 				at = floor + 1
 				if !metaOnly {
 					sum := sha256.Sum256(line)
-					rev.Native = fmt.Sprintf("%x", sum[:10])
+					rev.native = fmt.Sprintf("%x", sum[:10])
 				}
-			} else if step.Seq < last.Seq && (updatesRunning || step.BackgroundStart != "") {
+			} else if step.seq < last.seq && (updatesRunning || step.backgroundStart != "") {
 				// An earlier RUNNING step (such as a background tool call) finished after later Steps were logged.
 				// Update it in place without treating it as a Branch rewind or discarding later Steps.
-				step.Branch = Steps[floor].Branch
-				step.Key = Steps[floor].Key
+				step.branch = Steps[floor].branch
+				step.key = Steps[floor].key
 				Steps[floor] = step
 				continue
 			} else {
-				if step.Seq < last.Seq || step.Type != last.Type || step.CreatedAt != last.CreatedAt {
-					rev.Branch = Digest(rev.Branch + "\n" + string(line))
-					rev.Native = ""
-				} else if !metaOnly && !liveStatus(last.Status) && step.Rendered != last.Rendered {
+				if step.seq < last.seq || step.typ != last.typ || step.createdAt != last.createdAt {
+					rev.branch = Digest(rev.branch + "\n" + string(line))
+					rev.native = ""
+				} else if !metaOnly && !liveStatus(last.status) && step.rendered != last.rendered {
 					sum := sha256.Sum256(line)
-					rev.Native = fmt.Sprintf("%x", sum[:10])
+					rev.native = fmt.Sprintf("%x", sum[:10])
 				}
-				for len(Steps) > 0 && Steps[len(Steps)-1].Seq >= step.Seq {
+				for len(Steps) > 0 && Steps[len(Steps)-1].seq >= step.seq {
 					Steps = Steps[:len(Steps)-1]
 				}
 				at = len(Steps)
 			}
 		}
 		// Pane item IDs mix in the conversation to isolate pane switches; suffixes survive completions.
-		step.Branch = rev.Branch
-		if !metaOnly || step.Type == "USER_INPUT" || step.Type == "CHECKPOINT" || (step.Type == "PLANNER_RESPONSE" && slices.ContainsFunc(step.ToolCalls, func(tc *AgyToolCall) bool {
-			return tc != nil && strings.TrimPrefix(strings.TrimSpace(tc.Name), "default_api:") == "invoke_subagent"
+		step.branch = rev.branch
+		if !metaOnly || step.typ == "USER_INPUT" || step.typ == "CHECKPOINT" || (step.typ == "PLANNER_RESPONSE" && slices.ContainsFunc(step.toolCalls, func(tc *AgyToolCall) bool {
+			return tc != nil && strings.TrimPrefix(strings.TrimSpace(tc.name), "default_api:") == "invoke_subagent"
 		})) {
-			step.Key = strconv.Itoa(step.Seq) + "@" + Digest(conversation+"\n"+step.CreatedAt+"\n"+rev.Branch)
+			step.key = strconv.Itoa(step.seq) + "@" + Digest(conversation+"\n"+step.createdAt+"\n"+rev.branch)
 		}
 		Steps = slices.Insert(Steps, at, step)
 	}
@@ -383,13 +383,13 @@ func (f *AgyFold) AddWithMode(raw []byte, metaOnly bool) {
 
 // revision is the fold's Revision for the length bytes it read, whose SHA-256 is hash.
 func (f *AgyFold) Revision(Length int, Hash [32]byte) AgyRevision {
-	rev := AgyRevision{Length: Length, Hash: Hash, Branch: f.Branch, Native: f.Native, Steps: make([]AgyStepMemo, len(f.Steps))}
-	for i, s := range f.Steps {
-		rev.Steps[i] = AgyStepMemo{
-			Seq:      s.Seq,
-			Key:      s.Key,
-			Rendered: s.Rendered,
-			Running:  liveStatus(s.Status),
+	rev := AgyRevision{length: Length, hash: Hash, branch: f.branch, native: f.native, steps: make([]AgyStepMemo, len(f.steps))}
+	for i, s := range f.steps {
+		rev.steps[i] = AgyStepMemo{
+			seq:      s.seq,
+			key:      s.key,
+			rendered: s.rendered,
+			running:  liveStatus(s.status),
 		}
 	}
 	return rev
@@ -402,11 +402,11 @@ func agyImagePath(ref string) string           { return agytext.ImagePath(ref) }
 func agyLocalFileURLToPath(dest string) string { return filelinks.LocalFileURLToPath(dest) }
 
 func isAgyInterruptedStep(step AgyStep) bool {
-	return promptnotice.InterruptedErrorStep(step.Type, step.Status, step.Error, step.Content)
+	return promptnotice.InterruptedErrorStep(step.typ, step.status, step.error, step.content)
 }
 
 func isAgyCancelledErrorStep(step AgyStep) bool {
-	return promptnotice.CancelledErrorStep(step.Type, step.Status)
+	return promptnotice.CancelledErrorStep(step.typ, step.status)
 }
 
 func isAgyCompactCommand(text string) bool { return agytext.IsCompactCommand(text) }
@@ -428,34 +428,34 @@ func agyAssistantText(raw string) string { return agytext.AssistantText(raw) }
 // Match the opaque, branch-specific native step identities written by the AGY companion.
 func (s AgyStep) WakeKey() string {
 	index, identity, fallback := "", "", ""
-	if s.Index != nil {
-		index = strconv.Itoa(*s.Index)
+	if s.index != nil {
+		index = strconv.Itoa(*s.index)
 	}
-	if s.CreatedAt != "" || s.Branch != "" {
-		identity = Digest(s.CreatedAt + "\n" + s.Branch)
+	if s.createdAt != "" || s.branch != "" {
+		identity = Digest(s.createdAt + "\n" + s.branch)
 	}
-	if s.CreatedAt == "" {
-		fallback = s.Content
+	if s.createdAt == "" {
+		fallback = s.content
 	}
-	return Digest(strings.Join([]string{index, s.Type, identity, fallback}, "\n"))
+	return Digest(strings.Join([]string{index, s.typ, identity, fallback}, "\n"))
 }
 
 func ExportedWork(step AgyStep) bool {
-	if step.Type == "GENERIC" || step.Type == "CHECKPOINT" || len(step.ToolCalls) > 0 {
+	if step.typ == "GENERIC" || step.typ == "CHECKPOINT" || len(step.toolCalls) > 0 {
 		return true
 	}
-	return step.Type == "PLANNER_RESPONSE" && strings.TrimSpace(step.Content) != ""
+	return step.typ == "PLANNER_RESPONSE" && strings.TrimSpace(step.content) != ""
 }
 
 func ExplicitInput(step AgyStep) bool {
-	return step.Type == "USER_INPUT" && (step.Source == "" || step.Source == "USER_EXPLICIT")
+	return step.typ == "USER_INPUT" && (step.source == "" || step.source == "USER_EXPLICIT")
 }
 
 func StepIndex(step AgyStep) int {
-	if step.Index != nil {
-		return *step.Index
+	if step.index != nil {
+		return *step.index
 	}
-	return step.Seq - 1
+	return step.seq - 1
 }
 
 // agyFilterRetriedInputs mirrors the companion's withoutRetriedInputs using persisted automatic-retry markers.
@@ -478,7 +478,7 @@ func FilterRetriedInputs(Steps []AgyStep, retries *agyinput.Retries) []AgyStep {
 			if StepIndex(step) <= marker.Base() || inputs < marker.InputCount() {
 				continue
 			}
-			at, err := time.Parse(time.RFC3339Nano, step.CreatedAt)
+			at, err := time.Parse(time.RFC3339Nano, step.createdAt)
 			hasAt := err == nil && !at.IsZero()
 			atMs := 0.0
 			if hasAt {
@@ -488,7 +488,7 @@ func FilterRetriedInputs(Steps []AgyStep, retries *agyinput.Retries) []AgyStep {
 				}
 			}
 			if input {
-				if step.Steered || promptnotice.ComparableText(agyUserText(step.Content)) != marker.Text() {
+				if step.steered || promptnotice.ComparableText(agyUserText(step.content)) != marker.Text() {
 					break
 				}
 				if First {
@@ -505,7 +505,7 @@ func FilterRetriedInputs(Steps []AgyStep, retries *agyinput.Retries) []AgyStep {
 			}
 			// As in the companion's withoutRetriedInputs: a non-401 error between the owner and the retried
 			// input stays visible; only exported work, an out-of-window step or another explicit input stops the scan.
-			if step.Type == "ERROR_MESSAGE" && hasAt && atMs <= marker.RetriedAt() && agyinput.Transient401(step.Error, step.Content) {
+			if step.typ == "ERROR_MESSAGE" && hasAt && atMs <= marker.RetriedAt() && agyinput.Transient401(step.error, step.content) {
 				hidden[i] = true
 			}
 		}
@@ -534,12 +534,12 @@ func PrepareInputs(Steps []AgyStep, steered *agyinput.Steered, retrySets ...*agy
 	ordinal, changed := 0, false
 	for _, step := range Steps {
 		if ExplicitInput(step) {
-			raw := agyUserText(step.Content)
+			raw := agyUserText(step.content)
 			ordinal++
-			if step.Steered || !isAgyCompactCommand(raw) && steered.Matches(ordinal, promptnotice.ComparableText(raw), step.ClientMsgID) {
-				if !step.Steered {
-					step.Steered = true
-					step.Rendered = step.RenderedHash()
+			if step.steered || !isAgyCompactCommand(raw) && steered.Matches(ordinal, promptnotice.ComparableText(raw), step.clientMsgID) {
+				if !step.steered {
+					step.steered = true
+					step.rendered = step.RenderedHash()
 					changed = true
 				}
 			}
@@ -555,7 +555,7 @@ func PrepareInputs(Steps []AgyStep, steered *agyinput.Steered, retrySets ...*agy
 func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) AgyHistory {
 	var history AgyHistory
 	if len(Steps) > 0 {
-		history.StepHashes = make(map[int][32]byte, len(Steps))
+		history.stepHashes = make(map[int][32]byte, len(Steps))
 	}
 	var pairing agyplan.StepPairing
 	if fallback.IsZero() {
@@ -572,53 +572,53 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 		if pendingNotice == nil {
 			return
 		}
-		if base, ok := history.StepHashes[Seq]; ok {
-			history.StepHashes[Seq] = pendingNotice.MixStepHash(base)
+		if base, ok := history.stepHashes[Seq]; ok {
+			history.stepHashes[Seq] = pendingNotice.MixStepHash(base)
 		}
 		ts := fallback
 		if parsed, err := time.Parse(time.RFC3339Nano, pendingNotice.TS()); err == nil && !parsed.IsZero() {
 			ts = parsed
 		}
-		history.Items = append(history.Items, proto.Item{ID: pendingNoticeKey + "#1", Seq: Seq, TS: ts,
+		history.items = append(history.items, proto.Item{ID: pendingNoticeKey + "#1", Seq: Seq, TS: ts,
 			Role: "system", Kind: proto.KindNotice, Text: pendingNotice.Text()})
 		pendingNotice = nil
 	}
 	for _, step := range Steps {
-		history.Seq = step.Seq
-		history.StepHashes[step.Seq] = step.Rendered
-		at, err := time.Parse(time.RFC3339Nano, step.CreatedAt)
+		history.seq = step.seq
+		history.stepHashes[step.seq] = step.rendered
+		at, err := time.Parse(time.RFC3339Nano, step.createdAt)
 		if err != nil || at.IsZero() {
 			at = fallback
 		}
 		add := func(suffix, role, kind, text string) *proto.Item {
-			history.Items = append(history.Items, proto.Item{ID: step.Key + "#" + suffix, Seq: step.Seq,
+			history.items = append(history.items, proto.Item{ID: step.key + "#" + suffix, Seq: step.seq,
 				Role: role, Kind: kind, TS: at, Text: text})
-			return &history.Items[len(history.Items)-1]
+			return &history.items[len(history.items)-1]
 		}
 		addMedia := func(role, toolUseID, clientMsgID string, attached map[string]bool) {
 			var entries []json.RawMessage
-			if len(step.Media) == 0 || json.Unmarshal(step.Media, &entries) != nil {
+			if len(step.media) == 0 || json.Unmarshal(step.media, &entries) != nil {
 				return
 			}
 			for index, entry := range entries {
 				var mediaItem AgyMedia
-				if json.Unmarshal(entry, &mediaItem) != nil || !mediaItem.IsImage() || attached[agytext.ImagePath(mediaItem.URI)] {
+				if json.Unmarshal(entry, &mediaItem) != nil || !mediaItem.IsImage() || attached[agytext.ImagePath(mediaItem.uri)] {
 					continue
 				}
 				image := add("media"+strconv.Itoa(index), role, proto.KindImage, "")
 				image.ToolUseID, image.ClientMsgID = toolUseID, clientMsgID
-				image.Image = &proto.Image{Mime: mediaItem.Mime, Lazy: true}
-				if history.Media == nil {
-					history.Media = make(map[string]AgyMedia)
+				image.Image = &proto.Image{Mime: mediaItem.mime, Lazy: true}
+				if history.media == nil {
+					history.media = make(map[string]AgyMedia)
 				}
-				history.Media[image.ID] = mediaItem
+				history.media[image.ID] = mediaItem
 			}
 		}
 		// Per the companion projection, a system message starts a new exchange only once work resumes.
 		// Block -1 precedes that work at its sequence, even if a watch already passed the notification.
-		plannerWork := step.Type == "PLANNER_RESPONSE" && (strings.TrimSpace(step.Content) != "" ||
-			strings.TrimSpace(step.Thinking) != "" || len(step.ToolCalls) != 0)
-		if plannerWork || step.Type == "GENERIC" || (step.Type == "ERROR_MESSAGE" && !isAgyInterruptedStep(step)) {
+		plannerWork := step.typ == "PLANNER_RESPONSE" && (strings.TrimSpace(step.content) != "" ||
+			strings.TrimSpace(step.thinking) != "" || len(step.toolCalls) != 0)
+		if plannerWork || step.typ == "GENERIC" || (step.typ == "ERROR_MESSAGE" && !isAgyInterruptedStep(step)) {
 			observed := false
 			if delivered != "" && len(receipts) > 0 {
 				link := priorWakeKey + " " + step.WakeKey()
@@ -628,12 +628,12 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				}
 			}
 			if delivered != "" && (notified || observed) {
-				history.Items = append(history.Items, proto.Item{ID: delivered + "#-1", Seq: step.Seq, TS: at,
+				history.items = append(history.items, proto.Item{ID: delivered + "#-1", Seq: step.seq, TS: at,
 					Role: "system", Kind: proto.KindNotice, Wake: true, Text: transcript.BackgroundTaskUpdate})
 			}
 			delivered, notified = "", false
-			if step.Type == "PLANNER_RESPONSE" && stepIsDone(step.Status) && step.Error == "" && strings.TrimSpace(step.Content) != "" && len(step.ToolCalls) == 0 {
-				delivered = step.Key
+			if step.typ == "PLANNER_RESPONSE" && stepIsDone(step.status) && step.error == "" && strings.TrimSpace(step.content) != "" && len(step.toolCalls) == 0 {
+				delivered = step.key
 				if len(receipts) > 0 {
 					priorWakeKey = step.WakeKey()
 				}
@@ -641,25 +641,25 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 		}
 		// A call's result follows its planner step. One that never came (interrupted, dropped) must not stay queued
 		// to take the next result, which would shift every later result onto the wrong call.
-		pairing.ObserveType(step.Type)
-		switch step.Type {
+		pairing.ObserveType(step.typ)
+		switch step.typ {
 		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
 			notified = delivered != ""
 		case "USER_INPUT":
-			if step.Source == "" || step.Source == "USER_EXPLICIT" {
-				rawText := agyUserText(step.Content)
+			if step.source == "" || step.source == "USER_EXPLICIT" {
+				rawText := agyUserText(step.content)
 				compact := isAgyCompactCommand(rawText)
-				steered := step.Steered && !compact
+				steered := step.steered && !compact
 				if !steered {
 					flushPendingNotice(lastSeq)
 				}
 				delivered, notified = "", false
 				if compact {
-					add("0", "system", proto.KindNotice, transcript.CompactNotice).ClientMsgID = step.ClientMsgID
+					add("0", "system", proto.KindNotice, transcript.CompactNotice).ClientMsgID = step.clientMsgID
 					break
 				}
 				if !steered {
-					history.Usage.Turns++
+					history.usage.turns++
 				}
 				text := rawText
 				if visible := transcript.StripAutomaticPromptContext(text); visible != text {
@@ -667,38 +667,38 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				}
 				if text != "" {
 					it := add("0", "user", proto.KindText, text)
-					it.ClientMsgID, it.Queued = step.ClientMsgID, steered
+					it.ClientMsgID, it.Queued = step.clientMsgID, steered
 				}
-				beforeMedia := len(history.Items)
-				addMedia("user", "", step.ClientMsgID, agyAttachedImagePaths(text))
+				beforeMedia := len(history.items)
+				addMedia("user", "", step.clientMsgID, agyAttachedImagePaths(text))
 				if steered {
-					for i := beforeMedia; i < len(history.Items); i++ {
-						history.Items[i].Queued = true
+					for i := beforeMedia; i < len(history.items); i++ {
+						history.items[i].Queued = true
 					}
 				}
-				if step.PromptNotice != nil {
-					pendingNoticeKey, pendingNotice = step.Key, step.PromptNotice
+				if step.promptNotice != nil {
+					pendingNoticeKey, pendingNotice = step.key, step.promptNotice
 				}
 			}
 		case "CHECKPOINT":
-			pre := history.Usage.ContextTokens
+			pre := history.usage.contextTokens
 			if _, stepCtx, _, ok := step.TokenUsage(); ok && stepCtx > 0 {
 				pre = stepCtx
 			}
-			history.Usage.ObserveCheckpoint()
-			if summary := strings.TrimSpace(step.Content); summary != "" {
-				history.CheckpointSummary = summary
-				history.CheckpointSeq = step.Seq
-				history.CheckpointSeqLatest = true
+			history.usage.ObserveCheckpoint()
+			if summary := strings.TrimSpace(step.content); summary != "" {
+				history.checkpointSummary = summary
+				history.checkpointSeq = step.seq
+				history.checkpointSeqLatest = true
 			} else {
-				history.CheckpointSeqLatest = false
+				history.checkpointSeqLatest = false
 			}
 			it := add("0", "system", proto.KindNotice, transcript.CompactedNotice)
 			if pre > 0 {
 				it.Compact = &proto.Compact{PreTokens: pre}
 			}
 		case "PLANNER_RESPONSE":
-			if failure := promptnotice.PlannerFailure(step.Status, step.Error, step.Content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
 				if failure.Kind() == promptnotice.FailureError {
 					text := failure.Text()
 					if !strings.HasPrefix(text, "API Error:") {
@@ -709,9 +709,9 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				break
 			}
 			stepModel := step.NormalizedModel()
-			stepUsage, HasUsage := history.Usage.ObservePlanner(step)
-			firstIdx := len(history.Items)
-			for _, part := range []struct{ kind, text string }{{proto.KindThinking, step.Thinking}, {proto.KindText, step.Content}} {
+			stepUsage, HasUsage := history.usage.ObservePlanner(step)
+			firstIdx := len(history.items)
+			for _, part := range []struct{ kind, text string }{{proto.KindThinking, step.thinking}, {proto.KindText, step.content}} {
 				if text := strings.TrimSpace(part.text); text != "" {
 					if part.kind == proto.KindText {
 						clean, vizRefs := transcript.SplitVisualizations(agyAssistantText(text))
@@ -730,44 +730,44 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 					it.Model = stepModel
 				}
 			}
-			truncatedCalls := slices.Contains(step.TruncatedFields, "tool_calls")
-			pairing.StartPlanner(step.Seq, step.Index, len(step.ToolCalls))
-			for k, call := range step.ToolCalls {
+			truncatedCalls := slices.Contains(step.truncatedFields, "tool_calls")
+			pairing.StartPlanner(step.seq, step.index, len(step.toolCalls))
+			for k, call := range step.toolCalls {
 				if call == nil {
 					continue
 				}
-				name, input := agyToolInput(call.Name, call.Args, truncatedCalls)
-				callID := fmt.Sprintf("call_%s_%d", step.Key, k)
+				name, input := agyToolInput(call.name, call.args, truncatedCalls)
+				callID := fmt.Sprintf("call_%s_%d", step.key, k)
 				it := add("tool"+strconv.Itoa(k), "assistant", proto.KindToolUse, "")
 				it.Model = stepModel
 				it.ToolName, it.ToolInput, it.ToolUseID = name, input, callID
-				pairing.Record(k, callID, call.Name, call.Args, at)
+				pairing.Record(k, callID, call.name, call.args, at)
 			}
-			if HasUsage && len(history.Items) > firstIdx {
-				history.Items[firstIdx].Usage = []proto.TokenUsage{stepUsage}
+			if HasUsage && len(history.items) > firstIdx {
+				history.items[firstIdx].Usage = []proto.TokenUsage{stepUsage}
 			}
 		case "GENERIC":
-			text := agyToolOutput(step.Content)
-			if step.Error != "" {
-				text = step.Error
+			text := agyToolOutput(step.content)
+			if step.error != "" {
+				text = step.error
 			}
-			callID, planSnap := pairing.Resolve(step.Seq, step.Index, "call_"+step.Key+"_0", step.Error, step.Status, text, at)
+			callID, planSnap := pairing.Resolve(step.seq, step.index, "call_"+step.key+"_0", step.error, step.status, text, at)
 			it := add("0", "user", proto.KindToolResult, text)
-			it.ToolUseID, it.IsError, it.PlanSnapshot = callID, step.Error != "" || stepStatus(step.Status) == "ERROR", planSnap
-			if step.Error == "" && (slices.Contains(step.TruncatedFields, "content") || transcript.IsAntigravityExternalOutputNotice(text)) {
-				if history.Outputs == nil {
-					history.Outputs = make(map[string]int)
+			it.ToolUseID, it.IsError, it.PlanSnapshot = callID, step.error != "" || stepStatus(step.status) == "ERROR", planSnap
+			if step.error == "" && (slices.Contains(step.truncatedFields, "content") || transcript.IsAntigravityExternalOutputNotice(text)) {
+				if history.outputs == nil {
+					history.outputs = make(map[string]int)
 				}
-				history.Outputs[it.ID] = step.Seq - 1
+				history.outputs[it.ID] = step.seq - 1
 			}
 			addMedia("assistant", callID, "", nil)
 		case "ERROR_MESSAGE":
 			if isAgyInterruptedStep(step) {
 				break
 			}
-			text := step.Error
+			text := step.error
 			if text == "" {
-				text = step.Content
+				text = step.content
 			}
 			if text == "" {
 				text = "Error"
@@ -777,12 +777,12 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 			}
 			add("0", "assistant", proto.KindText, text)
 		}
-		lastSeq = step.Seq
+		lastSeq = step.seq
 	}
 	flushPendingNotice(lastSeq)
-	history.Usage.Plan = pairing.Plan()
+	history.usage.plan = pairing.Plan()
 	if len(matchedWakes) > 0 {
-		history.ObservedWakeRevision = Digest(strings.Join(matchedWakes, "\n"))
+		history.observedWakeRevision = Digest(strings.Join(matchedWakes, "\n"))
 	}
 	return history
 }

@@ -27,16 +27,16 @@ func (n *Node) applyAgyActivity(s *proto.Session, turn agyTurnEvidence) {
 		s.SetActivityParts("", "")
 		return
 	}
-	s.Activity, s.ActivityAt = turn.Activity, nil
+	s.Activity, s.ActivityAt = turn.Activity(), nil
 	if s.Activity == "" {
 		s.SetActivityParts("", "")
 		return
 	}
-	if !turn.ActivityAt.IsZero() {
-		at := turn.ActivityAt.UTC()
+	if !turn.ActivityAt().IsZero() {
+		at := turn.ActivityAt().UTC()
 		s.ActivityAt = &at
 	}
-	s.SetActivityParts(transcript.ActivityParts(turn.Activity, turn.ActivityWords))
+	s.SetActivityParts(transcript.ActivityParts(turn.Activity(), turn.ActivityWords()))
 }
 
 // applyAgyTurnEvidence annotates the engine state for readers. The engine still supplies the control state.
@@ -44,32 +44,32 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 	if conversation == "" || n.agyConversation(s.SessionID, s.PaneID) != conversation {
 		return
 	}
-	s.LastText = turn.LastText
+	s.LastText = turn.LastText()
 	n.applyAgyActivity(s, turn)
-	if s.Status != proto.StatusWorking && (turn.TurnError != "" || turn.TurnErrorKind != "") {
-		s.TurnError = firstNonEmpty(s.TurnError, turn.TurnError)
-		s.TurnErrorKind = firstNonEmpty(s.TurnErrorKind, turn.TurnErrorKind)
-		s.TurnErrorCode = firstNonEmpty(s.TurnErrorCode, turn.TurnErrorCode)
-		if s.TurnErrorResetsAt == nil && turn.TurnErrorResetsAt != nil {
-			t := *turn.TurnErrorResetsAt
+	if s.Status != proto.StatusWorking && (turn.TurnError() != "" || turn.TurnErrorKind() != "") {
+		s.TurnError = firstNonEmpty(s.TurnError, turn.TurnError())
+		s.TurnErrorKind = firstNonEmpty(s.TurnErrorKind, turn.TurnErrorKind())
+		s.TurnErrorCode = firstNonEmpty(s.TurnErrorCode, turn.TurnErrorCode())
+		if s.TurnErrorResetsAt == nil && turn.TurnErrorResetsAt() != nil {
+			t := *turn.TurnErrorResetsAt()
 			s.TurnErrorResetsAt = &t
 		}
-		s.TurnErrorAfterWork = s.TurnErrorAfterWork || turn.TurnErrorAfterWork
-		s.TurnErrorResumes = s.TurnErrorResumes || turn.TurnErrorResumes
+		s.TurnErrorAfterWork = s.TurnErrorAfterWork || turn.TurnErrorAfterWork()
+		s.TurnErrorResumes = s.TurnErrorResumes || turn.TurnErrorResumes()
 	}
 	n.mu.Lock()
 	report := n.agyReports[s.PaneID]
 	n.mu.Unlock()
-	if report.conversation != conversation || turn.InputDigest == "" || report.promptDigest != turn.InputDigest ||
-		turn.InputSeq == 0 || turn.InputAt.IsZero() || turn.InputAt.After(report.at) ||
-		report.invocationSteps < turn.InputSeq || report.invocationSteps > turn.LastSeq {
+	if report.conversation != conversation || turn.InputDigest() == "" || report.promptDigest != turn.InputDigest() ||
+		turn.InputSeq() == 0 || turn.InputAt().IsZero() || turn.InputAt().After(report.at) ||
+		report.invocationSteps < turn.InputSeq() || report.invocationSteps > turn.LastSeq() {
 		return
 	}
 	switch s.Status {
 	case proto.StatusWorking:
-		s.NativeTurnVerified = report.event == "PreInvocation" && turn.FinalSeq <= report.invocationSteps && turn.CancelledSeq <= report.invocationSteps
+		s.NativeTurnVerified = report.event == "PreInvocation" && turn.FinalSeq() <= report.invocationSteps && turn.CancelledSeq() <= report.invocationSteps
 	case proto.StatusDone:
-		s.NativeTurnVerified = report.event == "Stop" && report.settled && turn.FinalSeq > report.invocationSteps &&
-			!turn.ReplyAt.IsZero() && !turn.ReplyAt.After(report.at)
+		s.NativeTurnVerified = report.event == "Stop" && report.settled && turn.FinalSeq() > report.invocationSteps &&
+			!turn.ReplyAt().IsZero() && !turn.ReplyAt().After(report.at)
 	}
 }

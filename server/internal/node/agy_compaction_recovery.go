@@ -51,7 +51,7 @@ func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *c
 	cursor := n.agyCompactions[id]
 	known := cursor != nil
 	if !known && (readable || startedNew) {
-		cursor = &agyCompactionCursor{seen: make(map[string]struct{}, len(u.Checkpoints))}
+		cursor = &agyCompactionCursor{seen: make(map[string]struct{}, len(u.Checkpoints()))}
 		if n.agyCompactions == nil {
 			n.agyCompactions = make(map[string]*agyCompactionCursor)
 		}
@@ -63,18 +63,18 @@ func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *c
 	}
 	var unmarkedBeforeNextInput int
 	needsRecovery := false
-	for _, checkpoint := range u.Checkpoints {
-		if _, seen := cursor.seen[checkpoint.Key]; seen {
+	for _, checkpoint := range u.Checkpoints() {
+		if _, seen := cursor.seen[checkpoint.Key()]; seen {
 			continue
 		}
-		cursor.seen[checkpoint.Key] = struct{}{}
-		if checkpoint.AfterInput == cursor.lastInput && cursor.explicitPending > 0 {
-			if checkpoint.Explicit {
+		cursor.seen[checkpoint.Key()] = struct{}{}
+		if checkpoint.AfterInput() == cursor.lastInput && cursor.explicitPending > 0 {
+			if checkpoint.Explicit() {
 				cursor.explicitPending--
 			} else {
 				unmarkedBeforeNextInput++
 			}
-		} else if !checkpoint.Explicit {
+		} else if !checkpoint.Explicit() {
 			needsRecovery = true
 		}
 	}
@@ -82,8 +82,8 @@ func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *c
 	// command from the same turn, after accounting for the checkpoints with an explicit marker.
 	needsRecovery = needsRecovery || unmarkedBeforeNextInput > cursor.explicitPending
 	cursor.explicitPending = max(0, cursor.explicitPending-unmarkedBeforeNextInput)
-	if u.LastInput != cursor.lastInput {
-		cursor.lastInput, cursor.explicitPending = u.LastInput, 0
+	if u.LastInput() != cursor.lastInput {
+		cursor.lastInput, cursor.explicitPending = u.LastInput(), 0
 	}
 	if known && needsRecovery {
 		n.contextCompacted(id)

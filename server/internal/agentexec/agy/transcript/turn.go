@@ -21,8 +21,8 @@ const ScreenErrorGap = 32
 
 // Preview remembers when a pane row's last text changed.
 type AgyPreview struct {
-	Text string
-	At   time.Time
+	text string
+	at   time.Time
 }
 
 // NextPreviews carries forward previews whose text is unchanged and whose time
@@ -34,9 +34,9 @@ func NextPreviews(previous map[string]AgyPreview, rows []proto.Session) map[stri
 		if row.LastText == "" {
 			continue
 		}
-		preview := AgyPreview{Text: row.LastText, At: row.UpdatedAt}
-		if old := previous[row.SessionID]; old.Text == preview.Text && old.At.Before(preview.At) {
-			preview.At = old.At
+		preview := AgyPreview{text: row.LastText, at: row.UpdatedAt}
+		if old := previous[row.SessionID]; old.text == preview.text && old.at.Before(preview.at) {
+			preview.at = old.at
 		}
 		current[row.SessionID] = preview
 	}
@@ -45,26 +45,26 @@ func NextPreviews(previous map[string]AgyPreview, rows []proto.Session) map[stri
 
 // TurnEvidence is the summarized terminal state of one AGY turn.
 type AgyTurnEvidence struct {
-	InputDigest  string
-	InputAt      time.Time
-	InputSeq     int
-	LastSeq      int
-	ReplyAt      time.Time
-	LastTextAt   time.Time
-	FinalSeq     int
-	CancelledSeq int
-	LastText     string
+	inputDigest  string
+	inputAt      time.Time
+	inputSeq     int
+	lastSeq      int
+	replyAt      time.Time
+	lastTextAt   time.Time
+	finalSeq     int
+	cancelledSeq int
+	lastText     string
 	// Activity / ActivityAt / ActivityWords describe the newest landed tool call
 	// no assistant text or new prompt came after.
-	Activity           string
-	ActivityAt         time.Time
-	ActivityWords      string
-	TurnError          string
-	TurnErrorKind      string
-	TurnErrorCode      string
-	TurnErrorResetsAt  *time.Time
-	TurnErrorAfterWork bool
-	TurnErrorResumes   bool
+	activity           string
+	activityAt         time.Time
+	activityWords      string
+	turnError          string
+	turnErrorKind      string
+	turnErrorCode      string
+	turnErrorResetsAt  *time.Time
+	turnErrorAfterWork bool
+	turnErrorResumes   bool
 }
 
 // ClassifyTurnErrorKind classifies a turn error into a product error category.
@@ -112,14 +112,14 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 	clearActivity := func() { actStep, actCall = nil, nil }
 	for i := range steps {
 		step := &steps[i]
-		out.LastSeq = step.Seq
-		switch step.Type {
+		out.lastSeq = step.seq
+		switch step.typ {
 		case "USER_INPUT":
-			text := userText(step.Content)
-			explicit := step.Source == "" || step.Source == "USER_EXPLICIT"
-			if explicit && step.Steered && !agytext.IsCompactCommand(text) {
+			text := userText(step.content)
+			explicit := step.source == "" || step.source == "USER_EXPLICIT"
+			if explicit && step.steered && !agytext.IsCompactCommand(text) {
 				inCompactTurn, final = false, nil
-				if step.PromptNotice != nil && step.PromptNotice.Err() != nil && strings.TrimSpace(step.PromptNotice.Err().TurnError()) != "" {
+				if step.promptNotice != nil && step.promptNotice.Err() != nil && strings.TrimSpace(step.promptNotice.Err().TurnError()) != "" {
 					promptErrStep = step
 				}
 				continue
@@ -137,35 +137,35 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			clearActivity()
 			if explicit {
 				input = step
-				if step.PromptNotice != nil && step.PromptNotice.Err() != nil && strings.TrimSpace(step.PromptNotice.Err().TurnError()) != "" {
+				if step.promptNotice != nil && step.promptNotice.Err() != nil && strings.TrimSpace(step.promptNotice.Err().TurnError()) != "" {
 					promptErrStep = step
 				}
 			}
 		case "PLANNER_RESPONSE":
 			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
-			if failure := promptnotice.PlannerFailure(step.Status, step.Error, step.Content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
 				clearActivity()
 				if failure.Kind() == promptnotice.FailureError {
 					turnErrStep, turnErrAfterWork = step, afterWork
 				} else {
-					cancelledSeq = step.Seq
+					cancelledSeq = step.seq
 				}
 				continue
 			}
-			if strings.TrimSpace(step.Content) != "" {
+			if strings.TrimSpace(step.content) != "" {
 				if !inCompactTurn {
 					reply = step
 				}
 				afterWork = true
 				clearActivity()
-				if !inCompactTurn && stepIsDone(step.Status) && len(step.ToolCalls) == 0 {
+				if !inCompactTurn && stepIsDone(step.status) && len(step.toolCalls) == 0 {
 					final = step
 				}
 			}
-			if len(step.ToolCalls) != 0 {
+			if len(step.toolCalls) != 0 {
 				afterWork = true
 			}
-			for _, call := range step.ToolCalls {
+			for _, call := range step.toolCalls {
 				if call == nil {
 					continue
 				}
@@ -178,7 +178,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			final = nil
 			clearActivity()
 			if CancelledErrorStep(*step) || InterruptedErrorStep(*step) {
-				cancelledSeq = step.Seq
+				cancelledSeq = step.seq
 				continue
 			}
 			turnErrStep = step
@@ -193,83 +193,83 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 		}
 	}
 	if actCall != nil {
-		actName, actArgs := agyinput.ToolInput(actCall.Name, actCall.Args, slices.Contains(actStep.TruncatedFields, "tool_calls"))
-		out.Activity, out.ActivityWords = transcript.ActivityWords(actName, actArgs)
-		out.ActivityAt, _ = time.Parse(time.RFC3339Nano, actStep.CreatedAt)
+		actName, actArgs := agyinput.ToolInput(actCall.name, actCall.args, slices.Contains(actStep.truncatedFields, "tool_calls"))
+		out.activity, out.activityWords = transcript.ActivityWords(actName, actArgs)
+		out.activityAt, _ = time.Parse(time.RFC3339Nano, actStep.createdAt)
 	}
 	if reply != nil {
-		out.LastText = snippet(agytext.AssistantText(reply.Content))
-		out.LastTextAt, _ = time.Parse(time.RFC3339Nano, reply.CreatedAt)
-		if edited, err := time.Parse(time.RFC3339Nano, reply.UpdatedAt); err == nil && edited.After(out.LastTextAt) {
-			out.LastTextAt = edited
+		out.lastText = snippet(agytext.AssistantText(reply.content))
+		out.lastTextAt, _ = time.Parse(time.RFC3339Nano, reply.createdAt)
+		if edited, err := time.Parse(time.RFC3339Nano, reply.updatedAt); err == nil && edited.After(out.lastTextAt) {
+			out.lastTextAt = edited
 		}
 	}
 	if turnErrStep == nil && promptErrStep != nil {
-		e := promptErrStep.PromptNotice.Err()
-		turnErrStep = &AgyStep{Error: e.TurnError(), TurnError: &AgyStepTurnError{TurnError: e.TurnError(),
-			TurnErrorKind: e.TurnErrorKind(), TurnErrorCode: e.TurnErrorCode(), TurnErrorResetsAt: e.TurnErrorResetsAt(),
-			TurnErrorAfterWork: e.TurnErrorAfterWork(), TurnErrorResumes: e.TurnErrorResumes()}}
+		e := promptErrStep.promptNotice.Err()
+		turnErrStep = &AgyStep{error: e.TurnError(), turnError: &AgyStepTurnError{turnError: e.TurnError(),
+			turnErrorKind: e.TurnErrorKind(), turnErrorCode: e.TurnErrorCode(), turnErrorResetsAt: e.TurnErrorResetsAt(),
+			turnErrorAfterWork: e.TurnErrorAfterWork(), turnErrorResumes: e.TurnErrorResumes()}}
 		turnErrAfterWork = afterWork
 	}
 	if turnErrStep != nil {
 		out.NoteTurnError(turnErrStep, turnErrAfterWork)
 	}
-	if input != nil && input.Index != nil {
-		out.InputAt, _ = time.Parse(time.RFC3339Nano, input.CreatedAt)
-		out.InputDigest = nodeclient.AgyPromptDigest(userText(input.Content))
-		out.InputSeq = input.Seq
+	if input != nil && input.index != nil {
+		out.inputAt, _ = time.Parse(time.RFC3339Nano, input.createdAt)
+		out.inputDigest = nodeclient.AgyPromptDigest(userText(input.content))
+		out.inputSeq = input.seq
 	}
-	if final != nil && final.Index != nil && out.LastText != "" {
-		out.ReplyAt, _ = time.Parse(time.RFC3339Nano, final.CreatedAt)
-		out.FinalSeq = final.Seq
+	if final != nil && final.index != nil && out.lastText != "" {
+		out.replyAt, _ = time.Parse(time.RFC3339Nano, final.createdAt)
+		out.finalSeq = final.seq
 	}
-	out.CancelledSeq = cancelledSeq
+	out.cancelledSeq = cancelledSeq
 	return out
 }
 
 // NoteTurnError records the error step that ended the turn.
 func (out *AgyTurnEvidence) NoteTurnError(step *AgyStep, afterWork bool) {
-	text := strings.TrimSpace(step.Error)
+	text := strings.TrimSpace(step.error)
 	if text == "" {
-		text = strings.TrimSpace(step.Content)
+		text = strings.TrimSpace(step.content)
 	}
-	if step.TurnError != nil && strings.TrimSpace(step.TurnError.TurnError) != "" {
-		text = strings.TrimSpace(step.TurnError.TurnError)
+	if step.turnError != nil && strings.TrimSpace(step.turnError.turnError) != "" {
+		text = strings.TrimSpace(step.turnError.turnError)
 	}
 	if text == "" {
 		text = "Error"
 	}
-	out.TurnError = text
-	out.TurnErrorAfterWork = afterWork
-	if step.TurnError != nil {
-		out.TurnErrorKind = strings.TrimSpace(step.TurnError.TurnErrorKind)
-		out.TurnErrorCode = strings.TrimSpace(step.TurnError.TurnErrorCode)
-		if step.TurnError.TurnErrorAfterWork {
-			out.TurnErrorAfterWork = true
+	out.turnError = text
+	out.turnErrorAfterWork = afterWork
+	if step.turnError != nil {
+		out.turnErrorKind = strings.TrimSpace(step.turnError.turnErrorKind)
+		out.turnErrorCode = strings.TrimSpace(step.turnError.turnErrorCode)
+		if step.turnError.turnErrorAfterWork {
+			out.turnErrorAfterWork = true
 		}
-		out.TurnErrorResumes = step.TurnError.TurnErrorResumes
-		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(step.TurnError.TurnErrorResetsAt)); err == nil {
-			out.TurnErrorResetsAt = &ts
+		out.turnErrorResumes = step.turnError.turnErrorResumes
+		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(step.turnError.turnErrorResetsAt)); err == nil {
+			out.turnErrorResetsAt = &ts
 		}
 	}
-	if out.TurnErrorKind == "" {
-		out.TurnErrorKind = ClassifyTurnErrorKind(text)
+	if out.turnErrorKind == "" {
+		out.turnErrorKind = ClassifyTurnErrorKind(text)
 	}
-	if out.TurnErrorCode == "" && assistantwire.InlineMediaBudgetErrorText(text) {
-		out.TurnErrorKind, out.TurnErrorCode = proto.TurnErrorUser, proto.TurnErrorMediaBudgetExceeded
+	if out.turnErrorCode == "" && assistantwire.InlineMediaBudgetErrorText(text) {
+		out.turnErrorKind, out.turnErrorCode = proto.TurnErrorUser, proto.TurnErrorMediaBudgetExceeded
 	}
-	if out.TurnErrorCode == "" && out.TurnErrorKind == proto.TurnErrorTransient && modelretry.CapacityUnavailable(text) {
-		out.TurnErrorCode = proto.TurnErrorCapacityUnavailable
+	if out.turnErrorCode == "" && out.turnErrorKind == proto.TurnErrorTransient && modelretry.CapacityUnavailable(text) {
+		out.turnErrorCode = proto.TurnErrorCapacityUnavailable
 	}
 }
 
 // WithScreenError applies a screen-only error as the turn's last step when it
 // lands within the allowed gap and no other error is recorded.
 func (out AgyTurnEvidence) WithScreenError(step AgyStep) AgyTurnEvidence {
-	if out.InputSeq == 0 || out.LastSeq != out.InputSeq || step.Seq <= out.InputSeq || step.Seq-out.InputSeq > ScreenErrorGap || out.TurnError != "" {
+	if out.inputSeq == 0 || out.lastSeq != out.inputSeq || step.seq <= out.inputSeq || step.seq-out.inputSeq > ScreenErrorGap || out.turnError != "" {
 		return out
 	}
-	out.LastSeq = step.Seq
+	out.lastSeq = step.seq
 	out.NoteTurnError(&step, false)
 	return out
 }

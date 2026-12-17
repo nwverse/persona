@@ -389,8 +389,8 @@ func (n *Node) resolveAgyContextIn(s *proto.Session, conversation string, pass *
 		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, s.Model, 0, int(s.ContextTokens)))
 	}
 	if s.UpdatedAt.IsZero() && conversation != "" {
-		if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && !u.ModTime.IsZero() {
-			s.UpdatedAt = u.ModTime
+		if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && !u.ModTime().IsZero() {
+			s.UpdatedAt = u.ModTime()
 		}
 	}
 	if bd := s.ContextBreakdown(); bd != nil && (bd.Source == proto.ContextBreakdownExact || s.ContextTokens > 0) {
@@ -403,9 +403,9 @@ func (n *Node) resolveAgyContextIn(s *proto.Session, conversation string, pass *
 	}
 	// The companion may have filtered out a rewound tail that is still on disk. Pair the
 	// local category weights with companion counts only when their observed usage agrees.
-	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && proto.Tokens32(u.ContextTokens) == s.ContextTokens &&
-		(s.OutputTokensValue() == 0 || int32(u.OutputTokens) == s.OutputTokensValue()) {
-		setAgyContextBreakdown(s, u.ContextStats)
+	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && proto.Tokens32(u.ContextTokens()) == s.ContextTokens &&
+		(s.OutputTokensValue() == 0 || int32(u.OutputTokens()) == s.OutputTokensValue()) {
+		setAgyContextBreakdown(s, u.ContextStats())
 	}
 }
 
@@ -571,7 +571,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	var steps []agyStep
 	var completeRead bool
 	if parsed := n.agyVerifiedSnapshot(filepath.Join(dir, conversation), rel); parsed != nil && agyExportReusable(info, now) && sameAgyExport(info, parsed.file) {
-		steps, completeRead = parsed.fold.Steps, parsed.length > 0 && int64(parsed.length) == info.Size()
+		steps, completeRead = parsed.fold.Steps(), parsed.length > 0 && int64(parsed.length) == info.Size()
 	} else {
 		raw, err := root.ReadFile(rel)
 		if err != nil {
@@ -580,16 +580,16 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 		end := bytes.LastIndexByte(raw, '\n') + 1
 		completeRead = end > 0 && end == len(raw) && int64(end) == info.Size()
 		if parsed != nil && parsed.length == end && sha256.Sum256(raw[:end]) == parsed.digestSum {
-			steps = parsed.fold.Steps
+			steps = parsed.fold.Steps()
 		} else {
 			steps = parseAgyStepsMeta(raw[:end], conversation)
 		}
 	}
 	steps = withAgyPromptNotices(root, agyPrepareInputs(steps, agyinput.ReadSteered(root), agyinput.ReadRetries(root)))
 	usage := extractAgyUsage(steps)
-	usage.Turn = summarizeAgyTurn(steps)
-	usage.ModTime = info.ModTime().UTC()
-	usage.Size = info.Size()
+	usage.SetTurn(summarizeAgyTurn(steps))
+	usage.SetModTime(info.ModTime().UTC())
+	usage.SetSize(info.Size())
 	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()
 	meta := agySessionMeta{agyTranscriptUsage: usage, background: agyBackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
 	meta.ownStrings()
@@ -609,12 +609,14 @@ func (n *Node) storeAgyMeta(key string, entry *agyMetaEntry) {
 // ownStrings copies the text the cache keeps out of the parsed steps, so a cached entry holds its own few bytes
 // rather than a whole step's content.
 func (m *agySessionMeta) ownStrings() {
-	m.First = strings.Clone(m.First)
-	m.SystemPrompt = strings.Clone(m.SystemPrompt)
-	m.Turn.LastText = strings.Clone(m.Turn.LastText)
-	m.Turn.Activity = strings.Clone(m.Turn.Activity)
-	m.Turn.ActivityWords = strings.Clone(m.Turn.ActivityWords)
-	m.Turn.TurnError = strings.Clone(m.Turn.TurnError)
+	m.SetFirst(strings.Clone(m.First()))
+	m.SetSystemPrompt(strings.Clone(m.SystemPrompt()))
+	turn := m.Turn()
+	turn.SetLastText(strings.Clone(turn.LastText()))
+	turn.SetActivity(strings.Clone(turn.Activity()))
+	turn.SetActivityWords(strings.Clone(turn.ActivityWords()))
+	turn.SetTurnError(strings.Clone(turn.TurnError()))
+	m.SetTurn(turn)
 }
 
 // mergeAgyTranscript populates a standalone agy pane row from its local transcript.
@@ -628,21 +630,21 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.apply(s)
-		n.applyAgyActivity(s, u.Turn) // the newest landed step, as a transcript row's activity (#26900)
-		if s.Model == "" && u.Model != "" {
-			s.Model = u.Model
+		n.applyAgyActivity(s, u.Turn()) // the newest landed step, as a transcript row's activity (#26900)
+		if s.Model == "" && u.Model() != "" {
+			s.Model = u.Model()
 		}
-		if u.OutputTokens > 0 {
-			s.SetOutputTokens(int(u.OutputTokens))
+		if u.OutputTokens() > 0 {
+			s.SetOutputTokens(int(u.OutputTokens()))
 		}
-		if s.UpdatedAt.IsZero() && !u.ModTime.IsZero() {
-			s.UpdatedAt = u.ModTime
+		if s.UpdatedAt.IsZero() && !u.ModTime().IsZero() {
+			s.UpdatedAt = u.ModTime()
 		}
-		if s.Rev == 0 && u.Size > 0 {
-			s.Rev = u.Size
+		if s.Rev == 0 && u.Size() > 0 {
+			s.Rev = u.Size()
 		}
-		if s.Plan == nil && u.Plan != nil {
-			s.Plan = u.Plan.Clone()
+		if s.Plan == nil && u.Plan() != nil {
+			s.Plan = u.Plan().Clone()
 		}
 		n.setAgyTranscriptContext(s, u.agyTranscriptUsage)
 		return
@@ -652,16 +654,16 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 
 func (n *Node) setAgyTranscriptContext(s *proto.Session, u agyTranscriptUsage) {
 	switch {
-	case u.ContextTokens > 0:
-		s.ContextTokens = proto.Tokens32(u.ContextTokens)
-		recorded := firstPositiveInt(u.ContextWindow, int(s.ContextWindow))
-		model := firstNonEmpty(u.Model, s.Model)
-		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, model, recorded, u.ContextTokens))
-	case u.Compacted:
+	case u.ContextTokens() > 0:
+		s.ContextTokens = proto.Tokens32(u.ContextTokens())
+		recorded := firstPositiveInt(u.ContextWindow(), int(s.ContextWindow))
+		model := firstNonEmpty(u.Model(), s.Model)
+		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, model, recorded, u.ContextTokens()))
+	case u.Compacted():
 		s.ContextTokens, s.ContextWindow = 0, 0
 	default:
 		n.resolveAgyContext(s, "")
 		return
 	}
-	setAgyContextBreakdown(s, u.ContextStats)
+	setAgyContextBreakdown(s, u.ContextStats())
 }

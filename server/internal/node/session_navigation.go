@@ -80,18 +80,18 @@ func (a agyNavHistory) ItemsWindow(ctx context.Context, p proto.ItemsWindowReque
 }
 
 func agyHistoryInputPreviews(ctx context.Context, h agyHistory, p proto.InputPreviewRequest) (proto.InputPreviews, error) {
-	return transcript.ReadInputPreviews(ctx, p, h.Token, func(from, through int) ([]proto.Item, error) {
-		return h.Items[agyIndex(h.Items, from):agyAfter(h.Items, through)], nil
+	return transcript.ReadInputPreviews(ctx, p, h.Token(), func(from, through int) ([]proto.Item, error) {
+		return h.Items()[agyIndex(h.Items(), from):agyAfter(h.Items(), through)], nil
 	})
 }
 
 func agyHistoryItemsWindow(_ context.Context, h agyHistory, p proto.ItemsWindowRequest) (proto.ItemsWindow, error) {
-	end := h.Seq
+	end := h.Seq()
 	if p.BeforeSeq > 0 {
 		end = min(end, p.BeforeSeq-1)
 	}
 	from, to := min(p.FromSeq-1, end), min(p.ThroughSeq, end)
-	items := h.Items[agyAfter(h.Items, from):agyAfter(h.Items, to)]
-	return proto.ItemsWindow{Items: agyLightItems(items), History: h.Token, FromSeq: from, ToSeq: to,
+	items := h.Items()[agyAfter(h.Items(), from):agyAfter(h.Items(), to)]
+	return proto.ItemsWindow{Items: agyLightItems(items), History: h.Token(), FromSeq: from, ToSeq: to,
 		HasMore: from > 0, MoreAfter: to < end}, nil
 }

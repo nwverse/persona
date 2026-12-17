@@ -504,17 +504,14 @@ func TestToolViewsRuntimeEventsCallsAndAgyPane(t *testing.T) {
 	var agyTV toolViewTracker
 	agyRes := proto.ToolResult{ToolViews: []wire.View{testMapView("v-agy", "Agy Route")}}
 	agyTV.stripResult("agy-sess", "amap_route", &agyRes)
-	h := agyHistory{
-		Token: "agy-pane:conv1",
-		Seq:   5,
-		Items: []proto.Item{
-			{ID: "s1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go"},
-			{ID: "s2#0", Seq: 2, Role: "assistant", Kind: proto.KindThinking, Text: "Planning route"},
-			{ID: "s3#0", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "agy-tu", ToolName: "mcp_persona_deadbeef_amap_route"},
-			{ID: "s4#0", Seq: 4, Role: "user", Kind: proto.KindToolResult, ToolUseID: "agy-tu", Text: "12km"},
-			{ID: "s5#0", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "Done"},
-		},
-	}
+	h := *newAgyHistory().SetToken("agy-pane:conv1").SetSeq(5).SetItems([]proto.Item{
+		{ID: "s1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go"},
+		{ID: "s2#0", Seq: 2, Role: "assistant", Kind: proto.KindThinking, Text: "Planning route"},
+		{ID: "s3#0", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "agy-tu", ToolName: "mcp_persona_deadbeef_amap_route"},
+		{ID: "s4#0", Seq: 4, Role: "user", Kind: proto.KindToolResult, ToolUseID: "agy-tu", Text: "12km"},
+		{ID: "s5#0", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "Done"},
+	})
+
 	pageEnc, _ := json.Marshal(agyHistoryPageWith(h, agyPageParams{Turns: 1, FoldWork: true}, "agy-sess", &agyTV))
 	var agyFolded struct {
 		Items []proto.Item `json:"items"`

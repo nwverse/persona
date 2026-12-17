@@ -9,10 +9,10 @@ func cleanUserText(text string) string { return compat.CleanAgyUserText(text) }
 
 // InterruptedErrorStep reports an interrupted/cancelled error step.
 func InterruptedErrorStep(step AgyStep) bool {
-	return promptnotice.InterruptedErrorStep(step.Type, step.Status, step.Error, step.Content)
+	return promptnotice.InterruptedErrorStep(step.typ, step.status, step.error, step.content)
 }
 
 // CancelledErrorStep reports a cancelled error step.
 func CancelledErrorStep(step AgyStep) bool {
-	return promptnotice.CancelledErrorStep(step.Type, step.Status)
+	return promptnotice.CancelledErrorStep(step.typ, step.status)
 }

@@ -65,7 +65,7 @@ func isBracketedModel(id string) bool {
 
 // NormalizedModel trims and drops bracketed placeholder model ids.
 func (s AgyStep) NormalizedModel() string {
-	m := strings.TrimSpace(s.Model)
+	m := strings.TrimSpace(s.model)
 	if m == "" || isBracketedModel(m) {
 		return ""
 	}
@@ -76,18 +76,18 @@ func (s AgyStep) NormalizedModel() string {
 // agy reports input_tokens exclusive of cache_read_tokens, matching proto.TokenUsage.Input.
 func (s AgyStep) TokenUsage() (usage proto.TokenUsage, contextTokens int, contextWindow int, ok bool) {
 	var u AgyStepUsage
-	if s.Usage != nil {
-		u = *s.Usage
+	if s.usage != nil {
+		u = *s.usage
 	}
-	in := firstPositive64(s.InputTokens, u.InputTokens)
-	out := firstPositive64(s.OutputTokens, u.OutputTokens)
-	cacheRead := firstPositive64(s.CacheReadTokens, s.CacheReadInputTokens, u.CacheReadTokens, u.CacheReadInputTokens)
-	cacheWrite := firstPositive64(s.CacheWriteTokens, s.CacheCreationInputTokens, u.CacheWriteTokens, u.CacheCreationInputTokens)
-	cacheWrite1h := firstPositive64(s.CacheWrite1hTokens, u.CacheWrite1hTokens)
+	in := firstPositive64(s.inputTokens, u.inputTokens)
+	out := firstPositive64(s.outputTokens, u.outputTokens)
+	cacheRead := firstPositive64(s.cacheReadTokens, s.cacheReadInputTokens, u.cacheReadTokens, u.cacheReadInputTokens)
+	cacheWrite := firstPositive64(s.cacheWriteTokens, s.cacheCreationInputTokens, u.cacheWriteTokens, u.cacheCreationInputTokens)
+	cacheWrite1h := firstPositive64(s.cacheWrite1hTokens, u.cacheWrite1hTokens)
 	if cacheWrite1h > cacheWrite {
 		cacheWrite = cacheWrite1h
 	}
-	contextWindow = firstPositiveInt(s.ContextWindow, s.ModelContextWindow, u.ContextWindow, u.ModelContextWindow)
+	contextWindow = firstPositiveInt(s.contextWindow, s.modelContextWindow, u.contextWindow, u.modelContextWindow)
 	if in == 0 && out == 0 && cacheRead == 0 && cacheWrite == 0 {
 		return proto.TokenUsage{}, 0, contextWindow, false
 	}
@@ -104,50 +104,50 @@ func (s AgyStep) TokenUsage() (usage proto.TokenUsage, contextTokens int, contex
 }
 
 func (u *AgyTranscriptUsage) ObserveCheckpoint() {
-	u.Compactions++
-	u.ContextTokens = 0
-	u.Compacted = true
-	u.ContextStats.ResetCompacted()
+	u.compactions++
+	u.contextTokens = 0
+	u.compacted = true
+	u.contextStats.ResetCompacted()
 }
 
 func (u *AgyTranscriptUsage) ObserveContextStep(step AgyStep) {
-	switch step.Type {
+	switch step.typ {
 	case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
-		u.ContextStats.SystemBytes += transcript.SampleContextBytes(step.Content)
+		u.contextStats.SystemBytes += transcript.SampleContextBytes(step.content)
 	case "USER_INPUT", "PLANNER_RESPONSE":
-		u.ContextStats.ConversationBytes += transcript.SampleContextBytes(step.Content) + transcript.SampleContextBytes(step.Thinking)
-		for _, call := range step.ToolCalls {
+		u.contextStats.ConversationBytes += transcript.SampleContextBytes(step.content) + transcript.SampleContextBytes(step.thinking)
+		for _, call := range step.toolCalls {
 			if call != nil {
-				u.ContextStats.ToolsBytes += transcript.SampleContextBytes(call.Name) + transcript.SampleContextBytes(call.Args)
+				u.contextStats.ToolsBytes += transcript.SampleContextBytes(call.name) + transcript.SampleContextBytes(call.args)
 			}
 		}
 	case "GENERIC":
-		u.ContextStats.ToolOutputBytes += transcript.SampleContextBytes(firstNonEmpty(step.Error, step.Content))
+		u.contextStats.ToolOutputBytes += transcript.SampleContextBytes(firstNonEmpty(step.error, step.content))
 	}
 }
 
 func (u *AgyTranscriptUsage) ObservePlanner(step AgyStep) (proto.TokenUsage, bool) {
 	model := step.NormalizedModel()
 	if model != "" {
-		if u.Model != "" && !strings.EqualFold(u.Model, model) {
-			u.ContextWindow = 0
+		if u.model != "" && !strings.EqualFold(u.model, model) {
+			u.contextWindow = 0
 		}
-		u.Model = model
+		u.model = model
 	}
 	usage, ctxTokens, win, ok := step.TokenUsage()
 	if win > 0 {
-		u.ContextWindow = win
+		u.contextWindow = win
 	}
 	if !ok {
 		return proto.TokenUsage{}, false
 	}
-	u.HasUsage = true
+	u.hasUsage = true
 	if ctxTokens > 0 {
-		u.ContextTokens = ctxTokens
-		u.Compacted = false
+		u.contextTokens = ctxTokens
+		u.compacted = false
 	}
 	if usage.Output > 0 {
-		u.OutputTokens = addSaturatingInt(u.OutputTokens, usage.Output)
+		u.outputTokens = addSaturatingInt(u.outputTokens, usage.Output)
 	}
 	return usage, true
 }
@@ -159,61 +159,61 @@ func ExtractUsage(steps []AgyStep) AgyTranscriptUsage {
 	var pairing agyplan.StepPairing
 	explicitCompact := false
 	for _, step := range steps {
-		if step.Type == "PLANNER_RESPONSE" && promptnotice.PlannerFailure(step.Status, step.Error, step.Content).Kind() != "" {
-			pairing.ObserveType(step.Type)
+		if step.typ == "PLANNER_RESPONSE" && promptnotice.PlannerFailure(step.status, step.error, step.content).Kind() != "" {
+			pairing.ObserveType(step.typ)
 			continue
 		}
 		u.ObserveContextStep(step)
-		pairing.ObserveType(step.Type)
-		switch step.Type {
+		pairing.ObserveType(step.typ)
+		switch step.typ {
 		case "USER_INPUT":
-			if step.Source == "" || step.Source == "USER_EXPLICIT" {
-				if u.Cwd == "" {
-					u.Cwd = agytext.WorkspaceCwd(step.Content)
+			if step.source == "" || step.source == "USER_EXPLICIT" {
+				if u.cwd == "" {
+					u.cwd = agytext.WorkspaceCwd(step.content)
 				}
-				text := cleanUserText(step.Content)
+				text := cleanUserText(step.content)
 				explicitCompact = agytext.IsCompactCommand(text)
 				if explicitCompact {
 					break
 				}
-				u.LastInput = step.Key
-				if !step.Steered {
-					u.Turns++
+				u.lastInput = step.key
+				if !step.steered {
+					u.turns++
 				}
-				if u.First == "" {
-					u.First = text
+				if u.first == "" {
+					u.first = text
 				}
 			}
 		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
-			if u.Turns == 0 && (u.ParentID == "" || u.SystemPrompt == "") {
-				parentID, prompt := agytext.SystemMessageMeta(step.Content)
-				if u.ParentID == "" {
-					u.ParentID = parentID
+			if u.turns == 0 && (u.parentID == "" || u.systemPrompt == "") {
+				parentID, prompt := agytext.SystemMessageMeta(step.content)
+				if u.parentID == "" {
+					u.parentID = parentID
 				}
-				if u.SystemPrompt == "" {
-					u.SystemPrompt = prompt
+				if u.systemPrompt == "" {
+					u.systemPrompt = prompt
 				}
 			}
 		case "CHECKPOINT":
 			u.ObserveCheckpoint()
-			u.Checkpoints = append(u.Checkpoints, AgyCheckpoint{Key: step.Key, AfterInput: u.LastInput, Explicit: explicitCompact})
+			u.checkpoints = append(u.checkpoints, AgyCheckpoint{key: step.key, afterInput: u.lastInput, explicit: explicitCompact})
 			explicitCompact = false
 		case "PLANNER_RESPONSE":
 			u.ObservePlanner(step)
-			if len(step.ToolCalls) > 0 {
-				at, _ := time.Parse(time.RFC3339Nano, step.CreatedAt)
-				pairing.StartPlanner(step.Seq, step.Index, len(step.ToolCalls))
-				for k, call := range step.ToolCalls {
+			if len(step.toolCalls) > 0 {
+				at, _ := time.Parse(time.RFC3339Nano, step.createdAt)
+				pairing.StartPlanner(step.seq, step.index, len(step.toolCalls))
+				for k, call := range step.toolCalls {
 					if call != nil {
-						pairing.Record(k, "c", call.Name, call.Args, at)
+						pairing.Record(k, "c", call.name, call.args, at)
 					}
 				}
 			}
 		case "GENERIC":
-			at, _ := time.Parse(time.RFC3339Nano, step.CreatedAt)
-			pairing.Resolve(step.Seq, step.Index, "", step.Error, step.Status, firstNonEmpty(step.Error, agytext.ToolOutput(step.Content)), at)
+			at, _ := time.Parse(time.RFC3339Nano, step.createdAt)
+			pairing.Resolve(step.seq, step.index, "", step.error, step.status, firstNonEmpty(step.error, agytext.ToolOutput(step.content)), at)
 		}
 	}
-	u.Plan = pairing.Plan()
+	u.plan = pairing.Plan()
 	return u
 }

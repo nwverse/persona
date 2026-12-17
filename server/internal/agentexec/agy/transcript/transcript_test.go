@@ -18,18 +18,18 @@ func TestParseStepsAssignsSequenceAndIdentity(t *testing.T) {
 		t.Fatalf("len(steps) = %d, want 3", len(steps))
 	}
 	for i, s := range steps {
-		if s.Seq != i+1 {
-			t.Fatalf("step %d Seq = %d, want %d", i, s.Seq, i+1)
+		if s.Seq() != i+1 {
+			t.Fatalf("step %d Seq = %d, want %d", i, s.Seq(), i+1)
 		}
-		if s.Key == "" {
+		if s.Key() == "" {
 			t.Fatalf("step %d has empty key", i)
 		}
-		if s.Rendered == [32]byte{} {
+		if s.Rendered() == [32]byte{} {
 			t.Fatalf("step %d has zero rendered hash", i)
 		}
 	}
-	if rev.Length != len(sampleTranscript) {
-		t.Fatalf("revision length = %d, want %d", rev.Length, len(sampleTranscript))
+	if rev.Length() != len(sampleTranscript) {
+		t.Fatalf("revision length = %d, want %d", rev.Length(), len(sampleTranscript))
 	}
 	if agytranscript.StepIndex(steps[0]) != 0 {
 		t.Fatalf("StepIndex(first) = %d, want 0", agytranscript.StepIndex(steps[0]))
@@ -39,11 +39,11 @@ func TestParseStepsAssignsSequenceAndIdentity(t *testing.T) {
 func TestMapHistoryProjectsUserAndAssistant(t *testing.T) {
 	steps, _ := agytranscript.ParseSteps([]byte(sampleTranscript), "conv-1")
 	history := agytranscript.MapHistory(steps, time.Date(2026, 1, 1, 0, 0, 3, 0, time.UTC), nil)
-	if len(history.Items) == 0 {
+	if len(history.Items()) == 0 {
 		t.Fatal("MapHistory produced no items")
 	}
 	var sawUser, sawAssistant bool
-	for _, it := range history.Items {
+	for _, it := range history.Items() {
 		switch it.Role {
 		case "user":
 			if it.Text == "hello" {
@@ -66,28 +66,28 @@ func TestMapHistoryProjectsUserAndAssistant(t *testing.T) {
 func TestSummarizeTurnTracksInputAndReply(t *testing.T) {
 	steps, _ := agytranscript.ParseSteps([]byte(sampleTranscript), "conv-1")
 	turn := agytranscript.SummarizeTurn(steps)
-	if turn.InputSeq != 1 {
-		t.Fatalf("InputSeq = %d, want 1", turn.InputSeq)
+	if turn.InputSeq() != 1 {
+		t.Fatalf("InputSeq = %d, want 1", turn.InputSeq())
 	}
-	if turn.LastText != "working on it" {
-		t.Fatalf("LastText = %q, want the planner reply", turn.LastText)
+	if turn.LastText() != "working on it" {
+		t.Fatalf("LastText = %q, want the planner reply", turn.LastText())
 	}
-	if turn.CancelledSeq != 0 {
-		t.Fatalf("CancelledSeq = %d, want 0", turn.CancelledSeq)
+	if turn.CancelledSeq() != 0 {
+		t.Fatalf("CancelledSeq = %d, want 0", turn.CancelledSeq())
 	}
 }
 
 func TestExtractUsageCountsTurnsAndTokens(t *testing.T) {
 	steps, _ := agytranscript.ParseSteps([]byte(sampleTranscript), "conv-1")
 	usage := agytranscript.ExtractUsage(steps)
-	if usage.Turns != 1 {
-		t.Fatalf("Turns = %d, want 1", usage.Turns)
+	if usage.Turns() != 1 {
+		t.Fatalf("Turns = %d, want 1", usage.Turns())
 	}
-	if usage.Model != "test-model" {
-		t.Fatalf("Model = %q, want test-model", usage.Model)
+	if usage.Model() != "test-model" {
+		t.Fatalf("Model = %q, want test-model", usage.Model())
 	}
-	if usage.OutputTokens != 5 {
-		t.Fatalf("OutputTokens = %d, want 5", usage.OutputTokens)
+	if usage.OutputTokens() != 5 {
+		t.Fatalf("OutputTokens = %d, want 5", usage.OutputTokens())
 	}
 }
 

@@ -102,7 +102,7 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 		source = agyFullTranscriptPath
 		info, err = fullFile, fullErr
 		fullFile = nil
-		empty.Token += ":full-export"
+		empty.SetToken(empty.Token() + ":full-export")
 	}
 	if err != nil {
 		n.agyForgetSnapshot(key)
@@ -124,7 +124,7 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 	files := &agyPaneFiles{source: source, primary: info, full: fullFile, receipts: receiptsFile, notices: noticesFile, steered: steeredFile, retries: retriesFile, screen: screenVersion}
 	now := time.Now()
 	if previous.reusable(files, now) {
-		return agyHistory{}, previous, nil
+		return *newAgyHistory(), previous, nil
 	}
 
 	revisionKey := key
@@ -171,11 +171,11 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 		switch {
 		case fullFile == nil && cached.full == nil:
 			fullChecked, fullUnchanged = true, true
-		case fullFile != nil && cached.full == nil && !slices.ContainsFunc(primary.fold.Steps, agyNeedsFullText):
+		case fullFile != nil && cached.full == nil && !slices.ContainsFunc(primary.fold.Steps(), agyNeedsFullText):
 			fullChecked, fullUnchanged = true, true
 		case fullFile != nil && cached.full != nil:
 			var fullErr error
-			full, _, fullUnchanged, fullErr = readAgyExport(root, agyFullTranscriptPath, fullFile, conversation, lastFull, agyRevision{}, now, allowAppend)
+			full, _, fullUnchanged, fullErr = readAgyExport(root, agyFullTranscriptPath, fullFile, conversation, lastFull, *newAgyRevision(), now, allowAppend)
 			if fullErr == nil {
 				fullChecked = true
 			} else {
@@ -190,31 +190,31 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 			return cached.history, files, nil
 		}
 	}
-	steps := agyOwnSteps(primary.fold.Steps)
-	if !slices.ContainsFunc(steps, func(step agyStep) bool { return step.Type != "" }) && primary.hasData {
+	steps := agyOwnSteps(primary.fold.Steps())
+	if !slices.ContainsFunc(steps, func(step agyStep) bool { return step.Type() != "" }) && primary.hasData {
 		n.agyForgetSnapshot(key)
 		return empty, nil, errors.New("unrecognized Antigravity transcript format")
 	}
 	rev := primary.fold.Revision(primary.length, primary.digestSum)
 	if fullFile != nil && slices.ContainsFunc(steps, agyNeedsFullText) {
 		if !fullChecked {
-			full, _, _, err = readAgyExport(root, agyFullTranscriptPath, fullFile, conversation, lastFull, agyRevision{}, now, allowAppend)
+			full, _, _, err = readAgyExport(root, agyFullTranscriptPath, fullFile, conversation, lastFull, *newAgyRevision(), now, allowAppend)
 		}
 		if err != nil {
 			files.full = nil // Retry the optional source on the next poll.
-		} else if full != nil && restoreAgyFullText(steps, full.fold.Steps, rev.Steps) {
-			rev.Full = full.file
+		} else if full != nil && restoreAgyFullText(steps, full.fold.Steps(), rev.Steps()) {
+			rev.SetFull(full.file)
 		}
 	}
 	files.unverifiedAppend = primary.unverifiedAppend || (full != nil && full.unverifiedAppend)
 	// errors Antigravity showed only on its screen, at the indexes its export skipped (agyscreenerror.go)
 	steps = withAgyPromptNotices(root, withAgyScreenErrors(agyPrepareInputs(steps, agyinput.ReadSteered(root), agyinput.ReadRetries(root)), screenErrs))
 
-	if hasOld && old.Branch == rev.Branch {
-		rev.Rewrite = old.Rewrite
-		fullChanged := !sameAgyExport(old.Full, rev.Full) || (rev.Full != nil && full != lastFull)
-		if (prefixChanged || fullChanged) && agyStepsRewritten(old.Steps, rev.Steps) {
-			rev.Rewrite = agyDigest(fmt.Sprintf("%s:%x", old.Rewrite, rev.Hash))
+	if hasOld && old.Branch() == rev.Branch() {
+		rev.SetRewrite(old.Rewrite())
+		fullChanged := !sameAgyExport(old.Full(), rev.Full()) || (rev.Full() != nil && full != lastFull)
+		if (prefixChanged || fullChanged) && agyStepsRewritten(old.Steps(), rev.Steps()) {
+			rev.SetRewrite(agyDigest(fmt.Sprintf("%s:%x", old.Rewrite(), rev.Hash())))
 		}
 	}
 	var receipts map[string]bool
@@ -234,13 +234,13 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 		}
 	}
 	h := mapAgySteps(steps, info.ModTime(), receipts)
-	markTextLang(h.Items)
-	h.Token = empty.Token
-	if rev.Branch != "" || rev.Native != "" || rev.Rewrite != "" {
-		h.Token += ":" + rev.Branch + ":" + rev.Native + ":" + rev.Rewrite
+	markTextLang(h.Items())
+	h.SetToken(empty.Token())
+	if rev.Branch() != "" || rev.Native() != "" || rev.Rewrite() != "" {
+		h.SetToken(h.Token() + (":" + rev.Branch() + ":" + rev.Native() + ":" + rev.Rewrite()))
 	}
-	if h.ObservedWakeRevision != "" {
-		h.Token += ":wake:" + h.ObservedWakeRevision
+	if h.ObservedWakeRevision() != "" {
+		h.SetToken(h.Token() + (":wake:" + h.ObservedWakeRevision()))
 	}
 
 	n.mu.Lock()
@@ -261,9 +261,9 @@ func (n *Node) agyRememberSnapshot(key string, files *agyPaneFiles, primary, ful
 		n.agySnapshotBytes -= old.weight
 		n.agySnapshots.delete(key)
 	}
-	weight := 2*primary.file.Size() + 1024*int64(cap(primary.fold.Steps)+cap(h.Items))
+	weight := 2*primary.file.Size() + 1024*int64(cap(primary.fold.Steps())+cap(h.Items()))
 	if full != nil {
-		weight += 2*full.file.Size() + 1024*int64(cap(full.fold.Steps))
+		weight += 2*full.file.Size() + 1024*int64(cap(full.fold.Steps()))
 	}
 	if weight > agySnapshotBudget {
 		return
@@ -305,7 +305,7 @@ func readAgyExport(root *os.Root, source string, info os.FileInfo, conversation 
 		return nil, false, false, errAgyExportChanged
 	}
 
-	parsed := &agyParsed{file: info, fold: agyFold{Conversation: conversation}, digest: sha256.New(), verifiedAt: now}
+	parsed := &agyParsed{file: info, fold: *newAgyFold().SetConversation(conversation), digest: sha256.New(), verifiedAt: now}
 	var raw []byte
 	if allowAppend && last.appendable(info, now) {
 		// An append has a growing inode and an unchanged bounded prefix
@@ -354,19 +354,20 @@ func readAgyExport(root *os.Root, source string, info os.FileInfo, conversation 
 				if len(raw) == 0 {
 					unchanged = true
 				} else {
-					parsed.fold.Steps = slices.Clone(last.fold.Steps)
+					parsed.fold.SetSteps(slices.Clone(last.fold.Steps()))
 				}
 			} else {
 				parsed.digest.Reset()
 			}
 		}
-		if old.Length > len(fullRaw) {
+		if old.Length() > len(fullRaw) {
 			prefixChanged = true
-		} else if old.Length > 0 {
-			if lastHash != nil && old.Length == last.length {
-				prefixChanged = !bytes.Equal(lastHash, old.Hash[:])
+		} else if old.Length() > 0 {
+			oldHash := old.Hash()
+			if lastHash != nil && old.Length() == last.length {
+				prefixChanged = !bytes.Equal(lastHash, oldHash[:])
 			} else {
-				prefixChanged = sha256.Sum256(fullRaw[:old.Length]) != old.Hash
+				prefixChanged = sha256.Sum256(fullRaw[:old.Length()]) != oldHash
 			}
 		}
 	}
@@ -412,7 +413,7 @@ func (p *agyParsed) readAppend(f *os.File, size int64, last *agyParsed) []byte {
 		return nil
 	}
 	p.length, p.digest, p.fold, p.hasData, p.head = last.length, next, last.fold, last.hasData, last.head
-	p.fold.Steps = slices.Clone(last.fold.Steps)
+	p.fold.SetSteps(slices.Clone(last.fold.Steps()))
 	p.verifiedAt = last.verifiedAt
 	p.unverifiedAppend = true
 	lastLine := bytes.LastIndexByte(raw[anchor:], '\n') + 1 + anchor
@@ -506,23 +507,23 @@ func agyCkptStore() *transcriptindex.Store {
 }
 
 func agyEncodeParsed(p *agyParsed) *agyCkptParsed {
-	cp := &agyCkptParsed{Length: p.length, Sum: p.digestSum, Steps: p.fold.Steps,
-		Branch: p.fold.Branch, Native: p.fold.Native, Head: p.head, Tail: p.tail, HasData: p.hasData}
+	cp := &agyCkptParsed{Length: p.length, Sum: p.digestSum, Steps: p.fold.Steps(),
+		Branch: p.fold.Branch(), Native: p.fold.Native(), Head: p.head, Tail: p.tail, HasData: p.hasData}
 	if m, ok := p.digest.(encoding.BinaryMarshaler); ok {
 		cp.Digest, _ = m.MarshalBinary()
 	}
-	cp.Meta = make([]agyCkptStep, len(p.fold.Steps))
-	for i, s := range p.fold.Steps {
-		cp.Meta[i] = agyCkptStep{Seq: s.Seq, Key: s.Key, Branch: s.Branch, Rendered: s.Rendered, Background: s.BackgroundStart}
+	cp.Meta = make([]agyCkptStep, len(p.fold.Steps()))
+	for i, s := range p.fold.Steps() {
+		cp.Meta[i] = agyCkptStep{Seq: s.Seq(), Key: s.Key(), Branch: s.Branch(), Rendered: s.Rendered(), Background: s.BackgroundStart()}
 	}
 	return cp
 }
 
 func agyEncodeRev(rev agyRevision) *agyCkptRev {
-	cp := &agyCkptRev{Length: rev.Length, Hash: rev.Hash, Branch: rev.Branch, Native: rev.Native,
-		Rewrite: rev.Rewrite, Steps: make([]agyCkptMemo, len(rev.Steps))}
-	for i, s := range rev.Steps {
-		cp.Steps[i] = agyCkptMemo{Seq: s.Seq, Key: s.Key, Rendered: s.Rendered, Running: s.Running}
+	cp := &agyCkptRev{Length: rev.Length(), Hash: rev.Hash(), Branch: rev.Branch(), Native: rev.Native(),
+		Rewrite: rev.Rewrite(), Steps: make([]agyCkptMemo, len(rev.Steps()))}
+	for i, s := range rev.Steps() {
+		cp.Steps[i] = agyCkptMemo{Seq: s.Seq(), Key: s.Key(), Rendered: s.Rendered(), Running: s.Running()}
 	}
 	return cp
 }
@@ -539,11 +540,14 @@ func agyDecodeParsed(cp *agyCkptParsed, conversation string, info os.FileInfo, n
 	steps := cp.Steps
 	for i := range steps {
 		m := cp.Meta[i]
-		steps[i].Seq, steps[i].Key, steps[i].Branch, steps[i].Rendered, steps[i].BackgroundStart =
-			m.Seq, m.Key, m.Branch, m.Rendered, m.Background
+		steps[i].SetSeq(m.Seq)
+		steps[i].SetKey(m.Key)
+		steps[i].SetBranch(m.Branch)
+		steps[i].SetRendered(m.Rendered)
+		steps[i].SetBackgroundStart(m.Background)
 	}
 	return &agyParsed{file: info, length: cp.Length, digest: h, digestSum: cp.Sum,
-		fold: agyFold{Conversation: conversation, Steps: steps, Branch: cp.Branch, Native: cp.Native},
+		fold: *newAgyFold().SetConversation(conversation).SetSteps(steps).SetBranch(cp.Branch).SetNative(cp.Native),
 		head: cp.Head, tail: cp.Tail, hasData: cp.HasData, verifiedAt: now}
 }
 
@@ -590,13 +594,12 @@ func agyLoadCheckpoint(root *os.Root, key, source, conversation string, info, fu
 	}
 	var rev *agyRevision
 	if cp.Rev != nil {
-		r := &agyRevision{Length: cp.Rev.Length, Hash: cp.Rev.Hash, Branch: cp.Rev.Branch, Native: cp.Rev.Native,
-			Rewrite: cp.Rev.Rewrite, Steps: make([]agyStepMemo, len(cp.Rev.Steps))}
+		r := newAgyRevision().SetLength(cp.Rev.Length).SetHash(cp.Rev.Hash).SetBranch(cp.Rev.Branch).SetNative(cp.Rev.Native).SetRewrite(cp.Rev.Rewrite).SetSteps(make([]agyStepMemo, len(cp.Rev.Steps)))
 		for i, s := range cp.Rev.Steps {
-			r.Steps[i] = agyStepMemo{Seq: s.Seq, Key: s.Key, Rendered: s.Rendered, Running: s.Running}
+			r.Steps()[i] = *newAgyStepMemo().SetSeq(s.Seq).SetKey(s.Key).SetRendered(s.Rendered).SetRunning(s.Running)
 		}
 		if full != nil {
-			r.Full = fullFile
+			r.SetFull(fullFile)
 		}
 		rev = r
 	}
@@ -643,18 +646,18 @@ func withAgyPromptNotices(root *os.Root, steps []agyStep) []agyStep {
 	var out []agyStep
 	for i := range steps {
 		step := &steps[i]
-		if step.Type != "USER_INPUT" || step.Source != "" && step.Source != "USER_EXPLICIT" {
+		if step.Type() != "USER_INPUT" || step.Source() != "" && step.Source() != "USER_EXPLICIT" {
 			continue
 		}
 		inputs++
-		notice := index.Match(inputs, step.CreatedAt, promptnotice.ComparableText(agyUserText(step.Content)))
+		notice := index.Match(inputs, step.CreatedAt(), promptnotice.ComparableText(agyUserText(step.Content())))
 		if notice == nil {
 			continue
 		}
 		if out == nil {
 			out = slices.Clone(steps)
 		}
-		out[i].PromptNotice = notice
+		out[i].SetPromptNotice(notice)
 	}
 	if out != nil {
 		return out
