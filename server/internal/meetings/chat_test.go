@@ -672,3 +672,39 @@ func TestChatBookSeriesSaysWhenTheMeetingItFailedToJoinCouldNotBeLeftOut(t *test
 		t.Fatalf("answer = %+v", a)
 	}
 }
+
+// What one of the owner's auto-join rules booked is the chat's once the chat books it (its meeting, or its series, which
+// names the rule's booking as replaced); one the chat cancels is never booked again by a rule.
+func TestChatTakesOverWhatARuleBooked(t *testing.T) {
+	r := newRig(t)
+	day := base.Add(26 * time.Hour)
+	r.setCalendar(mine(occ("a_0", "", "Planning", day, time.Hour, "111111111")),
+		mine(occ("b_0", "", "Design", day.Add(2*time.Hour), time.Hour, "222222222")),
+		mine(occ("w_1", "w_0", "Weekly sync", day.Add(4*time.Hour), time.Hour, "333333333")))
+	r.setRules(t, rulesOn(nil, meetingwire.MeetingRuleKindOrganizer))
+	r.at(base.Add(time.Minute))
+	ruled := r.ruleBookings(t)
+	if !slices.Equal(eventsOf(ruled), []string{"a_0", "b_0", "w_1"}) {
+		t.Fatalf("rule bookings = %v", eventsOf(ruled))
+	}
+
+	if a := r.chat(t, ToolBook, `{"event_id":"a_0"}`); a.Status != chatAlreadyBooked || a.Booking.ID != ruled["a_0"].ID ||
+		a.Booking.Source != meetingwire.MeetingBookingSourceChat || a.Booking.Rule != "" {
+		t.Fatalf("booking a rule's meeting = %+v; want it the chat's", a)
+	}
+	a := r.chat(t, ToolBook, `{"event_id":"w_1","repeat":"series"}`)
+	if a.Status != chatBooked || a.Booking.Source != meetingwire.MeetingBookingSourceChat || len(a.Replaced) != 1 ||
+		a.Replaced[0].ID != ruled["w_1"].ID || a.Replaced[0].Source != meetingwire.MeetingBookingSourceRule {
+		t.Fatalf("the series = %+v; want the rule's booking named as replaced", a)
+	}
+	if a := r.chat(t, ToolCancel, `{"booking_id":"`+string(ruled["b_0"].ID)+`","scope":"meeting"}`); a.Status != chatCancelled {
+		t.Fatalf("cancelling a rule's booking = %+v", a)
+	}
+	r.at(base.Add(refresh + 2*time.Minute))
+	if got := r.ruleBookings(t); len(got) != 0 {
+		t.Fatalf("rule bookings = %v; want none (the chat's now, or cancelled)", eventsOf(got))
+	}
+	if list := r.bookings(t); len(list) != 2 { // the chat's a_0 and its series
+		t.Fatalf("bookings = %+v", list)
+	}
+}

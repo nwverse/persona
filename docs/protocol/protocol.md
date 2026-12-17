@@ -8476,11 +8476,14 @@ for?"). The manager serves four tools (`server/internal/extmgr/meetings_tools.go
   series takes over the once bookings of its meetings with the earliest one's place in the overlap order and, when no
   passcode is given, the earliest readable passcode among them and the once booking the assistant is at (one that can
   no longer be read only when none can), and names the ones it took over (`replaced`); a passcode given for a booking
-  that has another answers `passcode_changed`.
-- `meeting_bookings`: `bookings`, each with its `source` (at most 40; `truncated` when there are more).
+  that has another answers `passcode_changed`. A meeting an auto-join rule booked is the chat's once the chat books it
+  (that meeting, answered `already_booked`, or its series), as when the owner books it.
+- `meeting_bookings`: `bookings`, each with its `source` (and a rule's `rule`; at most 40; `truncated` when there are
+  more).
 - `meeting_cancel`: a booking cancelled (`scope` `series` cancels only a series booking), or one meeting of a series
   skipped (`scope` `meeting`). An `event_id` must be the once booking's own meeting, or one of the series' meetings not
-  over yet; anything else, or a series with no next meeting to skip, is `not_found` and changes nothing.
+  over yet; anything else, or a series with no next meeting to skip, is `not_found` and changes nothing. A rule's
+  booking cancelled here is never booked again by a rule.
 
 Their answers are JSON with a `status` (`ok`, `booked`, `already_booked`, `passcode_changed`, `joined`, `waiting`,
 `join_failed`, `already_joining`, `ambiguous`, `no_match`, `not_repeating`, `needs_calendar_grant`,
