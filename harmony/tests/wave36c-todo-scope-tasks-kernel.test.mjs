@@ -213,16 +213,17 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
         state.todos.unshift(created);
         return { todo: structuredClone(created) };
       }
-      if (bare.startsWith('/api/v1/todos/') && method === 'PATCH') {
+      if ((bare.startsWith('/api/v1/todos/') || bare.startsWith('/api/v1/tasks/')) && method === 'PATCH') {
         const id = decodeURIComponent(bare.split('/')[4]);
         const idx = state.todos.findIndex((t) => t.id === id);
         const cur = idx >= 0 ? state.todos[idx] : makeTodoRow(id);
         const updated = { ...cur, ...body, updated_at: '2026-12-05T08:01:00Z' };
         if (idx >= 0) state.todos[idx] = updated;
         if (opts.minimalWriteReply) {
-          return { todo: { id: updated.id, manager: updated.manager, title: updated.title, updated_at: updated.updated_at } };
+          const minimal = { id: updated.id, manager: updated.manager, title: updated.title, updated_at: updated.updated_at };
+          return bare.startsWith('/api/v1/tasks/') ? { task: minimal } : { todo: minimal };
         }
-        return { todo: structuredClone(updated) };
+        return bare.startsWith('/api/v1/tasks/') ? { task: structuredClone(updated) } : { todo: structuredClone(updated) };
       }
       if (bare === '/api/v1/assistant/directions/tree' && method === 'GET') {
         return { directions: state.directions };

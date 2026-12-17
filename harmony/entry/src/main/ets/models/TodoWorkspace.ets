@@ -208,7 +208,12 @@ function itemWrite(owner: TodoDetachedOwner, method: 'POST' | 'PATCH' | 'DELETE'
     return method === 'POST' ? buildPersonalTodoItemsRequest(owner.managerId, method, body)
       : buildPersonalTodoItemRequest(owner.managerId, id, method, body);
   }
-  return { path: '/api/v1/todos' + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
+  // Existing-item PATCH/DELETE share the unbranched legacy handler at /tasks/{id} (Core write
+  // API) and are safe to point at the canonical prefix; HubRepository retries /todos on a
+  // verified pre-handler absence for N-1 Hubs. POST create stays on /todos because POST /tasks
+  // forces item_type=task and its {task} ack drops the wide create classification.
+  const prefix = method === 'POST' ? '/api/v1/todos' : '/api/v1/tasks';
+  return { path: prefix + (id ? '/' + pathPart(id) : '') + managerQuery(owner.managerId), method, body };
 }
 
 export class TodoWorkspaceAgent {
@@ -1948,7 +1953,10 @@ export class TodoWorkspace {
   }
 
   private itemWriteData(result: Record<string, Object>, owner: TodoOwnerSnapshot, id: string = ''): Record<string, Object> {
-    if (owner.source !== 'personal_todos') return Wire.object(result, 'todo');
+    if (owner.source !== 'personal_todos') {
+      // /tasks PATCH answers {"task": TaskWritten}; legacy /todos answers the wide {"todo":…}.
+      return taskAckRow(result) || Wire.object(result, 'todo');
+    }
     try { return personalTodoData(parsePersonalTodoItemResponse(result, id)); }
     catch (_) { return {}; }
   }

@@ -156,7 +156,7 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
         }
         return res;
       }
-      if (bare.startsWith('/api/v1/todos/') && method === 'PATCH') {
+      if ((bare.startsWith('/api/v1/todos/') || bare.startsWith('/api/v1/tasks/')) && method === 'PATCH') {
         const id = decodeURIComponent(bare.split('/')[4]);
         if (state.failPatchIds.has(id)) {
           throw new HttpFailure(500, 'request_failed');
@@ -173,15 +173,15 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
           delete updated.due_at;
         }
         if (idx >= 0) state.todos[idx] = updated;
-        return { todo: structuredClone(updated) };
+        return bare.startsWith('/api/v1/tasks/') ? { task: structuredClone(updated) } : { todo: structuredClone(updated) };
       }
-      if (bare.startsWith('/api/v1/todos/') && method === 'DELETE') {
+      if ((bare.startsWith('/api/v1/todos/') || bare.startsWith('/api/v1/tasks/')) && method === 'DELETE') {
         const id = decodeURIComponent(bare.split('/')[4]);
         if (state.failDeleteIds.has(id)) {
           throw new HttpFailure(403, 'permission_denied');
         }
         state.todos = state.todos.filter((t) => t.id !== id);
-        return { deleted: true };
+        return { deleted: true, ok: true };
       }
       if (bare === '/api/v1/modules/task-workspace/board' && method === 'GET') {
         if (!state.boardProjection && !state.boardDue) return {};
@@ -539,7 +539,7 @@ test('TodoWorkspace batch delete holds rows for Undo, restores on release, and r
   assert.deepEqual(ws.scopedItems().map((t) => t.id), ['d_2', 'd_3']);
   assert.deepEqual(
     harness.state.calls.filter((c) => c.method === 'DELETE').map((c) => c.path),
-    ['/api/v1/todos/d_1?manager=work', '/api/v1/todos/d_2?manager=work']
+    ['/api/v1/tasks/d_1?manager=work', '/api/v1/tasks/d_2?manager=work']
   );
   const dueSecs = ws.sections();
   assert.deepEqual(
