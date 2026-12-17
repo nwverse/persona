@@ -3,7 +3,7 @@ package node
 import (
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/node/agyfulltext"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
 )
 
 func (s *agyStep) truncatedText(field string) *string {

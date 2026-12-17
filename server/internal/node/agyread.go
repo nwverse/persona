@@ -17,8 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/node/agyfulltext"
-	"github.com/nwverse/persona/server/internal/node/agyinput"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 )

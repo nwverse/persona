@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
-	"github.com/nwverse/persona/server/internal/node/agyinput"
-	"github.com/nwverse/persona/server/internal/node/agyplan"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"

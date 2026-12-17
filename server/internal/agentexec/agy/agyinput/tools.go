@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	agytext "github.com/nwverse/persona/server/internal/node/agyfulltext"
-	"github.com/nwverse/persona/server/internal/node/agyplan"
+	agytext "github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -47,11 +47,74 @@ func decodeArgString(value string, clipped bool) (string, bool) {
 	return decoded, err == nil
 }
 
-// agyNormalizeArgValue copies the arguments so a failed decode leaves the original
-// call available. Older exports can contain literal quotes in plain arguments.
-func normalizeArgValue(v any, truncated, encoded bool) (any, bool) {
-	switch v := v.(type) {
-	case string:
+func marshalString(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return b
+}
+
+func isNullToken(raw json.RawMessage) bool {
+	return string(bytes.TrimSpace(raw)) == "null"
+}
+
+// isEmptyValue reports an absent, null or empty JSON string value.
+func isEmptyValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return true
+	}
+	if s, ok := stringToken(trimmed); ok {
+		return s == ""
+	}
+	return false
+}
+
+func hasNonNull(args map[string]json.RawMessage, key string) bool {
+	v, ok := args[key]
+	return ok && !isNullToken(v)
+}
+
+// stringToken reports whether raw is a JSON string and returns its decoded value.
+func stringToken(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// canonicalRaw re-encodes a value with encoding/json's default escaping and
+// number preservation, matching the legacy decode-into-any then marshal path.
+func canonicalRaw(raw json.RawMessage) (json.RawMessage, bool) {
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return raw, false
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// normalizeValue copies a normalized JSON value so a failed decode leaves the
+// original call available. Older exports can contain literal quotes in plain arguments.
+func normalizeValue(raw json.RawMessage, truncated, encoded bool) (json.RawMessage, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, false
+	}
+	switch raw[0] {
+	case '"':
+		var v string
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, false
+		}
 		head, tail, omitted := v, "", 0
 		if truncated {
 			head, tail, omitted = agytext.ArgPreview(v)
@@ -59,45 +122,82 @@ func normalizeArgValue(v any, truncated, encoded bool) (any, bool) {
 		if encoded {
 			if decoded, ok := decodeArgString(head, omitted > 0); ok {
 				if omitted > 0 {
-					// The missing text and any retained suffix are counted in encoded bytes.
-					return decoded + transcript.ApproximateClipNote(len(decoded)+omitted+len(tail)), true
+					decoded += transcript.ApproximateClipNote(len(decoded) + omitted + len(tail))
 				}
-				return decoded, true
+				return marshalString(decoded), true
 			}
 			// Compact exports also JSON-encode non-string values (e.g. "1", "true", "null", "[...]").
 			if omitted == 0 {
 				var value any
 				if err := json.Unmarshal([]byte(head), &value); err == nil {
-					return value, true
+					if encodedOut, err := json.Marshal(value); err == nil {
+						return encodedOut, true
+					}
 				}
 			}
 			return nil, false
 		}
 		if omitted > 0 {
-			return head + transcript.ClipNote(len(head)+omitted+len(tail)), true
+			return marshalString(head + transcript.ClipNote(len(head)+omitted+len(tail))), true
 		}
-	case []any:
-		out := make([]any, len(v))
-		for i, elem := range v {
-			normalized, ok := normalizeArgValue(elem, truncated, encoded)
+		return marshalString(v), true
+	case '[':
+		var elems []json.RawMessage
+		if json.Unmarshal(raw, &elems) != nil {
+			return nil, false
+		}
+		out := make([]json.RawMessage, len(elems))
+		for i, elem := range elems {
+			normalized, ok := normalizeValue(elem, truncated, encoded)
 			if !ok {
 				return nil, false
 			}
 			out[i] = normalized
 		}
-		return out, true
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, elem := range v {
-			normalized, ok := normalizeArgValue(elem, truncated, encoded)
-			if !ok {
-				return nil, false
-			}
-			out[k] = normalized
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil, false
 		}
-		return out, true
+		return b, true
+	case '{':
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			return nil, false
+		}
+		return normalizeArgs(fields, truncated, encoded)
+	default:
+		// Numbers, booleans and null keep their exact token.
+		return append(json.RawMessage(nil), raw...), true
 	}
-	return v, true
+}
+
+func normalizeArgs(args map[string]json.RawMessage, truncated, encoded bool) (json.RawMessage, bool) {
+	out := make(map[string]json.RawMessage, len(args))
+	for k, elem := range args {
+		normalized, ok := normalizeValue(elem, truncated, encoded)
+		if !ok {
+			return nil, false
+		}
+		out[k] = normalized
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// normalizeArgMap applies normalizeValue to every field and returns the map.
+func normalizeArgMap(args map[string]json.RawMessage, truncated, encoded bool) (map[string]json.RawMessage, bool) {
+	out := make(map[string]json.RawMessage, len(args))
+	for k, elem := range args {
+		normalized, ok := normalizeValue(elem, truncated, encoded)
+		if !ok {
+			return nil, false
+		}
+		out[k] = normalized
+	}
+	return out, true
 }
 
 func ToolInput(name string, raw json.RawMessage, truncated bool) (string, json.RawMessage) {
@@ -123,28 +223,30 @@ func ToolInput(name string, raw json.RawMessage, truncated bool) (string, json.R
 	}
 	// The compact export wraps every string argument in a JSON string literal.
 	// Decode only when the whole call fits that format.
-	if decoded, ok := normalizeArgValue(args, truncated, true); ok {
-		args = decoded.(map[string]any)
+	if decoded, ok := normalizeArgMap(args, truncated, true); ok {
+		args = decoded
 	} else if truncated {
-		preview, _ := normalizeArgValue(args, true, false)
-		args = preview.(map[string]any)
+		if preview, ok := normalizeArgMap(args, true, false); ok {
+			args = preview
+		}
 	}
 	if mappedName, mappedArgs, ok := agyplan.MapTool(name, args); ok {
-		encoded, _ := json.Marshal(mappedArgs)
-		return mappedName, transcript.ClipToolInput(encoded)
+		return mappedName, transcript.ClipToolInput(mappedArgs)
 	}
 	// Keep the arguments outside the alias mapping, including the model-authored toolSummary.
 	// The canonical keys and legacy description keep their existing precedence for older clients.
-	take := func(keys ...string) any {
-		var value any
+	take := func(keys ...string) json.RawMessage {
+		var value json.RawMessage
 		for _, key := range keys {
-			if value == nil {
-				value = args[key]
+			if len(value) == 0 || isNullToken(value) {
+				if v, ok := args[key]; ok && !isNullToken(v) {
+					value = v
+				}
 			}
 			delete(args, key)
 		}
-		if value == nil {
-			return ""
+		if len(value) == 0 || isNullToken(value) {
+			return marshalString("")
 		}
 		return value
 	}
@@ -152,15 +254,15 @@ func ToolInput(name string, raw json.RawMessage, truncated bool) (string, json.R
 	case "run_command":
 		args["command"] = take("CommandLine", "command")
 		legacyDescription := args["Cwd"]
-		if args["Cwd"] != nil || args["cwd"] != nil {
+		if hasNonNull(args, "Cwd") || hasNonNull(args, "cwd") {
 			args["cwd"] = take("Cwd", "cwd")
 		}
-		if summary := args["toolSummary"]; summary != nil {
+		if summary, ok := args["toolSummary"]; ok && !isNullToken(summary) {
 			args["description"] = summary
-		} else if legacyDescription != nil {
+		} else if len(legacyDescription) > 0 && !isNullToken(legacyDescription) {
 			args["description"] = legacyDescription
-		} else if args["description"] == nil {
-			args["description"] = ""
+		} else if _, ok := args["description"]; !ok {
+			args["description"] = marshalString("")
 		}
 	case "view_file", "read_file":
 		args["file_path"] = take("AbsolutePath", "Path", "file_path")
@@ -188,21 +290,32 @@ func ToolInput(name string, raw json.RawMessage, truncated bool) (string, json.R
 	case "invoke_subagent":
 		description := args["toolSummary"]
 		for _, key := range []string{"description", "Role", "TypeName"} {
-			if description == nil || description == "" {
-				description = args[key]
+			if isEmptyValue(description) {
+				if v, ok := args[key]; ok {
+					description = v
+				}
 			}
 		}
-		if description == nil || description == "" {
-			description = "subagent"
+		if isEmptyValue(description) {
+			description = marshalString("subagent")
 		}
 		// An absent Subagents field renders as an empty prompt. The companion JSON-encodes its empty fallback.
 		prompt := take("Subagents", "Prompt", "prompt")
-		if _, ok := prompt.(string); !ok {
-			encoded, _ := json.Marshal(prompt)
-			prompt = string(encoded)
+		if _, ok := stringToken(prompt); !ok {
+			if canonical, ok := canonicalRaw(prompt); ok {
+				prompt = marshalString(string(canonical))
+			}
 		}
 		args["description"], args["prompt"] = description, prompt
 	}
-	encoded, _ := json.Marshal(args)
+	canonical := make(map[string]json.RawMessage, len(args))
+	for k, v := range args {
+		if c, ok := canonicalRaw(v); ok {
+			canonical[k] = c
+		} else {
+			canonical[k] = v
+		}
+	}
+	encoded, _ := json.Marshal(canonical)
 	return appName, transcript.ClipToolInput(encoded)
 }
