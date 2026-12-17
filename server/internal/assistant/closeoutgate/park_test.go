@@ -17,7 +17,7 @@ func TestSupervisorParkBypassesReviewGate(t *testing.T) {
 func TestParkKeepsFindingsDecision(t *testing.T) {
 	cases := []struct {
 		name                  string
-		supervisor, external   bool
+		supervisor, external  bool
 		allDisposed, wantKeep bool
 	}{
 		{"supervisor with open findings", true, false, false, true},
