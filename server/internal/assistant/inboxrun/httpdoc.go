@@ -10,7 +10,21 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// RouteRegistrar is the root Service's route mount point (platform.Routes).
+type RouteRegistrar interface {
+	Handle(pattern string, fn http.HandlerFunc)
+}
+
+// Register mounts the document routes on the relayed assistant mux.
+func (h *httpHandler) Register(r RouteRegistrar) {
+	r.Handle(assistantwire.RouteGetInboxAutomation, h.Get)
+	r.Handle(assistantwire.RoutePostInboxAutomation, h.Post)
+}
 
 // CardPrefix names the DecisionInPerson owner cards the Web document route
 // creates. The cards use the standard durable persona_settings approval chain,
@@ -53,7 +67,24 @@ type CardStore interface {
 	// validated document and returns its id.
 	CreateAutomationCard(ctx context.Context, configJSON json.RawMessage) (string, error)
 	// AutomationCardOutcome reads the current answer state of one card.
-	AutomationCardOutcome(ctx context.Context, id string) (status string, allowed *bool, err error)
+	AutomationCardOutcome(ctx context.Context, id string) (status string, answer *proto.Resolution, err error)
+}
+
+type cardFuncs struct {
+	create  func(context.Context, json.RawMessage) (string, error)
+	outcome func(context.Context, string) (string, *proto.Resolution, error)
+}
+
+// NewCardStore adapts two root method values to CardStore without a root wrapper.
+func NewCardStore(create func(context.Context, json.RawMessage) (string, error), outcome func(context.Context, string) (string, *proto.Resolution, error)) CardStore {
+	return cardFuncs{create: create, outcome: outcome}
+}
+
+func (f cardFuncs) CreateAutomationCard(ctx context.Context, raw json.RawMessage) (string, error) {
+	return f.create(ctx, raw)
+}
+func (f cardFuncs) AutomationCardOutcome(ctx context.Context, id string) (string, *proto.Resolution, error) {
+	return f.outcome(ctx, id)
 }
 
 // NewHTTP builds the document route handler.
@@ -105,6 +136,10 @@ func StatusFromOutcome(status string, allowed *bool) string {
 
 // Get serves GET /assistant/inbox-automation[?approval=<id>].
 func (h *httpHandler) Get(w http.ResponseWriter, r *http.Request) {
+	if !requestrole.Full(r) {
+		apierr.Write(w, http.StatusForbidden, requestrole.ErrAnswerOnly)
+		return
+	}
 	if id := r.URL.Query().Get("approval"); id != "" {
 		h.approvalStatus(w, r, id)
 		return
@@ -127,6 +162,10 @@ func (h *httpHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 // Post validates the document and opens the owner approval card; it never writes directly.
 func (h *httpHandler) Post(w http.ResponseWriter, r *http.Request) {
+	if !requestrole.Full(r) {
+		apierr.Write(w, http.StatusForbidden, requestrole.ErrAnswerOnly)
+		return
+	}
 	raw, err := readBody(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -168,10 +207,14 @@ func (h *httpHandler) approvalStatus(w http.ResponseWriter, r *http.Request, id 
 		writeError(w, http.StatusNotFound, ErrCardNotFound)
 		return
 	}
-	status, allowed, err := h.cards.AutomationCardOutcome(r.Context(), id)
+	status, answer, err := h.cards.AutomationCardOutcome(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	var allowed *bool
+	if answer != nil {
+		allowed = answer.Allow
 	}
 	webStatus := StatusFromOutcome(status, allowed)
 	if webStatus == "" {

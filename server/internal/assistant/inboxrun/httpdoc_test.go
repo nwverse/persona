@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type docKV struct{ cfg, audit string }
@@ -34,7 +36,7 @@ func (docKV) PutSetting(context.Context, string, any) error { return nil }
 type docCards struct {
 	id     string
 	status string
-	allow  *bool
+	answer *proto.Resolution
 	got    json.RawMessage
 }
 
@@ -42,8 +44,8 @@ func (c *docCards) CreateAutomationCard(_ context.Context, p json.RawMessage) (s
 	c.got = p
 	return c.id, nil
 }
-func (c *docCards) AutomationCardOutcome(_ context.Context, _ string) (string, *bool, error) {
-	return c.status, c.allow, nil
+func (c *docCards) AutomationCardOutcome(_ context.Context, _ string) (string, *proto.Resolution, error) {
+	return c.status, c.answer, nil
 }
 
 func validDoc(t *testing.T) string {
@@ -175,7 +177,8 @@ func TestHTTPPostUnchangedReturnsUnchanged(t *testing.T) {
 }
 
 func TestHTTPApprovalStatusPrefixGuarded(t *testing.T) {
-	cards := &docCards{status: "resolved", allow: ptrBool(true)}
+	allow := true
+	cards := &docCards{status: "resolved", answer: &proto.Resolution{Allow: &allow}}
 	h := NewHTTP(docKV{}, cards)
 	rec := httptest.NewRecorder()
 	h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/inbox-automation?approval="+CardPrefix+"x", nil))

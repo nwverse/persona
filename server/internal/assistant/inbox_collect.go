@@ -480,12 +480,6 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	return changed
 }
 
-// inboxrun wiring (#32702): the component owns execution, parsing, rules and
-// verdicts; the root only hands rounds to the inbox collection path.
-func (s *Service) inboxRunLoop(ctx context.Context) {
-	inboxrun.NewRunner(inboxRunHost{s}).LoopWithStore(ctx, s.Store())
-}
-
 type inboxRunHost struct{ s *Service }
 
 func (h inboxRunHost) Store() inboxrun.KV      { return h.s.Store() }
@@ -494,10 +488,9 @@ func (h inboxRunHost) ApplyRound(ctx context.Context, r assistantwire.InboxRound
 	return h.s.InboxCollected(ctx, r)
 }
 func (h inboxRunHost) Exists(source, thread, last string) bool {
-	id := connectorInboxItemID(source, thread, last)
 	h.s.inbox.mu.Lock()
 	defer h.s.inbox.mu.Unlock()
-	return h.s.inbox.items[id] != nil
+	return h.s.inbox.items[connectorInboxItemID(source, thread, last)] != nil
 }
 func (h inboxRunHost) Done(ctx context.Context, id string) error {
 	_, err := h.s.setInboxDone(ctx, id, true, false)
@@ -525,4 +518,22 @@ func (s *Service) inboxRunSettings() []ownSetting {
 	audit := ownSetting{Setting: settings.InboxAutomationEntry(inboxrun.AuditKey, []string{"get"}),
 		get: func(ctx context.Context) (string, error) { return inboxrun.AuditJSON(ctx, s.Store(), 50) }}
 	return []ownSetting{cfg, audit}
+}
+
+func (s *Service) CreateAutomationCard(ctx context.Context, raw json.RawMessage) (string, error) {
+	o, _, err := s.lookupManagedOwnSetting(ctx, inboxrun.ConfigKey)
+	if err != nil {
+		return "", err
+	}
+	ch, err := s.prepareOwnSettingAction(ctx, o, "set", raw)
+	if err != nil {
+		return "", err
+	}
+	l := s.lang(ctx)
+	p := ch.card(l)
+	card, op := s.buildOwnSettingCardOp(ctx, ToolCall{}, o, "set", raw, ch, l, p, ch.effectiveDigest(o.Key, "set", p), false, p, settingCardTitle(o, l), ch.decisionClass, inboxrun.CardPrefix+randomHex(8))
+	return card.ID, s.publishDetachedPreparedCard(ctx, card, op, card.CreatedAt)
+}
+func (s *Service) AutomationCardOutcome(ctx context.Context, id string) (string, *proto.Resolution, error) {
+	return s.fleetStore().InteractionOutcome(ctx, id)
 }
