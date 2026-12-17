@@ -115,6 +115,7 @@ go server/internal/agentexec/codex/appdb core
 go server/internal/agentexec/codex/codexclaims core
 go server/internal/agentexec/codex/codexdesktop core
 go server/internal/agentexec/codex/codexdiscovery core
+go server/internal/agentexec/codex/codexhierarchy core
 go server/internal/agentexec/codex/codexhistory core
 go server/internal/agentexec/codex/codexmodel core
 go server/internal/agentexec/codex/codexrewrite core

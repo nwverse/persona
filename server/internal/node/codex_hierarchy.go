@@ -1,15 +1,13 @@
 package node
 
 import (
-	"context"
-	"errors"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -48,52 +46,14 @@ var codexProjectRoots = struct {
 }
 
 // codexRepositoryMarker reports whether cwd or an ancestor has a .git entry.
-// Unreadable or non-directory paths return false rather than spawning a two-second Git probe.
 func codexRepositoryMarker(cwd string) bool {
-	for {
-		_, err := os.Stat(filepath.Join(cwd, ".git"))
-		if err == nil {
-			return true
-		}
-		if errors.Is(err, os.ErrPermission) {
-			return false
-		}
-		if !os.IsNotExist(err) {
-			if st, serr := os.Stat(cwd); serr != nil || !st.IsDir() {
-				return false
-			}
-			return true
-		}
-		parent := filepath.Dir(cwd)
-		if parent == cwd {
-			return false
-		}
-		cwd = parent
-	}
+	return codexhierarchy.RepositoryMarker(cwd)
 }
 
 var codexProjectResolve = resolveCodexProjectRoot
 
 func resolveCodexProjectRoot(clean string) (string, string) {
-	cwd := realPath(clean)
-	root := cwd
-	if codexRepositoryMarker(cwd) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if common, err := git(ctx, cwd, "rev-parse", "--git-common-dir"); err == nil {
-			common = strings.TrimSpace(common)
-			if !filepath.IsAbs(common) {
-				common = filepath.Join(cwd, common)
-			}
-			common = realPath(filepath.Clean(common))
-			if filepath.Base(common) == ".git" {
-				root = filepath.Dir(common)
-			} else if top, err := git(ctx, cwd, "rev-parse", "--show-toplevel"); err == nil {
-				root = realPath(strings.TrimSpace(top))
-			}
-		}
-	}
-	return cwd, root
+	return codexhierarchy.ResolveRoot(clean, realPath, git)
 }
 
 // Resolve Git's shared metadata on the source machine, never by directory name.
