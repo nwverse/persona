@@ -10,6 +10,7 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -360,7 +361,8 @@ func modelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, in
 }
 
 // processKeyDiff returns a privacy-safe category naming why before and after produce different processKey values on
-// launcher, for liveSwitch fallback diagnostics.
+// launcher, for liveSwitch fallback diagnostics. "execution_fields" names the fields that differ (names only, never
+// their values), so a restart between two sends on the same model says which send path left a field out.
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
 	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
 	if b.Fingerprint != a.Fingerprint {
@@ -369,6 +371,9 @@ func (n *Node) processKeyDiff(launcher string, before, after modelExecution) str
 	rb, _ := json.Marshal(b)
 	ra, _ := json.Marshal(a)
 	if !bytes.Equal(rb, ra) {
+		if fields := executionFieldsDiff(rb, ra); len(fields) > 0 {
+			return "execution_fields: " + strings.Join(fields, ",")
+		}
 		return "execution_fields"
 	}
 	if l, ok := n.managedCatalog(launcher); ok {
@@ -389,6 +394,28 @@ func (n *Node) processKeyDiff(launcher string, before, after modelExecution) str
 		}
 	}
 	return "catalog_rev"
+}
+
+// executionFieldsDiff is the sorted names of the top-level fields whose encodings in before and after (two encoded
+// modelExecution values) differ, a field present in only one included.
+func executionFieldsDiff(before, after []byte) []string {
+	var b, a map[string]json.RawMessage
+	if json.Unmarshal(before, &b) != nil || json.Unmarshal(after, &a) != nil {
+		return nil
+	}
+	var fields []string
+	for k, v := range b {
+		if w, ok := a[k]; !ok || !bytes.Equal(v, w) {
+			fields = append(fields, k)
+		}
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			fields = append(fields, k)
+		}
+	}
+	slices.Sort(fields)
+	return fields
 }
 
 func executionOption(options []modelExecution) modelExecution {
@@ -471,6 +498,7 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 		IsMain                  bool                           `json:"is_main"`
 		IsLeader                bool                           `json:"is_leader"`
 		MainCompact             int                            `json:"main_compact_window"`
+		FollowsSetting          bool                           `json:"follows_setting"` // in the process key: as a send carries it
 		External                *proto.ExternalExecution       `json:"external"`
 		Origin                  string                         `json:"origin"`
 		OriginKnown             bool                           `json:"origin_known"`
@@ -487,7 +515,7 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	if n.peer == nil || n.peer.Call(ctx, "assistant.model", map[string]any{"session_id": id}, &res) != nil {
 		return "", modelExecution{}, false
 	}
-	return res.Launcher, (modelExecution{Source: res.Source, Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, ProcFingerprint: res.ProcFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, IsLeader: res.IsLeader, CacheKeepalive: res.CacheKeepalive, MainCompactWindow: res.MainCompact, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode, PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive, TUISubmitConfirm: res.TUISubmitConfirm}).withSupervision(res.SupervisionInstructions).withSupervisionRole(res.SupervisionRole).withDirectLeader(res.DirectLeader).withStyle(res.StyleInstructions), true
+	return res.Launcher, (modelExecution{Source: res.Source, Model: res.Model, Effort: res.Effort, UseEffort: res.ModelFingerprint != "", Fingerprint: res.ModelFingerprint, ProcFingerprint: res.ProcFingerprint, Runtime: n.externalRuntime(id, res.Launcher, res.Runtime), IsMain: res.IsMain, IsLeader: res.IsLeader, CacheKeepalive: res.CacheKeepalive, MainCompactWindow: res.MainCompact, FollowsSetting: res.FollowsSetting, External: res.External, Origin: res.Origin, OriginKnown: res.OriginKnown, InboxPermissionMode: res.InboxPermissionMode, DefaultPermissionMode: res.DefaultPermissionMode, PermissionModeExplicit: res.PermissionModeExplicit, Interactive: res.ClaudeInteractive, TUISubmitConfirm: res.TUISubmitConfirm}).withSupervision(res.SupervisionInstructions).withSupervisionRole(res.SupervisionRole).withDirectLeader(res.DirectLeader).withStyle(res.StyleInstructions), true
 }
 
 // strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
