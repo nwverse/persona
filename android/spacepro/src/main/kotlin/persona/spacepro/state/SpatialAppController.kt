@@ -1344,6 +1344,9 @@ class SpatialAppController(
                         hubParity = HubParitySnapshot(
                             inboxItems = demoInbox,
                             todos = demoTodos,
+                            tokenUsage = SpatialParityCodecs.demoTokenUsage(demoToday),
+                            extensions = SpatialParityCodecs.demoExtensions(),
+                            subscriptions = SpatialParityCodecs.demoSubscriptions(),
                             machineLoads = demoLoads,
                         ),
                         knowledge = SpatialKnowledgeState(

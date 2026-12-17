@@ -78,6 +78,8 @@ val NativeSpatialWorkbenchDestinations: Set<HubWebDestination> = setOf(
     HubWebDestination.Inbox,
     HubWebDestination.Todos,
     HubWebDestination.Machines,
+    HubWebDestination.TokenUsage,
+    HubWebDestination.Extensions,
     HubWebDestination.Knowledge,
 )
 
@@ -275,6 +277,25 @@ fun SpatialWorkbenchPane(
                 onOpenComputerSessions = onOpenComputerSessions,
                 onOpenRemoteScreen = onOpenRemoteScreen,
                 onStartQuickAgentOnMachine = onStartQuickAgentOnMachine,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            HubWebDestination.TokenUsage -> SpatialTokenUsageWorkbench(
+                usage = state.hubParity.tokenUsage,
+                badge = badge,
+                loading = state.hubParity.loading,
+                canOpenWeb = canOpenWeb,
+                onRefresh = onRefresh,
+                onOpenWebView = onOpenWebView,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            HubWebDestination.Extensions -> SpatialExtensionsWorkbench(
+                extensions = state.hubParity.extensions,
+                subscriptions = state.hubParity.subscriptions,
+                badge = badge,
+                loading = state.hubParity.loading,
+                canOpenWeb = canOpenWeb,
+                onRefresh = onRefresh,
+                onOpenWebView = onOpenWebView,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
             HubWebDestination.Knowledge -> SpatialKnowledgeWorkbench(

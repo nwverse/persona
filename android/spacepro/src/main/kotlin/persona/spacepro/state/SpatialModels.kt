@@ -21,7 +21,10 @@ import persona.core.contracts.api.KnowledgeKind
 import persona.core.contracts.api.SessionGitCommit
 import persona.core.contracts.api.SessionGitDiff
 import persona.core.contracts.api.SessionGitStatus
+import persona.core.contracts.api.SubscriptionSummaryLine
 import persona.core.contracts.api.UsageDay
+import persona.core.contracts.api.UsageHours
+import persona.core.contracts.api.UsageProjects
 import persona.core.contracts.parseTime
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoFailure
@@ -236,6 +239,8 @@ data class TokenUsageSummary(
     val todayRequests: Int = 0,
     val recentDays: List<UsageDay> = emptyList(),
     val activeWindowsCount: Int = 0,
+    val hourlyUsage: UsageHours? = null,
+    val projectUsage: UsageProjects? = null,
 )
 
 data class HubParitySnapshot(
@@ -244,6 +249,7 @@ data class HubParitySnapshot(
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
+    val subscriptions: List<SubscriptionSummaryLine> = emptyList(),
     val machineLoads: Map<String, MetricSample> = emptyMap(),
     val loading: Boolean = false,
 ) {
@@ -282,6 +288,7 @@ data class TerminalSnapshot(
     val isLive: Boolean = false,
     val styledLines: List<TerminalStyledLine> = emptyList(),
     val scrollbackCount: Int = 0,
+    val droppedScrollbackCount: Int = 0,
     val cursorRow: Int? = null,
     val cursorCol: Int? = null,
 )
