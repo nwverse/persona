@@ -21,7 +21,7 @@ type scope struct {
 }
 type document struct {
 	Source string          `json:"source"`
-	Index  json.RawMessage `json:"MANIFEST.json"`
+	Index  json.RawMessage `json:"MANIFEST.json,omitempty"`
 	File   string          `json:"index_path,omitempty"`
 }
 type handle struct {
@@ -114,7 +114,9 @@ func (q *Queue) finish(key scope) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.history[key] == h {
-		h.ready = docs
+		for _, doc := range docs {
+			h.ready = rememberDocument(h.ready, doc)
+		}
 		h.touched = time.Now()
 	}
 }
@@ -154,8 +156,22 @@ func (q *Queue) deliver(parent scope, in hookwire.Input, out any) any {
 	if h == nil || len(h.ready) == 0 || h.background && h.parent != parent.agent {
 		return out
 	}
-	delete(q.history, child)
-	return extend(out, in.HookEventName, handoff{Reports: h.ready, Read: "Read(source, offset=from, limit=to-from+1)"})
+	msg := handoff{Reports: h.ready, Read: "Read(source, offset=from, limit=to-from+1)"}
+	next, fits := extend(out, in.HookEventName, msg)
+	if !fits {
+		for i, d := range msg.Reports {
+			if d.File != "" {
+				msg.Reports[i].Index = nil
+			}
+		}
+		next, fits = extend(out, in.HookEventName, msg)
+	}
+	if fits {
+		delete(q.history, child)
+	} else {
+		h.background, h.parent = true, parent.agent
+	}
+	return next
 }
 
 // Successful writes carry the actual content. An edit without its original
@@ -192,14 +208,18 @@ func (q *Queue) noteDocument(key scope, in hookwire.Input) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	h := q.entryFor(key)
-	h.docs = slices.DeleteFunc(h.docs, func(d document) bool { return d.Source == doc.Source })
-	if doc.Index == nil {
-		return
+	h.docs = rememberDocument(h.docs, doc)
+}
+
+func rememberDocument(docs []document, doc document) []document {
+	docs = slices.DeleteFunc(docs, func(d document) bool { return d.Source == doc.Source })
+	if doc.Index != nil {
+		docs = append(docs, doc)
 	}
-	h.docs = append(h.docs, doc)
-	if len(h.docs) > 4 {
-		h.docs = h.docs[1:]
+	if len(docs) > 4 {
+		docs = docs[1:]
 	}
+	return docs
 }
 
 func reference(in hookwire.Input) handle {
@@ -242,7 +262,7 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 		count = false
 	}
 	var ref handle
-	if count {
+	if count && in.AgentID == "" {
 		ref = reference(in)
 	}
 	known, high := false, false
@@ -250,7 +270,8 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 		row := &rows[i]
 		if row.SessionID == string(in.SessionID) {
 			known = row.ContextWindow > 0
-			high = known && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
+			// Child hooks share the parent session ID, not its context window.
+			high = in.AgentID == "" && known && int64(row.ContextTokens)*5 >= int64(row.ContextWindow)*3
 			break
 		}
 	}
@@ -288,7 +309,6 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 	}
 	var notice pressureNotice
 	if !h.warned && h.total > 64<<10 {
-		h.warned = true
 		notice.Total = h.total
 		notice.Budget = 64 << 10
 		notice.Limit = 100
@@ -297,7 +317,6 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 		h.folded = false
 	}
 	if high && !h.folded && len(h.handles) > 0 {
-		h.folded = true
 		notice.Percent = 60
 		notice.Handles = h.handles
 		notice.Reread = "Read(path,offset,limit=100) or filter transcript tool_result by tool_use_id"
@@ -305,7 +324,12 @@ func (q *Queue) pressure(key scope, in hookwire.Input, rows []proto.Session, out
 	if notice.Total == 0 && notice.Percent == 0 {
 		return out
 	}
-	return extend(out, in.HookEventName, notice)
+	next, fits := extend(out, in.HookEventName, notice)
+	if fits {
+		h.warned = h.warned || notice.Total != 0
+		h.folded = h.folded || notice.Percent != 0
+	}
+	return next
 }
 
 func (q *Queue) entryFor(k scope) *history {
@@ -315,11 +339,11 @@ func (q *Queue) entryFor(k scope) *history {
 	h := q.history[k]
 	if h == nil {
 		if len(q.history) >= maxPending {
-			oldest := k
-			t := time.Now()
+			var oldest scope
+			var candidate *history
 			for id, v := range q.history {
-				if v.touched.Before(t) {
-					oldest, t = id, v.touched
+				if candidate == nil || lessProtected(v, candidate) {
+					oldest, candidate = id, v
 				}
 			}
 			delete(q.history, oldest)
@@ -331,12 +355,19 @@ func (q *Queue) entryFor(k scope) *history {
 	return h
 }
 
-func (q *Queue) resetHistory(k scope, event string) {
+func lessProtected(a, b *history) bool {
+	if (len(a.ready) == 0) != (len(b.ready) == 0) {
+		return len(a.ready) == 0
+	}
+	return a.touched.Before(b.touched)
+}
+
+func (q *Queue) resetHistory(k scope, event, source string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if event == "SessionStart" && k.agent == "" {
 		for id := range q.history {
-			if id.session == k.session {
+			if id.session == k.session && (id.agent == "" || source == "startup" || source == "clear") {
 				delete(q.history, id)
 			}
 		}
@@ -345,16 +376,19 @@ func (q *Queue) resetHistory(k scope, event string) {
 	}
 }
 
-func extend(out any, event string, value any) any {
+func extend(out any, event string, value any) (any, bool) {
 	r, ok := out.(result)
 	if !ok && out != nil {
-		return out
+		return out, false
 	}
 	raw, _ := json.Marshal(value)
+	if len(r.Output.Text)+len(raw)+2 > 6<<10 {
+		return out, false
+	}
 	r.Output.Event = event
 	if r.Output.Text != "" {
 		r.Output.Text += "\n\n"
 	}
 	r.Output.Text += string(raw)
-	return r
+	return r, true
 }

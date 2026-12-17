@@ -94,6 +94,8 @@ func (s *Service) compactSpaces(ctx context.Context, machine, sid string) []stri
 	return autocompact.Spaces(rows, sid, func(m string) bool { return s.sameMachine(machine, m) }, func(slug string) bool {
 		e, ok := s.spaceTrack(ctx, slug)
 		return ok && !e.Config.SpacePrivacy
+	}, func(slug string) bool {
+		return s.trackPolicy(ctx, slug).DenyMainRead
 	})
 }
 

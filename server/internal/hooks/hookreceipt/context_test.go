@@ -93,7 +93,7 @@ func TestToolVolumeAndInTurn(t *testing.T) {
 	if q.Observe(in, rows, nil) != nil {
 		t.Fatal("repeated warning")
 	}
-	q.Boundary("Stop", "chat", "", false)
+	q.Boundary("Stop", "chat", "", "", false)
 	in.ToolResponse = hookwire.Payload(`"` + strings.Repeat("x", 65535) + `"`)
 	if q.Observe(in, rows, nil) == nil {
 		t.Fatal("missing new turn signal")
@@ -106,7 +106,7 @@ func TestHistoricalBashReference(t *testing.T) {
 	if q.Observe(in, nil, nil) != nil {
 		t.Fatal("missing water level")
 	}
-	q.Boundary("Stop", "chat", "", false)
+	q.Boundary("Stop", "chat", "", "", false)
 	in.ToolName = "Grep"
 	rows := []proto.Session{{SessionID: "chat", ContextTokens: 60, ContextWindow: 100}}
 	msg := q.Observe(in, rows, nil).(result).Output.Text
@@ -116,7 +116,7 @@ func TestHistoricalBashReference(t *testing.T) {
 	if q.Observe(in, nil, nil) != nil || q.Observe(in, rows, nil) != nil {
 		t.Fatal("stale inventory reset the signal")
 	}
-	q.Boundary("SessionStart", "chat", "", false)
+	q.Boundary("SessionStart", "chat", "", "", false)
 	if q.Observe(in, rows, nil) != nil {
 		t.Fatal("stale handle after restart")
 	}
@@ -135,6 +135,7 @@ func TestBackgroundReportParent(t *testing.T) {
 	if q.Observe(child, nil, nil) != nil {
 		t.Fatal("restarted child")
 	}
+	q.Boundary("SessionStart", "session", "", "compact", false)
 	parent.ToolName = "Grep"
 	parent.AgentID = "sibling"
 	if q.Observe(parent, nil, nil) != nil {
@@ -158,7 +159,7 @@ func TestFoldAtWatermark(t *testing.T) {
 	if got := q.Observe(in, rows, nil).(result).Output; len(got.Updated) != 0 {
 		t.Fatal("early fold")
 	}
-	q.Boundary("Stop", "chat", "", false)
+	q.Boundary("Stop", "chat", "", "", false)
 	rows[0].ContextTokens = 60
 	out := q.Observe(in, rows, result{contextText{Event: "PostToolUse", Text: "receipt"}})
 	q.mark("chat", true)
@@ -210,5 +211,86 @@ func TestFoldAtWatermark(t *testing.T) {
 	in.ToolResponse = hookwire.Payload(`{"stdout":"` + large + `","stderr":"","interrupted":false,"isImage":false}`)
 	if q.Observe(in, rows, nil) != nil {
 		t.Fatal("replaced volatile output")
+	}
+}
+
+func TestChildReadDoesNotInheritParentWatermark(t *testing.T) {
+	var q Queue
+	rows := []proto.Session{{SessionID: "chat", ContextTokens: 75, ContextWindow: 100}}
+	in := hookwire.Input{SessionID: "chat", AgentID: "child", HookEventName: "PostToolUse", ToolName: "Read", ToolInput: hookwire.Payload(`{"file_path":"notes.md"}`),
+		ToolResponse: hookwire.Payload(`{"type":"text","file":{"filePath":"notes.md","content":"` + strings.Repeat("x", 70000) + `"}}`)}
+	got := q.Observe(in, rows, nil).(result).Output
+	if len(got.Updated) != 0 || strings.Contains(got.Text, "context_percent_at_least") || strings.Contains(got.Text, "replace_prior_outputs_with") || !strings.Contains(got.Text, "turn_output_bytes") {
+		t.Fatal("child inherited parent pressure or missed its turn warning")
+	}
+	if q.Observe(in, rows, nil) != nil {
+		t.Fatal("repeated child warning")
+	}
+	in.AgentID = ""
+	got = q.Observe(in, rows, nil).(result).Output
+	if len(got.Updated) == 0 || !strings.Contains(got.Text, "context_percent_at_least") || !strings.Contains(got.Text, "turn_output_bytes") {
+		t.Fatal("parent lost its independent signals")
+	}
+}
+
+func TestRepeatedStopMergesReports(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	var q Queue
+	key := scope{"chat", "worker"}
+	for i, name := range []string{"a.md", "b.md", "c.md", "d.md", "e.md", "b.md"} {
+		in := hookwire.Input{SessionID: key.session, AgentID: key.agent, HookEventName: "PostToolUse", ToolName: "Write", ToolInput: hookwire.Payload(`{"file_path":"` + name + `","content":"## ` + strings.Repeat("x", i+1) + `"}`)}
+		q.Observe(in, nil, nil)
+		in.HookEventName = "SubagentStop"
+		in.StopHookActive = i > 0
+		q.Observe(in, nil, nil)
+	}
+	docs := q.history[key].ready
+	if len(docs) != 4 || docs[0].Source != "c.md" || docs[3].Source != "b.md" || !strings.Contains(string(docs[3].Index), "xxxxxx") {
+		t.Fatal(docs)
+	}
+}
+
+func TestReadyReportsSurviveEvictionAndCompact(t *testing.T) {
+	var q Queue
+	child := scope{"chat", "child"}
+	q.entryFor(child).ready = []document{{Source: "report.md"}}
+	q.entryFor(child).background = true
+	for i := 0; i < maxPending; i++ {
+		q.entryFor(scope{session: hookwire.SessionID(string(rune(i + 1)))})
+	}
+	if len(q.history) != maxPending || q.history[child] == nil {
+		t.Fatal("evicted pending report")
+	}
+	for _, source := range []string{"compact", "resume"} {
+		q.Boundary("SessionStart", "chat", "", source, false)
+		if q.history[child] == nil || !q.history[child].background || len(q.history[child].ready) != 1 {
+			t.Fatal(source)
+		}
+	}
+	for _, source := range []string{"startup", "clear"} {
+		q.entryFor(child).background = true
+		q.Boundary("SessionStart", "chat", "", source, false)
+		if q.history[child] != nil {
+			t.Fatal(source)
+		}
+	}
+}
+
+func TestHandoffDefersOversizedWatermark(t *testing.T) {
+	var q Queue
+	in := hookwire.Input{SessionID: "chat", HookEventName: "PostToolUse", ToolName: "Agent", ToolResponse: hookwire.Payload(`{"agentId":"child"}`)}
+	h := q.entryFor(scope{"chat", "child"})
+	for range 4 {
+		h.ready = append(h.ready, document{Source: strings.Repeat("n", 420), Index: json.RawMessage(`"` + strings.Repeat("x", 995) + `"`), File: "index.json"})
+	}
+	q.entryFor(scope{session: "chat"}).handles = []handle{{Path: strings.Repeat("p", 500)}}
+	rows := []proto.Session{{SessionID: "chat", ContextTokens: 75, ContextWindow: 100}}
+	got := q.Observe(in, rows, nil).(result).Output.Text
+	if len(got) > 6<<10 || !strings.Contains(got, "reports") || strings.Contains(got, "context_percent_at_least") {
+		t.Fatal(len(got))
+	}
+	in.ToolName = "Grep"
+	if !strings.Contains(q.Observe(in, rows, nil).(result).Output.Text, "context_percent_at_least") {
+		t.Fatal("lost deferred notice")
 	}
 }

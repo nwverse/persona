@@ -3,7 +3,7 @@ package autocompact
 import "github.com/nwverse/persona/server/internal/db"
 
 // Spaces uses the durable registration, never a caller-supplied path or role.
-func Spaces(rows []db.SpaceConversation, target string, local, public func(string) bool) []string {
+func Spaces(rows []db.SpaceConversation, target string, local, public, denyMainRead func(string) bool) []string {
 	var ids []string
 	allowed := map[string]bool{}
 	for _, r := range rows {
@@ -12,7 +12,7 @@ func Spaces(rows []db.SpaceConversation, target string, local, public func(strin
 		}
 		ok, known := allowed[r.Space]
 		if !known {
-			ok = public(r.Space)
+			ok = public(r.Space) && !denyMainRead(r.Space)
 			allowed[r.Space] = ok
 		}
 		if ok {

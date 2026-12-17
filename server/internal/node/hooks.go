@@ -93,7 +93,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 			return nil, nil
 		case "Stop", "SessionStart", "UserPromptSubmit":
-			n.receipts.Boundary(in.HookEventName, sid, string(in.AgentID), req.Resume)
+			n.receipts.Boundary(in.HookEventName, sid, string(in.AgentID), in.Source, req.Resume)
 		case "PostToolUse", "PostToolUseFailure":
 			if in.ToolName == askTool && in.HookEventName == "PostToolUse" {
 				n.questions.Complete(in, time.Now())

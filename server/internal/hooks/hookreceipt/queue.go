@@ -63,9 +63,9 @@ func (q *Queue) expire(now time.Time) {
 
 // Boundary ignores replayed events and queued prompts. Only a fresh main
 // session invalidates all agents. A stop belongs to the agent that emitted it.
-func (q *Queue) Boundary(event, session, agent string, resume bool) {
+func (q *Queue) Boundary(event, session, agent, source string, resume bool) {
 	if !resume {
-		q.resetHistory(scope{hookwire.SessionID(session), hookwire.AgentID(agent)}, event)
+		q.resetHistory(scope{hookwire.SessionID(session), hookwire.AgentID(agent)}, event, source)
 	}
 	reset := event == "SessionStart" && agent == ""
 	if resume || (!reset && event != "Stop") {
