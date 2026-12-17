@@ -678,10 +678,12 @@ func TestDistBudget(t *testing.T) {
 	// Recognizing `default_api:swarm_wait`, `CORTEX_STEP_STATUS_*`, and `CORTEX_STEP_TYPE_SYSTEM_MESSAGE`
 	// in `integrations/antigravity/src/{work-progress,turn-lifecycle}.ts` (#33898) adds 77 B packed
 	// (516,893 B -> 516,970 B, exact measured size).
+	// Publishing silent AGY background completion during an open native prompt
+	// (#33980) adds 149 B packed (516,970 B -> 517,119 B, exact measured size).
 	// Persisting Antigravity automatic-retry markers to a bounded atomic receipt and reloading them in the runtime
 	// (`integrations/antigravity/src/{prompt-notice,prompt-session}.ts`, `lib/{prompt-notice,prompt-session,runtime}.js`)
-	// adds 753 B packed (516,970 B -> 517,723 B, exact measured size with Go 1.27.4).
-	const budget = 517_723
+	// adds 753 B packed (517,119 B -> 517,872 B, exact measured size with Go 1.27.4).
+	const budget = 517_872
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
