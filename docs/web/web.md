@@ -4428,13 +4428,16 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   this one, cancel the booking or the series, by the scope the hub says it covers). A meeting link or number pastes with
   an optional start (none: join now; one: book it then). **Booked** lists the bookings by their next meeting, with Skip
   and Cancel; Skip names the meeting shown, so a list behind the hub never skips one the owner did not see. Each write
-  is sent once until it is answered (a second press meanwhile sends nothing), and a read of the bookings sent before a
-  cancel was answered is dropped. The join asked for now shows joining, waiting, in the meeting or failed in the hub's
-  words, with what the hub says to offer; once it is answered or ends, the meetings are read again, so a join that ended
-  never keeps Join now off. While the card is on, the Feishu source leaves **Sound** (the card lists Feishu meetings
-  too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1` (`scripts/mock/meetings_mock.py`); shots at 390
-  and 1280 px, light and dark: `node web/e2e/meetings-join.mjs <web origin> <mock hub origin> <out directory>
-  [en|zh-Hans|ja]` (its header has the commands that start both).
+  is sent once until it is answered (a second press meanwhile sends nothing). A cancel's answer becomes the bookings
+  shown only when no other read or cancel came in meanwhile, and then a read sent before it is dropped; otherwise only
+  that booking leaves the list and the list is read again, so cancels answered out of order, or a booking made
+  meanwhile, never bring back or lose one. The join asked for now shows joining, waiting, in the meeting or failed in
+  the hub's words, with what the hub says to offer; a read of a waiting join that answers while its cancel is out is
+  not taken, so Cancel stays busy until the cancel is answered. Once a join is answered or ends, the meetings are read
+  again, so a join that ended never keeps Join now off. While the card is on, the Feishu source leaves **Sound** (the
+  card lists Feishu meetings too); while it is off, the page is as before. Mock: `MOCK_MEETINGS=1`
+  (`scripts/mock/meetings_mock.py`); shots at 390 and 1280 px, light and dark: `node web/e2e/meetings-join.mjs <web
+  origin> <mock hub origin> <out directory> [en|zh-Hans|ja]` (its header has the commands that start both).
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 

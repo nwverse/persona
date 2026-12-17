@@ -1,6 +1,6 @@
 // Pure runtime projection for `core/media.online-meetings`: the Meetings page's Online meetings card
 // (web/src/modules/recording/meetings/OnlineMeetings.tsx). It is one optional entry, hidden until the owner turns it on in
-// Settings › Labs (views/settings/labs-online-meetings.ts, which writes this placement); every control of the card is
+// Settings › Labs › Integrations (views/settings/labs-online-meetings.ts, which writes this placement); every control of the card is
 // bound to it, so none of them shows while it is hidden. A hub whose catalog does not publish the entry yet, or
 // placements not read yet, keep it hidden.
 import type { PublicPlacements } from "../../lib/ui-placements-client";

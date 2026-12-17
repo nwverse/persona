@@ -132,7 +132,7 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
-			// The Web Meetings page's Online meetings card, hidden until the owner turns it on in Settings › Labs.
+			// The Web Meetings page's Online meetings card, hidden until the owner turns it on in Settings › Labs › Integrations.
 			Scope: "global", RegionID: "core/media.online-meetings",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("module/recording/online-meetings", hidden),

@@ -94,8 +94,8 @@ const listeners = new Set<() => void>();
 let joinGen = 0;
 /** Moves on with every read of the upcoming meetings: an older answer is dropped. */
 let readGen = 0;
-/** Moves on with every read of the bookings, and with a cancel's answer: an answer to a read sent before is dropped (a
- *  slow first read never brings back a booking cancelled meanwhile). */
+/** Moves on with every read of the bookings, and with a cancel's answer taken as the list: an answer to a read sent
+ *  before is dropped (a slow first read never brings back a booking cancelled meanwhile). */
 let bookingsGen = 0;
 
 export const meetingsState = () => state;
@@ -352,12 +352,18 @@ function dropBooking(id: MeetingBookingID) {
 
 /** DELETE …/bookings/{id}?repeat=: the booking as shown, one meeting (once) or a whole series: the hub refuses one
  *  that is not that (booking_changed), never cancelling wider than the owner was shown. Null: a cancel or a skip of
- *  it is being asked for already, and nothing is sent. */
+ *  it is being asked for already, and nothing is sent.
+ *
+ *  The hub's list in the answer is taken only when no read was sent and no other cancel's list taken meanwhile: then it is
+ *  the newest the page has, and a read sent before it is dropped. Otherwise it may be older than one of those (two
+ *  cancels answered out of order, a booking made meanwhile and its read), so only this booking leaves the list shown,
+ *  and the list is read again. */
 export function cancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat): Promise<CancelResult | null> {
   return once(id, async (): Promise<CancelResult> => {
+    const sent = bookingsGen;
     try {
       const r = await api<MeetingBookings>(`/meetings/bookings/${encodeURIComponent(id)}?repeat=${encodeURIComponent(repeat)}`, { method: "DELETE" });
-      if (Array.isArray(r?.bookings)) {
+      if (Array.isArray(r?.bookings) && sent === bookingsGen) {
         bookingsGen++; // the hub's list after the cancel: a read sent before it is older
         set({ bookings: r.bookings, bookingsFailed: false });
       } else {
@@ -482,18 +488,21 @@ export function retryJoin(passcode?: string): Promise<"input" | "busy" | void> {
   return joinNow(typed ? { ...cur.request, passcode: typed } : cur.request, cur.title, cur.provider);
 }
 
-/** Reads a waiting join again: joined, still waiting, failed, or gone (404: the hub no longer follows it; done). */
+/** Reads a waiting join again: joined, still waiting, failed, or gone (404: the hub no longer follows it; done). An
+ *  answer that comes while the owner's cancel of it is out is not taken: the cancel's answer says where the join is,
+ *  and Cancel stays busy until then (one DELETE however often it is pressed). */
 export async function pollJoin(): Promise<void> {
   const cur = state.join;
   if (!cur || cur.phase !== "waiting" || !cur.joinId || cur.cancelling) return;
   const mine = joinGen;
+  const stale = () => mine !== joinGen || state.join?.joinId !== cur.joinId || state.join.cancelling === true;
   try {
     const answer = await api<MeetingJoin>(`/meetings/joins/${encodeURIComponent(cur.joinId)}`);
-    if (mine !== joinGen || state.join?.joinId !== cur.joinId) return;
+    if (stale()) return;
     take(answer, Date.now());
     if (state.join?.phase !== "waiting") joinMoved(cur.request);
   } catch (e) {
-    if (mine !== joinGen || state.join?.joinId !== cur.joinId) return;
+    if (stale()) return;
     const code = refusal(e);
     if (code === "not_found") {
       set({ join: null });

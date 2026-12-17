@@ -906,6 +906,99 @@ describe("each write is sent once, on what the owner was shown", () => {
     expect(q('[data-testid="bookings-empty"]')).not.toBeNull();
   });
 
+  // The hub's bookings as it holds them: every read answers what it holds when the read arrives.
+  const OTHER_ONCE: MeetingBooking = { ...ONCE, id: "bk_other" as never, meeting_display: "987 654 321", overlaps: [] };
+  const BOOKED_REVIEW: MeetingBooking = {
+    id: "bk_review" as never, provider: "feishu" as never, repeat: "once", source: "owner", title: "Design review", created_at: at(0),
+    next: { event_id: "ev_review" as never, start: REVIEW.start, end: REVIEW.end },
+  };
+  const shownBookings = () => qa('[data-testid="booking-row"]').map((r) => r.getAttribute("data-booking"));
+
+  it("never brings back a booking whose cancel was answered first, when two cancels are answered out of order", async () => {
+    let atHub: MeetingBooking[] = [{ ...ONCE, overlaps: [] }, OTHER_ONCE];
+    answer("GET /meetings/bookings", () => ({ bookings: atHub }));
+    await open();
+    await click('[data-testid="meetings-tab-booked"]');
+    const first = hold("DELETE /meetings/bookings/bk_once");
+    await click('[data-testid="booking-row"][data-booking="bk_once"] [data-testid="booking-cancel"]');
+    const second = hold("DELETE /meetings/bookings/bk_other");
+    await click('[data-testid="booking-row"][data-booking="bk_other"] [data-testid="booking-cancel"]');
+    // the hub cancels bk_once, then bk_other; bk_other's answer comes first
+    const afterFirst = [OTHER_ONCE];
+    atHub = [];
+    await second({ bookings: [] });
+    expect(shownBookings()).toEqual([]);
+    await first({ bookings: afterFirst }); // older than the list shown: bk_other is in it
+    await flush();
+    expect(shownBookings()).toEqual([]);
+    expect(q('[data-testid="bookings-empty"]')).not.toBeNull();
+  });
+
+  it.each([
+    ["before", true],
+    ["after", false],
+  ] as const)("keeps a booking made while a cancel was out, its read answered %s the cancel", async (_when, readFirst) => {
+    let atHub: MeetingBooking[] = [{ ...ONCE, overlaps: [] }];
+    answer("GET /meetings/bookings", () => ({ bookings: atHub }));
+    answer("POST /meetings/bookings", () => {
+      atHub = [...atHub, BOOKED_REVIEW];
+      return BOOKED_REVIEW;
+    });
+    await open();
+    await click('[data-testid="meetings-tab-booked"]');
+    const cancel = hold("DELETE /meetings/bookings/bk_once");
+    await click('[data-testid="booking-row"][data-booking="bk_once"] [data-testid="booking-cancel"]');
+    atHub = []; // the hub cancelled bk_once at once; its answer is slow
+    await click('[data-testid="meetings-tab-upcoming"]');
+    const bookRead = hold("GET /meetings/bookings"); // the read the booking sends
+    await click(row("ev_review").querySelector<HTMLElement>('[data-testid="meeting-row-book"]')!);
+    await flush();
+    expect(calls("POST", "/meetings/bookings")).toHaveLength(1);
+    answer("GET /meetings/bookings", () => ({ bookings: atHub })); // later reads answer at once
+    if (readFirst) await bookRead({ bookings: [BOOKED_REVIEW] });
+    await cancel({ bookings: [] }); // the hub's list when it cancelled: before the booking
+    if (!readFirst) await bookRead({ bookings: [BOOKED_REVIEW] });
+    await flush();
+    await click('[data-testid="meetings-tab-booked"]');
+    expect(shownBookings()).toEqual(["bk_review"]);
+  });
+
+  it("still takes the first read of the bookings when a cancel sent meanwhile failed", async () => {
+    answer("GET /meetings/upcoming", { ...UPCOMING, events: [LIVE, { ...STANDUP, booking_id: "bk_series", booking_repeat: "series" }, REVIEW] });
+    const slow = hold("GET /meetings/bookings");
+    answer("DELETE /meetings/bookings/bk_series", new Error("offline"));
+    await open();
+    await click(row("ev_standup_1").querySelector<HTMLElement>('[data-testid="meeting-row-manage"]')!);
+    await click(menuItem(t("recording.meetings_cancel_series")));
+    await click(menuItem(t("recording.meetings_cancel_series_confirm")));
+    await flush();
+    expect(calls("DELETE", "/meetings/bookings/bk_series")).toHaveLength(1);
+    await slow({ bookings: [SERIES] });
+    await click('[data-testid="meetings-tab-booked"]');
+    expect(shownBookings()).toEqual(["bk_series"]);
+  });
+
+  it("keeps Cancel busy and sends one cancel when a read of the waiting join comes back while the cancel is out", async () => {
+    localStorage.setItem("persona.meetings.join", JSON.stringify({
+      request: { provider: "feishu", event_id: "ev_live" }, title: "Weekly sync", provider: "feishu", join_id: "j_kept",
+    }));
+    const poll = hold("GET /meetings/joins/j_kept"); // read at once after the reload
+    await open();
+    expect(calls("GET", "/meetings/joins/j_kept")).toHaveLength(1);
+    const cancel = hold("DELETE /meetings/joins/j_kept");
+    const button = () => q<HTMLButtonElement>('[data-testid="meeting-join-cancel"]')!;
+    await click(button());
+    await poll({ provider: "feishu", join_id: "j_kept", state: "waiting" });
+    expect(button().disabled).toBe(true);
+    await click(button());
+    expect(calls("DELETE", "/meetings/joins/j_kept")).toHaveLength(1);
+    await cancel({ provider: "feishu", join_id: "j_kept", state: "cancelled" });
+    await flush();
+    expect(calls("DELETE", "/meetings/joins/j_kept")).toHaveLength(1);
+    expect(q('[data-testid="meeting-join"]')).toBeNull();
+    expect(toasts).toEqual([]);
+  });
+
   it("names no other meeting for an overlap when the other booking's next meeting is at another time", async () => {
     // bk_series' next is tomorrow at 10:00; the review it overlaps is in three days at 14:00 (a meeting not read here)
     answer("GET /meetings/upcoming", { ...UPCOMING, events: [LIVE, { ...REVIEW, overlaps: ["bk_series" as never] }] });
