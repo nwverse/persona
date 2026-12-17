@@ -837,6 +837,12 @@ To run the desktop companion manually from a checkout (for development or custom
 node integrations/antigravity/desktop.mjs
 ```
 
+When an idle Desktop trajectory ends one step past an exported user input, the companion checks that single
+native step in the background. A confirmed terminal error uses the existing session error fields. The reader
+limits concurrent probes to two and never resumes or resends a prompt. An unavailable or ambiguous tail leaves
+the existing session state unchanged. When the CLI streams only a generic execution error with its native warning
+prefix, the companion reports an unclassified failure without replaying the request.
+
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or
 sessions), and resumes automatically if the manual companion disconnects while Antigravity Desktop is still
@@ -1182,6 +1188,11 @@ cannot strand it in a deleted generation. The installed `package.json` gives the
 quoted that checks Node.js and the installed scripts with `if exist` and answers `ask` when any is gone (a cmd that cannot find
 the program prints no JSON at all). Pictures attached to a
 message from Persona get the same check: a broken one is left out of the prompt with a line saying so.
+
+A foreground read waits up to 500 ms for an in-flight native error lookup. A reply can reach the export during
+that wait even if the lookup has not returned. At the deadline, reuse the snapshot only if it still matches
+the settled export. Otherwise reload the page without waiting for the native service again (#33999).
+The check also applies when joining an expired probe or when the wait is set to zero (#34045).
 
 Native model errors can be omitted from the JSONL export even when ACP reports a completed prompt. When an idle
 summary has unexported steps among its final eight, the companion reads them with `GetCascadeTrajectorySteps`, starting
