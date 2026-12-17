@@ -112,6 +112,7 @@ go server/internal/agentexec/agy/promptnotice core
 go server/internal/agentexec/agy/quota core
 go server/internal/agentexec/agy/transcript core
 go server/internal/agentexec/agy/usagedir core
+go server/internal/agentexec/builtin core
 go server/internal/agentexec/cindy core
 go server/internal/agentexec/claude core
 go server/internal/agentexec/claude/desktop core
@@ -287,6 +288,7 @@ go server/internal/assistant/devicelist core
 go server/internal/assistant/devicelist/integration core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dictationsocket core
+go server/internal/assistant/directionwake core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
@@ -477,6 +479,8 @@ go server/internal/assistant/relaypriority core
 go server/internal/assistant/relaypriority/integration core
 go server/internal/assistant/remoteimagehttp core
 go server/internal/assistant/repomirrors core
+go server/internal/assistant/reportline core
+go server/internal/assistant/reportline/reportlinetest core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
@@ -830,6 +834,7 @@ go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
+go server/internal/node/assistantrecovery core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
 go server/internal/node/claudediscovery core
@@ -898,6 +903,7 @@ go server/internal/osproc core
 go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
 go server/internal/outboundcompose core
+go server/internal/outboundhook core
 go server/internal/pageruntime core
 go server/internal/passwordpake core
 go server/internal/pgdocker core
@@ -912,6 +918,7 @@ go server/internal/proto core
 go server/internal/proxyproto core
 go server/internal/publicpage core
 go server/internal/pushcrypto core
+go server/internal/pushrefuse core
 go server/internal/quota core
 go server/internal/quotacli core
 go server/internal/readonlycmd core
@@ -983,6 +990,7 @@ go server/internal/transcribejob core
 go server/internal/transcript core
 go server/internal/transcript/diskindex core
 go server/internal/tunnel core
+go server/internal/turnerr core
 go server/internal/tzguard core
 go server/internal/update core
 go server/internal/update/updatetest core
