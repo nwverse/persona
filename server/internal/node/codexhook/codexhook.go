@@ -17,9 +17,15 @@ import (
 )
 
 const (
+	// LauncherBase is the legacy launcher name kept recognizable so installs
+	// from earlier builds can remove it during upgrade.
 	LauncherBase = "persona-codex-hook"
-	targetName   = "persona-codex-hook-target"
-	HookCommand  = "codex-hook"
+	// CompatibleBase is recognized by N-1 nodes as a Persona binary. Keeping the
+	// stable launcher under this name lets an old installer clean it up on rollback.
+	CompatibleBase = "personad"
+	launcherDir    = "codex-hook"
+	targetName     = "persona-codex-hook-target"
+	HookCommand    = "codex-hook"
 )
 
 var accountHome = func() string {
@@ -31,9 +37,16 @@ var accountHome = func() string {
 
 func launcherName() string {
 	if runtime.GOOS == "windows" {
-		return LauncherBase + ".cmd"
+		return CompatibleBase + ".cmd"
 	}
-	return LauncherBase
+	return CompatibleBase
+}
+
+func commandName() string {
+	if runtime.GOOS == "windows" {
+		return CompatibleBase
+	}
+	return launcherName()
 }
 
 func programExeSuffix() string {
@@ -76,7 +89,7 @@ func Command(home, dir, bin string) (string, error) {
 	if st, err := os.Stat(nodeBin); err == nil && st.Mode().IsRegular() {
 		bin = nodeBin
 	}
-	binDir := filepath.Join(dir, "bin")
+	binDir := filepath.Join(dir, "bin", launcherDir)
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", err
 	}
@@ -94,7 +107,8 @@ func Command(home, dir, bin string) (string, error) {
 		quote = func(arg string) string { return `"` + arg + `"` }
 		prefix = ""
 	}
-	return prefix + quote(launcher) + " " + HookCommand + " " + nodeclient.HomeFlag + " " + quote(dir), nil
+	commandPath := filepath.Join(binDir, commandName())
+	return prefix + quote(commandPath) + " " + HookCommand + " " + nodeclient.HomeFlag + " " + quote(dir), nil
 }
 
 func preferredHome(home string) string {

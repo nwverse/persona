@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -35,7 +36,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := filepath.Join(visibleDir, "bin", launcherName())
+	launcher := filepath.Join(visibleDir, "bin", launcherDir, launcherName())
 	launcherBefore, err := os.ReadFile(launcher)
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +55,17 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if strings.Contains(commandA, real) || !strings.Contains(commandA, launcher) || !strings.Contains(commandA, visibleDir) {
 		t.Fatalf("command does not use stable visible paths: %s (real %q)", commandA, real)
 	}
+	words := nodekit.ShellWords(commandA)
+	program := 0
+	if runtime.GOOS != "windows" {
+		if len(words) < 2 || words[0] != "exec" {
+			t.Fatalf("command has no POSIX exec prefix: %v", words)
+		}
+		program = 1
+	}
+	if len(words) < program+2 || !codexhooks.Binary(words[program]) {
+		t.Fatalf("command is not recognized by N-1 Persona hook cleanup: %v", words)
+	}
 	launcherAfter, err := os.ReadFile(launcher)
 	if err != nil || !bytes.Equal(launcherBefore, launcherAfter) {
 		t.Fatalf("launcher content changed: %v", err)
@@ -61,7 +73,7 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if st, err := os.Stat(launcher); err != nil || !st.ModTime().Equal(old) {
 		t.Fatalf("unchanged launcher was rewritten: %v, %v", st, err)
 	}
-	targetBody, err := os.ReadFile(filepath.Join(visibleDir, "bin", targetName))
+	targetBody, err := os.ReadFile(filepath.Join(visibleDir, "bin", launcherDir, targetName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +89,7 @@ func TestCommandPrefersInstalledNodeBinary(t *testing.T) {
 	if _, err := Command(dir, dir, configured); err != nil {
 		t.Fatal(err)
 	}
-	body, err := os.ReadFile(filepath.Join(dir, "bin", targetName))
+	body, err := os.ReadFile(filepath.Join(dir, "bin", launcherDir, targetName))
 	if err != nil {
 		t.Fatal(err)
 	}
