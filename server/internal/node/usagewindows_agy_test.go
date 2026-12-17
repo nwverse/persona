@@ -365,8 +365,12 @@ func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 			fixture := t.TempDir()
 			logFile := filepath.Join(fixture, "log-path")
 			pidFile := filepath.Join(fixture, "pid")
+			tokenFile := filepath.Join(fixture, "csrf-token")
 			t.Setenv("PERSONA_TEST_AGY_LOG_PATH", logFile)
 			t.Setenv("PERSONA_TEST_AGY_PID", pidFile)
+			t.Setenv("PERSONA_TEST_AGY_TOKEN_FILE", tokenFile)
+			// An inherited stale/empty CSRF token must be replaced by a fresh per-probe token.
+			t.Setenv(agyServerTokenEnv, "stale-parent-token")
 			if mode == "cancel during ACP" {
 				t.Setenv("PERSONA_TEST_AGY_BLOCK_ACP", "1")
 			} else {
@@ -382,6 +386,24 @@ func TestAgyUsageProbeACPAndNativeHTTP(t *testing.T) {
 					t.Errorf("unexpected native request %s %s: %v", r.Method, r.URL.Path, err)
 				}
 				w.Header().Set("Content-Type", "application/json")
+				wantTokenRaw, readErr := os.ReadFile(tokenFile)
+				wantToken := strings.TrimSpace(string(wantTokenRaw))
+				gotToken := r.Header.Get("X-Codeium-Csrf-Token")
+				if readErr != nil || len(wantToken) != 64 || wantToken == "stale-parent-token" {
+					t.Errorf("fake ACP child did not receive fresh 64-hex CSRF token (len=%d err=%v)", len(wantToken), readErr)
+				}
+				if gotToken == "" {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}`)
+					t.Errorf("missing X-Codeium-Csrf-Token header on %s", r.URL.Path)
+					return
+				}
+				if gotToken != wantToken {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: invalid CSRF token"}`)
+					t.Errorf("mismatched X-Codeium-Csrf-Token header on %s", r.URL.Path)
+					return
+				}
 				switch r.URL.Path {
 				case agyNativeService + "RetrieveUserQuotaSummary":
 					if string(body) != `{"request":{"forceRefresh":false}}` {
@@ -422,6 +444,7 @@ case "$request" in
 esac
 printf '%s\n' "$$" > "$PERSONA_TEST_AGY_PID"
 printf '%s\n' "$3" > "$PERSONA_TEST_AGY_LOG_PATH"
+printf '%s\n' "$ANTIGRAVITY_SERVER_CSRF_TOKEN" > "$PERSONA_TEST_AGY_TOKEN_FILE"
 if [ -z "$PERSONA_TEST_AGY_BLOCK_ACP" ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
   IFS= read -r request || exit 6
@@ -495,6 +518,70 @@ while IFS= read -r request; do :; done
 				t.Errorf("probe left the ACP process running: %q (%v)", pidData, err)
 			}
 		})
+	}
+}
+
+func TestWithAgyServerTokenEnvReplacesExistingAndPreservesCallerSlice(t *testing.T) {
+	backing := []string{"HOME=/h", agyServerTokenEnv + "=", agyServerTokenEnv + "=stale", "EXTRA=1"}
+	got := withAgyServerTokenEnv(backing[:3], "fresh-token")
+	want := []string{"HOME=/h", agyServerTokenEnv + "=fresh-token"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("withAgyServerTokenEnv = %v, want %v", got, want)
+	}
+	if backing[3] != "EXTRA=1" {
+		t.Fatalf("caller backing array mutated: backing[3] = %q", backing[3])
+	}
+}
+
+func TestAgyLaunchDirTokenAndReadNativeJSONCSRF(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("X-Codeium-Csrf-Token") {
+		case "":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}`)
+		case "valid-csrf":
+			_, _ = io.WriteString(w, `{"userStatus":{"email":"user@example.com","userTier":{"name":"Pro"}}}`)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"unauthenticated: invalid CSRF token"}`)
+		}
+	}))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	client := agyNativeHTTPClient()
+
+	if _, ok := queryAgyUserStatusPort(t.Context(), client, port, ""); ok {
+		t.Fatal("expected missing CSRF token to fail against CSRF-enforcing server")
+	}
+	if _, ok := queryAgyUserStatusPort(t.Context(), client, port, "wrong-csrf"); ok {
+		t.Fatal("expected mismatched CSRF token to fail against CSRF-enforcing server")
+	}
+	id, ok := queryAgyUserStatusPort(t.Context(), client, port, "valid-csrf")
+	if !ok || id.name != "user@example.com" || id.plan != "Pro" {
+		t.Fatalf("expected valid CSRF token to succeed, got ok=%v id=%+v", ok, id)
+	}
+
+	// agyLaunchDirToken resolves childPid from .persona-owner via agyServerToken and skips missing/invalid files.
+	dir := t.TempDir()
+	oldToken := agyServerToken
+	t.Cleanup(func() { agyServerToken = oldToken })
+	agyServerToken = func(_ context.Context, pid int) string {
+		if pid == 4242 {
+			return "valid-csrf"
+		}
+		return ""
+	}
+	if got := agyLaunchDirToken(t.Context(), dir); got != "" {
+		t.Fatalf("missing owner file returned %q, want empty", got)
+	}
+	writeFile(t, filepath.Join(dir, ".persona-owner"), `{"pid":1000,"childPid":4242}`+"\n")
+	if got := agyLaunchDirToken(t.Context(), dir); got != "valid-csrf" {
+		t.Fatalf("agyLaunchDirToken = %q, want valid-csrf", got)
+	}
+	writeFile(t, filepath.Join(dir, ".persona-owner"), `{"pid":1000}`+"\n")
+	if got := agyLaunchDirToken(t.Context(), dir); got != "" {
+		t.Fatalf("owner file without childPid returned %q, want empty", got)
 	}
 }
 
