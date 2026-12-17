@@ -25,7 +25,7 @@ func ProveGateReadOnlyArgs(cfg proto.AssistantLark, gateIdx int, args []string, 
 // Both hook commands and actual runtime argv must prove a read. Preserve the
 // distinction between an unproven read and a read refused by the user's rules.
 func ProveLarkCLIReadOnlyArgs(cfg proto.AssistantLark, args []string, risk LarkRisk, remote, actual bool) string {
-	if !larkgateport.ReadonlyArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags, larkCLIRead) {
+	if !larkgateport.ReadonlyArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags, LarkCLIRead) {
 		return "node-larkgate.readonly_required"
 	}
 	c, deny, ok := ParseLarkCLIArgs(args, risk, remote, actual)

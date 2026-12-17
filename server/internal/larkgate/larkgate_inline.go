@@ -126,7 +126,7 @@ func LarkInlineGroup(stmt *syntax.Stmt, gates []proto.CommandGate) bool {
 		return false
 	}
 	var text bytes.Buffer
-	if syntax.NewPrinter().Print(&text, only) != nil || larkCLIRe.MatchString(text.String()) || GateNamed(gates, text.String()) {
+	if syntax.NewPrinter().Print(&text, only) != nil || LarkCLIRe.MatchString(text.String()) || GateNamed(gates, text.String()) {
 		return false
 	}
 	stmt.Cmd, stmt.Redirs = only.Cmd, only.Redirs
@@ -332,7 +332,7 @@ func LarkHomeWord(word *syntax.Word, cmd string) (string, bool) {
 }
 
 // InertPythonCode: inline Python (python -c, or a here-document program rewritten so) that can start no program,
-// run no other code and reach no module that does: every import is one of larkPythonPure, and outside its string
+// run no other code and reach no module that does: every import is one of LarkPythonPure, and outside its string
 // literals and comments it names nothing that reaches a process, the interpreter's internals or dynamic lookup.
 // Text such code holds, lark-cli and backticks included, is data (#8148).
 func InertPythonCode(words []string) bool {
@@ -358,29 +358,29 @@ func InertPythonCode(words []string) bool {
 		return false
 	}
 	bare, ok = PythonOnlySafeOSPath(bare)
-	if code == "" || !ok || LarkCodeRuns.MatchString(bare) || larkPythonReach.MatchString(bare) || larkCLIRe.MatchString(bare) ||
+	if code == "" || !ok || LarkCodeRuns.MatchString(bare) || LarkPythonReach.MatchString(bare) || LarkCLIRe.MatchString(bare) ||
 		strings.Contains(bare, "*") && regexp.MustCompile(`\bimport\s+\*`).MatchString(bare) {
 		return false
 	}
-	// Every function it calls by name is a builtin that runs nothing, or defined or imported (from larkPythonPure) in
+	// Every function it calls by name is a builtin that runs nothing, or defined or imported (from LarkPythonPure) in
 	// the code itself: a name from nowhere (`run([…])`) may stand for something that runs a program.
 	known := map[string]bool{}
-	for _, m := range larkPythonDefined.FindAllStringSubmatch(bare, -1) {
+	for _, m := range LarkPythonDefined.FindAllStringSubmatch(bare, -1) {
 		known[m[1]+m[2]] = true
 	}
-	for _, m := range larkPythonFromImport.FindAllStringSubmatch(bare, -1) {
+	for _, m := range LarkPythonFromImport.FindAllStringSubmatch(bare, -1) {
 		for _, name := range strings.Split(strings.Trim(m[1], "() \t"), ",") {
 			if f := strings.Fields(name); len(f) > 0 {
 				known[f[len(f)-1]] = true // `x as y` names y
 			}
 		}
 	}
-	for _, m := range larkPythonCall.FindAllStringSubmatch(bare, -1) {
-		if !known[m[1]] && !larkPythonBuiltins[m[1]] {
+	for _, m := range LarkPythonCall.FindAllStringSubmatch(bare, -1) {
+		if !known[m[1]] && !LarkPythonBuiltins[m[1]] {
 			return false
 		}
 	}
-	for _, m := range larkPythonImport.FindAllStringSubmatch(bare, -1) {
+	for _, m := range LarkPythonImport.FindAllStringSubmatch(bare, -1) {
 		mods := m[2]
 		if m[3] == "from" {
 			mods = m[4]
@@ -391,28 +391,28 @@ func InertPythonCode(words []string) bool {
 				mod = f[0] // `import x as y`
 			}
 			top, _, _ := strings.Cut(mod, ".")
-			if !larkPythonPure[top] {
+			if !LarkPythonPure[top] {
 				return false
 			}
 		}
 	}
 	// Any other use of the word import (a bare `import`, an import inside a string we could not see) is not proof.
-	return strings.Count(bare, "import") == len(larkPythonImport.FindAllString(bare, -1))
+	return strings.Count(bare, "import") == len(LarkPythonImport.FindAllString(bare, -1))
 }
 
 var (
-	// larkPythonImport: `import a, b.c as d` (2) and `from a.b import c` (3).
-	larkPythonImport = lazyre.New(`(?m)(?:^|;)[ \t]*(?:(import)[ \t]+([\w., \t]+)|(from)[ \t]+([\w.]+)[ \t]+import\b)`)
-	// larkPythonReach: names that reach a process, other code or the interpreter's internals, as words of the code.
-	larkPythonReach = lazyre.New(`\b(?:os|posix|nt|modules|subprocess|system|popen\w*|spawn\w*|exec\w*|fork\w*|eval|` +
+	// LarkPythonImport: `import a, b.c as d` (2) and `from a.b import c` (3).
+	LarkPythonImport = lazyre.New(`(?m)(?:^|;)[ \t]*(?:(import)[ \t]+([\w., \t]+)|(from)[ \t]+([\w.]+)[ \t]+import\b)`)
+	// LarkPythonReach: names that reach a process, other code or the interpreter's internals, as words of the code.
+	LarkPythonReach = lazyre.New(`\b(?:os|posix|nt|modules|subprocess|system|popen\w*|spawn\w*|exec\w*|fork\w*|eval|` +
 		`compile|getattr|setattr|delattr|attrgetter|itemgetter|methodcaller|vars|globals|locals|breakpoint|help|pty|ctypes|importlib|runpy|pickle|marshal|` +
 		`Formatter|get_field|get_value|posix_spawn\w*|environ|putenv|unsetenv|get_type_hints|ForwardRef|_eval_type)\b|(?:^|[^\w])_+[A-Za-z]`)
-	// larkPythonCall: a call by bare name (not a method), and what code defines: `def f`, `class C`, `f = lambda`.
-	larkPythonCall       = lazyre.New(`(?:^|[^.\w])([A-Za-z_]\w*)\s*\(`)
-	larkPythonDefined    = lazyre.New(`(?m)(?:^|;)[ \t]*(?:(?:def|class)[ \t]+(\w+)|(\w+)[ \t]*=[ \t]*lambda\b)`)
-	larkPythonFromImport = lazyre.New(`(?m)(?:^|;)[ \t]*from[ \t]+[\w.]+[ \t]+import[ \t]+(\([^)]*\)|[^;\n]+)`)
-	// larkPythonBuiltins: keywords that take parentheses and builtins that start nothing, run no code and load none.
-	larkPythonBuiltins = map[string]bool{"if": true, "elif": true, "while": true, "for": true, "in": true, "not": true,
+	// LarkPythonCall: a call by bare name (not a method), and what code defines: `def f`, `class C`, `f = lambda`.
+	LarkPythonCall       = lazyre.New(`(?:^|[^.\w])([A-Za-z_]\w*)\s*\(`)
+	LarkPythonDefined    = lazyre.New(`(?m)(?:^|;)[ \t]*(?:(?:def|class)[ \t]+(\w+)|(\w+)[ \t]*=[ \t]*lambda\b)`)
+	LarkPythonFromImport = lazyre.New(`(?m)(?:^|;)[ \t]*from[ \t]+[\w.]+[ \t]+import[ \t]+(\([^)]*\)|[^;\n]+)`)
+	// LarkPythonBuiltins: keywords that take parentheses and builtins that start nothing, run no code and load none.
+	LarkPythonBuiltins = map[string]bool{"if": true, "elif": true, "while": true, "for": true, "in": true, "not": true,
 		"and": true, "or": true, "return": true, "yield": true, "assert": true, "del": true, "with": true, "as": true,
 		"is": true, "lambda": true, "else": true, "print": true, "open": true, "len": true, "range": true, "sorted": true,
 		"reversed": true, "enumerate": true, "zip": true, "map": true, "filter": true, "min": true, "max": true,
@@ -423,8 +423,8 @@ var (
 		"next": true, "hash": true, "id": true, "slice": true, "type": true, "super": true, "object": true,
 		"Exception": true, "ValueError": true, "KeyError": true, "TypeError": true, "RuntimeError": true,
 		"SystemExit": true, "AssertionError": true, "IndexError": true, "OSError": true, "StopIteration": true}
-	// larkPythonPure: standard modules that start no program and load no code by name.
-	larkPythonPure = map[string]bool{"__future__": true, "json": true, "re": true, "sys": true, "time": true,
+	// LarkPythonPure: standard modules that start no program and load no code by name.
+	LarkPythonPure = map[string]bool{"__future__": true, "json": true, "re": true, "sys": true, "time": true,
 		"datetime": true, "collections": true, "itertools": true, "functools": true, "math": true, "statistics": true,
 		"textwrap": true, "unicodedata": true, "difflib": true, "pathlib": true, "csv": true,
 		"hashlib": true, "base64": true, "glob": true, "fnmatch": true, "operator": true, "dataclasses": true,
@@ -434,7 +434,7 @@ var (
 
 var (
 	PythonOSWord     = lazyre.New(`\bos\b`)
-	pythonOSPathCall = lazyre.New(`^os\.path\.(?:join|exists|isfile|isdir|basename|dirname|splitext|abspath|normpath)[ \t]*\(`)
+	PythonOSPathCall = lazyre.New(`^os\.path\.(?:join|exists|isfile|isdir|basename|dirname|splitext|abspath|normpath)[ \t]*\(`)
 )
 
 // PythonOnlySafeOSPath proves that every os identifier is either a plain import os entry or a direct call to one
@@ -446,7 +446,7 @@ func PythonOnlySafeOSPath(bare string) (string, bool) {
 	if len(words) == 0 {
 		return bare, true
 	}
-	imports := larkPythonImport.FindAllStringSubmatchIndex(bare, -1)
+	imports := LarkPythonImport.FindAllStringSubmatchIndex(bare, -1)
 	for _, m := range imports {
 		statement := bare[m[0]:m[1]]
 		if !PythonOSWord.MatchString(statement) {
@@ -482,7 +482,7 @@ func PythonOnlySafeOSPath(bare string) (string, bool) {
 	last := 0
 	for _, word := range words {
 		at := word[0]
-		allowed := pythonOSPathCall.MatchString(bare[at:])
+		allowed := PythonOSPathCall.MatchString(bare[at:])
 		if !allowed {
 			for _, m := range imports {
 				if at >= m[0] && at < m[1] {
@@ -804,10 +804,10 @@ func PythonWrites(words []string) ([]string, bool) {
 		}
 	}
 	bare, ok := PythonWithoutStrings(code)
-	if !ok || larkPythonFileAPI.MatchString(bare) {
+	if !ok || LarkPythonFileAPI.MatchString(bare) {
 		return nil, false
 	}
-	calls := larkPythonOpen.FindAllStringSubmatch(code, -1)
+	calls := LarkPythonOpen.FindAllStringSubmatch(code, -1)
 	if len(calls) != strings.Count(bare, "open") {
 		return nil, false // an open( the pattern does not read, or open named otherwise
 	}
@@ -852,10 +852,10 @@ func InertPythonReadOnlyCode(words []string) bool {
 }
 
 var (
-	// larkPythonOpen: open(NAME, …), open('literal', …) or open("literal", …).
-	larkPythonOpen = lazyre.New(`(?:^|[^.\w])open\s*\(\s*(?:([A-Za-z_]\w*)|'([^'"\\\n]*)'|"([^'"\\\n]*)")\s*[,)]`)
-	// larkPythonFileAPI: other ways inert code could write a file.
-	larkPythonFileAPI = lazyre.New(`\b(?:pathlib|Path|io|write_text|write_bytes|touch|rename|symlink\w*|\w*link\w*|mkdir|makedirs)\b`)
+	// LarkPythonOpen: open(NAME, …), open('literal', …) or open("literal", …).
+	LarkPythonOpen = lazyre.New(`(?:^|[^.\w])open\s*\(\s*(?:([A-Za-z_]\w*)|'([^'"\\\n]*)'|"([^'"\\\n]*)")\s*[,)]`)
+	// LarkPythonFileAPI: other ways inert code could write a file.
+	LarkPythonFileAPI = lazyre.New(`\b(?:pathlib|Path|io|write_text|write_bytes|touch|rename|symlink\w*|\w*link\w*|mkdir|makedirs)\b`)
 )
 
 // LarkArithmetic: a substitution the splitter read as `$(…)` (nested, without the outer parentheses) that the shell

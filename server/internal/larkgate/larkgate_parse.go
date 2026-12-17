@@ -113,7 +113,7 @@ func LarkLoneGateCall(cmd string, gates []proto.CommandGate) bool {
 			}
 			continue
 		}
-		if words[0] == "timeout" && len(words) > 2 && timeoutArg.MatchString(words[1]) {
+		if words[0] == "timeout" && len(words) > 2 && TimeoutArg.MatchString(words[1]) {
 			words = words[2:]
 		}
 		if GateOf(gates, words[0]) < 0 {
@@ -124,7 +124,7 @@ func LarkLoneGateCall(cmd string, gates []proto.CommandGate) bool {
 }
 
 func LarkReadFormattingPipeline(cmd string, gates []proto.CommandGate) bool {
-	return larkgateport.ReadFormattingPipeline(cmd, gates, timeoutArg.MatchString)
+	return larkgateport.ReadFormattingPipeline(cmd, gates, TimeoutArg.MatchString)
 }
 
 // ClassifyLarkAt reads a command run here or on another machine through ssh. Remote paths name that machine's
@@ -132,7 +132,7 @@ func LarkReadFormattingPipeline(cmd string, gates []proto.CommandGate) bool {
 func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk LarkRisk, extraPATH LarkExtraPATH, depth int, remote, relax bool, dlOpts LarkDownloadOpts) LarkVerdict {
 	if remote {
 		dlOpts.Remote = true
-		dlOpts.relaxedPath = false
+		dlOpts.RelaxedPath = false
 	}
 	var v LarkVerdict
 	if depth > 16 {
@@ -151,7 +151,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 		if child.Deny != "" {
 			v.Deny = child.Deny
 		}
-		v.Unknown = v.Unknown || child.Unknown || child.Unparsed && larkCLIRe.MatchString(cmd)
+		v.Unknown = v.Unknown || child.Unknown || child.Unparsed && LarkCLIRe.MatchString(cmd)
 		v.Dynamic = v.Dynamic || child.Dynamic
 		v.CliWrite = v.CliWrite || child.CliWrite
 		v.Unread = append(v.Unread, child.Unread...)
@@ -256,11 +256,11 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 				// Splitting statements also loses LarkTextRuns's cross-statement data flow (a heredoc written now and
 				// executed later). Keep every compound fallback that names the CLI opaque; the per-call results above
 				// are sufficient only when no such indirect execution text is present.
-				v.Unknown = v.Unknown || larkCLIRe.MatchString(cmd)
+				v.Unknown = v.Unknown || LarkCLIRe.MatchString(cmd)
 				return v
 			}
 		}
-		v.Other, v.Unparsed, v.Unknown = true, true, v.Unknown || GateNamed(gates, cmd) || larkCLIRe.MatchString(cmd) || ShellCommandUnknown(cmd, true, depth)
+		v.Other, v.Unparsed, v.Unknown = true, true, v.Unknown || GateNamed(gates, cmd) || LarkCLIRe.MatchString(cmd) || ShellCommandUnknown(cmd, true, depth)
 		if TextMentionsGateOrCLI(gates, cmd) {
 			v.NonCallMentionsGateOrCLI = true
 		}
@@ -453,7 +453,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 		if !parsed {
 			cwdChanged = true
 			v.Other = true
-			v.Unknown = v.Unknown || GateNamed(gates, s.Text) || GateNamedFields(gates, words) || larkCLIRe.MatchString(s.Text)
+			v.Unknown = v.Unknown || GateNamed(gates, s.Text) || GateNamedFields(gates, words) || LarkCLIRe.MatchString(s.Text)
 			if SegmentMentionsGateOrCLI(gates, s.Text, s.Redirect, s.Words) {
 				v.NonCallMentionsGateOrCLI = true
 			}
@@ -503,7 +503,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			merge(LarkCarriedBodies(ClassifyLarkAt(strings.Join(words[1:], " "), gates, cwd, risk, extraPATH, depth+1, remote, relax, dlOpts), s, prefixLen+1, len(s.Words)))
 		case CodeBuiltinRuns(name, words) && (GateNamed(gates, s.Text) || GateNamedFields(gates, words)):
 			v.Other, v.Unknown = true, true
-		case name == "trap" && (GateNamed(gates, strings.Join(words[1:], " ")) || GateNamedFields(gates, words) || larkCLIRe.MatchString(strings.Join(words[1:], " "))):
+		case name == "trap" && (GateNamed(gates, strings.Join(words[1:], " ")) || GateNamedFields(gates, words) || LarkCLIRe.MatchString(strings.Join(words[1:], " "))):
 			// The action runs later, but it is code this command carries: its gated call must be confirmed now.
 			// GateNamedFields also sees a gate name packed inside a wrapper's quoted action (`sh -c "ex POST …"`),
 			// which GateNamed stops at the wrapper word.
@@ -519,7 +519,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			callOpts := dlOpts
 			if remote {
 				callOpts.Remote = true
-				callOpts.relaxedPath = false
+				callOpts.RelaxedPath = false
 			}
 			if cwdChanged || LarkSegmentChangesDir(s.Words, len(words)) {
 				callOpts.Cwd = ""
@@ -615,7 +615,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			remote, ok := SshRemoteCommand(words[1:])
 			if !ok || remote == "" {
 				seg.opaque = true // a login shell there runs whatever comes in
-				v.Unknown = v.Unknown || larkCLIRe.MatchString(s.Text)
+				v.Unknown = v.Unknown || LarkCLIRe.MatchString(s.Text)
 				if SegmentMentionsGateOrCLI(gates, s.Text, s.Redirect, s.Words) {
 					v.NonCallMentionsGateOrCLI = true
 				}
@@ -629,7 +629,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			// lark-cli there acts as the user too: only what the gate can read as reads stays out of the way.
 			remoteOpts := dlOpts
 			remoteOpts.Remote = true
-			remoteOpts.relaxedPath = false
+			remoteOpts.RelaxedPath = false
 			remoteOpts.Cwd = ""
 			child := ClassifyLarkAt(remote, gates, "", risk, extraPATH, depth+1, true, relax, remoteOpts)
 			for i := range child.Calls {
@@ -641,7 +641,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			}
 			merge(child)
 			v.Unsure = v.Unsure || child.Unsure
-			v.Unknown = v.Unknown || child.Unparsed && larkCLIRe.MatchString(remote)
+			v.Unknown = v.Unknown || child.Unparsed && LarkCLIRe.MatchString(remote)
 			seg.call = true // the remote command, read above, is what its words do
 		case filepath.Base(name) == "perl" && PerlSubstitution(words[1:]):
 			v.Other = true // it edits text and runs none of it, whatever its pattern names
@@ -659,7 +659,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 				v.Other, seg.filter = true, true
 			} else {
 				v.Other, seg.program = true, true
-				if larkCLIRe.MatchString(s.Text) {
+				if LarkCLIRe.MatchString(s.Text) {
 					v.Unknown = true
 				}
 			}
@@ -673,11 +673,11 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 				v.Other, seg.filter = true, true
 			} else {
 				v.Other, seg.program = true, true
-				if larkCLIRe.MatchString(s.Text) {
+				if LarkCLIRe.MatchString(s.Text) {
 					v.Unknown = true
 				}
 			}
-		case name == "chmod" && len(env) == 0 && !larkCLIRe.MatchString(s.Text):
+		case name == "chmod" && len(env) == 0 && !LarkCLIRe.MatchString(s.Text):
 			v.Other = true // chmod only changes file mode bits and cannot execute a written file
 		case name == "tee":
 			v.Other, seg.filter, seg.writes = true, true, true
@@ -686,11 +686,11 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			// Inline Python that can start nothing holds lark-cli's name as data (#8148); it may write it to a file.
 			inert := InertPythonCode(words)
 			dynamicName := DynamicCommandName(name)
-			if larkCLIRe.MatchString(s.Text) && !inert || dynamicName {
+			if LarkCLIRe.MatchString(s.Text) && !inert || dynamicName {
 				v.Unknown = true // an interpreter, wrapper or script may invoke the CLI
 			}
 			v.Dynamic = v.Dynamic || dynamicName
-			if inert && larkCLIRe.MatchString(s.Text) {
+			if inert && LarkCLIRe.MatchString(s.Text) {
 				if files, ok := PythonWrites(words); ok {
 					seg.notes = append(seg.notes, files...)
 				} else {
@@ -714,7 +714,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 	if LarkTextRuns(cmd, flow, sequential) {
 		v.Other, v.Unknown = true, true
 	}
-	if executableEnv && (len(v.Calls) > 0 || larkCLIRe.MatchString(cmd)) {
+	if executableEnv && (len(v.Calls) > 0 || LarkCLIRe.MatchString(cmd)) {
 		v.Other, v.Unknown = true, true
 	}
 	if len(v.Calls) == 0 {
@@ -1046,10 +1046,10 @@ func LarkVariableScopeStable(cmd string, gates []proto.CommandGate) bool {
 
 var (
 	LarkConstantValue = lazyre.New(`^[A-Za-z0-9_-]+$`)
-	larkConstantName  = lazyre.New(`^(?:[a-z][A-Za-z0-9_]*|[A-Z])$`)
+	LarkConstantName  = lazyre.New(`^(?:[a-z][A-Za-z0-9_]*|[A-Z])$`)
 	// zsh's lowercase special parameters and hook arrays: the shell sets or reads them itself (=~ fills match, cd runs
-	// chpwd_functions). bash's are all uppercase or start with "_", which larkConstantName already rules out.
-	larkShellLowercase = map[string]bool{"argv": true, "status": true, "pipestatus": true, "path": true, "cdpath": true,
+	// chpwd_functions). bash's are all uppercase or start with "_", which LarkConstantName already rules out.
+	LarkShellLowercase = map[string]bool{"argv": true, "status": true, "pipestatus": true, "path": true, "cdpath": true,
 		"fpath": true, "fignore": true, "mailpath": true, "manpath": true, "module_path": true, "psvar": true, "watch": true,
 		"match": true, "mbegin": true, "mend": true, "reply": true, "signals": true, "histchars": true, "prompt": true,
 		"funcstack": true, "funcfiletrace": true, "funcsourcetrace": true, "functrace": true, "options": true,
@@ -1183,7 +1183,7 @@ func LarkSafePathInspection(cmd, rawText string, words []string, vars, assignVar
 			return false, true
 		}
 		expanded := ExpandKnownVars(w, vars)
-		if larkCLIRe.MatchString(w) || larkCLIRe.MatchString(expanded) {
+		if LarkCLIRe.MatchString(w) || LarkCLIRe.MatchString(expanded) {
 			check := expanded
 			if homeTrusted {
 				check = strings.ReplaceAll(check, "$HOME/", "/home/")
@@ -1261,13 +1261,13 @@ var LarkShellUppercase = map[string]bool{"PWD": true, "OLDPWD": true, "FUNCNAME"
 // LarkShellManaged: a name bash or zsh sets or acts on by itself.
 func LarkShellManaged(name string) bool {
 	return name == "_" || name == "IFS" || strings.HasPrefix(name, "BASH") || LarkShellUppercase[name] ||
-		larkShellLowercase[name] || strings.HasSuffix(name, "_functions") || strings.HasPrefix(name, "zsh_") ||
+		LarkShellLowercase[name] || strings.HasSuffix(name, "_functions") || strings.HasPrefix(name, "zsh_") ||
 		strings.HasPrefix(name, "zle_") || strings.HasPrefix(name, "comp")
 }
 
 // LarkConstantNameOK: a lowercase name or one capital letter that the shell never sets itself.
 func LarkConstantNameOK(name string) bool {
-	return larkConstantName.MatchString(name) && !LarkShellManaged(name)
+	return LarkConstantName.MatchString(name) && !LarkShellManaged(name)
 }
 
 // LarkLiteralConstants returns the variables provably constant over the whole command, for routes in loops and lists
@@ -1574,7 +1574,7 @@ func ExpandKnownVars(s string, vars map[string]string) string {
 	}
 	var out strings.Builder
 	last := 0
-	for _, m := range shellVarRef.FindAllStringIndex(s, -1) {
+	for _, m := range ShellVarRef.FindAllStringIndex(s, -1) {
 		ref := s[m[0]:m[1]]
 		val, ok := vars[strings.Trim(ref, "${}")]
 		if bare := !strings.HasPrefix(ref, "${"); bare && m[1] < len(s) && (s[m[1]] == ':' || s[m[1]] == '[') {
@@ -1827,7 +1827,7 @@ func ParseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 // by this point, so even a previously assigned $NAME is unsafe to expand: single quotes would have kept it literal.
 // Literal dollars that cannot start an expansion remain data; +a=%24value is the explicit preencoded literal alternative.
 func GateCurlQueryExpansionUnknown(raw string) bool {
-	if strings.Contains(raw, "`") || shellVarRef.MatchString(raw) {
+	if strings.Contains(raw, "`") || ShellVarRef.MatchString(raw) {
 		return true
 	}
 	for i := 0; i < len(raw); i++ {
@@ -2079,10 +2079,10 @@ func ReadBodyFileMeta(p, cwd string) (clipped string, truncated, ambiguous bool)
 var HttpMethod = lazyre.New(`^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$`)
 
 var (
-	// timeoutArg is the duration of a leading `timeout 20 …` (also read by readsOnlyMemory).
-	timeoutArg = lazyre.New(`^[0-9.]+[smh]?$`)
-	// shellVarRef is a $NAME or ${NAME} reference ParseGateCall expands.
-	shellVarRef = lazyre.New(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
-	// commandNameRe is what safeCommandName lets onto PATH.
-	commandNameRe = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
+	// TimeoutArg is the duration of a leading `timeout 20 …` (also read by readsOnlyMemory).
+	TimeoutArg = lazyre.New(`^[0-9.]+[smh]?$`)
+	// ShellVarRef is a $NAME or ${NAME} reference ParseGateCall expands.
+	ShellVarRef = lazyre.New(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+	// CommandNameRe is what safeCommandName lets onto PATH.
+	CommandNameRe = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
 )

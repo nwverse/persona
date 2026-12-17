@@ -245,7 +245,7 @@ func ShellCommandUnknown(cmd string, includeCLI bool, depth int) bool {
 		offset := len(words) - len(rest)
 		if !parsed {
 			for i, w := range rest {
-				unknown = unknown || dynamic[offset+i] || strings.ContainsAny(w, "$`*?[]{}") || larkCLIRe.MatchString(w)
+				unknown = unknown || dynamic[offset+i] || strings.ContainsAny(w, "$`*?[]{}") || LarkCLIRe.MatchString(w)
 			}
 			return !unknown
 		}

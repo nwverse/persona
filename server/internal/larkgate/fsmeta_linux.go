@@ -15,10 +15,10 @@ func FileInfoSys(info os.FileInfo, path string) FileOwner {
 	if !ok {
 		return FileOwner{}
 	}
-	o := FileOwner{uid: int(st.Uid), gid: int(st.Gid), ok: true, ctime: FileChangeTime(info)}
+	o := FileOwner{UID: int(st.Uid), GID: int(st.Gid), OK: true, Ctime: FileChangeTime(info)}
 	var sx unix.Statx_t
 	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &sx); err == nil && sx.Mask&unix.STATX_BTIME != 0 {
-		o.birth, o.birthKnown = time.Unix(sx.Btime.Sec, int64(sx.Btime.Nsec)), true
+		o.Birth, o.BirthKnown = time.Unix(sx.Btime.Sec, int64(sx.Btime.Nsec)), true
 	}
 	return o
 }

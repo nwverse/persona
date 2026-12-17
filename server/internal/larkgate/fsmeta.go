@@ -1,19 +1,13 @@
-//go:build !darwin
-
 package larkgate
 
-import (
-	"os"
-	"time"
-)
+import "time"
 
-// FileOwner is the uid/gid and timestamps only the system stat keeps.
+// FileOwner is the uid/gid and timestamps only the system stat keeps. It is
+// shared by every platform; the platform-specific fileInfoSys fills it.
 type FileOwner struct {
-	uid, gid   int
-	ok         bool
-	ctime      time.Time
-	birth      time.Time
-	birthKnown bool
+	UID, GID   int
+	OK         bool
+	Ctime      time.Time
+	Birth      time.Time
+	BirthKnown bool
 }
-
-func Dataless(os.FileInfo) bool { return false }

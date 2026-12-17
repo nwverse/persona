@@ -41,7 +41,7 @@ type LarkFlow struct {
 // after another, as written) only a program after the text was written can run the file, and a note (Markdown,
 // plain text, a log, a table) only a program that names it (#8148).
 func LarkTextRuns(cmd string, flow []LarkFlow, sequential bool) bool {
-	names := larkCLIRe.MatchString(cmd)
+	names := LarkCLIRe.MatchString(cmd)
 	pipelineCalls := LarkPipelineCallFlags(cmd, flow)
 	tainted, mentioned, writes, program, notesRun, pos := false, false, false, false, false, 0
 	var notes []string
@@ -49,7 +49,7 @@ func LarkTextRuns(cmd string, flow []LarkFlow, sequential bool) bool {
 		return f.program && slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(f.text, filepath.Base(n)) })
 	}
 	for i, f := range flow {
-		own := !f.call && larkCLIRe.MatchString(f.text)
+		own := !f.call && LarkCLIRe.MatchString(f.text)
 		piped := true // unless only another separator stands before the segment
 		if at := strings.Index(cmd[pos:], f.text); at >= 0 {
 			gap := cmd[pos : pos+at]
@@ -916,7 +916,7 @@ func LarkPolicyExecutableAssignment(w string, remote bool, extraPATH LarkExtraPA
 var GateMentionedRes sync.Map // string -> *regexp.Regexp
 
 // GateMentionedLiteral reports whether text mentions any configured gate's command name,
-// script path, or script basename as an isolated token (matching larkCLINamed boundaries).
+// script path, or script basename as an isolated token (matching LarkCLINamed boundaries).
 func GateMentionedLiteral(gates []proto.CommandGate, text string) bool {
 	if text == "" || len(gates) == 0 {
 		return false
@@ -966,7 +966,7 @@ func TextMentionsGateOrCLI(gates []proto.CommandGate, text string) bool {
 	if text == "" {
 		return false
 	}
-	if larkCLINamed.MatchString(text) || GateMentionedAnywhere(gates, text) {
+	if LarkCLINamed.MatchString(text) || GateMentionedAnywhere(gates, text) {
 		return true
 	}
 	tree, err := syntax.NewParser().Parse(strings.NewReader(text), "")
@@ -983,7 +983,7 @@ func TextMentionsGateOrCLI(gates []proto.CommandGate, text string) bool {
 			return true
 		}
 		val, _ := ExecutionWord(word)
-		if val != "" && (larkCLINamed.MatchString(val) || GateMentionedLiteral(gates, val)) {
+		if val != "" && (LarkCLINamed.MatchString(val) || GateMentionedLiteral(gates, val)) {
 			found = true
 			return false
 		}
@@ -1002,7 +1002,7 @@ func SegmentMentionsGateOrCLI(gates []proto.CommandGate, rawText, redirect strin
 		return true
 	}
 	for _, w := range words {
-		if larkCLINamed.MatchString(w) || GateMentionedLiteral(gates, w) {
+		if LarkCLINamed.MatchString(w) || GateMentionedLiteral(gates, w) {
 			return true
 		}
 	}
@@ -1164,7 +1164,7 @@ func PerlSubstitution(args []string) bool {
 			if code == "" || strings.ContainsAny(a, "|<>&") || strings.TrimSpace(a) != a {
 				return false // a program file, or a "file" that runs or redirects
 			}
-		case code == "" && perlSwitchesE.MatchString(a) && i+1 < len(args):
+		case code == "" && PerlSwitchesE.MatchString(a) && i+1 < len(args):
 			i++
 			code = args[i]
 		case PerlSwitches.MatchString(a):
@@ -1195,5 +1195,5 @@ func PerlSubstitution(args []string) bool {
 
 var (
 	PerlSwitches  = lazyre.New(`^-(?:0[0-7]*|[pnl])*(?:i\S*)?$`)
-	perlSwitchesE = lazyre.New(`^-(?:0[0-7]*|[pnl])*e$`)
+	PerlSwitchesE = lazyre.New(`^-(?:0[0-7]*|[pnl])*e$`)
 )

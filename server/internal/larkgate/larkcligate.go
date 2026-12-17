@@ -38,19 +38,19 @@ var (
 	// Stable read commands also work when the manager has not configured CLI risk discovery, or the lookup gets no
 	// answer (a wrapper on the login shell's PATH that cannot find the real lark-cli from the node's, #8389). Only an
 	// unknown risk falls back here: what lark-cli reports wins. Each is "Risk: read" in lark-cli 1.0.54.
-	larkCLIKnownReads = map[string]bool{"docs/+fetch": true, "contact/+search-user": true, "im/+chat-messages-list": true, "im/+messages-search": true,
+	LarkCLIKnownReads = map[string]bool{"docs/+fetch": true, "contact/+search-user": true, "im/+chat-messages-list": true, "im/+messages-search": true,
 		"im/+messages-mget": true, "im/+threads-messages-list": true, "im/+chat-search": true}
-	// larkCLILocalDownloads read message resources and save them to disk. The CLI rates the save a write.
-	larkCLILocalDownloads = map[string]bool{"im/+messages-resources-download": true}
-	larkCLIDownloadOutput = lazyre.New(`^(?:/tmp/)?lark-im-resources/[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$`)
-	larkCLIRead           = map[string]bool{"schema": true, "skills": true, "whoami": true, "doctor": true, "help": true, "completion": true}
-	larkCLIAuthRead       = map[string]bool{"status": true, "check": true, "scopes": true, "list": true}
-	larkCLIEventRead      = map[string]bool{"list": true, "schema": true, "status": true}
-	// larkCLIRe: a lark-cli call anywhere in a command the gate cannot parse.
-	larkCLIRe = lazyre.New("(^|[\\s;&|(\"'`])(\\S*/)?lark-cli(\\s|[\"']|$)")
-	// larkCLINamed: lark-cli as a word of its own anywhere in a command, a variable's value (`L=lark-cli; $L …`)
+	// LarkCLILocalDownloads read message resources and save them to disk. The CLI rates the save a write.
+	LarkCLILocalDownloads = map[string]bool{"im/+messages-resources-download": true}
+	LarkCLIDownloadOutput = lazyre.New(`^(?:/tmp/)?lark-im-resources/[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$`)
+	LarkCLIRead           = map[string]bool{"schema": true, "skills": true, "whoami": true, "doctor": true, "help": true, "completion": true}
+	LarkCLIAuthRead       = map[string]bool{"status": true, "check": true, "scopes": true, "list": true}
+	LarkCLIEventRead      = map[string]bool{"list": true, "schema": true, "status": true}
+	// LarkCLIRe: a lark-cli call anywhere in a command the gate cannot parse.
+	LarkCLIRe = lazyre.New("(^|[\\s;&|(\"'`])(\\S*/)?lark-cli(\\s|[\"']|$)")
+	// LarkCLINamed: lark-cli as a word of its own anywhere in a command, a variable's value (`L=lark-cli; $L …`)
 	// included; what lets a whole-command card say it acts on Lark (wholeCommandTitle).
-	larkCLINamed = lazyre.New(`(^|[^A-Za-z0-9_.-])lark-cli([^A-Za-z0-9_.-]|$)`)
+	LarkCLINamed = lazyre.New(`(^|[^A-Za-z0-9_.-])lark-cli([^A-Za-z0-9_.-]|$)`)
 )
 
 // IsLarkCLI sees through zsh's `=cmd` expansion (`=lark-cli …` runs the resolved path): the word still names lark-cli.
@@ -66,10 +66,10 @@ const LarkProfileEnvName = "LARKSUITE_CLI_PROFILE"
 // LarkDownloadOpts carries local download path policy context for `lark-cli im +messages-resources-download`.
 type LarkDownloadOpts struct {
 	Remote      bool
-	relaxedPath bool // enabled only when policy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest
+	RelaxedPath bool // enabled only when policy.AllowLocalDownloadPaths && !remote && !inSpace && origin != originInbox && !guest
 	Cwd         string
 	Home        string
-	stateDirs   []string
+	StateDirs   []string
 	SecretCheck func(rawPath, baseCwd string) bool
 }
 
@@ -115,7 +115,7 @@ func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 	case FlagOn(flags, "-h", "--help"):
 		c.Risk = "read"
 	case words[0] == "auth":
-		if len(words) > 1 && larkCLIAuthRead[words[1]] {
+		if len(words) > 1 && LarkCLIAuthRead[words[1]] {
 			c.Risk = "read"
 			return c, "", true
 		}
@@ -132,9 +132,9 @@ func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 		return c, "不要改 lark-cli 的配置、配置档或版本：这些由他自己做。", false
 	case FlagOn(flags, "--dry-run"):
 		c.Risk = "read" // prints the request, runs nothing
-	case larkCLIRead[words[0]]:
+	case LarkCLIRead[words[0]]:
 		c.Risk = "read"
-	case words[0] == "event" && len(words) > 1 && larkCLIEventRead[words[1]]:
+	case words[0] == "event" && len(words) > 1 && LarkCLIEventRead[words[1]]:
 		c.Risk = "read"
 	case words[0] == "api":
 		if len(words) < 3 {
@@ -154,7 +154,7 @@ func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 		if risk != nil {
 			c.Risk = risk(words)
 		}
-		if c.Risk == "" && (larkCLIKnownReads[strings.Join(words, "/")] || LarkCLINamedRead(words)) {
+		if c.Risk == "" && (LarkCLIKnownReads[strings.Join(words, "/")] || LarkCLINamedRead(words)) {
 			c.Risk = "read"
 		}
 		if len(words) == 2 && c.IsCLIResourceDownload() && (c.Risk == "" || c.Risk == "write" || c.Risk == "read") {
@@ -224,7 +224,7 @@ func LarkCLIQRCodeOutputSafe(out string, opts LarkDownloadOpts) bool {
 	if opts.Remote || !strings.EqualFold(filepath.Ext(out), ".png") || strings.Contains(out, "..") {
 		return false
 	}
-	if opts.relaxedPath && SafeRelaxedLarkDownloadOutput(out, opts) {
+	if opts.RelaxedPath && SafeRelaxedLarkDownloadOutput(out, opts) {
 		return true
 	}
 	if !strings.HasPrefix(out, "/tmp/") || strings.ContainsAny(out, "$`*?[]{}\\") || filepath.Clean(out) != out {
@@ -240,7 +240,7 @@ func LarkCLIQRCodeOutputSafe(out string, opts LarkDownloadOpts) bool {
 			return false
 		}
 		owner := FileInfoSys(info, out)
-		return owner.ok && owner.uid == os.Geteuid()
+		return owner.OK && owner.UID == os.Geteuid()
 	}
 	return filepath.Dir(filepath.Dir(out)) == "/tmp" && SafeLarkCLITempOutput(out)
 }
@@ -256,7 +256,7 @@ var LarkCLIDownloadFlags = map[string]bool{
 }
 
 func (c LarkCall) IsCLIResourceDownload() bool {
-	return c.CLI && c.Method == "CLI" && larkCLILocalDownloads[strings.TrimPrefix(c.Path, "/")]
+	return c.CLI && c.Method == "CLI" && LarkCLILocalDownloads[strings.TrimPrefix(c.Path, "/")]
 }
 
 // LarkCLISafeDownload verifies the shortcut's flags before classifying its effect as local. To skip approval, it
@@ -291,14 +291,14 @@ func LarkCLISafeDownloadWithOpts(flags []string, opts LarkDownloadOpts) (safe, l
 				return false, false
 			}
 			hasOutput = true
-			defaultSafe := !strings.Contains(val, "..") && larkCLIDownloadOutput.MatchString(val)
+			defaultSafe := !strings.Contains(val, "..") && LarkCLIDownloadOutput.MatchString(val)
 			if defaultSafe && strings.HasPrefix(val, "/tmp/") {
 				defaultSafe = !opts.Remote && SafeLarkCLITempOutput(val)
 			}
 			if defaultSafe {
 				continue
 			}
-			if opts.relaxedPath {
+			if opts.RelaxedPath {
 				safeOutputs = safeOutputs && SafeRelaxedLarkDownloadOutput(val, opts)
 			} else {
 				safeOutputs = false
@@ -348,7 +348,7 @@ func SafeRelaxedLarkDownloadOutput(val string, opts LarkDownloadOpts) bool {
 		if larkgateport.MentionsConfigPath(cand) {
 			return false
 		}
-		if ReadGuarded(cand, "", opts.Home, opts.stateDirs) {
+		if ReadGuarded(cand, "", opts.Home, opts.StateDirs) {
 			return false
 		}
 		if IsSystemOrShellStartupPath(cand, opts.Home) {
@@ -509,7 +509,7 @@ func SafeDownloadFilesystemTargetVisit(clean string, uid int, ownerOf func(os.Fi
 		if !info.Mode().IsRegular() {
 			return false
 		}
-		if owner := ownerOf(info, clean); !owner.ok || owner.uid != uid {
+		if owner := ownerOf(info, clean); !owner.OK || owner.UID != uid {
 			return false
 		}
 	} else if !os.IsNotExist(err) {
@@ -524,7 +524,7 @@ func SafeDownloadFilesystemTargetVisit(clean string, uid int, ownerOf func(os.Fi
 				if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
 					return false
 				}
-				if owner := ownerOf(info, dir); !owner.ok || owner.uid != uid {
+				if owner := ownerOf(info, dir); !owner.OK || owner.UID != uid {
 					return false
 				}
 			} else if info.Mode()&os.ModeSymlink != 0 {
@@ -582,7 +582,7 @@ func SafeLarkCLITempOutputForUID(name string, uid int, ownerOf func(os.FileInfo,
 		return false
 	}
 	dirOwner := ownerOf(info, dir)
-	if !dirOwner.ok || dirOwner.uid != uid {
+	if !dirOwner.OK || dirOwner.UID != uid {
 		return false
 	}
 	info, err = os.Lstat(name)
@@ -593,7 +593,7 @@ func SafeLarkCLITempOutputForUID(name string, uid int, ownerOf func(os.FileInfo,
 		return false
 	}
 	FileOwner := ownerOf(info, name)
-	return FileOwner.ok && FileOwner.uid == uid
+	return FileOwner.OK && FileOwner.UID == uid
 }
 
 // CliRead: a lark-cli call that only reads (its own risk level, or a GET through `lark-cli api`).

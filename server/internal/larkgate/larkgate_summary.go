@@ -16,9 +16,9 @@ const GatedSummaryMaxNames = 3
 var (
 	// A literal CLI name and adjacent command words, including quoted argv such as a Python argument list.
 	GatedCLIText = lazyre.New("(?:^|[^A-Za-z0-9_.-])lark-cli((?:[ \t,'\"]+[+A-Za-z][A-Za-z0-9_+\\-]{0,31}\\b){1,3})")
-	gatedCLIWord = lazyre.New("^[+A-Za-z][A-Za-z0-9_+\\-]{0,31}$")
-	pythonName   = lazyre.New("^python(?:[23](?:\\.[0-9]+)?)?$")
-	pythonFileIO = lazyre.New("\\b(?:open|read_text|read_bytes|write_text|write_bytes)\\s*\\(")
+	GatedCLIWord = lazyre.New("^[+A-Za-z][A-Za-z0-9_+\\-]{0,31}$")
+	PythonName   = lazyre.New("^python(?:[23](?:\\.[0-9]+)?)?$")
+	PythonFileIO = lazyre.New("\\b(?:open|read_text|read_bytes|write_text|write_bytes)\\s*\\(")
 )
 
 // SummarizeGatedCommand uses the same parsed calls as the gate. The extra syntax and text hints are descriptive
@@ -67,7 +67,7 @@ func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command str
 				s.References = AddGatedSummaryName(s.References, ref)
 			}
 		}
-		if larkCLINamed.MatchString(command) {
+		if LarkCLINamed.MatchString(command) {
 			s.References = AddGatedSummaryTool(s.References, "lark-cli")
 		}
 		AddGatedScriptHints(s, gates, command)
@@ -144,14 +144,14 @@ func GatedCLIReference(words []string, classified bool) string {
 	words = words[:min(len(words), 3)]
 	if len(words) > 0 {
 		switch {
-		case larkCLIRead[words[0]]:
+		case LarkCLIRead[words[0]]:
 			words = words[:1]
 		case words[0] == "auth" || words[0] == "event" || len(words) > 1 && strings.HasPrefix(words[1], "+"):
 			words = words[:min(len(words), 2)]
 		}
 	}
 	for i, word := range words {
-		if !gatedCLIWord.MatchString(word) {
+		if !GatedCLIWord.MatchString(word) {
 			words = words[:i]
 			break
 		}
@@ -159,13 +159,13 @@ func GatedCLIReference(words []string, classified bool) string {
 	for size := len(words); size > 0; size-- {
 		prefix := words[:size]
 		path := strings.Join(prefix, "/")
-		known := larkCLIKnownReads[path] || LarkCLIKnownWrites[path] || LarkCLINamedRead(prefix)
+		known := LarkCLIKnownReads[path] || LarkCLIKnownWrites[path] || LarkCLINamedRead(prefix)
 		if size == 2 {
-			known = known || prefix[0] == "auth" && larkCLIAuthRead[prefix[1]] ||
-				prefix[0] == "event" && larkCLIEventRead[prefix[1]] ||
+			known = known || prefix[0] == "auth" && LarkCLIAuthRead[prefix[1]] ||
+				prefix[0] == "event" && LarkCLIEventRead[prefix[1]] ||
 				prefix[0] == "api" && HttpMethod.MatchString(prefix[1])
 		}
-		if classified || known || size == 1 && larkCLIRead[prefix[0]] {
+		if classified || known || size == 1 && LarkCLIRead[prefix[0]] {
 			return "lark-cli " + strings.Join(prefix, " ")
 		}
 	}
@@ -201,9 +201,9 @@ func AddGatedScriptHints(s *proto.GatedCommandSummary, gates []proto.CommandGate
 			case "bash", "sh", "zsh", "dash", "ksh", "fish", "node", "nodejs", "ruby", "perl", "php":
 				s.Interpreters = AddGatedSummaryName(s.Interpreters, name)
 			default:
-				if pythonName.MatchString(name) {
+				if PythonName.MatchString(name) {
 					s.Interpreters = AddGatedSummaryName(s.Interpreters, name)
-					s.LocalFiles = s.LocalFiles || pythonFileIO.MatchString(command)
+					s.LocalFiles = s.LocalFiles || PythonFileIO.MatchString(command)
 				}
 			}
 		}

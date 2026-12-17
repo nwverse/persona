@@ -8,14 +8,6 @@ import (
 	"time"
 )
 
-type FileOwner struct {
-	uid, gid   int
-	ok         bool
-	ctime      time.Time
-	birth      time.Time
-	birthKnown bool
-}
-
 const SfDataless = 0x40000000
 
 func Dataless(st os.FileInfo) bool {
