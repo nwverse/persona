@@ -62,10 +62,13 @@ export function ruleMatches(bookings: readonly MeetingBooking[], provider = FEIS
   return bookings.filter((b) => b.source === "rule" && b.provider === provider && b.next);
 }
 
+/** Whether the hub reads the owner's Feishu calendar, which the rules match against: unknown until asked (no rule on). */
+export type CalendarRead = "ready" | "needs_grant" | "unavailable" | "unknown";
+
 export type RulesRead =
   | { state: "hidden" }
   | { state: "failed" }
-  | { state: "ready"; set: MeetingRuleSet; matches: MeetingBooking[]; calendar: "ready" | "needs_grant" | "unknown" };
+  | { state: "ready"; set: MeetingRuleSet; matches: MeetingBooking[]; calendar: CalendarRead };
 
 /** Whether a refusal means this hub has no rules to show here: an older hub (no such route), not the owner's own
  *  device, or no provider joining meetings. */
@@ -86,19 +89,21 @@ export async function readRules(client: ScopedAssistantClient, fresh = false): P
   if (!set) return { state: "hidden" };
   const [bookings, calendar] = await Promise.all([
     client.read<MeetingBookings>("/meetings/bookings", { fresh }).then((b) => ruleMatches(b.bookings ?? []), () => null),
-    anyRuleOn(set) ? readCalendar(client) : Promise.resolve<"unknown">("unknown"),
+    anyRuleOn(set) ? readCalendar(client) : Promise.resolve<CalendarRead>("unknown"),
   ]);
   if (bookings === null) return { state: "failed" };
   return { state: "ready", set, matches: bookings, calendar };
 }
 
-/** Whether the hub reads the owner's Feishu calendar (the rules match against it). */
-async function readCalendar(client: ScopedAssistantClient): Promise<"ready" | "needs_grant" | "unknown"> {
+/** Whether the hub reads the owner's Feishu calendar (the rules match against it): ready, waiting for the owner to
+ *  allow it, or not offered on this server. */
+export async function readCalendar(client: ScopedAssistantClient): Promise<CalendarRead> {
   try {
-    const up = await client.read<MeetingsUpcoming>("/meetings/upcoming?days=1");
+    const up = await client.read<MeetingsUpcoming>("/meetings/upcoming?days=1", { fresh: true });
     const p = up.providers?.find((x) => x.provider === FEISHU_PROVIDER);
     if (!p) return "unknown";
-    return p.calendar === "ready" ? "ready" : "needs_grant";
+    if (p.calendar === "ready" || p.calendar === "needs_grant" || p.calendar === "unavailable") return p.calendar;
+    return "unknown";
   } catch {
     return "unknown";
   }

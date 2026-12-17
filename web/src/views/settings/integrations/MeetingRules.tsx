@@ -17,8 +17,8 @@ import { Button, cx, Switch, toast } from "../../../ui/atoms";
 import { settingsInputClass } from "../SettingsParts";
 import { MEETING_AUTO_JOIN, projectMeetingAutoJoin } from "./meeting-auto-join-placements";
 import {
-  anyRuleOn, keywordsProblem, keywordsText, parseKeywords, readMatches, readRules, ruleOf, saveRules, SHOWN_MATCHES, skipMatch,
-  withRule, type RulesRead,
+  anyRuleOn, keywordsProblem, keywordsText, parseKeywords, readCalendar, readMatches, readRules, ruleOf, saveRules, SHOWN_MATCHES,
+  skipMatch, withRule, type RulesRead,
 } from "./meeting-rules";
 
 /** How long after a change the matches are read again: the hub may read the calendar first. */
@@ -137,6 +137,12 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
       if (!alive.current) return;
       setRead((cur) => (cur.state === "ready" ? { ...cur, set: kept } : cur));
       void rereadMatches();
+      if (anyRuleOn(kept) && before.calendar === "unknown") {
+        // the first rule turned on here: whether the calendar can be read is asked now, so Coming up says so at once
+        void readCalendar(client).then((calendar) => {
+          if (alive.current) setRead((cur) => (cur.state === "ready" ? { ...cur, calendar } : cur));
+        });
+      }
       window.clearTimeout(timer.current);
       timer.current = window.setTimeout(() => void rereadMatches(), REREAD_MS);
       return true;
@@ -197,7 +203,8 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
         <div data-rules-matches="" className="divide-y divide-line">
           <Line muted label={t("settings-feishubot.rules_coming_up")}
             hint={read.calendar === "needs_grant" ? <span className="text-orange">{t("settings-feishubot.rules_calendar_needed")}</span>
-              : matches.length === 0 ? t("settings-feishubot.rules_no_matches") : t("settings-feishubot.rules_coming_up_hint")} />
+              : read.calendar === "unavailable" ? <span className="text-orange">{t("settings-feishubot.rules_calendar_unavailable")}</span>
+                : matches.length === 0 ? t("settings-feishubot.rules_no_matches") : t("settings-feishubot.rules_coming_up_hint")} />
           {listed.map((b) => {
             const name = b.title?.trim() || b.meeting_display || t("settings-feishubot.rules_unnamed");
             const why = b.rule ? t(MATCH_WHY[b.rule]) : "";
@@ -205,7 +212,7 @@ function RulesEditor({ client, busy }: { client: ScopedAssistantClient; busy?: b
             return (
               <Line key={b.id} label={name} hint={why ? t("settings-feishubot.rules_match_line", { when, why }) : when}>
                 {placed.shown && (
-                  <Button data-ui-placement={MEETING_AUTO_JOIN} onClick={() => void skip(b)} title={t("settings-feishubot.rules_skip_hint")}>
+                  <Button data-ui-placement={MEETING_AUTO_JOIN} disabled={off} onClick={() => void skip(b)} title={t("settings-feishubot.rules_skip_hint")}>
                     {t("settings-feishubot.rules_skip")}
                   </Button>
                 )}
@@ -235,6 +242,7 @@ function RuleLine({ kind, set, disabled, save }: { kind: MeetingRuleKind; set: M
   const title = t(RULE_TITLE[kind]);
   const toggleRule = (next: boolean) => {
     if (kind === "title" && next && words.length === 0) return setWanted(true);
+    if (kind === "title" && !next && wanted && !rule.on) return setWanted(false); // never sent: nothing to put back
     setWanted(false);
     void save(withRule(set, kind, { on: next }));
   };

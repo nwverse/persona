@@ -276,6 +276,51 @@ describe("auto-join rules", () => {
   });
 });
 
+describe("auto-join rules: the details", () => {
+  it("asks whether the calendar can be read once the first rule is turned on here", async () => {
+    answer("GET /meetings/upcoming?days=1", { providers: [{ provider: "feishu", calendar: "needs_grant" }], events: [], until: at(24) });
+    await show();
+    expect(hub.calls.some((c) => c.path.startsWith("/meetings/upcoming"))).toBe(false);
+    await act(async () => sw(t("settings-feishubot.rules_organizer"))!.click());
+    await flush();
+    await flush();
+    expect(hub.calls.filter((c) => c.path.startsWith("/meetings/upcoming"))).toHaveLength(1);
+    expect(q("[data-rules-matches]")!.textContent).toContain(t("settings-feishubot.rules_calendar_needed"));
+  });
+
+  it("says when this server cannot read the calendar at all, apart from asking to allow it", async () => {
+    answer("GET /meetings/rules", { sets: [withRule(OFF, "organizer", { on: true })] });
+    answer("GET /meetings/upcoming?days=1", { providers: [{ provider: "feishu", calendar: "unavailable" }], events: [], until: at(24) });
+    await show();
+    const list = q("[data-rules-matches]")!.textContent;
+    expect(list).toContain(t("settings-feishubot.rules_calendar_unavailable"));
+    expect(list).not.toContain(t("settings-feishubot.rules_calendar_needed"));
+  });
+
+  it("sends nothing when the title rule is turned on and off again before it had a word", async () => {
+    await show();
+    await act(async () => sw(t("settings-feishubot.rules_title"))!.click());
+    await act(async () => sw(t("settings-feishubot.rules_title"))!.click());
+    await flush();
+    expect(puts()).toHaveLength(0);
+    expect(sw(t("settings-feishubot.rules_title"))?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("holds Skip while a change is being saved", async () => {
+    answer("GET /meetings/rules", { sets: [withRule(OFF, "organizer", { on: true })] });
+    answer("GET /meetings/bookings", { bookings: [match("b1", "Planning", 2)] });
+    let release!: () => void;
+    answer("PUT /meetings/rules", (body: Record<string, unknown> | undefined) => new Promise((resolve) => { release = () => resolve(body); }));
+    await show();
+    expect(button(t("settings-feishubot.rules_skip"))!.disabled).toBe(false);
+    await act(async () => sw(t("settings-feishubot.rules_accepted"))!.click());
+    expect(button(t("settings-feishubot.rules_skip"))!.disabled).toBe(true);
+    await act(async () => release());
+    await flush();
+    expect(button(t("settings-feishubot.rules_skip"))!.disabled).toBe(false);
+  });
+});
+
 describe("meeting-rules helpers", () => {
   it("reads keywords split by any script's commas, without repeats", () => {
     expect(parseKeywords(" Review，周会、 review ;; weekly   sync ")).toEqual(["Review", "周会", "weekly sync"]);

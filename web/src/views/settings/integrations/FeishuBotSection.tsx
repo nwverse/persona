@@ -801,9 +801,10 @@ export function FeishuBotDetail({
 
   const renderFeatureRow = (f: (typeof FEATURES)[number]) => {
     const off = isFeatureDisabled(f.key, features);
-    const row = renderFeatureSwitch(f, off);
     // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off),
-    // once the owner turned their optional placement on in Settings › Labs.
+    // once the owner turned their optional placement on in Settings › Labs; only then does its description name them.
+    const rules = f.key === "meetings" && botEditable && Boolean(status?.owner) && rulesPlaced.shown;
+    const row = renderFeatureSwitch(f, off, rules ? t("settings-feishubot.feature_meetings_detail_with_rules") : f.detail);
     if (f.key !== "meetings" || !botEditable || !status?.owner) return row;
     return (
       <Fragment key={f.key}>
@@ -812,13 +813,13 @@ export function FeishuBotDetail({
       </Fragment>
     );
   };
-  const renderFeatureSwitch = (f: (typeof FEATURES)[number], off: boolean) => {
+  const renderFeatureSwitch = (f: (typeof FEATURES)[number], off: boolean, detail: string) => {
     return (
       <div key={f.key} className={cx("flex items-start gap-3 px-4 py-2.5", off && "opacity-50")}>
         <Icon name={f.icon} size={15} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
           <div className="text-meta text-ink">{f.title}</div>
-          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{f.detail}</div>
+          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{detail}</div>
         </div>
         <Switch
           on={features[f.key] ?? false}
