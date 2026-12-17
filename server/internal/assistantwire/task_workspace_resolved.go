@@ -2,12 +2,21 @@ package assistantwire
 
 import (
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
+
+// RepositoryPlan identifies one repository in a prepared workspace. It is the wire-safe projection of the naming
+// package's plan.
+type RepositoryPlan struct {
+	RepoID       string                      `json:"repo_id"`
+	RequestedRef repositorywire.RequestedRef `json:"requested_ref"`
+	RelativePath string                      `json:"relative_path"`
+	AbsolutePath string                      `json:"absolute_path"`
+	TaskBranch   string                      `json:"task_branch"`
+}
 
 // BackendLaunchRepository is one repository resolved for a backend workspace launch.
 type BackendLaunchRepository struct {
-	workspacenaming.RepositoryPlan
+	RepositoryPlan
 	ResolvedRef    string `json:"resolved_ref,omitempty"`
 	ResolvedCommit string `json:"resolved_commit,omitempty"`
 }

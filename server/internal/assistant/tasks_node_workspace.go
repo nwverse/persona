@@ -45,7 +45,7 @@ func (s *Service) previewDispatchedWorkspace(ctx context.Context, t *PlanTask, r
 	} else if plan := draft.Plan(); plan != nil {
 		resolved.Path = plan.RootPath
 		for _, repo := range plan.Repositories {
-			resolved.Repositories = append(resolved.Repositories, BackendLaunchRepository{RepositoryPlan: repo})
+			resolved.Repositories = append(resolved.Repositories, BackendLaunchRepository{RepositoryPlan: repo.AssistantWire()})
 		}
 		if len(plan.Repositories) == 1 {
 			resolved.Branch = plan.Repositories[0].TaskBranch

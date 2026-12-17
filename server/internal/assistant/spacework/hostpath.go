@@ -4,7 +4,6 @@ import (
 	"path"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,13 +27,14 @@ func SpaceDir(dataDir, home, dirName string) string {
 	return NormalizeCwd(proto.NodeClean(base+"/"+dirName), home)
 }
 
-// SpaceWorkdir resolves a Space's configured agent work root below its prepared directory.
-func SpaceWorkdir(spaceDir, configuredRoot string) string {
+// SpaceWorkdir resolves a Space's configured agent work root below its prepared directory. defaultRoot comes from the
+// caller's shared space-profile default and is used when the track has no override.
+func SpaceWorkdir(spaceDir, configuredRoot, defaultRoot string) string {
 	if spaceDir == "" {
 		return ""
 	}
 	if configuredRoot == "" {
-		configuredRoot = spaceprofile.WorkdirRootDefault().Wire()
+		configuredRoot = defaultRoot
 	}
 	return path.Join(spaceDir, configuredRoot)
 }

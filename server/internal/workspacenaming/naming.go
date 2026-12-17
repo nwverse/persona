@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -276,6 +277,13 @@ type RepositoryPlan struct {
 	AbsolutePath string                      `json:"absolute_path"`
 	TaskBranch   string                      `json:"task_branch"`
 }
+
+// AssistantWire projects the plan into the pure assistant wire contract.
+func (p RepositoryPlan) AssistantWire() assistantwire.RepositoryPlan {
+	return assistantwire.RepositoryPlan{RepoID: p.RepoID, RequestedRef: p.RequestedRef, RelativePath: p.RelativePath,
+		AbsolutePath: p.AbsolutePath, TaskBranch: p.TaskBranch}
+}
+
 type Plan struct {
 	Version      string           `json:"version"`
 	Source       Source           `json:"source"`
