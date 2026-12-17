@@ -21,9 +21,7 @@ func TestNodeNamingMetadataIncremental(t *testing.T) {
 	head := `{"type":"user","cwd":"/work/project","message":{"role":"user","content":"Fix the build"}}` + "\n" +
 		`{"type":"custom-title","customTitle":"Claude Code"}` + "\n" +
 		`{"type":"assistant","message":{"id":"a1","role":"assistant","content":[],"usage":{"input_tokens":1000,"output_tokens":20}}}` + "\n"
-	if err := os.WriteFile(path, []byte(head+padding+`{"type":"ai-title","aiTitle":"Generated again"}`+"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, path, head+padding+`{"type":"ai-title","aiTitle":"Generated again"}`+"\n")
 	read := func() quickMeta {
 		t.Helper()
 		m := n.metas[path]
@@ -39,25 +37,14 @@ func TestNodeNamingMetadataIncremental(t *testing.T) {
 	if m.title != "Claude Code" || !m.titleManual || m.titleSource != "manual" || m.outputTokens != 20 {
 		t.Fatalf("historical metadata: title=%q manual=%v source=%q output=%d", m.title, m.titleManual, m.titleSource, m.outputTokens)
 	}
-	appendRows := func(rows string) {
-		t.Helper()
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer f.Close()
-		if _, err := f.WriteString(rows); err != nil {
-			t.Fatal(err)
-		}
-	}
 	// An input/context change and repeated usage do not count as new generated output.
-	appendRows(`{"type":"assistant","message":{"id":"a1","role":"assistant","content":[],"usage":{"input_tokens":8000,"output_tokens":20}}}` + "\n")
+	appendLine(t, path, `{"type":"assistant","message":{"id":"a1","role":"assistant","content":[],"usage":{"input_tokens":8000,"output_tokens":20}}}`)
 	if got := read().outputTokens; got != 20 {
 		t.Fatalf("repeated usage output=%d", got)
 	}
 	// Output counts even when a screenshot pushes the usage fields outside the scanner's first buffer.
-	appendRows(`{"type":"assistant","message":{"id":"a2","role":"assistant","content":[{"type":"text","text":"` +
-		strings.Repeat("x", 300<<10) + `"}],"usage":{"input_tokens":9000,"output_tokens":7}}}` + "\n")
+	appendLine(t, path, `{"type":"assistant","message":{"id":"a2","role":"assistant","content":[{"type":"text","text":"`+
+		strings.Repeat("x", 300<<10)+`"}],"usage":{"input_tokens":9000,"output_tokens":7}}}`)
 	m = read()
 	s := proto.Session{Title: m.title}
 	setContext(&s, m)
@@ -160,21 +147,13 @@ func TestBackgroundTasksStreamed(t *testing.T) {
 		}
 		huge := append(append([]byte(`{"type":"user","note":"`), bytes.Repeat([]byte("run_in_background "), 40000)...), `"}`...)
 		half := len(lines) / 2
-		var head bytes.Buffer
-		for _, l := range lines[:half] {
-			head.Write(l)
-			head.WriteByte('\n')
-		}
-		head.Write(huge)
-		head.WriteByte('\n')
+		head := bytes.Join(append(lines[:half:half], huge, nil), []byte("\n"))
 		rest := append(bytes.Join(lines[half:], []byte("\n")), '\n')
 
 		path := filepath.Join(t.TempDir(), "s.jsonl")
 		n := &Node{bgScans: map[string]*bgScan{}}
 		for _, upto := range []int{len(rest) / 2, len(rest)} {
-			if err := os.WriteFile(path, append(bytes.Clone(head.Bytes()), rest[:upto]...), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeFile(t, path, string(head)+string(rest[:upto]))
 			n.backgroundTasks(path)
 		}
 		if got := n.bgScans[path].meta.Background; !reflect.DeepEqual(got, want.Background) {
@@ -186,6 +165,27 @@ func TestBackgroundTasksStreamed(t *testing.T) {
 		if st, _ := os.Stat(path); n.bgScans[path].off != st.Size() {
 			t.Errorf("%s: scanned up to %d of %d bytes", name, n.bgScans[path].off, st.Size())
 		}
+	}
+}
+
+func TestBackgroundSplitNotification(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	sc := &bgScan{}
+	sc.meta.Background = []proto.BackgroundTask{{ID: "done", Kind: "shell"}, {ID: "live", Kind: "shell"}}
+	n := &Node{bgScans: map[string]*bgScan{path: sc}}
+	line := `{"message":{"role":"user","content":"<task-notification><task-id>done</task-id><status>completed</status><result>\"api-request-blob\"` +
+		strings.Repeat("x", 600<<10) + `</result></task-notification>"},"type":"user"}`
+	writeFile(t, path, line)
+	n.backgroundTasks(path)
+	if sc.off != 0 || len(sc.meta.Background) != 2 || len(sc.meta.BackgroundEnded) != 0 {
+		t.Fatal("consumed a partial notification")
+	}
+	appendLine(t, path, "")
+	n.backgroundTasks(path)
+	running, ended := sc.meta.Background, sc.meta.BackgroundEnded
+	if sc.off != int64(len(line)+1) || len(running) != 1 || running[0].ID != "live" ||
+		len(ended) != 1 || ended[0].ID != "done" || ended[0].Status != "completed" {
+		t.Fatalf("offset %d, running %+v, ended %+v", sc.off, running, ended)
 	}
 }
 
