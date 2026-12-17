@@ -79,6 +79,20 @@ func relationGetPeople(ctx context.Context, engine *kb.Engine, kind, id string, 
 	return key, self
 }
 
+func validateRelationTargets(engine *kb.Engine, fromKind string, adds []relationAddArg, removes []relationRemoveArg) error {
+	for _, arg := range adds {
+		if _, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, true); err != nil {
+			return err
+		}
+	}
+	for _, arg := range removes {
+		if _, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyRelationArgs(ctx context.Context, engine *kb.Engine, kind, id string, adds []relationAddArg, removes []relationRemoveArg) error {
 	caller := kbrel.CallerFromContext(ctx)
 	if !kbrel.CanWrite(caller) {

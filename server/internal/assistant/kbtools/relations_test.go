@@ -117,6 +117,19 @@ func TestKBUpdatePureRelationsSkipEntityUpdateAndCanRemove(t *testing.T) {
 	}
 }
 
+func TestMixedUpdateValidatesRelationTargetsBeforeEntityWrite(t *testing.T) {
+	h := newHost(t)
+	seedRelationToolEntities(t, h)
+	_, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"atlas","goal":"new goal","relations_add":[{"kind":"depends_on","to":"projects/missing"}]}`)
+	if err == nil {
+		t.Fatal("missing relation target accepted")
+	}
+	project, ok := h.e.Store.Project("atlas")
+	if !ok || project.Goal != "" {
+		t.Fatalf("entity changed before relation validation: %+v, ok=%v", project, ok)
+	}
+}
+
 func TestRelationGetPeopleHiddenAndOutwardStayOnOldOrder(t *testing.T) {
 	h := newHost(t)
 	seedRelationToolEntities(t, h)

@@ -278,9 +278,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	if err := e.Store.forgetSelect(source); err != nil {
 		return out, err
 	}
-	if _, err := e.Store.RemoveRelationsBySource(sources...); err != nil {
-		return out, err
-	}
+	_, skipped, relationErr := e.Store.RemoveRelationsBySourceRecover(true, sources...)
+	e.noteRelationRecovery(skipped, relationErr)
 	relationRefs := make([]string, 0, len(out.People)+len(out.Items[KindTopic]))
 	for _, id := range out.People {
 		relationRefs = append(relationRefs, KindPerson+"/"+id)
@@ -288,9 +287,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, id := range out.Items[KindTopic] {
 		relationRefs = append(relationRefs, KindTopic+"/"+id)
 	}
-	if _, err := e.Store.RemoveEntityRelations(relationRefs); err != nil {
-		return out, err
-	}
+	_, skipped, relationErr = e.Store.RemoveEntityRelationsRecover(relationRefs, true)
+	e.noteRelationRecovery(skipped, relationErr)
 	if len(out.Chats) > 0 {
 		e.Store.sweepAttachmentPoolFromAllChatsLocked()
 	}

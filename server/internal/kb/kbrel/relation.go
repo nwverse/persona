@@ -175,28 +175,52 @@ func Encode(edges []kbwire.Relation) ([]byte, error) {
 
 // Decode reads and validates a versioned relation ledger.
 func Decode(raw []byte) ([]kbwire.Relation, error) {
+	edges, _, err := decode(raw, false)
+	return edges, err
+}
+
+// DecodeRecover keeps valid edges and reports how many invalid entries or duplicates were skipped. It is used by
+// deletion and forgetting paths, where one bad historical entry must not block privacy cleanup.
+func DecodeRecover(raw []byte) (edges []kbwire.Relation, skipped int, err error) {
+	return decode(raw, true)
+}
+
+type decodeIdentity struct {
+	kbwire.RelationKey
+	Space string
+}
+
+func decode(raw []byte, recover bool) ([]kbwire.Relation, int, error) {
 	var l ledger
 	if err := json.Unmarshal(raw, &l); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if l.Version != LedgerVersion {
-		return nil, fmt.Errorf("unsupported relation ledger version %d", l.Version)
+		return nil, 0, fmt.Errorf("unsupported relation ledger version %d", l.Version)
 	}
 	out := make([]kbwire.Relation, 0, len(l.Relations))
-	seen := map[kbwire.RelationKey]bool{}
+	seen := map[decodeIdentity]bool{}
+	skipped := 0
 	for _, r := range l.Relations {
 		n, err := Normalize(r)
+		if err == nil {
+			id := decodeIdentity{RelationKey: n.Key(), Space: n.Space}
+			if seen[id] {
+				err = errors.New("duplicate relation")
+			} else {
+				seen[id] = true
+			}
+		}
 		if err != nil {
-			return nil, err
+			if !recover {
+				return nil, skipped, err
+			}
+			skipped++
+			continue
 		}
-		key := n.Key()
-		if seen[key] {
-			return nil, fmt.Errorf("duplicate relation %s %s %s", n.From, n.Kind, n.To)
-		}
-		seen[key] = true
 		out = append(out, n)
 	}
-	return Sort(out), nil
+	return Sort(out), skipped, nil
 }
 
 // IsHuman reports whether an edge has human priority.

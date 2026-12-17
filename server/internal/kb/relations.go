@@ -134,7 +134,10 @@ func (s *Store) UpdateRelations(add, remove []kbwire.Relation) error {
 	changed := false
 	for _, r := range normalizedRemove {
 		id := relationID(r)
-		if _, ok := byID[id]; ok {
+		if old, ok := byID[id]; ok {
+			if old.Origin == kbwire.RelationOriginHuman && r.Origin == kbwire.RelationOriginAgent {
+				continue
+			}
 			delete(byID, id)
 			changed = true
 		}
@@ -235,6 +238,13 @@ func (s *Store) writeRelationsLocked(edges []kbwire.Relation) error {
 // RemoveEntityRelations removes every edge touching any ref and returns the removed edges. It is used before an
 // entity directory disappears so a later entity with the same reference cannot inherit old statements.
 func (s *Store) RemoveEntityRelations(refs []string) ([]kbwire.Relation, error) {
+	removed, _, err := s.RemoveEntityRelationsRecover(refs, false)
+	return removed, err
+}
+
+// RemoveEntityRelationsRecover can discard invalid ledger entries while cleaning entity references. The skipped count
+// lets the caller log that repair. Serious I/O or JSON syntax errors are still returned.
+func (s *Store) RemoveEntityRelationsRecover(refs []string, recoverInvalid bool) ([]kbwire.Relation, int, error) {
 	set := map[string]bool{}
 	for _, ref := range refs {
 		ref = strings.TrimSpace(ref)
@@ -242,11 +252,17 @@ func (s *Store) RemoveEntityRelations(refs []string) ([]kbwire.Relation, error) 
 			set[ref] = true
 		}
 	}
-	return s.removeRelations(func(edge kbwire.Relation) bool { return set[edge.From] || set[edge.To] })
+	return s.removeRelations(func(edge kbwire.Relation) bool { return set[edge.From] || set[edge.To] }, recoverInvalid)
 }
 
 // RemoveRelationsBySource removes statements supplied by one forgotten archive source.
 func (s *Store) RemoveRelationsBySource(sources ...string) ([]kbwire.Relation, error) {
+	removed, _, err := s.RemoveRelationsBySourceRecover(false, sources...)
+	return removed, err
+}
+
+// RemoveRelationsBySourceRecover is the forgetting-path variant with optional invalid-entry recovery.
+func (s *Store) RemoveRelationsBySourceRecover(recoverInvalid bool, sources ...string) ([]kbwire.Relation, int, error) {
 	set := map[string]bool{}
 	for _, source := range sources {
 		if source != "" {
@@ -254,21 +270,43 @@ func (s *Store) RemoveRelationsBySource(sources ...string) ([]kbwire.Relation, e
 		}
 	}
 	if len(set) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
-	return s.removeRelations(func(edge kbwire.Relation) bool { return set[edge.Source] })
+	return s.removeRelations(func(edge kbwire.Relation) bool { return set[edge.Source] }, recoverInvalid)
 }
 
-func (s *Store) removeRelations(match func(kbwire.Relation) bool) ([]kbwire.Relation, error) {
-	if s.ReadOnly() {
-		return nil, ErrReadOnly
+func (e *Engine) noteRelationRecovery(skipped int, err error) {
+	if err != nil {
+		e.logf("kb: relation cleanup skipped after ledger error: %v", err)
+		return
 	}
+	if skipped > 0 {
+		e.logf("kb: recovered %d invalid relation ledger entries during cleanup", skipped)
+	}
+}
+
+func (s *Store) removeRelations(match func(kbwire.Relation) bool, recoverInvalid ...bool) ([]kbwire.Relation, int, error) {
+	if s.ReadOnly() {
+		return nil, 0, ErrReadOnly
+	}
+	recover := len(recoverInvalid) > 0 && recoverInvalid[0]
 	c := &s.relations
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	edges, err := s.loadRelationsLocked()
+	skipped := 0
 	if err != nil {
-		return nil, err
+		if !recover {
+			return nil, 0, err
+		}
+		raw, readErr := os.ReadFile(s.relationsPath())
+		if readErr != nil {
+			return nil, 0, readErr
+		}
+		edges, skipped, err = kbrel.DecodeRecover(raw)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	kept := make([]kbwire.Relation, 0, len(edges))
 	var removed []kbwire.Relation
@@ -279,13 +317,13 @@ func (s *Store) removeRelations(match func(kbwire.Relation) bool) ([]kbwire.Rela
 			kept = append(kept, edge)
 		}
 	}
-	if len(removed) == 0 {
-		return nil, nil
+	if len(removed) == 0 && skipped == 0 {
+		return nil, 0, nil
 	}
 	if err := s.writeRelationsLocked(kept); err != nil {
-		return nil, err
+		return nil, skipped, err
 	}
-	return removed, nil
+	return removed, skipped, nil
 }
 
 // RestoreRelations puts back deleted edges whose two endpoints still identify live entities. An endpoint that is

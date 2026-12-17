@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -72,6 +73,33 @@ func TestRestoreProjectRestoresRelationsOnlyForLiveEndpoints(t *testing.T) {
 	if !depends || !ownsOther {
 		t.Fatalf("restored edges = %+v", e.Store.Relations())
 	}
+}
+
+func TestDeleteAndForgetCompleteWithCorruptRelationLedger(t *testing.T) {
+	corrupt := []byte(`{"version":1,"relations":[{"from":"projects/atlas","kind":"owns","to":"projects/core","origin":"agent"}]}`)
+	t.Run("delete", func(t *testing.T) {
+		e := trashFixture(t)
+		if err := os.WriteFile(e.Store.relationsPath(), corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.Store.relations = relationCache{}
+		if _, err := e.DeleteProject("gone", time.Now()); err != nil {
+			t.Fatalf("delete blocked by corrupt ledger: %v", err)
+		}
+	})
+	t.Run("forget", func(t *testing.T) {
+		e := testEngine(t, nil)
+		if err := e.Store.PutPerson(&Person{ID: "imessage-person", Source: "imessage", Name: "Synthetic"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(e.Store.relationsPath(), corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.Store.relations = relationCache{}
+		if _, err := e.ForgetSource("imessage"); err != nil {
+			t.Fatalf("forget blocked by corrupt ledger: %v", err)
+		}
+	})
 }
 
 func TestForgetSourceClearsRelationsAndDeletedPeople(t *testing.T) {

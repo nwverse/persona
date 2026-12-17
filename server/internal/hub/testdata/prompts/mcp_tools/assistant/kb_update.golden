@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memory tombstones.",
+  "description": "Write; merge/unmerge alone; tags win; remove_*. User-only parent/milestones/sources/mode; retire: projects/lead.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "timeline end"
+        "description": "end/hash"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -119,7 +119,7 @@
         "items": {
           "type": "string"
         },
-        "description": "replace; [] clears"
+        "description": "replace/clear"
       },
       "status": {
         "type": "string",
@@ -240,7 +240,7 @@
       },
       "relations_add": {
         "type": "array",
-        "description": "relation kind",
+        "description": "owns/decides person-\u003eproject/topic; reports person-\u003eperson; depends project-\u003eproject/topic; consumes project-\u003eproject; overlap same",
         "items": {
           "type": "object",
           "required": [
@@ -249,10 +249,19 @@
           ],
           "properties": {
             "kind": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "owns",
+                "reports_to",
+                "depends_on",
+                "consumes_from",
+                "overlaps_with",
+                "decides_for"
+              ]
             },
             "to": {
-              "type": "string"
+              "type": "string",
+              "description": "kind/id"
             },
             "weight": {
               "type": "integer"
@@ -276,10 +285,19 @@
           ],
           "properties": {
             "kind": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "owns",
+                "reports_to",
+                "depends_on",
+                "consumes_from",
+                "overlaps_with",
+                "decides_for"
+              ]
             },
             "to": {
-              "type": "string"
+              "type": "string",
+              "description": "target kind/id"
             }
           }
         }

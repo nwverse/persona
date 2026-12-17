@@ -180,6 +180,11 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
+		if relationsRequested {
+			if err := validateRelationTargets(e, a.Kind, a.RelationsAdd, a.RelationsRemove); err != nil {
+				return "", err
+			}
+		}
 		if pureRelations {
 			if err := applyRelationArgs(ctx, e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
 				return "", err

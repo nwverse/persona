@@ -1,4 +1,4 @@
-KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memory tombstones.{{template "shared/mcp_language" .}}
+Write; merge/unmerge alone; tags win; remove_*. User-only parent/milestones/sources/mode; retire: projects/lead.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,7 +31,7 @@ KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memor
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "timeline end"
+      "description": "end/hash"
     },
     "ack_timeline_hash": {
       "type": "string"
@@ -67,7 +67,7 @@ KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memor
     "source_urls": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "replace; [] clears"
+      "description": "replace/clear"
     },
     "status": {
       "type": "string",
@@ -145,13 +145,13 @@ KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memor
     },
     "relations_add": {
       "type": "array",
-      "description": "relation kind",
+      "description": "owns/decides person->project/topic; reports person->person; depends project->project/topic; consumes project->project; overlap same",
       "items": {
         "type": "object",
         "required": ["kind", "to"],
         "properties": {
-          "kind": { "type": "string" },
-          "to": { "type": "string" },
+          "kind": { "type": "string", "enum": ["owns", "reports_to", "depends_on", "consumes_from", "overlaps_with", "decides_for"] },
+          "to": { "type": "string", "description": "kind/id" },
           "weight": { "type": "integer" },
           "basis": { "type": "string" },
           "source": { "type": "string" }
@@ -164,8 +164,8 @@ KB write; dirs=machine:path; merge/unmerge alone; remove_* unlinks; retire_memor
         "type": "object",
         "required": ["kind", "to"],
         "properties": {
-          "kind": { "type": "string" },
-          "to": { "type": "string" }
+          "kind": { "type": "string", "enum": ["owns", "reports_to", "depends_on", "consumes_from", "overlaps_with", "decides_for"] },
+          "to": { "type": "string", "description": "target kind/id" }
         }
       }
     }

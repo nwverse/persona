@@ -63,7 +63,8 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"]
     },
     "quality_defect": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "substantive_new: unmet goal/worker fault"
     },
     "checks": {
       "type": "array",

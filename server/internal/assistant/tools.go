@@ -358,7 +358,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DenyMainRead }})
 		// What kb_update writes carries its own categories (info_use.go exitPolicy): a sensitive text is not written
 		// either, judged once the update is valid and about to be written.
-		ctx = withKBWriteCheck(ctx, func(text string) error {
+		ctx = kbtools.WithWriteCheck(ctx, func(text string) error {
 			if space, _ := s.selfSpace(ctx, self); s.exitPolicy(ctx, text, self, space).NoKBWrite {
 				return errors.New("this isn't written to the knowledge base: it carries sensitive information, which stays in " +
 					"its conversation and memory. Nothing was saved")
@@ -2943,12 +2943,6 @@ func agentsListLabel(c proto.Session) string {
 	}
 	return "中断了，没做完" // i18n-ignore: agents_list output for the model, as the lines around it
 }
-
-func withKBWriteCheck(ctx context.Context, check func(text string) error) context.Context {
-	return kbtools.WithWriteCheck(ctx, check)
-}
-
-func kbWriteCheckOf(ctx context.Context) func(text string) error { return kbtools.WriteCheckOf(ctx) }
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 

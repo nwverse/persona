@@ -137,13 +137,14 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 	if err == nil {
 		entry.Placed, err = st.unplaceProjects(append([]string{p.Slug}, entry.Merged...))
 	}
-	if err == nil {
-		refs := []string{KindProject + "/" + p.Slug}
-		for _, merged := range entry.Merged {
-			refs = append(refs, KindProject+"/"+merged)
-		}
-		entry.Relations, err = st.RemoveEntityRelations(refs)
+	refs := []string{KindProject + "/" + p.Slug}
+	for _, merged := range entry.Merged {
+		refs = append(refs, KindProject+"/"+merged)
 	}
+	var skipped int
+	var relationErr error
+	entry.Relations, skipped, relationErr = st.RemoveEntityRelationsRecover(refs, true)
+	e.noteRelationRecovery(skipped, relationErr)
 	if werr := writeJSON(st.trashPath(entry.ID, "trash.json"), entry); err == nil {
 		err = werr
 	}

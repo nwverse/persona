@@ -116,6 +116,30 @@ func TestLedgerRoundTripRejectsDuplicatesAndVersions(t *testing.T) {
 	}
 }
 
+func TestLedgerDistinguishesSpacesForSameTriple(t *testing.T) {
+	shared := testRelation("people/alice", kbwire.RelationOwns, "projects/atlas")
+	space := shared
+	space.Space = "space-a"
+	raw, err := Encode([]kbwire.Relation{shared, space})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(raw)
+	if err != nil || len(decoded) != 2 {
+		t.Fatalf("Decode same triple in two spaces = %d, %v", len(decoded), err)
+	}
+}
+
+func TestDecodeRecoverSkipsInvalidEntry(t *testing.T) {
+	raw := []byte(`{"version":1,"relations":[
+		{"from":"people/alice","kind":"owns","to":"projects/atlas","origin":"agent","space":""},
+		{"from":"projects/atlas","kind":"owns","to":"projects/core","origin":"agent","space":""}]}`)
+	edges, skipped, err := DecodeRecover(raw)
+	if err != nil || skipped != 1 || len(edges) != 1 {
+		t.Fatalf("recover = %d edges, %d skipped, %v", len(edges), skipped, err)
+	}
+}
+
 func TestVisibleFailsClosedAndNeverRevealsDeniedSpaces(t *testing.T) {
 	shared := testRelation("people/a", kbwire.RelationOwns, "projects/p")
 	shared.Space = ""

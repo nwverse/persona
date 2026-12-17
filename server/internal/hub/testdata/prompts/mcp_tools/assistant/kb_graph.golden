@@ -8,7 +8,8 @@
     ],
     "properties": {
       "entity": {
-        "type": "string"
+        "type": "string",
+        "description": "projects/id, people/id or topics/id"
       },
       "depth": {
         "type": "integer",
@@ -18,7 +19,18 @@
         ]
       },
       "kinds": {
-        "type": "string"
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "owns",
+            "reports_to",
+            "depends_on",
+            "consumes_from",
+            "overlaps_with",
+            "decides_for"
+          ]
+        }
       },
       "max_bytes": {
         "type": "integer"

@@ -125,6 +125,37 @@ func TestRelationCacheReloadsOnMtimeAndSerializesUpdates(t *testing.T) {
 	}
 }
 
+func TestRelationCacheReloadAcceptsSameTripleInDifferentSpaces(t *testing.T) {
+	st := testEngine(t, nil).Store
+	shared := relationForStore("people/alice", kbwire.RelationOwns, "projects/atlas", kbwire.RelationOriginAgent)
+	space := shared
+	space.Space = "space-a"
+	if err := st.UpdateRelations([]kbwire.Relation{shared, space}, nil); err != nil {
+		t.Fatal(err)
+	}
+	st.relations = relationCache{}
+	edges, err := st.RelationsStrict()
+	if err != nil || len(edges) != 2 {
+		t.Fatalf("reload = %d edges, %v", len(edges), err)
+	}
+}
+
+func TestAgentCannotRemoveHumanRelation(t *testing.T) {
+	st := testEngine(t, nil).Store
+	human := relationForStore("people/alice", kbwire.RelationOwns, "projects/atlas", kbwire.RelationOriginHuman)
+	if err := st.UpdateRelations([]kbwire.Relation{human}, nil); err != nil {
+		t.Fatal(err)
+	}
+	removal := human
+	removal.Origin = kbwire.RelationOriginAgent
+	if err := st.UpdateRelations(nil, []kbwire.Relation{removal}); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Relations(); len(got) != 1 || got[0].Origin != kbwire.RelationOriginHuman {
+		t.Fatalf("human edge was removed: %+v", got)
+	}
+}
+
 func TestRelationsReadOnly(t *testing.T) {
 	e := testEngine(t, nil)
 	st := e.Store
