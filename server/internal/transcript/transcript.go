@@ -291,6 +291,7 @@ type Meta struct {
 	// UpstreamErrorStreak: consecutive turns that ended in an upstream 5xx/capacity failure with no assistant work in
 	// between (#13372); turnErrorCounted ensures at most one increment per turn.
 	turnWorked          bool
+	turnProgress        bool // visible text or a tool call, unlike thinking-only deltas that a cut-off stream may leave
 	turnSucceeded       bool
 	turnErrorCounted    bool
 	upstreamStreakReset bool
@@ -911,7 +912,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			if meta.turnSucceeded {
 				meta.resetUpstreamStreak()
 			}
-			meta.turnWorked, meta.turnErrorCounted = false, false // the turn's work is done: Claude Code's own continuation after a limit opens with no prompt
+			meta.turnWorked, meta.turnProgress, meta.turnErrorCounted = false, false, false // the turn's work is done: Claude Code's own continuation after a limit opens with no prompt
 			ms, ok := recordedMilliseconds(e.DurationMS)
 			if !ok || strings.TrimSpace(e.ParentUUID) == "" {
 				return nil

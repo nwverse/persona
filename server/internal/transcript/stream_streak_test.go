@@ -24,6 +24,21 @@ func TestStreamCutoffBuildsConsecutiveUpstreamStreak(t *testing.T) {
 	}
 }
 
+func TestThinkingOnlyLineDoesNotClearStreak(t *testing.T) {
+	var m Meta
+	m.ClaudeTurnStarted(true)
+	ParseLine(1, []byte(apiErrorLine(t, "e1", "API Error: Connection closed", nil)), &m)
+	m.ClaudeTurnStarted(true)
+	ParseLine(2, []byte(thinkingLine), &m) // a cancelled stream may leave only thinking deltas
+	ParseLine(3, []byte(apiErrorLine(t, "e2", "API Error: 502 upstream request failed", nil)), &m)
+	if m.UpstreamErrorStreak != 2 || m.TurnErrorCode != proto.TurnErrorUpstreamUnavailable {
+		t.Fatalf("thinking-only output reset the no-progress streak: streak=%d code=%q", m.UpstreamErrorStreak, m.TurnErrorCode)
+	}
+	if m.ContextStats.WorkTurns != 0 {
+		t.Fatalf("thinking counted as model work: %+v", m.ContextStats)
+	}
+}
+
 func TestSuccessfulWorkClearsStreamCutoffStreak(t *testing.T) {
 	var m Meta
 	m.ClaudeTurnStarted(true)
