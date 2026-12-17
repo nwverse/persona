@@ -26,9 +26,7 @@ type readonlyHookDecision struct {
 
 // ReadonlyDecision denies a tool before execution and queues at most one
 // supervisor notice for each stop key in the session.
-func (h *Turns) ReadonlyDecision(ctx context.Context, in hookwire.Input, cwd string, classify readonlycmd.ExternalClassifier, report func(context.Context, string, json.RawMessage), stateDirs ...string) (*readonlyResponse, bool) {
-	input := json.RawMessage(in.ToolInput)
-	verdict := readonlyguard.Evaluate(in.ToolName, input, cwd, classify, stateDirs...)
+func (h *Turns) ReadonlyDecision(ctx context.Context, in hookwire.Input, verdict readonlycmd.Verdict, report func(context.Context, string, json.RawMessage)) (*readonlyResponse, bool) {
 	if verdict.Allowed {
 		return nil, false
 	}
@@ -37,7 +35,7 @@ func (h *Turns) ReadonlyDecision(ctx context.Context, in hookwire.Input, cwd str
 	reply := &readonlyResponse{Decision: readonlyHookDecision{Event: "PreToolUse", Decision: "deny", Reason: reason}}
 	sid, agent, use := string(in.SessionID), string(in.AgentID), string(in.ToolUseID)
 	messages := readonlyguard.ReadToolMessages(in.TranscriptPath, sid, agent, use)
-	if stop, alert := h.readonlyDenied(sid, agent, use, messages, readonlyguard.RefusalKey(in.ToolName, verdict, input), time.Now()); stop {
+	if stop, alert := h.readonlyDenied(sid, agent, use, messages, readonlyguard.RefusalKey(in.ToolName, verdict, json.RawMessage(in.ToolInput)), time.Now()); stop {
 		reply.Continue = new(false)
 		reply.StopReason = i18n.T(lang, "node-dispatch-readonly.retry_stopped")
 		if alert {

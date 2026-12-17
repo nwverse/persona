@@ -53,7 +53,8 @@ func TestReadonlyDecisionKeepsHookResponseAndReport(t *testing.T) {
 	report := func(_ context.Context, _ string, raw json.RawMessage) { reports <- raw }
 	in := hookwire.Input{SessionID: "abcdef12", AgentID: "child", ToolName: "Edit", HookEventName: "PreToolUse",
 		ToolInput: hookwire.Payload(`{"file_path":"private-input"}`)}
-	if _, blocked := turns.ReadonlyDecision(t.Context(), in, t.TempDir(), nil, report); !blocked {
+	verdict := readonlyguard.Evaluate(in.ToolName, json.RawMessage(in.ToolInput), t.TempDir(), nil)
+	if _, blocked := turns.ReadonlyDecision(t.Context(), in, verdict, report); !blocked {
 		t.Fatal("Edit was allowed")
 	}
 	progress := in
@@ -61,7 +62,7 @@ func TestReadonlyDecisionKeepsHookResponseAndReport(t *testing.T) {
 	turns.Record(nodeclient.Request{}, progress, time.Now())
 	for i, use := range []hookwire.ToolUseID{"one", "two", "three", "four"} {
 		in.ToolUseID = use
-		reply, blocked := turns.ReadonlyDecision(t.Context(), in, t.TempDir(), nil, report)
+		reply, blocked := turns.ReadonlyDecision(t.Context(), in, verdict, report)
 		if !blocked || reply.Decision.Decision != "deny" {
 			t.Fatalf("attempt %d did not return a permission denial", i+1)
 		}

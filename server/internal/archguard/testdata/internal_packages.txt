@@ -165,6 +165,7 @@ internal/assistant/inboxlark legacy
 internal/assistant/inboxoffer legacy
 internal/assistant/inboxreconcile legacy
 internal/assistant/inboxread refactor-split Inbox read-only snapshot deep-copy kernel and follow/brief projections extracted from the assistant root package (#34262)
+internal/assistant/inboxsend refactor-split Inbox send version, repeat, doubt and failure-retention coordination rules extracted from the assistant root package (#34262)
 internal/assistant/inboxtranslate legacy
 internal/assistant/inboxview legacy
 internal/assistant/inboxvisibility legacy
@@ -189,6 +190,7 @@ internal/assistant/larkxdm legacy
 internal/assistant/launch legacy
 internal/assistant/launcherkey legacy
 internal/assistant/launcherlist legacy
+internal/assistant/leaderdown refactor-split split from internal/assistant for the direction-leader-down notifier and limit-fallback return backoff
 internal/assistant/lifecycle legacy
 internal/assistant/limitwait legacy
 internal/assistant/linkroles legacy
