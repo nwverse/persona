@@ -35,6 +35,9 @@ func (e *Engine) ObserveChanges() {
 }
 
 func (s *Store) notify(kind, id, what string) {
+	if kind == KindProject || kind == KindChat {
+		s.invalidatePrompt()
+	}
 	s.observeMu.RLock()
 	f := s.changed
 	s.observeMu.RUnlock()

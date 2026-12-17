@@ -617,6 +617,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		SessionID      string `json:"session_id"`
 		PermissionMode string `json:"permission_mode"`
 		GuestRuntime   bool   `json:"guest_runtime"`
+		CodexTitle     bool   `json:"codex_title"`
 	}
 	if p.GuestTools == nil {
 		s.putCacheKeepalive(ctx, machine, "", main, params)
@@ -681,6 +682,12 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
 				s.logf("record accepted assistant supervision role: %v", err)
 			}
+		}
+	}
+	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
+		sess.Agent = "codex"
+		if main {
+			s.agentNaming().NameCodex(sess, mainTitle)
 		}
 	}
 	return sess, res.GuestRuntime, nil
@@ -867,7 +874,14 @@ func (s *Service) startUserWith(ctx context.Context, p StartParams, start func(c
 		return proto.Session{}, err
 	}
 	if !p.Untitled {
-		s.titleNew(sess.MachineID, sess.SessionID, time.Now())
+		if sess.Agent == "codex" && !p.Main && (p.Origin == "" || p.Origin == OriginUser) && p.GuestTools == nil {
+			space := runSpace(sess)
+			text, _ := titleMessageExcerpts(p.Text, 0)
+			native := s.agentNaming().NewCodexTitle(sess, text, len(p.Images) > 0, p.Public, func() bool { return s.cachedSpaceBlocked(space) })
+			s.insertTitle(context.Background(), sess.SessionID, &convTitle{MachineID: sess.MachineID, By: titlePending, Started: time.Now().UTC(), codex: native})
+		} else {
+			s.titleNew(sess.MachineID, sess.SessionID, time.Now())
+		}
 	}
 	return sess, nil
 }
@@ -1486,31 +1500,28 @@ func (s *Service) startRoutes() {
 	s.handle(assistantwire.RouteInteractiveTurn, s.readInteractiveTurn)
 	s.handle("POST /api/v1/assistant/conversations", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Prompt         string                    `json:"prompt"`
-			Images         []proto.Image             `json:"images"`
-			Launcher       string                    `json:"launcher"`
-			Runtime        string                    `json:"runtime"`
-			Channel        string                    `json:"channel"`
-			Model          string                    `json:"model"` // the first message's model (#5033): a model id, typed or listed
-			PermissionMode string                    `json:"permission_mode"`
-			Effort         string                    `json:"effort"`
-			ServiceTier    string                    `json:"service_tier"` // native Codex speed for the first turn, independent of effort
-			Orchestrator   *proto.OrchestratorConfig `json:"orchestrator"`
-			Main           bool                      `json:"main"` // becomes the main conversation
-			// Purpose is the model purpose it runs under ("assistant" when empty; a plugin's /agent asks for its own);
-			// MachineID one of the hub's machines instead of the assistant's (docs/protocol/protocol.md "REST (App → hub)").
-			Purpose   string `json:"purpose"`
-			MachineID string `json:"machine_id"`
-			Space     string `json:"space"` // a registered space, e.g. "health" (docs/assistant/health.md)
+			assistantwire.ConversationInput
 			// ReportTasks: the tasks it opens are told back to it, as the main conversation's quiet ones are (#3192,
 			// reporters.go); a plugin's /agent hands their results on.
 			ReportTasks bool `json:"report_tasks"`
 			// Guest: a guest conversation (guest.go): only these connector tools, nothing of the assistant's.
 			Guest *GuestSpec `json:"guest"`
-			// Intent, share, card and handoff text cannot authorize a secret transfer.
-			Via string `json:"via"`
 		}
-		if err := decodeLargeBody(w, r, &in, proto.MessageBodyLimit); err != nil {
+		if source := assistantwire.SessionHandoffOf(r.Context()); source != nil {
+			mid, sid := string(source.MachineID), string(source.SessionID)
+			var ok bool
+			in.ConversationInput, ok = startops.PrepareHandoff(w, r, source, s.managerIdentity(), func() (proto.Session, bool) {
+				if !s.fleetOn() || !s.devs.Has(mid) || s.machinePending(r.Context(), mid) || s.isMain(r.Context(), sid) {
+					return proto.Session{}, false
+				}
+				return s.listedSession(mid, sid)
+			}, func(ctx context.Context, req assistantwire.HandoffRead, out *assistantwire.HandoffContext) error {
+				return s.nodeCall(ctx, mid, DeviceAssistantHandoff, req, out)
+			})
+			if !ok {
+				return
+			}
+		} else if err := decodeLargeBody(w, r, &in, proto.MessageBodyLimit); err != nil {
 			writeBodyErr(w, err, err)
 			return
 		}
@@ -1535,7 +1546,7 @@ func (s *Service) startRoutes() {
 			return
 		}
 		in.Model = strings.TrimSpace(in.Model)
-		if err := startops.ValidateStart(in.Model, in.Space, in.MachineID, in.Main, in.Guest != nil, in.Orchestrator,
+		if err := startops.ValidateStart(in.Model, in.Space, string(in.MachineID), in.Main, in.Guest != nil, in.Orchestrator,
 			models.CheckModelID, func(id string) bool { _, ok := s.device(ctx, id); return ok }); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -1553,7 +1564,7 @@ func (s *Service) startRoutes() {
 		p := appConversationStart{
 			Start: StartParams{Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model,
 				PermissionMode: in.PermissionMode, Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator,
-				Purpose: in.Purpose, MachineID: in.MachineID, Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref, GuestTools: guestTools},
+				Purpose: in.Purpose, MachineID: string(in.MachineID), Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref, GuestTools: guestTools},
 			OpenedBy: startops.RequestOpener(r), Device: wireids.DeviceID(originDevice), Via: in.Via, Guest: in.Guest != nil, ReportTasks: in.ReportTasks,
 			HumanStart: assistantwire.HumanStartOf(r.Context()), ReplyInput: assistantwire.ReplyInputOf(r.Context()),
 		}
@@ -1957,12 +1968,12 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 	} else {
 		delete(p, "is_leader")
 	}
-	if role == "main" || role == "leader" {
+	if role != "" {
 		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
-	putMainCompactWindow(cfg, p, leader) // a direction's lead is held to it too (#15318)
+	putMainCompactWindow(cfg, p, leader || role == "space")
 	supervisor := leader || s.isBackground(ctx, sid)
 	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
 		return err
@@ -2188,9 +2199,8 @@ func (s *Service) isTaskConversation(ctx context.Context, machine, sid string) b
 }
 
 // Rename is assistant.rename: the user renames conversation p.SessionID in the app ({title?, tab_name?}). The main
-// conversation has no title to change; a Codex one keeps the assistant's title (its tab is still renamed). The node
-// renames; a new title is the user's from now on. An extension's (p.Extension, as the hub's auth found it) is only a
-// hint (titleHinted): the hub still names a conversation it started, as it names the others.
+// conversation has no title to change. A new Codex chat follows the saved title through titleSet, with tab
+// changes handled separately. A user's title sticks. An extension's title is only a hint (titleHinted).
 // An active direction updates its canonical name instead, preserving the ordinary title.
 func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, error) {
 	params := p.Params
@@ -2209,7 +2219,7 @@ func (s *Service) Rename(ctx context.Context, p RenameParams) (json.RawMessage, 
 	directionTitle := strings.TrimSpace(title) != "" && p.Extension == "" &&
 		p.MachineID == s.settings(ctx).MachineID && seat.IsDirection()
 	if c, _ := s.session(ctx, p.MachineID, p.SessionID); c.Agent == "codex" || directionTitle {
-		delete(params, "title") // only the assistant's title for Codex (its conversation_rename does the same)
+		delete(params, "title") // keep Codex out of the Claude transcript writer (see titleSet)
 	}
 	out := json.RawMessage(`{"ok":true}`)
 	if params["title"] != nil || params["tab_name"] != nil {

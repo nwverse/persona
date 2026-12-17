@@ -66,9 +66,10 @@ type Config struct {
 		Notes                         *string                     `json:"notes"`
 		Machine                       *string                     `json:"machine"`
 		Launcher                      *string                     `json:"launcher"`
-		MemoryDreaming                bool                        `json:"memory_dreaming"`
+		MemoryDreaming                *bool                       `json:"memory_dreaming"`
 		OutboundVoiceGate             proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
 		OutboundComposeMode           string                      `json:"outbound_compose_mode"`
+		OutboundDocBriefMode          string                      `json:"outbound_doc_brief_mode"`
 		CompleteAgentlessTodos        bool                        `json:"complete_agentless_todos"`
 		AutoApproveReversibleSettings bool                        `json:"auto_approve_reversible_settings"`
 		InternalFleetAutonomy         bool                        `json:"internal_fleet_autonomy"`
@@ -192,6 +193,12 @@ func Read(file string, maxSupervisionBatchMinutes int) (Config, error) {
 				return c, fmt.Errorf("assistant.outbound_compose_mode must be off, shadow or enforce")
 			}
 		}
+		a.OutboundDocBriefMode = strings.TrimSpace(a.OutboundDocBriefMode)
+		if a.OutboundDocBriefMode != "" {
+			if _, ok := outboundcompose.ParseMode(a.OutboundDocBriefMode); !ok {
+				return c, fmt.Errorf("assistant.outbound_doc_brief_mode must be off, shadow or enforce")
+			}
+		}
 		if a.SupervisionBatchMinutes != nil {
 			if minutes := *a.SupervisionBatchMinutes; minutes < 0 || minutes > maxSupervisionBatchMinutes {
 				return c, fmt.Errorf("assistant.supervision_batch_minutes must be between 0 and %d", maxSupervisionBatchMinutes)
@@ -228,9 +235,10 @@ func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 	h.Assistant.AutoApproveReversibleSettings = c.Assistant != nil && c.Assistant.AutoApproveReversibleSettings
 	h.Assistant.InternalFleetAutonomy = c.Assistant != nil && c.Assistant.InternalFleetAutonomy
 	if a := c.Assistant; a != nil {
-		h.Assistant.MemoryDreaming = a.MemoryDreaming
+		h.Assistant.MemoryDreaming = a.MemoryDreaming != nil && *a.MemoryDreaming
 		h.Assistant.OutboundVoiceGate = a.OutboundVoiceGate
 		h.Assistant.OutboundComposeMode = a.OutboundComposeMode
+		h.Assistant.OutboundDocBriefMode = a.OutboundDocBriefMode
 		h.Assistant.CompleteAgentlessTodos = a.CompleteAgentlessTodos
 		if a.SupervisionBatchMinutes != nil {
 			h.Assistant.SupervisionBatchMinutes = a.SupervisionBatchMinutes
