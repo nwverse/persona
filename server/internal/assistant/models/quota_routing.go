@@ -119,7 +119,8 @@ func (c *Component) quotaSnapshots(now time.Time) []quotaSnapshot {
 
 // quotaPoolFor is the pool of a quota document that carries launcher's work on model. A document speaks only for
 // launchers its source is bound to: the launcher whose gateway the source reads, or one whose gateway pool
-// (GatewayPoolFor) is that source. A pool naming any other launcher is not believed for it.
+// (GatewayPoolFor) is that source. A pool naming any other launcher is not believed for it, and neither is one when
+// the launcher has no gateway pool or the pool names no source: two missing names are not a match.
 func (c *Component) quotaPoolFor(ctx context.Context, snaps []quotaSnapshot, machine, launcher, model string) (quotaroute.Pool, quotaSnapshot, bool) {
 	var bound *GatewayQuotaPool
 	for _, s := range snaps {
@@ -129,10 +130,13 @@ func (c *Component) quotaPoolFor(ctx context.Context, snaps []quotaSnapshot, mac
 			}
 			if s.launcher != launcher {
 				if bound == nil {
-					p, _ := c.GatewayPoolFor(ctx, machine, launcher)
+					p, pooled := c.GatewayPoolFor(ctx, machine, launcher)
+					if !pooled {
+						p = GatewayQuotaPool{}
+					}
 					bound = &p
 				}
-				if bound.Source != s.source {
+				if bound.Source == "" || bound.Source != s.source {
 					continue
 				}
 			}
@@ -175,7 +179,10 @@ func derivedQuotaPool(sel headroomSelection, now time.Time, p quotaroute.Params)
 			if resetsAt != nil && resetsAt.Unix() <= 0 {
 				resetsAt = nil
 			}
-			win := quotaroute.NewSourceWindow(usageWindowMinutes(w), w.UsedPercent, resetsAt, w.ProtectPercent, w.Model, w.Exclusive && w.Model != "")
+			// A reading past either end of the scale is the end of the scale: over 100 is used up, as the earlier
+			// headroom takes it. One that is no number at all stays unreadable.
+			used := min(max(w.UsedPercent, 0), 100)
+			win := quotaroute.NewSourceWindow(usageWindowMinutes(w), used, resetsAt, w.ProtectPercent, w.Model, w.Exclusive && w.Model != "")
 			if win.Readable(now, p) {
 				windows = append(windows, win)
 			}
@@ -200,7 +207,10 @@ func (c *Component) candidateQuota(ctx context.Context, in TierRankInput, cand T
 	if pool, snap, ok := c.quotaPoolFor(ctx, snaps, in.Machine, cand.Launcher, cand.Model); ok {
 		return quotaroute.ScorePool(pool, query.Aged(snap.stale)), quotaSourceDocument
 	}
-	target := proto.Launcher{Name: cand.Launcher, Agent: check.agent}
+	// The launcher with the identity the computer reported for it, as the earlier headroom reads it: a computer's
+	// own subscription accounts are matched by the launcher's quota scope and source, not by its name alone.
+	target := check.target
+	target.Name, target.Agent = cand.Launcher, check.agent
 	if sel, ok := c.headroomSelectionFor(ctx, accounts, in.Machine, target, cand.Model); ok {
 		pool, stale := derivedQuotaPool(sel, now, cfg.Params())
 		if pool.Buckets() > 0 || stale {
@@ -233,6 +243,10 @@ func (c *Component) autoQuotaCandidates(ctx context.Context, cfg quotaroute.Conf
 		}
 		for _, pool := range s.snap.Pools() {
 			if !pool.Unlimited() || !pool.Healthy() {
+				continue
+			}
+			// A pool none of whose accounts can take work now (all cooling down or not scheduled) adds nothing.
+			if quotaroute.ScorePool(pool, quotaroute.NewQuery(now, "", class, cfg.Params())).State() == quotaroute.StateBlocked {
 				continue
 			}
 			for _, launcher := range pool.Launchers() {

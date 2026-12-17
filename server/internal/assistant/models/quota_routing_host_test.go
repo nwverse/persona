@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -22,9 +23,19 @@ import (
 type quotaDevs struct {
 	*fleetDevsT5
 	docs []devices.UsageQuotaDocument
+	// later, when set, is what every read after the first returns: a source's document changing between the two
+	// reads of one pick. reads counts them.
+	later []devices.UsageQuotaDocument
+	reads int
 }
 
-func (d *quotaDevs) UsageQuotaDocuments() []devices.UsageQuotaDocument { return d.docs }
+func (d *quotaDevs) UsageQuotaDocuments() []devices.UsageQuotaDocument {
+	d.reads++
+	if d.later != nil && d.reads > 1 {
+		return d.later
+	}
+	return d.docs
+}
 
 // setQuotaRoutingMode puts quota routing in mode for the test, whatever the store says. edits are further settings
 // documents laid over it.
@@ -37,7 +48,8 @@ func setQuotaRoutingMode(s *Component, mode string, edits ...string) {
 		}
 	}
 	s.quotaRouting.mu.Lock()
-	s.quotaRouting.cfg, s.quotaRouting.at = cfg, time.Now().Add(time.Hour)
+	s.quotaRouting.set(cfg)
+	s.quotaRouting.at = time.Now().Add(time.Hour)
 	s.quotaRouting.mu.Unlock()
 }
 
@@ -666,5 +678,318 @@ func TestQuotaDerivedPoolMatchesEarlierHeadroom(t *testing.T) {
 	pool, _ = derivedQuotaPool(headroomSelection{accounts: []proto.UsageAccount{acct}, provider: "alpha", model: "alpha-2"}, now, p)
 	if s := quotaroute.ScorePool(pool, quotaroute.NewQuery(now, "alpha-2", "", p).MatchedBy(matchEveryModelBucket)); s.State() != quotaroute.StateBlocked {
 		t.Fatalf("not declared exclusive: %s, want the account's line to hold the model back too", s.State())
+	}
+}
+
+// A computer's own subscription accounts are kept under the launcher's identity (its quota scope, or the runtime it
+// is the assistant of), not its name. Quota routing reads them by the launcher the preflight found, as the earlier
+// headroom does: without that identity every such account would go unmatched and the candidate would be read as
+// having no quota data at all.
+func TestQuotaRoutingReadsLocalSubscriptionByLauncherIdentity(t *testing.T) {
+	s, _ := pickerServiceL2(t, nil)
+	ctx := context.Background()
+	now := time.Now()
+	s.RecordHealth(ctx, "server", "work", HealthResult{Ok: true, Agent: "codex", Source: HealthSourceCheck})
+	accounts := []proto.UsageAccount{
+		{Local: true, Origin: "server/source/first", Provider: "codex", Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 100, "")}},
+		{Local: true, Origin: "server/source/second", Provider: "codex", Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 5, "")}},
+		{Local: true, Origin: "server/source/runtime:rt", Provider: "codex", Windows: []proto.UsageWindow{paceAt(now, "5h", 300, time.Hour, 40, "")}},
+	}
+	cfg := quotaroute.DefaultConfig()
+	in := TierRankInput{Tier: "dev", Machine: "server", Policy: CandidatePolicyPace, QuotaClass: quotaroute.ClassExecution}
+	read := func(launcher string, target proto.Launcher) (quotaroute.PoolScore, string) {
+		check := TierCandidateCheck{Launcher: launcher, Available: true, agent: "codex", target: target}
+		return s.candidateQuota(ctx, in, TierCandidate{Launcher: launcher}, check, nil, accounts, cfg, now)
+	}
+	for _, c := range []struct {
+		name      string
+		launcher  string
+		target    proto.Launcher
+		source    string
+		state     string
+		remaining float64
+	}{
+		{"a profile with room", "work", proto.Launcher{QuotaScope: "codex:second"}, quotaSourceWindows, quotaroute.StateOK, 95},
+		{"a profile that is used up", "work", proto.Launcher{QuotaScope: "codex:first"}, quotaSourceWindows, quotaroute.StateBlocked, 0},
+		{"the assistant's own runtime", "helper", proto.Launcher{Assistant: true, Source: "rt", QuotaScope: proto.RuntimeQuotaScope("rt", "helper")},
+			quotaSourceWindows, quotaroute.StateOK, 60},
+	} {
+		score, source := read(c.launcher, c.target)
+		if source != c.source || score.State() != c.state || len(score.Buckets()) != 1 {
+			t.Errorf("%s: source %q state %q with %d buckets, want %q %q and the one account", c.name, source, score.State(), len(score.Buckets()), c.source, c.state)
+			continue
+		}
+		if long, ok := score.Buckets()[0].Longest(); !ok || long.RemainingPct() != c.remaining {
+			t.Errorf("%s: remaining %v (%v), want %v", c.name, long.RemainingPct(), ok, c.remaining)
+		}
+	}
+	// A launcher whose identity is not known is not given a sibling profile's quota: it is read as having no data.
+	for name, target := range map[string]proto.Launcher{"no identity": {}, "another profile": {QuotaScope: "codex:other"}} {
+		if score, source := read("work", target); source != quotaSourceNone || !score.Unknown() {
+			t.Errorf("%s: source %q unknown %v, want no quota data", name, source, score.Unknown())
+		}
+	}
+
+	// A pick carries the launcher it found into the check, so the reading above is what a dispatch gets.
+	rs, d, f := quotaRoutingService(t)
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: "work", Agent: "codex", QuotaScope: "codex:second"})
+	rs.RecordHealth(ctx, "server", "work", HealthResult{Ok: true, Agent: "codex", Source: HealthSourceCheck})
+	rs.ZshrcLaunchers(ctx, true)
+	d.mu.Lock()
+	d.accounts = accounts
+	d.mu.Unlock()
+	putTierProfilesL3(t, rs, "economy", map[string]ModelTier{"pace": {Launcher: "work", Model: "m1",
+		Candidates: []TierCandidate{{Launcher: "work", Model: "m1"}, {Launcher: "claude", Model: "m0"}}}}, nil)
+	setQuotaRoutingMode(rs, quotaroute.ModeShadow)
+	pick := mustPick(t, rs, "pace", TierFacts{})
+	if !pick.Checks[0].Available || pick.Checks[0].target.QuotaScope != "codex:second" || pick.Checks[0].target.Name != "work" {
+		t.Fatalf("the check lost the launcher's identity: %+v", pick.Checks[0])
+	}
+	if pick.routing == nil || len(pick.routing.Candidates) != 2 {
+		t.Fatalf("routing: %+v", pick.routing)
+	}
+}
+
+// A pool whose models are the glob "*" serves every model, a launcher's default one included: a candidate that names
+// no model is read from it, and a flat-rate pool that says "*" joins an execution tier like one that names no model.
+// A pool that names particular models is not applied to a candidate whose model is not stated.
+func TestQuotaRoutingWildcardPoolServesDefaultModel(t *testing.T) {
+	anyModel := func(pool, launcher, models string) string {
+		return strings.Replace(pool, `"launchers":["`+launcher+`"`, `"models":[`+models+`],"launchers":["`+launcher+`"`, 1)
+	}
+	hot := hotCodexPool()
+	if anyModel(hot, "codex", `"*"`) == hot || anyModel(flatPool(""), "flat", `"*"`) == flatPool("") {
+		t.Fatal("fixture: the pools did not take the models list")
+	}
+	s, d, _ := quotaRoutingService(t, quotaDoc("s1", "codex", anyModel(hot, "codex", `"*"`)), quotaDoc("s2", "flat", anyModel(flatPool(""), "flat", `"*"`)))
+	bare := ModelTier{Launcher: "claude", Model: "m0", Candidates: []TierCandidate{{Launcher: "claude", Model: "m0"}, {Launcher: "codex"}}}
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{"pace": bare}, nil)
+
+	setQuotaRoutingMode(s, quotaroute.ModeShadow)
+	shadow := mustPick(t, s, "pace", TierFacts{})
+	if r := shadow.routing; r == nil || len(r.Candidates) < 2 || r.Candidates[1].Source != quotaSourceDocument || r.Candidates[1].Pool != "codex-main" {
+		t.Fatalf("a candidate with no model against a pool of every model: %+v", shadow.routing)
+	}
+	setQuotaRoutingMode(s, quotaroute.ModeOn)
+	if on := mustPick(t, s, "pace", TierFacts{}); on.Of != 3 || on.auto[2] != "flat-rate" {
+		t.Fatalf("a flat-rate pool of every model was not added: of %d, added %v", on.Of, on.auto)
+	}
+
+	d.docs = []devices.UsageQuotaDocument{quotaDoc("s1", "codex", anyModel(hot, "codex", `"m9-*"`)), quotaDoc("s2", "flat", anyModel(flatPool(""), "flat", `"m9-*"`))}
+	named := mustPick(t, s, "pace", TierFacts{})
+	if named.Of != 2 || len(named.auto) != 0 {
+		t.Fatalf("a flat-rate pool that names its models was added for a launcher's default model: of %d, added %v", named.Of, named.auto)
+	}
+	if r := named.routing; r == nil || len(r.Candidates) != 2 || r.Candidates[1].Source == quotaSourceDocument {
+		t.Fatalf("a pool that names its models was applied to a candidate with no model: %+v", named.routing)
+	}
+}
+
+// A flat-rate pool none of whose accounts can take work is not added to a tier. And should a pool turn that way
+// between the moment it is added and the moment it is ranked, the pick never starts on it: with the tier's own
+// candidates unable to start, the start is refused rather than sent to an added candidate that only waits.
+func TestQuotaRoutingNeverStartsOnAnAddedCandidateThatWaits(t *testing.T) {
+	spent := flatPool(`,"account_buckets":[{"id":"seat-1","cooldown_until":"` + rfc(time.Hour) + `"},{"id":"seat-2","schedulable":false}]`)
+	half := flatPool(`,"account_buckets":[{"id":"seat-1","cooldown_until":"` + rfc(time.Hour) + `"},{"id":"seat-2"}]`)
+	s, d, _ := quotaRoutingService(t, quotaDoc("s1", "flat", spent))
+	setQuotaRoutingMode(s, quotaroute.ModeOn)
+	if pick := mustPick(t, s, "pace", TierFacts{}); pick.Of != 2 || len(pick.auto) != 0 || pick.Tier.Launcher == "flat" {
+		t.Fatalf("a pool with every account out was added: of %d, added %v, on %q", pick.Of, pick.auto, pick.Tier.Launcher)
+	}
+	d.docs = []devices.UsageQuotaDocument{quotaDoc("s1", "flat", half)}
+	if pick := mustPick(t, s, "pace", TierFacts{}); pick.Of != 3 || pick.auto[2] != "flat-rate" {
+		t.Fatalf("a pool with one account that takes work was not added: of %d, added %v", pick.Of, pick.auto)
+	}
+
+	// The tier's own candidates cannot start (their family is excluded), the pool is healthy when it is added and
+	// every account of it is out by the time it is ranked.
+	solo := ModelTier{Launcher: "codex", Model: "m1", Candidates: []TierCandidate{{Launcher: "codex", Model: "m1"}, {Launcher: "codex", Model: "m3"}}}
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{"pace": solo}, nil)
+	d.docs = []devices.UsageQuotaDocument{quotaDoc("s1", "flat", flatPool(""))}
+	facts := TierFacts{Machine: "server", TaskDispatch: true, ExcludeFamilies: []string{"gpt"}}
+	d.reads, d.later = 0, nil
+	added, err := s.PickTierCandidate(context.Background(), "pace", facts)
+	if err != nil || added.Tier.Launcher != "flat" || added.Args["auto"] != true {
+		t.Fatalf("fixture: with the pool healthy the added candidate should start: %+v %v", added.Tier, err)
+	}
+	d.reads, d.later = 0, []devices.UsageQuotaDocument{quotaDoc("s1", "flat", spent)}
+	pick, err := s.PickTierCandidate(context.Background(), "pace", facts)
+	if d.reads < 2 {
+		t.Fatalf("fixture: the documents were read %d times, want once to add and once to rank", d.reads)
+	}
+	if err == nil {
+		at := pick.Candidate
+		if pick.Tier.Launcher == "flat" || pick.auto[at] != "" || pick.Args["auto"] != nil || (at >= 0 && at < len(pick.Checks) && pick.Checks[at].Available) {
+			t.Fatalf("the pick starts on a candidate that waits: candidate %d on %q, checks %+v", at, pick.Tier.Launcher, pick.Checks)
+		}
+		if !pick.QuotaBlocked {
+			t.Fatalf("a pick with nothing to start on is neither refused nor waiting: %+v", pick)
+		}
+	}
+}
+
+// A read of the setting that fails keeps the mode the owner set. After a switch to off, a cancelled request or a
+// store that cannot be read still answers off, and the failure is not remembered, so the next dispatch reads again.
+// A read that began before a write never brings the older value back. Only with nothing ever read is the answer the
+// default.
+func TestQuotaRoutingSettingSurvivesFailedReads(t *testing.T) {
+	s, _, _ := quotaRoutingService(t)
+	ctx := context.Background()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	st := &s.quotaRouting
+	apply := func(body string) {
+		t.Helper()
+		change, err := s.PrepareQuotaRouting(ctx, json.RawMessage(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !change.Unchanged() {
+			if _, err := change.Apply(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	expire := func() {
+		st.mu.Lock()
+		st.at = time.Now().Add(-time.Hour)
+		st.mu.Unlock()
+	}
+	expired := func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return time.Since(st.at) >= quotaRoutingConfigTTL
+	}
+
+	// Nothing read yet and the read fails: the default, and nothing is remembered.
+	if got := s.quotaRoutingConfig(cancelled).Mode(); got != quotaroute.ModeShadow {
+		t.Fatalf("no read yet, cancelled request: mode %q, want the default", got)
+	}
+	st.mu.Lock()
+	loaded := st.loaded
+	st.mu.Unlock()
+	if loaded {
+		t.Fatal("a failed read was remembered as the configuration")
+	}
+
+	apply(`{"mode":"off"}`)
+	if got := s.quotaRoutingConfig(cancelled).Mode(); got != quotaroute.ModeOff {
+		t.Fatalf("right after the switch: mode %q, want off", got)
+	}
+	expire()
+	if got := s.quotaRoutingConfig(cancelled).Mode(); got != quotaroute.ModeOff {
+		t.Fatalf("a cancelled request after the term: mode %q, want the owner's off", got)
+	}
+	if !expired() {
+		t.Fatal("a failed read was remembered for the term: the next dispatch would not read again")
+	}
+	if got := s.quotaRoutingConfig(ctx).Mode(); got != quotaroute.ModeOff || expired() {
+		t.Fatalf("the next good read: mode %q, remembered %v", got, !expired())
+	}
+	if _, err := s.PrepareQuotaRouting(cancelled, json.RawMessage(`{"lambda":1}`)); err == nil {
+		t.Fatal("an edit was prepared over a store that could not be read: it would drop what is stored")
+	}
+
+	// A read that began while the mode was on, and ends after the owner's switch to off, is discarded.
+	apply(`{"mode":"on"}`)
+	st.mu.Lock()
+	began := st.gen
+	st.mu.Unlock()
+	readOn := s.quotaRoutingConfig(ctx)
+	apply(`{"mode":"off"}`)
+	if got := st.settle(began, readOn, nil).Mode(); got != quotaroute.ModeOff {
+		t.Fatalf("a read from before the switch brought %q back", got)
+	}
+	if got := s.quotaRoutingConfig(ctx).Mode(); got != quotaroute.ModeOff {
+		t.Fatalf("after the late read: mode %q, want off", got)
+	}
+
+	// What is stored stops reading: the last good configuration stands, and a new write replaces it.
+	if err := s.host.Store().PutSetting(ctx, quotaroute.SettingKey, json.RawMessage(`{"mode":"sideways"}`)); err != nil {
+		t.Fatal(err)
+	}
+	expire()
+	if got := s.quotaRoutingConfig(ctx).Mode(); got != quotaroute.ModeOff {
+		t.Fatalf("a stored document that does not read: mode %q, want the last good off", got)
+	}
+	apply(`{"mode":"shadow"}`)
+	expire()
+	if got := s.quotaRoutingConfig(ctx).Mode(); got != quotaroute.ModeShadow {
+		t.Fatalf("after a write over the unreadable document: mode %q, want shadow", got)
+	}
+}
+
+// Excluded families hold for a tier with a single candidate, which is otherwise not chosen among, and for a
+// continuation, which otherwise keeps the candidate the previous Agent ran on.
+func TestTierPickExcludeFamiliesOnASingleCandidateAndAKeptOne(t *testing.T) {
+	s, _, _ := quotaRoutingService(t)
+	ctx := context.Background()
+	putTierProfilesL3(t, s, "economy", map[string]ModelTier{
+		"one":     {Launcher: "claude", Model: "m0", Candidates: []TierCandidate{{Launcher: "claude", Model: "m0"}}},
+		"ordered": policyTier(CandidatePolicyOrdered),
+	}, nil)
+	keep := &TierKeep{Prev: TaskDispatch{Tier: "ordered", Candidate: 0, Launcher: "claude", Model: "m0"}}
+	for _, mode := range []string{quotaroute.ModeOff, quotaroute.ModeShadow, quotaroute.ModeOn} {
+		setQuotaRoutingMode(s, mode)
+		if pick, err := s.PickTierCandidate(ctx, "one", TierFacts{Machine: "server", ExcludeFamilies: []string{"claude"}}); err == nil {
+			t.Fatalf("%s: the only candidate's family is excluded and the pick ran on %q", mode, pick.Tier.Launcher)
+		}
+		if pick := mustPick(t, s, "one", TierFacts{ExcludeFamilies: []string{"gpt"}}); pick.Candidate != 0 || pick.Tier.Launcher != "claude" {
+			t.Fatalf("%s: another family excluded: candidate %d on %q", mode, pick.Candidate, pick.Tier.Launcher)
+		}
+		if pick := mustPick(t, s, "one", TierFacts{}); pick.Candidate != 0 || pick.Tier.Launcher != "claude" {
+			t.Fatalf("%s: no family excluded: candidate %d on %q", mode, pick.Candidate, pick.Tier.Launcher)
+		}
+
+		kept := mustPick(t, s, "ordered", TierFacts{Keep: keep})
+		if kept.Candidate != 0 || kept.Reason != DispatchKept {
+			t.Fatalf("%s: fixture: a continuation should keep its candidate: %d (%s)", mode, kept.Candidate, kept.Reason)
+		}
+		moved := mustPick(t, s, "ordered", TierFacts{Keep: keep, ExcludeFamilies: []string{"claude"}})
+		if moved.Candidate != 1 || moved.Tier.Launcher != "codex" || moved.Reason == DispatchKept {
+			t.Fatalf("%s: a continuation kept a candidate of an excluded family: %d on %q (%s)", mode, moved.Candidate, moved.Tier.Launcher, moved.Reason)
+		}
+	}
+}
+
+// A document speaks for a launcher only when its source is the launcher's own or its gateway pool's. A source with no
+// name and a launcher with no gateway pool are not a match: the document is not believed.
+func TestQuotaRoutingIgnoresADocumentOfAnUnnamedSource(t *testing.T) {
+	s, d, _ := quotaRoutingService(t, quotaDoc("", "elsewhere", hotCodexPool()))
+	setQuotaRoutingMode(s, quotaroute.ModeShadow)
+	pick := mustPick(t, s, "pace", TierFacts{})
+	if r := pick.routing; r == nil || len(r.Candidates) != 2 || r.Candidates[1].Source == quotaSourceDocument || r.Candidates[1].Pool == "codex-main" {
+		t.Fatalf("a document from an unnamed source bound elsewhere was applied: %+v", pick.routing)
+	}
+	d.docs = []devices.UsageQuotaDocument{quotaDoc("named", "elsewhere", hotCodexPool())}
+	if r := mustPick(t, s, "pace", TierFacts{}).routing; r == nil || r.Candidates[1].Source == quotaSourceDocument {
+		t.Fatalf("a document from a source bound elsewhere was applied: %+v", r)
+	}
+	d.docs = []devices.UsageQuotaDocument{quotaDoc("named", "codex", hotCodexPool())}
+	if r := mustPick(t, s, "pace", TierFacts{}).routing; r == nil || r.Candidates[1].Source != quotaSourceDocument || r.Candidates[1].Pool != "codex-main" {
+		t.Fatalf("a document from the launcher's own source was not applied: %+v", r)
+	}
+}
+
+// A usage window that reads past the end of its scale is used up, as the earlier headroom takes it; one below zero is
+// unused; one that is no number is not read at all.
+func TestQuotaDerivedPoolReadsOutOfScaleUse(t *testing.T) {
+	now := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
+	p := quotaroute.DefaultParams()
+	reset := now.Add(84 * time.Hour)
+	score := func(used float64) quotaroute.PoolScore {
+		acct := proto.UsageAccount{ID: "a", Provider: "alpha", SampledAt: now, Windows: []proto.UsageWindow{
+			{Label: "7d", WindowMinutes: 10080, UsedPercent: used, ResetsAt: &reset}}}
+		pool, _ := derivedQuotaPool(headroomSelection{accounts: []proto.UsageAccount{acct}, provider: "alpha"}, now, p)
+		return quotaroute.ScorePool(pool, quotaroute.NewQuery(now, "", "", p).MatchedBy(matchEveryModelBucket))
+	}
+	if s := score(130); s.State() != quotaroute.StateBlocked || s.Unknown() {
+		t.Errorf("130 percent used: %s unknown %v, want blocked", s.State(), s.Unknown())
+	}
+	if s := score(-5); s.State() != quotaroute.StateOK || s.Unknown() {
+		t.Errorf("below zero: %s unknown %v, want an unused window", s.State(), s.Unknown())
+	}
+	if s := score(math.NaN()); !s.Unknown() || s.State() == quotaroute.StateBlocked {
+		t.Errorf("no number: %s unknown %v, want no reading", s.State(), s.Unknown())
 	}
 }

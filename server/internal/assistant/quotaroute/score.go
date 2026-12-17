@@ -29,29 +29,29 @@ const (
 
 // Params are the scorer's numbers. DefaultParams is what dispatch uses unless the settings say otherwise.
 type Params struct {
-	// ReserveShort and ReserveLong are the share of a window kept back when the source gives no protection line: a
+	// reserveShort and reserveLong are the share of a window kept back when the source gives no protection line: a
 	// window shorter than a day, and a longer one.
 	reserveShort, reserveLong float64
-	// TMinShort and TMinLong floor the remaining share of a window's time, so a window about to reset does not pull
+	// tMinShort and tMinLong floor the remaining share of a window's time, so a window about to reset does not pull
 	// without bound.
 	tMinShort, tMinLong float64
-	// PullMost caps a window's pull.
+	// pullMost caps a window's pull.
 	pullMost float64
-	// CoolFrom is the used percentage above which a window's weight falls; HotAbove where it bottoms out at CoolFloor
+	// coolFrom is the used percentage above which a window's weight falls; hotAbove where it bottoms out at coolFloor
 	// and the bucket turns hot.
 	coolFrom, hotAbove, coolFloor float64
-	// HotPullShort: a bucket whose shortest window pulls less than this is hot.
+	// hotPullShort: a bucket whose shortest window pulls less than this is hot.
 	hotPullShort float64
-	// Base is the score of a window used exactly at an even pace, and of a bucket with no usable reading.
+	// base is the score of a window used exactly at an even pace, and of a bucket with no usable reading.
 	base float64
-	// Lambda is how strongly the routing score weighs on a candidate's efficiency.
+	// lambda is how strongly the routing score weighs on a candidate's efficiency.
 	lambda float64
-	// UnlimitedExecution and UnlimitedJudgment are an unlimited pool's score for a tier of each class.
+	// unlimitedExecution and unlimitedJudgment are an unlimited pool's score for a tier of each class.
 	unlimitedExecution, unlimitedJudgment float64
-	// TieBand: candidates whose total is within this share of the best go to the higher routing score.
+	// tieBand: candidates whose total is within this share of the best go to the higher routing score.
 	tieBand float64
-	// QualityMinSamples and QualityFirstPass are the quality hold's line: at least that many samples on the tier and
-	// a first-pass rate below it. QualityHoldFor is how long a hold lasts.
+	// qualityMinSamples and qualityFirstPass are the quality hold's line: at least that many samples on the tier and
+	// a first-pass rate below it. qualityHoldFor is how long a hold lasts.
 	qualityMinSamples int
 	qualityFirstPass  float64
 	qualityHoldFor    time.Duration
@@ -82,15 +82,15 @@ const (
 // Query is what a bucket or a pool is scored for.
 type Query struct {
 	now time.Time
-	// Model is the candidate's model; "" matches no model bucket.
+	// model is the candidate's model; "" matches no model bucket.
 	model string
-	// Class is the tier's quota class (ClassExecution when empty).
+	// class is the tier's quota class (ClassExecution when empty).
 	class string
-	// Stale: the snapshot the pool came from is too old (Snapshot.Stale).
+	// stale: the snapshot the pool came from is too old (Snapshot.Stale).
 	stale bool
-	// Sticky names the account bucket the caller is bound to, for a pool with the sticky policy.
+	// sticky names the account bucket the caller is bound to, for a pool with the sticky policy.
 	sticky string
-	// Match decides whether a model bucket naming these globs measures model; nil is MatchModel.
+	// match decides whether a model bucket naming these globs measures model; nil is MatchModel.
 	match  func(globs []string, model string) bool
 	params Params
 }
@@ -123,11 +123,11 @@ func (q Query) matches(globs []string) bool {
 type WindowScore struct {
 	minutes int
 	used    float64
-	// Protect is the used percentage at which no more work is sent: the source's line, else 100 less the reserve.
+	// protect is the used percentage at which no more work is sent: the source's line, else 100 less the reserve.
 	protect float64
-	// Pull is how far behind an even spread the window's use is: 1 on pace, above 1 with room to catch up.
+	// pull is how far behind an even spread the window's use is: 1 on pace, above 1 with room to catch up.
 	pull float64
-	// Cool is the weight left to a window that is nearly used up.
+	// cool is the weight left to a window that is nearly used up.
 	cool    float64
 	blocked bool
 	hot     bool
@@ -143,7 +143,8 @@ type WindowScore struct {
 // has passed or lies further away than one window, or use reported with no reset time. A window with nothing used and
 // no reset time has not started its clock and is judged as one that has just reset.
 func ScoreWindow(w Window, now time.Time, p Params) (WindowScore, bool) {
-	if w.windowMinutes <= 0 {
+	// Parse lets no such window through; one built another way (a derived pool) is judged here.
+	if w.windowMinutes <= 0 || !finite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100 {
 		return WindowScore{}, false
 	}
 	length := time.Duration(w.windowMinutes) * time.Minute
@@ -206,16 +207,16 @@ func cool(used float64, p Params) float64 {
 type BucketScore struct {
 	bucket string
 	state  string
-	// Unknown: no usable reading (stale, or no window that can be judged). R is then Params.Base.
+	// unknown: no usable reading (stale, or no window that can be judged). r is then the base score.
 	unknown bool
-	// R is the routing score, 0 to 100: Params.Base on pace, higher with room to catch up.
+	// r is the routing score, 0 to 100: the base score on pace, higher with room to catch up.
 	r       float64
 	reasons []string
-	// PullLong, PullShort and Cool are the terms R was made of; meaningful when Windows is not empty.
+	// pullLong, pullShort and cool are the terms r was made of; meaningful when windows is not empty.
 	pullLong, pullShort, cool float64
-	// Windows are the windows that apply to the query's model and could be judged, shortest first.
+	// windows are the windows that apply to the query's model and could be judged, shortest first.
 	windows []WindowScore
-	// RecoversAt is, for a blocked bucket, when it may take work again; nil when not known.
+	// recoversAt is, for a blocked bucket, when it may take work again; nil when not known.
 	recoversAt *time.Time
 	// protectOnly: blocked by nothing but a protection line.
 	protectOnly bool
@@ -341,13 +342,13 @@ type PoolScore struct {
 	unknown bool
 	r       float64
 	reasons []string
-	// Bucket is the account bucket the score was taken from, when the policy names one.
+	// bucket is the account bucket the score was taken from, when the policy names one.
 	bucket     string
 	recoversAt *time.Time
 	buckets    []BucketScore
-	// ProtectOnly: the pool is blocked by protection lines alone (a judgment tier may still fall back to it).
+	// protectOnly: the pool is blocked by protection lines alone (a judgment tier may still fall back to it).
 	protectOnly bool
-	// AutoEligible: an unlimited pool that is healthy and fresh, which an execution tier may add as a candidate.
+	// autoEligible: an unlimited pool that is healthy and fresh, which an execution tier may add as a candidate.
 	autoEligible bool
 }
 
@@ -359,7 +360,7 @@ type PoolScore struct {
 //   - unknown: the worst schedulable bucket.
 //
 // A pool is blocked when the source reports it unhealthy or when none of its buckets can be scheduled. An unlimited
-// pool has a fixed score by the tier's class. A stale snapshot makes every pool unknown at Params.Base, an unlimited
+// pool has a fixed score by the tier's class. A stale snapshot makes every pool unknown at the base score, an unlimited
 // one too, and stops it from being added automatically.
 func ScorePool(pool Pool, q Query) PoolScore {
 	p := q.params

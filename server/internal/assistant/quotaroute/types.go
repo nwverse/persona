@@ -119,8 +119,9 @@ func (s Snapshot) Stale(now time.Time) bool {
 	return now.Sub(s.sampledAt) > max(2*s.ttl, staleFloor)
 }
 
-// Serves reports whether the pool carries launcher's work on model. A pool that lists no launcher carries none; one
-// that lists no model serves every model.
+// Serves reports whether the pool carries launcher's work on model. A pool that lists no launcher carries none. One
+// that lists no model, or the glob "*", serves every model, the launcher's default one (model "") included; one that
+// names its models serves only a candidate whose model is known and matches.
 func (p Pool) Serves(launcher, model string) bool {
 	launcher = strings.TrimSpace(launcher)
 	found := false
@@ -133,7 +134,7 @@ func (p Pool) Serves(launcher, model string) bool {
 	if !found {
 		return false
 	}
-	return len(p.models) == 0 || MatchModel(p.models, model)
+	return len(p.models) == 0 || slices.Contains(p.models, "*") || MatchModel(p.models, model)
 }
 
 // MatchModel reports whether model matches one of the globs. A glob's * stands for any run of characters and ? for

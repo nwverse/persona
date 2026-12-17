@@ -249,6 +249,7 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string, machi
 			checks[i] = TierCandidateCheck{
 				Available: !bad && !limited && !cooling && s.LauncherScopeErr(ctx, machine, c.Launcher) == nil && (here || auto[i] == ""),
 				agent:     agent,
+				target:    target,
 				headroom:  avail.headroom(ctx, c, launcherAvailabilityResult{agent: agent, target: target}, t.Policy()),
 			}
 		}

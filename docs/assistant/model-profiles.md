@@ -175,7 +175,7 @@ A sparse edit keeps the other fields. Setting `mode` to `off` is the rollback: i
 **Score of an account bucket.** `R = 25 × pull_long × min(1, pull_short) × cool`, from 0 to 100: `pull_long` is the longest applicable window's pull, `pull_short` the shortest's (left out when the bucket has one window length) and `cool` the lowest of its windows. A source's `routing_score` can only lower `R`. The bucket's state is:
 
 - `blocked`: a window reached its protection line (`protect_line`), the account is cooling down (`cooldown`) or the source does not schedule it (`unschedulable`). It is passed over, and `recovers_at` says when it returns where that is known;
-- `hot`: a window is more than 85 % used or the short window's pull is under 0.5. It is used only when no candidate is `ok`;
+- `hot`: a window is more than 85 % used or the shortest applicable window's pull is under 0.5. It is used only when no candidate is `ok`;
 - `ok` otherwise, with a reason `underburn` (pull of 1.2 or more), `on_pace` or `overburn` (0.8 or less);
 - a bucket with no readable window, and every bucket of a stale document, is unknown: `R = 25`.
 

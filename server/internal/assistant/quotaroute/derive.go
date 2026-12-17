@@ -8,9 +8,9 @@ type SourceWindow struct {
 	usedPercent    float64
 	resetsAt       *time.Time
 	protectPercent *float64
-	// Model names the models the window measures; "" for the account's own window.
+	// model names the models the window measures; "" for the account's own window.
 	model string
-	// Exclusive is the source's own word that Model's window replaces the account's window of the same length.
+	// exclusive is the source's own word that model's window replaces the account's window of the same length.
 	exclusive bool
 }
 

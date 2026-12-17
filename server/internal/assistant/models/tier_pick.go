@@ -115,6 +115,10 @@ type TierCandidateCheck struct {
 	QuotaReset       time.Time `json:"-"`
 	// familyExcluded: passed over for its model family (TierFacts.ExcludeFamilies); never a fallback.
 	familyExcluded bool
+	// target is the launcher as the computer reported it, with the identity its quota is kept under (its quota
+	// scope, source and whether it is the assistant's own): quota routing reads the candidate's usage accounts by it,
+	// as the earlier headroom does.
+	target proto.Launcher
 }
 
 // TierRankInput is what a ranker is given: the tier, the computer, and every candidate as judged, the usable ones
@@ -276,7 +280,10 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 			pick.Of = len(list)
 		}
 	}
-	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list) && (len(t.List()) > 1 || len(facts.launchRejected) > 0 || len(pick.auto) > 0) {
+	// A tier with one candidate is usually not chosen among. It is when a start refused a launch, when quota routing
+	// added candidates, or when the start names families it must not run on: the one candidate may be of them.
+	if !s.keepTierCandidate(ctx, p, avail, facts.Keep, &pick, list) &&
+		(len(t.List()) > 1 || len(facts.launchRejected) > 0 || len(pick.auto) > 0 || len(pick.excludeFamilies) > 0) {
 		usable := s.chooseTierCandidate(ctx, avail, &pick, list, -1)
 		if !usable && (allTierModelsRejected(pick.Checks) || pick.Candidate < 0) {
 			return TierPick{}, s.tierCandidatesRejected(ctx, name, pick.Checks)
@@ -486,10 +493,21 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 					first = i
 				}
 			}
-			if first >= 0 {
-				pick.Candidate, pick.Reason = first, DispatchQuota
-				return false
+			// Nothing starts. The pick names the first of the tier's own candidates that waits; when only added
+			// candidates wait, the first of its own that was not refused, or none: never an added one, and never a
+			// candidate as if it could start.
+			reason := DispatchQuota
+			if first < 0 {
+				reason = TierReasonFirst
+				for i, check := range pick.Checks {
+					if pick.auto[i] == "" && pick.matchesExecution(i) && !check.ModelRejected && !check.familyExcluded {
+						first = i
+						break
+					}
+				}
 			}
+			pick.Candidate, pick.Reason = first, reason
+			return false
 		}
 		if i := choice.Index; i >= 0 && i < len(list) && pick.Checks[i].Available {
 			pick.Candidate, pick.Reason = i, choice.Reason

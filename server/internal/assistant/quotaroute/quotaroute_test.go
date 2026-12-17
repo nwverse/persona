@@ -624,3 +624,125 @@ func TestMatchModel(t *testing.T) {
 		}
 	}
 }
+
+// A pool that lists no model, or the glob "*", serves every model and a launcher's default one (no model named); a
+// pool that names its models serves only a model that is stated and matches. A launcher it does not list is never
+// served.
+func TestPoolServes(t *testing.T) {
+	snap, ok := Parse([]byte(`{"schema":"quota/1","pools":[
+		{"id":"every","provider":"p","pool_kind":"unlimited","launchers":["a"],"models":["*"]},
+		{"id":"unnamed","provider":"p","pool_kind":"unlimited","launchers":["a"]},
+		{"id":"named","provider":"p","pool_kind":"unlimited","launchers":["a"],"models":["big-*"]},
+		{"id":"mixed","provider":"p","pool_kind":"unlimited","launchers":["a"],"models":["big-*","*"]}]}`), now)
+	if !ok || len(snap.Pools()) != 4 {
+		t.Fatalf("fixture: %+v %v", snap, ok)
+	}
+	want := map[string]map[string]bool{
+		"every":   {"": true, "big-1": true, "small": true},
+		"unnamed": {"": true, "big-1": true, "small": true},
+		"named":   {"": false, "big-1": true, "BIG-2": true, "small": false},
+		"mixed":   {"": true, "big-1": true, "small": true},
+	}
+	for _, pool := range snap.Pools() {
+		for model, serves := range want[pool.ID()] {
+			if got := pool.Serves("a", model); got != serves {
+				t.Errorf("pool %s, model %q: serves %v, want %v", pool.ID(), model, got, serves)
+			}
+			if pool.Serves("b", model) {
+				t.Errorf("pool %s serves a launcher it does not list", pool.ID())
+			}
+		}
+	}
+}
+
+// A ttl far out of range is brought into it before it becomes a duration, a model bucket with no valid window is
+// left out and takes no place among the sixteen, and a window whose use is no percentage is not judged.
+func TestParseAndScoreHardening(t *testing.T) {
+	for body, want := range map[string]time.Duration{"1e20": time.Hour, "-1e20": time.Minute, "1e308": time.Hour, "59.9": time.Minute, "90.5": 90500 * time.Millisecond} {
+		snap, ok := Parse([]byte(`{"schema":"quota/1","ttl_seconds":`+body+`,"pools":[]}`), now)
+		if !ok || snap.ttl != want {
+			t.Errorf("ttl_seconds %s: %v (%v), want %v", body, snap.ttl, ok, want)
+		}
+	}
+
+	var buckets []string
+	for i := 0; i < ModelBucketsMost; i++ {
+		buckets = append(buckets, fmt.Sprintf(`{"id":"empty%d","models":["a"]}`, i))
+	}
+	buckets = append(buckets, `{"id":"bad","models":["a"],"windows":[{"window_minutes":0,"used_percent":1}]}`,
+		`{"id":"kept","models":["a"],"windows":[{"window_minutes":300,"used_percent":1}]}`)
+	snap, ok := Parse([]byte(`{"schema":"quota/1","pools":[{"id":"p","provider":"p","pool_kind":"metered","launchers":["a"],
+		"account_buckets":[{"id":"acct","model_buckets":[`+strings.Join(buckets, ",")+`]}]}]}`), now)
+	if !ok || len(snap.pools) != 1 || len(snap.pools[0].accountBuckets) != 1 {
+		t.Fatalf("fixture: %+v %v", snap, ok)
+	}
+	if got := snap.pools[0].accountBuckets[0].modelBuckets; len(got) != 1 || got[0].id != "kept" {
+		t.Errorf("model buckets %+v, want only the one with a valid window", got)
+	}
+
+	p := DefaultParams()
+	for _, used := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01, 100.01} {
+		if _, ok := ScoreWindow(Window{windowMinutes: week, usedPercent: used, resetsAt: in(time.Hour)}, now, p); ok {
+			t.Errorf("a window %v percent used was judged", used)
+		}
+	}
+	for _, used := range []float64{0, 100} {
+		if _, ok := ScoreWindow(Window{windowMinutes: week, usedPercent: used, resetsAt: in(time.Hour)}, now, p); !ok {
+			t.Errorf("a window %v percent used was not judged", used)
+		}
+	}
+	if s := ScoreBucket(bucket("a", Window{windowMinutes: week, usedPercent: math.NaN(), resetsAt: in(time.Hour)}), query("")); !s.unknown || s.state != StateOK {
+		t.Errorf("a bucket with only an unreadable window: %+v, want unknown and not blocked", s)
+	}
+}
+
+// A hold that ran out starts again only on a new sample. Samples are counted over a sliding window, so the count also
+// falls when an old one leaves it: that is no new sample, and the count is followed down so the next one is seen.
+func TestQualityHoldIgnoresSamplesLeavingTheWindow(t *testing.T) {
+	p := DefaultParams()
+	var book QualityBook
+	if !book.Held("k", 9, 0.2, now, p) {
+		t.Fatal("below the line: want a hold")
+	}
+	after := now.Add(25 * time.Hour)
+	if book.Peek("k", 8, 0.2, after, p) || book.Held("k", 8, 0.2, after, p) {
+		t.Error("an old sample left the window and nothing new was measured: want the candidate tried, not held again")
+	}
+	if book.Held("k", 8, 0.2, after.Add(24*time.Hour), p) {
+		t.Error("still nothing new a day later: want no hold")
+	}
+	next := after.Add(25 * time.Hour)
+	if !book.Peek("k", 9, 0.2, next, p) || !book.Held("k", 9, 0.2, next, p) || !book.Held("k", 9, 0.2, next.Add(23*time.Hour), p) {
+		t.Error("a new sample, still below the line: want a new hold that lasts the day")
+	}
+}
+
+// The book remembers a bounded number of candidates, dropping the hold that ended first, and forgets a hold some
+// time after it ended.
+func TestQualityBookIsBounded(t *testing.T) {
+	p := DefaultParams()
+	var book QualityBook
+	last := ""
+	for i := 0; i < qualityHoldsMost+50; i++ {
+		last = fmt.Sprintf("k%d", i)
+		if !book.Held(last, 9, 0.2, now.Add(time.Duration(i)*time.Second), p) {
+			t.Fatalf("%s: want a hold", last)
+		}
+	}
+	if n := len(book.holds); n != qualityHoldsMost {
+		t.Fatalf("the book holds %d candidates, want at most %d", n, qualityHoldsMost)
+	}
+	if _, kept := book.holds["k0"]; kept {
+		t.Error("the hold that ends first was kept over a newer one")
+	}
+	if _, kept := book.holds[last]; !kept {
+		t.Error("the newest hold was dropped")
+	}
+	late := now.Add(p.qualityHoldFor + qualityHoldKeep + 2*time.Hour)
+	if !book.Held("fresh", 9, 0.2, late, p) {
+		t.Fatal("fresh: want a hold")
+	}
+	if n := len(book.holds); n != 1 {
+		t.Errorf("long after they ended the book still remembers %d holds, want only the new one", n)
+	}
+}

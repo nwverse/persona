@@ -97,7 +97,9 @@ func Parse(raw []byte, readAt time.Time) (Snapshot, bool) {
 		snap.sampledAt = doc.SampledAt.UTC()
 	}
 	if t := doc.TTLSeconds; t != nil && finite(*t) {
-		snap.ttl = min(max(time.Duration(*t*float64(time.Second)), ttlLeast), ttlMost)
+		// Brought into range as a number first: a huge value must not overflow the conversion to a duration.
+		seconds := min(max(*t, ttlLeast.Seconds()), ttlMost.Seconds())
+		snap.ttl = time.Duration(seconds * float64(time.Second))
 	}
 	seen := map[string]bool{}
 	for _, item := range doc.Pools {
@@ -207,6 +209,9 @@ func parseModelBucket(item json.RawMessage) (ModelBucket, bool) {
 		return ModelBucket{}, false
 	}
 	m.windows = parseWindows(in.Windows)
+	if len(m.windows) == 0 {
+		return ModelBucket{}, false // a bucket with no valid window measures nothing, and must not take a place
+	}
 	return m, true
 }
 
