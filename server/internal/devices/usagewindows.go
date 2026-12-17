@@ -66,7 +66,6 @@ type usageWindowsHub struct {
 	byMachine map[string]usageAnswer
 	merged    []proto.UsageAccount
 	at        time.Time
-	polled    bool               // true once a poll/refresh or cold read fallback has populated merged (even if empty)
 	loading   chan struct{}      // closed when the poll in flight is done
 	manual    *usageRefreshRound // the Refresh now in flight, if loading is one: another press joins it
 	// gateways gives the samples of the account-pool gateways (usagegateways.go, #2595); nil: none.
@@ -138,13 +137,12 @@ func (d *Devices) usageSourcesAsking(refresh bool) []usageSource {
 // unresponsive machines finish in the background. The scheduler's capacity view keeps calling poll itself.
 func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now time.Time) []proto.UsageAccount {
 	u.mu.Lock()
-	hasCached := u.polled || u.merged != nil
-	if hasCached && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
+	if u.merged != nil && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
 		out := u.merged
 		u.mu.Unlock()
 		return out
 	}
-	if hasCached && u.manual != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
+	if u.merged != nil && u.manual != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
 		out := u.merged
 		if (u.at.IsZero() || now.Sub(u.at) >= usageHubKept) &&
 			(u.byMachine != nil || (u.at.IsZero() && (u.gateways != nil || u.balances != nil))) {
@@ -154,7 +152,7 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 		u.mu.Unlock()
 		return out
 	}
-	if hasCached && (u.at.IsZero() || now.Sub(u.at) < usageHubKept) {
+	if u.merged != nil && (u.at.IsZero() || now.Sub(u.at) < usageHubKept) {
 		out := u.merged
 		if u.at.IsZero() && (u.byMachine != nil || u.gateways != nil || u.balances != nil) {
 			out = u.mergeLocked(sources, now)
@@ -197,10 +195,12 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 		out := u.merged
 		if u.byMachine != nil || u.gateways != nil || u.balances != nil || u.merged == nil {
 			out = u.mergeLocked(sources, now)
-			u.merged = out
 		}
-		u.polled = true
-		u.at = time.Time{}
+		// Keep u.merged nil during a cold-start manual Refresh now so poll() still waits for the full round.
+		if u.merged != nil || u.manual == nil {
+			u.merged = out
+			u.at = time.Time{}
+		}
 		u.mu.Unlock()
 		return out
 	case <-ctx.Done():
@@ -224,12 +224,12 @@ func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now t
 // poll asks the online machines (in parallel) and returns the merged accounts. Concurrent callers share one poll.
 func (u *usageWindowsHub) poll(ctx context.Context, sources []usageSource, now time.Time) []proto.UsageAccount {
 	u.mu.Lock()
-	if (u.polled || u.merged != nil) && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
+	if u.merged != nil && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
 		out := u.merged
 		u.mu.Unlock()
 		return out
 	}
-	if u.manual != nil && (u.polled || u.merged != nil) { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
+	if u.manual != nil && u.merged != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
 		out := u.merged
 		u.mu.Unlock()
 		return out
@@ -346,7 +346,7 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 	if u.byMachine == nil {
 		u.byMachine = map[string]usageAnswer{}
 	}
-	u.merged, u.at, u.polled = u.mergeLocked(sources, now), now, true
+	u.merged, u.at = u.mergeLocked(sources, now), now
 	u.loading, u.manual = nil, nil // a Refresh now in flight is this load; its presses take r from refreshNow
 	close(done)
 	answered := 0
