@@ -176,10 +176,7 @@ func (c *adminClient) do(method, path, body string) (int, map[string]any, *httpt
 	c.t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.RemoteAddr = c.remote
-	// Admin browser clients are current protocol-2 clients; tests that probe
-	// admission set their own headers via c.header.
-	req.Header.Set("X-Persona-Client-Protocol", "2")
-	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	req.Header = http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	if c.tls {
 		req.TLS = &tls.ConnectionState{}
 	}
@@ -407,9 +404,7 @@ func TestAdminOutOfScopeLooksAbsent(t *testing.T) {
 	// With an app token the app API answers its own 404: still no admin UI to be seen.
 	r := httptest.NewRequest("GET", "/api/v1/admin/state", nil)
 	r.RemoteAddr = ip4(10, 9, 9, 9) + ":5"
-	r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-	r.Header.Set("X-Persona-Client-Protocol", "2")
-	r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	r.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
 	if w.Code != http.StatusNotFound {

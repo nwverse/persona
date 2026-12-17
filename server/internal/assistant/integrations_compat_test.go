@@ -79,7 +79,7 @@ func TestIntegrationsV2ShellWriteValidation(t *testing.T) {
 	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
 	for _, tc := range []struct {
 		manager, role, patch string
-		status                int
+		status               int
 	}{
 		{s.managerIdentity(), "answer", `{"integrations_v2":false}`, http.StatusForbidden},
 		{s.managerIdentity(), "full", `{"integrations_v2":"false"}`, http.StatusBadRequest},

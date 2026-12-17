@@ -67,11 +67,6 @@ func TestAssistantSocketRelayed(t *testing.T) {
 
 	open := func(path string, header http.Header) (map[string]string, *websocket.Conn) {
 		t.Helper()
-		if header == nil {
-			header = http.Header{}
-		}
-		header.Set("X-Persona-Client-Protocol", "2")
-		header.Set("X-Persona-Min-Hub-Protocol", "1")
 		c, _, err := websocket.Dial(ctx, wsURL(srv, path), &websocket.DialOptions{HTTPHeader: header})
 		if err != nil {
 			t.Fatal(err)
@@ -85,7 +80,7 @@ func TestAssistantSocketRelayed(t *testing.T) {
 		return seen, c
 	}
 	forged := http.Header{"Authorization": {"Bearer " + phone}, "Cookie": {"persona_admin=x"}, "Accept-Language": {"ja"},
-		"X-Persona-Device": {"someone-else"}, "X-Persona-Role": {"hub"}, "X-Persona-Owner": {"1"}, "X-Persona-Admin": {"1"}}
+		"X-Persona-Device": {"someone-else"}, "X-Persona-Role": {"hub"}, "X-Persona-Owner": {"1"}, "X-Persona-Admin": {"1"}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	seen, c := open("/api/v1/recordings/r1/audio", forged)
 	defer c.CloseNow()
 	if seen["path"] != "/api/v1/recordings/r1/audio" || seen["query"] != "" || seen["authorization"] != "" || seen["cookie"] != "" ||
@@ -113,7 +108,7 @@ func TestAssistantSocketRelayed(t *testing.T) {
 
 	// The token in the query, as a WebSocket client without headers sends it: taken, and kept from the manager; the
 	// rest of the query goes on.
-	seen, c = open("/api/v1/recordings/r2/audio?token="+phone+"&x=1", nil)
+	seen, c = open("/api/v1/recordings/r2/audio?token="+phone+"&x=1", http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}})
 	defer c.CloseNow()
 	if seen["path"] != "/api/v1/recordings/r2/audio" || seen["query"] != "x=1" || seen["X-Persona-Device"] != phoneID || seen["X-Persona-Role"] != roleFull {
 		t.Fatalf("?token=: relayed with %v", seen)

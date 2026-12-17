@@ -29,9 +29,7 @@ func TestDevicePrefsStorageFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-	r.Header.Set("X-Persona-Client-Protocol", "2")
-	r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	r.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	resp, err := http.DefaultClient.Do(r)
 	if err != nil {
 		t.Fatal(err)

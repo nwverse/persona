@@ -71,10 +71,8 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 		requireNoError(t, err)
 		r, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, bytes.NewReader(raw))
 		requireNoError(t, err)
-		r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		r.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Persona-Client-Protocol", "2")
-		r.Header.Set("X-Persona-Min-Hub-Protocol", "1")
 		if manager != "" {
 			r.Header.Set(assistantwire.ManagerHeader, manager)
 		}
@@ -94,13 +92,8 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 	}
 	request(http.MethodPost, previewPath, older, in, http.StatusNotFound)
 	raw := request(http.MethodPatch, "/api/v1/assistant", source, json.RawMessage(`{"settings_v2":true}`), http.StatusOK)
-	if bytes.Contains(raw, []byte(`"settings_v2"`)) {
-		t.Fatalf("retired settings_v2 emitted through the hub: %s", raw)
-	}
-	// The retired key no longer has the old receipt-only fast path, so the
-	// ordinary update path may persist the unchanged profile once.
-	if sourceStore.profileWrites.Load() > 1 {
-		t.Fatalf("retired settings_v2 patch wrote %d times, want at most one", sourceStore.profileWrites.Load())
+	if bytes.Contains(raw, []byte(`"settings_v2"`)) || sourceStore.profileWrites.Load() > 1 {
+		t.Fatalf("retired settings_v2 ack emitted or wrote %d times: %s", sourceStore.profileWrites.Load(), raw)
 	}
 	request(http.MethodPost, previewPath+"?manager="+saved, source, in, http.StatusBadRequest)
 
@@ -148,15 +141,10 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 	}
 	request(http.MethodPut, "/api/v1/assistant", changed, json.RawMessage(`{"main_tasks_quiet":true}`), http.StatusOK)
 	legacyRaw := request(http.MethodPut, "/api/v1/assistant", legacyOff, json.RawMessage(`{"settings_v2":false}`), http.StatusOK)
-	if bytes.Contains(legacyRaw, []byte(`"settings_v2"`)) {
-		t.Fatalf("retired opt-out key emitted through the hub: %s", legacyRaw)
+	if bytes.Contains(legacyRaw, []byte(`"settings_v2"`)) || legacyStore.profileWrites.Load() > 1 {
+		t.Fatalf("retired opt-out emitted or wrote %d: %s", legacyStore.profileWrites.Load(), legacyRaw)
 	}
-	// The retired key no longer has a rejection-only fast path; the ordinary
-	// update may persist once before the copy below adds its own write.
 	legacyWritesBeforeCopy := legacyStore.profileWrites.Load()
-	if legacyWritesBeforeCopy > 1 {
-		t.Fatalf("retired opt-out patch wrote %d times, want at most one", legacyWritesBeforeCopy)
-	}
 	request(http.MethodPut, "/api/v1/assistant", source, json.RawMessage(`{"main_tasks_quiet":true}`), http.StatusOK)
 	request(http.MethodPost, copyPath, source, in, http.StatusConflict)
 	request(http.MethodPut, "/api/v1/assistant", source, json.RawMessage(`{"main_tasks_quiet":false}`), http.StatusOK)
@@ -189,15 +177,14 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 	if string(legacy["settings_v2"]) != "false" || string(legacy["recent_task_chats"]) != "true" {
 		t.Fatalf("copy onto a legacy opt-out: %+v", legacy)
 	}
-	if writes := savedStore.profileWrites.Load(); writes != 1 {
-		t.Fatalf("saved target got %d writes, want one copy", writes)
-	}
-	if writes := changedStore.profileWrites.Load(); writes != 1 {
-		t.Fatalf("changed target got %d writes, want one pre-copy edit", writes)
-	}
-	// The legacy target additionally absorbed the retired settings_v2 patch.
-	if writes := legacyStore.profileWrites.Load(); writes != legacyWritesBeforeCopy+1 {
-		t.Fatalf("legacy target got %d writes, want %d (retired patch + one copy)", writes, legacyWritesBeforeCopy+1)
+	for _, tc := range []struct {
+		name string
+		got  int64
+		want int64
+	}{{"saved", savedStore.profileWrites.Load(), 1}, {"changed", changedStore.profileWrites.Load(), 1}, {"legacy", legacyStore.profileWrites.Load(), legacyWritesBeforeCopy + 1}} {
+		if tc.got != tc.want {
+			t.Fatalf("%s target got %d writes, want %d", tc.name, tc.got, tc.want)
+		}
 	}
 }
 

@@ -42,9 +42,7 @@ func TestAssistantClassificationAcrossSessionLists(t *testing.T) {
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/sessions", nil)
-	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-	req.Header.Set("X-Persona-Client-Protocol", "2")
-	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	res, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -56,9 +54,7 @@ func TestAssistantClassificationAcrossSessionLists(t *testing.T) {
 	}
 	check("HTTP", list.Sessions)
 	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/api/v1/assistant", nil)
-	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-	req.Header.Set("X-Persona-Client-Protocol", "2")
-	req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
+	req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	resAssistant, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
