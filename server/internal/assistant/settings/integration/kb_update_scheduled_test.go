@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A one-off schedule_followup needs no owner's approval, and its run starts a task conversation of its own (one that
@@ -77,9 +79,11 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 		return w.Body.Bytes()
 	}
 	type taskView struct {
-		ID      string `json:"id"`
-		Title   string `json:"title"`
-		Visitor bool   `json:"visitor"`
+		ID           string `json:"id"`
+		Title        string `json:"title"`
+		SessionID    string `json:"session_id"`
+		RunSessionID string `json:"run_session_id"`
+		Visitor      bool   `json:"visitor"`
 	}
 	task := func(t *testing.T, title string) taskView {
 		t.Helper()
@@ -145,7 +149,7 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 		return id
 	}
 
-	for _, c := range []struct {
+	notOwners := []struct {
 		name string
 		p    assistant.StartParams
 	}{
@@ -153,7 +157,8 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 		{"Extension", assistant.StartParams{Origin: assistant.OriginExtension, OriginRef: "sample-ext", OpenedBy: "sample-ext"}},
 		{"ExtensionOpenedUserOrigin", assistant.StartParams{OpenedBy: "sample-ext"}},
 		{"LarkDMVisitorFullSession", assistant.StartParams{Origin: assistant.OriginChannel, OriginRef: "larkx", Visitor: true}},
-	} {
+	}
+	for _, c := range notOwners {
 		t.Run(c.name, func(t *testing.T) {
 			self := start(t, "sched-"+c.name, c.p)
 			refused(t, self)
@@ -196,6 +201,89 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 			t.Fatalf("an app's edit dropped task %s's note", v.ID)
 		}
 	})
+	// edit is schedule_routine changing task id's prompt from self, the owner answering the cards it asks for (counted).
+	edit := func(t *testing.T, self, id string) (cards int) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := tool(self, "schedule_routine", map[string]any{"id": id, "prompt": "Refresh alpha's summary now."})
+			done <- err
+		}()
+		for {
+			select {
+			case card := <-hub.cards:
+				allow := true
+				raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
+				if _, err := s.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+					t.Fatalf("answer card %s: %v", card.ID, err)
+				}
+				cards++
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%q's schedule_routine on %s: %v", self, id, err)
+				}
+				return cards
+			}
+		}
+	}
+	// ownersFollowup is a one-off follow-up of the owner's that ran once in a conversation of its own and scheduled its
+	// next run from there, so it keeps that conversation (scheduleOwn), and that conversation.
+	ownersFollowup := func(t *testing.T, owner string) (taskView, string) {
+		t.Helper()
+		v := followup(t, owner, true)
+		run1 := run(t, v.ID)
+		if _, err := tool(run1, "schedule_followup", map[string]any{"at": time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
+			"title": v.Title, "prompt": "Check again."}); err != nil {
+			t.Fatalf("%q's schedule_followup: %v", run1, err)
+		}
+		if v = task(t, v.Title); v.RunSessionID != run1 {
+			t.Fatalf("task %+v does not keep its conversation %q", v, run1)
+		}
+		return v, run1
+	}
+	// A conversation not the owner's that changes a task of the owner's (schedule_routine with its id; a one-off's
+	// needs no card) notes it not the owner's: its next run starts a conversation of its own, noted too, rather than go
+	// on in the owner's conversation its runs went on in or go into the owner's conversation that scheduled it.
+	takenOver := func(t *testing.T, self string, v taskView, owners ...string) (cards int) {
+		t.Helper()
+		cards = edit(t, self, v.ID)
+		if v = task(t, v.Title); !v.Visitor || v.SessionID != "" || v.RunSessionID != "" {
+			t.Fatalf("task %+v changed by %q keeps the owner's conversations", v, self)
+		}
+		r := run(t, v.ID)
+		if slices.Contains(owners, r) {
+			t.Fatalf("task %s changed by %q ran in the owner's conversation %q", v.ID, self, r)
+		}
+		refused(t, r)
+		return cards
+	}
+	for _, c := range notOwners {
+		t.Run("ChangesAnOwnersFollowup"+c.name, func(t *testing.T) {
+			owner := start(t, "own-"+c.name, assistant.StartParams{})
+			v, run1 := ownersFollowup(t, owner)
+			takenOver(t, start(t, "edit-"+c.name, c.p), v, owner, run1)
+		})
+	}
+	t.Run("ChangesAnOwnersFollowupIntoItsConversation", func(t *testing.T) {
+		owner := start(t, "own-source", assistant.StartParams{})
+		v := followup(t, owner, false)
+		if v.SessionID != owner {
+			t.Fatalf("task %+v does not go into %q", v, owner)
+		}
+		takenOver(t, start(t, "edit-source", notOwners[0].p), v, owner)
+	})
+	t.Run("ChangesAnOwnersRoutineOnTheOwnersCard", func(t *testing.T) {
+		serve(t, http.MethodPost, "/api/v1/assistant/tasks", map[string]any{"title": "owner's routine", "prompt": "Summarize the day.",
+			"repeat": "daily", "time": "09:00", "enabled": true})
+		v := task(t, "owner's routine")
+		run1 := run(t, v.ID)
+		if v = task(t, v.Title); v.RunSessionID != run1 {
+			t.Fatalf("routine %+v does not keep its conversation %q", v, run1)
+		}
+		if cards := takenOver(t, start(t, "edit-routine", notOwners[1].p), v, run1); cards != 1 {
+			t.Fatalf("the change of the owner's routine asked %d cards, want 1", cards)
+		}
+	})
 	t.Run("Owner", func(t *testing.T) {
 		self := start(t, "sched-owner", assistant.StartParams{})
 		run, v := schedule(t, self, true)
@@ -207,6 +295,19 @@ func TestKBUpdateRefreshRefusesWhatOutwardConversationsSchedule(t *testing.T) {
 		}
 		if !asked(t) {
 			t.Fatal("the owner's follow-up's refresh asked for no rewrite")
+		}
+	})
+	t.Run("OwnerChangesItsOwn", func(t *testing.T) {
+		owner := start(t, "own-edit", assistant.StartParams{})
+		v, run1 := ownersFollowup(t, owner)
+		edit(t, owner, v.ID)
+		if v = task(t, v.Title); v.Visitor || v.RunSessionID != run1 {
+			t.Fatalf("the owner's change of its own task %+v lost its conversation %q", v, run1)
+		}
+		if r := run(t, v.ID); r != run1 {
+			t.Fatalf("the owner's task %s ran in %q, not its conversation %q", v.ID, r, run1)
+		} else if err := refresh(r); err != nil {
+			t.Fatalf("the owner's task's refresh: %v", err)
 		}
 	})
 }

@@ -1435,7 +1435,7 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title s
 	}
 	applyToTask := func(applyCtx context.Context, base Task, applyNow time.Time) (Task, string, error) {
 		t := base
-		t.Visitor = t.Visitor || ownership.NotOwner(ctx) // who asked, not who approved a card
+		t.markNotOwner(ctx) // who asked, not who approved a card
 		effectiveEvery := every
 		if tags != nil {
 			var err error
@@ -2044,7 +2044,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	approveNotice := a.Push != nil && *a.Push == "every"
 	applyRoutineArgs := func(applyCtx context.Context, base Task, creating bool, applyNow time.Time, mayBeMain func(string) bool) (Task, error) {
 		t := base
-		t.Visitor = t.Visitor || ownership.NotOwner(ctx) // who asked, not who approved a card
+		t.markNotOwner(ctx) // who asked, not who approved a card
 		if a.Title != "" {
 			t.Title = title
 		}
@@ -4053,11 +4053,24 @@ func (sc *Schedule) End(id string) {
 	sc.Mu.Unlock()
 }
 
+// markNotOwner notes t as changed by a conversation that is not the owner's (ownership.NotOwner) when it was the
+// owner's: the conversations its runs went on in are the owner's, so it lets go of them and its next run starts one of
+// its own, noted not the owner's in turn (Visitor). A task already noted keeps its conversations.
+func (t *Task) markNotOwner(ctx context.Context) {
+	if t.Visitor || !ownership.NotOwner(ctx) {
+		return
+	}
+	t.Visitor = true
+	t.SessionID, t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", "", nil
+}
+
 // AdoptConversation makes a new conversation task id's own, and keeps it listed on
 // its machine however quiet it gets (keepListed), so the app can open it and the next run can see it is busy.
-func (c *Component) AdoptConversation(id, machine, session, launcher string, execution ...TaskExecution) {
+func (c *Component) AdoptConversation(id string, visitor bool, machine, session, launcher string, execution ...TaskExecution) {
 	if sc, err := c.LockedSchedule(context.Background()); err == nil {
-		if i := sc.IndexLocked(id); i >= 0 {
+		// A conversation not the owner's changed the task while this run started the owner's (markNotOwner): the next
+		// run starts one of its own.
+		if i := sc.IndexLocked(id); i >= 0 && (visitor || !sc.Tasks[i].Visitor) {
 			t := &sc.Tasks[i]
 			t.RunMachineID, t.RunSessionID, t.RunLauncher = machine, session, launcher
 			if len(execution) > 0 {
