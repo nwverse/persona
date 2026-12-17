@@ -10,6 +10,22 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// versionRaceStore is the page store with a routine's patch committed between the update's first read of the page and
+// its read after the fill.
+type versionRaceStore struct {
+	*db.DB
+	race func()
+}
+
+func (s *versionRaceStore) FillAssistantPageKeys(ctx context.Context, id string, fill db.PageKeyFill) (bool, error) {
+	if s.race != nil {
+		race := s.race
+		s.race = nil
+		race()
+	}
+	return s.DB.FillAssistantPageKeys(ctx, id, fill)
+}
+
 // TestPageKeysFillAfterKeptViewChanged: the empty Keep grant names only what the owner kept. When a version of the
 // page was written after Keep (a component added by an update from before the page had keys), nothing tells which
 // components the owner saw, so the fill keys the page and leaves the grant empty.
@@ -73,22 +89,6 @@ func TestPageKeysLostOnlyThisUpdate(t *testing.T) {
 	}))); err != nil {
 		t.Fatalf("adding a chart after the earlier removal: %v", err)
 	}
-}
-
-// versionRaceStore is the page store with a routine's patch committed between the update's first read of the page and
-// its read after the fill.
-type versionRaceStore struct {
-	*db.DB
-	race func()
-}
-
-func (s *versionRaceStore) FillAssistantPageKeys(ctx context.Context, id string, fill db.PageKeyFill) (bool, error) {
-	if s.race != nil {
-		race := s.race
-		s.race = nil
-		race()
-	}
-	return s.DB.FillAssistantPageKeys(ctx, id, fill)
 }
 
 // TestPageKeysUpdateKeepsReadVersion: an update without a version expects the version the conversation's write
