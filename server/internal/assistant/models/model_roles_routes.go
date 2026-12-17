@@ -23,6 +23,7 @@ type modelRoleInput struct {
 	// always sends these, while a client that predates them omits them and must not clear them.
 	candidatePolicySent  bool
 	delegationModeSent   bool
+	briefingStyleSent    bool
 	readonlySent         bool
 	pipelineKindSent     bool
 	pipelineWorktreeSent bool
@@ -43,6 +44,7 @@ func (in *modelRoleInput) UnmarshalJSON(data []byte) error {
 	}
 	_, in.candidatePolicySent = fields["candidate_policy"]
 	_, in.delegationModeSent = fields["delegation_mode"]
+	_, in.briefingStyleSent = fields["briefing_style"]
 	_, in.readonlySent = fields["readonly"]
 	_, in.pipelineKindSent = fields["pipeline_kind"]
 	_, in.pipelineWorktreeSent = fields["pipeline_worktree"]

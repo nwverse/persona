@@ -43,7 +43,8 @@ wait_seconds observes one immediate start ≤50s. Returns IDs and completed(repl
           },
           "context": {"type": "string"},
           "prompt": {
-            "type": "string"
+            "type": "string",
+            "description": "{{if eq .Lang "en"}}Worker brief: goal, audience, settled decisions, red lines, acceptance and relevant Skills. Match the role's brief style: outcome names only these and leaves layout, file splits and step order to the model; guided may spell out steps.{{else if eq .Lang "ja"}}作業指示：目標・対象読者・確定済み判断・禁止事項・完了条件・関連Skill。ロールの brief 粒度に合わせ、outcome では構成・ファイル分割・手順順をモデルに任せ、guided では手順を書いてよい。{{else}}派给 Worker 的简报：目标、受众、已定口径、红线、验收与相关 Skill；遵循角色的简报粒度——outcome 只写这些，布局、拆文件与步骤顺序交给模型，guided 才可写明步骤。{{end}}"
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {

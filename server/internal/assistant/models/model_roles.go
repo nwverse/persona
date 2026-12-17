@@ -546,6 +546,9 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if !input.delegationModeSent {
 			tier.DelegationMode = previous.DelegationMode
 		}
+		if !input.briefingStyleSent {
+			tier.BriefingStyle = previous.BriefingStyle
+		}
 		if !input.readonlySent {
 			tier.Readonly = previous.Readonly
 		}

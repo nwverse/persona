@@ -18,10 +18,10 @@ func TestSnapshotCollaborationRoleContract(t *testing.T) {
 		t.Run(lang.language, func(t *testing.T) {
 			snapshot := Snapshot{
 				Now: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC), Zone: "UTC", Language: lang.language,
-				Roles: []SnapshotRole{{Handle: "guard", Readonly: true, DelegationMode: "always", Launcher: "local"}},
+				Roles: []SnapshotRole{{Handle: "guard", Readonly: true, DelegationMode: "always", BriefingStyle: "outcome", Launcher: "local"}},
 			}
 			got := RenderSnapshot(snapshot)
-			want := "  - @guard · local · " + lang.readonly + " · " + lang.delegate + "\n"
+			want := "  - @guard · local · " + lang.readonly + " · " + lang.delegate + " · brief: outcome\n"
 			if !strings.Contains(got, want) {
 				t.Fatalf("snapshot missing %q:\n%s", want, got)
 			}

@@ -432,6 +432,9 @@ func mergeTierInput(was, in map[string]ModelTier, fieldsSent map[string]map[stri
 			if _, sent := fieldsSent[name]["delegation_mode"]; !sent {
 				t.DelegationMode = old.DelegationMode
 			}
+			if _, sent := fieldsSent[name]["briefing_style"]; !sent {
+				t.BriefingStyle = old.BriefingStyle
+			}
 			if _, sent := fieldsSent[name]["readonly"]; !sent {
 				t.Readonly = old.Readonly
 			}

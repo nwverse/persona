@@ -129,6 +129,7 @@ func tierFieldDiffs(l i18n.Lang, before, after *assistantwire.ModelTier) []CardD
 		{"host", before.StartHost(), after.StartHost()},
 		{"policy", before.Policy(), after.Policy()},
 		{"delegation_mode", DiffDelegation(l, before.Delegation()), DiffDelegation(l, after.Delegation())},
+		{"briefing_style", DiffBriefingStyle(l, before.BriefingStyle), DiffBriefingStyle(l, after.BriefingStyle)},
 		{"aliases", strings.Join(before.Aliases, ", "), strings.Join(after.Aliases, ", ")},
 		{"prompt", before.Prompt, after.Prompt},
 	} {
@@ -149,6 +150,18 @@ func DiffDelegation(l i18n.Lang, mode string) string {
 		return DiffLabel(l, "delegation_always")
 	default:
 		return DiffLabel(l, "delegation_prefer")
+	}
+}
+
+// DiffBriefingStyle names the role's briefing granularity on an approval card; an empty value is the default.
+func DiffBriefingStyle(l i18n.Lang, style string) string {
+	switch style {
+	case assistantwire.BriefingStyleOutcome:
+		return DiffLabel(l, "briefing_outcome")
+	case assistantwire.BriefingStyleGuided:
+		return DiffLabel(l, "briefing_guided")
+	default:
+		return DiffLabel(l, "briefing_default")
 	}
 }
 

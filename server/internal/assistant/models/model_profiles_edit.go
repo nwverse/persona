@@ -240,6 +240,9 @@ func checkModelTiers(tiers map[string]ModelTier, tierCount int, stored []StoredL
 		if _, ok := assistantwire.CanonicalDelegationMode(t.DelegationMode); !ok {
 			return i18n.Err("assistant-model_profiles.err_role_delegation_mode", i18n.Args{"tier": name, "mode": t.DelegationMode})
 		}
+		if _, ok := assistantwire.CanonicalBriefingStyle(t.BriefingStyle); !ok {
+			return i18n.Err("assistant-model_profiles.err_role_briefing_style", i18n.Args{"tier": name, "style": t.BriefingStyle})
+		}
 		if t.PipelineKind != "" && !t.PipelineKind.Valid() {
 			return i18n.Err("assistant-model_profiles.err_role_pipeline_kind", i18n.Args{"tier": name, "kind": string(t.PipelineKind)})
 		}
