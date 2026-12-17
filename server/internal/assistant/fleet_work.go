@@ -169,28 +169,6 @@ func transientReported(w proto.WorkState) bool {
 // tick, and tries again a minute later when the machine was away.
 var wakeGrace = 5 * time.Minute
 
-// workState is the unified state once the work state is known: a turn that is done, or blocked on something the
-// manager waits out for it, no longer counts as "Unread" (docs/assistant/agent-work.md "Model"). A wait nobody will end (the wakes
-// off, or dropped because the user went near it) stays "Unread".
-func workState(state string, w *proto.WorkState) string {
-	if state != proto.StateUnread || w == nil {
-		return state
-	}
-	if w.Phase == proto.WorkDone || managerWaits(w) {
-		return proto.StateIdle
-	}
-	return state
-}
-
-// managerWaits: w is a wait that ends without the user — the manager wakes it (wake_at), or it wakes itself (a
-// background task, a /loop: on external with nothing named to wait for).
-func managerWaits(w *proto.WorkState) bool {
-	if w.Phase != proto.WorkBlocked || w.On == proto.WaitUser {
-		return false
-	}
-	return !w.WakeAt.IsZero() || w.On == proto.WaitExternal && w.Wait == "" && w.Agent == nil
-}
-
 // decorateAwaits is the root reader adapter for the fleetstate projection of the
 // same name (#5096); the ask-text memo stays root-owned.
 func decorateAwaits(sess *proto.Session, asks askReader) {

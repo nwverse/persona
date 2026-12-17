@@ -434,14 +434,13 @@ var (
 	backgroundStalledShellOnly = fleetstate.BackgroundStalledShellOnly
 	backgroundIsWork           = fleetstate.BackgroundIsWork
 	awaitsReply                = fleetstate.AwaitsReply
+	workState                  = fleetstate.WorkState
+	managerWaits               = fleetstate.ManagerWaits
 )
 
-// supersededCutoffs maps the in-memory to-do book onto fleetstate's pure
-// supersession rule: sessions whose stale needs-you wait a closed/cancelled to-do
-// or a hand-off has overtaken, with the latest close/release time as the cutoff.
-// Waits created after that time are fresh activity and stay visible. Read-only and
-// never loads the book, so the hot list path stays side-effect free. Todo agent
-// machine ids are stored canonical; call sites canonicalize their own keys too.
+// supersededCutoffs maps the to-do book to fleetstate's cutoff rule (read-only,
+// never loads the book). The cutoff is the close/release time; waits after it are
+// fresh activity and stay visible.
 func (s *Service) supersededCutoffs() map[[2]string]time.Time {
 	s.todos.mu.RLock()
 	tasks := make([]fleetstate.OwnedTask, 0, len(s.todos.todos))
@@ -453,12 +452,10 @@ func (s *Service) supersededCutoffs() map[[2]string]time.Time {
 		for _, a := range t.Agents {
 			active := a.ReleasedAt == nil && a.DismissedAt == nil
 			var releasedAt time.Time
-			if !active {
-				if a.ReleasedAt != nil {
-					releasedAt = *a.ReleasedAt
-				} else if a.DismissedAt != nil {
-					releasedAt = *a.DismissedAt
-				}
+			if a.ReleasedAt != nil {
+				releasedAt = *a.ReleasedAt
+			} else if a.DismissedAt != nil {
+				releasedAt = *a.DismissedAt
 			}
 			agents = append(agents, fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, active, releasedAt))
 		}
