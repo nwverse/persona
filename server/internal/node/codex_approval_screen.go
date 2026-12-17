@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -24,9 +25,7 @@ type codexApprovalEvidence struct {
 	settled uint64 // settlement sequence, zero until the app-server confirms resolution
 }
 
-func liveCodexApprovalPane(a host.Agent) bool {
-	return a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux
-}
+func liveCodexApprovalPane(a host.Agent) bool { return codexask.LiveApprovalPane(a) }
 
 // codexApprovalCardView also looks above the capture when its bottom rows look
 // like a dialog but have no recognizable title. Keep the original capture and

@@ -3,8 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,8 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -35,9 +33,9 @@ import (
 
 const (
 	// codexAskMaxAge: an async question older than this is not brought back (a restarted node rereads the rollout).
-	codexAskMaxAge = 12 * time.Hour
+	codexAskMaxAge = codexask.AskMaxAge
 	// codexTailMax is how much of a rollout's end the first read takes.
-	codexTailMax = 8 << 20
+	codexTailMax = codexask.TailMax
 )
 
 // codexHold: a card answered from the phone is not listed again for this long while Codex takes the answer (its
@@ -694,54 +692,15 @@ func (t *codexTail) read() bool {
 }
 
 // approvalCard is the permission card of an approval on screen: the command (or the edits, the permissions) asked
-// about, Codex's reason, and what its "always" option would allow.
+// about, Codex's reason, and what its "always" option would allow. The typed builder lives in codexask (#33387).
 func approvalCard(session string, a codexAgent, title string, d *screen.CodexApprovalDialog) proto.Interaction {
-	tool, summary := "Bash", d.Command
-	switch {
-	case strings.Contains(d.Title, "edits"):
-		tool, summary = "Edit", d.Detail
-	case strings.Contains(d.Title, "permissions"):
-		tool, summary = "权限", d.Detail
-	case summary == "":
-		tool, summary = "Codex", strings.TrimSpace(d.Title+"\n"+d.Detail)
-	}
-	input, _ := json.Marshal(map[string]string{"title": d.Title, "command": d.Command, "detail": d.Detail})
-	return proto.Interaction{
-		ID: "cxa_" + shortHash(session+"\x00"+d.Rev), SessionID: session, SessionTitle: title, Cwd: a.cwd,
-		Kind: proto.IxPermission, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(24 * time.Hour).UTC(),
-		ToolName: tool, ToolInput: input, Summary: summary, Reason: d.Reason, AlwaysLabel: alwaysLabel(d), Agent: a.kind,
-	}
+	return codexask.ApprovalCard(session, a.kind, a.cwd, title, d)
 }
-
-var startsWithRE = lazyre.New("start with `(.+)`")
 
 // alwaysLabel says in the app's words what the approval's "don't ask again" option allows, "" when it has none.
-func alwaysLabel(d *screen.CodexApprovalDialog) string {
-	if o := d.Role(screen.RoleSession); o != nil {
-		l := strings.ToLower(o.Label)
-		switch {
-		case strings.Contains(l, "these files"):
-			return "本会话不再问这些文件"
-		case strings.Contains(l, "host"):
-			return "本会话都允许访问这个主机"
-		case strings.Contains(l, "permissions"):
-			return "本会话都给这些权限"
-		}
-		return "本会话不再问这个命令"
-	}
-	if o := d.Role(screen.RoleAlways); o != nil {
-		if m := startsWithRE.FindStringSubmatch(o.Label); m != nil {
-			return "以后不再问以 " + m[1] + " 开头的命令"
-		}
-		return "以后都允许访问这个主机"
-	}
-	return ""
-}
+func alwaysLabel(d *screen.CodexApprovalDialog) string { return codexask.AlwaysLabel(d) }
 
-func shortHash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])[:16]
-}
+func shortHash(s string) string { return codexask.ShortHash(s) }
 
 // codexScreen reads a Codex pane from the end of its output, colored when the host can: a pane scrolled back at the
 // computer reads as what Codex shows, and the transcript pager (an alternate screen) reads as itself.
@@ -964,12 +923,7 @@ func (n *Node) codexReady(ctx context.Context, pane string, strict bool) error {
 	return refusal(screen.DialogOpen, "电脑上的 Codex 没回到输入框，这次什么都没输入。", nil)
 }
 
-func codexDraftMessage(draft string) string {
-	if r := []rune(draft); len(r) > 200 {
-		draft = string(r[:200]) + "…"
-	}
-	return "电脑上 Codex 的输入框里有没发出去的内容：「" + draft + "」。这次什么都没输入，免得和它拼在一起：在电脑上发出去或清空后再答。"
-}
+func codexDraftMessage(draft string) string { return codexask.DraftMessage(draft) }
 
 // codexType types text into an empty Codex input box as one paste (a newline or an "@" in it stays text) and submits
 // it once the box shows it. Callers check the empty box with codexReady. Match exactly what we pasted, including
@@ -1027,12 +981,19 @@ func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 	}
 }
 
-// pastedRE is how Codex shows a long paste in its box; codexPasted also accepts
-// numbered chips ("#2"), multi-chip pastes, and chips with a visible tail (#2133).
-var pastedRE = lazyre.New(`^\[Pasted Content \d+ chars\]$`)
-
+// codexPasted accepts the long-paste marker and numbered chips ("#2"),
+// multi-chip pastes, and chips with a visible tail (#2133). The marker rule
+// lives in codexask; the chip/tail predicate stays with the start-input rules.
 func codexPasted(draft, text string) bool {
-	return pastedRE.MatchString(draft) || codexFirstPromptShown(draft, text)
+	return codexask.Pasted(draft, text, codexFirstPromptShown)
+}
+
+func codexReplyText(card *codexCard, r proto.Resolution) (string, error) {
+	ask := &codexask.ReplyAsk{CallID: card.ask.CallID}
+	for _, q := range card.ask.Questions {
+		ask.Questions = append(ask.Questions, codexask.ReplyQuestion{Index: q.Index, Question: q.Question})
+	}
+	return codexask.ReplyText(ask, r)
 }
 
 // codexReply answers an async question: the reply envelope Codex's own clients send, as a message.
@@ -1049,19 +1010,6 @@ func (n *Node) codexReply(ctx context.Context, session string, card *codexCard, 
 	}
 	// Taken: the rollout has the reply (the question closes), or the turn queued it to send after the current step.
 	return n.codexTaken(ctx, session, card, queuedReply)
-}
-
-func codexReplyText(card *codexCard, r proto.Resolution) (string, error) {
-	var replies []transcript.CodexReply
-	for _, q := range card.ask.Questions {
-		if a := strings.TrimSpace(r.Answers[q.Question]); a != "" {
-			replies = append(replies, transcript.CodexReply{QuestionItemID: transcript.QuestionItemID(card.ask.CallID, q.Index), Question: q.Question, Answer: a})
-		}
-	}
-	if len(replies) == 0 {
-		return "", fmt.Errorf("没有回答任何一道题")
-	}
-	return transcript.CodexReplyMessage(replies), nil
 }
 
 // codexTaken waits for Codex to take an answer: the card's question no longer open in the rollout (or, when shown
@@ -1089,14 +1037,7 @@ func (n *Node) codexTaken(ctx context.Context, session string, card *codexCard, 
 
 // queuedReply: Codex queued the reply ("Queued follow-up inputs", sent when the current step ends) rather than
 // sending it at once; it is in Codex's hands.
-func queuedReply(s screen.CodexScreen) bool {
-	for _, q := range s.Queued {
-		if strings.Contains(q, "send_user_message_question_reply") {
-			return true
-		}
-	}
-	return false
-}
+func queuedReply(s screen.CodexScreen) bool { return codexask.QueuedReply(s) }
 
 // codexOverlay answers request_user_input's overlay question by question: an option by its number (which also moves
 // on), anything else as notes on "None of the above". Before each key the overlay must show that question.
@@ -1193,38 +1134,18 @@ func (n *Node) codexNotes(ctx context.Context, pane string, o *screen.CodexQuest
 	return n.sendKeys(ctx, pane, "enter")
 }
 
-func atoiKey(k string) int {
-	n := 0
-	fmt.Sscan(k, &n)
-	return n
-}
+func atoiKey(k string) int { return codexask.AtoiKey(k) }
 
 // answeredSoFar marks a failure after some questions were answered: Codex has those, the rest wait on the computer.
-func answeredSoFar(done int, err error) error {
-	if done == 0 {
-		return err
-	}
-	return uncertain(fmt.Errorf("前 %d 题已经答进去了，之后出了问题：%v。剩下的在电脑上答", done, err))
-}
+func answeredSoFar(done int, err error) error { return codexask.AnsweredSoFar(done, err) }
 
 // matchOption finds the option the answer names (Codex marks the recommended one with " (Recommended)").
 func matchOption(opts []screen.CodexOption, answer string) *screen.CodexOption {
-	for i := range opts {
-		l := opts[i].Label
-		if strings.HasPrefix(strings.ToLower(l), "none of the above") {
-			continue
-		}
-		if sameText(l, answer) || sameText(strings.TrimSuffix(l, " (Recommended)"), answer) {
-			return &opts[i]
-		}
-	}
-	return nil
+	return codexask.MatchOption(opts, answer)
 }
 
 // sameText compares texts as the terminal may have wrapped them.
-func sameText(a, b string) bool {
-	return strings.Join(strings.Fields(a), "") == strings.Join(strings.Fields(b), "")
-}
+func sameText(a, b string) bool { return codexask.SameText(a, b) }
 
 // codexApprove answers an approval: allow (once, or "don't ask again" when the card offered it), or refuse — with the
 // user's reason it stops the turn ("tell Codex what to do differently") and the reason goes in as the next message.

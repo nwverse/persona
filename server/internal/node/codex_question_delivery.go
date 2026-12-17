@@ -3,10 +3,10 @@ package node
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -169,11 +169,11 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 }
 
 func codexAnswerWaiting(message, reason string) error {
-	return refusal(proto.CodexAnswerBusy, message, map[string]any{"reason": reason})
+	return codexask.AnswerWaiting(message, reason)
 }
 
 func interruptedCodexAnswerUnconfirmed() error {
-	return refusal(proto.AnswerUnconfirmed, "The Agent was interrupted, but did not confirm the answer. Check the conversation before trying again.", nil)
+	return codexask.InterruptedAnswerUnconfirmed()
 }
 
 // The turn status and its rollout may arrive in either order. Recheck the
@@ -264,9 +264,11 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 }
 
 func hasCodexQuestion(open []transcript.CodexAsk, card *codexCard) bool {
-	return slices.ContainsFunc(open, func(ask transcript.CodexAsk) bool {
-		return ask.CallID == card.ask.CallID && (ask.At.IsZero() || ask.At.Equal(card.ask.At))
-	})
+	occurrences := make([]codexask.QuestionOccurrence, len(open))
+	for i, ask := range open {
+		occurrences[i] = codexask.QuestionOccurrence{CallID: ask.CallID, At: ask.At}
+	}
+	return codexask.HasQuestion(occurrences, card.ask.CallID, card.ask.At)
 }
 
 // deliverNativeCodexQuestion never types an answer into the main composer. Safe

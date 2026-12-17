@@ -6,156 +6,32 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type codexRemoteRequest struct {
-	codexRequest
-	ConversationID    string                     `json:"conversationId"`
-	CallID            string                     `json:"callId"`
-	Command           json.RawMessage            `json:"command"`
-	FileChanges       map[string]json.RawMessage `json:"fileChanges"`
-	ExecAmendment     json.RawMessage            `json:"proposedExecpolicyAmendment"`
-	NetworkAmendments json.RawMessage            `json:"proposedNetworkPolicyAmendments"`
-	RequestedSchema   json.RawMessage            `json:"requestedSchema"`
-	Title             string                     `json:"title"`
-	Description       string                     `json:"description"`
-	URL               string                     `json:"url"`
-	ElicitationID     string                     `json:"elicitationId"`
-	Questions         []struct {
-		proto.Question
-		ID          string `json:"id"`
-		IsOther     bool   `json:"isOther"`
-		IsSecret    bool   `json:"isSecret"`
-		MultiSelect bool   `json:"multiSelect"`
-	} `json:"questions"`
-	AvailableDecisions []json.RawMessage `json:"availableDecisions"`
-}
+// The Codex ASK protocol types, amendment validation, typed decision/card
+// builders and JSON helpers live in agentexec/codex/codexask (#33387, Wave 4).
+// The aliases and wrappers below keep the node call sites and white-box tests
+// unchanged; the deep (*codexRemote).request orchestration stays in this file.
 
-type codexNetworkAmendment struct {
-	Action string `json:"action"`
-	Host   string `json:"host"`
-}
+type codexRequest = codexask.Request
+type codexRemoteRequest = codexask.RemoteRequest
+type codexNetworkAmendment = codexask.NetworkAmendment
+type codexApprovalAmendments = codexask.ApprovalAmendments
 
-type codexApprovalAmendments struct {
-	exec        []string
-	allow, deny codexNetworkAmendment
-}
+func codexPolicyHost(host string) bool { return codexask.PolicyHost(host) }
 
-func codexPolicyHost(host string) bool {
-	if net.ParseIP(host) != nil {
-		return true
-	}
-	for label := range strings.SplitSeq(strings.TrimSuffix(host, "."), ".") {
-		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") ||
-			strings.ContainsFunc(label, func(r rune) bool {
-				return r != '-' && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
-			}) {
-			return false
-		}
-	}
-	return len(host) <= 254
-}
+func compactJSON(raw json.RawMessage) string { return codexask.CompactJSON(raw) }
 
-func (r codexRemoteRequest) offersDecision(decision any) bool {
-	want := string(rawJSON(decision))
-	return len(r.AvailableDecisions) == 0 || slices.ContainsFunc(r.AvailableDecisions, func(option json.RawMessage) bool {
-		return compactJSON(option) == want
-	})
-}
-
-func (r codexRemoteRequest) offersAlways(a codexApprovalAmendments, allow bool) bool {
-	return r.offersDecision(a.approval(proto.Resolution{Allow: &allow, Always: true}, false))
-}
-
-func (r codexRemoteRequest) approvalAmendments(ix *proto.Interaction, home string, lang i18n.Lang) codexApprovalAmendments {
-	var a codexApprovalAmendments
-	var network []json.RawMessage
-	if json.Unmarshal(r.NetworkAmendments, &network) == nil {
-		for _, raw := range network {
-			var rule codexNetworkAmendment
-			if json.Unmarshal(raw, &rule) != nil || !codexPolicyHost(rule.Host) {
-				continue
-			}
-			switch {
-			case rule.Action == "allow" && a.allow.Host == "" && r.offersAlways(codexApprovalAmendments{allow: rule}, true):
-				a.allow = rule
-			case rule.Action == "deny" && a.deny.Host == "" && r.offersAlways(codexApprovalAmendments{deny: rule}, false):
-				a.deny = rule
-			}
-		}
-	}
-	var details []string
-	if a.allow.Host != "" {
-		ix.AlwaysLabel = i18n.T(lang, "node-codex-approval.network_allow", i18n.Args{"host": a.allow.Host})
-		details = append(details, ix.AlwaysLabel)
-	} else {
-		var prefix []string
-		if json.Unmarshal(r.ExecAmendment, &prefix) == nil && len(prefix) != 0 &&
-			!slices.ContainsFunc(prefix, func(arg string) bool {
-				return strings.TrimSpace(arg) == "" || strings.ContainsFunc(arg, unicode.IsControl)
-			}) && r.offersAlways(codexApprovalAmendments{exec: prefix}, true) {
-			a.exec = prefix
-			quoted := make([]string, len(prefix))
-			for i, arg := range prefix {
-				quoted[i] = shellQuote(arg)
-			}
-			ix.AlwaysLabel = i18n.T(lang, "node-codex-approval.exec_allow", i18n.Args{"prefix": strings.Join(quoted, " ")})
-			details = append(details, ix.AlwaysLabel)
-		}
-	}
-	if a.deny.Host != "" {
-		details = append(details, i18n.T(lang, "node-codex-approval.network_deny", i18n.Args{"host": a.deny.Host}))
-	}
-	if len(details) > 0 {
-		details = append(details, i18n.T(lang, "node-codex-approval.rule_scope", i18n.Args{"home": fmt.Sprintf("%q", home)}))
-		ix.Reason = strings.TrimSpace(ix.Reason + "\n" + strings.Join(details, "\n"))
-	}
-	return a
-}
-
-func (a codexApprovalAmendments) approval(res proto.Resolution, legacy bool) any {
-	accept, always, cancel := "accept", "acceptForSession", "cancel"
-	execKey, execField, networkKey := "acceptWithExecpolicyAmendment", "execpolicy_amendment", "applyNetworkPolicyAmendment"
-	var decline any = "decline"
-	if legacy {
-		accept, always, cancel = "approved", "approved_for_session", "abort"
-		execKey, execField, networkKey = "approved_execpolicy_amendment", "proposed_execpolicy_amendment", "network_policy_amendment"
-		decline = map[string]any{"denied": map[string]string{"rejection": res.Message}}
-	}
-	switch {
-	case res.Cancel || (res.Action == "cancel" && res.Allow != nil && !*res.Allow):
-		return cancel
-	case res.Allow == nil:
-		return nil
-	}
-	if res.Always {
-		network := a.deny
-		if *res.Allow {
-			network = a.allow
-		}
-		if network.Host != "" {
-			return map[string]any{networkKey: map[string]any{"network_policy_amendment": network}}
-		}
-		if *res.Allow && len(a.exec) > 0 {
-			return map[string]any{execKey: map[string][]string{execField: a.exec}}
-		}
-		accept = always
-	}
-	if *res.Allow {
-		return accept
-	}
-	return decline
-}
+func codexElicitationObject(raw json.RawMessage) bool { return codexask.ElicitationObject(raw) }
 
 // Shared-server observers answer only when the manager returns an explicit decision.
 func (c *codexRemote) request(m codexMessage) {
@@ -208,10 +84,10 @@ func (c *codexRemote) request(m codexMessage) {
 				command = strings.Join(argv, " ")
 			}
 			ix.ToolName, ix.Summary = "Bash", unwrapShell(command)
-			if r.offersDecision("acceptForSession") {
+			if r.OffersDecision("acceptForSession") {
 				ix.AlwaysLabel = "本会话不再问这个命令"
 			}
-			amendments = r.approvalAmendments(&ix, c.spec.Home, i18n.From(c.ctx))
+			amendments = r.ApprovalAmendments(&ix, c.spec.Home, i18n.From(c.ctx))
 			ix.ToolInput, _ = json.Marshal(map[string]any{"command": ix.Summary})
 		} else {
 			paths = append(paths, slices.Sorted(maps.Keys(r.FileChanges))...)
@@ -223,70 +99,21 @@ func (c *codexRemote) request(m codexMessage) {
 			ix.ToolInput, _ = json.Marshal(map[string]any{"file_path": firstNonEmpty(paths...)})
 		}
 		response = func(res proto.Resolution) (any, bool) {
-			decision := amendments.approval(res, legacy)
-			return map[string]any{"decision": decision}, decision != nil && r.offersDecision(decision)
+			decision := amendments.Approval(res, legacy)
+			return map[string]any{"decision": decision}, decision != nil && r.OffersDecision(decision)
 		}
 	case "item/permissions/requestApproval":
 		ix.Kind, ix.ToolName, ix.Summary, ix.ToolInput = proto.IxPermission, "权限", "Codex 要更多权限："+compactJSON(r.Permissions), r.Permissions
 		ix.AlwaysLabel = "本会话都给这些权限"
 		response = func(res proto.Resolution) (any, bool) {
-			if res.Cancel || res.Allow == nil {
-				return nil, false
-			}
-			var p map[string]any
-			scope := "turn"
-			if *res.Allow {
-				_ = json.Unmarshal(r.Permissions, &p)
-				maps.DeleteFunc(p, func(_ string, v any) bool { return v == nil })
-				if res.Always {
-					scope = "session"
-				}
-			}
-			if p == nil {
-				p = map[string]any{}
-			}
-			return map[string]any{"permissions": p, "scope": scope}, true
+			return codexask.PermissionsDecision(r.Permissions, res)
 		}
 	case "item/tool/requestUserInput":
-		if !r.userInputCard(&ix) {
+		if !r.UserInputCard(&ix) {
 			return
 		}
 		response = func(res proto.Resolution) (any, bool) {
-			answers := map[string]any{}
-			if res.Cancel || res.Action == "cancel" || res.Action == "decline" ||
-				(ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow) {
-				return map[string]any{"answers": answers}, true
-			}
-			if ix.Kind == proto.IxElicitation && res.Action != "accept" {
-				return nil, false
-			}
-			for _, q := range r.Questions {
-				a := res.Values[q.ID]
-				if !q.IsSecret {
-					if ix.Kind == proto.IxElicitation {
-						a, _ = res.Content[q.ID].(string)
-					} else if ix.Kind == proto.IxQuestion {
-						a = firstNonEmpty(a, res.Answers[q.ID], res.Answers[q.Question.Question])
-					}
-				}
-				values := []string{a}
-				switch {
-				case len(r.Questions) == 1 && len(q.Options) > 0 && !q.IsSecret && len(res.Options) > 0:
-					values = res.Options
-				case a == "":
-					if q.IsOther && (q.IsSecret || len(q.Options) == 0) {
-						continue
-					}
-					return nil, false
-				case !q.IsSecret && (q.MultiSelect || q.Question.MultiSelect) && !slices.ContainsFunc(q.Options, func(o proto.QuestionOption) bool { return o.Label == a }):
-					values = strings.FieldsFunc(a, func(ch rune) bool { return ch == ',' || ch == '\n' })
-					for i := range values {
-						values[i] = strings.TrimSpace(values[i])
-					}
-				}
-				answers[q.ID] = map[string]any{"answers": values}
-			}
-			return map[string]any{"answers": answers}, len(answers) > 0 || res.Action == "accept" || (res.Allow != nil && *res.Allow)
+			return codexask.UserInputDecision(&r, ix.Kind, res)
 		}
 	case "mcpServer/elicitation/request":
 		if r.Meta.Kind == "mcp_tool_call" {
@@ -308,25 +135,7 @@ func (c *codexRemote) request(m codexMessage) {
 				RequestedSchema: r.RequestedSchema, URL: r.URL, ID: r.ElicitationID}
 		}
 		response = func(res proto.Resolution) (any, bool) {
-			action := res.Action
-			switch {
-			case res.Cancel:
-				action = "cancel"
-			case action == "" && res.Allow != nil && *res.Allow:
-				action = "accept"
-			case action == "" && res.Allow != nil:
-				action = "decline"
-			}
-			var content map[string]any
-			if action == "accept" {
-				content = res.Content
-				if content == nil {
-					content = map[string]any{}
-				}
-			} else if action != "decline" && action != "cancel" {
-				return nil, false
-			}
-			return map[string]any{"action": action, "content": content, "_meta": nil}, true
+			return codexask.ElicitationDecision(res)
 		}
 	default:
 		return
@@ -395,73 +204,6 @@ func (c *codexRemote) request(m codexMessage) {
 			c.sendDecision(sctx, t.publicID, prompts.RenderRefused(strings.TrimSpace(res.Message)))
 		}
 	}()
-}
-
-func (r codexRemoteRequest) userInputCard(ix *proto.Interaction) bool {
-	ix.ToolName, ix.CanCancel = "request_user_input", true
-	hasSecret, hasChoices, hasOptionalText := false, false, false
-	ids := make(map[string]bool, len(r.Questions))
-	for _, q := range r.Questions {
-		if strings.TrimSpace(q.ID) == "" || ids[q.ID] || strings.TrimSpace(q.Question.Question) == "" {
-			return false
-		}
-		ids[q.ID] = true
-		hasSecret = hasSecret || q.IsSecret
-		hasChoices = hasChoices || len(q.Options) > 0
-		hasOptionalText = hasOptionalText || (len(q.Options) == 0 && q.IsOther)
-	}
-	switch {
-	case len(ids) == 0 || hasChoices && (hasSecret || hasOptionalText):
-		// No card combines secure fields or skippable text with native question choices.
-		return false
-	case hasSecret:
-		ix.Kind, ix.CanCancel = proto.IxPermission, false
-		for _, q := range r.Questions {
-			ix.Fields = append(ix.Fields, proto.Field{Key: q.ID, Label: q.Question.Question, Secret: q.IsSecret, Optional: q.IsOther})
-		}
-	case !hasChoices:
-		properties := make(map[string]any, len(r.Questions))
-		var required []string
-		for _, q := range r.Questions {
-			field := map[string]any{"type": "string", "title": q.Question.Question}
-			if !q.IsOther {
-				field["minLength"] = 1
-				required = append(required, q.ID)
-			}
-			properties[q.ID] = field
-		}
-		schema := map[string]any{"type": "object", "properties": properties}
-		if len(required) > 0 {
-			schema["required"] = required
-		}
-		raw, _ := json.Marshal(schema)
-		ix.Kind, ix.Elicitation = proto.IxElicitation, &proto.Elicitation{Mode: "form", RequestedSchema: raw}
-	default:
-		ix.Kind = proto.IxQuestion
-		for _, q := range r.Questions {
-			q.Question.MultiSelect = q.MultiSelect || q.Question.MultiSelect
-			ix.Questions = append(ix.Questions, q.Question)
-		}
-		return !proto.HasDuplicateQuestionText(ix.Questions)
-	}
-	return true
-}
-
-func codexElicitationObject(raw json.RawMessage) bool {
-	var schema struct {
-		Type       string                    `json:"type"`
-		Properties map[string]map[string]any `json:"properties"`
-		Required   []string                  `json:"required"`
-	}
-	if json.Unmarshal(raw, &schema) != nil || schema.Type != "object" || len(schema.Properties) == 0 {
-		return false
-	}
-	for _, property := range schema.Properties {
-		if property == nil {
-			return false
-		}
-	}
-	return !slices.ContainsFunc(schema.Required, func(key string) bool { return schema.Properties[key] == nil })
 }
 
 // approvalParentSession resolves the parent in this app-server's Codex home. The app-server's parent-managed
@@ -655,14 +397,4 @@ func (c *codexRemote) sendDecision(ctx context.Context, id, text string) {
 			c.n.logf("codex %s: send decision follow-up: %v", id, err)
 		}
 	}
-}
-
-// compactJSON is a raw JSON value on one line ("" for none).
-func compactJSON(raw json.RawMessage) string {
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return ""
-	}
-	b, _ := json.Marshal(v)
-	return string(b)
 }

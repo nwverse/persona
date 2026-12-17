@@ -9,11 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
@@ -42,12 +41,12 @@ import (
 // codexWaitPrefix starts a waiting row's id: a UUID whose first group is fixed, so the row is known as one after the
 // node restarts, from the pane binding the hub gives back (loadState), with nothing more stored. A Codex thread's id (a
 // UUIDv7) starts with its time in milliseconds, which reaches c0de0000 in some six thousand years; a Claude session's
-// is random.
-const codexWaitPrefix = "c0de0000-"
+// is random. The id construction and predicate live in codexask (#33387).
+const codexWaitPrefix = codexask.WaitPrefix
 
-func codexWaitID() string { return codexWaitPrefix[:8] + newUUID()[8:] }
+func codexWaitID() string { return codexask.WaitID() }
 
-func isCodexWaitID(id string) bool { return len(id) == 36 && strings.HasPrefix(id, codexWaitPrefix) }
+func isCodexWaitID(id string) bool { return codexask.IsWaitID(id) }
 
 // codexWait is a Codex opened with no first message, until its thread is known.
 type codexWait struct {
@@ -90,11 +89,11 @@ var (
 var errCodexBoxLate = errors.New("codex box late")
 
 // codexLoadingRE: Codex 0.153 draws its input box before its model is known ("model:     loading" in the header).
-var codexLoadingRE = lazyre.New(`(?m)^\W*(model|directory):\s+loading\b`)
+var codexLoadingRE = codexask.LoadingRE
 
 // codexBusyStarting: Codex starts its MCP servers after the model ("• Starting MCP servers (1/3): …"), and herdr
 // shows the pane working meanwhile.
-func codexBusyStarting(text string) bool { return strings.Contains(text, "Starting MCP servers") }
+func codexBusyStarting(text string) bool { return codexask.BusyStarting(text) }
 
 // waitCodexBox waits for the input box of Codex to be offered, for at most maxWait.
 // The folder trust dialog and an update offer are answered on the way as
@@ -157,24 +156,7 @@ func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bo
 // of the highlighted choice or whether this CLI requires Enter after a number.
 // Never type Enter here: the default choice runs the installer. Other dialogs,
 // or an update offer quoted inside a composer, do not authorize any key.
-func codexSkipUpdateKeys(text string) []string {
-	plain := screen.Plain(text)
-	view := screen.ReadCodex(text).View
-	if !strings.Contains(plain, "Update available") ||
-		(view != screen.CodexDialog && !(view == "" && strings.Contains(plain, "esc skip"))) {
-		return nil
-	}
-	d := screen.ParseDialog(text)
-	if d == nil || len(d.Options) != 3 {
-		return nil
-	}
-	first := d.Options[0].Label
-	if (first == "Update now" || strings.HasPrefix(first, "Update now (")) &&
-		d.Options[1].Label == "Skip" && d.Options[2].Label == "Skip until next version" {
-		return []string{"escape"}
-	}
-	return nil
-}
+func codexSkipUpdateKeys(text string) []string { return codexask.SkipUpdateKeys(text) }
 
 // openCodexWait makes the waiting row of a Codex the start opened with no message and answers with it.
 func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode string, execution modelExecution, began time.Time, reportToken string) *proto.Session {
@@ -321,22 +303,7 @@ const codexAttachedFor = time.Hour
 
 // codexWaitRow makes a listed row the waiting row it is: Codex is open but no turn has run, whatever herdr says of
 // the pane (Codex starting its MCP servers reads as working, then done), unless a dialog holds it.
-func codexWaitRow(s *proto.Session, a host.Agent) {
-	s.AwaitingFirstMessage = true
-	s.Agent = "codex"
-	s.Title = "" // not the terminal's ("codex", then the directory Codex shows): the directory, as for any untitled row
-	if s.Cwd != "" {
-		s.Title = filepath.Base(s.Cwd)
-	}
-	s.CodexRoute, s.CodexRouteNote = "", ""
-	s.LastText, s.Asks = "", ""
-	if a.AgentStatus == proto.StatusBlocked {
-		s.Status = proto.StatusBlocked
-	} else {
-		s.Status = proto.StatusIdle
-	}
-	s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Terminal: true}
-}
+func codexWaitRow(s *proto.Session, a host.Agent) { codexask.WaitRow(s, a) }
 
 // codexHeld is what the Codex processes hold open now: by herdr pane, the threads its own codex process (not an
 // app-server) writes; and every thread such a process holds, with its pane ("" outside herdr).
@@ -683,28 +650,7 @@ func (n *Node) attachCodexByScreen(ctx context.Context, waits []*codexWait, held
 // codexMessageShown: the screen shows message as a user message of Codex's: a "› " line with the lines indented
 // under it, the same text once the wrapping and the indent are taken out. The input box is such a block too, and
 // counts (a message still in a box makes the match ambiguous, never wrong).
-func codexMessageShown(text, message string) bool {
-	want := strings.Join(strings.Fields(message), " ")
-	if want == "" {
-		return false
-	}
-	lines := strings.Split(screen.Plain(text), "\n")
-	for i := 0; i < len(lines); i++ {
-		l := strings.TrimLeft(lines[i], " ")
-		rest, ok := strings.CutPrefix(l, "› ")
-		if !ok {
-			continue
-		}
-		block := []string{rest}
-		for j := i + 1; j < len(lines) && strings.HasPrefix(lines[j], "  ") && strings.TrimSpace(lines[j]) != ""; j++ {
-			block = append(block, lines[j])
-		}
-		if strings.Join(strings.Fields(strings.Join(block, " ")), " ") == want {
-			return true
-		}
-	}
-	return false
-}
+func codexMessageShown(text, message string) bool { return codexask.MessageShown(text, message) }
 
 // codexWaitNote logs why a waiting row has no thread yet, once per reason.
 func (n *Node) codexWaitNote(w *codexWait, note string) {
@@ -880,10 +826,7 @@ func (n *Node) waitFirstThread(ctx context.Context, w *codexWait, text string, s
 
 // codexFirstUnconfirmed: the first message was typed, its thread did not show: it may still come, so the message is
 // not to be sent again (delivered unknown).
-func codexFirstUnconfirmed(message string) error {
-	b, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
-	return &rpc.Error{Code: "codex_first_unconfirmed", Message: message, Data: b}
-}
+func codexFirstUnconfirmed(message string) error { return codexask.FirstUnconfirmed(message) }
 
 // codexBoxFor brings a waiting row's Codex to its empty input box for the first message (codexBoxWait at most): the
 // trust dialog and an update offer are answered, a model still loading and MCP servers starting are waited out, the
@@ -999,20 +942,11 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *codexWait, params json
 
 // withSessionID is params with session_id replaced: calls that read their own fields from params see the same id.
 func withSessionID(params json.RawMessage, id string) json.RawMessage {
-	return withParam(params, "session_id", id)
+	return codexask.WithSessionID(params, id)
 }
 
 // withParam is params with key set to value, for the calls that read their own fields from params (an @-quote's note
 // in a message's text, session_mention.go); params as they are when they are no JSON object.
 func withParam(params json.RawMessage, key string, value any) json.RawMessage {
-	var m map[string]json.RawMessage
-	if json.Unmarshal(params, &m) != nil || m == nil {
-		return params
-	}
-	m[key], _ = json.Marshal(value)
-	b, err := json.Marshal(m)
-	if err != nil {
-		return params
-	}
-	return b
+	return codexask.WithParam(params, key, value)
 }

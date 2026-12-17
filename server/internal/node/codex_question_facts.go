@@ -1,11 +1,11 @@
 package node
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -82,8 +82,6 @@ func (n *Node) nativeQuestionFacts(ctx context.Context) []proto.CodexQuestionFac
 		}
 		t.mu.Unlock()
 	}
-	slices.SortFunc(facts, func(a, b proto.CodexQuestionFact) int {
-		return cmp.Or(cmp.Compare(a.SessionID, b.SessionID), cmp.Compare(a.CallID, b.CallID), a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.Index, b.Index))
-	})
+	slices.SortFunc(facts, codexask.CompareQuestionFact)
 	return facts
 }
