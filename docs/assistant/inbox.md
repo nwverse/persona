@@ -436,10 +436,13 @@ a summary up to 40 characters, and a short reason:
     NFKC-normalized and case-folded, as whole words); a reply to, or a message in the topic of, a message the owner wrote
     or a reply in a chain under one (the reply and topic notes the Lark plugin ends each context message with: a message
     runs to its note, whatever its lines start with, so a pasted log line, a forwarded message or the plugin's older form
-    with no time in front stays one message; a line in it with a time of its own, in front or after the sender as the
-    older form writes it, is read for its sender too, so the owner's message in the older form right after a message
-    with no note is still theirs) or a message whose sender carries the @-me note, before the plugin's full-width colon
-    or lark-cli's `: ` (a bare `:` may be part of the name; see the tier criteria's markers above); and a message a
+    with no time in front stays one message, and a line in it that starts with a time of its own is read for its sender
+    too; in the older form a line that starts as a message does, with a sender's name, its notes in brackets and its
+    time, then the full-width colon, starts a message of its own after one with no note, so the owner's message right
+    after it is still theirs, unless the message it would go on has a line with a time in front, which quotes or
+    forwards an older chat; a sentence, a quoted line or a list item with a time in it never starts one) or a message
+    whose sender carries the full-width @-me note, before the plugin's full-width colon or lark-cli's `: ` (a bare `:`
+    may be part of the name; see the tier criteria's markers above); and a message a
     policy of the owner's puts in Needs you, or holds there (its newest sender, chat or repository, "Policies" below). Names and
     notes are looked for in every line that came since the last sort: the item remembers the hashes of the conversation's
     lines its last sort covered (its newest 1024), in order, and reads them both as edited in place and as a window that

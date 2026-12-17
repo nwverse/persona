@@ -212,7 +212,7 @@ func (s Step) Waits() bool { return s.do == stepWait }
 
 // Why is the reason, for logs and tests: first (never sorted), unpaced (a zero cooldown), direct, mention, named (the
 // owner's name or an alias), reply (to or under the owner's own message), policy (the owner's policy puts it in "Needs
-// you"), group (kept by rule), cooldown, or due.
+// you", or holds it there), group (kept by rule), cooldown, or due.
 func (s Step) Why() string { return s.why }
 
 // Triage is the step for item id whose newest activity m the model has not sorted. owner is the owner's name and
