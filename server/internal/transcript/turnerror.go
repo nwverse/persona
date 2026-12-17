@@ -68,8 +68,9 @@ func (m *Meta) claudeReply(e *entry, blocks []block, shown bool) {
 				}
 				if allText {
 					joined := strings.TrimSpace(strings.Join(parts, "\n"))
+					m.ObserveFailedModelTurn()
 					// Older Claude Code wrote cut-off "API Error: …" lines without isApiErrorMessage or <synthetic>:
-					// treat no-work upstream 5xx cut-offs as part of the streak rather than substantive model work.
+					// treat no-work upstream 5xx/stream cut-offs as part of the streak rather than substantive model work.
 					if !m.turnWorked && modelretry.UpstreamServerError(joined) {
 						m.addUpstreamFailure(e.UUID, joined)
 					} else {
@@ -80,6 +81,7 @@ func (m *Meta) claudeReply(e *entry, blocks []block, shown bool) {
 			}
 			m.clearTurnError()
 			m.turnWorked, m.resumesSaid = true, true
+			m.ObserveModelWork()
 			m.resetUpstreamStreak()
 		}
 		return
@@ -99,6 +101,7 @@ func (m *Meta) claudeReply(e *entry, blocks []block, shown bool) {
 	if text == "" {
 		return
 	}
+	m.ObserveFailedModelTurn()
 	kind, reset := claudeErrorKind(code, e)
 	if kind == "" {
 		kind, reset = GatewayErrorKind(text, e.Timestamp)

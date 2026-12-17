@@ -55,26 +55,15 @@ type entry struct {
 		Content    json.RawMessage       `json:"content"`
 		Usage      *tokenuse.ClaudeUsage `json:"usage"`
 	} `json:"message"`
-	AITitle        string `json:"aiTitle"`
-	CustomTitle    string `json:"customTitle"`
-	GitBranch      string `json:"gitBranch"`
-	Version        string `json:"version"`
-	Entrypoint     string `json:"entrypoint"` // the client Claude Code runs in: "cli", "claude-desktop", "sdk-cli"…
-	PermissionMode string `json:"permissionMode"`
-	Effort         string `json:"effort"` // assistant lines: the effort level the reply was generated with
-	Operation      string `json:"operation"`
-	Attachment     *struct {
-		Type             string          `json:"type"`
-		Prompt           json.RawMessage `json:"prompt"`
-		CommandMode      string          `json:"commandMode"`
-		ReminderType     string          `json:"reminderType"` // ultra_effort_enter: full or sparse
-		claudeGoalStatus                 // type goal_status (goal.go)
-		Origin           *struct {
-			Kind string `json:"kind"`
-			Name string `json:"name"` // kind "peer": the Claude session that sent it
-			Body string `json:"body"`
-		} `json:"origin"`
-	} `json:"attachment"`
+	AITitle        string      `json:"aiTitle"`
+	CustomTitle    string      `json:"customTitle"`
+	GitBranch      string      `json:"gitBranch"`
+	Version        string      `json:"version"`
+	Entrypoint     string      `json:"entrypoint"` // the client Claude Code runs in: "cli", "claude-desktop", "sdk-cli"…
+	PermissionMode string      `json:"permissionMode"`
+	Effort         string      `json:"effort"` // assistant lines: the effort level the reply was generated with
+	Operation      string      `json:"operation"`
+	Attachment     *attachment `json:"attachment"`
 	// Origin: where a user line came from; a subagent handing back its report carries the report here (Claude Code
 	// 2.1.318+), on a hidden line its task notification then only points at (handbackOf). Raw: a shape not known yet
 	// must not lose the line.
@@ -104,6 +93,27 @@ type entry struct {
 	Cron       string `json:"cron"`
 	// ContextBreakdown is an optional native context category split when an engine writes one into the transcript.
 	ContextBreakdown *proto.ContextBreakdown `json:"context_breakdown"`
+}
+
+// attachment is the transcript record Claude Code writes around queued input and engine-injected context. The raw
+// payload fields are decoded only by context accounting for the attachment kinds that carry system text.
+type attachment struct {
+	Type             string          `json:"type"`
+	Prompt           json.RawMessage `json:"prompt"`
+	CommandMode      string          `json:"commandMode"`
+	ReminderType     string          `json:"reminderType"` // ultra_effort_enter: full or sparse
+	claudeGoalStatus                 // type goal_status (goal.go)
+	Origin           *struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"` // kind "peer": the Claude session that sent it
+		Body string `json:"body"`
+	} `json:"origin"`
+	Content      json.RawMessage `json:"content"`      // skill listing, nested memory, hook context
+	Files        json.RawMessage `json:"files"`        // instruction files
+	AddedBlocks  json.RawMessage `json:"addedBlocks"`  // MCP instruction deltas
+	AddedLines   json.RawMessage `json:"addedLines"`   // agent/tool listing deltas
+	SystemPrompt json.RawMessage `json:"systemPrompt"` // prompt snapshot
+	Context      json.RawMessage `json:"context"`      // session context
 }
 
 type block struct {
@@ -802,6 +812,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// Input typed while Claude was working is queued, then absorbed into the running turn; it is stored as a
 		// queued_command attachment instead of a user message, so without this it never shows up in the chat.
 		a := e.Attachment
+		meta.observeSystemAttachment(a)
 		if a != nil && !e.IsSidechain && (a.Type == "ultra_effort_enter" || a.Type == "ultra_effort_exit") {
 			return meta.claudeUltracodeAttachment(a.Type, a.ReminderType, e.Timestamp, func() proto.Item { return mk(0, "system", proto.KindNotice) })
 		}
@@ -912,7 +923,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			text = CompactedNotice
 		case "api_error":
 			// Claude Code writes one line per retry (retryAttempt 1..maxRetries): show the first and, if it never
-			// got through, the last.
+			// got through, the last. Every attempt is failure evidence for context attribution.
+			meta.ObserveFailedModelTurn()
 			if e.RetryAttempt > 1 && (e.MaxRetries == 0 || e.RetryAttempt < e.MaxRetries) {
 				return nil
 			}

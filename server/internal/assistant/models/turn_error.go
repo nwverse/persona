@@ -193,6 +193,11 @@ func UpstreamInvalidArgument(c proto.Session) bool {
 		turnrecovery.InvalidArgumentWords(c.TurnError)
 }
 
+// AccountPoolRetryAllowed applies the opt-in account-pool retry budget across all conversations.
+func AccountPoolRetryAllowed(c proto.Session, retries, limit int) bool {
+	return !modelretry.AccountExhausted(c.TurnError) || retries < max(limit, 0)
+}
+
 // TurnErrorTransient: c's turn error is worth a "Continue". The agent's record says so when it gives a kind (Codex's error
 // kinds, #2185); otherwise the text does. A usage limit never is: a "Continue" before its reset is refused at once.
 func TurnErrorTransient(c proto.Session) bool {

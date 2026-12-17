@@ -1,0 +1,38 @@
+package transcript
+
+import (
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestStreamCutoffBuildsConsecutiveUpstreamStreak(t *testing.T) {
+	var m Meta
+	for i, uuid := range []string{"e1", "e2"} {
+		m.ClaudeTurnStarted(true) // a new wake clears the latest error and per-turn work, not the streak
+		text := "API Error: Connection closed before the response finished"
+		if i == 1 {
+			text = "API Error: cut off mid-stream"
+		}
+		ParseLine(i+1, []byte(apiErrorLine(t, uuid, text, nil)), &m)
+	}
+	if m.UpstreamErrorStreak != 2 {
+		t.Fatalf("UpstreamErrorStreak = %d, want 2", m.UpstreamErrorStreak)
+	}
+	if m.TurnErrorCode != proto.TurnErrorUpstreamUnavailable {
+		t.Fatalf("TurnErrorCode = %q, want %q", m.TurnErrorCode, proto.TurnErrorUpstreamUnavailable)
+	}
+}
+
+func TestSuccessfulWorkClearsStreamCutoffStreak(t *testing.T) {
+	var m Meta
+	m.ClaudeTurnStarted(true)
+	ParseLine(1, []byte(apiErrorLine(t, "e1", "API Error: Connection closed", nil)), &m)
+	if m.UpstreamErrorStreak != 1 {
+		t.Fatalf("streak = %d, want 1", m.UpstreamErrorStreak)
+	}
+	ParseLine(2, []byte(replyLine), &m)
+	if m.UpstreamErrorStreak != 0 || m.ContextStats.WorkTurns == 0 {
+		t.Fatalf("successful reply did not clear the streak: %+v", m.ContextStats)
+	}
+}

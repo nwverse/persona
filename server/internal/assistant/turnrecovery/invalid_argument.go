@@ -139,7 +139,7 @@ func StoppedTransientLine(l i18n.Lang, assistant, rateLimited, capacityUnavailab
 	case capacityUnavailable:
 		return i18n.T(l, "assistant-agents_work.capacity_queued_stopped")
 	case upstreamUnavailable:
-		return textfmt.Clip(textfmt.OneLine(i18n.T(l, "assistant-agents_work.upstream_unavailable_stopped", i18n.Args{"error": errText})), 120)
+		return textfmt.Clip(textfmt.OneLine(i18n.T(l, "assistant-agents_work.upstream_unavailable_stopped", i18n.Args{"error": errText})), 300)
 	default:
 		return textfmt.Clip(textfmt.OneLine(i18n.T(l, "assistant-agents_work.model_error", i18n.Args{"error": errText})), 60)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,11 +24,6 @@ import (
 )
 
 // ---- acting ----
-
-// accountExhaustionRetryAllowed applies the opt-in account-pool budget across all conversations.
-func accountExhaustionRetryAllowed(c proto.Session, retries, limit int) bool {
-	return !modelretry.AccountExhausted(c.TurnError) || retries < max(limit, 0)
-}
 
 const maxRateLimitRetries = 2
 
@@ -54,7 +50,7 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 	switch {
 	case modelretry.LocalNetworkFailure(fullErr):
 		reason = "local network or DNS failure"
-	case !accountExhaustionRetryAllowed(c, e.Retries, cfg.AccountExhaustionMaxRetries):
+	case !models.AccountPoolRetryAllowed(c, e.Retries, cfg.AccountExhaustionMaxRetries):
 		reason = fmt.Sprintf("account pool exhausted (budget %d, sent %d)", cfg.AccountExhaustionMaxRetries, e.Retries)
 	case !turnrecovery.DesyncRetryAllowed(c, e.Retries):
 		e.WakeAt, w.WakeAt, e.Retries = nil, time.Time{}, 0
@@ -71,6 +67,11 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 		}
 	case limited && e.RateLimitRetries >= w.Max:
 		reason = fmt.Sprintf("rate-limit retry budget exhausted (sent %d, budget %d)", e.RateLimitRetries, w.Max)
+	case !modelretry.AccountExhausted(fullErr) && turnrecovery.RepeatedUpstreamFailure(sessionTurnErrorCode(c), c.TurnErrorCode):
+		// The node's streak survives a new wake and a reset of e.Retries. After two consecutive no-work failures,
+		// replaying the same context is more likely to repeat a deterministic rejection than to recover; stop now
+		// instead of spending the whole retry budget, and let the configured gateway fallback try another channel.
+		reason = fmt.Sprintf("repeated no-progress upstream failures (sent %d)", e.Retries)
 	case e.Retries >= maxRetries:
 		reason = fmt.Sprintf("transient retry budget exhausted (sent %d, budget %d)", e.Retries, maxRetries)
 	case c.Launcher != "":
@@ -84,8 +85,8 @@ func (s *Service) stopTransientRetry(ctx context.Context, machine string, c prot
 	e.WakeAt, w.WakeAt = nil, time.Time{}
 	w.Line = stoppedTransientLine(s.lang(ctx), c, errText)
 	s.logf("work %s/%s: not continued: %s", machine, short(c.SessionID), reason)
-	return true, c.Assistant && !modelretry.AccountExhausted(c.TurnError) && !modelretry.LocalNetworkFailure(fullErr) && modelretry.GatewayOrUpstreamFailure(c.TurnError) &&
-		!upstreamInvalidArgument(c)
+	return true, turnrecovery.GatewayBackupAllowed(c.Assistant, modelretry.AccountExhausted(c.TurnError),
+		modelretry.LocalNetworkFailure(fullErr), modelretry.GatewayOrUpstreamFailure(c.TurnError), upstreamInvalidArgument(c))
 }
 
 // A policy stop keeps its retry budget in the work state. A sent or cancelled
