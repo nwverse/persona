@@ -173,7 +173,7 @@ const trackRegistryTTL = 30 * time.Second
 // trackRegistry caches the registry: read at most once a TTL, and dropped when the registry changes.
 type trackRegistry struct {
 	docs       *spacestore.Store
-	documentDB *db.DB
+	documentDB spacestore.Repository
 	mu         sync.Mutex
 	at         time.Time
 	list       []trackEntry

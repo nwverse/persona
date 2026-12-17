@@ -12,6 +12,19 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// Repository is implemented by the manager's repository store and its embedded database.
+type Repository interface {
+	SpaceDoc(context.Context, string) (db.SpaceDoc, error)
+	InitSpaceDoc(context.Context, db.SpaceDoc) (db.SpaceDoc, error)
+	ChangeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, string, string) (db.SpaceDoc, error)
+	MergeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, db.SpaceDoc) (db.SpaceDoc, error)
+	SpaceDocHistory(context.Context, string) ([]db.SpaceDoc, error)
+	SpaceNodeSync(context.Context, string, string) (string, error)
+	MarkSpaceSynced(context.Context, db.SpaceDoc, string) error
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+}
+
 // Fleet supplies live trust decisions. An offline member can block import but never receive a call.
 type Fleet interface {
 	Directory(context.Context, string) string
@@ -127,6 +140,6 @@ func (s *Store) call(ctx context.Context, id string, v db.SpaceDoc, c w.SpaceMDC
 	return s.fleet.Call(ctx, id, c)
 }
 
-func New(ctx context.Context, d *db.DB, f Fleet, log func(string, ...any)) *Store {
+func New(ctx context.Context, d Repository, f Fleet, log func(string, ...any)) *Store {
 	return &Store{ctx: ctx, db: d, fleet: f, log: log}
 }

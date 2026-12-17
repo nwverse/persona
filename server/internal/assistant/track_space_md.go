@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,14 +41,14 @@ func (s *Service) documentHTTP(w http.ResponseWriter, r *http.Request) {
 type documentFleet struct{ s *Service }
 
 func (s *Service) spaceDocs() *spacestore.Store {
-	d, _ := s.store().(*db.DB)
+	d, ok := s.store().(spacestore.Repository)
+	if !ok {
+		return nil
+	}
 	r := &s.trackReg
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if d == nil && r.documentDB != nil {
-		return nil
-	}
-	if d != nil && d != r.documentDB {
+	if d != r.documentDB {
 		r.documentDB = d
 		r.docs = spacestore.New(s.runCtx(), d, documentFleet{s}, s.logf)
 	}

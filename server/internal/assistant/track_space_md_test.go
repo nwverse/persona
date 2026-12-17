@@ -10,14 +10,20 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/spacestore"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func documentService(t *testing.T) (*Service, *fakeHub, *spaceMDNode) {
 	s, f, n := spaceMDService(t)
-	s.trackReg.docs = spacestore.New(t.Context(), todoTestDB(t), documentFleet{s}, s.logf)
+	st := repositorystore.New(todoTestDB(t))
+	if err := st.InsertTrack(t.Context(), db.Track{Slug: "qa-plain", Kind: trackKindSpace, Title: "QA plain", Template: trackTemplateSpace}); err != nil {
+		t.Fatal(err)
+	}
+	s.setStore(func() Store { return st })
+	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	return s, f, n
 }
 func waitDocument(t *testing.T, s *Service) {
@@ -90,12 +96,9 @@ func TestTrackSpaceMDRoutes(t *testing.T) {
 func TestSpaceStateUpdateTool(t *testing.T) {
 	ctx := context.Background()
 	s, _, n := documentService(t)
-	if toolListed(s.Tools(ctx), spaceStateTool) {
-		t.Fatal("space_state_update is in the assistant's shared list")
-	}
-	if !toolListed(s.ToolsFor(ctx, "server", "plain-00-0000"), spaceStateTool) ||
+	if toolListed(s.Tools(ctx), spaceStateTool) || !toolListed(s.ToolsFor(ctx, "server", "plain-00-0000"), spaceStateTool) ||
 		!toolListed(s.sessionMCPTools(ctx, "server", "plain-00-0000", true, false), spaceStateTool) {
-		t.Fatal("the space's conversation lacks space_state_update")
+		t.Fatal("incorrect state tool visibility")
 	}
 	for _, sid := range []string{"main-0000-0000", "sleep-000-0000"} {
 		if toolListed(s.sessionMCPTools(ctx, "server", sid, true, false), spaceStateTool) {
@@ -142,7 +145,6 @@ func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
 		return out, bad
 	}
 
-	// As the hub notes it (start.go requestOrigin): origin extension, ref and opener the extension's id.
 	s.originSet(ctx, "server", sid, OriginExtension, testSpaceKindOwner, testSpaceKindOwner)
 	if !s.outwardReader(ctx, "server", sid) {
 		t.Fatal("the fixture's conversation is not an outward reader: the test no longer reproduces the refusal")
@@ -169,7 +171,6 @@ func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
 		}
 	}
 
-	// A kind the hub does not say the owner of (an older hub) opens nothing up.
 	s.originSet(ctx, "server", sid, OriginExtension, testSpaceKindOwner, testSpaceKindOwner)
 	s.trackKindsExt = ownerlessTrackKinds{}
 	s.tracksChanged()
@@ -178,7 +179,6 @@ func TestSpaceStateUpdateFromTheSpaceKindsOwnConversation(t *testing.T) {
 		t.Errorf("an ownerless kind: not refused: %s", out)
 	}
 
-	// The user's own conversation in the space was never an outward reader and still writes.
 	installTestTrackKinds(s)
 	s.tracksChanged()
 	s.originSet(ctx, "server", sid, OriginUser, "", "")

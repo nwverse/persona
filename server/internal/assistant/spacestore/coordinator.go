@@ -5,13 +5,11 @@ import (
 	"errors"
 	"sync"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 type Store struct {
 	ctx   context.Context
-	db    *db.DB
+	db    Repository
 	fleet Fleet
 	log   func(string, ...any)
 	lanes sync.Map
