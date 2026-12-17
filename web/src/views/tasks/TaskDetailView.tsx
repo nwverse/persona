@@ -17,7 +17,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { TaskDetailSections, type DetailTab } from "./TaskDetailSections";
 import { useUILab } from "../../lib/ui-lab-preferences";
 import { announceRolePipelineChange, startRolePipeline, type RolePipelineStage } from "../../lib/role-pipeline";
-import { defaultManager } from "../../lib/manager-choice";
+import { defaultManager, sameManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
 import {
   deleteExternalBinding,
@@ -35,12 +35,17 @@ import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
 import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import {
+  deliveryGateSettingsHref,
+  findPRAuthReadFailure,
+  githubAuthSettingsHref,
+} from "../../lib/delivery-verification";
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { DecisionLaterNotice, useDecisionLater } from "../../features/tasks/DecisionLater";
-import { Button, cx, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
+import { Button, cx, Dialog, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { sayStillRunning } from "../../lib/still-running";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { DisclosureSection } from "../../ui/DisclosureSection";
@@ -343,28 +348,33 @@ function causeLabel(kind: string): string {
   }
 }
 
-function DecisionRichText({ text }: { text: string }) {
-  const segments = useMemo(() => tokenizeDecisionText(text), [text]);
+// A linked session is a typed source reference. Untrusted receipt text still goes through
+// the task's web-only URL tokenizer and can never manufacture an internal navigation target.
+function DecisionRichText({ text, session }: { text: string; session?: never } | { text?: never; session: TodoAgent }) {
+  const segments = useMemo(() => session
+    ? [{ kind: "link" as const, session, href: href({ name: "session", mid: session.machine_id, sid: session.session_id }) }]
+    : tokenizeDecisionText(text), [text, session]);
   return (
     <>
       {segments.map((seg, idx) => {
         if (seg.kind !== "link") return <span key={idx}>{seg.text}</span>;
-        // Keep the trailing character paired with the external icon so the icon never orphans on its own line.
-        const head = seg.label.slice(0, -1);
-        const tail = seg.label.slice(-1);
+        // Keep the trailing character paired with its icon.
+        const label = "session" in seg ? t("tasks-core.agent_open") : seg.label;
+        const head = label.slice(0, -1);
+        const tail = label.slice(-1);
         return (
           <a
             key={`${idx}-${seg.href}`}
             href={seg.href}
-            target="_blank"
+            target={session ? undefined : "_blank"}
             rel="noopener noreferrer"
-            title={seg.href}
+            title={session ? session.title : seg.href}
             className="tasks-core-decision-link"
           >
             {head}
             <span className="whitespace-nowrap">
               {tail}
-              <Icon name="external" size={11} stroke={2} className="tasks-core-decision-link-icon" />
+              <Icon name={session ? "chat" : "external"} size={11} stroke={2} className="tasks-core-decision-link-icon" />
             </span>
           </a>
         );
@@ -806,6 +816,8 @@ export function TaskDetailView({
   const task = detail?.task;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const targetManager = task?.manager || requestedManager || undefined;
+  const assistantDeliveryGate = useStore((s) =>
+    s.assistant && sameManager(s.assistant.manager, targetManager) ? s.assistant.delivery_gate : undefined);
   // Hand to an Agent (D4, #24893): the To-dos page's own dialog, on the to-do with the task's id (one ledger, one id)
   const [handingOver, setHandingOver] = useState(false);
   // its chunk once there is a button to press, off the first screen
@@ -1841,6 +1853,11 @@ export function TaskDetailView({
   const terminal = isTerminalTaskPhase(task.phase);
   const parsedPhase = parseCoreTaskPhase(task.phase);
   const tone = taskPhaseTone(task.phase);
+  const prAuthFailure = findPRAuthReadFailure(task, assistantDeliveryGate);
+  const settingsManager = isMultiAssistant ? targetManager : undefined;
+  const automationSettingsUrl = deliveryGateSettingsHref(settingsManager);
+  const githubAuthSettingsUrl = githubAuthSettingsHref(settingsManager);
+  const openSettings = (url: string) => navigate(url);
   const waitKey = taskWaitKey(task.wait);
   const waitReasonText = taskWaitWords(task.wait);
   const showStageBar = task.stage_kind !== "general" && todoStageIndex(task.stage) >= 0;
@@ -2195,12 +2212,6 @@ export function TaskDetailView({
               </div>
             )}
 
-            {rolesOn && task.role_pipeline && (
-              <Suspense fallback={null}>
-                <RolePipelineRail todoId={task.id} manager={task.manager} />
-              </Suspense>
-            )}
-
             {/* Structured Hero: Title, concise single-line meta & prominent wait banner */}
             <section className="task-detail-hero">
               <div className="flex flex-col gap-1">
@@ -2356,6 +2367,53 @@ export function TaskDetailView({
               />
             )}
 
+            {prAuthFailure && (
+              <section
+                role="status"
+                className="task-detail-delivery-auth-notice"
+                data-testid="task-delivery-auth-notice"
+              >
+                <div className="task-detail-delivery-auth-head">
+                  <Icon name="warning" size={15} stroke={2.1} className="mt-0.5 shrink-0 text-orange" />
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-meta font-semibold text-ink [overflow-wrap:anywhere]">
+                        {t("tasks-core.delivery_pr_auth_title")}
+                      </span>
+                      <Pill tone="orange">{t("tasks-core.delivery_pr_auth_badge")}</Pill>
+                    </div>
+                    <p className="m-0 text-label leading-relaxed text-ink-2 [overflow-wrap:anywhere]">
+                      {t("tasks-core.delivery_pr_auth_body")}
+                    </p>
+                  </div>
+                </div>
+                <div className="task-detail-delivery-auth-actions">
+                  {/* opens Automation settings at #delivery-gate to adjust the completion rule */}
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="gear"
+                    testId="task-delivery-auth-automation"
+                    className="pointer-coarse:min-h-11"
+                    onClick={() => openSettings(automationSettingsUrl)}
+                  >
+                    {t("tasks-core.delivery_pr_auth_open_automation")}
+                  </Button>
+                  {/* opens the GitHub connector detail to configure authentication */}
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="git"
+                    testId="task-delivery-auth-repositories"
+                    className="pointer-coarse:min-h-11"
+                    onClick={() => openSettings(githubAuthSettingsUrl)}
+                  >
+                    {t("tasks-core.delivery_pr_auth_open_connector")}
+                  </Button>
+                </div>
+              </section>
+            )}
+
             {later && <DecisionLaterNotice later={later} busy={laterAction.busy}
               onResume={laterAction.canDefer ? () => laterAction.resume(later) : undefined} />}
             {!later && (visibleAsk || activeDismissal) && (
@@ -2496,6 +2554,17 @@ export function TaskDetailView({
                   </>
                 )}
               </section>
+            )}
+
+            {rolesOn && task.role_pipeline && (
+              <Suspense fallback={null}>
+                <RolePipelineRail key={paneTaskKey} todoId={task.id} manager={task.manager} workflow={{
+                  summary: task.role_pipeline,
+                  userCheck: task.supervision?.state === "user_check" && !task.done_at,
+                  linkedAgents,
+                  EvidenceText: DecisionRichText,
+                }} />
+              </Suspense>
             )}
             </>}
             stage={tabbed && stageBar}

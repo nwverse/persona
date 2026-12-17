@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -119,7 +120,7 @@ func TestAssistantManualCompactionRejectsCanceledExternalRequest(t *testing.T) {
 	launcher := proto.ExternalLauncherName("example-adapter", "example-target")
 	in := &stdinBuf{}
 	p := &assistantProc{id: id, agent: "claude", launcher: launcher, stdin: in}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 	n.state.put(id, sessionState{Launcher: launcher})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -142,7 +143,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	in := &stdinBuf{}
 	p := &assistantProc{id: id, agent: "claude", stdin: in, busy: true}
-	n.procs[id] = p
+	n.processes.Register(id, "", p)
 	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
 	state := func() proto.Compaction {
 		t.Helper()
@@ -201,7 +202,7 @@ func TestAssistantManualCompaction(t *testing.T) {
 	if c := state(); c.State != proto.CompactionRunning {
 		t.Fatalf("its process is still there: %+v", c)
 	}
-	delete(n.procs, id) // it exited, or the node restarted under it
+	n.processes.Forget(id, "", n.processes.Session(id)) // it exited, or the node restarted under it
 	n.sweepCompactions()
 	if c := state(); c.State != proto.CompactionFailed || !strings.Contains(c.Error, "进程退出") {
 		t.Fatalf("its process is gone: %+v", c)
@@ -226,7 +227,7 @@ func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
 			n.state.put(id, sessionState{IsMain: main})
 			in := &stdinBuf{}
 			p := &assistantProc{id: id, agent: "claude", stdin: in, busy: true}
-			n.procs[id] = p
+			n.processes.Register(id, "", p)
 			if code := refusalCode(n.assistantCompact(t.Context(), id, false)); code != "busy" {
 				t.Fatalf("answering: %q", code)
 			}
@@ -251,25 +252,56 @@ func TestAssistantManualCompactionDoesNotRequireMain(t *testing.T) {
 	}
 }
 
+func TestCompactDiscussionReload(t *testing.T) {
+	n := assistantNode(t)
+	n.dir = t.TempDir()
+	const id = reportSession
+	st := sessionState{Launcher: "claude", CompactProfile: compaction.Discussion()}
+	n.state.put(id, st)
+	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Tail?"}}`))
+	n.state.beginLoad()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if n.captureCompactEvidence(ctx, id, st) || ctx.Err() == nil || compaction.Load(n.dir, id) != "" {
+		t.Fatal("published before state load")
+	}
+	n.state.update(id, func(v *sessionState) bool {
+		v.DiscussionLedger = `{"version":1,"revision":3,"session":"` + id + `","Question":["Tail"],"Evidence":["local.md:1"]}`
+		return true
+	})
+	st.DiscussionLedger = `{"version":1,"revision":3,"session":"` + id + `","Question":["Original"]}`
+	n.state.merge(map[string]sessionState{id: st})
+	n.state.endLoad()
+	loaded, _ := n.state.get(id)
+	if !strings.Contains(loaded.DiscussionLedger, "local.md:1") || !n.captureCompactEvidence(t.Context(), id, st) || !strings.Contains(compaction.Load(n.dir, id), "Original") {
+		t.Fatal("lost loaded question")
+	}
+}
+
 func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: "discussion"})
 	proc, in := reapTestProc(id, 2*assistantIdleTimeout)
-	n.procs[id] = proc
+	n.processes.Register(id, "", proc)
 	n.compactIdle(proc)
-	if closes, writes := in.counts(); closes != 1 || writes != 0 || n.procs[id] != nil || !proc.compacted {
+	if closes, writes := in.counts(); closes != 1 || writes != 0 || n.processes.Session(id) != nil || !proc.compacted {
 		t.Fatal("did not release the idle process without compacting")
 	}
 	proc, _ = reapTestProc(id, 2*assistantIdleTimeout)
 	buf := &stdinBuf{}
 	proc.stdin = buf
-	n.procs[id] = proc
+	n.processes.Register(id, "", proc)
 	n.dir = t.TempDir()
 	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
-	_, _ = n.handleHook(t.Context(), sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)})
-	if !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
-		t.Fatal("missing PreCompact evidence")
+	req := sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)}
+	owns := func(session string) bool { return session == id }
+	if leaked, _ := n.handleHookWithResult(t.Context(), req, func(string) bool { return false }, nil); leaked != nil || compaction.Load(n.dir, id) != "" {
+		t.Fatal("foreign hook accessed discussion")
+	}
+	out, err := n.handleHookWithResult(t.Context(), req, owns, nil)
+	if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") || !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
+		t.Fatal("missing hook output", out, err)
 	}
 	n.compactIdle(proc)
 	if !strings.Contains(buf.String(), "/compact discussion") {
@@ -293,70 +325,23 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	if got := compaction.Load(n.dir, id); strings.Contains(got, "guide.md:42") || !strings.Contains(got, "next.md:10") {
 		t.Fatal(got)
 	}
-}
-
-func TestHandoffReadsTheLastSummaryAndWhatCameAfter(t *testing.T) {
-	items := []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "压缩前的问题"},
-		{Seq: 5, Role: "user", Kind: proto.KindText, Text: "<persona-context kind=\"context\" title=\"接上旧主对话\" url=\"\">\n更早的\n</persona-context>\n<persona-context>\n快照\n</persona-context>\n之后的问题"},
-		{Seq: 6, Role: "assistant", Kind: proto.KindToolUse, Text: "工具"},
-		{Seq: 7, Role: "assistant", Kind: proto.KindText, Text: strings.Repeat("长", handoffTurnMax+50)},
-		{Seq: 8, Role: "system", Kind: proto.KindNotice, Text: "提示"},
-		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "<persona-context kind=\"context\" title=\"接上旧主对话\" url=\"\">\n更早的\n</persona-context>\n<persona-context>\n快照\n</persona-context>\n"},
+	n.setPath(id, file)
+	out, err = n.handleHookWithResult(t.Context(), req, owns, nil)
+	merged, ok := out.(string)
+	if !ok || err != nil || strings.Count(merged, "guide.md:42") != 2 || !strings.Contains(merged, "next.md:10") {
+		t.Fatal("missing merged discussion", out, err)
 	}
-	got := recentTurns(items, 4, false)
-	if len(got) != 2 || got[0] != (HandoffTurn{Role: "user", Text: "之后的问题"}) || got[1].Role != "assistant" ||
-		len([]rune(got[1].Text)) != handoffTurnMax+1 {
-		t.Fatalf("recent: %+v", got)
+	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
+		t.Fatal("disabled instructions emitted text")
 	}
-	var many []proto.Item
-	for i := range 40 {
-		many = append(many, proto.Item{Seq: i + 1, Role: "user", Kind: proto.KindText, Text: strings.Repeat("字", 700)})
-	}
-	got = recentTurns(many, 0, false)
-	total := 0
-	for _, t := range got {
-		total += len([]rune(t.Text))
-	}
-	if len(got) == 0 || len(got) > handoffTurns || total > handoffRecentMax || got[len(got)-1].Text != many[39].Text {
-		t.Fatalf("bounded, newest kept: %d messages, %d characters", len(got), total)
-	}
-}
-
-// With skip_background (assistant.main_handoff_skips_background) the recent messages a new main conversation carries
-// are the owner's own exchanges: a round the owner did not start (here supervision and a patrol) is left out with the
-// replies and tools it ran; without it, every round's text is carried as before.
-func TestHandoffCanLeaveTheBackgroundRoundsOut(t *testing.T) {
-	items := []proto.Item{
-		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "plan the trip", ClientMsgID: "m1"},
-		{Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Here is a plan."},
-		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "check the build task", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
-		{Seq: 4, Role: "assistant", Kind: proto.KindToolUse, Text: "tool"},
-		{Seq: 5, Role: "user", Kind: proto.KindToolResult, Text: "result"},
-		{Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "The build task is on track."},
-		{Seq: 7, Role: "user", Kind: proto.KindText, Text: "daily check", Source: &proto.MessageSource{Kind: proto.SourcePatrol}},
-		{Seq: 8, Role: "assistant", Kind: proto.KindText, Text: "Nothing new."},
-		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "book the hotel", ClientMsgID: "m2"},
-		{Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Booked."},
-	}
-	text := func(turns []HandoffTurn) []string {
-		var out []string
-		for _, turn := range turns {
-			out = append(out, turn.Text)
-		}
-		return out
-	}
-	all := text(recentTurns(items, 0, false))
-	if want := []string{"plan the trip", "Here is a plan.", "check the build task", "The build task is on track.", "daily check", "Nothing new.", "book the hotel", "Booked."}; strings.Join(all, "|") != strings.Join(want, "|") {
-		t.Fatalf("every round: %q", all)
-	}
-	own := text(recentTurns(items, 0, true))
-	if want := []string{"plan the trip", "Here is a plan.", "book the hotel", "Booked."}; strings.Join(own, "|") != strings.Join(want, "|") {
-		t.Fatalf("the owner's own: %q", own)
-	}
-	// a round that started before the last summary is still followed past it: its reply is left out too
-	if own := text(recentTurns(items, 4, true)); strings.Join(own, "|") != "book the hotel|Booked." {
-		t.Fatalf("after the summary: %q", own)
+	n.state.update(id, func(v *sessionState) bool {
+		v.CompactProfile = compaction.Delivery()
+		v.CompactInstructions = "delivery"
+		return true
+	})
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
+		t.Fatal("delivery emitted discussion data", out, err)
 	}
 }
 
@@ -401,7 +386,7 @@ func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
 		t.Fatalf("only_running on a room that is not running: %q", code)
 	}
 	n.mu.Lock()
-	p := n.procs[room]
+	p := n.processes.Session(room)
 	n.mu.Unlock()
 	if st, _ := n.state.get(room); p != nil || st.Compaction != nil {
 		t.Fatalf("only_running started it: process %v, compaction %+v", p != nil, st.Compaction)
@@ -509,7 +494,7 @@ func TestCompactingAGuestOnAnotherAgentIsRefused(t *testing.T) {
 			t.Fatalf("%s started on a Codex launcher: %v", id, err)
 		}
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		if st, _ := n.state.get(id); p != nil || st.Compaction != nil {
 			t.Fatalf("%s: process %v, compaction %+v", id, p != nil, st.Compaction)
@@ -541,7 +526,7 @@ func TestCompactingOnlyRunningLeavesAStoppedOneAlone(t *testing.T) {
 		t.Fatalf("only_running on a room that is not running: %v", err)
 	}
 	n.mu.Lock()
-	p := n.procs[room]
+	p := n.processes.Session(room)
 	n.mu.Unlock()
 	if st, _ := n.state.get(room); p != nil || st.Compaction != nil {
 		t.Fatalf("only_running: process %v, compaction %+v", p != nil, st.Compaction)

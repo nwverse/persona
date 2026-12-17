@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -880,7 +881,7 @@ func (n *Node) notifyEcho(r echoRecord) {
 type echoCheck struct {
 	state    proto.SessionEchoState
 	record   echoRecord
-	previous *sendRecord
+	previous *sessionexec.Receipt
 	after    echoAfter
 }
 
@@ -888,7 +889,7 @@ type echoCheck struct {
 func (n *Node) checkEcho(ctx context.Context, id, clientMsgID string) echoCheck {
 	check := n.readEcho(ctx, id, clientMsgID)
 	if check.state == proto.EchoKnownUnseen {
-		previous, canRetry := n.sends.completed(clientMsgID)
+		previous, canRetry := n.execution().Deliveries().Completed(clientMsgID)
 		if !canRetry {
 			return echoCheck{state: proto.EchoUnknown}
 		}
@@ -990,7 +991,7 @@ func (n *Node) echoed(id string, f *transcript.File, items []proto.Item) []proto
 	items = n.echoes.tag(id, echoInTranscript, items)
 	items = n.automaticCompactItems(id, f, items)
 	if f != nil && n.isAssistantSession(id) {
-		items = f.FoldBackgroundPlaceholders(items)
+		items = f.FoldBackgroundPlaceholdersWith(items, func(b []proto.Item) []proto.Item { return n.echoes.tag(id, echoInTranscript, b) })
 	}
 	markTextLang(items) // the reply's language, for the apps (text_lang.go)
 	return items

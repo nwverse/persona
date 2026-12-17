@@ -100,6 +100,7 @@ go server/cmd/volc volc
 go server/cmd/web-publishing web-publishing
 go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
+go server/internal/actionbatch core
 go server/internal/agentexec core
 go server/internal/agentprompt core
 go server/internal/agentref core
@@ -121,6 +122,7 @@ go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
 go server/internal/assistant/acceptgap core
 go server/internal/assistant/acceptlanding core
+go server/internal/assistant/actionbatchhost core
 go server/internal/assistant/activityread core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/acceptexpiry core
@@ -284,6 +286,7 @@ go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
+go server/internal/assistant/inboxview/inboxviewtest core
 go server/internal/assistant/inboxvisibility core
 go server/internal/assistant/infoaccess core
 go server/internal/assistant/infotag core
@@ -384,6 +387,7 @@ go server/internal/assistant/ownerwords/triage/sorting core
 go server/internal/assistant/ownerwords/triage/sorting/sortingadapt core
 go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
+go server/internal/assistant/outboundcomposeadapt core
 go server/internal/assistant/outboundscan core
 go server/internal/assistant/outboundtext core
 go server/internal/assistant/outboundvoice core
@@ -529,6 +533,7 @@ go server/internal/assistant/tonecard/tonecardadapt core
 go server/internal/assistant/tonecardstore core
 go server/internal/assistant/tonecards core
 go server/internal/assistant/toolnodewait core
+go server/internal/assistant/toolscope core
 go server/internal/assistant/tooltelemetry core
 go server/internal/assistant/topics core
 go server/internal/assistant/topicsnapshot core
@@ -585,6 +590,8 @@ go server/internal/closeout core
 go server/internal/codexwake core
 go server/internal/collabwire core
 go server/internal/collab core
+go server/internal/compaction core
+go server/internal/compaction/discussion core
 go server/internal/compat core
 go server/internal/compatprobe core
 go server/internal/component core
@@ -661,6 +668,7 @@ go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/federation core
 go server/internal/hub/httpauth core
+go server/internal/hub/hubttft core
 go server/internal/hub/keptentry core
 go server/internal/hub/machinecards core
 go server/internal/hub/machineid core
@@ -671,6 +679,7 @@ go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
+go server/internal/hub/sessioncache core
 go server/internal/hub/setuproutestest core
 go server/internal/hub/storeguard core
 go server/internal/hub/todocreate core
@@ -727,15 +736,19 @@ go server/internal/netaddr core
 go server/internal/netproxy core
 go server/internal/netshape core
 go server/internal/node core
+go server/internal/node/actionbatchgate core
 go server/internal/node/agycompactiontest core
 go server/internal/node/agyfilelinks core
 go server/internal/node/agyfulltext core
+go server/internal/node/agygeminidir core
 go server/internal/node/agypanebind core
 go server/internal/node/agyplan core
 go server/internal/node/agyprofile core
 go server/internal/node/agyprofiletest core
+go server/internal/node/agypromptnotice core
 go server/internal/node/agyquota core
 go server/internal/node/agysubagent core
+go server/internal/node/agytranscripttest core
 go server/internal/node/agyusagedir core
 go server/internal/node/bgmatch core
 go server/internal/node/checkpointrewind core
@@ -799,6 +812,7 @@ go server/internal/orcart/orcarttest core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core
 go server/internal/outboxcli core
+go server/internal/outboundcompose core
 go server/internal/pageruntime core
 go server/internal/passwordpake core
 go server/internal/pgdocker core
@@ -833,6 +847,9 @@ go server/internal/runtimepkg/gen core
 go server/internal/scriptcli core
 go server/internal/secretkey core
 go server/internal/selfprofile core
+go server/internal/sessionexec core
+go server/internal/sessionexec/assistant core
+go server/internal/sessionhandoff core
 go server/internal/sessionhistory core
 go server/internal/sessionhistory/historyread core
 go server/internal/sessionhistory/historywire core
@@ -1033,6 +1050,7 @@ web web/src/assets core
 web web/src/assets/rpg-roles core
 web web/src/components core
 web web/src/core core
+web web/src/core/ui-contracts core
 web web/src/features core
 web web/src/features/external-sources core
 web web/src/features/tasks core

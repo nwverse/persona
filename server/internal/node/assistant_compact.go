@@ -12,10 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -43,7 +41,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (*assistantProc
 	defer n.mu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if n.procs[id] != p || !p.alive() || p.workingLocked() {
+	if n.processes.Session(id) != p || !p.alive() || p.workingLocked() {
 		return nil, false
 	}
 	return n.takeAssistantLocked(id), true
@@ -64,7 +62,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		ctx, finish = n.beginExternalStartup(ctx, id)
 		defer finish()
 	}
-	defer n.assistantLife.lock(id)() // not while a send or a restore has this conversation's process (model_restore.go)
+	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
 	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {
@@ -73,7 +71,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 	}()
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if err := n.checkLiveAssistantDir(p); err != nil {
 		return err
@@ -568,7 +566,7 @@ func (n *Node) sweepCompactions() {
 		}
 		recordStart := st.Compaction.StartedAt
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		switch {
 		case p == nil || !p.alive():
@@ -628,17 +626,21 @@ func compactFailure(lang i18n.Lang, canceled, isError bool, result string, detai
 
 // ---- what a new main conversation is told about the old one ----
 
-const (
-	handoffTurnMax   = 800  // characters of each recent message
-	handoffRecentMax = 6000 // characters of the recent messages together
-	handoffTurns     = 12
-	handoffPageLimit = 400
-)
+const handoffPageLimit = 400
 
-// HandoffTurn is one recent message of a conversation handed off: role user or assistant.
+// HandoffTurn is the wire representation of a recent message.
 type HandoffTurn struct {
 	Role string `json:"role"`
 	Text string `json:"text"`
+}
+
+func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
+	turns := compaction.RecentTurns(items, after, skipBackground)
+	out := make([]HandoffTurn, len(turns))
+	for i, turn := range turns {
+		out[i] = HandoffTurn(turn)
+	}
+	return out
 }
 
 // Handoff is what assistant.handoff reads from a conversation: its latest compaction summary ("" when it was never
@@ -718,49 +720,6 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
 	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes), Recent: recentTurns(page, at, skipBackground)}, nil
-}
-
-// recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within
-// handoffTurns messages and handoffRecentMax characters. With skipBackground, the messages of background rounds
-// (prompts.BackgroundRounds: supervision, follow-ups, patrols, other conversations' messages, task notices, and the
-// replies to them) are left out, so only the owner's own exchanges are carried.
-func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
-	out := []HandoffTurn{}
-	var rounds prompts.BackgroundRounds
-	for _, it := range items {
-		if background := rounds.In(it); skipBackground && background {
-			continue
-		}
-		if it.Seq <= after || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
-			continue
-		}
-		text := strings.TrimSpace(compat.StripContextBlocks(it.Text, "", true))
-		if text == "" {
-			continue
-		}
-		out = append(out, HandoffTurn{Role: it.Role, Text: clipHandoff(text, handoffTurnMax)})
-	}
-	if len(out) > handoffTurns {
-		out = out[len(out)-handoffTurns:]
-	}
-	total := 0
-	for i := len(out) - 1; i >= 0; i-- { // the newest are kept
-		total += len([]rune(out[i].Text))
-		if total > handoffRecentMax {
-			return out[i+1:]
-		}
-	}
-	return out
-}
-
-// clipHandoff clips one recent message turn in runes. Compaction summaries use the shared byte ceiling in
-// textfmt.ClipHandoffSummaryBytes instead.
-func clipHandoff(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "…"
 }
 
 // assistantCompactCommand supplies configured instructions for explicit and idle Claude compactions. Automatic

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,10 +55,10 @@ func questionInteraction(in hookInput, ix *proto.Interaction) bool {
 // handleHook returns the JSON Claude Code should read from the hook's stdout, or nil to let the TUI decide;
 // errNodeGone when this node lost the hub before the phone answered.
 func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
-	return n.handleHookWithResult(ctx, req, nil)
+	return n.handleHookWithResult(ctx, req, nil, nil)
 }
 
-func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach func(string, string, any) any) (any, error) {
+func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns func(string) bool, attach func(string, string, any) any) (any, error) {
 	var in hookInput
 	if json.Unmarshal(req.Input, &in) != nil {
 		return nil, nil
@@ -93,12 +94,12 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach
 	if !req.ReportOnly {
 		switch in.HookEventName {
 		case "PreCompact":
-			if !req.Resume && in.AgentID == "" && validID(sid) && n.isAssistantSession(sid) {
+			scan, cancel := context.WithTimeout(ctx, 1300*time.Millisecond)
+			defer cancel()
+			if !req.Resume && in.AgentID == "" && validID(sid) && n.awaitStateLoaded(scan) == nil && n.isAssistantSession(sid) {
 				st, ok := n.state.get(sid)
-				if guest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); ok && !guest {
-					if !compaction.Capture(ctx, n.dir, sid, n.claudeTranscript(sid, true), st.CompactProfile) {
-						n.logger.Printf("pre-compaction checkpoint unavailable")
-					}
+				if guest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); ok && !guest && (st.CompactProfile != compaction.Discussion() || owns != nil && owns(sid)) {
+					return n.preCompact(scan, sid, st), nil
 				}
 			}
 			return nil, nil
@@ -149,6 +150,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach
 		n.notifyHookEvent(ctx, req, in, stopSig)
 	}
 	if in.HookEventName == "PreToolUse" {
+		if reason, deny := turnresume.PreToolDeny(n, sid); deny {
+			return preToolDecision("deny", reason), nil
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
@@ -182,7 +186,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach
 	// A card of a headless conversation is placed in its directory, where it started, not where the model's last
 	// `cd` left the hook: a health conversation's card in health/reports or /tmp is still the health space's (#2368).
 	n.mu.Lock()
-	proc := n.procs[sid]
+	proc := n.processes.Session(sid)
 	n.mu.Unlock()
 	if proc != nil {
 		ix.Cwd = identity.CardCwd(proc.cwd, in.Cwd)
@@ -203,6 +207,11 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach
 
 	switch {
 	case in.HookEventName == "SessionStart":
+		if in.Source == "compact" {
+			if st, _ := n.state.get(sid); st.CompactProfile == compaction.Discussion() && (owns == nil || !owns(sid)) {
+				return nil, nil
+			}
+		}
 		if recovery := n.compactRecoveryStart(ctx, req, in); recovery != nil {
 			return recovery, nil
 		}
@@ -398,6 +407,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, attach
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
+		ix.LoopPathsVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.LoopPaths(in.ToolName, toolInput, in.Cwd)
+		ix.WorkspaceWriteVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
 		if foldOK {
 			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
 			ix.ToolInput = foldArgs

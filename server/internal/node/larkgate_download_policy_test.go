@@ -16,6 +16,9 @@ func newDownloadPolicyTestNode(t *testing.T, policy proto.CommandGatePolicy, mod
 	t.Helper()
 	home := t.TempDir()
 	work := filepath.Join(home, "work")
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(work, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +78,7 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 			n, fh, home, work := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, mode)
 			tmpSubdir := t.TempDir()
+			_ = os.Chmod(tmpSubdir, 0o700)
 			existingRegular := filepath.Join(tmpSubdir, "existing.png")
 			if err := os.WriteFile(existingRegular, []byte("ok"), 0o600); err != nil {
 				t.Fatal(err)
@@ -254,7 +258,7 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 
 		// 2. origin:inbox session -> DENY (Hard Redline 3)
 		nInbox, fhInbox, _, workInbox := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeDefault)
-		nInbox.procs[testThread].origin = originInbox
+		nInbox.processes.Session(testThread).origin = originInbox
 		res, err = nInbox.larkCheckOutcome(context.Background(), testThread, workInbox, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || res.decision != "deny" || len(fhInbox.interactions()) != 0 {
