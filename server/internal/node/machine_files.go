@@ -788,71 +788,11 @@ func (n *Node) machineFileTail(req proto.MachineFileTailRequest) (*proto.Machine
 		}
 	}
 
-	// Walk backwards from EOF in bounded chunks until we have lines+1 newlines or hit maxBytes.
-	const blockSize int64 = 32 << 10
-	readStart := max(int64(0), size-int64(maxBytes))
-	pos := size
-	var chunks [][]byte
-	totalRead := int64(0)
-	newlineCount := 0
-	// If the file ends with '\n', that trailing newline terminates the last line, so we need lines+1 newlines to find
-	// the start of the N-th line from the end.
-	targetNewlines := lines
-
-	for pos > readStart {
-		step := min(blockSize, pos-readStart)
-		pos -= step
-		chunk := make([]byte, step)
-		nr, rerr := f.ReadAt(chunk, pos)
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return nil, rerr
-		}
-		chunk = chunk[:nr]
-		if len(chunks) == 0 && len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
-			targetNewlines = lines + 1
-		}
-		chunks = append(chunks, chunk)
-		totalRead += int64(len(chunk))
-		newlineCount += bytes.Count(chunk, []byte{'\n'})
-		if newlineCount >= targetNewlines {
-			break
-		}
-	}
-
-	// Assemble collected chunks in forward order.
-	buf := make([]byte, 0, totalRead)
-	for i := len(chunks) - 1; i >= 0; i-- {
-		buf = append(buf, chunks[i]...)
-	}
-	offset := pos
-
-	// Trim to exact last N lines when we found enough newlines.
-	trimmedByLines := false
-	if newlineCount >= targetNewlines {
-		seen := 0
-		for i := len(buf) - 1; i >= 0; i-- {
-			if buf[i] == '\n' {
-				seen++
-				if seen == targetNewlines {
-					offset += int64(i + 1)
-					buf = buf[i+1:]
-					trimmedByLines = true
-					break
-				}
-			}
-		}
-	}
-
-	// If we stopped mid-file due to maxBytes (not on an exact line boundary), advance to the next full line.
-	if offset > 0 && !trimmedByLines {
-		if nl := bytes.IndexByte(buf, '\n'); nl >= 0 && nl+1 < len(buf) {
-			offset += int64(nl + 1)
-			buf = buf[nl+1:]
-		} else {
-			trimmed := trimLeadingPartialRune(buf)
-			offset += int64(len(buf) - len(trimmed))
-			buf = trimmed
-		}
+	// Walk backwards from EOF in bounded chunks to select the last lines within maxBytes. The
+	// windowing/line-trimming core lives in machinefile; this keeps the response assembly here.
+	buf, offset, _, terr := machinefile.TailWindow(f, size, lines, maxBytes)
+	if terr != nil {
+		return nil, terr
 	}
 
 	binary, mime := isBinaryPreviewContent(res.DisplayPath, buf, offset > 0, false)
