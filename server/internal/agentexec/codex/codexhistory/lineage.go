@@ -33,11 +33,15 @@ type Segment struct {
 	End *int64
 }
 
-// Thread is the subset of codexAppThread the lineage walk needs.
+// Thread is the subset of codexAppThread the lineage walk and writer need.
 type Thread struct {
-	ID          string
-	Paginated   bool
-	RolloutPath string
+	ID             string
+	Paginated      bool
+	RolloutPath    string
+	Cwd            string
+	Source         string
+	UpdatedAtMs    int64
+	IncludeRunning bool
 }
 
 // NewestFirst sorts paths by modification time, newest first (the historical

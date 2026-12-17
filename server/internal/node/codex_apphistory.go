@@ -1,18 +1,10 @@
 package node
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -214,227 +206,28 @@ func pruneCodexAppHistory(dir, tag string, live map[string]codexAppThread) {
 }
 
 // errCodexHistoryChanged: a turn the file has is not in the database as it was (the App rolled the chat back).
-var errCodexHistoryChanged = errors.New("a written turn changed")
+var errCodexHistoryChanged = codexhistory.ErrChanged
 
 type codexHistoryWrite struct {
 	turn           int64  // the last turn written (rollout_ordinal); the mark's when none was
 	turnID, status string // its turn_id, and its status in the database ("inProgress" for one written as interrupted)
 }
 
-// writeCodexAppHistory writes thread t's turns to path: when grow, those after the mark's last turn, appended (that turn
-// must still be the first the database gives, as it was: else errCodexHistoryChanged); else all of them, as a new file
-// (through a temporary one renamed over it) beginning with session_meta, and no file when no turn finished. A finished
-// turn is written as it streams in; the last turn while it still runs is left for later; one that never finished but has
-// turns after it is written as interrupted.
+// writeCodexAppHistory writes thread t's turns to path. The byte-exact streaming
+// writer and typed JSON envelope live in agentexec/codex/codexhistory; this is
+// the node adapter that resolves sqlite/zstd/project-item dependencies.
 func writeCodexAppHistory(ctx context.Context, db string, t codexAppThread, path string, mark codexHistoryMark, grow bool) (codexHistoryWrite, error) {
-	res := codexHistoryWrite{turn: -1}
-	if grow {
-		res = codexHistoryWrite{turn: mark.Turn, turnID: mark.TurnID, status: mark.Status}
-	}
-	sqlite, err := codexSQLiteProgram()
-	if err != nil {
-		return res, err
-	}
-	if !validID(t.ID) {
-		return res, fmt.Errorf("bad thread id")
-	}
-	// The output first: a process once started is always waited for.
-	var file *os.File
-	if grow {
-		file, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	} else {
-		file, err = os.CreateTemp(filepath.Dir(path), ".write-*")
-	}
-	if err != nil {
-		return res, err
-	}
-	defer func() {
-		file.Close()
-		if !grow {
-			os.Remove(file.Name()) // close first: Windows cannot remove the open temporary file
-		}
-	}()
-	w := bufio.NewWriterSize(file, 256<<10)
-	line := func(at time.Time, typ string, payload any) {
-		b, _ := json.Marshal(map[string]any{"timestamp": at.UTC().Format(time.RFC3339Nano), "type": typ, "payload": payload})
-		w.Write(b)
-		w.WriteByte('\n')
-	}
-
-	from := int64(-1)
-	if grow {
-		from = mark.Turn // read again: it must still be the turn written
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// One query, one snapshot: each turn (in order) with its items (in order); the mark's turn, read again only to see it
-	// is as it was, without its items. Every value is one line: JSON escapes control characters within its strings, so
-	// neither the separator nor a newline appears in one, and the line breaks it may have between values are blanked.
-	oneLine := func(col string) string {
-		return `REPLACE(REPLACE(COALESCE(` + col + `, ''), char(10), ' '), char(13), ' ')`
-	}
-	cte, err := codexHistoryTurnsSQL(filepath.Dir(db), t)
-	if err != nil {
-		return res, err
-	}
-	q := cte + fmt.Sprintf(`SELECT t.history_ordinal, t.turn_id, t.status, COALESCE(t.duration_ms, -1), `+oneLine("t.error_json")+`, `+
-		`COALESCE(i.created_at_ms, 0), COALESCE(i.item_type, ''), `+oneLine("i.item_json")+` FROM history t `+
-		`LEFT JOIN thread_items i ON i.thread_id = t.thread_id AND i.turn_id = t.turn_id AND t.history_ordinal > %d `+
-		`WHERE t.history_ordinal >= %d ORDER BY t.history_ordinal, i.rollout_ordinal`, from, from)
-	cmd := exec.CommandContext(ctx, sqlite, "-readonly", "-bail", "-noheader", "-list", "-separator", "\x1f", "-cmd", ".timeout 2000", codexDBTarget(db), q)
-	hideCodexSQLiteWindow(cmd)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return res, err
-	}
-	if err := cmd.Start(); err != nil {
-		return res, err
-	}
-
-	type turn struct {
-		ordinal     int64
-		id, status  string
-		durationMs  int64
-		errJSON     string
-		last        time.Time
-		final, done bool     // done: written before (the mark's turn)
-		held        [][2]any // a turn not finished: its items, written only once a later turn shows it ended
-		heldStart   time.Time
-	}
-	metaWritten := grow
-	startTurn := func(c *turn, at time.Time) {
-		if !metaWritten {
-			line(at, "session_meta", map[string]any{"id": t.ID, "cwd": t.Cwd, "originator": "Codex Desktop", "source": "vscode"})
-			metaWritten = true
-		}
-		line(at, "event_msg", map[string]any{"type": "task_started", "turn_id": c.id})
-	}
-	closeTurn := func(c *turn, aborted bool) {
-		closing := map[string]any{"type": "task_complete", "turn_id": c.id}
-		switch {
-		case aborted || c.status == "interrupted":
-			closing = map[string]any{"type": "turn_aborted", "turn_id": c.id}
-		case c.status == "failed":
-			if json.Valid([]byte(c.errJSON)) {
-				closing["error"] = json.RawMessage(c.errJSON)
-			} else {
-				closing["error"] = map[string]string{"message": "The turn failed."}
-			}
-		}
-		if c.durationMs >= 0 && closing["type"] == "task_complete" {
-			closing["duration_ms"] = c.durationMs
-		}
-		line(c.last, "event_msg", closing)
-		res.turn, res.turnID, res.status = c.ordinal, c.id, c.status
-	}
-	// ended: c is followed by a later turn, so it is over.
-	ended := func(c *turn) {
-		switch {
-		case c == nil || c.done:
-		case c.final:
-			closeTurn(c, false)
-		default:
-			startTurn(c, c.heldStart)
-			for _, it := range c.held {
-				line(it[0].(time.Time), "event_msg", map[string]any{"type": "item_completed", "item": it[1]})
-			}
-			closeTurn(c, true)
-		}
-	}
-	at := time.UnixMilli(t.UpdatedAtMs)
-	if t.Paginated && !grow {
-		originator := "Codex"
-		if t.Source == "vscode" {
-			originator = "Codex Desktop"
-		}
-		line(at, "session_meta", map[string]any{"id": t.ID, "cwd": t.Cwd, "originator": originator, "source": t.Source})
-		metaWritten = true
-	}
-	var cur *turn
-	changed := false
-	r := bufio.NewReaderSize(stdout, 1<<20)
-	var readErr error
-	for !changed {
-		row, err := r.ReadBytes('\n')
-		if parts := strings.SplitN(strings.TrimSuffix(string(row), "\n"), "\x1f", 8); len(parts) == 8 {
-			ordinal, _ := strconv.ParseInt(parts[0], 10, 64)
-			ms, _ := strconv.ParseInt(parts[5], 10, 64)
-			if ms > 0 {
-				at = time.UnixMilli(ms)
-			}
-			if cur == nil || cur.ordinal != ordinal {
-				if grow && cur == nil && (ordinal != mark.Turn || parts[1] != mark.TurnID || parts[2] != mark.Status) {
-					changed = true
-					continue
-				}
-				ended(cur)
-				dur, _ := strconv.ParseInt(parts[3], 10, 64)
-				status := parts[2]
-				cur = &turn{ordinal: ordinal, id: parts[1], status: status, durationMs: dur, errJSON: parts[4], last: at, heldStart: at,
-					final: status == "completed" || status == "failed" || status == "interrupted", done: grow && cur == nil}
-				if cur.final && !cur.done {
-					startTurn(cur, at)
-				}
-			}
-			cur.last = at
-			if item := transcript.ProjectCodexAppItem(parts[6], []byte(parts[7]), ms > 0); item != nil && !cur.done {
-				if cur.final {
-					line(at, "event_msg", map[string]any{"type": "item_completed", "item": item})
-				} else {
-					cur.held = append(cur.held, [2]any{at, item})
-				}
-			}
-		}
-		if err != nil {
-			if err != io.EOF {
-				readErr = err
-			}
-			break
-		}
-	}
-	if changed || readErr != nil {
-		cancel() // the rest of the query is not needed
-	}
-	waitErr := cmd.Wait()
-	switch {
-	case changed:
-		return res, errCodexHistoryChanged
-	case readErr != nil:
-		return res, readErr
-	case waitErr != nil:
-		return res, fmt.Errorf("%v: %s", waitErr, strings.TrimSpace(stderr.String()))
-	case grow && cur == nil:
-		return res, errCodexHistoryChanged // the mark's turn is gone
-	}
-	if cur != nil && !cur.done && cur.final {
-		closeTurn(cur, false) // the last turn while it still runs is left for later
-	} else if cur != nil && !cur.done && t.includeRunning {
-		// Terminal CLIs have no separate live stream. Include their stored current items
-		// without inventing a completion; the next revision rebuilds this snapshot.
-		startTurn(cur, cur.heldStart)
-		for _, it := range cur.held {
-			line(it[0].(time.Time), "event_msg", map[string]any{"type": "item_completed", "item": it[1]})
-		}
-		res.turn, res.turnID, res.status = cur.ordinal, cur.id, cur.status
-	}
-	if err := w.Flush(); err != nil {
-		return res, err
-	}
-	if err := file.Close(); err != nil {
-		return res, err
-	}
-	switch {
-	case grow: // appended
-		return res, nil
-	case res.turn < 0 && !t.Paginated: // an App-only chat without a completed turn keeps its previous behavior
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return res, err
-		}
-		return res, nil
-	}
-	return res, os.Rename(file.Name(), path)
+	res, err := codexhistory.Write(ctx, db, codexhistory.Thread{
+		ID: t.ID, Paginated: t.Paginated, RolloutPath: t.RolloutPath,
+		Cwd: t.Cwd, Source: t.Source, UpdatedAtMs: t.UpdatedAtMs, IncludeRunning: t.includeRunning,
+	}, path, mark, grow, codexhistory.WriteDeps{
+		ResolveProgram: codexSQLiteProgram,
+		OpenRollout:    codexRolloutReader,
+		ProjectItem: func(kind string, raw []byte, recorded bool) any {
+			return transcript.ProjectCodexAppItem(kind, raw, recorded)
+		},
+	})
+	return codexHistoryWrite{turn: res.Turn, turnID: res.TurnID, status: res.Status}, err
 }
 
 func (n *Node) pollCodexHistoryReply(w *watch, historyReady bool) {
