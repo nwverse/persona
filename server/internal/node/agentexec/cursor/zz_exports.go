@@ -44,6 +44,7 @@ type EAcpContentBlock = acpContentBlock
 type EAcpLocation = acpLocation
 type EAcpPlanEntry = acpPlanEntry
 type EAcpRequestPermissionParams = acpRequestPermissionParams
+type EAcpPermissionToolCall = acpPermissionToolCall
 type EAcpPermissionOption = acpPermissionOption
 type EAcpAskQuestionParams = acpAskQuestionParams
 type EAcpAskQuestion = acpAskQuestion

@@ -133,6 +133,13 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 			n.unregisterCursorAssistantRoot(pid)
 		}
 	})
+	b.SetVerifyReadonlyReportCaller(func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
+		n := rh.current()
+		if n == nil {
+			return false
+		}
+		return n.cursorACPReadonlyReportBound(sessionID, assistantSessionID, workerPID, dispatchReadonly)
+	})
 	rh.cursorACP().mu.Lock()
 	defMode := rh.cursorACP().defaultMode
 	if defMode == "" {

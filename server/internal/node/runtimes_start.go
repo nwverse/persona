@@ -173,6 +173,9 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.DeferMCP {
 		params["defer_mcp"] = true
 	}
+	if p.EnforceReadonly {
+		params["enforce_readonly"] = true
+	}
 	if p.assistantSessionID != "" {
 		if !n.cursorAssistantEnabled() || h.id() != cursor.ECursorACPRuntimeID {
 			return nil, nil, errCursorAssistantDisabled
@@ -427,6 +430,10 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 			st.ModelEffort = effort
 			changed = true
 		}
+		if p.EnforceReadonly && !st.DispatchReadonly {
+			st.DispatchReadonly = true
+			changed = true
+		}
 		return changed
 	}) {
 		return
@@ -434,7 +441,7 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 	engine := engineRuntimes[h.id()]
 	n.state.put(s.SessionID, sessionState{
 		Launcher: cmp.Or(s.Launcher, p.Launcher), Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC(),
-		Model: model, ModelEffort: effort,
+		Model: model, ModelEffort: effort, DispatchReadonly: p.EnforceReadonly,
 		EngineRuntime: engine, RemoteAgent: h.remoteAgent(), LaunchTranscript: transcript,
 	})
 }

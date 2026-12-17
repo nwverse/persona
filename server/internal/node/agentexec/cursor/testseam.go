@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -106,3 +107,47 @@ func (s *cursorACPSession) EffortForTest() string           { return s.effort }
 func (s *cursorACPSession) SetProcForTest(p *cursorACPProc) { s.proc = p }
 
 func (s *cursorACPSession) ACPModeForTest() string { return s.acpMode }
+func (s *cursorACPSession) UUIDForTest() string    { return s.uuid }
+func (s *cursorACPSession) ItemsForTest() []proto.Item {
+	return s.items
+}
+
+// Session constructor for white-box tests.
+func NewSessionForTest(id, uuid, status string, stopping bool, proc *cursorACPProc) *cursorACPSession {
+	return &cursorACPSession{
+		id:        id,
+		uuid:      uuid,
+		status:    status,
+		stopping:  stopping,
+		proc:      proc,
+		toolCalls: make(map[string]*cursorACPToolCall),
+	}
+}
+
+func (b *cursorACPBridge) HandleACPPermissionForTest(ctx context.Context, s *cursorACPSession, params json.RawMessage) (any, *acpRPCError) {
+	return b.handleACPPermission(ctx, s, params)
+}
+
+// Bridge with home and peer for white-box tests.
+func NewBridgeForTest2(home string, peer *rpc.Peer) *cursorACPBridge {
+	b := newCursorACPBridge(home, nil, func(string, ...any) {})
+	b.peer = peer
+	return b
+}
+func (s *cursorACPSession) SetLoadedForTest(v bool) { s.loaded = v }
+func (s *cursorACPSession) SetCwdForTest(v string)  { s.cwd = v }
+func (s *cursorACPSession) SetModeForTest(v string) { s.mode = v }
+
+// Read-only report test setters.
+func (s *cursorACPSession) SetDispatchReadonlyForTest(v bool) { s.dispatchReadonly = v }
+func (s *cursorACPSession) SetAssistantBindingForTest(assistantSessionID string, rootPID int) {
+	s.assistantSessionID, s.assistantRootPID = assistantSessionID, rootPID
+}
+
+// NewLiveProcForTest is a running worker with the given PID.
+func NewLiveProcForTest(pid int) *cursorACPProc {
+	return &cursorACPProc{pid: pid, done: make(chan struct{})}
+}
+
+// UpsertToolCallLockedForTest records a tool call update; the caller holds MuLockForTest.
+func (s *cursorACPSession) UpsertToolCallLockedForTest(u acpSessionUpdate) { s.upsertToolCallLocked(u) }

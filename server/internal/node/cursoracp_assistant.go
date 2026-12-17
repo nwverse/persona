@@ -220,6 +220,61 @@ func (n *Node) unregisterCursorAssistantRoot(pid int) {
 	n.mu.Unlock()
 }
 
+func (n *Node) isSessionDispatchReadonly(sessionID string) bool {
+	if n == nil || n.state == nil || sessionID == "" {
+		return false
+	}
+	st, ok := n.state.get(sessionID)
+	return ok && st.DispatchReadonly
+}
+
+// cursorACPReadonlyReportBound authoritatively verifies whether a live Cursor ACP worker
+// is a Node-bound read-only Persona session eligible for narrow auto-approval of pure
+// internal completion/handoff reports (report_to_supervisor, a2a_report) in plan mode.
+//
+// Every branch fails closed:
+//   - Requires a non-empty sessionID and a live worker PID (> 1).
+//   - Requires authoritative read-only dispatch state (enforce_readonly at start or
+//     Node-persisted sessionState.DispatchReadonly; never read from Cursor disk files).
+//   - Assistant-bound sessions (assistantSessionID != "") must pass cursorAssistantEnabled()
+//     and mcpAssistantOf (which checks cursorAssistantRoots, liveness, and start mark) with
+//     the exact matching assistantSessionID.
+//   - Non-assistant dispatched child sessions (assistantSessionID == "") must not masquerade
+//     as assistant sessions, and must have workerPID verified as pinned to sessionID on the
+//     connected cursor-acp runtime (runtimeRegistry.sessionForPID with OS process identity
+//     verification) while the runtime owns sessionID.
+func (n *Node) cursorACPReadonlyReportBound(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool {
+	if n == nil {
+		return false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	assistantSessionID = strings.TrimSpace(assistantSessionID)
+	if sessionID == "" || workerPID <= 1 {
+		return false
+	}
+	if !dispatchReadonly && !n.isSessionDispatchReadonly(sessionID) {
+		return false
+	}
+	if assistantSessionID != "" {
+		if !n.cursorAssistantEnabled() {
+			return false
+		}
+		boundID, rt, ok := n.mcpAssistantOf(workerPID, nil, parentPID, assistantSessionID)
+		return ok && rt == nil && boundID == assistantSessionID
+	}
+	if n.isAssistantSession(sessionID) || n.runtimeAssistant(sessionID) {
+		return false
+	}
+	h := n.cursorACPRuntime()
+	if h == nil || n.runtimes == nil {
+		return false
+	}
+	if !n.runtimes.owns(h, sessionID) {
+		return false
+	}
+	return n.runtimes.sessionForPID(h, workerPID) == sessionID
+}
+
 func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeConn, id string) error {
 	if h == nil || id == "" {
 		return nil

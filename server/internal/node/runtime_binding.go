@@ -37,6 +37,7 @@ type runtimeEndpoint interface {
 	unregisterCursorAssistantRoot(pid int)
 	cursorAssistantEnabled() bool
 	promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error
+	cursorACPReadonlyReportBound(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)

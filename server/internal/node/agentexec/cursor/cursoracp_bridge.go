@@ -41,17 +41,18 @@ var cursorACPPermissionModes = proto.PermissionModeSetOf(
 )
 
 type cursorACPBridge struct {
-	home                 string
-	conn                 io.ReadWriteCloser
-	peer                 *rpc.Peer
-	logf                 func(format string, args ...any)
-	nodeInfo             func() (bin, dir string)
-	asstEnabled          func() bool
-	bindAssistantRoot    func(pid int, assistantSessionID, cwd string, alive func() bool) error
-	promoteAssistantRoot func(pid int, fromSessionID, toSessionID string) error
-	unbindAssistantRoot  func(pid int)
-	instance             string
-	version              string
+	home                       string
+	conn                       io.ReadWriteCloser
+	peer                       *rpc.Peer
+	logf                       func(format string, args ...any)
+	nodeInfo                   func() (bin, dir string)
+	asstEnabled                func() bool
+	bindAssistantRoot          func(pid int, assistantSessionID, cwd string, alive func() bool) error
+	promoteAssistantRoot       func(pid int, fromSessionID, toSessionID string) error
+	unbindAssistantRoot        func(pid int)
+	verifyReadonlyReportCaller func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool
+	instance                   string
+	version                    string
 
 	nextCardSeq atomic.Int64
 	wake        chan struct{}
@@ -73,11 +74,19 @@ type cursorACPQueuedPrompt struct {
 }
 
 type cursorACPPendingPerm struct {
-	cardID    string
-	toolName  string
-	toolInput json.RawMessage
-	cwd       string
-	approve   func()
+	cardID             string
+	toolName           string
+	toolInput          json.RawMessage
+	cwd                string
+	verifiedPersonaMCP bool
+	approve            func()
+}
+
+type cursorACPSessionBinding struct {
+	sessionID          string
+	assistantSessionID string
+	workerPID          int
+	dispatchReadonly   bool
 }
 
 type cursorACPSession struct {
@@ -91,6 +100,7 @@ type cursorACPSession struct {
 	mu                 sync.Mutex
 	assistantSessionID string // in-memory assistant session binding; never restored from disk
 	assistantRootPID   int    // live worker PID registered in Node.cursorAssistantRoots
+	dispatchReadonly   bool   // in-memory hub-resolved enforce_readonly; never restored from Cursor disk files
 	cwd                string
 	title              string
 	dir                string // <cursorRoot>/acp-sessions/<uuid>
@@ -303,6 +313,26 @@ func (b *cursorACPBridge) unbindSessionAssistantRoot(pid int) {
 	if b != nil && b.unbindAssistantRoot != nil && pid > 1 {
 		b.unbindAssistantRoot(pid)
 	}
+}
+
+func (s *cursorACPSession) bindingSnapshotLocked() cursorACPSessionBinding {
+	pid := 0
+	if s.proc != nil && s.proc.Alive() {
+		pid = s.proc.pid
+	}
+	return cursorACPSessionBinding{
+		sessionID:          s.id,
+		assistantSessionID: s.assistantSessionID,
+		workerPID:          pid,
+		dispatchReadonly:   s.dispatchReadonly,
+	}
+}
+
+func (b *cursorACPBridge) isReadonlyReportBound(bind cursorACPSessionBinding, verifiedPersonaMCP bool) bool {
+	if b == nil || !verifiedPersonaMCP || b.verifyReadonlyReportCaller == nil {
+		return false
+	}
+	return b.verifyReadonlyReportCaller(bind.sessionID, bind.assistantSessionID, bind.workerPID, bind.dispatchReadonly)
 }
 
 func (b *cursorACPBridge) stopSessionWorker(s *cursorACPSession) {
@@ -637,6 +667,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 		Model              string        `json:"model"`
 		Effort             string        `json:"effort"`
 		PermissionMode     string        `json:"permission_mode"`
+		EnforceReadonly    bool          `json:"enforce_readonly"`
 		AssistantSessionID string        `json:"assistant_session_id"`
 		AssistantBindSelf  bool          `json:"assistant_bind_self"`
 	}
@@ -669,6 +700,11 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 			}
 			s.mu.Lock()
 			s.assistantSessionID = asstSID
+			s.mu.Unlock()
+		}
+		if p.EnforceReadonly {
+			s.mu.Lock()
+			s.dispatchReadonly = true
 			s.mu.Unlock()
 		}
 		if p.PermissionMode != "" {
@@ -755,6 +791,7 @@ func (b *cursorACPBridge) handleStart(ctx context.Context, params json.RawMessag
 	// and applySessionModelAndEffort verifies any explicitly requested model/effort.
 	s := &cursorACPSession{
 		assistantSessionID: effectiveAsstSID,
+		dispatchReadonly:   p.EnforceReadonly,
 		cwd:                cwd,
 		mode:               mode,
 		status:             proto.StatusIdle,
@@ -2185,16 +2222,18 @@ func (b *cursorACPBridge) applySessionMode(ctx context.Context, s *cursorACPSess
 	s.modeGen++
 	s.rev++
 	s.persistStateLocked()
-	var toApprove []*cursorACPPendingPerm
+	bind := s.bindingSnapshotLocked()
+	var pending []*cursorACPPendingPerm
 	for _, p := range s.pendingPerms {
-		if cursorACPAutoApprove(mode, p.toolName, p.toolInput, p.cwd, b.home) {
-			toApprove = append(toApprove, p)
-		}
+		pending = append(pending, p)
 	}
 	s.mu.Unlock()
 
-	for _, p := range toApprove {
-		p.approve()
+	for _, p := range pending {
+		readonlyBound := b.isReadonlyReportBound(bind, p.verifiedPersonaMCP)
+		if cursorACPAutoApproveWithPolicy(mode, p.toolName, p.toolInput, p.cwd, b.home, readonlyBound) {
+			p.approve()
+		}
 	}
 
 	// Only call ACP session/set_mode when the ACP mode ("agent" vs "plan") actually changes.
@@ -2825,6 +2864,10 @@ func (s *cursorACPSession) upsertToolCallLocked(u acpSessionUpdate) *cursorACPTo
 	}
 	if cursorACPHasMeaningfulInput(u.RawInput) {
 		tc.RawInput = slices.Clone(u.RawInput)
+		if provider, mcpTool, _, ok := cursorACPExtractMCP(u.RawInput); ok {
+			tc.MCPProvider = provider
+			tc.MCPTool = mcpTool
+		}
 	} else if len(tc.RawInput) == 0 && len(u.RawInput) > 0 && string(bytes.TrimSpace(u.RawInput)) != "null" && string(bytes.TrimSpace(u.RawInput)) != "{}" {
 		tc.RawInput = slices.Clone(u.RawInput)
 	}
@@ -3210,16 +3253,18 @@ func (b *cursorACPBridge) askPermissionCard(
 	cardID, toolName string,
 	toolInput json.RawMessage,
 	cwd string,
+	verifiedPersonaMCP bool,
 ) (proto.Resolution, error) {
 	askCtx, cancel := context.WithTimeout(ctx, cursorACPAskTimeout)
 	defer cancel()
 
 	var autoApproved atomic.Bool
 	pending := &cursorACPPendingPerm{
-		cardID:    cardID,
-		toolName:  toolName,
-		toolInput: toolInput,
-		cwd:       cwd,
+		cardID:             cardID,
+		toolName:           toolName,
+		toolInput:          toolInput,
+		cwd:                cwd,
+		verifiedPersonaMCP: verifiedPersonaMCP,
 		approve: func() {
 			if autoApproved.CompareAndSwap(false, true) {
 				cancel()
@@ -3228,7 +3273,17 @@ func (b *cursorACPBridge) askPermissionCard(
 	}
 
 	s.mu.Lock()
-	if cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home) {
+	modeSnap := s.mode
+	bind := s.bindingSnapshotLocked()
+	s.mu.Unlock()
+	readonlyBound := b.isReadonlyReportBound(bind, verifiedPersonaMCP)
+
+	s.mu.Lock()
+	if s.mode == modeSnap && cursorACPAutoApproveWithPolicy(s.mode, toolName, toolInput, cwd, b.home, readonlyBound) {
+		s.mu.Unlock()
+		return proto.Resolution{Allow: proto.Bool(true)}, nil
+	}
+	if s.mode != modeSnap && cursorACPAutoApprove(s.mode, toolName, toolInput, cwd, b.home) {
 		s.mu.Unlock()
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}

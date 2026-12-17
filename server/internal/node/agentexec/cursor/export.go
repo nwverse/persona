@@ -71,8 +71,11 @@ func (b *ACPBridge) SetPromoteAssistantRoot(f func(pid int, fromSessionID, toSes
 	b.promoteAssistantRoot = f
 }
 func (b *ACPBridge) SetUnbindAssistantRoot(f func(pid int)) { b.unbindAssistantRoot = f }
-func (b *ACPBridge) SetDefaultMode(m string)                { b.setDefaultMode(m) }
-func (b *ACPBridge) InstanceID() string                     { return b.instance }
+func (b *ACPBridge) SetVerifyReadonlyReportCaller(f func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool) {
+	b.verifyReadonlyReportCaller = f
+}
+func (b *ACPBridge) SetDefaultMode(m string) { b.setDefaultMode(m) }
+func (b *ACPBridge) InstanceID() string      { return b.instance }
 func (b *ACPBridge) RunContext(ctx context.Context, version string) error {
 	return b.run(ctx, version)
 }

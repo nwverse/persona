@@ -964,7 +964,7 @@ func TestCursorACPAssistantSendRouteAndWorkspace(t *testing.T) {
 	t.Setenv(cursorAssistantPoCEnv, "")
 
 	const fixedUUID = "33333333-4444-4555-8666-777777777777"
-	const expectedSID = cursorIDPrefix + fixedUUID
+	const expectedSID = cursor.ECursorIDPrefix + fixedUUID
 
 	n, home, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
 		return sid == expectedSID || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
@@ -1182,7 +1182,7 @@ func TestCursorACPAssistantSendRouteAndWorkspace(t *testing.T) {
 	}
 	waitCursorACPTrace(t, workTrace, "session/new", 1)
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
-		"session_id": cursorIDPrefix + ordinaryUUID,
+		"session_id": cursor.ECursorIDPrefix + ordinaryUUID,
 		"launcher":   "cursor",
 		"text":       "attempt hijack",
 	}); err == nil {
@@ -1304,7 +1304,7 @@ func TestCursorACPAssistantRealLiveRouteTaskList(t *testing.T) {
 	})
 
 	n, tempHome, snapshotCalls := setupCursorAssistantSocketNode(t, func(sid string) bool {
-		return strings.HasPrefix(sid, cursorIDPrefix) || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
+		return strings.HasPrefix(sid, cursor.ECursorIDPrefix) || strings.HasPrefix(sid, cursorAssistantPendingPrefix)
 	})
 
 	// Enable via formal node.configure (no PoC env var).
