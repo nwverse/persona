@@ -65,9 +65,9 @@ func (s *Service) briefingDue(ctx context.Context, now time.Time) time.Time {
 
 // waitOver keeps the root name for the sweep; the pure rule is directionwake.WaitOver.
 func waitOver(a *acceptAsk, briefed bool, now time.Time) string {
-	return directionwake.WaitOver(directionwake.DecisionFacts{
-		Deadline: a.Deadline, DueAt: a.DueAt, AskedAt: a.AskedAt,
-	}, briefed, now)
+	return directionwake.WaitOver(
+		directionwake.NewDecisionFacts(a.AskedAt, a.Deadline, a.DueAt, a.AcceptedAt, a.MainToldAt, a.AgentReply != nil, a.ForBriefing),
+		briefed, now)
 }
 
 // sweepWaitingDecisions pushes each decision held for a briefing that none brought to the owner in time (waitOver).

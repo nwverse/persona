@@ -40,7 +40,7 @@ func (h *fakeHeldHost) TellMainHeld(_ context.Context, id string, _ DecisionFact
 }
 
 func heldFacts(asked time.Time) DecisionFacts {
-	return DecisionFacts{AskedAt: asked, ForBriefing: true}
+	return DecisionFacts{askedAt: asked, forBriefing: true}
 }
 
 func TestNotifyFallback(t *testing.T) {
@@ -57,7 +57,7 @@ func TestNotifyFallback(t *testing.T) {
 			t.Fatalf("told=%v marked=%v", h.told, h.marked)
 		}
 		// Second sweep: MainToldAt set in the facts the host returns.
-		f.MainToldAt = due
+		f.mainToldAt = due
 		h.copies["t1"] = f
 		if NotifyFallback(context.Background(), h, "t1", f, due.Add(time.Hour), true) {
 			t.Fatal("told twice")
@@ -88,7 +88,7 @@ func TestNotifyFallback(t *testing.T) {
 
 	t.Run("already told", func(t *testing.T) {
 		f := heldFacts(asked)
-		f.MainToldAt = asked.Add(time.Hour)
+		f.mainToldAt = asked.Add(time.Hour)
 		h := &fakeHeldHost{copies: map[string]DecisionFacts{"t1": f}, markOK: true}
 		if NotifyFallback(context.Background(), h, "t1", f, due, true) {
 			t.Fatal("told again")

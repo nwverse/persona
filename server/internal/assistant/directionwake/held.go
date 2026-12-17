@@ -28,22 +28,31 @@ const (
 	NotKept            = "it could not be kept as held"
 )
 
-// DecisionFacts is the subset of the acceptance ask the wait policy reads.
+// DecisionFacts is the subset of the acceptance ask the wait policy reads. Fields are unexported so
+// the package adds no exported-field record to the domain ratchet; the root builds it through
+// NewDecisionFacts, and the package's own tests read the fields directly.
 type DecisionFacts struct {
-	Why         string
-	Deadline    time.Time
-	DueAt       time.Time
-	AskedAt     time.Time
-	AcceptedAt  time.Time
-	MainToldAt  time.Time
-	AgentReply  bool
-	ForBriefing bool
+	deadline    time.Time
+	dueAt       time.Time
+	askedAt     time.Time
+	acceptedAt  time.Time
+	mainToldAt  time.Time
+	agentReply  bool
+	forBriefing bool
+}
+
+// NewDecisionFacts builds the wait-policy view of an acceptance ask.
+func NewDecisionFacts(askedAt, deadline, dueAt, acceptedAt, mainToldAt time.Time, agentReply, forBriefing bool) DecisionFacts {
+	return DecisionFacts{
+		deadline: deadline, dueAt: dueAt, askedAt: askedAt, acceptedAt: acceptedAt,
+		mainToldAt: mainToldAt, agentReply: agentReply, forBriefing: forBriefing,
+	}
 }
 
 // HeldForBriefing reports whether a decision is still held for a briefing: a decide ask raised with
 // can_wait, not yet answered and without an agent reply, since it was asked.
 func HeldForBriefing(d DecisionFacts) bool {
-	return d.ForBriefing && !d.AskedAt.IsZero() && d.AcceptedAt.IsZero() && !d.AgentReply
+	return d.forBriefing && !d.askedAt.IsZero() && d.acceptedAt.IsZero() && !d.agentReply
 }
 
 // CannotUndo reports a decision that cannot be undone or that other people will see: the why-only
@@ -81,9 +90,9 @@ func WaitOver(d DecisionFacts, briefed bool, now time.Time) string {
 	switch {
 	case !briefed:
 		return ""
-	case now.Sub(d.AskedAt) >= WaitFor:
+	case now.Sub(d.askedAt) >= WaitFor:
 		return "no briefing brought it to the owner within 24 hours"
-	case !d.Deadline.IsZero() && d.DueAt.IsZero() && !now.Before(d.Deadline.Add(-WaitNotice)):
+	case !d.deadline.IsZero() && d.dueAt.IsZero() && !now.Before(d.deadline.Add(-WaitNotice)):
 		return "no briefing brought it to the owner and its deadline is within 11 hours"
 	}
 	return ""
