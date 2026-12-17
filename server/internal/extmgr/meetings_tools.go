@@ -60,6 +60,7 @@ type meetingToolDone struct {
 	Meeting   *meetingwire.MeetingOccurrence `json:"meeting"`
 	Join      *meetingwire.MeetingJoin       `json:"join"`
 	Booking   *meetingwire.MeetingBooking    `json:"booking"`
+	Replaced  []json.RawMessage              `json:"replaced"`
 	Calendars []struct {
 		Provider   meetingwire.MeetingProviderID `json:"provider"`
 		GrantAsked bool                          `json:"grant_asked"`
@@ -67,8 +68,8 @@ type meetingToolDone struct {
 }
 
 // auditMeetingTool records what a meeting tool did as the routes' requests are recorded (meetings_api.go), with the
-// assistant as the actor and the source chat: an authorization of the calendar asked for, a join now, a booking made,
-// a booking cancelled.
+// assistant as the actor and the source chat: an authorization of the calendar asked for, a join now, a booking made
+// (with the once bookings a series took over) or given a new passcode, a booking cancelled.
 func (h *Manager) auditMeetingTool(ctx context.Context, name string, out []byte) {
 	var done meetingToolDone
 	if json.Unmarshal(out, &done) != nil {
@@ -89,8 +90,15 @@ func (h *Manager) auditMeetingTool(ctx context.Context, name string, out []byte)
 	if b := done.Booking; b != nil {
 		switch {
 		case name == meetings.ToolBook && done.Status != "already_booked":
-			records = append(records, botRecord{action: auditMeetingsBook, detail: map[string]any{"provider": string(b.Provider),
-				"repeat": string(b.Repeat), "calendar": calendar, "source": string(meetingwire.MeetingBookingSourceChat)}})
+			detail := map[string]any{"provider": string(b.Provider), "repeat": string(b.Repeat), "calendar": calendar,
+				"source": string(meetingwire.MeetingBookingSourceChat)}
+			if done.Status == "passcode_changed" {
+				detail["passcode"] = "changed"
+			}
+			if len(done.Replaced) > 0 {
+				detail["replaced"] = len(done.Replaced)
+			}
+			records = append(records, botRecord{action: auditMeetingsBook, detail: detail})
 		case name == meetings.ToolCancel && done.Status == "cancelled":
 			records = append(records, botRecord{action: auditMeetingsBookCancel, detail: map[string]any{"repeat": string(b.Repeat),
 				"source": string(meetingwire.MeetingBookingSourceChat)}})

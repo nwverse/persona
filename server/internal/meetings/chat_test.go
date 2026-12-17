@@ -377,11 +377,162 @@ func TestChatToolNamesAndAccess(t *testing.T) {
 			t.Errorf("ToolReads(%s) = %v", name, !reads)
 		}
 	}
+	for name, acts := range map[string]bool{ToolUpcoming: false, ToolBookings: false, ToolBook: true, ToolCancel: true} {
+		if OwnerOnly(name) != acts {
+			t.Errorf("OwnerOnly(%s) = %v", name, !acts)
+		}
+	}
+	var refusal chatAnswer
+	if err := json.Unmarshal(OwnerOnlyRefusal(i18n.En), &refusal); err != nil || refusal.Status != chatRefused || refusal.Code != "forbidden" ||
+		refusal.Message == "" {
+		t.Fatalf("OwnerOnlyRefusal = %+v, %v", refusal, err)
+	}
 	r := newRig(t)
 	if a := r.chat(t, "meeting_unknown", `{}`); a.Status != chatRefused {
 		t.Fatalf("an unknown tool = %+v", a)
 	}
 	if a := r.chat(t, ToolBook, `not json`); a.Status != chatRefused || a.Code != "invalid_request" {
+		t.Fatalf("bad arguments = %+v", a)
+	}
+}
+
+// Skipping names a meeting of the booking's own series (its next when none is named); a once booking, a link's or a
+// number's included, is cancelled only for its own meeting. Anything else is not_found, and nothing changes.
+func TestChatCancelActsOnlyOnTheBookingsOwnMeetings(t *testing.T) {
+	r := newRig(t)
+	first := base.Add(3 * 24 * time.Hour)
+	r.setCalendar(occ("w_1", "w_0", "Weekly sync", first, time.Hour, "111111111"),
+		occ("w_2", "w_0", "Weekly sync", first.Add(7*24*time.Hour), time.Hour, "111111111"),
+		occ("f_1", "f_0", "Friday demo", first.Add(2*time.Hour), time.Hour, "222222222"),
+		occ("o_1", "o_0", "Offsite", first.Add(4*time.Hour), time.Hour, "333333333"))
+	series := r.chat(t, ToolBook, `{"title":"weekly","repeat":"series"}`).Booking
+	once := r.chat(t, ToolBook, `{"meeting":"444444444","start":"`+stamp(base.Add(5*time.Hour))+`"}`).Booking
+	if series == nil || once == nil {
+		t.Fatal("not booked")
+	}
+	stored := r.host.stored()
+	for _, args := range []string{
+		`{"booking_id":"` + string(series.ID) + `","scope":"meeting","event_id":"f_1"}`,     // another series' meeting
+		`{"booking_id":"` + string(series.ID) + `","scope":"meeting","event_id":"nowhere"}`, // no such meeting
+		`{"booking_id":"` + string(once.ID) + `","scope":"meeting","event_id":"w_1"}`,       // a number's booking
+	} {
+		if a := r.chat(t, ToolCancel, args); a.Status != chatRefused || a.Code != "not_found" {
+			t.Fatalf("%s = %+v; want not_found", args, a)
+		}
+	}
+	if r.host.stored() != stored || len(r.bookings(t)) != 2 {
+		t.Fatalf("a refused cancel changed the bookings: %s", r.host.stored())
+	}
+	// A meeting of the series past its next one is skipped; the next one with no event named.
+	if a := r.chat(t, ToolCancel, `{"booking_id":"`+string(series.ID)+`","scope":"meeting","event_id":"w_2"}`); a.Status != chatSkipped ||
+		a.Booking.Next.EventID != "w_1" {
+		t.Fatalf("skip the one after = %+v", a)
+	}
+	if a := r.chat(t, ToolCancel, `{"booking_id":"`+string(series.ID)+`","scope":"meeting"}`); a.Status != chatSkipped || a.Booking.Next != nil {
+		t.Fatalf("skip the next = %+v", a)
+	}
+	// No next meeting left: nothing to skip.
+	if a := r.chat(t, ToolCancel, `{"booking_id":"`+string(series.ID)+`","scope":"meeting"}`); a.Status != chatRefused || a.Code != "not_found" {
+		t.Fatalf("skip with no next meeting = %+v", a)
+	}
+}
+
+// A day and a window are both kept: the day within the window, never the window alone.
+func TestChatBookADayWithinTheWindowGiven(t *testing.T) {
+	r := newRig(t)
+	day16 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	r.setCalendar(occ("d_16", "", "Design review", day16, time.Hour, "121212121"),
+		occ("d_18", "", "Design review", day16.Add(48*time.Hour), time.Hour, "131313131"))
+	for _, args := range []string{`{"title":"design","start":"2026-12-17","from":"2026-12-16","to":"2026-12-20"}`,
+		`{"title":"design","start":"2026-12-17","from":"2026-12-16"}`} {
+		if a := r.chat(t, ToolBook, args); a.Status != chatNoMatch || len(r.bookings(t)) != 0 {
+			t.Fatalf("%s = %+v; want no meeting on the 17th", args, a)
+		}
+	}
+	if a := r.chat(t, ToolBook, `{"title":"design","start":"2026-12-16","from":"2026-12-17"}`); a.Status != chatRefused || a.Code != "invalid_request" {
+		t.Fatalf("a day outside the window = %+v", a)
+	}
+	if a := r.chat(t, ToolBook, `{"title":"design","start":"2026-12-18","from":"2026-12-16","to":"2026-12-20"}`); a.Status != chatBooked ||
+		a.Booking.Next.EventID != "d_18" {
+		t.Fatalf("the 18th in the window = %+v", a)
+	}
+}
+
+// A link or number is joined now only while its time is on (started less than its length ago); a time that is over,
+// or a window instead of a time, is refused and joins nothing.
+func TestChatTypedMeetingWhoseTimeIsOverIsRefused(t *testing.T) {
+	r := newRig(t)
+	for _, args := range []string{`{"meeting":"888888888","start":"` + stamp(base.Add(-24*time.Hour)) + `"}`,
+		`{"meeting":"888888888","start":"` + stamp(base.Add(-3*time.Hour)) + `"}`,
+		`{"meeting":"888888888","from":"2026-12-16T09:00","to":"2026-12-16T10:00"}`} {
+		if a := r.chat(t, ToolBook, args); a.Status != chatRefused || a.Code != "invalid_request" {
+			t.Fatalf("%s = %+v; want invalid_request", args, a)
+		}
+	}
+	if joins := r.p.joined(); len(joins) != 0 {
+		t.Fatalf("joined %+v", joins)
+	}
+	if a := r.chat(t, ToolBook, `{"meeting":"888888888","start":"`+stamp(base.Add(-30*time.Minute))+`"}`); a.Status != chatJoined {
+		t.Fatalf("started half an hour ago = %+v", a)
+	}
+}
+
+// A series booked already that left out its meeting going on now (skipped by the owner) is answered as it is: that
+// meeting is never joined behind the skip.
+func TestChatBookSeriesBookedAlreadyNeverJoinsTheMeetingItLeftOut(t *testing.T) {
+	r := newRig(t)
+	r.clock.set(base.Add(10 * time.Minute))
+	r.setCalendar(occ("s_1", "s_0", "Standup", base, 30*time.Minute, "666666666"),
+		occ("s_2", "s_0", "Standup", base.Add(24*time.Hour), 30*time.Minute, "666666666"))
+	owners := r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "s_1", Repeat: meetingwire.MeetingBookingRepeatSeries})
+	if _, err := r.svc.Skip(context.Background(), owners.ID, "s_1"); err != nil {
+		t.Fatal(err)
+	}
+	a := r.chat(t, ToolBook, `{"title":"standup","repeat":"series"}`)
+	if a.Status != chatAlreadyBooked || a.Booking.ID != owners.ID || a.Join != nil {
+		t.Fatalf("answer = %+v; want the owner's series", a)
+	}
+	if joins := r.p.joined(); len(joins) != 0 {
+		t.Fatalf("joined the skipped meeting: %+v", joins)
+	}
+}
+
+// A series takes over the once bookings of its meetings with their passcode and place in the overlap order, and names
+// them; a passcode given for a booking that has one is answered as changed.
+func TestChatSeriesTakesOverOnceBookingsAndSaysWhatChanged(t *testing.T) {
+	r := newRig(t)
+	slot := base.Add(26 * time.Hour)
+	r.setCalendar(occ("w_1", "w_0", "Weekly sync", slot, time.Hour, "444444444"),
+		occ("w_2", "w_0", "Weekly sync", slot.Add(7*24*time.Hour), time.Hour, "444444444"),
+		occ("x_1", "", "Other sync", slot, time.Hour, "555555555"))
+	owners := r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "w_1", Passcode: "1234"})
+	r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", EventID: "x_1"})
+
+	a := r.chat(t, ToolBook, `{"title":"weekly sync","repeat":"series"}`)
+	if a.Status != chatBooked || len(a.Replaced) != 1 || a.Replaced[0].ID != owners.ID || a.Replaced[0].Source != meetingwire.MeetingBookingSourceOwner {
+		t.Fatalf("answer = %+v; want the owner's booking named as replaced", a)
+	}
+	if !a.Booking.OverlapFirst || !strings.Contains(r.host.stored(), "sealed:1234") {
+		t.Fatalf("the series lost the owner's place or passcode: %+v %s", a.Booking, r.host.stored())
+	}
+
+	if a := r.chat(t, ToolBook, `{"event_id":"x_1","passcode":"9999"}`); a.Status != chatPasscodeChanged || !strings.Contains(r.host.stored(), "sealed:9999") {
+		t.Fatalf("a new passcode = %+v", a)
+	}
+	if a := r.chat(t, ToolBook, `{"event_id":"x_1","passcode":"9999"}`); a.Status != chatAlreadyBooked {
+		t.Fatalf("the same passcode again = %+v", a)
+	}
+}
+
+func TestChatBookingsSaysWhenTheListIsCut(t *testing.T) {
+	r := newRig(t)
+	for i := range chatListMax + 1 {
+		r.book(t, meetingwire.MeetingBookingRequest{Provider: "fake", Input: "777777777", Start: base.Add(time.Duration(i+1) * time.Hour)})
+	}
+	if a := r.chat(t, ToolBookings, `{}`); a.Bookings == nil || len(*a.Bookings) != chatListMax || !a.Truncated {
+		t.Fatalf("answer = %d bookings, truncated %v", len(*a.Bookings), a.Truncated)
+	}
+	if a := r.chat(t, ToolBookings, `[1]`); a.Status != chatRefused || a.Code != "invalid_request" {
 		t.Fatalf("bad arguments = %+v", a)
 	}
 }

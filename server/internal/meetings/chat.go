@@ -26,7 +26,11 @@ import (
 //   - A calendar the owner has not allowed answers the one-tap authorization's link (AskCalendarGrant, or the one
 //     already open), never an empty list.
 //   - Every answer is what the layer said: booked, waiting, joined, the provider's refusal with its words, or the
-//     routes' refusal code with their message in the owner's language.
+//     routes' refusal code with their message in the owner's language. A booking that covered the meeting already is
+//     answered as such, and as changed when the passcode given now replaced its own; the once bookings a series took
+//     over are named.
+//   - Booking and cancelling act for the owner: the assistant runs them only on a turn the owner started in their own
+//     conversation (OwnerOnly).
 
 // The chat tools, by name (prompts/mcp/meetings/<name>.md).
 const (
@@ -43,6 +47,19 @@ func ToolNames() []string { return []string{ToolUpcoming, ToolBook, ToolBookings
 // (not while a provider cannot tell yet, nor while joining is off).
 func (s *Service) CanJoin() bool { return s != nil && len(readyOf(s.bindings())) > 0 }
 
+// OwnerOnly reports whether chat tool name acts for the owner (sends the assistant into a meeting, books, skips or
+// cancels). The assistant runs it only on a turn the owner started in their own conversation, with nothing from outside
+// in it; on any other turn it answers OwnerOnlyRefusal and does nothing.
+func OwnerOnly(name string) bool { return name == ToolBook || name == ToolCancel }
+
+// OwnerOnlyRefusal is an OwnerOnly tool's answer on a turn that is not the owner's own: refused (forbidden), with the
+// reason in lang.
+func OwnerOnlyRefusal(lang i18n.Lang) []byte {
+	out, _ := json.Marshal(chatAnswer{Status: chatRefused, Code: string(meetingwire.MeetingsErrorCodeForbidden),
+		Message: i18n.T(lang, "hub-meetings.err_owner_turn")})
+	return out
+}
+
 // ToolReads reports whether chat tool name only reads (meeting_upcoming may start the calendar's one-tap
 // authorization, which changes nothing until the owner allows it on the provider's page).
 func ToolReads(name string) bool { return name == ToolUpcoming || name == ToolBookings }
@@ -54,22 +71,23 @@ const (
 
 // What a chat tool's answer says happened (its status).
 const (
-	chatOK             = "ok"
-	chatBooked         = "booked"
-	chatAlreadyBooked  = "already_booked"
-	chatJoined         = "joined"
-	chatWaiting        = "waiting"
-	chatJoinFailed     = "join_failed"
-	chatAlreadyJoining = "already_joining"
-	chatAmbiguous      = "ambiguous"
-	chatNoMatch        = "no_match"
-	chatNotRepeating   = "not_repeating"
-	chatNeedsGrant     = "needs_calendar_grant"
-	chatNoCalendar     = "calendar_unavailable"
-	chatCancelled      = "cancelled"
-	chatSkipped        = "skipped"
-	chatNotSeries      = "not_series"
-	chatRefused        = "refused"
+	chatOK              = "ok"
+	chatBooked          = "booked"
+	chatAlreadyBooked   = "already_booked"
+	chatPasscodeChanged = "passcode_changed" // already booked, and the passcode given now replaced its own
+	chatJoined          = "joined"
+	chatWaiting         = "waiting"
+	chatJoinFailed      = "join_failed"
+	chatAlreadyJoining  = "already_joining"
+	chatAmbiguous       = "ambiguous"
+	chatNoMatch         = "no_match"
+	chatNotRepeating    = "not_repeating"
+	chatNeedsGrant      = "needs_calendar_grant"
+	chatNoCalendar      = "calendar_unavailable"
+	chatCancelled       = "cancelled"
+	chatSkipped         = "skipped"
+	chatNotSeries       = "not_series"
+	chatRefused         = "refused"
 )
 
 // chatAnswer is a chat tool's answer, as JSON for the model: status, and only what goes with it. Times are in the
@@ -89,8 +107,15 @@ type chatAnswer struct {
 	Join       *meetingwire.MeetingJoin         `json:"join,omitempty"`
 	Booking    *meetingwire.MeetingBooking      `json:"booking,omitempty"`
 	Bookings   *[]meetingwire.MeetingBooking    `json:"bookings,omitempty"`
-	// SeriesRefused: the series could not be booked after its meeting going on now was joined.
+	// Truncated: more bookings than listed (the first by their next meeting's start).
+	Truncated bool `json:"truncated,omitempty"`
+	// Replaced are the once bookings of its meetings a series booking took over (their passcode and place in the
+	// overlap order go on in it).
+	Replaced []meetingwire.MeetingBooking `json:"replaced,omitempty"`
+	// SeriesRefused: the series could not be booked after its meeting going on now was joined. SkipRefused: that
+	// meeting, not joined, could not be left out of the series booked (the booking may still try it).
 	SeriesRefused *chatRefusal   `json:"series_refused,omitempty"`
+	SkipRefused   *chatRefusal   `json:"skip_refused,omitempty"`
 	Calendars     []chatCalendar `json:"calendars,omitempty"`
 }
 
@@ -132,7 +157,7 @@ func (s *Service) Tool(ctx context.Context, name string, args json.RawMessage, l
 	case ToolBook:
 		a = s.chatBook(ctx, c, args)
 	case ToolBookings:
-		a = s.chatBookings(ctx, c)
+		a = s.chatBookings(ctx, c, args)
 	case ToolCancel:
 		a = s.chatCancel(ctx, c, args)
 	default:
@@ -213,53 +238,61 @@ func (s *Service) chatBook(ctx context.Context, c chatCall, args json.RawMessage
 		return c.refuse(meetingwire.ErrBadInput)
 	}
 	provider := meetingwire.MeetingProviderID(strings.TrimSpace(in.Provider))
+	event := meetingwire.MeetingEventID(strings.TrimSpace(in.EventID))
+	typed, title := strings.TrimSpace(in.Meeting), strings.TrimSpace(in.Title)
+	in.From, in.To = strings.TrimSpace(in.From), strings.TrimSpace(in.To)
+	windowed := in.From != "" || in.To != ""
 	start, startDay, err := c.when(in.Start, false)
 	if err != nil {
 		return c.refuse(err)
 	}
-	typed := strings.TrimSpace(in.Meeting)
-	if startDay { // a day without a time: a typed meeting needs its time; a calendar meeting is looked for that day
-		if typed != "" {
-			return c.refuse(meetingwire.ErrBadInput)
-		}
-		if in.From == "" && in.To == "" {
-			in.From, in.To = in.Start, in.Start
-		}
-		start, in.Start = time.Time{}, ""
-	}
-	described := strings.TrimSpace(in.Title) != "" || in.Start != "" || in.From != "" || in.To != ""
 	switch {
 	case typed != "":
-		if in.EventID != "" || repeat == meetingwire.MeetingBookingRepeatSeries {
-			return c.refuse(meetingwire.ErrBadInput) // a link or number is one meeting, at the start given
+		if event != "" || repeat == meetingwire.MeetingBookingRepeatSeries || startDay || windowed {
+			return c.refuse(meetingwire.ErrBadInput) // a link or number is one meeting: now, or at the time given
 		}
 		return s.chatTyped(ctx, c, provider, typed, start, in.Passcode)
-	case in.EventID != "":
-		m, series, err := s.chatEvent(ctx, provider, meetingwire.MeetingEventID(strings.TrimSpace(in.EventID)))
+	case event != "":
+		m, series, err := s.chatEvent(ctx, provider, event)
 		if err != nil {
 			return c.refuse(err)
 		}
 		return s.chatAct(ctx, c, m, series, repeat, in.Passcode)
-	case !described:
+	case title == "" && start.IsZero() && !windowed:
 		return c.refuse(meetingwire.ErrBadInput) // which meeting: say it
 	}
 
-	// A described meeting: found in the calendar, in the window given, or around its start, or the next 14 days.
+	// A described meeting: found in the calendar in the window given, or around its start, or on its day (within the
+	// window when one is given too), or in the next 14 days.
 	var from, to time.Time
-	if in.From != "" || in.To != "" {
+	if windowed || start.IsZero() || startDay {
 		if from, to, err = c.window(s.clock(), in.From, in.To); err != nil {
 			return c.refuse(err)
 		}
-	} else if !start.IsZero() {
+	} else {
 		from, to = start, start.Add(time.Minute)
-	} else if from, to, err = c.window(s.clock(), "", ""); err != nil {
-		return c.refuse(err)
+	}
+	if startDay {
+		dayFrom, dayTo, err := c.window(s.clock(), in.Start, in.Start)
+		if err != nil {
+			return c.refuse(err)
+		}
+		if windowed {
+			dayFrom = later(dayFrom, from)
+			if to.Before(dayTo) {
+				dayTo = to
+			}
+			if !dayTo.After(dayFrom) {
+				return c.refuse(meetingwire.ErrBadInput) // a day outside the window given
+			}
+		}
+		from, to, start = dayFrom, dayTo, time.Time{}
 	}
 	found, cals, err := s.chatFind(ctx, c, from, to)
 	if err != nil {
 		return c.refuse(err)
 	}
-	words := titleWords(in.Title)
+	words := titleWords(title)
 	var matches []meetingwire.MeetingOccurrence
 	for _, m := range found {
 		if (provider == "" || m.Provider == provider) && titleHas(m.Title, words) && (start.IsZero() || sameMinute(m.Start, start)) {
@@ -303,10 +336,15 @@ func (s *Service) chatBook(ctx context.Context, c chatCall, args json.RawMessage
 	return s.chatAct(ctx, c, distinct[0].m, distinct[0].series, repeat, in.Passcode)
 }
 
-// chatTyped joins a pasted link or typed number now (no start, or one not ahead), or books it for its start.
+// chatTyped joins a pasted link or typed number now (no start, or one going on now: started less than its length
+// ago), or books it for its start. A start whose time is over is refused: never joined now for a time that passed.
 func (s *Service) chatTyped(ctx context.Context, c chatCall, provider meetingwire.MeetingProviderID, input string, start time.Time,
 	passcode string) chatAnswer {
-	if start.IsZero() || !start.After(s.clock()) {
+	now := s.clock()
+	if !start.IsZero() && !start.Add(typedLength).After(now) {
+		return c.refuse(meetingwire.ErrBadInput)
+	}
+	if start.IsZero() || !start.After(now) {
 		j, err := s.Join(ctx, meetingwire.MeetingJoinRequest{Provider: provider, Input: input, Passcode: passcode})
 		if err != nil {
 			return c.refuse(err)
@@ -314,13 +352,12 @@ func (s *Service) chatTyped(ctx context.Context, c chatCall, provider meetingwir
 		j = c.join(j)
 		return chatAnswer{Status: joinStatus(j), Join: &j}
 	}
-	before := s.bookingIDs()
-	b, err := s.Book(ctx, Booking(meetingwire.MeetingBookingSourceChat, meetingwire.MeetingBookingRequest{Provider: provider,
+	r, err := s.book(ctx, Booking(meetingwire.MeetingBookingSourceChat, meetingwire.MeetingBookingRequest{Provider: provider,
 		Input: input, Start: start, Passcode: passcode}))
 	if err != nil {
 		return c.refuse(err)
 	}
-	return c.booked(b, before)
+	return c.booked(r)
 }
 
 // chatEvent is the calendar occurrence event of provider (the only one that can join, when none is named) as the
@@ -383,9 +420,11 @@ func (s *Service) chatAct(ctx context.Context, c chatCall, m meetingwire.Meeting
 	}
 	req := meetingwire.MeetingBookingRequest{Provider: m.Provider, EventID: m.EventID, Repeat: repeat, Passcode: passcode}
 	now := s.clock()
-	if m.JoinState == "" && m.BookingID == "" && !m.Start.After(now) && m.End.After(now) {
+	live := m.JoinState == "" && m.BookingID == "" && !m.Start.After(now) && m.End.After(now)
+	if live && !(whole && s.seriesBooked(m.Provider, series)) {
 		// Going on now, and no booking hands it over: joined at once, and a series booked from the next one (Book
-		// leaves the one the assistant is at). A booking that covers it is answered as it is (Book below).
+		// leaves the one the assistant is at). A booking that covers it, or a series booked already that left this one
+		// out (skipped, or tried), is answered as it is (Book below): never joined behind it.
 		j, err := s.Join(ctx, meetingwire.MeetingJoinRequest{Provider: m.Provider, EventID: m.EventID, Passcode: passcode})
 		if err != nil {
 			return c.refuse(err)
@@ -395,45 +434,64 @@ func (s *Service) chatAct(ctx context.Context, c chatCall, m meetingwire.Meeting
 		if !whole {
 			return a
 		}
-		b, err := s.Book(ctx, Booking(meetingwire.MeetingBookingSourceChat, req))
+		r, err := s.book(ctx, Booking(meetingwire.MeetingBookingSourceChat, req))
 		if err != nil {
-			r := c.refusal(err)
-			a.SeriesRefused = &r
+			x := c.refusal(err)
+			a.SeriesRefused = &x
 			return a
 		}
+		b := r.booking
 		if j.State != meetingwire.MeetingJoinStateJoined && j.State != meetingwire.MeetingJoinStateWaiting {
 			// Not joined now (refused, or the assistant is busy): the series goes on from the next one, never trying
 			// this one again behind the owner's back.
-			if skipped, err := s.Skip(ctx, b.ID, m.EventID); err == nil {
+			if skipped, err := s.Skip(ctx, b.ID, m.EventID); err != nil {
+				x := c.refusal(err)
+				a.SkipRefused = &x
+			} else {
 				b = skipped
 			}
 		}
 		b = c.booking(b)
-		a.Booking = &b
+		a.Booking, a.Replaced = &b, c.bookings(r.folded)
 		return a
 	}
-	before := s.bookingIDs()
-	b, err := s.Book(ctx, Booking(meetingwire.MeetingBookingSourceChat, req))
+	r, err := s.book(ctx, Booking(meetingwire.MeetingBookingSourceChat, req))
 	if err != nil {
 		return c.refuse(err)
 	}
-	a := c.booked(b, before)
+	a := c.booked(r)
 	a.Meeting = &shown
 	return a
 }
 
+// seriesBooked reports whether a series booking of the account now covers provider's series.
+func (s *Service) seriesBooked(provider meetingwire.MeetingProviderID, series meetingwire.MeetingSeriesID) bool {
+	snap := s.snapshot()
+	if snap == nil || series == "" {
+		return false
+	}
+	for _, b := range snap.bookings {
+		if b.series() && b.Provider == provider && b.Series == series && snap.shown(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- meeting_bookings ----
 
-func (s *Service) chatBookings(ctx context.Context, c chatCall) chatAnswer {
+func (s *Service) chatBookings(ctx context.Context, c chatCall, args json.RawMessage) chatAnswer {
+	var none struct{}
+	if !chatArgs(args, &none) {
+		return c.refuse(meetingwire.ErrBadInput)
+	}
 	out, err := s.Bookings(ctx)
 	if err != nil {
 		return c.refuse(err)
 	}
-	list := []meetingwire.MeetingBooking{}
-	for _, b := range out.Bookings[:min(len(out.Bookings), chatListMax)] {
-		list = append(list, c.booking(b))
-	}
-	return chatAnswer{Status: chatOK, Bookings: &list}
+	n := min(len(out.Bookings), chatListMax)
+	list := append([]meetingwire.MeetingBooking{}, c.bookings(out.Bookings[:n])...)
+	return chatAnswer{Status: chatOK, Bookings: &list, Truncated: len(out.Bookings) > n}
 }
 
 // ---- meeting_cancel ----
@@ -474,19 +532,50 @@ func (s *Service) chatCancel(ctx context.Context, c chatCall, args json.RawMessa
 	case scope == scopeSeries && b.Repeat != meetingwire.MeetingBookingRepeatSeries:
 		return chatAnswer{Status: chatNotSeries, Booking: &b} // it covers one meeting: nothing wider is cancelled
 	case scope == scopeMeeting && b.Repeat == meetingwire.MeetingBookingRepeatSeries:
+		if err := s.skippable(ctx, b, event); err != nil {
+			return c.refuse(err)
+		}
 		skipped, err := s.Skip(ctx, id, event)
 		if err != nil {
 			return c.refuse(err)
 		}
 		skipped = c.booking(skipped)
 		return chatAnswer{Status: chatSkipped, Booking: &skipped}
-	case scope == scopeMeeting && event != "" && b.Next != nil && b.Next.EventID != "" && b.Next.EventID != event:
-		return c.refuse(meetingwire.ErrNotFound) // the booking covers another meeting than the one named
+	case scope == scopeMeeting && event != "" && (b.Next == nil || b.Next.EventID != event):
+		return c.refuse(meetingwire.ErrNotFound) // the booking covers another meeting than the one named (or a link)
 	}
 	if _, err := s.Cancel(ctx, id, b.Repeat); err != nil {
 		return c.refuse(err) // booking_changed: it is not what was read a moment ago, so nothing is cancelled
 	}
 	return chatAnswer{Status: chatCancelled, Booking: &b}
+}
+
+// skippable checks that series booking b (as shown) has the meeting event names, or a next one when none is named:
+// its next, or one of its series' meetings that is not over. meetingwire.ErrNotFound when not: nothing is skipped.
+func (s *Service) skippable(ctx context.Context, b meetingwire.MeetingBooking, event meetingwire.MeetingEventID) error {
+	switch {
+	case b.Next != nil && b.Next.EventID != "" && (event == "" || event == b.Next.EventID):
+		return nil
+	case event == "":
+		return meetingwire.ErrNotFound // no next meeting known
+	}
+	snap := s.snapshot()
+	if snap == nil || snap.bookings[b.ID] == nil {
+		return meetingwire.ErrNotFound
+	}
+	series := snap.bookings[b.ID].Series
+	bd, err := s.readyProvider(b.Provider)
+	if err != nil {
+		return err
+	}
+	o, err := s.occurrence(ctx, bd, event)
+	switch {
+	case errors.Is(err, meetingwire.ErrNotFound), err == nil && (o.o.Series != series || !o.o.End.After(s.clock())):
+		return meetingwire.ErrNotFound
+	case err != nil:
+		return err
+	}
+	return nil
 }
 
 // ---- reading the calendar ----
@@ -552,25 +641,20 @@ func listed(provider meetingwire.MeetingProviderID, o meetingwire.Occurrence, no
 		Private: o.Private, Repeating: o.Series != ""}
 }
 
-// bookingIDs are the bookings shown now, to tell a new booking from one that covered the meeting already.
-func (s *Service) bookingIDs() []meetingwire.MeetingBookingID {
-	out, _ := s.view()
-	var ids []meetingwire.MeetingBookingID
-	for _, b := range out.Bookings {
-		ids = append(ids, b.ID)
-	}
-	return ids
-}
-
 // ---- the answers ----
 
-func (c chatCall) booked(b meetingwire.MeetingBooking, before []meetingwire.MeetingBookingID) chatAnswer {
+// booked is Book's answer: booked (made now), already_booked, or passcode_changed (already booked, with the passcode
+// given now), and the once bookings a series took over.
+func (c chatCall) booked(r booked) chatAnswer {
 	status := chatBooked
-	if slices.Contains(before, b.ID) {
+	switch {
+	case r.passcodeChanged:
+		status = chatPasscodeChanged
+	case !r.made:
 		status = chatAlreadyBooked
 	}
-	b = c.booking(b)
-	return chatAnswer{Status: status, Booking: &b}
+	b := c.booking(r.booking)
+	return chatAnswer{Status: status, Booking: &b, Replaced: c.bookings(r.folded)}
 }
 
 // joinStatus is a join's answer: joined, waiting for the meeting to start, or not joined (the provider's reason).
@@ -630,6 +714,14 @@ func (c chatCall) booking(b meetingwire.MeetingBooking) meetingwire.MeetingBooki
 	}
 	b.Overlaps = slices.Clone(b.Overlaps)
 	return b
+}
+
+func (c chatCall) bookings(bs []meetingwire.MeetingBooking) []meetingwire.MeetingBooking {
+	var out []meetingwire.MeetingBooking
+	for _, b := range bs {
+		out = append(out, c.booking(b))
+	}
+	return out
 }
 
 func (c chatCall) join(j meetingwire.MeetingJoin) meetingwire.MeetingJoin {

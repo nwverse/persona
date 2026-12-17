@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/meetings"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -354,6 +355,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
+	}
+	if meetings.OwnerOnly(name) && !s.ownerTurnCaller(ctx, machine, session, origin) { // it acts for the owner, unconfirmed
+		return proto.TextResult(string(meetings.OwnerOnlyRefusal(s.lang(ctx))), true)
 	}
 	ctx, delegated := readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
 	if delegated {

@@ -92,6 +92,18 @@ func TestMeetingToolsAreTheAssistantsWhileAProviderCanJoin(t *testing.T) {
 			t.Errorf("book audit %s", detail)
 		}
 	})
+	// A passcode given for it now is answered and audited as a change, never the passcode itself.
+	if out, res := call(ctx, meetings.ToolBook, `{"title":"weekly","repeat":"series","passcode":"2468"}`); res.IsError ||
+		out["status"] != "passcode_changed" {
+		t.Fatalf("a new passcode = %s", res.Content[0].Text)
+	}
+	st := w.h.store.(*botStore)
+	st.mu.Lock()
+	last, _ := json.Marshal(st.audit[len(st.audit)-1])
+	st.mu.Unlock()
+	if !strings.Contains(string(last), auditMeetingsBook) || !strings.Contains(string(last), `"passcode":"changed"`) || strings.Contains(string(last), "2468") {
+		t.Fatalf("passcode audit %s", last)
+	}
 	if out, res := call(ctx, meetings.ToolUpcoming, `{}`); res.IsError || out["status"] != "ok" {
 		t.Fatalf("upcoming = %s", res.Content[0].Text)
 	}
@@ -105,19 +117,24 @@ func TestMeetingToolsAreTheAssistantsWhileAProviderCanJoin(t *testing.T) {
 	})
 }
 
-// Turning Join online meetings on or off tells the running conversations their tools changed: the meeting tools come
-// and go with it.
+// Turning Join online meetings on or off, and the owner leaving, tell the running conversations their tools changed:
+// the meeting tools come and go with them.
 func TestTurningJoiningOnOrOffRelistsTheAssistantsTools(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	changed := 0
 	w.h.opts.MCPToolsChanged = func() { changed++ }
-	for i, body := range []string{`{"features":{"meetings":true}}`, `{"features":{"cards":false}}`, `{"features":{"meetings":false}}`} {
-		if code := w.doAs(t, "dev_phone", "PUT", "/api/v1/bots/feishu", body); code != http.StatusOK {
-			t.Fatalf("%s: %d", body, code)
+	for i, body := range []string{`{"features":{"meetings":true}}`, `{"features":{"cards":false}}`, `{"features":{"meetings":false}}`,
+		`{"features":{"meetings":true}}`, ""} {
+		method, path := "PUT", "/api/v1/bots/feishu"
+		if body == "" {
+			method, path = "DELETE", "/api/v1/bots/feishu/owner"
 		}
-		if want := []int{1, 1, 2}[i]; changed != want {
-			t.Fatalf("after %s the tools were relisted %d times, want %d", body, changed, want)
+		if code := w.doAs(t, "dev_phone", method, path, body); code != http.StatusOK {
+			t.Fatalf("%s %s: %d", method, body, code)
+		}
+		if want := []int{1, 1, 2, 3, 4}[i]; changed != want {
+			t.Fatalf("after %s %s the tools were relisted %d times, want %d", method, body, changed, want)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package meetings
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -53,10 +54,26 @@ func (s *Service) Bookings(ctx context.Context) (meetingwire.MeetingBookings, er
 
 // Book books a meeting (POST /api/v1/meetings/bookings, and the chat's and the rules' sources): a calendar occurrence,
 // every occurrence of its repeating event, or a typed meeting at a start, for the provider's account now. Booking what
-// that account booked already answers that booking (with the passcode given now). The answer comes once the booking is
-// kept; a meeting that starts within the lead is handed over by the loop at once.
+// that account booked already answers that booking (with the passcode given now). A series takes over the once
+// bookings of its occurrences: the earliest booked one's place in the overlap order, and its passcode when none is
+// given. The answer comes once the booking is kept; a meeting that starts within the lead is handed over by the loop at
+// once.
 func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.MeetingBooking, error) {
-	var none meetingwire.MeetingBooking
+	r, err := s.book(ctx, in)
+	return r.booking, err
+}
+
+// booked is what Book did, as one write decided it: the booking that covers the meeting; whether it was made now
+// (else it covered the meeting already) and whether the passcode given now replaced the one it had; and the once
+// bookings a series took over, as they were shown.
+type booked struct {
+	booking               meetingwire.MeetingBooking
+	made, passcodeChanged bool
+	folded                []meetingwire.MeetingBooking
+}
+
+func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
+	var none booked
 	repeat := in.repeat
 	if repeat == "" {
 		repeat = meetingwire.MeetingBookingRepeatOnce
@@ -97,6 +114,7 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 	}
 
 	var kept meetingwire.MeetingBookingID
+	var r booked
 	err = s.commit(ctx, func(next *state) error {
 		if s.revoking(b.Provider) {
 			return meetingwire.ErrNotReady
@@ -106,15 +124,17 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 		}
 		if same := sameIn(next, b); same != nil {
 			kept = same.ID
-			if b.passcode == "" {
+			if b.passcode == "" || b.passcode == same.passcode {
 				return errUnchanged
 			}
 			same.passcode, same.passcodeLost = b.passcode, false // used from its next hand-over
+			r.passcodeChanged = true
 			return nil
 		}
 		if next.count() >= maxBookings {
 			return meetingwire.ErrLimit
 		}
+		var folded []*booking
 		if b.series() {
 			h := next.holder
 			for id, o := range next.bookings { // the once bookings of its occurrences fold into it
@@ -124,7 +144,14 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 				if h != nil && h.Booking == id {
 					continue // the one that holds the assistant goes on as it is: the series takes over after it
 				}
-				delete(next.bookings, id)
+				folded = append(folded, o)
+			}
+			slices.SortFunc(folded, func(x, y *booking) int { return cmp.Compare(x.Seq, y.Seq) })
+			for _, o := range folded {
+				r.folded = append(r.folded, viewIn(next, o, now))
+			}
+			for _, o := range folded {
+				delete(next.bookings, o.ID)
 			}
 			// An occurrence the assistant is at already (a once booking's hand-over, or a join now) is the series'
 			// handed over: it goes on from the one after. Only a hold of this generation is in sight (scoped): a revoked
@@ -146,6 +173,12 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 		}
 		next.meta.Seq++
 		b.Seq = next.meta.Seq
+		if len(folded) > 0 {
+			b.Seq = folded[0].Seq // the series stands where the earliest booked of them stood
+		}
+		if i := slices.IndexFunc(folded, func(o *booking) bool { return o.passcode != "" || o.passcodeLost }); i >= 0 && b.passcode == "" {
+			b.passcode, b.passcodeLost, b.PasscodeEnc = folded[i].passcode, folded[i].passcodeLost, folded[i].PasscodeEnc
+		}
 		next.bookings[b.ID] = b
 		kept = b.ID
 		return nil
@@ -153,11 +186,12 @@ func (s *Service) Book(ctx context.Context, in BookingInput) (meetingwire.Meetin
 	if err != nil {
 		return none, err
 	}
-	if kept == b.ID {
+	if r.made = kept == b.ID; r.made {
 		s.logf("booked %s (%s, %s, %s)", b.ID, b.Provider, b.Repeat, b.Source)
 	}
 	s.Kick()
-	return s.viewOf(kept)
+	r.booking, err = s.viewOf(kept)
+	return r, err
 }
 
 // sameIn is the booking of st that already covers what b would, for the same account and generation; nil when none.
