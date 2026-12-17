@@ -621,6 +621,14 @@ func serviceTierRefusal(ctx context.Context, code string) error {
 	return refusal(code, i18n.T(i18n.From(ctx), "rpc-errors."+code), nil)
 }
 
+func agentSwitchNewConversationRefusal(ctx context.Context) error {
+	return refusal(
+		proto.CodeLauncherIncompatible,
+		i18n.T(i18n.From(ctx), "rpc-errors.assistant_agent_switch_new_conversation"),
+		map[string]any{"reason": "assistant_agent_switch_new_conversation"},
+	)
+}
+
 // assistantInputOrigin resolves an existing conversation's origin for both content checks and sends.
 func assistantInputOrigin(st sessionState, requested modelExecution, resume bool) (origin string, known bool) {
 	origin, known = requested.Origin, requested.OriginKnown || st.OriginKnown || !resume
@@ -1021,7 +1029,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
 		}
 		if id != "" && !cursorRuns {
-			return "", errors.New("换到另一种 Agent 需要新建对话")
+			return "", agentSwitchNewConversationRefusal(ctx)
 		}
 		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
 			return "", err
@@ -1109,7 +1117,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
-			return "", errors.New("换到另一种 Agent 需要新建对话")
+			return "", agentSwitchNewConversationRefusal(ctx)
 		}
 		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
 			return "", err
@@ -1462,7 +1470,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	// Claude takes bypassPermissions only at start; Codex gets the policy with every turn (codexPolicy).
 	if p != nil && p.alive() && p.agent != agent {
-		return "", errors.New("换到另一种 Agent 需要新建对话")
+		return "", agentSwitchNewConversationRefusal(ctx)
 	}
 	if p.cacheWarmTripped() {
 		if err := n.recycleSendCacheWarm(ctx, p, recoveryProc, recoveryTasksRevision); err != nil {

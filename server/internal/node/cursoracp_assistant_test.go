@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -1403,4 +1404,35 @@ func nodeCallWithTimeout(t *testing.T, n *Node, method string, params any, timeo
 	}
 	b, _ := json.Marshal(res)
 	return b, nil
+}
+
+func TestCursorAssistantSwitchNewConversationRefusal(t *testing.T) {
+	home := shortTempDir(t)
+	n, _ := testNode(t)
+	n.home = home
+	n.logger = log.New(io.Discard, "", 0)
+	const existingID = "11111111-2222-4333-8444-555555555555"
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		ctx := i18n.With(context.Background(), lang)
+		_, err := n.assistantSend(ctx, existingID, home, cursorAgent, "hello", nil, proto.ModeDefault, "", modelExecution{OriginKnown: true})
+		var re *rpc.Error
+		if !errors.As(err, &re) {
+			t.Fatalf("%s: assistantSend err = %T (%v), want *rpc.Error", lang, err, err)
+		}
+		if re.Code != proto.CodeLauncherIncompatible {
+			t.Fatalf("%s: code = %q, want %q", lang, re.Code, proto.CodeLauncherIncompatible)
+		}
+		var data map[string]any
+		if err := json.Unmarshal(re.Data, &data); err != nil {
+			t.Fatalf("%s: unmarshal refusal data: %v", lang, err)
+		}
+		if data["reason"] != "assistant_agent_switch_new_conversation" || data["delivered"] != deliveredNone {
+			t.Fatalf("%s: refusal data = %v, want reason=assistant_agent_switch_new_conversation delivered=%s", lang, data, deliveredNone)
+		}
+		want := i18n.T(lang, "rpc-errors.assistant_agent_switch_new_conversation")
+		if want == "" || want == "rpc-errors.assistant_agent_switch_new_conversation" || re.Message != want {
+			t.Fatalf("%s: message = %q, want %q", lang, re.Message, want)
+		}
+	}
 }
