@@ -20,11 +20,11 @@ import (
 )
 
 var (
-	larkFilters = map[string]bool{"jq": true, "head": true, "tail": true, "grep": true, "egrep": true, "wc": true, "sort": true, "uniq": true, "cut": true, "tr": true, "column": true,
+	LarkFilters = map[string]bool{"jq": true, "head": true, "tail": true, "grep": true, "egrep": true, "wc": true, "sort": true, "uniq": true, "cut": true, "tr": true, "column": true,
 		// and commands that only print
 		"echo": true, "printf": true, "true": true, "date": true, "seq": true, "which": true, "type": true, "cd": true}
 	// curl flags a gated command passes on that cannot leak the token or reach another host, with whether they take a value.
-	gateCurlFlags = map[string]bool{"--url-query": true, "-G": false, "--get": false, "--data-urlencode": true, "-d": true, "--data": true,
+	GateCurlFlags = map[string]bool{"--url-query": true, "-G": false, "--get": false, "--data-urlencode": true, "-d": true, "--data": true,
 		"--data-raw": true, "-o": true, "--output": true, "-i": false, "--include": false, "-m": true, "--max-time": true, "-s": false,
 		"-S": false, "-f": false, "--compressed": false, "-H": true, "--header": true, "--upload": true, "-X": true, "--request": true}
 )
@@ -853,7 +853,7 @@ func IndirectLarkCommand(name string) bool {
 	}
 	if strings.Contains(name, "/") {
 		if dir := filepath.Dir(name); dir == "/bin" || dir == "/usr/bin" {
-			if larkFilters[base] {
+			if LarkFilters[base] {
 				return false
 			}
 			switch base {
@@ -1045,7 +1045,7 @@ func LarkVariableScopeStable(cmd string, gates []proto.CommandGate) bool {
 }
 
 var (
-	larkConstantValue = lazyre.New(`^[A-Za-z0-9_-]+$`)
+	LarkConstantValue = lazyre.New(`^[A-Za-z0-9_-]+$`)
 	larkConstantName  = lazyre.New(`^(?:[a-z][A-Za-z0-9_]*|[A-Z])$`)
 	// zsh's lowercase special parameters and hook arrays: the shell sets or reads them itself (=~ fills match, cd runs
 	// chpwd_functions). bash's are all uppercase or start with "_", which larkConstantName already rules out.
@@ -1324,7 +1324,7 @@ func LarkLiteralConstants(cmd string, gates []proto.CommandGate) map[string]stri
 			return
 		}
 		value, dynamic := ExecutionWord(a.Value)
-		if dynamic || !larkConstantValue.MatchString(value) || !LarkConstantNameOK(a.Name.Value) {
+		if dynamic || !LarkConstantValue.MatchString(value) || !LarkConstantNameOK(a.Name.Value) {
 			return
 		}
 		candidates[a.Name.Value] = constant{value: value, at: st.Pos()}
@@ -1691,7 +1691,7 @@ func ParseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 		if strings.HasPrefix(f, "-X") && len(f) > 2 { // -XPOST
 			name, val, inline = "-X", f[2:], true
 		}
-		takes, known := gateCurlFlags[name]
+		takes, known := GateCurlFlags[name]
 		if !known {
 			return LarkCall{}, "", false // a positional word would be another URL curl sends the token to
 		}
@@ -1874,7 +1874,7 @@ func HasCurlDataFile(val string) bool {
 	return ok && !strings.Contains(before, "=")
 }
 
-// IsLarkFilter reports whether words invokes a pure output-only filter from larkFilters, rejecting
+// IsLarkFilter reports whether words invokes a pure output-only filter from LarkFilters, rejecting
 // flags that write files, execute programs, or mutate system state (#8413).
 func IsLarkFilter(words []string) bool {
 	if len(words) == 0 {
@@ -1891,7 +1891,7 @@ func IsLarkFilter(words []string) bool {
 	}
 	// rg can search the working tree without a file operand. Leave it to the
 	// local read policy, which also checks the command supplying its input.
-	return larkFilters[words[0]] && IsSafeFilterInvocation(words[0], words[1:])
+	return LarkFilters[words[0]] && IsSafeFilterInvocation(words[0], words[1:])
 }
 
 func IsSafeFilterInvocation(base string, args []string) bool {

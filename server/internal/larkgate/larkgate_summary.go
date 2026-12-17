@@ -15,7 +15,7 @@ const GatedSummaryMaxNames = 3
 
 var (
 	// A literal CLI name and adjacent command words, including quoted argv such as a Python argument list.
-	gatedCLIText = lazyre.New("(?:^|[^A-Za-z0-9_.-])lark-cli((?:[ \t,'\"]+[+A-Za-z][A-Za-z0-9_+\\-]{0,31}\\b){1,3})")
+	GatedCLIText = lazyre.New("(?:^|[^A-Za-z0-9_.-])lark-cli((?:[ \t,'\"]+[+A-Za-z][A-Za-z0-9_+\\-]{0,31}\\b){1,3})")
 	gatedCLIWord = lazyre.New("^[+A-Za-z][A-Za-z0-9_+\\-]{0,31}$")
 	pythonName   = lazyre.New("^python(?:[23](?:\\.[0-9]+)?)?$")
 	pythonFileIO = lazyre.New("\\b(?:open|read_text|read_bytes|write_text|write_bytes)\\s*\\(")
@@ -56,7 +56,7 @@ func SummarizeGatedCommand(gates []proto.CommandGate, v LarkVerdict, command str
 	}
 	if s.Script {
 		// Opaque execution can leave no parsed calls. Search only for known command names in the submitted text.
-		for _, match := range gatedCLIText.FindAllStringSubmatch(command, GatedSummaryMaxNames*8) {
+		for _, match := range GatedCLIText.FindAllStringSubmatch(command, GatedSummaryMaxNames*8) {
 			if len(s.References) >= GatedSummaryMaxNames {
 				break
 			}

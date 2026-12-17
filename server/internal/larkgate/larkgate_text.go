@@ -1167,7 +1167,7 @@ func PerlSubstitution(args []string) bool {
 		case code == "" && perlSwitchesE.MatchString(a) && i+1 < len(args):
 			i++
 			code = args[i]
-		case perlSwitches.MatchString(a):
+		case PerlSwitches.MatchString(a):
 		default:
 			return false
 		}
@@ -1194,6 +1194,6 @@ func PerlSubstitution(args []string) bool {
 }
 
 var (
-	perlSwitches  = lazyre.New(`^-(?:0[0-7]*|[pnl])*(?:i\S*)?$`)
+	PerlSwitches  = lazyre.New(`^-(?:0[0-7]*|[pnl])*(?:i\S*)?$`)
 	perlSwitchesE = lazyre.New(`^-(?:0[0-7]*|[pnl])*e$`)
 )

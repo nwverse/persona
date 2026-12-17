@@ -433,7 +433,7 @@ var (
 )
 
 var (
-	pythonOSWord     = lazyre.New(`\bos\b`)
+	PythonOSWord     = lazyre.New(`\bos\b`)
 	pythonOSPathCall = lazyre.New(`^os\.path\.(?:join|exists|isfile|isdir|basename|dirname|splitext|abspath|normpath)[ \t]*\(`)
 )
 
@@ -442,14 +442,14 @@ var (
 // in the pure-import set, while path and the allowed method names are not process capabilities. Aliases, from-imports,
 // dynamic attributes/subscripts and every other os use are rejected before any replacement occurs.
 func PythonOnlySafeOSPath(bare string) (string, bool) {
-	words := pythonOSWord.FindAllStringIndex(bare, -1)
+	words := PythonOSWord.FindAllStringIndex(bare, -1)
 	if len(words) == 0 {
 		return bare, true
 	}
 	imports := larkPythonImport.FindAllStringSubmatchIndex(bare, -1)
 	for _, m := range imports {
 		statement := bare[m[0]:m[1]]
-		if !pythonOSWord.MatchString(statement) {
+		if !PythonOSWord.MatchString(statement) {
 			continue
 		}
 		if m[6] >= 0 { // from os import ..., or from another module import os

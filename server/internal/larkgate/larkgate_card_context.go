@@ -19,13 +19,13 @@ import (
 )
 
 const (
-	// larkCardContextAgent identifies the node's own read-only metadata lookup for approval card summaries,
+	// LarkCardContextAgent identifies the node's own read-only metadata lookup for approval card summaries,
 	// parallel to portProbeAgent.
-	larkCardContextAgent = "persona-card-context"
-	// larkCardContextMaxBytes caps one metadata lookup response body.
-	larkCardContextMaxBytes = 256 << 10
-	// larkCardMaxPathIDLen caps accepted path IDs for clean rendering and metadata lookups.
-	larkCardMaxPathIDLen = 128
+	LarkCardContextAgent = "persona-card-context"
+	// LarkCardContextMaxBytes caps one metadata lookup response body.
+	LarkCardContextMaxBytes = 256 << 10
+	// LarkCardMaxPathIDLen caps accepted path IDs for clean rendering and metadata lookups.
+	LarkCardMaxPathIDLen = 128
 )
 
 // LarkCardContextTimeout bounds one call's read-only metadata lookup. It is a variable so slow-environment tests
@@ -115,7 +115,7 @@ func GateContextRead(ctx context.Context, n RelayPeer, g proto.CommandGate, reso
 		if err := n.Call(ctx, proto.MethodGateRelay, params, &ans); err != nil {
 			return nil, false
 		}
-		if ans.Status < 200 || ans.Status >= 300 || len(ans.Body) == 0 || len(ans.Body) > larkCardContextMaxBytes {
+		if ans.Status < 200 || ans.Status >= 300 || len(ans.Body) == 0 || len(ans.Body) > LarkCardContextMaxBytes {
 			return nil, false
 		}
 		return ans.Body, true
@@ -153,7 +153,7 @@ func GateContextRead(ctx context.Context, n RelayPeer, g proto.CommandGate, reso
 		return nil, false
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", larkCardContextAgent)
+	req.Header.Set("User-Agent", LarkCardContextAgent)
 	if g.Auth.Header != "" {
 		req.Header.Set(g.Auth.Header, GateAuthValue(g.Auth.Value, g.Env))
 	}
@@ -165,8 +165,8 @@ func GateContextRead(ctx context.Context, n RelayPeer, g proto.CommandGate, reso
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, false
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, larkCardContextMaxBytes+1))
-	if err != nil || len(body) == 0 || len(body) > larkCardContextMaxBytes {
+	body, err := io.ReadAll(io.LimitReader(res.Body, LarkCardContextMaxBytes+1))
+	if err != nil || len(body) == 0 || len(body) > LarkCardContextMaxBytes {
 		return nil, false
 	}
 	return body, true
@@ -371,7 +371,7 @@ func FirstNonEmptyField(m map[string]any, keys ...string) string {
 // SafeGatePathID accepts only bounded printable ASCII single-segment IDs with no path traversal,
 // control characters, whitespace, or URL/shell metacharacters.
 func SafeGatePathID(id string) bool {
-	if id == "" || len(id) > larkCardMaxPathIDLen || id == "." || id == ".." || strings.Contains(id, "..") {
+	if id == "" || len(id) > LarkCardMaxPathIDLen || id == "." || id == ".." || strings.Contains(id, "..") {
 		return false
 	}
 	for _, r := range id {

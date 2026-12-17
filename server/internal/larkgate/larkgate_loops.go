@@ -635,7 +635,7 @@ func LarkFileWordsSource(stmt *syntax.Stmt) bool {
 	return true
 }
 
-// LarkLiteralFilter: a statement is one output filter (larkFilters but cd) with literal words and no assignment or
+// LarkLiteralFilter: a statement is one output filter (LarkFilters but cd) with literal words and no assignment or
 // redirection; its words.
 func LarkLiteralFilter(s *syntax.Stmt) ([]string, bool) {
 	call, ok := s.Cmd.(*syntax.CallExpr)
@@ -728,7 +728,7 @@ func LarkLoopRedirects(redirs []*syntax.Redirect) bool {
 	return true
 }
 
-// LarkLoopFilter: an output filter (larkFilters but cd, which moves later relative paths) or sed with a script that
+// LarkLoopFilter: an output filter (LarkFilters but cd, which moves later relative paths) or sed with a script that
 // only prints (sedScriptReadsOnly), reading its input when piped. A variable may only stand in echo's and printf's
 // double-quoted words, which they print; every other filter's words are literal.
 func LarkLoopFilter(call *syntax.CallExpr, piped bool) bool {
