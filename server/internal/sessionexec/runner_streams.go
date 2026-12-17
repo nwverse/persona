@@ -128,18 +128,24 @@ func (s *RunnerStreams) Halt() {
 // handed over, less any event a reader has not come back from.
 func (s *RunnerStreams) Cursor() uint64 {
 	s.mu.Lock()
-	c := s.put
-	for _, st := range s.s {
-		if st.pending != 0 && st.pending-1 < c {
-			c = st.pending - 1
-		}
-	}
+	c := s.cursorLocked()
 	shared := s.shared
 	s.mu.Unlock()
 	// Publish the precise in-flight-aware value to the resident lane so the
 	// session watch and runner handover read one continuity authority.
 	if shared != nil {
 		shared.Advance(c)
+	}
+	return c
+}
+
+// cursorLocked is Cursor's computation; the caller holds s.mu.
+func (s *RunnerStreams) cursorLocked() uint64 {
+	c := s.put
+	for _, st := range s.s {
+		if st.pending != 0 && st.pending-1 < c {
+			c = st.pending - 1
+		}
 	}
 	return c
 }

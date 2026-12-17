@@ -33,7 +33,7 @@ func TestRunnerStreamsCursor(t *testing.T) {
 		t.Fatalf("stderr moved the cursor past stdout's event: %d", s.Cursor())
 	}
 	go func() { _, _ = out.Read(buf) }() // stdout's reader comes back
-	waitWithin(t, 2*time.Second, "stdout applied", func() bool { return s.Cursor() == 5 })
+	waitCursor(t, s, 5)
 	s.Settle(time.Now().Add(50 * time.Millisecond))
 	if s.Cursor() != 5 {
 		t.Fatalf("cursor %d", s.Cursor())
@@ -72,7 +72,10 @@ func TestRunnerStreamsPublishesResidentCursor(t *testing.T) {
 		t.Fatalf("lane advanced past an in-flight event: %d", cur.Value())
 	}
 	go func() { _, _ = out.Read(buf) }()
-	waitWithin(t, 2*time.Second, "runner lane applied", func() bool { return s.Cursor() == 5 })
+	waitCursor(t, s, 5)
+	if got := s.Cursor(); got != 5 { // publish the applied value to the lane
+		t.Fatalf("cursor %d", got)
+	}
 	if cur.Value() != 5 {
 		t.Fatalf("published lane = %d, want 5", cur.Value())
 	}
@@ -81,14 +84,23 @@ func TestRunnerStreamsPublishesResidentCursor(t *testing.T) {
 	}
 }
 
-func waitWithin(t *testing.T, timeout time.Duration, what string, ok func() bool) {
+// waitCursor blocks until the in-flight-aware cursor reaches want. It waits on
+// the streams' own condition (the reader broadcasts when it comes back for
+// more), so it needs no polling sleep; time.After bounds a regression.
+func waitCursor(t *testing.T, s *RunnerStreams, want uint64) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if ok() {
-			return
+	reached := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for s.cursorLocked() < want {
+			s.cond.Wait()
 		}
-		time.Sleep(5 * time.Millisecond)
+		close(reached)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cursor %d (got %d)", want, s.Cursor())
 	}
-	t.Fatalf("timed out waiting for %s", what)
 }
