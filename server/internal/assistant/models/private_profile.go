@@ -38,13 +38,14 @@ func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid 
 }
 
 // unswitchedRow is conversation sid's session row on machine while it never switched segments (its picks live in the
-// pick book) and names the launcher it runs on.
+// pick book) and runs on a managed connection, the only kind with a private profile to leave.
 func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (proto.Session, bool) {
-	if switched, err := c.host.LogicalPickConversation(ctx, machine, sid); err != nil || switched != nil {
-		return proto.Session{}, false
-	}
 	row, known := c.host.Session(ctx, machine, sid)
-	return row, known && row.Launcher != ""
+	if _, managed := c.ManagedNamed(ctx, row.Launcher); !known || !managed {
+		return proto.Session{}, false // only a managed connection keeps a private profile
+	}
+	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
+	return row, err == nil && switched == nil
 }
 
 // StalePickRefusal refuses a send of conversation sid on machine on pick when pick leaves the private profile its
@@ -65,6 +66,9 @@ func (c *Component) StalePickRefusal(ctx context.Context, machine, sid string, p
 // current, as ResetLogicalPick keeps a switched conversation's connection. A default of another kind hands off (the
 // root's followHandoff), and a runtime adapter's waits for an explicit switch (MainDefaultExecution).
 func (c *Component) DefaultLeavesProfile(ctx context.Context, machine, purpose, current string) bool {
+	if _, managed := c.ManagedNamed(ctx, current); !managed {
+		return false // only a managed connection keeps a private profile; asks nothing further for the others
+	}
 	b, err := c.ResolveModel(ctx, purpose)
 	def, ok := strings.CutPrefix(b.Provider, "launcher.")
 	return err == nil && ok && current != "" && def != current && AssistantKind(c.LauncherAgent(ctx, machine, def)) == "claude" &&
