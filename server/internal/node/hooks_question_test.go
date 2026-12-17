@@ -107,7 +107,7 @@ func TestClaudeQuestionTerminalAnswerWithdrawsPhoneCard(t *testing.T) {
 		t.Fatal("the terminal answer did not release PermissionRequest")
 	}
 	waitFor(t, "the phone card to be withdrawn", func() bool { _, cancelled := h.counts(); return cancelled == 1 })
-	hooks := hookSettings("personad", "", false)["hooks"].(map[string]any)
+	hooks := hookSettings("personad", "", false).Hooks
 	if _, ok := hooks["PostToolUse"]; !ok {
 		t.Fatal("Persona-started Claude does not report AskUserQuestion PostToolUse")
 	}

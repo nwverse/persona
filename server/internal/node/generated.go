@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -31,21 +32,20 @@ const agentPluginGroup = "agent-plugin"
 const cuaMCPMatcher = "mcp__.*cua.*__.*"
 
 // hookSettings is the settings with Persona's hooks for a claude whose program is bin, of the node whose directory is
-// dir: the agents' (assistant false) or the assistant's, which add the Feishu gate on Bash (larkgate.go). The hook
-// names dir itself (rootAssign): Claude Code runs it with the claude's environment, which is its pane's (agentenv.go).
-func hookSettings(bin, dir string, assistant bool) map[string]any {
+// dir. The hook names dir explicitly because Claude Code runs it with the pane's environment.
+func hookSettings(bin, dir string, assistant bool) hookwire.ClaudeHookSettings {
 	return hookSettingsForOS(runtime.GOOS, bin, dir, assistant)
 }
 
-func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
+func hookSettingsForOS(goos, bin, dir string, assistant bool) hookwire.ClaudeHookSettings {
 	return readonlyguard.HookSettingsForOS(goos, bin, dir, readonlyguard.HookCmd(bin, dir, "hook", shellQuote, rootAssign), nodeclient.HomeFlag, nodeclient.ResultContextFlag, cuaMCPMatcher, claudePowerShellToolEnv)
 }
 
-func claudeNodeHook(goos, bin, dir, command string, timeout int) map[string]any {
+func claudeNodeHook(goos, bin, dir, command string, timeout int) hookwire.ClaudeHookCommand {
 	return readonlyguard.ClaudeNodeHook(goos, bin, dir, command, nodeclient.HomeFlag, timeout)
 }
 
-func readonlyPreToolEntry(goos, bin, dir string) map[string]any {
+func readonlyPreToolEntry(goos, bin, dir string) hookwire.ClaudeHookEntry {
 	return readonlyguard.ReadonlyPreToolEntry(goos, bin, dir, readonlyguard.HookCmd(bin, dir, "hook "+nodeclient.DispatchReadonlyFlag, shellQuote, rootAssign), nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
 }
 
@@ -87,7 +87,7 @@ func generatedFiles(bin, dir string, legacy bool) ([]generatedFile, error) {
 			return nil, err
 		}
 		out = append(out, generatedFile{Group: kind + "-settings.json", Rel: kind + "-settings.json", Content: b})
-		files, err := hooksPluginFiles(settings["hooks"])
+		files, err := hooksPluginFiles(settings.Hooks)
 		if err != nil {
 			return nil, err
 		}

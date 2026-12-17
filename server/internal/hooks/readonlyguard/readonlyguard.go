@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/readonlycmd"
 	"github.com/nwverse/persona/server/internal/shellread"
@@ -185,66 +186,66 @@ func SourceClaudeMode(readonly bool, liveMode func() string) string {
 }
 
 // ClaudeNodeHook builds one Claude Code command hook entry (native argv on Windows, shell command on POSIX).
-func ClaudeNodeHook(goos, bin, dir, command, homeFlag string, timeout int) map[string]any {
-	h := map[string]any{"type": "command", "command": command, "timeout": timeout}
+func ClaudeNodeHook(goos, bin, dir, command, homeFlag string, timeout int) hookwire.ClaudeHookCommand {
+	h := hookwire.ClaudeHookCommand{Type: "command", Command: command, Timeout: timeout}
 	if goos == "windows" {
 		args := []string{"hook"}
 		if dir != "" {
 			args = append(args, homeFlag, dir)
 		}
-		h["command"], h["args"] = bin, args
+		h.Command, h.Args = bin, args
 	}
 	return h
 }
 
-// HookSettingsForOS builds the ordinary Persona Claude Code hooks settings map for a given OS.
-func HookSettingsForOS(goos, bin, dir, cmd, homeFlag, resultContextFlag, cuaMatcher, powerShellEnv string) map[string]any {
-	hook := func(timeout int) map[string]any { return ClaudeNodeHook(goos, bin, dir, cmd, homeFlag, timeout) }
-	blocking := func(matcher string) map[string]any {
-		return map[string]any{"matcher": matcher, "hooks": []any{hook(86400)}}
+// HookSettingsForOS builds the ordinary Persona Claude Code hook settings for a given OS.
+func HookSettingsForOS(goos, bin, dir, cmd, homeFlag, resultContextFlag, cuaMatcher, powerShellEnv string) hookwire.ClaudeHookSettings {
+	hook := func(timeout int) hookwire.ClaudeHookCommand {
+		return ClaudeNodeHook(goos, bin, dir, cmd, homeFlag, timeout)
 	}
-	notify := map[string]any{"hooks": []any{hook(10)}}
+	blocking := func(matcher string) hookwire.ClaudeHookEntry {
+		return hookwire.ClaudeHookEntry{Matcher: matcher, Hooks: []hookwire.ClaudeHookCommand{hook(86400)}}
+	}
+	notify := hookwire.ClaudeHookEntry{Hooks: []hookwire.ClaudeHookCommand{hook(10)}}
 	permission := hook(86400)
-	if args, ok := permission["args"].([]string); ok {
-		permission["args"] = append(args, resultContextFlag)
+	if permission.Args != nil {
+		permission.Args = append(permission.Args, resultContextFlag)
 	} else {
-		permission["command"] = cmd + " " + resultContextFlag
+		permission.Command = cmd + " " + resultContextFlag
 	}
-	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(ToolMatcher)}
+	pre := []hookwire.ClaudeHookEntry{blocking("AskUserQuestion"), blocking("Bash"), blocking(ToolMatcher)}
 	if goos == "darwin" {
-		h := hook(60)
-		h["command"] = cmd
-		pre = append(pre, map[string]any{"matcher": cuaMatcher, "hooks": []any{h}})
+		pre = append(pre, hookwire.ClaudeHookEntry{Matcher: cuaMatcher, Hooks: []hookwire.ClaudeHookCommand{hook(60)}})
 	}
-	settings := map[string]any{"hooks": map[string]any{
+	settings := hookwire.ClaudeHookSettings{Hooks: map[string][]hookwire.ClaudeHookEntry{
 		"PreToolUse":         pre,
-		"PostToolUse":        []any{notify},
-		"PostToolUseFailure": []any{notify},
-		"PermissionRequest":  []any{map[string]any{"matcher": "*", "hooks": []any{permission}}},
-		"Elicitation":        []any{blocking("*")},
-		"Notification":       []any{notify},
-		"Stop":               []any{notify},
-		"SubagentStop":       []any{notify},
-		"UserPromptSubmit":   []any{notify},
-		"PreCompact":         []any{map[string]any{"hooks": []any{hook(2)}}},
-		"SessionStart":       []any{notify},
+		"PostToolUse":        {notify},
+		"PostToolUseFailure": {notify},
+		"PermissionRequest":  {{Matcher: "*", Hooks: []hookwire.ClaudeHookCommand{permission}}},
+		"Elicitation":        {blocking("*")},
+		"Notification":       {notify},
+		"Stop":               {notify},
+		"SubagentStop":       {notify},
+		"UserPromptSubmit":   {notify},
+		"PreCompact":         {{Hooks: []hookwire.ClaudeHookCommand{hook(2)}}},
+		"SessionStart":       {notify},
 	}}
 	if goos == "windows" {
-		settings["env"] = map[string]any{powerShellEnv: "1"}
-		settings["defaultShell"] = "powershell"
+		settings.Env = map[string]string{powerShellEnv: "1"}
+		settings.DefaultShell = "powershell"
 	}
 	return settings
 }
 
 // ReadonlyPreToolEntry builds the wildcard fail-closed PreToolUse hook block attached only to
 // read-only Claude dispatches.
-func ReadonlyPreToolEntry(goos, bin, dir, command, homeFlag, readonlyFlag string) map[string]any {
+func ReadonlyPreToolEntry(goos, bin, dir, command, homeFlag, readonlyFlag string) hookwire.ClaudeHookEntry {
 	h := ClaudeNodeHook(goos, bin, dir, command, homeFlag, 86400)
-	if args, ok := h["args"].([]string); ok {
-		h["args"] = append(args, readonlyFlag)
+	if h.Args != nil {
+		h.Args = append(h.Args, readonlyFlag)
 	}
-	h["onFailure"] = "block"
-	return map[string]any{"matcher": DispatchMatcher, "hooks": []any{h}}
+	h.OnFailure = "block"
+	return hookwire.ClaudeHookEntry{Matcher: DispatchMatcher, Hooks: []hookwire.ClaudeHookCommand{h}}
 }
 
 // HookCmd formats a Persona hook shell command, prefixing rootAssign(dir) when dir is set.
@@ -257,22 +258,26 @@ func HookCmd(bin, dir, args string, quote func(string) string, rootAssign func(s
 }
 
 // ReadonlyPluginFiles builds the manifest and hooks.json for the read-only dispatch hook plugin.
-func ReadonlyPluginFiles(entry map[string]any) (map[string][]byte, error) {
-	hooks := map[string]any{"PreToolUse": []any{entry}}
+func ReadonlyPluginFiles(entry hookwire.ClaudeHookEntry) (map[string][]byte, error) {
+	hooks := map[string][]hookwire.ClaudeHookEntry{"PreToolUse": {entry}}
 	raw, err := json.Marshal(hooks)
 	if err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(raw)
-	manifest, err := json.MarshalIndent(map[string]any{
-		"name":        ReadonlyPluginName,
-		"version":     "1.0.0-" + hex.EncodeToString(sum[:6]),
-		"description": "Persona fail-closed PreToolUse guard for read-only Claude dispatches",
+	manifest, err := json.MarshalIndent(struct {
+		Description string `json:"description"`
+		Name        string `json:"name"`
+		Version     string `json:"version"`
+	}{
+		Description: "Persona fail-closed PreToolUse guard for read-only Claude dispatches",
+		Name:        ReadonlyPluginName,
+		Version:     "1.0.0-" + hex.EncodeToString(sum[:6]),
 	}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	hooksJSON, err := json.MarshalIndent(map[string]any{"hooks": hooks}, "", "  ")
+	hooksJSON, err := json.MarshalIndent(hookwire.ClaudeHookSettings{Hooks: hooks}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +288,7 @@ func ReadonlyPluginFiles(entry map[string]any) (map[string][]byte, error) {
 }
 
 // EnsureReadonlyPlugin writes the read-only hook plugin files under dir when dir is absolute and returns dir.
-func EnsureReadonlyPlugin(dir string, entry map[string]any, write func(path string, content []byte) error) string {
+func EnsureReadonlyPlugin(dir string, entry hookwire.ClaudeHookEntry, write func(path string, content []byte) error) string {
 	if !filepath.IsAbs(dir) {
 		return dir
 	}
@@ -296,20 +301,36 @@ func EnsureReadonlyPlugin(dir string, entry map[string]any, write func(path stri
 }
 
 // MergeReadonlyPreTool appends entry to hooks.PreToolUse in an existing Claude settings document.
-func MergeReadonlyPreTool(raw []byte, entry map[string]any) ([]byte, error) {
-	doc := map[string]any{}
+func MergeReadonlyPreTool(raw []byte, entry hookwire.ClaudeHookEntry) ([]byte, error) {
+	doc := make(map[string]json.RawMessage)
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			return nil, err
 		}
 	}
-	hooks, _ := doc["hooks"].(map[string]any)
-	if hooks == nil {
-		hooks = map[string]any{}
+	if doc == nil {
+		doc = make(map[string]json.RawMessage)
 	}
-	pre, _ := hooks["PreToolUse"].([]any)
-	hooks["PreToolUse"] = append(pre, entry)
-	doc["hooks"] = hooks
+	var hooks map[string]json.RawMessage
+	if err := json.Unmarshal(doc["hooks"], &hooks); err != nil || hooks == nil {
+		hooks = make(map[string]json.RawMessage)
+	}
+	var pre []json.RawMessage
+	if err := json.Unmarshal(hooks["PreToolUse"], &pre); err != nil {
+		pre = nil
+	}
+	hookJSON, err := json.Marshal(entry)
+	if err != nil {
+		return nil, err
+	}
+	hooks["PreToolUse"], err = json.Marshal(append(pre, hookJSON))
+	if err != nil {
+		return nil, err
+	}
+	doc["hooks"], err = json.Marshal(hooks)
+	if err != nil {
+		return nil, err
+	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return nil, err
@@ -318,7 +339,7 @@ func MergeReadonlyPreTool(raw []byte, entry map[string]any) ([]byte, error) {
 }
 
 // WriteReadonlySettings merges entry into settings (if non-empty) and persists the resulting settings file.
-func WriteReadonlySettings(settings string, entry map[string]any, read func(string) ([]byte, error), write func([]byte) (string, error)) (string, error) {
+func WriteReadonlySettings(settings string, entry hookwire.ClaudeHookEntry, read func(string) ([]byte, error), write func([]byte) (string, error)) (string, error) {
 	var raw []byte
 	if settings != "" {
 		var err error
