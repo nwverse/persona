@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
@@ -32,12 +32,6 @@ type convswitchHost struct {
 	s *Service
 }
 
-var _ convswitch.Host = convswitchHost{}
-
-func (h convswitchHost) AccessibleConversation(ctx context.Context, self string, id string) (proto.Session, error) {
-	return h.s.accessibleConversation(ctx, self, id)
-}
-
 func (h convswitchHost) AccessibleConversationOnMachine(ctx context.Context, machine string, self string, id string) (proto.Session, error) {
 	return h.s.accessibleConversationOnMachine(ctx, machine, self, id)
 }
@@ -54,20 +48,25 @@ func (h convswitchHost) ConfirmOutbound(ctx context.Context, machine string, sel
 	return h.s.confirmOutbound(ctx, machine, self, tool, text, summary, input)
 }
 
-func (h convswitchHost) ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) bool {
-	return h.s.conversationSwitchBlocked(machine, id, row) || fresh && h.s.autoCompact().HasPendingInteraction(machine, id)
+func (h convswitchHost) ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) (blocked, needsYou bool) {
+	pending := slices.ContainsFunc(h.s.pendingInteractions(), func(ix proto.Interaction) bool { return ix.SessionID == id && h.s.sameMachine(ix.MachineID, machine) })
+	pendingCompact := fresh && h.s.autoCompact().HasPendingInteraction(machine, id)
+	needsYou = row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || pending || pendingCompact
+	blocked = h.s.conversationSwitchBlocked(machine, id, row) || pendingCompact
+	return blocked, needsYou
 }
 
 func (h convswitchHost) DirectionMachine(ctx context.Context, id string) string {
 	return h.s.directionMachineNow(ctx, id)
 }
 
-func (h convswitchHost) FailoverEligibleOffline(ctx context.Context, machine string, sid string) bool {
-	return h.s.isFailoverEligibleOffline(ctx, machine, sid)
-}
+func (h convswitchHost) AutoFresh() convswitch.RotationPolicy { return h.s.autoFresh() }
 
-func (h convswitchHost) GatewayFallbackStillStopped(ctx context.Context, machine string, sid string, c proto.Session, failedAt time.Time) bool {
-	return h.s.gatewayFallbackStillStopped(ctx, machine, sid, c, failedAt)
+func (h convswitchHost) LimitFallbackStatus(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session, fb convswitch.ConversationSwitchFallback) (valid, held bool) {
+	machine, id := item.Machine, item.ConversationID
+	valid = h.s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
+		h.s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
+	return valid, fb.FailedTurnAt.IsZero() && (h.s.conversationSwitchBusy(machine, id, row) || h.s.meetingTurnNow(machine, id))
 }
 
 func (h convswitchHost) HistoryWake() { h.s.historyWake() }
@@ -89,10 +88,6 @@ func (h convswitchHost) LinkDown(err error) bool {
 func (h convswitchHost) LogicalChanged() { h.s.logicalChanged() }
 
 func (h convswitchHost) MachineID(ctx context.Context) string { return h.s.settings(ctx).MachineID }
-
-func (h convswitchHost) MachinePhysicallyOffline(ctx context.Context, machine string) bool {
-	return h.s.machinePhysicallyOffline(ctx, machine)
-}
 
 func (h convswitchHost) Models() convswitch.SwitchModels { return h.s.models() }
 

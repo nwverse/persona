@@ -174,17 +174,30 @@ describe("a queued follow-up during a Persona conversation's live reply", () => 
 
     await streamPreview(progress.text);
     expect(shows(progress.text!)).toBe(true);
-    await push([progress, tool, queued], 11);
-    await act(async () => { await vi.dynamicImportSettled(); });
+    const handoffCopies: number[] = [];
+    const observer = new MutationObserver(() => {
+      const visible = host.textContent ?? "";
+      if (visible.includes(queued.text!)) handoffCopies.push(visible.split(progress.text!).length - 1);
+    });
+    observer.observe(host, { childList: true, characterData: true, subtree: true });
+    try {
+      await push([progress, tool, queued], 11);
+      await act(async () => { await vi.dynamicImportSettled(); });
+    } finally {
+      observer.disconnect();
+    }
+    expect([...new Set(handoffCopies)]).toEqual([1]);
     expect(shows(queued.text!)).toBe(true);
     expect(shows(t("chat-segmentview.queued"))).toBe(true);
     const visible = host.textContent!;
     expect(visible.split(progress.text!)).toHaveLength(2);
     expect(visible.indexOf(progress.text!)).toBeLessThan(visible.indexOf(queued.text!));
 
-    // The last delta can be replayed after the saved rows.
+    // An identical delta can be replayed and bound to the queued follow-up.
     await streamPreview(progress.text);
-    expect(host.textContent!.split(progress.text!)).toHaveLength(2);
+    const afterReplay = host.textContent!;
+    expect(afterReplay.split(progress.text!)).toHaveLength(2);
+    expect(afterReplay.indexOf(progress.text!)).toBeLessThan(afterReplay.indexOf(queued.text!));
 
     const result: Item = { id: "r#0", seq: 15, role: "user", kind: "tool_result", tool_use_id: tool.tool_use_id, text: "Notes" };
     await push([result], 14);

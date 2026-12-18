@@ -556,7 +556,7 @@ func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[st
 func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
 	s := h.s
 	if fullSession {
-		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx"})
+		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true})
 		return sess.SessionID, err
 	}
 	if len(tools) == 0 {
@@ -595,8 +595,8 @@ func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, sess
 func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
 	_ = h.s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit, larkxdm.AuditPayload(a, reason, turn, session), nil)
 }
-func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text string) error {
-	return h.s.appCall(ctx, AppChannels, ChannelsSend, larkxdm.SendPayload(chatID, requestID, text), nil)
+func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text, class string) error {
+	return h.s.appCall(ctx, AppChannels, ChannelsSend, larkxdm.SendPayload(chatID, requestID, text, class), nil)
 }
 func (h larkxDMHost) caller() *outsideCaller {
 	key, kind := larkxdm.DecisionCaller()

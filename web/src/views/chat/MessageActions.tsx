@@ -24,6 +24,7 @@ import type { MessagePinSource } from "../../lib/message-pins";
 import type { UserMessage } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { indexFooterActions, useMessageFooter, type MessageActionKey } from "./message-action-model";
+import { showsTurnUsage } from "./message-display-mode";
 import { copyText, cx, type MenuItem } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { NO_HOVER, useMedia } from "../../ui/media-query";
@@ -39,8 +40,8 @@ import { MarkdownOverride } from "../../ui/markdown-context";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 
 // Keep the reply controls in a separate chunk, with a reserved row while they load under a finished reply.
-let replyControls: typeof import("./ReplyBar") | undefined;
-const replyBar = () => import("./ReplyBar").then((module) => (replyControls = module));
+let replyControls: typeof import("../shell/chat/ReplyBar") | undefined;
+const replyBar = () => import("../shell/chat/ReplyBar").then((module) => (replyControls = module));
 const StarAvailability = lazy(() => replyBar().then((m) => ({ default: m.StarAvailability })));
 const MessageMarks = lazy(() => replyBar().then((m) => ({ default: m.MessageMarks })));
 const ReplyBar = lazy(() => replyBar().then((m) => ({ default: m.ReplyBar })));
@@ -242,7 +243,7 @@ export function MessageActions({
   const touch = useMedia(NO_HOVER);
   const footerPlacements = useMessageFooter();
   const translateVisibility = footerPlacements.visibility["core/message.translate"];
-  const turnUsageVisible = footerPlacements.visibility["core/message.turn-usage"] === "pinned";
+  const turnUsageVisible = showsTurnUsage(footerPlacements);
   const showTranslateButton = translateButton && translateVisibility === "pinned";
   const showTranslateInMenu = canTranslate && (translateVisibility === "more" || (translateVisibility === "pinned" && !translateButton));
   const latest = useIsLatestMessage(ts);
@@ -391,6 +392,7 @@ export function MessageActions({
   return (
     <div
       ref={rootRef}
+      data-message-overlay={interactive && (menu || selecting) ? "" : undefined}
       className={cx("group/msg", (side || corner || PickRow || (interactive && (starAvailable || Boolean(pinSource)))) && "relative", PickRow && (side ? "isolate" : "isolate pl-7"), className)}
       onPointerEnter={interactive && side ? (e) => e.pointerType !== "touch" && placeBar(e.currentTarget) : undefined}
       onFocus={interactive && side ? (e) => placeBar(e.currentTarget) : undefined}

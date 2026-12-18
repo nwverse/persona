@@ -28,7 +28,7 @@ func (c *Component) update(ctx context.Context, state *ConversationSwitchState, 
 	start := book.revision()
 	var wrote bool
 	var current ConversationSwitchState
-	_, err := store.UpdateSetting(ctx, conversationSwitchesKey, func(raw json.RawMessage) (json.RawMessage, error) {
+	saved, err := store.UpdateSetting(ctx, conversationSwitchesKey, func(raw json.RawMessage) (json.RawMessage, error) {
 		if len(raw) != 0 {
 			if err := json.Unmarshal(raw, &current); err != nil {
 				return nil, err
@@ -43,6 +43,12 @@ func (c *Component) update(ctx context.Context, state *ConversationSwitchState, 
 	})
 	if err == nil {
 		if wrote {
+			// Continue from the stored copy. A record the edit added still holds its times as this process made
+			// them (a monotonic reading, the local zone), and the next merge compares it with what the store decodes.
+			var stored ConversationSwitchState
+			if json.Unmarshal(saved, &stored) == nil {
+				current = stored
+			}
 			book.remember(start, current, true)
 		}
 		*state = current
@@ -188,7 +194,13 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 	if len(changes.items) == 0 && len(changes.policies) == 0 {
 		return nil
 	}
-	return c.update(ctx, state, changes.merge)
+	if err := c.update(ctx, state, changes.merge); err != nil {
+		return err
+	}
+	for _, b := range changes.rotations {
+		c.host.AutoFresh().Committed(b)
+	}
+	return nil
 }
 
 func samePolicy(a, b ConversationSwitchBatch) bool {
@@ -211,8 +223,9 @@ func (p policyChange) matches(b ConversationSwitchBatch) bool {
 }
 
 type progress struct {
-	items    map[itemStep]ConversationSwitchItem
-	policies map[string]policyChange
+	rotations []ConversationSwitchBatch
+	items     map[itemStep]ConversationSwitchItem
+	policies  map[string]policyChange
 }
 
 // Advance preserves item order within a batch. Only the private working
@@ -223,7 +236,7 @@ func progressEdit(before, after ConversationSwitchState) progress {
 		b := &after.Batches[i]
 		next[b.ID] = b
 	}
-	p := progress{make(map[itemStep]ConversationSwitchItem), make(map[string]policyChange)}
+	p := progress{items: make(map[itemStep]ConversationSwitchItem), policies: make(map[string]policyChange)}
 	for i := range before.Batches {
 		b := &before.Batches[i]
 		n := next[b.ID]
@@ -251,7 +264,8 @@ func progressEdit(before, after ConversationSwitchState) progress {
 	return p
 }
 
-func (p progress) merge(current *ConversationSwitchState) (bool, error) {
+func (p *progress) merge(current *ConversationSwitchState) (bool, error) {
+	p.rotations = nil
 	// Check linked changes before applying any results from this pass.
 	var returns []ConversationSwitchBatch
 	prune := make(map[string]bool)
@@ -272,6 +286,9 @@ func (p progress) merge(current *ConversationSwitchState) (bool, error) {
 			returns = append(returns, *change.restore)
 		}
 		settle[b.ID] = change.after
+		if af := change.after.AutoFresh; af != nil && af.Settled && !b.AutoFresh.Settled {
+			p.rotations = append(p.rotations, *change.after)
+		}
 	}
 	// A concurrently submitted return still needs its original batch.
 	for _, b := range current.Batches {

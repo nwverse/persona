@@ -1,6 +1,7 @@
 package nodekit
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,8 +13,17 @@ import (
 // ListKey ignores fields that churn without meaning. Preallocate the previous key's length
 // when known. Lists change little between publishes.
 func ListKey(list []proto.Session, size int) string {
+	return ListKeyWithCompleteness(list, size, false)
+}
+
+// ListKeyWithCompleteness is ListKey prefixed when incomplete so transitioning from an incomplete
+// list to a complete list with identical rows still publishes.
+func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) string {
 	var w keyWriter
 	w.b.Grow(size)
+	if incomplete {
+		w.b.WriteString("incomplete:")
+	}
 	for i := range list {
 		s := &list[i]
 		w.str(s.SessionID, '|')
@@ -34,6 +44,12 @@ func ListKey(list []proto.Session, size int) string {
 		w.quotes(s.Queued)
 		if h := s.Hierarchy; h != nil && len(h.QueuedUnconfirmed) > 0 {
 			fmt.Fprintf(&w.b, "unconfirmed:%v", h.QueuedUnconfirmed)
+		}
+		if h := s.Hierarchy; h != nil && len(h.WithdrawnQueuedIDs) > 0 {
+			w.b.WriteString("withdrawn-queued:")
+			for _, id := range h.WithdrawnQueuedIDs {
+				w.quote(string(id), ',')
+			}
 		}
 		w.b.WriteByte('|')
 		w.str(s.Suggestion, '|')
@@ -76,6 +92,11 @@ func ListKey(list []proto.Session, size int) string {
 		writeUltracodeKey(&w, s)
 		if s.ServiceTier != "" || len(s.ServiceTiers) > 0 {
 			fmt.Fprintf(&w.b, "speed:%q/%v\n", s.ServiceTier, s.ServiceTiers)
+		}
+		// A late runtime probe can classify an idle turn without a new revision
+		// or a known code. Keep diagnostics out of this long-lived comparison key.
+		if s.TurnError != "" || s.TurnErrorKind != "" {
+			fmt.Fprintf(&w.b, "turn-error:%x/%q/%t/%d\n", sha256.Sum256([]byte(s.TurnError)), s.TurnErrorKind, s.TurnErrorAfterWork, unixOf(s.TurnErrorResetsAt))
 		}
 		// A completed background scan can discover a fallback without a new transcript revision or status.
 		if s.ModelFallback != nil || s.TurnErrorCode != "" {
