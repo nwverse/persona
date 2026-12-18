@@ -749,10 +749,12 @@ func TestDistBudget(t *testing.T) {
 	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
 	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
 	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
+	// Preserving the `:s<scope>` suffix in `AgyAcpPool.rekeyAuth` (`integrations/antigravity/src/pool.js`)
+	// adds 14 B packed (533,702 B -> 533,716 B, exact measured size).
 	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) adds the
-	// module-level budget store on top of the above; exact combined ceiling 533,983 B measured
-	// with Go 1.27.1 (releasecheck TestDistBudget).
-	const budget = 533_983
+	// module-level budget store on top of the above; the merged tree measures 533,996 B packed, the
+	// exact ceiling below (Go 1.27.1).
+	const budget = 533_996
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
