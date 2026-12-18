@@ -401,7 +401,7 @@ func routable(ix proto.Interaction) bool {
 	}
 	switch ix.Kind {
 	case proto.IxQuestion:
-		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") // statement-only work cards too: the ladder holds and reminds; handNonOwnerCard would not
+		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") && asksForInput(ix)
 	case proto.IxPermission, proto.IxPlan:
 		return true
 	case proto.IxScreen:
@@ -503,6 +503,13 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	return []string{own}, t.ID, homeFor(own), true
 }
 
+// ladderRoutable is routable for a supervised task's ladder (routeAsk, restoreRoute, waitingCards). A work card that
+// only states what its agent waits for goes up too: its supervisor can act on it, and the ladder holds and reminds,
+// where handNonOwnerCard would hold it until it expires. A custody chain keeps routable.
+func ladderRoutable(ix proto.Interaction) bool {
+	return routable(ix) || ix.Kind == proto.IxQuestion && ix.ToolName == workCardTool && len(ix.Questions) > 0
+}
+
 // sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
 func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, lead string) bool {
 	machine := s.directionMachine(ctx, cfg, lead)
@@ -556,18 +563,29 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if s.activeInternalCard(ix) {
 		return s.handNonOwnerCard(ix)
 	}
-	if !routable(ix) {
+	if !ladderRoutable(ix) {
 		return false
+	}
+	forget := func() {}
+	if !routable(ix) { // the same statement again after its supervisor had it: the user's, not another wake (claimDelegate)
+		f, fresh := s.claimDelegate(context.Background(), ix)
+		if !fresh {
+			s.tell(ix)
+			return true
+		}
+		forget = f
 	}
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if s.wasEscalated(ctx, ix) {
+		forget()
 		return false
 	}
 	ladder, todo, home, ok := s.askLadder(ctx, ix)
 	if !ok {
+		forget()
 		return false
 	}
 	machines := s.askLadderMachines(ctx, ladder, home)
@@ -944,7 +962,7 @@ func (s *Service) waitingCards(t Todo, terminalOnly bool) []string {
 		if terminalOnly && p.ix.Kind != proto.IxScreen || p.ix.Kind == proto.IxScreen && p.route == nil {
 			continue
 		}
-		if p.claimed || p.told || !routable(p.ix) || p.route == nil && p.ix.Delegating {
+		if p.claimed || p.told || !ladderRoutable(p.ix) || p.route == nil && p.ix.Delegating {
 			continue // the user's already, or the assistant deciding on it for them (fleet_delegate.go): it tells the user itself
 		}
 		mid := p.ix.MachineID

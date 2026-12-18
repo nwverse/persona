@@ -46,30 +46,6 @@ func TestAskGoesToTheLeaderFirst(t *testing.T) {
 	}
 }
 
-// A work card made from a closeout that only states its wait (no question mark, only the canned options) still goes to
-// the task's supervisor as an ask: the leader is woken, and unhandled it climbs and comes back to the leader as a
-// reminder instead of staying with the assistant until it expires.
-func TestStatementWorkCardGoesToTheLeaderAndReminds(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	ix := askQuestion("work_wait", "worker-1")
-	ix.ToolName, ix.Questions = workCardTool, []proto.Question{{Question: "等你选一种方式提供数据：扫码登录或只读查询",
-		Options: []proto.QuestionOption{{Label: answerLabel("zh-Hans", answerOK)}, {Label: answerLabel("zh-Hans", answerSkip)}}}}
-	e.raise(ix)
-	if n := e.noticeWith("lead1", "interaction_id=work_wait"); !strings.Contains(n, "signal=ask") {
-		t.Fatalf("the leader was not woken with the ask:\n%s", n)
-	}
-	e.s.askTick(time.Now().Add(2 * askHoldFor))
-	e.noticeWith("conv1", "interaction_id=work_wait")
-	e.s.askTick(time.Now().Add(4 * askHoldFor))
-	if r := e.noticeWith("lead1", "再交给你处理"); !strings.Contains(r, "interaction_id=work_wait") {
-		t.Fatalf("the leader was not reminded of the card:\n%s", r)
-	}
-	e.settle()
-	if !e.lastShown("work_wait").Delegating || e.pushesOf("work_wait") != 0 {
-		t.Fatal("the reminded card left its supervisor")
-	}
-}
-
 // The leader's answer becomes the task decision and carries its own receipt.
 func TestLeaderAnswersAnAsk(t *testing.T) {
 	database := todoTestDB(t)
@@ -198,36 +174,52 @@ func TestAsksOfOneTaskRingAsOne(t *testing.T) {
 	}
 }
 
+// statementWorkCard is the manager's card for a closeout that only states its wait on the user: no question mark, only
+// the canned options (#34975).
+func statementWorkCard(id string) proto.Interaction {
+	w := closeoutWork(proto.Closeout{Status: proto.CloseoutBlocked, Unblock: unblockUser, Waiting: "等你选一种方式提供数据：扫码登录或只读查询"}, nil, "zh-Hans")
+	w.TurnAt = time.Now()
+	return workCard("mac", proto.Session{SessionID: "worker-1"}, *w, id)
+}
+
+// The same statement again after its supervisor had it goes to the user instead of waking the supervisor once more.
+func TestRepeatedStatementWorkCardGoesToTheUser(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	e.raise(statementWorkCard("work_1"))
+	e.noticeWith("lead1", "interaction_id=work_1")
+	e.raise(statementWorkCard("work_2"))
+	e.settle()
+	if ix := e.lastShown("work_2"); ix.Delegating || strings.Contains(strings.Join(e.f.noticesTo("lead1"), "\n"), "work_2") {
+		t.Fatal("the repeated statement went to its supervisor again")
+	}
+}
+
 // A card nobody handles goes up a rung at a time, from the leader to the main conversation, then back to its leader,
 // and never to the user on its own.
 func TestUnhandledAskGoesUp(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	e.raise(askQuestion("ix1", "worker-1"))
-	e.noticeWith("lead1", "interaction_id=ix1")
-	e.s.askTick(time.Now().Add(2 * askHoldFor))
-	m := e.noticeWith("conv1", "interaction_id=ix1")
-	for _, want := range []string{"signal=ask", "interaction_id=ix1", "下一层没有及时处理，上交到你这里"} {
-		if !strings.Contains(m, want) {
-			t.Errorf("the main conversation's message lacks %q:\n%s", want, m)
+	for _, ix := range []proto.Interaction{askQuestion("ix1", "worker-1"), statementWorkCard("ix1")} {
+		e := newRouteEnv(t, nil, true)
+		e.raise(ix)
+		e.noticeWith("lead1", "interaction_id=ix1")
+		e.s.askTick(time.Now().Add(2 * askHoldFor))
+		m := e.noticeWith("conv1", "interaction_id=ix1")
+		for _, want := range []string{"signal=ask", "interaction_id=ix1", "下一层没有及时处理，上交到你这里"} {
+			if !strings.Contains(m, want) {
+				t.Errorf("the main conversation's message lacks %q:\n%s", want, m)
+			}
 		}
-	}
-	if strings.Contains(m, "你是这些任务的 leader 对话") {
-		t.Fatalf("the main conversation is told it is the leader:\n%s", m)
-	}
-	e.s.askTick(time.Now().Add(4 * askHoldFor))
-	if r := e.noticeWith("lead1", "再交给你处理"); !strings.Contains(r, "interaction_id=ix1") {
-		t.Fatalf("the leader's reminder:\n%s", r)
-	}
-	e.s.askTick(time.Now().Add(6 * askHoldFor))
-	e.settle()
-	if n := e.pushesOf("ix1"); n != 0 {
-		t.Fatalf("the user was pushed %d times on a timeout", n)
-	}
-	if !e.lastShown("ix1").Delegating {
-		t.Fatal("the card is no longer shown as its supervisors'")
-	}
-	if todo, ok := e.s.routedTo("ix1", "lead1", false); !ok || todo != e.todo.ID {
-		t.Fatal("the card is not parked with its leader")
+		if strings.Contains(m, "你是这些任务的 leader 对话") {
+			t.Fatalf("the main conversation is told it is the leader:\n%s", m)
+		}
+		e.s.askTick(time.Now().Add(4 * askHoldFor))
+		if r := e.noticeWith("lead1", "再交给你处理"); !strings.Contains(r, "interaction_id=ix1") {
+			t.Fatalf("the leader's reminder:\n%s", r)
+		}
+		e.s.askTick(time.Now().Add(6 * askHoldFor))
+		e.settle()
+		if todo, ok := e.s.routedTo("ix1", "lead1", false); e.pushesOf("ix1") != 0 || !e.lastShown("ix1").Delegating || !ok || todo != e.todo.ID {
+			t.Fatalf("%s: pushed %d times on a timeout, or no longer parked with its leader", ix.ToolName, e.pushesOf("ix1"))
+		}
 	}
 }
 
@@ -628,34 +620,36 @@ func TestRestoredApprovalStaysWithItsSupervisor(t *testing.T) {
 
 // A question restored after a restart stays with its supervisors when its time is up: never pushed, still pending.
 func TestRestoredQuestionStaysWithItsSupervisor(t *testing.T) {
-	database := todoTestDB(t)
-	e := newRouteEnv(t, database, true)
-	ix := askQuestion("ix1", "worker-1")
-	ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour).UTC()
-	ctx, gone := context.WithCancel(context.Background())
-	wait := make(chan proto.Resolution, 1)
-	go func() { r, _ := e.s.waitInteraction(ctx, ix); wait <- r }()
-	e.waitPendingID(ix.ID)
-	gone()
-	<-wait
-	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
-	shortSupervise(t, s2)
-	noDirectionsTimers(s2)
-	s2.FleetUp(context.Background())
-	if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
-		t.Fatal("the restored card has no route to its leader")
-	}
-	s2.askTick(time.Now().Add(2 * askHoldFor)) // its leader has had its time
-	s2.askTick(time.Now().Add(3 * askHoldFor)) // the main conversation too: back to the leader
-	settleService(t, s2)
-	if n := e.pushesOf("ix1"); n != 0 {
-		t.Fatalf("a restored question was pushed %d times", n)
-	}
-	if got, pending := s2.pendingIx("ix1"); !pending || !got.Delegating {
-		t.Fatalf("the restored question left its supervisors: %+v %v", got, pending)
-	}
-	if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
-		t.Fatal("the restored question is not parked with its leader")
+	for _, ix := range []proto.Interaction{askQuestion("ix1", "worker-1"), statementWorkCard("ix1")} { // a statement-only work card too (#34975)
+		database := todoTestDB(t)
+		e := newRouteEnv(t, database, true)
+		ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour).UTC()
+		ctx, gone := context.WithCancel(context.Background())
+		wait := make(chan proto.Resolution, 1)
+		go func() { r, _ := e.s.waitInteraction(ctx, ix); wait <- r }()
+		e.waitPendingID(ix.ID)
+		gone()
+		<-wait
+		s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
+		shortSupervise(t, s2)
+		noDirectionsTimers(s2)
+		s2.FleetUp(context.Background())
+		if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
+			t.Fatal("the restored card has no route to its leader")
+		}
+		s2.askTick(time.Now().Add(2 * askHoldFor)) // its leader has had its time
+		e.noticeWith("conv1", "interaction_id=ix1")
+		s2.askTick(time.Now().Add(3 * askHoldFor)) // the main conversation too: back to the leader
+		settleService(t, s2)
+		if n := e.pushesOf("ix1"); n != 0 {
+			t.Fatalf("a restored question was pushed %d times", n)
+		}
+		if got, pending := s2.pendingIx("ix1"); !pending || !got.Delegating {
+			t.Fatalf("the restored question left its supervisors: %+v %v", got, pending)
+		}
+		if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
+			t.Fatal("the restored question is not parked with its leader")
+		}
 	}
 }
 
