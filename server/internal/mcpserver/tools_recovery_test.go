@@ -2,7 +2,6 @@ package mcpserver
 
 import (
 	"context"
-	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -54,7 +53,7 @@ func TestServeFailedFirstListRecoversWithToolsChanged(t *testing.T) {
 		ready := recovered
 		mu.Unlock()
 		if !ready {
-			return nil, errors.New("discovery is still starting")
+			return nil, context.DeadlineExceeded
 		}
 		mu.Lock()
 		fullListsAfterRecovery++

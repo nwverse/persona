@@ -702,11 +702,6 @@ func listTools(ctx context.Context) (toolSnapshot, error) {
 		}
 		select {
 		case <-ctx.Done():
-			// Preserve a missing-node diagnosis. Any other failure that ran into the deadline is a discovery timeout
-			// or cancellation, not evidence that the node itself refused the connection.
-			if !errors.Is(err, nodeclient.ErrNoNode) && ctx.Err() != nil {
-				err = ctx.Err()
-			}
 			return toolSnapshot{}, err
 		case <-time.After(retryEvery):
 		}
