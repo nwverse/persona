@@ -3,17 +3,13 @@ package assistant
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todoradar"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // defaultStaleTodoAfter is the first supervisor-review threshold for an open to-do with no Agent, structured wait,
 // owner decision, future reminder or other known next check.
 const defaultStaleTodoAfter = 24 * time.Hour
-
-const (
-	minStaleTodoAfterMinutes = 1
-	maxStaleTodoAfterMinutes = 7 * 24 * 60
-)
 
 // Later levels are the owner-facing morning/evening briefing and the direct owner escalation. The first 24h signal
 // is for the supervisor; only longer-lived lack of a next step is shown to the owner.
@@ -37,38 +33,21 @@ func staleTodoEnabled(v Settings) bool { return v.StaleTodoEnabled == nil || *v.
 func staleTodoThresholdsOf(v Settings) staleTodoThresholds {
 	cfg := rawStaleTodoThresholds(v)
 	if !validStaleTodoLadder(cfg) {
-		return staleTodoThresholds{Supervisor: defaultStaleTodoAfter, Brief: defaultStaleTodoBriefAfter, Owner: defaultStaleTodoOwnerAfter}
+		return rawStaleTodoThresholds(Settings{})
 	}
 	return cfg
 }
 
 func rawStaleTodoThresholds(v Settings) staleTodoThresholds {
-	cfg := staleTodoThresholds{
-		Supervisor: defaultStaleTodoAfter,
-		Brief:      defaultStaleTodoBriefAfter,
-		Owner:      defaultStaleTodoOwnerAfter,
-	}
-	if v.StaleTodoAfterMinutes != nil {
-		cfg.Supervisor = time.Duration(*v.StaleTodoAfterMinutes) * time.Minute
-	}
-	if v.StaleTodoBriefAfterMinutes != nil {
-		cfg.Brief = time.Duration(*v.StaleTodoBriefAfterMinutes) * time.Minute
-	}
-	if v.StaleTodoOwnerAfterMinutes != nil {
-		cfg.Owner = time.Duration(*v.StaleTodoOwnerAfterMinutes) * time.Minute
-	}
-	return cfg
+	s, b, o := todoradar.RawLadder(v.StaleTodoAfterMinutes, v.StaleTodoBriefAfterMinutes,
+		v.StaleTodoOwnerAfterMinutes, defaultStaleTodoAfter, defaultStaleTodoBriefAfter, defaultStaleTodoOwnerAfter)
+	return staleTodoThresholds{Supervisor: s, Brief: b, Owner: o}
 }
 
-func validStaleTodoAfterMinutes(n int) bool {
-	return n >= minStaleTodoAfterMinutes && n <= maxStaleTodoAfterMinutes
-}
+func validStaleTodoAfterMinutes(n int) bool { return todoradar.ValidMinutes(n) }
 
 func validStaleTodoLadder(cfg staleTodoThresholds) bool {
-	return validStaleTodoAfterMinutes(int(cfg.Supervisor/time.Minute)) &&
-		validStaleTodoAfterMinutes(int(cfg.Brief/time.Minute)) &&
-		validStaleTodoAfterMinutes(int(cfg.Owner/time.Minute)) &&
-		cfg.Supervisor <= cfg.Brief && cfg.Brief <= cfg.Owner
+	return todoradar.ValidLadder(cfg.Supervisor, cfg.Brief, cfg.Owner)
 }
 
 // staleTodoAfterOf returns the configured supervisor threshold.
@@ -221,21 +200,20 @@ func staleTodoUnplannedReason(t Todo, now time.Time) staleTodoSkip {
 
 // staleTodoCandidate is the pure age decision after all I/O-backed exclusions (open decisions/cards, dependencies,
 // queues) have been checked.
-func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration) (key string, minutes int, ok bool) {
-	if !staleTodoOlderThan(t, now, threshold) {
+func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ...time.Duration) (key string, minutes int, ok bool) {
+	earlyThreshold := todoradar.DefaultUnstartedAfter
+	if len(early) > 0 {
+		earlyThreshold = early[0]
+	}
+	threshold = todoradar.CandidateThreshold(threshold, earlyThreshold, t.DueAt, t.DueDate)
+	if reason := staleTodoUnplannedReason(t, now); reason != "" {
 		return "", 0, false
 	}
 	baseline := staleTodoBaseline(t)
+	if baseline.IsZero() || now.Sub(baseline) < threshold {
+		return "", 0, false
+	}
 	// The key names one stagnation phase by its last real change. A new edit, review, link or restoration changes the
 	// key; the same old key across scans, restarts and managers is acknowledged once by supervision_dedup.
-	return "unplanned@" + baseline.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano), int(now.Sub(baseline).Minutes()), true
-}
-
-// staleTodoOlderThan applies the deterministic exclusions and a caller-specific age threshold.
-func staleTodoOlderThan(t Todo, now time.Time, threshold time.Duration) bool {
-	if reason := staleTodoUnplannedReason(t, now); reason != "" {
-		return false
-	}
-	baseline := staleTodoBaseline(t)
-	return !baseline.IsZero() && now.Sub(baseline) >= threshold
+	return todoradar.PhaseKey(baseline), int(now.Sub(baseline).Minutes()), true
 }

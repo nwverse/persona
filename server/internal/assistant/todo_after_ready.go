@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -474,7 +475,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 		return false
 	}
 
-	if sup := supervisorOf(candidate); sup != "" {
+	if sup := cmp.Or(candidate.DirectionID, supervisorOf(candidate)); sup != "" {
 		if s.isLeaderRef(sup) {
 			return ""
 		}

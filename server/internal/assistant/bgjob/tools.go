@@ -26,6 +26,9 @@ type options struct {
 	Require  *bool           `json:"require_cursor_move"`
 	Shadow   *bool           `json:"shadow"`
 	Enabled  *bool           `json:"enabled"`
+	// SupervisorID sets an explicit, validated ownership binding. An empty
+	// string clears it and returns a managed row to the default resolution.
+	SupervisorID *string `json:"supervisor_id"`
 }
 type registration struct {
 	options
@@ -60,6 +63,12 @@ func (o options) apply(j *w.Job) error {
 	}
 	if o.Enabled != nil {
 		j.Enabled = *o.Enabled
+	}
+	if o.SupervisorID != nil {
+		j.OwnerBinding = strings.TrimSpace(*o.SupervisorID)
+		if j.OwnerBinding != "" {
+			j.SupervisorID = w.SupervisorID(j.OwnerBinding)
+		}
 	}
 	if o.Require != nil {
 		j.RequireCursorMove = *o.Require
@@ -109,6 +118,11 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		if err := a.apply(&j); err != nil {
 			return "", err
 		}
+		if a.SupervisorID != nil {
+			if err := m.validateOwnerBinding(ctx, c, j.OwnerBinding); err != nil {
+				return "", err
+			}
+		}
 		if err := m.validateProbe(ctx, c, a); err != nil {
 			return "", err
 		}
@@ -153,6 +167,11 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 			if decode(args, &a) != nil || a.apply(&j) != nil {
 				return "", errInvalid
 			}
+			if a.SupervisorID != nil {
+				if err := m.validateOwnerBinding(ctx, c, j.OwnerBinding); err != nil {
+					return "", err
+				}
+			}
 		case "bgjob_ack":
 			var a struct {
 				ID    w.JobID    `json:"job_id"`
@@ -190,4 +209,25 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 	}
 	b, err := json.Marshal(j)
 	return string(b), err
+}
+
+// validateOwnerBinding permits self/main assignment for an eligible caller and
+// lets the main conversation bind another known, non-private supervisor. It
+// never copies an arbitrary registration caller into automatic ownership.
+func (m Module) validateOwnerBinding(ctx context.Context, c w.Caller, owner string) error {
+	if owner == "" {
+		return nil
+	}
+	main, _, _, _ := m.host.JobRoute(ctx, "")
+	if owner == main || owner == string(c.Session) {
+		return nil
+	}
+	if !c.Main {
+		return errDenied
+	}
+	_, _, private, _ := m.host.JobRoute(ctx, owner)
+	if private {
+		return errDenied
+	}
+	return nil
 }
