@@ -754,10 +754,12 @@ func TestDistBudget(t *testing.T) {
 	// Preserving truncated Antigravity `agy models` Google/refresh-token sign-in detection and rethrowing
 	// sign-out/timeout errors from `recycleForModel` (`integrations/antigravity/lib/{models,runtime}.js`, #34438)
 	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
+	// Preserving live-to-export step identities across whole-second CLI timestamp shifts and branched rewrites
+	// (`integrations/antigravity/lib/{map,runtime}.js`) adds 2,308 B packed (533,863 B -> 536,171 B, exact measured size).
 	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) adds the
-	// module-level budget store on top of the above; the merged tree measures 534,144 B packed, the
+	// module-level budget store on top of the above; the merged tree measures 534,059 B packed, the
 	// exact ceiling below (Go 1.27.1).
-	const budget = 534_144
+	const budget = 534_059
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
