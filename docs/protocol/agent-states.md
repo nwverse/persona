@@ -164,7 +164,7 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
-- **Cursor CLI** (`server/internal/node/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+- **Cursor CLI** (`server/internal/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
   Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
   idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
   or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
@@ -265,6 +265,7 @@ State computation takes it into account: **done**, or **blocked on something the
 for a decision you need to make, the hub opens a question card, so it's `needs_you`. Anything not triaged (just stopped, model failure, can't tell) stays `unread`.
 There is only one set of colors: `apple/Shared/StatusPalette.swift`, shared by the App, the watch and Live Activities (`docs/apple/ios.md` ("Design language")).
 The Agents list also has "Waiting": the state is Seen, but a `/loop` hasn't fired yet (`Session.isWaiting`), so a new message will come. Sessions whose background commands / sub-Agents are still running are counted as Working directly by the hub (#2228, `fleetstate.BackgroundState`) and no longer go into Waiting; the assistant chat's background tasks and Monitor are always running and don't count.
+An Antigravity Swarm's working workers count the same way while their coordinator's own turn is over (#34430, `docs/integrations/runtimes.md`).
 A long-running process started in the background (such as a dev server) keeps the Agent Working until it exits (node stops listing background tasks older than 24 hours). Stop on such a session, once its turn is positively over, presses no Escape into the idle box (#10827) and answers `turn_over_background`, so the app says the turn had ended and the background work still runs instead of "Interrupted" (#10828); ending the background work itself is done in the terminal. Turn-end decisions such as the "done" push and hub self-update look at the host state and aren't affected by this.
 
 ### Background workflows and Monitor (#2935)

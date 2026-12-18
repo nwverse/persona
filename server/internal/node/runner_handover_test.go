@@ -87,11 +87,7 @@ func deltaHellos(f *cliFixture) int {
 // restored image C takes the runner back from B's periodic record (importLegacyRunnerRecords, generation 2).
 func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	resetRunnerHandover(t)
-	dir, err := os.MkdirTemp("", "nho-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := shortTempDir(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -273,8 +269,8 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	recordRunnersOnce(bf.n.keeper)
 	b, _ = os.ReadFile(runnerRecordPath(dir, id))
 	var brec runnerRecord
-	if json.Unmarshal(b, &brec) != nil || brec.LastSeq <= rec.LastSeq {
-		t.Fatalf("B's record did not advance: %d after %d", brec.LastSeq, rec.LastSeq)
+	if json.Unmarshal(b, &brec) != nil || brec.LastSeq <= rec.LastSeq || brec.ParentTextAt.IsZero() {
+		t.Fatalf("B recorded seq %d after %d, last parent text %v", brec.LastSeq, rec.LastSeq, brec.ParentTextAt)
 	}
 	killNodeOf(bf, q)
 
@@ -293,6 +289,9 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatalf("C's take back report %+v", r)
 	}
 	r := again[0]
+	if got := r.snapshot(0, nil).ParentTextAt; !got.Equal(brec.ParentTextAt) {
+		t.Fatalf("rollback restored parent text time %v, want %v", got, brec.ParentTextAt)
+	}
 	time.Sleep(300 * time.Millisecond) // sleep-ok: settle the rolled-back image's replay stream before asserting no prior answers replay
 	if got := deltaHellos(cf); got != 0 {
 		t.Fatalf("C replayed what B had applied: %d answers", got)
@@ -319,7 +318,7 @@ func killNodeOf(f *cliFixture, q *assistantProc) {
 	q.runner.handedOff.Store(true)
 	_ = q.runner.client.Close()
 	<-q.runner.done
-	q.runner.streams.halt()
+	q.runner.streams.Halt()
 	liveAssistants.Delete(q)
 	f.n.mu.Lock()
 	f.n.processes.Forget(q.id, "", f.n.processes.Session(q.id))
@@ -416,48 +415,6 @@ func TestRunnerHandoverResumeFailureLeavesGeneration(t *testing.T) {
 	}
 	if got := c.n.keeper.adopt(c.n); len(got) != 0 {
 		t.Fatalf("took over %d sessions of nothing", len(got))
-	}
-}
-
-// The applied cursor never passes an event a line reader has not come back from, on either stream.
-func TestRunnerStreamsCursor(t *testing.T) {
-	s := newRunnerStreams(4)
-	out, errs := s.reader(runnerStdout), s.reader(runnerStderr)
-	if s.cursor() != 4 {
-		t.Fatal("base cursor")
-	}
-	done := make(chan error, 1)
-	go func() { done <- s.hand(runnerStdout, 5, []byte("five\n")) }()
-	buf := make([]byte, 64)
-	if n, err := out.Read(buf); err != nil || string(buf[:n]) != "five\n" {
-		t.Fatal(n, err)
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if s.cursor() != 4 {
-		t.Fatalf("cursor past an event still being handled: %d", s.cursor())
-	}
-	go func() { done <- s.hand(runnerStderr, 6, []byte("six\n")) }()
-	if n, err := errs.Read(buf); err != nil || string(buf[:n]) != "six\n" {
-		t.Fatal(n, err)
-	}
-	<-done
-	if s.cursor() != 4 {
-		t.Fatalf("stderr moved the cursor past stdout's event: %d", s.cursor())
-	}
-	go func() { _, _ = out.Read(buf) }() // stdout's reader comes back
-	waitWithin(t, 2*time.Second, "stdout applied", func() bool { return s.cursor() == 5 })
-	s.settle(time.Now().Add(50 * time.Millisecond))
-	if s.cursor() != 5 {
-		t.Fatalf("cursor %d", s.cursor())
-	}
-	s.halt()
-	if err := s.hand(runnerStdout, 7, []byte("seven\n")); err == nil {
-		t.Fatal("handed over after the halt")
-	}
-	if s.cursor() != 5 {
-		t.Fatal("a halted event counted")
 	}
 }
 

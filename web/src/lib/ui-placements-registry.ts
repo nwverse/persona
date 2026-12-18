@@ -130,6 +130,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.queue-strip",
       "core/conversation.leader-timeline",
     ),
+    {
+      ...items(
+        "core/conversation.checkpoint-fork",
+        "core/conversation.checkpoint-fork-adopt",
+        "core/conversation.checkpoint-fork-discard",
+      ),
+      migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
+    },
     items(
       "core/conversation.task-tray",
       "core/conversation.task-tray-bar",
@@ -178,6 +186,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     items("core/composer.trailing-actions", "module/voice/call"),
+    {
+      ...items("core/model.agy-accounts", "core/model.agy-manage-accounts"),
+      migratedHosts: ["web/src/ui/model-panel/AgyAccountStrip.tsx"],
+    },
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
@@ -225,6 +237,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.archive",
         "core/conversation.terminal",
         "core/conversation.compact",
+        "core/conversation.new-segment",
         "core/conversation.clear",
         "core/conversation.new-main",
         "core/conversation.pin",
@@ -381,7 +394,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/session/ChangesPanel.tsx",
         "web/src/views/session/ReviewPanel.tsx",
         "web/src/views/session/FilesPanel.tsx",
-        "web/src/views/SidePanel.tsx",
+        "web/src/views/shell/overlays/SidePanel.tsx",
         "web/src/views/WorktreeActions.tsx",
       ],
     },
@@ -432,6 +445,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "module/voice/type-line", "module/voice/captions", "module/voice/picture-in-picture",
       managed("module/recording/meeting-quick-start", "settings-assistantsettings.meetings_title",
         { category: "integrations", integrationSub: "builtin_module:recording", anchor: "meetings" }, "source_manager")),
+    {
+      ...items("core/media.online-meetings", "module/recording/online-meetings"),
+      migratedHosts: [
+        "web/src/modules/recording/meetings/MeetingsPage.tsx",
+        "web/src/modules/recording/meetings/OnlineMeetings.tsx",
+      ],
+    },
     protectedSurface("core/media.live-call-and-recording"),
   ],
   "messages.workspace-toolbar": [
@@ -449,7 +469,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "navigation.mobile-tab-bar": [
     {
       ...items("core/navigation.mobile-tab-bar", "core/navigation.phone-messages", "core/navigation.phone-external-chats"),
-      migratedHosts: ["web/src/views/PhoneTabBar.tsx"],
+      migratedHosts: ["web/src/views/shell/navigation/PhoneTabBar.tsx"],
     },
   ],
   "navigation.sidebar-conversation-content": [
@@ -475,12 +495,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-direction-badge",
       ],
       migratedHosts: [
-        "web/src/views/Sidebar.tsx",
-        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/shell/navigation/Sidebar.tsx",
+        "web/src/views/shell/navigation/SidebarDerived.tsx",
         "web/src/views/SidebarDisplayControls.tsx",
-        "web/src/views/SidebarRail.tsx",
-        "web/src/views/SidebarRows.tsx",
-        "web/src/views/assistant/AllChatsPopover.tsx",
+        "web/src/views/shell/navigation/SidebarRail.tsx",
+        "web/src/views/shell/navigation/SidebarRows.tsx",
+        "web/src/views/shell/navigation/AllChatsPopover.tsx",
       ],
     },
     items(
@@ -540,10 +560,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.theme", "core/navigation.fullscreen"),
       migratedHosts: [
         "web/src/views/AssistantSwitcherMenu.tsx",
-        "web/src/views/Sidebar.tsx",
-        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/shell/navigation/Sidebar.tsx",
+        "web/src/views/shell/navigation/SidebarDerived.tsx",
         "web/src/views/SidebarFullscreenButton.tsx",
-        "web/src/views/SidebarRail.tsx",
+        "web/src/views/shell/navigation/SidebarRail.tsx",
       ],
     },
     {
@@ -615,6 +635,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/settings.directory"),
     surface("core/settings.extension-detail"),
     { ...surface("core/settings.web-shell"), entries: ["module/execution-pools/models.computers", "module/lark/connectors.lark"] },
+    {
+      ...items("core/settings.meeting-auto-join", "module/lark/meeting-auto-join"),
+      migratedHosts: [
+        "web/src/views/settings/integrations/FeishuBotSection.tsx",
+        "web/src/views/settings/integrations/MeetingRules.tsx",
+      ],
+    },
   ],
   "settings.navigation-and-layout-editors": [
     protectedSurface("core/settings.navigation-editor"),

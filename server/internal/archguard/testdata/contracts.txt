@@ -11,6 +11,8 @@ extensions/lark/syncalgo/internal/wire
 extensions/knowledge-history/bgjobwire
 extensions/mail/internal/wire
 internal/agentexec
+internal/agentexec/builtin
+internal/agentexec/termhost/orcahost/orcawire
 internal/agentviewwire
 internal/aiwire
 internal/assistant/askround/askroundwire
@@ -42,6 +44,7 @@ internal/modapi
 internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
+internal/outboundhookwire
 internal/proto
 internal/readonlycmd/readonlywire
 internal/recordingwire

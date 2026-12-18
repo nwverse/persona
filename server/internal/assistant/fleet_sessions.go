@@ -416,7 +416,7 @@ func (s *Service) sessionsChanged(machine string) {
 		return
 	}
 	// A node (re)connected or republished its sessions: retry revocation stops that could not be delivered before.
-	_ = (&s.guests.dm).ReconcileWorkspaceStops(context.Background(), machine)
+	_ = larkxComponent(s).ReconcileWorkspaceStops(context.Background(), machine)
 	list, known := s.publishListAtArchiveMark(machine)
 	s.syncPendingInteractionsToNode(machine)
 	if known {
@@ -508,7 +508,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
 	}
-	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
+	f.shown[machine] = fleetstate.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
 	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
 	if event == "" {
@@ -602,22 +602,14 @@ func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]st
 	})
 }
 
-// awaitingReply are the rows of list the reply reminders can pick (replyWaits' first check), copied: only those are read of the list told last, and the whole decorated list is several KB a session. Never nil, even when none qualifies: a machine told once is not decorated again for the reminders (shownList).
-func awaitingReply(list []proto.Session) []proto.Session {
-	out := []proto.Session{}
-	for i := range list {
-		if list[i].AwaitsReply && list[i].State == proto.StateIdle {
-			out = append(out, list[i])
-		}
-	}
-	return out
-}
-
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
 func (s *Service) decoratedUnarchived(machine string, useLastGood bool, opts ...inventoryOption) ([]proto.Session, bool) {
-	list, known := s.nodeSessions(machine, nil, useLastGood)
+	list, known, listComplete := nodeSessionsSnapshot(s, machine, nil, useLastGood)
 	if !known {
 		return nil, false
+	}
+	if listComplete {
+		opts = append(slices.Clip(opts), completeSessionSnapshot)
 	}
 	return s.decorateInventory(machine, list, true, opts...), true
 }
@@ -667,9 +659,16 @@ func (s *Service) addHeldRows(machine string, list []proto.Session, held map[str
 	return list
 }
 
-type inventoryOption struct{ publish bool }
+type inventoryOption struct {
+	publish, pruneComplete, spacesResolved bool
+	round                                  *liveInventory
+}
 
-var markPublishedStates = inventoryOption{publish: true} // used only by publishListAtArchiveMark
+var (
+	resolvedAssistantSpaces = inventoryOption{spacesResolved: true} // assistantSessions verified this snapshot
+	markPublishedStates     = inventoryOption{publish: true}        // used only by publishListAtArchiveMark
+	completeSessionSnapshot = inventoryOption{pruneComplete: true}  // list was read atomically as complete
+)
 
 // decorateInventory owns list. Both full and partial reads reuse the publisher's marks.
 func (s *Service) decorateInventory(machine string, list []proto.Session, complete bool, opts ...inventoryOption) []proto.Session {
@@ -684,7 +683,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	} else {
 		mainSession, mainMachine = s.conversationAttention().MainRoute()
 	}
-	cutoffs := s.supersededCutoffs()
+	cutoffs := s.supersededCutoffs(opts...)
 	cutoffMachine := s.canonical(machine)
 	s.fleet.mu.Lock()
 	counts := map[string]int{}
@@ -734,6 +733,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	upstream := s.upstreamMarks(machine) // consecutive no-work upstream 5xx turns (fleet_upstream.go)
 	bgMatch := s.backgroundMatcher(context.Background(), machine)
 	startedMatch := s.startedAssistantMatcher(context.Background(), m)
+	if !slices.Contains(opts, resolvedAssistantSpaces) {
+		s.fillPlaceholderSpaces(machine, list, nil)
+	}
 	for i := range list {
 		list[i].MachineID = machine
 		list[i].PendingInteractions = counts[list[i].SessionID]
@@ -750,14 +752,8 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if !list[i].Assistant && bgMatch.matches(&list[i]) {
 			list[i].Assistant = true
 		}
-		if list[i].Assistant && list[i].Space == "" {
-			if list[i].LogicalPlaceholder {
-				if sp, known := s.logicalRowSpace(context.Background(), list[i]); known {
-					list[i].Space = sp
-				}
-			} else {
-				list[i].Space = identity.SpaceOf(list[i].Cwd)
-			}
+		if list[i].Assistant && list[i].Space == "" && !list[i].LogicalPlaceholder {
+			list[i].Space = identity.SpaceOf(list[i].Cwd)
 		}
 		v := shown[list[i].SessionID] // none (the zero view) clears what an earlier decoration put on the row
 		if v.MachineID != "" && !s.sameMachine(machine, v.MachineID) {
@@ -869,7 +865,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		// The todos' alone, stripped before push to client (#762).
 		list[i].SpawnFrom, list[i].Chat, list[i].Topic, list[i].Dispatched = "", "", "", nil
 	}
-	s.fillStateMarks(machine, list, time.Now(), complete && slices.Contains(opts, markPublishedStates))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && slices.Contains(opts, markPublishedStates), slices.Contains(opts, completeSessionSnapshot)))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
@@ -1036,26 +1032,8 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 	return true
 }
 
-// clearStoppedAgentFromAssistant strips terminal stopped-agent read-only capabilities that an older node mistakenly applied to a non-default manager's offline assistant conversation (when the node's ownPersona.assistantProject did not recognize assistant-m-<hex> / health-m-<hex> directories).
 func clearStoppedAgentFromAssistant(row *proto.Session) {
-	if row == nil || !row.Assistant || row.LogicalPlaceholder || row.PaneID != "" || row.SourceKind != "" {
-		return
-	}
-	if row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted {
-		return
-	}
-	c := row.Capabilities
-	if c == nil || !c.Read || c.Send || !c.Terminal {
-		return
-	}
-	caps := *c
-	caps.Send = true
-	caps.Interrupt = true
-	caps.Approve = true
-	caps.Terminal = false
-	caps.StopCause = ""
-	row.Capabilities = &caps
-	row.ReadOnlyReason = ""
+	fleetstate.ClearStoppedAgentFromAssistant(row)
 }
 
 // applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving Needs you escalations, awaiting-reply questions, and sessions the owner personally replied to.
