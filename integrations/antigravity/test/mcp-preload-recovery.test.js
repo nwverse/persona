@@ -666,6 +666,28 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     assert.equal(client.mcpColdMarkedGenerations, 1)
   })
 
+  it('keeps the generation/cooldown bound across a client the runtime discards (ma-review P2)', () => {
+    // retireAssistantAcp / retireShared delete the whole AgyAcpClient for assistant-bound and non-default pool
+    // workers. A replacement client keyed to the same worker must inherit the ledger, otherwise the cap/cooldown
+    // resets and the flag-then-replace loop is unbounded for those workers.
+    const key = 'test-worker-ledger-' + Math.random().toString(36).slice(2)
+    const make = () => new AgyAcpClient({ mcpColdBudgetKey: key, mcpColdStaleReplaceLimit: 2, mcpColdStaleCooldownMs: 1000 })
+    const first = make()
+    assert.equal(first._markColdWorkerStale({ pid: 1 }, 0), true)
+    assert.equal(first._markColdWorkerStale({ pid: 2 }, 10), true)
+    assert.equal(first._markColdWorkerStale({ pid: 3 }, 20), false, 'third generation is cooled down on the first client')
+    // Runtime retires the whole client; the replacement starts with fresh instance fields but the shared ledger.
+    const replacement = make()
+    assert.equal(replacement.mcpColdMarkedGenerations, 0, 'instance state starts fresh')
+    assert.equal(replacement._markColdWorkerStale({ pid: 4 }, 30), false, 'cooldown survives client retirement')
+    assert.equal(replacement.mcpColdCooldownUntil, 1020)
+    assert.equal(replacement._markColdWorkerStale({ pid: 5 }, 1019), false)
+    assert.equal(replacement._markColdWorkerStale({ pid: 6 }, 1020), true, 'cooldown expiry allows one round on the new client')
+    // A successful discovery on the replacement resets the shared ledger.
+    replacement._resetColdStaleBudget('sess-x')
+    assert.equal(replacement._markColdWorkerStale({ pid: 7 }, 1100), true)
+  })
+
   it('resets the cold replacement budget once discovery confirms', TIMEOUT, async (t) => {
     const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
     await assert.rejects(client.ensureSessionLoaded('s-cold-budget', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })

@@ -10,9 +10,9 @@
   },
   "files": {
     "src/acp.js": {
-      "srcSha256": "6912d3b76507702b165c530ae67df5fe4c23887c64f9f9aa21a2d3ed37b90c25",
+      "srcSha256": "04d61358086b3e25425c25e967610aa8ced93cb06582b48d9404578151b07488",
       "out": "lib/acp.js",
-      "outSha256": "d537c0425e573132c1c02bc3d6d11335f9b03e57c74404aa0087070c88f71455"
+      "outSha256": "60e5cc5f5ee010b7f6401ca84f55cbc8bdef20c016f547eaa9feaaf36beabf1f"
     },
     "src/background.js": {
       "srcSha256": "aff826d6aae304938df42901117187e6f8a760016347da1440666148a113f7af",

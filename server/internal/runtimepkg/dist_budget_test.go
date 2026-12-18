@@ -736,9 +736,10 @@ func TestDistBudget(t *testing.T) {
 	// Paseo reads timelines in bounded pages (tail/before for a whole read, after until caught up), retrying a
 	// page Paseo cannot send with fewer entries (#35026). Main measured 527,783 B; this adds 859 B for an exact
 	// ceiling of 528,642 B.
-	// The cold-MCP bounded replacement/window change plus the shared-worker (ma-review P2) guard coexist with all
-	// of the above; the combined tree measures 529,064 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 529_064
+	// The cold-MCP bounded replacement/window change, the shared-worker guard and the cross-client generation
+	// ledger (ma-review P2) coexist with all of the above; the combined tree measures 529,339 B packed, the exact
+	// ceiling below (Go 1.27.1).
+	const budget = 529_339
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
