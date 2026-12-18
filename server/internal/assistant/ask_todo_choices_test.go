@@ -62,6 +62,12 @@ func TestExpiredQuestionNeedsYouAndOriginalChoiceReturnsOnce(t *testing.T) {
 	if view.Origin != "" || len(view.Agents) != 0 || view.Supervision != nil || view.Ask.AskConversation != "c1x1x1" {
 		t.Fatalf("a question stays no-origin and names its asking conversation (#1617): %+v ask=%+v", view.Todo, view.Ask)
 	}
+	if b := e.doAs(roleExtension, "GET", "/api/v1/todos", "").Body.String(); strings.Contains(b, "ask_conversation") {
+		t.Fatal("extension list must not receive the owner session hint")
+	}
+	if b := e.doAs(roleExtension, "GET", "/api/v1/todos/"+todo.ID, "").Body.String(); strings.Contains(b, "ask_conversation") {
+		t.Fatal("extension detail must not receive the owner session hint")
+	}
 	if len(view.Ask.Questions) != 1 || len(view.Ask.Questions[0].Options) != 2 ||
 		view.Ask.Questions[0].Options[1].Label != "Wait" || view.Ask.Questions[0].Options[1].Description != "until the review is in" {
 		t.Fatalf("original choices were lost: %+v", view.Ask)
