@@ -14,26 +14,42 @@ import (
 )
 
 func pageSlotSchema(id string) json.RawMessage {
-	text := func(limit int, description string) map[string]any {
-		return map[string]any{"type": "string", "minLength": 1, "maxLength": limit, "pattern": `\S`, "description": description}
+	type prop struct {
+		Type        string   `json:"type,omitempty"`
+		Enum        []string `json:"enum,omitempty"`
+		MaxLength   int      `json:"maxLength,omitempty"`
+		MinLength   int      `json:"minLength,omitempty"`
+		Pattern     string   `json:"pattern,omitempty"`
+		Const       string   `json:"const,omitempty"`
+		Description string   `json:"description,omitempty"`
+	}
+	text := func(limit int, description string) prop {
+		return prop{Type: "string", MinLength: 1, MaxLength: limit, Pattern: `\S`, Description: description}
 	}
 	props := map[string]any{
-		"action":           map[string]any{"type": "string", "enum": []string{"get", "patch"}},
-		"id":               map[string]string{"const": id, "type": "string"},
+		"action":           prop{Type: "string", Enum: []string{"get", "patch"}},
+		"id":               prop{Type: "string", Const: id},
 		"alert_text":       text(db.AssistantPageAlertTextMost, "patch: optional note for alert push if rule trips"),
 		"note":             text(db.AssistantPageNoteMost, "patch: one-line history note"),
 		"expected_version": json.RawMessage(`{"maximum":9007199254740990,"minimum":1,"type":"integer"}`),
-		"idempotency_key":  map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "pattern": `\S`},
+		"idempotency_key":  prop{Type: "string", MinLength: 1, MaxLength: 128, Pattern: `\S`},
 	}
-	schema := map[string]any{"type": "object", "required": []string{"action", "id"}, "additionalProperties": false, "properties": props}
+	schema := struct {
+		Type                 string         `json:"type"`
+		Required             []string       `json:"required"`
+		AdditionalProperties bool           `json:"additionalProperties"`
+		Properties           map[string]any `json:"properties"`
+		Defs                 json.RawMessage `json:"$defs"`
+		OneOf                json.RawMessage `json:"oneOf"`
+	}{Type: "object", Required: []string{"action", "id"}, AdditionalProperties: false, Properties: props}
 	props["reading"] = json.RawMessage(`{"type":"object","oneOf":[
 		{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"number","minimum":-1000000000000,"maximum":1000000000000}}},
 		{"type":"object","additionalProperties":false,"required":["status"],"properties":{"status":{"type":"string","enum":["ok","warning","problem"]},"text":{"type":"string","minLength":1,"maxLength":80,"pattern":"\\S"}}},
 		{"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":20,"items":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":80,"pattern":"\\S"}}}}}
 	]}`)
 	props["items"] = json.RawMessage(`{"type":"array","maxItems":50,"items":` + string(pageSlotItems) + `}`)
-	schema["$defs"] = pageSlotDefs
-	schema["oneOf"] = json.RawMessage(`[
+	schema.Defs = pageSlotDefs
+	schema.OneOf = json.RawMessage(`[
 		{"type":"object","additionalProperties":false,"properties":{"action":{"const":"get"},"id":{"type":"string"}}},
 		{"properties":{"action":{"const":"patch"}},"anyOf":[{"required":["reading"]},{"required":["items"],"properties":{"items":{"minItems":1},"alert_text":false}}]}
 	]`)
