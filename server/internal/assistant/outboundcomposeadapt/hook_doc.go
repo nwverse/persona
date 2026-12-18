@@ -1,9 +1,9 @@
 // hook_doc.go implements the enforced/shadow document route: the document-brief
 // outboundhook provider produces a Decision Brief candidate, Core re-validates
 // the brief body through the authoritative doc guards and re-assembles the
-// canonical envelope. Provider annotations such as
-// brief.referenced_doc_stale are mapped to the localized document hint while
-// the Core account+scope ledger remains the authoritative stale count (I6).
+// canonical envelope. Provider annotations are projected through the neutral
+// hint registry bound by the composition root, while the Core account+scope
+// ledger remains the authoritative stale count (I6).
 
 package outboundcomposeadapt
 
@@ -33,7 +33,6 @@ func (c *Component) composeDocBriefViaHook(
 	env visiblewrite.Envelope,
 	req DocBriefRequest,
 	pack outboundcompose.ContextPack,
-	precheck outboundcompose.DocPrecheckReport,
 ) outboundcompose.DocBriefResult {
 	if c == nil || c.hook == nil {
 		var now func() time.Time
@@ -74,9 +73,9 @@ func (c *Component) composeDocBriefViaHook(
 	var candidate *outboundhookwire.PrepareResult
 	for i := range results {
 		// The doc result carries one body-free signal channel: both legal
-		// annotations (e.g. brief.referenced_doc_stale) and guard codes are
-		// surfaced as HookCodes for hint mapping. They are never merged into
-		// Core's canonical telemetry guard codes inside AdoptHookBrief.
+		// annotations (the document provider's stale-reference hint) and guard
+		// codes are surfaced as HookCodes for hint mapping. They are never
+		// merged into Core's canonical telemetry guard codes inside AdoptHookBrief.
 		anns, codes := classifyHookSignals(results[i].Annotations, results[i].GuardCodes)
 		for _, ann := range anns {
 			providerCodes = append(providerCodes, ann.Code())
@@ -102,13 +101,13 @@ func (c *Component) composeDocBriefViaHook(
 			c.logHookClassification("document", "empty_candidate")
 		}
 		return outboundcompose.AdoptHookBrief(
-			c.now, env, req.operation, req.rawBody, req.docTitle, pack, precheck,
+			c.now, env, req.operation, req.rawBody, req.docTitle, pack,
 			outboundcompose.NewHookCandidate("", "", ""), mode, providerCodes,
 		)
 	}
 
 	adoption := outboundcompose.AdoptHookBrief(
-		c.now, env, req.operation, req.rawBody, req.docTitle, pack, precheck,
+		c.now, env, req.operation, req.rawBody, req.docTitle, pack,
 		outboundcompose.NewHookCandidate(candidate.Text, candidate.Model, string(candidate.ProviderID)),
 		mode, providerCodes,
 	)

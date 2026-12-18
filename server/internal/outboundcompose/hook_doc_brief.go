@@ -73,7 +73,6 @@ func AdoptHookBrief(
 	op DocOperation,
 	rawBody, docTitle string,
 	pack ContextPack,
-	precheck DocPrecheckReport,
 	candidate HookCandidate,
 	mode Mode,
 	providerCodes []string,
@@ -90,10 +89,8 @@ func AdoptHookBrief(
 		docTitle = extractDocFirstHeadingTitle(rawBody)
 	}
 	docRunes := utf8.RuneCountInString(strings.TrimSpace(normalizeLF(rawBody)))
-	precheckCodes := precheck.Codes()
-	_, truncated := BuildDocBriefExcerpt(rawBody, DocBriefMaxInputRunes)
 
-	makeOutcome := func(kind OutcomeKind, reason FallbackReason, modelID string, briefRunes int, inserted, circuitOpen bool, guardCodes []string) DocBriefOutcome {
+	makeOutcome := func(kind OutcomeKind, reason FallbackReason, modelID string, briefRunes int, inserted bool, guardCodes []string) DocBriefOutcome {
 		at := now()
 		latency := at.Sub(start).Milliseconds()
 		if latency < 0 {
@@ -111,10 +108,7 @@ func AdoptHookBrief(
 			latencyMs:        latency,
 			docRunes:         docRunes,
 			briefRunes:       briefRunes,
-			truncated:        truncated,
 			inserted:         inserted,
-			circuitOpen:      circuitOpen,
-			precheckCodes:    precheckCodes,
 			guardCodes:       guardCodes,
 			recordedAt:       formatRecordedAt(at),
 		}
@@ -123,8 +117,7 @@ func AdoptHookBrief(
 		return DocBriefResult{
 			finalDoc: rawBody,
 			inserted: false,
-			precheck: precheck,
-			outcome:  makeOutcome(kind, reason, candidate.modelID, 0, false, false, guardCodes),
+			outcome:  makeOutcome(kind, reason, candidate.modelID, 0, false, guardCodes),
 			// Rejected/empty candidates freeze no advisory provider codes.
 			hookCodes: nil,
 		}
@@ -143,7 +136,7 @@ func AdoptHookBrief(
 		return untouched(OutcomeFallbackError, FallbackEmptyOutput, nil)
 	}
 
-	guardCodes, isLengthErr := validateDocBriefCandidate(env, rawBody, docTitle, brief, pack, precheck)
+	guardCodes, isLengthErr := validateDocBriefCandidate(env, rawBody, docTitle, brief, pack)
 	if len(guardCodes) > 0 {
 		if isLengthErr {
 			return untouched(OutcomeFallbackLengthBudget, FallbackLengthBudget, guardCodes)
@@ -158,8 +151,7 @@ func AdoptHookBrief(
 			finalDoc:  rawBody,
 			briefText: brief,
 			inserted:  false,
-			precheck:  precheck,
-			outcome:   makeOutcome(OutcomeComposed, FallbackNone, candidate.modelID, briefRunes, false, false, nil),
+			outcome:   makeOutcome(OutcomeComposed, FallbackNone, candidate.modelID, briefRunes, false, nil),
 			hookCodes: codes,
 		}
 	}
@@ -169,8 +161,7 @@ func AdoptHookBrief(
 		finalDoc:  finalDoc,
 		briefText: brief,
 		inserted:  true,
-		precheck:  precheck,
-		outcome:   makeOutcome(OutcomeComposed, FallbackNone, candidate.modelID, briefRunes, true, false, nil),
+		outcome:   makeOutcome(OutcomeComposed, FallbackNone, candidate.modelID, briefRunes, true, nil),
 		hookCodes: codes,
 	}
 }

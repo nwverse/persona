@@ -223,10 +223,10 @@ func (c *Component) RecordNodeDocWrite(rawParams json.RawMessage) bool {
 
 // RunProposalDecisionBrief orchestrates the proposal Decision Brief pipeline:
 // reads assistant.outbound_doc_brief_mode (off | shadow | enforce), gates
-// strictly on external ChannelDoc + PurposeProposalReview + (DocOpNew |
-// DocOpFullDraft) and the owner-private scope, assembles a fail-closed local
-// Context Pack (zero RPCs), queries the local DocWriteLedger, runs the Core
-// precheck snapshot, asks the outboundhook dispatcher for the document-brief
+// strictly on external human audience, ChannelDoc + PurposeProposalReview +
+// (DocOpNew | DocOpFullDraft), and excludes the owner-private scope, assembles a
+// fail-closed local Context Pack (zero RPCs), queries the local
+// DocWriteLedger, asks the outboundhook dispatcher for the document-brief
 // candidate, and runs Core's authoritative doc airlock re-check
 // (AdoptHookBrief). It records an agent write into DocWriteLedger when enforce
 // inserts a brief.
@@ -293,21 +293,16 @@ func (c *Component) RunProposalDecisionBrief(ctx context.Context, req DocBriefRe
 		WithAskText(req.ask),
 		WithIncomingContext(req.incomingContext),
 	)
-	pack, humanCorpus := c.assembleContextPackWithCorpus(ctx, ctxReq)
-
-	var localRecPtr *outboundcompose.DocWriteRecord
-	if req.docKey != "" && c.docLedger != nil {
-		if rec, ok := c.docLedger.Lookup(req.docKey, req.accountScope, scope); ok {
-			localRecPtr = &rec
-		}
-	}
-	precheck := outboundcompose.PrecheckProposalDoc(req.rawBody, humanCorpus, localRecPtr, c.now())
+	// The Context Pack is the privacy-filtered local context Core's airlock uses
+	// to permit legitimate symbols; the provider owns its own model context and
+	// heuristic prechecks.
+	pack := c.AssembleContextPack(ctx, ctxReq)
 
 	// The outboundhook dispatcher (the optional document-brief module in
 	// production) is the sole candidate source; Core re-validates/re-assembles
 	// through the doc airlock. A nil dispatcher fails open with the untouched
 	// baseline.
-	res := c.composeDocBriefViaHook(ctx, mode, env, req, pack, precheck)
+	res := c.composeDocBriefViaHook(ctx, mode, env, req, pack)
 
 	if !req.skipLedgerRecord && mode == outboundcompose.ModeEnforce && res.Inserted() && req.docKey != "" && c.docLedger != nil {
 		c.docLedger.Record(req.docKey, c.now(), "", visiblewrite.ProvenanceAgent, "doc_brief", req.accountScope, scope)
@@ -360,11 +355,12 @@ func (c *Component) CheckLocalDocLinks(
 		}
 	}
 
-	// The document provider maintains its own anonymous reference ledger and can
-	// emit brief.referenced_doc_stale. Core's account+scope ledger remains the
-	// authoritative count (I6); the provider signal only additionally qualifies
-	// the generic localized hint and never carries document identity into the
-	// response. Privacy-blocked / owner-private drafts never leave the machine.
+	// The document provider maintains its own anonymous reference ledger and
+	// can emit its stale-reference annotation. Core's account+scope ledger
+	// remains the authoritative count (I6); the provider signal only
+	// additionally qualifies the generic localized hint and never carries
+	// document identity into the response. Privacy-blocked / owner-private
+	// drafts never leave the machine.
 	hookStale := false
 	if !privacyBlocked && scope != visiblewrite.PrivacyOwnerPrivate {
 		hookStale = hookReferencesStaleDoc(c.prepareDocStaleAnnotations(ctx, text, scope))
