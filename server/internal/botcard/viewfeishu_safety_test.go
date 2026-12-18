@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func rawMsg(s string) *json.RawMessage {
@@ -118,21 +119,21 @@ func TestPersonaViewPartsBlockRulesAndEscaping(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		md.WriteString("答案\n" + view(i) + "\n")
 	}
-	parts := PersonaViewParts(md.String())
+	parts := PersonaViewParts(md.String(), i18n.ZhHans)
 	if len(parts) != PersonaViewPartsMax {
 		t.Fatalf("four blocks must yield %d parts, got %d", PersonaViewPartsMax, len(parts))
 	}
 
 	// unclosed fence is not compiled even if its JSON is complete
 	unclosed := "```persona-view\n" + `{"fallback":"fb","sections":[{"items":[{"type":"metric","label":"k","value":"1"}]}]}`
-	if parts := PersonaViewParts(unclosed); len(parts) != 0 {
+	if parts := PersonaViewParts(unclosed, i18n.ZhHans); len(parts) != 0 {
 		t.Fatalf("unclosed fence must be skipped, got %d", len(parts))
 	}
 
 	// fallback is escaped for the markdown degradation path
 	inject := "```persona-view\n" +
 		`{"fallback":"<at id=all> & <script>x</script>","sections":[{"items":[{"type":"metric","label":"k","value":"1"}]}]}` + "\n```"
-	parts = PersonaViewParts(inject)
+	parts = PersonaViewParts(inject, i18n.ZhHans)
 	if len(parts) != 1 {
 		t.Fatalf("expected one part, got %d", len(parts))
 	}
