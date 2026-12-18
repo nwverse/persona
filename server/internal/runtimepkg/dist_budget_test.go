@@ -746,10 +746,13 @@ func TestDistBudget(t *testing.T) {
 	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
 	// Sanitizing pre-execution Antigravity sign-in refusals in integrations/antigravity/lib/runtime.js
 	// (#33481) adds 115 B packed (532,558 B -> 532,673 B, exact measured size with Go 1.27.1).
+	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
+	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
+	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
 	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) adds the
-	// module-level budget store on top of the above; the merged tree measures 532,960 B packed, the
-	// exact ceiling below (Go 1.27.1).
-	const budget = 532_960
+	// module-level budget store on top of the above; exact combined ceiling 533,983 B measured
+	// with Go 1.27.1 (releasecheck TestDistBudget).
+	const budget = 533_983
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
