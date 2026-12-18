@@ -326,6 +326,7 @@ type LaunchResolveReq struct {
 	// soft prompt-only escape and silently started writable. Strong-enforcing runtimes (Claude plan/sandbox,
 	// Codex sandbox) are unaffected.
 	FailClosedReadonly bool
+	requirePlanPhase   bool // A writable successor must preserve a pending approval.
 }
 
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -465,14 +466,10 @@ func (c *Component) hydrateExecDeclTarget(
 			items := make([]assistantwire.LiveLauncherInput, 0, len(list))
 			delete(d.readonlyUnsupported, machine)
 			delete(d.enforcedReadonlyRuntimes, machine)
-			if !hostRuntime && !proto.IsEngineHost(effHost) {
-				for _, l := range list {
-					if l.Agent == "agy" && l.EnforceReadonly {
-						d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], "agy")
-					}
-				}
+			hasEnforcedAgy := !hostRuntime && !proto.IsEngineHost(effHost) && slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "agy" && l.EnforceReadonly })
+			if hasEnforcedAgy {
+				d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], "agy")
 			}
-			hasEnforcedAgy := slices.Contains(d.enforcedReadonlyRuntimes[machine], "agy")
 			for _, l := range list {
 				rt := snapshotRuntime(l)
 				if l.ReadonlyUnsupported || (hasEnforcedAgy && l.Agent == "agy" && !l.EnforceReadonly) {
@@ -768,6 +765,10 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 				wire, pick, err = c.resolveLaunch(ctx, req, allowTierEffortFallback, effortRejectedCount > 0, rejected)
 			}
 		}
+		unsupportedPlan := err == nil && req.requirePlanPhase && wire.Capability != "readonly" && !dispatchcap.PlanRuntimeSupported(wire.Runtime)
+		if unsupportedPlan {
+			err = errors.New("the successor runtime cannot preserve the required plan phase")
+		}
 		if err == nil && len(skippedReadonly) > 0 {
 			wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{
 				Kind: assistantwire.LaunchNoticePairSwitchedReadonly, Original: strings.Join(skippedReadonly, ", "),
@@ -778,21 +779,20 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		}
 		retryEffort := allowTierEffortFallback && IsEffortRefusal(err) && pick != nil && !pick.Bypass
 		retryReadonly := allowTierReadonlyFallback && IsReadonlyRefusal(err) && pick != nil && !pick.Bypass && pick.Of > 1
-		if !retryEffort && !retryReadonly {
-			if pick == nil {
-				if effortRejectedCount == 0 && readonlyErr != nil {
-					return wire, pick, readonlyErr
-				}
-				if len(refusals) > 0 {
-					return wire, pick, errors.Join(refusals...)
-				}
+		retryPlan := unsupportedPlan && noSelection && pick != nil && !pick.Bypass && pick.Of > 1
+		joinedErr := func() error {
+			if effortRejectedCount == 0 && readonlyErr != nil {
+				return readonlyErr
+			}
+			return errors.Join(refusals...)
+		}
+		if !retryEffort && !retryReadonly && !retryPlan {
+			if pick == nil && (len(refusals) > 0 || (effortRejectedCount == 0 && readonlyErr != nil)) {
+				return wire, pick, joinedErr()
 			}
 			if len(refusals) > 0 && pick != nil &&
 				pick.Candidate >= 0 && pick.Candidate < len(pick.Checks) && !pick.Checks[pick.Candidate].Available {
-				if effortRejectedCount == 0 && readonlyErr != nil {
-					return wire, pick, readonlyErr
-				}
-				return wire, pick, errors.Join(refusals...)
+				return wire, pick, joinedErr()
 			}
 			return wire, pick, err
 		}
@@ -800,14 +800,11 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			rejected = make(map[int]error, pick.Of)
 		}
 		if _, alreadyRejected := rejected[pick.Candidate]; alreadyRejected {
-			if effortRejectedCount == 0 && readonlyErr != nil {
-				return wire, pick, readonlyErr
-			}
-			return wire, pick, errors.Join(refusals...)
+			return wire, pick, joinedErr()
 		}
 		if retryEffort {
 			effortRejectedCount++
-		} else if readonlyErr == nil {
+		} else if retryReadonly && readonlyErr == nil {
 			readonlyErr = err
 		}
 		refusals = append(refusals, err)
@@ -819,10 +816,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			req.Caller.Ceiling = "readonly"
 		}
 		if len(rejected) >= pick.Of {
-			if effortRejectedCount == 0 && readonlyErr != nil {
-				return wire, pick, readonlyErr
-			}
-			return wire, pick, errors.Join(refusals...)
+			return wire, pick, joinedErr()
 		}
 	}
 }
@@ -1307,10 +1301,7 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	// runtime, channel or preset itself (direction_pins.go). Without a pin nothing here changes.
 	pinned := false
 	if req.DirectionID != "" && !req.SkipModelDefaults {
-		chose := false
-		for _, v := range []string{draftIn.Preset, draftIn.Launcher, draftIn.Model, draftIn.Runtime, draftIn.Channel} {
-			chose = chose || strings.TrimSpace(v) != ""
-		}
+		chose := slices.ContainsFunc([]string{draftIn.Preset, draftIn.Launcher, draftIn.Model, draftIn.Runtime, draftIn.Channel}, func(v string) bool { return strings.TrimSpace(v) != "" })
 		if l, model, effort, ok := c.DirectionPinLauncher(ctx, req.DirectionID); ok && !chose {
 			spaceDefs.Launcher, spaceDefs.Model, spaceDefs.Effort, spaceDefs.Speed = l, model, effort, ""
 			spaceDefs.Runtime, spaceDefs.Channel = "", ""
@@ -1595,6 +1586,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		req.KeepLegacyDefaults = false
 		req.TaskDispatch, req.FailClosedReadonly, req.Target = true, true, &m
 		req.Draft.Runtime, req.Draft.Launcher = runtime, ""
+		req.requirePlanPhase = last.PermissionMode == "plan"
 		req.Caller.Ceiling = cmp.Or(prev.Capability, dispatchcap.ModeRequiredCeiling(last.PermissionMode))
 		req.Caller.Outbound = cmp.Or(prev.Outbound, "allowed")
 		// The old runtime's mode can be writable even for enforced read-only work.
@@ -1623,9 +1615,6 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		// Passing its mode alone into the draft would instead request read-only work.
 		if resolved.Capability != "readonly" {
 			mode := last.PermissionMode
-			if mode == "plan" && !dispatchcap.PlanRuntimeSupported(resolved.Runtime) {
-				return assistantwire.ResolvedLaunchWire{}, nil, errors.New("the successor runtime cannot preserve the required plan phase")
-			}
 			inherit := mode != "" && resolved.Sources.Capability == "launcher_default" &&
 				dispatchcap.Covers(resolved.Capability, dispatchcap.ModeRequiredCeiling(mode)) &&
 				PermissionModeSupported(resolved.Runtime, 0, mode)

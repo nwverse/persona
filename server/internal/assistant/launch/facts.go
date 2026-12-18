@@ -386,9 +386,8 @@ func (b MachineFactBuilder) WithReadonlyUnsupported(aliases LauncherAliasList) M
 
 // WithReadonlyEnforced sets the runtimes whose companion on this computer enforces read-only isolation.
 func (b MachineFactBuilder) WithReadonlyEnforced(runtimes RuntimeNameList) MachineFactBuilder {
-	m := b.machineFactBuilder
-	m.readonlyEnforced = runtimes
-	return MachineFactBuilder{machineFactBuilder: m}
+	b.machineFactBuilder.readonlyEnforced = runtimes
+	return b
 }
 
 // Build validates and returns the MachineFact.
@@ -406,48 +405,23 @@ func (b MachineFactBuilder) Build() (out outcome.Of[MachineFact, Fail]) {
 }
 
 func (m MachineFact) hasRuntime(r RuntimeName) bool {
-	for _, x := range m.runtimes.runtimeNameList {
-		if x == r {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.runtimes.runtimeNameList, r)
 }
 
 func (m MachineFact) hasReadonlyEnforced(r RuntimeName) bool {
-	for _, x := range m.readonlyEnforced.runtimeNameList {
-		if x == r {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.readonlyEnforced.runtimeNameList, r)
 }
 
 func (m MachineFact) hasChannel(c ChannelName) bool {
-	for _, x := range m.channels.channelNameList {
-		if x == c {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.channels.channelNameList, c)
 }
 
 func (m MachineFact) isNotLoggedIn(c ChannelName) bool {
-	for _, x := range m.notLoggedInChannels.channelNameList {
-		if x == c {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.notLoggedInChannels.channelNameList, c)
 }
 
 func (m MachineFact) inPool(p PoolName) bool {
-	for _, x := range m.pools.poolNameList {
-		if x == p {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.pools.poolNameList, p)
 }
 
 func (m MachineFact) findPairOffer(r RuntimeName, c ChannelName) (MachinePairOffer, bool) {
