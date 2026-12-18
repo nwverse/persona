@@ -7021,7 +7021,8 @@ Both fields are omitted when either value is unknown, while the manager is offli
 A manager's roster entry carries `tasks_contracts_v1: true` when its current connection names the contract and
 read-route capabilities and reports `tasks_kernel: true`. It also carries `tasks_write_routes_v1: true` when that
 connection names the write-route capability, `tasks_search_v1: true` when its Task list takes `q`, and
-`tasks_summary_v2: true` when its `TaskSummary` carries the `quiet` and `priority` scalars (#34745).
+`tasks_summary_v2: true` when its `TaskSummary` carries the `quiet` and `priority` scalars (#34745), and
+`tasks_rounds_v1: true` when it serves `GET /api/v1/tasks/{id}/rounds` (#34745).
 Older, offline and opted-out managers omit the respective fields.
 Commands use the target entry. Merged Core Task reads require the read contract on each participating entry.
 Re-read the roster on the `managers` event, including when an opt-in changes. See

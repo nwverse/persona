@@ -20,9 +20,9 @@ func (p busPresence) offersTaskInbox() bool         { return p.taskCapsPresence(
 func (p busPresence) offersTaskDecisionLater() bool { return p.taskCapsPresence().DecisionLater() }
 func (p busPresence) offersTaskSearch() bool        { return p.taskCapsPresence().Search() }
 func (p busPresence) offersTaskSummaryV2() bool     { return p.taskCapsPresence().SummaryV2() }
+func (p busPresence) offersTaskRounds() bool        { return p.taskCapsPresence().Rounds() }
 
-// updateManagerTasksKernel runs while the accepted snapshot's ordering lock is held. Only the current connection
-// can change the roster, and it changes only when the manager's advertised support changes.
+// updateManagerTasksKernel runs under the accepted snapshot's ordering lock and only for the current connection.
 func (h *Hub) updateManagerTasksKernel(c *busConn, enabled bool) bool {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
@@ -34,8 +34,7 @@ func (h *Hub) updateManagerTasksKernel(c *busConn, enabled bool) bool {
 	return before != c.presence.offersTaskContracts()
 }
 
-// taskContractsFeatures uses the same participants as listManagers; the roster carries each manager's own flag for
-// clients addressing a single manager or a selected set, and the shared predicate/fold live in hub/taskcaps.
+// taskContractsFeatures uses listManagers' participants; the roster keeps per-manager flags and the fold lives in taskcaps.
 func (h *Hub) taskContractsFeatures() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
