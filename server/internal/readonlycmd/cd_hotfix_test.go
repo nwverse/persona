@@ -1,6 +1,6 @@
 package readonlycmd
 
-// Post-merge hotfix regressions for O55 r4 (PR #34765 follow-up).
+// Hotfix regressions found in a post-merge re-verification (PR #34765 follow-up).
 //
 // Two bypass classes are pinned here through the real EvaluateForDispatch entry:
 //   - a conditional `cd` (a non-cd command to its left in the same && list) that
@@ -40,7 +40,7 @@ func TestCDHotfixConditionalSkip(t *testing.T) {
 		cmd string
 	}{
 		// Even `true` is not special-cased: a non-cd predecessor plus a later
-		// ';' statement is the conservative mixed shape O55 ruled to refuse.
+		// ';' statement is the conservative mixed-shape rule the checker refuses.
 		{"C00-true-conditional-with-tail", "true && cd ./sub; cat deep.txt"},
 		{"C01-false-semi", "false && cd ./sub; cat deep.txt"},
 		{"C04-grep-nomatch-semi", "grep -q ZZZ README.md && cd ./sub; cat deep.txt"},
