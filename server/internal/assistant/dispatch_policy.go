@@ -3,11 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -71,50 +71,10 @@ func (p *DispatchPolicy) validate(allowNoExpiry bool, now time.Time) error {
 	if p == nil {
 		return nil
 	}
-	if len(p.Rules) == 0 {
-		return errors.New("dispatch_policy.rules must name at least one rule")
-	}
-	if len(p.Rules) > dispatchPolicyMaxRules {
-		return fmt.Errorf("dispatch_policy.rules has %d entries; at most %d", len(p.Rules), dispatchPolicyMaxRules)
-	}
-	seen := map[string]bool{}
-	for i, rule := range p.Rules {
-		if !slices.Contains(dispatchClasses, rule.ConversationClass) {
-			return fmt.Errorf("dispatch_policy.rules[%d].conversation_class must be one of %v", i, dispatchClasses)
-		}
-		if seen[rule.ConversationClass] {
-			return fmt.Errorf("dispatch_policy.rules[%d] repeats conversation_class %q", i, rule.ConversationClass)
-		}
-		seen[rule.ConversationClass] = true
-		if len(rule.Deny) == 0 {
-			return fmt.Errorf("dispatch_policy.rules[%d].deny must name at least one action", i)
-		}
-		for _, action := range rule.Deny {
-			if !slices.Contains(dispatchActions, action) {
-				return fmt.Errorf("dispatch_policy.rules[%d].deny has an unknown action %q; allowed: %v", i, action, dispatchActions)
-			}
-		}
-		if n := len([]rune(rule.Message)); n > dispatchPolicyMaxMessageRunes {
-			return fmt.Errorf("dispatch_policy.rules[%d].message is %d runes; at most %d", i, n, dispatchPolicyMaxMessageRunes)
-		}
-	}
-	if p.ExpiresAt == nil {
-		if !allowNoExpiry {
-			return errors.New("dispatch_policy.expires_at is required on this route")
-		}
-		return nil
-	}
-	if !p.ExpiresAt.After(now) {
-		return errors.New("dispatch_policy.expires_at must be in the future")
-	}
-	// Only an extension's policy is bounded: it proves it is still installed by refreshing it. The owner's own
-	// settings write may keep an expiry as far ahead as they choose.
-	if !allowNoExpiry {
-		if max := now.Add(dispatchPolicyMaxExpiry); p.ExpiresAt.After(max) {
-			return fmt.Errorf("dispatch_policy.expires_at must be at most %s ahead", dispatchPolicyMaxExpiry)
-		}
-	}
-	return nil
+	return dc.ValidateRules(len(p.Rules), func(i int) (string, []string, string) {
+		r := p.Rules[i]
+		return r.ConversationClass, r.Deny, r.Message
+	}, p.ExpiresAt, allowNoExpiry, now, dispatchClasses, dispatchActions, dispatchPolicyMaxRules, dispatchPolicyMaxMessageRunes, dispatchPolicyMaxExpiry)
 }
 
 // activeDispatchPolicy returns the stored policy while it is in force. An absent or expired policy is no policy.
@@ -358,4 +318,37 @@ func ownerMessageText(it proto.Item) string {
 		return ""
 	}
 	return strings.TrimSpace(stripContext(it.Text))
+}
+
+func dispatchKind(p *TaskPlan, t *PlanTask) string {
+	if p == nil || p.State != planStarted || p.ID == "" || p.ID != t.planID || t.planIndex < 0 || t.planIndex >= len(p.Tasks) {
+		return "unknown"
+	}
+	saved := p.Tasks[t.planIndex]
+	if t.TodoID == "" || saved.TodoID != t.TodoID || saved.TaskType != t.TaskType {
+		return "unknown"
+	}
+	switch saved.TaskType {
+	case "architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose":
+		return saved.TaskType
+	}
+	return "unknown"
+}
+
+func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any) func(string, string, string, string) {
+	if t.planID == "" || t.run == nil || s.ext == nil || t.StartOpID != "" {
+		return nil
+	}
+	return dc.Start(ctx, s.ext, t.Tier, nil, s.getDispatchMode, func(ctx context.Context, c dc.Config) (dc.Snapshot, error) {
+		p, err := s.loadPlan(ctx, t.planID)
+		if err != nil {
+			return dc.Snapshot{}, err
+		}
+		locked := t.Model != "" || t.Launcher != "" || t.Effort != "" || t.Channel != "" || t.Runtime != "" || t.Pool != "" || t.RolePipeline != nil
+		q, err := dc.StartSnapshot(ctx, s.store(), c, t.TodoID, t.planID, dispatchKind(p, t), locked, t.run, s.readTodoRun, s.ReworkProfile)
+		if err == nil {
+			t.dispatchActionKey = q.Key
+		}
+		return q, err
+	}, s.workEvent, nil)
 }

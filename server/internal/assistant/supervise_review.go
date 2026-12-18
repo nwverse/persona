@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
@@ -1500,11 +1501,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
-	if s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text) {
+	handled, retryCtx := s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text)
+	if handled {
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, "started on the next model candidate", a.ReworkKind, stalled, modelLed), nil
 	}
-	sent, err := s.sendToTask(deliveryCtx, t, text)
+	sent, err := s.sendToTask(retryCtx, t, text)
 	if err != nil {
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the agent failed: %v (send it with agent_send)", v.Round, err)
 	}
@@ -1513,20 +1515,35 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 }
 
 // reworkEscalate reports whether the opt-in ladder handled delivery or an owner handoff.
-func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) bool {
+func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (bool, context.Context) {
+	// Only the original supervisor review path publishes shadow samples.
+	var samples any
+	if _, ok := ctx.Value(reworkReviewerKey{}).(resumeReview); ok {
+		samples = s.store()
+	}
+	ctx, _, observeErr := dc.Quality(ctx, samples, t.ID, t.Project, len(v.Reviews), func(i int) (string, string, int, time.Time, []ReviewCheck) {
+		r := v.Reviews[i]
+		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
+			return reviewAccepted, "", 0, *t.ReopenedAt, nil
+		}
+		return r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), r.Round, r.At, r.Checks
+	})
+	if observeErr != nil {
+		s.logf("dispatch review observation unavailable: %T", observeErr)
+	}
 	cfg, err := reworkescalation.Load(ctx, s.store())
 	if err != nil || !cfg.Enabled() {
-		return false
+		return false, ctx
 	}
 	vs, ks := make([]string, len(v.Reviews)), make([]string, len(v.Reviews))
 	for i, r := range v.Reviews {
 		vs[i], ks[i] = r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect)
 	}
-	_, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
+	action, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
 	if err != nil {
 		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
 	}
-	return done
+	return done, dc.RetryContext(ctx, s.store(), t.ID, action, err)
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
@@ -1541,8 +1558,8 @@ func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, erro
 	return s.models().ActiveTiers(ctx)
 }
 
-func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, nextIndex, _ int) error {
-	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
+func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, action string, nextIndex, count int) error {
+	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt, qualityNext: dc.QualityNext(ctx, id, action, nextIndex, count)}
 	var pick *models.TierPick
 	var err error
 	if nextIndex >= 0 && !s.collaborationRolesEnabled(ctx) {
@@ -1996,6 +2013,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.TaskInputSource(cmp.Or(t.Origin, supervisorOf(t)), text)}, nil); err != nil { // Persona's words, not the owner typing there (#28883)
 			return err
 		}
+		dc.RetrySent(ctx, s.store(), t.ID, c.MachineID, c.SessionID)
 		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
 			"machine_id": c.MachineID, "session_id": c.SessionID}) // the run it told (#10465)
 		if err != nil && event != nil {

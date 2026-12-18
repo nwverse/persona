@@ -1,0 +1,93 @@
+package dispatchcontrol
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
+
+// Config binds policy aliases to operator-owned collaboration roles. A plugin
+// cannot supply launchers, commands, settings keys or model parameters.
+type Config = assistantwire.DispatchPolicyConfig
+
+func Parse(raw json.RawMessage) (Config, error) {
+	var c Config
+	if !decode(raw, &c) || c.Mode != "off" && c.Mode != "shadow" && c.Mode != "live" {
+		return Config{}, ErrRejected
+	}
+	if c.Mode != "off" && c.Provider != "dispatch-policy" {
+		return Config{}, ErrRejected
+	}
+	if c.Mode == "live" && len(c.Projects) == 0 {
+		return Config{}, ErrRejected
+	}
+	for _, project := range c.Projects {
+		if project == "" {
+			return Config{}, ErrRejected
+		}
+	}
+	for k, v := range c.Roles {
+		if !identifier.MatchString(k) || !identifier.MatchString(v) {
+			return Config{}, ErrRejected
+		}
+	}
+	for kind, routes := range c.Routes {
+		if !identifier.MatchString(kind) || len(routes) == 0 || len(routes) > 8 {
+			return Config{}, ErrRejected
+		}
+		seen := map[string]bool{}
+		for _, r := range routes {
+			if !identifier.MatchString(r) || seen[r] || c.Mode == "live" && c.Roles[r] == "" {
+				return Config{}, ErrRejected
+			}
+			seen[r] = true
+		}
+	}
+	return c, nil
+}
+
+type SettingStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+}
+
+func ReadMode(ctx context.Context, st SettingStore) (string, error) {
+	var raw json.RawMessage
+	if st != nil {
+		found, err := st.Setting(ctx, settings.DispatchModeKey, &raw)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			return string(raw), nil
+		}
+	}
+	return `{"mode":"off"}`, nil
+}
+func PrepareMode(ctx context.Context, st SettingStore, raw json.RawMessage) (string, string, func(context.Context) (string, error), error) {
+	cfg, err := Parse(raw)
+	if err != nil || cfg.Mode == "live" {
+		return "", "", nil, ErrRejected
+	}
+	before, err := ReadMode(ctx, st)
+	if err != nil {
+		return "", "", nil, err
+	}
+	after, _ := json.Marshal(cfg)
+	if before == string(after) {
+		return before, before, nil, nil
+	}
+	return before, string(after), func(ctx context.Context) (string, error) {
+		now, err := ReadMode(ctx, st)
+		if err != nil || now != before || st == nil {
+			return "", errors.New("dispatch settings changed or unavailable")
+		}
+		if err := st.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(after)); err != nil {
+			return "", err
+		}
+		return "Dispatch settings saved for future decisions", nil
+	}, nil
+}

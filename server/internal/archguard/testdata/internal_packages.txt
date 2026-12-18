@@ -123,9 +123,13 @@ internal/assistant/dictationsocket legacy
 internal/assistant/directionwake refactor-split direction state check and can_wait wait policy extracted from the assistant root package decision_wait.go
 internal/assistant/directionidle refactor-split direction idle sweep orchestration extracted from the assistant root package leader_reports.go
 internal/assistant/dispatchcap legacy
+internal/assistant/dispatchcontrol refactor-split dispatch proposal observation, lease and quality state machine extracted from the assistant root dispatch and handoff paths in #33452
 internal/assistant/dispatchguard legacy
 internal/assistant/dispatchlimit legacy
 internal/assistant/dispatchmatch legacy
+internal/assistant/dispatchwait refactor-split deterministic condition-wait state machine extracted from the assistant root wait_until and dispatch decision paths in #33452
+internal/assistant/dispatchwaitpg refactor-split Postgres store and outbox adapter for dispatchwait extracted from the assistant root persistence paths in #33452
+internal/assistant/dispatchwaitwire refactor-split dispatchwait assembly wiring extracted from the assistant root service construction in #33452
 internal/assistant/dispatchworkspace legacy
 internal/assistant/donealert legacy
 internal/assistant/duphints legacy

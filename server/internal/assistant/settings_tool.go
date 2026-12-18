@@ -13,6 +13,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
@@ -285,6 +286,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setNotes},
 		s.offByDefaultBoolSetting("assistant.wait_until", "assistant-settings_tool.change_wait_until", getSet,
 			func(v *Settings) **bool { return &v.WaitUntil }),
+		s.offByDefaultBoolSetting(settings.UsageTaskOutcomesKey, "assistant-settings_tool.change_usage_task_outcomes", getSet, func(v *Settings) **bool { return &v.UsageTaskOutcomes }),
 		s.offByDefaultBoolSetting(settings.AgentNotesDispatchKey, "assistant-settings_tool.change_agent_notes_dispatch", getSet,
 			func(v *Settings) **bool { return &v.AgentNotesDispatch }),
 		{Setting: settings.ManagerEntry(settings.AgentNotesDispatchBytesKey, getSet),
@@ -398,6 +400,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
+		{Setting: settings.ManagerEntry(settings.DispatchSamplesKey, []string{"get"}), get: func(ctx context.Context) (string, error) { return dc.Samples(ctx, s.store()) }},
+		{Setting: settings.ManagerEntry(settings.DispatchModeKey, getSet), get: s.getDispatchMode, set: s.setDispatchMode},
 		{Setting: settings.ManagerEntry(settings.ReworkEscalationKey, getSet),
 			get: s.getReworkEscalation,
 			set: s.setReworkEscalation},
@@ -2760,4 +2764,20 @@ func (s *Service) compactSetting(key string, get func(prompts.CompactInstruction
 			sum, card, apply, err := settings.CompactWrite(ctx, s.store(), key, raw, s.lang(ctx), s.settingsChanged)
 			return &ownChange{summary: sum, cardText: card, apply: apply}, err
 		}}
+}
+
+func (s *Service) getDispatchMode(ctx context.Context) (string, error) {
+	return dc.ReadMode(ctx, s.store())
+}
+func (s *Service) setDispatchMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	before, after, apply, err := dc.PrepareMode(ctx, s.store(), raw)
+	if err != nil {
+		return nil, err
+	}
+	if apply == nil {
+		return &ownChange{summary: "Dispatch policy unchanged"}, nil
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_dispatch_mode", i18n.Args{"before": before, "after": after})
+	}, preview: &settingChangePreview{before: before, after: after}, apply: apply}, nil
 }

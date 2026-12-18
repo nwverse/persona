@@ -75,10 +75,10 @@ func (s *Service) ensureStartAttempt(ctx context.Context, t *PlanTask, machine s
 				pt.startAttempt = candidate
 				pt.StartOpID = string(candidate.Key)
 				pt.Machine = machine
-				pt.run = t.run
+				pt.run, pt.dispatchActionKey = t.run, t.dispatchActionKey
 			}
 			t.startAttempt = pt.startAttempt
-			t.StartOpID = pt.StartOpID
+			t.StartOpID, t.dispatchActionKey = pt.StartOpID, pt.dispatchActionKey
 			saved = pt.startAttempt.Machine == machine
 		}
 	}); err != nil {

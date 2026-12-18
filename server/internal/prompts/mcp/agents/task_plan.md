@@ -36,6 +36,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "why"
         ],
         "properties": {
+          "task_type": {
+            "type": "string",
+            "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"],
+            "description": "Current deliverable only, independent of tier. Distinguish ordinary research from a complex cross-system plan. Reassess at each stage. Omit if uncertain."
+          },
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",

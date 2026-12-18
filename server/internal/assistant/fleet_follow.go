@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -102,14 +103,45 @@ func (s *Service) observeToolItems(machine string, raw json.RawMessage, page Ses
 
 // observeSettledToolItems covers conversations that did not have a live transcript watcher for this turn.
 func (s *Service) observeSettledToolItems(parent context.Context, machine, session string) {
-	if s.devs == nil || !s.fleetOn() || s.followed(machine, session) {
+	if s.devs == nil || !s.fleetOn() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
+	followed := s.followed(machine, session)
+	t, ok := s.openTodoOfAgent(machine, session)
+	eligible := func(t Todo) bool {
+		v := t.Supervision
+		return v != nil && v.state(t) == "" && v.Waits == nil && t.WaitState == nil && t.Phase != assistantwire.TaskPhaseWaiting && machineHandoffOwnsAgent(t, machine, session)
+	}
+	observe := ok && eligible(t) && dc.ShadowProject(ctx, s.store(), t.Project)
+	if followed && !observe {
+		return
+	}
 	page := SessionItems{SessionID: session}
 	if err := s.nodeCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &page); err == nil {
-		s.observeToolItems(machine, nil, page)
+		if !followed {
+			s.observeToolItems(machine, nil, page)
+		}
+		if !observe || page.HasNewer || page.SessionID != session {
+			return
+		}
+		now, ok := s.openTodoOfAgent(machine, session)
+		if !ok || now.ID != t.ID || !eligible(now) || now.Supervision.Round != t.Supervision.Round {
+			return
+		}
+		for _, a := range now.Agents {
+			if a.MachineID == machine && a.SessionID == session && a.active() {
+				since := a.LinkedAt
+				if n := len(now.Supervision.Reviews); n > 0 && now.Supervision.Reviews[n-1].At.After(since) {
+					since = now.Supervision.Reviews[n-1].At
+				}
+				if _, err := dc.Turn(ctx, s.store(), now.ID, now.Project, machine, session, since, page.Items); err != nil {
+					s.logf("dispatch turn observation unavailable: %T", err)
+				}
+				return
+			}
+		}
 	}
 }
 
