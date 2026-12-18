@@ -26,7 +26,7 @@ func TestSendsBecomeSpansAndLatencies(t *testing.T) {
 	if r == nil {
 		t.Fatal("did not start")
 	}
-	clientOp, failed, noClientID, duplicate := new(int), new(int), new(int), new(int)
+	clientOp, failing, noClientID, duplicate := new(int), new(int), new(int), new(int)
 	for _, m := range []struct {
 		key   *int
 		phase string
@@ -38,8 +38,8 @@ func TestSendsBecomeSpansAndLatencies(t *testing.T) {
 		{clientOp, phaseReceived, 17, true}, {clientOp, phaseProcessing, 20, true},
 		{clientOp, "params_started", 21, true}, {clientOp, "params_done", 40, true},
 		{clientOp, phaseDispatched, 41, true}, {clientOp, phaseDelivered, 120, true},
-		{failed, phaseReceived, 0, true}, {failed, phaseProcessing, 2, true}, {failed, phaseDispatched, 5, true},
-		{failed, phaseDelivered, 30, false},
+		{failing, phaseReceived, 0, true}, {failing, phaseProcessing, 2, true}, {failing, phaseDispatched, 5, true},
+		{failing, phaseDelivered, 30, false},
 		// no client message id: never told Processing, straight to the node
 		{noClientID, phaseReceived, 0, true}, {noClientID, phaseDispatched, 3, true}, {noClientID, phaseDelivered, 50, true},
 		{duplicate, phaseReceived, 0, true},
