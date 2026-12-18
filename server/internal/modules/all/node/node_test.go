@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/node/computerport"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/imessageport"
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
@@ -48,6 +49,28 @@ func TestPhoneExtraFollowsTheBuildTags(t *testing.T) {
 	}
 	if _, got := commandport.LookupCommand("iphone"); got != want {
 		t.Fatalf("personad iphone provided: %v, want %v for this build's tags", got, want)
+	}
+}
+
+// The ego browser program and the cua/LCU program plus its hook gate come from the computer-use module exactly when
+// the build tags keep it. Run with -tags persona_without_computer_use or persona_core_only as well (scripts/ci/server.sh).
+func TestComputerUseFollowsTheBuildTags(t *testing.T) {
+	built := slices.Contains(want, "computer-use")
+	if got := computerport.Browser(moduleswitch.Set{}) != nil; got != built {
+		t.Fatalf("ego browser bridge provided to the node: %v, want %v for this build's tags", got, built)
+	}
+	if got := computerport.Cua(moduleswitch.Set{}) != nil; got != built {
+		t.Fatalf("cua bridge provided to the node: %v, want %v for this build's tags", got, built)
+	}
+	if got := computerport.CuaGate(moduleswitch.Set{}) != nil; got != built {
+		t.Fatalf("cua gate provided to the node: %v, want %v for this build's tags", got, built)
+	}
+	// A runtime switch-off hides the bridge and gate even in a full build.
+	if built {
+		off := moduleswitch.Off("computer-use")
+		if computerport.Cua(off) != nil || computerport.CuaGate(off) != nil || computerport.Browser(off) != nil {
+			t.Fatal("computer-use switched off still hands out its bridges")
+		}
 	}
 }
 
