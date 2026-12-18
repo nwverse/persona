@@ -103,6 +103,9 @@ func (k *KBDoc) putAsset(ctx context.Context, rid string, a kbdoc.AssetPut) (kbd
 	if st.ReadOnly() {
 		return kbdoc.AssetRef{}, kbdocUnavailable("knowledge base is read-only")
 	}
+	if isReservedLegacyAssetID(a.ID) {
+		return kbdoc.AssetRef{}, kbdocInvalid("id", "is reserved for legacy meeting media")
+	}
 	digest, err := kbdocDigest(a.Data)
 	if err != nil {
 		return kbdoc.AssetRef{}, err

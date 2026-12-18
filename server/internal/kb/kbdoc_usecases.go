@@ -553,8 +553,16 @@ func (k *KBDoc) PutAsset(ctx context.Context, id kbdoc.DomainID, a kbdoc.AssetPu
 	return k.putAsset(ctx, rid, a)
 }
 
-// GetAsset reads one bounded chunk of an asset.
+// GetAsset reads one bounded chunk of an asset. Reserved legacy media ids
+// (photo-<n>/artifact-<n>) resolve the existing meeting attachments; every
+// other id reads the kbdoc asset manifest.
 func (k *KBDoc) GetAsset(ctx context.Context, id kbdoc.DomainID, assetID kbdoc.AssetID, offset, max int64) (kbdoc.AssetChunk, error) {
+	if err := ctx.Err(); err != nil {
+		return kbdoc.AssetChunk{}, err
+	}
+	if kind, n, ok := parseLegacyAssetID(assetID); ok {
+		return k.getLegacyMediaAsset(ctx, id, kind, n, offset, max)
+	}
 	rid, err := k.domainID(id)
 	if err != nil {
 		return kbdoc.AssetChunk{}, err
