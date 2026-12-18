@@ -289,18 +289,17 @@ func newestJob(jobs []w.Job) w.Job {
 	return out
 }
 
-// historyCoverageReport is the main-only read-only coverage view. Source
-// labels pass through the same credential/redaction parser as observations;
-// no probe payloads, summaries or credentials are included.
+// historyCoverageReport is the main-only read-only coverage view. It reports
+// counts and job IDs only, never source labels, probe payloads or summaries.
 type historyCoverageReport struct {
 	Desired         int            `json:"desired"`
 	Registered      int            `json:"registered"`
 	HistoryDisabled bool           `json:"history_disabled,omitempty"`
-	Missing         []string       `json:"missing,omitempty"`
+	Missing         int            `json:"missing"`
 	Disabled        int            `json:"disabled"`
 	Suspended       int            `json:"reconcile_suspended"`
-	Duplicates      []string       `json:"duplicates,omitempty"`
-	Orphaned        []string       `json:"orphaned,omitempty"`
+	DuplicateJobs   []w.JobID      `json:"duplicate_jobs,omitempty"`
+	OrphanedJobs    []w.JobID      `json:"orphaned_jobs,omitempty"`
 	Unroutable      []w.JobID      `json:"unroutable,omitempty"`
 	Management      map[string]int `json:"management_mode"`
 }
@@ -357,7 +356,6 @@ func (m Module) historyCoverage(ctx context.Context, st Store) (historyCoverageR
 			r.Unroutable = append(r.Unroutable, j.ID)
 		}
 	}
-	orphans := map[string]bool{}
 	for source, candidates := range bySource {
 		active := 0
 		for _, j := range candidates {
@@ -366,25 +364,31 @@ func (m Module) historyCoverage(ctx context.Context, st Store) (historyCoverageR
 			}
 		}
 		if desired[source] && active > 1 {
-			r.Duplicates = append(r.Duplicates, modeladapt.SourceLabel(source))
+			for _, j := range candidates {
+				if j.ObservedState != w.StateCompleted {
+					r.DuplicateJobs = append(r.DuplicateJobs, j.ID)
+				}
+			}
 		}
 		if !desired[source] && !r.HistoryDisabled {
-			orphans[modeladapt.SourceLabel(source)] = true
+			for _, j := range candidates {
+				r.OrphanedJobs = append(r.OrphanedJobs, j.ID)
+			}
 		}
 	}
 	for source := range desired {
 		if len(bySource[source]) == 0 {
-			r.Missing = append(r.Missing, modeladapt.SourceLabel(source))
+			r.Missing++
 		}
 	}
-	for source := range orphans {
-		r.Orphaned = append(r.Orphaned, source)
-	}
-	sort.Strings(r.Missing)
-	sort.Strings(r.Duplicates)
-	sort.Strings(r.Orphaned)
-	sort.Slice(r.Unroutable, func(i, j int) bool { return r.Unroutable[i] < r.Unroutable[j] })
+	sortJobIDs(r.DuplicateJobs)
+	sortJobIDs(r.OrphanedJobs)
+	sortJobIDs(r.Unroutable)
 	return r, nil
+}
+
+func sortJobIDs(ids []w.JobID) {
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 }
 
 func (m *Module) logCoverage(c reconcileCoverage) {

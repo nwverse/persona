@@ -265,8 +265,8 @@ func TestHistoryCoverageStatusReportsGapsWithoutProbePayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Desired != 3 || report.Registered != 4 || len(report.Missing) != 1 ||
-		len(report.Duplicates) != 1 || len(report.Orphaned) != 1 || len(report.Unroutable) != 1 ||
+	if report.Desired != 3 || report.Registered != 4 || report.Missing != 1 ||
+		len(report.DuplicateJobs) != 2 || len(report.OrphanedJobs) != 1 || len(report.Unroutable) != 1 ||
 		report.Disabled != 1 || report.Suspended != 1 || report.Management["managed"] != 3 {
 		t.Fatalf("unexpected coverage: %+v", report)
 	}
@@ -276,8 +276,8 @@ func TestHistoryCoverageStatusReportsGapsWithoutProbePayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(raw, `"missing":["missing-source"]`) ||
-		!strings.Contains(raw, `"orphaned":["removed-source"]`) ||
+	if !strings.Contains(raw, `"missing":1`) ||
+		!strings.Contains(raw, `"orphaned_jobs":["orphan"]`) ||
 		!strings.Contains(raw, `"unroutable":["orphan"]`) {
 		t.Fatalf("status JSON lacks coverage facts: %s", raw)
 	}
