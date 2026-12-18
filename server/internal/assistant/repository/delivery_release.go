@@ -25,7 +25,10 @@ func BuildDeliveryReleaseKeys(ctx context.Context, links []TaskLink, read func(c
 			continue
 		}
 		states[link.CanonicalURL] = status
-		if link.Kind == "pull_request" && status.Merged() {
+		// Compare case-insensitively: built-in GitHub/GitLab normalize to the
+		// lowercase constants, but a provider Describe answer may carry another
+		// casing. Semantic equality still excludes open and merged targets.
+		if link.Kind == "pull_request" && strings.EqualFold(status.State, ReviewMerged) {
 			mergedSibling = true
 		}
 	}
@@ -39,9 +42,7 @@ func BuildDeliveryReleaseKeys(ctx context.Context, links []TaskLink, read func(c
 		if !ok || !mergedSibling {
 			continue
 		}
-		closedTerminal := link.Kind == "issue" && strings.EqualFold(status.State, ReviewClosed) ||
-			link.Kind == "pull_request" && status.State == ReviewClosed
-		if closedTerminal {
+		if strings.EqualFold(status.State, ReviewClosed) {
 			keys[link.CanonicalURL] = true
 		}
 	}

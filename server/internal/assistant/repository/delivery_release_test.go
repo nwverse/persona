@@ -117,3 +117,43 @@ func withTestRole(l TaskLink, role string) TaskLink {
 	l.Role = role
 	return l
 }
+
+// OtherReviewLink must preserve the root helper's exact pre-move classification.
+func TestOtherReviewLinkParity(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"https://github.com/o/r/pull/34764", false}, // GitHub /pull is the GitHub gate's
+		{"https://github.com/Owner/Repo/pull/123", false},
+		{"https://gitlab.com/g/r/-/merge_requests/1", true},
+		{"http://gitlab.example.com/team/app/merge_requests/3", true},
+		{"https://git.example.test/team/app/merge_requests/3", true},
+		{"https://github.com/o/r/issues/9", false},
+		{"", false},
+		{"https://elsewhere.example.test/g/r/merge_requests", false}, // no numeric id
+	} {
+		if got := OtherReviewLink(tc.raw); got != tc.want {
+			t.Errorf("OtherReviewLink(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// Adapter state casing must not strand a legitimate closed MR: "Closed" is the
+// same terminal state as the canonical "closed", while "Merged" stays excluded.
+func TestBuildDeliveryReleaseKeysAcceptsStateCasing(t *testing.T) {
+	mainPR := prLinkForTest(t, "https://github.com/o/r/pull/1")
+	deadPR := prLinkForTest(t, "https://github.com/o/r/pull/2")
+	links := []TaskLink{mainPR, deadPR}
+	states := map[string]ReviewStatus{
+		mainPR.CanonicalURL: {State: "Merged"}, // non-canonical casing from an adapter
+		deadPR.CanonicalURL: {State: "Closed"},
+	}
+	read := func(_ context.Context, u string) (ReviewStatus, error) {
+		return states[u], nil
+	}
+	keys := BuildDeliveryReleaseKeys(context.Background(), links, read)
+	if !keys[deadPR.CanonicalURL] {
+		t.Fatalf("capitalized Closed/Merged adapter states must still authorize, keys=%+v", keys)
+	}
+}

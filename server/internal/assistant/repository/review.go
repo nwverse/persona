@@ -56,26 +56,27 @@ func SamePR(a, b string) bool {
 	return a == b || CanonicalPR(a) == CanonicalPR(b)
 }
 
+// githubPullLinkRe is the root package's ciPRURL pattern, kept identical so the
+// moved helper preserves its exact pre-move behavior.
+var githubPullLinkRe = lazyre.New(`https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)\b`)
+
 // otherReviewLinkRe matches a merge-request address the way the report parser
 // does (GitLab-style /merge_requests/ paths on any host).
 var otherReviewLinkRe = lazyre.New(`https?://[^/\s<>"()]+/(?:[^/\s<>"()]+/)+merge_requests/\d+\b`)
 
-// OtherReviewLink reports whether link is a review request on a host other than
-// github.com: a bare merge-request address, or a non-GitHub link the task parser
-// reads as a pull request. Plain github.com /pull URLs are delivery links the
-// caller's own GitHub pattern owns, so they answer false here.
+// OtherReviewLink preserves the root package's former otherReviewLink exactly:
+// a canonical github.com /pull URL is owned by the GitHub gate and answers
+// false; a bare merge-request address, or any link the task parser reads as a
+// pull request, answers true.
 func OtherReviewLink(link string) bool {
-	if link == "" {
+	if link == "" || githubPullLinkRe.MatchString(link) {
 		return false
 	}
 	if otherReviewLinkRe.FindString(link) == link {
 		return true
 	}
-	identity, parsed, err := ParseTaskLink(link)
-	if err != nil || parsed.Kind != "pull_request" || identity.Provider == "github" {
-		return false
-	}
-	return true
+	_, parsed, err := ParseTaskLink(link)
+	return err == nil && parsed.Kind == "pull_request"
 }
 
 // CanonicalPR returns the canonical pull-request URL when raw parses as one, else raw unchanged.
