@@ -82,13 +82,14 @@ func (s *Store) readDayAudioState(id recordingwire.ID, now time.Time) (recording
 }
 
 func (s *Store) sealDayAudioState(id recordingwire.ID, now time.Time) ([][2]float64, recordingwire.AudioStagingMeta, bool, error) {
+	// Recording takes the files read lock itself, so check trim before taking the exclusive files lock below.
+	if r, ok := s.Recording(string(id)); ok && r.Trimmed() {
+		return nil, recordingwire.AudioStagingMeta{}, false, recordingwire.ErrTranscriptExpired
+	}
 	s.recFilesMu.Lock()
 	defer s.recFilesMu.Unlock()
 	if !s.photosHereLocked(string(id)) {
 		return nil, recordingwire.AudioStagingMeta{}, false, ErrNotFound
-	}
-	if r, ok := s.Recording(string(id)); ok && r.Trimmed() {
-		return nil, recordingwire.AudioStagingMeta{}, false, recordingwire.ErrTranscriptExpired
 	}
 	due, err := s.dayAudioDeadlineLocked(id)
 	if err != nil {
