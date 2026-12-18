@@ -54,7 +54,7 @@ var (
 	// Non-ASCII entries match the whole trimmed option (exact), never as a prefix.
 	holdOffStandalone = []string{
 		"not now", "hold off", "hold on", "hold", "skip", "cancel", "wait", "defer", "no",
-		"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", "先不", "暂不", "不要", "不用", // i18n-ignore: hold-off option labels
+		"取消", "算了", "等等", "先等等", "先不管", "先跳过", "跳过", "暂缓", "搁置", "否", "先不", "先不要", "先不用", "暂不", "不要", "不用", // i18n-ignore: hold-off option labels
 		"先跳過", "跳過", "暫緩", "擱置", "暫不", // i18n-ignore: Traditional Chinese hold-off labels
 		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese hold-off labels
 	}
@@ -286,6 +286,19 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 			return false
 		}
 		if !isAllASCII(w) {
+			if w == "先不" || w == "暂不" || w == "暫不" { // i18n-ignore: stacked Chinese negation prefixes
+				if after, ok := strings.CutPrefix(rest, "要"); ok { // i18n-ignore: stacked negation
+					rest = after
+				} else if after, ok := strings.CutPrefix(rest, "用"); ok { // i18n-ignore: stacked negation
+					rest = after
+				}
+			}
+			for _, suf := range []string{"了", "吧", "啦"} { // i18n-ignore: sentence-final Chinese particles
+				if after, ok := strings.CutSuffix(rest, suf); ok {
+					rest = after
+					break
+				}
+			}
 			if rest == "" || strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
 				return false
 			}

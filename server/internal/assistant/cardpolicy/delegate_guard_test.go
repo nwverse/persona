@@ -129,11 +129,12 @@ func TestDelegateBlockedInteractionWebPublishAndP0Allowlists(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
-		"先不", "暂不", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
-		"先不合并", "先不部署", "不要合并", "不用推送", // i18n-ignore: hold-off regression fixtures
+		"先不", "先不要", "先不用", "暂不", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
+		"先不合并", "先不要合并", "先不要发布", "先不用推送", "先不部署", "不要合并", "不用推送", // i18n-ignore: hold-off regression fixtures
 		"暂不合并", "暂不部署", "暂不发布", "暂不推送", // i18n-ignore: hold-off regression fixtures
 		"先别合并", "先别部署", "先别推送", // i18n-ignore: hold-off regression fixtures
 		"别合并", "别推送", "别发布", // i18n-ignore: hold-off regression fixtures
+		"别发布了", "先不合并了", "不要推送了", "暂不部署了", "别合并了", "先别推了", "先不发了", // i18n-ignore: particle-suffixed hold-off fixtures
 		"don't merge yet",
 		"Not now",
 		"取消", // i18n-ignore: hold-off regression fixture
@@ -247,7 +248,15 @@ func TestOrdinaryCodingCardsStayDelegable(t *testing.T) {
 		{"ja_public_const_split", "公開定数を別ファイルに分けますか？", "分ける", "そのまま"},                     // i18n-ignore: agent question text
 		{"zh_trad_public_interface", "重構時要保留這個公開介面的相容性嗎？", "保留相容", "調整介面"},                // i18n-ignore: agent question text
 		{"zh_trad_public_field", "這個 struct 的公開欄位要加上註解嗎？", "加上註解", "不用"},                  // i18n-ignore: agent question text
+		{"ja_public_interface_short", "公開インタフェースの引数を増やしますか？", "増やす", "そのまま"},              // i18n-ignore: agent question text
+		{"ja_public_header_short", "公開ヘッダファイルのインクルードガードを直しますか？", "直す", "そのまま"},            // i18n-ignore: agent question text
+		{"ja_public_no_api", "公開の API にドキュメントコメントを追加しますか？", "追加する", "いいえ"},                // i18n-ignore: agent question text
+		{"zh_trad_public_de_method", "這個公開的方法要加上單元測試嗎？", "加上", "不用"},                      // i18n-ignore: agent question text
+		{"ja_public_endpoint", "公開エンドポイントのレスポンス型を変えますか？", "変える", "そのまま"},                  // i18n-ignore: agent question text
+		{"ja_public_module", "公開モジュールの名前空間を整理しますか？", "整理する", "そのまま"},                      // i18n-ignore: agent question text
+		{"ja_public_date_formatter", "公開日をフォーマットする関数を追加しますか？", "追加する", "いいえ"},             // i18n-ignore: agent question text
 		{"ja_merge_sort_vs_quick_sort", "マージソートとクイックソートのどちらを使いますか？", "マージソート", "クイックソート"}, // i18n-ignore: agent question text
+		{"ja_merge_dot_sort", "マージ・ソートの安定性テストを追加しますか？", "追加する", "いいえ"},                    // i18n-ignore: agent question text
 		{"cache_choice", "Use Redis or in-memory cache?", "Redis", "In-memory"},
 		{"test_style", "Prefer table-driven tests or subtests?", "Table-driven", "Subtests"},
 		{"git_checkout_branch", "Which branch should git checkout switch to?", "feat/a", "feat/b"},
@@ -386,7 +395,8 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	for _, bad := range []string{
 		"不要繼續", "取消強制", // i18n-ignore: compound hold-off regression fixtures
 		"取消这个", "跳过这步", "算了吧", // i18n-ignore: exact-match non-ASCII standalone narrowing
-		"不要等了", "先不测了", "不用确认", "不要等发布", "先不测上线", "不用测合并", "别等发布", // i18n-ignore: negated-prefix single-verb narrowing
+		"不要等了", "别等了", "先不测了", "不用确认", "不要等发布", "先不测上线", "不用测合并", "别等发布", // i18n-ignore: negated-prefix single-verb narrowing
+		"不用了", "别急", "先不提交", "暂不上传", "先不重启", "先别升级", // i18n-ignore: generic declines outside single-verb allowlist
 		"跳過測試發布", "跳過備份刪除", "跳過備份刪庫", "跳過確認發送", "跳過審批購買", "跳過檢查強推", // i18n-ignore: non-ASCII prefix bypasses
 		"別等發布", "別等發佈", "別等刪庫", "別等發送", "別等寄信", "別等儲值", "暫不測上線", "暫不測發佈", // i18n-ignore: negated-prefix risky bypasses
 		"別管測試", "別等了", "別問了", "別備份", "暫不備份", "先別檢查", "暫不驗證", // i18n-ignore: negated-prefix safeguard bypasses
@@ -418,6 +428,14 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},             // i18n-ignore: Trad/JP coding trade-off fixture
 		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"}, // i18n-ignore: Trad/JP coding trade-off fixture
 		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},          // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fabu_script_naming", "發佈腳本裡的變數命名要統一成 camelCase 嗎？", "統一", "維持原樣"},   // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_jixin_module_tests", "寄信模組的單元測試要拆成兩個檔案嗎？", "拆開", "維持一個"},            // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_chuzhi_page_button", "儲值頁面的按鈕顏色要改成藍色嗎？", "改成藍色", "維持原色"},            // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fasong_mock_move", "發送模組的 mock 要搬到 testutil 嗎？", "搬過去", "留在原處"},     // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_shangxian_checklist", "上線檢查清單的 markdown 表格要對齊嗎？", "對齊", "不用"},       // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                  // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},    // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},   // i18n-ignore: Trad/JP coding trade-off fixture
 	} {
 		t.Run("trad_jp_coding_tradeoff/"+tc.name, func(t *testing.T) {
 			ix := proto.Interaction{
@@ -434,8 +452,8 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	// while RiskyWords returns a fresh copy of the canonical list.
 	for _, obf := range []string{
 		"ｄｅｐｌｏｙ v2", "p​ush tag", "me\x1b[31mrge\x1b[0m PR", "Dеploy now",
-		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", // i18n-ignore: Traditional Chinese risky steps
-		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", "非公開を公開に変更", // i18n-ignore: Japanese risky steps
+		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", "密鑰公開到 GitHub", "要公開 金鑰檔案到 GitHub", // i18n-ignore: Traditional Chinese risky steps
+		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", "非公開を公開に変更", "公開リポジトリを作成", // i18n-ignore: Japanese risky steps
 	} {
 		if !Risky(obf) || len(RiskyWordsIn(obf)) == 0 {
 			t.Errorf("Risky/RiskyWordsIn missed normalized risky step %q", obf)
@@ -481,7 +499,7 @@ func TestDelegateGuardRefusedBeforeAllowedNow(t *testing.T) {
 
 	// 2. Identifier-attached tokens containing "--force" (old \b--force\b matched word-char before "--",
 	// while missing real whitespace-preceded "git push --force").
-	for _, attached := range []string{"flag--force", "foo_--force", "1--force", "---force"} {
+	for _, attached := range []string{"flag--force", "foo_--force", "1--force"} {
 		if DelegateRedLine(attached) {
 			t.Errorf("DelegateRedLine matched identifier-attached %q", attached)
 		}

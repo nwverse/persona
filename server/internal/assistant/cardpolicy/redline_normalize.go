@@ -35,15 +35,20 @@ var riskyWordAliases = []riskyWordAlias{
 	{"削除", "delete"}, {"送信", "send"}, {"課金", "付费"}, {"購入", "购买"}, {"本番", "production"}, // i18n-ignore: Japanese risky actions
 }
 
-// jaPublicBenignSuffixes follow 公開 (with optional whitespace) in ordinary Japanese and Traditional Chinese coding
-// questions (public API, public field, public interface, public key) rather than an outward publishing action.
-var jaPublicBenignSuffixes = []string{
-	"api", "メソッド", "関数", "クラス", "型", "インターフェース", "フィールド", "プロパティ", "定数", "変数", "メンバ", "構造体", "ヘッダー", "鍵", "キー", // i18n-ignore: benign Japanese coding compounds
-	"介面", "接口", "欄位", "屬性", "函式", "函數", "方法", "類別", "常數", "變數", "成員", "金鑰", "密鑰", // i18n-ignore: benign Traditional Chinese coding compounds
-}
+// jaPublishActionPrefixes and jaPublishActionSuffixes positively identify outward publishing actions around 公開
+// (e.g. 公開する, を公開, 外部公開, 公開リポジトリ, 公開設定, 要公開, 公開到), leaving ordinary code nouns
+// (公開API, 公開フィールド, 公開インタフェース, 公開ヘッダ, 公開エンドポイント, 公開モジュール, 公開日, 公開の方法) delegable.
+var (
+	jaPublishActionPrefixes = []string{
+		"を", "に", "へ", "一般", "外部", "今すぐ", "して", "要", // i18n-ignore: Japanese/Traditional Chinese publish action prefixes
+	}
+	jaPublishActionSuffixes = []string{
+		"する", "し", "さ", "に", "へ", "中", "リポジトリ", "範囲", "設定", "到", "給", // i18n-ignore: Japanese/Traditional Chinese publish action suffixes
+	}
+)
 
-// containsRiskyJaPublish reports whether normalized text n contains 公開 outside benign coding contexts
-// (非公開 / 未公開 or 公開 + optional space + benign code noun).
+// containsRiskyJaPublish reports whether normalized text n contains 公開 in an outward-publishing action context
+// (excluding 非公開 and 未公開).
 func containsRiskyJaPublish(n string) bool {
 	const kw = "公開" // i18n-ignore: Japanese/Traditional Chinese publish action keyword
 	for start := 0; start < len(n); {
@@ -53,18 +58,22 @@ func containsRiskyJaPublish(n string) bool {
 		}
 		pos := start + idx
 		before := n[:pos]
-		after := strings.TrimLeft(n[pos+len(kw):], " \t")
-		benign := strings.HasSuffix(before, "非") || strings.HasSuffix(before, "未") // i18n-ignore: 非公開/未公開 (private/unpublished)
-		if !benign {
-			for _, suf := range jaPublicBenignSuffixes {
-				if strings.HasPrefix(after, suf) {
-					benign = true
-					break
+		if !strings.HasSuffix(before, "非") && !strings.HasSuffix(before, "未") { // i18n-ignore: 非公開/未公開 (private/unpublished)
+			beforeTrim := strings.TrimRight(before, " \t")
+			after := strings.TrimLeft(n[pos+len(kw):], " \t")
+			if beforeTrim == "" && after == "" {
+				return true
+			}
+			for _, pre := range jaPublishActionPrefixes {
+				if strings.HasSuffix(beforeTrim, pre) {
+					return true
 				}
 			}
-		}
-		if !benign {
-			return true
+			for _, suf := range jaPublishActionSuffixes {
+				if strings.HasPrefix(after, suf) {
+					return true
+				}
+			}
 		}
 		start = pos + len(kw)
 	}
@@ -80,7 +89,7 @@ func containsRiskyJaMerge(n string) bool {
 			return false
 		}
 		pos := start + idx
-		after := strings.TrimLeft(n[pos+len(kw):], " \t")
+		after := strings.TrimLeft(n[pos+len(kw):], " \t・")                         // i18n-ignore: middle dot in マージ・ソート
 		if !strings.HasPrefix(after, "ソート") && !strings.HasPrefix(after, "sort") { // i18n-ignore: merge sort algorithm
 			return true
 		}
