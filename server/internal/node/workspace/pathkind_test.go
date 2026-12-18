@@ -1,7 +1,8 @@
-package node
+package workspace
 
 import (
 	"io/fs"
+	"os"
 	"testing"
 )
 
@@ -25,8 +26,8 @@ func TestPathKindOf(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := pathKindOf(tc.mode, tc.dir); got != tc.want {
-				t.Fatalf("pathKindOf(%v, %v) = %q, want %q", tc.mode, tc.dir, got, tc.want)
+			if got := PathKindOf(tc.mode, tc.dir); got != tc.want {
+				t.Fatalf("PathKindOf(%v, %v) = %q, want %q", tc.mode, tc.dir, got, tc.want)
 			}
 		})
 	}
@@ -34,9 +35,11 @@ func TestPathKindOf(t *testing.T) {
 
 // statPath reports a real device node as "device" when the platform has one (Linux CI and the hub machines do).
 func TestStatPathDeviceNode(t *testing.T) {
-	n := &Node{home: t.TempDir()}
-	s := n.statPath("/dev/null", "")
-	if s.Kind != "device" {
-		t.Skipf("/dev/null not classified as a device on this platform (kind=%q); classifier unit test covers the mode", s.Kind)
+	st, err := os.Stat("/dev/null")
+	if err != nil {
+		t.Skipf("/dev/null unavailable: %v", err)
+	}
+	if got := PathKindOf(st.Mode(), st.IsDir()); got != "device" {
+		t.Skipf("/dev/null not classified as a device on this platform (kind=%q); classifier unit test covers the mode", got)
 	}
 }
