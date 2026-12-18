@@ -1232,3 +1232,49 @@ func TestTaskSuccessorResolvesCurrentRole(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskSuccessorPermissionIntent(t *testing.T) {
+	for _, tc := range []struct{ name, ceiling, mode, preset, wantCap, wantMode string }{
+		{"workspace plan", "workspace", "plan", "", "workspace", "plan"},
+		{"full plan", "full", "plan", "", "full", "plan"},
+		{"bare plan", "", "plan", "", "readonly", "plan"},
+		{"writable", "full", "bypassPermissions", "", "full", "bypassPermissions"},
+		{"tighter role", "full", "bypassPermissions", "plan", "readonly", "plan"},
+		{"read-only runtime bypass", "readonly", "bypassPermissions", "", "readonly", "plan"},
+		{"workspace ceiling", "workspace", "bypassPermissions", "", "workspace", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := newRoleLaunchComponent(t)
+			h.settings.collaborationRoles = true
+			putRoleLaunchProfile(t, h, map[string]ModelTier{"builder": {Launcher: "claude", DisplayName: "Builder", PermissionMode: tc.preset}})
+			last := proto.Session{MachineID: "box", SessionID: "old", Agent: "claude", Launcher: "claude", Cwd: "/code/app", PermissionMode: tc.mode}
+			prev := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: "todo", Preset: "builder", Runtime: "claude", Capability: tc.ceiling}
+			r, _, err := c.ResolveTaskSuccessor(t.Context(), assistantwire.Device{ID: "box", Online: true, Reachable: true}, last, "todo", "", &prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			params := map[string]any{}
+			c.ApplyResolvedToParams(t.Context(), r, params)
+			mode, _ := params["permission_mode"].(string)
+			if r.Capability != tc.wantCap || mode != tc.wantMode || (params["enforce_readonly"] == true) != (tc.wantCap == "readonly") {
+				t.Fatalf("resolved %+v, sent %v", r, params)
+			}
+		})
+	}
+}
+
+func TestTaskSuccessorPreservesPlanAcrossCandidates(t *testing.T) {
+	c, h := newRoleLaunchComponent(t, proto.Launcher{Name: "agy", Agent: "agy", Source: "zshrc"})
+	h.settings.collaborationRoles = true
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"builder": {Launcher: "agy", DisplayName: "Builder", CandidatePolicy: CandidatePolicyOrdered, Candidates: []TierCandidate{{Launcher: "agy"}, {Launcher: "claude"}}}})
+	last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code/app", PermissionMode: "plan", Agent: "claude", Launcher: "claude"}
+	prev := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: "todo", Preset: "builder", Runtime: "claude", Capability: "workspace"}
+	target := assistantwire.Device{ID: "box", Online: true, Reachable: true}
+	got, pick, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "", &prev)
+	if err != nil || got.Runtime != "claude" || got.Capability != "workspace" || got.LegacyMode != "plan" || pick == nil || pick.Candidate != 1 {
+		t.Fatalf("fallback: %+v, %+v, %v", got, pick, err)
+	}
+	if _, _, err := c.ResolveTaskSuccessor(t.Context(), target, last, "todo", "agy", &prev); err == nil {
+		t.Fatal("substituted a different runtime or dropped the plan requirement")
+	}
+}
