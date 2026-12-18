@@ -209,10 +209,10 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
 	source := a2aRef{machine, session}
 	launch := a2aLaunch{
-		CWD: a.Cwd, Launcher: strings.TrimSpace(a.Launcher), Runtime: strings.TrimSpace(a.Runtime),
-		Channel: strings.TrimSpace(a.Channel), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
-		Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability),
-		Tier: strings.TrimSpace(a.Tier), Branch: strings.TrimSpace(a.Worktree.Branch), Title: clip(oneLine(a.Prompt), 100),
+		CWD: a.Cwd, Launcher: a.Launcher, Runtime: a.Runtime,
+		Channel: a.Channel, Model: a.Model, Effort: a.Effort,
+		Speed: a.Speed, Capability: a.Capability,
+		Tier: a.Tier, Branch: a.Worktree.Branch, Title: clip(oneLine(a.Prompt), 100),
 	}
 	callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, session)
 	launch.CallerCeiling, launch.CallerCeilingSource = callerCeiling, callerCeilingSource

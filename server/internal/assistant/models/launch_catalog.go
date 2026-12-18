@@ -1167,16 +1167,25 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		// A pinned channel or preset never authorizes a different launch. A flexible
 		// task may still run the very same named launcher on another computer.
 		canProbe := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start"
-		if canProbe && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
+		if canProbe && hasTargetDev && !req.RequireLauncher {
 			detail := launchadapt.InspectFailure(rf)
 			// A named agent start can recheck a failure, but must respect the sign-in check interval.
 			allowPlacement := req.EntryPoint == "task_plan" || req.Draft.Launcher == ""
 			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || allowPlacement && detail.BlockReason == "not_logged_in") {
 				name := sel.launcher()
 				if name == "" {
-					name = d.launcherFor(cmp.Or(spaceDefs.Runtime, modelDefs.Runtime), detail.Channel)
+					name = d.launcherFor(cmp.Or(req.Draft.Runtime, draftIn.Runtime, spaceDefs.Runtime, modelDefs.Runtime, detail.Runtime), detail.Channel)
 				}
-				if alias, found := d.Alias(name); found && alias.Spec.Channel == detail.Channel {
+				alias, found := d.Alias(name)
+				if !found || alias.Spec.Channel != detail.Channel {
+					for _, candidate := range d.Aliases {
+						if candidate.Spec.Channel == detail.Channel {
+							name, alias, found = candidate.Name, candidate, true
+							break
+						}
+					}
+				}
+				if found && alias.Spec.Channel == detail.Channel {
 					refusal.Launcher = name
 				}
 			}
@@ -1375,6 +1384,9 @@ func (c *Component) TaskStartCompatibility(ctx context.Context, req LaunchResolv
 		req.Caller.Ceiling, req.Caller.Outbound = "full", "allowed"
 	}
 	resolved, _, err := c.ResolveLaunch(ctx, req)
+	if blocked := HealthBlockedLauncher(err); blocked != "" {
+		return blocked, nil // the caller's launcher-health path decides whether this is only a transient failure
+	}
 	if err != nil {
 		return "", err
 	}
