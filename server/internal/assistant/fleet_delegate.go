@@ -105,7 +105,8 @@ const delegateRepeatFor = 24 * time.Hour
 // claimDelegate: unless the assistant answered (or is deciding on) the same question of ix's agent within
 // delegateRepeatFor, notes ix as the assistant's, in the same lock as the check, so two of the same question never both
 // go to it. It does not answer one again: the agent asking once more means the answer did not settle it, and the user
-// should see it. forget takes the note back.
+// should see it. forget takes the note back. routeAsk keeps the same record for a statement work card its supervisor
+// gets, so the same statement again goes to the owner; the same card announced again is no repeat.
 func (s *Service) claimDelegate(ctx context.Context, ix proto.Interaction) (forget func(), ok bool) {
 	s.loadDelegated(ctx)
 	text := cardpolicy.AskText(ix.Questions)

@@ -567,10 +567,12 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return false
 	}
 	forget := func() {}
-	if !routable(ix) { // the same statement again after its supervisor had it: the user's, not another wake (claimDelegate)
-		f, fresh := s.claimDelegate(context.Background(), ix)
+	if !routable(ix) { // the same statement again after its supervisor had it: the owner's, not another wake (claimDelegate)
+		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
+		f, fresh := s.claimDelegate(lookup, ix)
+		done()
 		if !fresh {
-			s.tell(ix)
+			s.repeatToOwner(ix)
 			return true
 		}
 		forget = f
@@ -603,12 +605,26 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	shown.Delegating = true
 	s.show(shown)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed", map[string]any{"to": ladder[0], "kind": ix.Kind, "todo": todo, "id": ix.ID})
+	if !routable(ix) {
+		s.rememberDelegated(ix) // a restart keeps the statement as the supervisor's, so its repeat still goes to the owner
+	}
 	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
 		s.noteCardBurstCoalesced(ix, v, "supervisor_route")
 	} else {
 		s.signalAsk(todo, ladder[0], ix, 0)
 	}
 	return true
+}
+
+// repeatToOwner gives the owner a statement work card its session raised again after its supervisor had it. It is
+// recorded as an escalation is (ringAsks), so the needs-you watch, the supervision signals and a restart leave it there.
+func (s *Service) repeatToOwner(ix proto.Interaction) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s.ensureEscalatedLoaded(ctx) // ringAsks saves the whole record
+	t, _ := s.cardTask(ctx, ix)
+	s.workEvent(ix.MachineID, ix.SessionID, "ask_repeat_to_owner", map[string]any{"id": ix.ID, "todo": t.ID})
+	s.ringAsks(t.ID, []string{ix.ID}, nil, escalation{level: assistantwire.LevelP1})
 }
 
 // signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
@@ -704,10 +720,10 @@ func (s *Service) escalatedUserSessions() map[[2]string]bool {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, p := range s.fleet.interactions {
-		if p.claimed || !p.told {
+		_, wasEsc := s.askUp.escalated[p.ix.ID]
+		if p.claimed || !p.told && !wasEsc { // one restored after a restart is not told again, and still the owner's
 			continue
 		}
-		_, wasEsc := s.askUp.escalated[p.ix.ID]
 		if p.ix.Delegate != nil || wasEsc {
 			out[[2]string{p.ix.MachineID, p.ix.SessionID}] = true
 			if s.devs != nil {
