@@ -93,9 +93,10 @@ export function SwarmBoardDialog({
   const [unseenNewCount, setUnseenNewCount] = useState(0);
   const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({});
   const [goalExpanded, setGoalExpanded] = useState(false);
-  const toggleExpanded = (item: "goal" | number) => {
-    if (item === "goal") setGoalExpanded((open) => !open);
-    else setExpandedSeqs((prev) => ({ ...prev, [item]: !prev[item] }));
+  // With no message sequence the disclosure controls the board goal.
+  const toggleExpanded = (seq?: number) => {
+    if (seq === undefined) setGoalExpanded((open) => !open);
+    else setExpandedSeqs((prev) => ({ ...prev, [seq]: !prev[seq] }));
   };
 
   const targetMid = target.mid;
@@ -484,7 +485,7 @@ export function SwarmBoardDialog({
                         open={goalExpanded}
                         controls={`${titleId}-goal`}
                         data-swarm-toggle-goal
-                        onToggle={() => toggleExpanded("goal")}
+                        onToggle={toggleExpanded}
                       />
                     )}
                   </div>
