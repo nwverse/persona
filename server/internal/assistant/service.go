@@ -95,6 +95,7 @@ import (
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -282,6 +283,7 @@ type Service struct {
 		schedule        atomic.Pointer[schedule.Component]
 		memoryDream     atomic.Pointer[memorydream.Component]
 		outboundCompose atomic.Pointer[outboundcomposeadapt.Component]
+		meetingSession  atomic.Pointer[meetingsessionapp.Service]
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -712,6 +714,7 @@ func New(o Options) *Service {
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
 	s.ownerstyle().Routes()
+	outboundcomposeadapt.RegisterDocBriefRoute(s.handle, s.outboundComposers)
 	s.ruleSuggestionRoutes()
 	s.northStar().Routes()
 	s.selfCheckRoutes()
@@ -1330,7 +1333,7 @@ func fetchSession(ctx context.Context, s *Service, machine, id string) (proto.Se
 		return proto.Session{}, false, err
 	}
 	if res.OK {
-		decorateLimit(&res.Session)
+		decorateFetched(&res.Session) // keeps a transient error's recovery time (#34892)
 	}
 	return res.Session, res.OK, nil
 }
@@ -1690,7 +1693,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawWaitingCards(r.SessionID)
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
+	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() || s.agentPrefs().HideBackgroundUnread() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID, clientMsgID)

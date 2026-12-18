@@ -15,6 +15,8 @@ type namedRule struct {
 	re *lazyre.Regexp
 }
 
+const refPart = `[A-Za-z0-9_.-]+(?: +[A-Za-z0-9_.-]+)*`
+
 var (
 	rxVarAssign = lazyre.New(`(?:^|[;&\n]\s*)(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?=)((?:\$'[^'\n]*'|"[^"\n]*"|'[^'\n]*'|[^\s;&|\n])+)`)
 	rxVarRef    = lazyre.New(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -25,16 +27,26 @@ var (
 	rxAnsiC     = lazyre.New(`\$'([^'\n]{1,256})'`)
 	rxQuoteJoin = lazyre.New(`([A-Za-z0-9_/-])(?:''|"")([A-Za-z0-9_/-])`)
 	rxBslashCmd = lazyre.New(`([A-Za-z])\\([A-Za-z])`)
-	rxSecretRef = lazyre.New(`^[a-z][a-z0-9+.-]{1,15}://[^\s]+$`)
+	// Plain text has no provider registry or ticket. Only exempt the documented
+	// vault/item/[section/]field shape. Structured fills use their own approval path.
+	rxSecretRef = lazyre.New(`^op://` + refPart + `(?:/` + refPart + `){2,3}$`)
 	rxHTTPURL   = lazyre.New(`(?i)https?://[^\s'"<>]+`)
 	rxClipMeta  = lazyre.New(`(?:\|\s*(?:ba|z|da)?sh\b|&&|;|\$\(|` + "`" + `|\bsudo\b)`)
+)
+
+// Require both options before the end of the option list, in either order.
+const (
+	rmRecursive = `(?:--recursive|-[a-z]*r[a-z]*)`
+	rmForce     = `(?:--force|-[a-z]*f[a-z]*)`
+	rmGap       = `(?:\s+-[a-z]+)*\s+`
 )
 
 // Shell patterns are heuristics. They cannot model a shell or prove a command is safe.
 var shellBlockRules = []namedRule{
 	{
 		id: "cmd_rm_rf",
-		re: lazyre.New(`(?i)\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force|--force\s+--recursive|-r\s+-f|-f\s+-r)\b`),
+		re: lazyre.New(`(?i)\brm` + rmGap + `(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|` +
+			rmRecursive + rmGap + rmForce + `|` + rmForce + rmGap + rmRecursive + `)\b`),
 	},
 	{
 		id: "cmd_curl_pipe_sh",
@@ -104,7 +116,7 @@ var secretPatterns = []namedRule{
 	},
 	{
 		id: "secret_env_credential",
-		re: lazyre.New(`(?i)(?:^|[\n\s])(?:AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|DATABASE_URL|PRIVATE_KEY|SECRET_KEY|AUTH_TOKEN)\s*=\s*['"]?([A-Za-z0-9/+_.:@-]{16,})`),
+		re: lazyre.New(`(?i)(?:^|[\s;?&#])(?:AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|DATABASE_URL|PRIVATE_KEY|SECRET_KEY|AUTH_TOKEN)\s*=\s*['"]?([A-Za-z][A-Za-z0-9+.-]*://[^\s'";]+|[A-Za-z0-9/+_.:@-]{16,})`),
 	},
 }
 
@@ -114,6 +126,27 @@ func rawExactStringField(m map[string]json.RawMessage, key string) string {
 		return s
 	}
 	return ""
+}
+
+// The assignment matcher stops at whitespace. Extend only a quoted value
+// to its matching quote, without consuming any later assignments.
+func plainSecretRef(text string, start, end int) bool {
+	if !strings.HasPrefix(text[start:end], "op://") {
+		return false
+	}
+	if q := text[start-1]; q == '\'' || q == '"' {
+		i := strings.IndexByte(text[start:], q)
+		if i < 0 {
+			return false
+		}
+		end = start + i
+		if tail := text[end+1:]; tail != "" && strings.IndexByte(" \t\r\n\f;", tail[0]) < 0 {
+			return false
+		}
+	} else if end < len(text) && (text[end] == '\'' || text[end] == '"') {
+		return false
+	}
+	return rxSecretRef.MatchString(text[start:end])
 }
 
 func detectSecretKind(text string) string {
@@ -165,12 +198,15 @@ func detectSecretKind(text string) string {
 			if !hasEq {
 				continue
 			}
-			m := r.re.FindStringSubmatch(text)
-			if len(m) >= 2 {
-				val := strings.ToLower(m[1])
-				if rxSecretRef.MatchString(m[1]) && !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
+			for _, m := range r.re.FindAllStringSubmatchIndex(text, -1) {
+				value := text[m[2]:m[3]]
+				if plainSecretRef(text, m[2], m[3]) {
 					continue
 				}
+				if strings.Contains(value, "://") {
+					return r.id
+				}
+				val := strings.ToLower(value)
 				if strings.Contains(val, "example") || strings.Contains(val, "placeholder") || strings.Contains(val, "changeme") || strings.Contains(val, "your_") || strings.HasPrefix(val, "xxx") {
 					continue
 				}
@@ -349,7 +385,7 @@ func extractVarAssignments(text string, vars *map[string]string) {
 	}
 }
 
-func appendStagedScriptCandidates(st *safetySessionState, cmd string, candidates *[]string) {
+func appendStagedScriptCandidates(st *shellBuffer, cmd string, candidates *[]string) {
 	if len(st.stagedScripts) == 0 {
 		return
 	}
@@ -376,7 +412,7 @@ func appendStagedScriptCandidates(st *safetySessionState, cmd string, candidates
 	}
 }
 
-func recordCompletedLine(st *safetySessionState, fullLine string, candidates *[]string) {
+func recordCompletedLine(st *shellBuffer, fullLine string, candidates *[]string) {
 	if hm := rxHeredoc.FindStringSubmatch(fullLine); len(hm) >= 2 {
 		st.heredocActive = true
 		st.heredocDelimiter = hm[1]
@@ -407,7 +443,26 @@ func recordCompletedLine(st *safetySessionState, fullLine string, candidates *[]
 	}
 }
 
+func (s *safetySessionState) advance(update func(*shellBuffer, string) []string, input string) []string {
+	if len(s.buffers) == 0 {
+		s.buffers = []shellBuffer{{}}
+	}
+	candidates := update(&s.buffers[0], input)
+	for i := 1; i < len(s.buffers); i++ {
+		candidates = append(candidates, update(&s.buffers[i], input)...)
+	}
+	return candidates
+}
+
 func updateShellBufferText(st *safetySessionState, text string) []string {
+	return st.advance((*shellBuffer).typeText, text)
+}
+
+func updateShellBufferKey(st *safetySessionState, key string) []string {
+	return st.advance((*shellBuffer).pressKey, key)
+}
+
+func (st *shellBuffer) typeText(text string) []string {
 	if text == "" {
 		return nil
 	}
@@ -488,15 +543,15 @@ func updateShellBufferText(st *safetySessionState, text string) []string {
 	return candidates
 }
 
-func updateShellBufferKey(st *safetySessionState, key string) []string {
+func (st *shellBuffer) pressKey(key string) []string {
 	k := strings.ToLower(strings.TrimSpace(key))
 	switch k {
 	case "return", "enter", "kp_enter":
-		return updateShellBufferText(st, "\n")
+		return st.typeText("\n")
 	case "space":
-		return updateShellBufferText(st, " ")
+		return st.typeText(" ")
 	case "tab":
-		return updateShellBufferText(st, "\t")
+		return st.typeText("\t")
 	case "backspace", "delete":
 		if len(st.currentLine) > 0 {
 			runes := []rune(st.currentLine)
@@ -509,7 +564,7 @@ func updateShellBufferKey(st *safetySessionState, key string) []string {
 		// Single printable character pressed as press_key (e.g. "r", "m", "-", "/")
 		runes := []rune(key)
 		if len(runes) == 1 && runes[0] >= 0x20 {
-			return updateShellBufferText(st, key)
+			return st.typeText(key)
 		}
 	}
 	return nil
