@@ -317,6 +317,8 @@ go server/internal/assistant/externalwatch core
 go server/internal/assistant/exttools core
 go server/internal/assistant/exttranscribe core
 go server/internal/assistant/factbooks core
+go server/internal/assistant/featurechannel core
+go server/internal/assistant/featurechannel/featurechanneladapt core
 go server/internal/assistant/feed core
 go server/internal/assistant/feedwindow core
 go server/internal/assistant/feedwindow/integration core
@@ -407,6 +409,7 @@ go server/internal/assistant/managerhost/integration core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/mcpdiscovery core
 go server/internal/assistant/mcpwaitreport core
+go server/internal/assistant/meetingbook core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
@@ -673,6 +676,7 @@ go server/internal/closeout core
 go server/internal/codexwake core
 go server/internal/collabwire core
 go server/internal/collab core
+go server/internal/collabport core
 go server/internal/compaction core
 go server/internal/compaction/discussion core
 go server/internal/compat core
@@ -760,6 +764,7 @@ go server/internal/hub/hubttft core
 go server/internal/hub/inboxdelta core
 go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/keptentry core
+go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
 go server/internal/hub/machineid core
 go server/internal/hub/machineremove core

@@ -837,12 +837,6 @@ type RelayLaterItem struct {
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }
 
-// RenderRelayLaterMore closes the index of quiet relays folded into one expandable event (#34743): how many more relays
-// the event holds than the index could list.
-func RenderRelayLaterMore(more int) string {
-	return render("assistant/relay_later_more", more)
-}
-
 // ChatReply tells a conversation that wrote into a Lark chat as the user that others wrote there since (#10777): the
 // chat's name (Group: a group, else a direct chat with that person), when the conversation last wrote there (local
 // "01-02 15:04"), how many new messages and who wrote the newest, whether Context also repeats messages it was told
@@ -1155,9 +1149,12 @@ func RenderEstimateDue(p EstimateDue) string { return render("assistant/estimate
 // SuperviseReviewed is the independent review of a task waiting for review: State clean (nothing blocking), blocking
 // (blocking findings left once the rework rounds ran out) or failed (Error says why), its counts and report.
 type SuperviseReviewed struct {
-	State           string
-	Count, Blocking int
-	Findings, Error string
+	State            string
+	Count, Blocking  int
+	Findings, Error  string
+	SameModelWarning bool
+	ReviewerModel    string
+	WorkerModel      string
 }
 
 // SuperviseRework is what a task's agent is sent when its supervisor sends the work back.
