@@ -5,9 +5,13 @@ docs/assistant/todo-status-sop.md "Without GitHub").
     python3 scripts/deploy/deployed_commits.py --out <file or directory> [--commit <rev>] [--repo <owner>/<name>]
         [--max 3000] [--pr <N>[=<head sha>] ...] [--no-open-prs] [--base origin/main]
 
-The file is the header, "# repo: <owner>/<name>", a "# pr: <N> <head sha>" line for each PR whose head the deployed
-commit contains, then the deployed commit and its ancestors newest first ("<sha> <subject>", as git log prints them).
-The PR lines are for a build of a local branch that runs a PR before it is merged upstream. Open PRs are read with the
+The file is the header, "# repo: <owner>/<name>", a "# base: <sha>" line naming the upstream baseline
+(--base, default origin/main) the file was generated against when it resolves, then a "# pr: <N> <head sha>" line
+for each PR whose head the deployed commit contains, then the deployed commit and its ancestors newest first
+("<sha> <subject>", as git log prints them). The base line lets the hub prove a PR merged into upstream main is in a
+local integration build even when the merge commit falls outside the listed history window or the integration commit
+itself was never pushed: it asks GitHub whether the PR's merge commit is an ancestor of that base. The PR lines are
+for a build of a local branch that runs a PR before it is merged upstream. Open PRs are read with the
 GitHub CLI when it is installed and signed in (one call; --no-open-prs skips it); --pr names more, with its head or by
 number (its head read with gh). A PR counts when the deployed commit contains its head, or every commit of its own (not
 on --base, default origin/main) when the PR branch only merged the base since; its line then names its newest own
@@ -162,7 +166,9 @@ def main():
             log.append(f"{sha} (head of PR {n})")  # number), so the hub can check the PR line
             listed.add(sha)
     out = os.path.join(a.out, NAME) if os.path.isdir(a.out) else a.out
-    text = "\n".join([HEADER, f"# repo: {repo}", *(f"# pr: {n} {sha}" for n, sha in heads.items()), *log]) + "\n"
+    base_line = [f"# base: {base}"] if base else []
+    text = "\n".join([HEADER, f"# repo: {repo}", *base_line,
+                      *(f"# pr: {n} {sha}" for n, sha in heads.items()), *log]) + "\n"
     with open(out + ".new", "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(out + ".new", out)
