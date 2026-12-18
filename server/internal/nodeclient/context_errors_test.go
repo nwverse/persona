@@ -16,7 +16,15 @@ import (
 // either closes immediately or stays silent until the client goes away.
 func listenDialTestNode(t *testing.T, closeAfterRequest bool) <-chan struct{} {
 	t.Helper()
-	dir := t.TempDir()
+	// A unix socket path is limited to about 104 bytes; a full t.TempDir plus a long test name can exceed it.
+	dir, err := os.MkdirTemp("/tmp", "nc")
+	if err != nil {
+		dir, err = os.MkdirTemp("", "nc")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("HOME", dir)
 	t.Setenv("PERSONA_HOME", dir)
 	if err := os.MkdirAll(filepath.Dir(SocketPath()), 0o700); err != nil {
