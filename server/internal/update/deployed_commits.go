@@ -23,7 +23,7 @@ import (
 //
 //	# persona deployed commits v1
 //	# repo: <owner>/<name>
-//	# base: <full sha>          the upstream baseline (origin/main) the file was generated against, when resolved
+//	# base: <full sha>          merge-base of the deployed commit and the upstream baseline (origin/main), when resolved
 //	<full sha> <subject>        the deployed commit first, then its ancestors, newest first (git log --format='%H %s')
 //
 // It is believed only when its first commit is the one the running hub reports (a file left from another deploy is
@@ -60,7 +60,7 @@ type deploymentReceipt struct {
 // DeploymentHistory is one deployed-commits file as read.
 type DeploymentHistory struct {
 	repo    string                    // owner/name, as the header says
-	base    string                    // the upstream baseline ("# base: <sha>", e.g. origin/main) the build was generated against
+	base    string                    // "# base: <sha>": merge-base of the deployed commit and origin/main, an upstream commit the build contains
 	head    string                    // the deployed commit (its first line)
 	prs     map[int]deploymentReceipt // PR number → the newest subject match or the explicit head
 	commits map[string]bool
@@ -97,8 +97,9 @@ type DeployBaseForge interface {
 // (state "unknown" or "unverified", as the assistant gate names them), using the believed manifest l.
 //
 // A local integration build can run a PR that already merged upstream while its own commit was never pushed, so
-// GitHub cannot compare the merge commit with the hub commit (404 → unverified). The manifest records the upstream
-// baseline it was generated against ("# base: <sha>", e.g. origin/main). The PR is deployed when its confirmed merge
+// GitHub cannot compare the merge commit with the hub commit (404 → unverified). The manifest records the merge-base
+// of the deployed commit and the upstream ref ("# base: <sha>"): an upstream commit the build itself contains, so it
+// is in the listed history even when origin/main later advanced. The PR is deployed when its confirmed merge
 // commit is listed in the manifest history, or when the merge is an ancestor of that base and the base is itself
 // listed in the deployed history (the manifest's first commit is the running hub, so every listed commit is in it).
 // Every missing link or failed comparison stays fail-closed at not_in; a forge outage (unknown) is never resolved by

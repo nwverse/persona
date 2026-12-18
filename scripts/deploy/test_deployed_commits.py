@@ -93,8 +93,10 @@ class DeployedCommitsTest(unittest.TestCase):
         lines = (self.base / "deployed-commits.txt").read_text().splitlines()
         self.assertEqual([x for x in lines if x.startswith("# pr:")], [f"# pr: 41 {self.head}"])
         self.assertTrue(lines[2].startswith("# base: "))
-        # One commit of history asked for: the PR's head is listed after it, so the hub can check the PR line.
-        self.assertEqual(lines[4:], [f"{self.deployed} Merge branch 'feature' into local", f"{self.head} (head of PR 41)"])
+        # One commit of history asked for: the PR's head is listed after it, so the hub can check the PR line; the
+        # merge-base anchor is appended too when it lies outside the one-commit window.
+        self.assertEqual(lines[4:6], [f"{self.deployed} Merge branch 'feature' into local", f"{self.head} (head of PR 41)"])
+        self.assertTrue(lines[6].endswith("(upstream base)"))
         self.assertIn("pr list -R owner/repo --state open", (self.bin / "calls").read_text())
 
     def test_base_line_names_the_upstream_baseline(self):
@@ -113,6 +115,22 @@ class DeployedCommitsTest(unittest.TestCase):
         run = self.run_script("--out", str(out), "--no-open-prs", "--base", "does-not-exist")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("# base:", out.read_text())
+
+    def test_base_is_the_merge_base_not_a_drifted_ref_tip(self):
+        # The upstream ref can advance after the batch froze its integration. Its tip is then not in the deployed build,
+        # so anchoring "# base:" at the tip would fail the hub's base-must-be-listed proof; the merge-base is listed.
+        self.git("checkout", "-q", "main")
+        frozen_main = self.git("rev-parse", "HEAD")
+        advanced = self.commit("feat: upstream moved after the integration froze")
+        self.git("update-ref", "refs/remotes/origin/main", advanced)
+        out = self.base / "merge-base.txt"
+        run = self.run_script("--out", str(out), "--no-open-prs", "--commit", self.deployed)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        lines = out.read_text().splitlines()
+        self.assertIn(f"# base: {frozen_main}", lines)
+        self.assertNotIn(f"# base: {advanced}", lines)
+        self.assertTrue(any(line.startswith(f"{frozen_main} ") for line in lines),
+                        "the merge-base anchor must itself be a listed commit")
 
     def test_pr_branch_that_merged_the_base_since(self):
         # After the local build took the PR's branch, main moved on and the PR branch merged it: its head is not in the
