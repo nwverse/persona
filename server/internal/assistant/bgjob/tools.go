@@ -63,11 +63,21 @@ func (o options) apply(j *w.Job) error {
 	}
 	if o.Enabled != nil {
 		j.Enabled = *o.Enabled
+		// Any explicit operator enabled/disabled edit owns the row from now on;
+		// a later reconcile must not mistake it for its own global-stop suspension.
+		j.ReconcileSuspended = false
 	}
 	if o.SupervisorID != nil {
+		previous := j.SupervisorID
 		j.OwnerBinding = strings.TrimSpace(*o.SupervisorID)
 		if j.OwnerBinding != "" {
 			j.SupervisorID = w.SupervisorID(j.OwnerBinding)
+		}
+		if previous != j.SupervisorID && j.IncidentOpenedAt != nil {
+			// Match reconciler ownership transfer: preserve the episode and ack,
+			// but make its current reminder due once to the new supervisor.
+			j.NotifyCount = 0
+			j.LastNotifiedAt = nil
 		}
 	}
 	if o.Require != nil {
@@ -95,7 +105,7 @@ func (o options) apply(j *w.Job) error {
 func (m Module) call(ctx context.Context, name string, args json.RawMessage) (string, error) {
 	c := m.host.JobCaller(ctx)
 	write := name != "bgjob_status"
-	if c.Session == "" || c.Guest || (!c.Main && !c.Leader) || write && (!c.Trusted || c.Tainted) {
+	if c.Session == "" || c.Guest || (!c.Main && !c.Leader && !c.Background) || write && (!c.Trusted || c.Tainted) {
 		return "", errDenied
 	}
 	st := m.host.JobStore()

@@ -370,7 +370,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be integers from 1 to 10080 minutes"))
 		return
 	}
-	if in.StaleTodoAfterMinutes != nil || in.StaleTodoUnstartedAfterMinutes != nil || in.StaleTodoBriefAfterMinutes != nil || in.StaleTodoOwnerAfterMinutes != nil {
+	if in.StaleTodoAfterMinutes != nil || in.StaleTodoBriefAfterMinutes != nil || in.StaleTodoOwnerAfterMinutes != nil {
 		merged := s.settings(ctx)
 		if in.StaleTodoAfterMinutes != nil {
 			merged.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes

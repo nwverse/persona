@@ -7,19 +7,41 @@ package todoradar
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	// DefaultUnstartedAfter catches an item much earlier than the generic
 	// 24-hour no-next-step sweep when it has no deadline at all.
 	DefaultUnstartedAfter = 6 * time.Hour
-	minThresholdMinutes   = 1
-	maxThresholdMinutes   = 7 * 24 * 60
+	MinThresholdMinutes   = 1
+	MaxThresholdMinutes   = 7 * 24 * 60
 )
+
+// Deterministic reasons a to-do is not a stale candidate. They are not inferred
+// from prose: an unstructured note saying "wait for X" is not a credible wake.
+const (
+	StaleSkipClosed       = "closed"
+	StaleSkipAsk          = "question"
+	StaleSkipConcern      = "concern"
+	StaleSkipPersonal     = "personal"
+	StaleSkipSomeday      = "someday"
+	StaleSkipAgent        = "agent"
+	StaleSkipReview       = "review"
+	StaleSkipWaitingKind  = "waiting_kind"
+	StaleSkipReminder     = "reminder"
+	StaleSkipResponsible  = "responsible"
+	StaleSkipRuntimeWait  = "runtime_wait"
+	StaleSkipPrerequisite = "prerequisite"
+	StaleSkipSchedule     = "scheduled_followup"
+)
+
+// Enabled defaults on; an explicit false suppresses every stale path.
+func Enabled(configured *bool) bool { return configured == nil || *configured }
 
 // ValidMinutes reports whether a persisted threshold is within the supported range.
 func ValidMinutes(n int) bool {
-	return n >= minThresholdMinutes && n <= maxThresholdMinutes
+	return n >= MinThresholdMinutes && n <= MaxThresholdMinutes
 }
 
 // EarlyThreshold resolves the optional unstarted/no-due threshold. Invalid or
@@ -54,16 +76,6 @@ func ValidLadder(supervisor, brief, owner time.Duration) bool {
 		ValidMinutes(int(brief/time.Minute)) &&
 		ValidMinutes(int(owner/time.Minute)) &&
 		supervisor <= brief && brief <= owner
-}
-
-// CandidateThreshold lowers the age bar only for an unstarted item with no
-// deadline. A due moment or due date keeps the generic threshold, so adding a
-// deadline is also what lets the pending early signal revalidate away.
-func CandidateThreshold(generic, early time.Duration, dueAt *time.Time, dueDate string) time.Duration {
-	if dueAt == nil && strings.TrimSpace(dueDate) == "" && early > 0 && early < generic {
-		return early
-	}
-	return generic
 }
 
 // EarlyMinutes applies the narrower unstarted/no-due rule. blockReason is the
@@ -113,5 +125,9 @@ func clip(raw string, limit int) string {
 	if len(raw) <= limit {
 		return raw
 	}
-	return raw[:limit]
+	raw = raw[:limit]
+	for !utf8.ValidString(raw) {
+		raw = raw[:len(raw)-1]
+	}
+	return raw
 }

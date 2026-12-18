@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestEarlyMinutesSelection(t *testing.T) {
@@ -78,12 +79,6 @@ func TestEarlyAlertClearsWhenTheNextStepAppears(t *testing.T) {
 			t.Fatalf("%s did not clear the early alert", name)
 		}
 	}
-	if got := CandidateThreshold(24*time.Hour, 6*time.Hour, nil, ""); got != 6*time.Hour {
-		t.Fatalf("no-due threshold = %s, want early", got)
-	}
-	if got := CandidateThreshold(24*time.Hour, 6*time.Hour, &due, ""); got != 24*time.Hour {
-		t.Fatalf("due threshold = %s, want generic", got)
-	}
 }
 
 func TestPhaseKeyIsStableAndDistinct(t *testing.T) {
@@ -113,6 +108,13 @@ func TestEarlyThresholdAndLadder(t *testing.T) {
 	}
 	if ValidLadder(3*time.Hour, 2*time.Hour, time.Hour) {
 		t.Fatal("unordered ladder accepted")
+	}
+}
+
+func TestWithOwnershipKeepsUTF8Boundaries(t *testing.T) {
+	got := WithOwnership("", strings.Repeat("界", 60), "supervisor")
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated direction is not valid UTF-8: %q", got)
 	}
 }
 

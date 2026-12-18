@@ -287,6 +287,95 @@ func TestHistoryCoverageStatusReportsGapsWithoutProbePayloads(t *testing.T) {
 	}
 }
 
+func TestJobUpdateOwnsEnabledAndResetsChangedOwnerReminder(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	j := w.Job{Title: "Synthetic", Enabled: false, ReconcileSuspended: true, SupervisorID: "old",
+		IncidentOpenedAt: &now, NotifyCount: 3, LastNotifiedAt: &now, PollIntervalSec: 60,
+		StepTimeoutSec: 900, MaxRestSec: 86400, EscalateAfterSec: 1800}
+	disabled := false
+	if err := (options{Enabled: &disabled}).apply(&j); err != nil {
+		t.Fatal(err)
+	}
+	if j.Enabled || j.ReconcileSuspended {
+		t.Fatalf("explicit disabled edit did not take ownership: %+v", j)
+	}
+	owner := "new"
+	if err := (options{SupervisorID: &owner}).apply(&j); err != nil {
+		t.Fatal(err)
+	}
+	if j.OwnerBinding != "new" || j.SupervisorID != "new" || j.NotifyCount != 0 || j.LastNotifiedAt != nil {
+		t.Fatalf("owner change did not reset only the reminder backoff: %+v", j)
+	}
+	if j.IncidentOpenedAt != &now || j.IncidentSeq != 0 {
+		t.Fatal("owner edit must preserve the incident")
+	}
+}
+
+func TestReconcileRetriesFailedReadAndForcedWakeBypassesThrottle(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(w.JobSnapshot{JobKey: "source-a", State: w.StateRunning})
+	f.readError = errors.New("temporary read failure")
+	m := reconcileModule(f)
+	m.reconcileHistorySources(t.Context(), f, now)
+	if m.reconcileLast != (time.Time{}) {
+		t.Fatal("failed read advanced the throttle")
+	}
+	f.readError = nil
+	m.reconcileHistorySources(t.Context(), f, now.Add(time.Second))
+	if len(f.jobs) != 1 || m.reconcileLast.IsZero() {
+		t.Fatal("retry did not converge after a failed read")
+	}
+	reads := f.reads
+	m.reconcileHistorySources(t.Context(), f, now.Add(2*time.Second))
+	if f.reads != reads {
+		t.Fatal("ordinary repeat was throttled")
+	}
+	m.reconcileHistorySources(t.Context(), f, now.Add(3*time.Second), true)
+	if f.reads == reads {
+		t.Fatal("forced source wake did not bypass the throttle")
+	}
+}
+
+func TestReconcileGlobalStopDoesNotCountOrphans(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(w.JobSnapshot{State: w.StateUnavailable, Expected: true, ReasonCode: "intentional_stop"})
+	f.jobs["manual"] = w.Job{ID: "manual", SupervisorID: "bg", ManagementMode: "manual", Enabled: true,
+		ProbeSpec: w.ProbeSpec{Source: "removed"}, ObservedState: w.StateFailed}
+	m := reconcileModule(f)
+	m.reconcileHistorySources(t.Context(), f, now)
+	if !strings.Contains(m.lastCoverage, "orphaned=0") {
+		t.Fatalf("global stop counted an orphan: %q", m.lastCoverage)
+	}
+}
+
+func TestHistoryCoverageOmitsCompletedFromActionableLists(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture()
+	f.jobs["done"] = w.Job{ID: "done", SupervisorID: "gone", ManagementMode: "managed", Enabled: false,
+		ProbeSpec: w.ProbeSpec{Source: "removed"}, ObservedState: w.StateCompleted, UpdatedAt: now}
+	m := reconcileModule(f)
+	r, err := m.historyCoverage(t.Context(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.OrphanedJobs) != 0 || len(r.Unroutable) != 0 {
+		t.Fatalf("completed row became actionable: %+v", r)
+	}
+}
+
+func TestReconcileMatchesSourceByCanonicalDedupKey(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	source := " source|a% "
+	f := newReconcileFixture(w.JobSnapshot{JobKey: source, State: w.StateRunning})
+	f.jobs["existing"] = w.Job{ID: "existing", SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
+		DedupKey: historyIdentity(source), ProbeSpec: w.ProbeSpec{Source: source}, ObservedState: w.StateRunning}
+	m := reconcileModule(f)
+	m.reconcileHistorySources(t.Context(), f, now)
+	if len(f.jobs) != 1 || f.saves != 0 {
+		t.Fatalf("canonical identity did not adopt the existing row: jobs=%d saves=%d", len(f.jobs), f.saves)
+	}
+}
+
 func equalTime(a, b *time.Time) bool {
 	if a == nil || b == nil {
 		return a == b

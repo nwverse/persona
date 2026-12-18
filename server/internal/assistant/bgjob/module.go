@@ -106,7 +106,7 @@ func (m *Module) round(ctx context.Context, source string, now time.Time, grace 
 	if st == nil || !m.host.JobReady(ctx) || st.SupervisedJobsWritable(ctx) != nil {
 		return
 	}
-	m.reconcileHistorySources(ctx, st, now)
+	m.reconcileHistorySources(ctx, st, now, source != "")
 	jobs, err := st.DueSupervisedJobs(ctx, now, source)
 	if err != nil {
 		m.host.Logf("background job scan: %v", err)

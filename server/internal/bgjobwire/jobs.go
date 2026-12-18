@@ -155,6 +155,6 @@ type Job struct {
 
 // Caller carries the verified conversation and trust verdicts for one tool call.
 type Caller struct {
-	Session                                          SupervisorID
-	MainSpace, Main, Leader, Guest, Trusted, Tainted bool
+	Session                                                      SupervisorID
+	MainSpace, Main, Leader, Background, Guest, Trusted, Tainted bool
 }
