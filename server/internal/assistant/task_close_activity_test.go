@@ -177,7 +177,7 @@ func TestDoneCloseFailsClosedWhenActivityUnknown(t *testing.T) {
 	startedTask(t, s, f)
 	old := time.Now().Add(-2 * time.Hour)
 	row := idleAgent(old)
-	row.Status, row.State, row.Work = proto.StatusDone, proto.StateIdle, &proto.WorkState{Phase: proto.WorkDone}
+	row.Status, row.State, row.SessionID, row.Work = proto.StatusDone, proto.StateIdle, "activity-a", &proto.WorkState{Phase: proto.WorkDone}
 	f.setSessions("box", row)
 
 	st := newSettingsFaultStore()
@@ -186,14 +186,14 @@ func TestDoneCloseFailsClosedWhenActivityUnknown(t *testing.T) {
 	s.taskActivity.mu.Lock()
 	s.taskActivity.loaded, s.taskActivity.times = false, nil
 	s.taskActivity.mu.Unlock()
-	seen := idleSeen{{"box", "s1"}: old, idlePrimed("box"): time.Now()}
+	seen := idleSeen{{"box", "activity-a"}: old, idlePrimed("box"): time.Now()}
 
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f)
+	assertFakeRetired(t, f)
 
 	st.failRead = ""
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f, "s1")
+	assertFakeRetired(t, f, "activity-a")
 }
 
 func TestClosedTaskAgentWaitsForOwnerThenArchivesWithReason(t *testing.T) {

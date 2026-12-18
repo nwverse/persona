@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func assertRetired(t *testing.T, f *fakeHub, want ...string) {
+func assertFakeRetired(t *testing.T, f *fakeHub, want ...string) {
 	t.Helper()
 	if got := f.retires(); !slices.Equal(got, want) {
 		t.Fatalf("retired %v, want %v", got, want)
@@ -34,13 +34,13 @@ func TestIdleAgentIsClosed(t *testing.T) {
 	key := [2]string{"box", "free"}
 	seen := idleSeen{key: time.Now().Add(-13 * time.Hour), idlePrimed("box"): time.Now()}
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f, "free")
+	assertFakeRetired(t, f, "free")
 
 	off := 0
 	setSettings(t, s, func(v *Settings) { v.IdleCloseHours = &off })
 	seen[key] = time.Now().Add(-100 * time.Hour)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f, "free")
+	assertFakeRetired(t, f, "free")
 }
 
 // The idle clock lives in memory: after a hub restart the first list of a machine counts from each agent's own last
@@ -87,17 +87,17 @@ func TestIdleClockRestartsWhenBusyWorkEnds(t *testing.T) {
 	seen := idleSeen{key: old, idlePrimed("box"): start}
 
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f)
+	assertFakeRetired(t, f)
 
 	// The terminal's last-update timestamp stays two hours old. Only the busy-to-idle observation starts the grace.
 	row.State, row.Background, row.Work = proto.StateIdle, nil, &proto.WorkState{Phase: proto.WorkDone}
 	f.setSessions("box", row)
 	clock = start.Add(time.Minute)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f)
+	assertFakeRetired(t, f)
 	clock = start.Add(31 * time.Minute)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f, "busy-a")
+	assertFakeRetired(t, f, "busy-a")
 }
 
 // A parked to-do's external wake belongs to the supervisor, not to its completed coding session. Projection phase
@@ -134,7 +134,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	seen := idleSeen{key: old, idlePrimed("box"): now}
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
-	assertRetired(t, f, "session-a")
+	assertFakeRetired(t, f, "session-a")
 
 	cur, ok := s.openTodoOfAgent("box", "session-a")
 	if !ok || cur.ID != todo.ID {
