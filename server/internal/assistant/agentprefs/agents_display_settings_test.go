@@ -578,3 +578,86 @@ func TestBackgroundUnreadStartupAndRefresh(t *testing.T) {
 		t.Fatalf("republished %d times", h.refreshes)
 	}
 }
+
+func TestSharedBackgroundUnreadWithLocalStore(t *testing.T) {
+	ctx := context.Background()
+	st := &platformtest.MemStore{}
+	st.SetRaw(agentsHideAgentIntroducedUnreadKey, []byte("true"))
+	c, h := newPrefs(t, st)
+	h.fleet = true
+	on, calls := true, 0
+	h.HandleAppCalls(func(_ context.Context, app, method string, _ any) (any, error) {
+		if app != assistantwire.AppSettings || method != assistantwire.AgentsDisplayGet {
+			t.Fatalf("unexpected call %s %s", app, method)
+		}
+		calls++
+		return map[string]bool{"hide_agent_introduced_unread": true, "hide_background_unread": on}, nil
+	})
+	c.LoadBackgroundUnread(ctx)
+	for _, tc := range []struct {
+		value     bool
+		refreshes int
+	}{{true, 1}, {true, 1}, {false, 2}, {true, 3}} {
+		on = tc.value
+		c.hideAgentIntroAt.Store(time.Now().Add(-hideAgentIntroSharedTTL - time.Second).UnixNano())
+		if _, err := c.ReadDisplay(ctx); err != nil { // local reads cannot extend the hub TTL
+			t.Fatal(err)
+		}
+		before := calls
+		for range 2 {
+			if !c.HideAgentIntroducedUnread(ctx) || c.HideBackgroundUnread() != on || h.refreshes != tc.refreshes {
+				t.Fatalf("shared %v: got %v, refreshes %d, calls %d", on, c.HideBackgroundUnread(), h.refreshes, calls)
+			}
+		}
+		if calls != before+1 || raw(st, agentsHideBackgroundUnreadKey) != "" || raw(st, agentsHideAgentIntroducedUnreadKey) != "true" {
+			t.Fatalf("unexpected repeat call or secondary store write, calls %d", calls)
+		}
+		c.LoadBackgroundUnread(ctx) // fleet reconnect
+		if c.HideBackgroundUnread() != on {
+			t.Fatal("reconnect replaced shared choice with local default")
+		}
+	}
+	// Keep the shared setting on a transient failure. An explicit owner
+	// response, in contrast, restores this manager's local fallback.
+	for _, owner := range []bool{false, true} {
+		h.HandleAppCalls(func(context.Context, string, string, any) (any, error) {
+			if !owner {
+				return nil, errors.New("unavailable")
+			}
+			return map[string]bool{}, nil
+		})
+		c.hideAgentIntroAt.Store(0)
+		if !c.HideAgentIntroducedUnread(ctx) || c.HideBackgroundUnread() == owner {
+			t.Fatalf("owner=%t: wrong fallback after refresh", owner)
+		}
+	}
+}
+
+func TestSharedQuietSurvivesLocalDisplayRead(t *testing.T) {
+	ctx := context.Background()
+	for _, local := range []string{"true", "false"} {
+		st := &platformtest.MemStore{}
+		st.SetRaw(agentsHideAgentIntroducedUnreadKey, []byte(local))
+		c, h := newPrefs(t, st)
+		h.fleet = true
+		shared := local == "false"
+		calls := 0
+		h.HandleAppCalls(func(context.Context, string, string, any) (any, error) {
+			calls++
+			return map[string]bool{"hide_agent_introduced_unread": shared, "hide_background_unread": true}, nil
+		})
+		if c.HideAgentIntroducedUnread(ctx) != shared {
+			t.Fatal("missing initial shared choice")
+		}
+		// Highlights reads the secondary manager's own display settings.
+		if _, err := c.ReadDisplay(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.HideAgentIntroducedUnread(ctx); got != shared || !c.HideBackgroundUnread() || calls != 1 {
+			t.Errorf("local %s, shared %t, got %t after display read, calls %d", local, shared, got, calls)
+		}
+		if raw(st, agentsHideAgentIntroducedUnreadKey) != local || raw(st, agentsHideBackgroundUnreadKey) != "" {
+			t.Fatal("shared settings leaked into the local store")
+		}
+	}
+}
