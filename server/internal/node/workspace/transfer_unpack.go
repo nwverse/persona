@@ -1,4 +1,4 @@
-package node
+package workspace
 
 import (
 	"archive/zip"
@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -25,18 +27,18 @@ import (
 // files and bytes a folder may have.
 
 // errUnsafeEntry: a zip entry would land outside its folder.
-func errUnsafeEntry(name string) error {
+func ErrUnsafeEntry(name string) error {
 	return fmt.Errorf("the folder's zip has an entry outside it (%q); nothing was unpacked", name)
 }
 
 // zipEntryPath is a zip entry's path inside its top folder (slash-separated, clean; "" for the top folder itself), or
 // false when it is not one an unpack may make: absolute, with a "..", a backslash or a NUL, on Windows a ":" (a drive,
 // or a file's alternate stream) or trailing dot/space, or not under a top folder.
-func zipEntryPath(name string) (string, bool) {
-	return zipEntryPathForOS(name, runtime.GOOS == "windows")
+func ZipEntryPath(name string) (string, bool) {
+	return ZipEntryPathForOS(name, runtime.GOOS == "windows")
 }
 
-func zipEntryPathForOS(name string, windows bool) (string, bool) {
+func ZipEntryPathForOS(name string, windows bool) (string, bool) {
 	if name == "" || strings.ContainsAny(name, "\\\x00") || strings.HasPrefix(name, "/") ||
 		windows && strings.Contains(name, ":") {
 		return "", false
@@ -45,7 +47,7 @@ func zipEntryPathForOS(name string, windows bool) (string, bool) {
 		if part == ".." || part == "." || part == "" {
 			return "", false
 		}
-		if windows && (strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || isWindowsReservedName(part)) {
+		if windows && (strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || machinefile.IsWindowsReservedName(part)) {
 			return "", false
 		}
 	}
@@ -64,7 +66,7 @@ func zipEntryPathForOS(name string, windows bool) (string, bool) {
 
 // unpackStaging unpacks the zip at zipPath into a new hidden folder in dir and answers it, with the files made and the
 // entries left out.
-func unpackStaging(zipPath, dir string) (staging string, files, skipped int, err error) {
+func UnpackStaging(zipPath, dir string) (staging string, files, skipped int, err error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("the folder's zip cannot be read: %w", err)
@@ -72,8 +74,8 @@ func unpackStaging(zipPath, dir string) (staging string, files, skipped int, err
 	defer zr.Close()
 	// Every name is checked before anything is made.
 	for _, f := range zr.File {
-		if _, ok := zipEntryPath(f.Name); !ok {
-			return "", 0, 0, errUnsafeEntry(f.Name)
+		if _, ok := ZipEntryPath(f.Name); !ok {
+			return "", 0, 0, ErrUnsafeEntry(f.Name)
 		}
 	}
 	staging, err = os.MkdirTemp(dir, ".persona-unpack-")
@@ -86,7 +88,7 @@ func unpackStaging(zipPath, dir string) (staging string, files, skipped int, err
 	}
 	var total int64
 	for _, f := range zr.File {
-		rel, _ := zipEntryPath(f.Name)
+		rel, _ := ZipEntryPath(f.Name)
 		if rel == "" {
 			continue
 		}
@@ -99,12 +101,12 @@ func unpackStaging(zipPath, dir string) (staging string, files, skipped int, err
 			skipped++
 			continue
 		default:
-			if files++; files > maxZipFiles {
-				err = &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d files to unpack", maxZipFiles)}
+			if files++; files > maxUnpackZipFiles {
+				err = &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d files to unpack", maxUnpackZipFiles)}
 				break
 			}
 			var n int64
-			n, err = unpackFile(f, dst, maxZipBytes-total)
+			n, err = unpackFile(f, dst, maxUnpackZipBytes-total)
 			total += n
 		}
 		if err != nil {
@@ -137,7 +139,7 @@ func unpackFile(f *zip.File, dst string, room int64) (int64, error) {
 		err = cerr
 	}
 	if err == nil && n > room {
-		err = &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d GB to unpack", maxZipBytes>>30)}
+		err = &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d GB to unpack", maxUnpackZipBytes>>30)}
 	}
 	if err == nil && !f.Modified.IsZero() {
 		_ = os.Chtimes(dst, f.Modified, f.Modified)
@@ -149,7 +151,7 @@ func unpackFile(f *zip.File, dst string, room int64) (int64, error) {
 // under target before any rename or merge mutates target. When merging into an existing folder, it also checks that no
 // directory entry would collide with a non-directory (file or link) and no file entry would collide with a directory,
 // so a refused merge leaves target untouched.
-func validateUnpacked(staging, target string, merging bool, check func(string) error) error {
+func ValidateUnpacked(staging, target string, merging bool, check func(string) error) error {
 	return filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -186,8 +188,8 @@ func validateUnpacked(staging, target string, merging bool, check func(string) e
 // placeUnpacked gives the unpacked folder staging (in dir) the name it goes under, by conflict: "" only when the name
 // is free (CodeExists otherwise); keep the first free of "name", "name 2"… (the whole name numbered, not split at a dot); replace merged into the folder of that
 // name, its files of the same name replaced. Answers where it is.
-func placeUnpacked(staging, dir, name, conflict string, check func(string) error) (string, error) {
-	target := longPath(filepath.Join(dir, name))
+func PlaceUnpacked(staging, dir, name, conflict string, check func(string) error) (string, error) {
+	target := localpath.LongPath(filepath.Join(dir, name))
 	if check != nil {
 		if err := check(target); err != nil {
 			return "", err
@@ -200,7 +202,7 @@ func placeUnpacked(staging, dir, name, conflict string, check func(string) error
 			if i > 1 {
 				n = fmt.Sprintf("%s %d", name, i) // a folder's whole name, as Finder numbers one: "v1.2 2"
 			}
-			p := longPath(filepath.Join(dir, n))
+			p := localpath.LongPath(filepath.Join(dir, n))
 			if i > 1 && check != nil && check(p) != nil {
 				continue
 			}
@@ -209,14 +211,14 @@ func placeUnpacked(staging, dir, name, conflict string, check func(string) error
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return "", err
 			}
-			if err := validateUnpacked(staging, p, false, check); err != nil {
+			if err := ValidateUnpacked(staging, p, false, check); err != nil {
 				// If p appeared concurrently as a regular file, treat as taken and try the next candidate.
 				if _, lerr := os.Lstat(p); lerr == nil {
 					continue
 				}
 				return "", err
 			}
-			err := renameExcl(staging, p)
+			err := RenameExclusive(staging, p)
 			if err == nil {
 				return p, nil
 			}
@@ -236,23 +238,23 @@ func placeUnpacked(staging, dir, name, conflict string, check func(string) error
 		if !st.IsDir() { // a file, or a link: never followed
 			return "", errNotAFolder(name)
 		}
-		if err := validateUnpacked(staging, target, true, check); err != nil {
+		if err := ValidateUnpacked(staging, target, true, check); err != nil {
 			return "", err
 		}
-		return target, mergeUnpacked(staging, target, check)
+		return target, MergeUnpacked(staging, target, check)
 	}
 	if _, err := os.Lstat(target); err == nil {
 		return "", errExists(name)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	if err := validateUnpacked(staging, target, false, check); err != nil {
+	if err := ValidateUnpacked(staging, target, false, check); err != nil {
 		if _, lerr := os.Lstat(target); lerr == nil {
 			return "", errExists(name)
 		}
 		return "", err
 	}
-	if err := renameExcl(staging, target); err != nil {
+	if err := RenameExclusive(staging, target); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return "", errExists(name)
 		}
@@ -263,7 +265,7 @@ func placeUnpacked(staging, dir, name, conflict string, check func(string) error
 
 // verifyMergeParents checks without following symlinks that target and every directory component from target down to
 // parent is still a real directory, preventing a concurrent symlink swap on target or an intermediate folder.
-func verifyMergeParents(target, parent string) error {
+func VerifyMergeParents(target, parent string) error {
 	st, err := os.Lstat(target)
 	if err != nil {
 		return err
@@ -293,7 +295,7 @@ func verifyMergeParents(target, parent string) error {
 // mergeUnpacked moves what staging holds into the folder target, replacing a file of the same name. Every folder on
 // the way is looked at without following links: one that is a link or a file stops the merge there, so nothing is ever
 // written through a link, and check re-verifies each destination against concurrent changes.
-func mergeUnpacked(staging, target string, check func(string) error) error {
+func MergeUnpacked(staging, target string, check func(string) error) error {
 	return filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -303,7 +305,7 @@ func mergeUnpacked(staging, target string, check func(string) error) error {
 			return err
 		}
 		dst := filepath.Join(target, rel)
-		if err := verifyMergeParents(target, filepath.Dir(dst)); err != nil {
+		if err := VerifyMergeParents(target, filepath.Dir(dst)); err != nil {
 			return err
 		}
 		st, lerr := os.Lstat(dst)
@@ -341,28 +343,4 @@ func mergeUnpacked(staging, target string, check func(string) error) error {
 		}
 		return os.Rename(p, dst)
 	})
-}
-
-// finishUnpack unpacks a folder's zip (an upload begun with unpack) under the upload's name in its folder, by its
-// conflict policy. Like publish it is the commit point: an abort that came first wins, one that comes later changes
-// nothing.
-func (u *uploads) finishUnpack(id string, up *upload) (proto.UploadedFile, error) {
-	part := up.f.Name()
-	dir := filepath.Dir(part)
-	staging, files, skipped, err := unpackStaging(part, dir)
-	if err != nil {
-		return proto.UploadedFile{}, err
-	}
-	defer os.RemoveAll(staging) // gone once placed; left only by a failure (or what a merge did not take)
-	up.mu.Lock()
-	defer up.mu.Unlock()
-	if up.retired {
-		return proto.UploadedFile{}, errUploadRetired
-	}
-	placed, err := placeUnpacked(staging, dir, up.name, up.conflict, up.check)
-	if err != nil {
-		return proto.UploadedFile{}, err
-	}
-	u.retireLocked(id, up)
-	return proto.UploadedFile{Path: filepath.Join(up.shown, filepath.Base(placed)), Size: up.size, Files: files, Skipped: skipped}, nil
 }
