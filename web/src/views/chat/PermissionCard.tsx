@@ -30,6 +30,7 @@ import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
 import { SettingsApprovalDiff, settingsApprovalDiff } from "./SettingsApprovalDiff";
 import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
+import { permissionActionKeys } from "./permission-action-keys";
 import { usePermissionText } from "./permission-text";
 import { useApprovalExplanation } from "./approval-explanation";
 import { VoiceLintBanner } from "./VoiceLintBanner";
@@ -240,7 +241,8 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       subtitleRole="status"
       subtitleTone={review.impact ? "attention" : undefined}
       previewWhenTitleHidden={gated?.script}
-      cardKeys={keys}
+      cardKeys={{ ...keys, root: { ...keys.root, onKeyDown: (event) => permissionActionKeys(event,
+        confirming || anyBusy || questionOpen || editable.composing || tone.converting || !!autoMenu, keys.root.onKeyDown) } }}
       tapGuard={tapGuard}
       onDismiss={!offersHandBack(ix) ? undefined : () => void go({ dismiss: true }, "dismiss")}
       busy={anyBusy}
@@ -259,6 +261,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
           )}
           <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <Button
+              data-permission-action="deny"
               tone={editable.hasDenyNote ? (editable.denyOpen ? "secondary" : "primary") : "secondary"}
               busy={busy === "deny"}
               disabled={anyBusy}
@@ -271,22 +274,22 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
               confirm={t("approval-impact.confirm")} busy={anyBusy} trigger={<span className="flex flex-wrap items-center justify-end gap-2">
               {/* Only where an Always is kept (offersAlways): never on the manager's own cards, fields, sender-option cards, or dangerous outward actions while confirmation is on. */}
               {canOfferAlways && (
-                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
+                <Button data-permission-action="always" tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} onClick={allowAlways} className="rounded-control">
                   {t("chat-interactions.always_allow")}
                 </Button>
               )}
               {canOfferAuto && (
-                <Button tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} aria-haspopup="menu" aria-expanded={autoMenu !== null}
+                <Button data-permission-action="auto" tone="secondary" busy={busy === "always"} disabled={anyBusy || !canAllow} aria-haspopup="menu" aria-expanded={autoMenu !== null}
                   onClick={(event) => setAutoMenu(autoMenu ? null : event.currentTarget)} className="rounded-control">
                   {t("chat-interactions.auto_allow")}
                 </Button>
               )}
               {replyPhrase && (
-                <Button tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)} className="rounded-control">
+                <Button data-permission-action="reply" tone="secondary" busy={replyBusy} disabled={anyBusy || !canReply} onClick={() => approve(true)} className="rounded-control">
                   {t("chat-interactions.owner_reply", { phrase: replyPhrase })}
                 </Button>
               )}
-              <Button tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()} className="rounded-control">
+              <Button data-permission-action="allow" tone={editable.hasDenyNote ? "secondary" : "primary"} busy={busy === "allow"} disabled={anyBusy || !canAllow} onClick={() => approve()} className="rounded-control">
                 {t("chat-interactions.allow")}
                 {keys.focused && !questionOpen && !editable.composing && canAllow && <Kbd>Enter</Kbd>}
               </Button>

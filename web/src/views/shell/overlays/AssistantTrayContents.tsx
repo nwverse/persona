@@ -13,6 +13,7 @@ import { sessionTitle } from "../../../lib/format";
 import { openAgent, openTask } from "../../../lib/handoff";
 import { navigate } from "../../../lib/router";
 import { interactionKicker } from "../../../lib/row-line";
+import { moveDecisionFocus } from "../../assistant/decision-option-keys";
 import { EDITABLE } from "../../../lib/shortcuts";
 import { stateName } from "../../../lib/state-labels";
 import { useStore } from "../../../lib/store";
@@ -128,6 +129,11 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
     const first = open && !opened.current;
     opened.current = open;
     if (!first || !row) return;
+    // The opening button was replaced. Keep the next keystroke in this
+    // question without selecting or sending an answer on expansion.
+    if (row.hasAttribute("data-choice-start") && document.activeElement === document.body) {
+      row.focus({ preventScroll: true });
+    }
     // A card taller than the list shows its top: "nearest" would leave its question and buttons below the fold.
     const reveal = () => {
       const list = row.closest("[data-tray-list]");
@@ -172,6 +178,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
   const time = !open ? needsYouTime(shown) : undefined;
   const decisionTitle = open && shown.kind === "task" && isDecision(shown.todo);
+  const choiceStart = decisionTitle && !verify && !window.personaDesktop;
   const nameWrap = decisionTitle ? "[overflow-wrap:anywhere] sm:truncate" : "truncate";
   const directionPill = (cls: string) => directionLabel ? (
     <span data-needs-direction={directionId} title={directionLabel} className={cx(pillClass({ tone: "outline" }), "max-w-full text-ink-2", cls)}>
@@ -208,7 +215,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       <button type="button" data-needs-title onClick={openTitle} className={cx("flex min-w-0 flex-1 items-center gap-2 text-left hover:underline", decisionTitle && "max-sm:min-h-11")}>
         {label}
       </button>
-      <button type="button" aria-expanded={open} aria-label={t("assistant-tasks.summary_collapse")} onClick={onToggle} className="touch-hit -mr-1 ml-2 flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover">
+      <button type="button" data-needs-toggle aria-expanded={open} aria-label={t("assistant-tasks.summary_collapse")} onClick={onToggle} className="touch-hit -mr-1 ml-2 flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover">
         {chevron}
       </button>
     </div>
@@ -229,7 +236,9 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   );
   if (!open) return head;
   return (
-    <div ref={ref} data-needs-row={item.key} data-needs-open {...countsOpenAttr} className="flex scroll-m-2 flex-col gap-1">
+    <div ref={ref} data-needs-row={item.key} data-needs-open {...countsOpenAttr}
+      data-choice-start={choiceStart || undefined} tabIndex={choiceStart ? -1 : undefined}
+      onKeyDown={choiceStart ? moveDecisionFocus : undefined} className="flex scroll-m-2 flex-col gap-1">
       {head}
       <NeedsYouBody item={shown} nested calmVerify={verify} onOpenChat={onOpenChat} tray />
       {rolesOn && shown.kind === "task" && shown.todo.role_pipeline && (
@@ -507,6 +516,30 @@ export function AssistantTrayContents({ tray, id, label, count, openTodos, close
   const panel = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   useTrayDismiss(panel, close);
+  // A standalone permission is already expanded. Transfer focus only from
+  // this tray's own opener and only for the single card present at open.
+  const single = tray === "needs" && count === 1 && !ownAsks.length && waiting.length === 1 &&
+    waiting[0].kind === "card" && waiting[0].asks[0]?.kind === "permission" ? waiting[0].key : undefined;
+  const initiallyOpen = useRef(single);
+  useEffect(() => {
+    const section = panel.current;
+    const opener = document.activeElement;
+    if (!single || single !== initiallyOpen.current || window.personaDesktop || !section ||
+      !opener?.matches('[data-tray-entry="needs"][aria-expanded=true]') || opener.getAttribute("aria-controls") !== id) return;
+    const focusCard = () => {
+      if (document.activeElement !== opener) return true;
+      const card = section.querySelector<HTMLElement>("[data-card-keys]");
+      if (!card) return false; // lazy permission chunk
+      if (card.closest<HTMLElement>("[data-needs-row]")?.dataset.needsRow === single &&
+        card.querySelector('button[data-permission-action="allow"]:enabled') &&
+        !card.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) card.focus({ preventScroll: true });
+      return true;
+    };
+    if (focusCard() || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => { if (focusCard()) observer.disconnect(); });
+    observer.observe(section, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [single, id]);
   const verifyPreview = useSyncExternalStore(subscribeVerifyDrawer, verifyDrawerEnabled, () => false) && directWaiting && tray === "verify";
   const [verifyKey, setVerifyKey] = useState<string>();
   const selectedVerify = verifyPreview ? entries.verify.find((item) => item.key === verifyKey) ?? entries.verify[0] : undefined;
