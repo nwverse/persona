@@ -229,15 +229,18 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 		return
 	}
 	var parkAt time.Time
-	parked := false
-	if r := target.Supervision.parking(); r != nil && r.Verdict == reviewParked {
-		parked, parkAt = true, r.At
+	if target.Supervision.parking() != nil {
+		steps := make([]watchstall.ParkStep, len(target.Supervision.Reviews))
+		for i, rv := range target.Supervision.Reviews {
+			steps[i] = watchstall.NewParkStep(rv.At, rv.Verdict == reviewParked)
+		}
+		parkAt = watchstall.ContinuousParkStart(steps)
 	}
 	ids := make([]string, len(sources))
 	for i, src := range sources {
 		ids[i] = src.ID
 	}
-	plans := watchstall.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, parked, false, ids,
+	plans := watchstall.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, !parkAt.IsZero(), false, ids,
 		func(key string) bool {
 			recorded, err := s.coveredByWakeRecorded(ctx, "", key)
 			if err != nil {
@@ -259,10 +262,6 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 		}
 		_ = s.recordCoveredByWake(ctx, src.ID, coveredByWakeMarker{Key: p.Key(), Target: targetID, At: now})
 	}
-}
-
-func coveredByParkAnswer(id string, t Todo) string {
-	return watchstall.ParkAnswer(id, t.ID, t.Title)
 }
 
 // coveredByLookbackRecipient resolves the registering conversation through the pure component rule.
