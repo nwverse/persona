@@ -1138,28 +1138,16 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 	c.insertLocked(created)
 }
 
-// PushFrame carries the completeness evidence for one session.items push. MoreAfter is the client-facing
-// "more pages after this frame" signal; the runtime SDK deliberately sets it only on the capped last catch-up
-// batch so subscribers do not page redundantly. BatchMore is the separate internal signal that the SDK's bounded
-// catch-up loop still has another page in flight: an intermediate frame must not make the hub declare the window
-// complete even though it withholds MoreAfter from clients. CommittedToSeq is the source's durable watermark.
-type PushFrame struct {
-	MoreAfter      bool
-	BatchMore      bool
-	CommittedToSeq *int
-}
-
-// endProven reports whether this frame is the terminal page of the forward chain.
-func (f PushFrame) endProven() bool { return !f.MoreAfter && !f.BatchMore }
-
 // ApplyPush writes a live session.items push frame through to the cache. A changed history or clear floor, a
 // from_seq=0 replay, or a non-contiguous gap invalidates the old tail immediately.
 func (c *Cache) ApplyPush(key Key, session Session, span Span, moreAfter bool, items []proto.Item) {
-	c.ApplyPushFrame(key, session, span, PushFrame{MoreAfter: moreAfter}, items)
+	c.ApplyPushFrame(key, session, span, moreAfter, false, nil, items)
 }
 
-// ApplyPushFrame is ApplyPush with the separated batch-continuation and commit-watermark evidence.
-func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, frame PushFrame, items []proto.Item) {
+// ApplyPushFrame is ApplyPush with the separated batch-continuation and commit-watermark evidence. batchMore is
+// the internal signal that the runtime catch-up loop still has another page; committedToSeq is the source's
+// durable watermark.
+func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, batchMore bool, committedToSeq *int, items []proto.Item) {
 	if c == nil || session.assistant || session.deleted || span.history == "" {
 		return
 	}
@@ -1201,7 +1189,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, frame PushFr
 			return
 		}
 	}
-	endProven := frame.endProven()
+	endProven := !moreAfter && !batchMore
 	if e == nil {
 		kept := make([]proto.Item, 0, len(raw))
 		for _, it := range raw {
@@ -1215,7 +1203,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, frame PushFr
 			items: kept, coveredFrom: from, coveredTo: to, older: from > 0, atEnd: endProven,
 			imagesLazy: !imagesComplete(kept),
 		}
-		applyPushCommitLocked(seed, frame.CommittedToSeq)
+		applyPushCommitLocked(seed, committedToSeq)
 		c.insertLocked(seed)
 		return
 	}
@@ -1240,7 +1228,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, frame PushFr
 		e.coveredFrom = from
 	}
 	e.older = e.older || e.coveredFrom > 0
-	applyPushCommitLocked(e, frame.CommittedToSeq)
+	applyPushCommitLocked(e, committedToSeq)
 	sortItems(e.items)
 	c.insertLocked(e)
 }

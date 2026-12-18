@@ -2893,6 +2893,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	}
 }
 
-// itemSpan is the node transcript bounds carried on items frames; the shared wire shape lives in the
-// sessioncache package so the hub root stays thin and the cache and frames share one definition.
-type itemSpan = sessioncache.WireSpan
+// itemSpan passes the node's transcript bounds through to clients.
+type itemSpan struct {
+	History       string `json:"history,omitempty"`
+	FromSeq       *int   `json:"from_seq,omitempty"`
+	ToSeq         *int   `json:"to_seq,omitempty"`
+	ClearFloorSeq *int   `json:"clear_floor_seq,omitempty"`
+}
