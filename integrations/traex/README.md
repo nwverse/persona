@@ -86,15 +86,19 @@ builds the test binary and re-executes it as a fake `traex app-server`
 go test -race -count=1 ./...
 ```
 
-## Wire protocol note
+## Wire protocol
 
-The W7-3b-1 slice pins the descriptor `protocol` token to the literal
-`"codex"` (the Codex-family app-server dialect). The runtime SDK's closed
-`DriverProtocol` enum models the launch mechanism (`cli` / `app-server` /
-`acp`); an unknown token collapses to empty on typed decode, while the raw
-wire JSON keeps `"codex"`. Reconciling the token with the core enum is part
-of the follow-up W7-3c cutover; the node's attach path defaults an empty
-protocol to `cli`.
+The descriptor and every `runtime.hello` carry `driver.protocol: "app-server"`,
+the closed `runtimesdk.DriverProtocol` enum value that matches the plugin's actual
+transport: it spawns `traex app-server --stdio` and speaks the app-server JSON-RPC
+channel. Using the closed enum means a typed decode preserves the token
+losslessly; an out-of-set value such as the Codex dialect name `"codex"` would
+collapse to `""` on decode. The Codex-family wire dialect itself (OpenAI
+Responses over that JSON-RPC channel) is advertised separately through
+`runtime.wire_protocols: ["openai_responses"]` and the Codex takeover kind, not
+through the launch-mechanism `protocol` field. The built-in in-repo adapter's
+terminal path reports `cli`; this plugin is the app-server driver and reports
+`app-server`.
 
 ## Scope
 

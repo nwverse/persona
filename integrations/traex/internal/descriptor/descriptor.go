@@ -22,14 +22,15 @@ const ExtID = "persona-ext-traex"
 // Name is the process/display name.
 const Name = "TRAE CLI"
 
-// ProtocolCodexWire is the W7-3b-1 pinned descriptor protocol token. The
-// runtime-sdk DriverProtocol closed enum models the launch mechanism
-// (cli/app-server/acp); this plugin speaks the Codex-family app-server wire
-// dialect, and the slice specification pins the literal "codex" token. Peers
-// built from the closed enum collapse an unknown token to "" on decode; the
-// node then defaults an empty protocol to "cli" at attach. The token is
-// emitted verbatim on the wire and reconciled with the core enum in W7-3c.
-const ProtocolCodexWire runtimesdk.DriverProtocol = "codex"
+// Protocol is the closed-set launch mechanism this plugin drives. It spawns
+// the TRAE CLI as a long-lived `traex app-server --stdio` process, so the
+// descriptor and hello `protocol` token must be the SDK enum "app-server"
+// (runtimesdk.DriverProtocolAppServer). The Codex-family wire dialect
+// (OpenAI Responses over the app-server JSON-RPC channel) is expressed
+// separately through Runtime.WireProtocols and Takeover, not through this
+// launch-mechanism enum. Using a token outside the closed DriverProtocol set
+// would make a typed decode silently collapse it to "".
+const Protocol = runtimesdk.DriverProtocolAppServer
 
 // Version is the plugin/descriptor version reported by default.
 const Version = "0.1.0"
@@ -61,7 +62,7 @@ func Build(opts Options) runtimesdk.DriverDescriptor {
 	d := runtimesdk.DriverDescriptor{
 		Version:   runtimesdk.DescriptorVersion,
 		Family:    runtimesdk.DriverFamilyTraex,
-		Protocol:  ProtocolCodexWire,
+		Protocol:  Protocol,
 		ExtID:     runtimesdk.DriverExtID(ExtID),
 		RuntimeID: runtimesdk.DriverRuntimeID(Runtime),
 

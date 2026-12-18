@@ -2,6 +2,7 @@ package descriptor
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	runtimesdk "github.com/nwverse/persona/integrations/runtime-sdk-go"
@@ -12,8 +13,8 @@ func TestBuildAlignsWithBuiltinTraex(t *testing.T) {
 	if d.Family != runtimesdk.DriverFamilyTraex {
 		t.Fatalf("family = %q", d.Family)
 	}
-	if d.Protocol != ProtocolCodexWire || string(d.Protocol) != "codex" {
-		t.Fatalf("protocol = %q, want codex wire token", d.Protocol)
+	if d.Protocol != runtimesdk.DriverProtocolAppServer || string(d.Protocol) != "app-server" {
+		t.Fatalf("protocol = %q, want app-server", d.Protocol)
 	}
 	if d.DisplayName != "TRAE CLI" {
 		t.Fatalf("display = %q", d.DisplayName)
@@ -40,7 +41,7 @@ func TestBuildAlignsWithBuiltinTraex(t *testing.T) {
 	if d.ExtID != ExtID {
 		t.Fatalf("ext id = %q", d.ExtID)
 	}
-	// The descriptor must marshal the literal codex protocol token.
+	// The descriptor must marshal the closed-enum app-server protocol token.
 	raw, err := json.Marshal(d)
 	if err != nil {
 		t.Fatal(err)
@@ -49,8 +50,55 @@ func TestBuildAlignsWithBuiltinTraex(t *testing.T) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		t.Fatal(err)
 	}
-	if wire["protocol"] != "codex" {
+	if wire["protocol"] != "app-server" {
 		t.Fatalf("wire protocol = %v", wire["protocol"])
+	}
+}
+
+// TestProtocolTypedWireRoundTrip proves the protocol token survives a full
+// raw-wire -> typed-decode -> raw-wire cycle without collapsing to the unknown
+// value. An out-of-enum token such as the old "codex" would decode to "".
+func TestProtocolTypedWireRoundTrip(t *testing.T) {
+	d := Build(Options{})
+
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded runtimesdk.DriverDescriptor
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Protocol != runtimesdk.DriverProtocolAppServer {
+		t.Fatalf("typed decode protocol = %q, want %q (lossless)", decoded.Protocol, runtimesdk.DriverProtocolAppServer)
+	}
+	// The whole typed descriptor, not only the protocol token, must survive
+	// the raw-wire -> typed-decode cycle with no field loss.
+	if !reflect.DeepEqual(decoded, d) {
+		t.Fatalf("descriptor round trip changed value:\n got %#v\nwant %#v", decoded, d)
+	}
+
+	// Re-marshal the typed value and confirm the raw token is unchanged.
+	reencoded, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rewire map[string]any
+	if err := json.Unmarshal(reencoded, &rewire); err != nil {
+		t.Fatal(err)
+	}
+	if rewire["protocol"] != "app-server" {
+		t.Fatalf("re-encoded wire protocol = %v, want app-server", rewire["protocol"])
+	}
+
+	// The closed enum must not silently accept the legacy "codex" token.
+	var legacy runtimesdk.DriverDescriptor
+	if err := json.Unmarshal([]byte(`{"protocol":"codex"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Protocol != runtimesdk.DriverProtocolUnknown {
+		t.Fatalf("legacy codex token must collapse to unknown, got %q", legacy.Protocol)
 	}
 }
 

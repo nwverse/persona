@@ -174,9 +174,13 @@ func TestSevenPhaseClosedLoop(t *testing.T) {
 		if hello.Driver == nil || hello.Driver.Family != runtimesdk.DriverFamilyTraex {
 			t.Fatalf("hello driver descriptor = %+v", hello.Driver)
 		}
-		// The pinned "codex" protocol token is outside the SDK's closed
-		// launch-mechanism enum, so the typed decode collapses it to "".
-		// Assert the raw wire token instead (see descriptor.ProtocolCodexWire).
+		// The hello driver descriptor carries the closed-enum launch mechanism
+		// "app-server", matching the spawned `traex app-server --stdio`
+		// transport. Assert it both through the typed decode and the raw wire
+		// JSON so a regression that collapses the enum to "" is caught.
+		if hello.Driver.Protocol != runtimesdk.DriverProtocolAppServer {
+			t.Fatalf("typed hello protocol = %q, want app-server", hello.Driver.Protocol)
+		}
 		var rawHello map[string]json.RawMessage
 		if err := json.Unmarshal(h.node.HelloParams(0), &rawHello); err != nil {
 			t.Fatal(err)
@@ -187,8 +191,8 @@ func TestSevenPhaseClosedLoop(t *testing.T) {
 		if err := json.Unmarshal(rawHello["driver"], &rawDriver); err != nil {
 			t.Fatal(err)
 		}
-		if rawDriver.Protocol != "codex" {
-			t.Fatalf("raw hello protocol = %q, want codex", rawDriver.Protocol)
+		if rawDriver.Protocol != "app-server" {
+			t.Fatalf("raw hello protocol = %q, want app-server", rawDriver.Protocol)
 		}
 
 		var descRes runtimesdk.DriverDescriptorResult
