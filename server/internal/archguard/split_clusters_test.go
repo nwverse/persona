@@ -196,11 +196,13 @@ var movedClusters = []struct {
 	{"node", "node/steerrest", nil, nil},
 	// Subagent lifecycle (#32111) extracted from the retained subagents.go and assistant_*.go shell.
 	{"node", "node/subagentlife", nil, nil},
-	// The security-gate coarse domain (W8-1d #33387) absorbs the former node/readonlyguard micro-package whole: the
-	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family now live
-	// in node/secgate together with the node root command-gate rule engine and the Codex sandbox-write guard core. The
-	// root keeps only *Node-coupled thin entry points (the read-only dispatch hooks and the Node sandbox wrapper); the
-	// automatic export check locks every secgate export out of the root.
+	// The security-gate coarse domain (W8-1d #33387) absorbs the former node/readonlyguard micro-package whole (the
+	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family) and the
+	// node root's pure secret-redaction engine (secgate.SecretScrubber). The root keeps the *Node-coupled secret
+	// staging, browser/computer fill wiring and thin scrub entry points. The node root command-gate rule engine and the
+	// Codex sandbox guard stay in the root for now: they close over the Lark gate shim (a would-be secgate→larkgate
+	// import cycle) and the Codex launch wiring, and move with the W8-2b boundary work. The automatic export check
+	// locks every secgate export out of the root.
 	{"node", "node/secgate", nil, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used.
