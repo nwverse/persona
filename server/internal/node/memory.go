@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/memoryselect"
+	"github.com/nwverse/persona/server/internal/node/localext"
 )
 
 // The assistant's memory is Claude Code's auto-memory for its directory: one Markdown file per fact under
@@ -82,7 +82,7 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil
 	case "list":
-		selected, err := memoryselect.List(dir, a.Names)
+		selected, err := localext.List(dir, a.Names)
 		if err != nil {
 			return nil, err
 		}

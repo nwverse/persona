@@ -1,7 +1,5 @@
-// Package memoryselect reads only explicitly named assistant memory files for a guest context.
-//
-//persona:layer application
-package memoryselect
+// Memory selection reads only explicitly named assistant memory files for a guest context.
+package localext
 
 import (
 	"errors"
