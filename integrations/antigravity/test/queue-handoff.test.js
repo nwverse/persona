@@ -3487,6 +3487,212 @@ test('cold queue preserves input for editing without serializing the original ex
   assert.deepEqual(history.prompts(), ['Opening turn'])
 })
 
+test('routine Assistant env and native channel produce a fingerprint and Send Now recovers', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  // The node injects a session-scoped Assistant environment and native channel on every send.
+  // Env values never reach the journal and the ACP layer rebuilds the worker env on spawn, so
+  // this ordinary dimension must not veto recovery (the write/context authority keys still do).
+  await queue('With runtime env', 'env-one', {
+    env: { PERSONA_SPACE: 'assistant-space', PERSONA_ASSISTANT_BIN: '/tmp/persona-bin', PATH: '/usr/bin' },
+    channel: { id: 'native', auth_mode: 'oauth' },
+  })
+  await queue('Second plain', 'env-two')
+  await until('both queued before shutdown', () => fx.row()?.queued?.length === 2)
+  const snapshot = () => JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.ok(snapshot().inputs.every(i => typeof i.resumeKey === 'string' && i.resumeKey.length === 64))
+  assert.doesNotMatch(readFileSync(journal(), 'utf8'), /assistant-space|persona-bin/)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['With runtime env', 'Second plain'])
+  await call('session.queue.send_now')
+  await until('env-bearing head resumed', () => history.prompts().length === 2, SLOW)
+  history.input('With runtime env')
+  history.reply('Env ok')
+  history.respond(1)
+  await until('second head resumed', () => history.prompts().length === 3, SLOW)
+  history.input('Second plain')
+  history.reply('Plain ok')
+  history.respond(2)
+  await until('queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'With runtime env', 'Second plain'])
+})
+
+test('legacy keyless journal entries migrate on explicit Send Now once the Node boundary is off', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Legacy one', 'legacy-one')
+  await queue('Legacy two', 'legacy-two')
+  await until('both queued before shutdown', () => fx.row()?.queued?.length === 2)
+  // Reproduce journals written before routine Assistant settings earned a resume key: strip every key.
+  await fx.runtime.stop()
+  const path = journal()
+  const legacy = JSON.parse(readFileSync(path, 'utf8'))
+  assert.ok(legacy.inputs.length === 2)
+  for (const input of legacy.inputs) delete input.resumeKey
+  writeFileSync(path, JSON.stringify(legacy))
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Legacy one', 'Legacy two'])
+  // ma-review P1: a missing key may hide unpersisted env/authority, so with no Node policy record
+  // the explicit Send Now stays fail-closed instead of migrating blindly.
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  // The Node's persisted record proves the write boundary is off; the owner's next Send Now migrates.
+  mkdirSync(join(fx.dir, '.persona'), { recursive: true })
+  writeFileSync(join(fx.dir, '.persona', 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await call('session.queue.send_now')
+  await until('legacy head sent after migration', () => history.prompts().length === 2, SLOW)
+  history.input('Legacy one')
+  history.reply('One')
+  history.respond(1)
+  await until('legacy second sent', () => history.prompts().length === 3, SLOW)
+  history.input('Legacy two')
+  history.reply('Two')
+  history.respond(2)
+  await until('legacy queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Legacy one', 'Legacy two'])
+})
+
+test('interleaved historical review and keyless context queues drain when the Node boundary is off', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  // Reproduce the live 08fa5e8b journal shape: keyless plain entries, #34537 review markers
+  // (many produced by the Node's per-send context snapshot), interleaved in FIFO order.
+  const envelope = kind => `<persona-context kind="message-source" title="">{"kind":"${kind}"}</persona-context>\n`
+  const texts = [
+    envelope('supervision') + 'plain one',
+    envelope('supervision') + 'plain two',
+    envelope('conversation') + 'plain three',
+    envelope('supervision') + 'review one',
+    envelope('conversation') + 'review two',
+    envelope('supervision') + 'plain four',
+    envelope('supervision') + 'review three',
+  ]
+  for (let i = 0; i < texts.length; i++) await queue(texts[i], `mix-${i}`)
+  await until('all queued before shutdown', () => fx.row()?.queued?.length === texts.length)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(data.inputs.length, texts.length)
+  // Force the exact field pattern observed on the production journal (P/R interleaving).
+  const pattern = ['P', 'P', 'P', 'R', 'R', 'P', 'R']
+  data.inputs.forEach((input, i) => {
+    if (pattern[i] === 'P') delete input.resumeKey
+    else input.resumeKey = 'persona-resume-review:v1'
+  })
+  writeFileSync(path, JSON.stringify(data))
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, texts)
+  // With no Node policy record the first review marker locks the whole queue (fail closed).
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  // The Node's persisted off boundary is the authority gate; every interleaved entry drains in order.
+  mkdirSync(join(fx.dir, '.persona'), { recursive: true })
+  writeFileSync(join(fx.dir, '.persona', 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await call('session.queue.send_now')
+  for (let i = 0; i < texts.length; i++) {
+    await until(`mixed prompt ${i + 1} sent`, () => history.prompts().length === i + 2, SLOW)
+    history.input(texts[i])
+    history.reply(`mixed reply ${i}`)
+    history.respond(i + 1)
+  }
+  await until('mixed queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', ...texts])
+})
+
+test('historical mixed queues recover from the persisted off write-boundary without a Node resume block', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  // The fixture home is fx.dir; personad writes the node policy record under <home>/.persona.
+  const personaDir = join(fx.dir, '.persona')
+  mkdirSync(personaDir, { recursive: true })
+  const boundaryFile = join(personaDir, 'write-boundary.json')
+  const envelope = kind => `<persona-context kind="message-source" title="">{"kind":"${kind}"}</persona-context>\n`
+  const texts = [envelope('supervision') + 'off one', envelope('conversation') + 'off two', envelope('supervision') + 'off three']
+  for (let i = 0; i < texts.length; i++) await queue(texts[i], `off-${i}`)
+  await until('queued', () => fx.row()?.queued?.length === texts.length)
+  await fx.runtime.stop()
+  const data = JSON.parse(readFileSync(journal(), 'utf8'))
+  data.inputs[0].resumeKey = 'persona-resume-review:v1'
+  data.inputs[1].resumeKey = 'persona-resume-review:v1'
+  delete data.inputs[2].resumeKey
+  writeFileSync(journal(), JSON.stringify(data))
+  // The live machine record is {"write_boundary":{}} (mode absent => off).
+  writeFileSync(boundaryFile, JSON.stringify({ manager_id: 'm', write_boundary: {}, updated_at: new Date().toISOString() }), { mode: 0o600 })
+  await fx.restart()
+  // No `resume` field is sent by an older/current Node path: the persisted record is the gate.
+  await call('session.queue.send_now')
+  for (let i = 0; i < texts.length; i++) {
+    await until(`off prompt ${i + 1} sent`, () => history.prompts().length === i + 2, SLOW)
+    history.input(texts[i])
+    history.reply(`off reply ${i}`)
+    history.respond(i + 1)
+  }
+  await until('off queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', ...texts])
+})
+
+test('a persisted enabled write boundary keeps historical review queues gated', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  const personaDir = join(fx.dir, '.persona')
+  mkdirSync(personaDir, { recursive: true })
+  await queue('Protected one', 'prot-1', { context: 'live snapshot', assistant_write_boundary: false, assistant_write_generation: 7 })
+  await until('queued', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const data = JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.equal(data.inputs[0].resumeKey, 'persona-resume-review:v1')
+  writeFileSync(journal(), JSON.stringify(data))
+  // An enabled/confirm boundary record must fail closed even though the journal marker is opaque.
+  writeFileSync(join(personaDir, 'write-boundary.json'), JSON.stringify({
+    manager_id: 'm', write_boundary: { mode: 'enforce', ossandbox: false },
+  }), { mode: 0o600 })
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('a stored resumeKey that no longer matches current settings still refuses Send Now for review', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Settings drifted', 'drift-one')
+  await until('queued before shutdown', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.match(data.inputs[0].resumeKey, /^[0-9a-f]{64}$/)
+  data.inputs[0].resumeKey = '0'.repeat(64) // A different settings/authority fingerprint.
+  writeFileSync(path, JSON.stringify(data))
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('the original six-element #31491 fingerprint stays valid after the seven-element upgrade', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Old fingerprint entry', 'old-key-one')
+  await until('queued before shutdown', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  const { createHash } = await import('node:crypto')
+  const { readFileSync: rf } = await import('node:fs')
+  const sessionState = JSON.parse(rf(join(fx.agyDir, 'brain', SESSION, '.persona-session.json'), 'utf8'))
+  // restoreQueue rebuilds params without effort; the fingerprint falls back to the mode the fake
+  // ACP reports (its fixed thought_level is "medium"). Model is absent -> JSON null.
+  const legacy = createHash('sha256')
+    .update(JSON.stringify([sessionState.cwd, true, '', 'default', null, 'medium']))
+    .digest('hex')
+  assert.match(legacy, /^[0-9a-f]{64}$/)
+  data.inputs[0].resumeKey = legacy
+  writeFileSync(path, JSON.stringify(data))
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Old fingerprint entry'])
+  // The old encoding must be accepted without a Node resume block and canonicalized to the new one.
+  await call('session.queue.send_now')
+  await until('old-fingerprint head sent', () => history.prompts().length === 2, SLOW)
+  history.input('Old fingerprint entry')
+  history.reply('Recovered')
+  history.respond(1)
+  await until('queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Old fingerprint entry'])
+})
+
 test('cold queue returns main Assistant inputs for a fresh node request in order', async t => {
   const { fx, history, call, queue } = await heldQueue(t)
   // The node includes its write policy even when the boundary is currently disabled.

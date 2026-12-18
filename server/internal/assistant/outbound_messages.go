@@ -309,6 +309,9 @@ func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
 		d, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft) // an automatic send never comes with one
 		return d.Sent()
 	}
+	if a.Proposal.PublishedByExtension != "" {
+		return nil
+	}
 	return outboundvoice.InboxDraftSent(assistantwire.InboxDraftSuggestion, a.Proposal.Text, a.Text, a.Proposal.ToneCard, a.Proposal.Owner)
 }
 
@@ -1067,7 +1070,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	ownerName := s.hello(ctx).Owner
 	if strings.TrimSpace(prepared.EditableText) != "" {
 		shadowPrivacyBlocked := needsPrivacyReview || s.outboundShadowPrivacyBlocked(ctx, prepared.EditableText)
-		s.outboundComposers().ShadowMessageSendWithHook(ctx, composeMode, machine, session, a.ID, in.Channel, in.Target, in.SourceAccount, chatTitle, prepared.EditableText, in.SingleAsk, identity, protoOpts, prepOptions, defaultSender, shadowPrivacyBlocked, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, ownerName)
+		s.outboundComposers().ShadowMessageSendWithHook(ctx, composeMode, machine, session, a.ID, in.Channel, in.Target, in.SourceAccount, chatTitle, prepared.EditableText, in.SingleAsk, purpose.String(), identity, protoOpts, prepOptions, defaultSender, shadowPrivacyBlocked, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, ownerName)
 	}
 	composedApplied, missingDecision, dialectResidual, baselineForCard := false, false, false, prepared.EditableText
 	if composeMode == outboundcompose.ModeEnforce && !needsPrivacyReview && !autoSendEligible && !s.outboundShadowPrivacyBlocked(ctx, prepared.EditableText) {

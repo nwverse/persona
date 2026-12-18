@@ -26,7 +26,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read"}
+	newTools := []string{"bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
 	newTools = append(newTools, personalTodoTools...)
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
@@ -545,4 +545,21 @@ func TestTaskReviewSchemaContract(t *testing.T) {
 
 func TestMCPDelegatedReadGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_delegated_reads.json", "agent_start", "task_plan", "leader_task_plan", "a2a_send", "task_spawn")
+}
+
+// Discovery can remove the shared rule only when it is the entire suffix.
+func TestMCPLanguageGuidanceSuffix(t *testing.T) {
+	for _, lang := range []string{"en", "ja"} {
+		guidance := MCPLanguageGuidance(lang)
+		for _, tool := range []MCPTool{
+			Tool("agent_start", lang),
+			RoleDispatchTool("agent_start", lang),
+			Tool("report_to_supervisor", lang),
+		} {
+			body, ok := strings.CutSuffix(tool.Description, guidance)
+			if !ok || strings.Contains(body, guidance) {
+				t.Errorf("%s/%s: expected shared guidance exactly once at the end", tool.Name, lang)
+			}
+		}
+	}
 }
