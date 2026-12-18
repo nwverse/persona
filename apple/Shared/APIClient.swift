@@ -86,6 +86,7 @@ nonisolated extension URLRequest {
         guard on else { return }
         allowsCellularAccess = false
         allowsExpensiveNetworkAccess = false
+        allowsConstrainedNetworkAccess = false
     }
 }
 

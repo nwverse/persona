@@ -2774,6 +2774,7 @@ final class AppModel {
         assistantSettingsRevision &+= 1
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         Task { await refreshAssistant() }
+        RecordingSync.shared.kick(reconcile: true)
     }
 
     /// Whether the main conversation folds its background rounds (docs/apple/ios.md "Background rounds"): on until the
@@ -8262,6 +8263,7 @@ extension AppModel {
         // Every day's sync state reads the flag.
         if changed { RecordingDaySummaries.shared.refreshAll() }
         RecordingDaySync.shared.helloReceived(offered: offered)
+        RecordingDayAudioSync.shared.helloReceived()
     }
 }
 

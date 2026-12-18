@@ -266,6 +266,8 @@ final class RecordingSync {
     @ObservationIgnored private let daySync: () -> RecordingDaySync
     /// The hub's audio retention changed: the watch is told how long it may keep audio (`recordingDayKeepDays`).
     @ObservationIgnored private let audioDaysChanged: (Int) -> Void
+    /// The hub's day audio staging capability and remote opt-in toggle changed (`GET /api/v1/recordings`).
+    @ObservationIgnored private let dayAudioStagingChanged: (Bool, Bool?) -> Void
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var again = false
     /// `worker` is only waiting out a backoff: a new reason to sync cuts it short.
@@ -279,11 +281,13 @@ final class RecordingSync {
     init(library: RecordingLibrary = .shared, api: @escaping () -> APIClient? = { AppModel.shared.api },
          now: @escaping () -> Date = { .now }, daySync: @escaping () -> RecordingDaySync = { RecordingDaySync.shared },
          audioDaysChanged: @escaping (Int) -> Void = { RecordingDayPhoneCapabilities.shared.audioDaysChanged($0) },
+         dayAudioStagingChanged: @escaping (Bool, Bool?) -> Void = { RecordingDayAudioSync.shared.stagingChanged(enabled: $0, remoteUploadEnabled: $1) },
          hubFeatures: @escaping () -> Set<String> = { AppModel.shared.hubFeatures },
          recording: @escaping () -> RecordingAllowance = { RecordingModule.allowance }) {
         self.library = library; self.api = api; self.now = now; self.daySync = daySync; self.hubFeatures = hubFeatures
         self.recording = recording
         self.audioDaysChanged = audioDaysChanged
+        self.dayAudioStagingChanged = dayAudioStagingChanged
         file = library.root.appendingPathComponent("sync.json")
         store = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Store.self, from: $0) } ?? Store()
     }
@@ -432,6 +436,13 @@ final class RecordingSync {
         await pass()
     }
 
+    /// Forces a fresh `GET /api/v1/recordings` reconcile pass (used by `RecordingDayCatchUp` to pick up remote hub
+    /// staging/upload toggle changes while charging in the background).
+    func reconcileNow() async {
+        lastReconcile = nil
+        await pass()
+    }
+
     private func runPasses() async {
         repeat {
             again = false
@@ -509,6 +520,7 @@ final class RecordingSync {
             // An older hub sends no text_days: its days is the text window too. A partial response still falls back to
             // the legacy field rather than borrowing the exact audio window.
             store.textDays = Self.retentionDays(answer.textDays) ?? Self.legacyDays(answer.days)
+            dayAudioStagingChanged(answer.dayAudioStaging == true, answer.dayAudioUpload)
             let rows = answer.recordings ?? []
             let have = Dictionary(rows.filter { $0.kind != "day" }.compactMap { r in UUID(uuidString: r.id).map { ($0, r.revision) } },
                                   uniquingKeysWith: max)
@@ -599,12 +611,26 @@ final class RecordingSync {
         var days: Int?
         var audioDays: Int?
         var textDays: Int?
+        var dayAudioStaging: Bool?
+        var dayAudioUpload: Bool?
         var recordings: [Row]?
         var deleted: [String]?
 
         private nonisolated enum CodingKeys: String, CodingKey {
             case days, recordings, deleted
             case audioDays = "audio_days", textDays = "text_days"
+            case dayAudioStaging = "day_audio_staging", dayAudioUpload = "day_audio_upload"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            days = try? c.decodeIfPresent(Int.self, forKey: .days)
+            audioDays = try? c.decodeIfPresent(Int.self, forKey: .audioDays)
+            textDays = try? c.decodeIfPresent(Int.self, forKey: .textDays)
+            dayAudioStaging = try? c.decodeIfPresent(Bool.self, forKey: .dayAudioStaging)
+            dayAudioUpload = try? c.decodeIfPresent(Bool.self, forKey: .dayAudioUpload)
+            recordings = try c.decodeIfPresent([Row].self, forKey: .recordings)
+            deleted = try? c.decodeIfPresent([String].self, forKey: .deleted)
         }
     }
 

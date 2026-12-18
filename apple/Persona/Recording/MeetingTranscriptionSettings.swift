@@ -32,11 +32,11 @@ final class MeetingNetwork {
         monitor.start(queue: DispatchQueue(label: "persona.meeting-network"))
     }
 
-    /// A path's kind: none without a usable path; metered on cellular or a network the system marks expensive (a phone's
-    /// hotspot); else unmetered (Wi-Fi, wired).
+    /// A path's kind: none without a usable path; metered on cellular, expensive (hotspot), or constrained (Low Data
+    /// Mode) networks; else unmetered (Wi-Fi, wired).
     nonisolated static func kind(_ path: NWPath) -> MeetingNetworkKind {
         guard path.status == .satisfied else { return .none }
-        if path.usesInterfaceType(.cellular) || path.isExpensive { return .metered }
+        if path.usesInterfaceType(.cellular) || path.isExpensive || path.isConstrained { return .metered }
         return .unmetered
     }
 }
