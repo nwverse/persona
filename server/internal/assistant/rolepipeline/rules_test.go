@@ -201,3 +201,24 @@ func TestStageAssignmentExpiresOnReworkAndReplacement(t *testing.T) {
 		t.Fatal("author may not supply the verdict")
 	}
 }
+
+func TestStagePlanKeepsTaskCeilingAcrossHandoffs(t *testing.T) {
+	roles := rulesTestRoles()
+	spec := &assistantwire.RolePipelinePlanSpec{Enabled: true, Stages: []assistantwire.RolePipelineStage{
+		{Role: "@codeinsight", Prompt: "Find the cause"},
+		{Role: "@dev", Prompt: "Fix it"},
+		{Role: "@dev", Kind: assistantwire.RoleStageReview, Prompt: "Check the commit"},
+	}}
+	in, _ := StartRequest(spec, roles, true)
+	if _, err := Normalize("t", "fix", in, 1, time.Now(), roles); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("read-only plan accepted implementation: %v", err)
+	}
+	in, _ = StartRequest(spec, roles, false)
+	p, err := Normalize("t", "fix", in, 1, time.Now(), roles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Stages[0].ReadOnly || p.Stages[1].ReadOnly || !p.Stages[2].ReadOnly || !p.Stages[2].Contract.Verdict {
+		t.Fatalf("wrong stage capabilities: %+v", p.Stages)
+	}
+}

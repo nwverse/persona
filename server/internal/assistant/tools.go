@@ -1155,7 +1155,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		a.Pool = strings.TrimSpace(a.Pool)
 		var rolePipeline *assistantwire.RolePipelineStartRequest
 		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
-			in, enabled := rolepipeline.StartRequest(a.RolePipeline, s.collaborationRoles(ctx))
+			in, enabled := rolepipeline.StartRequest(a.RolePipeline, s.collaborationRoles(ctx), strings.TrimSpace(a.Capability) == "readonly" || a.PermissionMode == "plan")
 			if enabled {
 				preview, err := rolepipeline.Normalize("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
 				if err != nil {

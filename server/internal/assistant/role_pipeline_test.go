@@ -405,15 +405,18 @@ func TestTrustedWriteRolePipelinePlanAutoStarts(t *testing.T) {
 	}
 }
 func TestAutoStartedPlanSendsStageZeroOnce(t *testing.T) {
-	s, f := newQuietService(t)
-	enablePipelineOffline(t, s)
-	args := planArgsWithOverrides(t, map[string]any{
-		"readonly": true, "permission": "plan",
-		"role_pipeline": map[string]any{"enabled": true, "stages": []map[string]any{
-			{"role": "@review", "prompt": "Investigate the failing retry path."},
-			{"role": "@dev", "prompt": "Implement the fix and hand it on."},
-		}},
-	})
+	st := &pipelinePlanStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}, rp: newPipelineTestStore()}
+	s, f := newQuietServiceOn(t, st)
+	enablePipeline(t, s, nil)
+	next := map[string]any{"role": "@dev", "prompt": "Implement the fix and hand it on."}
+	plan := map[string]any{"readonly": true, "permission": "plan", "role_pipeline": map[string]any{"enabled": true, "stages": []map[string]any{
+		{"role": "@codeinsight", "prompt": "Investigate the failing retry path."}, next,
+	}}}
+	if _, err := s.toolTaskPlan(t.Context(), "conv1", planArgsWithOverrides(t, plan)); err == nil || len(startsOf(f)) != 0 {
+		t.Fatalf("read-only plan with a writer: %v", err)
+	}
+	next["role"], next["prompt"] = "@review", "Review the investigation."
+	args := planArgsWithOverrides(t, plan)
 	if _, err := s.toolTaskPlan(t.Context(), "conv1", args); err != nil {
 		t.Fatal(err)
 	}

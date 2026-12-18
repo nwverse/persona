@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -259,13 +260,20 @@ func StageNeedsNewAgent(prev assistantwire.RolePipelineStageSession, launch Stag
 
 // StartRequest turns a planned task's spec into the pipeline creation request. False keeps the ordinary
 // single-agent start (no spec, or enabled false).
-func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwire.CollaborationRole) (assistantwire.RolePipelineStartRequest, bool) {
+func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwire.CollaborationRole, readonly bool) (assistantwire.RolePipelineStartRequest, bool) {
 	if spec == nil || !spec.Enabled {
 		return assistantwire.RolePipelineStartRequest{}, false
 	}
 	stages := spec.Stages
 	if len(stages) == 0 {
 		stages = DefaultStages(roles)
+	}
+	// A read-only task cannot acquire write access when its first worker hands off.
+	if readonly {
+		stages = slices.Clone(stages)
+		for i := range stages {
+			stages[i].ReadOnly = true
+		}
 	}
 	return assistantwire.RolePipelineStartRequest{Stages: stages, MaxReworkRounds: spec.MaxReworkRounds}, true
 }
