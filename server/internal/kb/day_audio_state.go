@@ -109,12 +109,20 @@ func (s *Store) sealDayAudioState(id recordingwire.ID, now time.Time) ([][2]floa
 	}
 	indexPath := filepath.Join(s.dayAudioDir(id), "index.json")
 	fields := map[string]json.RawMessage{}
+	var previous struct {
+		SealedAt time.Time `json:"sealed_at"`
+	}
 	if raw, err := os.ReadFile(indexPath); err == nil {
 		_ = json.Unmarshal(raw, &fields)
+		_ = json.Unmarshal(raw, &previous)
 	}
 	wasComplete := string(fields["upload_complete"]) == "true"
+	sealedAt := now.UTC()
+	if wasComplete && !previous.SealedAt.IsZero() {
+		sealedAt = previous.SealedAt // an idempotent retry keeps the first seal time
+	}
 	complete, _ := json.Marshal(true)
-	sealed, _ := json.Marshal(now.UTC())
+	sealed, _ := json.Marshal(sealedAt)
 	fields["upload_complete"] = complete
 	fields["sealed_at"] = sealed
 	raw, err := json.MarshalIndent(fields, "", "  ")
@@ -124,7 +132,7 @@ func (s *Store) sealDayAudioState(id recordingwire.ID, now time.Time) ([][2]floa
 	if err := writeRecordingFile(indexPath, append(raw, '\n')); err != nil {
 		return nil, recordingwire.AudioStagingMeta{}, false, err
 	}
-	meta := recordingwire.AudioStagingMeta{UploadComplete: true, SealedAt: now.UTC(), Until: due}
+	meta := recordingwire.AudioStagingMeta{UploadComplete: true, SealedAt: sealedAt, Until: due}
 	return held, meta, !wasComplete, nil
 }
 

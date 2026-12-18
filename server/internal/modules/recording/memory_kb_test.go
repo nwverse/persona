@@ -464,7 +464,10 @@ func (e *memoryKB) SealDayAudioState(id rw.ID, now time.Time) ([][2]float64, rw.
 		return nil, rw.AudioStagingMeta{}, false, rw.ErrNoDayAudio
 	}
 	changed := !index.UploadComplete
-	index.UploadComplete, index.SealedAt = true, now.UTC()
+	if changed || index.SealedAt.IsZero() {
+		index.SealedAt = now.UTC()
+	}
+	index.UploadComplete = true
 	raw, _ = json.MarshalIndent(index, "", "  ")
 	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
 		return nil, rw.AudioStagingMeta{}, false, err
