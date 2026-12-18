@@ -129,7 +129,7 @@ func StageBoundToAgent(p *assistantwire.RolePipeline, machine assistantwire.Role
 	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 		swap := p.HotSwaps[i]
 		if swap.StageIndex == p.Current {
-			return swap.HandoffSent || !ss.At.Before(swap.At)
+			return swap.HandoffSent || ss.At.After(swap.At)
 		}
 	}
 	return true
@@ -317,7 +317,7 @@ func SyncTaskReview(p *assistantwire.RolePipeline, verdict, note string, now tim
 	}
 	switch verdict {
 	case "accepted":
-		if p.State != assistantwire.RolePipelinePendingReview {
+		if p.State != assistantwire.RolePipelinePendingReview && p.State != assistantwire.RolePipelineNeedsUser {
 			return false, false
 		}
 		p.PersonalTurn = nil
@@ -326,6 +326,9 @@ func SyncTaskReview(p *assistantwire.RolePipeline, verdict, note string, now tim
 		p.PersonalTurn = nil
 		p.State = assistantwire.RolePipelineCancelled
 	case "rework":
+		if p.Delivery != nil {
+			return false, false
+		}
 		if p.State != assistantwire.RolePipelinePendingReview && p.State != assistantwire.RolePipelineNeedsUser && p.State != assistantwire.RolePipelineCompleted {
 			return false, false
 		}
@@ -463,6 +466,9 @@ func MergeLaunch(stage assistantwire.RolePipelineStage, tier assistantwire.Model
 // Reporter verifies a worker before its stage receipt is applied. Legacy documents
 // without session bindings still rely on task membership at the reporting tool.
 func Reporter(p *assistantwire.RolePipeline, machine, session string) (assistantwire.CollaborationRoleSlug, error) {
+	if p.Delivery != nil {
+		return "", ErrConflict
+	}
 	mid, sid := assistantwire.RolePipelineMachineID(machine), assistantwire.RolePipelineSessionID(session)
 	if stage := &p.Stages[p.Current]; len(stage.ParallelRoles) > 0 {
 		role, ok := SeatForSession(stage, mid, sid)
