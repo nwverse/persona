@@ -13,6 +13,12 @@ import (
 
 func TestRecordingDayAudioUploadSetting(t *testing.T) {
 	ctx := context.Background()
+	if RecordingDayAudioUploadKey != "assistant.recording_day_audio_upload" {
+		t.Fatalf("key = %q", RecordingDayAudioUploadKey)
+	}
+	if tier := SettingRiskTier(RecordingDayAudioUploadKey, "set", false, true); tier != Tier2OwnerSixClassSoft {
+		t.Fatalf("set risk tier = %d, want the owner-approval default", tier)
+	}
 	if enabled, err := RecordingDayAudioUpload(ctx, nil); err != nil || enabled {
 		t.Fatalf("nil store: enabled=%v err=%v, want false", enabled, err)
 	}
