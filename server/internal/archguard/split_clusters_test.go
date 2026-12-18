@@ -129,8 +129,9 @@ var movedClusters = []struct {
 	{"node", "agentexec/agy", []string{"agytranscript.go", "modelrun_agy_stat_unix.go",
 		"modelrun_agy_stat_other.go"}, nil},
 	// The Hermdr/ORCA terminal host stream/launch/layout/sessions/watch and the orca close platform files moved into
-	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, orca_close_shim*.go,
-	// herdrinstall.go, hostorca_procs.go and orca_terminal_close.go as wiring, so the hostherdr/orca_close stems are
+	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, herdrinstall.go,
+	// hostorca_procs.go and orca_terminal_close.go as wiring; the W6-5 orca_close_shim*.go forwarders were removed
+	// and hostorca.go/launcher_refresh_darwin.go call termhost directly, so the hostherdr/orca_close stems are
 	// unsafe; only the exact moved basenames are prefixes.
 	{"node", "agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
