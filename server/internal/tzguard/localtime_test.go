@@ -5,6 +5,7 @@ package tzguard
 import (
 	"bufio"
 	"bytes"
+	"go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,16 +18,14 @@ import (
 // Where the machine's own zone is right, and why.
 var allowed = map[string]string{
 	"internal/node/": "a node runs on the user's own computer, in their zone (uploads by day)",
-	"internal/agentexec/codex/codexstart/dir.go":            "a node runs on the user's own computer, creating ~/Documents/Codex/<date> in their zone (extracted from internal/node/)",
-	"internal/agentexec/termhost/orcahost/close.go":         "t.Local() is orcart.Terminal.Local() (bool, local vs SSH terminal), not time.Time.Local()",
-	"internal/agentexec/termhost/orcahost/takeover_unix.go": "t.Local() is orcart.Terminal.Local() (bool, local vs SSH terminal), not time.Time.Local()",
-	"internal/hub/usertz.go":                                "userLocation / userTZName: the hub's zone only while the user's is unknown",
-	"internal/extmgr/usertz.go":                             "userLocation: the hub's zone only while the user's is unknown (as hub/usertz.go)",
-	"internal/assistant/settings/zone.go":                   "Zone: the hub's zone only while the user's is unknown (as userLocation)",
-	"internal/kb/zone.go":                                   "the archive's zone before it is set, and files written before zones were recorded",
-	"internal/devices/metrics.go":                           "Usage: the machine's zone only without Options.Location (the manager passes the user's, assistant/main.go)",
-	"internal/modules/lark/connector/larkcli/clizone.go":    "cliLocation: lark-cli prints wall-clock times in the zone of the machine running it, the hub's",
-	"scripts/fleetsoak/":                                    "a developer's soak command: its log clock and output directory name are for the person at that terminal",
+	"internal/agentexec/codex/codexstart/dir.go":         "a node runs on the user's own computer, creating ~/Documents/Codex/<date> in their zone (extracted from internal/node/)",
+	"internal/hub/usertz.go":                             "userLocation / userTZName: the hub's zone only while the user's is unknown",
+	"internal/extmgr/usertz.go":                          "userLocation: the hub's zone only while the user's is unknown (as hub/usertz.go)",
+	"internal/assistant/settings/zone.go":                "Zone: the hub's zone only while the user's is unknown (as userLocation)",
+	"internal/kb/zone.go":                                "the archive's zone before it is set, and files written before zones were recorded",
+	"internal/devices/metrics.go":                        "Usage: the machine's zone only without Options.Location (the manager passes the user's, assistant/main.go)",
+	"internal/modules/lark/connector/larkcli/clizone.go": "cliLocation: lark-cli prints wall-clock times in the zone of the machine running it, the hub's",
+	"scripts/fleetsoak/":                                 "a developer's soak command: its log clock and output directory name are for the person at that terminal",
 }
 
 var (
@@ -36,6 +35,7 @@ var (
 
 func TestNoMachineTimeZone(t *testing.T) {
 	root := serverRoot(t)
+	imp := newModuleImporter(root)
 	checked := 0
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -52,7 +52,7 @@ func TestNoMachineTimeZone(t *testing.T) {
 			}
 		}
 		checked++
-		hits, err := machineZoneLines(p)
+		hits, err := machineZoneLines(p, imp)
 		for _, h := range hits {
 			t.Errorf("%s:%d: the machine's time zone (the hub runs in UTC): read times in the user's, "+
 				"hub.userLocation() / kb Store.Zone(), or add the file to `allowed` with the reason:\n\t%s",
@@ -72,6 +72,7 @@ func TestNoMachineTimeZone(t *testing.T) {
 // from TestNoMachineTimeZone, so a new time.Local there would pass unnoticed.
 func TestAllowedStillNeeded(t *testing.T) {
 	root := serverRoot(t)
+	imp := newModuleImporter(root)
 	for _, entry := range slices.Sorted(maps.Keys(allowed)) {
 		hits := 0
 		path := filepath.Join(root, filepath.FromSlash(entry))
@@ -79,7 +80,7 @@ func TestAllowedStillNeeded(t *testing.T) {
 			if err != nil || d.IsDir() || !isSource(p) {
 				return err
 			}
-			found, err := machineZoneLines(p)
+			found, err := machineZoneLines(p, imp)
 			hits += len(found)
 			if err == nil && hits > 0 {
 				return filepath.SkipAll // one hit keeps the entry: internal/node/ alone is thousands of files
@@ -119,7 +120,7 @@ type zoneHit struct {
 
 // machineZoneLines returns the lines of a Go file that read the machine's time zone, skipping comments and calls known
 // to return bool.
-func machineZoneLines(path string) ([]zoneHit, error) {
+func machineZoneLines(path string, imp types.Importer) ([]zoneHit, error) {
 	source, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -143,7 +144,7 @@ func machineZoneLines(path string) ([]zoneHit, error) {
 		}
 	}
 	var hits []zoneHit
-	sc := bufio.NewScanner(bytes.NewReader(maskBooleanLocalCalls(source, siblings...)))
+	sc := bufio.NewScanner(bytes.NewReader(maskBooleanLocalCallsWithImporter(source, imp, siblings...)))
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for n := 1; sc.Scan(); n++ {
 		code, _, _ := strings.Cut(sc.Text(), "//") // comments may name it

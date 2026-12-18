@@ -186,14 +186,14 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 	if !strings.Contains(started, " launch work ") || !strings.Contains(started, "--resume "+sidA) {
 		t.Fatalf("started %q", started)
 	}
-	writes := orcaWrites(o, "term_1")
-	quit, start, prompt := -1, -1, -1
+	writes, quit, start, prompt := orcaWrites(o, "term_1"), -1, -1, -1
 	for i, w := range writes {
-		if w == "\x03" && quit < 0 {
+		switch {
+		case w == "\x03" && quit < 0:
 			quit = i
-		} else if strings.HasPrefix(w, "cd -- ") && start < 0 {
+		case strings.HasPrefix(w, "cd -- ") && start < 0:
 			start = i
-		} else if strings.Contains(w, "hello") && prompt < 0 {
+		case strings.Contains(w, "hello") && prompt < 0:
 			prompt = i
 		}
 	}
