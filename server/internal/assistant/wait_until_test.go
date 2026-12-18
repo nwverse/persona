@@ -121,13 +121,13 @@ func TestWaitUntilResolvesWatchMachineAndDefaultsToCaller(t *testing.T) {
 func TestWaitUntilRejectsAmbiguousCondition(t *testing.T) {
 	s, _, _ := newSupervisedService(t)
 	enableWaitUntilForTest(t, s)
-	for _, rawText := range []string{
-		`{"reason":"x"}`,
+	for _, rawText := range []string{`{"reason":"x"}`,
 		`{"reason":"x","url":"https://github.com/acme/widgets/pull/1","pr_event":"merged","watch":{"machine":"box","command":"git status","trigger":"changed"}}`,
 		`{"reason":"x","watch":{"machine":"box","command":"rm -rf /","trigger":"changed"}}`,
-	} {
-		if res := s.agentTool(context.Background(), "box", "s1", "wait_until", json.RawMessage(rawText)); !res.IsError {
-			t.Fatalf("invalid condition admitted: %+v", res)
+		`{"reason":"等待主管合并 !1234","url":"https://github.com/acme/widgets/pull/1234","pr_event":"merged"}`} {
+		res := s.agentTool(context.Background(), "box", "s1", "wait_until", json.RawMessage(rawText))
+		if !res.IsError || strings.Contains(rawText, "主管") && !strings.Contains(resultText(res), "report_to_supervisor") {
+			t.Fatalf("invalid/supervisor wait admitted or lacking guidance: %s", resultText(res))
 		}
 	}
 }
