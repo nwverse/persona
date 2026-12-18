@@ -28,6 +28,11 @@ function jsonContentType(headers: Headers | undefined): boolean {
   return ct === "application/json" || ct.endsWith("+json");
 }
 
+/** Statuses a front sign-in layer commonly uses; the API confirms the body is not JSON before reloading. */
+export function edgeAuthStatus(status: number): boolean {
+  return EDGE_AUTH_STATUSES.has(status);
+}
+
 /** True for what an intercepting layer answers with instead of the hub: a (manual-mode) redirect, a followed redirect,
  *  status 0, an HTML page where the hub only speaks JSON, or a non-JSON auth refusal (a plain "denied", an empty body)
  *  at a status a sign-in layer uses. A Hub-marked 401 is never the edge, whatever its content type. */

@@ -2,7 +2,7 @@
 // module's code and strings load when its page first opens.
 import "./modules";
 import { Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
+import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, latestHttp401Diagnostics, setToken } from "./lib/api";
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
@@ -302,9 +302,10 @@ export function App() {
   }, [joinToken]);
 
   useEffect(() => {
-    handleUnauthorized((reason = "http_401", diagnostics) => {
+    handleUnauthorized((reason = "http_401") => {
       const wasTemporary = isTemporaryViewSession();
-      setToken("", undefined, reason, diagnostics);
+      if (reason === "http_401") setToken("", undefined, reason, latestHttp401Diagnostics());
+      else setToken("", undefined, reason);
       reset();
       // and the notch island's agents (#7669), as signing out clears them: not left to the shell's unmount
       clearDesktopIsland();

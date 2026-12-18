@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const edge = vi.hoisted(() => ({ reload: vi.fn() }));
 vi.mock("./edge-auth", async (original) => ({ ...await original<typeof import("./edge-auth")>(), reloadForSignIn: edge.reload }));
 
-import { api, getToken, handleUnauthorized, setToken } from "./api";
+import { api, getToken, handleUnauthorized, latestHttp401Diagnostics, setToken } from "./api";
 
 const unauthorized = vi.fn();
 
@@ -42,11 +42,11 @@ function answer(response: Response) {
   vi.stubGlobal("fetch", vi.fn(async () => response));
 }
 
-describe("proxy 401 responses never end the Hub session", () => {
+describe("proxy auth failures never end the Hub session", () => {
   for (const [mode, call] of Object.entries(calls)) {
     it.each(["plain401", "empty401", "html401", "html511"] as const)(`${mode}: %s only reloads the edge sign-in`, async (kind) => {
       answer(responses[kind]());
-      await expect(call()).rejects.toMatchObject({ status: 401 });
+      await expect(call()).rejects.toMatchObject({ status: kind === "html511" ? 511 : 401 });
       expect(getToken()).toBe("synthetic-a");
       expect(localStorage.getItem("persona.token")).toBe("synthetic-a");
       expect(localStorage.getItem("persona.tokenId")).toBe("dev_synthetic");
@@ -69,8 +69,8 @@ describe("confirmed Hub 401 responses sign out with redacted diagnostics", () =>
     ["new Hub marker", true],
     ["legacy Hub JSON error", false],
   ])("%s", async (_name, marked) => {
-    unauthorized.mockImplementation((reason?: "http_401" | "ws_4001", details?: Parameters<typeof setToken>[3]) => {
-      setToken("", undefined, reason, details);
+    unauthorized.mockImplementation((reason?: "http_401" | "ws_4001") => {
+      setToken("", undefined, reason, reason === "http_401" ? latestHttp401Diagnostics() : undefined);
     });
     answer(responses.hub401(marked));
     await expect(api("/sessions/machine-secret/session-secret?token=query-secret", { timeout: 0 }))
@@ -95,13 +95,13 @@ describe("confirmed Hub 401 responses sign out with redacted diagnostics", () =>
   it("reads a legacy JSON error body even when the response omits Content-Type", async () => {
     answer(new Response(JSON.stringify({ error: "invalid token" }), { status: 401 }));
     await expect(calls.request()).rejects.toMatchObject({ status: 401 });
-    expect(unauthorized).toHaveBeenCalledWith("http_401", expect.objectContaining({ isJson: true, status: 401 }));
+    expect(unauthorized).toHaveBeenCalledWith("http_401");
     expect(edge.reload).not.toHaveBeenCalled();
   });
 
   it("the request path forwards the same diagnostics", async () => {
-    unauthorized.mockImplementation((reason?: "http_401" | "ws_4001", details?: Parameters<typeof setToken>[3]) => {
-      setToken("", undefined, reason, details);
+    unauthorized.mockImplementation((reason?: "http_401" | "ws_4001") => {
+      setToken("", undefined, reason, reason === "http_401" ? latestHttp401Diagnostics() : undefined);
     });
     answer(responses.hub401(true));
     await expect(calls.request()).rejects.toMatchObject({ status: 401 });
