@@ -112,22 +112,19 @@ func (r *codexRegistry) setRemoteDiag(endpoint string, diag codexRemoteDiag) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.remoteDiags == nil {
+		r.remoteDiags = map[string]codexRemoteDiag{}
+	}
 	codexhome.SetDiag(r.remoteDiags, endpoint, diag, codexDiagNone)
 }
 
 // canonicalCodexHome is home absolute, with its links resolved as far as it exists: a home that does not exist yet
 // (Codex not used yet when the node starts) canonicalizes the same as it will once it does, so LegacyHome, fixed on
 // the first configure, still equals that home in Homes later under a linked ancestor (macOS's /var, a linked /home).
-func canonicalCodexHome(home, base string) string {
-	return canonicalCodexHomeIn(home, base, nil)
-}
+func canonicalCodexHome(home, base string) string { return canonicalCodexHomeIn(home, base, nil) }
 
 func canonicalCodexHomeIn(home, base string, pass *codexListPass) string {
-	p := stripWinExtendedPath(proto.ExpandHome(home, base))
-	if !filepath.IsAbs(p) {
-		return ""
-	}
-	return pass.realPath(filepath.Clean(p))
+	return codexhome.CanonicalHome(home, base, pass.realPath)
 }
 
 func (n *Node) codexTemporaryHome(home string) bool {
@@ -175,15 +172,18 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 		r.appThreadsGen = nil
 	}
 	homes := append(slices.Clone(c.Homes), n.codexHome(), c.LegacyHome)
+	explicitHomes := len(c.Homes)
 	if n.sessionScope == nil {
 		homes = append(homes, os.Getenv("CODEX_HOME"))
 	}
-	for _, home := range homes {
+	for i, home := range homes {
 		p := canonicalCodexHome(home, n.home)
 		if p == "" || n.codexDirBlockedLocked(p) || n.codexTemporaryHome(p) {
 			continue
 		}
-		r.configuredHomes[p] = r.configuredHomes[p] || !r.autoHomes[p]
+		if i >= explicitHomes || !r.handed || !r.autoHomes[p] {
+			codexhome.ProtectHome(r.configuredHomes, r.autoHomes, p)
+		}
 		if !slices.Contains(r.config.Homes, p) {
 			r.config.Homes = append(r.config.Homes, p)
 		}
@@ -196,7 +196,9 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 		if s.ID == "" || s.Home == "" || s.Endpoint == "" || n.codexDirBlockedLocked(s.Home) || n.codexTemporaryHome(s.Home) {
 			continue
 		}
-		r.configuredHomes[s.Home] = r.configuredHomes[s.Home] || !r.autoHomes[s.Home]
+		if !r.handed || !strings.HasPrefix(s.ID, "discovered-") || !r.autoHomes[s.Home] {
+			codexhome.ProtectHome(r.configuredHomes, r.autoHomes, s.Home)
+		}
 		i := slices.IndexFunc(r.config.Servers, func(v proto.CodexServer) bool { return v.ID == s.ID })
 		if i >= 0 {
 			r.config.Servers[i] = s
@@ -634,6 +636,10 @@ func (n *Node) pruneStaleCodexHomes(now time.Time, complete bool) bool {
 	legacy := r.config.LegacyHome
 	r.mu.Unlock()
 	def := canonicalCodexHome(n.codexHome(), n.home)
+	envHome := ""
+	if n.sessionScope == nil {
+		envHome = canonicalCodexHome(os.Getenv("CODEX_HOME"), n.home)
+	}
 	stale := codexhome.StaleDiscoveredHomes(discovered, live, configured, def, legacy, now)
 	if len(stale) == 0 {
 		return false
@@ -643,7 +649,8 @@ func (n *Node) pruneStaleCodexHomes(now time.Time, complete bool) bool {
 	}
 	r.mu.Lock()
 	stale = slices.DeleteFunc(stale, func(h string) bool {
-		return r.liveHomeProcs[h] > 0 || r.configuredHomes[h] || !r.autoHomes[h] || h == r.config.LegacyHome || h == def
+		return r.liveHomeProcs[h] > 0 || r.configuredHomes[h] || !r.autoHomes[h] || h == envHome ||
+			codexhome.IsDefaultHome(h, def, r.config.LegacyHome)
 	})
 	if len(stale) == 0 {
 		r.mu.Unlock()
@@ -655,7 +662,7 @@ func (n *Node) pruneStaleCodexHomes(now time.Time, complete bool) bool {
 	}
 	r.foundHomes = slices.DeleteFunc(r.foundHomes, func(h string) bool { return slices.Contains(stale, h) })
 	r.mu.Unlock()
-	n.finishCodexHomeRemoval(homes, closed, true)
+	n.finishCodexHomeRemoval(homes, closed, true, false)
 	return true
 }
 

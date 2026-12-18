@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ControlEndpoint is the default Unix control socket endpoint for home.
@@ -26,6 +28,19 @@ func ResolvedEndpoint(home, endpoint, control string) string {
 		return control
 	}
 	return endpoint
+}
+
+// CanonicalHome expands and cleans a Codex home, optionally resolving it through a list pass cache.
+func CanonicalHome(home, base string, realPath func(string) string) string {
+	p := localpath.StripWinExtendedPath(proto.ExpandHome(home, base))
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if realPath != nil {
+		return realPath(p)
+	}
+	return p
 }
 
 // SourceID keeps the legacy home's raw thread ids and gives every other home a stable opaque id.

@@ -99,7 +99,7 @@ func (n *Node) setBlockedCodexDirs(patterns []string) {
 	}
 	prunedHomes, closedRemotes = n.removeCodexHomesLocked(isBlocked)
 	r.mu.Unlock()
-	n.finishCodexHomeRemoval(prunedHomes, closedRemotes, changed || len(prunedHomes) > 0 || len(closedRemotes) > 0)
+	n.finishCodexHomeRemoval(prunedHomes, closedRemotes, changed || len(prunedHomes) > 0 || len(closedRemotes) > 0, changed || len(prunedHomes) > 0 || len(closedRemotes) > 0)
 }
 
 // removeCodexHomesLocked detaches every registry, session and connection state for homes selected by shouldRemove.
@@ -138,6 +138,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		if !shouldRemove(src.home) {
 			continue
 		}
+		homes = append(homes, src.home)
 		delete(r.threads, id)
 		delete(r.lastRows, id)
 		delete(r.liveRollouts, id)
@@ -163,6 +164,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		if c == nil || !shouldRemove(c.spec.Home) {
 			continue
 		}
+		homes = append(homes, c.spec.Home)
 		closed = append(closed, c)
 		delete(r.remotes, id)
 		delete(r.retries, id)
@@ -172,7 +174,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 }
 
 // finishCodexHomeRemoval closes detached remotes and drops caches whose locks must not be taken under r.mu.
-func (n *Node) finishCodexHomeRemoval(homes []string, closed []*codexRemote, notify bool) {
+func (n *Node) finishCodexHomeRemoval(homes []string, closed []*codexRemote, notify, remember bool) {
 	r := n.codices
 	for _, c := range closed {
 		c.close()
@@ -189,7 +191,9 @@ func (n *Node) finishCodexHomeRemoval(homes []string, closed []*codexRemote, not
 	if !notify {
 		return
 	}
-	n.rememberCodex()
+	if remember {
+		n.rememberCodex()
+	}
 	n.notifySessionsSoon()
 	select {
 	case r.reconnect <- struct{}{}:

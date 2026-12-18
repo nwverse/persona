@@ -1,6 +1,8 @@
 package codexhome
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -32,6 +34,24 @@ func TestIdentityHelpers(t *testing.T) {
 	id := SourceID("/tmp/home", "raw", "/tmp/legacy")
 	if len(id) != 37 || id[:5] != "c0de-" || id != SourceID("/tmp/home", "raw", "/tmp/legacy") {
 		t.Fatalf("opaque source id = %q", id)
+	}
+}
+
+func TestIsDefaultHomeIncludesSymlinkIdentity(t *testing.T) {
+	if IsDefaultHome("", "/tmp/default", "") {
+		t.Fatal("empty canonical home matched")
+	}
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !IsDefaultHome(real, real, "") {
+		t.Fatal("exact default path did not match")
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err == nil && !IsDefaultHome(link, real, "") {
+		t.Fatal("symlink to the default directory did not match")
 	}
 }
 

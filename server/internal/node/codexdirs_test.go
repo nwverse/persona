@@ -279,31 +279,53 @@ func TestCodexTemporaryHomeScopeAndConfigure(t *testing.T) {
 	testhome.RequireNotContains(t, n.codexInventory().Homes, canonicalCodexHome(home, n.home))
 }
 
-func TestPruneStaleCodexHomesKeepsConfiguredAndLive(t *testing.T) {
+func TestConfigureCodexPromotesDiscoveredHomesAtTheRightTime(t *testing.T) {
 	n := newPruneTestNode(t)
-	root := t.TempDir()
-	old := time.Now().Add(-30 * time.Hour)
-	var homes []string
-	for _, name := range []string{"configured", "live"} {
-		home := filepath.Join(root, name)
-		if err := os.MkdirAll(home, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(home, old, old); err != nil {
-			t.Fatal(err)
-		}
-		homes = append(homes, home)
-	}
+	n.allowTempCodexHomes = true
 	r := n.codices
-	r.config.Homes = homes
-	r.configuredHomes[homes[0]] = true
-	r.autoHomes[homes[0]], r.autoHomes[homes[1]] = true, true
-	r.liveHomeProcs[homes[1]] = 1
-	if n.pruneStaleCodexHomes(time.Now(), true) {
-		t.Fatal("configured or live home was pruned")
-	}
+	r.handed = false
+	old := time.Now().Add(-30 * time.Hour)
+	root := t.TempDir()
+	auto := testhome.OldDir(t, root, "auto", old)
+	explicit := testhome.OldDir(t, root, "explicit", old)
+	r.autoHomes[auto] = true
+	n.configureCodex(proto.CodexConfig{Homes: []string{auto, explicit}})
+	testhome.RequireMapKey(t, r.configuredHomes, auto)
+	testhome.RequireNoMapKey(t, r.autoHomes, auto)
+	r.handed = true
+	echoed := testhome.OldDir(t, root, "echoed", old)
+	r.autoHomes[echoed] = true
+	discoveredServer := testhome.OldDir(t, root, "discovered-server", old)
+	r.autoHomes[discoveredServer] = true
+	n.configureCodex(proto.CodexConfig{
+		Homes:   []string{echoed},
+		Servers: []proto.CodexServer{{ID: "discovered-one", Home: discoveredServer, Endpoint: "unix://discovered"}},
+	})
+	testhome.RequireMapKey(t, r.autoHomes, echoed)
+	testhome.RequireMapKey(t, r.autoHomes, discoveredServer)
+}
+
+func TestPruneStaleCodexHomesProtectsDefaultLegacyEnvAndServers(t *testing.T) {
+	n := newPruneTestNode(t)
+	n.allowTempCodexHomes = true
+	r := n.codices
+	old := time.Now().Add(-30 * time.Hour)
+	root := t.TempDir()
+	legacy := testhome.OldDir(t, root, "legacy", old)
+	server := testhome.OldDir(t, root, "server", old)
+	envHome := filepath.Join(root, "env-missing")
+	t.Setenv("CODEX_HOME", envHome)
+	n.configureCodex(proto.CodexConfig{
+		LegacyHome: legacy,
+		Servers:    []proto.CodexServer{{ID: "explicit-server", Home: server, Endpoint: "unix://explicit"}},
+	})
+	homes := []string{n.codexHome(), legacy, envHome, server}
 	for _, home := range homes {
-		testhome.RequireContains(t, r.config.Homes, home)
+		r.autoHomes[canonicalCodexHome(home, n.home)] = true
+	}
+	testhome.RequireFalse(t, n.pruneStaleCodexHomes(time.Now(), true), "a configured default, legacy, environment or server home was pruned")
+	for _, home := range homes {
+		testhome.RequireContains(t, r.config.Homes, canonicalCodexHome(home, n.home))
 	}
 }
 
@@ -314,13 +336,9 @@ func TestPruneStaleCodexHomesRequiresCompleteHandedScan(t *testing.T) {
 	r.autoHomes[missing] = true
 	r.config.Homes = []string{missing}
 	r.handed = false
-	if n.pruneStaleCodexHomes(time.Now(), true) {
-		t.Fatal("prune ran before the hub inventory was handed over")
-	}
+	testhome.RequireFalse(t, n.pruneStaleCodexHomes(time.Now(), true), "prune ran before the hub inventory was handed over")
 	r.handed = true
-	if n.pruneStaleCodexHomes(time.Now(), false) {
-		t.Fatal("prune ran on an incomplete process scan")
-	}
+	testhome.RequireFalse(t, n.pruneStaleCodexHomes(time.Now(), false), "prune ran on an incomplete process scan")
 	if !n.pruneStaleCodexHomes(time.Now(), true) || slices.Contains(r.config.Homes, missing) {
 		t.Fatal("a complete handed scan did not retire a missing discovered home")
 	}
@@ -346,10 +364,13 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	n := newPruneTestNode(t)
 	r := n.codices
 	missing := filepath.Join(t.TempDir(), "missing")
-	_, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	r.remotes["srv"] = &codexRemote{n: n, spec: proto.CodexServer{ID: "srv", Home: missing}, cancel: cancel, done: done}
+	r.remotes["srv"] = &codexRemote{n: n, ctx: ctx, spec: proto.CodexServer{ID: "srv", Home: missing}, cancel: cancel, done: done}
+	r.retries = map[string]codexRetry{"srv": {}}
+	r.daemonRestarts = map[string]time.Time{missing: time.Now()}
 	r.autoHomes[missing], r.config.Homes = true, []string{missing}
+	r.foundHomes = []string{missing}
 	r.config.Servers = []proto.CodexServer{{ID: "srv", Home: missing, Endpoint: "unix://control"}}
 	r.config.Joined = map[string]string{"thread": "srv"}
 	id := "c0de-thread"
@@ -358,14 +379,27 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	r.appThreadsGen = map[string]codexAppThreadsCursor{missing: {}}
 	r.rolloutSnaps = map[string]*rolloutSnapshot{missing: {}}
 	r.index.homes = map[string]*codexHomeScan{missing: {}}
-	if !n.pruneStaleCodexHomes(time.Now(), true) {
-		t.Fatal("missing home was not pruned")
-	}
+	_, _, _, _ = codexNativeQueueCache.ReadDB(missing, filepath.Join(missing, "queue_1.sqlite"), time.Minute,
+		func(string) string { return "stamp" }, func(context.Context, string, string, any) error { return nil })
+	t.Cleanup(func() { codexNativeQueueCache.Delete(missing) })
+	testhome.RequireTrue(t, n.pruneStaleCodexHomes(time.Now(), true), "missing home was not pruned")
 	testhome.RequireNoMapKey(t, r.remotes, "srv")
+	testhome.RequireNoMapKey(t, r.retries, "srv")
+	testhome.RequireNoMapKey(t, r.daemonRestarts, missing)
 	testhome.RequireNoMapKey(t, r.threads, id)
+	testhome.RequireNoMapKey(t, r.lastRows, id)
+	testhome.RequireNoMapKey(t, r.appThreadsGen, missing)
+	testhome.RequireNoMapKey(t, r.rolloutSnaps, missing)
+	testhome.RequireNoMapKey(t, r.autoHomes, missing)
 	testhome.RequireNoMapKey(t, r.index.homes, missing)
-	if len(r.config.Homes)+len(r.config.Servers) != 0 {
-		t.Fatal("inventory still contains the pruned home")
+	testhome.RequireNotContains(t, r.foundHomes, missing)
+	if len(r.config.Joined)+len(r.config.Homes)+len(r.config.Servers) != 0 || codexNativeQueueCache.Has(missing) {
+		t.Fatal("inventory, joins or native queue cache still contain the pruned home")
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("remote context was not cancelled")
 	}
 	select {
 	case <-done:

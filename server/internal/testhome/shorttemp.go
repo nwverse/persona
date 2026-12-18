@@ -27,12 +27,49 @@ func RequireNotContains[T comparable](t testing.TB, values []T, want T) {
 	}
 }
 
+// RequireTrue fails when got is false.
+func RequireTrue(t testing.TB, got bool, message string) {
+	t.Helper()
+	if !got {
+		t.Fatal(message)
+	}
+}
+
+// RequireFalse fails when got is true.
+func RequireFalse(t testing.TB, got bool, message string) {
+	t.Helper()
+	if got {
+		t.Fatal(message)
+	}
+}
+
+// RequireMapKey fails when key is absent from values.
+func RequireMapKey[V any](t testing.TB, values map[string]V, key string) {
+	t.Helper()
+	if _, ok := values[key]; !ok {
+		t.Fatalf("missing map key %q", key)
+	}
+}
+
 // RequireNoMapKey fails when key remains in values.
 func RequireNoMapKey[V any](t testing.TB, values map[string]V, key string) {
 	t.Helper()
 	if _, ok := values[key]; ok {
 		t.Fatalf("unexpected map key %q", key)
 	}
+}
+
+// OldDir creates a directory and sets its mtime to at, for stale-retention fixtures.
+func OldDir(t *testing.T, root, name string, at time.Time) string {
+	t.Helper()
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dir, at, at); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // ShortHome gives a test a short-lived HOME and clears the explicit persona location.

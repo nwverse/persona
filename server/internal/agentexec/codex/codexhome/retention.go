@@ -133,11 +133,28 @@ func latestHomeActivity(home string, fallback, now time.Time) time.Time {
 				}
 			}
 		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return now
+	}
+	sessions := filepath.Join(home, "sessions")
+	if info, statErr := os.Stat(sessions); statErr == nil {
+		if !info.IsDir() {
+			return now
+		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return now
 	}
 	visited := 0
 	incomplete := false
-	_ = filepath.WalkDir(filepath.Join(home, "sessions"), func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry == nil || entry.IsDir() {
+	_ = filepath.WalkDir(sessions, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				incomplete = true
+				return fs.SkipAll
+			}
+			return nil
+		}
+		if entry.IsDir() {
 			return nil
 		}
 		visited++
@@ -158,6 +175,12 @@ func latestHomeActivity(home string, fallback, now time.Time) time.Time {
 		return now // an unbounded scan must not make a large active home look idle
 	}
 	return latest
+}
+
+// ProtectHome marks a home explicitly configured and removes any auto-discovery marker.
+func ProtectHome(configured, discovered map[string]bool, home string) {
+	configured[home] = true
+	delete(discovered, home)
 }
 
 // SetDiag records or clears an endpoint diagnostic.

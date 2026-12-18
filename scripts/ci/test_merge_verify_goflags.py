@@ -32,8 +32,10 @@ class ControlledGoFlagsTests(unittest.TestCase):
         self.assertEqual(values(mv._controlled_goflags({}, "-p 3")), [2])
         self.assertEqual(values(mv._controlled_goflags({"GOFLAGS": "-p=16"})), [2])
         self.assertEqual(values(mv._controlled_goflags({mv.GOFLAGS_ENV: "-p=4"}, "-p=1")), [1])
-        for quoted in ('-p="1"', "'-p=1'", '"-p=1"', "--p=1"):
+        for quoted in ('-p="1"', "'-p=1'", '"-p=1"', "--p=1", "--p 1"):
             self.assertEqual(values(mv._controlled_goflags({"GOFLAGS": quoted})), [1], quoted)
+        malformed = mv._controlled_goflags({"GOFLAGS": "-p=1 'unterminated"})
+        self.assertEqual(values(malformed), [1])
         combined = mv._controlled_goflags({mv.GOFLAGS_ENV: "-p=8 -trimpath"}, "-p=16")
         self.assertEqual(values(combined), [2])
         self.assertIn("-trimpath", combined)
