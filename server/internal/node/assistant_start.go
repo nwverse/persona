@@ -436,11 +436,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if err := n.prepareAssistantCwd(cwd, execution.Strict); err != nil {
 		return nil, err
 	}
-	if !isGuest {
-		// Start discovery before the catalog probe so the hub round trip overlaps process and profile startup.
-		n.prewarmMCPDiscovery(id, true)
-	}
-	catalog := n.launchCatalog(startCtx, id, cwd, round.toolSet, isGuest)
+	catalog := n.launchCatalog(startCtx, id, cwd, round.toolSet, isGuest, !isGuest && !execution.TurnResumeToolsDisabled)
 	guest := isGuest // a guest, a meeting's room too (assistant_guest.go)
 	var writePolicy proto.AssistantWriteBoundary
 	if !guest {
