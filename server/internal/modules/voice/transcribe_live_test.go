@@ -466,3 +466,100 @@ func TestLiveUntrustedDropsTrackedPerSession(t *testing.T) {
 		}
 	})
 }
+
+// A rollover can leave the old caption session writing for two windows. Its last
+// hypothesis for a sentence can cross the boundary even when both verbatim
+// sessions delivered that sentence in full, in the correct window.
+func TestTranscriptionRolloverLateCaptionTail(t *testing.T) {
+	for _, timing := range []string{"settled", "sent"} {
+		t.Run(timing, func(t *testing.T) {
+			j, frames := newLiveFinalizeJob(t)
+			w0 := &trWin{n: 0, from: 0, to: trAt(6.1)}
+			w1 := &trWin{n: 1, from: w0.to, to: trAt(10.1)}
+			j.windows, j.nextWin = []*trWin{w0, w1, {n: 2, from: w1.to, to: -1}}, 3
+			j.edge = trAt(17)
+			for _, line := range trScript[:4] {
+				j.vad.spans = append(j.vad.spans, [2]int64{trAt(line.Start), trAt(line.End)})
+			}
+			// The replacement started at 6.7 s, so it only owns window 2 onward.
+			slot := &trSlot{kind: trCaption}
+			old := newSettledLiveSession(j, trCaption, slot, 0, 1, j.edge)
+			slot.old = []*trSession{old}
+			slot.cur = newSettledLiveSession(j, trCaption, slot, 2, -1, j.edge)
+			slot.cur.feed = trAt(6.7)
+			j.slots = []*trSlot{slot}
+			for range 2 {
+				v := &trSlot{kind: trVerbatim}
+				v.cur = newSettledLiveSession(j, trVerbatim, v, 0, -1, j.edge)
+				for i, line := range trScript[:3] {
+					v.cur.replies = append(v.cur.replies, &trReply{window: i / 2, whole: line.Text, done: true})
+				}
+				settleWindowFor(v.cur, w0)
+				settleWindowFor(v.cur, w1)
+				j.slots = append(j.slots, v)
+			}
+			caption := func(text string, at float64) {
+				j.caption(old, tevent{kind: tevCaption, item: "reused", text: text}, trAt(at), trAt(at))
+			}
+			caption(trScript[0].Text, 1)
+			caption("Bo o", 4.02)
+			settleWindowFor(old, w0)
+			settleWindowFor(old, w1)
+			sendFirst := func() {
+				if !j.finalizeOne(w0) {
+					t.Fatal("first window did not settle")
+				}
+				j.windows = j.windows[1:]
+			}
+			if timing == "sent" {
+				sendFirst()
+			}
+			caption(trScript[1].Text, 7.7)
+			if parts := old.capCur.parts; !reflect.DeepEqual(parts, []trPart{{window: 0}, {window: 1, from: 4}}) {
+				t.Fatalf("did not exercise a late caption split: %+v", parts)
+			}
+			caption(trScript[2].Text, 10.7)
+			if timing == "settled" {
+				sendFirst()
+			}
+			if !j.finalizeOne(w1) {
+				t.Fatal("second window did not settle")
+			}
+			sameTexts(t, frames(), trScript[:3])
+			if trDropped(j.trTally) != 0 || trCaptionsSent(j.trTally) != 0 {
+				t.Fatalf("a stale tail displaced healthy verbatim replies: %+v", j.live)
+			}
+		})
+	}
+}
+
+func TestCaptionTailPreservesNewSpeech(t *testing.T) {
+	const previous = "下周三见。"
+	for _, tc := range []struct {
+		name                     string
+		prevWin                  int
+		continued, newItem, want string
+	}{
+		{"late completion only", 1, previous, "", ""},
+		{"same words again", 1, previous, "reused", previous},
+		{"another speaker repeats", 1, previous, "different", previous},
+		{"corrected date", 1, "下周二见。", "", "二见。"},
+		{"additional words", 1, previous + "再见。", "", "三见。再见。"},
+		{"earlier match across a silent window", 0, previous, "", "三见。"},
+		{"caption fallback", -1, previous, "", "三见。"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, s := trCaptionJob()
+			j.prev, j.prevWin = []string{previous}, tc.prevWin
+			w := j.windows[0]
+			w.n, w.from, j.nextWin = 2, trAt(10.1), 3
+			s.items = []*trItem{{id: "reused", text: tc.continued, parts: []trPart{{window: 1}, {window: 2, from: 2}}, closed: true}}
+			if tc.newItem != "" {
+				j.caption(s, tevent{kind: tevCaption, item: tc.newItem, text: previous}, trAt(11), trAt(11))
+			}
+			if got := j.captionText(s, w); got != tc.want {
+				t.Fatalf("caption = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
