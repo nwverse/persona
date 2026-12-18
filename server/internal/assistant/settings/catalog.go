@@ -805,7 +805,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Close an Agent's terminal when it ends",
 			About: "off (the default): an Agent's terminal tab stays open after it stops, with the shell it ran in, until the user " +
 				"closes it. on: when an Agent Persona started ends, Persona closes the tab it opened for it, the way Archive and " +
-				"close does: when its task is done or cancelled (an idle Agent), when it is stopped for being idle (idle_close_hours), " +
+				"close does: when its task is done or cancelled (an idle Agent), when it is stopped for being idle or completed " +
+				"(idle_close_hours / done_close_minutes), " +
 				"and when it quits by itself or is told to (/exit). " +
 				"Never closed: a busy Agent (working, waiting for an answer, background work, subagents or workflows running, a " +
 				"/loop, queued messages, a server it runs), one the user stopped with Stop, and " +
@@ -1125,6 +1126,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
+				"session_memory_bytes (unset by default; machines.<id>.session_memory_bytes overrides the global value) estimates one coding session and, when set, makes the hard memory line protect min_memory_bytes plus recent startup reservations; heavy sessions retain their 6 GiB minimum budget. " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
 				"min_free_disk_bytes (no line by default; nil or 0 disables globally, and 0 on machines.<id> opts that computer out of a global line; windows still require positive values) refuses a computer while any writable disk in its sample has less free space or when no valid writable disk reading is reported. " +
 				"machines.<id>.dedicated_capabilities (empty by default) isolates a dedicated computer from automatic placement, scheduler assignments, reroutes, health detours, recommendations, and channel auto-selection unless a task requests at least one matching capability or explicitly targets that computer (directly or via candidate_machines). " +
