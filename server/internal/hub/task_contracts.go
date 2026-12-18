@@ -34,9 +34,8 @@ func (h *Hub) updateManagerTasksKernel(c *busConn, enabled bool) bool {
 	return before != c.presence.offersTaskContracts()
 }
 
-// taskContractsFeatures uses the same participants as listManagers. The roster carries each manager's own flag for
-// clients addressing a single manager or a selected set; the shared predicate and fold live in hub/taskcaps so the
-// hub root package stays at its size baseline.
+// taskContractsFeatures uses the same participants as listManagers; the roster carries each manager's own flag for
+// clients addressing a single manager or a selected set, and the shared predicate/fold live in hub/taskcaps.
 func (h *Hub) taskContractsFeatures() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -56,7 +55,7 @@ func (h *Hub) taskContractsFeatures() []string {
 		}
 		presences = append(presences, c.presence.taskCapsPresence())
 	}
-	contracts, writes, search, summaryV2 := taskcaps.Aggregate(presences)
+	contracts, writes, search, summaryV2, rounds := taskcaps.Aggregate(presences)
 	if !contracts {
 		return nil
 	}
@@ -64,15 +63,16 @@ func (h *Hub) taskContractsFeatures() []string {
 	if writes {
 		out = append(out, assistantwire.CapabilityTaskWriteRoutes)
 	}
-	// A merged list is searched only when every manager in it searches its own: the hub passes q on and filters
-	// nothing itself (it has no notes to match).
+	// Search merges only when every manager searches: the hub passes q on and filters nothing itself.
 	if search {
 		out = append(out, assistantwire.CapabilityTaskSearch)
 	}
-	// The quiet/priority scalars are additive and omitted by older managers; the hub names the v2 summary only when
-	// every merged manager projects them, so a client can rely on the pair across the merged list (#34745).
+	// Name the v2 summary only when every manager projects the additive quiet/priority scalars (#34745).
 	if summaryV2 {
 		out = append(out, assistantwire.CapabilityTaskSummaryV2)
+	}
+	if rounds { // every manager serves the canonical /tasks/{id}/rounds page (#34745)
+		out = append(out, assistantwire.CapabilityTaskRounds)
 	}
 	return out
 }

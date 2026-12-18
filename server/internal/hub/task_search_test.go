@@ -58,7 +58,7 @@ func TestCoreTaskSearchNeedsEveryManager(t *testing.T) {
 	connect := func(id, token, epoch string, search bool) {
 		t.Helper()
 		r := dialRawBusWith(t, srv, token, answer(id))
-		caps := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes}
+		caps := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes, assistantwire.CapabilityTaskRounds}
 		if search {
 			caps = append(caps, assistantwire.CapabilityTaskSearch)
 		}
@@ -114,8 +114,8 @@ func TestCoreTaskSearchNeedsEveryManager(t *testing.T) {
 	if got := searching(); !got[personal] || !got[team] {
 		t.Fatalf("roster search flags %v, want both", got)
 	}
-	if !slices.Contains(h.taskContractsFeatures(), assistantwire.CapabilityTaskSearch) {
-		t.Fatal("tasks_search_v1 missing with every manager searching")
+	if !slices.Contains(h.taskContractsFeatures(), assistantwire.CapabilityTaskSearch) || !slices.Contains(h.taskContractsFeatures(), assistantwire.CapabilityTaskRounds) {
+		t.Fatal("tasks_search_v1/tasks_rounds_v1 missing with every manager capable")
 	}
 	taskHTTP(t, mux, http.MethodGet, "/api/v1/tasks?filter=closed&q=Release+notes", h.cfg.Token, "", "", "", http.StatusOK)
 	mu.Lock()

@@ -535,10 +535,10 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/assistant/placement/{todo_id}/defer":  "manager",
 		"GET /api/v1/todos":                                 "manager", "GET /api/v1/todos/{id}/decisions": "manager",
 		"GET /api/v1/todos/{id}": "manager", "GET /api/v1/todos/places": "manager", // TestTodoViewRoutesStayOnTheirManager
-		"GET /api/v1/todos/{id}/timeline":                     "manager", // TestTodoViewRoutesStayOnTheirManager
-		assistantwire.RouteTaskList:                           "manager", // TestCoreTaskReadsRouteAndMergeByManager
-		assistantwire.RouteTaskDetail:                         "manager",
-		assistantwire.RouteTaskTimeline:                       "manager",
+		"GET /api/v1/todos/{id}/timeline": "manager", // TestTodoViewRoutesStayOnTheirManager
+		assistantwire.RouteTaskList:       "manager", // TestCoreTaskReadsRouteAndMergeByManager
+		assistantwire.RouteTaskDetail:     "manager",
+		assistantwire.RouteTaskTimeline:   "manager", assistantwire.RouteTaskRounds: "manager", // W2-S3 rounds is the same {id} todo read as timeline
 		assistantwire.RouteTaskListDecisions:                  "manager",
 		assistantwire.RouteTaskCreate:                         "manager",
 		assistantwire.RouteTaskEdit:                           "manager",

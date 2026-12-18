@@ -611,7 +611,7 @@ func TestTodoItemRelayedToItsManager(t *testing.T) {
 	if resp, body := todoViewGet(t, h, srv, "/api/v1/todos", nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("list: %d %s", resp.StatusCode, body)
 	}
-	for _, path := range []string{"/api/v1/todos/todo_b1", "/api/v1/todos/todo_b1/timeline?before=r%3Afeed%3Af1&limit=5", "/api/v1/todos/todo_b1/deliverables"} {
+	for _, path := range []string{"/api/v1/todos/todo_b1", "/api/v1/todos/todo_b1/timeline?before=r%3Afeed%3Af1&limit=5", "/api/v1/todos/todo_b1/deliverables", "/api/v1/tasks/todo_b1/rounds", "/api/v1/tasks/todo_b1/reports/r1"} { // W2-S3 twins follow the same owner stamp
 		resp, body := todoViewGet(t, h, srv, path, nil)
 		calls := archiveHTTPCalls(t, b)
 		last := calls[len(calls)-1]
