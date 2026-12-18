@@ -1261,7 +1261,7 @@ internal class SpaceProDemoTransport(
     private val state: MutableStateFlow<SpatialUiState>,
     private val replyText: String,
 ) : ChatTransport by delegate, MessageTransport by delegate {
-    private val acceptedClientIds = HashSet<String>()
+    private val seenClientMessageIds = HashMap<String, Unit>()
 
     override suspend fun items(session: SessionKey, query: ItemsQuery): ItemsResponse {
         val local = synchronized(hubStorageLock) { syntheticItems[session]?.toList() }
@@ -1301,7 +1301,7 @@ internal class SpaceProDemoTransport(
                     error = "Empty message",
                 )
             }
-            if (!acceptedClientIds.add(request.clientMessageId)) {
+            if (seenClientMessageIds.put(request.clientMessageId, Unit) != null) {
                 return@synchronized MessageTransportResult.Accepted
             }
             val prevSeq = list.lastOrNull()?.seq ?: 0
