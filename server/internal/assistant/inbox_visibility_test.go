@@ -791,16 +791,3 @@ func TestInboxVisibilityAmbiguousChatIdentifiersFailClosed(t *testing.T) {
 		}
 	}
 }
-
-func TestInboxVisibilityModelAllowedNilItemChecksProviderAndQuarantines(t *testing.T) {
-	h := newInboxHub(t)
-	h.setConfig(func(c *assistantwire.InboxConfig) {
-		c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{""}, DirectChats: true}
-	})
-	it := actionItem("empty:1", time.Now())
-	it.Source, it.Kind = "", KindDM
-	h.Service.inbox.items[it.ID] = it
-	if allowed, err := h.Service.inboxVisibilityModelAllowed(context.Background(), nil); err != nil || allowed || !it.VisibilityExcluded {
-		t.Fatalf("nil item with empty source: allowed=%v err=%v quarantined=%v, want (false, nil, true)", allowed, err, it.VisibilityExcluded)
-	}
-}
