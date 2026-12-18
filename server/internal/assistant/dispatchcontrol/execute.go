@@ -191,3 +191,35 @@ func Recover(ctx context.Context, store any, h *assistantwire.TodoContextHandoff
 	}
 	return st.RecoverDispatch(ctx, string(h.TodoID), string(h.ID), string(h.TargetMachine), string(h.TargetSession))
 }
+
+// HandoffTarget validates the checked owner-handoff result and returns the
+// canonical target machine/session. A rejected or incomplete handoff is ErrRejected.
+func HandoffTarget(h *assistantwire.TodoContextHandoff, err error) (string, string, error) {
+	if err != nil {
+		return "", "", err
+	}
+	if h == nil || h.DeliveryStatus != "accepted" || h.TargetSession == "" || h.TargetMachine == "" {
+		return "", "", ErrRejected
+	}
+	return string(h.TargetMachine), string(h.TargetSession), nil
+}
+
+// NeedsRecover reports whether a dispatch-checked handoff hit an existing
+// non-accepted but targeted row that recovery can reconcile.
+func NeedsRecover(dispatchCheck func(context.Context) error, claimOK bool, h *assistantwire.TodoContextHandoff) bool {
+	return dispatchCheck != nil && claimOK && h != nil && h.DeliveryStatus != "accepted" && h.TargetSession != ""
+}
+
+// RecoveredHandoff recovers an existing dispatch handoff row and re-reads it
+// by operation. Unavailable is true when recovery succeeded but the row could
+// not be re-read (the host answers 503); otherwise a non-nil error is a
+// recovery failure (409).
+func RecoveredHandoff(ctx context.Context, store any, existing *assistantwire.TodoContextHandoff, get func(context.Context, string, string) (*assistantwire.TodoContextHandoff, error), todoID, op string) (h *assistantwire.TodoContextHandoff, unavailable bool, err error) {
+	if err = Recover(ctx, store, existing); err != nil {
+		return nil, false, err
+	}
+	if h, err = get(ctx, todoID, op); err != nil || h == nil {
+		return nil, true, ErrRejected
+	}
+	return h, false, nil
+}

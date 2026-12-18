@@ -181,14 +181,15 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 				return nil, http.StatusServiceUnavailable, "handoff_unavailable", err
 			}
 			if existing != nil {
-				if req.dispatchCheck != nil && claimErr == nil && existing.DeliveryStatus != handoffDeliveryAccepted && existing.TargetSession != "" {
-					if err := dc.Recover(ctx, s.store(), existing); err != nil {
-						return nil, http.StatusConflict, "dispatch_changed", err
+				if dc.NeedsRecover(req.dispatchCheck, claimErr == nil, existing) {
+					recovered, unavailable, rerr := dc.RecoveredHandoff(ctx, s.store(), existing, s.getTodoContextHandoffByOp, todoID, req.OperationID)
+					if rerr != nil {
+						if unavailable {
+							return nil, http.StatusServiceUnavailable, "handoff_unavailable", rerr
+						}
+						return nil, http.StatusConflict, "dispatch_changed", rerr
 					}
-					existing, err = s.getTodoContextHandoffByOp(ctx, todoID, req.OperationID)
-					if err != nil || existing == nil {
-						return nil, http.StatusServiceUnavailable, "handoff_unavailable", dc.ErrRejected
-					}
+					existing = recovered
 				}
 				return replayOwnerHandoff(*existing, req.Rerun)
 			}
@@ -524,23 +525,14 @@ func (s *Service) dispatchExecutor() *dc.Executor {
 	return dc.NewExecutor(s.ext, s.store(), s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.ReworkRouting,
 		func(id, machine, session string) ([]string, bool) {
 			todo, ok := s.todoNow(id)
-			if !ok || !machineHandoffOwnsAgent(todo, machine, session) {
+			if !ok {
 				return nil, false
 			}
-			if todo.Supervision == nil {
-				return nil, true
-			}
-			return todo.Supervision.DoneWhen, true
+			return settledTodoView(todo).Criteria(machine, session)
 		},
 		func(ctx context.Context, id, key string, next models.TierCandidate, brief string, check func(context.Context) error) (string, string, error) {
 			req := todoHandoffPostRequest{OperationID: "dispatch_" + key, Launcher: next.Launcher, Model: next.Model, Effort: next.Effort, Prompt: brief, DeferOnMissingSources: true, dispatchCheck: check}
 			h, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
-			if err != nil {
-				return "", "", err
-			}
-			if h == nil || h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession == "" || h.TargetMachine == "" {
-				return "", "", dc.ErrRejected
-			}
-			return string(h.TargetMachine), string(h.TargetSession), nil
+			return dc.HandoffTarget(h, err)
 		})
 }

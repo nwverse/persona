@@ -1516,34 +1516,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 
 // reworkEscalate reports whether the opt-in ladder handled delivery or an owner handoff.
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (bool, context.Context) {
-	// Only the original supervisor review path publishes shadow samples.
-	var samples any
-	if _, ok := ctx.Value(reworkReviewerKey{}).(resumeReview); ok {
-		samples = s.store()
-	}
-	ctx, _, observeErr := dc.Quality(ctx, samples, t.ID, t.Project, len(v.Reviews), func(i int) (string, string, int, time.Time, []ReviewCheck) {
-		r := v.Reviews[i]
-		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
-			return reviewAccepted, "", 0, *t.ReopenedAt, nil
-		}
-		return r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect), r.Round, r.At, r.Checks
-	})
-	if observeErr != nil {
-		s.logf("dispatch review observation unavailable: %T", observeErr)
-	}
-	cfg, err := reworkescalation.Load(ctx, s.store())
-	if err != nil || !cfg.Enabled() {
-		return false, ctx
-	}
-	vs, ks := make([]string, len(v.Reviews)), make([]string, len(v.Reviews))
-	for i, r := range v.Reviews {
-		vs[i], ks[i] = r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect)
-	}
-	action, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
-	if err != nil {
-		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
-	}
-	return done, dc.RetryContext(ctx, s.store(), t.ID, action, err)
+	_, publishSamples := ctx.Value(reworkReviewerKey{}).(resumeReview)
+	reviews := v.Reviews
+	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(reviews), func(i int) dc.ReworkReview {
+		r := reviews[i]
+		return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
+	}, kind, text, publishSamples, s.logf)
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {

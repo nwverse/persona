@@ -234,11 +234,8 @@ func (s *Service) resolveWaitMachine(ctx context.Context, caller, requested stri
 
 func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) {
 	if a.Background != "" {
-		if strings.TrimSpace(a.Until) == "" {
-			a.Until = defaultAgentWait.String()
-		}
-		until, err := parseParkUntil(a.Until, now)
-		return Parked{Reason: clipOneLine(a.Reason, 200), Until: until, WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: "external_event", Target: "background_task:" + a.Background, Wake: a.Reason, NextActor: nextActorExternal}}, err
+		p, err := dc.BuildBackgroundPark(dc.NewBackgroundParkArgs(a.Background, a.Reason, a.Until, defaultAgentWait, now, clipOneLine, parseParkUntil))
+		return Parked{Reason: p.Reason(), Until: p.Until(), WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: "external_event", Target: p.Target(), Wake: p.Evidence(), NextActor: nextActorExternal}}, err
 	}
 	watchMachine, deployCommit := "", ""
 	if a.Watch != nil {
@@ -521,14 +518,9 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 			s.restoreAgentWaitTodo(ctx, t, r)
 			continue
 		}
-		hit := false
-		if w.Outcome == "" && w.Background != "" {
-			var err error
-			hit, err = dc.BackgroundHit(ctx, s.store(), t.ID, t.Supervision.Supervisor, w.ID, w.Background, r.Until)
-			if err != nil {
-				s.logf("background wait status: %T", err)
-				continue
-			}
+		hit, skip := dc.BackgroundSweepHit(ctx, s.store(), w.Outcome == "" && w.Background != "", t.ID, t.Supervision.Supervisor, w.ID, w.Background, r.Until, s.logf)
+		if skip {
+			continue
 		}
 		if w.Outcome == "" && (hit || w.Background == "" && agentWaitConditionMet(t, r)) {
 			if _, changed, err := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool {

@@ -393,7 +393,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Host != "" {
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
-	if firstTry && !retry && !t.reconnectReplay && t.HandoffID == "" && t.ReuseTodo == "" && t.TodoID != "" {
+	if dc.StartObserveGuard(firstTry, retry, t.reconnectReplay, t.HandoffID, t.ReuseTodo, t.TodoID) {
 		if observe := s.initialDispatch(ctx, t, params); observe != nil {
 			defer func() {
 				if err == nil {
@@ -890,15 +890,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		Instead *proto.StartInstead `json:"instead"`
 	}
 	picked, _ := params["launcher"].(string)
-	var target *dc.Receipt
-	if t.run != nil || t.HandoffID != "" {
-		target = dc.RequestTarget(ctx, s.store(), params)
-		if target != nil && t.StartOpID != "" {
-			// A replay can return the old session after defaults changed. The
-			// freshly resolved arguments do not prove the original target.
-			target = &dc.Receipt{}
-		}
-	}
+	target := dc.ResolveStartTarget(ctx, s.store(), params, t.run != nil || t.HandoffID != "", t.StartOpID)
 	if target == nil {
 		t.dispatchActionKey = ""
 	}

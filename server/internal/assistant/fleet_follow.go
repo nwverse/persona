@@ -106,43 +106,34 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 	if s.devs == nil || !s.fleetOn() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
-	defer cancel()
-	followed := s.followed(machine, session)
-	t, ok := s.openTodoOfAgent(machine, session)
-	eligible := func(t Todo) bool {
-		v := t.Supervision
-		return v != nil && v.state(t) == "" && v.Waits == nil && t.WaitState == nil && t.Phase != assistantwire.TaskPhaseWaiting && machineHandoffOwnsAgent(t, machine, session)
+	dc.ObserveSettled(parent, s.store(), machine, session, s.followed(machine, session),
+		func(m, sid string) (dc.SettledTodo, bool) {
+			t, ok := s.openTodoOfAgent(m, sid)
+			return settledTodoView(t), ok
+		},
+		func(ctx context.Context, m, sid string) (dc.SettledPage, error) {
+			page := SessionItems{SessionID: sid}
+			return page, s.nodeCall(ctx, m, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &page)
+		},
+		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
+		s.logf)
+}
+
+// settledTodoView projects the root to-do ledger into the dispatchcontrol DTO.
+func settledTodoView(t Todo) dc.SettledTodo {
+	v := dc.NewSettledTodo(t.ID, t.Project, t.DoneAt != nil, string(t.Phase)).WithWaitState(t.WaitState != nil)
+	if s := t.Supervision; s != nil {
+		var lastReviewAt time.Time
+		if n := len(s.Reviews); n > 0 {
+			lastReviewAt = s.Reviews[n-1].At
+		}
+		v = v.WithSupervision(s.state(t), s.Waits != nil, s.Round, lastReviewAt, s.DoneWhen)
 	}
-	observe := ok && eligible(t) && dc.ShadowProject(ctx, s.store(), t.Project)
-	if followed && !observe {
-		return
+	agents := make([]dc.SettledAgent, 0, len(t.Agents))
+	for _, a := range t.Agents {
+		agents = append(agents, dc.NewSettledAgent(a.MachineID, a.SessionID, a.active(), a.LinkedAt))
 	}
-	page := SessionItems{SessionID: session}
-	if err := s.nodeCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &page); err == nil {
-		if !followed {
-			s.observeToolItems(machine, nil, page)
-		}
-		if !observe || page.HasNewer || page.SessionID != session {
-			return
-		}
-		now, ok := s.openTodoOfAgent(machine, session)
-		if !ok || now.ID != t.ID || !eligible(now) || now.Supervision.Round != t.Supervision.Round {
-			return
-		}
-		for _, a := range now.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.active() {
-				since := a.LinkedAt
-				if n := len(now.Supervision.Reviews); n > 0 && now.Supervision.Reviews[n-1].At.After(since) {
-					since = now.Supervision.Reviews[n-1].At
-				}
-				if _, err := dc.Turn(ctx, s.store(), now.ID, now.Project, machine, session, since, page.Items); err != nil {
-					s.logf("dispatch turn observation unavailable: %T", err)
-				}
-				return
-			}
-		}
-	}
+	return v.WithAgents(agents)
 }
 
 // followedItems: new items of a session; to the channels when it is followed (or an assistant conversation's answers

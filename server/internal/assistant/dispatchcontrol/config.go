@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Config binds policy aliases to operator-owned collaboration roles. A plugin
@@ -90,4 +91,42 @@ func PrepareMode(ctx context.Context, st SettingStore, raw json.RawMessage) (str
 		}
 		return "Dispatch settings saved for future decisions", nil
 	}, nil
+}
+
+// ModeChangeCard renders the owner-facing dispatch-mode change card text.
+func ModeChangeCard(l i18n.Lang, before, after string) string {
+	return i18n.T(l, "assistant-settings_tool.change_dispatch_mode", i18n.Args{"before": before, "after": after})
+}
+
+// ModeChange is the root settings-change record the mode setter builds.
+type ModeChange struct {
+	unchanged bool
+	before    string
+	after     string
+	apply     func(context.Context) (string, error)
+}
+
+// Unchanged reports whether the mode already equals the requested value.
+func (m ModeChange) Unchanged() bool { return m.unchanged }
+
+// Before is the previous mode value.
+func (m ModeChange) Before() string { return m.before }
+
+// After is the requested mode value.
+func (m ModeChange) After() string { return m.after }
+
+// Apply commits the mode change.
+func (m ModeChange) Apply() func(context.Context) (string, error) { return m.apply }
+
+// PrepareModeChange prepares the mode setting and the exact change record
+// fields the root ownChange needs (card text is rendered by the root lang).
+func PrepareModeChange(ctx context.Context, st SettingStore, raw json.RawMessage) (ModeChange, error) {
+	before, after, apply, err := PrepareMode(ctx, st, raw)
+	if err != nil {
+		return ModeChange{}, err
+	}
+	if apply == nil {
+		return ModeChange{unchanged: true}, nil
+	}
+	return ModeChange{before: before, after: after, apply: apply}, nil
 }
