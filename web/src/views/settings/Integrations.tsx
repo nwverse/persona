@@ -8,10 +8,11 @@ import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { connectorBrand } from "../../lib/connectors";
 import { extensionDetail, type HubExtensionDetail, type JsonObject } from "../../lib/extensions";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
+import { isKnownCapabilityState } from "../../lib/capabilities-catalog";
 import type { IntegrationCategoryID } from "../../lib/capabilities-catalog-wire";
 import type { IntegrationFilterCapability as IntegrationCapability } from "../../lib/integrations-projection-wire";
 import { lazyPage } from "../../lib/lazy-page";
-import { chooseManager, otherManager, useShownManager } from "../../lib/manager-choice";
+import { chooseManager, otherManager, sameManager, useShownManager } from "../../lib/manager-choice";
 import { managerOf, useRoster } from "../../lib/managers";
 import { Button, cx, IconButton, Loading, Pill } from "../../ui/atoms";
 import { BrandMark } from "../../ui/BrandMark";
@@ -387,6 +388,23 @@ function IntegrationExtensionPage({
       </ExtensionOwnerScope>
     </>
   );
+}
+
+// The module may live on an extension with a different ID. A declared contribution is a
+// settings destination only, never proof of a working call or of a specific package version.
+function voiceSettingsItem(item: IntegrationItem, manager: string) {
+  if (!sameManager(item.manager, manager)) return false;
+  if (item.moduleLifecycle?.module_id === "voice") return true;
+  return item.kind === "extension" && (item.extension?.kind === "voice" ||
+    item.contributions?.some(({ point, count }) => point === "voice" && count > 0));
+}
+
+function voiceSettingsHint(item: IntegrationItem) {
+  if (item.moduleLifecycle?.restart_required) return t("settings-integrations.restart_pending_hint");
+  // "Available" in the settings catalog does not imply a working call.
+  if (item.availabilityState === "available") return t("settings-extensionmarket.open_settings");
+  if (item.availabilityState && !isKnownCapabilityState(item.availabilityState)) return t("settings-integrations.voice_setup_unknown");
+  return item.statusText;
 }
 
 export function Integrations(props: IntegrationsProps) {
@@ -1032,6 +1050,18 @@ function IntegrationsForManager({
       : "settings-integrations.group_other";
   const emptyFiltered = supportsCategories ? hasActiveCapabilityFilter : activeFilter !== "all";
 
+  const canCheckVoice = loaded && !loading && !catalogError && !loadErrors.length &&
+    roster?.managers.find((m) => m.id === managerId)?.online === true;
+  const voiceItems = canCheckVoice ? items.filter((item) => voiceSettingsItem(item, managerId)) : [];
+  // The old integrations projection has no extension kind or declared contribution points.
+  const offerVoiceMarket = canCheckVoice && !voiceItems.length && data.catalogMode !== "projection" && showMarketButton;
+  const voiceTitle = t("settings-integrations.voice_setup_title");
+  const voiceQuery = searchQuery.trim().toLocaleLowerCase();
+  const lookingForVoice = [
+    voiceTitle, t("settings-integrations.module_voice_title"), t("settings-integrations.voice_setup_name"),
+    t("settings-integrations.voice_setup_keyword"), "voice",
+  ].some((term) => term.toLocaleLowerCase() === voiceQuery);
+
   const listBody = (
     <>
       {catalogError && (
@@ -1063,7 +1093,7 @@ function IntegrationsForManager({
         </Group>
       )}
 
-      {data.canShowEmpty && filtered.length === 0 && !catalogError && (
+      {data.canShowEmpty && filtered.length === 0 && !catalogError && !lookingForVoice && (
         <Group anchor="integrations">
           {offline && items.length === 0 ? (
             <OfflineState offline={offline} ring="ring-surface" className="py-8" />
@@ -1209,6 +1239,22 @@ function IntegrationsForManager({
           {advancedRows.map((item) => renderRow(item))}
         </AdvancedBuiltinGroup>
       )}
+
+      <Group anchor="voice-setup" title={voiceTitle} collapsible={!lookingForVoice}>
+        <SettingsHint>
+          {!canCheckVoice ? t("settings-integrations.voice_setup_unknown")
+            : voiceItems.length ? t("settings-integrations.voice_setup_existing")
+            : t(offerVoiceMarket ? "settings-integrations.voice_setup_missing" : "settings-integrations.voice_setup_check",
+              { name: t("settings-integrations.voice_setup_name") })}
+        </SettingsHint>
+        {voiceItems.map((item) => (
+          <Row key={item.key} icon="voice" label={item.name} hint={voiceSettingsHint(item)} wrapHint
+            onClick={() => go(item.view, compactList ? "replace" : "push")} />
+        ))}
+        {offerVoiceMarket && (
+          <Row icon="search" label={t("settings-integrations.browse_market_action")} onClick={() => go({ kind: "catalog" })} />
+        )}
+      </Group>
 
       {!hasInboxSources && (
         <Group anchor="sent">
