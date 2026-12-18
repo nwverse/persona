@@ -740,6 +740,14 @@ refreshing it in place.
 Moving a lazy entry also moves its path in `web/src/i18n/early-entries.json`. Vitest can resolve the new import even
 while the production build rejects the old catalog entry.
 
+## A dynamic import of a first-screen module keeps all of its exports there (#34631)
+
+#34361 bound the recorder's triage loader in `App.tsx` with `const m = await import("./lib/todo-triage")` and read three
+names off `m`. The module was already on the first screen, so the import loaded nothing new, but the build keeps every
+export of a dynamically imported module, and the parts of `lib/todo-triage.ts` that only lazy pages use came back onto
+the first screen (+1,798 raw bytes, about 380 B counted for ja). Hand such a loader the statically imported bindings
+instead (`async () => ({ triage, … })`).
+
 ## A change's first-screen cost depends on the main it is measured on (#6348)
 
 The paged Agents list's groups measured +1,402 B for ja on one `main`, then +1,510 B, +1,396 B and +1,501 B on the
@@ -1742,7 +1750,7 @@ current sign-in. Test with a different assistant selected and let a retired read
 
 - A drag that sets React state on every `pointermove` re-renders whatever owns that state. The sidebar sits in the app shell, so keeping its width in shell state would re-render the whole app on every move. Instead, a leaf component (`views/SidebarResize.tsx`) writes the width straight to a CSS variable on the column (`--sidebar-w`, read by `lg:w-[var(--sidebar-w,284px)]`) while dragging, and writes the store (`lib/layout.ts`) once when the drag ends. To catch a regression, count renders or DOM mutations in the shell over a 30-step drag; it should stay at zero.
 - On the first commit a child's `useLayoutEffect` runs before React attaches its parent's ref, so a child that reads `parentRef.current` there gets `null` and the column renders without its width. Pass the column's `id` (`useId`) and look it up with `document.getElementById` instead.
-- Modules mocked by `AppShellRenders.test` (for example `views/SidePanel`) expose only the exports the mock defines, so a new shell component that imports a constant from such a module fails with `No "X" export is defined on the mock`. Shared layout constants (`CHAT_MIN`, `PANEL_MIN`) belong in `lib/layout.ts`.
+- Modules mocked by `AppShellRenders.test` (for example `views/shell/overlays/SidePanel`) expose only the exports the mock defines, so a new shell component that imports a constant from such a module fails with `No "X" export is defined on the mock`. Shared layout constants (`CHAT_MIN`, `PANEL_MIN`) belong in `lib/layout.ts`.
 
 ## Rows that keep their memo across pushes (2026-11-10, #2914)
 

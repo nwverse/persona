@@ -141,7 +141,7 @@ describe("overlays keep below the macOS titlebar", () => {
     expect(css).toMatch(new RegExp(`\\[data-sidebar-root\\]::before,[\\s\\S]{0,200}height: ${MAC_TITLEBAR_PX}px;\\s+-webkit-app-region: drag;`));
     // centred dialogs and the palette start below it on a short window
     const atoms = readFileSync(resolve(__dirname, "../ui/atoms.tsx"), "utf8");
-    const palette = readFileSync(resolve(__dirname, "../views/Palette.tsx"), "utf8");
+    const palette = readFileSync(resolve(__dirname, "../views/shell/overlays/Palette.tsx"), "utf8");
     expect(atoms).toContain("pt-[max(12vh,calc(var(--mac-titlebar-inset)+(--spacing(2))))]");
     expect(palette).toContain("pt-[max(14vh,calc(var(--mac-titlebar-inset)+(--spacing(2))))]");
   });
