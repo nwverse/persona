@@ -717,7 +717,10 @@ func TestDistBudget(t *testing.T) {
 	// while inbox/guest and real authority/content drift still require Edit. Merged normally onto
 	// the latest main (which already carries #34579); the merged tree with this fix measures
 	// 526,290 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 526_290
+	// Bounding cold-worker MCP discovery replacement with a generation budget/cooldown and enlarging the
+	// cold-start receipt/backoff windows (`integrations/antigravity/lib/acp.js`, cold discovery incident
+	// 2026-12-18) adds 369 B packed (526,290 B -> 526,659 B, exact measured size, Go 1.27.1).
+	const budget = 526_659
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
