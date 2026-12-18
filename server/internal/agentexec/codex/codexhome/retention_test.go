@@ -101,6 +101,37 @@ func TestCheckTempFixturesFailsOnlyForThisProcessPrefix(t *testing.T) {
 	}
 }
 
+func TestStaleDiscoveredHomesFollowsSessionsSymlink(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	home := filepath.Join(root, "home")
+	target := filepath.Join(root, "sessions-target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(target, "rollout-fresh.jsonl")
+	if err := os.WriteFile(rollout, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(rollout, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(home, "sessions")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	old := now.Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(home, old, old); err != nil {
+		t.Fatal(err)
+	}
+	got := StaleDiscoveredHomes([]string{home}, nil, map[string]bool{}, "", "", now)
+	if len(got) != 0 {
+		t.Fatalf("fresh rollout through a symlinked sessions directory looked idle: %v", got)
+	}
+}
+
 func TestRemoveStaleTempDirsOnlyRemovesOldMatchingDirectories(t *testing.T) {
 	root := t.TempDir()
 	now := time.Now()

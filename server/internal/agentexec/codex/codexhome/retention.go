@@ -144,6 +144,11 @@ func latestHomeActivity(home string, fallback, now time.Time) time.Time {
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		return now
 	}
+	if resolved, resolveErr := filepath.EvalSymlinks(sessions); resolveErr == nil {
+		sessions = resolved
+	} else if !errors.Is(resolveErr, fs.ErrNotExist) {
+		return now
+	}
 	visited := 0
 	incomplete := false
 	_ = filepath.WalkDir(sessions, func(path string, entry fs.DirEntry, err error) error {
