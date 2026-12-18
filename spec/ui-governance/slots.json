@@ -821,8 +821,7 @@
           "bindings": ["TasksSessionPaneToggle", "TasksDetailPaneToggle"]
         },
         "android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/CoreTasksScreen.kt": {"bindings": ["CoreTasksScreen"], "containers": ["JListPage.actions"]},
-        "android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt": {"builders": ["TodosScreen"]},
-        "android/feature/agents/src/main/kotlin/persona/feature/agents/TodoCalendar.kt": {"bindings": ["CalendarOptionsButton"]}
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt": {"builders": ["TodosScreen"]}
       }
     },
     {
