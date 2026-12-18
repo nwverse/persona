@@ -1384,17 +1384,13 @@ func TestParallelVerifyReworkHandsOffFromRecordedSingleAgent(t *testing.T) {
 	}
 	waitFor(t, "rework handoff starts from the recorded writer session", func() bool {
 		active, ok := rolePipelineAgent(todoNow(s, todo.ID))
-		return ok && active.SessionID != "writer" && len(startsOf(f)) == 3
+		bound, found := rolepipeline.StageSessionFor(mustRolePipeline(t, s, todo.ID), 0)
+		return ok && active.SessionID != "writer" && len(startsOf(f)) == 3 && found && string(bound.SessionID) == active.SessionID
 	})
 	p := mustRolePipeline(t, s, todo.ID)
 	require(t, p.State == assistantwire.RolePipelineStateRework && p.Current == 0, "pipeline after parallel changes = %+v", p)
 	last := startsOf(f)[2]
 	require(t, last["cwd"] == "/code/app" && last["permission_mode"] == "default", "rework handoff start = %+v", last)
-	require(t, func() bool {
-		ss2, ok := rolepipeline.StageSessionFor(p, 0)
-		active, _ := rolePipelineAgent(todoNow(s, todo.ID))
-		return ok && string(ss2.SessionID) == active.SessionID
-	}(), "stage 0 session does not match the active Agent")
 }
 func parallelStuckSeats(t *testing.T, s *Service, title string, started time.Time) Todo {
 	todo, head := parallelDoc(t, s, title)
