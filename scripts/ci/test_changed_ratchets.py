@@ -39,6 +39,19 @@ WEB_TS = ROOT / "web/node_modules/typescript/lib/typescript.js"
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
 HEADER = 'function Header() { return <header>' + ANCHOR + '</header>; }'
 
+CHAT_DIR = "web/src/views/chat/"
+SHELL_CHAT_DIR = "web/src/views/shell/chat/"
+# 6C-2B1 moved these composer/status hosts under views/shell/chat; the others stay in views/chat for 6C-2B2.
+SHELL_CHAT_HOSTS = frozenset({
+    "ForwardHost.tsx", "ReplyBar.tsx", "Composer.tsx", "ComposerPanel.tsx", "ComposerPinnedTool.tsx",
+    "CollapsibleComposer.tsx", "AgentStatusLine.tsx", "RefinedAgentStatusLine.tsx", "RunningStatusBar.tsx",
+    "StoppedAgentLine.tsx", "ReadOnlyAgentLine.tsx", "ContextRestartNotice.tsx", "QueueStrip.tsx", "QueuePanel.tsx",
+})
+
+
+def chat_host_path(file):
+    return (SHELL_CHAT_DIR if file in SHELL_CHAT_HOSTS else CHAT_DIR) + file
+
 
 def go(first, second=0, note=False):
     """A Go test file: first fixed sleeps in TestFirst, second in TestSecond, far enough apart to merge separately."""
@@ -68,8 +81,13 @@ class RepositoryCase(unittest.TestCase):
         self.write(WEB, tsx(2))
         self.write(placement.BASELINE_REL, "{}")
         self.write(slots.PATH, (ROOT / slots.PATH).read_text(encoding="utf-8"))
-        for path in (discovery.CLASSIFICATION, web.LOCK, pages.PATH):
+        for path in (discovery.CLASSIFICATION, web.LOCK):
             self.write(path, (ROOT / path).read_text(encoding="utf-8"))
+        # The page policy is audited production data that grows real records and roots whose source
+        # files do not exist in this synthetic repository. Fixtures own their policy through
+        # register()/register_roots(), so seed the neutral empty contract rather than copying the
+        # production manifest and contaminating "new root in this change" scenarios.
+        self.write(pages.PATH, json.dumps({"pages": []}))
         self.baselines(sleeps={GO: 1}, fonts={WEB: 2})
         self.commit("main")
         self.git("checkout", "-q", "-b", "change")
@@ -354,6 +372,7 @@ class RoundFileTests(RepositoryCase):
 TOKENS = "apple/PersonaTests/TokenBaseline.json"
 SHOTS = "scripts/test/committed_screenshots_baseline.txt"
 PROMPTS = changed_ratchets.PROMPT_SIZES
+TEMP_SIZE = changed_ratchets.INTERNAL_TEMP_SIZE
 
 
 class BaselineRaiseTests(RepositoryCase):
@@ -449,6 +468,57 @@ func (Module) Register(modapi.Host) error { return nil }
         self.commit("Remove the last entry")
         self.assertEqual(self.raised(), [])
 
+    def test_internal_temp_size_caps_only_shrink(self):
+        base_rows = ("# Production size caps.\n"
+                     "lark internal/modules/lark 126 51466\n"
+                     "voice internal/modules/voice 72 32404\n")
+        self.on_main(lambda: self.write(TEMP_SIZE, base_rows))
+        self.git("merge", "-q", "main")
+
+        self.write(TEMP_SIZE, "lark internal/modules/lark 130 52000\n"
+                              "voice internal/modules/voice 72 32404\n")
+        self.commit("Raise a module's frozen size cap")
+        failures, _, _ = changed_ratchets.check(self.repo, "main", "change")
+        self.assertIn("baselines only go down", failures[0])
+        self.assertEqual(failures[1:], [
+            TEMP_SIZE + ": lark/files: 126 -> 130",
+            TEMP_SIZE + ": lark/lines: 51466 -> 52000",
+        ])
+
+        self.write(TEMP_SIZE, "lark internal/modules/lark 120 50000\n"
+                              "voice internal/modules/voice 70 31000\n")
+        self.commit("Tighten both caps after code moves out")
+        self.assertEqual(self.raised(), [])
+
+        self.write(TEMP_SIZE, base_rows + "weather internal/modules/weather 3 4\n")
+        self.commit("Add a brand-new legacy module row")
+        self.assertEqual(self.raised(), [
+            TEMP_SIZE + ": adds weather/files = 3",
+            TEMP_SIZE + ": adds weather/lines = 4",
+        ])
+
+        self.write(TEMP_SIZE, "voice internal/modules/voice 72 32404\n")
+        self.commit("Remove a retired module row")
+        self.assertEqual(self.raised(), [])
+
+    def test_internal_temp_size_merge_copy_must_parse(self):
+        self.on_main(lambda: self.write(TEMP_SIZE, "lark internal/modules/lark 126 51466\n"))
+        self.git("merge", "-q", "main")
+        self.write(TEMP_SIZE, "lark internal/modules/lark 126\n")  # missing the line count
+        self.commit("Malformed size row")
+        failures, _, _ = changed_ratchets.check(self.repo, "main", "change")
+        self.assertEqual(len(failures), 1)
+        self.assertIn(TEMP_SIZE + ": the merge's copy does not read as counts", failures[0])
+
+    def test_internal_temp_size_parser(self):
+        parse = changed_ratchets.internal_temp_size_counts
+        self.assertEqual(parse("lark internal/modules/lark 126 51466\n"),
+                         {"lark": {"files": 126, "lines": 51466}})
+        for bad in ("lark internal/modules/lark 126\n", "lark d abc 10\n",
+                    "lark d -1 10\n", "lark d 1 2\nlark d 3 4\n"):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
     def test_web_shell_debt_cannot_add_or_exchange_an_import_edge(self):
         path = "web/shell-imports.baseline.json"
         edge = "modules/demo/Page.tsx -> core/ChatSlots.tsx"
@@ -525,7 +595,7 @@ func (Module) Register(modapi.Host) error { return nil }
                      sleep_ratchet.BASELINE_REL, wire_types_ratchet.BASELINE_REL, everyday_copy_ratchet.BASELINE_REL,
                      "android/core/designsystem/src/main/kotlin/persona/core/designsystem/BaselineAlignment.kt"):
             self.assertFalse(changed_ratchets.is_baseline(path), path)
-        for path in (TOKENS, SHOTS, PROMPTS, "android/module-guard-baseline.txt", "android/app/lint-baseline.xml",
+        for path in (TOKENS, SHOTS, PROMPTS, TEMP_SIZE, "android/module-guard-baseline.txt", "android/app/lint-baseline.xml",
                      "server/internal/archguard/testdata/domain_layers/baseline.txt", web_font_ratchet.BASELINE_REL,
                      "server/internal/i18n/hardcoded-baseline.json", "scripts/ci/apple_stack_frames_baseline.json"):
             self.assertTrue(changed_ratchets.is_baseline(path), path)
@@ -1054,7 +1124,7 @@ class CoreUIGovernanceTests(CommandCase):
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_global_entries_stay_in_the_shell_even_for_exempt_pages(self):
         app = "web/src/App.tsx"
-        host = "web/src/views/assistant/IncomingCallHost.tsx"
+        host = "web/src/views/shell/overlays/IncomingCallHost.tsx"
         page = "web/src/pages/mail/Report.tsx"
         exempt = "web/src/views/reports/Detail.tsx"
 
@@ -1088,7 +1158,6 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_composer_hosts_reject_unplaced_tools_and_lost_essential_paths(self):
-        chat = "web/src/views/chat/"
         edits = {
             "Composer.tsx": ("disabled={!canSend}", "disabled={hidden || !canSend}"),
             "ComposerPinnedTool.tsx": ("<Icon name={icon}", "<ExtraTool /><Icon name={icon}"),
@@ -1102,24 +1171,25 @@ class CoreUIGovernanceTests(CommandCase):
         def seed():
             self.seed_header()
             for file in edits:
-                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+                path = chat_host_path(file)
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
 
         self.on_main(seed)
         self.git("merge", "-q", "main")
-        self.edit(chat + "ComposerPinnedTool.tsx", "title={label}", 'title="Attach"')
-        self.edit(chat + "AgentStatusLine.tsx", "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
-        self.edit(chat + "RunningStatusBar.tsx", "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
-        self.edit(chat + "StoppedAgentLine.tsx", 'icon="terminal"', 'title="Open" icon="terminal"')
+        self.edit(chat_host_path("ComposerPinnedTool.tsx"), "title={label}", 'title="Attach"')
+        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat_host_path("RunningStatusBar.tsx"), "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
+        self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
         self.commit("Keep projected tools and change only copy and styling")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
         for file, (old, new) in edits.items():
-            self.edit(chat + file, old, new)
+            self.edit(chat_host_path(file), old, new)
         self.commit("Add bare tools and gate essential controls on optional visibility")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         for file in edits:
-            self.assertIn(chat + file + ":", error)
+            self.assertIn(chat_host_path(file) + ":", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_display_mode_requires_projected_switches_and_history(self):
@@ -1167,7 +1237,8 @@ class CoreUIGovernanceTests(CommandCase):
         def seed():
             self.seed_header()
             for file in edits:
-                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+                path = chat_host_path(file)
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
 
         self.on_main(seed)
         self.git("merge", "-q", "main")
@@ -1179,12 +1250,12 @@ class CoreUIGovernanceTests(CommandCase):
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
         for file, (old, new) in edits.items():
-            self.edit(chat + file, old, new)
+            self.edit(chat_host_path(file), old, new)
         self.commit("Try bare menu and export actions and unfiltered selection lists")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         for file in edits:
-            self.assertTrue(any(line.startswith(chat + file + ":") for line in error.splitlines()), error)
+            self.assertTrue(any(line.startswith(chat_host_path(file) + ":") for line in error.splitlines()), error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_stream_and_body_keep_features_out_of_markdown_edits(self):
@@ -1334,9 +1405,9 @@ class CoreUIGovernanceTests(CommandCase):
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_conversation_row_marks_in_the_merge_tree(self):
         hosts = {
-            "web/src/views/ConversationRowDecorations.tsx": 'function renderConversationRowDecorations() { return <>%s</> }',
-            "web/src/views/SidebarRows.tsx": 'function SessionRow() { const link = <RowTag>{title}%s</RowTag>; return link }',
-            "web/src/views/assistant/AllChatsPopover.tsx":
+            "web/src/views/shell/navigation/ConversationRowDecorations.tsx": 'function renderConversationRowDecorations() { return <>%s</> }',
+            "web/src/views/shell/navigation/SidebarRows.tsx": 'function SessionRow() { const link = <RowTag>{title}%s</RowTag>; return link }',
+            "web/src/views/shell/navigation/AllChatsPopover.tsx":
                 'function AllChatsPopover() { return <a role="option">{title}%s</a> }',
         }
         binding = "web/src/views/sidebar-placements.ts"
@@ -1346,8 +1417,8 @@ class CoreUIGovernanceTests(CommandCase):
 
         def render(content):
             for path, row in hosts.items():
-                prefix = ".." if "/assistant/" in path else "."
-                self.write(path, f'import {{ {placement_id} }} from "{prefix}/sidebar-placements";\n' + row % content)
+                # Every host now lives in views/shell/navigation; the shared binding is views/.
+                self.write(path, f'import {{ {placement_id} }} from "../../sidebar-placements";\n' + row % content)
 
         def seed():
             for path in (binding, placement.parity.WEB):
@@ -1373,7 +1444,7 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_registered_text_marks_keep_their_binding_and_visibility(self):
-        path = "web/src/views/SidebarRows.tsx"
+        path = "web/src/views/shell/navigation/SidebarRows.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
 
         def seed():
@@ -1399,9 +1470,9 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_moved_row_mark_must_still_import_the_sidebar_placement(self):
-        old = "web/src/views/assistant/AllChatsPopover.tsx"
-        new = "web/src/views/assistant/history/AllChatsPopover.tsx"
-        source = '''import { NAV_CONVERSATION_ROW_DIRECTION_BADGE as mark } from "../sidebar-placements";
+        old = "web/src/views/shell/navigation/AllChatsPopover.tsx"
+        new = "web/src/views/shell/navigation/history/AllChatsPopover.tsx"
+        source = '''import { NAV_CONVERSATION_ROW_DIRECTION_BADGE as mark } from "../../sidebar-placements";
             function AllChatsPopover() {
               return <a role="option">{visible && <span data-ui-placement={mark}><Icon /></span>}</a>
             }'''
@@ -1410,7 +1481,7 @@ class CoreUIGovernanceTests(CommandCase):
             self.write(old, source)
             for path in (web.SIDEBAR, placement.parity.WEB):
                 self.write(path, (ROOT / path).read_text(encoding="utf-8"))
-            self.write("web/src/views/assistant/sidebar-placements.ts",
+            self.write("web/src/views/shell/sidebar-placements.ts",
                        'export const NAV_CONVERSATION_ROW_DIRECTION_BADGE = "unrelated";')
 
         self.on_main(seed)
@@ -1419,7 +1490,7 @@ class CoreUIGovernanceTests(CommandCase):
         data["migrations"] = [{"from": old, "to": new}]
         self.write(slots.PATH, json.dumps(data))
         (self.repo / old).unlink()
-        self.write(new, source.replace("../sidebar-placements", "../../sidebar-placements"))
+        self.write(new, source.replace("../../sidebar-placements", "../../../sidebar-placements"))
         self.commit("Move the conversation renderer and update its relative import")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
@@ -1430,13 +1501,137 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertIn("row mark", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_plain_git_mv_of_unregistered_shell_file_pairs_without_a_slots_move(self):
+        panel = "web/src/views/PlainShellPanel.tsx"
+        meta = "web/src/views/plain-shell-meta.ts"
+        moved = "web/src/views/shell/overlays/PlainShellPanel.tsx"
+        source = (
+            'import { PLAIN_LABEL } from "./plain-shell-meta";\n'
+            "export function PlainShellPanel() {\n"
+            "  return (\n"
+            "    <section className=\"plain-shell\">\n"
+            '      <button type="button" onClick={runPlainAction}>{PLAIN_LABEL}</button>\n'
+            "    </section>\n"
+            "  );\n"
+            "}\n"
+        )
+
+        def seed():
+            self.write(panel, source)
+            self.write(meta, 'export const PLAIN_LABEL = "Plain";\n')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        (self.repo / "web/src/views/shell/overlays").mkdir(parents=True, exist_ok=True)
+        self.git("mv", panel, moved)
+        self.commit("Pure rename the plain shell panel")
+        self.write(moved, source.replace('"./plain-shell-meta"', '"../../plain-shell-meta"'))
+        self.commit("Rewrite the relative import after the move")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_button_smuggled_into_a_plain_move_is_still_rejected(self):
+        panel = "web/src/views/PlainShellPanel.tsx"
+        meta = "web/src/views/plain-shell-meta.ts"
+        moved = "web/src/views/shell/overlays/PlainShellPanel.tsx"
+        source = (
+            'import { PLAIN_LABEL } from "./plain-shell-meta";\n'
+            "export function PlainShellPanel() {\n"
+            "  return (\n"
+            "    <section className=\"plain-shell\">\n"
+            '      <button type="button" onClick={runPlainAction}>{PLAIN_LABEL}</button>\n'
+            "    </section>\n"
+            "  );\n"
+            "}\n"
+        )
+
+        def seed():
+            self.write(panel, source)
+            self.write(meta, 'export const PLAIN_LABEL = "Plain";\n')
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        (self.repo / "web/src/views/shell/overlays").mkdir(parents=True, exist_ok=True)
+        self.git("mv", panel, moved)
+        smuggled = source.replace(
+            "</section>",
+            '<button type="button" onClick={secretSmuggledAction}>Smuggled</button>\n    </section>')
+        self.write(moved, smuggled.replace('"./plain-shell-meta"', '"../../plain-shell-meta"'))
+        self.commit("Move the panel and quietly add a control")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("new permanent", error)
+        self.assertIn(moved, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleting_an_action_visibility_filter_during_a_move_is_still_rejected(self):
+        app = "web/src/App.tsx"
+        peek = "web/src/views/SidebarPeek.tsx"
+        moved_peek = "web/src/views/shell/overlays/SidebarPeek.tsx"
+        app_before = (
+            'import React from "react";\n'
+            "const SidebarPeek = React.lazy(() => import(\"./views/SidebarPeek\"));\n"
+            "function Shell() { return <SidebarPeek />; }\n"
+            "export default function App() { return <Shell />; }\n"
+        )
+
+        def seed():
+            self.write(app, app_before)
+            self.write(peek, "export function SidebarPeek() { return <aside>Peek</aside>; }\n")
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        (self.repo / "web/src/views/shell/overlays").mkdir(parents=True, exist_ok=True)
+        self.git("mv", peek, moved_peek)
+        self.write(app, app_before.replace("./views/SidebarPeek",
+                                           "./views/shell/overlays/SidebarPeek"))
+        self.commit("Move the lazy overlay and rewrite its import")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        self.edit(app, 'const SidebarPeek = React.lazy(() => import("./views/shell/overlays/SidebarPeek"));\n', "")
+        self.commit("Delete the lazy loader visibility filter")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("lost action visibility filter", error)
+        self.assertIn("SidebarPeek:root loader", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_renaming_shell_source_into_a_trusted_page_root_is_still_smuggling(self):
+        panel = "web/src/views/PlainWidget.tsx"
+        destination = "web/src/views/smugglezone/PlainWidget.tsx"
+        root = "web/src/views/smugglezone/"
+        source = (
+            "export function PlainWidget() {\n"
+            '  return <section><button onClick={runPlainAction}>Open</button></section>;\n'
+            "}\n"
+        )
+        policy = json.dumps({"pages": [], "page_roots": [
+            {"client": "web", "root": root, "rationale": "Audited marketing pages"}]})
+
+        def seed():
+            self.write(panel, source)
+            self.write(pages.PATH, policy)
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+        (self.repo / root).mkdir(parents=True, exist_ok=True)
+        self.git("mv", panel, destination)
+        self.commit("Move a managed shell source into the exempt page root")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("moved into trusted page_root", error)
+        self.assertIn(panel + " -> " + destination, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_live_conversation_rows_accept_style_edits_but_reject_visibility_bypasses(self):
         swift = native.VIEWS + "Assistant/"
         call = "{renderConversationRowDecorations("
         cases = {
-            "web/src/views/ConversationRowDecorations.tsx": ("rowDisplay.directionBadge && ", ""),
-            "web/src/views/SidebarRows.tsx": (call, "<PrioritySignal />" + call),
-            "web/src/views/assistant/AllChatsPopover.tsx": (call, "<PrioritySignal />" + call),
+            "web/src/views/shell/navigation/ConversationRowDecorations.tsx": ("rowDisplay.directionBadge && ", ""),
+            "web/src/views/shell/navigation/SidebarRows.tsx": (call, "<PrioritySignal />" + call),
+            "web/src/views/shell/navigation/AllChatsPopover.tsx": (call, "<PrioritySignal />" + call),
             swift + "AssistantSidebar.swift": ("if directionMarkVisible {", "if isDirection {"),
             swift + "AutoConversationsView.swift":
                 ("DirectionRowIndicator.isVisible(in: model, isDirection: isDirection)", "isDirection"),
@@ -2307,6 +2502,31 @@ class CoreUIGovernanceTests(CommandCase):
             for oid in unrelated:
                 self.assertIn("?" + oid, objects.splitlines(), "the gate downloaded an unrelated blob")
             return result
+
+
+class RenamesCommandTests(unittest.TestCase):
+    def repo(self):
+        return changed_ratchets.Repository(tempfile.mkdtemp(prefix="renames-"))
+
+    def test_every_rename_call_passes_l0_to_avoid_limit_truncation(self):
+        # #34353 left -l0 only on the under= branch; the global move-smuggling scan needs it too.
+        payload = b"R100\0old/page.tsx\0new/page.tsx\0D\0gone.tsx\0"
+        repo = self.repo()
+        with mock.patch.object(changed_ratchets.Repository, "run", return_value=payload) as run:
+            moved = repo.renames("base", "head")
+        self.assertEqual(moved, {"new/page.tsx": "old/page.tsx"})
+        args = run.call_args.args[0]
+        self.assertIn("-M", args)
+        self.assertIn("-l0", args)
+        self.assertNotIn("server", args)
+
+    def test_rename_call_with_a_directory_keeps_l0_and_pathspec(self):
+        repo = self.repo()
+        with mock.patch.object(changed_ratchets.Repository, "run", return_value=b"") as run:
+            self.assertEqual(repo.renames("base", "head", under="server"), {})
+        args = run.call_args.args[0]
+        self.assertIn("-l0", args)
+        self.assertEqual(args[-1], "server")
 
 
 class MainTests(CommandCase):

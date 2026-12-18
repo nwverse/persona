@@ -835,7 +835,10 @@ struct Index {
     const gap = this.compactChromeGap();
     const paletteReserve = this.phonePeer() && this.model.profile.id ? action + gap : 0;
     const topicsReserve = this.hasCompactTopicsBadge() ? (this.environment.isCompactSlab ? 38 : Tokens.controlBar) + gap : 0;
-    const chromeBudget = this.compactBarHorizontalPadding() * 2 + 2 * action + paletteReserve + topicsReserve + 8 + gap * 2;
+    const showPinned = this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation';
+    const pinnedCount = showPinned ? this.pinnedChatActions(this.phoneTop, this.phoneParam).length : 0;
+    const pinnedReserve = pinnedCount * (action + gap);
+    const chromeBudget = this.compactBarHorizontalPadding() * 2 + 2 * action + paletteReserve + topicsReserve + pinnedReserve + 8 + gap * 4;
     const room = (this.phoneWidth - chromeBudget) / 2;
     return Math.max(44, Math.min(PhoneStyle.formSize(98,114,this.environment.fontScale), room));
   }
@@ -3142,7 +3145,7 @@ struct Index {
   private settingsFamily(page: string): string { return resolveSettingsFamily(page); }
   private isAdminPage(page: string): boolean { return isAdminSettingsPage(page); }
   private settingsLabel(page: string): string { return resolveSettingsLabelKey(page); }
-  private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
+  private adminMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.adminRefreshRevision++; } }]; }
   private settingsTitle(param: Object): string { const descriptor = NavigationContext.from('settings', param as string); return descriptor.scoped && ['extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog','model_purpose'].includes(descriptor.page) ? descriptor.row.title : tr(this.settingsLabel(descriptor.page)); }
   private openSettingsDetail(page: string, row: ResourceRow): void { this.stack.pushPath({ name: 'settings', param: NavigationContext.settings(page, row) }); this.savePath(); }
   private openApplications(): void {
@@ -3202,7 +3205,7 @@ struct Index {
       showToast: (message: string): void => { this.getUIContext().getPromptAction().showToast({ message }); }
     }, param, effect);
   }
-  private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
+  private extensionMenus(name: string, param: Object): NavigationMenuItem[] { return [{ value: tr('refresh'), symbolIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise')).fontColor([Colors.ink]), action: () => { if (this.activeChild === this.childKey(name, param)) this.extensionRefreshRevision++; } }]; }
   private settingsKind(param: Object): string { return NavigationContext.from('settings', param as string).page; }
   private targetReady(name: string, param: Object): boolean {
     if (!this.chatReady || this.detailRoute !== this.childKey(name, param)) return false;
@@ -3417,7 +3420,7 @@ struct Index {
         }
         ForEach(this.destinationMenuItems(name, param), (item: NavigationMenuItem, index: number) => {
         Button({ type: ButtonType.Circle }) {
-          if (item.symbolIcon) SymbolGlyph().attributeModifier(item.symbolIcon).fontSize(Tokens.symbolFont)
+          if (item.symbolIcon) SymbolGlyph().attributeModifier(item.symbolIcon).fontSize(Tokens.symbolFont).fontColor([Colors.ink])
           else if (name === 'session' || name === 'conversation' || name === 'tools') {
             Row({ space: 3 }) {
               ForEach([0, 1, 2], (_dot: number) => {
@@ -4913,7 +4916,10 @@ struct Index {
       agent: Wire.text(chosen, 'agent'),
       agentType: Wire.text(chosen, 'agent_type'),
       source: Wire.text(chosen, 'source'),
-      permissionModes: Wire.strings(chosen, 'permission_modes')
+      permissionModes: Wire.strings(chosen, 'permission_modes'),
+      // omitempty bool: an absent key is false, so Wire.bool already carries the wire truth.
+      promptOptional: Wire.bool(chosen, 'prompt_optional'),
+      driver: Object.keys(Wire.object(chosen, 'driver')).length > 0 ? Wire.object(chosen, 'driver') : undefined
     };
   }
   private updateAgentEfforts(): void {
@@ -4931,8 +4937,12 @@ struct Index {
   }
   private promptOptional(): boolean {
     const choice = this.chosenLauncher();
-    if (Wire.bool(choice,'prompt_optional')) return true;
-    // Only known Codex launchers without the optional-prompt capability need a first message.
+    // prompt_optional is an omitempty bool: an absent key is false. An explicit
+    // value is authoritative; when absent we must not inherit the Codex family
+    // descriptor's direct-start default (codex-app omits the flag and the node
+    // rejects a blank start with codex_needs_prompt).
+    if (Wire.has(choice, 'prompt_optional')) return Wire.bool(choice, 'prompt_optional');
+    // Only non-Codex launchers may start with an empty draft; Codex needs a first message.
     const agent = Wire.text(choice,'agent') || Wire.text(choice,'agent_type') || Wire.text(choice,'name');
     return !!agent && agent !== 'codex';
   }
@@ -5733,12 +5743,12 @@ struct Index {
         .concat(Wire.rows(reply,'unavailable'));
       this.blockedLaunchers = blocked.filter((v:Record<string,Object>) => !!Wire.text(v,'name')).map((v:Record<string,Object>) => {
         const reason = Wire.text(Wire.object(v,'block'),'reason') || Wire.text(v,'reason') || tr('offline');
-        return new LaunchChoice(Wire.text(v,'name'),builtinLauncherTitle(Wire.text(v,'name'),Wire.text(v,'display_name')),reason,true);
+        return new LaunchChoice(Wire.text(v,'name'),builtinLauncherTitle(Wire.text(v,'name'),Wire.text(v,'display_name'),Wire.object(v,'driver')),reason,true);
       });
       this.agentLauncherOptions = allowed.map((item: Record<string,Object>) => Wire.text(item,'name'));
       this.agentTierProfile = Wire.text(Wire.object(reply,'tiers_profile'),'name');
       this.agentPresets = Wire.rows(reply,'tiers').filter((v:Record<string,Object>) => !!Wire.text(v,'name') && this.agentLauncherOptions.includes(Wire.text(v,'launcher')));
-      this.agentLauncherLabels = allowed.map((item: Record<string,Object>) => builtinLauncherTitle(Wire.text(item,'name'),Wire.text(item,'display_name')));
+      this.agentLauncherLabels = allowed.map((item: Record<string,Object>) => builtinLauncherTitle(Wire.text(item,'name'),Wire.text(item,'display_name'),Wire.object(item,'driver')));
       if (!this.agentPanel) this.loadAgentModels();
     } catch (_) { /* Older nodes support entering the existing launcher name directly. */ }
     finally {

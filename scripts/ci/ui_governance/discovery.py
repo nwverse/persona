@@ -44,9 +44,25 @@ def system_manifest(path):
 
 
 def production(path):
+    if go_ui_host(path):
+        return True
     return (path.startswith(ROOTS) and not TEST.search(path) and
             (path.endswith(SCRIPTS + (".swift", ".kt", ".ets", ".html", ".xml")) or
              loom_screen(path) or path == "browser-extension/manifest.json" or system_manifest(path)))
+
+
+# Go-hosted companion UI surfaces do not live under a client root, but they are still managed UI hosts. The Windows
+# Link tray (server/internal/linktray) projects one Go action catalog into both its native Win32 menu and its embedded
+# WebView2 panel. Recognition stays narrow to that package's production UI sources so ordinary server Go stays out of
+# the client guards.
+GO_UI_HOST_PREFIX = "server/internal/linktray/"
+GO_UI_SUFFIXES = (".go", ".js", ".html", ".css")
+
+
+def go_ui_host(path):
+    """A production source of the Go-hosted Windows Link UI surface."""
+    return (path.startswith(GO_UI_HOST_PREFIX) and path.endswith(GO_UI_SUFFIXES)
+            and not TEST.search(path))
 
 
 class Ownership:
@@ -83,6 +99,21 @@ def atomic(target):
     if not re.fullmatch(r"[\w.:]+", target):
         return False
     return bool(REQUIRED.fullmatch(re.split(r"[.:]", target)[-1]))
+
+
+# Managed core shell hosts do not get the broad callback-name exemption. A verb-shaped name is
+# trivially renamed to launder a real business action inside a shell (`val expand = onOpen`, a
+# renamed `onConfirm`/`onStop` prop), so matching the broad REQUIRED family cannot prove a
+# harmless operation there. Only the two operations whose sole effect is dismissing the immediate
+# surface stay name-atomic. Everything else in a registered shell must come from a managed slot,
+# placement or protected essential control instead of relying on its callback name.
+SHELL_REQUIRED = re.compile(r"(?:on|handle)?(?:close|dismiss)(?:Button)?", re.I)
+
+
+def shell_atomic(target):
+    if not re.fullmatch(r"[\w.:]+", target):
+        return False
+    return bool(SHELL_REQUIRED.fullmatch(re.split(r"[.:]", target)[-1]))
 
 
 class Markup(HTMLParser):

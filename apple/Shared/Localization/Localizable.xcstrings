@@ -45150,6 +45150,28 @@
         }
       }
     },
+    "Choose another destination or try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose another destination or try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引き継ぎ先を選び直すか、もう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重新选择交接目标，或重试。"
+          }
+        }
+      }
+    },
     "Clear [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -138371,6 +138393,28 @@
         }
       }
     },
+    "Some messages may be missing from search.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some messages may be missing from search."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のメッセージが検索結果に表示されない場合があります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分历史消息可能未出现在搜索结果中。"
+          }
+        }
+      }
+    },
     "Something Else [Task Blockers]": {
       "extractionState": "manual",
       "localizations": {
@@ -199412,6 +199456,28 @@
         }
       }
     },
+    "Resume this Claude session directly in Persona.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume this Claude session directly in Persona."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Claude セッションを Persona で直接再開します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直接在 Persona 中继续此 Claude 会话。"
+          }
+        }
+      }
+    },
     "Resumed": {
       "extractionState": "manual",
       "localizations": {
@@ -231848,6 +231914,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Take over this Claude session?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take over this Claude session?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Claude セッションを引き継ぎますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接管此 Claude 会话？"
+          }
+        }
+      }
     },
     "Take over this Codex session?": {
       "extractionState": "manual",

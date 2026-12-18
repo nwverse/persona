@@ -2,9 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import { ApiError } from "../../lib/api";
 import type { Session } from "../../lib/types";
-import type { Outgoing } from "./Composer";
+import type { Outgoing } from "../shell/chat/Composer";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -25,8 +26,8 @@ const captured = vi.hoisted(() => ({
   } as Session,
 }));
 
-vi.mock("./Composer", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./Composer")>(),
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/chat/Composer")>(),
   Composer: ({ onSend }: { onSend: (out: Outgoing) => Promise<boolean> }) => {
     captured.onSend = onSend;
     return <textarea aria-label="composer" data-composer-input />;
@@ -199,8 +200,11 @@ describe("ChatView direction clear error banner", () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    const menuItems = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
-    const clearItem = menuItems.find((item) => item.textContent?.includes("清理上下文") || item.textContent?.includes("Clear context"));
+    const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((item) => item.textContent === label);
+    expect(menuItem(t("assistant-assistantchat.clear"))).toBeUndefined();
+    await act(async () => menuItem(t("assistant-assistantchat.context_menu"))!.click());
+    const clearItem = menuItem(t("assistant-assistantchat.clear"));
     expect(clearItem).toBeDefined();
     await act(async () => { clearItem!.click(); });
     await act(async () => { await vi.dynamicImportSettled(); });

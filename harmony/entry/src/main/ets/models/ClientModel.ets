@@ -1,3 +1,4 @@
+import type { CallFirstStartOptions, StartGateLock } from '../core/StarterCallCoordinator';
 import {
   canAcknowledgeMissingReceiptFields,
   canReleaseUnconfirmedWriteFields
@@ -188,6 +189,7 @@ import type { HeldBlockerMeta, UndeliveredBackgroundTask } from '../core/HeldMes
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
 import { MutationRecord, MutationStore } from './MutationStore';
+import { canonicalMutationPath } from './TaskRouteCompat';
 import { TranscriptModel } from './TranscriptModel';
 import type { TranscriptLoadState } from './TranscriptModel';
 import type { ItemsErrorKind } from '../core/ItemsLoadRecovery';
@@ -258,11 +260,14 @@ import {
   parseAssistantLeadersResponse,
   parseConversationSwitchReport
 } from '../core/MultiComputerLaunch';
-import type { ClaudeTakeoverCapability, ClaudeTakeoverPlan } from '../core/ClaudeTakeover';
+import type { ClaudeTakeoverCapability, ClaudeTakeoverPlan, SessionTakeoverCapability } from '../core/ClaudeTakeover';
 import {
   canForkFallbackForClaudeTakeover,
+  DRIVER_TAKEOVER_CODEX,
   extractClaudeTakeoverCapability,
+  extractSessionTakeoverCapability,
   isClaudeTakeoverOffered,
+  isSessionTakeoverOffered,
   parseClaudeTakeoverPlan
 } from '../core/ClaudeTakeover';
 import type { CountsManagerRosterEntry, KeptHubCountsViews } from '../core/CountsView';
@@ -1716,6 +1721,27 @@ export class ClientModel {
   private generation: number = 0;
   private selectionGeneration: number = 0;
   private newConversationSelection: number = -1;
+  private startLockLeases: Map<string, number> = new Map();
+  private nextStartLockToken: number = 1;
+  readonly startGate: StartGateLock = {
+    tryAcquire: (scopeKey: string, _kind: 'typed' | 'call'): number => {
+      const key = scopeKey.trim() || 'default';
+      if (this.startLockLeases.has(key)) return 0;
+      const token = this.nextStartLockToken++;
+      this.startLockLeases.set(key, token);
+      return token;
+    },
+    release: (scopeKey: string, token: number): void => {
+      const key = scopeKey.trim() || 'default';
+      if (this.startLockLeases.get(key) === token) {
+        this.startLockLeases.delete(key);
+      }
+    },
+    isLocked: (scopeKey: string): boolean => {
+      const key = scopeKey.trim() || 'default';
+      return this.startLockLeases.has(key);
+    }
+  };
   @Trace unresolvedWrites: MutationRecord[] = [];
 
   private forgettingProfiles: Set<string> = new Set();
@@ -2344,7 +2370,15 @@ export class ClientModel {
   isAppInForeground(): boolean { return !this.retired && this.foreground; }
   isForegroundChat(): boolean { return !this.retired && this.foreground && this.chatVisible && this.isChat(); }
   reportError(error: Error | HttpFailure): void { this.failure(error as Error); }
-  operationBlocked(path: string): boolean { return this.unresolvedWrites.some((record: MutationRecord) => record.path === path); }
+  operationBlocked(path: string): boolean {
+    // Compare through canonicalMutationPath so a journal record persisted under /todos before the
+    // prefix upgrade still blocks the equivalent /tasks write afterwards (#34278). The active
+    // profile manager is the journal scope manager, so a redundant ?manager=<self> is folded with
+    // a legacy no-query record while an explicit other-manager query stays distinct.
+    const scopeManager = (this.profile?.manager || '').trim();
+    const canonical = canonicalMutationPath(path, '', scopeManager);
+    return this.unresolvedWrites.some((record: MutationRecord) => canonicalMutationPath(record.path, record.method, scopeManager) === canonical);
+  }
   private failure(error: Error): void {
     // Reads cancelled by a rejected socket must not replace the reason already shown for this connection.
     if (!this.connected && this.reconnectPaused && this.error &&
@@ -4801,10 +4835,16 @@ export class ClientModel {
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
     let row = this.conversations.find((item: ResourceRow) => item.id === this.mainId && (!this.mainMachineId || item.machine === this.mainMachineId));
     if (!row) {
-      row = await this.repo().newConversation(true, util.generateRandomUUID());
-      if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
-      row.group = this.profile.id;
-      await this.refresh();
+      const token = this.startGate.tryAcquire(scope, 'typed');
+      if (token === 0) throw new Error('start_in_progress');
+      try {
+        row = await this.repo().newConversation(true, util.generateRandomUUID());
+        if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
+        row.group = this.profile.id;
+        await this.refresh();
+      } finally {
+        this.startGate.release(scope, token);
+      }
     }
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
     if (!row.title) row.title = tr('main_chat'); await this.select(row);
@@ -4832,13 +4872,47 @@ export class ClientModel {
   }
   async newConversation(machineId: string = ''): Promise<ResourceRow> {
     const generation = this.generation, scope = this.scope(), repository = this.repo();
-    const row = await repository.newConversation(false, util.generateRandomUUID(), machineId);
-    if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
-    if (!row.title) row.title = tr('new_chat'); row.group = this.profile.id; await this.refresh();
+    const token = this.startGate.tryAcquire(scope, 'typed');
+    if (token === 0) throw new Error('start_in_progress');
+    let row: ResourceRow;
+    try {
+      row = await repository.newConversation(false, util.generateRandomUUID(), machineId);
+      if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
+      if (!row.title) row.title = tr('new_chat'); row.group = this.profile.id; await this.refresh();
+    } finally {
+      this.startGate.release(scope, token);
+    }
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
     await this.select(row);
     if (!this.owns(generation, scope) || this.selected.key() !== row.key()) throw new Error('request_updated');
     this.newConversationSelection = this.selectionGeneration;
+    return row;
+  }
+
+  /**
+   * Opens an idle assistant conversation via call-first start (`{ prompt: "" }`),
+   * adopting it into the session list while selecting it only if `wanted()` still holds.
+   */
+  async openConversationForCall(
+    main: boolean,
+    machineId: string = '',
+    options?: CallFirstStartOptions,
+    wanted?: () => boolean
+  ): Promise<ResourceRow | undefined> {
+    const generation = this.generation, scope = this.scope(), repository = this.repo();
+    const opId = (options?.deferStartId || '').trim() || util.generateRandomUUID();
+    const row = await repository.newConversation(main, opId, machineId, options);
+    if (!this.owns(generation, scope) || this.repository !== repository) return undefined;
+    if (!row.title) row.title = tr(main ? 'main_chat' : 'new_chat');
+    row.group = this.profile.id;
+    await this.refresh();
+    if (!this.owns(generation, scope) || this.repository !== repository) return undefined;
+    if (wanted && !wanted()) {
+      return row;
+    }
+    await this.select(row);
+    if (!this.owns(generation, scope) || this.selected.key() !== row.key()) return row;
+    if (!main) this.newConversationSelection = this.selectionGeneration;
     return row;
   }
   async fetchAssistantLeaders(): Promise<AssistantLeaderInfo[]> {
@@ -6453,12 +6527,15 @@ export class ClientModel {
     }
   }
 
-  async applyWidgetTodoToggle(todoId: string, done: boolean): Promise<WidgetTodoToggleResult> {
+  async applyWidgetTodoToggle(todoId: string, done: boolean, manager: string = ''): Promise<WidgetTodoToggleResult> {
     const cleanId = (todoId || '').trim();
     if (!cleanId) return 'drop';
     if (!this.connected && !this.demo) return 'retry';
     const generation = this.generation, scope = this.scope(), repo = this.repo();
-    const path = '/api/v1/todos/' + segment(cleanId);
+    // Wave 1 (#34278): Core /tasks writes must name the task's owning manager; the Widget WAL
+    // entry carries it. The repo also sends the active profile manager header.
+    const cleanManager = (manager || '').trim() || this.profile.manager || '';
+    const path = '/api/v1/tasks/' + segment(cleanId) + (cleanManager ? '?manager=' + segment(cleanManager) : '');
     if (this.operationBlocked(path)) return 'retry';
     try {
       await repo.call(path, 'PATCH', Wire.payload(['done'], [done]), '', (): boolean => this.owns(generation, scope));
@@ -6866,15 +6943,26 @@ export class ClientModel {
   private capabilities(row: ResourceRow = this.sessionRow()): EffectiveSessionCapabilities {
     return this.composerSession(row).capabilities;
   }
+  sessionTakeoverCapability(): SessionTakeoverCapability | null {
+    return extractSessionTakeoverCapability(this.sessionRow().data());
+  }
+
   takeoverOffered(): boolean {
     const row = this.sessionRow(), data = row.data();
-    return this.connected && this.selected.kind === 'session' && !!row.machine && !this.capabilities().canSend &&
-      (Wire.text(data, 'agent') === 'codex' || Wire.text(data, 'source_kind').startsWith('codex')) &&
-      Object.keys(Wire.object(Wire.object(data,'capabilities'),'takeover')).length > 0;
+    if (!isSessionTakeoverOffered(this.connected, this.selected.kind, row.machine, this.capabilities().canSend, data)) {
+      return false;
+    }
+    const cap = extractSessionTakeoverCapability(data);
+    // takeOverSession() below implements only the Codex transport (/codex/...).
+    // The generic descriptor-declared driver transport arrives in W7-2; until then
+    // fail closed for kind "driver" (and any unknown kind) so it is never advertised
+    // as a Codex takeover. Claude has its own claudeTakeoverOffered() flow.
+    return !!cap && cap.kind === DRIVER_TAKEOVER_CODEX;
   }
 
   takeoverCanResume(): boolean {
-    return this.takeoverOffered() && Wire.bool(Wire.object(Wire.object(this.sessionRow().data(),'capabilities'),'takeover'),'can_resume');
+    const cap = this.sessionTakeoverCapability();
+    return this.takeoverOffered() && !!cap && cap.can_resume;
   }
 
   claudeTakeoverCapability(): ClaudeTakeoverCapability | null {

@@ -257,9 +257,9 @@ function foldMayHideReply(f: Item, hasOrphanResultAfter = false): boolean {
   const fo = f.fold;
   if (!fo || typeof fo.items !== "number") return false;
   const tools = fo.tools ?? 0;
-  const thoughts = fo.thoughts ?? 0;
-  if (fo.items > tools * 2 + thoughts) return true;
-  return hasOrphanResultAfter && fo.items > tools + thoughts;
+  const extra = (fo.thoughts ?? 0) + (fo.images?.filter((img) => img.item_id).length ?? 0);
+  if (fo.items > tools * 2 + extra) return true;
+  return hasOrphanResultAfter && fo.items > tools + extra;
 }
 
 /** Folds that either span across a real user follow-up boundary or sit right before one with no newer visible reply
@@ -1682,7 +1682,7 @@ export function withSessionTurnError(
 ): ChatLine[] {
   if (!lines.length || !session) return lines;
   const raw = session.turn_error?.trim();
-  if (!raw || session.turn_error_kind === "stopped") return lines;
+  if (!raw || session.turn_error_kind === "stopped" || session.turn_error_kind === "user_stopped") return lines;
   const last = lines[lines.length - 1];
   if (last.kind === "apiError" || (last.kind === "notice" && isInterruptNotice(last.item))) return lines;
   const kind = session.turn_error_kind;

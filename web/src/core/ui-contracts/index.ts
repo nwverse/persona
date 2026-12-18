@@ -15,7 +15,8 @@ type Host<Role extends string, Region extends WebUIPlacementRegionID> = {
   [R in Region]: { readonly role: Role; readonly region: R };
 }[Region];
 
-export { useChatStageHost, type ChatStageHost } from "./chat-stage";
+// React-bearing contracts live in the panel layer (web/src/ui), because this directory is declared headless in
+// schema/core-paths.txt and must not import React: useChatStageHost -> ui/chat-stage, phone preview -> ui/phone-preview.
 
 // Optional slots are bound to the Web registry. Live controls have no editable placement.
 export type ChatSlot = "composer.trailingAction" | "chat.tail" | "chat.bar" | "interaction.asked" | "starter.trailingAction";

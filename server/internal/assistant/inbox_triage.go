@@ -14,9 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
@@ -30,7 +32,7 @@ const triageConcurrency = 4
 // inboxTriageRev is the revision of the tier criteria (prompts/inbox/tiers.md). Every tiering stamps it on the item
 // (TriageRev), the model's or the rules'. Raise it when the criteria change in a way that should reach items already
 // sorted: each open "Needs you" item tiered under an older revision is sorted again once by the model (retriageStale),
-// retriagePerPass of them a pass. A rule tier given because the model failed is asked again anyway (retryRuled,
+// triagepace.PerPass of them a pass. A rule tier given because the model failed is asked again anyway (retryRuled,
 // TestInboxFallbackIsRetried); one given with no model or a held connection stays.
 // 1: "Needs you" is only what is aimed at the owner; pushes, alerts, chatter, @all notices and requests to others or to
 // bots are FYI (#7986).
@@ -43,28 +45,18 @@ const triageConcurrency = 4
 // with nothing else to go on (fallbackEventTier) defaults to FYI instead of Needs you.
 const inboxTriageRev = 3
 
-// retriagePerPass is how many stale items one triage pass sorts again, besides the items with new content (which it
-// keeps waiting no longer than a couple of model calls). Rule-tiered items (RuleOf) get as many of their own.
-const retriagePerPass = 8
-
-// Rule-tiered items (RuleOf) are asked again on the first pass after the model answers anything, else ruledBackoffMin
-// after the last failure, the wait doubling with each pass whose retries got no answer, up to ruledBackoffMax: a model
-// that keeps failing (a removed model answers 404 to every call) costs at most retriagePerPass calls that often,
-// besides the new items each round asks about once. Variables for tests.
-var (
-	ruledBackoffMin = 10 * time.Minute
-	ruledBackoffMax = 2 * time.Hour
-)
-
 // triageInbox sorts open items whose content changed since they were last looked at into "Needs you" / "FYI" / "Noise"
-// with a one-line summary (the small-task model, inbox.triage). It runs in the background; one pass at a time.
+// with a one-line summary (the small-task model, inbox.triage). It runs in the background; one pass at a time. When and
+// whether an item sorted before is asked again is triagepace's: its cooldown, the owner's paths, a group's chatter.
 func (s *Service) triageInbox(ctx context.Context) {
 	b := &s.inbox
 	if !b.triaging.TryLock() {
 		return
 	}
+	now, cooldown, owner, rules := triagepace.Now(), triagepace.Cooldown(s.settings(ctx).InboxPaceSettings), append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...), strings.TrimSpace(s.inboxConfig(ctx).Rules) != ""
 	b.mu.Lock()
 	var todo, stale, ruled []*InboxItem
+	var kept []*inboxWrite
 	for _, it := range b.items {
 		if it.VisibilityExcluded || it.externallyRouted() {
 			continue
@@ -80,19 +72,30 @@ func (s *Service) triageInbox(ctx context.Context) {
 				}
 				continue
 			}
-			todo = append(todo, it)
+			q := b.policyOf(it) // a policy of the owner's has the last word: the model sorts a tier it would change, and at once Needs you
+			p := tierPolicy(it, q)
+			move := triagepace.NewMove(it.Kind, it.Preview, it.Context, it.Last, it.TriagedAt).Lark(it.Lark).MailDirect(it.Mail != nil && it.Mail.Direct).Graded(it.Tier, rules || strings.TrimSpace(it.Rules) != "" || p != nil && p.Tier != it.Tier || policyTwinOf(it, q) == TwinFirst).Policy(p != nil && p.Tier == TierAction)
+			if step := b.pace.Triage(it.ID, move.Rule(b.ruleTier(it), it.Connector != nil && it.Connector.RuleTier == "").Pending(it.RuleOf != ""), owner, cooldown, now); step.Keeps() {
+				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
+				it.TriagedAt, it.RuleOf = it.Last, ""
+				b.settle(w)
+				w.paced, kept = b.pace.Keep(it.ID, move), append(kept, w) // the pacing counts it once the row is saved
+			} else if step.Asks() { // else it waits out its cooldown: a pass after that asks
+				todo = append(todo, it)
+			}
 		} else if b.retriageStale(it, false) {
 			stale = append(stale, it)
 		}
 	}
-	todo = append(todo, b.ruledDue(ruled, time.Now())...)
+	todo = append(todo, triagepace.RuledDue(&b.pace, ruled, now, func(it *InboxItem) time.Time { return it.UpdatedAt })...)
 	// The oldest criteria's items go first, the newest activity first among them; each is tried once a run.
 	slices.SortFunc(stale, func(x, y *InboxItem) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
-	for _, it := range stale[:min(len(stale), retriagePerPass)] {
+	for _, it := range stale[:min(len(stale), triagepace.PerPass)] {
 		b.retriaged[it.ID] = true
 		todo = append(todo, it)
 	}
 	b.mu.Unlock()
+	s.saveWrites(ctx, kept, "its triage by rule")
 	if len(todo) == 0 {
 		b.triaging.Unlock()
 		s.fileFoldersSoon(ctx)
@@ -125,6 +128,16 @@ func (s *Service) triageInbox(ctx context.Context) {
 	}()
 }
 
+// WaitInbox waits for s's background grouping, triage, admission and settle passes started so far: a test that drives
+// the Inbox from outside the package (InboxCollected) reads what they did after it.
+func WaitInbox(s *Service) {
+	s.inbox.grouping.wg.Wait() // the batches being related, which may sort and save items too
+	for _, pass := range []*sync.Mutex{&s.inbox.triaging, &s.inbox.admitting, &s.inbox.settling} {
+		pass.Lock()
+		pass.Unlock() //nolint:staticcheck // waiting for the pass
+	}
+}
+
 // triage asks the model about an item in the list whose content changed; when the model fails the item gets its
 // fallback tier (and no summary). When its connection is held the item stays untriaged. An item without a fallback
 // (a connector's thing its rules leave to the model) keeps what it shows until a pass gets an answer. It returns the
@@ -142,7 +155,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 	}
 	ruled := it.RuleOf == last
 	if v.state == "" {
-		b.ruledAnswered()
+		b.pace.RuledAnswered()
 	}
 	if ruled && (v.state != "" || !b.retryRuled(it)) {
 		return nil // still no answer (it keeps its rule tier, a later pass asks again), or the item moved on meanwhile
@@ -170,6 +183,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		}
 		return nil
 	case v.state == "":
+		w.paced = b.pace.Sort(it.ID, v.seen) // once saved: the cooldown counts from then, and what the model was shown is seen
 		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}
@@ -201,7 +215,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		// (nothing to wait for), and not a held connection (handled above). The rule-tiered items are not asked again
 		// right after a failure: new items asking it in the meantime find out first whether it is back.
 		it.RuleOf = last
-		b.deferRuled(time.Now())
+		b.pace.DeferRuled(triagepace.Now())
 	} else {
 		it.TriagedAt = last
 	}
@@ -217,25 +231,6 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 func (b *inboxBook) retryRuled(it *InboxItem) bool {
 	return it.open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.handlesNewMessages() &&
 		it.Follow == nil && (it.Agent == nil || it.Agent.SessionID == "" || it.Agent.Of != it.Last)
-}
-
-// ruledAnswered: the model answered, so the rule-tiered items' turn is the next pass. Under b.mu.
-func (b *inboxBook) ruledAnswered() { b.ruledFails, b.ruledRetryAt = 0, time.Time{} }
-
-// deferRuled puts the rule-tiered items' next retry at least ruledBackoffMin after a failure at now. Under b.mu.
-func (b *inboxBook) deferRuled(now time.Time) {
-	if at := now.Add(ruledBackoffMin); at.After(b.ruledRetryAt) {
-		b.ruledRetryAt = at
-	}
-}
-
-// ruledDue is the rule-tiered items (retryRuled) this pass asks the model about again: none before b.ruledRetryAt,
-// else the newest retriagePerPass; the next ones wait twice as long as these did, unless the model answers meanwhile
-// (triage resets it). Under b.mu.
-func (b *inboxBook) ruledDue(ruled []*InboxItem, now time.Time) []*InboxItem {
-	var batch []*InboxItem
-	batch, b.ruledFails, b.ruledRetryAt = inboxcontext.RuledDueBatch(ruled, now, b.ruledRetryAt, b.ruledFails, ruledBackoffMin, ruledBackoffMax, retriagePerPass, func(it *InboxItem) time.Time { return it.UpdatedAt })
-	return batch
 }
 
 // retriageStale: an open "Needs you" item whose tier was given under older criteria (inboxTriageRev), not yet sorted
@@ -268,6 +263,8 @@ type triageVerdict struct {
 	responseTier          assistantwire.InboxResponseTier
 	urgent                bool   // someone waits, a deadline is near (action only)
 	state                 string // "" when answered
+	asked                 bool   // the model was called; seen is what it was shown of the item (askTriage)
+	seen                  triagepace.Seen
 	why                   string // the state for people: "model out of quota"
 	err                   error
 }
@@ -294,17 +291,15 @@ func (s *Service) askTriage(ctx context.Context, it *InboxItem, timeout time.Dur
 		b.mu.Unlock()
 		return last, v
 	}
-	input, rules := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules)
+	input, rules, seen := prompts.RenderInboxItem(b.triagePromptItem(it, language)), strings.TrimSpace(it.Rules), triagepace.Saw(it.Context, it.Lark)
 	b.mu.Unlock()
-	return last, s.triageModelIn(ctx, input, rules, timeout, hello)
+	v = s.triageModelIn(ctx, input, rules, timeout, hello)
+	v.seen = seen
+	return last, v
 }
 
-// triageModel asks the triage model about one item's prompt input under rules (its source's; "" the Inbox's).
-func (s *Service) triageModel(ctx context.Context, input, rules string, timeout time.Duration) (v triageVerdict) {
-	return s.triageModelIn(ctx, input, rules, timeout, s.hello(ctx))
-}
-
-// triageModelIn uses the same owner/language snapshot as the input wrapper.
+// triageModelIn asks the triage model about one item's prompt input under rules (its source's; "" the Inbox's), with
+// the same owner and language snapshot as the input.
 func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeout time.Duration, hello Hello) (v triageVerdict) {
 	if rules == "" {
 		rules = s.inboxConfig(ctx).Rules
@@ -329,7 +324,7 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 	if v.tier == TierAction {
 		v.responseTier = inboxautoagent.NormalizeResponseTier(out.ResponseTier)
 	}
-	v.err = err
+	v.err, v.asked = err, true
 	return v
 }
 
@@ -462,7 +457,15 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	if ok {
 		if expectedVersion > 0 {
 			g := currentSuggestion(it)
-			if g == nil || g.Kind != SuggestReply || g.Version != expectedVersion {
+			var gv int
+			var gk string
+			var handback bool
+			if g != nil {
+				gv, gk, handback = g.Version, g.Kind, g.Handback
+			}
+			v := inboxsend.CheckDraftVersion(inboxsend.NewDraftVersion(
+				g != nil, gv, gk, handback, expectedVersion, false).WithHandbackAllowed())
+			if v.Stale() {
 				b.mu.Unlock()
 				return "", errSuggestionStale
 			}
@@ -851,24 +854,13 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	return text, nil
 }
 
-// inboxReply serializes the replies to one inbox item and remembers the last one that went out.
-type inboxReply struct {
-	mu sync.Mutex
-	// beforeLock is a test synchronization point before this reply waits for the per-item send mutex.
-	beforeLock func()
-	clientID   string
-	// keptOpen: the last reply went out but the item stayed open, for what came into it while the reply was out.
-	keptOpen bool
-	// unsaved: the last reply filed the item but its row could not be written; a repeat of it writes it again.
-	unsaved bool
-}
+// inboxReply is the per-item send coordinator. Its mutex and repeat/ledger state
+// live in inboxsend.Lease (I2b); this alias keeps the root registry, request and
+// white-box tests on one strongly typed coordinator without a second state model.
+type inboxReply = inboxsend.Lease
 
-// repeated reports whether a reply with key went out last and still stands, so this one is a repeat (pressed on
-// phone and watch, a timed-out request retried): the item filed as replied, or kept open by that reply. Without the
-// second, a retry after new messages came in would go out again (#1828). Under b.mu, with r.mu held.
-func (r *inboxReply) repeated(live *InboxItem, key string) bool {
-	return r.clientID == key && (live.DoneBy == "replied" || r.keptOpen && live.open())
-}
+// newInboxReply builds a coordinator with an optional test synchronization hook.
+func newInboxReply(beforeLock func()) *inboxReply { return inboxsend.NewLease(beforeLock) }
 
 // inboxReplyReq is one reply: the item as it is in the inbox (live, under b.mu) and a copy taken for the reply, the
 // text, the documents' status moves, and the item's replies (held for the whole reply).
@@ -923,13 +915,9 @@ func inboxDraftContextBundle(s *Service, ctx context.Context, owner, language, i
 }
 
 // replyInDoubt: the reply may have gone out though no answer said so: the link to the hub dropped while it was out,
-// the time ran out, or the hub says a send under its id was cut off before (assistantwire.CodeAssistantInDoubt).
-func replyInDoubt(err error) bool {
-	var re *rpc.Error
-	return errors.Is(err, rpc.ErrDropped) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &re) && (re.Code == assistantwire.CodeAssistantInDoubt ||
-			re.Code == assistantwire.CodeChannelSendInDoubt || re.Code == "delivery_unknown" || nodeDelivered(err) == "unknown")
-}
+// the time ran out, or the hub says a send under its id was cut off before (assistantwire.CodeAssistantInDoubt). The
+// classification lives in inboxsend; this root helper keeps the many existing call sites and tests.
+func replyInDoubt(err error) bool { return inboxsend.Doubt(err) }
 
 // replyInboxFrom sends text as the user's reply to the item's source — in the Feishu chat, a document's comments, a
 // Moments (company feed) post (the plugin that took Feishu over), a reply to the newest mail of the thread, a GitHub
@@ -1122,7 +1110,11 @@ func (s *Service) routeLegacyReplyConfirmation(ctx context.Context, id, text, cl
 	}
 	if g != nil && (mailUID != nil || mailVersion != nil) {
 		target := g.MailTarget
-		if target == nil || mailUID != nil && *mailUID != target.UID || mailVersion != nil && *mailVersion != target.Version {
+		if target == nil {
+			return InboxItem{}, true, errMailReplyTargetChanged
+		}
+		mailOK := inboxsend.NewMailTarget(&target.UID, &target.Version).Matches(mailUID, mailVersion)
+		if !mailOK {
 			return InboxItem{}, true, errMailReplyTargetChanged
 		}
 	}
@@ -1190,14 +1182,12 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		beforePolicy, beforePolicyRead = beforeCfg.ReplyPolicy, true
 	}
 	// Phone and watch can both press send, and a timed-out request gets retried: one reply of an item at a time,
-	// held until the item is filed (the check for "already sent" relies on it).
-	r, _ := b.replies.LoadOrStore(id, &inboxReply{})
+	// held until the item is filed (the check for "already sent" relies on it). The coordinator (mutex + repeat
+	// ledger) is inboxsend.Lease; the registry stays on the book.
+	r, _ := b.replies.LoadOrStore(id, inboxsend.NewLease(nil))
 	once := r.(*inboxReply)
-	if once.beforeLock != nil {
-		once.beforeLock()
-	}
-	once.mu.Lock()
-	defer once.mu.Unlock()
+	once.Acquire()
+	defer once.Release()
 	if attempt != nil || legacyMirrorVersion != 0 || workbenchSend {
 		// The per-item send mutex and an edit veto may both wait. Reauthorize both schemas and visibility against fresh
 		// configuration immediately before the outward call; a display-cache or pre-wait snapshot is not sufficient.
@@ -1341,7 +1331,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 	}
 	now := time.Now()
 	if already {
-		if once.unsaved { // the reply's item was not written: a repeat writes it (#4627)
+		if once.Unsaved() { // the reply's item was not written: a repeat writes it (#4627)
 			s.saveReplied(ctx, it, once)
 		}
 		b.mu.Lock()
@@ -1367,9 +1357,9 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 	}
 	wait := followDirect && !fromCard && file && !kept && it.open() && it.Agent != nil && it.Agent.SessionID != ""
 	kept = kept || wait
-	once.keptOpen = kept
+	once.SetKeptOpen(kept)
 	if c.Mail != nil {
-		once.clientID = text
+		once.SetClientID(text)
 	}
 	b.noteSent(it, now)
 	tell := false
@@ -1404,8 +1394,8 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 // replies: a repeat writes it then, instead of the item returning to its pre-reply state after a restart. With once.mu held.
 func (s *Service) saveReplied(ctx context.Context, it *InboxItem, once *inboxReply) {
 	failed := s.saveInbox(ctx, []*InboxItem{it})
-	once.unsaved = failed[it.ID]
-	if once.unsaved {
+	once.SetUnsaved(failed[it.ID])
+	if once.Unsaved() {
 		s.logf("inbox: %s was replied to but its resulting state could not be saved", it.ID)
 	}
 }
@@ -1418,7 +1408,7 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 	}
 	b := &s.inbox
 	b.mu.Lock()
-	repeated := !suggestionSendOnly(ctx) && r.once.repeated(r.live, r.text)
+	repeated := !suggestionSendOnly(ctx) && r.once.Repeated(r.text, r.live.DoneBy == "replied", r.live.open())
 	b.mu.Unlock()
 	if repeated {
 		return true, nil

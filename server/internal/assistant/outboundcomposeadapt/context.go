@@ -134,6 +134,7 @@ func ResolveAudienceRegister(chatTitle, ask string) visiblewrite.AudienceRegiste
 	}
 	for _, cue := range []string{
 		"executive", "leadership", "management", "board", "steerco",
+		// i18n-ignore: matched against incoming Chinese chat titles and asks
 		"管理层", "高管", "老板", "总监", "汇报", "周报汇报", "月报汇报",
 	} {
 		if strings.Contains(combined, cue) {
@@ -401,6 +402,7 @@ func isBotSenderName(lowerSender string) bool {
 	if lowerSender == "bot" || lowerSender == "assistant" || lowerSender == "persona" {
 		return true
 	}
+	// i18n-ignore: matched against Chinese bot sender suffixes in stored chat logs
 	for _, suffix := range []string{" bot", "_bot", "-bot", "(bot)", "[bot]", "机器人"} {
 		if strings.HasSuffix(lowerSender, suffix) {
 			return true
@@ -492,7 +494,8 @@ func formatProjectMemorySnippet(rec kb.ProjectMemoryRecord) string {
 			return rec.Question + " -> " + rec.Decision
 		}
 		return strings.TrimSpace(rec.Decision)
-	case kb.ProjectMemoryLessonRetired:
+	case kb.ProjectMemoryLessonRetired, kb.ProjectMemoryRetired:
+		// Tombstones keep the retired text only for audit; it must not reach outbound composition as a snippet.
 		return ""
 	default:
 		return strings.TrimSpace(rec.Conclusion)

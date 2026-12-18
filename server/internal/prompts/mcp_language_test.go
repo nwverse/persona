@@ -43,6 +43,8 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
 	// The listen-only session's one tool (hybrid listening, #33626).
 	newTools = append(newTools, "avatar_motion")
+	// The assistant's meeting bookings from the chat (#34156).
+	newTools = append(newTools, meetingBookingTools...)
 	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
@@ -156,6 +158,12 @@ func TestMCPWorkspaceGovernanceGoldens(t *testing.T) {
 var workspaceProgressTools = []string{
 	"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
 	"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done",
+}
+
+var meetingBookingTools = []string{"meeting_upcoming", "meeting_book", "meeting_bookings", "meeting_cancel"}
+
+func TestMCPMeetingBookingGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_meeting_bookings.json", meetingBookingTools...)
 }
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
@@ -470,7 +478,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "3865ecee0bce5fa7a1b5b678a231b91776cbd0fb40ddecb83e5017ad1e7a7e81"
+	const want = "545d85680e94c65e0d7b2670f3c502ff6799f376d1ea22248bbdb3f26c21d076"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

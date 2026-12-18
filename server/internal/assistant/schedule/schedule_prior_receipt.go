@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -17,13 +18,49 @@ import (
 // Each conversation uses a single TaskStateTurns read under a shared deadline.
 const receiptSessionsPerConnect = 8
 
-// receiptTurn requires the injected run identity and a native end tied to
-// its exact opening user item. A newer input owns the current session row.
+// receiptItemID preserves first-segment IDs and rejects malformed or nested scopes.
+func receiptItemID(id string) (segment, source string, ok bool) {
+	if !strings.HasPrefix(id, "segment:") {
+		return "", id, id != ""
+	}
+	segment, source, ok = proto.ParseSegmentItemID(id)
+	return segment, source, ok && !strings.HasPrefix(source, "segment:")
+}
+
+// Projection scopes the opener reference but leaves the native reply parent
+// untouched. Check the scope of all three items before comparing physical IDs.
+func nativeReceiptEnd(ask, answer, end proto.Item) bool {
+	d := end.TurnDuration
+	if d == nil || (d.UserItemID != "" && d.UserItemID != ask.ID) {
+		return false
+	}
+	segment, _, inputOK := receiptItemID(ask.ID)
+	replySegment, reply, replyOK := receiptItemID(answer.ID)
+	endSegment, _, endOK := receiptItemID(end.ID)
+	if !inputOK || !replyOK || !endOK || segment != replySegment || segment != endSegment {
+		return false
+	}
+	line, _, _ := strings.Cut(reply, "#")
+	switch d.Source {
+	case "claude_turn_duration":
+		return d.ParentUUID != "" && d.ParentUUID == line
+	case "agy_turn_end":
+		return d.UserItemID != "" && d.ParentUUID != "" && d.ParentUUID == line
+	}
+	return d.UserItemID != "" && d.ParentUUID == ""
+}
+
+// receiptTurn requires the injected run identity and a matching native end.
+// A newer input owns the current session row.
 func receiptTurn(items []proto.Item, r ScheduleRun) (turn []proto.Item, current bool) {
 	start := -1
 	for i := range items {
 		it := &items[i]
-		if it.Role != "user" || it.Source == nil || it.Source.ScheduleRunID != r.ID {
+		if it.Role != "user" || it.Kind != proto.KindText {
+			continue
+		}
+		// ItemSource also recognizes an older node's leading provenance block.
+		if source := prompts.ItemSource(*it); source == nil || source.ScheduleRunID != r.ID {
 			continue
 		}
 		if start >= 0 || it.ID == "" || strings.TrimSpace(it.Text) == "" || it.TS.Before(r.At) || runInput(items[i:i+1]) != r.ID {
@@ -43,16 +80,27 @@ func receiptTurn(items []proto.Item, r ScheduleRun) (turn []proto.Item, current 
 	if !current {
 		turn = items[:next+1]
 	}
-	if len(turn) < 3 {
+	// A checkpoint may follow the end. Keep the actual tail for stillEnded,
+	// which has to compare the last visible item when this is the current run.
+	proof := turn
+	for len(proof) > 0 {
+		it := &proof[len(proof)-1]
+		if it.Role != "system" || it.Wake || it.Injected != nil || !schedulewatch.IsCompactionNotice(*it) ||
+			strings.HasPrefix(it.Text, transcript.APIErrorPrefix) {
+			break
+		}
+		proof = proof[:len(proof)-1]
+	}
+	if len(proof) < 3 {
 		return nil, false
 	}
-	ask, answer, end := turn[0], turn[len(turn)-2], turn[len(turn)-1]
-	if end.Kind != "turn_duration" || end.TurnDuration == nil || end.TurnDuration.UserItemID != ask.ID || end.TS.Before(ask.TS) || end.ID == "" ||
+	ask, answer, end := proof[0], proof[len(proof)-2], proof[len(proof)-1]
+	if end.Kind != "turn_duration" || !nativeReceiptEnd(ask, answer, end) || end.TS.Before(ask.TS) ||
 		(!answer.TS.IsZero() && (answer.TS.Before(ask.TS) || answer.TS.After(end.TS))) ||
 		answer.Role != "assistant" || answer.Kind != proto.KindText || answer.Narration || strings.TrimSpace(answer.Text) == "" || transcript.ReplyPlaceholder(answer.Text) {
 		return nil, false
 	}
-	for _, it := range turn[1 : len(turn)-1] {
+	for _, it := range proof[1 : len(proof)-1] {
 		if it.Kind == "turn_duration" || it.Wake || it.Injected != nil || it.Kind == proto.KindNotice && strings.HasPrefix(it.Text, transcript.APIErrorPrefix) {
 			return nil, false
 		}
@@ -101,6 +149,9 @@ func (c *Component) reconcileReceiptHistory(ctx context.Context, runs []Schedule
 			}
 		}
 		original := r
+		if text == "" && !c.recoveredRunSuccess(ctx, r, turn) {
+			continue
+		}
 		r.Phase = assistantwire.ScheduleSucceeded
 		status := RunOK
 		if text != "" {
