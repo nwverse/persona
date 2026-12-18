@@ -10,12 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func TestListKeyRuntimeDispatch(t *testing.T) {
-	list := []proto.Session{{SessionID: "worker", Hierarchy: &proto.SessionHierarchy{}}}
-	before := listKey(list)
-	list[0].Hierarchy.RuntimeDispatch = true
-	if listKey(list) == before {
-		t.Fatal("changing only dispatch evidence must republish the list")
+func TestListKeyRuntimeHints(t *testing.T) {
+	seen := make(map[string]bool)
+	for bits := range 16 {
+		h := &proto.SessionHierarchy{RuntimeFollowup: bits&1 != 0, RuntimeDispatch: bits&2 != 0, ScheduledRun: bits&4 != 0, AgentIntroduced: bits&8 != 0}
+		rows := []proto.Session{{SessionID: "worker", Hierarchy: h}}
+		key := listKey(rows)
+		if seen[key] || key != listKeyFmt(rows) {
+			t.Fatalf("runtime evidence must republish independently of origin: %04b", bits)
+		}
+		seen[key] = true
 	}
 }
 
@@ -54,7 +58,11 @@ func listKeyFmt(list []proto.Session) string {
 			fmt.Fprintf(&b, "current-place:%q/%q/%q\n", h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch)
 		}
 		if h := s.Hierarchy; h != nil {
-			fmt.Fprintf(&b, "lineage:%q/%d\n", h.AskingParentSessionID, unixOf(&h.StartedAt))
+			fmt.Fprintf(&b, "lineage:%q/%d/", h.AskingParentSessionID, unixOf(&h.StartedAt))
+			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
+				fmt.Fprintf(&b, "%t/%t/%t/", h.RuntimeFollowup, h.RuntimeDispatch, h.ScheduledRun)
+			}
+			fmt.Fprintf(&b, "%t\n", h.AgentIntroduced)
 		}
 		if a := s.Aliases(); len(a) > 0 {
 			fmt.Fprintf(&b, "aliases:%q\n", a)
