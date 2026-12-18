@@ -13,18 +13,19 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type options struct {
-	Title    *string   `json:"title"`
-	TodoID   *w.TodoID `json:"todo_id"`
-	Poll     *int      `json:"poll_interval_sec"`
-	Step     *int      `json:"step_timeout_sec"`
-	Rest     *int      `json:"max_rest_sec"`
-	Escalate *int      `json:"escalate_after_sec"`
-	Require  *bool     `json:"require_cursor_move"`
-	Shadow   *bool     `json:"shadow"`
-	Enabled  *bool     `json:"enabled"`
+	Title    *string         `json:"title"`
+	TodoID   *wireids.TodoID `json:"todo_id"`
+	Poll     *int            `json:"poll_interval_sec"`
+	Step     *int            `json:"step_timeout_sec"`
+	Rest     *int            `json:"max_rest_sec"`
+	Escalate *int            `json:"escalate_after_sec"`
+	Require  *bool           `json:"require_cursor_move"`
+	Shadow   *bool           `json:"shadow"`
+	Enabled  *bool           `json:"enabled"`
 }
 type registration struct {
 	options
@@ -96,13 +97,7 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 	var j w.Job
 	if name == "bgjob_register" {
 		var a registration
-		if len(args) > 4096 || json.Unmarshal(args, &a) != nil {
-			return "", errInvalid
-		}
-		if a.Kind != "builtin" || a.Target != "kb_history" {
-			return "", errors.New("probe_unsupported: only builtin kb_history is available")
-		}
-		if decode(args, &a) != nil || a.Spec.JobKey != "" || a.Spec.Tool != "" || a.Spec.Source == "" || strings.TrimSpace(a.Spec.Source) != a.Spec.Source || len(a.Spec.Source) > 128 || strings.ContainsAny(a.Spec.Source, "|\x00\r\n") {
+		if decode(args, &a) != nil {
 			return "", errInvalid
 		}
 		var id [6]byte
@@ -112,6 +107,9 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 		j = w.Job{ID: w.JobID("bgj_" + hex.EncodeToString(id[:])), SupervisorID: c.Session, ProbeKind: a.Kind, ProbeTarget: a.Target, ProbeSpec: a.Spec,
 			PollIntervalSec: 60, StepTimeoutSec: 900, MaxRestSec: 86400, EscalateAfterSec: 1800, RequireCursorMove: true, Enabled: true, ObservedState: w.StateUnknown, AlertState: "healthy", CreatedAt: now, UpdatedAt: now}
 		if err := a.apply(&j); err != nil {
+			return "", err
+		}
+		if err := m.validateProbe(ctx, c, a); err != nil {
 			return "", err
 		}
 	} else {

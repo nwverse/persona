@@ -143,7 +143,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 	if keyIsNews(g.Kind) || g.ParkWake || (g.Kind == sigOrphaned && strings.HasPrefix(g.Key, nodeRecoveryKeyPrefix)) {
 		fields = append(fields, g.Key)
 	}
-	if g.Kind == sigAllStopped || g.Kind == sigLoopNoop || g.Kind == sigStuckEscalated {
+	if g.matterWake() || g.Kind == sigAllStopped || g.Kind == sigLoopNoop || g.Kind == sigStuckEscalated {
 		fields = []any{g.Key} // reworded triage on the same stopped turn is not a new period of inactivity
 	}
 	payload, _ := json.Marshal(fields)
@@ -160,7 +160,8 @@ func keyIsNews(kind string) bool {
 	switch kind {
 	case sigAcceptanceRecheck, sigLoopNoop, sigParkedDue, sigParkDecided, sigInbox, sigOwnerCannot, sigRecheck, sigUndecidable, sigDeliveryHold, sigFailed, sigStarted, sigAllStopped, sigDecisionReply, sigHandoffResult, sigAgentSendReplies, sigEstimateDue, sigOverdue, sigTimedOut, sigCardlessWait, sigReviewNudge, sigTodoReady, sigPRMerged, sigParentCloseout, sigCoveredByDone, sigNeedsUserExternalInfo, sigOutageRecovery, sigRecovered, sigOwnerWords, sigBgJobAlert, sigBgJobEscalated, sigBgJobCompleted,
 		sigStuck, sigStuckEscalated, // each stuck stretch and its escalation is news (stuck_watch.go)
-		sigCheck: // a check's run, or the owner's answer to its decision: an Agent that only runs tools says the same all along
+		sigLeaderDown, // each launcher-down stretch (its key names the failed turn/reset) is news (#33594)
+		sigCheck:      // a check's run, or the owner's answer to its decision: an Agent that only runs tools says the same all along
 		return true
 	}
 	return false
@@ -320,7 +321,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			b.resuming[id] = struct{}{}
 			resumingIDs = append(resumingIDs, id)
 		}
-		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].Kind == sigBgJobCompleted || signals[i].Kind == sigAcceptanceRecheck || signals[i].Kind == sigAdmissionWait || signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigPRConflict ||
+		fingerprint := superviseFingerprint{Hash: hash, At: now.UTC(), Key: signals[i].Key, Permanent: signals[i].matterWake() || signals[i].Kind == sigBgJobCompleted || signals[i].Kind == sigAcceptanceRecheck || signals[i].Kind == sigAdmissionWait || signals[i].Kind == sigParkContactDue || signals[i].Kind == sigParkPRReviewDue || signals[i].Kind == sigPRConflict ||
 			signals[i].Kind == sigDraftPR || signals[i].Kind == sigParkedSummary || signals[i].Kind == sigPREvent || signals[i].Kind == sigPRMerged || signals[i].Kind == sigNeedsUserExternalInfo,
 			Routine: policy.Enabled && !signals[i].digestAtOnce(),
 			Stale:   signals[i].Kind == sigStaleTodo}
@@ -382,7 +383,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 		if hasTodoDelivery(g) {
 			continue
 		}
-		stable := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
+		stable := g.matterWake() || g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
 			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed() || g.Kind == sigIdle && g.Handoff
 		if !stable {
 			// Unmarked legacy deliveries retain their established acknowledgment path.
@@ -638,6 +639,18 @@ func (s *Service) retractStaleSupervisePending(id string) (superviseSignal, bool
 	return cur, true, true
 }
 
+// restoreDeferred is restoreDigest for signals that cannot go at now, each held (supervisequeue.Hold) for its backoff
+// or until busyTo's turn ends. It reports whether a hold is worth a log line (Hold.Notable).
+func (s *Service) restoreDeferred(signals []superviseSignal, now, prev time.Time, busyTo string) (notable bool) {
+	signals = slices.Clone(signals)
+	for i := range signals {
+		signals[i].hold = signals[i].hold.Defer(now, time.Time{}, busyTo)
+		notable = notable || signals[i].hold.Notable()
+	}
+	s.restoreDigest(signals, now, prev)
+	return notable
+}
+
 func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 	mode := s.supervisionMode(context.Background())
 	if mode == supervisionModeOff {
@@ -668,12 +681,17 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 		if !s.agentSendReplyWakeCurrent(g) {
 			continue
 		}
-		if cur, newer := b.pending[g.id()]; !newer {
+		cur, newer := b.pending[g.id()]
+		if !newer {
 			b.pending[g.id()] = g
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both
 		} else if g.Kind == sigOutageRecovery {
 			b.pending[g.id()] = joinOutageRecovery(g, cur)
+		}
+		if p := b.pending[g.id()]; newer && p.Key == g.Key {
+			p.hold = p.hold.Later(g.hold) // the same stretch raised meanwhile keeps the longer hold
+			b.pending[g.id()] = p
 		}
 	}
 	s.updateSupervisePending(func(pending map[string]superviseSignal) {

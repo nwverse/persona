@@ -101,7 +101,9 @@ type managerInfo struct {
 	// InboxNeedsYou: how many open items of its inbox are in "Needs you", as it last said on this connection
 	// (inbox.needs_you). Absent: not known (it is away or being installed, a build from before it reported one, or
 	// its stored items could not be read).
-	InboxNeedsYou *int `json:"inbox_needs_you,omitempty"`
+	InboxNeedsYou        *int  `json:"inbox_needs_you,omitempty"`
+	InboxUnreadNeedsYou  *int  `json:"inbox_unread_needs_you,omitempty"`
+	InboxHasOpenHandoffs *bool `json:"inbox_has_open_handoffs,omitempty"`
 	// Main and MainMachineID identify the main conversation and its routing machine from the manager's latest
 	// manager.snapshot, which the hub keeps across reconnects by that manager until its next snapshot.
 	// These are cold-start hints. GET /api/v1/assistant is authoritative.
@@ -116,6 +118,7 @@ type managerInfo struct {
 	CapabilitiesCatalogV1    bool `json:"capabilities_catalog_v1,omitempty"`
 	FeedTail                 bool `json:"feed_tail,omitempty"`
 	// Report false explicitly so reconnects can withdraw a feature and clients can distinguish older hubs.
+	AssistantNewSegment     bool `json:"assistant_new_segment"`
 	AssistantSegments       bool `json:"assistant_segments"`
 	AssistantDirectionClear bool `json:"assistant_direction_clear"`
 	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
@@ -207,7 +210,8 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 				m.Switch = &sw
 			}
 			m.NeedsUpdate = !slices.Contains(p.Capabilities, assistantwire.CapabilityConfigOwn)
-			m.InboxNeedsYou = needsYou[b.ID]
+			m.InboxNeedsYou, m.InboxUnreadNeedsYou = needsYou[b.ID].Count, needsYou[b.ID].Unread
+			m.InboxHasOpenHandoffs = needsYou[b.ID].HasOpenHandoffs
 			m.Main, m.MainMachineID = h.rosterMainConversation(b.ID)
 			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
 			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
@@ -219,6 +223,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.AssistantNewSegment = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantNewSegment)
 			m.AssistantSegments = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantSegments)
 			m.AssistantDirectionClear = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantDirectionClear)
 			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
@@ -352,15 +357,17 @@ func (h *Hub) tellManagers() {
 // triaged one by one move the count a step each, and the apps reload more than the roster on that push.
 func init() {
 	handleBusEvent(assistantwire.EventInboxNeedsYou, func(h *Hub, c *busConn, params json.RawMessage) {
-		var p struct {
-			Count *int `json:"count"` // absent is no count, not 0
-		}
+		var p inboxCounts
 		if json.Unmarshal(params, &p) != nil || p.Count == nil || *p.Count < 0 || c.ident.Role != bus.RoleManager {
 			return
 		}
+		if p.Unread != nil && (*p.Unread < 0 || *p.Unread > *p.Count) {
+			return
+		}
 		h.bus.mu.Lock()
-		same := c.inboxNeedsYou != nil && *c.inboxNeedsYou == *p.Count
-		c.inboxNeedsYou = p.Count
+		old := c.inboxNeedsYou
+		same := sameInboxValue(old.Count, p.Count) && sameInboxValue(old.Unread, p.Unread) && sameInboxValue(old.HasOpenHandoffs, p.HasOpenHandoffs)
+		c.inboxNeedsYou = p
 		push := !same && !h.bus.needsYouPush
 		if push {
 			h.bus.needsYouPush = true
@@ -425,15 +432,23 @@ func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus
 // are one push, and the roster they then read has the newest numbers.
 const inboxNeedsYouPushDelay = time.Second
 
+// A missing count differs from zero. Each event replaces this immutable snapshot.
+type inboxCounts struct {
+	Count           *int  `json:"count"`
+	Unread          *int  `json:"unread"`
+	HasOpenHandoffs *bool `json:"has_open_handoffs"`
+}
+
+func sameInboxValue[T comparable](a, b *T) bool { return a == b || a != nil && b != nil && *a == *b }
+
 // inboxNeedsYou is the count each connected manager reported on its connection, by id; none for one that has not.
-func (h *Hub) inboxNeedsYou() map[string]*int {
-	out := map[string]*int{}
+func (h *Hub) inboxNeedsYou() map[string]inboxCounts {
+	out := map[string]inboxCounts{}
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	for id, c := range h.bus.current {
-		if c.inboxNeedsYou != nil {
-			n := *c.inboxNeedsYou
-			out[id] = &n
+		if c.inboxNeedsYou.Count != nil {
+			out[id] = c.inboxNeedsYou
 		}
 	}
 	return out
@@ -966,7 +981,7 @@ func (h *Hub) installedManager(w http.ResponseWriter, r *http.Request, id string
 // source's limit, as a bad token does.
 func (h *Hub) managerJoinRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+bus.JoinPath, func(w http.ResponseWriter, r *http.Request) {
-		if h.sourceOf(r) == sourcePublic && r.TLS == nil && !h.cfg.Security.AllowPublicPlaintext {
+		if h.sourceOf(r) == sourcePublic && r.TLS == nil && !h.cfg.Security.AllowPublicPlaintext && !h.managerProxyHTTPS(r) {
 			// The token would cross the internet in the clear, and the code it would be traded for just did: refused,
 			// and the code voided.
 			var req struct {

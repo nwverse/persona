@@ -3,11 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
@@ -51,7 +51,11 @@ type interactionAdmission struct {
 
 // fleetBook is what the manager keeps of it.
 type fleetBook struct {
-	mu               sync.Mutex
+	batchDelivery actionbatchhost.Deliveries
+	mu            sync.Mutex
+	// cardOwnershipGen monotonic card supervisor/route-ownership changes (transfer, reviewer replacement); migrations
+	// resolve ownership off-lock and re-read it in the commit section to abort a destination that moved meanwhile.
+	cardOwnershipGen atomic.Uint64
 	interactions     map[string]*pending
 	admissions       map[string]*interactionAdmission
 	cardBurst        *cardburst.Tracker
@@ -422,8 +426,44 @@ func (s *Service) fleetStart(ctx context.Context) {
 
 // ---- the states (docs/protocol/agent-states.md) ----
 
-func agentState(sess proto.Session, seenAt time.Time) string {
-	return fleetstate.AgentState(sess, seenAt)
+// The state projections live in fleetstate; the root reads them under their old
+// names (the same alias pattern as the limitwait block below).
+var (
+	agentState                 = fleetstate.AgentState
+	seenFinishedTurn           = fleetstate.SeenFinishedTurn
+	stateWithBackground        = fleetstate.StateWithBackground
+	stalledAfterTurn           = fleetstate.StalledAfterTurn
+	backgroundWaiting          = fleetstate.BackgroundWaiting
+	backgroundStalledShellOnly = fleetstate.BackgroundStalledShellOnly
+	backgroundIsWork           = fleetstate.BackgroundIsWork
+	awaitsReply                = fleetstate.AwaitsReply
+	workState                  = fleetstate.WorkState
+	managerWaits               = fleetstate.ManagerWaits
+)
+
+// supersededCutoffs maps the to-do book to fleetstate's cutoff rule (read-only,
+// never loads the book). The cutoff is the close/release time; waits after it are
+// fresh activity and stay visible.
+func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.Time {
+	for _, opt := range opts {
+		if opt.round != nil {
+			return opt.round.cutoffs
+		}
+	}
+	s.todos.mu.RLock()
+	tasks := make([]fleetstate.OwnedTask, 0, len(s.todos.todos))
+	for _, t := range s.todos.todos {
+		if t == nil {
+			continue
+		}
+		agents := make([]fleetstate.OwnedAgent, 0, len(t.Agents))
+		for _, a := range t.Agents {
+			agents = append(agents, fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt))
+		}
+		tasks = append(tasks, fleetstate.NewOwnedTaskAt(t.closedForGood(), t.DoneAt, agents))
+	}
+	s.todos.mu.RUnlock()
+	return fleetstate.SupersededCutoffs(tasks)
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {
@@ -434,35 +474,18 @@ func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess prot
 	return ok && t.Supervision != nil
 }
 
-func seenFinishedTurn(updated, seen time.Time) bool {
-	return fleetstate.SeenFinishedTurn(updated, seen)
-}
-
-// A pending card can outlive its turn. Inspect the node's reply before the primary
-// needs-you state masks its turn error. A blocked tool may still carry earlier text.
+// A pending card can outlive its turn. The node's reply is inspected before the
+// primary needs-you state masks its turn error; a blocked tool may still carry
+// earlier text. The projection lives in fleetstate; the quiet-mark and scheduled
+// quiet verdicts are root knowledge.
 func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
-		seenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
-		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
-		return false
-	}
-	if mark, ok := quiet[sess.SessionID]; ok && mark.holds(*sess) {
-		return false
-	}
-	return assistantwire.NormalFinish(*sess) && fleetstate.BackgroundState(proto.StateUnread, *sess) == proto.StateUnread &&
-		!(sess.Assistant && s.schedule().QuietRunHolds(*sess))
+	mark, ok := quiet[sess.SessionID]
+	return fleetstate.PendingUnseenResult(sess, ok && mark.holds(*sess), s.schedule().QuietRunHolds(*sess))
 }
 
-// turnError is the model API error that cut s's latest turn off, while it has stopped (unread or idle): not finished
-// (#1516), and its kind when the agent's record gives one. The node's word comes first: the agent's own record said
-// the turn failed (Codex, #2185). Otherwise its last words when they are the error, as Claude Code writes it; only an
-// answer that starts with the error counts: a reply that talks about one ("fixed the crash on API Error: …") is a reply.
-func turnError(sess proto.Session) (text, kind string) {
-	if sess.State != proto.StateUnread && sess.State != proto.StateIdle {
-		return "", ""
-	}
-	return latestTurnError(sess)
-}
+// turnError's classification moved to fleetstate with the other turn projection
+// helpers (#needs-you-superseded); the root reads it under its old name.
+var turnError = fleetstate.TurnError
 
 var (
 	launcherTurnFailed      = models.LauncherTurnFailed
@@ -497,26 +520,15 @@ const (
 )
 
 // fillStateMarks keeps the mark update and hook cleanup under the fleet lock.
-func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, publishing bool) {
+func (s *Service) fillStateMarks(machine string, list []proto.Session, now time.Time, mode fleetstate.FillMode) {
 	f := &s.fleet
 	f.mu.Lock()
-	counts := f.stateMarks.Fill(machine, list, now, publishing, func(key [2]string) { delete(f.hooked, key) })
+	counts := f.stateMarks.Fill(machine, list, now, mode, func(key [2]string) { delete(f.hooked, key) })
 	logBatch := s.logf != nil && f.stateMarks.AllowLog(machine, now, counts)
 	f.mu.Unlock()
 	if logBatch {
 		counts.Log(machine, len(list), s.logf)
 	}
 }
-
-func stateWithBackground(host string, sess proto.Session) (string, bool) {
-	return fleetstate.StateWithBackground(host, sess)
-}
-
-func stalledAfterTurn(sess proto.Session) bool  { return fleetstate.StalledAfterTurn(sess) }
-func backgroundWaiting(sess proto.Session) bool { return fleetstate.BackgroundWaiting(sess) }
-func backgroundStalledShellOnly(sess proto.Session) bool {
-	return fleetstate.BackgroundStalledShellOnly(sess)
-}
-func backgroundIsWork(sess proto.Session) bool { return fleetstate.BackgroundIsWork(sess) }
 
 func backgroundRunning(sess proto.Session) bool { return todoruntime.BackgroundRunning(sess) }

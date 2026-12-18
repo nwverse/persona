@@ -43,7 +43,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		}
 	}
 
-	// --- Built-in prompts.ToolNames(): AudienceHumanExternal (9) ---
+	// --- Built-in prompts.ToolNames(): AudienceHumanExternal (10) ---
 	add(NewToolPolicy("agent_communication", AudienceHumanExternal,
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"text"})))
 	add(NewToolPolicy("bot_group_reply", AudienceHumanExternal,
@@ -62,6 +62,8 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"subject", "text", "html"})))
 	add(NewToolPolicy("message_send", AudienceHumanExternal,
 		WithFormat(FormatPlain), WithVisibleTextFields([]string{"text"})))
+	add(NewToolPolicy("propose_external_actions", AudienceHumanExternal,
+		WithFormat(FormatPlain), WithVisibleTextFields([]string{"items[].text"})))
 
 	// --- Built-in prompts.ToolNames(): AudienceReadOnly ---
 	addAll(AudienceReadOnly,
@@ -90,6 +92,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"larkcli_chats", "larkcli_messages", "larkcli_search",
 		"mail_accounts", "mail_read", "mail_search",
 		"meeting_artifacts", "meeting_earlier", "meeting_lines", "meeting_read_doc",
+		"meeting_bookings", "meeting_upcoming",
 		"lark_image",
 		"orca_bot_list", "orca_bot_read",
 		// personal-todos, phone, places, resource, schedule, space, subscriptions
@@ -132,6 +135,8 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"kb_history_plan", "kb_history_resume", "kb_history_stop",
 		"leader_task_plan", "leader_task_review",
 		"mail_save_attachment", "orca_bot_send", "phone_write_queue_cancel",
+		// meetings: the meeting bot booked into or taken out of the owner's meetings; no prose of the model's is shown
+		"meeting_book", "meeting_cancel",
 		"repository_add",
 		// resource, schedule, skills, subscriptions, supervisor
 		"resource_acquire", "resource_cancel", "resource_lane",
@@ -144,7 +149,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		// task-workspace, task, todo, voice
 		"workspace_attention_prefs", "workspace_fork", "workspace_profiles", "workspace_progress",
 		"workspace_progress_done", "workspace_progress_write",
-		"workspace_fork", "workspace_sorting_apply", "workspace_sorting_done",
+		"workspace_sorting_apply", "workspace_sorting_done",
 		"task_external_run", "task_gates", "task_links",
 		"todo_bind_thread", "todo_evidence_add", "todo_external_run",
 		"todo_repositories_set", "todo_repository_links_add",
@@ -179,7 +184,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"task_complete", "task_create", "task_decisions", "task_delete", "task_reopen", "task_update",
 		"concern_report", "todo_complete", "todo_create", "todo_decision_add",
 		"bgjob_register", "bgjob_update", "bgjob_ack", "todo_delete", "todo_merge", "todo_reopen", "todo_split", "todo_update", "todo_visual",
-		"avatar_expression", "change_look",
+		"avatar_expression", "avatar_motion", "change_look",
 	)
 
 	// --- Built-in phone tools (phoneConfirmedTools + phone_notify + foreground tools) ---

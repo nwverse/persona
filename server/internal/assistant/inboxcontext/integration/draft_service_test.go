@@ -282,7 +282,24 @@ func newDraftServiceHarness(t *testing.T, owner, locale, reply string, cfg w.Inb
 		Modules: []modapi.Module{},
 		Logf:    func(string, ...any) {},
 	})
+	stopAssistant(t, svc)
 	return svc, kbStore, st, capLLM
+}
+
+// stopAssistant stops svc when the test ends, before kbDir is removed: cleanups run last-registered first, and this
+// one is registered after kbDir's t.TempDir(). The knowledge base holds <kbDir>/.lock open while it is open, and
+// Windows does not let t.TempDir()'s cleanup delete an open file (#33275). It is the manager's own shutdown:
+// BusHub.Serve stops the service's modules as it returns, and the knowledge module's stop hook ends the knowledge
+// base. The context has ended already, so Serve dials nothing and returns at once.
+func stopAssistant(t *testing.T, svc *assistant.Service) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := assistant.NewBusHub(assistant.BusOptions{}).Serve(ctx, svc); !errors.Is(err, context.Canceled) {
+			t.Errorf("stop the assistant: Serve = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func seedInboxItem(t *testing.T, st *draftServiceMemStore, it *assistant.InboxItem) {
@@ -548,7 +565,7 @@ func TestServiceDraftSparseGroupNoDMLeakAndCasualGroupSuppression(t *testing.T) 
 			ID: personID, Source: "chatconn", SourceID: "user_3001", Name: "Taylor",
 			Note: "graph 内核分析，负责引擎侧排查",
 		})
-		_ = kbStore.PutSummary(kb.KindPerson, personID, "# Taylor\n\n## 和我的私聊\n私聊里的绝密内容不应泄露到群聊")
+		_ = kbStore.PutSummary(kb.KindPerson, personID, "# Taylor\n\n## 和 Alex 的私聊\n私聊里的绝密内容不应泄露到群聊")
 
 		group := &kb.Chat{ID: groupID, Source: "chatconn", SourceID: "chat_3001", Kind: "group", Name: "search-index 压测", People: []string{personID}, LastAt: now}
 		_ = kbStore.PutChat(group)
@@ -807,6 +824,7 @@ func TestServiceDraftFallbackOwnerStyleWithoutLedger(t *testing.T) {
 		Modules: []modapi.Module{},
 		Logf:    func(string, ...any) {},
 	})
+	stopAssistant(t, svc)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/"+it.ID+"/draft", strings.NewReader(`{}`))
 	req.Header.Set(assistant.RoleHeader, "full")
 	rec := httptest.NewRecorder()

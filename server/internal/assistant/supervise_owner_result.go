@@ -102,7 +102,7 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	if err != nil {
 		return nil, fmt.Errorf("read task assignment before accepting: %w", err)
 	}
-	if !p.Tasks[i].Readonly || (!p.Tasks[i].UserRequested && t.Audience != db.AudienceHuman) {
+	if !p.Tasks[i].Readonly || (!p.Tasks[i].UserRequested && !p.Tasks[i].OwnerDelivery && t.Audience != db.AudienceHuman) {
 		return nil, nil
 	}
 	if state := t.Supervision.state(t); state == reviewUserCheck || state == reviewNeedsUser {
@@ -146,7 +146,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	}
 	turn, _ := s.turnOf(ctx, t.ID)
 	agents, gone, archived, ok := s.ownerResultAgents(ctx, t, turn)
-	if !ok || !taskAgentsSettledCurrent(t, s.rowsProven(agents), gone) {
+	if !ok || !taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, currentTaskAgents(agents, gone)), gone) {
 		return nil
 	}
 	delivery.archived = archived
@@ -576,8 +576,10 @@ func (s *Service) ownerResultRoundReply(ctx context.Context, machine, conversati
 					if accumulated[i].Seq > wakeSeq {
 						break
 					}
-					if accumulated[i].Seq == wakeSeq && transcript.IsSupervisionRoundInput(accumulated, i) &&
-						ownerResultMatchesWakeItem(accumulated[i], conversation, after, turn) {
+					if accumulated[i].Seq == wakeSeq &&
+						slices.ContainsFunc(transcript.SupervisionRoundOpeningInput(accumulated, i), func(part proto.Item) bool {
+							return ownerResultMatchesWakeItem(part, conversation, after, turn)
+						}) {
 						wakeIdx = i
 						break
 					}
