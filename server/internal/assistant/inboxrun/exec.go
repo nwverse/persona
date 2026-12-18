@@ -6,8 +6,9 @@ import (
 	"errors"
 	"io"
 	"os/exec"
-	"syscall"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // ErrTimeout marks a command/script that exceeded its deadline.
@@ -49,8 +50,9 @@ func RunExecutable(ctx context.Context, path string, args []string, stdin []byte
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, path, args...)
-	// Kill the whole process group on timeout so child processes cannot linger.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Own group/tree so a timeout reaches the whole child tree. osproc is
+	// cross-platform (Setpgid on Unix, CREATE_NEW_PROCESS_GROUP on Windows).
+	cmd.SysProcAttr = osproc.GroupAttr()
 	var out, errOut cappedBuffer
 	out.limit, errOut.limit = MaxOutputBytes, MaxOutputBytes
 	cmd.Stdout = &out
@@ -75,9 +77,9 @@ func RunExecutable(ctx context.Context, path string, args []string, stdin []byte
 	if runCtx.Err() == context.DeadlineExceeded {
 		res.TimedOut = true
 		res.ExitCode = -1
-		// Best effort group kill; Wait already returned after the context kill.
+		// Best effort tree kill; Wait already returned after the context kill.
 		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = osproc.StopGroup(cmd.Process.Pid, true)
 		}
 		return res
 	}
