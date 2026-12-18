@@ -46,10 +46,8 @@ func TestInboxHandlingVisibilitySnapshot(t *testing.T) {
 }
 
 func TestInboxHandlingVisibilityListsAndLookup(t *testing.T) {
-	ctx, f, d := context.Background(), newFakeHub(), newFleetDevs()
-	f.hello.Assistant.MachineID, f.hello.Assistant.Machines, f.devices = "box", []string{"box"}, []Device{{ID: "box", Home: "/home/u"}}
-	d.add("box", "Computer")
-	s := New(Options{Hub: f, Devices: d, Store: func() Store { return newFleetMem() }})
+	ctx := context.Background()
+	s, _, d := boxInventory()
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "box", "main" })
 	d.setSessions("box", []proto.Session{{SessionID: "main", Cwd: "/home/u/.persona/assistant", Status: proto.StatusDone}, {SessionID: "inbox", Cwd: "/home/u/.persona/assistant", Status: proto.StatusDone}, {SessionID: "user", Cwd: "/home/u/.persona/assistant", Status: proto.StatusDone}})
 	s.originSet(ctx, "box", "inbox", OriginInbox, "example:item", "")

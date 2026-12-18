@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -213,27 +212,14 @@ func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
 			}
 		}
 	}
-	return currentConnectionFresh(d.Devices, target)
+	return fleetinventory.CurrentConnectionFresh(d.Devices, target)
 }
 
 func currentConnectionFresh(devs Devices, machine string) bool {
-	if devs == nil || machine == "" {
-		return true
-	}
 	if ld, ok := devs.(*logicalDevices); ok {
 		return ld.CurrentConnectionListed(machine)
 	}
-	if real, ok := devs.(*devices.Devices); ok {
-		return real.CurrentConnectionListed(machine)
-	}
-	sum, ok := devs.Summary(machine)
-	if !ok || !sum.Reachable {
-		return false
-	}
-	if shown, hasShown := devs.Shown(machine); hasShown && (!shown.Listed || !shown.Until.IsZero()) {
-		return false
-	}
-	return true
+	return fleetinventory.CurrentConnectionFresh(devs, machine)
 }
 
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
@@ -354,7 +340,11 @@ func (s *Service) notedSpaceForIDs(ctx context.Context, ids []string, existingSp
 			return "", false
 		}
 	}
-	return s.chooseNotedSpace(lookupCtx, ids, existingSpace, noted)
+	return logicalrow.ChooseSpace(ids, existingSpace, noted, s.spaceStrictness(lookupCtx))
+}
+
+func (s *Service) spaceStrictness(ctx context.Context) func(string) int {
+	return func(space string) int { return s.trackPolicy(ctx, space).strictness() }
 }
 
 // A missing segment is not negatively cached. Read all unresolved IDs for a list
@@ -366,25 +356,22 @@ func (s *Service) fillPlaceholderSpaces(machine string, list []proto.Session, in
 // Inventory only fills missing spaces. The assistant view supplies known to
 // recheck even explicit spaces and distinguish a confirmed default from a miss.
 func (s *Service) resolvePlaceholderSpaces(ctx context.Context, machine string, list []proto.Session, index map[[2]string]*db.LogicalConversation, known []bool) {
-	var ids []string
-	type span struct{ row, end int }
-	var spans []span
+	var batch logicalrow.SpaceBatch
 	for i := range list {
 		row := &list[i]
 		if !row.LogicalPlaceholder || (known == nil && (!row.Assistant || row.Space != "")) {
 			continue
 		}
-		if len(spans) == 0 && index == nil {
+		if batch.Empty() && index == nil {
 			var err error
 			_, index, err = s.readLogicalIndex(false)
 			if err != nil {
 				return
 			}
 		}
-		ids = append(ids, logicalrow.ConversationSpaceIDs(index[[2]string{machine, row.SessionID}], row.SessionID)...)
-		spans = append(spans, span{i, len(ids)})
+		batch.Add(i, index[[2]string{machine, row.SessionID}], row.SessionID)
 	}
-	if len(spans) == 0 {
+	if batch.Empty() {
 		return
 	}
 	if ctx == nil {
@@ -395,47 +382,8 @@ func (s *Service) resolvePlaceholderSpaces(ctx context.Context, machine string, 
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 	}
-	noted, err := s.readNotedSpaces(ctx, ids)
-	start := 0
-	for _, group := range spans {
-		keys := ids[start:group.end]
-		start = group.end
-		// A failed lookup must not hide a fully cached sibling or resolve
-		// a root from incomplete information.
-		if err != nil && slices.ContainsFunc(keys, func(id string) bool { _, ok := noted[id]; return !ok }) {
-			continue
-		}
-		if space, ok := s.chooseNotedSpace(ctx, keys, list[group.row].Space, noted); ok {
-			if known != nil {
-				known[group.row] = true
-			}
-			list[group.row].Space = space
-		}
-	}
-}
-
-func (s *Service) chooseNotedSpace(lookupCtx context.Context, ids []string, existingSpace string, noted map[string]string) (string, bool) {
-	found := false
-	best := ""
-	bestRank := -1
-	consider := func(sp string) {
-		rank := 0
-		if sp != "" {
-			rank = 1 + s.trackPolicy(lookupCtx, sp).strictness()
-		}
-		if !found || rank > bestRank || (rank == bestRank && sp < best) {
-			found, best, bestRank = true, sp, rank
-		}
-	}
-	for _, id := range ids {
-		if sp, ok := noted[id]; ok {
-			consider(sp)
-		}
-	}
-	if existingSpace != "" {
-		consider(existingSpace)
-	}
-	return best, found
+	noted, err := s.readNotedSpaces(ctx, batch.LookupIDs())
+	batch.Apply(list, known, noted, err, s.spaceStrictness(ctx))
 }
 
 func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
@@ -476,27 +424,27 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return list, found && err == nil
 }
 
-// readSessions distinguishes an index read error from a successful projection with no such machine.
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
-	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
-	if err != nil {
-		return nil, false, err
-	}
-	list, known := d.projectSessions(dst, machine, rows, index)
-	return list, known, nil
+	list, found, _, err := d.readSessionsSnapshot(dst, machine, useLastGood)
+	return list, found, err
 }
 
-func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool) {
-	out := dst
-	known := false
+// readSessionsSnapshot distinguishes an index read error from a successful projection and returns list completeness atomically with the physical snapshot.
+func (d *logicalDevices) readSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, bool, error) {
+	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
+	if err != nil {
+		return nil, false, false, err
+	}
+	list, known, complete := d.projectSessions(dst, machine, rows, index)
+	return list, known, complete, nil
+}
+
+func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool, bool) {
+	out, known, complete := dst, false, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
-		if dst == nil {
-			physical, known = d.Devices.Sessions(machine)
-		} else {
-			physical, known = d.Devices.AppendSessions(dst, machine)
-		}
+		physical, known, complete = fleetinventory.SnapshotDeviceSessions(d.Devices, dst, machine)
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.
 		out = physical[:len(dst)]
 		aliases := d.s.physicalAliases(machine)
@@ -521,7 +469,7 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		}
 	}
 	d.s.fillPlaceholderSpaces(machine, out[start:], index)
-	return out, known
+	return out, known, complete
 }
 
 func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {
