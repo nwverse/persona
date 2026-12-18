@@ -229,6 +229,9 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			// a revision keeps its original one-shot behavior.
 			if req.Method == "tools/list" && !watching && werr == nil && (listed == nil || listed.Revision != "") {
 				watching = true
+				if watchStarted != nil {
+					watchStarted()
+				}
 				initial := toolSnapshot{}
 				if listed != nil {
 					initial = *listed
@@ -605,13 +608,14 @@ func checkCallParams(name *string, args *json.RawMessage) *rpcError {
 	return nil
 }
 
-// dialNode, retryEvery, and afterInflightCleanup are swapped out by tests. dialNode hangs up when its ctx is
-// cancelled, so a cancelled tool call ends on the node too (and with it the hub's call and its card, rpc.Peer.Cancels).
+// dialNode, retryEvery, afterInflightCleanup and watchStarted are swapped out by tests. dialNode hangs up when its
+// ctx is cancelled, so a cancelled tool call ends on the node too (and with it the hub's call and its card, rpc.Peer.Cancels).
 var (
 	dialNode             = nodeclient.DialInterruptible
 	retryEvery           = 500 * time.Millisecond
 	toolsListTimeout     = 15 * time.Second
 	afterInflightCleanup func(key string)
+	watchStarted         func()
 )
 
 type opIDDedupKey struct{}

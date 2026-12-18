@@ -33,12 +33,24 @@ func TestListAdvertisementFirstSnapshotAfterFailedList(t *testing.T) {
 
 func TestServeFailedFirstListRecoversWithToolsChanged(t *testing.T) {
 	oldDial, oldRetry, oldTimeout, oldBackoff := dialNode, retryEvery, toolsListTimeout, watchBootstrapBackoff
+	oldCleanup, oldWatchStarted := afterInflightCleanup, watchStarted
 	t.Cleanup(func() {
 		dialNode, retryEvery, toolsListTimeout, watchBootstrapBackoff = oldDial, oldRetry, oldTimeout, oldBackoff
+		afterInflightCleanup, watchStarted = oldCleanup, oldWatchStarted
 	})
 	retryEvery = time.Millisecond
 	toolsListTimeout = 60 * time.Millisecond
 	watchBootstrapBackoff = []time.Duration{time.Millisecond, 2 * time.Millisecond, 5 * time.Millisecond}
+
+	cleaned := make(chan struct{}, 8)
+	afterInflightCleanup = func(key string) {
+		if oldCleanup != nil {
+			oldCleanup(key)
+		}
+		cleaned <- struct{}{}
+	}
+	starts := make(chan struct{}, 8)
+	watchStarted = func() { starts <- struct{}{} }
 
 	var mu sync.Mutex
 	recovered := false
@@ -98,6 +110,25 @@ func TestServeFailedFirstListRecoversWithToolsChanged(t *testing.T) {
 	if strings.Contains(failed, "node closed connection") || strings.Contains(failed, "not reachable") {
 		t.Fatalf("a deadline was misreported as a node transport failure: %s", failed)
 	}
+	// Both request handlers have now run their watcher-start decision and returned. Any duplicate start has already
+	// signalled the buffered channel, so this checks the concurrent case without a timing-dependent sleep.
+	for range 2 {
+		select {
+		case <-cleaned:
+		case <-time.After(3 * time.Second):
+			t.Fatal("failed list handlers did not finish")
+		}
+	}
+	select {
+	case <-starts:
+	case <-time.After(time.Second):
+		t.Fatal("failed first list did not start a recovery watcher")
+	}
+	select {
+	case <-starts:
+		t.Fatal("concurrent failed lists started duplicate recovery watchers")
+	default:
+	}
 
 	mu.Lock()
 	recovered = true
@@ -105,8 +136,6 @@ func TestServeFailedFirstListRecoversWithToolsChanged(t *testing.T) {
 	waitFor(t, "one recovery list_changed notification", func() bool {
 		return strings.Count(out.String(), `"method":"notifications/tools/list_changed"`) == 1
 	})
-	// Give a duplicate watcher time to issue its own full list. A single watcher has moved on to the revision poll.
-	time.Sleep(50 * time.Millisecond)
 	mu.Lock()
 	lists := fullListsAfterRecovery
 	mu.Unlock()
