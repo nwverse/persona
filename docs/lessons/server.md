@@ -33,8 +33,8 @@ A tiny reply can still involve sorting the entire list, hashing each row and enc
 `WithResource` on the Go SDK's tracer, meter and logger providers merges `resource.Environment()` (from
 `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`) into the resource it is given. An operator's environment can
 therefore add keys an allowlist never chose. Spans and metrics can have their resource replaced in an exporter wrapper.
-A log record cannot: `sdk/log.Record` has no resource setter. `internal/telemetry` compares the merged resource with
-its own at start and keeps logs off when they differ.
+A log record cannot: the log SDK's `Record` (`go.opentelemetry.io/otel/sdk/log`) has no resource setter.
+`internal/telemetry` compares the merged resource with its own at start and keeps logs off when they differ.
 
 ## OpenTelemetry Go v1.47's log API takes attribute values, and an error becomes attributes (2026-12-18, #34805)
 
