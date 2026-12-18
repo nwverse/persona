@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/bridgehub"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -709,6 +710,34 @@ func (rh *RuntimeHost) dialPath() string {
 	}
 	return rh.path
 }
+
+// remoteDriverConn adapts one hello'd runtimeConn to remotedriver.Conn; W7-2c builds the Driver and registers its tables.
+type remoteDriverConn struct{ h *runtimeConn }
+
+var _ remotedriver.Conn = remoteDriverConn{}
+
+func (c remoteDriverConn) Call(ctx context.Context, method string, params, out any) error {
+	if c.h == nil || c.h.peer == nil {
+		return remotedriver.ErrRuntimeAway
+	}
+	return c.h.peer.Call(ctx, method, params, out)
+}
+
+func (c remoteDriverConn) Done() <-chan struct{} {
+	if c.h == nil || c.h.peer == nil {
+		return closedDriverDone
+	}
+	return c.h.peer.Done()
+}
+
+func (c remoteDriverConn) Info() remotedriver.Info {
+	if c.h == nil {
+		return remotedriver.Info{}
+	}
+	return remotedriver.NewInfo(c.h.hello.Runtime, "", c.h.hello.Agent)
+}
+
+var closedDriverDone = func() <-chan struct{} { ch := make(chan struct{}); close(ch); return ch }()
 
 func (rh *RuntimeHost) mcpConfig() string {
 	return filepath.Join(rh.dataDir, "mcp.json")
