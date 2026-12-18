@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/writeprofile"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -466,7 +467,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		turn["restart_worker"] = true
 	}
 	if main && isAgy {
-		nodekit.ApplyWriteBoundaryProfile(turn, writeProfile, h.supportsWriteProfiles())
+		writeprofile.Apply(turn, writeProfile, h.supportsWriteProfiles())
 	}
 	if memDir != "" {
 		turn["memory_dir"] = memDir
@@ -507,7 +508,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		if main && isAgy {
-			nodekit.ApplyWriteBoundaryProfile(startParams, writeProfile, h.supportsWriteProfiles())
+			writeprofile.Apply(startParams, writeProfile, h.supportsWriteProfiles())
 		}
 		if environment != nil {
 			startParams["env"] = environment

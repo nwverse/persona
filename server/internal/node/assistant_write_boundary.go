@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/writeprofile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
@@ -136,21 +136,20 @@ func (n *Node) writeBoundaryBash(ctx context.Context, policy execpolicy.Snapshot
 
 type runtimeMainConversationKey struct{}
 
-type runtimeWriteProfile = nodekit.WriteBoundaryProfile
-
 func (h *runtimeConn) supportsWriteProfiles() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.AssistantWriteProfiles && !h.hello.Caps.RemoteAgent && h.daemon == ""
 }
 
-func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd string, main bool) (runtimeWriteProfile, error) {
+func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd string, main bool) (writeprofile.Profile, error) {
 	if !main {
-		return runtimeWriteProfile{}, nil
+		return writeprofile.Profile{}, nil
 	}
-	cfg, generation, _ := n.policySnapshot(ctx).Boundary()
-	profile := runtimeWriteProfile{Active: !cfg.IsZero(), Generation: generation}
-	if !profile.Active {
+	cfg, generation, verified := n.policySnapshot(ctx).Boundary()
+	active := !cfg.IsZero()
+	profile := writeprofile.New(active, verified, generation, nil)
+	if !active {
 		return profile, nil
 	}
 	if h == nil {
@@ -162,9 +161,11 @@ func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd str
 	if h.agent() != agyAgent || !h.assistantEnvironment() || !supported {
 		return profile, errors.New("main conversation write boundary requires a compatible local Antigravity runtime")
 	}
-	var err error
-	profile.Sandbox, err = n.agyWriteSandbox(cfg, cwd)
-	return profile, err
+	sandbox, err := n.agyWriteSandbox(cfg, cwd)
+	if err != nil {
+		return profile, err
+	}
+	return writeprofile.New(true, verified, generation, sandbox), nil
 }
 
 func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id, cwd string, st sessionState, params map[string]any) error {
@@ -172,7 +173,7 @@ func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id,
 	if err != nil {
 		return err
 	}
-	nodekit.ApplyWriteBoundaryProfile(params, p, h.supportsWriteProfiles())
+	writeprofile.Apply(params, p, h.supportsWriteProfiles())
 	return nil
 }
 
@@ -220,17 +221,16 @@ func (n *Node) refreshRuntimeWriteProfiles(cfg proto.AssistantWriteBoundary, gen
 		if h == nil || !h.supportsWriteProfiles() || h.agent() != agyAgent || !h.assistantEnvironment() {
 			continue
 		}
-		policy := runtimeWriteProfile{Active: !cfg.IsZero(), Generation: generation}
-		var err error
-		policy.Sandbox, err = n.agyWriteSandbox(cfg, n.runtimeAssistantCwd(id, "", st))
+		sandbox, sandboxErr := n.agyWriteSandbox(cfg, n.runtimeAssistantCwd(id, "", st))
+		policy := writeprofile.New(!cfg.IsZero(), true, generation, sandbox)
 		params := map[string]any{"session_id": id, "assistant": true}
-		nodekit.ApplyWriteBoundaryProfile(params, policy, h.supportsWriteProfiles())
-		if err != nil {
+		writeprofile.Apply(params, policy, h.supportsWriteProfiles())
+		if sandboxErr != nil {
 			params["assistant_write_blocked"] = true
-			n.logf("main conversation %s: could not refresh Antigravity write sandbox: %v", short(id), err)
+			n.logf("main conversation %s: could not refresh Antigravity write sandbox: %v", short(id), sandboxErr)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = h.peer.Call(ctx, "session.modes", params, nil)
+		err := h.peer.Call(ctx, "session.modes", params, nil)
 		cancel()
 		if err != nil {
 			n.logf("main conversation %s: Antigravity write policy refresh: %v", short(id), err)

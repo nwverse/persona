@@ -738,7 +738,11 @@ func TestDistBudget(t *testing.T) {
 	// ceiling of 528,642 B.
 	// The cold-MCP bounded replacement/window change plus the shared-worker (ma-review P2) guard coexist with all
 	// of the above; the combined tree measures 529,064 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 529_064
+	// Send Now carries the Node's current verified write-boundary profile so a cold-restart
+	// companion clears the stale-seed review gate with fresh authority (off keeps transparent
+	// bypass; enforce still enters the write gate); runtime.js adds 191 B packed for an exact
+	// ceiling of 529,255 B (Go 1.27.1).
+	const budget = 529_255
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
