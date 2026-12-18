@@ -519,7 +519,7 @@ function hasEditableLastMessage(items: readonly Item[], allowImages: boolean): b
   let img = false;
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
-    if (it.role !== "user" || it.queued || !(it.kind === "text" || (it.kind === "image" && !it.tool_use_id))) continue;
+    if (it.queued || !isUserInput(it)) continue;
     const e = it.id.split("#")[0];
     if (!entry) entry = e;
     else if (e !== entry) break;
@@ -977,7 +977,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const endedThrough = live.streamEndedThrough;
   const inputAfterPreview = endedThrough !== undefined && endedThrough > 0 &&
     live.items.some((item) => item.seq > endedThrough && !item.withdrawn && isUserInput(item));
-  const replyPreview = inputAfterPreview ? "" : live.streaming;
+  // A replay can bind to the queued follow-up even though the prior segment already shows the same words.
+  const queuedUser = lastSeg?.user;
+  const progress = assistant && !outgoing && queuedUser?.queued && !lastSeg.answer &&
+    live.streamingInput && userOwnsInput(queuedUser, live.streamingInput) &&
+    segs.findLast((seg) => seg.answer || (seg.user && !seg.user.queued))?.answer;
+  const savedPreview = progress && !progress.codex_heartbeat_quiet && progress.text?.trim() === live.streaming.trim();
+  const replyPreview = inputAfterPreview || savedPreview ? "" : live.streaming;
   const streamEnded = !inputAfterPreview && (live.streamEnded || state === "needs_you" && Boolean(replyPreview));
   const [awaitNow, setAwaitNow] = useState(() => Date.now());
   // a message whose wait the hub took a stop for (#2450): it is no longer worked on, so Working… and Interrupt go at
@@ -5282,7 +5288,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             the box clips what is in it, so its children keep a little room for their shadows (p-1; -m-1 gives it back).
             Its bottom keeps 6 px (pb-1.5, -mb-1.5): the tray entries' row (Tasks.tsx), often last here, reaches 6 px out
             for its touch area, and any more than this box keeps is a scrollbar beside them (#31584) */}
-        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 -mb-1.5 flex min-h-0 shrink flex-col gap-2 overflow-y-auto overscroll-contain p-1 pb-1.5 empty:hidden">
+        <div ref={dockAbove} data-chat-dock-above data-scroll-box hidden={Boolean(picker) || composerLockedByHistory} className="-m-1 -mb-1.5 flex min-h-0 shrink flex-col gap-2 overflow-x-hidden overflow-y-auto overscroll-contain p-1 pb-1.5 empty:hidden">
         {/* a phone on its side: the plan's pill, the run's status and the queue share one line. One wrapper either way
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
@@ -6816,7 +6822,9 @@ function headerSlot(centered: boolean, side: "start" | "end"): string {
 /** True when a timeline line owns the echoed user entry id that a live streaming preview is bound to. */
 function lineOwnsInput(line: ChatLine, entry: string): boolean {
   if (line.kind === "supervision") return line.lines.some((child) => lineOwnsInput(child, entry));
-  if (line.kind !== "segment" || !line.seg.user) return false;
-  const { user } = line.seg;
-  return user.id.split("#")[0] === entry || Boolean(user.rawInput?.some((item) => item.id.split("#")[0] === entry));
+  return line.kind === "segment" && userOwnsInput(line.seg.user, entry);
+}
+
+function userOwnsInput(user: UserMessage | undefined, entry: string): boolean {
+  return user?.id.split("#")[0] === entry || Boolean(user?.rawInput?.some((item) => item.id.split("#")[0] === entry));
 }
