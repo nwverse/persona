@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/writeprofile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -146,7 +145,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
 	if main && host != nil && host.agent() == agyAgent {
-		writeprofile.Apply(params, writeProfile, host.supportsWriteProfiles())
+		writeProfile.apply(params, host)
 	}
 	if isGuest {
 		params["assistant"] = true
