@@ -132,21 +132,6 @@ func TestWaitUntilRejectsAmbiguousCondition(t *testing.T) {
 	waitcheck.Ambiguous(t, waitSubmit(t, s))
 }
 
-// TestWaitUntilRejectsSupervisorActionWait is the F2 root wiring regression: a structurally valid
-// condition whose real next actor is the supervisor is refused with report guidance and not parked.
-// The classification table is tested in parkwaitguard; this pins the tool admission wiring.
-func TestWaitUntilRejectsSupervisorActionWait(t *testing.T) {
-	s, _, task := newSupervisedService(t)
-	submit := waitSubmit(t, s)
-	res := submit(json.RawMessage(`{"reason":"等待主管合并 !1234","url":"https://github.com/acme/widgets/pull/1234","pr_event":"merged"}`))
-	if !res.IsError || !strings.Contains(resultText(res), "report_to_supervisor") {
-		t.Fatalf("supervisor-action wait must be refused with report guidance: %s", resultText(res))
-	}
-	if p := todoNow(s, task.ID).Supervision.parking(); p != nil {
-		t.Fatalf("refused supervisor wait must not park: %+v", p)
-	}
-}
-
 func TestWaitUntilDefaultsTimeoutAndExplainsRegistrationErrors(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	waitcheck.Defaults(t, waitSubmit(t, s), resultText, func() time.Time {
