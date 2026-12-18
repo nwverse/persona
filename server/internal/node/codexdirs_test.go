@@ -349,7 +349,7 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	_, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	r.remotes["srv"] = &codexRemote{n: n, spec: proto.CodexServer{ID: "srv", Home: missing}, cancel: cancel, done: done}
-	r.config.Homes = []string{missing}
+	r.autoHomes[missing], r.config.Homes = true, []string{missing}
 	r.config.Servers = []proto.CodexServer{{ID: "srv", Home: missing, Endpoint: "unix://control"}}
 	r.config.Joined = map[string]string{"thread": "srv"}
 	id := "c0de-thread"
