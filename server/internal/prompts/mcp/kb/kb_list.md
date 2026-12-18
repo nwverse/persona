@@ -1,4 +1,4 @@
-Rank: importance/relevance/recency; topics by size; recordings newest first; local time. Project sources/freshness: kb_get/include_provenance. group=domain: domain groups, else top-level ancestor; headers name/count. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
+Rank: importance/relevance/recency; topics by size; recordings newest first; local time. Project sources/freshness: kb_get/include_provenance. group=domain (topics only): domains, else top-level ancestor; headers name/count. Retention recording_text_days/minutes_days (forever by default).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -30,7 +30,7 @@ Rank: importance/relevance/recency; topics by size; recordings newest first; loc
         "type": "string",
         "pattern": "^(complete|pending_sync|truncated|denied_permission|restricted_l4|unsupported_type|no_minutes|not_found|too_large)?$"
       },
-      "description": "Docs/meetings/events; empty string means unspecified."
+      "description": "Docs/meetings/events; \"\"=unspecified."
     },
     "limit": {
       "type": "integer",

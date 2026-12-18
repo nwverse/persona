@@ -55,6 +55,23 @@ func TestDuplicateTermAcrossGroupsWarnsAndKeepsFirstClass(t *testing.T) {
 	}
 }
 
+func TestDuplicateOnlyTermInLaterClassDropsWholeClass(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".lexicon.json")
+	writeLexicon(t, path, `{"version":1,"equivalents":[["alpha","beta"],["alpha","gamma"]]}`)
+	var warnings []string
+	l := NewLoader(path, func(format string, args ...any) { warnings = append(warnings, fmt.Sprintf(format, args...)) })
+	lex := l.Reload()
+	if got := lex.Equivalents("gamma"); got != nil {
+		t.Fatalf("gamma belongs to a collapsed singleton class: %v", got)
+	}
+	if len(lex.classes) != 1 {
+		t.Fatalf("classes = %d, want only the first class", len(lex.classes))
+	}
+	if lex.duplicateTerms != 1 || len(warnings) != 1 {
+		t.Fatalf("duplicateTerms = %d, warnings = %v; want one of each", lex.duplicateTerms, warnings)
+	}
+}
+
 func TestLoaderIgnoresOversizedAndNonRegularLexicon(t *testing.T) {
 	t.Run("oversized", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), ".lexicon.json")
