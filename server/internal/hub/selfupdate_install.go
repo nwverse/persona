@@ -281,6 +281,13 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		fail(err)
 		return
 	}
+	history, historyErr := update.StageReleaseHistory(ctx, u.client, r, staged, updateRequestLimit, func() (string, error) {
+		src, err := u.installSource(m)
+		return src.url, err
+	})
+	if historyErr != nil {
+		u.h.logf("update: %s: %v", update.DeployedCommitsName, historyErr)
+	}
 	// The programs the hub runs beside it (persona-hub and persona-manager): this platform's build of each, checked like personad. One
 	// the release has no build of keeps its old file (persona-hub and persona-manager only when no service runs it:
 	// unreplaced).
@@ -464,7 +471,8 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 		p := update.Pending{FromVersion: u.h.version, FromBuild: u.h.build.Number, ToVersion: m.Version, ToBuild: m.Build,
 			Target: target, Started: started, Online: u.onlineIDs(), Auto: auto, PID: os.Getpid(), Args: os.Args,
-			HealthURL: u.healthURL(), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup}
+			HealthURL: u.healthURL(), Nodes: nodes, HubPreflight: m.HubPreflight, Development: r.Development, Backup: backup,
+			DeployedCommits: history}
 		if pendingRecovery = update.HasPendingRecovery(u.dir); pendingRecovery {
 			fail(errUpgradeRecovery)
 			return

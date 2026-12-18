@@ -372,7 +372,10 @@ jobs:
           staging="${RUNNER_TEMP}/darwin-cli-staging"
           host="$staging/personad-darwin-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
           build="$(python3 -c 'import json; print(json.load(open("release/plan.json"))["build"])')"
-          (cd release/downloads && shasum -a 256 -- *.gz > SHA256SUMS)
+          (cd release/downloads
+           history=""
+           if [ -f deployed-commits.txt ]; then history=deployed-commits.txt; fi
+           shasum -a 256 -- *.gz ${history:+"$history"} > SHA256SUMS)
           "$host" release manifest --dir release/downloads --version "$VERSION" --build "$build" --commit "$COMMIT" --channel "$CHANNEL" --out release/downloads/latest.json
           "$host" release verify --dir release/downloads --manifest release/downloads/latest.json
           python3 scripts/operations/release_pr.py --repository "$REPOSITORY" --channel "$CHANNEL" rebind-signed-darwin --plan release/plan.json --downloads release/downloads --commit "$COMMIT" --merge-commit "$MERGE_COMMIT"

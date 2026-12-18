@@ -315,6 +315,25 @@ func PruneStaleDeployedCommits(paths []string, head string) ([]string, error) {
 	return removed, errors.Join(errs...)
 }
 
+// PrunePreviousDeploymentHistory drops history left by earlier builds after an update confirms.
+func PrunePreviousDeploymentHistory(dir, target string, build Build, logf func(string, ...any)) {
+	head := DeployedHead(build.Version, build.Commit)
+	if head == "" {
+		return
+	}
+	paths := DeployedCommitPaths(dir)
+	if target != "" {
+		paths = append(paths, filepath.Join(filepath.Dir(target), DeployedCommitsName))
+	}
+	removed, err := PruneStaleDeployedCommits(paths, head)
+	for _, path := range removed {
+		logf("update: removed stale %s (running %s)", path, head[:min(len(head), 12)])
+	}
+	if err != nil {
+		logf("update: prune stale %s: %v", DeployedCommitsName, err)
+	}
+}
+
 // DeployedHead recovers the running commit from the build stamp or the git-describe version.
 func DeployedHead(version, commit string) string {
 	if sha := commitPrefix(strings.TrimSuffix(strings.TrimSpace(commit), "-dirty")); sha != "" {

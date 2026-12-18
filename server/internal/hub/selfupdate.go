@@ -509,6 +509,7 @@ func (u *updater) start(ctx context.Context) {
 		u.pruneDownloads(p.ToBuild)
 		go finish(ctx, p)
 	} else {
+		u.installReleaseHistory(update.Pending{})
 		u.pruneDownloads(0)
 	}
 	go u.loop(ctx)
@@ -725,6 +726,7 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 // finishConfirmation can run again after boot. The adoption receipt stays until publication,
 // history and Web cleanup have finished.
 func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
+	u.installReleaseHistory(p)
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
@@ -761,7 +763,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 		}
 	}
 	update.ClearAdoption(u.dir, p)
-	u.pruneStaleDeployedCommits(p)
+	update.PrunePreviousDeploymentHistory(u.deploymentHistoryDir(), p.Target, u.h.build, u.h.logf)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
 	if p.Auto { // one the user started is watched in the app
@@ -807,35 +809,15 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context) {
 	}
 }
 
-// pruneStaleDeployedCommits drops deployed-commits.txt manifests left over from an earlier direct deploy whose head
-// no longer matches the newly confirmed Hub build, so deploy checks fall back cleanly instead of keeping stale files.
-func (u *updater) pruneStaleDeployedCommits(p update.Pending) {
-	head := update.DeployedHead(u.h.build.Version, u.h.build.Commit)
-	if head == "" {
-		return
+func (u *updater) installReleaseHistory(p update.Pending) {
+	update.InstallReleaseHistory(u.deploymentHistoryDir(), u.stagedDir(p.ToBuild), u.h.build.Commit, p.DeployedCommits, u.h.logf)
+}
+
+func (u *updater) deploymentHistoryDir() string {
+	if u.h.cfg.dir != "" {
+		return u.h.cfg.dir
 	}
-	dir := u.h.cfg.dir
-	if dir == "" {
-		dir = filepath.Dir(u.dir)
-	}
-	paths := update.DeployedCommitPaths(dir)
-	if p.Target != "" {
-		targetManifest := filepath.Join(filepath.Dir(p.Target), update.DeployedCommitsName)
-		if !slices.Contains(paths, targetManifest) {
-			paths = append(paths, targetManifest)
-		}
-	}
-	removed, err := update.PruneStaleDeployedCommits(paths, head)
-	short := head
-	if len(short) > 12 {
-		short = short[:12]
-	}
-	for _, path := range removed {
-		u.h.logf("update: removed stale %s (running %s)", path, short)
-	}
-	if err != nil {
-		u.h.logf("update: prune stale %s: %v", update.DeployedCommitsName, err)
-	}
+	return filepath.Dir(u.dir)
 }
 
 // offline lists which of ids are not connected.
