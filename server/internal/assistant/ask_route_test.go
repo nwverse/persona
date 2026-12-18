@@ -46,6 +46,30 @@ func TestAskGoesToTheLeaderFirst(t *testing.T) {
 	}
 }
 
+// A work card made from a closeout that only states its wait (no question mark, only the canned options) still goes to
+// the task's supervisor as an ask: the leader is woken, and unhandled it climbs and comes back to the leader as a
+// reminder instead of staying with the assistant until it expires.
+func TestStatementWorkCardGoesToTheLeaderAndReminds(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ix := askQuestion("work_wait", "worker-1")
+	ix.ToolName, ix.Questions = workCardTool, []proto.Question{{Question: "等你选一种方式提供数据：扫码登录或只读查询",
+		Options: []proto.QuestionOption{{Label: answerLabel("zh-Hans", answerOK)}, {Label: answerLabel("zh-Hans", answerSkip)}}}}
+	e.raise(ix)
+	if n := e.noticeWith("lead1", "interaction_id=work_wait"); !strings.Contains(n, "signal=ask") {
+		t.Fatalf("the leader was not woken with the ask:\n%s", n)
+	}
+	e.s.askTick(time.Now().Add(2 * askHoldFor))
+	e.noticeWith("conv1", "interaction_id=work_wait")
+	e.s.askTick(time.Now().Add(4 * askHoldFor))
+	if r := e.noticeWith("lead1", "再交给你处理"); !strings.Contains(r, "interaction_id=work_wait") {
+		t.Fatalf("the leader was not reminded of the card:\n%s", r)
+	}
+	e.settle()
+	if !e.lastShown("work_wait").Delegating || e.pushesOf("work_wait") != 0 {
+		t.Fatal("the reminded card left its supervisor")
+	}
+}
+
 // The leader's answer becomes the task decision and carries its own receipt.
 func TestLeaderAnswersAnAsk(t *testing.T) {
 	database := todoTestDB(t)

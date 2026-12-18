@@ -401,7 +401,7 @@ func routable(ix proto.Interaction) bool {
 	}
 	switch ix.Kind {
 	case proto.IxQuestion:
-		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") && asksForInput(ix)
+		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") // statement-only work cards too: the ladder holds and reminds; handNonOwnerCard would not
 	case proto.IxPermission, proto.IxPlan:
 		return true
 	case proto.IxScreen:
