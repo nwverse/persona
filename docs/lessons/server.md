@@ -22,6 +22,28 @@ reconnect partial lists into repeated bulk mark deletions and recreations.
 
 A tiny reply can still involve sorting the entire list, hashing each row and encoding the result twice at the Hub. Measure the first page, catch-up, idle refresh and edits separately. Check both bytes and CPU. Test a task change without an Inbox write, an item aging out without a write, and an edit between the first page and catch-up. Compare the resulting rows with a fresh list, including removals and manager identity. A fast empty reply can otherwise hide a missed update.
 
+## The OpenTelemetry SDK merges the environment's resource into what it records (2026-12-18, #34805)
+
+`WithResource` on the Go SDK's tracer, meter and logger providers merges `resource.Environment()` (from
+`OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`) into the resource it is given. An operator's environment can
+therefore add keys an allowlist never chose. Spans and metrics can have their resource replaced in an exporter wrapper.
+A log record cannot: `sdk/log.Record` has no resource setter. `internal/telemetry` compares the merged resource with
+its own at start and keeps logs off when they differ.
+
+## OpenTelemetry Go v1.47's log API takes attribute values, and an error becomes attributes (2026-12-18, #34805)
+
+`go.opentelemetry.io/otel/log` v1.47 dropped `log.Value` and `log.KeyValue`: a record's body is an `attribute.Value`
+and its attributes are `attribute.KeyValue`. A record's `Err` is turned by the SDK into `exception.type` and
+`exception.message` attributes, the error's text. An egress that filters attributes by an allowlist drops them; one
+that passes attributes through would send the text.
+
+## A log writer's hook runs under the logger's lock (2026-12-18, #34805)
+
+`errreport.ObserveLines` hands each line to telemetry from inside `log.Logger`'s write. The observer must not log, block or call
+into code that may hold a lock while it logs. Asking the hub for its computers' names there would take the fleet lock
+that a machine's own logging can hold. So the names free text hides are read on the exporter's goroutine and cached
+for 30 seconds, never in the logging call.
+
 ## Exercise upgrades with rows older than their checks (#33772)
 
 A PostgreSQL check added with `NOT VALID` can reject an update to an unrelated column on an older row.
