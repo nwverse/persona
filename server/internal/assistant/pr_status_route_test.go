@@ -160,8 +160,11 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	if got := len(sentToAgent(f)) - before; got != 3 {
 		t.Fatalf("parked task delivered %d messages, want conflict, CI failure, and review", got)
 	}
-	if _, ok := pendingPRConflictFor(s, task.ID, task.PRURL); ok || pendingReviewSignal(s, task.ID) {
-		t.Fatal("direct conflict or review also woke the supervisor")
+	if _, ok := pendingPRConflictFor(s, task.ID, task.PRURL); ok {
+		t.Fatal("direct conflict also woke the supervisor")
+	}
+	if pendingReviewSignal(s, task.ID) {
+		t.Fatal("direct review also woke the supervisor")
 	}
 	if _, ok := pendingPREventSignal(s, task.ID, task.PRURL, prEventKindCIFailure); ok {
 		t.Fatal("setting off unexpectedly emitted sigPREvent for CI failure")
@@ -764,12 +767,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 
 	// Pass 1 (unparked): uncertain conflict and CI attempts retain their supervisor fallback.
 	unparkedStatus := TodoPRStatus{
-		URL:          task.PRURL,
-		State:        "open",
-		HeadOID:      "head-uncertain-1",
-		Conflicts:    true,
-		Checks:       "failure",
-		CheckedAt:    baseNow,
+		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", CheckedAt: baseNow,
 		failingCheck: prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
@@ -792,18 +790,10 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	parkAt := todoNow(s, task.ID).Supervision.parking().At
 	reviewAt := parkAt.Add(time.Second)
 	status := TodoPRStatus{
-		URL:                task.PRURL,
-		State:              "open",
-		HeadOID:            "head-uncertain-1",
-		Conflicts:          true,
-		Checks:             "failure",
-		Review:             "changes_requested",
-		ChangesRequestedAt: &reviewAt,
-		CheckedAt:          parkAt.Add(2 * time.Second),
-		failingCheck:       prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
-		actionableReview: prActionableReview{
-			ID: 81, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Fix edge case", SubmittedAt: reviewAt,
-		},
+		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
+		ChangesRequestedAt: &reviewAt, CheckedAt: parkAt.Add(2 * time.Second),
+		failingCheck:     prFailingCheck{ID: 71, Name: "ci-unit", Digest: "ci-unit"},
+		actionableReview: prActionableReview{ID: 81, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Fix edge case", SubmittedAt: reviewAt},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
 		t.Fatal(err)
@@ -951,6 +941,16 @@ func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testi
 			name:       "mixed superseded cancelled and genuine failure reports genuine failure only",
 			runs:       `{"total_count":3,"check_runs":[{"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},{"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/202"}]}`,
 			wantChecks: "failure", wantFail: true, wantCheckName: "Lint", wantExclude: "Go archguard Delta Gate",
+		},
+		{
+			name:       "other workflow passed later keeps real failure",
+			runs:       `{"total_count":2,"check_runs":[{"id":201,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T10:01:00Z","completed_at":"2026-12-17T10:05:00Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":20}},{"id":101,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-17T10:00:00Z","completed_at":"2026-12-17T10:03:00Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":10}}]}`,
+			wantChecks: "failure", wantFail: true, wantCheckName: "build",
+		},
+		{
+			name:       "re-triggered skipped run keeps real failure",
+			runs:       `{"total_count":2,"check_runs":[{"id":154847986879,"name":"build","status":"completed","conclusion":"skipped","started_at":"2026-12-18T02:22:21Z","completed_at":"2026-12-18T02:22:20Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":135696876830}},{"id":154843173420,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-18T02:12:22Z","completed_at":"2026-12-18T02:12:36Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":135693207904}}]}`,
+			wantChecks: "failure", wantFail: true, wantCheckName: "build",
 		},
 	}
 	for _, tc := range cases {

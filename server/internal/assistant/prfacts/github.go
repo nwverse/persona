@@ -345,7 +345,6 @@ type githubCheckRun struct {
 	HTMLURL     string    `json:"html_url"`
 	StartedAt   time.Time `json:"started_at"`
 	CompletedAt time.Time `json:"completed_at"`
-	RunAttempt  int       `json:"run_attempt"`
 	CheckSuite  struct {
 		ID int64 `json:"id"`
 	} `json:"check_suite"`
@@ -366,11 +365,6 @@ func checkRunStartTime(r githubCheckRun) time.Time {
 	return r.StartedAt
 }
 
-func checkRunCancelledBeforeStart(r githubCheckRun) bool {
-	return strings.EqualFold(r.Conclusion, "cancelled") &&
-		!r.StartedAt.IsZero() && !r.CompletedAt.IsZero() && !r.CompletedAt.After(r.StartedAt)
-}
-
 func checkRunWorkflowRunID(r githubCheckRun) string {
 	for _, raw := range []string{r.DetailsURL, r.HTMLURL} {
 		_, after, ok := strings.Cut(raw, "/actions/runs/")
@@ -384,7 +378,7 @@ func checkRunWorkflowRunID(r githubCheckRun) string {
 	return ""
 }
 
-func sameCheckWorkflowRun(a, b githubCheckRun) bool {
+func sameCheckSuite(a, b githubCheckRun) bool {
 	if a.CheckSuite.ID > 0 && b.CheckSuite.ID > 0 {
 		return a.CheckSuite.ID == b.CheckSuite.ID
 	}
@@ -394,49 +388,33 @@ func sameCheckWorkflowRun(a, b githubCheckRun) bool {
 	return false
 }
 
-// checkRunNewer reports whether a is strictly newer than b for the same check name on one head SHA.
-func checkRunNewer(a, b githubCheckRun) bool {
-	if sameCheckWorkflowRun(a, b) && a.RunAttempt != b.RunAttempt {
-		return a.RunAttempt > b.RunAttempt
+// compareCheckRunOrder defines a strict total order on check runs for one head SHA so recency
+// comparisons are transitive and independent of the listing order returned by GitHub.
+// Positive GitHub check-run IDs are assigned monotonically at creation time, which also avoids
+// cancellation-timestamp races when a never-started job is cancelled right as a newer run queues.
+func compareCheckRunOrder(a, b githubCheckRun) int {
+	if c := cmp.Compare(a.ID, b.ID); c != 0 {
+		return c
 	}
-	sa, sb := checkRunStartTime(a), checkRunStartTime(b)
-	bothHaveIDs := a.ID > 0 && b.ID > 0 && a.ID != b.ID
-	// A job cancelled before running can carry a cancellation-stamped started_at slightly after
-	// a newer run was already queued or started; let monotonic check-run IDs break that race
-	// without letting a higher-ID cancelled-before-start run override a run that actually started later.
-	if !sa.IsZero() && !sb.IsZero() && !sa.Equal(sb) {
-		if bothHaveIDs {
-			if checkRunCancelledBeforeStart(b) && !checkRunCancelledBeforeStart(a) && a.ID > b.ID {
-				return true
-			}
-			if checkRunCancelledBeforeStart(a) && !checkRunCancelledBeforeStart(b) && b.ID > a.ID {
-				return false
-			}
-		}
-		return sa.After(sb)
+	if c := checkRunStartTime(a).Compare(checkRunStartTime(b)); c != 0 {
+		return c
 	}
-	if bothHaveIDs {
-		return a.ID > b.ID
+	if c := cmp.Compare(a.CheckSuite.ID, b.CheckSuite.ID); c != 0 {
+		return c
 	}
-	if a.CheckSuite.ID > 0 && b.CheckSuite.ID > 0 && a.CheckSuite.ID != b.CheckSuite.ID {
-		return a.CheckSuite.ID > b.CheckSuite.ID
+	return a.CompletedAt.Compare(b.CompletedAt)
+}
+
+func checkRunExecuted(r githubCheckRun) bool {
+	if r.Status != "completed" {
+		return true
 	}
-	if a.RunAttempt != b.RunAttempt {
-		return a.RunAttempt > b.RunAttempt
+	switch strings.ToLower(strings.TrimSpace(r.Conclusion)) {
+	case "skipped", "neutral":
+		return false
+	default:
+		return true
 	}
-	if !a.CompletedAt.IsZero() && !b.CompletedAt.IsZero() && !a.CompletedAt.Equal(b.CompletedAt) {
-		return a.CompletedAt.After(b.CompletedAt)
-	}
-	if !sa.IsZero() != !sb.IsZero() {
-		if a.Status != "completed" && b.Status == "completed" {
-			return true
-		}
-		if b.Status != "completed" && a.Status == "completed" {
-			return false
-		}
-		return !sa.IsZero()
-	}
-	return false
 }
 
 func checkRunGroupKey(r githubCheckRun) string {
@@ -454,28 +432,46 @@ func checkRunGroupKey(r githubCheckRun) string {
 	return app + "\x00" + name
 }
 
-// latestCheckRuns collapses duplicate runs of the same named check across check suites on one head SHA
-// (GitHub's filter=latest only deduplicates within a single check suite) to each check's newest run.
-// Unnamed runs stay independent so anonymous check entries are never merged into one another.
-func latestCheckRuns(runs []githubCheckRun) []githubCheckRun {
-	latest := make([]githubCheckRun, 0, len(runs))
-	byName := make(map[string]int, len(runs))
+// filterSupersededCancelledCheckRuns drops only completed "cancelled" check runs that have a newer,
+// actually-executed (or in-flight) run of the same (app, normalized name) check in a different check
+// suite on the same head SHA. Every other run is evaluated unchanged.
+//
+// Trade-offs:
+//   - Same check suite: never folded here; GitHub's filter=latest already keeps the latest attempt
+//     within one check suite, so same-suite duplicates (such as matrix siblings) remain independent.
+//   - Non-cancelled failures (failure, timed_out, action_required, startup_failure, stale): never
+//     superseded across check suites. Because GitHub's check-run REST object carries no workflow
+//     identity, a passing or skipped run in another suite must never hide a real failure. Re-running
+//     a failed job to success within the same check suite still yields "success" via filter=latest,
+//     while a cross-suite failure alongside a later success stays "failure" (matching GitHub's rollup).
+//   - Completed skipped/neutral runs did not execute the check and never supersede a cancelled run.
+//   - Unnamed runs stay independent and are never dropped.
+func filterSupersededCancelledCheckRuns(runs []githubCheckRun) []githubCheckRun {
+	byGroup := make(map[string][]githubCheckRun, len(runs))
 	for _, run := range runs {
-		key := checkRunGroupKey(run)
-		if key == "" {
-			latest = append(latest, run)
-			continue
+		if key := checkRunGroupKey(run); key != "" {
+			byGroup[key] = append(byGroup[key], run)
 		}
-		if idx, exists := byName[key]; exists {
-			if checkRunNewer(run, latest[idx]) {
-				latest[idx] = run
-			}
-			continue
-		}
-		byName[key] = len(latest)
-		latest = append(latest, run)
 	}
-	return latest
+	kept := make([]githubCheckRun, 0, len(runs))
+	for _, run := range runs {
+		if run.Status == "completed" && strings.EqualFold(run.Conclusion, "cancelled") {
+			if key := checkRunGroupKey(run); key != "" {
+				superseded := false
+				for _, other := range byGroup[key] {
+					if !sameCheckSuite(other, run) && checkRunExecuted(other) && compareCheckRunOrder(other, run) > 0 {
+						superseded = true
+						break
+					}
+				}
+				if superseded {
+					continue
+				}
+			}
+		}
+		kept = append(kept, run)
+	}
+	return kept
 }
 
 func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, FailingCheck, error) {
@@ -563,7 +559,7 @@ func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, F
 	if totalChecks > len(allRuns) {
 		checks = JoinCheckState(checks, "pending")
 	}
-	for _, run := range latestCheckRuns(allRuns) {
+	for _, run := range filterSupersededCancelledCheckRuns(allRuns) {
 		state := "pending"
 		if run.Status == "completed" {
 			state = CheckState(run.Conclusion)

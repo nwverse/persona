@@ -418,20 +418,28 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantDigest:      "lint",
 		},
 		{
-			name: "same suite higher run_attempt wins",
+			name: "same check earlier success then newer cancelled stays failure",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":101,"name":"Go Tests","status":"completed","conclusion":"cancelled","run_attempt":1,"check_suite":{"id":10}},` +
-				`{"id":102,"name":"Go Tests","status":"completed","conclusion":"success","run_attempt":2,"check_suite":{"id":10}}` +
+				`{"id":100,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:40:00Z","check_suite":{"id":10}},` +
+				`{"id":200,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:41:00Z","completed_at":"2026-12-17T22:41:00Z","check_suite":{"id":20}}` +
 				`]}`},
-			wantChecks: "success",
+			wantChecks:      "failure",
+			wantFailingName: "Go Tests",
+			wantFailingID:   200,
+			wantFailingCnt:  1,
+			wantDigest:      "go tests",
 		},
 		{
-			name: "newer workflow run attempt 1 started later beats older suite attempt 2",
+			name: "newer skipped run does not supersede older cancelled run",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":102,"name":"Go Tests","status":"completed","conclusion":"cancelled","run_attempt":2,"started_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
-				`{"id":201,"name":"Go Tests","status":"completed","conclusion":"success","run_attempt":1,"started_at":"2026-12-17T22:40:00Z","check_suite":{"id":20}}` +
+				`{"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
+				`{"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:40:00Z","completed_at":"2026-12-17T22:39:59Z","check_suite":{"id":20}}` +
 				`]}`},
-			wantChecks: "success",
+			wantChecks:      "failure",
+			wantFailingName: "Go Tests",
+			wantFailingID:   100,
+			wantFailingCnt:  1,
+			wantDigest:      "go tests",
 		},
 		{
 			name: "superseded cancelled run across pages is not truncated",
@@ -452,14 +460,6 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingID:   100,
 			wantFailingCnt:  1,
 			wantDigest:      "build",
-		},
-		{
-			name: "lower-id run started later beats higher-id run cancelled before start",
-			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":200,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T01:42:15Z","completed_at":"2026-12-18T01:42:15Z","check_suite":{"id":20}},` +
-				`{"id":100,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-18T01:42:24Z","completed_at":"2026-12-18T01:42:40Z","check_suite":{"id":10}}` +
-				`]}`},
-			wantChecks: "success",
 		},
 	}
 
@@ -500,5 +500,142 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 					fc, tc.wantFailingName, tc.wantFailingID, tc.wantFailingCnt, tc.wantDigest)
 			}
 		})
+	}
+}
+
+func readCheckRunsFixture(t *testing.T, status string, pages ...string) prfacts.GitHubPRStatus {
+	t.Helper()
+	const head = "c0ffee1234567890"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "/repos/example/app/commits/" + head
+		switch uri := r.URL.RequestURI(); {
+		case uri == "/repos/example/app/pulls/12":
+			_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q}}`, head)
+		case uri == "/repos/example/app/pulls/12/reviews?per_page=100":
+			_, _ = fmt.Fprint(w, `[]`)
+		case uri == base+"/status":
+			_, _ = fmt.Fprint(w, status)
+		case uri == base+"/check-runs?per_page=100&filter=latest":
+			_, _ = fmt.Fprint(w, pages[0])
+		case strings.HasPrefix(uri, base+"/check-runs?per_page=100&filter=latest&page="):
+			var n int
+			_, _ = fmt.Sscanf(strings.TrimPrefix(uri, base+"/check-runs?per_page=100&filter=latest&page="), "%d", &n)
+			if n-1 < len(pages) {
+				_, _ = fmt.Fprint(w, pages[n-1])
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"total_count":0,"check_runs":[]}`)
+		default:
+			http.Error(w, "unexpected: "+uri, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), httpGetter(srv), "example/app", 12, false)
+	if err != nil {
+		t.Fatalf("ReadGitHubPRStatus: %v", err)
+	}
+	return got
+}
+
+func checkRunJSON(id int64, name, status, conclusion, started, completed string, suite, workflowRun int64) string {
+	s := fmt.Sprintf(`{"id":%d,"name":%q,"status":%q,"app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":%d},`+
+		`"details_url":"https://github.com/example/app/actions/runs/%d/job/%d","html_url":"https://github.com/example/app/actions/runs/%d/job/%d"`,
+		id, name, status, suite, workflowRun, id, workflowRun, id)
+	if conclusion != "" {
+		s += fmt.Sprintf(`,"conclusion":%q`, conclusion)
+	}
+	if started != "" {
+		s += fmt.Sprintf(`,"started_at":%q`, started)
+	}
+	if completed != "" {
+		s += fmt.Sprintf(`,"completed_at":%q`, completed)
+	}
+	return s + "}"
+}
+
+func checkRunsPageJSON(total int, runs ...string) string {
+	return fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, total, strings.Join(runs, ","))
+}
+
+func TestReadGitHubChecksCrossWorkflowSameNameKeepsRealFailure(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	for _, order := range []string{"failure first", "success first"} {
+		t.Run(order, func(t *testing.T) {
+			fail := checkRunJSON(101, "build", "completed", "failure", "2026-12-17T10:00:00Z", "2026-12-17T10:03:00Z", 10, 1000)
+			pass := checkRunJSON(201, "build", "completed", "success", "2026-12-17T10:01:00Z", "2026-12-17T10:05:00Z", 20, 2000)
+			runs := []string{fail, pass}
+			if order == "success first" {
+				runs = []string{pass, fail}
+			}
+			got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(2, runs...))
+			if got.Checks() != "failure" || got.FailingCheck().Name() != "build" || got.FailingCheck().Digest() != "build" {
+				t.Fatalf("Checks()=%q failing=%q digest=%q, want failure/build/build",
+					got.Checks(), got.FailingCheck().Name(), got.FailingCheck().Digest())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksNewerSkippedRunDoesNotHideRealFailure(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	fail := checkRunJSON(154843173420, "Lint", "completed", "failure", "2026-12-18T02:12:22Z", "2026-12-18T02:12:36Z", 135693207904, 50207393646)
+	skip := checkRunJSON(154847986879, "Lint", "completed", "skipped", "2026-12-18T02:22:21Z", "2026-12-18T02:22:20Z", 135696876830, 50208835319)
+	got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(2, skip, fail))
+	if got.Checks() != "failure" || got.FailingCheck().Name() != "Lint" {
+		t.Fatalf("Checks()=%q failing=%q, want failure/Lint", got.Checks(), got.FailingCheck().Name())
+	}
+}
+
+func TestReadGitHubChecksMatrixSiblingsSameNameKeepRealFailure(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	for _, tc := range []struct {
+		name       string
+		conclusion string
+	}{
+		{"failed sibling", "failure"},
+		{"cancelled sibling in same suite", "cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := checkRunJSON(101, "test (ubuntu)", "completed", tc.conclusion, "2026-12-17T10:00:00Z", "2026-12-17T10:02:00Z", 10, 1000)
+			pass := checkRunJSON(102, "test (ubuntu)", "completed", "success", "2026-12-17T10:00:05Z", "2026-12-17T10:03:00Z", 10, 1000)
+			got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(2, pass, bad))
+			if got.Checks() != "failure" {
+				t.Fatalf("Checks()=%q, want failure", got.Checks())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksVerdictIndependentOfListingOrder(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	for _, tc := range []struct {
+		name  string
+		first string
+		want  string
+	}{
+		{"failure plus cancelled before start plus success", "failure", "failure"},
+		{"two superseded cancelled plus success", "cancelled", "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := checkRunJSON(50, "e2e", "completed", tc.first, "2026-12-17T10:00:25Z", "2026-12-17T10:00:40Z", 10, 1000)
+			a := checkRunJSON(100, "e2e", "completed", "cancelled", "2026-12-17T10:00:30Z", "2026-12-17T10:00:30Z", 15, 1500)
+			b := checkRunJSON(200, "e2e", "completed", "success", "2026-12-17T10:00:20Z", "2026-12-17T10:00:35Z", 20, 2000)
+			perms := [][]string{{a, b, c}, {a, c, b}, {b, a, c}, {b, c, a}, {c, a, b}, {c, b, a}}
+			for i, p := range perms {
+				got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(3, p...))
+				if got.Checks() != tc.want {
+					t.Fatalf("permutation %d: Checks()=%q, want %q", i, got.Checks(), tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksCommitStatusFailureBesideSameNamedCheckRun(t *testing.T) {
+	status := `{"state":"failure","total_count":1,"statuses":[{"id":9,"context":"build","state":"failure","description":"ci/legacy failed"}]}`
+	pass := checkRunJSON(201, "build", "completed", "success", "2026-12-17T10:01:00Z", "2026-12-17T10:05:00Z", 20, 2000)
+	got := readCheckRunsFixture(t, status, checkRunsPageJSON(1, pass))
+	if got.Checks() != "failure" || got.FailingCheck().Digest() != "build" {
+		t.Fatalf("Checks()=%q digest=%q, want failure/build", got.Checks(), got.FailingCheck().Digest())
 	}
 }
