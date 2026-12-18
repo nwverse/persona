@@ -15,12 +15,12 @@ import (
 func TestCriterionArtifactsCaptureObservedHead(t *testing.T) {
 	task := Todo{PRStatus: &TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
 	input := []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: task.PRStatus.URL}}
-	got, err := cleanCriterionArtifacts(task, input)
+	got, err := cleanCriterionArtifacts(task, "", input)
 	if err != nil || got[0].HeadOid != "observed-head" {
 		t.Fatalf("registered: %+v, %v", got, err)
 	}
 	input[0].HeadOid = "checked-head"
-	got, err = cleanCriterionArtifacts(task, input)
+	got, err = cleanCriterionArtifacts(task, "", input)
 	if err != nil || got[0].HeadOid != "checked-head" {
 		t.Fatalf("overwrote checked head: %+v, %v", got, err)
 	}

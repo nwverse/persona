@@ -166,8 +166,8 @@ func TestRuntimeAssociationRecheckedBeforeDelivery(t *testing.T) {
 			a := todo.Agents[0]
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return map[string]any{}, nil })
 			raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Ready for review", "delivery_pr": artifactPR})
-			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); !errors.Is(err, errRuntimeDeliveryAssociation) {
-				t.Fatalf("expected association rejection: %v", err)
+			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); !errors.Is(err, errRuntimeDeliveryAssociation) || !strings.Contains(err.Error(), "todo_repository_links_add") || !strings.Contains(err.Error(), "acceptance or research") {
+				t.Fatalf("expected association rejection with Agent repair hint: %v", err)
 			}
 			var report superviseSignal
 			for _, g := range storedSupervisePending(t, s) {
