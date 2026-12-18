@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Permission, plan, question, and elicitation bridging for Persona's Claude Code plugin
@@ -319,7 +320,8 @@ func (n *Node) claudeArgvHasPersonaHooks(pid int) bool {
 		return matchPath(p, claudeHooksDir) || matchPath(p, assistantHooksDir)
 	}
 	matchSettings := func(p string) bool {
-		return matchPath(p, claudeSettingsPath) || matchPath(p, assistantSettingsPath)
+		return matchPath(p, claudeSettingsPath) || matchPath(p, assistantSettingsPath) ||
+			(sameDir(filepath.Dir(p), filepath.Join(baseDir, "launcher-settings")) && strings.HasPrefix(filepath.Base(p), "readonly-"))
 	}
 	for i, a := range args {
 		switch {
@@ -802,7 +804,7 @@ func (r *ccPluginRegistry) completePerm(req ccPluginPermDoneRequest, pid int) []
 	}
 	if len(matched) == 0 && req.ToolName != "" && req.ReqID == "" && len(req.ReqIDs) == 0 {
 		key := hooks.PermissionKey(hookInput{
-			SessionID: hookwire.SessionID(req.SessionID),
+			SessionID: wireids.SessionID(req.SessionID),
 			AgentID:   hookwire.AgentID(req.AgentID),
 			ToolName:  req.ToolName,
 			ToolInput: hookwire.Payload(req.ToolInput),

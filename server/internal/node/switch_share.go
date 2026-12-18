@@ -6,6 +6,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
@@ -33,6 +34,8 @@ func (n *Node) adoptSwitch(id string, v sessionState) { n.state.adoptSwitch(id, 
 type switchShare struct {
 	sessions assistant.Sessions
 	mu       sync.Mutex
+	titles   map[string]string  // custom titles awaiting a transcript (rename.go); titleMu before mu
+	starts   startreceipt.Store // resident start-idempotency waiters; the disk receipt stays authoritative
 	// pending: the switches waiting for a message, of sessions with no state record (a recorded session keeps its own
 	// in the record).
 	pending map[string]proto.PendingSwitch
@@ -70,7 +73,7 @@ func (n *Node) switches() *switchShare {
 	if s := n.share.Load(); s != nil {
 		return s
 	}
-	n.share.CompareAndSwap(nil, &switchShare{})
+	n.share.CompareAndSwap(nil, &switchShare{sessions: assistant.NewSessions(nil)})
 	return n.share.Load()
 }
 

@@ -1,5 +1,11 @@
 # Extensions
 
+> **Looking for the right extension point?** Start with the compact
+> [extension capability map](capability-map.md): all 48 contribution points, permissions,
+> storage, local `personad` mount commands and marketplace publishing on one page. New
+> vertical features default to the official marketplace; see
+> [Extension admission](#extension-admission).
+
 Persona's extension foundation (#1101): the open-source repository holds only general capabilities and **extension points**. Anything that only makes sense for one company or one service is built as an extension: install it and you have it; without it, everything still runs.
 The skeleton follows VS Code (manifest + `contributes` + on-demand activation + separate process), permissions follow Chrome (declared explicitly, shown at install time), and from WordPress we borrow only event notifications, not filters.
 Design trade-offs, the step plan and what is not done yet are in `docs/plans/plan-extensions.md`. Code: manifest, schema subset, permissions and registry in `server/internal/extension`, process host in `extension/host`,
@@ -24,6 +30,16 @@ Three forms: **declarative only** (just a manifest, no code runs), **process ext
 
 Contributors and Core reviewers use these questions to decide where a feature belongs and what evidence it needs.
 
+The implementation surface follows this ladder; take the first rung that fits and do not skip to Core. The rungs are
+bullets on purpose so the numbered questions that follow stay their own list and restart at 1:
+
+- **Rung 1 — Official marketplace extension (`nwverse/persona-extensions`), default first choice.** Every new vertical business feature ships here as an external package using the existing extension points and granted scopes. The main repository is not the default home for new plugins.
+- **Rung 2 — Thin Core seam + marketplace extension.** When no extension point covers the need, Core adds the smallest domain-neutral hook (a single-domain hook is allowed only under the controlled *experimental thin seam* rules in the "Is a public capability missing?" question below), and the business rules, data and vendor specifics stay in the marketplace extension.
+- **Rung 3 — Bundled extension (`server/extensions/<id>`), exception only.** Permitted solely for a hard requirement an external package cannot meet, such as offline first use, startup before installation is possible, or migration of an existing installation. Bundling needs Core approval and an entry on the `builtin_standard` allowlist. It is not the default place for a new plugin.
+- **Rung 4 — Persona Core change, last resort.** Only when rungs 1–3 cannot work. The PR carries `core-change` and answers the three falsifiable questions in the PR template (`## Why this must change the core`).
+
+The questions below are the detailed version of the same decision; answer them in order.
+
 1. **Can an external package deliver the feature?** Develop new vertical features in the
    [official external extension repository](#official-marketplace) (`nwverse/persona-extensions`) by default.
    Use existing extension points and granted scopes. Keep business rules in the extension.
@@ -34,9 +50,27 @@ Contributors and Core reviewers use these questions to decide where a feature be
    code free of `server/internal` imports. [Register it once](../architecture/core-and-modules.md#provider-seams)
    with `builtinext.RegisterStandard` in `server/internal/modules/all`. Never add a temporary Core implementation.
    The `internal_temp` inventory can only shrink. Both lists govern review and have no role in runtime routing.
-3. **Is a public capability missing?** Before adding an SDK method, hub RPC, permission or contribution capability,
+3. **Is a public capability missing?** Before adding a *stable* SDK method, hub RPC, permission or contribution capability,
    cite a production call site or manifest from each of two independent business domains. Expose only their
-   shared, domain-neutral operation. With one consumer, keep the logic local to its extension.
+   shared, domain-neutral operation. The contract guard
+   [`TestPublicContractTwoDomains`](../../server/internal/archguard/public_contract_two_domain_test.go) enumerates every
+   such public contract and requires the two consumers in
+   [`two_domain.txt`](../../server/internal/archguard/testdata/two_domain.txt); it has no experimental waiver, and the
+   same rule is stated for SDK authors in [`sdk/go/AGENTS.md`](../../sdk/go/AGENTS.md). With one consumer, keep the logic
+   local to its extension and first reuse an existing generic extension point or granted scope from the table above.
+
+   **Experimental thin seam (single domain) is a review status, not a gate exemption.** Marking a hook experimental or
+   unstable does not let it add a new stable public contract ID on one domain: an exported SDK method, hub RPC, permission
+   scope or contribution key is scanned by `TestPublicContractTwoDomains` and fails without production evidence from two
+   independent domains. The supported single-domain paths are, in order: (a) reuse an existing generic extension point,
+   RPC or granted scope; (b) keep the behavior entirely in the marketplace extension with no new Core contract; or (c) with
+   explicit Core maintainer approval, add the smallest controlled, domain-neutral hook that does not introduce a new
+   guarded stable contract (for example one carried by an existing generic surface), with no channel-, vendor- or
+   vertical-specific vocabulary, parameters or storage, naming the owning extension and a promotion-or-removal plan, and
+   keeping all business logic and data in the extension. If the hook must expose a new SDK/RPC/permission/contribution
+   surface, the two-domain evidence is mandatory before it merges; until a second independent domain exists, it stays
+   behind an existing contract or inside the extension. A seam that never earns a second domain is removed rather than
+   allowed to grow into Core. Any such Core addition answers the three Core questions and is reviewed as a Core change.
 4. **Will an existing provider or interface change?** During [handoff and rollback](#moving-a-built-in-provider-to-the-official-marketplace),
    use the verified installation and host policy in `extension.Registry` to select one active provider.
    Keep one writer per dataset. A manifest cannot transfer another installation's data or credentials.
@@ -323,7 +357,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `engines.persona` | No | A range of hub build numbers, only `>=N`, `<N` and combinations; if not satisfied it can't be installed, and installed ones are marked `incompatible`. Development builds (build number 0) are not checked; a warning is given |
 | `engines.extension_protocol` | Yes when there is `runtime` or `node` | `1` |
 | `runtime` | No | Without it, the extension is declarative only. `command`: a relative path in the package, or `{"<GOOS>-<GOARCH>": path}`; if this hub's platform is missing it can't be installed. Must not be absolute or escape the package (`..` and links pointing outside the package are both checked), and must be executable; `personad` is allowed only for built-in extensions. `args`; `env` (must not start with `PERSONA_` / `PERSONA_`, nor be the dynamic loader's `LD_*` / `DYLD_*`, which would reach the sandbox launcher outside the sandbox; secrets don't go here); `rpc`: `stdio` (default) / `none`; `http`: serve HTTP on `PERSONA_EXTENSION_SOCKET`. `rpc: none` without `http` can't be installed |
-| `node` | No | A program that runs on computers you pick (#1830, `docs/plans/plan-extensions.md` ("Running an extension on selected computers")). `command`: per platform only, `{"darwin-<arch>" \| "linux-<arch>": path}`, same path rules as `runtime`, cannot be `personad`; the platforms listed are the computers it can run on, and every platform's program must be in the package and executable (the hub does not check its own platform). `machines`: the name of the config field that picks computers; this field must be an array of `format: machine`, its `items` must set `x-os`, and only to systems that `command` has a program for (to limit it to one computer, set `maxItems`). `args`, `env`, `rpc`, `http` as in `runtime`; `keep_running`: `lease` (default, stops if the hub hasn't renewed for half an hour) / `always`; `secrets`: names of secrets sent to the computer (must be in `secrets`), the rest stay on the hub only; `permissions`: `network` (host names), `files`, `macos_privacy`, see "Permissions". You can have `node` without `runtime` (if the extension points you contribute don't need a program on the hub). How it runs: see "Programs that run on computers" |
+| `node` | No | A program that runs on computers you pick (#1830, `docs/plans/plan-extensions.md` ("Running an extension on selected computers")). `command`: per platform only, `{"darwin-<arch>" \| "linux-<arch>": path}`, same path rules as `runtime`, cannot be `personad`; the platforms listed are the computers it can run on, and every platform's program must be in the package and executable (the hub does not check its own platform). `machines`: the name of the config field that picks computers; this field must be an array of `format: machine`, its `items` must set `x-os`, and only to systems that `command` has a program for (to limit it to one computer, set `maxItems`). `args`, `env`, `rpc`, `http` as in `runtime`; `keep_running`: `lease` (default, stops if the hub hasn't renewed for half an hour) / `always`; `secrets`: names of secrets sent to the computer (must be in `secrets`), the rest stay on the hub only; `permissions`: `network` (host names), `files`, `macos_privacy`, `agent_runtimes` (a private relay to the computer's `runtime.sock`, with a relay ticket; see "Permissions"). You can have `node` without `runtime` (if the extension points you contribute don't need a program on the hub). How it runs: see "Programs that run on computers" |
 | `activation_events` | No | `on_startup` / `on_call` / `on_http`, see "When it runs"; with `runtime` the default is `on_call`; `rpc: none` allows only `on_startup` |
 | `contributes` | Yes (except packs) | See "Extension points", at least one item; contributions to an extension point exported by another extension are written `"<extension id>.<extension point id>"`, see "Dependencies, exports and packs" |
 | `conversation_scopes` | No | Object types a page can ask to discuss. Each names this installation's UI contributions, optional quick prompts and allowed operations. Not a permission; requires a hub that understands [scoped workspace collaboration](../../schema/extension/README.md#scoped-workspace-collaboration). |
@@ -560,6 +594,7 @@ Following Chrome: declared explicitly, shown in full at install time, and an upg
 | `node.permissions.network` | A list of host names, same as `network` | Which places it will reach from those computers | Shown and logged only |
 | `node.permissions.files` | `true` | Reads and writes files outside its own data directory on those computers | Shown and logged only |
 | `node.permissions.macos_privacy` | `true` | Will request Mac system permissions like Full Disk Access and Accessibility | Shown only; system permissions need the user's consent on that Mac |
+| `node.permissions.agent_runtimes` | `true` | Its program is an agent runtime that registers agents through the selected computer's node (`docs/integrations/runtimes.md`) | The node creates a private `0600` relay socket in the program's run directory and injects `PERSONA_RUNTIME_SOCKET`; every connection is joined to the node's `runtime.sock` and nothing else. At most 16 connections per program and 128 across all node runtime relays are kept open; excess connections are closed at once. The relay and all its connections close when the program stops, its lease expires or its version is replaced, and the socket file is removed. The node also issues a short-lived, unforgeable relay ticket bound to the extension, install, revision and run attempt; the hello path verifies it against the active grant. A missing, forged or expired ticket is rejected for canonical family claims and the runtime is confined to the `ext:<extension-id>/<runtime>` namespace, which cannot occupy the built-in `claude`, `codex`, `agy` or `traex` identities. Requires a legal `node.command`; an upgrade that adds this permission asks for consent again |
 | Install command-line programs (implied by `tools`) | — | Downloads and installs the listed programs on the hub machine (each with its version and where it comes from) | The hub downloads them itself, verifies them against the manifest's sha256 / integrity, installs them in the extension's own directory, without sudo and without running install scripts; counted in the permission summary, and an upgrade with a new program or a changed source needs consent again (a version change alone doesn't), see "Command-line programs (tools)" |
 | Secrets sent to computers (`node.secrets`) | — | These secrets are sent to the selected computers | Handed to the program in memory only, never written to that computer's disk |
 
@@ -1018,7 +1053,8 @@ Limits: 8 files, 64 KiB each and 192 KiB together; 8 KiB of instructions and 256
 512–16,384 requested output tokens (also capped by the configured model), and 128 KiB of reply text. The host charges
 the direction's daily allowance (default 10, range 1–100) before dispatch, even if the call subsequently fails. It
 resets at the owner's local midnight. `review_quota_exceeded` means wait for the next day; `review_budget_exceeded`
-means reduce the input or requested output. `permission_denied` does not reveal whether another caller's target exists.
+means reduce the input or requested output; `review_truncated` means the model reached its output limit before any
+review text (for example, by spending it on thinking). `permission_denied` does not reveal whether another caller's target exists.
 
 ### Model calls (#6102)
 

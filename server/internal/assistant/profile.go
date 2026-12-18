@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
-	"github.com/nwverse/persona/server/internal/assistant/integrationscompat"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -270,9 +270,10 @@ type Settings struct {
 	// profile, and guided ignores it (directPromptOn).
 	PromptDirect *bool `json:"prompt_direct,omitempty"`
 	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
-	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
-	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
-	AgentBackgroundSearch   *bool `json:"agent_background_search,omitempty"`
+	AgentNotesDispatch        *bool `json:"agent_notes_dispatch,omitempty"`
+	AgentNotesDispatchBytes   *int  `json:"agent_notes_dispatch_bytes,omitempty"`
+	AgentBackgroundSearch     *bool `json:"agent_background_search,omitempty"`
+	assistantwire.ToolBudgets       // tool and pinned skill budget keys stay flat in the profile JSON
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
@@ -412,8 +413,15 @@ type Settings struct {
 	// Sources page's switch for it.
 	InboxPost *bool `json:"inbox_post,omitempty"`
 	// IdleCloseHours: an agent Persona started that has been idle this many hours with nothing going on is closed
-	// (tasks_idle.go); 0 turns it off, nil is 12 (the default).
+	// (tasks_idle.go); 0 turns the ordinary idle tier off, nil is 12 (the default).
 	IdleCloseHours *int `json:"idle_close_hours,omitempty"`
+	// DoneCloseMinutes: a done/idle Agent session with explicit completed work evidence may close after this many
+	// quiet minutes when no active open-to-do hold remains; 0 turns the completed tier off, nil is 30 (the default).
+	DoneCloseMinutes *int `json:"done_close_minutes,omitempty"`
+	// DirectionIdleHours: a direction lead whose round left nothing that will wake it is told once in the receipt
+	// (A), and after this many idle hours the main conversation gets one direction_idle line without a push (B,
+	// #33595); 0 turns the notice off, nil is 3 (the default).
+	DirectionIdleHours *int `json:"direction_idle_hours,omitempty"`
 	// ArchiveClosedDays: a closed session idle this many days, on no to-do or only on done ones, is archived by itself
 	// (agent_archive_auto.go, #3618); 0 turns it off, nil is 3 (the default).
 	ArchiveClosedDays *int `json:"archive_closed_days,omitempty"`
@@ -672,7 +680,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
-			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets))
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
@@ -1398,19 +1406,17 @@ type assistantView struct {
 	PromptRuntimeSlim             bool     `json:"prompt_runtime_slim"`
 	AgentNotesDispatch            bool     `json:"agent_notes_dispatch"`
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
+	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
 	TasksKernel                   bool     `json:"tasks_kernel"` // Deprecated: Keep for clients that still check assistant.tasks-kernel.
-	SettingsV2                    bool     `json:"settings_v2"`  // Deprecated: Old profile flag only (assistant.settings-v2-boolean).
-	TodosV2                       bool     `json:"todos_v2"`     // Deprecated: Old profile flag only (assistant.todos-v2-boolean).
 	TodosV2AutoSeen               string   `json:"todos_v2_auto_seen"`
 	TodosV2PendingReviewSLAHours  int      `json:"todos_v2_pending_review_sla_hours"`
 	TodosV2CanWaitSLAHours        int      `json:"todos_v2_can_wait_sla_hours"`
 	TodosV2FoldChildren           bool     `json:"todos_v2_fold_children"`
 	TodosV2QuietHours             string   `json:"todos_v2_quiet_hours"`
 	TodosV2DigestWindowMinutes    int      `json:"todos_v2_digest_window_minutes"`
-	IntegrationsV2                bool     `json:"integrations_v2"` // Deprecated: Old profile flag only (assistant.integrations-v2-boolean).
 	AgentsHighlights              bool     `json:"agents_highlights"`
 	TimelineHighlights            bool     `json:"timeline_highlights"`
 	ReadableWorkRows              bool     `json:"readable_work_rows"`
@@ -1446,8 +1452,10 @@ type assistantView struct {
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
-	// IdleCloseHours is in effect (0: off).
+	// IdleCloseHours is in effect (0: ordinary idle tier off).
 	IdleCloseHours int `json:"idle_close_hours"`
+	// DoneCloseMinutes is in effect (0: completed-session tier off).
+	DoneCloseMinutes int `json:"done_close_minutes"`
 	// ArchiveClosedDays is in effect (0: off).
 	ArchiveClosedDays int `json:"archive_closed_days"`
 	// ReviewSamplePercent is in effect (100: every finished task waits for task_review).
@@ -1554,6 +1562,12 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	dictationReady := s.dictationReadyNow(v)
 	v.MeetingTranscriptionInstall = nil // the hub's own, never shown
 	v.DictationTranscriptionInstall = nil
+	// The retired v2 boolean shells stay in storage for binary rollback, but the
+	// protocol-2 wire projection must never emit them. Clear the promoted copies
+	// so the embedded Settings cannot serialize the rollback values.
+	v.TodosV2 = nil
+	v.IntegrationsV2 = nil
+	v.SettingsV2 = labsPreference{}
 	if sp == "" {
 		v.MainMachineID = s.confirmedMainMachine(ctx, v)
 	} else {
@@ -1611,20 +1625,18 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         v.NotesBudget(),
+		ToolBudgetsView:                 settings.ToolBudgetsView(v.ToolBudgets),
 		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
 		TasksKernel:                     true,
-		SettingsV2:                      true,
-		TodosV2:                         true,
 		TodosV2AutoSeen:                 v.todosV2AutoSeenMode(),
 		TodosV2PendingReviewSLAHours:    v.todosV2PendingReviewSLAHours(),
 		TodosV2CanWaitSLAHours:          v.todosV2CanWaitSLAHours(),
 		TodosV2FoldChildren:             v.todosV2FoldChildrenOn(),
 		TodosV2QuietHours:               v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:      v.todosV2DigestWindowMinutes(),
-		IntegrationsV2:                  integrationscompat.IntegrationsV2CompatibilityValue,
 		AgentsHighlights:                v.agentsHighlightsOn(),
 		UILabs:                          v.UILabs,
 		TimelineHighlights:              v.timelineHighlightsOn(),
@@ -1644,7 +1656,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		LabsSeen:                        append([]string{}, v.LabsSeen...),
 		RecentTaskChats:                 v.RecentTaskChats != nil && *v.RecentTaskChats,
 		DeliveryGate:                    deliveryGateOf(v),
-		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(s.idleCloseAfter(ctx) / time.Hour),
+		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(idleclose.IdleAfter(v.IdleCloseHours) / time.Hour),
+		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
@@ -1724,7 +1737,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 func (s *Service) viewConversations(ctx context.Context, v Settings, withArchived bool, space string) []proto.Session {
 	convs := []proto.Session{}
 	if d, ok := s.device(ctx, v.MachineID); ok {
-		convs = sidebar.Append(convs, s.viewMachineConversations(ctx, d), "", space, true, func(c proto.Session) (string, bool) { return s.conversationRowSpace(ctx, c) })
+		convs = s.appendMachineConversations(ctx, convs, d, "", space, true)
 	}
 	if space == "" {
 		convs = s.appendExtraViewConversations(ctx, v, true, convs)
@@ -1753,12 +1766,24 @@ func (s *Service) viewMachineConversations(ctx context.Context, d Device) []prot
 		// sessions can outnumber them by thousands.
 		if m, found := s.fleetMachine(d.ID); found {
 			s.seedFleetSessionViews(ctx)
-			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false)
+			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false, resolvedAssistantSpaces)
 		}
 		return nil
 	}
 	list, _ := s.sessions(ctx, d.ID)
 	return list
+}
+
+func (s *Service) appendMachineConversations(ctx context.Context, convs []proto.Session, d Device, machine, space string, withArchived bool) []proto.Session {
+	rows := s.viewMachineConversations(ctx, d)
+	return sidebar.Append(convs, rows, machine, space, withArchived, func(c proto.Session) (string, bool) {
+		// assistantSessions already removed every unresolved placeholder from this
+		// fleet snapshot. A separate main route still needs an independent lookup.
+		if c.LogicalPlaceholder && s.fleetOn() {
+			return c.Space, true
+		}
+		return s.conversationRowSpace(ctx, c)
+	})
 }
 
 func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, withArchived bool, convs []proto.Session) []proto.Session {
@@ -1776,9 +1801,7 @@ func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, 
 			continue
 		}
 		if d, ok := s.device(ctx, mid); ok {
-			for _, c := range s.viewMachineConversations(ctx, d) {
-				appendConv(d.ID, c)
-			}
+			convs = s.appendMachineConversations(ctx, convs, d, d.ID, "", withArchived)
 		}
 	}
 	return s.dedupeAssistantConversations(v, convs)

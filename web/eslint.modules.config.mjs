@@ -98,27 +98,48 @@ function verdict(place, target) {
 
 // Shell implementations may compose one another. Pages and modules consume core/ui-contracts.
 // Keep this boundary at the host level so ordinary view helpers and message body renderers remain reusable.
-const HOSTS = new Set([
-  "main", "App", "views/MacChrome", "views/side-panel-chunks",
-  "views/assistant/AssistantTrayContents", "views/assistant/IncomingCallHost",
-  "views/NewWorktreeHost", "views/CloseAgentLauncher", "views/CloseSpaceHost", "views/chat/ForwardHost",
-  "views/NodePrompt", "text-lookup/host", "views/ShortcutHelp", "views/SidebarPeek",
-  "views/Sidebar", "views/SidebarDerived", "views/SidebarRail", "views/SidebarRows",
-  "views/ConversationRowDecorations", "views/assistant/AllChatsPopover",
-  "views/PersonaAssistant", "views/PhoneTabBar", "views/SplitStage", "views/SidePanel", "views/Palette",
-  "views/chat/ChatView", "views/chat/ConversationFrame", "views/chat/ChatHeaderActions", "views/chat/LeaderTimelineBar", "views/chat/Messages",
-  "views/chat/MessageStream", "views/chat/message-action-model", "views/chat/message-display-mode", "views/chat/SelectionMenu", "views/chat/Picking",
-  "views/chat/share-image", "views/chat/ExportDialog", "views/chat/ExportImage",
-  "views/chat/MessageActions", "views/chat/ReplyBar", "views/chat/Composer", "views/chat/ComposerPanel",
-  "views/chat/composer-layout/host", "views/chat/ComposerPinnedTool", "views/chat/CollapsibleComposer",
-  "views/chat/AgentStatusLine", "views/chat/RefinedAgentStatusLine", "views/chat/RunningStatusBar",
-  "views/chat/StoppedAgentLine", "views/chat/ReadOnlyAgentLine", "views/chat/ContextRestartNotice",
-  "views/chat/QueueStrip", "views/chat/QueuePanel",
-]);
+// Every business shell host (including the former views/chat conversation/stream/export hosts) now lives under
+// views/shell (SHELL_DIRS), so the directory rule covers it. Only the two application root entries stay hardcoded.
+const HOSTS = new Set(["main", "App"]);
 const CONTRACTS = "core/ui-contracts";
 const SHELL_DIRS = ["core/shell", "views/shell", "shell"];
-const pages = JSON.parse(readFileSync(new URL("../spec/ui-governance/page-exemptions.json", import.meta.url), "utf8")).pages;
-const pageBodies = new Set(pages.filter((p) => p.client === "web").map((p) => p.path));
+
+/** The Web page policy read from page-exemptions.json: exact files plus directory roots with excludes. */
+export function pagePolicyFromDocument(doc) {
+  const exact = new Set((doc?.pages ?? []).filter((p) => p?.client === "web" && typeof p.path === "string").map((p) => p.path));
+  const roots = (doc?.page_roots ?? [])
+    .filter((r) => r?.client === "web" && typeof r.root === "string")
+    .map((r) => ({
+      root: r.root,
+      excludes: (Array.isArray(r.exclude) ? r.exclude : []).map((item) => String(item).replace(/\/+$/u, "")),
+    }));
+  return { exact, roots };
+}
+
+// Mirrors pages.py:protected_source. A concrete shell/conversation/navigation/launcher name can never
+// be auto-covered by a directory root; the manifest must exclude it explicitly.
+const PROTECTED_PAGE_STEMS = new Set(["app", "main", "index"]);
+const PROTECTED_PAGE_PART = /chat|conversation|message|timeline|composer|sidebar|navigation|navigator|tabbar|router|shell|root|spacepro|^nav|^appbar|^mainactivity|^settings(?:home|categor|entries)/u;
+
+/** Whether a repository-relative concrete source path carries a protected shell/launcher name. */
+export function isProtectedPagePath(repoPath) {
+  const parts = repoPath.split("/");
+  const file = parts[parts.length - 1] ?? "";
+  const stem = file.replace(/\.[cm]?[jt]sx?$/u, "").toLowerCase();
+  if (PROTECTED_PAGE_STEMS.has(stem)) return true;
+  return parts.some((part) => PROTECTED_PAGE_PART.test(part.toLowerCase().replace(/[-_.]/gu, "")));
+}
+
+/** Whether a repository-relative path is an audited page body: an exact page or under a root not excluded. */
+export function isPageBodyPath(policy, repoPath) {
+  if (policy.exact.has(repoPath)) return true;
+  if (isProtectedPagePath(repoPath)) return false;
+  return policy.roots.some(({ root, excludes }) =>
+    repoPath.startsWith(root) &&
+    !excludes.some((item) => repoPath === item || repoPath.startsWith(item + "/")));
+}
+
+const pagePolicy = pagePolicyFromDocument(JSON.parse(readFileSync(new URL("../spec/ui-governance/page-exemptions.json", import.meta.url), "utf8")));
 // changed_ratchets.py rejects new list items, including replacements. Audit mode also catches stale edges.
 const debt = new Set(JSON.parse(readFileSync(new URL("./shell-imports.baseline.json", import.meta.url), "utf8")));
 const srcPath = (file) => relative(SRC, file).split(sep).join("/");
@@ -135,7 +156,7 @@ function messageBody(path) {
     path === "lib/assistant-card-text" || under(path, "views/chat/message-body");
 }
 
-function shellVerdict(file, abs, partial, audit) {
+function shellVerdict(file, abs, partial, audit, page) {
   if (TEST.test(file)) return null;
   const from = srcPath(file);
   const target = stem(srcPath(abs));
@@ -160,17 +181,19 @@ function shellVerdict(file, abs, partial, audit) {
     return "Only the managed Settings hosts can mount module rows.";
   if (target === "core/ModuleCard" && from !== "views/chat/Interactions.tsx")
     return "Only the interaction host can mount module cards.";
-  const page = pageBodies.has("web/src/" + from);
-  if (!page && from === "views/assistant/Tasks.tsx" && target === "views/assistant/AssistantTrayContents") return null;
+  if (!page && from === "views/assistant/Tasks.tsx" && target === "views/shell/overlays/AssistantTrayContents") return null;
   if (target === "views/shell/root-overlays") {
-    if (!page && ["App.tsx", "views/side-panel-chunks.ts", "views/UsageBars.tsx", "views/assistant/Tasks.tsx"].includes(from)) return null;
+    if (!page && ["App.tsx", "views/shell/overlays/side-panel-chunks.ts", "views/UsageBars.tsx", "views/assistant/Tasks.tsx"].includes(from)) return null;
     return "Only the root overlay hosts may use the registry. Use core/ui-contracts for placement reads.";
   }
   if (!page) {
     if (from.startsWith("core/") || shellHost(stem(from))) return null;
-    // The existing conversation and sidebar implementations are split across sibling files.
-    if (from.startsWith("views/chat/") && target.startsWith("views/chat/")) return null;
-    if (/^views\/(Sidebar|sidebar-)/.test(from) && target.startsWith("views/Sidebar")) return null;
+    // The conversation implementation is split across sibling files: the shell hosts now live under
+    // views/shell/chat while ordinary helpers stay in views/chat. Keep that same-domain split transparent to the rule.
+    if (from.startsWith("views/chat/") &&
+        (target.startsWith("views/chat/") || target.startsWith("views/shell/chat/"))) return null;
+    if (/^views\/(Sidebar|sidebar-)/.test(from) &&
+        (target.startsWith("views/Sidebar") || target.startsWith("views/shell/navigation/"))) return null;
   }
   if (partial) {
     if (under(target, "core") || shellHost(target) || ["core", ...HOSTS, ...SHELL_DIRS].some((host) => host.startsWith(target))) {
@@ -188,15 +211,18 @@ function shellVerdict(file, abs, partial, audit) {
   return edge + ": import the public core/ui-contracts API instead of a shell implementation.";
 }
 
-const boundary = {
-  meta: { type: "problem", schema: [{ enum: ["audit"] }] },
-  create(context) {
-    const file = context.filename ?? context.getFilename();
-    const place = placeOf(file);
-    const from = srcPath(file);
-    const feature = place.kind === "module" && !TEST.test(file);
-    const standalone = !TEST.test(file) && (under(from, "pages") || pageBodies.has("web/src/" + from));
-    const check = (node, source) => {
+export function createBoundaryRule(policy) {
+  const isPageBody = (from) => isPageBodyPath(policy, "web/src/" + from);
+  return {
+    meta: { type: "problem", schema: [{ enum: ["audit"] }] },
+    create(context) {
+      const file = context.filename ?? context.getFilename();
+      const place = placeOf(file);
+      const from = srcPath(file);
+      const feature = place.kind === "module" && !TEST.test(file);
+      const page = isPageBody(from);
+      const standalone = !TEST.test(file) && (under(from, "pages") || page);
+      const check = (node, source) => {
       if (!source) return;
       let spec = "", partial = false;
       if (source.type === "Literal" && typeof source.value === "string") spec = source.value;
@@ -240,7 +266,7 @@ const boundary = {
         return;
       }
       const message = verdict(place, landing(abs, partial, incomplete)) ??
-        shellVerdict(file, abs, partial, context.options[0] === "audit");
+        shellVerdict(file, abs, partial, context.options[0] === "audit", page);
       if (message) context.report({ node: source, message });
     };
     return {
@@ -263,7 +289,10 @@ const boundary = {
       },
     };
   },
-};
+  };
+}
+
+const boundary = createBoundaryRule(pagePolicy);
 
 // react-hooks only so the code's own disable comments for its rules resolve; none of its rules is on here
 const base = {

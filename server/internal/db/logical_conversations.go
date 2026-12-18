@@ -889,6 +889,33 @@ func (d *DB) NoteConversationSwitchError(ctx context.Context, machine, session, 
 	return err
 }
 
+// FreshSessionBoundary marks a deliberate restart, excluding ordinary execution switches.
+type FreshSessionBoundary struct {
+	Ordinal   int       `json:"ordinal"`
+	AfterSeq  int       `json:"after_seq"`
+	Kind      string    `json:"kind"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+// FreshSessionBoundaries reads the committed offsets, including empty sessions with equal offsets.
+// Manual switches are visible on activation. Automatic switches wait for acceptance.
+func (d *DB) FreshSessionBoundaries(ctx context.Context, machine, session string, floor, active int) ([]FreshSessionBoundary, error) {
+	rows, err := d.pool.Query(ctx, `SELECT seg.ordinal,seg.seq_offset,
+	 CASE WHEN req->'auto_fresh_segment' = 'true'::jsonb THEN 'auto' ELSE req->>'carry' END,op.created_at
+	 FROM conversation_switches op JOIN conversation_segments seg ON seg.id=op.target_segment
+	 CROSS JOIN LATERAL (SELECT convert_from(op.request,'UTF8')::jsonb AS req) AS intent
+	 WHERE op.logical_machine=$1 AND op.logical_session=$2
+	 AND seg.state IN ('active','retired') AND seg.ordinal > $3 AND seg.ordinal <= $4
+	 AND ((op.phase='accepted' AND req->'auto_fresh_segment' = 'true'::jsonb)
+	      OR (op.phase IN ('active','accepted') AND req->'fresh_segment' = 'true'::jsonb
+	          AND req->>'carry' IN ('reference','summary','none')))
+	 ORDER BY seg.ordinal`, machine, session, floor, active)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[FreshSessionBoundary])
+}
+
 // LastAutoFreshSegment is the last automatically opened and accepted section still in the visible history.
 // Old accepted operations can be identified by a retained batch receipt when the request has no origin marker.
 func (d *DB) LastAutoFreshSegment(ctx context.Context, machine, session string, floor, active int, legacyOperations []string) (int, error) {
@@ -916,9 +943,16 @@ func (d *DB) ConversationSwitch(ctx context.Context, machine, session, operation
 
 // EquivalentSourceHistory reports whether two source history tokens describe the same
 // structural transcript lineage. Runtimes may append transport-only observation suffixes
-// (for example a content revision, native-error probe or auto-refusal marker) without a
-// branch switch, rewind, truncation or prefix rewrite; those suffixes never justify
-// invalidating earlier segments or the logical conversation's verified prefix.
+// (a native-error probe, native-read failure or auto-refusal notice) without a branch
+// switch, rewind, truncation or prefix rewrite; those suffixes never justify invalidating
+// earlier segments or the logical conversation's verified prefix.
+//
+// Two suffixes stay structural. Older JS Antigravity nodes encode their unsafe same-index
+// rewrite generation in ":revision:<hash>" (":rewrite:<hash>" was introduced later), so a
+// changed revision hash can be a real content rewrite that must rotate projection_version
+// and logical history for rolling upgrades. A ":wake:<hash>" suffix marks a visible wake
+// notice in the transcript, so a wake change must rotate too rather than be dropped as a
+// transport-only refresh.
 func EquivalentSourceHistory(previous, current string) bool {
 	if previous == current {
 		return true
@@ -934,9 +968,7 @@ func sourceHistoryStructuralKey(history string) string {
 	out := make([]string, 0, len(parts))
 	for i := 0; i < len(parts); i++ {
 		switch parts[i] {
-		case "revision":
-			i = skipSourceHistoryRevision(parts, i)
-		case "native-errors", "auto-refusal", "wake":
+		case "native-errors", "auto-refusal":
 			if i+1 < len(parts) {
 				i++
 			}
@@ -946,27 +978,6 @@ func sourceHistoryStructuralKey(history string) string {
 		}
 	}
 	return strings.Join(out, ":")
-}
-
-func skipSourceHistoryRevision(parts []string, i int) int {
-	next := i + 1
-	if next >= len(parts) {
-		return len(parts) - 1
-	}
-	if parts[next] == "wake" {
-		if next+1 < len(parts) {
-			return next + 1
-		}
-		return next
-	}
-	next++
-	if next < len(parts) && parts[next] == "wake" {
-		if next+1 < len(parts) {
-			return next + 1
-		}
-		return next
-	}
-	return next - 1
 }
 
 // ObserveConversationSource records a segment's source history generation. A structural

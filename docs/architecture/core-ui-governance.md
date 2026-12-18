@@ -70,10 +70,12 @@ does, because a name alone cannot prove the action is harmless.
 ### Auditing a standalone page
 
 Only the isolated body of a standalone business page can appear in
-[page-exemptions.json](../../spec/ui-governance/page-exemptions.json). The initial list is empty.
-Ask the Core owners to check the entire file and explain what keeps it separate from shared UI. An
-audit is a separate change to the manifest, after the production file exists. For example, an entry
-in the `pages` array would look like this.
+[page-exemptions.json](../../spec/ui-governance/page-exemptions.json). The first audited
+batch is the directory roots and transition records listed under
+[Directory-level roots](#directory-level-roots-page_roots). Ask the Core owners to check
+the entire file and explain what keeps it separate from shared UI. An audit is a separate
+change to the manifest, after the production file exists. For example, an entry in the
+`pages` array would look like this.
 
 ```json
 {"client": "web", "path": "web/src/modules/audio/Editor.tsx", "rationale": "Standalone audio editor body. The launch button lives in the library."}
@@ -87,10 +89,85 @@ The exemption applies only to local controls in that file. It never passes to im
 siblings, subdirectories, launchers or callers supplying controls to a shell. Split shared components
 into their own files before requesting an audit.
 
+### Directory-level roots (`page_roots`)
+
+A directory of genuinely independent business pages can be declared once with an optional
+`page_roots` array alongside `pages`. Each row carries `client`, a `root` that is a POSIX relative
+directory prefix ending in `/`, and a nonempty `rationale`; an optional `exclude` list names
+repository-relative files or directory prefixes carved out of the root.
+
+```json
+{"client": "web", "root": "web/src/pages/", "rationale": "Directory of isolated business pages.",
+ "exclude": ["web/src/pages/NavigationBar.tsx", "web/src/pages/shell/"]}
+```
+
+Roots obey the same wildcard, traversal, duplicate and overlap rules as single records, and every
+registered slot host under a root must be excluded explicitly. The two exemption shapes have
+different audit contracts:
+
+- **Single-file `pages`.** The production file is merged first; the manifest audit is a separate
+  change reviewed against that already merged file. A record cannot exempt a file added in the same
+  change.
+- **Directory `page_roots`.** The root declaration itself is the audited change: it merges first and
+  becomes trusted parent policy only after that merge. Afterwards, a developer may add a *new*,
+  pure independent business page file under the already trusted root and it is covered immediately,
+  without a second per-file manifest pull request. The file still passes the shared-symbol check and
+  the strict shell/conversation/navigation import boundary (ESLint for Web, the platform guards for
+  the other clients); it never receives a shell-import baseline exemption.
+
+The directory shortcut has three hard limits, all fail-closed:
+
+1. **Protected names are never covered.** A concrete descendant whose path matches the shared
+   shell/conversation/navigation pattern or whose stem is `app`, `main` or `index` (for example
+   `NavigationBar.tsx` or `index.tsx`) must be named in `exclude`; otherwise validation fails.
+2. **No self-exemption.** A root added in a change, or an `exclude` narrowed in one, cannot cover
+   files that same change touches: the trusted-parent intersection requires the prior manifest to
+   cover the concrete file as well.
+3. **No move smuggling.** Moving or renaming an existing managed source from outside a trusted root
+   into it in the same change is refused via rename detection. A genuinely new file has no old path
+   and is allowed; a rename inside an already trusted root stays within the same directory trust.
+
+Enumeration is merge-aware: a file another branch deleted on `main` while this change was in flight
+is absent from the merge and does not become a missing-page failure for an unrelated change.
+
 **ConversationContent stays governed permanently.** This includes ChatView, conversation timelines,
 message streams and their shells. Navigation, root shells and every host in either slot catalog are
-also ineligible. A new exemption takes effect only after merge. Removing it restores checking in the
-same change. Reviewers must verify that an edited page still serves only its audited purpose.
+also ineligible. A new page record or root takes effect only after merge. Removing one restores
+checking in the same change. Reviewers must verify that an edited page still serves only its
+audited purpose.
+
+### Where to put a new page
+
+When a developer or Agent builds an independent business page or a secondary settings page, it
+belongs in an audited `page_roots` directory rather than in a shell or conversation folder:
+
+- **Web:** new standalone pages go in [`web/src/pages/`](../../web/src/pages/README.md), the
+  canonical directory whose root is already trusted. Existing independent directories are also
+  registered as roots (for example `views/knowledge/`, `views/overview/`, the clean parts of
+  `views/machines/`, `views/settings/` and `views/settings-v2/`, and the business modules under
+  `modules/mail/`, `modules/office/`, `modules/personal-todos/`, `modules/task-workspace/`,
+  `modules/weekly-review/`, `modules/recording/` and `modules/health/`).
+- **Android:** the isolated Gradle feature and module roots such as `feature/files/`,
+  `feature/machines/`, `feature/settings/`, `feature/terminal/`, `module/knowledge-ui/`,
+  `module/task-workspace/` and `module/weekly-review/`.
+- **Apple:** the standalone `Modules/Health/`, `Modules/ScreenShare/` and `Modules/WeeklyReview/`
+  feature modules.
+- **HarmonyOS:** the main `pages/` directory contains the `Index` entry and registered hosts, so it
+  is not a root; the first independent pages are exact `pages` transition records under
+  `components/`, and a dedicated clean subdirectory can become a root later.
+
+The manifest is the source of truth for the exact roots, `exclude` lists and `rationale` text; do
+not duplicate the list here. A root releases its bodies from per-file control guessing, but the
+physical import boundary still locks them to the public contract: Web pages cannot import shell
+implementations or record a shell-import baseline debt edge, and the platform module guards enforce
+the same separation. Files that own a global mount, a `document.body` portal, an imperative root, a
+slot host, a protected shell/conversation name or a shared symbol are carved out with `exclude` and
+stay fully managed; a directory is narrowed rather than broadened when many members are coupled.
+
+An entry point that belongs to the core shell or the conversation main interface (a sidebar/nav
+action, a chat/composer control, a root overlay) is **not** a page exemption. It must join the
+unified slot contract in [`slots.json`](../../spec/ui-governance/slots.json), render through the
+registered host, and start hidden in every scope; enabling it is a separate, reviewed decision.
 
 ## Upgrade decisions
 
@@ -332,9 +409,9 @@ to the new path and add a temporary `migrations` array alongside `slots`. This i
 
 The `migrations` mechanism remains implemented and enforced in [`slots.py`](../../scripts/ci/ui_governance/slots.py):
 the array is optional, every record must name distinct existing source and destination paths, the pair must be one-to
-one, and the old host must retire while the new host registers. Today [`slots.json`](../../spec/ui-governance/slots.json)
-contains only `slots`, so the active migration count is zero. That empty state is the steady state; keep the mechanism
-and its validation available for the next host move rather than treating the unused list as removable code.
+one, and the old host must retire while the new host registers. Records are temporary: remove each one in a later
+change once the move has settled, and keep the mechanism and its validation available for the next host move rather
+than treating the list as removable code.
 
 Each path can occur in only one pair. The checker reads the original host from the parent and the new
 file from the merge. It compares all roles, symbols and bindings under the same client, surface and
@@ -347,6 +424,98 @@ the supplied component through its import, including an alias. Preserve each cal
 
 Remove the record in a later change. An inherited record grants no exemption. Keep product changes
 separate from the move so reviewers can verify the same controls remain reachable.
+
+### Retiring a registered host
+
+A `migrations` record accounts for a control that moved to a live destination. When the whole owning
+source is removed for good and no successor exists, register the removal in an optional top-level
+`retirements` ledger instead of deleting the slot line silently. Each record locks one canonical
+production `path` and the exact managed slot keys it retires, and carries a non-empty `reason` and a
+tracking `issue` reference:
+
+```json
+{
+  "path": "android/feature/agents/src/main/kotlin/persona/feature/agents/LegacyCalendar.kt",
+  "slots": [
+    {"client": "android", "surface": "task-toolbar", "adapter": "compose",
+     "role": "bindings", "symbol": "LegacyOptionsButton"}
+  ],
+  "reason": "The unreachable legacy calendar subtree was removed after the tasks kernel migration.",
+  "issue": "#34278"
+}
+```
+
+The ledger is fail-closed and enforced in [`slots.py`](../../scripts/ci/ui_governance/slots.py). A
+record is accepted only when every locked key is a real slot in the parent catalog, the parent has a
+non-empty source blob, and the merge tree has **deleted that exact path** (the snapshot is `None`).
+A file that still exists — even an empty one — cannot be de-governed by a ledger entry, and an
+under-claim still leaves every unlisted slot as a removed-slot failure. Records already present in the
+parent grant no new exemption; only records added by the change are verified. Duplicate paths or slot
+keys, unknown roles, empty `reason`/`issue` and non-canonical paths are parse errors.
+
+Because the workflow runs the **merge-base** checker, the parser that understands `retirements` must
+land on `main` first. Ship the mechanism and its tests alone in the first change (with no
+`retirements` key in [`slots.json`](../../spec/ui-governance/slots.json), which the older parser would
+reject); add the records together with the source deletions in a later change once the new checker is
+the trusted base. Core owners review the checker behavior and each retirement record.
+
+## Merge gate and branch protection
+
+Core UI Governance is enforced at two independent layers. The [merge hook](../../scripts/hooks/merge-pr.sh) runs the
+full [change checker](../../scripts/ci/changed_ratchets.py) in its default mode on the exact fetched base and head
+before any squash merge; the full mode includes the same `ui_governance_failures` checks as `--ui-only`, plus the
+other ratchets. A finding or an input the checker cannot verify exits non-zero and refuses the merge.
+`PERSONA_MERGE_SKIP_VERIFY=1` bypasses only the separate build/test stage in
+[merge_verify.py](../../scripts/ci/merge_verify.py); it never skips privacy, issue/text, changed-ratchet, docs,
+gofmt, wire-type or Core UI Governance checks. The watcher's `semantic_only` profile additionally runs
+`changed_ratchets.py --ui-only`: exit 1 is a hard `VerificationError`, while any other non-zero exit is a retryable
+"could not run" error, never a warning. The local gate is authoritative for the automated watcher and for
+`merge-pr.sh`, so a remote check that is pending, red or absent cannot open a scripted merge when the local gate
+fails.
+
+The hosted layer is the [Core UI Governance workflow](../../.github/workflows/ui-governance.yml). Both its workflow
+name and its job name are **Core UI Governance**, so the required status check context is exactly
+`Core UI Governance`. It triggers on every `pull_request` (there is no `paths` filter) and on manual
+`workflow_dispatch`; a PR that touches no UI file still receives a completed success, so a required-check rule cannot
+hang pending because of a path filter. The job checks the synthetic two-parent merge with the first parent's trusted
+guards: exit 0 means no new violation, exit 1 means a violation, and exit 2 means the merge could not be verified
+(the check is red and must be retried, not waived).
+
+### Administrator checklist: require Core UI Governance on `main`
+
+The repository's active `main` ruleset currently requires only `All available release-PR checks passed`;
+`Core UI Governance` is not yet a required check there. Until an administrator adds it, a merge performed directly
+on GitHub (the merge button or API) is not blocked by the hosted UI check, although `merge-pr.sh` still refuses a red
+or unverifiable gate.
+
+With a repository ruleset (preferred; **Settings → Rules → Rulesets** → the active `main` ruleset):
+
+1. Edit the branch ruleset that targets `refs/heads/main`.
+2. Enable **Require a status check to pass** under **Branch rules**.
+3. Add `Core UI Governance` to **Required checks**. The name must match the check run exactly; it becomes
+   selectable after the workflow has run once on any PR.
+4. Optionally enable **Require branches to be up to date before merging**, then save and enforce the ruleset.
+
+With classic branch protection (**Settings → Branches** → the `main` rule):
+
+1. Enable **Require status checks to pass before merging**.
+2. Search **Status checks that are required** for `Core UI Governance` and select it.
+3. Save changes.
+
+Verify the configuration and the check itself:
+
+- A clean PR — including a docs-only or other non-UI PR — completes a green `Core UI Governance` check; it must not
+  remain pending.
+- A PR that adds an unregistered control makes `Core UI Governance` red and the ruleset blocks the merge.
+- Read the check runs for a head SHA from a terminal:
+  `gh api repos/nwverse/persona/commits/<head-sha>/check-runs --jq '.check_runs[] | .name + " " + (.conclusion // .status)'`
+  and confirm `Core UI Governance success` on a clean head.
+- The equivalent ruleset API change is a `required_status_checks` rule whose
+  `parameters.required_status_checks[].context` is `Core UI Governance` (update the existing `main` ruleset by its
+  id; repository administrators only).
+
+The required check is the backstop for merges made outside `merge-pr.sh`; the local exact-head gate remains the
+authoritative enforcement for the automated merge path.
 
 ## Maintaining a change
 

@@ -5,7 +5,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { assistantInfoText, conversationKey, effectiveLauncher, shortModel, usePickedLauncher } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
-import { COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
+import { canStartFreshSession, COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
 import { runtimeFallbackText } from "../../lib/runtime-fallback";
 import { personaState } from "../../lib/persona";
 import { conversationPage } from "../../lib/conversation-page";
@@ -51,10 +51,11 @@ export function AssistantFace({ session, last }: { session?: Session; last?: Pic
  *  "Archive" (the sidebar row's action), "Compact context", the main conversation's "Clear context" and "New main chat"
  *  (when the hub can), "Copy info"; `dialogs` goes with them. Empty for an agent. The menu draws them in the phone's
  *  sections and order (views/agent-menu-layout.ts groupAssistantMenu). */
+const NewSegmentDialog = lazyDialog(() => import("./NewSegmentDialog").then((m) => m.NewSegmentDialog));
 const NewMainDialog = lazyDialog(() => import("./NewMainDialog").then((m) => m.NewMainDialog));
 const ConversationProjectDialog = lazyDialog(() => import("./ConversationProjectDialog").then((m) => m.ConversationProjectDialog));
 
-export function useAssistantMenu(session: Session | undefined): { items: MenuItem[]; dialogs: React.ReactNode } {
+export function useAssistantMenu(session: Session | undefined): { items: MenuItem[]; dialogs: React.ReactNode; newSegment?: { disabled: boolean; open: () => void } } {
   const assistant = useStore((s) => s.assistant);
   const runningMachineId = session ? executionMachineId(session) : "";
   const machine = useStore((s) => (runningMachineId ? s.machines.find((m) => m.id === runningMachineId)?.name ?? "" : ""));
@@ -64,7 +65,10 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
   const clearing = useMainClearing(session?.session_id);
   const picked = usePickedLauncher(session ? conversationKey(session.machine_id, session.session_id) : "");
   const isMain = Boolean(session && assistant?.main === session.session_id);
-  const mainScope = session ? JSON.stringify([session.machine_id, session.session_id, session.manager ?? "", isMain, canNewMain]) : "";
+  const supportsSegments = useStore((s) => hubHas(s.features, "assistant_new_segment"));
+  const canRotate = supportsSegments && canStartFreshSession(assistant, session);
+  const segmentBusy = Boolean(session?.starting || session?.status === "working" || session?.status === "blocked" || session?.compaction?.state === "running");
+  const mainScope = session ? JSON.stringify([session.machine_id, session.session_id, session.manager ?? "", isMain, canNewMain, canRotate]) : "";
   const [mainScopeState, setMainScopeState] = useState<{ scope: string; epoch: number }>(() => ({ scope: mainScope, epoch: 1 }));
   const mainEpoch = mainScopeState.scope === mainScope ? mainScopeState.epoch : mainScopeState.epoch + 1;
   if (mainScopeState.scope !== mainScope) {
@@ -73,6 +77,7 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
   const [newMainState, setNewMainState] = useState<{ epoch: number; open: boolean }>({ epoch: mainEpoch, open: false });
   const newMain = newMainState.epoch === mainEpoch && newMainState.open;
   const setNewMain = (open: boolean) => setNewMainState({ epoch: mainEpoch, open });
+  const [segmentEpoch, setSegmentEpoch] = useState<number | null>(null);
   const [projectOpen, setProjectOpen] = useState(false);
   if (!session) return { items: [], dialogs: null };
   const launcher = effectiveLauncher({ isMain, picked: session.model_pick?.launcher || picked, session: session.launcher, config: assistant?.launcher });
@@ -99,10 +104,18 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
   const dialogs = (
     <>
       {isMain && canNewMain && <NewMainDialog open={newMain} onClose={() => setNewMain(false)} session={session} scopeKey={`${mainEpoch}:${mainScope}`} />}
+      {canRotate && segmentEpoch === mainEpoch && (
+        <NewSegmentDialog key={mainEpoch} open session={session} blocked={segmentBusy}
+          onClose={() => setSegmentEpoch(null)} />
+      )}
       <ConversationProjectDialog open={projectOpen} conversationId={session.session_id} onClose={() => setProjectOpen(false)} />
     </>
   );
-  return { items, dialogs };
+  const newSegment = canRotate ? {
+    disabled: segmentBusy,
+    open: () => { if (!segmentBusy) setSegmentEpoch(mainEpoch); },
+  } : undefined;
+  return { items, dialogs, newSegment };
 }
 
 // ── Compact context ─────────────────────────────────────

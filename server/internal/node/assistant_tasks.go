@@ -88,13 +88,13 @@ func (c *codexConn) updateTaskInventory(change func(*Node, bool, bool) bool) {
 		n.state.persistMu.Lock()
 		n.mu.Lock()
 		current := n.processes.Session(p.id) == p
-		keeper := n.keeper
+		keeper := n.keeper()
 		if keeper != nil {
 			keeper.mu.Lock()
 		}
 		p.mu.Lock()
 		sameOwner := p.ownerOr(c.n) == n
-		kept := !current && keeper != nil && keeper.procs[p.id] == p
+		kept := !current && keeper != nil && keeper.sessions.Has(p.id, p)
 		save := sameOwner && change(n, current, kept)
 		tasks := p.tasks
 		p.mu.Unlock()
