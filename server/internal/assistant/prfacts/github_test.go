@@ -445,16 +445,25 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantDigest:      "go tests",
 		},
 		{
-			name: "newer skipped run does not supersede older cancelled run",
+			name: "newer skipped run does not supersede older executed cancelled run",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
-				`{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:40:00Z","completed_at":"2026-12-17T22:39:59Z","check_suite":{"id":20}}` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:40:00Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:41:00Z","completed_at":"2026-12-17T22:40:59Z","check_suite":{"id":20}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Go Tests",
 			wantFailingID:   100,
 			wantFailingCnt:  1,
 			wantDigest:      "go tests",
+		},
+		{
+			name: "newer skipped run supersedes never-ran cancelled run",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:40:00Z","completed_at":"2026-12-17T22:39:59Z","check_suite":{"id":20}}` +
+				`]}`},
+			wantChecks:      "success",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "superseded cancelled run across pages is not truncated",
@@ -776,5 +785,97 @@ func TestReadGitHubChecksCommitStatusFailureBesideSameNamedCheckRun(t *testing.T
 	got := readCheckRunsFixture(t, status, checkRunsPageJSON(1, pass))
 	if got.Checks() != "failure" || got.FailingCheck().Digest() != "build" {
 		t.Fatalf("Checks()=%q digest=%q, want failure/build", got.Checks(), got.FailingCheck().Digest())
+	}
+}
+
+func TestReadGitHubChecksRealEditRetriggerWithSkippedReleaseJob(t *testing.T) {
+	const noStatus = `{"state":"pending","total_count":0,"statuses":[]}`
+	const realChecks = `{"total_count":24,"check_runs":[` +
+		`{"id":154924574113,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-18T05:26:03Z","completed_at":"2026-12-18T05:33:39Z","check_suite":{"id":135757644581},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124316/job/154924574113"},` +
+		`{"id":154924452267,"name":"Android release Kotlin compile","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:38Z","completed_at":"2026-12-18T05:25:38Z","check_suite":{"id":135757642811},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123515/job/154924452267"},` +
+		`{"id":154924446625,"name":"Run the complete Android suite in the standard shards","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:38Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924446625"},` +
+		`{"id":154924393395,"name":"Merge the verified release PR for post-merge verification","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:30Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924393395"},` +
+		`{"id":154924392906,"name":"All available release-PR checks passed","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924392906"},` +
+		`{"id":154924392553,"name":"Verify Windows programs natively and sign the desktop package","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924392553"},` +
+		`{"id":154924392289,"name":"Archive and verify iPhone and Watch TestFlight","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924392289"},` +
+		`{"id":154924391351,"name":"Run the complete Android suite in the standard shards","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924391351"},` +
+		`{"id":154924391341,"name":"Build and sign Android for the exact merge result","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924391341"},` +
+		`{"id":154924391257,"name":"Build and verify CLI and Web without publishing","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:30Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924391257"},` +
+		`{"id":154924389637,"name":"Verify release PR and pin its merge result","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757644533},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124291/job/154924389637"},` +
+		`{"id":154924389277,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-18T05:25:36Z","completed_at":"2026-12-18T05:25:56Z","check_suite":{"id":135757644581},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232124316/job/154924389277"},` +
+		`{"id":154924388706,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757642772},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123496/job/154924388706"},` +
+		`{"id":154924386541,"name":"Merge the verified release PR for post-merge verification","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924386541"},` +
+		`{"id":154924385708,"name":"Verify Windows programs natively and sign the desktop package","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924385708"},` +
+		`{"id":154924385590,"name":"All available release-PR checks passed","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924385590"},` +
+		`{"id":154924384523,"name":"Build and verify CLI and Web without publishing","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924384523"},` +
+		`{"id":154924384513,"name":"Archive and verify iPhone and Watch TestFlight","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924384513"},` +
+		`{"id":154924384384,"name":"Build and sign Android for the exact merge result","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924384384"},` +
+		`{"id":154924383458,"name":"Verify release PR and pin its merge result","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642733},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123481/job/154924383458"},` +
+		`{"id":154924382848,"name":"HarmonyOS native, ArkTS & HAP verification","status":"completed","conclusion":"skipped","started_at":"2026-12-18T05:25:29Z","completed_at":"2026-12-18T05:25:28Z","check_suite":{"id":135757642571},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123412/job/154924382848"},` +
+		`{"id":154924381024,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T05:25:28Z","completed_at":"2026-12-18T05:25:29Z","check_suite":{"id":135757642772},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123496/job/154924381024"},` +
+		`{"id":154924380977,"name":"Android release compile selection","status":"completed","conclusion":"success","started_at":"2026-12-18T05:25:34Z","completed_at":"2026-12-18T05:25:38Z","check_suite":{"id":135757642811},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123515/job/154924380977"},` +
+		`{"id":154924380135,"name":"Core UI Governance","status":"completed","conclusion":"success","started_at":"2026-12-18T05:25:46Z","completed_at":"2026-12-18T05:25:54Z","check_suite":{"id":135757642608},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50232123425/job/154924380135"}]}`
+	const realRuns = `{"total_count":7,"workflow_runs":[` +
+		`{"id":50232123425,"workflow_id":452584667,"check_suite_id":135757642608},` +
+		`{"id":50232123515,"workflow_id":455319301,"check_suite_id":135757642811},` +
+		`{"id":50232123496,"workflow_id":453312575,"check_suite_id":135757642772},` +
+		`{"id":50232123481,"workflow_id":423773866,"check_suite_id":135757642733},` +
+		`{"id":50232123412,"workflow_id":441487691,"check_suite_id":135757642571},` +
+		`{"id":50232124291,"workflow_id":423773866,"check_suite_id":135757644533},` +
+		`{"id":50232124316,"workflow_id":453312575,"check_suite_id":135757644581}]}`
+
+	var lookups atomic.Int32
+	got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, realRuns)
+	}, &lookups, realChecks)
+	if lookups.Load() != 1 {
+		t.Fatalf("actions/runs requests = %d, want 1", lookups.Load())
+	}
+	if got.Checks() != "success" || got.FailingCheck().Count() != 0 {
+		t.Fatalf("Checks()=%q failing=%+v, want success with 0 failures", got.Checks(), got.FailingCheck())
+	}
+}
+
+func TestReadGitHubChecksNewerSkippedSameWorkflowGuardsTimeouts(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	const realTimeout = `{"id":154892122400,"name":"iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T04:06:53Z","completed_at":"2026-12-18T05:07:41Z","check_suite":{"id":135731544438},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50222027041/job/154892122400"}`
+	const realNoRunner = `{"id":154782977487,"name":"desktop / Update from a local feed (macOS)","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T00:08:21Z","completed_at":"2026-12-18T00:23:23Z","check_suite":{"id":135646494235},"app":{"id":15368,"slug":"github-actions"},"details_url":"https://github.com/example/app/actions/runs/50189087561/job/154782977487"}`
+	never := func(started, completed string) string {
+		return checkRunJSON(154924386541, "Merge the verified release PR", "completed", "cancelled", started, completed, 135757642733, 50232123481)
+	}
+	cases := []struct {
+		name        string
+		cancelled   string
+		cancelledID int64
+		checkName   string
+		suite       int64
+		wantGreen   bool
+	}{
+		{"real 60.8m job timeout stays failure", realTimeout, 154892122400, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", 135731544438, false},
+		{"real 15m runner never acquired stays failure", realNoRunner, 154782977487, "desktop / Update from a local feed (macOS)", 135646494235, false},
+		{"never ran, completed == started", never("2026-12-18T05:25:29Z", "2026-12-18T05:25:29Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
+		{"never ran, completed 1s before started", never("2026-12-18T05:25:29Z", "2026-12-18T05:25:28Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
+		{"never ran, completed 1s after started", never("2026-12-18T05:25:28Z", "2026-12-18T05:25:29Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			skipped := checkRunJSON(tc.cancelledID+7000, tc.checkName, "completed", "skipped", "2026-12-18T05:25:30Z", "2026-12-18T05:25:30Z", 135999999999, 59999999999)
+			wfRuns := fmt.Sprintf(`{"total_count":2,"workflow_runs":[{"id":59999999999,"workflow_id":4242,"check_suite_id":135999999999},{"id":50000000001,"workflow_id":4242,"check_suite_id":%d}]}`, tc.suite)
+			var lookups atomic.Int32
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, wfRuns)
+			}, &lookups, checkRunsPageJSON(2, skipped, tc.cancelled))
+			if tc.wantGreen {
+				if got.Checks() != "success" || lookups.Load() != 1 {
+					t.Fatalf("Checks()=%q lookups=%d failing=%+v, want success with 1 lookup", got.Checks(), lookups.Load(), got.FailingCheck())
+				}
+				return
+			}
+			fc := got.FailingCheck()
+			if got.Checks() != "failure" || fc.ID() != tc.cancelledID || fc.Conclusion() != "cancelled" || lookups.Load() != 0 {
+				t.Fatalf("Checks()=%q id=%d conclusion=%q lookups=%d, want failure id=%d cancelled lookups=0",
+					got.Checks(), fc.ID(), fc.Conclusion(), lookups.Load(), tc.cancelledID)
+			}
+		})
 	}
 }
