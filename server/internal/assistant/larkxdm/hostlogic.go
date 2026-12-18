@@ -1,10 +1,21 @@
 package larkxdm
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+// newGuestSessionID generates a UUID-shaped random session identifier locally so the component does not need
+// a Host method for pure ID allocation.
+func newGuestSessionID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	id := hex.EncodeToString(b[:])
+	return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
+}
 
 // SessionMatches reports whether a guest session belongs to the same DM key,
 // allowing either the pre-adoption placeholder id or the runtime session id.

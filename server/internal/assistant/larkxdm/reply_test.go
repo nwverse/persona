@@ -78,11 +78,13 @@ func (h *testHost) KnowledgeDir() string             { return "" }
 func (h *testHost) MemoryContents(context.Context, []string) (map[string]string, error) {
 	return map[string]string{"MEMORY.md": "PRIVATE INDEX"}, nil
 }
-func (h *testHost) OwnerLocale(context.Context) (string, string, i18n.Lang) {
-	return "owner", "zh-CN", "zh-Hans"
+func (h *testHost) Owner(context.Context) string  { return "owner" }
+func (h *testHost) Locale(context.Context) string { return "zh-CN" }
+func (h *testHost) Lang(context.Context) i18n.Lang {
+	return "zh-Hans"
 }
 func (h *testHost) Logf(string, ...any) {}
-func (h *testHost) NewSessionID() string {
+func (h *testHost) allocSessionID() string {
 	if h.nextSessionID != nil {
 		return h.nextSessionID()
 	}
@@ -163,7 +165,7 @@ func (h *testHost) ReviewModel(_ context.Context, system, _, _ string) (string, 
 
 func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
-	s := &Service{}
+	s := &Service{newID: h.allocSessionID}
 	s.Bind(h)
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",

@@ -142,8 +142,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 	if review.Action == "block" {
 		finishRecord(ctx, h, b, k, requestID, stateDeclined, review.Reason)
 		h.Audit(ctx, "review_blocked", review.Reason, turn, session)
-		_, _, lang := h.OwnerLocale(ctx)
-		return proto.TextResult("this answer may not be sent; review blocked it: "+ReasonText(lang, review.Reason)+
+		return proto.TextResult("this answer may not be sent; review blocked it: "+ReasonText(h.Lang(ctx), review.Reason)+
 			". Give a brief refusal in the visitor's language and do not reveal the internal reason code.", true)
 	}
 	if err := h.SendAnswer(ctx, chatID, requestID, text, SendClassAnswer); err != nil {
@@ -204,7 +203,7 @@ func (s *Service) holdDraft(ctx context.Context, k, draft, reason string) proto.
 
 	reversible := true
 	allowDefault := false
-	_, _, lang := h.OwnerLocale(ctx)
+	lang := h.Lang(ctx)
 	// The hub clips the decision Background to 500 runes in normalizeOutsideDecision, while the approved draft is
 	// delivered in full from this record. The review reason therefore must not spend that shared budget: carry it on
 	// the decision Title, which the hub splits into the verdict headline and an overflow detail panel (up to 2000
@@ -308,8 +307,7 @@ func (s *Service) DecisionDecided(ctx context.Context, ref, option string) {
 		return
 	}
 	draft, chatID := found.Draft, found.ChatID
-	_, _, lang := h.OwnerLocale(ctx)
-	if option != "send" && option != i18n.T(lang, "assistant-feishu.larkx_dm_decision_send") {
+	if option != "send" && option != i18n.T(h.Lang(ctx), "assistant-feishu.larkx_dm_decision_send") {
 		found.State, found.Draft, found.Question = stateDeclined, "", ""
 		_ = b.save(ctx, h)
 		b.mu.Unlock()

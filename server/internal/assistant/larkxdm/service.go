@@ -33,9 +33,10 @@ type Host interface {
 	MachineID(ctx context.Context) string
 	KnowledgeDir() string
 	MemoryContents(ctx context.Context, names []string) (map[string]string, error)
-	OwnerLocale(ctx context.Context) (owner, locale string, lang i18n.Lang)
+	Owner(ctx context.Context) string
+	Locale(ctx context.Context) string
+	Lang(ctx context.Context) i18n.Lang
 	Logf(format string, args ...any)
-	NewSessionID() string
 	// StartGuest starts either an isolated visitor guest (fullSession=false) or an opt-in ordinary Persona
 	// conversation (fullSession=true), returning the runtime session id.
 	StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error)
@@ -60,6 +61,7 @@ type Service struct {
 	once   sync.Once
 	book   larkxDMBook
 	review func(context.Context, string, string) (reviewDecision, error)
+	newID  func() string
 }
 
 // Bind installs the ambient assistant host. Repeated calls are harmless.
@@ -68,3 +70,10 @@ func (s *Service) Bind(h Host) {
 }
 
 func (s *Service) larkxDMBook() *larkxDMBook { return &s.book }
+
+func (s *Service) nextSessionID() string {
+	if s.newID != nil {
+		return s.newID()
+	}
+	return newGuestSessionID()
+}

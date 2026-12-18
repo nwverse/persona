@@ -178,7 +178,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if sessionGone || needsFreshRecord(rec, machine, idleHours, turn, fullSession) {
 		// Changing between isolated guest, read-only tier, workspace grant, and full Persona session,
 		// or finding the bound session archived, deleted, or missing on the machine, starts fresh.
-		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: h.NewSessionID()}
+		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
 		b.records[k] = rec
 	}
 	isNew := rec.SessionID == "" || rec.MachineID == ""
@@ -224,12 +224,11 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	}
 
 	// ownerNote was resolved above and stored on the record; the prompt render uses the same value.
-	owner, locale, _ := h.OwnerLocale(ctx)
 	var prompt string
 	var err error
 	if fullSession {
-		prompt = prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: owner,
-			Language: answerlang.Of(locale), Max: turn.MaxAnswer, RequestID: requestID,
+		prompt = prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, RequestID: requestID,
 			Question: turn.Question, Empty: emptyQuestion(turn.Question), OwnerNote: ownerNote})
 	} else {
 		ref, refErr := s.loadReference(ctx, turn)
@@ -237,8 +236,8 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
 			return refErr
 		}
-		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: owner,
-			Language: answerlang.Of(locale), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
+		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
 			Question: turn.Question, Empty: emptyQuestion(turn.Question), Projects: ref.projects,
 			Memories: ref.memories, Published: ref.published, OwnerNote: ownerNote,
 			ReadOnlyTools: turn.ReadOnlyTools, ReadOnlyToolNames: ReadOnlyToolNames,

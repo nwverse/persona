@@ -20,8 +20,7 @@ func holdNoticeText(h Host, ctx context.Context, question, custom, reason string
 	if custom = strings.TrimSpace(custom); custom != "" {
 		return clipRunes(custom, 500)
 	}
-	_, _, hostLang := h.OwnerLocale(ctx)
-	lang := noticeLangFromQuestion(question, hostLang)
+	lang := noticeLangFromQuestion(question, h.Lang(ctx))
 	key := "assistant-feishu.larkx_dm_hold_notice"
 	if reason == "manual_approval_required" || reason == "review_unavailable" {
 		key = "assistant-feishu.larkx_dm_hold_notice_neutral"

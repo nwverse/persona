@@ -524,11 +524,10 @@ type larkxDMHost struct{ s *Service }
 func (h larkxDMHost) Store() larkxdm.Store                 { return h.s.store() }
 func (h larkxDMHost) MachineID(ctx context.Context) string { return h.s.settings(ctx).MachineID }
 func (h larkxDMHost) KnowledgeDir() string                 { return h.s.knowledge.Dir() }
-func (h larkxDMHost) OwnerLocale(ctx context.Context) (string, string, i18n.Lang) {
-	return h.s.owner(ctx), h.s.hello(ctx).Locale, h.s.lang(ctx)
-}
-func (h larkxDMHost) Logf(f string, a ...any) { h.s.logf(f, a...) }
-func (h larkxDMHost) NewSessionID() string    { return newGuestSessionID() }
+func (h larkxDMHost) Owner(ctx context.Context) string     { return h.s.owner(ctx) }
+func (h larkxDMHost) Locale(ctx context.Context) string    { return h.s.hello(ctx).Locale }
+func (h larkxDMHost) Lang(ctx context.Context) i18n.Lang   { return h.s.lang(ctx) }
+func (h larkxDMHost) Logf(f string, a ...any)              { h.s.logf(f, a...) }
 func (h larkxDMHost) SendOnce(ctx context.Context, m, s, text, id string) error {
 	return h.s.sendOnce(ctx, m, map[string]any{"session_id": s, "text": text, "client_msg_id": id})
 }
