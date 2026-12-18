@@ -148,38 +148,61 @@ func lexicalJoin(base, arg string) string {
 	return filepath.Clean(filepath.Join(base, arg))
 }
 
-// parseLiteralCD accepts only `cd [-P|-L|--] <single-literal-dir>`. The words
-// have already been proven literal (no expansion/glob) by CheckedPipeline.
-// physicalMode reports the -P flag (physical ".." resolution).
+// parseLiteralCD accepts only a single literal cd directory with the supported
+// -L/-P mode options. The words have already been proven literal (no
+// expansion/glob) by CheckedPipeline.
+//
+// Bash parses cd options only before the first positional operand and lets the
+// LAST of -L/-P win (including inside a clustered short option such as -PL).
+// Anything else — unknown options (-e/-@), clustered unsupported flags, a lone
+// `-` (OLDPWD), more than one operand, or no directory — is rejected so the
+// caller fails closed. A `--` ends option parsing; following -L/-P tokens are
+// literal directory names.
 func parseLiteralCD(args []string) (dir string, physicalMode bool, ok bool) {
-	target := ""
-	afterDashDash := false
 	physical := false
+	optionsDone := false
+	haveDir := false
 	for _, a := range args {
-		if !afterDashDash {
+		if !optionsDone && !haveDir {
 			if a == "--" {
-				afterDashDash = true
+				optionsDone = true
 				continue
 			}
-			if a == "-P" {
-				physical = true
-				continue
-			}
-			if a == "-L" {
-				continue
-			}
-			// Reject `-` (OLDPWD), combined/unknown flags such as `-e`/`-PL`.
-			if strings.HasPrefix(a, "-") {
+			// A lone "-" is OLDPWD, which is not statically provable.
+			if a == "-" {
 				return "", false, false
 			}
+			// A clustered short option such as "-PL"/"-LP": each rune is an
+			// option, and the last L/P determines the mode. Any other rune makes
+			// the cluster unsupported and we fail closed.
+			if strings.HasPrefix(a, "-") && a != "-" {
+				cluster := strings.TrimPrefix(a, "-")
+				if cluster == "" {
+					return "", false, false
+				}
+				for _, r := range cluster {
+					switch r {
+					case 'P':
+						physical = true
+					case 'L':
+						physical = false
+					default:
+						return "", false, false
+					}
+				}
+				continue
+			}
 		}
-		if target != "" {
-			return "", false, false // more than one directory argument
+		// Positional operand. Bash stops option parsing at the first operand, so
+		// any further token (including a trailing -L/-P) is a second argument.
+		if haveDir {
+			return "", false, false
 		}
-		target = a
+		dir = a
+		haveDir = true
 	}
-	if target == "" {
+	if !haveDir {
 		return "", false, false // bare `cd` resolves to $HOME
 	}
-	return target, physical, true
+	return dir, physical, true
 }

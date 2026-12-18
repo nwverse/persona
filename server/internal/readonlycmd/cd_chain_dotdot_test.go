@@ -199,3 +199,87 @@ func TestDirSearchableReflectsMode(t *testing.T) {
 		t.Fatal("0600 directory must not be searchable by the owner without x bit")
 	}
 }
+
+// TestCDChainOptionOrderLastWins pins bash's rule that the LAST of -L/-P wins,
+// including repeated options, clusters (-PL/-LP) and "--". The O55 r2 V01/V21/
+// V22/V23 bypassed the guard because the parser latched onto an earlier -P and
+// ignored a later -L. A final -L over a symlink+".." must deny; a final -P is
+// physically consistent and stays allowed.
+func TestCDChainOptionOrderLastWins(t *testing.T) {
+	f := setupDotDotFixture(t)
+	deny := []string{
+		"cd -P -L lnk/.. && cat deep.txt",       // V01: last -L
+		"cd -P -L -- lnk/.. && cat deep.txt",    // V21: last -L before --
+		"cd lnk && cd -P -L .. && cat deep.txt", // V22: trailing last -L
+		"cd -L -P -L lnk/.. && cat deep.txt",    // V23: last -L
+		"cd -P -L -L lnk/.. && cat deep.txt",    // repeated -L
+		"cd -PL lnk/.. && cat deep.txt",         // cluster P then L
+		"cd -L -P -L -P -L lnk/.. && cat deep.txt",
+	}
+	for _, cmd := range deny {
+		v := evalDotDot(t, f, f.root, cmd)
+		if v.Allowed {
+			t.Errorf("%q = ALLOW, want deny (code=%s); final -L must keep the guard", cmd, v.Code)
+		}
+		if v.Code != "deny_cd_chain" {
+			t.Errorf("%q code=%s, want deny_cd_chain", cmd, v.Code)
+		}
+	}
+
+	allow := []string{
+		"cd -L -P lnk/.. && cat deep.txt",    // V02: last -P, physical landing
+		"cd -P -L -P lnk/.. && cat deep.txt", // V24: last -P
+		"cd -LP lnk/.. && cat deep.txt",      // cluster L then P
+		"cd -L -P -P lnk/.. && cat deep.txt",
+	}
+	for _, cmd := range allow {
+		v := evalDotDot(t, f, f.root, cmd)
+		if !v.Allowed {
+			t.Errorf("%q = deny code=%s, want allow (final -P is physically consistent)", cmd, v.Code)
+		}
+	}
+
+	// Unknown/clustered-unsupported options and trailing operands stay closed.
+	for _, cmd := range []string{
+		"cd -e sub && cat deep.txt",
+		"cd -@ sub",
+		"cd -Pe sub",
+		"cd lnk -L", // bash treats the trailing -L as a second operand
+	} {
+		if v := evalDotDot(t, f, f.root, cmd); v.Allowed {
+			t.Errorf("%q = ALLOW, want fail-closed deny", cmd)
+		}
+	}
+}
+
+// TestParseLiteralCDOptionOrder is the parser-level matrix for last-wins mode.
+func TestParseLiteralCDOptionOrder(t *testing.T) {
+	cases := []struct {
+		args     []string
+		physical bool
+		ok       bool
+	}{
+		{[]string{"-P", "-L", "d"}, false, true},
+		{[]string{"-L", "-P", "d"}, true, true},
+		{[]string{"-P", "-L", "-P", "d"}, true, true},
+		{[]string{"-L", "-P", "-L", "d"}, false, true},
+		{[]string{"-P", "-L", "--", "d"}, false, true},
+		{[]string{"-PL", "d"}, false, true},
+		{[]string{"-LP", "d"}, true, true},
+		{[]string{"-PLP", "d"}, true, true},
+		{[]string{"-LPL", "d"}, false, true},
+		{[]string{"--", "-L"}, false, true}, // literal directory named -L
+		{[]string{"-P", "--", "-P"}, true, true},
+		{[]string{"-e", "d"}, false, false},
+		{[]string{"-P@", "d"}, false, false},
+		{[]string{"d", "-L"}, false, false},
+		{[]string{"-"}, false, false},
+	}
+	for _, tc := range cases {
+		_, physical, ok := parseLiteralCD(tc.args)
+		if ok != tc.ok || (ok && physical != tc.physical) {
+			t.Errorf("parseLiteralCD(%v) = physical=%v ok=%v, want physical=%v ok=%v",
+				tc.args, physical, ok, tc.physical, tc.ok)
+		}
+	}
+}

@@ -248,6 +248,20 @@ func TestParseLiteralCD(t *testing.T) {
 		{[]string{"--", "-weird"}, "-weird", false},
 		{[]string{"--", "sub"}, "sub", false},
 		{[]string{"-P", "--", "sub"}, "sub", true},
+		// Last of -L/-P wins across repeated options (bash semantics).
+		{[]string{"-P", "-L", "sub"}, "sub", false},
+		{[]string{"-L", "-P", "sub"}, "sub", true},
+		{[]string{"-P", "-L", "-P", "sub"}, "sub", true},
+		{[]string{"-L", "-P", "-L", "sub"}, "sub", false},
+		{[]string{"-P", "-L", "--", "sub"}, "sub", false},
+		// Clustered short options: last L/P rune wins.
+		{[]string{"-PL", "sub"}, "sub", false},
+		{[]string{"-LP", "sub"}, "sub", true},
+		{[]string{"-PLP", "sub"}, "sub", true},
+		{[]string{"-LPL", "sub"}, "sub", false},
+		// Tokens after "--" are literal directory names, not options.
+		{[]string{"--", "-L"}, "-L", false},
+		{[]string{"-P", "--", "-P"}, "-P", true},
 	}
 	for _, tc := range ok {
 		dir, physical, good := parseLiteralCD(tc.args)
@@ -259,8 +273,12 @@ func TestParseLiteralCD(t *testing.T) {
 		nil,
 		{"-"},
 		{"-e", "sub"},
-		{"-PL", "sub"},
-		{"sub", "extra"},
+		{"-@", "sub"},
+		{"-eP", "sub"},   // cluster with unsupported option
+		{"-P@", "sub"},   // cluster with unsupported option
+		{"-x", "sub"},    // unknown option
+		{"sub", "extra"}, // trailing operand is a second argument
+		{"sub", "-L"},    // option after the operand is still an operand
 		{"--"},
 	}
 	for _, args := range bad {
