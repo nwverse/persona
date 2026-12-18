@@ -3,9 +3,9 @@ import XCTest
 /// End-to-end UI tests for the opt-in unfocused composer field hold-to-transcribe setting (#32910):
 /// - Off by default (`-ui.holdFieldToTranscribe NO`): holding the unfocused field does not start dictation, keeping
 ///   100% parity with `main`.
-/// - Enabled (`-ui.holdFieldToTranscribe YES`): keeps the floating composer's normal placeholder unchanged (zero
-///   "Hold to transcribe" well override), raises the keyboard on a short tap, dictates when held anywhere across the
-///   unfocused field (empty capsule or unfocused draft) without auto-sending, and drops the words on a slide left.
+/// - Enabled (`-ui.holdFieldToTranscribe YES`): the empty, unfocused field shows "Hold to transcribe" without a
+///   new control; tapping restores the typing prompt. Holding anywhere across the field dictates without
+///   auto-sending (with or without a draft), while sliding left drops the words.
 /// Runs against `scripts/mock/mock_hub.py` (`TEST_RUNNER_PERSONA_MOCK_HUB`).
 final class ComposerFieldHoldUITests: XCTestCase {
     private let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
@@ -84,9 +84,11 @@ final class ComposerFieldHoldUITests: XCTestCase {
         XCTAssertEqual(draft, words)
     }
 
-    @MainActor func testDisabledByDefaultDoesNotDictateOnFieldLongPressAndPreservesPlaceholder() throws {
-        openMain(enabled: false)
+    @MainActor func testLongPressOffAndOptedInPromptOnlyWhileUnfocused() throws {
+        let english = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        openMain(enabled: false, extra: english)
         let offLabel = field.label
+        XCTAssertNotEqual(offLabel, "Hold to transcribe")
         let before = try sentMessages().count
         fieldPoint(0.5, 0.5).press(forDuration: 2.0)
         sleep(1)
@@ -94,10 +96,24 @@ final class ComposerFieldHoldUITests: XCTestCase {
         XCTAssertEqual(try sentMessages().count, before, "disabled setting must not send")
         app.terminate()
 
-        openMain(enabled: true)
-        XCTAssertEqual(field.label, offLabel, "enabling field hold must keep the normal placeholder unchanged")
-        XCTAssertFalse(app.staticTexts["Hold to transcribe"].exists, "old centered hold well must never appear")
+        openMain(enabled: true, extra: english)
+        XCTAssertEqual(field.label, "Hold to transcribe")
+        attachPromptScreenshot("hold-to-transcribe-idle")
         XCTAssertTrue(plus.exists && plus.isHittable)
+        fieldPoint(0.5, 0.5).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.label, offLabel, "typing should use the normal placeholder")
+        attachPromptScreenshot("hold-to-transcribe-focused")
+        app.buttons["shell-composer-dismiss-keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(field.label, "Hold to transcribe")
+    }
+
+    @MainActor private func attachPromptScreenshot(_ name: String) {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = name
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     @MainActor func testEnabledShortTapOnUnfocusedFieldRaisesKeyboardWithoutDictating() throws {

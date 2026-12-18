@@ -109140,6 +109140,29 @@
         }
       }
     },
+    "Hold to transcribe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to transcribe"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可按住 转文字"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しで文字起こし"
+          }
+        }
+      }
+    },
     "Hold unfocused input box to dictate; release to add to your draft, or slide left to cancel": {
       "extractionState": "manual",
       "localizations": {
