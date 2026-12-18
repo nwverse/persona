@@ -335,3 +335,162 @@ func TestPRReviewWakeForgeEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
+	const head = "99311779420c"
+	cases := []struct {
+		name            string
+		pages           []string
+		wantChecks      string
+		wantFailingName string
+		wantFailingID   int64
+		wantFailingCnt  int
+		wantDigest      string
+	}{
+		{
+			name: "superseded cancelled run with newer green run (newer first)",
+			pages: []string{`{"total_count":4,"check_runs":[` +
+				`{"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},` +
+				`{"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},` +
+				`{"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},` +
+				`{"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}` +
+				`]}`},
+			wantChecks: "success",
+		},
+		{
+			name: "superseded cancelled run with newer green run (older first)",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":154733094499,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":135610374775}},` +
+				`{"id":154733447326,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","completed_at":"2026-12-17T22:48:17Z","check_suite":{"id":135610381257}}` +
+				`]}`},
+			wantChecks: "success",
+		},
+		{
+			name: "superseded cancelled run while newer run is queued without started_at",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":200,"name":"Go archguard Delta Gate","status":"queued","check_suite":{"id":20}},` +
+				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks: "pending",
+		},
+		{
+			name: "superseded cancelled run while newer run is queued with earlier timestamp than cancellation stamp",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":200,"name":"Go archguard Delta Gate","status":"queued","started_at":"2026-12-17T22:39:44Z","check_suite":{"id":20}},` +
+				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks: "pending",
+		},
+		{
+			name: "newest run failed after older cancelled run",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"archguard failed"}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "Go archguard Delta Gate",
+			wantFailingID:   200,
+			wantFailingCnt:  1,
+			wantDigest:      "go archguard delta gate",
+		},
+		{
+			name: "cancelled run with no newer run stays failure",
+			pages: []string{`{"total_count":1,"check_runs":[` +
+				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "Go archguard Delta Gate",
+			wantFailingID:   100,
+			wantFailingCnt:  1,
+			wantDigest:      "go archguard delta gate",
+		},
+		{
+			name: "mixed checks report only the genuinely failing check",
+			pages: []string{`{"total_count":3,"check_runs":[` +
+				`{"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},` +
+				`{"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "Lint",
+			wantFailingID:   202,
+			wantFailingCnt:  1,
+			wantDigest:      "lint",
+		},
+		{
+			name: "same suite higher run_attempt wins",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":101,"name":"Go Tests","status":"completed","conclusion":"cancelled","run_attempt":1,"check_suite":{"id":10}},` +
+				`{"id":102,"name":"Go Tests","status":"completed","conclusion":"success","run_attempt":2,"check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks: "success",
+		},
+		{
+			name: "newer workflow run attempt 1 started later beats older suite attempt 2",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":102,"name":"Go Tests","status":"completed","conclusion":"cancelled","run_attempt":2,"started_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
+				`{"id":201,"name":"Go Tests","status":"completed","conclusion":"success","run_attempt":1,"started_at":"2026-12-17T22:40:00Z","check_suite":{"id":20}}` +
+				`]}`},
+			wantChecks: "success",
+		},
+		{
+			name: "superseded cancelled run across pages is not truncated",
+			pages: []string{
+				`{"total_count":2,"check_runs":[{"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}}]}`,
+				`{"total_count":2,"check_runs":[{"id":200,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:00Z","check_suite":{"id":20}}]}`,
+			},
+			wantChecks: "success",
+		},
+		{
+			name: "different github apps with same check name stay distinct",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":100,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:39:00Z","app":{"id":1,"slug":"app-a"}},` +
+				`{"id":200,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:00Z","app":{"id":2,"slug":"app-b"}}` +
+				`]}`},
+			wantChecks:      "failure",
+			wantFailingName: "build",
+			wantFailingID:   100,
+			wantFailingCnt:  1,
+			wantDigest:      "build",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.RequestURI() {
+				case "/repos/example/app/pulls/12":
+					_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q}}`, head)
+				case "/repos/example/app/pulls/12/reviews?per_page=100":
+					_, _ = fmt.Fprint(w, `[]`)
+				case "/repos/example/app/commits/" + head + "/status":
+					_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
+				case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest":
+					_, _ = fmt.Fprint(w, tc.pages[0])
+				case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest&page=2":
+					if len(tc.pages) > 1 {
+						_, _ = fmt.Fprint(w, tc.pages[1])
+						return
+					}
+					http.Error(w, "unexpected page 2", http.StatusNotFound)
+				default:
+					http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), httpGetter(srv), "example/app", 12, false)
+			if err != nil {
+				t.Fatalf("ReadGitHubPRStatus: %v", err)
+			}
+			if got.Checks() != tc.wantChecks {
+				t.Fatalf("Checks() = %q, want %q (failing=%+v)", got.Checks(), tc.wantChecks, got.FailingCheck())
+			}
+			fc := got.FailingCheck()
+			if fc.Name() != tc.wantFailingName || fc.ID() != tc.wantFailingID || fc.Count() != tc.wantFailingCnt || fc.Digest() != tc.wantDigest {
+				t.Fatalf("FailingCheck() = %+v, want name=%q id=%d count=%d digest=%q",
+					fc, tc.wantFailingName, tc.wantFailingID, tc.wantFailingCnt, tc.wantDigest)
+			}
+		})
+	}
+}

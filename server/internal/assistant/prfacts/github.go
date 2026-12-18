@@ -336,6 +336,140 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 	return out, fb, nil
 }
 
+type githubCheckRun struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	DetailsURL  string    `json:"details_url"`
+	HTMLURL     string    `json:"html_url"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+	RunAttempt  int       `json:"run_attempt"`
+	CheckSuite  struct {
+		ID int64 `json:"id"`
+	} `json:"check_suite"`
+	App struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	} `json:"app"`
+	Output struct {
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+	} `json:"output"`
+}
+
+func checkRunStartTime(r githubCheckRun) time.Time {
+	if !r.StartedAt.IsZero() && !r.CompletedAt.IsZero() && r.CompletedAt.Before(r.StartedAt) {
+		return r.CompletedAt
+	}
+	return r.StartedAt
+}
+
+func checkRunCancelledBeforeStart(r githubCheckRun) bool {
+	return strings.EqualFold(r.Conclusion, "cancelled") &&
+		!r.StartedAt.IsZero() && !r.CompletedAt.IsZero() && !r.CompletedAt.After(r.StartedAt)
+}
+
+func checkRunWorkflowRunID(r githubCheckRun) string {
+	for _, raw := range []string{r.DetailsURL, r.HTMLURL} {
+		_, after, ok := strings.Cut(raw, "/actions/runs/")
+		if !ok {
+			continue
+		}
+		if id, _, _ := strings.Cut(after, "/"); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func sameCheckWorkflowRun(a, b githubCheckRun) bool {
+	if a.CheckSuite.ID > 0 && b.CheckSuite.ID > 0 {
+		return a.CheckSuite.ID == b.CheckSuite.ID
+	}
+	if wa, wb := checkRunWorkflowRunID(a), checkRunWorkflowRunID(b); wa != "" && wb != "" {
+		return wa == wb
+	}
+	return false
+}
+
+// checkRunNewer reports whether a is strictly newer than b for the same check name on one head SHA.
+func checkRunNewer(a, b githubCheckRun) bool {
+	if sameCheckWorkflowRun(a, b) && a.RunAttempt != b.RunAttempt {
+		return a.RunAttempt > b.RunAttempt
+	}
+	sa, sb := checkRunStartTime(a), checkRunStartTime(b)
+	bothHaveIDs := a.ID > 0 && b.ID > 0 && a.ID != b.ID
+	// A job cancelled before running can carry a cancellation-stamped started_at slightly after
+	// a newer run was already queued or started; let monotonic check-run IDs break that race.
+	if !sa.IsZero() && !sb.IsZero() && !sa.Equal(sb) &&
+		!(bothHaveIDs && (checkRunCancelledBeforeStart(a) || checkRunCancelledBeforeStart(b))) {
+		return sa.After(sb)
+	}
+	if bothHaveIDs {
+		return a.ID > b.ID
+	}
+	if a.CheckSuite.ID > 0 && b.CheckSuite.ID > 0 && a.CheckSuite.ID != b.CheckSuite.ID {
+		return a.CheckSuite.ID > b.CheckSuite.ID
+	}
+	if a.RunAttempt != b.RunAttempt {
+		return a.RunAttempt > b.RunAttempt
+	}
+	if !a.CompletedAt.IsZero() && !b.CompletedAt.IsZero() && !a.CompletedAt.Equal(b.CompletedAt) {
+		return a.CompletedAt.After(b.CompletedAt)
+	}
+	if !sa.IsZero() != !sb.IsZero() {
+		if a.Status != "completed" && b.Status == "completed" {
+			return true
+		}
+		if b.Status != "completed" && a.Status == "completed" {
+			return false
+		}
+		return !sa.IsZero()
+	}
+	return false
+}
+
+func checkRunGroupKey(r githubCheckRun) string {
+	name := NormalizedFailingCheckIdentity(r.Name, 0)
+	if name == "" {
+		return ""
+	}
+	app := strings.ToLower(strings.TrimSpace(r.App.Slug))
+	if app == "" && r.App.ID > 0 {
+		app = strconv.FormatInt(r.App.ID, 10)
+	}
+	if app == "" {
+		return name
+	}
+	return app + "\x00" + name
+}
+
+// latestCheckRuns collapses duplicate runs of the same named check across check suites on one head SHA
+// (GitHub's filter=latest only deduplicates within a single check suite) to each check's newest run.
+// Unnamed runs stay independent so anonymous check entries are never merged into one another.
+func latestCheckRuns(runs []githubCheckRun) []githubCheckRun {
+	latest := make([]githubCheckRun, 0, len(runs))
+	byName := make(map[string]int, len(runs))
+	for _, run := range runs {
+		key := checkRunGroupKey(run)
+		if key == "" {
+			latest = append(latest, run)
+			continue
+		}
+		if idx, exists := byName[key]; exists {
+			if checkRunNewer(run, latest[idx]) {
+				latest[idx] = run
+			}
+			continue
+		}
+		byName[key] = len(latest)
+		latest = append(latest, run)
+	}
+	return latest
+}
+
 func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, FailingCheck, error) {
 	var status struct {
 		State    string `json:"state"`
@@ -376,21 +510,9 @@ func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, F
 			})
 		}
 	}
-	type checkRun struct {
-		ID         int64  `json:"id"`
-		Name       string `json:"name"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-		DetailsURL string `json:"details_url"`
-		HTMLURL    string `json:"html_url"`
-		Output     struct {
-			Title   string `json:"title"`
-			Summary string `json:"summary"`
-		} `json:"output"`
-	}
 	type checkRunsPage struct {
-		Total int        `json:"total_count"`
-		Runs  []checkRun `json:"check_runs"`
+		Total int              `json:"total_count"`
+		Runs  []githubCheckRun `json:"check_runs"`
 	}
 	const maxCheckRunPages = 10
 	var firstChecks checkRunsPage
@@ -398,9 +520,9 @@ func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, F
 		return "", FailingCheck{}, err
 	}
 	totalChecks := firstChecks.Total
-	allRuns := make([]checkRun, 0, len(firstChecks.Runs))
+	allRuns := make([]githubCheckRun, 0, len(firstChecks.Runs))
 	seenRunID := make(map[int64]bool, len(firstChecks.Runs))
-	appendRuns := func(runs []checkRun) {
+	appendRuns := func(runs []githubCheckRun) {
 		for _, run := range runs {
 			if run.ID > 0 {
 				if seenRunID[run.ID] {
@@ -433,7 +555,7 @@ func readGitHubChecks(ctx context.Context, get Getter, commit string) (string, F
 	if totalChecks > len(allRuns) {
 		checks = JoinCheckState(checks, "pending")
 	}
-	for _, run := range allRuns {
+	for _, run := range latestCheckRuns(allRuns) {
 		state := "pending"
 		if run.Status == "completed" {
 			state = CheckState(run.Conclusion)

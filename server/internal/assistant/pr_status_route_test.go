@@ -123,19 +123,10 @@ func TestPREventsRouteToAgentSetting(t *testing.T) {
 
 func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	s, f, task := newBoundPRTask(t, &memStore{}, prWorker("agent-1"))
-	ctx := context.Background()
-	before := len(sentToAgent(f))
-	now := time.Now().UTC().Truncate(time.Second)
+	ctx, before, now := context.Background(), len(sentToAgent(f)), time.Now().UTC().Truncate(time.Second)
 
 	// Unparked task: conflict raises sigPRConflict, CI failure does not emit sigPREvent, and bound Agent receives nothing.
-	unparkedStatus := TodoPRStatus{
-		URL:       task.PRURL,
-		State:     "open",
-		HeadOID:   "head-off-unparked",
-		Conflicts: true,
-		Checks:    "failure",
-		CheckedAt: now,
-	}
+	unparkedStatus := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-off-unparked", Conflicts: true, Checks: "failure", CheckedAt: now}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), unparkedStatus); err != nil {
 		t.Fatal(err)
 	}
@@ -159,17 +150,9 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	at := todoNow(s, task.ID).Supervision.parking().At
 	reviewAt := at.Add(time.Second)
 	parkedStatus := TodoPRStatus{
-		URL:                task.PRURL,
-		State:              "open",
-		HeadOID:            "head-off-1",
-		Conflicts:          true,
-		Checks:             "failure",
-		Review:             "changes_requested",
-		ChangesRequestedAt: &reviewAt,
-		CheckedAt:          at.Add(2 * time.Second),
-		actionableReview: prActionableReview{
-			ID: 501, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Please fix nil check.", SubmittedAt: reviewAt,
-		},
+		URL: task.PRURL, State: "open", HeadOID: "head-off-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
+		ChangesRequestedAt: &reviewAt, CheckedAt: at.Add(2 * time.Second),
+		actionableReview: prActionableReview{ID: 501, Author: "reviewer", State: "CHANGES_REQUESTED", Body: "Please fix nil check.", SubmittedAt: reviewAt},
 	}
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), parkedStatus); err != nil {
 		t.Fatal(err)
@@ -177,11 +160,8 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	if got := len(sentToAgent(f)) - before; got != 3 {
 		t.Fatalf("parked task delivered %d messages, want conflict, CI failure, and review", got)
 	}
-	if _, ok := pendingPRConflictFor(s, task.ID, task.PRURL); ok {
-		t.Fatal("direct conflict also woke the supervisor")
-	}
-	if pendingReviewSignal(s, task.ID) {
-		t.Fatal("direct review also woke the supervisor")
+	if _, ok := pendingPRConflictFor(s, task.ID, task.PRURL); ok || pendingReviewSignal(s, task.ID) {
+		t.Fatal("direct conflict or review also woke the supervisor")
 	}
 	if _, ok := pendingPREventSignal(s, task.ID, task.PRURL, prEventKindCIFailure); ok {
 		t.Fatal("setting off unexpectedly emitted sigPREvent for CI failure")
@@ -709,73 +689,55 @@ func TestPREventsRouteUnparkedReviewFallback(t *testing.T) {
 	}
 }
 
+func githubCheckRunsForge(t *testing.T, head, reviews string, checkRuns func(page int) string) githubForge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/repos/example/app/pulls/12":
+			_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q},"user":{"login":"author"}}`, head)
+		case "/repos/example/app/pulls/12/reviews?per_page=100":
+			_, _ = fmt.Fprint(w, cmp.Or(reviews, `[]`))
+		case "/repos/example/app/issues/12/comments?per_page=100":
+			_, _ = fmt.Fprint(w, `[]`)
+		case "/repos/example/app/commits/" + head + "/status":
+			_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
+		case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest":
+			_, _ = fmt.Fprint(w, checkRuns(1))
+		case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest&page=2":
+			_, _ = fmt.Fprint(w, checkRuns(2))
+		default:
+			http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return githubForge{base: srv.URL, client: srv.Client()}
+}
+
 func TestPRStatusForgeCapturesActionableReviewAndFailingChecks(t *testing.T) {
 	const (
 		head = "a1b2c3d4e5f6"
 		t1   = "2026-11-20T01:00:00Z"
 	)
-	for _, tc := range []struct {
-		name           string
-		reviews        string
-		runs           string
-		wantReviewID   int64
-		wantReviewBody string
-		wantCheckName  string
-		wantCheckDig   string
-	}{
-		{
-			name:           "changes requested and named failing check",
-			reviews:        fmt.Sprintf(`[{"id":401,"user":{"login":"rev-a"},"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":%q,"body":"Fix error wrapping","html_url":"https://github.com/example/app/pull/12#pullrequestreview-401"}]`, head, t1),
-			runs:           `{"total_count":2,"check_runs":[{"id":901,"name":"server-tests","status":"completed","conclusion":"failure","html_url":"https://github.com/example/app/runs/901","output":{"title":"1 test failed"}},{"id":902,"name":"lint","status":"completed","conclusion":"success"}]}`,
-			wantReviewID:   401,
-			wantReviewBody: "Fix error wrapping",
-			wantCheckName:  "server-tests",
-			wantCheckDig:   "server-tests",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.RequestURI() {
-				case "/repos/example/app/pulls/12":
-					_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q},"user":{"login":"pr-author"}}`, head)
-				case "/repos/example/app/pulls/12/reviews?per_page=100":
-					_, _ = fmt.Fprint(w, tc.reviews)
-				case "/repos/example/app/commits/" + head + "/status":
-					_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
-				case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest":
-					_, _ = fmt.Fprint(w, tc.runs)
-				default:
-					http.Error(w, "unexpected", http.StatusNotFound)
-				}
-			}))
-			defer srv.Close()
-			got, err := (githubForge{base: srv.URL, client: srv.Client()}).PRStatus(context.Background(), "example/app", 12)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.actionableReview.ID != tc.wantReviewID || got.actionableReview.Body != tc.wantReviewBody {
-				t.Fatalf("actionableReview = %+v, want id=%d body=%q", got.actionableReview, tc.wantReviewID, tc.wantReviewBody)
-			}
-			if got.failingCheck.Name != tc.wantCheckName || got.failingCheck.Digest != tc.wantCheckDig {
-				t.Fatalf("failingCheck = %+v, want name=%q digest=%q", got.failingCheck, tc.wantCheckName, tc.wantCheckDig)
-			}
-			// Verify extractPREvents picks them up cleanly.
-			got.URL = "https://github.com/example/app/pull/12"
-			events := extractPREvents(Todo{ID: "t1", PRURL: got.URL}, todoStage{PR: got.URL}, nil, got)
-			var kinds []string
-			for _, ev := range events {
-				kinds = append(kinds, ev.Kind)
-			}
-			if tc.wantReviewID > 0 && !slices.Contains(kinds, prEventKindReview) {
-				t.Fatalf("missing pr_review in %v", kinds)
-			}
-			if tc.wantReviewID == 0 && slices.Contains(kinds, prEventKindReview) {
-				t.Fatalf("unexpected pr_review in %v", kinds)
-			}
-			if tc.wantCheckName != "" && !slices.Contains(kinds, prEventKindCIFailure) {
-				t.Fatalf("missing ci_failure in %v", kinds)
-			}
-		})
+	reviews := fmt.Sprintf(`[{"id":401,"user":{"login":"rev-a"},"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":%q,"body":"Fix error wrapping","html_url":"https://github.com/example/app/pull/12#pullrequestreview-401"}]`, head, t1)
+	runs := `{"total_count":2,"check_runs":[{"id":901,"name":"server-tests","status":"completed","conclusion":"failure","html_url":"https://github.com/example/app/runs/901","output":{"title":"1 test failed"}},{"id":902,"name":"lint","status":"completed","conclusion":"success"}]}`
+	got, err := githubCheckRunsForge(t, head, reviews, func(int) string { return runs }).PRStatus(context.Background(), "example/app", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.actionableReview.ID != 401 || got.actionableReview.Body != "Fix error wrapping" {
+		t.Fatalf("actionableReview = %+v, want id=401 body=%q", got.actionableReview, "Fix error wrapping")
+	}
+	if got.failingCheck.Name != "server-tests" || got.failingCheck.Digest != "server-tests" {
+		t.Fatalf("failingCheck = %+v, want name=%q digest=%q", got.failingCheck, "server-tests", "server-tests")
+	}
+	got.URL = "https://github.com/example/app/pull/12"
+	events := extractPREvents(Todo{ID: "t1", PRURL: got.URL}, todoStage{PR: got.URL}, nil, got)
+	var kinds []string
+	for _, ev := range events {
+		kinds = append(kinds, ev.Kind)
+	}
+	if !slices.Contains(kinds, prEventKindReview) || !slices.Contains(kinds, prEventKindCIFailure) {
+		t.Fatalf("missing pr_review or ci_failure in %v", kinds)
 	}
 }
 
@@ -894,33 +856,18 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 
 	t.Run("paginates beyond 100 check runs and stays invariant under page churn and rerun IDs", func(t *testing.T) {
 		phase := 0
-		srvComplete := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.RequestURI() {
-			case "/repos/example/app/pulls/12":
-				_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q},"user":{"login":"author"}}`, head)
-			case "/repos/example/app/pulls/12/reviews?per_page=100":
-				_, _ = fmt.Fprint(w, `[]`)
-			case "/repos/example/app/commits/" + head + "/status":
-				_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
-			case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest":
-				if phase == 0 {
-					_, _ = fmt.Fprint(w, `{"total_count":3,"check_runs":[{"id":1001,"name":"Go  Test","status":"completed","conclusion":"failure"},{"id":1002,"name":"ok-1","status":"completed","conclusion":"success"}]}`)
-				} else {
-					_, _ = fmt.Fprint(w, `{"total_count":3,"check_runs":[{"id":2001,"name":"Lint","status":"completed","conclusion":"failure"},{"id":1002,"name":"ok-1","status":"completed","conclusion":"success"}]}`)
-				}
-			case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest&page=2":
-				if phase == 0 {
-					_, _ = fmt.Fprint(w, `{"total_count":3,"check_runs":[{"id":2001,"name":"Lint","status":"completed","conclusion":"failure"}]}`)
-				} else {
-					_, _ = fmt.Fprint(w, `{"total_count":3,"check_runs":[{"id":3001,"name":"go test","status":"completed","conclusion":"failure"}]}`)
-				}
-			default:
-				http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
+		forge := githubCheckRunsForge(t, head, `[]`, func(page int) string {
+			if page == 1 && phase == 0 {
+				return `{"total_count":3,"check_runs":[{"id":1001,"name":"Go  Test","status":"completed","conclusion":"failure"},{"id":1002,"name":"ok-1","status":"completed","conclusion":"success"}]}`
 			}
-		}))
-		defer srvComplete.Close()
-
-		forge := githubForge{base: srvComplete.URL, client: srvComplete.Client()}
+			if page == 1 {
+				return `{"total_count":3,"check_runs":[{"id":2001,"name":"Lint","status":"completed","conclusion":"failure"},{"id":1002,"name":"ok-1","status":"completed","conclusion":"success"}]}`
+			}
+			if phase == 0 {
+				return `{"total_count":3,"check_runs":[{"id":2001,"name":"Lint","status":"completed","conclusion":"failure"}]}`
+			}
+			return `{"total_count":3,"check_runs":[{"id":3001,"name":"go test","status":"completed","conclusion":"failure"}]}`
+		})
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
 		if err != nil {
 			t.Fatal(err)
@@ -933,8 +880,6 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		if st1.failingCheck.Digest != "go test,lint" || st2.failingCheck.Digest != "go test,lint" {
 			t.Fatalf("multi-page digests = %q / %q, want go test,lint", st1.failingCheck.Digest, st2.failingCheck.Digest)
 		}
-
-		// End-to-end routing deduplicates both sweeps into a single Agent send.
 		s, f, _ := newBoundPRTask(t, &memStore{}, prWorker("agent-ci-page"))
 		turnPREventsRouteOn(t, s)
 		s.deploy.forge = forge
@@ -951,29 +896,15 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 
 	t.Run("truncated check runs use stable head-scoped digest despite page membership churn", func(t *testing.T) {
 		phase := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.RequestURI() {
-			case "/repos/example/app/pulls/12":
-				_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q},"user":{"login":"author"}}`, head)
-			case "/repos/example/app/pulls/12/reviews?per_page=100":
-				_, _ = fmt.Fprint(w, `[]`)
-			case "/repos/example/app/commits/" + head + "/status":
-				_, _ = fmt.Fprint(w, `{"state":"success","total_count":0}`)
-			case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest":
-				if phase == 0 {
-					_, _ = fmt.Fprint(w, `{"total_count":1500,"check_runs":[{"id":101,"name":"check-a","status":"completed","conclusion":"failure"}]}`)
-				} else {
-					_, _ = fmt.Fprint(w, `{"total_count":1500,"check_runs":[{"id":202,"name":"check-b","status":"completed","conclusion":"failure"}]}`)
-				}
-			case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest&page=2":
-				_, _ = fmt.Fprint(w, `{"total_count":1500,"check_runs":[]}`)
-			default:
-				http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
+		forge := githubCheckRunsForge(t, head, `[]`, func(page int) string {
+			if page > 1 {
+				return `{"total_count":1500,"check_runs":[]}`
 			}
-		}))
-		defer srv.Close()
-
-		forge := githubForge{base: srv.URL, client: srv.Client()}
+			if phase == 0 {
+				return `{"total_count":1500,"check_runs":[{"id":101,"name":"check-a","status":"completed","conclusion":"failure"}]}`
+			}
+			return `{"total_count":1500,"check_runs":[{"id":202,"name":"check-b","status":"completed","conclusion":"failure"}]}`
+		})
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
 		if err != nil {
 			t.Fatal(err)
@@ -993,6 +924,73 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 			t.Fatalf("truncated event IDs = %+v / %+v, want checks:truncated", ev1, ev2)
 		}
 	})
+}
+
+func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testing.T) {
+	const head = "99311779420c"
+	cases := []struct {
+		name, runs, wantChecks, wantCheckName, wantExclude string
+		wantFail                                           bool
+	}{
+		{
+			name:       "superseded cancelled run holds park",
+			runs:       `{"total_count":4,"check_runs":[{"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},{"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},{"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},{"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}]}`,
+			wantChecks: "success",
+		},
+		{
+			name:       "newest run failed routes ci_failure",
+			runs:       `{"total_count":2,"check_runs":[{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"delta gate failed"}}]}`,
+			wantChecks: "failure", wantFail: true, wantCheckName: "Go archguard Delta Gate",
+		},
+		{
+			name:       "cancelled run with no newer run keeps failure behaviour",
+			runs:       `{"total_count":1,"check_runs":[{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}]}`,
+			wantChecks: "failure", wantFail: true, wantCheckName: "Go archguard Delta Gate",
+		},
+		{
+			name:       "mixed superseded cancelled and genuine failure reports genuine failure only",
+			runs:       `{"total_count":3,"check_runs":[{"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},{"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/202"}]}`,
+			wantChecks: "failure", wantFail: true, wantCheckName: "Lint", wantExclude: "Go archguard Delta Gate",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _, ids := prRoleTasks(t, prWorker("delivery"))
+			turnPREventsRouteOn(t, s)
+			ctx, id := t.Context(), ids["delivery"]
+			s.deploy.forge = githubCheckRunsForge(t, head, `[]`, func(int) string { return tc.runs })
+			s.setTaskStage(ctx, id, "review", externalPRSource)
+			if _, err := reviewErr(s, id, externalPRParkArgs(externalPRSource)); err != nil {
+				t.Fatal(err)
+			}
+			s.sweepPRStatuses(ctx, time.Now().UTC().Add(time.Second))
+			sent := sentBySession(f)["delivery"]
+			_, queued := pendingPREventSignal(s, id, externalPRSource, prEventKindCIFailure)
+			got := todoNow(s, id)
+			if got.PRStatus == nil || got.PRStatus.Checks != tc.wantChecks {
+				t.Fatalf("PRStatus.Checks = %+v, want %q", got.PRStatus, tc.wantChecks)
+			}
+			if !tc.wantFail {
+				if len(sent) != 0 || queued || got.Supervision.State != reviewParked || got.Supervision.parking() == nil {
+					t.Fatalf("superseded cancelled check broke park: sent=%q queued=%v state=%s", sent, queued, got.Supervision.State)
+				}
+				return
+			}
+			if len(sent) != 1 || !strings.Contains(sent[0], "Event: ci_failure") || !strings.Contains(sent[0], "Failing check: "+tc.wantCheckName) ||
+				tc.wantExclude != "" && strings.Contains(sent[0], tc.wantExclude) {
+				t.Fatalf("unexpected ci_failure for %q (exclude %q): sent=%q", tc.wantCheckName, tc.wantExclude, sent)
+			}
+			w := prWorker("delivery")
+			w.Status, w.State = proto.StatusWorking, proto.StateWorking
+			nodeListed(s, f, w)
+			drain := make(chan struct{})
+			s.inOrder(func() { close(drain) })
+			<-drain
+			if st := todoNow(s, id).Supervision.State; st == reviewParked {
+				t.Fatalf("real ci_failure turn did not end park: state=%s", st)
+			}
+		})
+	}
 }
 
 func TestPREventsRouteMultiPRAndParkedConflicts(t *testing.T) {
