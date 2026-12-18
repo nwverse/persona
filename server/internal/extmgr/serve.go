@@ -124,6 +124,7 @@ func (h *Manager) publishReady() {
 	h.syncGitHubConnector()
 	h.syncMailConnector()
 	close(h.started)
+	h.tracksChanged()
 }
 
 func (h *Manager) shutdown() {

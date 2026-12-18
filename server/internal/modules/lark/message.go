@@ -73,13 +73,16 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 		s.trackForwardNote(ev, turn.since)
 	}
 	queued = true
+	busPrev, busRelease := s.t.busGate.Reserve()
 	s.handleInTurn(turn, func() {
+		defer busRelease()
+		s.waitInboundBusReady(busPrev, busRelease, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID)
 		if p.From == FeishuFromElsewhere {
-			s.feishuElsewhere(ev, st) // the owner's "@bot /ai …" from a group that is not opted in (elsewhere.go)
+			s.feishuElsewhere(ev, st)
 			return
 		}
 		if p.From == FeishuFromRead {
-			s.feishuRead(ev, st) // the owner's "@bot /read …" from a group (read.go)
+			s.feishuRead(ev, st)
 			return
 		}
 		s.feishuMessage(ev, st, p.Action)
@@ -175,7 +178,7 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 	}
 	if err := s.botSend(ctx, &ev, content, target); err != nil {
 		s.logf("bots: send: %v", err)
-		s.botNote(ctx, msg.MessageID, i18n.T(s.botLang(ctx), "assistant-feishu.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
+		s.notifyInboundFailure(ctx, feishuTarget{}, msg.ChatID, msg.ThreadID, msg.MessageID, target.Space, false, err)
 	}
 }
 
@@ -322,9 +325,9 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 	text := prompts.RenderBotMessage(in)
 	if strings.TrimSpace(in.Text) == "" && in.Quote == nil && in.Forward == "" && len(images) == 0 && len(in.Files) == 0 {
 		if len(tooLarge) > 0 {
-			return errors.New(i18n.T(s.botLang(ctx), "assistant-feishu.file_too_large_only", i18n.Args{"files": strings.Join(tooLarge, listSep(s.botLang(ctx)))}))
+			return botcard.WrapUserError("file_too_large", i18n.T(s.botLang(ctx), "assistant-feishu.file_too_large_only", i18n.Args{"files": strings.Join(tooLarge, listSep(s.botLang(ctx)))}))
 		}
-		return errors.New(i18n.T(s.botLang(ctx), "assistant-feishu.cannot_read"))
+		return botcard.WrapUserError("cannot_read", i18n.T(s.botLang(ctx), "assistant-feishu.cannot_read"))
 	}
 	if len(tooLarge) > 0 {
 		defer func() {
@@ -341,7 +344,9 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 			ext[assistantwire.FeishuTopicMayOpenTodo] = topic.Pairing
 		}
 	}
-	if err := s.h.StartRun(ctx, rt, t, msg.MessageID, text, images, botProbe(in.Text, in), reaction, ext, start); err != nil {
+	if err := s.retryInboundTransient(ctx, "start_run", func() error {
+		return s.h.StartRun(ctx, rt, t, msg.MessageID, text, images, botProbe(in.Text, in), reaction, ext, start)
+	}); err != nil {
 		return err
 	}
 	started = true

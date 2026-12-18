@@ -6,28 +6,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// Reading a group with /read (#11803, docs/extensions/bots.md "Reading a group with /read"). The owner writes
-// "@bot /read <task>" in an alert or problem group; the main conversation reads the group as the owner with lark-cli
-// on its own computer (the last readGroupDefault messages, or the range the task names), downloads its images and
-// files into a directory of their own, checks the leads it found with the computer's read-only tools before it
-// concludes (#16808), does the task, and the answer goes back as a reply under that message.
-//
-// The bot is given no way to read a group's history: the owner is in the group, and lark-cli reads as the owner, so no
-// sensitive "read every group message" permission is needed. The hub let the message through (extmgr/bots_read.go);
-// this is the second line of checks.
-//
-// The run is quiet in the group: the message gets OnIt while it works and DONE at the end, and no progress card, steps
-// or web link go there; a held one that works past a minute tells the owner privately (readWorking). The answer goes to the owner's private chat first, and into the group only when the owner
-// presses its button (read_held.go, #14437); with the read_group_direct switch on when the owner asked
-// (readDirectKey), it goes straight under the message as before. Where it goes is kept in the run's own keys
-// (readChatKey, readThreadKey), not a topic's ("chat", "thread"): a topic's progress card, agent message and question
-// cards never apply to it, and a question or approval the run raises goes to the owner's private chat
-// (interactionRuns).
+// Group /read handling: owner "@bot /read <task>" routed to the main conversation quietly (direct or held).
 
 const (
 	// readGroupDefault is how many messages are read when the task names no range; readGroupMost the most for any
@@ -108,7 +91,7 @@ func (s core) feishuRead(ev botcard.MessageEvent, st FeishuStatus) {
 	}
 	if err := s.readSend(ctx, ev, task, t, direct); err != nil {
 		s.logf("bots: /read: %v", err)
-		note(i18n.T(l, "assistant-feishu.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
+		note(s.classifyInboundFailure(ctx, msg.ChatID, msg.ThreadID, msg.MessageID, "", false, err))
 	}
 }
 
@@ -139,7 +122,9 @@ func (s core) readSend(ctx context.Context, ev botcard.MessageEvent, task string
 	} else if ask := readAsk(task); ask != "" {
 		ext[readAskKey] = ask
 	}
-	if err := s.h.StartRun(ctx, rt, t, msg.MessageID, text, nil, channelProbe(task, msg.MessageID), reaction, ext, nil); err != nil {
+	if err := s.retryInboundTransient(ctx, "read_start_run", func() error {
+		return s.h.StartRun(ctx, rt, t, msg.MessageID, text, nil, channelProbe(task, msg.MessageID), reaction, ext, nil)
+	}); err != nil {
 		if reaction != "" {
 			s.botUnreact(context.WithoutCancel(ctx), msg.MessageID, reaction)
 		}

@@ -210,19 +210,21 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 	} else if len(list) > 0 && list[0].Slug == SpaceHealth {
 		list[0].Config.Dispatch, list[0].Revision = dp, rev
 	}
+	extErr := false
 	if s.trackKindsExt != nil {
 		raw, err := s.trackKindsExt.DomainTrackKindsJSON(ctx)
 		if err != nil {
+			extErr = true
 			s.logf("track kinds: extensions: %v", err)
 		} else {
 			var items []struct {
-				ID     string                        `json:"id"`
-				Title  string                        `json:"title"`
-				Config assistantwire.TrackKindConfig `json:"config"`
-				// Extension is the extension contributing the kind, as the hub knows it (extmgr/track_kinds.go).
-				Extension string `json:"extension"`
+				ID        string                        `json:"id"`
+				Title     string                        `json:"title"`
+				Config    assistantwire.TrackKindConfig `json:"config"`
+				Extension string                        `json:"extension"`
 			}
 			if err := json.Unmarshal(raw, &items); err != nil {
+				extErr = true
 				s.logf("track kinds: extensions: %v", err)
 			}
 			for _, item := range items {
@@ -242,7 +244,11 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 	}
 	st, ok := s.store().(trackStore)
 	if !ok {
-		r.list, r.kinds, r.at = list, kinds, time.Now()
+		if !extErr {
+			r.list, r.kinds, r.at = list, kinds, time.Now()
+		} else if r.list != nil {
+			return r.list, r.kinds
+		}
 		return list, kinds
 	}
 	if ks, ok := s.store().(trackKindStore); ok {
@@ -308,7 +314,11 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, []kindEntry) {
 		}
 		list = append(list, e)
 	}
-	r.list, r.kinds, r.at = list, kinds, time.Now()
+	if !extErr {
+		r.list, r.kinds, r.at = list, kinds, time.Now()
+	} else if r.list != nil {
+		return r.list, r.kinds
+	}
 	return list, kinds
 }
 

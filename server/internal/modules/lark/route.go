@@ -2,9 +2,9 @@ package lark
 
 import (
 	"context"
-	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -51,14 +51,14 @@ func (s core) threadRoutes(ctx context.Context, todoID string, f FeishuFeatures)
 		if c.Kind == targetPersona && !s.h.SessionExists(ctx, "", c.SessionID) {
 			continue // A to-do outlives the conversation that opened it.
 		}
-		if _, err := s.h.ResolveTarget(ctx, c); err != nil {
+		if _, err := s.resolveBotTarget(ctx, c); err != nil {
 			last = err
 			continue
 		}
 		out = append(out, c)
 	}
 	if len(out) == 0 && last == nil {
-		last = errors.New(i18n.T(l, "assistant-feishu.no_assistant_machine"))
+		last = botcard.WrapLocalizedError(botcard.ErrNoAssistantMachine, i18n.T(l, "assistant-feishu.no_assistant_machine"))
 	}
 	return out, last
 }

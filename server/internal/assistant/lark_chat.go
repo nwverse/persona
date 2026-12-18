@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -79,27 +80,15 @@ func (s *Service) FeishuView(ctx context.Context) FeishuView { return s.larkModu
 
 // ---- the channels' page ----
 
-// feishuChannelTarget is the Feishu channel's target as the channels' page shows it.
 func (s *Service) feishuChannelTarget(ctx context.Context) channel.Target {
 	cur := s.larkModule().Route("", "")
-	t := channel.Target{Kind: channel.TargetMain}
-	switch cur.Kind {
-	case targetPersona:
-		t = channel.Target{Kind: channel.TargetConversation, MachineID: cur.MachineID, SessionID: cur.SessionID}
-		if cur.SessionID == "" {
-			t = channel.Target{Kind: channel.TargetNew}
-		}
-	case targetAgent:
-		t = channel.Target{Kind: channel.TargetAgent, MachineID: cur.MachineID, SessionID: cur.SessionID}
-	}
+	t := botcard.ChannelTargetFromChat(cur)
 	if t.Kind != channel.TargetMain {
 		t.Title = s.targetLabel(ctx, cur)
 	}
 	return t
 }
 
-// updateFeishuChannel maps the channel's settings onto the bot's: its switch and features are the hub's
-// (feishu.configure), where its messages go is the chat's.
 func (s *Service) updateFeishuChannel(ctx context.Context, enabled *bool, target *channel.Target, features map[string]bool) error {
 	if enabled != nil || len(features) > 0 {
 		p := map[string]any{}
@@ -115,14 +104,7 @@ func (s *Service) updateFeishuChannel(ctx context.Context, enabled *bool, target
 		s.larkModule().ForgetStatus()
 	}
 	if target != nil {
-		t := botTarget{Kind: targetMain}
-		switch target.Kind {
-		case channel.TargetNew:
-			t = botTarget{Kind: targetPersona}
-		case channel.TargetConversation:
-			t = botTarget{Kind: targetPersona, MachineID: target.MachineID, SessionID: target.SessionID}
-		}
-		s.larkModule().SetTarget(t)
+		s.larkModule().SetTarget(botcard.ChatTargetFromChannel(*target))
 	}
 	return nil
 }
@@ -668,4 +650,33 @@ func (h larkHost) StartGroupGuest(ctx context.Context, group, text, launcher str
 // SendGroupGuest sends a later question into the conversation that already answers the group.
 func (h larkHost) SendGroupGuest(ctx context.Context, machine, session, turn, text string) error {
 	return h.s.SendGroupGuest(ctx, machine, session, turn, text)
+}
+
+func (h larkHost) HubConnected() bool {
+	if c, ok := h.s.hub.(interface{ Connected() bool }); ok {
+		return c.Connected()
+	}
+	return true
+}
+
+func (h larkHost) WaitHubConnected(ctx context.Context) error {
+	if w, ok := h.s.hub.(interface{ WaitConnected(context.Context) error }); ok {
+		return w.WaitConnected(ctx)
+	}
+	return nil
+}
+
+func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string) {
+	s := h.s
+	if space != "" && s.trackPolicy(ctx, space).Redact {
+		space = ""
+	}
+	title, body := devicelist.FormatUndeliveredAlert(s.lang(ctx), chatID, threadID, messageID, space, code)
+	s.logf("bots: undelivered alert: chat=%s thread=%s message=%s space=%s code=%s", chatID, threadID, messageID, space, code)
+	if main := s.settings(ctx).Main; main != "" {
+		if _, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body}); err != nil {
+			s.logf("bots: undelivered alert feed: %v", err)
+		}
+		s.push(ctx, Notification{Kind: NotifyPush, Subtitle: "Persona", SessionID: main, Title: title, Body: body})
+	}
 }
