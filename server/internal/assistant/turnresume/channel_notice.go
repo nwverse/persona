@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -75,6 +76,17 @@ func (c *Component) notifyInterruptedChannel(ctx context.Context, t db.TurnExecu
 
 func anchorKey(machine, session string) string {
 	return machine + "/" + session
+}
+
+// AdoptChannelStart returns the session-binding fields a newly started channel
+// run assigns and asynchronously vouches its first message in the recovery
+// ledger. The assistant root package replaces its original one-line assignment
+// with this one call, keeping the root line ratchet flat; all coordination lives
+// in this subpackage.
+func (c *Component) AdoptChannelStart(machine, session, contribution, replyTo, text string) (m, s, probe string, head bool) {
+	go c.RecordChannelFirstTurn(context.WithoutCancel(context.Background()), machine, session,
+		channel.ClientMsgID(contribution, replyTo), text)
+	return machine, session, "", true
 }
 
 // RecordChannelFirstTurn vouches a channel conversation's first message in the

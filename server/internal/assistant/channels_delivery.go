@@ -501,8 +501,7 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 		if sess.SessionID == "" {
 			return nil, errChannelExecutionUnconfirmed
 		}
-		run.MachineID, run.SessionID, run.Probe, run.Head = sess.MachineID, sess.SessionID, "", true
-		go s.turnResumeComponent().RecordChannelFirstTurn(context.WithoutCancel(ctx), sess.MachineID, sess.SessionID, channel.ClientMsgID(run.Channel, run.ReplyTo), start.Text)
+		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
 	} else {
 		err := s.sendOnce(ctx, run.MachineID, turn.Send)
 		if err != nil {
