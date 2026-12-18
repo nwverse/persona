@@ -751,14 +751,17 @@ func TestDistBudget(t *testing.T) {
 	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
 	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
 	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
-	// Preserving the `:s<scope>` suffix in `AgyAcpPool.rekeyAuth` (`integrations/antigravity/src/pool.js`)
+	// Preserving the `:s<scope>` suffix in `AgyAcpPool.rekeyAuth` (`integrations/antigravity/src/pool.js`, #35259)
 	// adds 14 B packed (533,702 B -> 533,716 B, exact measured size).
+	// Preserving truncated Antigravity `agy models` Google/refresh-token sign-in detection and rethrowing
+	// sign-out/timeout errors from `recycleForModel` (`integrations/antigravity/lib/{models,runtime}.js`, #34438)
+	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
 	// P1 live-authority follow-up (#34785): Send Now carries the Node's current verified
 	// write-boundary profile (generation omitted for unverified seeds), so a cold-restart
 	// companion clears the stale-seed gate with fresh authority; off restores transparent
-	// bypass and enforce still gates. On top of the rekey-scope ceiling this adds 166 B packed
-	// (533,716 B -> 533,882 B, exact measured size with Go 1.27.1 on the merged tree).
-	const budget = 533_882
+	// bypass and enforce still gates. On top of the sign-in-error ceiling this adds 166 B packed
+	// (533,863 B -> 534,029 B, exact measured size with Go 1.27.1 on the merged tree).
+	const budget = 534_029
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
