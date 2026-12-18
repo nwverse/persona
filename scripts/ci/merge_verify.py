@@ -844,23 +844,56 @@ def resolve_host_npm_cache(root, base_env):
     return None
 
 
-_GO_PARALLEL_RE = re.compile(r"(?<!\S)-{1,2}p(?:=(\d+)|\s+(\d+))(?=\s|$)")
+def _goflags_tokens(goflags):
+    """Split GOFLAGS like Go's quoted.Split; malformed quotes fall back to whitespace."""
+    try:
+        return shlex.split(goflags or "", posix=True)
+    except ValueError:
+        return (goflags or "").split()
+
+
+def _go_parallel_value(token, next_token=None):
+    match = re.fullmatch(r"-{1,2}p(?:=(.*))?", token)
+    if not match:
+        return None, False
+    raw = match.group(1)
+    separate = raw is None
+    if separate:
+        raw = next_token
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, separate
+    return (value if value > 0 else None), separate
 
 
 def _go_parallel_values(*flag_sets):
     values = []
     for flags in flag_sets:
-        for match in _GO_PARALLEL_RE.finditer(flags or ""):
-            raw = match.group(1) or match.group(2)
-            if raw and int(raw) > 0:
-                values.append(int(raw))
+        tokens = _goflags_tokens(flags)
+        for i, token in enumerate(tokens):
+            value, _ = _go_parallel_value(token, tokens[i + 1] if i + 1 < len(tokens) else None)
+            if value is not None:
+                values.append(value)
     return values
 
 
 def _with_go_parallel(goflags, limit):
-    """Replace every valid -p form with one bounded value, leaving unrelated flags untouched."""
-    kept = _GO_PARALLEL_RE.sub("", goflags).strip()
-    return f"{kept} -p={limit}".strip()
+    """Replace every -p form, including a separate value, with one bounded token."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for i, token in enumerate(tokens):
+        if skip_next:
+            skip_next = False
+            continue
+        if re.fullmatch(r"-{1,2}p(?:=.*)?", token):
+            if "=" not in token and i + 1 < len(tokens):
+                skip_next = True
+            continue
+        kept.append(token)
+    kept.append(f"-p={limit}")
+    return shlex.join(kept)
 
 
 def _controlled_goflags(base_env, host_goflags=""):
@@ -884,10 +917,21 @@ def _controlled_goflags(base_env, host_goflags=""):
 
 
 def _goflags_for_vet(goflags):
-    """Strip -ldflags entries for `go vet` (which does not accept -ldflags in GOFLAGS)."""
-    kept = [tok for tok in goflags.split()
-            if tok.lstrip("-").split("=", 1)[0] != "ldflags"]
-    return " ".join(kept)
+    """Strip -ldflags entries for `go vet` while preserving quoted values and -p."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        key = token.lstrip("-").split("=", 1)[0]
+        if key == "ldflags":
+            if "=" not in token:
+                skip_next = True
+            continue
+        kept.append(token)
+    return shlex.join(kept)
 
 
 def _truthy_env(value):
@@ -918,7 +962,7 @@ def enforce_controlled_ci_host(base_env):
     reason = controlled_ci_host_reason(base_env)
     if reason:
         raise VerifyError(
-            "merge verify: refusing an uncontrolled Go build/vet on a controlled CI host "
+            "merge verify: refusing an uncontrolled Go/web build or typecheck on a controlled CI host "
             f"({reason}); submit the work through the scheduled gate queue so memory admission and package "
             "parallelism are enforced. For an attended recovery with the queue idle, set "
             f"{ALLOW_CI_HOST_ENV}=1 for this invocation only."
@@ -3323,7 +3367,6 @@ def check(root, base, head, out=print):
     """Run pre-merge build/test verification on head merged onto base."""
     root = Path(root).resolve()
     base_env = dict(os.environ)
-    enforce_controlled_ci_host(base_env)
     build_timeout = env_positive_float(BUILD_TIMEOUT_ENV, DEFAULT_BUILD_TIMEOUT)
     test_timeout = env_positive_float(TEST_TIMEOUT_ENV, DEFAULT_TEST_TIMEOUT)
     web_timeout = env_positive_float(WEB_TIMEOUT_ENV, DEFAULT_WEB_TIMEOUT)
@@ -3357,6 +3400,9 @@ def check(root, base, head, out=print):
     if not go_paths and not web_paths:
         out("merge verify: the PR changes no Go or web files; skipped")
         return
+    # Documentation-only changes never build. Gate this only after deciding verification is needed, so a controlled
+    # host does not refuse a PR that has nothing to compile or typecheck.
+    enforce_controlled_ci_host(base_env)
 
     temp_dir = None
     worktrees_to_clean = []

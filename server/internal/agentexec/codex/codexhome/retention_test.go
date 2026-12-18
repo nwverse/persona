@@ -42,7 +42,7 @@ func TestStaleDiscoveredHomesKeepsDefaultLiveAndRecentHomes(t *testing.T) {
 	old := mk("old", now.Add(-25*time.Hour))
 	recent := mk("recent", now)
 	withRollout := mk("with-rollout", now.Add(-30*24*time.Hour))
-	rollout := filepath.Join(withRollout, "sessions", "2026", "rollout-recent.jsonl")
+	rollout := filepath.Join(withRollout, "sessions", "2026", "rollout-recent.jsonl.zst")
 	if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +50,20 @@ func TestStaleDiscoveredHomesKeepsDefaultLiveAndRecentHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	live := mk("live", now.Add(-30*24*time.Hour))
+	withAppDB := mk("with-app-db", now.Add(-30*24*time.Hour))
+	if err := os.WriteFile(filepath.Join(withAppDB, "state_1.sqlite"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(withAppDB, "state_1.sqlite"), now, now); err != nil {
+		t.Fatal(err)
+	}
 	def := mk("default", now.Add(-30*24*time.Hour))
 	configuredOnly := mk("configured-only", now.Add(-30*24*time.Hour))
 	missing := filepath.Join(root, "missing", ".codex")
-	found := []string{old, recent, withRollout, live, def}
-	homes := append(append([]string{}, found...), missing, configuredOnly)
-	got := StaleDiscoveredHomes(homes, found, map[string]int{live: 1}, def, "", now)
+	found := []string{old, recent, withRollout, withAppDB, live, def}
+	discovered := append(append([]string{}, found...), missing, configuredOnly)
+	configured := map[string]bool{configuredOnly: true}
+	got := StaleDiscoveredHomes(discovered, map[string]int{live: 1}, configured, def, "", now)
 	sort.Strings(got)
 	want := []string{missing, old}
 	sort.Strings(want)

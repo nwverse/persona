@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 )
@@ -73,19 +72,15 @@ func InSystemTemp(home string) bool {
 	return TemporaryHome(home, os.TempDir()) || TemporaryHome(home, "/tmp")
 }
 
-// StaleDiscoveredHomes returns homes that should no longer be polled. A missing non-default home is forgotten even
-// when it came from the hub's saved inventory. An existing home is forgotten for idleness only when a live process
-// previously discovered it; explicitly configured homes that were never observed are retained. The default and legacy
-// homes and homes with a live Codex process are always retained.
-func StaleDiscoveredHomes(homes, found []string, live map[string]int, defaultHome, legacyHome string, now time.Time) []string {
-	wasFound := make(map[string]bool, len(found))
-	for _, home := range found {
-		wasFound[home] = true
-	}
+// StaleDiscoveredHomes returns automatically discovered homes that should no longer be polled. Explicitly configured
+// homes are never candidates, including when missing, unmounted or idle; the default/legacy homes and homes with a
+// live Codex process are protected too. A discovered home is stale when it no longer exists, is not a directory, or
+// its rollout/App database activity has been idle for a day.
+func StaleDiscoveredHomes(discovered []string, live map[string]int, configured map[string]bool, defaultHome, legacyHome string, now time.Time) []string {
 	seen := map[string]bool{}
 	var stale []string
-	for _, home := range append(slices.Clone(homes), found...) {
-		if home == "" || seen[home] {
+	for _, home := range discovered {
+		if home == "" || seen[home] || configured[home] {
 			continue
 		}
 		seen[home] = true
@@ -99,11 +94,16 @@ func StaleDiscoveredHomes(homes, found []string, live map[string]int, defaultHom
 			}
 			continue
 		}
-		if !info.IsDir() || wasFound[home] && now.Sub(latestRolloutActivity(home, info.ModTime())) >= discoveredHomeIdleAge {
+		if !info.IsDir() || now.Sub(latestHomeActivity(home, info.ModTime(), now)) >= discoveredHomeIdleAge {
 			stale = append(stale, home)
 		}
 	}
 	return stale
+}
+
+// IsDefaultHome reports whether canon is the default or legacy home.
+func IsDefaultHome(canon, def, legacy string) bool {
+	return canon != "" && (def != "" && sameDiscoveredHome(canon, def) || legacy != "" && sameDiscoveredHome(canon, legacy))
 }
 
 func sameDiscoveredHome(a, b string) bool {
@@ -121,11 +121,29 @@ func sameDiscoveredHome(a, b string) bool {
 	return err == nil && os.SameFile(x, y)
 }
 
-func latestRolloutActivity(home string, fallback time.Time) time.Time {
+const activityScanEntryBudget = 20000
+
+func latestHomeActivity(home string, fallback, now time.Time) time.Time {
 	latest := fallback
+	if entries, err := os.ReadDir(home); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.Contains(entry.Name(), ".sqlite") {
+				if info, statErr := entry.Info(); statErr == nil && info.ModTime().After(latest) {
+					latest = info.ModTime()
+				}
+			}
+		}
+	}
+	visited := 0
+	incomplete := false
 	_ = filepath.WalkDir(filepath.Join(home, "sessions"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry == nil || entry.IsDir() {
 			return nil
+		}
+		visited++
+		if visited > activityScanEntryBudget {
+			incomplete = true
+			return fs.SkipAll
 		}
 		name := entry.Name()
 		if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".jsonl.zst") {
@@ -136,7 +154,28 @@ func latestRolloutActivity(home string, fallback time.Time) time.Time {
 		}
 		return nil
 	})
+	if incomplete {
+		return now // an unbounded scan must not make a large active home look idle
+	}
 	return latest
+}
+
+// SetDiag records or clears an endpoint diagnostic.
+func SetDiag[D ~string](values map[string]D, endpoint string, diag, none D) {
+	if diag == none {
+		delete(values, endpoint)
+		return
+	}
+	values[endpoint] = diag
+}
+
+// DropHomeKeys deletes map entries whose key selects a removed home.
+func DropHomeKeys[V any](values map[string]V, remove func(string) bool) {
+	for home := range values {
+		if remove(home) {
+			delete(values, home)
+		}
+	}
 }
 
 // TempFixturePrefix names this test process's fixture directories so concurrent test binaries cannot confuse each other.
@@ -147,6 +186,12 @@ func TempFixturePrefix(prefix string) string {
 // CheckTempFixtures fails a test process exit when its own matching temp directories remain. A missing temp root is
 // not evidence of a leak. It returns the original failure code when tests already failed.
 func CheckTempFixtures(code int, tempRoot, prefix string) int {
+	if tempRoot == "" {
+		tempRoot = "/tmp"
+		if _, err := os.Stat(tempRoot); err != nil {
+			tempRoot = os.TempDir()
+		}
+	}
 	entries, err := os.ReadDir(tempRoot)
 	if err != nil {
 		return code
@@ -166,6 +211,22 @@ func CheckTempFixtures(code int, tempRoot, prefix string) int {
 		return 1
 	}
 	return code
+}
+
+// CountRolloutFiles counts direct archived rollout files below a home's three-level session date tree.
+func CountRolloutFiles(home string) int {
+	sessions := filepath.Join(home, "sessions")
+	if _, err := os.Stat(sessions); err != nil {
+		return 0
+	}
+	matches, _ := filepath.Glob(filepath.Join(sessions, "*", "*", "*", "rollout-*.jsonl*"))
+	count := 0
+	for _, path := range matches {
+		if strings.HasSuffix(path, ".jsonl") || strings.HasSuffix(path, ".jsonl.zst") {
+			count++
+		}
+	}
+	return count
 }
 
 // RemoveStaleTempDirs removes directories below tempRoot whose base name starts with prefix and whose mtime is older

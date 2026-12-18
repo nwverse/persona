@@ -27,9 +27,6 @@ import (
 
 type codexRemoteDiag string
 
-// allowCodexTempFixtures is set only by the package's tests, whose short-lived homes live under the temp root.
-var allowCodexTempFixtures bool
-
 const (
 	codexDiagNone            codexRemoteDiag = ""
 	codexDiagSocketGone      codexRemoteDiag = "socket_gone"
@@ -47,9 +44,11 @@ type codexRegistry struct {
 	lastRows           map[string]proto.Session // immutable last observations, reused when their home is inaccessible
 	listSeq, savedSeq  uint64
 	config             proto.CodexConfig
-	blockedDirs        []string       // from the hub: patterns of CODEX_HOME directories kept out (codexdirs.go)
-	foundHomes         []string       // non-default homes observed in live codex processes, including blocked ones
-	liveHomeProcs      map[string]int // canonical home → running codex process count from latest scan
+	blockedDirs        []string        // from the hub: patterns of CODEX_HOME directories kept out (codexdirs.go)
+	configuredHomes    map[string]bool // explicit hub, default, legacy, CODEX_HOME and configured-server homes
+	autoHomes          map[string]bool // homes first added by live-process discovery, eligible for stale retirement
+	foundHomes         []string        // non-default homes observed in live codex processes, including blocked ones
+	liveHomeProcs      map[string]int  // canonical home → running codex process count from latest scan
 	claudeIDs          map[string]bool
 	liveRollouts       map[string]string          // rollout id → what holds it open (codexHolder)
 	liveEndpoints      map[string]string          // rollout id → resolved shared endpoint when held by a --listen app-server
@@ -96,6 +95,9 @@ func newCodexRegistry() *codexRegistry {
 	return &codexRegistry{
 		assistantMisses: newLRU[string, codexAssistantMiss](4096),
 		threads:         map[string]codexSource{},
+		configuredHomes: map[string]bool{},
+		autoHomes:       map[string]bool{},
+		remoteDiags:     map[string]codexRemoteDiag{},
 		remotes:         map[string]*codexRemote{},
 		remoteDiags:     map[string]codexRemoteDiag{},
 		scan:            scanCodexProcesses,
@@ -111,23 +113,7 @@ func (r *codexRegistry) setRemoteDiag(endpoint string, diag codexRemoteDiag) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.remoteDiags == nil {
-		r.remoteDiags = map[string]codexRemoteDiag{}
-	}
-	if diag == codexDiagNone {
-		delete(r.remoteDiags, endpoint)
-		return
-	}
-	r.remoteDiags[endpoint] = diag
-}
-
-// codexControlEndpoint is the default Unix control socket endpoint for home.
-func codexControlEndpoint(home string) string { return codexhome.ControlEndpoint(home) }
-
-// codexResolvedEndpoint normalizes a process's --listen endpoint for home; returns "" for standalone CLIs,
-// stdio app-servers, or disabled listeners.
-func codexResolvedEndpoint(home, endpoint string) string {
-	return codexhome.ResolvedEndpoint(home, endpoint, codexControlEndpoint(home))
+	codexhome.SetDiag(r.remoteDiags, endpoint, diag, codexDiagNone)
 }
 
 // canonicalCodexHome is home absolute, with its links resolved as far as it exists: a home that does not exist yet
@@ -145,8 +131,8 @@ func canonicalCodexHomeIn(home, base string, pass *codexListPass) string {
 	return pass.realPath(filepath.Clean(p))
 }
 
-func codexTemporaryHome(home string) bool {
-	return !allowCodexTempFixtures && codexhome.InSystemTemp(home)
+func (n *Node) codexTemporaryHome(home string) bool {
+	return n.sessionScope == nil && !n.allowTempCodexHomes && codexhome.InSystemTemp(home)
 }
 
 func codexSourceID(home, raw, legacy string) string { return codexhome.SourceID(home, raw, legacy) }
@@ -195,18 +181,23 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 	}
 	for _, home := range homes {
 		p := canonicalCodexHome(home, n.home)
-		if p != "" && !n.codexDirBlockedLocked(p) && !codexTemporaryHome(p) && !slices.Contains(r.config.Homes, p) {
+		if p == "" || n.codexDirBlockedLocked(p) || n.codexTemporaryHome(p) {
+			continue
+		}
+		r.configuredHomes[p] = r.configuredHomes[p] || !r.autoHomes[p]
+		if !slices.Contains(r.config.Homes, p) {
 			r.config.Homes = append(r.config.Homes, p)
 		}
 	}
 	r.config.Homes = slices.DeleteFunc(r.config.Homes, func(h string) bool {
-		return n.codexDirBlockedLocked(h) || codexTemporaryHome(h)
+		return n.codexDirBlockedLocked(h) || n.codexTemporaryHome(h)
 	})
 	for _, s := range c.Servers {
 		s.Home = canonicalCodexHome(s.Home, n.home)
-		if s.ID == "" || s.Home == "" || s.Endpoint == "" || n.codexDirBlockedLocked(s.Home) || codexTemporaryHome(s.Home) {
+		if s.ID == "" || s.Home == "" || s.Endpoint == "" || n.codexDirBlockedLocked(s.Home) || n.codexTemporaryHome(s.Home) {
 			continue
 		}
+		r.configuredHomes[s.Home] = r.configuredHomes[s.Home] || !r.autoHomes[s.Home]
 		i := slices.IndexFunc(r.config.Servers, func(v proto.CodexServer) bool { return v.ID == s.ID })
 		if i >= 0 {
 			r.config.Servers[i] = s
@@ -218,7 +209,7 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 		}
 	}
 	r.config.Servers = slices.DeleteFunc(r.config.Servers, func(s proto.CodexServer) bool {
-		return n.codexDirBlockedLocked(s.Home) || codexTemporaryHome(s.Home)
+		return n.codexDirBlockedLocked(s.Home) || n.codexTemporaryHome(s.Home)
 	})
 	if r.config.Joined == nil {
 		r.config.Joined = map[string]string{}
@@ -299,6 +290,7 @@ func (n *Node) registerCodexAssistant(home, thread, path string) string {
 	discovered := !slices.Contains(r.config.Homes, home)
 	if discovered {
 		r.config.Homes = append(r.config.Homes, home)
+		r.autoHomes[home] = r.autoHomes[home] || !r.configuredHomes[home]
 	}
 	r.mu.Unlock()
 	if discovered {
@@ -324,7 +316,7 @@ func (n *Node) registerCanonicalCodex(home, thread, path string) string {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n.codexDirBlockedLocked(home) || codexTemporaryHome(home) {
+	if n.codexDirBlockedLocked(home) || n.codexTemporaryHome(home) {
 		return ""
 	}
 	id := codexSourceID(home, thread, r.config.LegacyHome)
@@ -412,12 +404,18 @@ func (n *Node) discoverCodex() {
 		r.mu.Unlock()
 		return
 	}
-	scan := r.scan
+	scan, checked := r.scan, r.checked
 	r.mu.Unlock()
 	// The TUI's environment identifies the pane's home before any rollout or
 	// unrelated transcript directory is opened. An inherited pane variable on
 	// an app-server subprocess must not override its terminal client.
-	found := slices.DeleteFunc(slices.Clone(scan()), func(process codexProcess) bool {
+	found, complete := []codexProcess{}, true
+	if checked != nil {
+		found, complete = checked()
+	} else {
+		found = scan()
+	}
+	found = slices.DeleteFunc(slices.Clone(found), func(process codexProcess) bool {
 		return isLauncherCheckDir(filepath.ToSlash(process.home))
 	})
 	byPane := map[string]string{}
@@ -430,7 +428,7 @@ func (n *Node) discoverCodex() {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home == "" || codexTemporaryHome(home) {
+		if home == "" || n.codexTemporaryHome(home) {
 			continue
 		}
 		liveHomeProcs[home]++
@@ -497,7 +495,7 @@ func (n *Node) discoverCodex() {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home != "" && !n.codexDirBlocked(home) && !codexTemporaryHome(home) && p.endpoint == "stdio://" {
+		if home != "" && !n.codexDirBlocked(home) && !n.codexTemporaryHome(home) && p.endpoint == "stdio://" {
 			stdioHomes[home] = true
 		}
 	}
@@ -511,10 +509,10 @@ func (n *Node) discoverCodex() {
 				holder = codexHolderAppServer
 			}
 			home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-			if n.codexDirBlocked(home) || codexTemporaryHome(home) {
+			if n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 				continue
 			}
-			sharedEndpoint := codexResolvedEndpoint(home, p.endpoint)
+			sharedEndpoint := codexhome.ResolvedEndpoint(home, p.endpoint, codexhome.ControlEndpoint(home))
 			canQuit := p.endpoint == "" && runtime.GOOS != "windows" && p.hasTakeoverTerminal()
 			for _, path := range paths {
 				if !pathWithin(path, home) { // Windows paths do not tell case apart (codex_desktop.go)
@@ -554,7 +552,7 @@ func (n *Node) discoverCodex() {
 			continue
 		}
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home == "" || n.codexDirBlocked(home) || codexTemporaryHome(home) {
+		if home == "" || n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 			continue
 		}
 		if p.desktop {
@@ -565,8 +563,9 @@ func (n *Node) discoverCodex() {
 			if !slices.Contains(r.config.Homes, home) {
 				r.config.Homes = append(r.config.Homes, home)
 				changed = true
+				r.autoHomes[home] = r.autoHomes[home] || !r.configuredHomes[home]
 			}
-			if endpoint := codexResolvedEndpoint(home, p.endpoint); endpoint != "" {
+			if endpoint := codexhome.ResolvedEndpoint(home, p.endpoint, codexhome.ControlEndpoint(home)); endpoint != "" {
 				sum := sha256.Sum256([]byte(home + "\x00" + endpoint))
 				id := "discovered-" + hex.EncodeToString(sum[:12])
 				if !slices.ContainsFunc(r.config.Servers, func(s proto.CodexServer) bool { return s.Home == home && s.Endpoint == endpoint }) {
@@ -580,14 +579,14 @@ func (n *Node) discoverCodex() {
 	r.mu.Lock()
 	r.desktopHomes = desktopHomes
 	r.mu.Unlock()
-	if n.pruneStaleCodexHomes(time.Now()) {
+	if n.pruneStaleCodexHomes(time.Now(), complete) {
 		changed = true
 	}
 	cfg := n.codexInventory()
 	// Existing official control sockets are discoverable without starting a daemon.
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
-		if n.codexDirBlocked(home) || codexTemporaryHome(home) || !n.codexHomeReadable(home, deadline) {
+		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) || !n.codexHomeReadable(home, deadline) {
 			continue
 		}
 		if codexDaemonSocketGone(home) != nil {
@@ -618,30 +617,46 @@ func (n *Node) discoverCodex() {
 	}
 }
 
-// pruneStaleCodexHomes forgets discovered homes that vanished or stayed idle for a day, at most once an hour.
-// The filesystem checks run outside r.mu; live processes and the default/legacy homes are never pruned.
-func (n *Node) pruneStaleCodexHomes(now time.Time) bool {
+// pruneStaleCodexHomes forgets automatically discovered homes that vanished or stayed idle for a day, at most once
+// an hour. The process scan must be complete and the hub inventory must have been handed over; disk checks run
+// outside r.mu, and every candidate is checked again under r.mu before any remote or cached state is removed.
+func (n *Node) pruneStaleCodexHomes(now time.Time, complete bool) bool {
 	r := n.codices
-	if r == nil || allowCodexTempFixtures {
+	if r == nil || !complete {
 		return false
 	}
 	r.mu.Lock()
-	if now.Sub(r.lastHomePrune) < time.Hour {
+	if !r.handed || now.Sub(r.lastHomePrune) < time.Hour {
 		r.mu.Unlock()
 		return false
 	}
 	r.lastHomePrune = now
-	found, live, legacy, homes := slices.Clone(r.foundHomes), maps.Clone(r.liveHomeProcs), r.config.LegacyHome, slices.Clone(r.config.Homes)
+	discovered, live, configured := slices.Collect(maps.Keys(r.autoHomes)), maps.Clone(r.liveHomeProcs), maps.Clone(r.configuredHomes)
+	legacy := r.config.LegacyHome
 	r.mu.Unlock()
-	stale := codexhome.StaleDiscoveredHomes(homes, found, live, n.codexHome(), legacy, now)
+	def := canonicalCodexHome(n.codexHome(), n.home)
+	stale := codexhome.StaleDiscoveredHomes(discovered, live, configured, def, legacy, now)
 	if len(stale) == 0 {
 		return false
 	}
+	if hook := n.pruneBeforeRelock; hook != nil {
+		hook()
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.config.Homes = slices.DeleteFunc(r.config.Homes, func(h string) bool { return slices.Contains(stale, h) })
-	r.config.Servers = slices.DeleteFunc(r.config.Servers, func(s proto.CodexServer) bool { return slices.Contains(stale, s.Home) })
+	stale = slices.DeleteFunc(stale, func(h string) bool {
+		return r.liveHomeProcs[h] > 0 || r.configuredHomes[h] || !r.autoHomes[h] || h == r.config.LegacyHome || h == def
+	})
+	if len(stale) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	homes, closed := n.removeCodexHomesLocked(func(h string) bool { return slices.Contains(stale, h) })
+	for _, h := range stale {
+		delete(r.autoHomes, h)
+	}
 	r.foundHomes = slices.DeleteFunc(r.foundHomes, func(h string) bool { return slices.Contains(stale, h) })
+	r.mu.Unlock()
+	n.finishCodexHomeRemoval(homes, closed, true)
 	return true
 }
 
@@ -668,7 +683,7 @@ func (n *Node) runCodex(ctx context.Context) {
 		}
 		cfg := n.codexInventory()
 		activeHomes := slices.DeleteFunc(slices.Clone(cfg.Homes), func(h string) bool {
-			return n.codexDirBlocked(h) || codexTemporaryHome(h)
+			return n.codexDirBlocked(h) || n.codexTemporaryHome(h)
 		})
 		if !slices.Equal(hookHomes, activeHomes) {
 			n.ensureCodexHooks(activeHomes)
@@ -679,7 +694,7 @@ func (n *Node) runCodex(ctx context.Context) {
 			n.indexCodexHome(home, deadline)
 		}
 		activeServers := slices.DeleteFunc(slices.Clone(cfg.Servers), func(s proto.CodexServer) bool {
-			return n.codexDirBlocked(s.Home) || codexTemporaryHome(s.Home)
+			return n.codexDirBlocked(s.Home) || n.codexTemporaryHome(s.Home)
 		})
 		n.attachCodexServers(ctx, activeServers) // but not to the ones a runtime claims (codex_instance_claims.go)
 		select {
@@ -758,7 +773,7 @@ func heldTurnStalled(m quickMeta, path string, pass *codexListPass) bool {
 
 // codexSharedReadOnlyReason explains why a rollout held by a shared --listen app-server could not be joined live.
 func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
-	if endpoint == codexControlEndpoint(home) && codexDaemonSocketGone(home) != nil {
+	if endpoint == codexhome.ControlEndpoint(home) && codexDaemonSocketGone(home) != nil {
 		return i18n.T(i18n.Default, "codex-history.shared_socket_gone")
 	}
 	diag := codexDiagNone

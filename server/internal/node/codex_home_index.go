@@ -374,10 +374,8 @@ func (n *Node) codexHomeKnownAbsent(home string) bool {
 
 // codexHomeOf returns the registered home for id, falling back to the node's default Codex home.
 func (n *Node) codexHomeOf(id string) string {
-	if src, ok := n.codexSource(id); ok && src.home != "" {
-		return src.home
-	}
-	return n.codexHome()
+	src, _ := n.codexSource(id)
+	return firstNonEmpty(src.home, n.codexHome())
 }
 
 // A live pane is decorated before the history rows, sometimes between host refreshes.

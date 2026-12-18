@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
@@ -52,6 +53,7 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.allowTempCodexHomes = true
 	n.bin = "/usr/local/bin/personad"
 	n.codices.scan = func() []codexProcess {
 		return []codexProcess{
@@ -175,6 +177,7 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.allowTempCodexHomes = true
 	n.setKnownClaudeDirs([]string{claudeWork})
 
 	// Initial configure with both codex_dirs_blocked and codex filters the blocked home before storing it.
@@ -216,6 +219,7 @@ func TestBlockingCodexDirsReportsTheInventoryAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.allowTempCodexHomes = true
 	n.codices.scan = func() []codexProcess { return nil }
 	var reported []proto.CodexConfig
 	n.codices.report = func(cfg proto.CodexConfig) { reported = append(reported, cfg) }
@@ -243,5 +247,128 @@ func TestBlockingCodexDirsReportsTheInventoryAtOnce(t *testing.T) {
 	n.setBlockedCodexDirs(patterns)
 	if len(reported) != 0 {
 		t.Fatalf("the same patterns again reported %d times", len(reported))
+	}
+}
+
+func newPruneTestNode(t *testing.T) *Node {
+	n, _ := testNode(t)
+	n.allowTempCodexHomes = false
+	n.codices = newCodexRegistry()
+	n.codices.handed = true
+	n.codices.report = func(proto.CodexConfig) {}
+	return n
+}
+
+func TestCodexTemporaryHomeScopeAndConfigure(t *testing.T) {
+	n := newPruneTestNode(t)
+	home := filepath.Join(os.TempDir(), "fixture", ".codex")
+	if !n.codexTemporaryHome(home) {
+		t.Fatal("temporary home was not filtered")
+	}
+	n.sessionScope = &nodeSessionScope{codex: home}
+	if n.codexTemporaryHome(home) {
+		t.Fatal("a scoped session home must be exempt")
+	}
+	n.sessionScope, n.allowTempCodexHomes = nil, true
+	if n.codexTemporaryHome(home) {
+		t.Fatal("the per-node fixture switch did not allow the home")
+	}
+	n.allowTempCodexHomes = false
+	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	testhome.RequireNotContains(t, n.codexInventory().Homes, canonicalCodexHome(home, n.home))
+}
+
+func TestPruneStaleCodexHomesKeepsConfiguredAndLive(t *testing.T) {
+	n := newPruneTestNode(t)
+	root := t.TempDir()
+	old := time.Now().Add(-30 * time.Hour)
+	var homes []string
+	for _, name := range []string{"configured", "live"} {
+		home := filepath.Join(root, name)
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(home, old, old); err != nil {
+			t.Fatal(err)
+		}
+		homes = append(homes, home)
+	}
+	r := n.codices
+	r.config.Homes = homes
+	r.configuredHomes[homes[0]] = true
+	r.autoHomes[homes[0]], r.autoHomes[homes[1]] = true, true
+	r.liveHomeProcs[homes[1]] = 1
+	if n.pruneStaleCodexHomes(time.Now(), true) {
+		t.Fatal("configured or live home was pruned")
+	}
+	for _, home := range homes {
+		testhome.RequireContains(t, r.config.Homes, home)
+	}
+}
+
+func TestPruneStaleCodexHomesRequiresCompleteHandedScan(t *testing.T) {
+	n := newPruneTestNode(t)
+	r := n.codices
+	missing := filepath.Join(t.TempDir(), "missing")
+	r.autoHomes[missing] = true
+	r.config.Homes = []string{missing}
+	r.handed = false
+	if n.pruneStaleCodexHomes(time.Now(), true) {
+		t.Fatal("prune ran before the hub inventory was handed over")
+	}
+	r.handed = true
+	if n.pruneStaleCodexHomes(time.Now(), false) {
+		t.Fatal("prune ran on an incomplete process scan")
+	}
+	if !n.pruneStaleCodexHomes(time.Now(), true) || slices.Contains(r.config.Homes, missing) {
+		t.Fatal("a complete handed scan did not retire a missing discovered home")
+	}
+}
+
+func TestPruneStaleCodexHomesRechecksLiveBeforeRemoval(t *testing.T) {
+	n := newPruneTestNode(t)
+	r := n.codices
+	missing := filepath.Join(t.TempDir(), "missing")
+	r.autoHomes[missing] = true
+	r.config.Homes = []string{missing}
+	n.pruneBeforeRelock = func() {
+		r.mu.Lock()
+		r.liveHomeProcs[missing] = 1
+		r.mu.Unlock()
+	}
+	if n.pruneStaleCodexHomes(time.Now(), true) || !slices.Contains(r.config.Homes, missing) {
+		t.Fatal("a home that became live during the scan was removed")
+	}
+}
+
+func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
+	n := newPruneTestNode(t)
+	r := n.codices
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.remotes["srv"] = &codexRemote{n: n, spec: proto.CodexServer{ID: "srv", Home: missing}, cancel: cancel, done: done}
+	r.config.Homes = []string{missing}
+	r.config.Servers = []proto.CodexServer{{ID: "srv", Home: missing, Endpoint: "unix://control"}}
+	r.config.Joined = map[string]string{"thread": "srv"}
+	id := "c0de-thread"
+	r.threads[id] = codexSource{home: missing}
+	r.lastRows = map[string]proto.Session{id: {}}
+	r.appThreadsGen = map[string]codexAppThreadsCursor{missing: {}}
+	r.rolloutSnaps = map[string]*rolloutSnapshot{missing: {}}
+	r.index.homes = map[string]*codexHomeScan{missing: {}}
+	if !n.pruneStaleCodexHomes(time.Now(), true) {
+		t.Fatal("missing home was not pruned")
+	}
+	testhome.RequireNoMapKey(t, r.remotes, "srv")
+	testhome.RequireNoMapKey(t, r.threads, id)
+	testhome.RequireNoMapKey(t, r.index.homes, missing)
+	if len(r.config.Homes)+len(r.config.Servers) != 0 {
+		t.Fatal("inventory still contains the pruned home")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("remote connection was not closed")
 	}
 }

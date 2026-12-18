@@ -538,6 +538,10 @@ class MergeVerifyRepoTests(unittest.TestCase):
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test User",
             "GIT_COMMITTER_EMAIL": "test@example.com",
+            "PERSONA_CI_HOST": "",
+            "PERSONA_CI_HOST_MARKER": str(self.root_tmp / "absent-ci-host-marker"),
+            "PERSONA_CI_SLOT": "",
+            "PERSONA_CI_TICKET": "",
         })
         self.git("init", "-q", "-b", "main")
         self.git("config", "commit.gpgSign", "false")
