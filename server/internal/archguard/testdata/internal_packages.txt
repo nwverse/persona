@@ -100,6 +100,7 @@ internal/assistant/codereview legacy
 internal/assistant/codexgoal legacy
 internal/assistant/codexq legacy
 internal/assistant/commandgate legacy
+internal/assistant/coveredbywatch refactor-split extracted covered_by stall-health decision, marker keys, park wording and wake entry rendering from the assistant root todo_covered_by.go
 internal/assistant/convattention legacy
 internal/assistant/conversationhistory legacy
 internal/assistant/conversationtopics legacy
