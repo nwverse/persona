@@ -254,6 +254,7 @@ func newPruneTestNode(t *testing.T) *Node {
 	n, _ := testNode(t)
 	n.allowTempCodexHomes = false
 	n.codices = newCodexRegistry()
+	n.codices.liveHomeProcs = map[string]int{}
 	n.codices.handed = true
 	n.codices.report = func(proto.CodexConfig) {}
 	return n
