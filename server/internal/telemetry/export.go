@@ -198,14 +198,19 @@ func (x logExporter) Export(ctx context.Context, records []sdklog.Record) error 
 			continue
 		}
 		c := rec.Clone()
-		body := otellog.Value{}
-		if rec.Body().Kind() == otellog.KindString {
-			body = otellog.StringValue(e.Text(rec.Body().AsString()))
+		body := attribute.Value{}
+		if rec.Body().Type() == attribute.STRING {
+			body = attribute.StringValue(e.Text(rec.Body().AsString()))
 		}
 		c.SetBody(body)
 		c.SetEventName("")
 		c.SetSeverityText(severityText(rec.Severity()))
-		c.SetAttributes(e.logAttributes(rec)...)
+		var attrs []attribute.KeyValue
+		rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+			attrs = append(attrs, kv)
+			return true
+		})
+		c.SetAttributes(e.attributes(attrs)...) // an error's exception.* attributes are not listed: they stay
 		out = append(out, c)
 	}
 	if len(out) == 0 {
@@ -216,29 +221,6 @@ func (x logExporter) Export(ctx context.Context, records []sdklog.Record) error 
 
 func (x logExporter) Shutdown(ctx context.Context) error   { return x.next.Shutdown(ctx) }
 func (x logExporter) ForceFlush(ctx context.Context) error { return x.next.ForceFlush(ctx) }
-
-// logAttributes are rec's attributes the egress lets through.
-func (e *Egress) logAttributes(rec sdklog.Record) []otellog.KeyValue {
-	var out []otellog.KeyValue
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		var ok bool
-		switch kv.Value.Kind() {
-		case otellog.KindString:
-			ok = e.String(kv.Key, kv.Value.AsString())
-		case otellog.KindInt64:
-			ok = e.Int(kv.Key)
-		case otellog.KindFloat64:
-			ok = e.Float(kv.Key)
-		case otellog.KindBool:
-			ok = e.Bool(kv.Key)
-		}
-		if ok {
-			out = append(out, kv)
-		}
-		return true
-	})
-	return out
-}
 
 // severityText is the standard short name of a severity: the only text a record's severity leaves with.
 func severityText(s otellog.Severity) string {

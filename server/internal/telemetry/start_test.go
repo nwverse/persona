@@ -118,7 +118,7 @@ func TestEverythingLeavesThroughTheEgress(t *testing.T) {
 	FirstToken(1234)
 	// Another logger and an unlisted instrument, through the global API: neither leaves.
 	var other otellog.Record
-	other.SetBody(otellog.StringValue(chatEnglish))
+	other.SetBody(attribute.StringValue(chatEnglish))
 	global.GetLoggerProvider().Logger("other").Emit(context.Background(), other)
 	counter, _ := otel.Meter("other").Int64Counter("user." + userName + ".messages")
 	counter.Add(context.Background(), 1)

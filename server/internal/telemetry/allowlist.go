@@ -104,7 +104,7 @@ var (
 	metricBusSize = listedMetric(metricDef{name: "persona.hub.bus.size", unit: "By", kind: "counter",
 		desc: "Bytes of those frames", keys: busKeys})
 	metricFirstToken = listedMetric(metricDef{name: "persona.turn.first_token", unit: "ms", kind: "histogram",
-		desc: "Time from a message the hub sent to an Agent to the Agent's first streamed token (execution latency)"})
+		desc: "Time from a message the hub handed to an Agent to the Agent's first streamed token"})
 )
 
 // allowlist is every name telemetry may send, one per line, sorted within its section: the file

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 
 	"github.com/nwverse/persona/server/internal/errreport"
@@ -28,6 +29,6 @@ func (r *Run) line(message string) {
 	if errreport.IsErrorLine(message) {
 		rec.SetSeverity(otellog.SeverityError)
 	}
-	rec.SetBody(otellog.StringValue(message))
+	rec.SetBody(attribute.StringValue(message))
 	r.logger.Emit(context.Background(), rec)
 }
