@@ -25,12 +25,16 @@ func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleSta
 	if err != nil || !h.On(ctx) || p == nil || p.Delivery == nil || p.Delivery.Key != op.Key {
 		return false
 	}
-	if p.State == assistantwire.RolePipelineCancelled {
+	if settled(p) {
 		p.Delivery = nil
 		_, _ = h.Save(ctx, p, p.Revision, time.Now())
 		return false
 	}
 	return delivering(p) && p.Current == op.Target.StageIndex
+}
+
+func settled(p *assistantwire.RolePipeline) bool {
+	return p.State == assistantwire.RolePipelineCancelled || p.State == assistantwire.RolePipelineCompleted
 }
 
 func delivering(p *assistantwire.RolePipeline) bool {
@@ -60,7 +64,7 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 	}
 	target := op.Target
 	p.Delivery = nil
-	if p.State == assistantwire.RolePipelineCancelled {
+	if settled(p) {
 		if target.SessionID == "" && session != "" && session != op.Previous {
 			h.Release(ctx, target.MachineID, session)
 		}
@@ -103,7 +107,7 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		}
 	}
 	if _, err = h.Save(ctx, p, p.Revision, now); err != nil {
-		if cur, e := h.Load(ctx); e == nil && cur != nil && cur.State == assistantwire.RolePipelineCancelled && op.Target.SessionID == "" && !StageBoundToAgent(cur, target.MachineID, target.SessionID) {
+		if cur, e := h.Load(ctx); e == nil && cur != nil && settled(cur) && op.Target.SessionID == "" && !StageBoundToAgent(cur, target.MachineID, target.SessionID) {
 			h.Release(ctx, target.MachineID, target.SessionID)
 		}
 		return err

@@ -464,9 +464,7 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	_, err = s.createRolePipeline(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
 		{Role: "@codeinsight", Prompt: "Investigate read-only."}, {Role: "@codexdesign", Prompt: "Shape the design on codex."},
 	}}, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require(t, err == nil, "create pipeline: %v", err)
 	s.bindTestRoleStage(t.Context(), todo.ID, 0, "server", "s0", "claude", "", "/code/app", true, false, time.Now())
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "findings.md"}, 0, time.Now()); err != nil {
 		t.Fatal(err)
@@ -480,24 +478,18 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	})
 	cur, _ := s.todoNow(todo.ID)
 	next, ok := rolepipeline.StageSessionFor(mustRolePipeline(t, s, todo.ID), 1)
-	if !ok || next.Agent != "codex" || next.SessionID == "" || next.SessionID == "s0" {
-		t.Fatalf("stage 1 session = %+v (found %v)", next, ok)
-	}
-	if agent, _ := rolePipelineAgent(cur); agent.SessionID != string(next.SessionID) {
-		t.Fatalf("the new stage agent is not the active one: %+v", cur.Agents)
-	}
+	require(t, ok && next.Agent == "codex" && next.SessionID != "" && next.SessionID != "s0", "stage 1 session = %+v (found %v)", next, ok)
+	agent, _ := rolePipelineAgent(cur)
+	require(t, agent.SessionID == string(next.SessionID), "active agent: %+v", cur.Agents)
 	waitFor(t, "the previous stage agent release", func() bool {
 		return !slices.ContainsFunc(todoNow(s, todo.ID).Agents, func(a TodoAgent) bool {
 			return a.SessionID == "s0" && a.ReleasedAt == nil
 		})
 	})
 	starts := startsOf(f)
-	if len(starts) != 1 {
-		t.Fatalf("handoff starts = %+v", starts)
-	}
-	if prompt, _ := starts[0]["prompt"].(string); !strings.Contains(prompt, "Shape the design on codex.") {
-		t.Fatalf("the new Agent did not start on the stage prompt: %q", prompt)
-	}
+	require(t, len(starts) == 1, "handoff starts = %+v", starts)
+	prompt, _ := starts[0]["prompt"].(string)
+	require(t, strings.Contains(prompt, "Shape the design on codex."), "missing stage prompt: %q", prompt)
 }
 func mustRolePipeline(t *testing.T, s *Service, todoID string) *assistantwire.RolePipeline {
 	t.Helper()
@@ -528,6 +520,19 @@ func TestAgentStartRolePipelineStartsFirstStage(t *testing.T) {
 	prompt, _ := starts[0]["prompt"].(string)
 	require(t, strings.Contains(prompt, "Investigate the retry path read-only.") && strings.Contains(prompt, "Plan the retry fix"), "direct start lost goal or stage: %q", prompt)
 }
+func TestRolePipelinePreviewDefersUnavailableCatalog(t *testing.T) {
+	store := &memStore{}
+	s, _ := newQuietServiceOn(t, &memOver{memStore: store, setting: func(ctx context.Context, key string, out any) (bool, error) {
+		if key == models.ModelProfileStateKey {
+			return false, fmt.Errorf("catalog offline")
+		}
+		return store.Setting(ctx, key, out)
+	}})
+	enablePipelineOffline(t, s)
+	task := PlanTask{Title: "Inspect", RolePipeline: &assistantwire.RolePipelinePlanSpec{Enabled: true}}
+	p, err := s.previewRolePlan(t.Context(), task)
+	require(t, err == nil && p == nil && !s.pureReadOnlyRolePipeline(t.Context(), task), "unavailable catalog: %+v, %v", p, err)
+}
 func TestReadOnlyRolePipelinePlanAutoStarts(t *testing.T) {
 	s, f := newQuietService(t)
 	enablePipelineOffline(t, s)
@@ -538,13 +543,13 @@ func TestReadOnlyRolePipelinePlanAutoStarts(t *testing.T) {
 		}},
 	})
 	res, err := s.toolTaskPlan(t.Context(), "conv1", args)
-	require(t, err == nil, "read-only plan: %v", err)
-	require(t, !strings.Contains(res, "needs the user's Start") && strings.Contains(res, "without asking"), "a read-only plan waited for manual Start: %s", res)
+	require(t, err == nil, "%v", err)
+	require(t, !strings.Contains(res, "needs the user's Start") && strings.Contains(res, "without asking"), "read-only plan waited: %s", res)
 	waitFor(t, "the read-only pipeline's task to start", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	p := mustRolePipeline(t, s, onlyTodo(s).ID)
-	require(t, p.State == assistantwire.RolePipelineRunning && len(p.Stages) == 2, "auto-started pipeline: %+v", p)
-	require(t, p.Stages[0].Role == "@review" && p.Stages[1].Role == "@review", "auto-started stages: %+v", p.Stages)
-	require(t, len(f.pushed()) == 0, "auto-started read-only plan pushed a card: %+v", f.pushed())
+	p, err := s.loadRolePipeline(t.Context(), onlyTodo(s).ID)
+	require(t, err == nil && p != nil && p.State == assistantwire.RolePipelineRunning && len(p.Stages) == 2, "auto-started pipeline = %+v %v", p, err)
+	require(t, p.Stages[0].Role == "@review" && p.Stages[1].Role == "@review", "auto-started stages = %+v", p.Stages)
+	require(t, len(f.pushed()) == 0, "auto-started read-only plan pushed a card")
 }
 func TestPlanStartCreatesAndProjectsRolePipeline(t *testing.T) {
 	on, off := true, false

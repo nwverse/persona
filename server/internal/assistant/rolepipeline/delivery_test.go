@@ -251,3 +251,56 @@ func TestStageDeliveryPostgresRestart(t *testing.T) {
 		t.Fatal("duplicate claim was not fenced")
 	}
 }
+
+func TestStageSwapRequiresConfirmedAssignment(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{MachineID: "box", SessionID: "prior", At: now}}
+	p.HotSwaps = []assistantwire.RolePipelineHotSwap{{ToRole: p.Stages[0].Role, Runtime: "claude", Launcher: "selected", Model: "chosen", At: now}}
+	draft := WorkerDraft(p, p.Stages[0], "box", "/repo")
+	if draft.Runtime != "claude" || draft.Launcher != "selected" || draft.Model != "chosen" {
+		t.Fatalf("lost explicit swap: %+v", draft)
+	}
+	if _, err := Reporter(p, "box", "prior"); err == nil {
+		t.Fatal("old session reported before confirmation")
+	}
+	p.HotSwaps[0].HandoffSent = true
+	draft = WorkerDraft(p, p.Stages[0], "box", "/repo")
+	if draft.Runtime != "" || draft.Launcher != "" || draft.Model != "" {
+		t.Fatalf("replayed stale swap: %+v", draft)
+	}
+	p.StageSessions = nil
+	p.Delivery = &assistantwire.RoleStageDelivery{}
+	if _, err := Reporter(p, "box", "prior"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pending assignment: %v", err)
+	}
+}
+
+func TestStageWithdrawalSettlesBlockedTask(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	p := testPipeline(t, 2)
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "missing input"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if changed, dispatch := SyncTaskReview(p, "accepted", "", now); !changed || dispatch || p.State != assistantwire.RolePipelineCompleted || p.Attempts[0].Accepted {
+		t.Fatalf("withdrawal: %+v", p)
+	}
+	p = testPipeline(t, 2)
+	h := &deliveryFixture{testCASStore: newTestCASStore(p)}
+	claimed, err := ClaimDelivery(ctx, h, p, assistantwire.RolePipelineStageSession{MachineID: "box"}, "prior", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed.State = assistantwire.RolePipelineNeedsUser
+	SyncTaskReview(claimed, "accepted", "", now)
+	if _, err = h.save(claimed, claimed.Revision, now); err != nil {
+		t.Fatal(err)
+	}
+	if err = FinishDelivery(ctx, h, claimed.Delivery, "late", "", nil, now); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	got, _ := h.load()
+	if got.State != assistantwire.RolePipelineCompleted || got.Delivery != nil || h.links != 0 || h.releases != 1 {
+		t.Fatalf("late receipt reopened accepted task: %+v", got)
+	}
+}
