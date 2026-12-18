@@ -738,11 +738,19 @@ func TestDistBudget(t *testing.T) {
 	// ceiling of 528,642 B.
 	// The cold-MCP bounded replacement/window change plus the shared-worker (ma-review P2) guard coexist with all
 	// of the above; the combined tree measures 529,064 B packed, the exact ceiling below (Go 1.27.1).
-	// Send Now carries the Node's current verified write-boundary profile so a cold-restart
-	// companion clears the stale-seed review gate with fresh authority (off keeps transparent
-	// bypass; enforce still enters the write gate); runtime.js adds 191 B packed for an exact
-	// ceiling of 529,255 B (Go 1.27.1).
-	const budget = 529_255
+	// Bounded cold MCP discovery replacement widens cold-start window (#34899). Main measured 528,642 B -> 529,064 B.
+	// Antigravity enforced read-only gates companion sessions via runtime-sdk caps, hello readonly_sandbox,
+	// isolated ACP pool scope, and local write/dispatch guards (#34995). Main measured 529,064 B; this adds
+	// 3,372 B for an exact measured ceiling of 532,436 B.
+	// ARK review follow-up for #34785 (F2/F3): resolve the write-boundary seed through the shared
+	// state dir (PERSONA_HOME) and commit resume-key migrations atomically only after the whole queue
+	// validates. Exact combined ceiling 532,558 B as measured by CI (Go 1.27); the local Go 1.24
+	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
+	// P1 live-authority follow-up: Send Now carries the Node's current verified write-boundary
+	// profile (generation omitted for unverified seeds), so a cold-restart companion clears the
+	// stale-seed gate with fresh authority; off restores transparent bypass and enforce still gates.
+	// Merged with F2/F3 and the enforced-readonly wave; exact measured ceiling 532,733 B (Go 1.27.1).
+	const budget = 532_733
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
