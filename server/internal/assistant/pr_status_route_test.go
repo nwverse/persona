@@ -1412,28 +1412,42 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 	})
 }
 
-// A conflict wake saved before the delivery flag (#33404) reads Delivers false and is still the conflict it told: after
-// the upgrade the next PR pass at that head queues no second notice, the digest tells none, and the wake reads as a conflict.
+// The supervisor hears of a conflict at a head once, from the park's wake or its own notice. A conflict wake saved
+// before the delivery flag (#33404) reads Delivers false and told it: the next PR pass at that head adds no notice. A
+// review wake without the flag told only the review (also of a PR the task delivers only since): that pass tells it.
 func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
-	s, _, _, ids := prRoleTasks(t, prWorker("delivery", proto.StopUser)) // its owner stopped the Agent: the conflict wakes the park
-	ctx, id := t.Context(), ids["delivery"]
-	s.setTaskStage(ctx, id, "review", externalPRSource)
-	_, parkErr := reviewErr(s, id, externalPRParkArgs(externalPRSource))
-	now := time.Now().UTC() // after the park, so each sweep reads the PR again
-	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true}}}
-	s.sweepPRStatuses(ctx, now)
-	_, saved, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		r := v.externalPRWake()
-		if r != nil {
-			r.ExternalPR.Delivers = false // as a hub from before the flag saved the conflict's wake
-		}
-		return r != nil
-	})
-	s.sweepPRStatuses(ctx, now.Add(deployRecheck))
-	_, told := s.digestEntry(ctx, prConflictSignal(id, externalPRSource, "head-x"), "")
-	wake, _ := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
-	if got := pendingKinds(s, id); !saved || told || !slices.Equal(got, []string{sigReview}) || !strings.Contains(wake.Detail, "merge conflicts at head head-x") {
-		t.Fatalf("the conflict the wake told is told again (%v): saved %v, pending %v, the digest tells it %v, wake %q", errors.Join(parkErr, err), saved, got, told, wake.Detail)
+	for _, c := range []struct {
+		name, event, stagePR string
+		review               int64
+		want                 []string
+	}{
+		{"conflict wake saved before the flag", prEventTerminal, externalPRSource, 0, []string{sigReview}},
+		{"conflict and review wake saved before the flag", prEventTerminalOrReview, externalPRSource, 77, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
+		{"review wake, then the task delivers the PR", prEventTerminalOrReview, "", 88, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _, ids := prRoleTasks(t, prWorker("delivery", proto.StopUser)) // its owner stopped the Agent: the conflict wakes the park
+			ctx, id, args := t.Context(), ids["delivery"], externalPRParkArgs(externalPRSource)
+			s.setTaskStage(ctx, id, "review", c.stagePR)
+			args["evidence"].(map[string]any)["pr_event"] = c.event
+			_, parkErr := reviewErr(s, id, args)
+			now := time.Now().UTC() // after the park, so each sweep reads the PR again and the review (if any) is new
+			s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true, submittedReview: prSubmittedReview{State: "COMMENTED", ID: c.review, SubmittedAt: now}}}}
+			s.sweepPRStatuses(ctx, now)
+			_, saved, err := s.updateSupervision(ctx, id, func(v *Supervision) (woke bool) {
+				if r := v.externalPRWake(); r != nil {
+					r.ExternalPR.Delivers, woke = false, true // as a hub from before the flag saved it (a waited PR's wake has it false anyway)
+				}
+				return woke
+			})
+			s.setTaskStage(ctx, id, "review", externalPRSource) // the task delivers the PR now (unchanged where it did)
+			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
+			_, told := s.digestEntry(ctx, prConflictSignal(id, externalPRSource, "head-x"), "")
+			wake, ok := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
+			if got := pendingKinds(s, id); !saved || !ok || told != (c.review > 0) || !slices.Equal(got, c.want) || strings.Contains(wake.Detail, "merge conflicts at head head-x") == told {
+				t.Fatalf("the conflict is not told once (%v): saved %v, pending %v, the digest tells it %v, wake %v %q", errors.Join(parkErr, err), saved, got, told, ok, wake.Detail)
+			}
+		})
 	}
 }
 
