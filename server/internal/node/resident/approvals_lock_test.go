@@ -25,7 +25,7 @@ func waitForGoroutineStack(t *testing.T, want string, done <-chan struct{}) {
 			t.Fatalf("Acquire finished before it blocked in %s", want)
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(time.Millisecond) // sleep-ok: bounded 1 ms stack-poll backoff while waiting for Acquire to block in recall
 	}
 	t.Fatalf("timed out waiting for a goroutine blocked in %s", want)
 }
