@@ -93,6 +93,10 @@ export function SwarmBoardDialog({
   const [unseenNewCount, setUnseenNewCount] = useState(0);
   const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({});
   const [goalExpanded, setGoalExpanded] = useState(false);
+  const toggleExpanded = (item: "goal" | number) => {
+    if (item === "goal") setGoalExpanded((open) => !open);
+    else setExpandedSeqs((prev) => ({ ...prev, [item]: !prev[item] }));
+  };
 
   const targetMid = target.mid;
   const targetSid = target.sid;
@@ -480,7 +484,7 @@ export function SwarmBoardDialog({
                         open={goalExpanded}
                         controls={`${titleId}-goal`}
                         data-swarm-toggle-goal
-                        onToggle={() => setGoalExpanded((v) => !v)}
+                        onToggle={() => toggleExpanded("goal")}
                       />
                     )}
                   </div>
@@ -829,7 +833,7 @@ export function SwarmBoardDialog({
                               open={expanded}
                               controls={`${titleId}-message-${msg.seq}`}
                               data-swarm-toggle-msg={String(msg.seq)}
-                              onToggle={() => setExpandedSeqs((prev) => ({ ...prev, [msg.seq]: !prev[msg.seq] }))}
+                              onToggle={() => toggleExpanded(msg.seq)}
                             />
                           )}
                         </article>
