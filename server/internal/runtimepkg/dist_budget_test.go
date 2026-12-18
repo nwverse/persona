@@ -748,15 +748,15 @@ func TestDistBudget(t *testing.T) {
 	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
 	// Sanitizing pre-execution Antigravity sign-in refusals in integrations/antigravity/lib/runtime.js
 	// (#33481) adds 115 B packed (532,558 B -> 532,673 B, exact measured size with Go 1.27.1).
+	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
+	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
+	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
 	// P1 live-authority follow-up (#34785): Send Now carries the Node's current verified
 	// write-boundary profile (generation omitted for unverified seeds), so a cold-restart
 	// companion clears the stale-seed gate with fresh authority; off restores transparent
-	// bypass and enforce still gates.
-	// Measured with Go 1.27.1 on this PR's merged tree: pristine current main packs
-	// 533,085 B (the #35207 foreground-timeout wave and nearby antigravity changes grew
-	// the sources past the older 532,673 ceiling), and this P1 change adds 171 B, giving an
-	// exact combined ceiling of 533,256 B. The pin records this PR's merged tree only.
-	const budget = 533_256
+	// bypass and enforce still gates. On top of the #33163 ceiling this adds 167 B packed
+	// (533,702 B -> 533,869 B, exact measured size with Go 1.27.1 on the merged tree).
+	const budget = 533_869
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
