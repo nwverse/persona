@@ -2234,7 +2234,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       stopAutoRetry(true);
       clearTimeout(emptyConfirmTimer);
       emptyConfirmTimer = undefined;
-      resolvePendingSilent?.();
+      resolvePendingSilent?.(false);
       pendingSilentPromise = null;
       resolvePendingSilent = null;
       invalidateHistoryReads();
