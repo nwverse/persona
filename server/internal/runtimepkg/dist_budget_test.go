@@ -746,11 +746,14 @@ func TestDistBudget(t *testing.T) {
 	// state dir (PERSONA_HOME) and commit resume-key migrations atomically only after the whole queue
 	// validates. Exact combined ceiling 532,558 B as measured by CI (Go 1.27); the local Go 1.24
 	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
-	// P1 live-authority follow-up: Send Now carries the Node's current verified write-boundary
-	// profile (generation omitted for unverified seeds), so a cold-restart companion clears the
-	// stale-seed gate with fresh authority; off restores transparent bypass and enforce still gates.
-	// Merged with F2/F3 and the enforced-readonly wave; exact measured ceiling 532,733 B (Go 1.27.1).
-	const budget = 532_733
+	// Sanitizing pre-execution Antigravity sign-in refusals in integrations/antigravity/lib/runtime.js
+	// (#33481) adds 115 B packed (532,558 B -> 532,673 B, exact measured size with Go 1.27.1).
+	// P1 live-authority follow-up (#34785): Send Now carries the Node's current verified
+	// write-boundary profile (generation omitted for unverified seeds), so a cold-restart
+	// companion clears the stale-seed gate with fresh authority; off restores transparent
+	// bypass and enforce still gates. On top of the #33481 ceiling this adds 175 B packed
+	// (532,673 B -> 532,848 B, exact measured size with Go 1.27.1).
+	const budget = 532_848
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
