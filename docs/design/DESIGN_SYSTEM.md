@@ -513,7 +513,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - Dictation bar (iOS, `apple/Persona/DesignSystem/DictationBar.swift`): the tapped mic turns the capsule into `[✕] wave` and ■ ↑ laid over the one-line composer. ■ (stop: the words go into the draft, nothing is sent) takes the place where the mic was tapped, so a second tap there stops (#9619): `[■] [↑]` where something followed the mic (voice or stop on the line, send in the card), `[↑] [■]` where the mic ended its row. This overrides the bar's first layout (#5843, #7586), which put ↑ in the mic's place: a second tap on the mic sent words the owner had not finished, and the owner asked for the mic to switch off where it switched on. ✕ and ■ are muted round buttons (`ComposerRoundButton(muted:)`, `Theme.Shell.roundMuted` or BeautifulUI `inset`), ↑ the ink one; a spinner replaces the symbol while the last words are transcribed (`busy`). Wave and motion tokens: `Theme.DictationBar`, `Theme.Motion.dictation…`. While listening only the wave changes: a `Canvas` redrawn per sample (`TimelineView(.periodic)`) and slid by Core Animation between samples; Reduce Motion stops the slide.
 - Accessibility: every control labelled. A mic says "Listening…" while it listens and its hint says what a tap does now (start, or "Tap to stop."), and that it can be held; its activation is the tap (`micAccessibility` in `apple/Persona/DesignSystem/MicPress.swift`). Reduce Motion read in the bar.
 - Source: `apple/Persona/DesignSystem/ShellComposerBar.swift:11`, `apple/Persona/DesignSystem/ComposerButtons.swift`.
-- Platforms: web composer (14 px radius, 28 px buttons, `web/src/views/chat/Composer.tsx:1151`); Android `ComposerFrame` (radius 32 in Glass) with its round button in `ComposerActionSlot`.
+- Platforms: web composer (14 px radius, 28 px buttons, `web/src/views/shell/chat/Composer.tsx:1151`); Android `ComposerFrame` (radius 32 in Glass) with its round button in `ComposerActionSlot`.
 - Web and Android text growth (owner-requested correction, #5645 / #5648): grow with the draft to six visible lines,
   then scroll inside the same field. Keep the caret visible when typing or moving it; unrelated updates never take
   over a manual draft scroll. Web reserves room for its toolbar in exceptionally short visible viewports (35% input
@@ -686,7 +686,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
 `ComposerDropTargetFrame` is the composer's drop-target chrome: a style-shaped accent outline (`Tokens.Size.lineMedium`, existing motion standard / reduced-motion snap) with no padding or size change and no enabled compact / wide-phone target. Its semantics say **Drop files to attach them** while hovered and **Copying dropped files…** during import; all copy is localized. A target accepts only a visible, writable chat with an upload service. `importDroppedAttachment` in `ComposerDropImport.kt` copies a transient-grant URI into app-owned `cache/chat-drops` before calling the ordinary attachment selector and uploader. Media count, 200 MiB, JPEG conversion, video / file bytes, progress, failure, retry and send remain the ordinary Composer rules. `ComposerDropCleanup` follows the draft rather than composable presentation, removing only unused app-owned copies even after window-flag changes, never a directory or another draft's source.
 
 **Run status bar** (web, #5312; the owner asked on 2026-11-12 that it follow cindy's `RunningStatusBar` and
-`RunningTokenRatePopover`, and cindy wins over what this document said before; `web/src/views/chat/RunningStatusBar.tsx`,
+`RunningTokenRatePopover`, and cindy wins over what this document said before; `web/src/views/shell/chat/RunningStatusBar.tsx`,
 `docs/web/web.md` "Live status and streaming"). During a foreground Agent turn, the bar may show progress and
 elapsed time above the composer. It never duplicates the composer's **Stop** action. Background controls stay unchanged.
 The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical padding, and 12 px between sides.
@@ -810,7 +810,7 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   `android/core/designsystem/src/main/kotlin/persona/core/designsystem/Chat.kt`, `SendGutterMark` in
   `web/src/views/chat/SegmentView.tsx`), optically centered on one-line bubbles or aligned with the last line on
   multi-line bubbles (`8 pt` / `8 dp` trailing gap while interactive touch targets fit inside the outer gutter), and
-  keep an invariant wrapper tree (`MessageActions` `disabled` in `web/src/views/chat/MessageActions.tsx`; single
+  keep an invariant wrapper tree (`MessageActions` `disabled` in `web/src/views/shell/chat/MessageActions.tsx`; single
   `Layout` tree on Android and iOS) so send-state transitions produce `0` reflow and zero remount flash.
   - While sending online, the quiet clock hides during the first `500 ms` grace window so fast sends never flicker,
     fades in smoothly (`reveal`, disabled under Reduce Motion) only past `500 ms`, and clears immediately when a hub
@@ -1172,7 +1172,7 @@ the chat name, latest preview and a count of open items. It starts folded, sits 
 in place onto the regular item rows. Selecting offers the same group checkmark as other Inbox groups. A chat with one
 item uses the regular row. The disclosure uses the Inbox's 44 px touch target and exposes its expanded state.
 
-The web Agent conversation header's **Session overview** list button toggles a panel from the right side of the toolbar (`web/src/views/chat/ChatView.tsx`, `web/src/views/chat/SessionOverview.tsx`). The panel uses the app's surface and keeps its own scroll. It sits beside the conversation when there is room and above the transcript in a narrow conversation. The reader can keep it open while working in the chat. The environment and context sections use the current session's metadata. The subagent row shows running and ended counts and opens the tree on demand. Background activity uses the Background tasks panel's list rows, workflow details, output viewer and loop controls. A detail opened from the overview hides the mounted overview instead of squeezing it; Back or Escape closes the detail and restores the overview's scroll and originating row's focus. While the overview stays open, Cmd+B can close and reopen its detail. Turning the overview off or leaving its conversation closes the dependent detail and removes it from Cmd+B memory, so a later toggle cannot expose a stale origin. List-origin details keep ordinary Cmd+B memory. The finished task disclosure counts distinct terminal notices in the loaded transcript. The overview and its disclosures start closed.
+The web Agent conversation header's **Session overview** list button toggles a panel from the right side of the toolbar (`web/src/views/shell/chat/ChatView.tsx`, `web/src/views/chat/SessionOverview.tsx`). The panel uses the app's surface and keeps its own scroll. It sits beside the conversation when there is room and above the transcript in a narrow conversation. The reader can keep it open while working in the chat. The environment and context sections use the current session's metadata. The subagent row shows running and ended counts and opens the tree on demand. Background activity uses the Background tasks panel's list rows, workflow details, output viewer and loop controls. A detail opened from the overview hides the mounted overview instead of squeezing it; Back or Escape closes the detail and restores the overview's scroll and originating row's focus. While the overview stays open, Cmd+B can close and reopen its detail. Turning the overview off or leaving its conversation closes the dependent detail and removes it from Cmd+B memory, so a later toggle cannot expose a stale origin. List-origin details keep ordinary Cmd+B memory. The finished task disclosure counts distinct terminal notices in the loaded transcript. The overview and its disclosures start closed.
 
 Antigravity sessions with a Swarm roster (#13749) show a **Swarm** disclosure in Session overview. Its count is the
 number of workers in the native roster. Expanding it shows read-only worker names and activity states in the
@@ -6016,9 +6016,9 @@ picker shows the same mark and the source's name after the host. The
 associations an agent keeps show without an editor. Editing is
 the existing `Dialog` with a compact text button (**Manage links**), never an
 always-open form. `TaskRepositoryBindingsEditor` is the controlled editor;
-`TodoRepositoryBindings` owns existing-todo reads and writes and
-`NewTodoRepositoryBindings` contributes a draft to the parent's single creation
-request. These reuse `Group`, `Row`, `Pill`, `Button`, `IconButton`, `Menu`,
+on Android the taskskernel detail's `coreTaskLinksSection` / `CoreTaskLinkRow` and
+`CoreTaskAddLinkSheet` own existing-link reads and writes through `CoreTasksController`
+(the new-task sheet has no repository-binding draft). These reuse `Group`, `Row`, `Pill`, `Button`, `IconButton`, `Menu`,
 `Dialog`, `Collapse`, `SearchField`, `Loading`, `RowFailed`, shared settings
 inputs, semantic tokens and toast Undo for draft removal. There is no new page
 or workspace control.

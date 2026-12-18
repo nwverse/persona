@@ -39,6 +39,23 @@ WEB_TS = ROOT / "web/node_modules/typescript/lib/typescript.js"
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
 HEADER = 'function Header() { return <header>' + ANCHOR + '</header>; }'
 
+CHAT_DIR = "web/src/views/chat/"
+SHELL_CHAT_DIR = "web/src/views/shell/chat/"
+# 6C-2B1 and 6C-2B2 moved the composer/status and the remaining conversation/stream/export hosts under
+# views/shell/chat; only ordinary helpers and co-located tests stay in views/chat.
+SHELL_CHAT_HOSTS = frozenset({
+    "ForwardHost.tsx", "ReplyBar.tsx", "Composer.tsx", "ComposerPanel.tsx", "ComposerPinnedTool.tsx",
+    "CollapsibleComposer.tsx", "AgentStatusLine.tsx", "RefinedAgentStatusLine.tsx", "RunningStatusBar.tsx",
+    "StoppedAgentLine.tsx", "ReadOnlyAgentLine.tsx", "ContextRestartNotice.tsx", "QueueStrip.tsx", "QueuePanel.tsx",
+    "ChatView.tsx", "ConversationFrame.tsx", "ChatHeaderActions.tsx", "LeaderTimelineBar.tsx", "Messages.tsx",
+    "MessageStream.tsx", "message-action-model.ts", "message-display-mode.ts", "SelectionMenu.tsx", "Picking.tsx",
+    "share-image.ts", "ExportDialog.tsx", "ExportImage.tsx", "MessageActions.tsx",
+})
+
+
+def chat_host_path(file):
+    return (SHELL_CHAT_DIR if file in SHELL_CHAT_HOSTS else CHAT_DIR) + file
+
 
 def go(first, second=0, note=False):
     """A Go test file: first fixed sleeps in TestFirst, second in TestSecond, far enough apart to merge separately."""
@@ -1145,7 +1162,6 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_composer_hosts_reject_unplaced_tools_and_lost_essential_paths(self):
-        chat = "web/src/views/chat/"
         edits = {
             "Composer.tsx": ("disabled={!canSend}", "disabled={hidden || !canSend}"),
             "ComposerPinnedTool.tsx": ("<Icon name={icon}", "<ExtraTool /><Icon name={icon}"),
@@ -1159,30 +1175,31 @@ class CoreUIGovernanceTests(CommandCase):
         def seed():
             self.seed_header()
             for file in edits:
-                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+                path = chat_host_path(file)
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
 
         self.on_main(seed)
         self.git("merge", "-q", "main")
-        self.edit(chat + "ComposerPinnedTool.tsx", "title={label}", 'title="Attach"')
-        self.edit(chat + "AgentStatusLine.tsx", "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
-        self.edit(chat + "RunningStatusBar.tsx", "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
-        self.edit(chat + "StoppedAgentLine.tsx", 'icon="terminal"', 'title="Open" icon="terminal"')
+        self.edit(chat_host_path("ComposerPinnedTool.tsx"), "title={label}", 'title="Attach"')
+        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat_host_path("RunningStatusBar.tsx"), "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
+        self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
         self.commit("Keep projected tools and change only copy and styling")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
         for file, (old, new) in edits.items():
-            self.edit(chat + file, old, new)
+            self.edit(chat_host_path(file), old, new)
         self.commit("Add bare tools and gate essential controls on optional visibility")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         for file in edits:
-            self.assertIn(chat + file + ":", error)
+            self.assertIn(chat_host_path(file) + ":", error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_display_mode_requires_projected_switches_and_history(self):
-        chat = "web/src/views/chat/"
-        model, bar, reader = (chat + name for name in (
-            "message-display-mode.ts", "LeaderTimelineBar.tsx", "ReadOnlyChatView.tsx"))
+        model, bar = (SHELL_CHAT_DIR + name for name in (
+            "message-display-mode.ts", "LeaderTimelineBar.tsx"))
+        reader = CHAT_DIR + "ReadOnlyChatView.tsx"
 
         def seed():
             self.seed_header()
@@ -1209,7 +1226,6 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_actions_keep_projection_and_reject_bare_entries(self):
-        chat = "web/src/views/chat/"
         edits = {
             "MessageActions.tsx": ("placements={footerPlacements}", "placements={undefined}"),
             "ReplyBar.tsx": ("items.push(...pickActions);", 'items.push({key: "extra", onSelect: run});'),
@@ -1224,28 +1240,29 @@ class CoreUIGovernanceTests(CommandCase):
         def seed():
             self.seed_header()
             for file in edits:
-                self.write(chat + file, (ROOT / (chat + file)).read_text(encoding="utf-8"))
+                path = chat_host_path(file)
+                self.write(path, (ROOT / path).read_text(encoding="utf-8"))
 
         self.on_main(seed)
         self.git("merge", "-q", "main")
-        self.edit(chat + "Picking.tsx", "gap-2 rounded", "gap-3 rounded")
-        self.edit(chat + "SelectionMenu.tsx", "label: row.label", "label: format(row.label)")
-        self.edit(chat + "ExportDialog.tsx", '{text("intro")}', '<span>{text("description")}</span>')
-        self.edit(chat + "ExportImage.tsx", 'data-testid="export-pick-in-chat"', 'title="Select messages"')
+        self.edit(chat_host_path("Picking.tsx"), "gap-2 rounded", "gap-3 rounded")
+        self.edit(chat_host_path("SelectionMenu.tsx"), "label: row.label", "label: format(row.label)")
+        self.edit(chat_host_path("ExportDialog.tsx"), '{text("intro")}', '<span>{text("description")}</span>')
+        self.edit(chat_host_path("ExportImage.tsx"), 'data-testid="export-pick-in-chat"', 'title="Select messages"')
         self.commit("Keep the managed actions and adjust spacing, copy and layout")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
         for file, (old, new) in edits.items():
-            self.edit(chat + file, old, new)
+            self.edit(chat_host_path(file), old, new)
         self.commit("Try bare menu and export actions and unfiltered selection lists")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         for file in edits:
-            self.assertTrue(any(line.startswith(chat + file + ":") for line in error.splitlines()), error)
+            self.assertTrue(any(line.startswith(chat_host_path(file) + ":") for line in error.splitlines()), error)
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_message_stream_and_body_keep_features_out_of_markdown_edits(self):
-        stream = "web/src/views/chat/MessageStream.tsx"
+        stream = "web/src/views/shell/chat/MessageStream.tsx"
         body = "web/src/ui/MessageBody.tsx"
         markdown = "web/src/ui/Markdown.tsx"
         anchors = {
@@ -1277,7 +1294,7 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_conversation_banners_require_a_hidden_projected_entry(self):
-        frame = "web/src/views/chat/ConversationFrame.tsx"
+        frame = "web/src/views/shell/chat/ConversationFrame.tsx"
         host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
         page = HEADER + 'const page = <div><Header />%s<div data-chat-pane /></div>;'
         banner = '<LeaderTimelineBar data-ui-placement="core/conversation.leader-timeline" />'
@@ -1310,10 +1327,10 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_banner_id_import_must_match_the_projected_chrome_entry(self):
-        frame = "web/src/views/chat/ConversationFrame.tsx"
+        frame = "web/src/views/shell/chat/ConversationFrame.tsx"
         host = 'export function ConversationFrame({chromePlacements}) { return <>%s</> }'
         banner = '{chromePlacements.showLeaderTimeline && <LeaderTimelineBar data-ui-placement={timeline} />}'
-        source = 'import { CONVERSATION_LEADER_TIMELINE as timeline } from "./conversation-chrome-placements";'
+        source = 'import { CONVERSATION_LEADER_TIMELINE as timeline } from "../../chat/conversation-chrome-placements";'
 
         def seed():
             for path in (web.CHROME, placement.parity.WEB):
@@ -1366,7 +1383,7 @@ class CoreUIGovernanceTests(CommandCase):
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_shipped_conversation_banner_hosts_reject_bare_siblings_but_allow_copy_and_style(self):
-        frame = "web/src/views/chat/ConversationFrame.tsx"
+        frame = "web/src/views/shell/chat/ConversationFrame.tsx"
         anchors = {frame: "{relation}", HEADER_PATH: "{!embedded && banner}"}
 
         def seed():
@@ -2488,6 +2505,63 @@ class CoreUIGovernanceTests(CommandCase):
             for oid in unrelated:
                 self.assertIn("?" + oid, objects.splitlines(), "the gate downloaded an unrelated blob")
             return result
+
+
+class SlotRetirementLedgerTests(CommandCase):
+    """End-to-end fail-closed behavior of the managed-slot retirement ledger (#34278)."""
+
+    RET_PATH = "android/feature/agents/src/main/kotlin/persona/feature/agents/TodoCalendar.kt"
+    RET_OTHER = "android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt"
+
+    def ui(self):
+        return self.run_main("--head", "change", "--ui-only")
+
+    def _catalog(self, rows, retirements=None):
+        data = {"slots": rows}
+        if retirements is not None:
+            data["retirements"] = retirements
+        return json.dumps(data)
+
+    def _row(self, path, roles):
+        return {"client": "android", "surface": "task-toolbar", "adapter": "compose",
+                "binding": {path: roles}}
+
+    def _record(self):
+        return {"path": self.RET_PATH,
+                "slots": [{"client": "android", "surface": "task-toolbar", "adapter": "compose",
+                           "role": "bindings", "symbol": "CalendarOptionsButton"}],
+                "reason": "Unreachable legacy calendar removed after the tasks kernel migration (#34278).",
+                "issue": "#34278"}
+
+    def _seed(self, retirements=None):
+        base = self._catalog([self._row(self.RET_PATH, {"bindings": ["CalendarOptionsButton"]}),
+                              self._row(self.RET_OTHER, {"builders": ["TodosScreen"]})], retirements)
+
+        def install():
+            self.write(slots.PATH, base)
+            self.write(self.RET_PATH, "private fun CalendarOptionsButton() {}\n")
+            self.write(self.RET_OTHER, "fun TodosScreen() {}\n")
+
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+    def test_deleted_host_with_valid_ledger_passes_the_cli(self):
+        self._seed()
+        self.write(slots.PATH, self._catalog(
+            [self._row(self.RET_OTHER, {"builders": ["TodosScreen"]})], [self._record()]))
+        (self.repo / self.RET_PATH).unlink()
+        self.commit("Delete the dead calendar host with a retirement record")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+    def test_live_host_with_ledger_is_rejected_by_the_cli(self):
+        self._seed()
+        self.write(slots.PATH, self._catalog(
+            [self._row(self.RET_OTHER, {"builders": ["TodosScreen"]})], [self._record()]))
+        self.commit("Drop the slot but keep the calendar source")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
 
 
 class RenamesCommandTests(unittest.TestCase):

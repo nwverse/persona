@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/builtin"
+	"github.com/nwverse/persona/server/internal/agentexec/terminaldetectors"
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -264,7 +266,22 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	// shared by every connection's Node; the adapters stay stateless and receive the
 	// per-connection Node on each request.
 	driverRegistry := modelrunreg.NewRegistry()
+	// The four built-in terminal family detectors share the same process-level
+	// registry. Registration is fixed and unique, so a failure is a programming
+	// error; the arbitrator reads this Detectors table at scan time.
+	if err := terminaldetectors.RegisterBuiltinTerminalDetectors(driverRegistry); err != nil {
+		return fmt.Errorf("register builtin terminal detectors: %w", err)
+	}
+	// The four built-in driver descriptors own their canonical keys as
+	// built-in slots, so a relay runtime claiming the same family is arbitrated
+	// to the built-in instead of overwriting it (W7-2c).
+	if err := builtin.Register(driverRegistry); err != nil {
+		return fmt.Errorf("register builtin driver descriptors: %w", err)
+	}
 	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, local.RuntimePath)
+	// Share the process registry so hello'd extension runtimes bridge into the
+	// same dynamic tables the Node and model.run resolve (W7-2c).
+	runtimeHost.SetDriverRegistry(driverRegistry)
 	configureResidentRuntimeHost(runtimeHost, handoverPipe)
 	runtimeHost.EnableAutoCompanions()
 	err = node.AttachWithTransport(ctx, func() (*node.Node, error) {
