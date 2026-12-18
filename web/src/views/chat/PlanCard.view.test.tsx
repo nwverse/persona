@@ -7,6 +7,7 @@ import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { planWatch, usePlanOutOfView } from "./latest-plan";
+import { PlanChip } from "./PlanCard";
 
 const observers = vi.hoisted(() => ({
   io: undefined as undefined | { cb: IntersectionObserverCallback; root: Element | Document | null | undefined; targets: Set<Element> },
@@ -50,7 +51,7 @@ const seen: boolean[] = [];
 
 /** A chat body of 200 rows with the plan cards `cards` under them (a new `gen` draws them again; a new `box` draws the
  *  body again, a new `frame` the scroller), and the hook watching card `id`. */
-function Chat({ id, cards, gen = 0, box = 0, frame = 0, bare = false }: { id?: string; cards: string[]; gen?: number; box?: number; frame?: number; bare?: boolean }) {
+function Chat({ id, cards, gen = 0, box = 0, frame = 0, bare = false, chip }: { id?: string; cards: string[]; gen?: number; box?: number; frame?: number; bare?: boolean; chip?: string }) {
   const scroller = useRef<HTMLDivElement>(null);
   seen.push(usePlanOutOfView(scroller, id));
   return (
@@ -64,6 +65,7 @@ function Chat({ id, cards, gen = 0, box = 0, frame = 0, bare = false }: { id?: s
         {cards.map((c) => (
           <button key={`${c}:${gen}`} type="button" data-plan-id={c} />
         ))}
+        {chip && <PlanChip id={chip} plan={{ todos: [{ content: "Read", status: "completed" }, { content: "Change", status: "in_progress" }], done: 1, total: 2 }} live />}
       </div>}
     </div>
   );
@@ -71,7 +73,7 @@ function Chat({ id, cards, gen = 0, box = 0, frame = 0, bare = false }: { id?: s
 
 let host: HTMLDivElement;
 let root: Root;
-const render = (props: { id?: string; cards: string[]; gen?: number; box?: number; frame?: number; bare?: boolean }) => act(() => root.render(<Chat {...props} />));
+const render = (props: { id?: string; cards: string[]; gen?: number; box?: number; frame?: number; bare?: boolean; chip?: string }) => act(() => root.render(<Chat {...props} />));
 const scroller = () => host.querySelector<HTMLElement>("[data-scroller]")!;
 const card = (id: string) => host.querySelector(`[data-plan-id="${id}"]`)!;
 const out = () => seen[seen.length - 1];
@@ -150,6 +152,18 @@ describe("usePlanOutOfView", () => {
     const query = vi.spyOn(Element.prototype, "querySelector");
     for (let i = 0; i < 10; i++) await act(() => sc.dispatchEvent(new Event("scroll")));
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it("finds the plan's chip as it comes in place of a header of the same size, and loses it as it goes", async () => {
+    await render({ id: "p1", cards: [] });
+    expect(out()).toBe(true);
+    // no resize: the chip says it came
+    await render({ id: "p1", cards: [], chip: "p1" });
+    expect([...observers.io!.targets]).toEqual([card("p1")]);
+    await intersect(card("p1"), true);
+    expect(out()).toBe(false);
+    await render({ id: "p1", cards: [] });
+    expect(out()).toBe(true);
   });
 
   it("follows a card redrawn at the same size, which the body's ResizeObserver does not see", async () => {

@@ -275,8 +275,8 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     await act(async () => { header().click(); await vi.dynamicImportSettled(); });
     expect(detailText()).toContain("Example subagent");
     expect(detailText()).toContain("Example workflow");
-    // the plan is the header's chip (the latest list), never a card among the steps: every update stays inspectable as a row
-    expect(host.querySelector("[data-plan-chip]")!.textContent).toContain("Revised plan");
+    // the plan is never a card among the steps (its chip is the header's, PlanCard.interact.test.tsx): every update
+    // stays inspectable as a row
     expect(detail()!.querySelector("[data-plan-card], [data-plan-chip]")).toBeNull();
     expect(detail()!.querySelectorAll('[data-action-row="TodoWrite"]')).toHaveLength(2);
   });

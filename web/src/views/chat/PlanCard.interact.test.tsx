@@ -16,7 +16,6 @@ import type { Todo } from "../../lib/work-groups";
 import { emptyTaskIndex } from "../../lib/tasks";
 import { ChatContext, type ChatContextValue } from "./chat-context";
 import { forgetExpanded } from "./expanded";
-import { planCardStep } from "../../lib/work-groups";
 import { useEscapeClose } from "../../ui/overlay";
 import { hasPlanCallInSegments, latestPlan, usePlanClosed, withSessionPlan } from "./latest-plan";
 import { PlanChip, PlanPill } from "./PlanCard";
@@ -293,11 +292,14 @@ describe("an exchange's plan in its summary", () => {
   });
   const answer: Segment["steps"][number] = { kind: "text", id: "a9#0", item: { id: "a9#0", seq: 9, role: "assistant", kind: "text", text: "做完了。" } as Item };
   const header = () => host.querySelector<HTMLButtonElement>("[data-work-group] > button, [data-work-group] > [data-work-head] > button")!;
-  const draw = async (steps: Segment["steps"], { live = false, cut = false } = {}) => {
+  /** The exchange as the chat's last one, with the chat's newest plan as ChatView passes it (latestPlan; `earlier`: the
+   *  turn's exchanges before it, a turn with words between its runs). */
+  const draw = async (steps: Segment["steps"], { live = false, cut = false, earlier = [] as Segment[] } = {}) => {
     forgetExpanded();
     const seg: Segment = { id: "seg", steps: live ? steps : [...steps, answer], tools: steps.length, thoughts: 0, replies: live ? 0 : 1, folds: [], ...(cut ? { cut } : {}) };
     const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: "plan:", lineStyle: "agents" };
-    await render(<ChatContext.Provider value={ctx}><SegmentView seg={seg} live={live} mid="m" sid="s" expandFold={async () => {}} /></ChatContext.Provider>);
+    const plan = latestPlan([...earlier, seg]);
+    await render(<ChatContext.Provider value={ctx}><SegmentView seg={seg} live={live} mid="m" sid="s" expandFold={async () => {}} plan={plan} /></ChatContext.Provider>);
     await act(async () => { await vi.dynamicImportSettled(); });
   };
   const open = async () => {
@@ -323,6 +325,19 @@ describe("an exchange's plan in its summary", () => {
     expect(host.querySelector("[data-plan-card]")).toBeNull();
     const rows = [...host.querySelectorAll('[data-action-row="TodoWrite"]')];
     expect(rows.map((r) => r.getAttribute("data-tool-use"))).toEqual(["c-1", "c-3", "c-4"]);
+  });
+
+  it("while the turn runs, the plan written in an earlier exchange of the turn is the running header's chip", async () => {
+    // a turn with words between its runs is several exchanges: the plan was written before them, the run going is after
+    const before: Segment = { id: "seg0", steps: [...steps(), { kind: "text", id: "n5#0", item: { id: "n5#0", seq: 5, role: "assistant", kind: "text", text: "布局写好了，在跑测试。" } as Item }], tools: 4, thoughts: 0, replies: 0, folds: [], turnContinues: true };
+    const running: Segment["steps"][number] = {
+      kind: "tool", id: "t6#0", images: [],
+      use: { id: "t6#0", seq: 6, role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: "c-6", tool_input: { command: "go test ./..." } } as Item,
+    };
+    await draw([running], { live: true, earlier: [before] });
+    expect(chip()!.dataset.planId).toBe("t3#0");
+    expect(chip()!.dataset.planChip).toBe("live");
+    expect(chip()!.textContent).toBe("3/5补测试");
   });
 
   it("a turn that ended draws its header alone; one cut short with steps left keeps the chip in secondary ink", async () => {
@@ -388,14 +403,15 @@ describe("latestPlan", () => {
   });
   const plain = (id: string, u?: UserMessage, supervision?: boolean): Segment => ({ id, user: u, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [], supervision });
 
-  it("one card per exchange: its latest list of two or more items; a list of one draws none", () => {
+  it("is the newest list of two or more items; a list of one gives way to an earlier one, and none is no plan", () => {
     const tw = (id: string, list: Todo[], error = false): Segment["steps"][number] => ({
       kind: "tool", id, use: { id, seq: 1, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_input: { todos: list } } as Item,
       result: { id: `${id}-r`, seq: 2, role: "user", kind: "tool_result", is_error: error } as Item, images: [],
     });
-    expect(planCardStep([tw("a", todos), tw("b", todos), tw("c", todos.slice(0, 1))])).toBe("b");
-    expect(planCardStep([tw("a", todos), tw("b", todos, true)])).toBe("a"); // the tool refused it: the plan did not change
-    expect(planCardStep([tw("a", todos.slice(0, 1))])).toBe("");
+    const seg = (steps: Segment["steps"]): Segment => ({ id: "s", steps, tools: steps.length, thoughts: 0, replies: 0, folds: [] });
+    expect(latestPlan([seg([tw("a", todos), tw("b", todos), tw("c", todos.slice(0, 1))])])?.id).toBe("b");
+    expect(latestPlan([seg([tw("a", todos), tw("b", todos, true)])])?.id).toBe("a"); // the tool refused it: the plan did not change
+    expect(latestPlan([seg([tw("a", todos.slice(0, 1))])])).toBeUndefined();
   });
 
   it("finds the newest plan in a fold the hub made too (#5602)", () => {
@@ -442,18 +458,15 @@ describe("latestPlan", () => {
     it("skips a call that changed nothing (it carries no plan): an older plan answers", () => {
       const segs = [stepsSeg("a", [task("c", "TaskUpdate", ab), task("x", "TaskUpdate", undefined, "Task #9 not found")])];
       expect(latestPlan(segs)).toMatchObject({ id: "c", total: 2 });
-      expect(planCardStep(segs[0].steps)).toBe("c");
     });
 
-    it("draws the card and the pill from the same plan when a TodoWrite and the task tools share it", () => {
+    it("is one plan when a TodoWrite and the task tools share it", () => {
       const merged = plan({ id: "todo:0", subject: "Read", status: "completed" } as PlanSnapshot["items"][number], { id: "todo:1", subject: "Test", status: "in_progress" } as PlanSnapshot["items"][number], item("1", "Ship", "pending"));
       const tw = { ...task("tw", "TodoWrite", plan({ id: "todo:0", subject: "Read", status: "completed" } as PlanSnapshot["items"][number], { id: "todo:1", subject: "Test", status: "in_progress" } as PlanSnapshot["items"][number])), use: { id: "tw", seq: 1, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_input: { todos: todos.slice(0, 2) } } as Item };
       const steps = [tw, task("c1", "TaskCreate", merged)];
-      expect(planCardStep(steps)).toBe("c1");
       expect(latestPlan([stepsSeg("a", steps)])).toMatchObject({ id: "c1", done: 1, total: 3 });
-      // the newest plan has one item: neither a card nor the pill, not the TodoWrite's list before it
+      // the newest plan has one item: neither a chip nor the pill, not the TodoWrite's list before it
       const one = [tw, task("c2", "TaskUpdate", plan(item("1", "Ship", "pending")))];
-      expect(planCardStep(one)).toBe("");
       expect(latestPlan([stepsSeg("a", one)])).toBeUndefined();
     });
 

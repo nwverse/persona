@@ -4,12 +4,11 @@
 // (PlanPill, after cindy's TodoListCard) and opens the same list (PlanReveal). Both load on demand, off the chat's first
 // screen (WorkGroup and ChatView take them lazily); what the chat reads on every render (which plan is the newest,
 // whether its chip is in view, Close Plan) is in latest-plan.ts.
-import { cloneElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
+import { cloneElement, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { spinStyle } from "../../lib/busy-motion";
-import { isPlanOfTwo, planProgress, stepPlan, type PlanList, type Todo, type WorkGroupNode, type WorkNode } from "../../lib/work-groups";
-import type { Step } from "../../lib/turns";
+import { isPlanOfTwo, planProgress, type PlanList, type Todo, type WorkGroupNode } from "../../lib/work-groups";
 import { cx, EASE, EXIT_MS, useExit } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { MOVE_MS } from "../../ui/motion";
@@ -278,6 +277,11 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
  *  cut short with steps left keeps it in secondary ink. `id`: the call it is of, which the pill above the composer
  *  watches (latest-plan.ts usePlanOutOfView). */
 export function PlanChip({ id, plan, live }: { id: string; plan: PlanList; live: boolean }) {
+  // the chip comes (with PlanHead, after the watch started) and goes in place of a header of the same size: say so
+  useEffect(() => {
+    chipMoved();
+    return chipMoved;
+  }, [id]);
   if (!plan.todos.length) return null;
   const own = planProgress(plan.todos);
   const total = plan.total || own.total;
@@ -312,28 +316,21 @@ export function PlanChip({ id, plan, live }: { id: string; plan: PlanList; live:
   );
 }
 
-/** The step `id` among a work summary's nodes, nested groups too. */
-function findStep(nodes: readonly WorkNode[], id: string): Step | undefined {
-  for (const n of nodes) {
-    const hit = n.kind === "group" ? findStep(n.children, id) : n.kind === "step" && n.step.id === id ? n.step : undefined;
-    if (hit) return hit;
-  }
-}
-
-/** An exchange's outermost work summary header (`head`, as WorkGroup draws it) with the plan of the step `p.plan` as its
- *  chip after it: while the turn runs, and once it was cut short (an interruption or a model API error, `p.cut`) with
- *  steps left; a turn that ended as it should draws its header alone. With the chip, the row holding both is what
+/** The chat's last exchange's outermost work summary header (`head`, as WorkGroup draws it) with the chat's newest plan
+ *  (`p.plan`, the pill's) as its chip after it: while the turn runs, on the run that is going (a turn with words between
+ *  its runs is several exchanges, and the plan may have been written in an earlier one), and once the turn was cut
+ *  short (an interruption or a model API error, `p.cut`) with steps left; a turn that ended as it should draws its
+ *  header alone. With the chip, the row holding both is what
  *  sticks while the summary is open (work-head.css `[data-work-head]`), and Collapse at its end is a button of its own
  *  (`collapse`); a header that spans its row gives the chip its place next to its words. */
 export function PlanHead({ head, g, p, collapse }: { head: ReactElement; g: WorkGroupNode; p: WorkProps; collapse?: () => void }) {
-  const step = useMemo(() => (p.plan ? findStep(g.children, p.plan) : undefined), [g.children, p.plan]);
-  const plan = step && stepPlan(step);
+  const plan = p.plan;
   const live = Boolean(p.turnLive ?? g.live);
-  if (!p.plan || !isPlanOfTwo(plan) || !(live || (p.cut && plan.done < plan.total))) return head;
+  if (!plan || !isPlanOfTwo(plan) || (live ? !g.live : !(p.cut && plan.done < plan.total))) return head;
   return (
     <div data-work-head className="flex min-w-0 items-center gap-2.5">
       {head.type === "button" ? cloneElement(head as ReactElement<{ style?: CSSProperties }>, { style: { width: "auto" } }) : head}
-      <PlanChip id={p.plan} plan={plan} live={live} />
+      <PlanChip id={plan.id} plan={plan} live={live} />
       {collapse && (
         <button type="button" onClick={collapse} data-work-collapse className="ml-auto hidden shrink-0 items-center gap-1 pl-3 text-[length:var(--chat-secondary)] text-ink-3">
           {t("ui-disclosure.collapse")}
@@ -345,6 +342,13 @@ export function PlanHead({ head, g, p, collapse }: { head: ReactElement; g: Work
 }
 
 // ── whether the newest plan's chip is in view (latest-plan.ts usePlanOutOfView) ──
+
+/** The watches running, each told to look for its chip again when a chip comes or goes: a chip takes the place of a
+ *  header of the same size, which the body's ResizeObserver does not see. */
+const watches = new Set<() => void>();
+const chipMoved = () => {
+  for (const look of watches) look();
+};
 
 /** Reports through `setOut` whether the chip of plan `id` in the chat's scroller `sc` is out of its view (scrolled past,
  *  not reached, or not drawn at all), until the returned stop is called. */
@@ -405,7 +409,9 @@ function watchByIntersection(sc: Element, id: string, find: () => Element | null
   refind();
   sc.addEventListener("scroll", onScroll, { passive: true });
   const unwatch = watchBody(sc, refind);
+  watches.add(refind);
   return () => {
+    watches.delete(refind);
     sc.removeEventListener("scroll", onScroll);
     unwatch();
     io.disconnect();
@@ -424,7 +430,9 @@ function watchByScroll(sc: Element, find: () => Element | null, setOut: (out: bo
   check();
   sc.addEventListener("scroll", check, { passive: true });
   const unwatch = watchBody(sc, check);
+  watches.add(check);
   return () => {
+    watches.delete(check);
     sc.removeEventListener("scroll", check);
     unwatch();
   };

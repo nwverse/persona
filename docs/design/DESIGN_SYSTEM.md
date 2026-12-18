@@ -3084,19 +3084,21 @@ Every client presents Session overview sections in the same order: **Environment
 - **Full detail view**: opening any subagent from Session overview or an expanded TaskCard's **View full** opens its full transcript (`kind: "subagent"` side panel on wide Web viewports keeping the parent chat column untouched, full-screen overlay on narrow Web viewports, pushed full-screen view on phones). The header offers `‹ Session overview` back (when opened from overview), title, provenance chip, status, Stop when node-interruptible, and a `⋯` menu with **Show in chat** (shown only when the launching call exists in the parent transcript) and **Open as page** (explicit standalone route that bypasses deep-link redirection back to the parent). Interactivity is strictly gated by `sessionCan(child, "send")`; read-only subagents show a quiet read-only bar in place of a composer. Deep links to `<parent>@<agent>` or folded child sessions open the parent session with the subagent detail panel open.
 
 **The plan chip and pill** (web; the chip replaced the plan card among the steps on 2026-12-18, option A of that
-review; the pill and the list follow cindy's `TodoListCard`, #5156). The exchange's plan is its latest TodoWrite (or
-task call the hub sent a plan with) of two or more items (one rule, `isPlanList` / `planCardStep` in
-`lib/work-groups.ts`, for the chip and the pill). Every plan update, the latest too, is an ordinary row among the
-steps (super rule 2 keeps every call inspectable), and a plan update keeps its group from being titled as reading only.
-The plan's progress is a chip right after the chevron of the exchange's outermost work summary header (`PlanChip`,
+review; the pill and the list follow cindy's `TodoListCard`, #5156). The plan is the chat's newest TodoWrite (or task
+call the hub sent a plan with) of two or more items, else the session's own plan (`latestPlan` / `withSessionPlan` in
+`views/chat/latest-plan.ts`, one value for the chip and the pill). Every plan update, the latest too, is an ordinary
+row among the steps (super rule 2 keeps every call inspectable), and a plan update keeps its group from being titled
+as reading only. The plan's progress is a chip right after the chevron of the chat's last exchange's outermost work
+summary header (`PlanChip`,
 drawn by `PlanHead` in `views/chat/PlanCard.tsx`, loaded with the plan, off the first screen): rounded-full, `field`
 fill, 10 × 2 px padding, 6 px gaps, a still 14 px progress ring (stroke 2, `tool-ink` at 45% under an `ink` arc of
 step / total), step / total in `text-meta` medium with tabular numbers (the step in progress, else the next pending
 one, as the pill counts), and that step in `text-meta`, cut to one line. In a narrow chat (`@container session` under
 40rem, `turn-capsule.css`) a running header's chip keeps the ring and the count, and the header's "N steps finished"
-with the dot after it gives the chip the room. The chip shows while the turn runs, and after the turn only when it
-was cut short (an interruption or a model API error, `Segment.cut`) with steps left, in `ink-2`; a turn that ended
-as it should draws its header alone. With the chip, the row holding the header and the chip is what sticks while the
+with the dot after it gives the chip the room. The chip shows while the turn runs (on the run that is going: a turn
+with words between its runs is several exchanges, and the plan may be written in an earlier one), and after the turn
+only when it was cut short (an interruption or a model API error, `Segment.cut`) with steps left, in `ink-2`; a turn
+that ended as it should draws its header alone, and a later message of the user's takes the chip away. With the chip, the row holding the header and the chip is what sticks while the
 summary is open (`[data-work-head]`, `work-head.css`), so the progress stays in view over the steps, and Collapse is
 a button of its own at the row's end. A click on the chip pins the list open under it (over it when the window has
 less than 300 px below), the same flyout as the pill's without Close Plan; hovering it opens nothing, so moving over

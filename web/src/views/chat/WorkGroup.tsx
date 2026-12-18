@@ -19,6 +19,7 @@ import { useStore } from "../../lib/store";
 import { onDemand } from "../../lib/on-demand";
 import { assignAwaitingSteps, candidatesFromToolSteps } from "../../lib/approval-wait";
 import { AwaitingMapContext } from "../../lib/awaiting-context";
+import type { LatestPlan } from "./latest-plan";
 
 /** Re-exported for callers/tests that resolve the shared map from the chat view module. */
 export { AwaitingMapContext };
@@ -66,9 +67,9 @@ export interface WorkProps {
   manager?: string;
   /** The exchange these steps are of is still running. */
   turnLive?: boolean;
-  /** The step whose plan the exchange's outermost header shows as its chip (work-groups.ts planCardStep; "" or unset for
-   *  none). Every plan update is a row among the steps. */
-  plan?: string;
+  /** The chat's newest plan (latest-plan.ts, the pill's), set on its last exchange while it runs or once it was cut
+   *  short: the outermost header shows it as a chip (PlanCard.tsx PlanHead). Every plan update is a row among the steps. */
+  plan?: LatestPlan;
   /** The exchange ended in a model API error or an interruption (Segment.cut): the plan's chip stays while steps are left. */
   cut?: boolean;
   /** The outermost group's fold fetch failed and is waiting for manual retry: suppress the fold loading spinner. */
