@@ -1,4 +1,4 @@
-package coveredbywatch
+package watchstall
 
 import (
 	"strings"

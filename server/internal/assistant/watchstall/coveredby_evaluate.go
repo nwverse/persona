@@ -1,11 +1,5 @@
-// Package coveredbywatch decides when a task carrying other tasks' work through a covered_by edge
-// has itself stayed non-terminal without real progress long enough that the registered source
-// tasks would otherwise be silently exempted by every periodic backstop (parked_due, stale_todo,
-// recovery and watchstall). It is a zero-state library of pure functions: the root Service
-// derives the neutral inputs from its Todo ledger and owns persistence and delivery.
-//
-//persona:layer library
-package coveredbywatch
+// coveredby_evaluate.go: covered-by target stall-health decision (F4).
+package watchstall
 
 import (
 	"fmt"

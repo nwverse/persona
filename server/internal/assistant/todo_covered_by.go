@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/coveredbywatch"
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -181,13 +181,13 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	if len(sources) == 0 {
 		return
 	}
-	outcome := coveredbywatch.TerminalOutcome(target.Cancelled(), target.StartError != "")
+	outcome := watchstall.TerminalOutcome(target.Cancelled(), target.StartError != "")
 	generation := outcome
 	if target.ReopenedAt != nil && !target.ReopenedAt.IsZero() {
 		generation += "@reopen:" + target.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	for _, src := range sources {
-		markerKey := coveredbywatch.TerminalMarkerKey(targetID, generation, src.ID)
+		markerKey := watchstall.TerminalMarkerKey(targetID, generation, src.ID)
 		recorded, err := s.coveredByWakeRecorded(ctx, src.ID, markerKey)
 		if err != nil {
 			s.logf("covered_by: load wake marker for %s: %v", src.ID, err)
@@ -237,7 +237,7 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 	for i, src := range sources {
 		ids[i] = src.ID
 	}
-	plans := coveredbywatch.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, parked, false, ids,
+	plans := watchstall.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, parked, false, ids,
 		func(key string) bool {
 			recorded, err := s.coveredByWakeRecorded(ctx, "", key)
 			if err != nil {
@@ -245,7 +245,7 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 				return true
 			}
 			return recorded
-		}, coveredbywatch.DefaultHealthAfter)
+		}, watchstall.DefaultHealthAfter)
 	for _, p := range plans {
 		src, ok := s.todoNow(p.SourceID())
 		if !ok || src.DoneAt != nil {
@@ -262,14 +262,14 @@ func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID
 }
 
 func coveredByParkAnswer(id string, t Todo) string {
-	return coveredbywatch.ParkAnswer(id, t.ID, t.Title)
+	return watchstall.ParkAnswer(id, t.ID, t.Title)
 }
 
 // coveredByLookbackRecipient resolves the registering conversation through the pure component rule.
 func (s *Service) coveredByLookbackRecipient(ctx context.Context, src Todo) string {
 	cfg := s.settings(ctx)
 	sup := supervisorOf(src)
-	return coveredbywatch.Recipient(sup, src.Origin, cfg.BackgroundSupervisor, cfg.Main, s.isLeaderRef(sup))
+	return watchstall.Recipient(sup, src.Origin, cfg.BackgroundSupervisor, cfg.Main, s.isLeaderRef(sup))
 }
 
 // ---- durable idempotency markers (same KV pattern as parent closeout) ----
@@ -368,10 +368,10 @@ func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g superviseSigna
 		doneWhen = src.Supervision.DoneWhen
 	}
 	now := time.Now().UTC()
-	e, ok, retry := coveredbywatch.EntryForSignal(lang, src.ID, src.Title, target.ID, target.Title,
+	e, ok, retry := watchstall.EntryForSignal(lang, src.ID, src.Title, target.ID, target.Title,
 		healthReason, healthHours, staleTodoBaseline(target),
 		target.DoneAt != nil || target.Cancelled() || target.StartError != "",
-		coveredbywatch.TerminalOutcome(target.Cancelled(), target.StartError != ""),
+		watchstall.TerminalOutcome(target.Cancelled(), target.StartError != ""),
 		doneWhen, todoLink(web, src.ID), src.Quiet, now)
 	if !ok {
 		return prompts.SuperviseEntry{}, false, retry

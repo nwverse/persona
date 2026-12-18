@@ -1,4 +1,4 @@
-package coveredbywatch
+package watchstall
 
 // Recipient resolves the conversation that registered a cover from neutral root-derived facts:
 // the source ledger's supervisor (unless it is the background supervisor), then the origin,
