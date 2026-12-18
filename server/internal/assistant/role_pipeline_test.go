@@ -220,18 +220,19 @@ func TestRolePipelineRestartAfterCancel(t *testing.T) {
 		`{"role":"@codeinsight","kind":"investigate","prompt":"find it"},` +
 		`{"role":"@dev","kind":"implement","prompt":"fix it"},` +
 		`{"role":"@review","kind":"review","prompt":"review it"}]}`
-	first := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline", body)
-	require(t, !(first.Code != http.StatusOK), "create: %d %s", first.Code, first.Body.String())
-	var firstPipeline assistantwire.RolePipelineResponse
-	_ = json.Unmarshal(first.Body.Bytes(), &firstPipeline)
-	if rec := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/cancel", `{}`); rec.Code != http.StatusOK {
-		t.Fatalf("cancel: %d %s", rec.Code, rec.Body.String())
-	}
-	again := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline", body)
-	require(t, !(again.Code != http.StatusOK), "create after cancel: %d %s", again.Code, again.Body.String())
-	var out assistantwire.RolePipelineResponse
-	_ = json.Unmarshal(again.Body.Bytes(), &out)
-	require(t, !(out.Pipeline == nil || out.Pipeline.State != assistantwire.RolePipelineRunning || out.Pipeline.Revision <= firstPipeline.Pipeline.Revision), "recreated pipeline = %+v", out.Pipeline)
+	path := "/api/v1/todos/" + todo.ID + "/pipeline"
+	require(t, pipelinePost(t, s, path, body).Code == http.StatusOK, "create pipeline")
+	h := personalHost{s, todo}
+	p, err := rolepipeline.ClaimDelivery(t.Context(), h, mustRolePipeline(t, s, todo.ID), assistantwire.RolePipelineStageSession{MachineID: "box"}, "", time.Now())
+	require(t, err == nil, "claim: %v", err)
+	require(t, pipelinePost(t, s, path, body).Code == http.StatusConflict, "replaced an unconfirmed handoff")
+	require(t, pipelinePost(t, s, path+"/cancel", `{}`).Code == http.StatusOK, "cancel")
+	again := pipelinePost(t, s, path, body)
+	require(t, again.Code == http.StatusOK, "create after cancel: %d %s", again.Code, again.Body.String())
+	err = rolepipeline.FinishDelivery(t.Context(), h, p.Delivery, "late", "claude", nil, time.Now())
+	require(t, err == rolepipeline.ErrConflict, "stale delivery: %v", err)
+	out := mustRolePipeline(t, s, todo.ID)
+	require(t, out.State == assistantwire.RolePipelineRunning && out.Revision > p.Revision && out.Delivery == nil && len(out.StageSessions) == 0, "recreated pipeline = %+v", out)
 }
 func TestRolePipelineHotSwapRespectsReadonlyCeiling(t *testing.T) {
 	now := time.Now()
@@ -519,19 +520,6 @@ func TestAgentStartRolePipelineStartsFirstStage(t *testing.T) {
 	require(t, len(starts) == 1 && starts[0]["enforce_readonly"] == true, "starts: %+v", starts)
 	prompt, _ := starts[0]["prompt"].(string)
 	require(t, strings.Contains(prompt, "Investigate the retry path read-only.") && strings.Contains(prompt, "Plan the retry fix"), "direct start lost goal or stage: %q", prompt)
-}
-func TestRolePipelinePreviewDefersUnavailableCatalog(t *testing.T) {
-	store := &memStore{}
-	s, _ := newQuietServiceOn(t, &memOver{memStore: store, setting: func(ctx context.Context, key string, out any) (bool, error) {
-		if key == models.ModelProfileStateKey {
-			return false, fmt.Errorf("catalog offline")
-		}
-		return store.Setting(ctx, key, out)
-	}})
-	enablePipelineOffline(t, s)
-	task := PlanTask{Title: "Inspect", RolePipeline: &assistantwire.RolePipelinePlanSpec{Enabled: true}}
-	p, err := s.previewRolePlan(t.Context(), task)
-	require(t, err == nil && p == nil && !s.pureReadOnlyRolePipeline(t.Context(), task), "unavailable catalog: %+v, %v", p, err)
 }
 func TestRolePipelinePreviewDefersUnavailableCatalog(t *testing.T) {
 	store := &memStore{}
