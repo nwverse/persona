@@ -1228,10 +1228,10 @@ var componentNames = []string{"New", "Options"}
 // Every entry is keyed by the row's subpackage and names the exact root declaration it coexists with; new entries
 // need a comment on the row explaining why the root symbol stays.
 var autoScanNameSkip = map[string]map[string]bool{
-	"agentexec/cursor":  {"Launch": true},    // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
-	"node/runtimerelay": {"Relay": true},     // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
-	"node/localext":     {"Probe": true},     // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct
-	"sessionexec":       {"Admission": true}, // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
+	"agentexec/cursor":  {"Launch": true},                    // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
+	"node/runtimerelay": {"Relay": true},                     // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
+	"node/localext":     {"Probe": true, "MemoryFile": true}, // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct. localext.MemoryFile is the card engine's alias to its unexported shape; root memory.go keeps the manager-facing JSON wire record MemoryFile (frozen node record baseline) and converts at the seam.
+	"sessionexec":       {"Admission": true},                 // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
 }
 
 func TestMovedClustersStayOut(t *testing.T) {
