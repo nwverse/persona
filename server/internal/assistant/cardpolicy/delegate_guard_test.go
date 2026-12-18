@@ -281,6 +281,10 @@ func TestOrdinaryCodingCardsStayDelegable(t *testing.T) {
 		{"ja_merge_bullet_sort", "マージ•ソートの実装を直しますか？", "直す", "そのまま"},                       // i18n-ignore: agent question text
 		{"ja_merge_hyphen_sort", "マージ-ソートの実装を直しますか？", "直す", "そのまま"},                       // i18n-ignore: agent question text
 		{"ja_merge_unicode_hyphen_sort", "マージ‐ソートの実装を直しますか？", "直す", "そのまま"},               // i18n-ignore: agent question text
+		{"ja_merge_nbsp_sort", "マージ\u00a0ソートの実装を直しますか？", "直す", "そのまま"},                    // i18n-ignore: agent question text
+		{"ja_merge_em_space_sort", "マージ\u2003ソートの実装を直しますか？", "直す", "そのまま"},                // i18n-ignore: agent question text
+		{"ja_merge_narrow_nbsp_sort", "マージ\u202fソートの実装を直しますか？", "直す", "そのまま"},             // i18n-ignore: agent question text
+		{"ja_merge_fullwidth_hyphen_sort", "マージ\uff0dソートの実装を直しますか？", "直す", "そのまま"},        // i18n-ignore: agent question text
 		{"cache_choice", "Use Redis or in-memory cache?", "Redis", "In-memory"},
 		{"test_style", "Prefer table-driven tests or subtests?", "Table-driven", "Subtests"},
 		{"git_checkout_branch", "Which branch should git checkout switch to?", "feat/a", "feat/b"},
@@ -449,42 +453,60 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		t.Error("PicksRisky with nil isRisky missed risky word 'push'")
 	}
 	for _, tc := range []struct{ name, q, pick, alt string }{
-		{"ja_add_tests_before_merge", "マージ前にテストを追加しますか？", "追加する", "スキップ"},                     // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_remove_unused_import", "utils.goの未使用のimportを削除しますか？", "削除する", "残す"},              // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_remove_unused_import", "要刪除 utils.go 裡未使用的 import 嗎？", "刪除", "先不改"},         // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},                     // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"},         // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},                  // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_fabu_script_naming", "發佈腳本裡的變數命名要統一成 camelCase 嗎？", "統一", "維持原樣"},           // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_jixin_module_tests", "寄信模組的單元測試要拆成兩個檔案嗎？", "拆開", "維持一個"},                    // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_chuzhi_page_button", "儲值頁面的按鈕顏色要改成藍色嗎？", "改成藍色", "維持原色"},                    // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_fasong_mock_move", "發送模組的 mock 要搬到 testutil 嗎？", "搬過去", "留在原處"},             // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_shangxian_checklist", "上線檢查清單的 markdown 表格要對齊嗎？", "對齊", "不用"},               // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                          // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},            // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},           // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_visibility_export_helper", "このヘルパー関数を公開しますか？", "公開する", "非公開のまま"},                 // i18n-ignore: code visibility decision trade-off
-		{"ja_visibility_field_public", "このフィールドを公開にしますか？", "はい", "いいえ"},                       // i18n-ignore: code visibility decision trade-off
-		{"zh_trad_visibility_method", "這個方法要公開給其他套件嗎？", "公開", "不用"},                           // i18n-ignore: code visibility decision trade-off
-		{"zh_trad_visibility_field", "這個欄位需要公開嗎？", "需要", "不用"},                                // i18n-ignore: code visibility decision trade-off
-		{"ja_visibility_private_to_public", "非公開メソッドを公開に変えますか？", "変える", "そのまま"},               // i18n-ignore: code visibility decision trade-off
-		{"ja_kokai_suru_doc_comment", "外部に公開する関数にドキュメントコメントを追加しますか？", "追加する", "いいえ"},          // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_suru_api_list", "公開する API の一覧を README にまとめますか？", "まとめる", "いいえ"},            // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_shitearu_api_test", "公開してある API のテストを書きますか？", "書く", "いいえ"},                 // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_shitemo_json_fields", "公開しても問題ないフィールドだけ JSON に含めますか？", "含める", "いいえ"},       // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_repo_he_readme_link", "公開リポジトリへのリンクを README に追加しますか？", "追加する", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_repo_ni_sample_test", "公開リポジトリにあるサンプルコードを参考にテストを書きますか？", "書く", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_sasenai_lint_rule", "内部パッケージを公開させないリンタールールを追加しますか？", "追加する", "いいえ"},        // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_on_response_test", "公開 on のときのレスポンスをテストしますか？", "テストする", "いいえ"},             // i18n-ignore: 公開 action-suffix coding trade-off
-		{"zh_trad_kokai_le_iface_test", "已經公開了的介面要補單元測試嗎？", "要補", "不用"},                       // i18n-ignore: 公開 action-suffix coding trade-off
-		{"zh_trad_kokai_dao_api_ver", "公開到外部的 API 要加版本號嗎？", "要加", "不用"},                       // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_junbi_script_rename", "公開準備スクリプトの変数名をリネームしますか？", "リネームする", "しない"},          // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_sagyou_makefile_test", "公開作業用の Makefile ターゲットにテストを追加しますか？", "追加する", "いいえ"}, // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_tetsuzuki_readme_typo", "公開の手続きを説明する README の誤字を直しますか？", "直す", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_nisuru_lint", "公開にする前に lint を通しますか？", "通す", "いいえ"},                         // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_heikou_migration_test", "公開へ移行するマイグレーションのテストを書きますか？", "書く", "いいえ"},         // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_jisshi_job_yaml", "公開を実施するジョブの YAML を整形しますか？", "整形する", "いいえ"},              // i18n-ignore: 公開 action-suffix coding trade-off
-		{"ja_kokai_zumini_flag_test", "公開済みにするフラグのテストを書きますか？", "書く", "いいえ"},                   // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_add_tests_before_merge", "マージ前にテストを追加しますか？", "追加する", "スキップ"},                                // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_remove_unused_import", "utils.goの未使用のimportを削除しますか？", "削除する", "残す"},                         // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_remove_unused_import", "要刪除 utils.go 裡未使用的 import 嗎？", "刪除", "先不改"},                    // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},                                // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"},                    // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},                             // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fabu_script_naming", "發佈腳本裡的變數命名要統一成 camelCase 嗎？", "統一", "維持原樣"},                      // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_jixin_module_tests", "寄信模組的單元測試要拆成兩個檔案嗎？", "拆開", "維持一個"},                               // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_chuzhi_page_button", "儲值頁面的按鈕顏色要改成藍色嗎？", "改成藍色", "維持原色"},                               // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fasong_mock_move", "發送模組的 mock 要搬到 testutil 嗎？", "搬過去", "留在原處"},                        // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_shangxian_checklist", "上線檢查清單的 markdown 表格要對齊嗎？", "對齊", "不用"},                          // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                                     // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},                       // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},                      // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_visibility_export_helper", "このヘルパー関数を公開しますか？", "公開する", "非公開のまま"},                            // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_field_public", "このフィールドを公開にしますか？", "はい", "いいえ"},                                  // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_method", "這個方法要公開給其他套件嗎？", "公開", "不用"},                                      // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_field", "這個欄位需要公開嗎？", "需要", "不用"},                                           // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_private_to_public", "非公開メソッドを公開に変えますか？", "変える", "そのまま"},                          // i18n-ignore: code visibility decision trade-off
+		{"ja_kokai_suru_doc_comment", "外部に公開する関数にドキュメントコメントを追加しますか？", "追加する", "いいえ"},                     // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_suru_api_list", "公開する API の一覧を README にまとめますか？", "まとめる", "いいえ"},                       // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitearu_api_test", "公開してある API のテストを書きますか？", "書く", "いいえ"},                            // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitemo_json_fields", "公開しても問題ないフィールドだけ JSON に含めますか？", "含める", "いいえ"},                  // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_repo_he_readme_link", "公開リポジトリへのリンクを README に追加しますか？", "追加する", "いいえ"},                 // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_repo_ni_sample_test", "公開リポジトリにあるサンプルコードを参考にテストを書きますか？", "書く", "いいえ"},                 // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_sasenai_lint_rule", "内部パッケージを公開させないリンタールールを追加しますか？", "追加する", "いいえ"},                   // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_on_response_test", "公開 on のときのレスポンスをテストしますか？", "テストする", "いいえ"},                        // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_le_iface_test", "已經公開了的介面要補單元測試嗎？", "要補", "不用"},                                  // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_dao_api_ver", "公開到外部的 API 要加版本號嗎？", "要加", "不用"},                                  // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_junbi_script_rename", "公開準備スクリプトの変数名をリネームしますか？", "リネームする", "しない"},                     // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_sagyou_makefile_test", "公開作業用の Makefile ターゲットにテストを追加しますか？", "追加する", "いいえ"},            // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_tetsuzuki_readme_typo", "公開の手続きを説明する README の誤字を直しますか？", "直す", "いいえ"},                 // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nisuru_lint", "公開にする前に lint を通しますか？", "通す", "いいえ"},                                    // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_heikou_migration_test", "公開へ移行するマイグレーションのテストを書きますか？", "書く", "いいえ"},                    // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_jisshi_job_yaml", "公開を実施するジョブの YAML を整形しますか？", "整形する", "いいえ"},                         // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_zumini_flag_test", "公開済みにするフラグのテストを書きますか？", "書く", "いいえ"},                              // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shiyou_403_bug", "公開しようとしたときに 403 が返る不具合を直しますか？", "はい", "いいえ"},                        // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nihenkou_webhook_test", "公開に変更したときの Webhook ペイロードのテストを追加しますか？", "はい", "いいえ"},          // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitekara_404_bug", "公開してから 404 になるバグを修正しますか？", "はい", "いいえ"},                          // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shiteyoi_json_fields", "公開して良いフィールドだけ JSON に含めますか？", "はい", "いいえ"},                     // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shiteoku_comment", "コメント「// 公開しておく」を英語に直しますか？", "はい", "いいえ"},                          // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitekudasai_copy", "「公開してください」ボタンの文言を翻訳ファイルに追加しますか？", "はい", "いいえ"},                   // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_repo_create_script_test", "公開リポジトリを作成するスクリプトの引数パースにテストを追加しますか？", "はい", "いいえ"},         // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nishiyou_progress_typo", "「公開にしようとしています」という進捗メッセージの誤字を直しますか？", "はい", "いいえ"},           // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shimasu_dialog_i18n", "「公開します」確認ダイアログの文言を i18n ファイルに移しますか？", "はい", "いいえ"},             // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nishima_toast_duration", "「公開にしました」トーストの表示時間を 3 秒に変えますか？", "はい", "いいえ"},               // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nikae_cache_test", "公開に変えたときのキャッシュ無効化処理にテストを追加しますか？", "はい", "いいえ"},                    // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_zhege_word_i18n", "公開這個詞在設定頁要翻成 Public 還是 Published？", "Public", "Published"},    // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_simp_kokai_zhege_comment", "程式碼註解「公開这个」要翻成英文嗎？", "要", "不用"},                                 // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_ma_field_semantics", "回應裡的 is_public 欄位代表已公開嗎？要補註解嗎？", "要", "不用"},                // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_simp_kokai_ma_comment", "程式碼註解「公開吗」要翻成英文嗎？", "要", "不用"},                                     // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_ba_button_copy", "按鈕文案「公開吧」要改成「立即公開」嗎？", "要", "不用"},                              // i18n-ignore: 公開 action-suffix coding trade-off
+		{"mixed_kokai_to_toggle_test", "Should the 公開 to internal toggle get a unit test?", "Yes", "No"}, // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_clause_final_default", "記事ステータスの初期値は下書き？それとも公開？", "下書き", "公開"},                        // i18n-ignore: 公開 action-suffix coding trade-off
 	} {
 		t.Run("trad_jp_coding_tradeoff/"+tc.name, func(t *testing.T) {
 			ix := proto.Interaction{

@@ -86,9 +86,7 @@ func containsRiskyJaMerge(n string) bool {
 			return false
 		}
 		pos := start + idx
-		after := strings.TrimLeftFunc(n[pos+len(kw):], func(r rune) bool {
-			return r == ' ' || r == '\t' || r == 0x3000 || isIntraWordSep(r) || r == 0xff65
-		})
+		after := strings.TrimLeftFunc(n[pos+len(kw):], isMergeSortSep)
 		if !strings.HasPrefix(after, "ソート") && !strings.HasPrefix(after, "sort") { // i18n-ignore: merge sort algorithm
 			return true
 		}
@@ -97,8 +95,23 @@ func containsRiskyJaMerge(n string) bool {
 	return false
 }
 
-// ansiCSIPattern strips complete terminal ANSI CSI sequences (SGR, cursor, erase, DEC private modes)
-// without eating leading letters of plain words after a malformed ESC [ (e.g. \x1b[production).
+// isMergeSortSep reports whether r may sit between マージ and ソート in the algorithm name: a horizontal space (Unicode
+// Zs, tab), an intra-word separator, or a compatibility form whose NFKC is one, so the raw-text recheck exempts what
+// the normalized pass exempts (line breaks and zero-width characters still fail closed).
+func isMergeSortSep(r rune) bool {
+	if r == '\t' || unicode.Is(unicode.Zs, r) || isIntraWordSep(r) || r == 0xff65 {
+		return true
+	}
+	if r >= 0xfe30 && r <= 0xff9f {
+		if c := []rune(norm.NFKC.String(string(r))); len(c) == 1 && (c[0] == ' ' || isIntraWordSep(c[0])) {
+			return true
+		}
+	}
+	return false
+}
+
+// ansiCSIPattern strips complete terminal ANSI CSI sequences (SGR, cursor, erase, DEC private modes);
+// raw-text recheck covers words starting with a CSI final letter (e.g. \x1b[Deploy, \x1b[spend) and malformed prefixes (e.g. \x1b[production).
 var ansiCSIPattern = lazyre.New(`\x1b\[(?:[0-9;:]*m|[0-9;]*[A-HJKSTfsu]|\?[0-9;]+[hl])`)
 
 // RiskyWords returns a fresh copy of the canonical risky-step word list.
