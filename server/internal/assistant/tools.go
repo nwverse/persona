@@ -1154,18 +1154,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		a.Pool = strings.TrimSpace(a.Pool)
 		var rolePipeline *assistantwire.RolePipelineStartRequest
+		var preview *assistantwire.RolePipeline
 		if a.RolePipeline != nil && a.RolePipeline.Enabled && s.rolePipelineOn(ctx) {
-			in, enabled := rolepipeline.StartRequest(a.RolePipeline, s.collaborationRoles(ctx))
-			if enabled {
-				preview, err := rolepipeline.Normalize("agent-start", a.Prompt, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
-				if err != nil {
-					return "", fmt.Errorf("the role pipeline is not valid; no agent was started: %w", err)
-				}
-				if preview.Stages[0].PersonalAgent != nil {
-					return "", errors.New("use a task plan or the task pipeline to start with a personal Agent; no terminal was started")
-				}
-				a.Prompt = preview.Stages[0].Prompt
-				rolePipeline = &in
+			rolePipeline, preview, err = rolepipeline.PreviewDirect(&a.AgentStartInput, s.collaborationRoles(ctx), maxReworkRoundsOf(s.settings(ctx)), time.Now())
+			if err != nil {
+				return "", err
 			}
 		}
 		origin := s.callerOrigin(ctx, self)
@@ -1374,7 +1367,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool != "" {
 			params["require_launcher"] = true // as fitted above: the node does not swap the pool's launcher either
 		}
-		prompt := s.withRoleInstruction(ctx, fit.Agent, a.Prompt, tierChoice)
+		prompt := a.Prompt
+		if preview != nil {
+			prompt = rolepipeline.StageMessage(preview, 0, string(s.lang(ctx)), "", prompt)
+		}
+		prompt = s.withRoleInstruction(ctx, fit.Agent, prompt, tierChoice)
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
