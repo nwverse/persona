@@ -62,6 +62,16 @@ const (
 	pvactClaimTTL = 30 * 24 * time.Hour
 )
 
+// PVactReplyTo resolves a pvact press's answer anchor: the reserved ext carries the real card message, kept separate
+// from the stable idempotent client id; it is removed so it never leaks into the run's stored channel ext.
+func PVactReplyTo(messageID string, ext map[string]string) string {
+	if v := ext[PVactReplyToExt]; v != "" {
+		delete(ext, PVactReplyToExt)
+		return v
+	}
+	return messageID
+}
+
 // ErrViewActionInvalid marks a callback envelope that fails the shared bounds/shape checks.
 var ErrViewActionInvalid = errors.New("invalid view action callback")
 

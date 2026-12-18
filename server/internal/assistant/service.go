@@ -188,9 +188,7 @@ type Service struct {
 	moduleRuntime         modruntime.Runtime
 	moduleChanges         *settings.ModuleChanges
 	// moduleSwitch is the startup switch used by the provider seams (recording, Lark and others).
-	moduleSwitch moduleswitch.Set
-	// secretBox seals provider keys and derives purpose keys such as the pvact callback HMAC.
-	secretBox       *secretkey.Box
+	moduleSwitch    moduleswitch.Set
 	compactRecovery compactRecoveryCache
 	agyNodePush     agyNodeConfigPush
 	botmuxOwnerComp botmuxOwnerRef // the BotMux Owner Union ID, made on first use (agents_display.go)
@@ -687,8 +685,7 @@ func New(o Options) *Service {
 	s.commandGate = commandgate.New(commandGateHost{s}, s.mcpChanges.Notify)
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
-	s.secretBox = secretkey.NewWithFallback(o.SecretKey)
-	s.models().SetModelsSecret(s.secretBox)
+	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
 	convtags.Routes(s.handle, s.tagEditor())
 	convorganize.Routes(s.handle, tagsHost{s, s})
