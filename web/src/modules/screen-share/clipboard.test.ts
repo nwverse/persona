@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The clipboard between the browser and the live screen (#34991): what the remote copies lands here, Ctrl/Cmd+V sends
-// this clipboard before V reaches the remote, and a refusing browser leaves the panel's way.
+// this clipboard before V reaches the remote, and a refused write waits for the next gesture.
 import { describe, expect, it, vi } from "vitest";
-import { clipboardSync, isPasteKey, PASTE_DELAY_MS, type ClipboardRFB, type ClipboardState, type LocalClipboard } from "./clipboard";
+import { clipboardSync, GESTURE_RETRY_MS, isPasteKey, PASTE_DELAY_MS, PASTE_WAIT_MS, pasteCatcher, type ClipboardRFB, type ClipboardState, type LocalClipboard } from "./clipboard";
 
 class FakeRFB extends EventTarget implements ClipboardRFB {
   pasted: string[] = [];
@@ -26,7 +26,7 @@ const flush = async () => {
 };
 const keydown = (init: KeyboardEventInit) => new KeyboardEvent("keydown", { code: "KeyV", key: "v", ...init });
 
-function setup(local: LocalClipboard, opts: { control?: boolean; fallback?: (t: string) => Promise<boolean> } = {}) {
+function setup(local: LocalClipboard, opts: { control?: boolean; catchPaste?: () => Promise<string | null> } = {}) {
   const rfb = new FakeRFB();
   const states: ClipboardState[] = [];
   let control = opts.control ?? true;
@@ -36,7 +36,7 @@ function setup(local: LocalClipboard, opts: { control?: boolean; fallback?: (t: 
     local,
     inControl: () => control,
     onState: (s) => states.push(s),
-    writeFallback: opts.fallback,
+    catchPaste: opts.catchPaste,
     wait: async (ms) => void waits.push(ms),
   });
   return { rfb, sync, states, waits, last: () => states.at(-1)!, setControl: (on: boolean) => (control = on) };
@@ -66,26 +66,44 @@ describe("remote → this clipboard", () => {
     expect(last()).toMatchObject({ remote: "héllo 中文 🙂", copied: true });
   });
 
-  it("keeps it for the panel when the browser refuses, and the panel's Copy falls back to a click's copy", async () => {
+  it("writes a refused text on the next gesture on the screen, once, and not after GESTURE_RETRY_MS", async () => {
+    let allowed = false;
     const write = vi.fn(async () => {
-      throw new DOMException("not allowed", "NotAllowedError");
+      if (!allowed) throw new DOMException("no gesture", "NotAllowedError");
     });
-    const fallback = vi.fn(async () => true);
-    const { rfb, sync, last } = setup({ write }, { fallback });
-    rfb.copy("token-123");
+    let t = 1000;
+    const rfb = new FakeRFB();
+    const states: ClipboardState[] = [];
+    const sync = clipboardSync({ rfb, local: { write }, inControl: () => true, onState: (s) => states.push(s), now: () => t });
+    rfb.copy("late write");
     await flush();
-    expect(last()).toMatchObject({ remote: "token-123", copied: false });
-    expect(await sync.copyRemote()).toBe(true);
-    expect(fallback).toHaveBeenCalledWith("token-123");
-    expect(last().copied).toBe(true);
+    expect(states.at(-1)?.copied).toBe(false);
+    allowed = true; // a click: the browser lets the page write now
+    sync.gesture();
+    await flush();
+    expect(write).toHaveBeenLastCalledWith("late write");
+    expect(states.at(-1)?.copied).toBe(true);
+    sync.gesture();
+    expect(write).toHaveBeenCalledTimes(2); // once only
+
+    allowed = false;
+    rfb.copy("too old");
+    await flush();
+    t += GESTURE_RETRY_MS + 1;
+    allowed = true;
+    sync.gesture();
+    await flush();
+    expect(write).toHaveBeenCalledTimes(3); // the refused try only: something may have been copied here since
+    expect(states.at(-1)?.copied).toBe(false);
   });
 
-  it("a browser with no Async Clipboard keeps the text too", async () => {
+  it("a browser with no Async Clipboard keeps the text, not copied", async () => {
     const { rfb, sync, last } = setup({});
     rfb.copy("x");
     await flush();
+    sync.gesture();
+    await flush();
     expect(last()).toMatchObject({ remote: "x", copied: false });
-    expect(await sync.copyRemote()).toBe(false);
   });
 
   it("stops listening when stopped", async () => {
@@ -100,7 +118,7 @@ describe("remote → this clipboard", () => {
 describe("this clipboard → remote", () => {
   it("Ctrl+V reads this clipboard, sends it, waits, then presses V on the remote", async () => {
     const { rfb, sync, waits } = setup({ read: async () => "from here" });
-    expect(sync.key(keydown({ ctrlKey: true }))).toBe(true);
+    expect(sync.key(keydown({ ctrlKey: true }))).toBe("taken");
     await flush();
     expect(rfb.log).toEqual(["paste:from here", "key:76"]);
     expect(rfb.keys).toEqual([[0x76, "KeyV", undefined]]);
@@ -110,7 +128,7 @@ describe("this clipboard → remote", () => {
   it("Ctrl+Shift+V presses Shift's V, and text the remote already holds is not sent again", async () => {
     const { rfb, sync, waits } = setup({ read: async () => "same", write: async () => {} });
     rfb.copy("same");
-    expect(sync.key(keydown({ ctrlKey: true, shiftKey: true, key: "V" }))).toBe(true);
+    expect(sync.key(keydown({ ctrlKey: true, shiftKey: true, key: "V" }))).toBe("taken");
     await flush();
     expect(rfb.pasted).toEqual([]);
     expect(rfb.keys).toEqual([[0x56, "KeyV", undefined]]);
@@ -129,15 +147,14 @@ describe("this clipboard → remote", () => {
     expect(rfb.pasted).toEqual(["A", "A"]);
   });
 
-  it("a refused read says so for the panel and still presses V (the remote pastes its own clipboard)", async () => {
-    const { rfb, sync, last } = setup({
+  it("a refused read still presses V (the remote pastes its own clipboard)", async () => {
+    const { rfb, sync } = setup({
       read: async () => {
         throw new DOMException("denied", "NotAllowedError");
       },
     });
-    expect(sync.key(keydown({ metaKey: true }))).toBe(true);
+    expect(sync.key(keydown({ metaKey: true }))).toBe("taken");
     await flush();
-    expect(last().readRefused).toBe(true);
     expect(rfb.pasted).toEqual([]);
     expect(rfb.keys).toEqual([[0x76, "KeyV", undefined]]);
   });
@@ -152,14 +169,53 @@ describe("this clipboard → remote", () => {
     expect(none.sync.key(keydown({ ctrlKey: true }))).toBe(false);
   });
 
-  it("the panel's box sends only in control", () => {
-    const s = setup({});
-    s.sync.send("typed");
-    expect(s.rfb.pasted).toEqual(["typed"]);
-    expect(s.last().sent).toBe("typed");
-    s.setControl(false);
-    s.sync.send("later");
-    expect(s.rfb.pasted).toEqual(["typed"]);
+});
+
+describe("the browser's own paste", () => {
+  it("takes the text the native paste carries, with no read and no prompt, and leaves the key's default to the browser", async () => {
+    const read = vi.fn(async () => "never asked");
+    const { rfb, sync } = setup({ read }, { catchPaste: async () => "pasted natively" });
+    expect(sync.key(keydown({ ctrlKey: true }))).toBe("native");
+    await flush();
+    expect(read).not.toHaveBeenCalled();
+    expect(rfb.log).toEqual(["paste:pasted natively", "key:76"]);
+  });
+
+  it("falls back to the Async Clipboard read when no paste came", async () => {
+    const { rfb, sync } = setup({ read: async () => "read instead" }, { catchPaste: async () => null });
+    expect(sync.key(keydown({ ctrlKey: true }))).toBe("native");
+    await flush();
+    expect(rfb.pasted).toEqual(["read instead"]);
+  });
+});
+
+describe("pasteCatcher", () => {
+  it("focuses a hidden box at once, resolves with the pasted text, removes it and gives focus back", async () => {
+    const refocus = vi.fn();
+    const caught = pasteCatcher(document, refocus)();
+    const box = document.activeElement as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    const paste = new Event("paste", { cancelable: true }) as Event & { clipboardData: { getData: (t: string) => string } };
+    paste.clipboardData = { getData: (t) => (t === "text/plain" ? "native text" : "") };
+    box.dispatchEvent(paste);
+    expect(await caught).toBe("native text");
+    expect(paste.defaultPrevented).toBe(true);
+    expect(box.isConnected).toBe(false);
+    expect(refocus).toHaveBeenCalledOnce();
+  });
+
+  it("resolves null when no paste comes in time", async () => {
+    vi.useFakeTimers();
+    try {
+      const refocus = vi.fn();
+      const caught = pasteCatcher(document, refocus)();
+      vi.advanceTimersByTime(PASTE_WAIT_MS);
+      expect(await caught).toBeNull();
+      expect(refocus).toHaveBeenCalledOnce();
+      expect(document.querySelector("textarea")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -349,28 +349,28 @@ Only through the hub tunnel, no new externally exposed port:
 
 #### Clipboard, browser shortcuts and the tab title on the web (#34991)
 
-- **Clipboard** (`clipboard.ts`, `ClipboardPanel.tsx`): noVNC 1.7 already speaks both directions on the wire,
-  ServerCutText / ClientCutText and the Extended Clipboard pseudo-encoding (UTF-8; `0xC0A1E5CE`), and the hub and node
-  relay those bytes unchanged. Before #34991 the page never listened to noVNC's `clipboard` event and never called
-  `clipboardPasteFrom`, so nothing crossed. Now, only while the user is in control (noVNC drops both view only):
+- **Clipboard** (`clipboard.ts`): noVNC 1.7 already speaks both directions on the wire, ServerCutText / ClientCutText
+  and the Extended Clipboard pseudo-encoding (`0xC0A1E5CE`, UTF-8), and the hub and node relay those bytes unchanged.
+  Before #34991 the page never listened to noVNC's `clipboard` event and never called `clipboardPasteFrom`, so nothing
+  crossed. Now, only while the user is in control (noVNC drops both view only), and with no control of its own:
   - Remote → here: each text the remote copies goes to this clipboard through the Async Clipboard API. A browser that
-    refuses (no recent gesture, as Safari asks) keeps it for the panel, and the top bar's **Clipboard** button gets a dot.
-  - Here → remote: Ctrl+V or Cmd+V on the screen is taken before noVNC sees it; the page reads this clipboard (the key
-    press is the gesture every browser asks for), sends it, waits 120 ms for an Extended Clipboard server to fetch it,
-    then presses V on the remote, whose modifier already went down. Text the remote already holds is not sent again.
-    Coming back to the window, or taking control, sends what changed only where reading needs no prompt
-    (`clipboard-read` granted): the page never shows a permission or paste prompt by itself.
-  - Either refused: the **Clipboard** panel shows what the remote copied with a Copy button, and a box whose text goes to
-    the remote clipboard, as noVNC's own panel, Guacamole's and KasmVNC's do.
-- **Browser shortcuts** (`keys.ts`, `KeysMenu.tsx`): noVNC stops every key it can, so Tab, Ctrl+L and Ctrl+F reach the
-  remote; a browser never gives a page Ctrl/Cmd+T, W, N, Ctrl+Tab or Ctrl+Shift+T. The **Keys** menu offers full screen
-  with the Keyboard Lock API where the browser has it (Chromium; hold Esc to leave), which hands the page those keys too,
-  and sends the same shortcuts by click: Ctrl on a Linux desktop, Cmd (noVNC's Super) on a Mac.
+    refuses for want of a recent gesture (Safari) gets it on the next click or key press on the screen, within 30 s; any
+    later, something copied here since could be overwritten.
+  - Here → remote: Ctrl+V or Cmd+V on the screen is kept from noVNC (which would cancel it) and focus moves to a hidden
+    box for that key press, so the browser's own paste lands there. Its `paste` event carries the text with no
+    permission and no prompt in any browser. Where none comes, the Async Clipboard read is tried. The text goes over,
+    the page waits 120 ms for an Extended Clipboard server to fetch it, then presses V on the remote, whose modifier
+    already went down. Text the remote already holds is not sent again. Coming back to the window, or taking control,
+    sends what changed only where reading needs no prompt (`clipboard-read` granted).
+- **Browser shortcuts**: noVNC stops every key it can, so Tab, Ctrl+L and Ctrl+F reach the remote. A browser never
+  gives a page Ctrl/Cmd+T, W, N, Ctrl+Tab or Ctrl+Shift+T: those still work on this browser's own tabs. Full screen
+  with the Keyboard Lock API (Chromium) and sending them from a menu wait on the screen page's UI-governance audit (a
+  manual clipboard panel too), as no new control lands on this standalone page before it.
 - **Tab title** (`title.ts`): the page sets `document.title` to the computer's name and the kind of screen,
   "Studio Desktop · Screen (VNC)", with the state after it while not live (Connecting, Sign-in needed, Disconnected). A
   page an app embeds or a chat's side panel shows keeps its title. The computer's page and its terminal spaces name the
   computer in the App's tab title too (`onMachineTitle`).
-- **Tests**: `clipboard.test.ts`, `keys.test.ts`, `title.test.ts`, `ScreenView.clipboard.test.tsx`.
+- **Tests**: `clipboard.test.ts`, `title.test.ts`, `ScreenView.clipboard.test.tsx`.
 
 ### Native client in the App (#1343, `apple/Modules/ScreenShare/`, the `screen-share` module)
 

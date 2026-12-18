@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-// The live screen's clipboard, keys and tab title on the web page (#34991): a Linux desktop's VNC copies onto this
-// clipboard, Ctrl+V on the screen sends this clipboard before V, the panel is the way when the browser refuses, and the
-// tab says which computer and whether it is connected.
+// The live screen's clipboard and tab title on the web page (#34991): a Linux desktop's VNC copies onto this clipboard
+// (or on the next click when the browser refused), Ctrl+V on the screen sends this clipboard before V, and the tab says
+// which computer and whether it is connected.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -90,40 +90,39 @@ afterEach(() => {
 });
 
 describe("ScreenView clipboard", () => {
-  it("shows the clipboard and keys only once the user takes control", async () => {
-    await open();
-    expect(host.querySelector("[data-testid=screen-clipboard]")).toBeNull();
-    expect(host.querySelector("[data-testid=screen-keys]")).toBeNull();
-    await takeControl();
-    expect(host.querySelector("[data-testid=screen-clipboard]")).not.toBeNull();
-    expect(host.querySelector("[data-testid=screen-keys]")).not.toBeNull();
-  });
-
   it("puts what the remote copies on this clipboard", async () => {
     const r = await open();
     await takeControl();
     act(() => void r.dispatchEvent(new CustomEvent("clipboard", { detail: { text: "https://example.com/very/long?x=中文" } })));
     await flush();
     expect(clipboard.writeText).toHaveBeenCalledWith("https://example.com/very/long?x=中文");
-    expect(host.querySelector("[data-testid=screen-clipboard-new]")).toBeNull();
   });
 
-  it("marks the button and keeps the text in the panel when the browser refuses", async () => {
-    clipboard.writeText.mockRejectedValue(new DOMException("no gesture", "NotAllowedError"));
+  it("writes a refused remote copy on the next click on the screen", async () => {
+    clipboard.writeText.mockRejectedValueOnce(new DOMException("no gesture", "NotAllowedError"));
     const r = await open();
     await takeControl();
     act(() => void r.dispatchEvent(new CustomEvent("clipboard", { detail: { text: "copied there" } })));
     await flush();
-    expect(host.querySelector("[data-testid=screen-clipboard-new]")).not.toBeNull();
-    act(() => (host.querySelector("[data-testid=screen-clipboard]") as HTMLButtonElement).click());
-    expect((host.querySelector("[data-testid=screen-clipboard-remote]") as HTMLTextAreaElement).value).toBe("copied there");
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    act(() => void r.canvas.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    await flush();
+    expect(clipboard.writeText).toHaveBeenCalledTimes(2);
+    expect(clipboard.writeText).toHaveBeenLastCalledWith("copied there");
   });
 
-  it("Ctrl+V on the screen sends this clipboard, then V, and noVNC never sees the press", async () => {
+  it("adds no control to the bar: the clipboard works by itself", async () => {
+    await open();
+    await takeControl();
+    expect(host.querySelector("[data-testid=screen-clipboard]")).toBeNull();
+    expect(host.querySelector("[data-testid=screen-keys]")).toBeNull();
+  });
+
+  it("Ctrl+V on the screen sends this clipboard, then V, and noVNC never sees the press (no native paste in jsdom: the read)", async () => {
     const r = await open();
     await takeControl();
     act(() => void r.canvas.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyV", key: "v", ctrlKey: true, bubbles: true, cancelable: true })));
-    await act(async () => { await new Promise((res) => setTimeout(res, 200)); });
+    await act(async () => { await new Promise((res) => setTimeout(res, 600)); });
     expect(clipboard.readText).toHaveBeenCalled();
     expect(r.pasted).toEqual(["local text"]);
     expect(r.keys).toEqual([[0x76, "KeyV", undefined]]);
@@ -132,28 +131,6 @@ describe("ScreenView clipboard", () => {
     expect(r.keys.at(-1)).toEqual([0, "KeyL", true]);
   });
 
-  it("the panel's box sends text when reading is refused", async () => {
-    clipboard.readText.mockRejectedValue(new DOMException("denied", "NotAllowedError"));
-    const r = await open();
-    await takeControl();
-    act(() => (host.querySelector("[data-testid=screen-clipboard]") as HTMLButtonElement).click());
-    const draft = host.querySelector("[data-testid=screen-clipboard-draft]") as HTMLTextAreaElement;
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(draft, "typed by hand");
-      draft.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    act(() => button("发送")!.click());
-    expect(r.pasted).toEqual(["typed by hand"]);
-  });
-
-  it("sends a browser shortcut from the Keys menu with Ctrl on a Linux desktop", async () => {
-    const r = await open();
-    await takeControl();
-    act(() => (host.querySelector("[data-testid=screen-keys]") as HTMLButtonElement).click());
-    const item = [...document.querySelectorAll("[role=menuitem]")].find((el) => el.textContent?.includes("关闭标签页")) as HTMLElement;
-    act(() => item.click());
-    expect(r.keys).toEqual([[0xffe3, null, true], [0x77, null, undefined], [0xffe3, null, false]]);
-  });
 });
 
 describe("ScreenView tab title", () => {

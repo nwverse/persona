@@ -4,12 +4,15 @@
 // page do with its own clipboard decides the rest:
 //
 // - Remote → here: each text the remote desktop copies is written to this clipboard (Async Clipboard API). A browser
-//   that refuses (no recent key press or click, as Safari asks) keeps it for the clipboard panel's Copy button.
-// - Here → remote: Ctrl/Cmd+V while in control reads this clipboard (the key press is the gesture every browser asks
-//   for), sends it, then presses V on the remote so its app pastes it. Coming back to the page sends what changed, but
-//   only where reading is already allowed: it never asks for permission or shows a paste prompt by itself.
-// - Either way refused: the panel's boxes copy and send by hand (as noVNC's own clipboard panel, Guacamole's and
-//   KasmVNC's do).
+//   that refuses (no recent key press or click, as Safari asks) writes it on the next click or key press on the
+//   screen (`gesture`), within GESTURE_RETRY_MS: later, it could overwrite something copied here since.
+// - Here → remote: Ctrl/Cmd+V while in control lets the browser paste natively into a hidden box (`catchPaste`): its
+//   `paste` event carries the text with no permission and no prompt in any browser (Guacamole's and xterm.js's way).
+//   Where no paste comes, the Async Clipboard read is tried (the key press is the gesture it asks for). The text goes
+//   over, then V is pressed on the remote so its app pastes it. Coming back to the page sends what changed, but only
+//   where reading is already allowed: it never asks for permission or shows a paste prompt by itself.
+// A manual clipboard panel (noVNC's, Guacamole's and KasmVNC's way) waits on the screen page's UI-governance audit
+// (#34991's follow-up); everything here works without a control.
 
 /** The part of noVNC's RFB this uses. */
 export type ClipboardRFB = Pick<EventTarget, "addEventListener" | "removeEventListener"> & {
@@ -47,17 +50,17 @@ export type ClipboardState = {
   copied: boolean;
   /** The last text sent to the remote clipboard. */
   sent: string | null;
-  /** The browser refused to read its clipboard: the panel's box is the way left. */
-  readRefused: boolean;
 };
 
-export const emptyClipboard: ClipboardState = { remote: null, copied: false, sent: null, readRefused: false };
+export const emptyClipboard: ClipboardState = { remote: null, copied: false, sent: null };
 
 const XK_v = 0x76;
 const XK_V = 0x56;
 /** How long the remote gets to take the text before V is pressed there. With the Extended Clipboard the server asks
  *  for the text after a notify, a round trip; pressed at once, the remote app could paste what was there before. */
 export const PASTE_DELAY_MS = 120;
+/** How long after the remote copied a refused text the next gesture on the screen still writes it here. */
+export const GESTURE_RETRY_MS = 30_000;
 
 /** Whether a key press is the paste shortcut: Ctrl+V or Cmd+V (Shift too, a terminal's paste), not with Alt. */
 export function isPasteKey(e: Pick<KeyboardEvent, "code" | "key" | "ctrlKey" | "metaKey" | "altKey">): boolean {
@@ -66,14 +69,14 @@ export function isPasteKey(e: Pick<KeyboardEvent, "code" | "key" | "ctrlKey" | "
 }
 
 export type ClipboardSync = {
-  /** Copies the remote text here from a click (the panel's Copy): true once it is on this clipboard. */
-  copyRemote(): Promise<boolean>;
-  /** Sends text to the remote clipboard (the panel's box). */
-  send(text: string): void;
+  /** A click or key press on the screen: a remote text the browser refused to write goes now, inside the gesture. */
+  gesture(): void;
   /** Coming back to the page: what this clipboard holds now goes over when reading needs no prompt and it changed. */
   pull(): Promise<void>;
-  /** A key press on the screen; true when it was the paste shortcut and is taken (the caller stops the event). */
-  key(e: KeyboardEvent): boolean;
+  /** A key press on the screen. "native": the paste shortcut, left to the browser to paste into the hidden box (the
+   *  caller stops it reaching noVNC, but not its default); "taken": the paste shortcut, handled here (the caller stops
+   *  it and its default); false: not for the clipboard. */
+  key(e: KeyboardEvent): "native" | "taken" | false;
   stop(): void;
 };
 
@@ -82,25 +85,30 @@ export function clipboardSync({
   local,
   inControl,
   onState,
-  writeFallback,
+  catchPaste,
   wait = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = () => Date.now(),
 }: {
   rfb: ClipboardRFB;
   local: LocalClipboard;
   inControl: () => boolean;
-  onState: (s: ClipboardState) => void;
-  /** A copy that needs no Async Clipboard (a click's execCommand), for the Copy button only. */
-  writeFallback?: (text: string) => Promise<boolean>;
+  /** What the sync knows, after each change (tests read it; the page shows nothing of it). */
+  onState?: (s: ClipboardState) => void;
+  /** Called during the paste shortcut's keydown: moves focus where the browser's own paste lands and resolves with
+   *  its text, or null when none came (an empty or non-text clipboard). */
+  catchPaste?: () => Promise<string | null>;
   wait?: (ms: number) => Promise<void>;
+  now?: () => number;
 }): ClipboardSync {
   let state = emptyClipboard;
   let stopped = false;
   let remoteHas: string | null = null; // what the remote clipboard holds as far as this page knows: copied there, or sent
+  let pending: { text: string; at: number } | null = null; // a remote text the browser refused to write, for the next gesture
 
   const set = (s: Partial<ClipboardState>) => {
     if (stopped) return;
     state = { ...state, ...s };
-    onState(state);
+    onState?.(state);
   };
   const write = async (text: string): Promise<boolean> => {
     if (!local.write) return false;
@@ -132,22 +140,28 @@ export function clipboardSync({
     const text = (e as CustomEvent<{ text?: string }>).detail?.text;
     if (typeof text !== "string") return;
     remoteHas = text;
+    pending = null;
     set({ remote: text, copied: false });
+    const at = now();
     void write(text).then((ok) => {
-      if (ok && state.remote === text) set({ copied: true });
+      if (state.remote !== text) return;
+      if (ok) set({ copied: true });
+      else pending = { text, at };
     });
   };
   rfb.addEventListener("clipboard", onClipboard);
 
   return {
-    async copyRemote() {
-      const text = state.remote;
-      if (text === null) return false;
-      const ok = (await write(text)) || (writeFallback ? await writeFallback(text) : false);
-      if (ok && state.remote === text) set({ copied: true });
-      return ok;
+    gesture() {
+      const p = pending;
+      if (!p || stopped || !inControl()) return;
+      pending = null;
+      if (now() - p.at > GESTURE_RETRY_MS) return;
+      // called inside the event handler: the write starts while the gesture counts
+      void write(p.text).then((ok) => {
+        if (ok && state.remote === p.text) set({ copied: true });
+      });
     },
-    send,
     async pull() {
       if (stopped || !inControl() || !local.read || !local.readAllowed || !(await local.readAllowed())) return;
       const text = await read();
@@ -155,27 +169,60 @@ export function clipboardSync({
     },
     key(e) {
       if (stopped || !inControl() || e.type !== "keydown" || !isPasteKey(e)) return false;
-      if (!local.read) return false; // nothing to read: the key goes on as it is, and pastes the remote's own clipboard
+      // nothing to read: the key goes on as it is, and pastes the remote's own clipboard
+      if (!catchPaste && !local.read) return false;
       const keysym = e.shiftKey ? XK_V : XK_v;
+      const caught = catchPaste?.(); // now, while the key is down: the browser pastes after this handler
       void (async () => {
-        const text = await read();
-        if (text === null) set({ readRefused: true });
-        else {
-          if (state.readRefused) set({ readRefused: false });
-          if (fresh(text)) {
-            send(text);
-            await wait(PASTE_DELAY_MS);
-          }
+        let text = caught ? await caught : null;
+        if (text === null) text = await read();
+        // nothing to send (refused, empty or not text): V alone pastes what the remote holds
+        if (text !== null && fresh(text)) {
+          send(text);
+          await wait(PASTE_DELAY_MS);
         }
         // The modifier went to the remote with its own key press: V there now, down and up (its release here is one
         // noVNC never saw go down, so it drops it).
         if (!stopped && inControl()) rfb.sendKey(keysym, "KeyV");
       })();
-      return true;
+      return caught ? "native" : "taken";
     },
     stop() {
       stopped = true;
       rfb.removeEventListener("clipboard", onClipboard);
     },
+  };
+}
+
+/** How long the hidden box waits for the browser's paste before the Async Clipboard read is tried. */
+export const PASTE_WAIT_MS = 300;
+
+/** The hidden box the browser's own paste lands in (`catchPaste`): focused at once, resolved with the pasted text (or
+ *  null after PASTE_WAIT_MS), then removed and `refocus` called so the screen takes the keys again. */
+export function pasteCatcher(doc: Document, refocus: () => void): () => Promise<string | null> {
+  return () => {
+    const box = doc.createElement("textarea");
+    box.setAttribute("aria-hidden", "true");
+    box.tabIndex = -1;
+    box.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+    doc.body.append(box);
+    box.focus({ preventScroll: true });
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (text: string | null) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        box.remove();
+        refocus();
+        resolve(text);
+      };
+      const timer = setTimeout(() => finish(null), PASTE_WAIT_MS);
+      box.addEventListener("paste", (e) => {
+        const text = e.clipboardData?.getData("text/plain") ?? "";
+        e.preventDefault();
+        finish(text === "" ? null : text);
+      });
+    });
   };
 }
