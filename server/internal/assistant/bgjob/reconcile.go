@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"sort"
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/model"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
@@ -83,6 +85,7 @@ func (m *Module) reconcileHistorySources(ctx context.Context, st Store, now time
 	}
 
 	bySource := make(map[string][]w.Job)
+	coverage := reconcileCoverage{registered: len(jobs)}
 	for _, j := range jobs {
 		bySource[j.ProbeSpec.Source] = append(bySource[j.ProbeSpec.Source], j)
 		if !j.Enabled && j.ObservedState != w.StateCompleted {
@@ -95,7 +98,7 @@ func (m *Module) reconcileHistorySources(ctx context.Context, st Store, now time
 			desired[s.JobKey] = s
 		}
 	}
-	coverage := reconcileCoverage{desired: len(desired), registered: len(jobs)}
+	coverage.desired = len(desired)
 	seen := make(map[string]bool, len(desired))
 
 	for source := range desired {
@@ -285,6 +288,108 @@ func newestJob(jobs []w.Job) w.Job {
 		}
 	}
 	return out
+}
+
+// historyCoverageReport is the main-only read-only coverage view. Source
+// labels pass through the same credential/redaction parser as observations;
+// no probe payloads, summaries or credentials are included.
+type historyCoverageReport struct {
+	Desired         int            `json:"desired"`
+	Registered      int            `json:"registered"`
+	HistoryDisabled bool           `json:"history_disabled,omitempty"`
+	Missing         []string       `json:"missing,omitempty"`
+	Disabled        int            `json:"disabled"`
+	Suspended       int            `json:"reconcile_suspended"`
+	Duplicates      []string       `json:"duplicates,omitempty"`
+	Orphaned        []string       `json:"orphaned,omitempty"`
+	Unroutable      []w.JobID      `json:"unroutable,omitempty"`
+	Management      map[string]int `json:"management_mode"`
+}
+
+func (m Module) historyCoverage(ctx context.Context, st Store) (historyCoverageReport, error) {
+	rs, ok := st.(historyReconcileStore)
+	if !ok {
+		return historyCoverageReport{}, errUnavailable
+	}
+	snapshots := m.snapshots(ctx)
+	if snapshots == nil {
+		return historyCoverageReport{}, errUnavailable
+	}
+	jobs, err := rs.HistorySupervisedJobs(ctx)
+	if err != nil {
+		return historyCoverageReport{}, err
+	}
+	r := historyCoverageReport{Registered: len(jobs), Management: map[string]int{}}
+	desired := map[string]bool{}
+	for _, s := range snapshots {
+		if s.JobKey != "" {
+			desired[s.JobKey] = true
+		}
+	}
+	r.Desired = len(desired)
+	r.HistoryDisabled = len(snapshots) == 1 && snapshots[0].JobKey == "" &&
+		snapshots[0].Expected && snapshots[0].ReasonCode == "intentional_stop"
+	bySource := map[string][]w.Job{}
+	main, _, _, _ := m.host.JobRoute(ctx, "")
+	routable := func(id w.SupervisorID) bool {
+		if id == "" {
+			return false
+		}
+		if string(id) == main {
+			return true
+		}
+		_, _, private, _ := m.host.JobRoute(ctx, string(id))
+		return !private
+	}
+	for _, j := range jobs {
+		bySource[j.ProbeSpec.Source] = append(bySource[j.ProbeSpec.Source], j)
+		mode := j.ManagementMode
+		if mode == "" {
+			mode = "manual"
+		}
+		r.Management[mode]++
+		if !j.Enabled && j.ObservedState != w.StateCompleted {
+			r.Disabled++
+		}
+		if j.ReconcileSuspended {
+			r.Suspended++
+		}
+		if !routable(j.SupervisorID) {
+			r.Unroutable = append(r.Unroutable, j.ID)
+		}
+	}
+	orphans := map[string]bool{}
+	for source, candidates := range bySource {
+		active := 0
+		for _, j := range candidates {
+			if j.ObservedState != w.StateCompleted {
+				active++
+			}
+		}
+		if desired[source] && active > 1 {
+			r.Duplicates = append(r.Duplicates, safeSourceLabel(source))
+		}
+		if !desired[source] && !r.HistoryDisabled {
+			orphans[safeSourceLabel(source)] = true
+		}
+	}
+	for source := range desired {
+		if len(bySource[source]) == 0 {
+			r.Missing = append(r.Missing, safeSourceLabel(source))
+		}
+	}
+	for source := range orphans {
+		r.Orphaned = append(r.Orphaned, source)
+	}
+	sort.Strings(r.Missing)
+	sort.Strings(r.Duplicates)
+	sort.Strings(r.Orphaned)
+	sort.Slice(r.Unroutable, func(i, j int) bool { return r.Unroutable[i] < r.Unroutable[j] })
+	return r, nil
+}
+
+func safeSourceLabel(source string) string {
+	return model.ParseText(source).Wire()
 }
 
 func (m *Module) logCoverage(c reconcileCoverage) {

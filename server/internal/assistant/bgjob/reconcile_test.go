@@ -82,9 +82,9 @@ func reconcileModule(f *reconcileFixture) *Module {
 func TestResolveJobOwnerPrecedence(t *testing.T) {
 	eligible := func(id string) bool { return id == "main" || id == "bg" || id == "explicit" }
 	tests := []struct {
-		name                       string
-		binding, mode, current     string
-		background, main, want     string
+		name                   string
+		binding, mode, current string
+		background, main, want string
 	}{
 		{"explicit binding", "explicit", "managed", "bg", "bg", "main", "explicit"},
 		{"invalid explicit falls back", "gone", "managed", "bg", "bg", "main", "bg"},
@@ -239,6 +239,49 @@ func TestReconcileRemovedSourceGrace(t *testing.T) {
 	m.reconcileHistorySources(t.Context(), f, now.Add(removedSourceGrace+time.Minute))
 	if got := f.jobs["job-1"]; got.Enabled || !got.ReconcileSuspended {
 		t.Fatalf("removed source was not suspended after grace: %+v", got)
+	}
+}
+
+func TestHistoryCoverageStatusReportsGapsWithoutProbePayloads(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(
+		w.JobSnapshot{JobKey: "missing-source", State: w.StateUnavailable},
+		w.JobSnapshot{JobKey: "dup-source", State: w.StateFailed},
+		w.JobSnapshot{JobKey: "ok-source", State: w.StateRunning},
+	)
+	for _, id := range []string{"dup-a", "dup-b"} {
+		f.jobs[id] = w.Job{ID: w.JobID(id), SupervisorID: "bg", ManagementMode: "managed",
+			Enabled: true, ProbeSpec: w.ProbeSpec{Source: "dup-source"}, ObservedState: w.StateFailed}
+	}
+	f.jobs["ok"] = w.Job{ID: "ok", SupervisorID: "bg", ManagementMode: "adopted", Enabled: true,
+		ProbeSpec: w.ProbeSpec{Source: "ok-source"}, ObservedState: w.StateRunning}
+	f.jobs["orphan"] = w.Job{ID: "orphan", SupervisorID: "gone", ManagementMode: "managed",
+		Enabled: false, ReconcileSuspended: true, ProbeSpec: w.ProbeSpec{Source: "removed-source"},
+		ObservedState: w.StatePaused, UpdatedAt: now}
+	m := reconcileModule(f)
+	report, err := m.historyCoverage(t.Context(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Desired != 3 || report.Registered != 4 || len(report.Missing) != 1 ||
+		len(report.Duplicates) != 1 || len(report.Orphaned) != 1 || len(report.Unroutable) != 1 ||
+		report.Disabled != 1 || report.Suspended != 1 || report.Management["managed"] != 3 {
+		t.Fatalf("unexpected coverage: %+v", report)
+	}
+
+	f.caller = w.Caller{Session: "main", Main: true, Trusted: true}
+	raw, err := m.call(t.Context(), "bgjob_status", []byte(`{"job_id":"coverage"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw, `"missing":["missing-source"]`) ||
+		!strings.Contains(raw, `"orphaned":["removed-source"]`) ||
+		!strings.Contains(raw, `"unroutable":["orphan"]`) {
+		t.Fatalf("status JSON lacks coverage facts: %s", raw)
+	}
+	f.caller = w.Caller{Session: "lead", Leader: true, Trusted: true}
+	if _, err := m.call(t.Context(), "bgjob_status", []byte(`{"job_id":"coverage"}`)); !errors.Is(err, errDenied) {
+		t.Fatalf("non-main coverage access: %v", err)
 	}
 }
 

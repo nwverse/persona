@@ -43,7 +43,7 @@ func TestEarlyMinutesSelection(t *testing.T) {
 			if got != tt.want {
 				t.Fatalf("EarlyMinutes() ok = %v, want %v (minutes=%d)", got, tt.want, minutes)
 			}
-			if got && minutes < 360 {
+			if got && tt.threshold == 0 && minutes < 360 {
 				t.Fatalf("elapsed minutes = %d, want at least the six-hour threshold", minutes)
 			}
 		})

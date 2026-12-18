@@ -137,6 +137,17 @@ func (m Module) call(ctx context.Context, name string, args json.RawMessage) (st
 			if decode(args, &ref) != nil || bytes.Equal(bytes.TrimSpace(args), []byte("null")) {
 				return "", errInvalid
 			}
+			if ref.ID == "coverage" {
+				if !c.Main {
+					return "", errDenied
+				}
+				report, err := m.historyCoverage(ctx, st)
+				if err != nil {
+					return "", errUnavailable
+				}
+				data, err := json.Marshal(report)
+				return string(data), err
+			}
 			if ref.ID == "" {
 				jobs, err := st.SupervisorJobs(ctx, c.Session)
 				if err != nil {
