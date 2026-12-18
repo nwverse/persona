@@ -264,7 +264,12 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
-	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
+	rendered, marked := parseRenderedReply(answer, r)
+	if marked && (rendered == nil || !final || quiet || read || end != channel.EndDone || waiting) {
+		rendered = nil
+		answer = i18n.T(l, "hub-bots_chat.card_refused")
+	}
+	if rendered == nil && worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
 		if plain := answerCards(l, s.linkNamer(ctx), answer, false, nil, foot); len(plain) == 1 && plain[0].fallback != "" {
 			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
@@ -306,6 +311,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 			k = prog.kit
 		}
 		s.kitEnd(ctx, k, r.Ext)
+	}
+	if rendered != nil {
+		return f.postRenderedReply(ctx, r, rendered, delivery)
 	}
 	// With answer_new_card the answer is a card of its own at the bottom of the chat (Lark notifies on a new message,
 	// not on an edit) and the progress card folds into the process (#5396); a quiet ending stays in the progress card.

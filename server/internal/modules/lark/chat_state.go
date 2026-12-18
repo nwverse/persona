@@ -40,9 +40,12 @@ const (
 // botThread is a message the bot posted for a target (an agent picked with /agents): replies to it, and messages in its
 // thread, go to that target.
 type botThread struct {
-	Target botTarget `json:"target"`
-	Title  string    `json:"title,omitempty"`
-	At     time.Time `json:"at"`
+	Target       botTarget `json:"target"`
+	Title        string    `json:"title,omitempty"`
+	At           time.Time `json:"at"`
+	ReplyActions []string  `json:"reply_actions,omitempty"`
+	ReplyChat    string    `json:"reply_chat,omitempty"`
+	ReplyThread  string    `json:"reply_thread,omitempty"`
 }
 
 // botState is the chat's state (botStateKey).

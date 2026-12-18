@@ -566,6 +566,37 @@ Defaults (when first turned on) are `main`, `cards`, `reports` and `topic_cot` (
      When a stretch of text or a "备注：" line has lots of escaping (`<` takes 5 bytes in a card) and 6000 characters exceed 24000 bytes, it's cut smaller by bytes, so even a single stretch never pushes a card past 30 KB.
 6. Turns started from Lark and answered in Lark no longer push a "done" notification to the phone (`botAnswered`), and `sync` doesn't send them again.
 
+### Rendered replies
+
+Any trusted integration can send a Card 2.0 reply as a single final answer, `persona-card-v1 <JSON>`.
+The prefix keeps the card and its delivery in one operation on the existing reply channel. This reuses the
+channel's platform fallbacks and deduplication without adding a tool call or a structured field to the Agent
+or MCP protocol.
+
+The prefix (including the space) is reserved only when the entire answer fits on one line after trimming
+surrounding whitespace. An internal carriage return or line feed keeps the whole answer on the ordinary text
+path, even if the first line starts with the prefix. This includes examples with fenced code and pretty-printed
+JSON. To show a one-line example as text, put words before the prefix.
+
+Use `dm` for a private reply and `topic` for a reply in an enrolled topic. For example,
+
+```json
+{"audience":"dm","card":{"schema":"2.0","body":{"elements":[{"tag":"button","text":{"tag":"plain_text","content":"Refresh"},"behaviors":[{"type":"callback","value":{"action":"refresh"}}]}]}}}
+```
+
+The prefix belongs outside the JSON. Send no Markdown fences. Only a successful final answer to a message is eligible.
+The channel checks the audience, uses the run's reply parent and topic with `no_detour`, and posts via `feishu.post`.
+A malformed single-line card or an audience mismatch shows a generic notice. `/read` cannot post a rendered
+reply. Render only content suitable for everyone in the destination.
+
+Use object values on callback behaviors. The key `a` and form field name `a` are reserved for built-in actions.
+Use strings for identifiers. Keep the JSON under 64 KiB and use at most 32 callbacks. The bot binds the sent message
+to its original conversation and the hashes of the offered values in the existing thread history. The first accepted
+owner choice starts a follow-up in that conversation with JSON such as
+`{"event":"card_reply","value":{"action":"refresh"},"form_value":null}`. The button is a conversation input.
+Validate form values and obtain any required approval separately. Return another card for another choice.
+Expired bindings, changed pairings and unavailable sessions require a fresh card.
+
 ## Topic group chats
 
 The bot's chat with the owner is the DM. A group chat is different: anyone in it can write to the bot, and the owner's Persona can reach all of the owner's data. So the bot listens to a group only where the owner has opted in, and then only to the owner, and only inside a topic (#5279: one topic per to-do, see `docs/assistant/todos.md` ("Replies in the thread")).
