@@ -468,10 +468,11 @@ func (n *Node) handOverAssistants() {
 	for _, id := range recovering {
 		for {
 			n.mu.Lock()
-			r := n.recoveryReg().Lookup(id)
+			reg := n.recoveryReg()
+			r := reg.Lookup(id)
 			var done chan struct{}
 			if r != nil {
-				done = r.done
+				done = turnRecoveryDone(reg, r)
 			}
 			n.mu.Unlock()
 			if r == nil || done == nil {

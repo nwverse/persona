@@ -380,7 +380,12 @@ func TestRecoveryMarkerOnlyForMainAndLeaders(t *testing.T) {
 				t.Fatalf("worker recovered on %q", e.Model)
 			}
 			n.mu.Lock()
-			done := n.recoveryReg().Lookup(id).done
+			reg := n.recoveryReg()
+			recovery := reg.Lookup(id)
+			var done chan struct{}
+			if recovery != nil {
+				done = turnRecoveryDone(reg, recovery)
+			}
 			n.mu.Unlock()
 			if done != nil {
 				<-done
@@ -972,10 +977,11 @@ func TestProtectedStrictTaskKeepsOneSameModelRetry(t *testing.T) {
 				t.Fatalf("strict retry changed execution: %+v", retry)
 			}
 			n.mu.Lock()
-			r := n.recoveryReg().Lookup(id)
+			reg := n.recoveryReg()
+			r := reg.Lookup(id)
 			var done chan struct{}
 			if r != nil {
-				done = r.done
+				done = turnRecoveryDone(reg, r)
 			}
 			n.mu.Unlock()
 			if r == nil {
