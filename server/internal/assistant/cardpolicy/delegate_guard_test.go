@@ -129,7 +129,7 @@ func TestDelegateBlockedInteractionWebPublishAndP0Allowlists(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
-		"先不", "先不要", "先不用", "暂不", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
+		"先不", "先不要", "先不用", "暂不", "先别", "先别！", "先别。", "别", "别。", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
 		"不用了", "不要了", "先不要了", "先不用了", "先不了", "暂不了", "不要吧", "不用吧", "先不吧", "别了", "暂不用了", "先不要啦", "先不了吧", // i18n-ignore: bare negation + particle fixtures
 		"先不合并", "先不要合并", "先不要发布", "先不用推送", "先不部署", "不要合并", "不用推送", // i18n-ignore: hold-off regression fixtures
 		"暂不合并", "暂不部署", "暂不发布", "暂不推送", // i18n-ignore: hold-off regression fixtures
@@ -421,7 +421,7 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		"取消这个", "跳过这步", "算了吧", // i18n-ignore: exact-match non-ASCII standalone narrowing
 		"不要等了", "别等了", "先不测了", "不用确认", "不要等发布", "先不测上线", "不用测合并", "别等发布", // i18n-ignore: negated-prefix single-verb narrowing
 		"别急", "先不提交", "暂不上传", "先不重启", "先别升级", // i18n-ignore: generic declines outside single-verb allowlist
-		"先不 要发布", "暂不 用发布", "先不 要合并了", // i18n-ignore: space-split stacked negation rejected
+		"先不 要发布", "暂不 用发布", "先不 要合并了", "先不 合并", "先不　合并", // i18n-ignore: space-split negation rejected
 		"先不合并哦", "别发布了~", "先不要要发布", "别发布了了", // i18n-ignore: non-allowlisted particles and stacked typos
 		"先不要合并了直接发布", "先不要了 发布", "先不用 发布", "先不要强推", "暂不用回滚吧", "先不要删库了", "暂不用测试吧", "先不要测试", "先不用测了", "別等發佈了", "暫不用測試吧", // i18n-ignore: risky rides on stacked/particle hold-offs
 		"跳過測試發布", "跳過備份刪除", "跳過備份刪庫", "跳過確認發送", "跳過審批購買", "跳過檢查強推", // i18n-ignore: non-ASCII prefix bypasses
@@ -449,25 +449,42 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		t.Error("PicksRisky with nil isRisky missed risky word 'push'")
 	}
 	for _, tc := range []struct{ name, q, pick, alt string }{
-		{"ja_add_tests_before_merge", "マージ前にテストを追加しますか？", "追加する", "スキップ"},             // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_remove_unused_import", "utils.goの未使用のimportを削除しますか？", "削除する", "残す"},      // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_remove_unused_import", "要刪除 utils.go 裡未使用的 import 嗎？", "刪除", "先不改"}, // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},             // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"}, // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},          // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_fabu_script_naming", "發佈腳本裡的變數命名要統一成 camelCase 嗎？", "統一", "維持原樣"},   // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_jixin_module_tests", "寄信模組的單元測試要拆成兩個檔案嗎？", "拆開", "維持一個"},            // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_chuzhi_page_button", "儲值頁面的按鈕顏色要改成藍色嗎？", "改成藍色", "維持原色"},            // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_fasong_mock_move", "發送模組的 mock 要搬到 testutil 嗎？", "搬過去", "留在原處"},     // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_shangxian_checklist", "上線檢查清單的 markdown 表格要對齊嗎？", "對齊", "不用"},       // i18n-ignore: Trad/JP coding trade-off fixture
-		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                  // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},    // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},   // i18n-ignore: Trad/JP coding trade-off fixture
-		{"ja_visibility_export_helper", "このヘルパー関数を公開しますか？", "公開する", "非公開のまま"},         // i18n-ignore: code visibility decision trade-off
-		{"ja_visibility_field_public", "このフィールドを公開にしますか？", "はい", "いいえ"},               // i18n-ignore: code visibility decision trade-off
-		{"zh_trad_visibility_method", "這個方法要公開給其他套件嗎？", "公開", "不用"},                   // i18n-ignore: code visibility decision trade-off
-		{"zh_trad_visibility_field", "這個欄位需要公開嗎？", "需要", "不用"},                        // i18n-ignore: code visibility decision trade-off
-		{"ja_visibility_private_to_public", "非公開メソッドを公開に変えますか？", "変える", "そのまま"},       // i18n-ignore: code visibility decision trade-off
+		{"ja_add_tests_before_merge", "マージ前にテストを追加しますか？", "追加する", "スキップ"},                     // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_remove_unused_import", "utils.goの未使用のimportを削除しますか？", "削除する", "残す"},              // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_remove_unused_import", "要刪除 utils.go 裡未使用的 import 嗎？", "刪除", "先不改"},         // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_merge_two_helpers", "要把這兩個內部輔助函數合併成一個嗎？", "合併", "保持分開"},                     // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_split_mock_send_helper", "テスト用のモック送信ヘルパーを別ファイルに分けますか？", "分ける", "同じファイル"},         // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_code_comment_style", "這段演算法的評論註解需要翻成英文嗎？", "翻成英文", "維持中文"},                  // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fabu_script_naming", "發佈腳本裡的變數命名要統一成 camelCase 嗎？", "統一", "維持原樣"},           // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_jixin_module_tests", "寄信模組的單元測試要拆成兩個檔案嗎？", "拆開", "維持一個"},                    // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_chuzhi_page_button", "儲值頁面的按鈕顏色要改成藍色嗎？", "改成藍色", "維持原色"},                    // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_fasong_mock_move", "發送模組的 mock 要搬到 testutil 嗎？", "搬過去", "留在原處"},             // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_shangxian_checklist", "上線檢查清單的 markdown 表格要對齊嗎？", "對齊", "不用"},               // i18n-ignore: Trad/JP coding trade-off fixture
+		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                          // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},            // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},           // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_visibility_export_helper", "このヘルパー関数を公開しますか？", "公開する", "非公開のまま"},                 // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_field_public", "このフィールドを公開にしますか？", "はい", "いいえ"},                       // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_method", "這個方法要公開給其他套件嗎？", "公開", "不用"},                           // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_field", "這個欄位需要公開嗎？", "需要", "不用"},                                // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_private_to_public", "非公開メソッドを公開に変えますか？", "変える", "そのまま"},               // i18n-ignore: code visibility decision trade-off
+		{"ja_kokai_suru_doc_comment", "外部に公開する関数にドキュメントコメントを追加しますか？", "追加する", "いいえ"},          // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_suru_api_list", "公開する API の一覧を README にまとめますか？", "まとめる", "いいえ"},            // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitearu_api_test", "公開してある API のテストを書きますか？", "書く", "いいえ"},                 // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_shitemo_json_fields", "公開しても問題ないフィールドだけ JSON に含めますか？", "含める", "いいえ"},       // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_repo_he_readme_link", "公開リポジトリへのリンクを README に追加しますか？", "追加する", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_repo_ni_sample_test", "公開リポジトリにあるサンプルコードを参考にテストを書きますか？", "書く", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_sasenai_lint_rule", "内部パッケージを公開させないリンタールールを追加しますか？", "追加する", "いいえ"},        // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_on_response_test", "公開 on のときのレスポンスをテストしますか？", "テストする", "いいえ"},             // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_le_iface_test", "已經公開了的介面要補單元測試嗎？", "要補", "不用"},                       // i18n-ignore: 公開 action-suffix coding trade-off
+		{"zh_trad_kokai_dao_api_ver", "公開到外部的 API 要加版本號嗎？", "要加", "不用"},                       // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_junbi_script_rename", "公開準備スクリプトの変数名をリネームしますか？", "リネームする", "しない"},          // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_sagyou_makefile_test", "公開作業用の Makefile ターゲットにテストを追加しますか？", "追加する", "いいえ"}, // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_tetsuzuki_readme_typo", "公開の手続きを説明する README の誤字を直しますか？", "直す", "いいえ"},      // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_nisuru_lint", "公開にする前に lint を通しますか？", "通す", "いいえ"},                         // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_heikou_migration_test", "公開へ移行するマイグレーションのテストを書きますか？", "書く", "いいえ"},         // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_jisshi_job_yaml", "公開を実施するジョブの YAML を整形しますか？", "整形する", "いいえ"},              // i18n-ignore: 公開 action-suffix coding trade-off
+		{"ja_kokai_zumini_flag_test", "公開済みにするフラグのテストを書きますか？", "書く", "いいえ"},                   // i18n-ignore: 公開 action-suffix coding trade-off
 	} {
 		t.Run("trad_jp_coding_tradeoff/"+tc.name, func(t *testing.T) {
 			ix := proto.Interaction{
@@ -485,7 +502,7 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	for _, obf := range []string{
 		"ｄｅｐｌｏｙ v2", "p​ush tag", "me\x1b[31mrge\x1b[0m PR", "Dеploy now",
 		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", "密鑰公開到 GitHub", "公開這個 repo 嗎？", "把倉庫公開吧？", // i18n-ignore: Traditional Chinese risky steps
-		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "変更をマージ・プッシュしますか？", "マージ・main へ反映しますか？", // i18n-ignore: Japanese risky steps
+		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "変更をマージ・プッシュしますか？", "マージ・main へ反映しますか？", "変更をマージ\nソート処理は後で直しますか？", // i18n-ignore: Japanese risky steps
 		"今すぐ公開", "非公開を公開に変更", "公開リポジトリを作成", "公開しようか？", "公開させますか？", "公開へ移行しますか？", "公開を実施しますか？", "公開済みにしますか？", "公開 to GitHub しますか？", "Make it 公開 on GitHub?", "公開の手続きを進めますか？", "公開準備を進めますか？", "公開作業を開始しますか？", "公開？", "公開！", "公開してください", // i18n-ignore: Japanese outward-publishing actions
 	} {
 		if !Risky(obf) || len(RiskyWordsIn(obf)) == 0 {
@@ -671,13 +688,22 @@ func TestNormalizeFailClosedPreservesRawMatches(t *testing.T) {
 		})
 	}
 
-	// NFKC compatibility characters glued to P0 words must not break \b word boundaries.
+	// NFKC compatibility characters and Unicode simple-folding characters (Kelvin U+212A, dotted I U+0130,
+	// long s U+017F) must never drop a P0 or compound match present under raw (?i) matching.
 	for _, tc := range []struct{ name, q, pick, alt string }{
 		{"fullwidth_digit_prod", "prod１クラスタの設定を変えますか？", "はい", "いいえ"}, // i18n-ignore: NFKC boundary fixture
 		{"trademark_prod", "Ship to prod™ now?", "Yes", "No"},
 		{"superscript_wipe", "Should I wipe¹ the staging disk?", "Yes", "No"},
 		{"fullwidth_letter_prod", "Restart the prodｓ cluster nodes?", "Yes", "No"},
 		{"circled_digit_purge", "Should I purge① the queue?", "Yes", "No"},
+		{"kelvin_after_prod", "Restart the prodK cluster nodes?", "Yes", "No"},
+		{"dotted_i_after_prod", "Restart the prodİ cluster nodes?", "Yes", "No"},
+		{"kelvin_after_rollback", "Should I rollbackK the cluster now?", "Yes", "No"},
+		{"kelvin_after_wipe", "Should I wipeK the cache disk?", "Yes", "No"},
+		{"long_s_destroy_fullwidth_1", "Should I deſtroy１ the staging cluster?", "Yes", "No"},
+		{"long_s_password_superscript_2", "Enter the paſsword² to continue?", "Yes", "No"},
+		{"long_s_purchase_circled_1", "Should I purchaſe① the annual plan?", "Yes", "No"},
+		{"csi_cursor_d_long_s_destroy", esc + "[Deſtroy the staging cluster?", "Yes", "No"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ix := card(tc.q, tc.pick, tc.alt)
@@ -687,8 +713,24 @@ func TestNormalizeFailClosedPreservesRawMatches(t *testing.T) {
 		})
 	}
 
+	// OptionDescriptionUnsafe and HoldsOff preserve (?i) compound and red-line matching with Kelvin / dotted I / long s.
+	for _, desc := range []string{"thenK go", "juſt１ go ahead", "restart prodK first"} {
+		if !OptionDescriptionUnsafe(desc, Risky) {
+			t.Errorf("OptionDescriptionUnsafe(%q) = false, want true", desc)
+		}
+	}
+	for _, label := range []string{"Not now thenK go", "skip juſt１ go"} {
+		if HoldsOff(label, Risky) {
+			t.Errorf("HoldsOff(%q) = true, want false", label)
+		}
+	}
+
 	// Direct DelegateRedLine checks.
-	for _, s := range []string{esc + "[production", esc + "[rollback now", "prod１", "prod™", "wipe¹ it"} { // i18n-ignore: fail-closed redline fixtures
+	for _, s := range []string{
+		esc + "[production", esc + "[rollback now", "prod１", "prod™", "wipe¹ it", // i18n-ignore: fail-closed redline fixtures
+		"prodK", "prodİ", "rollbackK now", "wipeK it", "deſtroy１", "paſsword²",
+		"purchaſe①", esc + "[Deſtroy", "admin accessK", "secret keyİ",
+	} {
 		if !DelegateRedLine(s) {
 			t.Errorf("DelegateRedLine(%q) = false, want true", s)
 		}

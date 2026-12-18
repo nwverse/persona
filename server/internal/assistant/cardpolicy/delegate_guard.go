@@ -50,6 +50,11 @@ var (
 
 	// holdOffCompoundPattern rejects compound or continuation clauses that can hide a risky step after a hold-off prefix.
 	holdOffCompoundPattern = lazyre.New(`[,，;；、&+/|\n\r]|->|→|\b(?:then|and|instead|just|force|proceed|actually|still|anyway)\b|直接|继续|繼續|强制|強制|改为|改為|转而|轉而|而是|然后|然後|并且|並且|立刻|马上|馬上|执行|執行|してから|てから|して`) // i18n-ignore: compound hold-off guard
+	// rawFoldRedLine / rawFoldCompound run on untouched raw text with (?i) Unicode simple folding (matching merge base):
+	// unlike strings.ToLower, (?i) folds U+017F to s and U+212A to k while keeping U+212A and U+0130 non-word for \b.
+	rawFoldRedLine = lazyre.New(`(?i)` + strings.Join(p0ASCIIClauses, "|") +
+		`|\b(?:grant|approve|request)\b[\s\S]{0,48}\b(?:access|permission|role|admin|token|privilege)\b|\b(?:drop|truncate)\b[\s\S]{0,64}\b(?:table|database|schema)\b`)
+	rawFoldCompound = lazyre.New(`(?i)\b(?:then|and|instead|just|force|proceed|actually|still|anyway)\b`)
 	// holdOffStandalone are whole-phrase deferrals that must never carry a risky or P0 red-line verb.
 	// Non-ASCII entries match the whole trimmed option (exact), never as a prefix.
 	holdOffStandalone = []string{
@@ -132,11 +137,11 @@ func redLineText(t string) bool {
 	if c := stripIntraWordPunct(n); c != n && redLineNorm(c) {
 		return true
 	}
-	// Fail closed: normalization must never drop a match present in lower-cased raw text.
-	if raw := strings.ToLower(t); raw != n {
-		return redLineNorm(raw)
+	// Fail closed: normalization must never drop a match present in raw text (including (?i) Unicode simple folding).
+	if raw := strings.ToLower(t); raw != n && redLineNorm(raw) {
+		return true
 	}
-	return false
+	return !isAllASCII(t) && rawFoldRedLine.MatchString(t)
 }
 
 // DelegateHardBlock reports whether any field on ix triggers a P0 delegation red line.
@@ -252,13 +257,13 @@ func OptionDescriptionUnsafe(desc string, isRisky func(...string) bool) bool {
 		return false
 	}
 	n := Normalize(desc)
-	return holdOffCompoundPattern.MatchString(n) || holdOffCompoundPattern.MatchString(strings.ToLower(desc)) || (isRisky != nil && isRisky(desc)) || redLineText(desc)
+	return holdOffCompoundPattern.MatchString(n) || holdOffCompoundPattern.MatchString(strings.ToLower(desc)) || (!isAllASCII(desc) && rawFoldCompound.MatchString(desc)) || (isRisky != nil && isRisky(desc)) || redLineText(desc)
 }
 
 // HoldsOff reports whether label is a short, single-clause deferral ("Don't merge yet", "先不合并", "Not now", "いいえ").
 func HoldsOff(label string, isRisky func(...string) bool) bool {
 	l := Normalize(strings.TrimSpace(label))
-	if l == "" || utf8.RuneCountInString(l) > 16 || holdOffCompoundPattern.MatchString(l) || holdOffCompoundPattern.MatchString(strings.ToLower(label)) {
+	if l == "" || utf8.RuneCountInString(l) > 16 || holdOffCompoundPattern.MatchString(l) || holdOffCompoundPattern.MatchString(strings.ToLower(label)) || (!isAllASCII(label) && rawFoldCompound.MatchString(label)) {
 		return false
 	}
 	checkRisky := isRisky
@@ -310,7 +315,7 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 				}
 			}
 			if rest == "" {
-				return slices.Contains(holdOffStandalone, w) || (strippedParticle && (w == "别" || w == "別" || w == "先别" || w == "先別")) // i18n-ignore: bare negation with particle ("先不要了", "不要了", "别了")
+				return slices.Contains(holdOffStandalone, w) || w == "先别" || w == "别" || (strippedParticle && (w == "别" || w == "別" || w == "先别" || w == "先別")) // i18n-ignore: bare negation and particle-only deferrals ("先别", "别", "先不要了", "不要了", "别了")
 			}
 			if strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
 				return false
