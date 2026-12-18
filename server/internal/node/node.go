@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
@@ -707,7 +708,7 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		dir:     dir,
 		exe:     exe,
 		bin:     bin,
-		logger:  log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 		files:   map[string]*transcript.File{},
 		paths:   map[string]string{},
 		watches: map[string]*watch{},
@@ -720,11 +721,15 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		modes:    map[string]sessionModes{},
 		driving:  map[string]bool{},
 		events:   newHerdrEvents(),
-		cdirs:    newClaudeDirs(),
-		hooks:    newHookTurns(),
-		codices:  newCodexRegistry(),
-		runtimes: newRuntimeRegistry(),
-		screens:  newScreenLogins(),
+		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
+		// isolated Codex fixture lives under the short /tmp root for socket length.
+		// Production keeps the temporary-home protection (#34815).
+		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
+		cdirs:               newClaudeDirs(),
+		hooks:               newHookTurns(),
+		codices:             newCodexRegistry(),
+		runtimes:            newRuntimeRegistry(),
+		screens:             newScreenLogins(),
 	}
 	for _, bind := range bindings {
 		bind(n.methods(), home, dir, n.logger)
