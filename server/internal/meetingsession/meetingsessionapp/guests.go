@@ -21,11 +21,6 @@ func (s *Service) IsRoom(session string) bool {
 	if session == "" {
 		return false
 	}
-	// Transitional bridge while the assistant root still owns the guest book: the host predicate reads that book
-	// without this service's mutex. PR-B3-3 deletes this branch and the option.
-	if s.roomCheck != nil {
-		return s.roomCheck(session)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.isRoomLocked(context.Background(), session)

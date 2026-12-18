@@ -78,17 +78,6 @@ func WithSameMachine(same func(a, b string) bool) Option {
 	}
 }
 
-// WithRoomCheck sets the transitional live host predicate for whether a session is a meeting room while the assistant
-// root still owns the guest book. PR-B3-3 removes this option once the root delegates every guest read/write to the
-// resident service.
-func WithRoomCheck(check func(session string) bool) Option {
-	return func(s *Service) {
-		if check != nil {
-			s.roomCheck = check
-		}
-	}
-}
-
 // WithSaveErrorHandler receives a best-effort write failure. The mark stays in memory regardless; the handler lets
 // the composition root log the failure as the previous books did.
 func WithSaveErrorHandler(handle func(error)) Option {

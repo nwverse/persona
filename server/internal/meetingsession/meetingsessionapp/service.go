@@ -36,10 +36,7 @@ type Service struct {
 
 	canonicalMachine func(string) string
 	sameMachine      func(a, b string) bool
-	// roomCheck is the transitional host room predicate while the assistant root still owns the guest book; PR-B3-3
-	// removes it once the root delegates all guest writes to this service.
-	roomCheck   func(session string) bool
-	onSaveError func(error)
+	onSaveError      func(error)
 
 	// loadTimeout bounds a first settings read; NewService sets it to loadTimeout.
 	loadTimeout time.Duration
