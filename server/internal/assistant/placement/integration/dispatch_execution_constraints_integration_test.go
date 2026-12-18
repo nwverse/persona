@@ -252,15 +252,20 @@ func TestQueuedRuntimeTaskKeepsTemporaryLauncherFailureStructural(t *testing.T) 
 	startAutoPlacementPlan(t, svc, planID)
 
 	deadline := time.Now().Add(10 * time.Second)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	var keys []string
 	task := queuedPlanTask(t, st, planID)
-	for time.Now().Before(deadline) {
+	for {
 		task = queuedPlanTask(t, st, planID)
 		keys = placementFilterKeys(task, preferredExecutionMachine)
 		if containsString(keys, "launcher_unhealthy") || containsString(keys, "tier_unavailable") {
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("%s filters = %v, want launcher_unhealthy without tier_unavailable; task=%+v", preferredExecutionMachine, keys, task)
+		}
+		<-ticker.C
 	}
 	if !containsString(keys, "launcher_unhealthy") || containsString(keys, "tier_unavailable") {
 		t.Fatalf("%s filters = %v, want launcher_unhealthy without tier_unavailable; task=%+v", preferredExecutionMachine, keys, task)
