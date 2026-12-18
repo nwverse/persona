@@ -438,22 +438,29 @@ func compareCheckRunOrder(a, b githubCheckRun) int {
 	return a.CompletedAt.Compare(b.CompletedAt)
 }
 
-// checkRunNeverRan reports whether a completed run ended within one second of its start
-// (completed_at - started_at <= 1s, allowing negative differences when GitHub stamps started_at a
-// second after cancellation). GitHub reports a job cancelled before any runner acquired it this
-// way, whereas a real job-level timeout runs for at least timeout-minutes (minimum 5 minutes in
-// this repository) and a runner-acquisition cancellation runs for ~15 minutes.
+// checkRunNeverRan reports whether a completed run ended within [-5s, +1s] of its start. GitHub
+// reports a job cancelled before any runner acquired it with completed_at within ~1s of started_at
+// (including -1s when GitHub stamps started_at a second after cancellation), while a real job-level
+// timeout runs for at least timeout-minutes (minimum 5 minutes in this repository) and a
+// runner-acquisition cancellation runs for ~15 minutes. Bounding negative skew at -5s avoids
+// treating arbitrarily skewed timestamps as never-ran.
 func checkRunNeverRan(r githubCheckRun) bool {
 	if r.StartedAt.IsZero() || r.CompletedAt.IsZero() {
 		return false
 	}
-	return r.CompletedAt.Sub(r.StartedAt) <= time.Second
+	d := r.CompletedAt.Sub(r.StartedAt)
+	return d >= -5*time.Second && d <= time.Second
 }
 
 // checkRunSupersedes reports whether newer (same workflow and name, another suite, created later)
 // replaces the completed cancelled run: any executed or in-flight run does; a completed skipped
-// run does only when the cancelled run never ran. Completed neutral runs never supersede.
+// run does only when the cancelled run never ran. Completed neutral runs never supersede, and
+// neither do completed cancelled runs: otherwise a real timeout superseded by a never-ran
+// cancellation, itself superseded by a newer skip, would disappear with the chain.
 func checkRunSupersedes(newer, cancelled githubCheckRun) bool {
+	if newer.Status == "completed" && strings.EqualFold(strings.TrimSpace(newer.Conclusion), "cancelled") {
+		return false
+	}
 	if checkRunExecuted(newer) {
 		return true
 	}
@@ -544,9 +551,9 @@ func checkRunWorkflowGroupKey(r githubCheckRun, workflows githubWorkflowIdentiti
 //     superseded across check suites. Re-running a failed job to success within the same check
 //     suite still yields "success" via filter=latest, while a cross-suite failure alongside a
 //     later success stays "failure" (matching GitHub's rollup).
-//   - Completed skipped/neutral runs: skipped supersedes only a cancelled run that never ran
-//     (completed_at - started_at <= 1s, allowing negative stamps; real job timeouts run at least
-//     timeout-minutes, minimum 5m in this repo). Completed neutral runs never supersede.
+//   - Completed skipped/neutral/cancelled runs: skipped supersedes only a cancelled run that never
+//     ran (completed_at - started_at in [-5s, +1s]; real job timeouts run at least timeout-minutes,
+//     minimum 5m in this repo). Completed neutral and completed cancelled runs never supersede.
 //   - Unnamed runs stay independent and are never dropped.
 func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubWorkflowIdentities) []githubCheckRun {
 	byGroup := make(map[string][]githubCheckRun, len(runs))
@@ -578,13 +585,13 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 
 var lastWorkflowLookupErrLog atomic.Int64
 
-func logWorkflowLookupFailure(repo, headSHA string, err error) {
+func logWorkflowLookupFailure(ctx context.Context, repo, headSHA string, err error) {
 	now := time.Now().Unix()
 	prev := lastWorkflowLookupErrLog.Load()
 	if now-prev < 60 || !lastWorkflowLookupErrLog.CompareAndSwap(prev, now) {
 		return
 	}
-	slog.Warn("prfacts: github actions workflow lookup failed; keeping cancelled check runs as failures",
+	slog.WarnContext(ctx, "prfacts: github actions workflow lookup failed; keeping cancelled check runs as failures",
 		"repo", repo, "head_sha", headSHA, "err", err)
 }
 
@@ -743,7 +750,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 	if hasSupersededCancelledCandidate(allRuns) {
 		workflows, err := readGitHubWorkflowIDs(ctx, get, repo, headSHA)
 		if err != nil {
-			logWorkflowLookupFailure(repo, headSHA, err)
+			logWorkflowLookupFailure(ctx, repo, headSHA, err)
 		} else {
 			filteredRuns = filterSupersededCancelledCheckRuns(allRuns, workflows)
 		}
@@ -818,7 +825,7 @@ func NormalizedFailingCheckIdentity(name string, id int64) string {
 
 // CheckState collapses GitHub status/conclusion strings to success, failure, or pending.
 func CheckState(state string) string {
-	switch strings.ToLower(state) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "success", "neutral", "skipped":
 		return "success"
 	case "failure", "error", "cancelled", "timed_out", "action_required", "startup_failure", "stale":

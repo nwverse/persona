@@ -853,6 +853,7 @@ func TestReadGitHubChecksNewerSkippedSameWorkflowGuardsTimeouts(t *testing.T) {
 	}{
 		{"real 60.8m job timeout stays failure", realTimeout, 154892122400, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", 135731544438, false},
 		{"real 15m runner never acquired stays failure", realNoRunner, 154782977487, "desktop / Update from a local feed (macOS)", 135646494235, false},
+		{"extreme negative skew -1h stays failure", never("2026-12-18T06:25:29Z", "2026-12-18T05:25:29Z"), 154924386541, "Merge the verified release PR", 135757642733, false},
 		{"never ran, completed == started", never("2026-12-18T05:25:29Z", "2026-12-18T05:25:29Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
 		{"never ran, completed 1s before started", never("2026-12-18T05:25:29Z", "2026-12-18T05:25:28Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
 		{"never ran, completed 1s after started", never("2026-12-18T05:25:28Z", "2026-12-18T05:25:29Z"), 154924386541, "Merge the verified release PR", 135757642733, true},
@@ -875,6 +876,64 @@ func TestReadGitHubChecksNewerSkippedSameWorkflowGuardsTimeouts(t *testing.T) {
 			if got.Checks() != "failure" || fc.ID() != tc.cancelledID || fc.Conclusion() != "cancelled" || lookups.Load() != 0 {
 				t.Fatalf("Checks()=%q id=%d conclusion=%q lookups=%d, want failure id=%d cancelled lookups=0",
 					got.Checks(), fc.ID(), fc.Conclusion(), lookups.Load(), tc.cancelledID)
+			}
+		})
+	}
+
+	// Chained cancellation guard: a completed cancelled run never supersedes an earlier real
+	// timeout or runner-acquisition cancellation, so inserting a never-ran cancellation before a
+	// skipped run cannot hide the real failure.
+	chainWF := `{"total_count":3,"workflow_runs":[{"id":50222027041,"workflow_id":4242,"check_suite_id":135731544438},{"id":50232123481,"workflow_id":4242,"check_suite_id":135757642733},{"id":59999999999,"workflow_id":4242,"check_suite_id":135999999999}]}`
+	for _, tc := range []struct {
+		name      string
+		runs      []string
+		wantGreen bool
+	}{
+		{
+			name: "timeout -> never-ran 0s -> skipped stays failure",
+			runs: []string{
+				checkRunJSON(154924393395, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", "completed", "skipped", "2026-12-18T05:25:30Z", "2026-12-18T05:25:30Z", 135999999999, 59999999999),
+				checkRunJSON(154924386541, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", "completed", "cancelled", "2026-12-18T05:25:29Z", "2026-12-18T05:25:29Z", 135757642733, 50232123481),
+				realTimeout,
+			},
+		},
+		{
+			name: "runner never acquired -> never-ran -1s -> skipped stays failure",
+			runs: []string{
+				checkRunJSON(154924393395, "desktop / Update from a local feed (macOS)", "completed", "skipped", "2026-12-18T05:25:30Z", "2026-12-18T05:25:30Z", 135999999999, 59999999999),
+				checkRunJSON(154924386541, "desktop / Update from a local feed (macOS)", "completed", "cancelled", "2026-12-18T05:25:29Z", "2026-12-18T05:25:28Z", 135757642733, 50232123481),
+				strings.Replace(realNoRunner, "135646494235", "135731544438", 1),
+			},
+		},
+		{
+			name: "timeout -> never-ran -> passed is success",
+			runs: []string{
+				checkRunJSON(154924393395, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", "completed", "success", "2026-12-18T05:25:30Z", "2026-12-18T05:30:00Z", 135999999999, 59999999999),
+				checkRunJSON(154924386541, "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)", "completed", "cancelled", "2026-12-18T05:25:29Z", "2026-12-18T05:25:29Z", 135757642733, 50232123481),
+				realTimeout,
+			},
+			wantGreen: true,
+		},
+		{
+			name: "two never-ran -> skipped is success",
+			runs: []string{
+				checkRunJSON(154924393395, "Merge the verified release PR", "completed", " skipped ", "2026-12-18T05:25:30Z", "2026-12-18T05:25:30Z", 135999999999, 59999999999),
+				checkRunJSON(154924386541, "Merge the verified release PR", "completed", "cancelled", "2026-12-18T05:25:29Z", "2026-12-18T05:25:29Z", 135757642733, 50232123481),
+				checkRunJSON(154924380000, "Merge the verified release PR", "completed", "cancelled", "2026-12-18T05:25:28Z", "2026-12-18T05:25:28Z", 135731544438, 50222027041),
+			},
+			wantGreen: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, chainWF)
+			}, nil, checkRunsPageJSON(len(tc.runs), tc.runs...))
+			want := "failure"
+			if tc.wantGreen {
+				want = "success"
+			}
+			if got.Checks() != want {
+				t.Fatalf("Checks()=%q failing=%+v, want %q", got.Checks(), got.FailingCheck(), want)
 			}
 		})
 	}
