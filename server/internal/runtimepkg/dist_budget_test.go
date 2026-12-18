@@ -751,9 +751,12 @@ func TestDistBudget(t *testing.T) {
 	// P1 live-authority follow-up (#34785): Send Now carries the Node's current verified
 	// write-boundary profile (generation omitted for unverified seeds), so a cold-restart
 	// companion clears the stale-seed gate with fresh authority; off restores transparent
-	// bypass and enforce still gates. On top of the #33481 ceiling this adds 175 B packed
-	// (532,673 B -> 532,848 B, exact measured size with Go 1.27.1).
-	const budget = 532_848
+	// bypass and enforce still gates.
+	// Measured with Go 1.27.1 on this PR's merged tree: pristine current main packs
+	// 533,085 B (the #35207 foreground-timeout wave and nearby antigravity changes grew
+	// the sources past the older 532,673 ceiling), and this P1 change adds 171 B, giving an
+	// exact combined ceiling of 533,256 B. The pin records this PR's merged tree only.
+	const budget = 533_256
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
