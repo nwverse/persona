@@ -239,8 +239,13 @@ func TestSevenPhaseClosedLoop(t *testing.T) {
 	writeRolloutSeed(t, h.home, seedID, true)
 
 	t.Run("3_discovery_history_and_incremental", func(t *testing.T) {
-		// runtime.sessions snapshot must contain the seeded conversation.
-		var found bool
+		// The seed is written file by file (rollout, index, then owner lock)
+		// while the 40ms watcher can emit an intermediate snapshot that already
+		// contains the session but still reports an unconverged title/status.
+		// EventsNamed replays the whole history, so wait for the stable
+		// projection instead of failing on the first transient row.
+		var lastStatus, lastTitle, lastCWD string
+		sawSession, sawWorking := false, false
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			for _, ev := range h.node.EventsNamed("runtime.sessions") {
@@ -249,27 +254,32 @@ func TestSevenPhaseClosedLoop(t *testing.T) {
 					continue
 				}
 				for _, row := range snap.Sessions {
-					if row.SessionID == seedID {
-						found = true
-						if row.Title != "Seed conversation" {
-							t.Fatalf("title = %q", row.Title)
-						}
-						if row.CWD != "/work/seed" {
-							t.Fatalf("cwd = %q", row.CWD)
-						}
-						if row.Status != "working" {
-							t.Fatalf("alive owner should mark working, got %q", row.Status)
-						}
+					if row.SessionID != seedID {
+						continue
+					}
+					sawSession = true
+					lastStatus, lastTitle, lastCWD = row.Status, row.Title, row.CWD
+					if row.Status == "working" {
+						sawWorking = true
 					}
 				}
 			}
-			if found {
+			if sawWorking {
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		if !found {
+		if !sawSession {
 			t.Fatal("seeded session never appeared in runtime.sessions")
+		}
+		if lastTitle != "Seed conversation" {
+			t.Fatalf("title = %q", lastTitle)
+		}
+		if lastCWD != "/work/seed" {
+			t.Fatalf("cwd = %q", lastCWD)
+		}
+		if !sawWorking {
+			t.Fatalf("alive owner should eventually mark working, last status %q", lastStatus)
 		}
 
 		// session.list explicit method.
