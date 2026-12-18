@@ -113,6 +113,7 @@ func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
 		s.models().InvalidateLauncherListCache(machine)
 		s.startNodeReachable(ctx, machine)
+		s.checkSpaceDocs(ctx, machine)
 		go s.reconcileCodexGoalsForMachine(ctx, machine)
 		go s.schedule().ReconcileMachineRuns(ctx, machine)
 		if at := s.models().DeviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
@@ -545,7 +546,7 @@ func (s *Service) releaseCoveredNodeAgents(ctx context.Context, t Todo, items []
 		}
 		s.cancelSessionInteractions(item.agent.MachineID, item.agent.SessionID)
 	}
-	s.retireTodoWork(workKeys...)
+	s.retireTodoWork(false, workKeys...)
 	if err := s.releaseStoppedAgents(ctx, t.ID, agents); err != nil {
 		s.logf("node recovery: release covered agents on task %s: %v", t.ID, err)
 		return 0

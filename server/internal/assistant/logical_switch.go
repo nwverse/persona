@@ -33,7 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const conversationSegmentsKey = "assistant.segments"
+const conversationSegmentsKey = convswitch.SegmentsKey
 
 // logicalSwitchRequest is what a logical switch of a conversation begins from (convswitch.LogicalSwitchRequest): the
 // root's name for it while the logical switch, the direction clear and their tests use it.
@@ -93,59 +93,13 @@ func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, res
 // turnresume component that shares it.
 func sessionEngineAgent(row proto.Session) string { return turnresume.SessionEngineAgent(row) }
 
-// conversationExecutionNow is what a conversation runs on now: its logical conversation's active segment once it
-// switched, else what its row says (on machine when the row names none).
-func conversationExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
-	if c != nil && c.Epoch > 1 {
-		if active, ok := c.Active(); ok {
-			route := c.Route(active.ID)
-			return models.ConversationExecution{Machine: active.MachineID, Runtime: route.Runtime, Channel: route.Channel, Launcher: active.Launcher, Model: active.Model, Effort: active.Effort, PermissionMode: active.PermissionMode}
-		}
-	}
-	model := row.Model
-	if row.RequestedModel != nil {
-		model = *row.RequestedModel
-	}
-	return models.ConversationExecution{Machine: cmp.Or(row.MachineID, machine), Launcher: cmp.Or(row.Launcher, sessionEngineAgent(row)), Model: model, Effort: row.Effort, PermissionMode: row.PermissionMode}
-}
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
-	if s.store() == nil {
-		return false
-	}
-	var v struct {
-		Enabled *bool `json:"enabled"`
-	}
-	_, err := s.store().Setting(ctx, conversationSegmentsKey, &v)
-	return err == nil && (v.Enabled == nil || *v.Enabled)
+	return s.convswitch().SegmentsEnabled(ctx)
 }
+
 func (s *Service) logicalSwitchRoutes() {
 	s.logicalDeliveryRoutes()
 	s.directionClearRoutes()
-	s.handle("GET /api/v1/assistant/segments", func(w http.ResponseWriter, r *http.Request) {
-		apierr.WriteJSON(w, map[string]any{"enabled": s.segmentsEnabled(r.Context()), "feature": "assistant_segments", "routing": true})
-	})
-	s.handle("PUT /api/v1/assistant/segments", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
-			return
-		}
-		var p struct {
-			Enabled bool `json:"enabled"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&p); err != nil {
-			apierr.Write(w, 400, err)
-			return
-		}
-		if s.store() == nil {
-			apierr.Call(w, logicalRefusal(r.Context(), "unavailable"))
-			return
-		}
-		if err := s.store().PutSetting(r.Context(), conversationSegmentsKey, p); err != nil {
-			apierr.Call(w, err)
-			return
-		}
-		apierr.WriteJSON(w, p)
-	})
 	s.handle("GET /api/v1/assistant/conversations/{id}/segments", func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
@@ -225,7 +179,7 @@ func (s *Service) conversationSwitchBlocked(machine, id string, row proto.Sessio
 	return row.Starting || row.Status == proto.StatusBlocked || row.PendingInteractions > 0 ||
 		backgroundRunning(row) || len(row.Queued) > 0 || row.Compaction.Running() ||
 		slices.ContainsFunc(s.pendingInteractions(), func(ix proto.Interaction) bool {
-			return ix.SessionID == id && ix.MachineID == machine
+			return ix.SessionID == id && s.sameMachine(ix.MachineID, machine)
 		})
 }
 
@@ -242,7 +196,7 @@ func (l logicalSwitches) Inspect(ctx context.Context, k convswitch.OperationKey,
 	if err != nil {
 		return convswitch.SwitchSnapshot{}, err
 	}
-	return k.InspectPick(ctx, l.s.models(), row, c, conversationExecutionNow(m, row, c))
+	return k.InspectPick(ctx, l.s.models(), row, c, models.ExecutionNow(m, row, c))
 }
 
 func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwitch) (convswitch.Receipt, error) {
@@ -357,13 +311,22 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if machine == "" || id == "" || p.OperationID == "" || len(p.OperationID) > 128 || p.ExpectedEpoch < 1 {
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
+	if p.Carry != assistantwire.SegmentCarryUnset && (!p.Carry.Valid() || !p.FreshSegment) {
+		return nil, logicalRefusal(ctx, "unavailable")
+	}
+	old, err := st.ConversationSwitch(ctx, machine, id, p.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	if old != nil && p.Carry.Valid() {
+		return p.ReplayNewSegment(old)
+	}
 	var (
 		c              *db.LogicalConversation
 		row            proto.Session
 		known, cLoaded bool
 	)
 	if p.NeedsFreshSegmentExecution() {
-		var err error
 		if c, err = s.physicalLogicalConversation(ctx, st, machine, id); err != nil {
 			return nil, err
 		}
@@ -371,19 +334,14 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 		if row, known = s.session(ctx, machine, id); !known && (c == nil || c.Epoch <= 1) {
 			return nil, logicalRefusal(ctx, "unavailable")
 		}
-		p.ApplyFreshSegmentExecution(conversationExecutionNow(machine, row, c))
+		p.ApplyFreshSegmentExecution(models.ExecutionNow(machine, row, c))
 	}
-	p, err := s.specSwitchRequest(ctx, p)
+	p, err = s.specSwitchRequest(ctx, p)
 	if err != nil {
 		return nil, err
 	}
 	if p.MachineID == "" || p.Launcher == "" {
 		return nil, logicalRefusal(ctx, "unavailable")
-	}
-	// Replay is checked before current status: accepted operations remain idempotent.
-	old, err := st.ConversationSwitch(ctx, machine, id, p.OperationID)
-	if err != nil {
-		return nil, err
 	}
 	if old != nil {
 		return p.Replay(old)
@@ -398,6 +356,14 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if !known && !p.AllowOfflineSource || known && (!row.Assistant || row.PaneID != "") {
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
+	if p.Carry.Valid() {
+		cfg := s.settings(ctx)
+		_, guest, guestErr := s.guestOf(ctx, machine, id)
+		if guestErr != nil || guest || id == cfg.Main || id == cfg.BackgroundSupervisor || row.Archived || row.IsDeleted() || row.LogicalPlaceholder ||
+			row.Status == proto.StatusUnknown || row.Status == proto.StatusOffline {
+			return nil, logicalRefusal(ctx, "unavailable")
+		}
+	}
 	if !p.AllowOfflineSource && s.conversationSwitchBusy(machine, id, row) {
 		return nil, logicalRefusal(ctx, "busy")
 	}
@@ -408,7 +374,7 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if health, bad := s.models().LauncherUnusable(ctx, p.MachineID, p.Launcher); bad {
 		return nil, s.logicalUnhealthyTargetRefusal(ctx, p.MachineID, p.Launcher, health)
 	}
-	p.ConfigDir, err = s.conversationSwitchConfigDir(ctx, target.Engine, p.ConfigDir)
+	p.ConfigDir, err = s.models().SwitchConfigDir(ctx, target.Engine, p.ConfigDir)
 	if err != nil {
 		return nil, err
 	}
@@ -888,10 +854,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 	if op != nil && (op.Phase == "preparing" || op.Phase == "in_doubt" && c.Epoch == op.ExpectedEpoch) {
 		if p.PermissionMode == "" {
 			source, _ := s.session(ctx, c.MachineID, c.SessionID)
-			p.PermissionMode = source.PermissionMode
-			if p.PermissionMode == "" {
-				p.PermissionMode = "default"
-			}
+			p.PermissionMode = cmp.Or(source.PermissionMode, "default")
 		}
 		handoff, claimed, err := st.ConversationPreparation(ctx, c.MachineID, c.SessionID, op.OperationID)
 		if err != nil {
@@ -903,6 +866,11 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			}
 			current, err := st.ConversationSwitch(ctx, c.MachineID, c.SessionID, op.OperationID)
 			if err != nil || current == nil || current.Phase == "rejected" {
+				return err
+			}
+		} else if len(handoff) == 0 && p.Carry == assistantwire.SegmentCarryNone {
+			// Keep the visible segment history, but never forward even a pending zero-turn handoff.
+			if err = st.PutConversationHandoff(ctx, c.MachineID, c.SessionID, op.OperationID, json.RawMessage(directionClearHandoff)); err != nil {
 				return err
 			}
 		} else if len(handoff) == 0 {
@@ -988,14 +956,18 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			params["title"] = row.Title
 			params["origin"], params["origin_known"] = s.managerOriginDecision(ctx, c.MachineID, c.SessionID, "", false)
 			maps.Copy(params, instructions)
-			s.putSegmentProcessPolicies(ctx, c, params, clear != nil)
+			s.putSegmentProcessPolicies(ctx, c, params, clear != nil || p.Carry == assistantwire.SegmentCarryNone)
 			if p.ConfigDir != "" {
 				params["config_dir"] = p.ConfigDir
 			}
 			if seat, _ := s.activeSupervisor(ctx, c.SessionID); seat.IsSpace() {
 				row.Space = seat.Space
 			}
-			cwd, err := s.prepareSpace(ctx, p.MachineID, row.Space)
+			cwd, _, err := s.prepareSpaceOnce(ctx, p.MachineID, row.Space, false, p.Carry.Valid())
+			if errors.Is(err, errSegmentSkillsMissing) {
+				// The node requested the missing files. Fetch them before the new process discovers skills.
+				cwd, _, err = s.prepareSpaceOnce(ctx, p.MachineID, row.Space, false, true)
+			}
 			if err != nil {
 				_ = s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation unavailable", err)
 				return err
@@ -1017,7 +989,11 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
 			// a definite failure of the initial prepare can reject it here.
 			if err != nil && method == "assistant.segment.prepare" && logicalNotTaken(err) {
-				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "preparation refused", err)
+				reason, refusal := "preparation refused", (*rpc.Error)(nil)
+				if clear != nil && errors.As(busError(err), &refusal) && refusal.Code == proto.TurnErrorNotLoggedIn {
+					reason = clearNotLoggedIn // a Clear keeps the node's reason for its receipt (directionClearReceipt)
+				}
+				return s.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, reason, err)
 			}
 			s.notesSendOutcome(ctx, notes, true) // the node runs the prepared policy, or may (in doubt)
 			notes = nil
@@ -1124,6 +1100,10 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			}
 			return activationErr
 		}
+		if p.Carry.Valid() {
+			// Standing memory is pinned by public identity, which survives the rotation.
+			s.live.standing.Reset(c.MachineID, c.SessionID)
+		}
 		if isMainSession(s.settings(ctx), c.MachineID, c.SessionID) {
 			s.retireOpenPlans(ctx, c.SessionID)
 		}
@@ -1140,6 +1120,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		s.logicalRebind(ctx, c)
 		if clear != nil && c != nil {
 			defer s.resumeDirectionClearDeliveries(c.MachineID, c.SessionID)
+			s.clearSignedOutNotice(ctx, c, op.OperationID, clear)
 		}
 		if c != nil && s.supervises(ctx, c.SessionID) {
 			s.syncAgyIdleCompactionToNodes(ctx)
@@ -1185,24 +1166,6 @@ func (s *Service) isZeroTurnEmptyTail(ctx context.Context, c *db.LogicalConversa
 	return (emptyPage || missingTranscript) && s.isZeroTurnPreparedSegment(ctx, c, source)
 }
 
-// conversationSwitchConfigDir preserves an explicit per-switch profile. When none is
-// requested, it returns the assistant profile only for the native Claude Code launcher.
-// Runtime/external Claude adapters reject config_dir; sending one there would turn a valid
-// switch into a prepare failure.
-func (s *Service) conversationSwitchConfigDir(ctx context.Context, engine, requested string) (string, error) {
-	if engine != "claude" {
-		return "", nil
-	}
-	if requested != "" {
-		return requested, nil
-	}
-	binding, err := s.models().ResolveModel(ctx, "assistant")
-	if err != nil {
-		return "", err
-	}
-	return binding.ConfigDir, nil
-}
-
 func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, active logwire.Segment) (*db.LogicalConversation, error) {
 	launcher := active.Launcher
 	if launcher == "" {
@@ -1222,7 +1185,7 @@ func (s *Service) beginZeroTurnRecoverySwitch(ctx context.Context, st logicalCon
 	if role && !target.SupervisionPolicy {
 		return nil, s.supervisionRuntimeRefusal(ctx, active.MachineID)
 	}
-	configDir, err := s.conversationSwitchConfigDir(ctx, target.Engine, "")
+	configDir, err := s.models().SwitchConfigDir(ctx, target.Engine, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1567,7 +1530,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
-	prev := conversationExecutionNow(c.MachineID, row, c)
+	prev := models.ExecutionNow(c.MachineID, row, c)
 	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
 }
 

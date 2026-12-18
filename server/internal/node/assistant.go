@@ -163,9 +163,10 @@ type assistantProc struct {
 	// arriving in that gap is after the answer, not an interjection.
 	finalMessage bool
 	lastActive   time.Time
+	parentTextAt time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
 	partial      strings.Builder // text of the assistant message being generated
 	lastDelta    time.Time
-	deltaSent    string // the partial text last sent (partialGrewLocked, flushPartial)
+	deltaSent    string // the partial text last sent (appendDeltaLocked, flushPartial)
 	deltaArmed   bool   // a trailing send of the partial text is on its way (flushPartial)
 
 	tasks           []string                  // running background tasks and monitors (descriptions), from background_tasks_changed / task lifecycle
@@ -326,8 +327,8 @@ func assistantPIDStart(cmd *exec.Cmd) string {
 // the current recovery is this exit's; nil: none).
 func (n *Node) detachReaped(p *assistantProc, id, key string, ownsRecovery func() bool) (owner *Node, wasSpare bool, recovery *assistantTurnRecovery) {
 	p.reaped.Store(true)
-	if n.keeper != nil {
-		n.keeper.forget(p) // exited between two connections
+	if n.keeper() != nil {
+		n.keeper().forget(p) // exited between two connections
 	}
 	owner = p.ownerOr(n)
 	owner.mu.Lock()
@@ -337,15 +338,15 @@ func (n *Node) detachReaped(p *assistantProc, id, key string, ownsRecovery func(
 		owner.spare = nil
 	}
 	if current {
-		if owner.recoveryClosed && owner.keeper != nil {
-			owner.keeper.mu.Lock()
-			owner.keeper.rememberPendingTaskStopLocked(p)
-			owner.keeper.mu.Unlock()
+		if owner.recoveryClosed && owner.keeper() != nil {
+			owner.keeper().mu.Lock()
+			owner.keeper().rememberPendingTaskStopLocked(p)
+			owner.keeper().mu.Unlock()
 		}
 
 		keepLaunch(&owner.policy, p) // a crash keeps it too (launchWritePolicy)
 		if ownsRecovery == nil || ownsRecovery() {
-			recovery = owner.recoveries[id]
+			recovery = owner.recoveryReg().Lookup(id)
 		}
 	}
 	return owner, wasSpare, recovery
@@ -721,7 +722,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var recoveryTasksRevision uint64
 	if recovery != nil {
 		n.mu.Lock()
-		valid := n.recoveries[id] == recovery
+		valid := n.recoveryReg().Lookup(id) == recovery
 		recoverySwitched = valid && recovery.switched
 		p := n.processes.Session(id)
 		n.mu.Unlock()
@@ -1219,7 +1220,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if execution.Model != "" && !sameExternalProcessModel(existing, launcher, execution.Model) {
 		if _, err := n.launcherModelCheck(ctx, launcher, execution.Model); err != nil {
-			return "", err
+			return "", nodekit.PreparationFailed(err) // a probe that ran out of time sent nothing
 		}
 		timing.mark("model_checked", true) // a launcher probe when its kept one is stale (assistant_profile_probe.go)
 	}
@@ -2464,8 +2465,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					continue
 				}
 				p.mu.Lock()
-				p.partial.WriteString(ev.Event.Delta.Text)
-				text := n.partialGrewLocked(p)
+				text := n.appendDeltaLocked(p, ev.Event.Delta.Text)
 				p.mu.Unlock()
 				if text != "" {
 					n.emitDelta(p.id, text)
@@ -2494,12 +2494,12 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			}
 		case "result":
 			n.ttft.clearPending(p.id)
-			n.answerOnly.Disarm(p.id) // the answer-only recovery turn ended
 			var kinds []string
 			if ev.IsError {
 				kinds = n.claudeResultKinds(p.id)
 			}
 			recovering := n.recoverAssistantResult(p, ev.IsError, ev.Result, kinds...)
+			n.answerOnly.ObserveResult(p.id, recovering) // a recovery retry keeps the answer-only fence (#33624 R5-P2)
 			if !recovering {
 				n.clearAssistantRecovery(p, !ev.IsError)
 				if ev.IsError {
@@ -2588,11 +2588,15 @@ func stopUnreadAssistant(logger *log.Logger, p *assistantProc, name string, err 
 // far): the model's text comes in bursts of a few dozen characters, each made of many small deltas.
 const deltaEvery = 80 * time.Millisecond
 
-// partialGrewLocked is called with p.mu held once the reply's text grew. It returns the text to send now, at most once
-// every deltaEvery ("" for nothing now). When it is too soon, one send of whatever the text is by then is armed for when
-// deltaEvery has passed: without it the rest of a burst waited for the next burst, 350 ms and up to 2 s (#6651).
-func (n *Node) partialGrewLocked(p *assistantProc) string {
-	if wait := deltaEvery - time.Since(p.lastDelta); wait > 0 {
+// appendDeltaLocked records parent text under p.mu even when the live stream is throttled.
+// Arm one trailing send so the end of a burst never waits for the next one (#6651).
+func (n *Node) appendDeltaLocked(p *assistantProc, delta string) string {
+	if delta == "" {
+		return ""
+	}
+	p.partial.WriteString(delta)
+	p.parentTextAt = time.Now()
+	if wait := deltaEvery - p.parentTextAt.Sub(p.lastDelta); wait > 0 {
 		if !p.deltaArmed {
 			p.deltaArmed = true
 			time.AfterFunc(wait, func() { p.ownerOr(n).flushPartial(p) })
@@ -2600,7 +2604,7 @@ func (n *Node) partialGrewLocked(p *assistantProc) string {
 		return ""
 	}
 	text := p.partial.String()
-	p.lastDelta, p.deltaSent = time.Now(), text
+	p.lastDelta, p.deltaSent = p.parentTextAt, text
 	return text
 }
 
@@ -2792,15 +2796,17 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 	for _, p := range n.processes.Active() {
 		procs = append(procs, p)
 	}
-	recovering := make(map[string]bool, len(n.recoveries))
-	for id, r := range n.recoveries {
+	reg := n.recoveryReg()
+	recovering := make(map[string]bool, reg.Len())
+	reg.Range(func(id string, r *assistantTurnRecovery) bool {
 		recovering[id] = true
 		if running := n.processes.Has(id); !running && r.running && r.proc != nil {
 			// A model switch has already stopped the old process and not registered its replacement yet. Keep the turn
 			// working: an offline row here can fail and rerun a scheduled task while its fallback is still starting.
 			procs = append(procs, r.proc)
 		}
-	}
+		return true
+	})
 	n.mu.Unlock()
 	var out []proto.Session
 	for _, p := range procs {
@@ -2813,7 +2819,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if busy {
 			status = proto.StatusWorking
 		}
-		updated := p.lastActive
+		updated, parentTextAt := p.lastActive, p.parentTextAt
 		turnError := p.turnError
 		turnErrorKind := p.turnErrorKind
 		var queued []string
@@ -2854,6 +2860,10 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 				if !busy {
 					s.UpdatedAt = lastUsed(m, st)
 					record = m.turnErr
+				} else if !recovering[p.id] && !m.turnClosed && (m.turnOpen || m.claudeTurn) {
+					if nodekit.ApplyManagedProgress(&s, parentTextAt, m.activity, m.doingAt) {
+						m.putActivity(&s)
+					}
 				}
 			}
 		}
@@ -2889,7 +2899,8 @@ func (n *Node) notifySessions() {
 	if n.peer == nil {
 		return
 	}
-	n.notifyList(n.sessionList(context.Background(), false))
+	list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
+	n.notifyList(list, incomplete)
 }
 
 // notifySessionsSoon is notifySessions without holding the caller for the list. A message's send returns once its
@@ -2930,7 +2941,8 @@ func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 			if notify {
 				n.notifySessions()
 			} else {
-				n.publish(n.sessionList(context.Background(), false))
+				list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
+				n.publish(list, incomplete)
 			}
 			b.mu.Lock()
 			b.pushed++
@@ -2979,18 +2991,19 @@ func awaitList(done <-chan struct{}) {
 }
 
 // notifyList is notifySessions with the list built.
-func (n *Node) notifyList(list []proto.Session) {
+func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 	if !n.canPublishSessionList() {
 		n.noteSessionGateDrop("notify")
 		return
 	}
 	list = n.visibleSessions(list)
 	n.rememberSessionProbeList(list)
+	key := nodekit.ListKeyWithCompleteness(list, 0, incomplete)
 	n.mu.Lock()
-	n.lastList = listKey(list)
+	n.lastList = key
 	n.revsChanged(list)
 	n.mu.Unlock()
-	n.sendSessions(list)
+	n.sendSessions(list, incomplete, false, 0)
 }
 
 // assistantAnswer is what a conversation's row says it last said: its latest turn's answer from the first words on

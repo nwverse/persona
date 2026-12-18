@@ -502,6 +502,8 @@ type Snapshot struct {
 	// Approvals: open tasks whose finished work waits for the user's nod to go live (merge, deploy, turn on, send),
 	// oldest first: told to the user as one list to approve at once (docs/assistant/todos.md "Delivery").
 	Approvals []SnapshotApproval
+	// Quota: the model allowances the computers and gateways report (#34143); nil leaves the line out (no fleet).
+	Quota *SnapshotQuota
 	// Scoped: the snapshot of a conversation other than the main one and its stand-ins: Tasks, Unaccepted and Approvals
 	// hold only the tasks it handed out or supervises, and OpenTodos only its open ones Tasks does not show; other
 	// conversations' tasks and the user's own to-dos are left to task_list.
@@ -661,6 +663,9 @@ type TaskRun struct {
 	PageHeader string
 	// Wake: for a one-off that waited for a reply in a chat, the rendered task_wake block (RenderTaskWake).
 	Wake string
+	// SpaceTargetWorkdir is a validated optional working directory for a Space task. The conversation itself starts
+	// in the Space directory; this asks the Agent to do the task's work in that directory.
+	SpaceTargetWorkdir string
 }
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
@@ -947,6 +952,8 @@ type SuperviseEntry struct {
 	LeaderGone      bool                // decide: its task leader agent cannot be reached, so the supervisor takes the task over
 	SupervisorGone  bool                // decide: its assigned Assistant supervisor cannot receive the relay, so main takes over
 	Background      bool                // escalated: by the background supervisor, not a leader conversation (#4927)
+	Held            bool                // escalated: the decision is still held for the briefing (can_wait, no push or card yet) (#33596)
+	HeldTimeout     bool                // escalated with Held: told by the 2h no-briefing fallback, not because it blocked the only work
 	DoneWhen        []string            // what done means
 	Round           int                 // reworks so far
 	Machine         string              // where its agent runs (a name)
@@ -1067,6 +1074,9 @@ type SuperviseInbox struct {
 	// #7346), "unhandled" when its bounded retry failed, "" when only the supervisor is told.
 	URL, ToAgent    string
 	AfterAcceptance bool // new feedback on a still-open PR of an accepted task
+	// PRs is the pull or merge requests the item is about, as comparison keys, kept with the signal so a restart or the
+	// item leaving memory cannot lose whose they are; absent before they were kept.
+	PRs []string `json:",omitempty"`
 }
 
 // InboxToAgent is the note a task's agent gets when someone else writes on the task's GitHub thread (#7346): who,

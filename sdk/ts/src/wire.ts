@@ -465,6 +465,7 @@ export interface Contributes {
   cloud_hosts?: CloudHostItem[];
   code_intelligence?: CodeIntelligenceItem[];
   terminal_sessions?: TerminalSessionItem[];
+  outbound?: OutboundItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
   [key: string]: unknown;
@@ -1048,6 +1049,23 @@ export interface TerminalSessionItem {
   description?: string;
   /** Optional concurrent session cap (default and hard limit 4 per extension). */
   max_sessions?: number;
+}
+
+/**
+ * A domain-neutral outbound hook (outbound.prepare, outbound.observe; outbound.schema.json). The hub asks the program
+ * to prepare candidate outbound text for the surfaces this item declares and to observe delivery. The hook never
+ * sends or blocks: the hub keeps the visible-write airlock and fails open when the extension is absent, times out or
+ * returns invalid output. No permission scope is added; the owner installs and enables the extension as usual.
+ */
+export interface OutboundItem {
+  id: string;
+  /** Optional display name for the contribution; the extension id when absent. */
+  name?: string;
+  /**
+   * The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is OutboundSurface
+   * in outbound.schema.json.
+   */
+  surfaces: string[];
 }
 
 /**
@@ -7267,6 +7285,12 @@ export interface ConnectorInboxThing {
    * short display line. Without it the hub matches against preview.
    */
   last_text?: string;
+  /**
+   * The thing's new messages @-mention the owner by the owner's own identity, which watch rules and source
+   * pre-filters match with the mention term "me". An @all alone, a mention of a bot, or a mention of someone with the
+   * owner's display name is not one. Optional: an older hub ignores it.
+   */
+  mentioned?: boolean;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
   at?: string;
@@ -7304,6 +7328,8 @@ export interface ConnectorInboxThing {
    * sender mutes only; chat mutes and an already handled state still apply.
    */
   owner_assigned?: boolean;
+  oncall?: ConnectorOncallSignal;
+  oncall_candidate?: ConnectorOncallSourceCandidate;
   /** The user's own triage rules for this source or account; when set the model gets them instead of the hub's. */
   rules?: string;
   /** ConnectorDone: ends the open item. */
@@ -7471,6 +7497,66 @@ export type ConnectorLarkMessageID = string & { readonly __brand: "ConnectorLark
 /** A ConnectorLarkMessageID from its raw string. */
 export function connectorLarkMessageID(raw: string): ConnectorLarkMessageID {
   return raw as ConnectorLarkMessageID;
+}
+
+/**
+ * Structured severity of an oncall notice extracted from a verified built-in Feishu card.
+ */
+export type ConnectorOncallSeverity = "P0" | "P1";
+export const CONNECTOR_ONCALL_SEVERITIES: readonly ConnectorOncallSeverity[] = ["P0", "P1"];
+
+/** A ConnectorOncallSeverity this app does not know, kept as it came. */
+export interface UnknownConnectorOncallSeverity {
+  unknown: string;
+}
+
+/** A raw ConnectorOncallSeverity: one this app knows, or UnknownConnectorOncallSeverity with the raw value. */
+export function parseConnectorOncallSeverity(raw: string): ConnectorOncallSeverity | UnknownConnectorOncallSeverity {
+  const known = CONNECTOR_ONCALL_SEVERITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOncallSeverity = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Structured oncall alert attributes extracted from a verified built-in Feishu card. Only the built-in lark-cli
+ * source sends it; the hub ignores it from third-party extensions.
+ */
+export interface ConnectorOncallSignal {
+  severity: ConnectorOncallSeverity;
+  /** App identifier of the bot that sent the card. */
+  sender_app?: string;
+  /** Display name of the bot that sent the card. */
+  sender_name?: string;
+  /** The group chat the card was posted in. */
+  chat_id?: ConnectorLarkChatID;
+  /** Display name of the group chat. */
+  chat_name?: string;
+  /** Ticket or incident reference extracted from the card, when present. */
+  ticket_ref?: string;
+  /** Whether the card explicitly assigns the owner in a responsibility role. */
+  assigned?: boolean;
+  /** Whether the card directly mentions the owner. */
+  mentioned?: boolean;
+  /** When the alert card was sent, when known. */
+  sent_at?: string;
+}
+
+/**
+ * A Feishu bot that recently sent the owner a structured P0/P1 card, used only to pre-fill trusted source options in
+ * Settings without enabling calls automatically.
+ */
+export interface ConnectorOncallSourceCandidate {
+  /** App identifier of the candidate bot. */
+  sender_app: string;
+  /** Display name of the candidate bot. */
+  sender_name?: string;
+  /** The group chat where the candidate card was seen. */
+  chat_id?: ConnectorLarkChatID;
+  /** Display name of the group chat. */
+  chat_name?: string;
 }
 
 export interface ConnectorTag {
@@ -10506,6 +10592,14 @@ export interface ModelCompleteParams {
   messages: ModelMessage[];
   /** Room for the answer; 0 is 4096. Connections speaking the Responses API are sent none. */
   max_tokens?: number;
+  /**
+   * Optional sampling temperature, aligned with the hub's ai.Request.Temperature: higher values make the answer more
+   * random, 0 is the most deterministic. Omit it to keep the model/provider default; an explicit 0 is preserved and
+   * means fully deterministic. The hub forwards it only when the chosen protocol and model accept it and it is in
+   * that protocol's range; protocols that require temperature 1 with extended thinking, or that enable non-off
+   * reasoning, omit it per their existing compatibility rules.
+   */
+  temperature?: number;
   /**
    * A JSON Schema the answer must match: the hub asks for JSON matching it, checks the reply (type, enum, const,
    * properties, required, additionalProperties, items, prefixItems, lengths, bounds, allOf / anyOf / oneOf, local
@@ -15303,6 +15397,116 @@ export interface TerminalClosedEvent {
   reason?: string;
 }
 
+/**
+ * The kind of outbound content a prepare call describes: conversational/addressed text (message) or a document
+ * body/edit (document).
+ */
+export type OutboundSurface = "message" | "document" | (string & {});
+export const OUTBOUND_SURFACES = ["message", "document"] as const;
+
+/**
+ * The neutral structural category of one placeholder slot.
+ */
+export type OutboundSlotKind = "entity_ref" | "mention" | "link" | (string & {});
+export const OUTBOUND_SLOT_KINDS = ["entity_ref", "mention", "link"] as const;
+
+/**
+ * How advisory an annotation is. Neither value blocks sending; the hub decides what to surface.
+ */
+export type OutboundSeverity = "soft" | "info" | (string & {});
+export const OUTBOUND_SEVERITIES = ["soft", "info"] as const;
+
+/**
+ * Metadata about one placeholder slot in text. It carries only the slot identity, structural kind and a short display
+ * label, never the raw referenced value, mention target, URL or other sensitive payload.
+ */
+export interface OutboundSlot {
+  /** The stable slot identifier as the hub knows it. */
+  id: string;
+  kind: OutboundSlotKind;
+  /** A short, non-sensitive display label for the slot. */
+  label?: string;
+}
+
+/**
+ * A provider-produced note about the content. Candidate feedback only; the hub decides whether and how to surface it.
+ */
+export interface OutboundAnnotation {
+  /** A stable, machine-readable annotation code in the provider's own namespace. */
+  code: string;
+  severity: OutboundSeverity;
+  /** A short human-readable note. It must not repeat secrets the hub did not send. */
+  message: string;
+}
+
+/**
+ * The neutral input to outbound.prepare. text and ask are model-facing content; slots describe structure only and
+ * never hold raw sensitive values. The set of categorical vocabularies (purpose, channel, origin, audience,
+ * privacy_scope) is open: unknown values are informational and a provider may ignore them rather than reject the
+ * call.
+ */
+export interface OutboundPrepareParams {
+  surface: OutboundSurface;
+  /** The neutral intent, e.g. inform, ask, review or signoff; open vocabulary. */
+  purpose?: string;
+  /** The transport category (im, email, doc, code_review, channel_reply, web_publish, generic); not a vendor. */
+  channel?: string;
+  /**
+   * The Core entry point that produced the content (main, leader, inbox_agent, desktop, api, bot_group, node_cli).
+   */
+  origin?: string;
+  /** The intended reader register, e.g. engineer or executive. */
+  audience?: string;
+  /** How far the content may travel (owner_private, internal_workspace, external_shared, public). */
+  privacy_scope?: string;
+  /** The current outbound text the provider may propose a candidate for. */
+  text?: string;
+  /** An optional ask or instruction about the rewrite. */
+  ask?: string;
+  /** BCP-47-ish language hint for the text, e.g. en or zh-Hans. */
+  lang?: string;
+  /** Number of recipients the content is addressed to, when known. */
+  recipient_count?: number;
+  /** Whether the audience is a group or chat rather than one person. */
+  is_group?: boolean;
+  /** Non-sensitive structural metadata about placeholders in text. */
+  slots?: OutboundSlot[];
+  /** Annotations already known to the hub, so the provider can avoid repeating them. */
+  annotations_in?: OutboundAnnotation[];
+}
+
+/**
+ * A provider's candidate output. An empty text means no rewrite is proposed and the hub keeps the original. All
+ * fields are optional; the hub validates any candidate text through its visible-write airlock before adoption.
+ */
+export interface OutboundPrepareResult {
+  /** An optional candidate rewrite. */
+  text?: string;
+  annotations?: OutboundAnnotation[];
+  /** Stable guard/rule codes the provider raised; candidate signals only. */
+  guard_codes?: string[];
+  /** The model that produced the result when the provider used one. */
+  model?: string;
+}
+
+/**
+ * A best-effort delivery observation. It carries only non-sensitive, non-reversible metadata; the provider must not
+ * use it to send anything.
+ */
+export interface OutboundObserveParams {
+  surface: OutboundSurface;
+  /** sent: a message was delivered; doc_write: a document was written. */
+  kind: string;
+  /** The neutral transport category. */
+  channel?: string;
+  /** A non-reversible hash of the sending account, never the account itself. */
+  account_hash?: string;
+  /** An opaque document reference when kind is doc_write. */
+  doc_ref?: string;
+  /** RFC 3339 UTC time at which the delivery happened. */
+  timestamp?: string;
+}
+
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
  * its answer hold to (no result: any JSON; an event has no answer). */
 export interface Call {
@@ -15486,6 +15690,8 @@ export const CALLS: Record<string, Call> = {
   "terminal.close": { from: "hub", params: "TerminalCloseParams", result: "Empty" },
   "terminal.frame": { from: "program", params: "TerminalFrameEvent", event: true },
   "terminal.closed": { from: "program", params: "TerminalClosedEvent", event: true },
+  "outbound.prepare": { from: "hub", params: "OutboundPrepareParams", result: "OutboundPrepareResult" },
+  "outbound.observe": { from: "hub", params: "OutboundObserveParams" },
 };
 
 export const WEB_BUNDLE_FILE_BYTES_MOST = 2097152;

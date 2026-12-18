@@ -78,7 +78,7 @@ import {} from "../../lib/compatibility";
 import { reportBoundary } from "../../lib/error-hook";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { isChunkError } from "../PageBoundary";
-import { interactionAskLine, useInbox } from "../../lib/inbox";
+import { interactionAskLine, useInbox, useInboxRoster } from "../../lib/inbox";
 import { conversationWrapUps } from "../../lib/handoff-card";
 import { useScope } from "../../lib/current-assistant";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
@@ -616,14 +616,15 @@ const NO_ASKS: Interaction[] = [];
 const NO_DECISIONS: readonly DecisionCard[] = [];
 const LazyDecisionDock = lazyPage(() => import("./DecisionPager").then((module) => module.DecisionDock));
 const LazyAssistantTray: RootOverlay<"core/shell.assistant-tray"> =
-  lazyPage(() => import("./AssistantTrayContents").then((module) => module.AssistantTrayContents));
+  lazyPage(() => import("../shell/overlays/AssistantTrayContents").then((module) => module.AssistantTrayContents));
 
 export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
-  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying, onDecisionCardShownChange }: {
+  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying, onDecisionCardShownChange, onTrayOpenChange }: {
   conversation: string; ownAsks?: Interaction[]; turnAsks?: readonly Interaction[]; taskDecisions?: readonly DecisionCard[]; focusDecision?: string; inCall?: boolean;
   turnItems?: readonly Item[]; openDecisionSource?: (card: DecisionCard, target?: string) => void; sourceOpen?: boolean;
   decisionScroll?: React.RefObject<DecisionScroll | null>; jump?: ReactNode; replying?: boolean;
   onDecisionCardShownChange?: (shown: boolean) => void;
+  onTrayOpenChange?: (open: boolean) => void;
 }) {
   const [tray, setTrayNow] = useState<AssistantTray | null>(null);
   const publicPlacements = usePublicUIPlacements();
@@ -743,7 +744,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   // the Inbox items handed to this conversation that still want a write-back (#24989): the same list the Wrap up
   // chips drew over the composer, now the Wrap up entry's own, so the capsule row is the one row of entries
   const scope = useScope("installed");
-  const wrapUp = useInbox((s) => conversationWrapUps(s.items, s.history, scope, conversation));
+  const wrapUpShown = directWaiting && trayAllowed("wrapup");
+  useInboxRoster(scope.id, wrapUpShown ? "handoffs" : undefined);
+  const wrapUp = useInbox((s) => wrapUpShown ? conversationWrapUps(s.items, s.history, scope, conversation) : [], false);
   const counts: Record<AssistantTray, number> = { needs: direct?.count ?? (countedOwnAsks.length + badgeOf(waiting)), verify: entries.verify.length, running: runningCount ?? 0, parked: parkedCount, review: badgeOf(entries.review), finished: finishedCount ?? entries.finished.filter((item) => item.fresh).length, wrapup: wrapUp.length, summary: summaryCount(summary) };
   const openOwn = (id: string, keepBar = false) => {
     setTray(null);
@@ -812,6 +815,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     ? trayPlacements.capsuleOrder.filter((key) => eligible.has(key))
     : [];
   const activeTray = tray && trayAllowed(tray) ? tray : null;
+  useLayoutEffect(() => {
+    onTrayOpenChange?.(Boolean(activeTray));
+  }, [activeTray, onTrayOpenChange]);
   useCloseOnBack(Boolean(activeTray) && !inCall, clearTray, narrow);
   const trayPanel = activeTray && (
     <Suspense fallback={<Loading />}>
