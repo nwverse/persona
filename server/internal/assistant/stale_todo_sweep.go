@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -188,7 +189,7 @@ func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, w
 		DoneWhen: doneWhen, Link: todoLink(web, t.ID), Quiet: t.Quiet,
 	}
 	e.Detail = todoradar.WithOwnership(e.Detail,
-		s.todoDirectionLabels(ctx, s.settings(ctx))[t.DirectionID], g.To)
+		cmp.Or(s.todoDirectionLabels(ctx, s.settings(ctx))[t.DirectionID], t.DirectionID), g.To)
 	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }
