@@ -604,6 +604,12 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     // set before the disabled line was observed.
     if (this.mcpStale === reason) this.mcpStale = null;
     this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "cold_stale_held", reason, cause: "plugins_disabled" }));
+  } else if (reason === "discovery_unconfirmed" && this.hasLoadedSessions()) {
+    // The pool keys a worker by channel+cwd and reuses it across sessions, so loadedSessions can hold more than one
+    // entry. This failing session is itself still cold (it is recorded only after recovery succeeds), but another
+    // session is already loaded on the same worker. Flagging and replacing the process would drop that healthy
+    // session's live MCP connection; keep the worker unflagged and let this send refuse/retry instead.
+    this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "cold_stale_held", reason, cause: "shared_worker_sessions", loadedSessions: [...this.loadedSessions.values()].filter(s => (s.loadedAt || 0) > 0 && s.inspectOnly !== true).length }));
   } else if (reason === "discovery_unconfirmed") {
     if (this._markColdWorkerStale(child)) {
       // A cold worker right after a cutover or a heavy start can fail every bounded confirmation even though no warm

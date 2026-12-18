@@ -616,6 +616,29 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     })
   })
 
+  it('withholds the cold marker when another healthy session is already loaded on the shared worker', TIMEOUT, async () => {
+    // ma-review P2: a pool worker is shared by channel+cwd across sessions. A brand-new session failing discovery on a
+    // worker that already serves a loaded session must not be flagged/replaced (that would drop the healthy session's
+    // live MCP connection). The failing session itself is still cold (it is recorded only after recovery succeeds).
+    const logs = []
+    const client = new AgyAcpClient({ verifyPersonaMcp: true, mcpPreloadRetryLimit: 0, mcpReceiptWaitMs: 0, log: (m) => logs.push(m) })
+    client.loadedSessions.set('s-healthy-other', { loadedAt: Date.now() - 1000, inspectOnly: false })
+    await assert.rejects(
+      client._recoverMcpPreload({
+        sessionId: 's-new-cold', params: { cwd: process.cwd() }, originMethod: 'session/resume',
+        probe: { child: {}, receipt: undefined }, seq: 1, signal: undefined, timeoutMs: 30000,
+        reason: 'discovery_unconfirmed', previousResult: {},
+      }),
+      { code: 'agy_mcp_unavailable' },
+    )
+    assert.equal(client.mcpStale, null, 'a shared worker with a healthy loaded session is not flagged cold')
+    assert.equal(client.mcpColdMarkedGenerations, 0)
+    assert.deepEqual(preloadLogs(logs).at(-2), {
+      event: 'agy_mcp_preload', method: 'session/resume', outcome: 'cold_stale_held',
+      reason: 'discovery_unconfirmed', cause: 'shared_worker_sessions', loadedSessions: 1,
+    })
+  })
+
   it('keeps one cold marker for the same bad child across repeated sends and spends no extra generation', TIMEOUT, async (t) => {
     const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
     const servers = MCP_SERVERS
