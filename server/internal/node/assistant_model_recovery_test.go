@@ -381,11 +381,7 @@ func TestRecoveryMarkerOnlyForMainAndLeaders(t *testing.T) {
 			}
 			n.mu.Lock()
 			reg := n.recoveryReg()
-			recovery := reg.Lookup(id)
-			var done chan struct{}
-			if recovery != nil {
-				done = turnRecoveryDone(reg, recovery)
-			}
+			done := turnRecoveryDone(reg, reg.Lookup(id))
 			n.mu.Unlock()
 			if done != nil {
 				<-done
@@ -979,10 +975,7 @@ func TestProtectedStrictTaskKeepsOneSameModelRetry(t *testing.T) {
 			n.mu.Lock()
 			reg := n.recoveryReg()
 			r := reg.Lookup(id)
-			var done chan struct{}
-			if r != nil {
-				done = turnRecoveryDone(reg, r)
-			}
+			done := turnRecoveryDone(reg, r)
 			n.mu.Unlock()
 			if r == nil {
 				t.Fatal("strict retry lost its budget")

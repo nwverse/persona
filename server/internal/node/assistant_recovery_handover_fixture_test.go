@@ -31,11 +31,8 @@ func waitHandoverRecovery(t *testing.T, n *Node, retired ...*assistantTurnRecove
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	for {
-		// done is a cross-generation chain field guarded by the shared recovery
-		// Registry mutex, not by this Node's mutex: the worker that clears it may
-		// belong to a different generation (the adopted Node b while cleanup runs
-		// over the retired Node a). Resolve the registry under n.mu, then read the
-		// channels under reg.mu so the snapshot cannot race the worker's clear.
+		// done is guarded by the shared Registry mutex, not n.mu: the clearing
+		// worker may be another generation, so read the channels under reg.mu.
 		n.mu.Lock()
 		reg := n.recoveryReg()
 		n.mu.Unlock()

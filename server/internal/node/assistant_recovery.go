@@ -85,9 +85,11 @@ func clearTurnRecoveryDone(reg *assistantrecovery.Registry[*assistantTurnRecover
 // turnRecoveryDone snapshots r.done under the registry mutex.
 func turnRecoveryDone(reg *assistantrecovery.Registry[*assistantTurnRecovery], r *assistantTurnRecovery) chan struct{} {
 	reg.Lock()
-	done := r.done
-	reg.Unlock()
-	return done
+	defer reg.Unlock()
+	if r == nil {
+		return nil
+	}
+	return r.done
 }
 
 // buildAssistantRecovery begins a chain and spends its opening budget without inserting it; the caller stores it (#3788). n.mu held.
