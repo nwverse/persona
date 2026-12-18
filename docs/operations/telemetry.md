@@ -57,6 +57,8 @@ Where the settings apply:
 
 - **The hub** (`personad hub`, `persona-hub`): its environment, then `hub.json`'s `telemetry`.
 - **The manager** (`persona-manager assistant`): its environment, then the same `hub.json` (it runs beside the hub).
+  A manager made in the app (`persona-manager run`, `personad manager run`) reads its environment, then a `hub.json`
+  in its computer's data directory (`~/.persona`), as a node does.
 - **A node** (`node --attach`, `node --stdio`; never the short-lived node commands): its own environment, then a
   `hub.json` on its machine. A node on another computer gets nothing from the hub: set the variables in its service's
   environment there if it should send too. A node never waits on a Collector: export runs in the background, what an
@@ -95,6 +97,8 @@ emails, phone numbers, tokens and keys, machine, host and user names, device and
 - Free text (a log line) goes through the error reports' scrubbing (quoted spans, secrets, emails, addresses, home
   directories, machine names), then loses every URL, path, run of non-ASCII text and long number, and is cut to 256
   characters. Persona's code quotes what a person wrote (`%q`), so it is one of the quoted spans taken out.
+- The machine names to hide are read again for each export, so a computer that has just connected is hidden from the
+  next export on. A name hidden once stays hidden until the program stops, because records still queued may carry it.
 - A span leaves without its events (an error's text goes through error reports instead), its links' attributes or its
   status description. A metric leaves without exemplars. A log record from another logger is dropped.
 - When the environment's `OTEL_RESOURCE_ATTRIBUTES` would add a key the allowlist lacks, logs stay off (spans and
