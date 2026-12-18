@@ -69,6 +69,23 @@ type Bridge struct {
 	active map[*rpc.Peer]*Registration
 }
 
+// FeatureDriverSPI is the node hello feature that advertises support for the
+// optional driver.* SPI namespace (docs/protocol/protocol.md). It mirrors the
+// runtime SDK's FeatureDriverSPI literal; the server module does not import
+// the separate SDK module.
+const FeatureDriverSPI = "driver_spi"
+
+// DriverSPIFeatures returns the hello features this bridge makes the node
+// advertise on a local socket. It is nil-safe and empty when no registry is
+// wired, so a RuntimeHost assembled without a driver bridge does not claim
+// the namespace. The host appends this to its non-daemon feature list.
+func (b *Bridge) DriverSPIFeatures() []string {
+	if b == nil || b.registry == nil {
+		return nil
+	}
+	return []string{FeatureDriverSPI}
+}
+
 // NewBridge binds a registry. A nil registry makes Attach fail closed.
 func NewBridge(registry *agentexec.Registry) *Bridge {
 	return &Bridge{registry: registry, active: map[*rpc.Peer]*Registration{}}

@@ -54,6 +54,11 @@ type e2eNode struct {
 	bridge *remotedriver.Bridge
 	reg    *agentexec.Registry
 
+	// fixedFeatures, when non-nil, is returned verbatim in the hello reply and
+	// models a legacy node that does not advertise driver_spi. Nil derives the
+	// list from the real Bridge.DriverSPIFeatures accessor.
+	fixedFeatures []string
+
 	attachCh   chan *e2eAttachment
 	cleanupCh  chan *rpc.Peer
 	detachGate func(peer *rpc.Peer)
@@ -62,6 +67,11 @@ type e2eNode struct {
 }
 
 func startE2ENode(t *testing.T, auth *Authority, reg *agentexec.Registry, gate func(*rpc.Peer)) *e2eNode {
+	t.Helper()
+	return startE2ENodeWithFeatures(t, auth, reg, gate, nil)
+}
+
+func startE2ENodeWithFeatures(t *testing.T, auth *Authority, reg *agentexec.Registry, gate func(*rpc.Peer), features []string) *e2eNode {
 	t.Helper()
 	dir := shortDir(t)
 	path := filepath.Join(dir, "node.sock")
@@ -72,16 +82,26 @@ func startE2ENode(t *testing.T, auth *Authority, reg *agentexec.Registry, gate f
 	}
 	n := &e2eNode{
 		t: t, ln: ln, auth: auth, reg: reg,
-		bridge:     remotedriver.NewBridge(reg),
-		attachCh:   make(chan *e2eAttachment, 8),
-		cleanupCh:  make(chan *rpc.Peer, 8),
-		detachGate: gate,
+		bridge:        remotedriver.NewBridge(reg),
+		fixedFeatures: features,
+		attachCh:      make(chan *e2eAttachment, 8),
+		cleanupCh:     make(chan *rpc.Peer, 8),
+		detachGate:    gate,
 	}
 	go n.acceptLoop()
 	t.Cleanup(func() {
 		n.closeOnce.Do(func() { _ = ln.Close() })
 	})
 	return n
+}
+
+// helloFeatures mirrors RuntimeHost's non-daemon feature construction: the
+// driver_spi entry comes from the bridge and is absent when no bridge exists.
+func (n *e2eNode) helloFeatures() []string {
+	if n.fixedFeatures != nil {
+		return n.fixedFeatures
+	}
+	return n.bridge.DriverSPIFeatures()
 }
 
 func (n *e2eNode) dial() func(context.Context) (net.Conn, error) {
@@ -134,7 +154,7 @@ func (n *e2eNode) serve(c net.Conn) {
 		case n.attachCh <- att:
 		default:
 		}
-		return map[string]any{"ok": true, "runtime": id.RuntimeID()}, nil
+		return map[string]any{"ok": true, "runtime": id.RuntimeID(), "features": n.helloFeatures()}, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -176,11 +196,18 @@ func (n *e2eNode) waitCleanup(t *testing.T, peer *rpc.Peer) {
 	t.Fatal("timed out waiting for peer cleanup")
 }
 
+type e2eHelloReply struct {
+	OK       bool     `json:"ok"`
+	Runtime  string   `json:"runtime"`
+	Features []string `json:"features"`
+}
+
 type e2eRuntime struct {
-	conn  net.Conn
-	peer  *rpc.Peer
-	mu    sync.Mutex
-	sends []map[string]any
+	conn     net.Conn
+	peer     *rpc.Peer
+	mu       sync.Mutex
+	sends    []map[string]any
+	features []string
 }
 
 func startE2ERuntime(t *testing.T, sock, ticket, runtimeID string) *e2eRuntime {
@@ -217,15 +244,16 @@ func startE2ERuntime(t *testing.T, sock, ticket, runtimeID string) *e2eRuntime {
 			DisplayName: "E2E Relay Driver",
 		},
 	}
-	var reply map[string]any
+	var reply e2eHelloReply
 	callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer callCancel()
 	if err := rt.peer.Call(callCtx, "runtime.hello", hello, &reply); err != nil {
 		t.Fatalf("runtime.hello through relay: %v", err)
 	}
-	if reply["ok"] != true {
+	if !reply.OK {
 		t.Fatalf("hello reply not ok: %#v", reply)
 	}
+	rt.features = reply.Features
 	return rt
 }
 
@@ -443,4 +471,90 @@ func TestRelayDriverBridgeStaleLateLeaveE2E(t *testing.T) {
 
 	rt2.close()
 	waitDescriptorKeys(t, reg, 0)
+}
+
+// missingRequiredFeatures mirrors the runtime SDK handshake gate
+// (integrations/runtime-sdk-go/client.go missingRequiredFeatures): a driver
+// plugin whose Config.Requires lists a feature disconnects when the node hello
+// features omit it. The server module does not import the separate SDK module,
+// so the predicate is reproduced here to pin the wire contract.
+func missingRequiredFeatures(required, advertised []string) []string {
+	have := make(map[string]bool, len(advertised))
+	for _, f := range advertised {
+		have[f] = true
+	}
+	var missing []string
+	for _, f := range required {
+		if !have[f] {
+			missing = append(missing, f)
+		}
+	}
+	return missing
+}
+
+func containsFeature(features []string, want string) bool {
+	for _, f := range features {
+		if f == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A driver plugin that requires driver_spi must negotiate successfully against
+// a node that advertises it in runtime.hello features and then be able to send.
+// A legacy node that omits the feature fails the SDK gate, so the requiring
+// runtime disconnects and the node revokes its bridge registration.
+func TestRelayDriverSPIFeatureHandshakeE2E(t *testing.T) {
+	required := []string{remotedriver.FeatureDriverSPI}
+
+	// Modern node: the feature list is derived from the wired bridge.
+	auth := NewAuthority()
+	reg := &agentexec.Registry{}
+	node := startE2ENode(t, auth, reg, nil)
+	_, ticket, sock := newE2ERelay(t, node)
+
+	rt := startE2ERuntime(t, sock, ticket, "e2espi")
+	if !containsFeature(rt.features, remotedriver.FeatureDriverSPI) {
+		t.Fatalf("hello features %v must contain %q", rt.features, remotedriver.FeatureDriverSPI)
+	}
+	if missing := missingRequiredFeatures(required, rt.features); len(missing) != 0 {
+		t.Fatalf("requiring runtime must pass the feature gate; missing=%v features=%v", missing, rt.features)
+	}
+
+	att := node.waitAttach(t)
+	waitDescriptorKeys(t, reg, 1)
+	sender, ok := reg.Senders.Lookup(att.key)
+	if !ok {
+		t.Fatal("sender missing after driver_spi handshake")
+	}
+	ctx := context.Background()
+	if status, err := sender.Send(ctx, e2eBinding(), e2eDelivery("spi handshake")); err != nil || status != "delivered" {
+		t.Fatalf("Send after driver_spi handshake = %q, %v", status, err)
+	}
+	rt.waitSends(t, 1)
+	rt.close()
+	waitDescriptorKeys(t, reg, 0)
+
+	// Legacy node: the same requiring plugin sees the feature absent, rejects
+	// the handshake and disconnects; the node then revokes the registration.
+	legacyAuth := NewAuthority()
+	legacyReg := &agentexec.Registry{}
+	legacyNode := startE2ENodeWithFeatures(t, legacyAuth, legacyReg, nil, []string{"prefer_running", "input"})
+	_, legacyTicket, legacySock := newE2ERelay(t, legacyNode)
+
+	legacyRT := startE2ERuntime(t, legacySock, legacyTicket, "e2elegacyspi")
+	if containsFeature(legacyRT.features, remotedriver.FeatureDriverSPI) {
+		t.Fatalf("legacy hello features %v must not contain %q", legacyRT.features, remotedriver.FeatureDriverSPI)
+	}
+	missing := missingRequiredFeatures(required, legacyRT.features)
+	if len(missing) != 1 || missing[0] != remotedriver.FeatureDriverSPI {
+		t.Fatalf("legacy node must report %q missing, got %v", remotedriver.FeatureDriverSPI, missing)
+	}
+
+	// The SDK aborts the session on the failed gate; model that disconnect and
+	// confirm generation-bound revocation removes the bridged driver.
+	waitDescriptorKeys(t, legacyReg, 1)
+	legacyRT.close()
+	waitDescriptorKeys(t, legacyReg, 0)
 }
