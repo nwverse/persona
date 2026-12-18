@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -151,11 +149,8 @@ func (s *Store) dayAudioHeldSpans(id recordingwire.ID) ([][2]float64, error) {
 	var spans []span
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".pcm") || !entry.Type().IsRegular() {
-			continue
-		}
-		from, err := strconv.ParseInt(strings.TrimSuffix(name, ".pcm"), 10, 64)
-		if err != nil || from < 0 {
+		from, ok := recordingwire.AudioChunkFrom(name)
+		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
 		info, err := entry.Info()

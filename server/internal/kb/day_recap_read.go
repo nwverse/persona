@@ -6,7 +6,6 @@ package kb
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -93,27 +92,20 @@ func (e *Engine) dayDetail(id string, meta []byte) ([]byte, []byte) {
 // marker remains the authority for whether the window is live; the optional completion fields come from the audio
 // index. Closing or expiring the window makes all three fields disappear.
 func (e *Engine) dayAudioMeta(id string, meta []byte) []byte {
-	due, err := e.Store.dayAudioDeadlineLocked(recordingwire.ID(id))
-	if err != nil || due.IsZero() || !e.now().Before(due) {
+	staging, err := e.Store.readDayAudioState(recordingwire.ID(id), e.now())
+	if err != nil || staging.Until.IsZero() {
 		return meta
-	}
-	var index struct {
-		UploadComplete bool      `json:"upload_complete"`
-		SealedAt       time.Time `json:"sealed_at"`
-	}
-	if raw, err := os.ReadFile(filepath.Join(e.Store.dayAudioDir(recordingwire.ID(id)), "index.json")); err == nil {
-		_ = json.Unmarshal(raw, &index)
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(meta, &fields) != nil || fields == nil {
 		return meta
 	}
-	complete, _ := json.Marshal(index.UploadComplete)
-	until, _ := json.Marshal(due.UTC().Format(time.RFC3339Nano))
+	complete, _ := json.Marshal(staging.UploadComplete)
+	until, _ := json.Marshal(staging.Until.UTC().Format(time.RFC3339Nano))
 	fields["audio_upload_complete"] = complete
 	fields["audio_until"] = until
-	if index.UploadComplete && !index.SealedAt.IsZero() {
-		sealed, _ := json.Marshal(index.SealedAt.UTC().Format(time.RFC3339Nano))
+	if staging.UploadComplete && !staging.SealedAt.IsZero() {
+		sealed, _ := json.Marshal(staging.SealedAt.UTC().Format(time.RFC3339Nano))
 		fields["audio_sealed_at"] = sealed
 	}
 	out, err := json.Marshal(fields)

@@ -96,8 +96,9 @@ func TestSpeakerRoleHintsRejectInvalidShapes(t *testing.T) {
 	}
 	cases := []map[recordingwire.SpeakerClusterID]recordingwire.SpeakerRoleHint{
 		{"c1": {Role: recordingwire.SpeakerRoleOwner}, "c2": {Role: recordingwire.SpeakerRoleOwner}},
-		{"c1": {Role: recordingwire.SpeakerRole("voiceprint")}},
+		{"c1": {Role: recordingwire.SpeakerRole("guest")}},
 		{"unknown": {Role: recordingwire.SpeakerRoleOther}},
+		{"c1": {Role: recordingwire.SpeakerRoleOther}, " c1 ": {Role: recordingwire.SpeakerRoleOwner}},
 		{"c1": {Role: recordingwire.SpeakerRoleOwner, Confidence: ptr(-0.1)}},
 		{"c1": {Role: recordingwire.SpeakerRoleOwner, Confidence: ptr(1.1)}},
 		tooMany,

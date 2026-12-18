@@ -2669,6 +2669,28 @@ export interface ErrorFrame {
   column?: number;
   /** Persona's own code, not a library's or the system's. */
   in_app?: boolean;
+  /**
+   * A native frame's instruction address, lowercase hexadecimal: with the report's images, a backend that has the
+   * debug symbols symbolicates it.
+   */
+  address?: string;
+}
+
+/**
+ * A binary image a native stack ran through: which build of it (its UUID, by which debug symbols such as a dSYM are
+ * found) and where it was loaded.
+ */
+export interface ErrorImage {
+  /** The image's file name, never a path. */
+  name?: string;
+  /** The image's build UUID (Mach-O LC_UUID), lowercase. */
+  uuid: string;
+  /** Where the image was loaded, lowercase hexadecimal. */
+  address: string;
+  /** The image's size in bytes, when known. */
+  size?: number;
+  /** The CPU architecture, such as arm64e. */
+  arch?: string;
 }
 
 /**
@@ -2717,6 +2739,8 @@ export interface ErrorReport {
   tags?: Record<string, string>;
   /** It happened in an earlier run of the app and is sent now. */
   previous_launch?: boolean;
+  /** The binary images the frames' addresses fall in, for symbolication. */
+  images?: ErrorImage[];
   /** Set by the manager: reports with the same one are the same problem. */
   fingerprint?: string;
   /** Set by the manager: how many of this fingerprint it folded into this one (1 or more). */
@@ -9800,14 +9824,14 @@ export function kBRecordingMeetingID(raw: string): KBRecordingMeetingID {
 
 /**
  * One engine-labelled speaking interval encoded as [start_seconds, end_seconds, cluster]. The hub validates the
- * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or voiceprints are
- * accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
+ * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or biometric profiles
+ * are accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
  */
 export type KBRawSpeakerTurn = unknown;
 
 /**
  * A generic role hint for one raw speaker cluster. The hub uses owner only for its existing owner-speaker mark and
- * never stores a name, voiceprint or extension-specific profile.
+ * never stores a name, biometric profile or extension-specific profile.
  */
 export type KBSpeakerRole = "owner" | "other" | "unknown";
 export const KBSPEAKER_ROLES: readonly KBSpeakerRole[] = ["owner", "other", "unknown"];
@@ -9838,7 +9862,7 @@ export interface KBSpeakerRoleHint {
  * into a day recording or a meeting accepted by the existing speaker layer. run identifies this attempt for
  * idempotent retries: the same run and body change nothing, and the same run with another body returns run_reused.
  * engine names the producing tool. covered optionally lists the analyzed spans in recording seconds. Only times and
- * raw cluster labels are accepted; the hub never stores embeddings, voiceprint vectors, speaker names or
+ * raw cluster labels are accepted; the hub never stores embeddings, biometric profiles, speaker names or
  * extension-specific profile fields. A cleared roster, expired transcript, unsupported recording, deleted recording
  * or read-only knowledge base is refused with a structured code.
  */

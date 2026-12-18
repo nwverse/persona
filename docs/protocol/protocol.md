@@ -705,6 +705,8 @@ The main API's shared error handling keeps the `error` text and adds a stable `c
 {"error":"invalid token","code":"invalid_token","retryable":false,"delivered":"none"}
 ```
 
+A `401` written by the Hub's own credential-auth layer also carries `X-Persona-Auth: rejected`. Other responses do not carry it: in particular, the retryable `503 token_store_unavailable` answer never does, and the Hub removes the header from relayed or non-auth responses so an upstream proxy cannot forge it. Web clients use the marker, with the JSON error body as a fallback for older Hubs, to distinguish a rejected device credential from a proxy, WAF or SSO sign-in page; a non-JSON upstream `401` must not clear the device credential. Old clients ignore the new header, and the body is unchanged.
+
 `delivered` is `none` / `unknown` / `yes`; absent does not mean not executed. In particular, a plain timeout never gets a made-up `none`. Absent `retryable` does not mean automatic retry is OK either. Node 409 details stay flat (e.g. `draft`, `clearable`) and are not wrapped in a new `data`.
 
 When a hub call to a computer fails with 5xx (or a computer-specific mode refusal), the error body also includes optional `user_message` (a localized plain-language sentence naming the computer, what went wrong, and what the user can do) and optional `machine_name` (the computer's display name when known). Existing fields (`error`, `code`, `detail`, `retryable`, `delivered`) remain unchanged so older clients keep working, while newer clients prefer `user_message` over generic HTTP 5xx copy and show HTTP status / `X-Request-Id` as secondary detail.
@@ -2683,6 +2685,7 @@ Clients report their errors and crashes only while `features` has `error_reports
 
 - `ErrorReport` in `schema/extension/protocol.schema.json` is the format; `source` is the client's own (`web`, `android`, `ios`, `mac`, `vision`); `hub` and `manager` are refused. `fingerprint`, `count` and `received_at` are the manager's: what a client sends there is ignored.
 - At most 20 reports and 256 KB a request (400 beyond). `202 {"enabled": true, "accepted": n, "dropped": m}`: dropped are invalid, repeated (same `id`), folded (the same problem within 10 minutes) or over the rate limit; none of them should be sent again. `200 {"enabled": false, "accepted": 0}`: the feature is off; nothing was kept.
+- **Native stacks** (#34818): a frame may carry its instruction `address` (`0x` and lowercase hexadecimal) and the report the `images` those addresses fall in (`name`: the file name, never a path; `uuid`: the Mach-O build UUID, lowercase; `address`: where it was loaded; optional `size` and `arch`), at most 128. With the app's debug symbols a backend symbolicates the frames; the manager keeps these fields only in their exact form.
 - **What clients put in**: no user content (message text, mail, documents, prompts, notification bodies, file names the user chose), no device ids, account, hub address or machine names; breadcrumbs carry short code-chosen text (a screen's name, a route pattern). The manager scrubs again whatever slips through.
 - **Keeping and retrying**: a client keeps reports locally until it gets a 2xx (a crash is written before the process dies and sent at the next start with `previous_launch`), at most 50 for at most 7 days, and makes each report's `id` once so a retry is recognized.
 

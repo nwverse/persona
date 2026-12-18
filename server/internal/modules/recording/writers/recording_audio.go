@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -52,11 +51,9 @@ func (c audioChunk) end() int64 { return c.From + c.N }
 
 // audioIndex is index.json.
 type audioIndex struct {
-	Rate           int          `json:"rate"`
-	Spans          [][2]float64 `json:"spans"`
-	Chunks         []audioChunk `json:"chunks"`
-	UploadComplete bool         `json:"upload_complete,omitempty"`
-	SealedAt       time.Time    `json:"sealed_at,omitzero"`
+	Rate   int          `json:"rate"`
+	Spans  [][2]float64 `json:"spans"`
+	Chunks []audioChunk `json:"chunks"`
 }
 
 // audioRec is what the store knows of one recording's audio while this process runs.
@@ -68,10 +65,6 @@ type audioRec struct {
 	fFrom   int64
 	newFile bool // a chunk file was made since the last sync (the directory is synced too)
 	dirty   bool // index.json lags behind the chunks
-	// uploadComplete is the uploader's assertion that no more samples are expected; sealedAt is when it was first
-	// set. A late missing sample clears both. They are restored from index.json, never from the PCM file names.
-	uploadComplete bool
-	sealedAt       time.Time
 	// end and gaps are meeting.json's End and gaps as last computed (audioGaps): a sync that changes the gaps writes
 	// them to meeting.json.
 	end   float64
@@ -150,7 +143,6 @@ func (rec *audioRec) loadLocked(s *store, id string) error {
 	entries, err := os.ReadDir(s.audioPath(id))
 	if os.IsNotExist(err) {
 		rec.chunks, rec.loaded = nil, true
-		rec.uploadComplete, rec.sealedAt = false, time.Time{}
 		return nil
 	}
 	if err != nil {
@@ -184,16 +176,6 @@ func (rec *audioRec) loadLocked(s *store, id string) error {
 		}
 	}
 	rec.chunks = slices.DeleteFunc(chunks, func(c audioChunk) bool { return c.N <= 0 })
-	// The chunks are the truth about held samples; the index only carries the optional upload state. A damaged or
-	// absent index therefore leaves the samples usable and simply reports no completion.
-	rec.uploadComplete, rec.sealedAt = false, time.Time{}
-	if raw, err := os.ReadFile(s.audioPath(id, audioIndexFile)); err == nil {
-		var index audioIndex
-		if json.Unmarshal(raw, &index) == nil {
-			rec.uploadComplete = index.UploadComplete
-			rec.sealedAt = index.SealedAt
-		}
-	}
 	rec.loaded = true
 	return nil
 }
@@ -293,8 +275,6 @@ func (rec *audioRec) closeFileLocked() error {
 // trimmed), so a write racing a delete or the trim never brings the directory back. The caller holds rec.mu and
 // recFilesMu.
 func (rec *audioRec) putLocked(s *store, id string, a int64, pcm []byte) error {
-	// Any newly stored missing sample means an earlier completion snapshot is stale until the uploader seals again.
-	rec.uploadComplete, rec.sealedAt = false, time.Time{}
 	for len(pcm) > 0 {
 		n := int64(len(pcm) / 2)
 		i := slices.IndexFunc(rec.chunks, func(c audioChunk) bool { return c.end() == a })
@@ -357,8 +337,7 @@ func (rec *audioRec) syncLocked(s *store, id string) error {
 		return nil
 	}
 	held := rec.heldLocked()
-	raw, err := json.MarshalIndent(audioIndex{Rate: AudioRate, Spans: held, Chunks: rec.chunks,
-		UploadComplete: rec.uploadComplete, SealedAt: rec.sealedAt}, "", "  ")
+	raw, err := json.MarshalIndent(audioIndex{Rate: AudioRate, Spans: held, Chunks: rec.chunks}, "", "  ")
 	if err != nil {
 		return err
 	}

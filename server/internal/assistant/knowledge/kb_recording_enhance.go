@@ -149,7 +149,7 @@ func (c *Component) kbReadRecordingAudioRPC(ctx context.Context, p assistantwire
 		complete := staging.UploadComplete
 		audioComplete = &complete
 		audioUntil = staging.Until.UTC().Format(time.RFC3339Nano)
-		if !staging.SealedAt.IsZero() {
+		if staging.UploadComplete && !staging.SealedAt.IsZero() {
 			audioSealedAt = staging.SealedAt.UTC().Format(time.RFC3339Nano)
 		}
 	}

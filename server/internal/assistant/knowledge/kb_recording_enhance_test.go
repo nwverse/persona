@@ -243,8 +243,9 @@ func TestKBPutSpeakerTurnsRPCAttributionAndValidation(t *testing.T) {
 
 	for _, speakers := range []string{
 		`{"c1":{"role":"owner"},"c2":{"role":"owner"}}`,
-		`{"c1":{"role":"voiceprint"}}`,
+		`{"c1":{"role":"guest"}}`,
 		`{"unknown":{"role":"other"}}`,
+		`{"c1":{"role":"other"}," c1 ":{"role":"owner"}}`,
 		`{"c1":{"role":"owner","confidence":2}}`,
 	} {
 		bad := `{"id":"` + enhancementRecordingID + `","run":"bad-role","engine":"e","turns":[[0,1,"c1"],[1,2,"c2"]],"speakers":` + speakers + `}`

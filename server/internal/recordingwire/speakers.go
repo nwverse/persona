@@ -364,11 +364,16 @@ func ValidateSpeakerRoleHints(turns []RawSpeakerTurn, hints map[SpeakerClusterID
 		clusters[SpeakerClusterID(strings.TrimSpace(string(t.Cluster)))] = true
 	}
 	owners := 0
+	seen := make(map[SpeakerClusterID]bool, len(hints))
 	for rawCluster, hint := range hints {
 		cluster := SpeakerClusterID(strings.TrimSpace(string(rawCluster)))
 		if cluster == "" || !clusters[cluster] {
 			return fmt.Errorf("%w: speaker role for a cluster not in turns", ErrBadSpeakers)
 		}
+		if seen[cluster] {
+			return fmt.Errorf("%w: duplicate speaker role cluster", ErrBadSpeakers)
+		}
+		seen[cluster] = true
 		if !hint.Role.Valid() {
 			return fmt.Errorf("%w: invalid speaker role", ErrBadSpeakers)
 		}
