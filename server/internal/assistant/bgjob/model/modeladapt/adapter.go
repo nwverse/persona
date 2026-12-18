@@ -27,6 +27,9 @@ func Registration(j w.Job) w.Job {
 	return j
 }
 
+// SourceLabel sanitizes a source identifier for read-only coverage output.
+func SourceLabel(raw string) string { return model.ParseText(raw).Wire() }
+
 func after(a, b *time.Time) bool  { return a != nil && (b == nil || a.After(*b)) }
 func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 

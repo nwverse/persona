@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/bgjob/model"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
@@ -367,15 +366,15 @@ func (m Module) historyCoverage(ctx context.Context, st Store) (historyCoverageR
 			}
 		}
 		if desired[source] && active > 1 {
-			r.Duplicates = append(r.Duplicates, safeSourceLabel(source))
+			r.Duplicates = append(r.Duplicates, modeladapt.SourceLabel(source))
 		}
 		if !desired[source] && !r.HistoryDisabled {
-			orphans[safeSourceLabel(source)] = true
+			orphans[modeladapt.SourceLabel(source)] = true
 		}
 	}
 	for source := range desired {
 		if len(bySource[source]) == 0 {
-			r.Missing = append(r.Missing, safeSourceLabel(source))
+			r.Missing = append(r.Missing, modeladapt.SourceLabel(source))
 		}
 	}
 	for source := range orphans {
@@ -386,10 +385,6 @@ func (m Module) historyCoverage(ctx context.Context, st Store) (historyCoverageR
 	sort.Strings(r.Orphaned)
 	sort.Slice(r.Unroutable, func(i, j int) bool { return r.Unroutable[i] < r.Unroutable[j] })
 	return r, nil
-}
-
-func safeSourceLabel(source string) string {
-	return model.ParseText(source).Wire()
 }
 
 func (m *Module) logCoverage(c reconcileCoverage) {
