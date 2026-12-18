@@ -4090,6 +4090,17 @@ drives two real binaries through the handover (empty inventory, active stream, l
 approval, recovery state, Claude plugin approval); the in-process race tests cannot prove the exec/object-lifetime
 boundary. It is skipped unless the env gate or `-run TestResidentUpgrade` selects it.
 
+The E2E roots every scenario under a short `/tmp` directory so the attach socket stays under the unix path limit. The
+Codex scenario sets `CODEX_HOME` inside that root. #34815 (`96a114ee58`) made `registerCanonicalCodex` reject Codex
+homes under the system temp unless the node runs in a `PERSONA_NODE_SESSION_DIR` scope or the in-package
+`allowTempCodexHomes` seam is set; that change turned `TestResidentUpgradeCodexApproval` red on clean `main` with
+"cannot resolve the Codex assistant's raw thread ID" even though the fake app-server answered `thread/start`. The
+out-of-process binary cannot set the unexported field, so `node.New` reads a default-off
+`PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES=1` hatch that the W64 harness puts in every scenario environment; production
+leaves it unset and keeps the temp-home protection. When an opt-in gate starts failing after an unrelated guard lands,
+reproduce it on a clean `origin/main` worktree first: a green branch that also fails there is a pre-existing gate
+regression, not a refactor defect.
+
 Shims have two different exit rules. A zero-conflict B-class pure-alias shell (the generated Cursor alias file, the AGY
 account forwarders, the Orca close forwarders) is deleted: rewrite every internal and test call site to the leaf export
 and delete the file, updating the `split_clusters_test.go` anti-reflow comment. A file that only *looks* like a shim but
