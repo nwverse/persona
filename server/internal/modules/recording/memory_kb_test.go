@@ -390,19 +390,33 @@ func (e *memoryKB) Model(rw.Purpose) rw.Model {
 	return e.s.meetingModel
 }
 
-func (e *memoryKB) TranscriptionReady() bool                                         { return e.s.transcriptionReady() }
-func (e *memoryKB) RecordingName(r *rw.Recording) string                             { return r.Title }
-func (e *memoryKB) ReadDayRecap(string) (*rw.DayRecap, error)                        { return nil, kbwire.ErrNotFound }
-func (e *memoryKB) HasModel() bool                                                   { return true }
-func (e *memoryKB) EarlierMeetings() bool                                            { return false }
-func (e *memoryKB) AudioDays() int                                                   { return 14 }
-func (e *memoryKB) RecordingDays() int                                               { return 14 }
-func (e *memoryKB) Zone() *time.Location                                             { return time.Local }
-func (e *memoryKB) Now() time.Time                                                   { return time.Now() }
-func (e *memoryKB) DayRecapClock() (rw.Clock, bool)                                  { return rw.Clock{}, false }
-func (e *memoryKB) OutputLang(*rw.Recording) rw.Language                             { return "en" }
-func (e *memoryKB) WritingOwner(rw.Language) rw.Owner                                { return rw.Owner{} }
-func (e *memoryKB) DayAudioDeadlineLocked(rw.ID) (time.Time, error)                  { return time.Time{}, nil }
+func (e *memoryKB) TranscriptionReady() bool                  { return e.s.transcriptionReady() }
+func (e *memoryKB) RecordingName(r *rw.Recording) string      { return r.Title }
+func (e *memoryKB) ReadDayRecap(string) (*rw.DayRecap, error) { return nil, kbwire.ErrNotFound }
+func (e *memoryKB) HasModel() bool                            { return true }
+func (e *memoryKB) EarlierMeetings() bool                     { return false }
+func (e *memoryKB) AudioDays() int                            { return 14 }
+func (e *memoryKB) RecordingDays() int                        { return 14 }
+func (e *memoryKB) Zone() *time.Location                      { return time.Local }
+func (e *memoryKB) Now() time.Time                            { return time.Now() }
+func (e *memoryKB) DayRecapClock() (rw.Clock, bool)           { return rw.Clock{}, false }
+func (e *memoryKB) OutputLang(*rw.Recording) rw.Language      { return "en" }
+func (e *memoryKB) WritingOwner(rw.Language) rw.Owner         { return rw.Owner{} }
+func (e *memoryKB) DayAudioDeadlineLocked(id rw.ID) (time.Time, error) {
+	raw, err := os.ReadFile(filepath.Join(e.s.kbDir, rw.KindRecording, string(id),
+		string(rw.DirAttachments), rw.DirAudio, rw.DayAudioDeadlineFile))
+	if os.IsNotExist(err) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	due, err := time.Parse(time.RFC3339Nano, string(raw))
+	if err != nil || due.IsZero() {
+		return time.Unix(0, 0), nil // closed or damaged: already expired
+	}
+	return due, nil
+}
 func (e *memoryKB) Logf(f string, a ...any)                                          { e.s.Logf(f, a...) }
 func (e *memoryKB) Index(rw.IndexEntry)                                              {}
 func (e *memoryKB) Notify(rw.ID, rw.Change)                                          {}
