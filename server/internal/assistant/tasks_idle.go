@@ -45,14 +45,13 @@ func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userC
 	return true, t.UpdatedAt, t.Supervision.state(*t) == reviewUserCheck
 }
 
-// sessionTodoGate examines every open to-do linked to the session, not only the activeBySession owner. waiting is true
-// only when there is no open to-do or all of them are intentional decision waits. touched is the newest update among
-// them so the ordinary 36h protection also sees a second, recently active to-do.
+// sessionTodoGate collects pure facts for every open to-do linked to the session, not only the activeBySession owner,
+// and lets idleclose aggregate the protection. The lock covers only the in-memory to-do read.
 func (s *Service) sessionTodoGate(key [2]string) (open bool, touched time.Time, userCheck, waiting bool) {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	activeID := s.todos.activeBySession[key]
-	waiting = true
+	facts := []idleclose.TodoGateFact{}
 	for id, t := range s.todos.todos {
 		if t == nil || t.DoneAt != nil {
 			continue
@@ -69,23 +68,11 @@ func (s *Service) sessionTodoGate(key [2]string) (open bool, touched time.Time, 
 		if !linked {
 			continue
 		}
-		open = true
-		if t.UpdatedAt.After(touched) {
-			touched = t.UpdatedAt
-		}
 		state := t.Supervision.state(*t)
-		userCheck = userCheck || state == reviewUserCheck
-		if !orphanWaitsOnDecision(*t) {
-			waiting = false
-		}
+		facts = append(facts, idleclose.NewTodoGateFact(t.UpdatedAt, orphanWaitsOnDecision(*t), state == reviewUserCheck))
 	}
-	if activeID != "" {
-		if t := s.todos.todos[activeID]; t == nil || t.DoneAt == nil && !open {
-			// The active index can outlive its row only in a partially reloaded store. Fail closed.
-			open, waiting = true, false
-		}
-	}
-	return
+	missingActive := activeID != "" && s.todos.todos[activeID] == nil
+	return idleclose.EvaluateTodoGate(facts, missingActive)
 }
 
 // closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleclose.Closeable).

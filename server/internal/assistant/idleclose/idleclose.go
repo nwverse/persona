@@ -98,6 +98,38 @@ func HasDoneEvidence(c proto.Session) bool {
 		c.Work != nil && c.Work.Phase == proto.WorkDone
 }
 
+// TodoGateFact is the pure state the root collected for one open to-do linked to a session. Its fields stay private
+// under the library record rule; NewTodoGateFact is the only constructor.
+type TodoGateFact struct {
+	updatedAt    time.Time
+	decisionWait bool
+	userCheck    bool
+}
+
+// NewTodoGateFact builds one open-to-do fact.
+func NewTodoGateFact(updatedAt time.Time, decisionWait, userCheck bool) TodoGateFact {
+	return TodoGateFact{updatedAt: updatedAt, decisionWait: decisionWait, userCheck: userCheck}
+}
+
+// EvaluateTodoGate aggregates every open to-do linked to a session. waiting is true only when at least one fact
+// exists and all of them are decision waits, or when there is no open to-do. A missing active index row fails closed.
+// touched is the newest update, so ordinary idle protection can consider a second, recently active to-do.
+func EvaluateTodoGate(facts []TodoGateFact, missingActive bool) (open bool, touched time.Time, userCheck, waiting bool) {
+	waiting = true
+	for _, f := range facts {
+		open = true
+		if f.updatedAt.After(touched) {
+			touched = f.updatedAt
+		}
+		userCheck = userCheck || f.userCheck
+		waiting = waiting && f.decisionWait
+	}
+	if missingActive {
+		open, waiting = true, false
+	}
+	return
+}
+
 // Closeable applies the work-state and to-do protections before the ordinary and completed timing rules.
 // The caller still applies owner activity, App viewers, node refusals and the node's own final guard.
 func Closeable(c proto.Session, since, now time.Time, idle, done time.Duration, task TaskProtection) Decision {

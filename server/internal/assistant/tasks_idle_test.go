@@ -153,6 +153,10 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 			if tc.second {
 				putTodo(s, Todo{ID: "second-open", Origin: "conv1", UpdatedAt: now,
 					Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+				// putTodo rebuilds the index; restore the parked owner so second-open is found only through Agents[].
+				s.todos.mu.Lock()
+				s.todos.activeBySession[key] = todo.ID
+				s.todos.mu.Unlock()
 			}
 			row := idleAgent(now.Add(-2 * time.Hour))
 			row.Status, row.State, row.Work = proto.StatusDone, proto.StateIdle, &proto.WorkState{Phase: proto.WorkDone}

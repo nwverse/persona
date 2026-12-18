@@ -236,6 +236,31 @@ func TestDoneWorkingBackgroundStartsQuietOnlyAfterItEnds(t *testing.T) {
 	}
 }
 
+func TestEvaluateTodoGate(t *testing.T) {
+	now := time.Now()
+	older := NewTodoGateFact(now.Add(-time.Hour), true, false)
+	newerActive := NewTodoGateFact(now, false, false)
+	userCheck := NewTodoGateFact(now, false, true)
+
+	open, touched, check, waiting := EvaluateTodoGate(nil, false)
+	if open || !waiting || !touched.IsZero() || check {
+		t.Fatalf("no open todo: open=%v touched=%v check=%v waiting=%v", open, touched, check, waiting)
+	}
+	open, touched, check, waiting = EvaluateTodoGate([]TodoGateFact{older, NewTodoGateFact(now, true, false)}, false)
+	if !open || !waiting || !touched.Equal(now) || check {
+		t.Fatalf("all decision waits: open=%v touched=%v check=%v waiting=%v", open, touched, check, waiting)
+	}
+	if _, _, _, waiting = EvaluateTodoGate([]TodoGateFact{older, newerActive}, false); waiting {
+		t.Fatal("one active open todo must defeat the decision-wait exemption")
+	}
+	if _, _, check, _ = EvaluateTodoGate([]TodoGateFact{userCheck}, false); !check {
+		t.Fatal("user acceptance was not aggregated")
+	}
+	if open, _, _, waiting = EvaluateTodoGate(nil, true); !open || waiting {
+		t.Fatal("a missing active todo row must fail closed")
+	}
+}
+
 func TestSettingsDefaultsAndValidation(t *testing.T) {
 	if got := DoneAfter(nil); got != 30*time.Minute {
 		t.Fatalf("unset done_close_minutes = %s, want 30m", got)
