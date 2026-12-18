@@ -1377,8 +1377,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			detail, associationPR := err.Error(), ""
 			if errors.Is(err, errRuntimeDeliveryAssociation) {
 				associationPR = a.PR
-				// Only the genuinely unbound case is repaired by a direct links_add command. A
-				// reference-linked or malformed PR must not receive a blind delivery registration.
+				// Only the unbound case is repaired by a direct links_add command; reference/malformed PRs are not blindly registered.
 				if errors.Is(err, taskapp.ErrDeliveryUnbound) {
 					detail = i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_unlinked") + "\n" + clip(a.PR, 2048) + "\n" + err.Error() + "\n" + taskapp.DeliveryPRRepairCommand(t.ID, a.PR)
 				}
