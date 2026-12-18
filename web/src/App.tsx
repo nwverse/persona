@@ -302,9 +302,9 @@ export function App() {
   }, [joinToken]);
 
   useEffect(() => {
-    handleUnauthorized((reason = "http_401") => {
+    handleUnauthorized((reason = "http_401", diagnostics) => {
       const wasTemporary = isTemporaryViewSession();
-      setToken("", undefined, reason);
+      setToken("", undefined, reason, diagnostics);
       reset();
       // and the notch island's agents (#7669), as signing out clears them: not left to the shell's unmount
       clearDesktopIsland();
