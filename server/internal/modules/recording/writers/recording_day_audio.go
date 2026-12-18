@@ -3,7 +3,6 @@ package writers
 import (
 	"errors"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/recordingwire"

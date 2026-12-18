@@ -1,12 +1,8 @@
 package recordingspeakersadapt
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -78,48 +74,4 @@ func MeetingSpeakersOf(meeting *recordingwire.Meeting) *recordingwire.MeetingSpe
 		return nil
 	}
 	return meeting.Speakers
-}
-
-// SpeakerContextHash fingerprints only what can change the labels or the owner mapping the recap prompt sees:
-// state, quality, merges, minor marks, the "me" person, and the timeline turns and covered spans. Speaker stats and
-// plain name edits deliberately do not change it. It is "" without a speaker block, keeping old notes valid.
-func SpeakerContextHash(meeting *recordingwire.Meeting, turns *recordingwire.SpeakerTurnsFile) string {
-	if meeting == nil || meeting.Speakers == nil {
-		return ""
-	}
-	s := meeting.Speakers
-	h := sha256.New()
-	fmt.Fprintf(h, "state=%s\nquality=%s\n", s.State, s.Quality)
-	for _, p := range s.People {
-		fmt.Fprintf(h, "person=%s>%s minor=%t me=%t\n", p.ID, p.MergedInto, p.Minor, p.Me)
-	}
-	if turns != nil {
-		for _, t := range turns.Turns {
-			fmt.Fprintf(h, "turn=%g,%g,%s\n", t.Start, t.End, t.Speaker)
-		}
-		for _, c := range turns.Covered {
-			fmt.Fprintf(h, "covered=%g,%g\n", c[0], c[1])
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
-// SpeakerRecordingDuration is the recording duration a speaker import validates coverage against: the stored
-// duration, else the span from start to end, else the latest transcript segment end.
-func SpeakerRecordingDuration(r *recordingwire.Recording, segs []kbwire.RecordingSegment) float64 {
-	if r != nil {
-		if r.Duration > 0 {
-			return r.Duration
-		}
-		if r.EndedAt != nil && !r.StartedAt.IsZero() && r.EndedAt.Sub(r.StartedAt) > 0 {
-			return r.EndedAt.Sub(r.StartedAt).Seconds()
-		}
-	}
-	maxEnd := 0.0
-	for _, sg := range segs {
-		if sg.End > maxEnd {
-			maxEnd = sg.End
-		}
-	}
-	return maxEnd
 }

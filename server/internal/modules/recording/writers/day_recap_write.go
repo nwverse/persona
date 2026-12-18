@@ -783,7 +783,7 @@ func (e *engine) writeDayRecap(ctx context.Context, id string, now time.Time) (c
 	zone := st.RecordingZone(&r)
 	lines, to := recapLines(&r, segs)
 	speakerTurns := e.daySpeakerTurns(id, meeting)
-	speakersHash := speakerContextHash(meeting, speakerTurns)
+	speakersHash := recordingwire.SpeakerContextHash(meeting, speakerTurns)
 	ownerSpeaker := e.alignDayRecapSpeakers(id, meeting, hub, speakerTurns, lines)
 	chunks := dayChunks(lines, r.StartedAt, zone, to, e.heldGaps(&r, now))
 	target := r.RecapDue

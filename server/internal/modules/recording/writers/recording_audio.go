@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // A hub-mode meeting's audio (docs/assistant/meeting-minutes.md "Audio from the phone", "Gaps and the final pass"):
@@ -425,7 +427,7 @@ func (s *store) audioSync(id string, rec *audioRec, last int64) (ack float64, mo
 		}
 	}
 	held := rec.heldLocked()
-	gaps := GapsIn(held, 0, gapsTo(held, rec.end))
+	gaps := GapsIn(held, 0, recordingwire.AudioGapsTo(held, rec.end))
 	return sampleAt(ackAt), !rec.known || !sameSpans(gaps, rec.gaps), nil
 }
 
@@ -442,7 +444,7 @@ func (e *engine) audioGaps(id string, end float64) [][2]float64 {
 	if rec.gone() == nil && rec.loadLocked(st, id) == nil {
 		held = rec.heldLocked()
 	}
-	gaps := GapsIn(held, 0, gapsTo(held, end))
+	gaps := GapsIn(held, 0, recordingwire.AudioGapsTo(held, end))
 	rec.end, rec.gaps, rec.known = end, gaps, true
 	return gaps
 }

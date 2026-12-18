@@ -181,7 +181,9 @@ func (e *engine) EditSpeakers(rawID string, rev int64, ops []SpeakerEditOp, owne
 		}
 		e.meetingChanged(id, []string{PartSpeakers})
 		st.notify(KindRecording, id, "summary")
-		e.afterSpeakerEdit(id)
+		if e.SpeakersChanged != nil {
+			e.SpeakersChanged(id)
+		}
 	}
 	return undo, nil
 }
@@ -288,7 +290,7 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			PrevSpeakers: m.Speakers,
 			RawTurns:     req.Turns,
 			Covered:      req.Covered,
-			Duration:     recordingspeakersadapt.SpeakerRecordingDuration(r, record),
+			Duration:     recordingwire.SpeakerRecordingDuration(r, record),
 			Segments:     record,
 			Timing:       hub.EffectiveTiming(),
 			Attendees:    attendees,
@@ -369,7 +371,9 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		}
 		e.meetingChanged(id, []string{PartSpeakers})
 		st.notify(KindRecording, id, "summary")
-		e.afterSpeakerTimelineStored(id)
+		if e.SpeakersChanged != nil {
+			e.SpeakersChanged(id)
+		}
 	}
 	return changed, nil
 }
@@ -422,7 +426,7 @@ func (e *engine) recomputeSpeakersLocked(r *Recording, trimTo float64) ([]string
 		Covered:   turnsFile.Covered,
 		Speakers:  *m.Speakers,
 		TrimTo:    trimTo,
-		Duration:  recordingspeakersadapt.SpeakerRecordingDuration(r, record),
+		Duration:  recordingwire.SpeakerRecordingDuration(r, record),
 		Segments:  record,
 		Timing:    hub.EffectiveTiming(),
 		Attendees: attendees,
@@ -575,18 +579,4 @@ func (e *engine) expireSpeakersWaiting(id string, wantSince time.Time, wantTries
 		e.meetingChanged(id, []string{PartSpeakers})
 	}
 	return current, nil
-}
-
-// afterSpeakerEdit and afterSpeakerTimelineStored are the post-commit hook points for PR 2-4 (minutes attribution
-// re-render without a model call and waking the minutes round).
-func (e *engine) afterSpeakerEdit(id string) {
-	if e.SpeakersChanged != nil {
-		e.SpeakersChanged(id)
-	}
-}
-
-func (e *engine) afterSpeakerTimelineStored(id string) {
-	if e.SpeakersChanged != nil {
-		e.SpeakersChanged(id)
-	}
 }
