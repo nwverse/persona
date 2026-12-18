@@ -16,7 +16,7 @@ feature still exists and wins over the channel.
 | Storing a channel and the [API](#api) | In place |
 | Keeping the previous behavior when a `replaces` feature reaches `stable` | Not yet |
 | Labs on the web and iPhone, Persona's settings tool | Not yet |
-| Features decided by `manager.json` or the environment, and those stored only in a browser | Not yet. They behave as before |
+| Features decided by `manager.json` or the environment, those kept under their own settings key (`stored: {setting: …}`), and those stored only in a browser | Not yet. They behave as before |
 
 Until Labs offers the choice, a manager stays on `stable` unless a client sets its channel through the API. Each later
 change says which part of this page it puts in place.
@@ -96,7 +96,7 @@ device-local case [server-first-logic.md](server-first-logic.md) allows.
 | Field | Meaning |
 | --- | --- |
 | `feature_channel` | The channel in effect: `stable`, `beta` or `dev`. A stored channel this version does not know reads as `stable` |
-| `features` | Each feature the manager decides, in the registry's order: `id`, `stage`, `effective`, and `source`, the rule that decided it (`lock`, `dependency`, `override`, `file_default` or `channel`). A device feature stops at the channel. Removed features, those `manager.json` or the environment still decide, and those needing a module the manager does not run are not listed |
+| `features` | Each feature the manager decides, in the registry's order: `id`, `stage`, `effective`, and `source`, the rule that decided it (`lock`, `dependency`, `override`, `file_default` or `channel`). A device feature stops at the channel. Removed features, those `manager.json`, the environment or their own settings key still decide, and those needing a module the manager does not run are not listed |
 | `feature_channel_changes` | For each other channel, `on` and `off`: the features moving there would turn on and off |
 
 A full-role `PUT /api/v1/assistant` that names its manager may send:

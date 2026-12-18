@@ -9,9 +9,9 @@ import (
 
 // Channels is what GET /api/v1/assistant says about the feature channel of a manager whose owner chose labs and r,
 // health saying whether it runs the Health module. It lists the features the manager decides: those whose choice is a
-// manager setting, and those scoped to a device, up to the channel. Removed features, those still decided by
-// manager.json or the environment outside featurechannel, and those needing a module the manager does not run are not
-// listed.
+// manager setting, and those scoped to a device, up to the channel. Removed features, those still decided outside
+// featurechannel (by manager.json, the environment or their own settings key), and those needing a module the manager
+// does not run are not listed.
 func Channels(labs assistantwire.UILabs, r Record, health bool) assistantwire.FeatureChannels {
 	var modules []featurechannel.Module
 	if health {
