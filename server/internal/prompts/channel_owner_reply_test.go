@@ -40,3 +40,14 @@ func TestChannelMessageDefaultWordingUnchanged(t *testing.T) {
 		t.Fatalf("owner-reply block leaked into the default template: %s", got)
 	}
 }
+
+func TestOwnerReplyChannel(t *testing.T) {
+	if !OwnerReplyChannel("larkx") {
+		t.Fatal("larkx must be the owner-reply channel")
+	}
+	for _, id := range []string{"examplechat", "wechat", "feishu", ""} {
+		if OwnerReplyChannel(id) {
+			t.Fatalf("%q must not use owner-reply wording", id)
+		}
+	}
+}

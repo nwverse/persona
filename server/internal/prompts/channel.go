@@ -49,6 +49,12 @@ func RenderChannelMessage(m ChannelMessage) string {
 	return render("channel/message", m)
 }
 
+// OwnerReplyChannel reports whether a channel posts the turn's final answer
+// back to the source conversation as the owner themselves (the LarkAgentX
+// /agent channel). Only that channel gets the direct-to-recipient wording and
+// the same-chat manual-send prohibition.
+func OwnerReplyChannel(channelID string) bool { return channelID == "larkx" }
+
 // ChannelAnswerAgain asks a conversation for the answer a turn from a chat app did not give (it ended with nothing,
 // or a placeholder like "No response requested."): channel/answer_again.
 type ChannelAnswerAgain struct {
