@@ -7,7 +7,7 @@ import (
 	"runtime/debug"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
-	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/waitcheck"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/waitcheck"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"

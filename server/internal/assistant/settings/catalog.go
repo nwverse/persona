@@ -42,9 +42,6 @@ const (
 	// ScheduleLauncherFallbackKey reruns a scheduled run once on the role's next launcher when it hits a usage limit
 	// or fails to start, and escalates repeated failures (#30414).
 	ScheduleLauncherFallbackKey = "assistant.schedule_launcher_fallback"
-	UsageTaskOutcomesKey        = "assistant.usage_task_outcomes"
-	DispatchSamplesKey          = "assistant.dispatch_samples"
-	DispatchModeKey             = "assistant.dispatch_mode"
 	// ReworkEscalationKey is the opt-in per-tier rework ladder (#31963); the validated document shape lives in
 	// internal/assistant/reworkescalation.Config, whose SettingKey is this same literal.
 	ReworkEscalationKey = "assistant.rework_escalation"
@@ -419,21 +416,6 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"and the round at which autonomous begins adding rework ROI reminders. 2 by default; always capped at 10 (the " +
 				"hard overall rework safety valve). Applies to subsequent task reviews",
 			Value: "a whole number from 1 to 10",
-		},
-		UsageTaskOutcomesKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_usage_task_outcomes"),
-			About: "Show task outcomes and linked usage in usage details. Off by default. Does not change routing or token totals.",
-			Value: "true or false",
-		},
-		DispatchSamplesKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_dispatch_samples"),
-			About: "Read-only redacted supervisor samples. First stall timestamp is null until a qualifying observation is stored. Samples do not change execution.",
-			Value: "first_stall_at, stall_samples, total, latest",
-		},
-		DispatchModeKey: {
-			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_dispatch_mode"),
-			About: "Off by default. Shadow compares read-only advice with launches without changing tasks. Live actions are unavailable. Set wait=true in shadow to admit explicit background_task waits for the selected projects. Off stops new admissions only. Registered waits continue to recover and deliver.",
-			Value: `{"mode":"off|shadow","provider":"dispatch-policy","projects":["project"],"routes":{"review":["primary","next"]},"roles":{"primary":"role","next":"backup"},"route":false,"handoff":false,"wait":false}`,
 		},
 		ReworkEscalationKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_rework_escalation"),
@@ -1391,9 +1373,6 @@ var CardTitleKeys = map[string]string{
 	PromptContextDedupKey:                           "title_prompt_context_dedup",
 	ScheduleConclusionRelayKey:                      "title_schedule_conclusion_relay",
 	ScheduleLauncherFallbackKey:                     "title_schedule_launcher_fallback",
-	UsageTaskOutcomesKey:                            "title_usage_task_outcomes",
-	DispatchSamplesKey:                              "title_dispatch_samples",
-	DispatchModeKey:                                 "title_dispatch_mode",
 	ReworkEscalationKey:                             "title_rework_escalation",
 	TerminalCooldownKey:                             "title_terminal_cooldown",
 	KBRewritePacingKey:                              "title_kb_rewrite_pacing",
