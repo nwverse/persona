@@ -61,6 +61,7 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 			{pid: 102, home: workCodex},
 		}
 	}
+	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
 	var reported []proto.CodexConfig
 	n.codices.report = func(cfg proto.CodexConfig) { reported = append(reported, cfg) }
 	n.codexHanded()
@@ -256,7 +257,6 @@ func newPruneTestNode(t *testing.T) *Node {
 	n.codices = newCodexRegistry()
 	n.codices.liveHomeProcs = map[string]int{}
 	n.codices.handed = true
-	n.codices.report = func(proto.CodexConfig) {}
 	return n
 }
 
