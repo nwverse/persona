@@ -1,7 +1,6 @@
-// Package tailcatnode is a resident node's tailcat endpoint: the hub's connections to this machine and uploads of a new
-// binary come in through it.
-//
-//persona:layer library
+// Tailcat endpoint for a resident node: the hub's connections to this machine and uploads of a new binary come in
+// through it. This is the tailcat reader moved from the former node/tailcatnode micro-package into netdiag.
+
 package netdiag
 
 import (
