@@ -35,6 +35,7 @@ internal/assistant/a2ahop legacy
 internal/assistant/acceptexpiry legacy
 internal/assistant/acceptgap legacy
 internal/assistant/acceptlanding legacy
+internal/assistant/accepttopic refactor-split extracted stale-card topic intent classification, receipt throttling and media-suffix formatting from the assistant root package acceptance_reply.go
 internal/assistant/actionbatchhost legacy
 internal/assistant/activityread legacy
 internal/assistant/admissionapi legacy
