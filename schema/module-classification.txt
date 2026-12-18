@@ -875,6 +875,7 @@ go server/internal/node/codexapptest core
 go server/internal/node/codexdesktop core
 go server/internal/node/codexqueue core
 go server/internal/node/codexrewrite core
+go server/internal/node/codexsandbox core
 go server/internal/node/codexspare core
 go server/internal/node/compactbeforeinput core
 go server/internal/node/compactliveness core
