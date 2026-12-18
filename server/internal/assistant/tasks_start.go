@@ -2857,18 +2857,11 @@ func failedStart(err error) bool {
 // A plan may reach its first terminal after one or more personal Agent turns.
 func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage assistantwire.RolePipelineStage, prompt string) {
 	t.rolePrompt, t.roleInitial = prompt, true
-	// The stage's @role goes through the live /model-roles candidate chain, like every task dispatch:
-	// its real launcher, runtime, channel, model, effort and ordered candidates reach the first start.
-	t.Tier = ""
-	if pick, perr := s.models().PickTierCandidate(ctx, string(stage.Role), models.TierFacts{Machine: t.Machine}); perr == nil {
-		t.Tier, t.Launcher, t.Runtime, t.Model = pick.Name, pick.Tier.Launcher, pick.Tier.Runtime, pick.Tier.Model
-		t.Effort, t.Channel, t.Speed = pick.Tier.Effort, pick.Tier.Channel, pick.Tier.Speed
-	} else {
-		t.Launcher, t.Runtime, t.Model = stage.Launcher, stage.Runtime, stage.Model
-		t.Effort, t.Channel, t.Speed = "", "", ""
-	}
+	// Keep the role as the request. Placement resolves its live candidates on the target.
+	t.Tier, t.Launcher, t.Channel, t.Model, t.Effort, t.Speed = strings.TrimPrefix(string(stage.Role), "@"), "", "", "", "", ""
+	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
-		t.Readonly, t.Permission = true, "plan"
+		t.Readonly, t.Permission, t.Capability = true, "plan", "readonly"
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}
