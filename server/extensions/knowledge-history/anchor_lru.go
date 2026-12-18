@@ -1,8 +1,12 @@
 package kbhistory
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"os"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/history"
@@ -11,10 +15,19 @@ import (
 const (
 	// defaultHistoryAnchorMaxEntries and defaultHistoryAnchorMaxBytes bound the in-memory
 	// resident anchor working set of a disk-backed historyAnchorsCache. Evicted chats are
-	// reloaded on demand from the on-disk journal without losing search or import semantics.
+	// reloaded on demand from the on-disk journal using the per-chat byte-offset index
+	// without losing search or import semantics.
 	defaultHistoryAnchorMaxEntries = 8192
 	defaultHistoryAnchorMaxBytes   = 8 << 20 // 8 MiB
 )
+
+// anchorDiskSpan locates one persisted record for a chat on disk so LRU misses read only
+// that chat's byte ranges via ReadAt instead of re-decoding the entire journal.
+type anchorDiskSpan struct {
+	off     int64
+	length  int32
+	isDelta bool // false = single JSON anchor element in snapshot array; true = Format 1 delta line
+}
 
 func estimateAnchorBytes(a history.HistoryAnchor) int64 {
 	n := int64(160 + len(a.Chat) + len(a.Source) + len(a.Position))
@@ -37,15 +50,50 @@ func estimateAnchorBytes(a history.HistoryAnchor) int64 {
 	return n
 }
 
-// anchorChatBucket holds all resident deduplicated anchors for one chat inside anchorChatLRU.
+// anchorChatBucket holds all resident deduplicated anchors for one chat inside anchorChatLRU
+// or inside the transient single-chat activeOversized slot.
 type anchorChatBucket struct {
-	chat     string
-	anchors  []history.HistoryAnchor
-	index    map[string]int // position -> index in anchors
-	bytes    int64
-	complete bool // true when anchors reflects every persisted + pending anchor for chat
-	prev     *anchorChatBucket
-	next     *anchorChatBucket
+	chat    string
+	anchors []history.HistoryAnchor
+	index   map[string]int // position -> index in anchors
+	bytes   int64
+	prev    *anchorChatBucket
+	next    *anchorChatBucket
+}
+
+func newAnchorChatBucket(chat string, anchors []history.HistoryAnchor, totalBytes int64) *anchorChatBucket {
+	idx := make(map[string]int, len(anchors))
+	for i, a := range anchors {
+		idx[a.Position] = i
+	}
+	return &anchorChatBucket{
+		chat:    chat,
+		anchors: anchors,
+		index:   idx,
+		bytes:   totalBytes,
+	}
+}
+
+func (b *anchorChatBucket) mergeAnchor(a history.HistoryAnchor) (merged history.HistoryAnchor, added, upgraded bool, byteDelta int64) {
+	if i, ok := b.index[a.Position]; ok {
+		oldBytes := estimateAnchorBytes(b.anchors[i])
+		upgraded = mergeHistoryAnchor(&b.anchors[i], a)
+		if upgraded {
+			newBytes := estimateAnchorBytes(b.anchors[i])
+			byteDelta = newBytes - oldBytes
+			b.bytes += byteDelta
+		}
+		return b.anchors[i], false, upgraded, byteDelta
+	}
+	sanitizeHistoryAnchor(&a)
+	sz := estimateAnchorBytes(a)
+	if b.index == nil {
+		b.index = make(map[string]int, 4)
+	}
+	b.index[a.Position] = len(b.anchors)
+	b.anchors = append(b.anchors, a)
+	b.bytes += sz
+	return a, true, false, sz
 }
 
 // anchorChatLRU is a bounded doubly-linked-list LRU cache of per-chat anchor buckets.
@@ -122,47 +170,32 @@ func (l *anchorChatLRU) get(chat string) *anchorChatBucket {
 	return b
 }
 
-// merge merges one anchor into chat's bucket (creating it if absent) and marks it MRU.
-func (l *anchorChatLRU) merge(a history.HistoryAnchor, complete bool) (merged history.HistoryAnchor, added, upgraded bool) {
+// merge merges one anchor into chat's complete resident bucket (creating it if absent) and marks it MRU.
+func (l *anchorChatLRU) merge(a history.HistoryAnchor) (merged history.HistoryAnchor, added, upgraded bool) {
 	b := l.byChat[a.Chat]
 	if b == nil {
 		b = &anchorChatBucket{
-			chat:     a.Chat,
-			index:    make(map[string]int, 4),
-			complete: complete,
+			chat:  a.Chat,
+			index: make(map[string]int, 4),
 		}
 		l.byChat[a.Chat] = b
 		l.pushFront(b)
 	} else {
 		l.moveToFront(b)
-		if !complete {
-			b.complete = false
-		}
 	}
-	if i, ok := b.index[a.Position]; ok {
-		oldBytes := estimateAnchorBytes(b.anchors[i])
-		upgraded = mergeHistoryAnchor(&b.anchors[i], a)
-		if upgraded {
-			newBytes := estimateAnchorBytes(b.anchors[i])
-			delta := newBytes - oldBytes
-			b.bytes += delta
-			l.bytes += delta
-		}
-		return b.anchors[i], false, upgraded
+	var delta int64
+	merged, added, upgraded, delta = b.mergeAnchor(a)
+	if added {
+		l.entries++
 	}
-	sanitizeHistoryAnchor(&a)
-	sz := estimateAnchorBytes(a)
-	b.index[a.Position] = len(b.anchors)
-	b.anchors = append(b.anchors, a)
-	b.bytes += sz
-	l.entries++
-	l.bytes += sz
-	return a, true, false
+	l.bytes += delta
+	return merged, added, upgraded
 }
 
 // putComplete installs a complete reloaded anchor slice for chat when it fits within bounds.
 // If chat alone exceeds the total cache budget, any stale bucket for chat is removed and false
-// is returned so an oversized chat is served transiently without pinning heap past the limit.
+// is returned so the caller can keep it in the transient single-chat activeOversized slot
+// without pinning long-lived LRU memory past the limit.
 func (l *anchorChatLRU) putComplete(chat string, anchors []history.HistoryAnchor, totalBytes int64, maxEntries int, maxBytes int64) bool {
 	if old := l.byChat[chat]; old != nil {
 		l.removeBucket(old)
@@ -170,17 +203,7 @@ func (l *anchorChatLRU) putComplete(chat string, anchors []history.HistoryAnchor
 	if (maxEntries > 0 && len(anchors) > maxEntries) || (maxBytes > 0 && totalBytes > maxBytes) {
 		return false
 	}
-	idx := make(map[string]int, len(anchors))
-	for i, a := range anchors {
-		idx[a.Position] = i
-	}
-	b := &anchorChatBucket{
-		chat:     chat,
-		anchors:  anchors,
-		index:    idx,
-		bytes:    totalBytes,
-		complete: true,
-	}
+	b := newAnchorChatBucket(chat, anchors, totalBytes)
 	l.byChat[chat] = b
 	l.pushFront(b)
 	l.entries += len(anchors)
@@ -244,6 +267,7 @@ func (s *historyAnchorsSummary) covers(cut time.Time) bool {
 	return s.Done && len(s.Years) > 0 && !cut.Before(s.since())
 }
 
+// recordChat keeps the first-seen anchor's source for chat, matching legacy unlistedChats semantics.
 func (s *historyAnchorsSummary) recordChat(chat, source string) {
 	if chat == "" {
 		return
@@ -251,10 +275,7 @@ func (s *historyAnchorsSummary) recordChat(chat, source string) {
 	if s.chatSources == nil {
 		s.chatSources = make(map[string]string)
 	}
-	if prev, ok := s.chatSources[chat]; ok {
-		if prev == "" && source != "" {
-			s.chatSources[chat] = source
-		}
+	if _, ok := s.chatSources[chat]; ok {
 		return
 	}
 	s.chatSources[chat] = source
@@ -299,6 +320,7 @@ func (c *historyAnchorsCache) byteLimit() int64 {
 	return defaultHistoryAnchorMaxBytes
 }
 
+// recordChat keeps the first-seen anchor's source for chat, matching legacy unlistedChats semantics.
 func (c *historyAnchorsCache) recordChat(chat, source string) {
 	if chat == "" {
 		return
@@ -306,14 +328,39 @@ func (c *historyAnchorsCache) recordChat(chat, source string) {
 	if c.chatSources == nil {
 		c.chatSources = make(map[string]string)
 	}
-	if prev, ok := c.chatSources[chat]; ok {
-		if prev == "" && source != "" {
-			c.chatSources[chat] = source
-		}
+	if _, ok := c.chatSources[chat]; ok {
 		return
 	}
 	c.chatSources[chat] = source
 	c.chatOrder = append(c.chatOrder, chat)
+}
+
+func (c *historyAnchorsCache) recordDiskSpan(chat string, span anchorDiskSpan) {
+	if chat == "" || span.length <= 0 {
+		return
+	}
+	if c.diskSpans == nil {
+		c.diskSpans = make(map[string][]anchorDiskSpan)
+	}
+	spans := c.diskSpans[chat]
+	if span.isDelta && len(spans) > 0 {
+		last := spans[len(spans)-1]
+		if last.isDelta && last.off == span.off {
+			return
+		}
+	}
+	c.diskSpans[chat] = append(spans, span)
+}
+
+func (c *historyAnchorsCache) invalidateDiskIndex() {
+	c.diskIndexValid = false
+	c.diskSpans = nil
+	c.diskIndexSize = 0
+	c.diskIndexModTime = time.Time{}
+}
+
+func (c *historyAnchorsCache) releaseActiveChat() {
+	c.activeOversized = nil
 }
 
 func (c *historyAnchorsCache) unlistedChats(p Plan) []history.HistoryChat {
@@ -362,9 +409,10 @@ func (c *historyAnchorsCache) residentAnchorBytes() int64 {
 	return total
 }
 
-// anchorsForChat returns all anchors for chatID. When the cache is un-evicted, it serves
-// directly from memory; when evicted, it checks the per-chat LRU and reloads chatID from
-// the backing journal on miss (merging any uncommitted pending anchors).
+// anchorsForChat returns all anchors for chatID. When un-evicted, it serves directly from
+// memory; when evicted, it checks the per-chat LRU and the single-chat activeOversized slot,
+// then reloads only chatID's indexed byte spans on miss (falling back to a streaming scan only
+// if the backing file changed externally) and merges any uncommitted pending anchors.
 func (c *historyAnchorsCache) anchorsForChat(chatID string) ([]history.HistoryAnchor, error) {
 	if chatID == "" {
 		return nil, nil
@@ -385,15 +433,51 @@ func (c *historyAnchorsCache) anchorsForChat(chatID string) ([]history.HistoryAn
 		return out, nil
 	}
 
-	if b := c.lru.get(chatID); b != nil && b.complete {
+	if b := c.lru.get(chatID); b != nil {
 		return b.anchors, nil
 	}
-
-	c.reloadCount++
-	anchors, idx, err := loadChatAnchorsFromDisk(c.backingPath, chatID)
-	if err != nil {
-		return nil, err
+	if c.activeOversized != nil && c.activeOversized.chat == chatID {
+		return c.activeOversized.anchors, nil
 	}
+
+	// Switching away from a previously pinned oversized chat drops it immediately so
+	// oversized chats never accumulate across turns.
+	c.activeOversized = nil
+
+	var anchors []history.HistoryAnchor
+	var idx map[string]int
+	var err error
+	usedIndex := false
+	if c.diskIndexValid {
+		spans := c.diskSpans[chatID]
+		if len(spans) == 0 {
+			// Verify the file has not been externally replaced before treating absence as empty.
+			if c.diskIndexMatchesFile() {
+				idx = make(map[string]int)
+				usedIndex = true
+			}
+		} else {
+			anchors, idx, usedIndex, err = loadChatAnchorsFromIndex(c.backingPath, chatID, spans, c.diskIndexSize, c.diskIndexModTime)
+			if err != nil {
+				return nil, err
+			}
+			if usedIndex {
+				c.reloadCount++
+			}
+		}
+	}
+	if !usedIndex {
+		if c.diskIndexValid {
+			c.invalidateDiskIndex()
+		}
+		c.reloadCount++
+		c.fullScanReloads++
+		anchors, idx, err = loadChatAnchorsFromDisk(c.backingPath, chatID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	for _, a := range c.pendingAnchors {
 		if a.Chat != chatID || a.Position == "" {
 			continue
@@ -413,8 +497,103 @@ func (c *historyAnchorsCache) anchorsForChat(chatID string) ([]history.HistoryAn
 	if c.lru == nil {
 		c.lru = newAnchorChatLRU()
 	}
-	c.lru.putComplete(chatID, anchors, totalBytes, c.entryLimit(), c.byteLimit())
+	if !c.lru.putComplete(chatID, anchors, totalBytes, c.entryLimit(), c.byteLimit()) {
+		// Oversized single chat: keep it resident only for the current active turn so
+		// multi-page work on this chat does not re-read disk on every step.
+		c.activeOversized = newAnchorChatBucket(chatID, anchors, totalBytes)
+	}
 	return anchors, nil
+}
+
+func (c *historyAnchorsCache) diskIndexMatchesFile() bool {
+	if !c.diskIndexValid || c.backingPath == "" {
+		return false
+	}
+	info, err := os.Stat(c.backingPath)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist) && c.diskIndexSize == 0
+	}
+	return info.Size() == c.diskIndexSize && info.ModTime().Equal(c.diskIndexModTime)
+}
+
+// loadChatAnchorsFromIndex reads only chatID's recorded byte spans via ReadAt without reading
+// or decoding any other chat's records. Returns ok=false if the file metadata changed or a
+// span no longer matches so the caller can fall back safely to a full streaming scan.
+func loadChatAnchorsFromIndex(path, chatID string, spans []anchorDiskSpan, wantSize int64, wantMod time.Time) ([]history.HistoryAnchor, map[string]int, bool, error) {
+	idx := make(map[string]int, len(spans))
+	if path == "" {
+		return nil, idx, true, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, idx, wantSize == 0, nil
+		}
+		return nil, nil, false, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if info.Size() != wantSize || !info.ModTime().Equal(wantMod) {
+		return nil, nil, false, nil
+	}
+
+	var anchors []history.HistoryAnchor
+	var buf []byte
+	merge := func(a history.HistoryAnchor) {
+		if a.Chat != chatID || a.Position == "" {
+			return
+		}
+		if i, ok := idx[a.Position]; ok {
+			mergeHistoryAnchor(&anchors[i], a)
+			return
+		}
+		sanitizeHistoryAnchor(&a)
+		idx[a.Position] = len(anchors)
+		anchors = append(anchors, a)
+	}
+
+	for _, sp := range spans {
+		if sp.off < 0 || sp.length <= 0 || sp.off+int64(sp.length) > info.Size() {
+			return nil, nil, false, nil
+		}
+		if cap(buf) < int(sp.length) {
+			buf = make([]byte, sp.length)
+		} else {
+			buf = buf[:sp.length]
+		}
+		if _, err := f.ReadAt(buf, sp.off); err != nil && !errors.Is(err, io.EOF) {
+			return nil, nil, false, err
+		}
+		if sp.isDelta {
+			var d historyAnchorDelta
+			if err := json.Unmarshal(buf, &d); err != nil {
+				return nil, nil, false, nil
+			}
+			for _, a := range d.Anchors {
+				merge(a)
+			}
+			continue
+		}
+		raw := trimSnapshotElementPrefix(buf)
+		var a history.HistoryAnchor
+		if err := json.Unmarshal(raw, &a); err != nil || a.Chat != chatID {
+			return nil, nil, false, nil
+		}
+		merge(a)
+	}
+	return anchors, idx, true, nil
+}
+
+func trimSnapshotElementPrefix(raw []byte) []byte {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) > 0 && raw[0] == ',' {
+		raw = bytes.TrimSpace(raw[1:])
+	}
+	return raw
 }
 
 func loadChatAnchorsFromDisk(path, chatID string) ([]history.HistoryAnchor, map[string]int, error) {
@@ -423,10 +602,10 @@ func loadChatAnchorsFromDisk(path, chatID string) ([]history.HistoryAnchor, map[
 		return nil, idx, nil
 	}
 	var anchors []history.HistoryAnchor
-	_, _, err := streamAnchorFile(path,
+	_, _, _, err := streamAnchorFile(path,
 		func(historyAnchorMeta) {},
 		func(historyAnchorDelta) {},
-		func(a history.HistoryAnchor) {
+		func(a history.HistoryAnchor, _ anchorDiskSpan) {
 			if a.Chat != chatID || a.Position == "" {
 				return
 			}
@@ -434,6 +613,7 @@ func loadChatAnchorsFromDisk(path, chatID string) ([]history.HistoryAnchor, map[
 				mergeHistoryAnchor(&anchors[i], a)
 				return
 			}
+			sanitizeHistoryAnchor(&a)
 			idx[a.Position] = len(anchors)
 			anchors = append(anchors, a)
 		},

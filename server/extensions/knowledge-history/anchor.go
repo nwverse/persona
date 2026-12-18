@@ -3,6 +3,7 @@ package kbhistory
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math"
 	"path/filepath"
 	"slices"
@@ -132,15 +133,22 @@ type historyAnchorsCache struct {
 
 	// Bounded in-memory LRU cache state (anchor_lru.go). When backingPath is set and the store
 	// exceeds maxEntries or maxBytes, Anchors/anchorIndex are released and hot chats stay in lru
-	// while evicted chats reload on demand from backingPath.
-	backingPath string
-	maxEntries  int
-	maxBytes    int64
-	lru         *anchorChatLRU
-	chatSources map[string]string
-	chatOrder   []string
-	evicted     bool
-	reloadCount int64
+	// while evicted chats reload by their indexed byte spans on demand from backingPath.
+	backingPath      string
+	maxEntries       int
+	maxBytes         int64
+	lru              *anchorChatLRU
+	activeOversized  *anchorChatBucket
+	diskSpans        map[string][]anchorDiskSpan
+	diskIndexValid   bool
+	diskIndexSize    int64
+	diskIndexModTime time.Time
+	chatSources      map[string]string
+	chatOrder        []string
+	evicted          bool
+	reloadCount      int64
+	fullScanReloads  int64
+	lastReadErr      error
 }
 
 // since is how far back the gathered years go.
@@ -245,7 +253,7 @@ func (c *historyAnchorsCache) dedupeAnchors() {
 		c.lru = newAnchorChatLRU()
 		for _, a := range c.Anchors {
 			if a.Chat != "" && a.Position != "" {
-				c.lru.merge(a, true)
+				c.lru.merge(a)
 			}
 		}
 	}
@@ -260,35 +268,70 @@ func (c *historyAnchorsCache) addAnchor(a history.HistoryAnchor) (added, upgrade
 	if c.evicted {
 		_, knownChat := c.chatSources[a.Chat]
 		c.recordChat(a.Chat, a.Source)
-		if c.lru != nil {
-			if b := c.lru.get(a.Chat); b != nil && b.complete {
-				var merged history.HistoryAnchor
-				merged, added, upgraded = c.lru.merge(a, true)
-				if added || upgraded {
-					c.queuePendingAnchor(merged)
-				}
-				return added, upgraded
+		if c.lru == nil {
+			c.lru = newAnchorChatLRU()
+		}
+		if b := c.lru.get(a.Chat); b != nil {
+			var merged history.HistoryAnchor
+			merged, added, upgraded = c.lru.merge(a)
+			if added || upgraded {
+				c.queuePendingAnchor(merged)
 			}
-			if !knownChat {
-				var merged history.HistoryAnchor
-				merged, added, upgraded = c.lru.merge(a, true)
-				if added || upgraded {
-					c.queuePendingAnchor(merged)
-				}
-				return added, upgraded
+			return added, upgraded
+		}
+		if c.activeOversized != nil && c.activeOversized.chat == a.Chat {
+			merged, add, up, _ := c.activeOversized.mergeAnchor(a)
+			if add || up {
+				c.queuePendingAnchor(merged)
 			}
+			return add, up
 		}
-		k := historyAnchorKey{chat: a.Chat, position: a.Position}
-		if c.pendingAnchorIndex == nil {
-			c.pendingAnchorIndex = make(map[historyAnchorKey]int)
+		if !knownChat {
+			var merged history.HistoryAnchor
+			merged, added, upgraded = c.lru.merge(a)
+			if added || upgraded {
+				c.queuePendingAnchor(merged)
+			}
+			return added, upgraded
 		}
-		if i, ok := c.pendingAnchorIndex[k]; ok {
-			return false, mergeHistoryAnchor(&c.pendingAnchors[i], a)
+		// Chat was evicted from the LRU: reload only this chat's indexed disk spans so duplicate
+		// hits on overlapping/repeated scans never inflate Hits or emit redundant delta writes.
+		if _, err := c.anchorsForChat(a.Chat); err != nil {
+			c.lastReadErr = err
+			k := historyAnchorKey{chat: a.Chat, position: a.Position}
+			if c.pendingAnchorIndex == nil {
+				c.pendingAnchorIndex = make(map[historyAnchorKey]int)
+			}
+			if i, ok := c.pendingAnchorIndex[k]; ok {
+				mergeHistoryAnchor(&c.pendingAnchors[i], a)
+				return false, false
+			}
+			sanitizeHistoryAnchor(&a)
+			c.pendingAnchorIndex[k] = len(c.pendingAnchors)
+			c.pendingAnchors = append(c.pendingAnchors, a)
+			return false, false
 		}
-		sanitizeHistoryAnchor(&a)
-		c.pendingAnchorIndex[k] = len(c.pendingAnchors)
-		c.pendingAnchors = append(c.pendingAnchors, a)
-		return true, false
+		if b := c.lru.get(a.Chat); b != nil {
+			var merged history.HistoryAnchor
+			merged, added, upgraded = c.lru.merge(a)
+			if added || upgraded {
+				c.queuePendingAnchor(merged)
+			}
+			return added, upgraded
+		}
+		if c.activeOversized != nil && c.activeOversized.chat == a.Chat {
+			merged, add, up, _ := c.activeOversized.mergeAnchor(a)
+			if add || up {
+				c.queuePendingAnchor(merged)
+			}
+			return add, up
+		}
+		var merged history.HistoryAnchor
+		merged, added, upgraded = c.lru.merge(a)
+		if added || upgraded {
+			c.queuePendingAnchor(merged)
+		}
+		return added, upgraded
 	}
 	added, upgraded = c.mergeAnchor(a)
 	if added || upgraded {
@@ -304,15 +347,6 @@ func (c *historyAnchorsCache) mergeAnchor(a history.HistoryAnchor) (added, upgra
 		return false, false
 	}
 	c.recordChat(a.Chat, a.Source)
-	if c.evicted {
-		if c.lru != nil {
-			if b := c.lru.get(a.Chat); b != nil && b.complete {
-				_, added, upgraded = c.lru.merge(a, true)
-				return added, upgraded
-			}
-		}
-		return true, false
-	}
 	if c.anchorIndex == nil {
 		c.dedupeAnchors()
 	}
@@ -320,7 +354,7 @@ func (c *historyAnchorsCache) mergeAnchor(a history.HistoryAnchor) (added, upgra
 	if i, ok := c.anchorIndex[k]; ok {
 		upgraded = mergeHistoryAnchor(&c.Anchors[i], a)
 		if c.lru != nil {
-			c.lru.merge(a, true)
+			c.lru.merge(a)
 		}
 		return false, upgraded
 	}
@@ -328,7 +362,7 @@ func (c *historyAnchorsCache) mergeAnchor(a history.HistoryAnchor) (added, upgra
 	c.anchorIndex[k] = len(c.Anchors)
 	c.Anchors = append(c.Anchors, a)
 	if c.lru != nil {
-		c.lru.merge(a, true)
+		c.lru.merge(a)
 	}
 	return true, false
 }
@@ -551,11 +585,13 @@ func (y *historyAnchorYear) periodIndexAt(at time.Time) int {
 // created or split, so hits found before a split are counted once in the child that contains their message time.
 // Anchors without a usable time, and times outside the year, are charged to the newest year's first period only;
 // otherwise the same undatable anchor would make every older year look non-empty.
-func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll bool) {
-	for i := range y.Periods {
-		y.Periods[i].Hits = 0
-	}
+// On a disk read failure while evicted, existing period and year hit counts are preserved untouched.
+func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll bool) error {
+	counts := make([]int, len(y.Periods))
 	countOne := func(at time.Time) {
+		if len(counts) == 0 {
+			return
+		}
 		j := y.periodIndexAt(at)
 		if j < 0 {
 			insideYear := !at.IsZero() && !at.Before(y.Since) && !at.After(y.Until)
@@ -564,14 +600,17 @@ func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll boo
 			}
 			j = 0
 		}
-		y.Periods[j].Hits++
+		counts[j]++
 	}
 	if !c.evicted {
 		for _, a := range c.Anchors {
 			countOne(historyAnchorAt(a))
 		}
+		for i := range y.Periods {
+			y.Periods[i].Hits = counts[i]
+		}
 		aggregateHistoryAnchorYear(y)
-		return
+		return nil
 	}
 	seen := make(map[historyAnchorKey]time.Time)
 	observe := func(a history.HistoryAnchor) {
@@ -590,12 +629,18 @@ func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll boo
 		seen[k] = at
 	}
 	if c.backingPath != "" {
-		_, _, _ = streamAnchorFile(
+		_, _, _, err := streamAnchorFile(
 			c.backingPath,
 			func(historyAnchorMeta) {},
 			func(historyAnchorDelta) {},
-			observe,
+			func(a history.HistoryAnchor, _ anchorDiskSpan) {
+				observe(a)
+			},
 		)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.lastReadErr = err
+			return err
+		}
 	} else if c.lru != nil {
 		for _, b := range c.lru.byChat {
 			for _, a := range b.anchors {
@@ -609,7 +654,11 @@ func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll boo
 	for _, at := range seen {
 		countOne(at)
 	}
+	for i := range y.Periods {
+		y.Periods[i].Hits = counts[i]
+	}
 	aggregateHistoryAnchorYear(y)
+	return nil
 }
 
 // noteNewHit charges a newly appended anchor to the period covering its time. A source that returns a hit just
@@ -628,7 +677,7 @@ func (y *historyAnchorYear) noteNewHit(a history.HistoryAnchor, current int) {
 // left alone. An unfinished whole-year cursor is inherited by one window with its old progress, so a compatible
 // old file resumes exactly where it stopped; an old writer's cursor is also recognized when periods exist, because
 // that cursor was made for the whole-year query, not for the stored periods.
-func (c *historyAnchorsCache) prepareHistoryAnchorPeriods(y *historyAnchorYear, zone *time.Location) {
+func (c *historyAnchorsCache) prepareHistoryAnchorPeriods(y *historyAnchorYear, zone *time.Location) error {
 	if y.Done {
 		if y.Cursor != "" && len(y.Periods) > 0 {
 			// An older writer ignored periods and finished the whole year. Its year-level hits and partial flag
@@ -641,7 +690,7 @@ func (c *historyAnchorsCache) prepareHistoryAnchorPeriods(y *historyAnchorYear, 
 			aggregateHistoryAnchorYear(y)
 		}
 		y.Cursor = ""
-		return
+		return nil
 	}
 	inherited := false
 	if !y.Done && y.Cursor != "" {
@@ -652,7 +701,7 @@ func (c *historyAnchorsCache) prepareHistoryAnchorPeriods(y *historyAnchorYear, 
 		y.Periods = historyAnchorMonths(y.Since, y.Until, zone)
 	}
 	if len(y.Periods) == 0 {
-		return
+		return nil
 	}
 	y.Cursor = ""
 	if !inherited {
@@ -666,10 +715,10 @@ func (c *historyAnchorsCache) prepareHistoryAnchorPeriods(y *historyAnchorYear, 
 		// New, reset and already-periodized years derive their hit counts from the deduplicated anchor store;
 		// a repeated scan therefore cannot raise Hits without adding an anchor.
 		catchAll := len(c.Years) > 0 && &c.Years[0] == y
-		c.recountYearHits(y, catchAll)
-	} else {
-		aggregateHistoryAnchorYear(y)
+		return c.recountYearHits(y, catchAll)
 	}
+	aggregateHistoryAnchorYear(y)
+	return nil
 }
 
 // A search keeps one journal in memory across turns. Prepare each year only once:
@@ -853,6 +902,11 @@ func (d *historyDriver) stepLocalAnchors(ctx context.Context, search *historyAnc
 	default:
 		cache.LocalSeed.Cursor = ans.Next
 	}
+	if cache.lastReadErr != nil {
+		err := cache.lastReadErr
+		cache.lastReadErr = nil
+		return failed(ctx, "anchors_unreadable", err)
+	}
 	if err := d.saveAnchors(ctx, cache); err != nil {
 		return err
 	}
@@ -867,7 +921,9 @@ func (d *historyDriver) stepAnchors(ctx context.Context, search *historyAnchorSe
 	for search.year < len(cache.Years) {
 		y := &cache.Years[search.year]
 		if !search.prepared {
-			cache.prepareHistoryAnchorPeriods(y, search.zone)
+			if err := cache.prepareHistoryAnchorPeriods(y, search.zone); err != nil {
+				return failed(ctx, "anchors_unreadable", err)
+			}
 			if len(y.Periods) == 0 && !y.Done {
 				y.Done, y.Partial = true, true
 			}
@@ -1014,8 +1070,15 @@ func (d *historyDriver) gatherAnchorPage(ctx context.Context, search *historyAnc
 	if y.dense(zone) && splitDenseAnchorMonths(y, anchorDenseSplitSpan) {
 		resized = true
 	}
+	if cache.lastReadErr != nil {
+		err := cache.lastReadErr
+		cache.lastReadErr = nil
+		return failed(ctx, "anchors_unreadable", err)
+	}
 	if resized {
-		cache.recountYearHits(y, &cache.Years[0] == y)
+		if err := cache.recountYearHits(y, &cache.Years[0] == y); err != nil {
+			return failed(ctx, "anchors_unreadable", err)
+		}
 	} else {
 		aggregateHistoryAnchorYear(y)
 	}
@@ -1225,12 +1288,12 @@ func hasUnreadWindow(have [][2]int64, windows []historyWindow) bool {
 
 // personalStateReadyDuringSearch reports whether a personal chat checkpoint has at least one unread numeric
 // anchor window available right now while anchor search is still in progress.
-func (d *historyDriver) personalStateReadyDuringSearch(e Assets, w historyWork, st history.HistoryState, anchors *historyAnchorsCache) bool {
+func (d *historyDriver) personalStateReadyDuringSearch(e Assets, w historyWork, st history.HistoryState, anchors *historyAnchorsCache) (bool, error) {
 	if anchors == nil || st.Finished() || st.State == history.HistoryDeferred || d.unreadableDuringSearch[w.chat.ID] {
-		return false
+		return false, nil
 	}
 	if st.Positions == nil && st.Filter != nil {
-		return false
+		return false, nil
 	}
 	probe := st
 	if st.Positions != nil {
@@ -1242,16 +1305,20 @@ func (d *historyDriver) personalStateReadyDuringSearch(e Assets, w historyWork, 
 		probe.Positions = &cp
 	}
 	_, nonNumeric, err := anchors.syncPositions(e, w, &probe, d.droppedMentionsFor(w.chat.ID))
-	if err != nil || nonNumeric || probe.Positions == nil || len(probe.Positions.Anchors) == 0 {
-		return false
+	if err != nil {
+		d.logf("kbhistory: read anchors for %s: %v", historyHash(d.key, w.chat.FiledAs, w.chat.ID), err)
+		return false, err
 	}
-	return hasUnreadWindow(probe.Positions.Have, historyWindows(probe.Positions.Anchors, w.need.Context, w.need.MentionContext))
+	if nonNumeric || probe.Positions == nil || len(probe.Positions.Anchors) == 0 {
+		return false, nil
+	}
+	return hasUnreadWindow(probe.Positions.Have, historyWindows(probe.Positions.Anchors, w.need.Context, w.need.MentionContext)), nil
 }
 
-func (d *historyDriver) personalReadyDuringSearch(e Assets, w historyWork, anchors *historyAnchorsCache) bool {
+func (d *historyDriver) personalReadyDuringSearch(e Assets, w historyWork, anchors *historyAnchorsCache) (bool, error) {
 	st, err := d.loadState(e, w)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	return d.personalStateReadyDuringSearch(e, w, st, anchors)
 }
