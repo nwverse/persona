@@ -753,7 +753,7 @@ func TestDistBudget(t *testing.T) {
 	// instead of unlink+recreate, which killed a still-starting mcp-proxy via its nlink-0 watch) and retry one
 	// cold-failing load on the replacement worker inside the same request (#12-18 cold retry incident). This head
 	// also carries #35121's module-level cross-client cold-replacement generation ledger (same files, merged).
-	// Exact combined-tree ceiling 534,369 B measured with Go 1.27.1 (releasecheck TestDistBudget).
+	// Exact combined-tree ceiling measured with Go 1.27.1 (releasecheck TestDistBudget).
 	const budget = 534_369
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
