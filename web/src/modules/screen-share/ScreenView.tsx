@@ -18,6 +18,12 @@ import { displayChoice, framing, keepPointerIn, layoutDisplays, machineDisplays,
 import { DEFAULT_VNC_PORT, desktopEntry, desktopVNCPort, type MachineDesktop } from "../../lib/desktop";
 import { accountOf, keepLabel, keysymsOf, screenSocket, toApp, type ScreenTarget } from "./screen";
 import { newPair } from "./pair";
+import { browserClipboard, clipboardSync, emptyClipboard, type ClipboardState, type ClipboardSync } from "./clipboard";
+import { ClipboardButton, ClipboardPanel } from "./ClipboardPanel";
+import KeysMenu from "./KeysMenu";
+import { sendChord, type Chord } from "./keys";
+import { screenTabTitle } from "./title";
+import { writeClipboard } from "../../ui/atoms";
 import { pictureChoice, qualityChoice, setPictureChoice, setQualityChoice, setStatsShown, statsShown, videoOffered, webTiers, type ScreenPicture, type ScreenQuality } from "./video";
 import type { Want } from "./video-link";
 import { budgetOf, chooseMobileData, currentMobileData, markMobileDataAsked, onMobileData, readNetwork, shouldAskMobileData, watchNetwork, type MobileData } from "./data-use";
@@ -100,6 +106,11 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   // and the RFB WebSocket the page handed it, while it is shown.
   const [statsOn, setStatsOn] = useState(() => statsShown(target.mid));
   const [link, setLink] = useState<{ rfb: RFB; socket: WebSocket } | null>(null);
+  // The clipboard both ways while in control (#34991, ./clipboard), and its panel.
+  const clipSync = useRef<ClipboardSync | null>(null);
+  const [clipState, setClip] = useState<ClipboardState>(emptyClipboard);
+  const [clipOpen, setClipOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
 
   // What the hub says first: why there would be nothing to connect to.
   useEffect(() => {
@@ -202,6 +213,18 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       };
       window.addEventListener("blur", onWindowBlur);
       document.addEventListener("visibilitychange", onVisibilityChange);
+      const sync = clipboardSync({ rfb: r, local: browserClipboard(), inControl: () => controlRef.current, onState: setClip, writeFallback: writeClipboard });
+      clipSync.current = sync;
+      // Ctrl/Cmd+V on the screen: taken before noVNC sees it, so the local clipboard is on the remote before V is pressed there.
+      const holder = screen.current;
+      const onKey = (e: KeyboardEvent) => {
+        if (!sync.key(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      holder.addEventListener("keydown", onKey, true);
+      const onWindowFocus = () => void sync.pull();
+      window.addEventListener("focus", onWindowFocus);
       const sized = new MutationObserver(() => {
         const w = canvas?.width ?? 0, h = canvas?.height ?? 0;
         if (w > 0 && h > 0) setFb((f) => (f?.w === w && f.h === h ? f : { w, h }));
@@ -270,6 +293,11 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       teardown = () => {
         window.removeEventListener("blur", onWindowBlur);
         document.removeEventListener("visibilitychange", onVisibilityChange);
+        window.removeEventListener("focus", onWindowFocus);
+        holder.removeEventListener("keydown", onKey, true);
+        sync.stop();
+        clipSync.current = null;
+        setClip(emptyClipboard);
         stopCursor();
         releaseNoVNCCapture();
         sized.disconnect();
@@ -291,7 +319,15 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   useEffect(() => {
     if (rfb.current) rfb.current.viewOnly = !control;
     if (!control) releaseNoVNCCapture();
+    else if (phase.kind === "live") void clipSync.current?.pull(); // taking control brings this clipboard along, where reading needs no prompt
   }, [control, phase.kind]);
+
+  // The local browser's tab says which computer and what this page is (#34991): several screens open at once, or beside
+  // the app's own tabs, are told apart. Not in the app or a chat's side panel, which name the computer themselves.
+  useEffect(() => {
+    if (target.embedded || target.panel) return;
+    document.title = screenTabTitle(name, phase.kind, video?.showing ? "video" : "vnc");
+  }, [target.embedded, target.panel, name, phase.kind, video?.showing]);
 
   // The room for the picture: the page below its bar.
   useLayoutEffect(() => {
@@ -566,10 +602,15 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   }, [phase, target.retry]);
 
   const live = phase.kind === "live";
+  const clipboardShown = live && control && !target.embedded;
+  const chord = useCallback((c: Chord) => {
+    const r = rfb.current;
+    if (r && controlRef.current) sendChord(r, c, !desktopRef.current);
+  }, []);
   return (
     // data-screen-phase: what the side panel around a #panel=1 page reads (views/machines/ScreenPanel.tsx shows the last
     // picture until this says live)
-    <div data-screen-phase={phase.kind} className={cx("flex h-dvh flex-col text-ink", target.embedded ? "bg-transparent" : "bg-canvas")}>
+    <div ref={root} data-screen-phase={phase.kind} className={cx("flex h-dvh flex-col text-ink", target.embedded ? "bg-transparent" : "bg-canvas")}>
       {!target.embedded && (
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-surface px-3">
         {/* in a chat's side panel the panel's header names the computer and closes it: the state alone here */}
@@ -596,6 +637,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
           />
         )}
         {live && Stats && <Stats.StatsToggle on={statsOn} onToggle={showStats} />}
+        {clipboardShown && <ClipboardButton name={name} open={clipOpen} fresh={clipState.remote !== null && !clipState.copied} onToggle={() => setClipOpen((o) => !o)} />}
+        {clipboardShown && <KeysMenu name={name} mac={!desktop} fullscreenOf={() => root.current} onChord={chord} onDone={() => rfb.current?.focus()} />}
         {live && (
           <div role="group" aria-label={t("screen-share-screenview.mode_label")} className="flex shrink-0 rounded-control bg-field p-0.5">
             {[false, true].map((on) => (
@@ -647,6 +690,19 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
             )}
             {askData && dataChoice && live && picture === "video" && <Video.MobileDataCard onChoose={chooseData} onClose={() => setAskData(false)} />}
           </div>
+        )}
+        {clipboardShown && clipOpen && (
+          <ClipboardPanel
+            name={name}
+            state={clipState}
+            inControl={control}
+            onCopy={() => clipSync.current?.copyRemote() ?? Promise.resolve(false)}
+            onSend={(text) => clipSync.current?.send(text)}
+            onClose={() => {
+              setClipOpen(false);
+              rfb.current?.focus();
+            }}
+          />
         )}
         {live && !target.embedded && statsOn && Stats && link && (
           <Stats.StatsOverlay

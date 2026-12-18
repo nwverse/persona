@@ -347,6 +347,31 @@ Only through the hub tunnel, no new externally exposed port:
   moving box (`MOCK_COMPUTER=ready MOCK_SCREEN=fake MOCK_SCREEN_ANIMATE=1`) `node web/e2e/screen-stats.mjs <web URL>`:
   off by default, measured numbers in light and dark, kept per Mac, no round-trip line while the hub's health is refused.
 
+#### Clipboard, browser shortcuts and the tab title on the web (#34991)
+
+- **Clipboard** (`clipboard.ts`, `ClipboardPanel.tsx`): noVNC 1.7 already speaks both directions on the wire,
+  ServerCutText / ClientCutText and the Extended Clipboard pseudo-encoding (UTF-8; `0xC0A1E5CE`), and the hub and node
+  relay those bytes unchanged. Before #34991 the page never listened to noVNC's `clipboard` event and never called
+  `clipboardPasteFrom`, so nothing crossed. Now, only while the user is in control (noVNC drops both view only):
+  - Remote → here: each text the remote copies goes to this clipboard through the Async Clipboard API. A browser that
+    refuses (no recent gesture, as Safari asks) keeps it for the panel, and the top bar's **Clipboard** button gets a dot.
+  - Here → remote: Ctrl+V or Cmd+V on the screen is taken before noVNC sees it; the page reads this clipboard (the key
+    press is the gesture every browser asks for), sends it, waits 120 ms for an Extended Clipboard server to fetch it,
+    then presses V on the remote, whose modifier already went down. Text the remote already holds is not sent again.
+    Coming back to the window, or taking control, sends what changed only where reading needs no prompt
+    (`clipboard-read` granted): the page never shows a permission or paste prompt by itself.
+  - Either refused: the **Clipboard** panel shows what the remote copied with a Copy button, and a box whose text goes to
+    the remote clipboard, as noVNC's own panel, Guacamole's and KasmVNC's do.
+- **Browser shortcuts** (`keys.ts`, `KeysMenu.tsx`): noVNC stops every key it can, so Tab, Ctrl+L and Ctrl+F reach the
+  remote; a browser never gives a page Ctrl/Cmd+T, W, N, Ctrl+Tab or Ctrl+Shift+T. The **Keys** menu offers full screen
+  with the Keyboard Lock API where the browser has it (Chromium; hold Esc to leave), which hands the page those keys too,
+  and sends the same shortcuts by click: Ctrl on a Linux desktop, Cmd (noVNC's Super) on a Mac.
+- **Tab title** (`title.ts`): the page sets `document.title` to the computer's name and the kind of screen,
+  "Studio Desktop · Screen (VNC)", with the state after it while not live (Connecting, Sign-in needed, Disconnected). A
+  page an app embeds or a chat's side panel shows keeps its title. The computer's page and its terminal spaces name the
+  computer in the App's tab title too (`onMachineTitle`).
+- **Tests**: `clipboard.test.ts`, `keys.test.ts`, `title.test.ts`, `ScreenView.clipboard.test.tsx`.
+
 ### Native client in the App (#1343, `apple/Modules/ScreenShare/`, the `screen-share` module)
 
 Picture in Picture (`AVSampleBufferDisplayLayer`) needs access to each frame, which noVNC in a WebView can't provide, so the App speaks RFB itself. The web still uses noVNC.
