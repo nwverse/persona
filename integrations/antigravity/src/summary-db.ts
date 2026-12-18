@@ -66,7 +66,7 @@ export interface RawSummaryRow {
 
 export interface SummaryStateRow extends RawSummaryRow {
   WorkspaceURIs: string[];
-  scheduledRun?: boolean;
+  scheduledRun: boolean;
 }
 
 export interface SummaryStoreStats {
@@ -200,34 +200,29 @@ export function interactionModeOf(rawSummary: unknown): number | undefined {
   return summaryMetaOf(rawSummary).mode;
 }
 
-export function summaryFileSignature(target: string): string {
-  try {
-    const s = statSync(target, { bigint: true });
-    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`;
-  } catch {
-    return "-";
-  }
-}
-
 interface SummaryDbStat {
   id: string;
-  exists: boolean;
   stamp: string;
 }
 
-function statSummaryDb(dbPath: string): SummaryDbStat {
-  let id = "";
-  let exists = false;
-  let dbSig = "-";
+function fileStat(target: string): SummaryDbStat {
   try {
-    const s = statSync(dbPath, { bigint: true });
-    id = `${s.dev}:${s.ino}`;
-    exists = true;
-    dbSig = `${id}:${s.size}:${s.mtimeNs}`;
+    const s = statSync(target, { bigint: true });
+    const id = `${s.dev}:${s.ino}`;
+    return { id, stamp: `${id}:${s.size}:${s.mtimeNs}` };
   } catch {
-    // Missing or unreadable DB keeps default sentinel signature.
+    return { id: "", stamp: "-" };
   }
-  return { id, exists, stamp: `${dbSig}|wal:${summaryFileSignature(`${dbPath}-wal`)}` };
+}
+
+export function summaryFileSignature(target: string): string {
+  return fileStat(target).stamp;
+}
+
+function statSummaryDb(dbPath: string): SummaryDbStat {
+  const info = fileStat(dbPath);
+  info.stamp += `|wal:${summaryFileSignature(dbPath + "-wal")}`;
+  return info;
 }
 
 export function summaryStamp(dbPath: string): string {
@@ -248,10 +243,10 @@ function shapedRow(row: RawSummaryRow): SummaryStateRow {
   }
   // A dispatcher envelope carries a run id and named arguments. Keep neither the
   // preview nor any argument in the cache or on the wire. A title is not evidence.
-  const { dispatch_header: header, ...summary } = row;
-  const scheduledRun = typeof header === "string" &&
-    /^\[(?:LOOP|CRON|SCHEDULED)(?:_[A-Z0-9]+)+\] id=[\w.-]+(?: [a-z_]+=[^\s]+){2}(?:\s|$)/.test(header);
-  return { ...summary, WorkspaceURIs: workspaceUris, ...(scheduledRun ? { scheduledRun } : {}) };
+  const { preview, ...summary } = row;
+  const scheduledRun = typeof preview === "string" &&
+    /^\[(?:LOOP|CRON|SCHEDULED)(?:_[A-Z0-9]+)+\] id=[\w.-]+(?: [a-z_]+=\S+){2}(?:\s|$)/.test(preview);
+  return { ...summary, WorkspaceURIs: workspaceUris, scheduledRun };
 }
 
 export function createSummaryStateStore(dbPath: string): SummaryStateStore {
@@ -277,15 +272,6 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
   // pass, and the summary blob is read again only for one agy has updated since.
   const modes = new Map<string, { modified: string; meta: SummaryRawMeta }>();
 
-  function fileIdentity(): { id: string; exists: boolean } {
-    try {
-      const s = statSync(dbPath, { bigint: true });
-      return { id: `${s.dev}:${s.ino}`, exists: true };
-    } catch {
-      return { id: "", exists: false };
-    }
-  }
-
   function closeConnection(): void {
     if (db) {
       try {
@@ -304,9 +290,9 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
     modes.clear();
   }
 
-  function connection(prefetched?: { id: string; exists: boolean }): DatabaseSync | undefined {
-    const { id, exists } = prefetched ?? fileIdentity();
-    if (!exists) {
+  function connection(prefetched?: SummaryDbStat): DatabaseSync | undefined {
+    const { id } = prefetched ?? fileStat(dbPath);
+    if (!id) {
       closeConnection();
       return undefined;
     }
@@ -319,9 +305,9 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
     try {
       opened.exec("PRAGMA query_only = 1; PRAGMA busy_timeout = 50");
       const tableInfo = opened.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: string }>;
-      const have = new Set(tableInfo.map((row) => row.name).filter((name): name is string => typeof name === "string"));
+      const have = new Set(tableInfo.map((row) => row.name));
       const cols: string[] = [...BASE_COLS, ...OPT_COLS.filter((col) => have.has(col))];
-      if (have.has("preview")) cols.push("substr(preview, 1, 192) AS dispatch_header");
+      if (have.has("preview")) cols.push("substr(preview,1,192) AS preview");
       const allSql = `SELECT ${cols.join(", ")} FROM conversation_summaries`;
       const nextAll = opened.prepare(allSql);
       const nextOne = opened.prepare(`${allSql} WHERE conversation_id = ?`);
@@ -381,7 +367,7 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
     return undefined;
   }
 
-  function probe(prefetched?: { id: string; exists: boolean }): void {
+  function probe(prefetched?: SummaryDbStat): void {
     try {
       const conn = connection(prefetched);
       if (conn && probeStmt) {
@@ -465,7 +451,6 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
   function close(): void {
     closeConnection();
     invalidate();
-    modes.clear();
   }
 
   return {

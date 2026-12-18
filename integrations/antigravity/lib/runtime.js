@@ -1151,7 +1151,15 @@ function relevantStepEvidence(step) {
   return step && { index: step.step_index, completed: completedReply(step) };
 }
 
-function inputKey(rawId,transcript=exportedTranscriptOf(rawId)){const input=transcript.steps.findLast(explicitInput);return[transcript.history,input?.step_index,input?.created_at].join("|")}function maybeReconcileNativeCut(rawId,native=readConversationStates().get(rawId),transcript=readTranscript(brainDirOf(rawId),!0)){const pid=toPersonaId(rawId);if(hasLiveWork(pid)||rewinding.has(pid)||nativeWorking(withoutStaleWorking(rawId,native))||externalNativeReadUnsafe(rawId,native))return;const count=native?.step_count,validCount=Number.isInteger(count)&&count>=0,existing=nativeCuts.get(rawId),maxStep=maxNumericStepIndex(transcript.steps);if(!(validCount&&maxStep>=count&&!cutMatches(existing,transcript))&&!cutNeedsCheck(existing,native))return;if(cutChecks.has(rawId))return cutChecks.get(rawId);const key=nativeCutCacheKey(transcript,native),cached=noCutChecks.get(rawId);if(cached?.key===key&&cached.cut===existing&&(!cached.retryAt||Date.now()<cached.retryAt))return;const acp=nativeHistoryWorker(rawId);if(!acp)return;const prevFails=cached?.key===key&&cached.cut===existing?cached.fails||0:0,markNoCut=(cut,retryAt,verifiedSteps,fails=0)=>putLru(noCutChecks,rawId,{key,cut,retryAt,...fails>0?{fails}:{},...verifiedSteps>0?{verifiedSteps}:{}},512),markRetry=()=>markNoCut(existing,Date.now()+Math.min(cutRetryMaxMs,cutRetryMs*4**prevFails),0,prevFails+1),check2=(async()=>{let inspectProc;try{const mcps=acp.isAsst?await mcpServersFor(pid,!0,!!acp.guest):[];await withAcp(acp,async()=>{await acp.ensureSessionLoaded(rawId,sessionCwds.get(rawId)||home,mcps,acp.guest?[]:extraDirsFor(rawId),{inspectOnly:!0}),inspectProc=acp.proc},!0);if(stopped||archived.has(rawId))return;const snapshot=await acp.nativeRequest("GetCascadeTrajectory",{cascadeId:rawId,disableRehydration:!0});if(stopped||archived.has(rawId))return;if(snapshot.trajectory?.cascadeId!==rawId){nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry();return}const current=nativeCuts.get(rawId);if(stopped||archived.has(rawId)||current!==existing||rewinding.has(pid))return;const nativeSteps=snapshot.trajectory.steps||[],actual=nativeSteps.length;if(actual===0&&validCount&&count>0){nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry();return}const matched=cutMatches(current,transcript),exportMatches=nativeExportMatches(transcript,nativeSteps),skip=matched&&current.skip,end=skip.length%2&&actual>current.limit&&transcript.steps.at(current.limit-actual)?.step_index,bounds=end?end>skip.at(-1)&&[...skip,end]:skip,kept=bounds&&keptSteps(transcript.steps,bounds);const maxBefore=maxStepIndex(exportedTranscriptOf(rawId,transcript).steps);let changed=!1,installedCut=!1;current&&(!matched||current.limit!==actual&&exportMatches)&&(nativeCuts.delete(rawId),changed=!0),exportMatches&&maxStep>=actual&&(matched||actual===count)&&((!current||!matched)&&(changed=!0),rememberCut(rawId,transcript,actual,native),installedCut=!0),kept&&nativeSteps.every((step,index)=>nativeStepMatchesExport(step,kept[index]))&&(changed||=bounds!==skip||kept[actual],rememberCut(rawId,transcript,actual,native,kept[actual]?cutFrom(bounds,kept[actual].step_index):bounds),installedCut=!0);const verifiedIdle=!installedCut&&!nativeCuts.has(rawId)&&snapshot.status==="CASCADE_RUN_STATUS_IDLE"&&exportMatches&&actual>maxStep?actual:0;if(installedCut||changed){clearExtOutputSizeCache(brainDirOf(rawId)),clearCheckpointIndexes(brainDirOf(rawId));const exportedAfter=exportedTranscriptOf(rawId).steps,maxAfter=maxStepIndex(exportedAfter),notice=modeNotices.get(rawId);notice&&maxAfter<maxBefore&&maxAfter<notice.at&&(modeNotices.delete(rawId),changed=!0),readSteeredInputs(rawId).length&&pruneSteeredInputs(rawId,explicitInputs(exportedAfter))&&(changed=!0)}installedCut||markNoCut(nativeCuts.get(rawId),0,verifiedIdle),verifiedIdle>0&&cached?.verifiedSteps!==verifiedIdle&&(changed=!0),changed&&clearSessionReadFlights(rawId),cutChecks.get(rawId)===check2&&cutChecks.delete(rawId),changed&&(syncTranscriptAppendAsync(rawId).catch(()=>{}),rt.sessionsChanged())}catch(error){!stopped&&!archived.has(rawId)&&nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry(),log(`agy rewind history: ${error.message}`)}finally{inspectProc&&acp.evictInspectOnlySession(rawId,inspectProc),cutChecks.get(rawId)===check2&&cutChecks.delete(rawId)}})();return check2._at=Date.now(),cutChecks.set(rawId,check2),check2}async function reconcileNativeCut(rawId,native=readConversationStates().get(rawId),transcript=readTranscript(brainDirOf(rawId),!0)){return maybeReconcileNativeCut(rawId,native,transcript)}let summaryReadFailure={reason:"",count:0};function noteSummaryRead(error){const previous=summaryReadFailure;if(!error){previous.count&&log(`agy native summary reads recovered after ${previous.count} failure(s)`),summaryReadFailure={reason:"",count:0};return}const reason=String(error.errstr||error.code||"read error");reason!==previous.reason&&log(`agy native summaries unreadable: ${reason}`),summaryReadFailure={reason,count:previous.count+1}}
+function inputStamp(history, input) {
+  return [history, input?.step_index, input?.created_at].join("|");
+}
+
+function inputKey(rawId, transcript = exportedTranscriptOf(rawId)) {
+  return inputStamp(transcript.history, transcript.steps.findLast(explicitInput));
+}
+
+function maybeReconcileNativeCut(rawId,native=readConversationStates().get(rawId),transcript=readTranscript(brainDirOf(rawId),!0)){const pid=toPersonaId(rawId);if(hasLiveWork(pid)||rewinding.has(pid)||nativeWorking(withoutStaleWorking(rawId,native))||externalNativeReadUnsafe(rawId,native))return;const count=native?.step_count,validCount=Number.isInteger(count)&&count>=0,existing=nativeCuts.get(rawId),maxStep=maxNumericStepIndex(transcript.steps);if(!(validCount&&maxStep>=count&&!cutMatches(existing,transcript))&&!cutNeedsCheck(existing,native))return;if(cutChecks.has(rawId))return cutChecks.get(rawId);const key=nativeCutCacheKey(transcript,native),cached=noCutChecks.get(rawId);if(cached?.key===key&&cached.cut===existing&&(!cached.retryAt||Date.now()<cached.retryAt))return;const acp=nativeHistoryWorker(rawId);if(!acp)return;const prevFails=cached?.key===key&&cached.cut===existing?cached.fails||0:0,markNoCut=(cut,retryAt,verifiedSteps,fails=0)=>putLru(noCutChecks,rawId,{key,cut,retryAt,...fails>0?{fails}:{},...verifiedSteps>0?{verifiedSteps}:{}},512),markRetry=()=>markNoCut(existing,Date.now()+Math.min(cutRetryMaxMs,cutRetryMs*4**prevFails),0,prevFails+1),check2=(async()=>{let inspectProc;try{const mcps=acp.isAsst?await mcpServersFor(pid,!0,!!acp.guest):[];await withAcp(acp,async()=>{await acp.ensureSessionLoaded(rawId,sessionCwds.get(rawId)||home,mcps,acp.guest?[]:extraDirsFor(rawId),{inspectOnly:!0}),inspectProc=acp.proc},!0);if(stopped||archived.has(rawId))return;const snapshot=await acp.nativeRequest("GetCascadeTrajectory",{cascadeId:rawId,disableRehydration:!0});if(stopped||archived.has(rawId))return;if(snapshot.trajectory?.cascadeId!==rawId){nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry();return}const current=nativeCuts.get(rawId);if(stopped||archived.has(rawId)||current!==existing||rewinding.has(pid))return;const nativeSteps=snapshot.trajectory.steps||[],actual=nativeSteps.length;if(actual===0&&validCount&&count>0){nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry();return}const matched=cutMatches(current,transcript),exportMatches=nativeExportMatches(transcript,nativeSteps),skip=matched&&current.skip,end=skip.length%2&&actual>current.limit&&transcript.steps.at(current.limit-actual)?.step_index,bounds=end?end>skip.at(-1)&&[...skip,end]:skip,kept=bounds&&keptSteps(transcript.steps,bounds);const maxBefore=maxStepIndex(exportedTranscriptOf(rawId,transcript).steps);let changed=!1,installedCut=!1;current&&(!matched||current.limit!==actual&&exportMatches)&&(nativeCuts.delete(rawId),changed=!0),exportMatches&&maxStep>=actual&&(matched||actual===count)&&((!current||!matched)&&(changed=!0),rememberCut(rawId,transcript,actual,native),installedCut=!0),kept&&nativeSteps.every((step,index)=>nativeStepMatchesExport(step,kept[index]))&&(changed||=bounds!==skip||kept[actual],rememberCut(rawId,transcript,actual,native,kept[actual]?cutFrom(bounds,kept[actual].step_index):bounds),installedCut=!0);const verifiedIdle=!installedCut&&!nativeCuts.has(rawId)&&snapshot.status==="CASCADE_RUN_STATUS_IDLE"&&exportMatches&&actual>maxStep?actual:0;if(installedCut||changed){clearExtOutputSizeCache(brainDirOf(rawId)),clearCheckpointIndexes(brainDirOf(rawId));const exportedAfter=exportedTranscriptOf(rawId).steps,maxAfter=maxStepIndex(exportedAfter),notice=modeNotices.get(rawId);notice&&maxAfter<maxBefore&&maxAfter<notice.at&&(modeNotices.delete(rawId),changed=!0),readSteeredInputs(rawId).length&&pruneSteeredInputs(rawId,explicitInputs(exportedAfter))&&(changed=!0)}installedCut||markNoCut(nativeCuts.get(rawId),0,verifiedIdle),verifiedIdle>0&&cached?.verifiedSteps!==verifiedIdle&&(changed=!0),changed&&clearSessionReadFlights(rawId),cutChecks.get(rawId)===check2&&cutChecks.delete(rawId),changed&&(syncTranscriptAppendAsync(rawId).catch(()=>{}),rt.sessionsChanged())}catch(error){!stopped&&!archived.has(rawId)&&nativeCuts.get(rawId)===existing&&!rewinding.has(pid)&&markRetry(),log(`agy rewind history: ${error.message}`)}finally{inspectProc&&acp.evictInspectOnlySession(rawId,inspectProc),cutChecks.get(rawId)===check2&&cutChecks.delete(rawId)}})();return check2._at=Date.now(),cutChecks.set(rawId,check2),check2}async function reconcileNativeCut(rawId,native=readConversationStates().get(rawId),transcript=readTranscript(brainDirOf(rawId),!0)){return maybeReconcileNativeCut(rawId,native,transcript)}let summaryReadFailure={reason:"",count:0};function noteSummaryRead(error){const previous=summaryReadFailure;if(!error){previous.count&&log(`agy native summary reads recovered after ${previous.count} failure(s)`),summaryReadFailure={reason:"",count:0};return}const reason=String(error.errstr||error.code||"read error");reason!==previous.reason&&log(`agy native summaries unreadable: ${reason}`),summaryReadFailure={reason,count:previous.count+1}}
 const summaryStores = new Map(), profileSummaryFailures = new Set();
 function profileChannelOf(rawId) {
   const saved = personaSessions.get(rawId)?.channel?.id;
@@ -2281,21 +2289,12 @@ function saveListedIncState(rawId, entry) {
 }
 
 function computeStepMeta(prev, steps, start, end, stepOffset = 0) {
-  let count = prev?.count ?? 0;
-  let genericCount = prev?.genericCount ?? 0;
-  let maxStep = prev?.maxStep ?? -1;
-  let maxNumericStep = prev?.maxNumericStep ?? -1;
-  let lastStep = prev?.lastStep ?? null;
-  let lastRelevant = prev?.lastRelevant ?? null;
-  let lastExplicitInput = prev?.lastExplicitInput ?? null;
-  let explicitInputCount = prev?.explicitInputCount ?? 0;
-  let curTurnFailed = prev?.curTurnFailed ?? false;
-  let lastTurnFailed = prev?.lastTurnFailed ?? false;
-  let lastStateStep = prev?.lastStateStep ?? null;
-  let headDecided = prev?.headDecided ?? false;
-  let subHead = prev?.subHead ?? false;
-  let orcaDecided = prev?.orcaDecided ?? false;
-  let orcaWorker = prev?.orcaWorker ?? false;
+  let {
+    count = 0, genericCount = 0, maxStep = -1, maxNumericStep = -1,
+    lastStep = null, lastRelevant = null, lastExplicitInput = null, explicitInputCount = 0,
+    curTurnFailed = false, lastTurnFailed = false, lastStateStep = null,
+    headDecided = false, subHead = false, orcaDecided = false, orcaWorker = false,
+  } = prev ?? {};
   const recentIndices = prev?.recentIndices ? prev.recentIndices.slice() : [];
   for (let i = start; i < end; i++) {
     const step = steps[i];
@@ -2308,25 +2307,23 @@ function computeStepMeta(prev, steps, start, end, stepOffset = 0) {
     if (recentIndices.length > 32) recentIndices.shift();
     lastStep = step ? { step_index: step.step_index, created_at: step.created_at } : null;
     if (!step || typeof step !== "object") continue;
-    if (!headDecided) {
-      const t = String(step.type || "").trim().toUpperCase();
-      const s = String(step.source || "").trim().toUpperCase();
-      if (t || s) {
+    if (!headDecided || !orcaDecided) {
+      const type = String(step.type || "").trim().toUpperCase();
+      if (!headDecided && (type || String(step.source || "").trim())) {
         headDecided = true;
-        subHead = t === "SYSTEM_MESSAGE" || t === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" ||
-          (t === "USER_INPUT" && !!s && s !== "USER_EXPLICIT" && s !== "SYSTEM");
+        subHead = isAgentIntroducedHead([step]);
       }
-    }
-    if (!orcaDecided && String(step.type || "").trim().toUpperCase() === "USER_INPUT") {
-      orcaDecided = true;
-      orcaWorker = isOrcaWorkerHead([step]);
+      if (!orcaDecided && type === "USER_INPUT") {
+        orcaDecided = true;
+        orcaWorker = isOrcaWorkerHead([step]);
+      }
     }
     if (isRelevantTurnStep(step)) {
       lastRelevant = step;
     }
     if (explicitInput(step)) {
       explicitInputCount++;
-      lastExplicitInput = { step_index: step.step_index, created_at: step.created_at };
+      lastExplicitInput = lastStep;
     }
     const observedWake = isObservedWake(step);
     if (observedWake) curTurnFailed = false;
@@ -2885,8 +2882,6 @@ function seedLiveExportCache(rawId, live, raw, exported, bg, version) {
     meta,
     bg,
     inputKey: inputKey(rawId, exported),
-    subHead: meta.subHead,
-    orcaWorker: meta.orcaWorker,
     exportedHistory: exported.history,
     branch: raw.branch || "",
     sentMsgVersion: sentMsgVersionOf(rawId),
@@ -2957,22 +2952,16 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
         last: () => lastEv,
       });
       const history = projectedHistory(rawId, inc.exportedHistory, [], !1);
-      const lastInput = inc.meta.lastExplicitInput;
-      const res = {
+      const fields = {
         bg: inc.bg,
-        history,
         sourceRevision: inc.sourceRevision,
-        inputKey: [inc.exportedHistory, lastInput?.step_index, lastInput?.created_at].join("|"),
+        inputKey: inputStamp(inc.exportedHistory, inc.meta.lastExplicitInput),
         explicitInputCount: inc.meta.explicitInputCount,
         hasSteps: inc.meta.count > 0,
         subHead: inc.meta.subHead,
         orcaWorker: inc.meta.orcaWorker,
         parsed: inc.parsed,
         stateEvidence,
-        state,
-        status,
-        synthetic: false,
-        versionMtimeMs: version.mtimeMs || 0,
       };
       if (!stopped && !archived.has(rawId) && inc.verified && version.settled &&
           inc.cursor.target === version.target && inc.cursor.fileMeta === version.fileMeta &&
@@ -2986,14 +2975,7 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
           projection: rememberListProjection(projection),
           historySuffix: "",
           exportedHistory: inc.exportedHistory,
-          sourceRevision: res.sourceRevision,
-          bg: inc.bg,
-          inputKey: res.inputKey,
-          hasSteps: res.hasSteps,
-          subHead: res.subHead,
-          orcaWorker: res.orcaWorker,
-          parsed: inc.parsed,
-          stateEvidence,
+          ...fields,
           maxStep: inc.meta.maxStep,
           maxNumericStep: inc.meta.maxNumericStep,
           missingTail,
@@ -3003,17 +2985,12 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
           cutKey,
           completion,
           branch: inc.branch || "",
-          explicitInputCount: inc.meta.explicitInputCount,
-          settledChecked: false,
-          settledTurn: undefined,
-          settledStatus: "",
-          completionKey: undefined,
         }, Math.max(MAX_LISTED_TRANSCRIPTS, cacheLimit));
       } else if (inc.revisionRecord && !stopped && !archived.has(rawId)) {
         if (cached) cached.revision = inc.revisionRecord;
         else saveListedTranscript(rawId, { revision: inc.revisionRecord }, Math.max(MAX_LISTED_TRANSCRIPTS, cacheLimit));
       }
-      return res;
+      return { ...fields, history, state, status, synthetic: false, versionMtimeMs: version.mtimeMs || 0 };
     }
   }
   const live = liveOverlay(pid);
@@ -3035,7 +3012,6 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
         ? incExportedHistory(rawId, lc.compact, lcBranch, lcGen)
         : live.base.history;
       const curBranch = lcSteps.length ? lcBranch : (live.base.branch || "");
-      const curInput = curMeta.lastExplicitInput;
       live.listedExportCache = {
         versionKey: lc.fileMeta === version.fileMeta && lc.receiptVersion === version.receiptVersion &&
           lc.metaStable && !lc.hasCommittedTail && !lc.hasCommittedRestored ? version.key : "",
@@ -3048,9 +3024,7 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
         windowBaseMeta: baseMeta,
         meta: curMeta,
         bg: curBg,
-        inputKey: lcSteps.length ? [curHistory, curInput?.step_index, curInput?.created_at].join("|") : inputKey(rawId, live.base),
-        subHead: curMeta.subHead,
-        orcaWorker: curMeta.orcaWorker,
+        inputKey: lcSteps.length ? inputStamp(curHistory, curMeta.lastExplicitInput) : inputKey(rawId, live.base),
         exportedHistory: curHistory,
         branch: curBranch,
         sentMsgVersion: sentMsgVersionOf(rawId),
@@ -3086,9 +3060,7 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
         const lcGen = lc.baseGeneration || "";
         ec.exportedHistory = incExportedHistory(rawId, lc.compact, lcBranch, lcGen);
         ec.branch = lcBranch;
-        ec.inputKey = [ec.exportedHistory, meta.lastExplicitInput?.step_index, meta.lastExplicitInput?.created_at].join("|");
-        ec.subHead = meta.subHead;
-        ec.orcaWorker = meta.orcaWorker;
+        ec.inputKey = inputStamp(ec.exportedHistory, meta.lastExplicitInput);
         ec.versionKey = version.key;
       } else if (hasCachedTranscript(version.target)) {
         const raw = await readTranscriptAsync(bDir, true, { priority: readPriority });
@@ -3112,9 +3084,7 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
             ec.meta = meta;
             ec.exportedHistory = exported.history;
             ec.branch = raw.branch || "";
-            ec.inputKey = [ec.exportedHistory, meta.lastExplicitInput?.step_index, meta.lastExplicitInput?.created_at].join("|");
-            ec.subHead = meta.subHead;
-            ec.orcaWorker = meta.orcaWorker;
+            ec.inputKey = inputStamp(ec.exportedHistory, meta.lastExplicitInput);
             const nextCursor = captureTranscriptCursor(raw, Math.max(0, raw.steps.length - ec.baseStepCount),
               Math.max(MAX_ROLLING_WINDOW_BYTES, stepsWeightRange(raw.steps, ec.baseStepCount) + 64 * 1024));
             if (nextCursor) {
@@ -3185,9 +3155,7 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
           ec.meta = meta;
           ec.exportedHistory = incExportedHistory(rawId, delta.compact, delta.branch, delta.generation);
           ec.branch = delta.branch || "";
-          ec.inputKey = [ec.exportedHistory, meta.lastExplicitInput?.step_index, meta.lastExplicitInput?.created_at].join("|");
-          ec.subHead = meta.subHead;
-          ec.orcaWorker = meta.orcaWorker;
+          ec.inputKey = inputStamp(ec.exportedHistory, meta.lastExplicitInput);
           if (nextCursor.target === version.target && nextCursor.fileMeta === version.fileMeta &&
               nextCursor.receiptVersion === version.receiptVersion && nextCursor.metaStable) {
             ec.versionKey = version.key;
@@ -3221,8 +3189,8 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
           inputKey: ec.inputKey,
           hasSteps: transcript.steps.length > 0,
           explicitInputCount: ec.meta.explicitInputCount,
-          subHead: ec.subHead,
-          orcaWorker: ec.orcaWorker,
+          subHead: ec.meta.subHead,
+          orcaWorker: ec.meta.orcaWorker,
           parsed, stateEvidence, state, status, synthetic: true,
           versionMtimeMs: version.mtimeMs || 0,
         };
@@ -3265,23 +3233,21 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
     priority: readPriority,
     ...(incCursor ? { captureStateAt: incCursor.windowStartIndex } : {}),
   });
-  const result = {
+  const fields = {
     bg: backgroundTasks(rawId, exported.steps),
-    history: transcript.history,
     sourceRevision: nativeTranscript.updateVersion || 0,
     inputKey: inputKey(rawId, exported),
     explicitInputCount: explicitInputs(exported.steps),
     hasSteps: transcript.steps.length > 0,
     subHead: isAgentIntroducedHead(raw.steps),
     orcaWorker: isOrcaWorkerHead(raw.steps),
-    parsed, stateEvidence, state, status, synthetic: nativeTranscript.synthetic,
-    versionMtimeMs: version?.mtimeMs || 0,
+    stateEvidence,
   };
   if (live && liveOverlay(pid) === live && version && !hasDiskMod && exported.steps === raw.steps) {
-    seedLiveExportCache(rawId, live, raw, exported, result.bg, version);
+    seedLiveExportCache(rawId, live, raw, exported, fields.bg, version);
   }
   if (canSeedInc && sameListProjection(rememberListProjection(projection), diskProjection(rawId, pid)) && !settledTurns.get(rawId)) {
-    seedListedIncState(rawId, raw, incCursor, parsed, result.bg, exported, observedRevision);
+    seedListedIncState(rawId, raw, incCursor, parsed, fields.bg, exported, observedRevision);
   }
   if (!stopped && !archived.has(rawId) && verifiedTranscriptVersion(raw, version) &&
       sameListProjection(rememberListProjection(projection), diskProjection(rawId, pid)) && !transcript.synthetic && settledTurns.get(rawId) === settledTurn) {
@@ -3298,14 +3264,8 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
       projection: rememberListProjection(projection),
       historySuffix: transcript.history.slice(nativeTranscript.history.length),
       exportedHistory: exported.history,
-      sourceRevision: result.sourceRevision,
-      bg: result.bg,
-      inputKey: result.inputKey,
-      hasSteps: result.hasSteps,
-      subHead: result.subHead,
-      orcaWorker: result.orcaWorker,
+      ...fields,
       parsed: { toSeq: parsed.toSeq, lastText: parsed.lastText, usage: parsed.usage, compacted: parsed.compacted, plan: parsed.plan, turnError: parsed.turnError },
-      stateEvidence,
       maxStep: maxStepIndex(exported.steps),
       maxNumericStep,
       missingTail,
@@ -3315,7 +3275,6 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
       cutKey: nativeCutTranscriptKey(raw, maxNumericStep),
       completion: turnCompletionEvidence(exported.history, last),
       branch: exported.branch || "",
-      explicitInputCount: result.explicitInputCount,
       settledChecked: settledCalled,
       settledTurn: settledTurn && new WeakRef(settledTurn), settledStatus,
       completionKey: settledTurn && turnCompletionKey(rawId),
@@ -3324,7 +3283,10 @@ async function readListedTranscript(rawId, pid, native, running, cacheLimit, sta
   if (!watchedRawIds.has(rawId) && (listedIncStates.has(rawId) || live?.listedExportCache || (version && listedTranscriptCache.get(rawId)?.version === version.key))) {
     releaseColdTranscriptCaches(bDir, HUGE_TRANSCRIPT_READ_BYTES);
   }
-  return result;
+  return {
+    ...fields, history: transcript.history, parsed, state, status,
+    synthetic: nativeTranscript.synthetic, versionMtimeMs: version?.mtimeMs || 0,
+  };
 }
 
 const orphanSweepIntervalMs = boundedOption(options.orphanSweepIntervalMs, 6e5, 864e5);
@@ -4695,9 +4657,9 @@ const appendPollStamps=new Map,appendPollStats={checks:0,skips:0};function appen
     }
     // A later explicit input takes precedence over every kind of launch.
     // Only the two facts leave the companion, never the header or its arguments.
-    if (native?.last_user_input_step_index > 0 || explicitInputCount > 1) row.runtime_followup = true;
-    if (native?.scheduledRun && native.last_user_input_step_index === -1 &&
-        row.started_by_persona && !row.runtime_followup) row.scheduled_run = true;
+    const inputStep = native?.last_user_input_step_index;
+    if (inputStep > 0 || explicitInputCount > (subHead ? 0 : 1)) row.runtime_followup = true;
+    else if (inputStep === -1 && native.scheduledRun && row.started_by_persona) row.scheduled_run = true;
     rows[idx] = row;
   }
   const outRows=rows.filter(Boolean);for(const row of outRows){const rawId=toAgyId(row.session_id);if(personaSessions.has(rawId))continue;const parentRaw=knownSubagentParents.get(rawId.toLowerCase())||"";if(!parentRaw||parentRaw.toLowerCase()===rawId.toLowerCase())continue;row.agent_introduced=!0,row.is_subagent=!0,row.parent_session_id||=toPersonaId(parentRaw),assistants.delete(row.session_id);if((isAssistantDir(row.cwd,home,baseEnv)||isAssistantParent(parentRaw))&&row.read_only_reason!=="session_unreadable"){const caps=sessionCapabilitiesOf(rawId,!1);caps?row.capabilities=caps:delete row.capabilities}}const kept=new Set(outRows.map(r=>toAgyId(r.session_id)));for(const id of[...listSummaryBySession.keys()])kept.has(id)||deleteListSummary(id);for(const id of[...summaryLagCache.keys()])kept.has(id)||clearSummaryLag(id);for(const id of listedCutObservations.keys())kept.has(id)||listedCutObservations.delete(id);return reportUnknown(unknown),outRows}
