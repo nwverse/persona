@@ -727,10 +727,14 @@ func TestDistBudget(t *testing.T) {
 	// 714 B packed (526,868 B -> 527,582 B, exact measured ceiling, Go 1.27.1).
 	// Antigravity verifies transcoded JPEG receipts and tracks shifted dispatches (#34999).
 	// Main measured 527,578 B. This adds 205 B for an exact ceiling of 527,783 B (Go 1.27.1).
+	// Paseo reads timelines in bounded pages (tail/before for a whole read, after until caught up), retrying a
+	// page Paseo cannot send with fewer entries (#35026). Main measured 527,783 B; this adds 859 B for an exact
+	// ceiling of 528,642 B.
 	// ARK review follow-up for #34785 (F2/F3): resolve the write-boundary seed through the shared
 	// state dir (PERSONA_HOME) and commit resume-key migrations atomically only after the whole queue
-	// validates. Grows the packed tree 527,783 B -> 527,836 B (exact measured ceiling, Go 1.24.12).
-	const budget = 527_836
+	// validates. Adds 53 B on top of the Paseo ceiling above for an exact combined 528,695 B
+	// (re-measured after merging current main, Go 1.24.12).
+	const budget = 528_695
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
