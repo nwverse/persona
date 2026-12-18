@@ -12,7 +12,7 @@ const BASE_COLS = [
   "last_modified_time",
 ] as const;
 
-const OPT_COLS = ["parent_conversation_id", "nesting_depth", "agent_name"] as const;
+const OPT_COLS = ["parent_conversation_id", "nesting_depth", "agent_name", "last_user_input_step_index"] as const;
 
 // agy's summary of a conversation (the raw_summary column, a CascadeTrajectorySummary) records how agy ran it in
 // trajectory_metadata (field 17): parent_conversation_id (field 5), root_conversation_id (field 6) and
@@ -60,11 +60,13 @@ export interface RawSummaryRow {
   parent_conversation_id?: string | null;
   nesting_depth?: number | null;
   agent_name?: string | null;
+  last_user_input_step_index?: number | null;
   [key: string]: unknown;
 }
 
 export interface SummaryStateRow extends RawSummaryRow {
   WorkspaceURIs: string[];
+  scheduledRun?: boolean;
 }
 
 export interface SummaryStoreStats {
@@ -244,7 +246,12 @@ function shapedRow(row: RawSummaryRow): SummaryStateRow {
       // Malformed workspace_uris falls back to an empty array.
     }
   }
-  return { ...row, WorkspaceURIs: workspaceUris };
+  // A dispatcher envelope carries a run id and named arguments. Keep neither the
+  // preview nor any argument in the cache or on the wire. A title is not evidence.
+  const { dispatch_header: header, ...summary } = row;
+  const scheduledRun = typeof header === "string" &&
+    /^\[(?:LOOP|CRON|SCHEDULED)(?:_[A-Z0-9]+)+\] id=[\w.-]+(?: [a-z_]+=[^\s]+){2}(?:\s|$)/.test(header);
+  return { ...summary, WorkspaceURIs: workspaceUris, ...(scheduledRun ? { scheduledRun } : {}) };
 }
 
 export function createSummaryStateStore(dbPath: string): SummaryStateStore {
@@ -313,7 +320,8 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
       opened.exec("PRAGMA query_only = 1; PRAGMA busy_timeout = 50");
       const tableInfo = opened.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: string }>;
       const have = new Set(tableInfo.map((row) => row.name).filter((name): name is string => typeof name === "string"));
-      const cols = [...BASE_COLS, ...OPT_COLS.filter((col) => have.has(col))];
+      const cols: string[] = [...BASE_COLS, ...OPT_COLS.filter((col) => have.has(col))];
+      if (have.has("preview")) cols.push("substr(preview, 1, 192) AS dispatch_header");
       const allSql = `SELECT ${cols.join(", ")} FROM conversation_summaries`;
       const nextAll = opened.prepare(allSql);
       const nextOne = opened.prepare(`${allSql} WHERE conversation_id = ?`);

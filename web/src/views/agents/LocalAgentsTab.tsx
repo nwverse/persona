@@ -5,7 +5,7 @@ import { t } from "../../i18n";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { applyDimensionFilters, buildAgentFacets, DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, type AgentDimensionFilters, type AgentFacetCounts } from "../../lib/agent-chatlist-filter";
 import { setChatList, useChatList } from "../../lib/agent-chat-list";
-import { AGENT_FILTERS, applyFilter, arrangeSpaces, extendKept, filterCounts, isAgentIntroduced, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../lib/agent-filter";
+import { AGENT_FILTERS, applyFilter, arrangeSpaces, extendKept, filterCounts, quietUnread, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../lib/agent-filter";
 import { agentGrouping, AGENT_GROUPINGS, buildAgentGroups, buildSpaces, heldPlace, HIGHLIGHTS_GROUPING, isAtsTaskSession, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type AgentGrouping, type OrdinaryAgentGrouping, type Space } from "../../lib/agent-groups";
 import { pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../lib/agent-list-filters";
 import { priorityOrder, priorityTrees, useActivityDates, useActivityRanks, useStabilizedActivityOrder } from "../../lib/agent-sort";
@@ -118,6 +118,7 @@ type InternalBlockProps = LocalAgentsTabProps & { chooseGrouping: (g: AgentGroup
 const LinkTodoDialog = memo(lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
 const MoveToDirectionDialog = memo(lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 const PinnedQuickChip = lazy(() => import("./PinnedQuickChip"));
+const AgentIntroducedUnreadControl = lazy(() => import("./AgentIntroducedUnreadControl"));
 const ClearSeenButton = lazy(() => import("./ClearSeenButton"));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
@@ -543,6 +544,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const filter = (botmuxHidden || larkCount === 0) && savedFilter === "feishu" ? "all" : savedFilter;
   const chooseFilter = useCallback((f: AgentFilter) => {
     sessionAgentFilter = f;
+    if (f !== "unread") setRevealed(false);
     setFilter(f);
     releaseAllSeen(needsSeenOf(runtimeAgents.getSnapshot().rows, getState().mutes));
     hover(null);
@@ -550,9 +552,12 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   useReleaseSeenOnScope(dimFilters.machines.join("\u0000"), scope.id, () => {
     releaseAllSeen(needsSeenOf(runtimeAgents.getSnapshot().rows, getState().mutes));
   });
-  const effectiveHideAgentIntroduced = agentIntroducedSupported;
+  const selective = displayValue?.hide_background_unread === true;
+  const [revealed, setRevealed] = useState(false);
+  const [hiddenCount, setHiddenCount] = useState<number>();
+  const effectiveHideAgentIntroduced = agentIntroducedSupported && !(selective && revealed);
   const unreadRows = useMemo(
-    () => unreadOf(rootRows.filter((s) => !isMuted(s, mutes) && (!effectiveHideAgentIntroduced || !isAgentIntroduced(s)))),
+    () => unreadOf(rootRows.filter((s) => !isMuted(s, mutes) && (!effectiveHideAgentIntroduced || !quietUnread(s)))),
     [rootRows, mutes, effectiveHideAgentIntroduced],
   );
   const quick = useMemo((): PagedQuickFilters | undefined => quickFilters || botmuxHidden ? {
@@ -560,8 +565,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     exclude: botmuxHidden ? HIDE_BOTMUX : SHOW_ALL,
     onCounts: reportCounts,
     hideAgentIntroducedUnread: effectiveHideAgentIntroduced,
+    onAgentIntroducedUnread: selective ? setHiddenCount : undefined,
     bar: () => null,
-  } : undefined, [quickFilters, filter, effectiveHideAgentIntroduced, botmuxHidden, reportCounts]);
+  } : undefined, [quickFilters, filter, effectiveHideAgentIntroduced, botmuxHidden, reportCounts, selective]);
   const groupsRef = useRef<HTMLDivElement>(null);
   const listQuery = dimFilters.query;
   const narrowed = useMemo(() => pagedFilterOf(dimFilters) ?? {}, [dimFilters]);
@@ -609,7 +615,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     return Object.values(visit.snapshots).filter((s) =>
       isHeldSeen(s, mutes, heldOrder)
       && (!botmuxHidden || !isBotmux(s))
-      && (!(filter === "unread" && effectiveHideAgentIntroduced) || !isAgentIntroduced(s))
+      && (!(filter === "unread" && effectiveHideAgentIntroduced) || !quietUnread(s))
       && (!dimFilters.machines.length || dimFilters.machines.includes(s.machine_id))
       && !inFlightLaunchIds.has(runtimeIdentity(s))
       && !isMuted(s, mutes),
@@ -646,9 +652,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     filters: narrowed,
     bar: null,
     query: listQuery,
-    chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
+    chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{selective && filter === "unread" && !!hiddenCount && <Suspense fallback={null}><AgentIntroducedUnreadControl count={hiddenCount} showing={revealed} onToggleShowing={() => setRevealed((v) => !v)} /></Suspense>}{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
     heldSeen: pagedHeld,
-  }), [grouping, todoNames, quick, rowOrder, byUpdate, engaged, narrowed, listQuery, dimFilters, machines, todosUnread, pagedHeld]);
+  }), [grouping, todoNames, quick, rowOrder, byUpdate, engaged, narrowed, listQuery, dimFilters, machines, todosUnread, pagedHeld, selective, filter, hiddenCount, revealed]);
   const trimmedQuery = listQuery.trim();
   const quickSelect = quick?.select ?? SHOW_ALL;
   const quickExclude = quick?.exclude ?? SHOW_ALL;
@@ -707,7 +713,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     if (filter !== "all" && locateSession) {
       const held = pagedHeldRows.some((s) => s.machine_id === machineId && s.session_id === sessionId);
       if (!held && !matchesFilter(locateSession, filter, mutes)) return true;
-      if (filter === "unread" && effectiveHideAgentIntroduced && isAgentIntroduced(locateSession) && !held) return true;
+      if (filter === "unread" && effectiveHideAgentIntroduced && quietUnread(locateSession) && !held) return true;
     }
     return false;
   }, [locateReq, launches, botmuxHidden, locateSession, dimFilters.machines, filter, pagedHeldRows, mutes, effectiveHideAgentIntroduced]);
@@ -914,7 +920,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const [kept, setKept] = useState<ReadonlySet<string>>(() => new Set());
   const showEmptyWorkspaces = useShowEmptyWorkspaces();
   const botmuxHidden = useBotmuxHidden();
-  const effectiveHideAgentIntroduced = true;
+  const selective = displayValue?.hide_background_unread === true;
+  const [revealed, setRevealed] = useState(false);
+  const effectiveHideAgentIntroduced = !(selective && revealed);
   const sort = useAgentSort();
   const rowStyle = useAgentRowStyle();
   const groupsRef = useRef<HTMLDivElement>(null);
@@ -995,7 +1003,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     }
     return Object.keys(out).length ? out : undefined;
   }, [wantsShells, machines, panes, dimFilters.machines, dimFilters.query]);
-  const { needs, unread, working, bg_waiting, feishu, terminal } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced]);
+  const { needs, unread, working, bg_waiting, feishu, terminal, agent_introduced_unread: hiddenCount } = useMemo(() => filterCounts(live, mutes, effectiveHideAgentIntroduced), [live, mutes, effectiveHideAgentIntroduced]);
   const filterTotals = useMemo(() => ({ needs, unread, working, bg_waiting, feishu, terminal }), [needs, unread, working, bg_waiting, feishu, terminal]);
   const shown = useMemo(() => applyFilter(live, filter, mutes, kept, effectiveHideAgentIntroduced), [live, filter, mutes, kept, effectiveHideAgentIntroduced]);
   const pinnedAgents = useMemo(() => pinnedSessions(filter !== "all" ? shown : [...shown, ...offline], pins), [filter, shown, offline, pins]);
@@ -1052,13 +1060,14 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   }, [shownGrouping, machines, unpinned, pins, filtered, visibleShellTrees, byUpdate, activity, smartTrees, priority]);
   const unreadShown = filter === "unread" ? unreadOf(shown) : [];
   const unreadLive = useMemo(
-    () => unreadOf(live.filter((s) => !isMuted(s, mutes) && !isAgentIntroduced(s))),
+    () => unreadOf(live.filter((s) => !isMuted(s, mutes) && !quietUnread(s))),
     [live, mutes],
   );
   const filterInputs = useRef({ live, mutes, needsSeen });
   useLayoutEffect(() => { filterInputs.current = { live, mutes, needsSeen }; }, [live, mutes, needsSeen]);
   const choose = useCallback((f: AgentFilter) => {
     sessionAgentFilter = f;
+    if (f !== "unread") setRevealed(false);
     setFilter(f);
     const hideNext = f === "unread";
     setKept(matchingKeys(filterInputs.current.live, f, filterInputs.current.mutes, hideNext));
@@ -1211,6 +1220,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
           <div className={snapshot && !loadingPreview ? "opacity-80" : undefined}>
             {snapshot && !loadingPreview && <SnapshotNote at={snapshot.at} offline={hubUnreachable} />}
             <AgentFilterChips filters={dimFilters} onChange={setDimFilters} facets={facets} plan={searchPlan} />
+            {selective && filter === "unread" && !!hiddenCount && <Suspense fallback={null}><AgentIntroducedUnreadControl count={hiddenCount} showing={revealed} onToggleShowing={() => setRevealed((v) => !v)} /></Suspense>}
             <HerdrNotices />
             {!listNote && filtered && shown.length === 0 && pinnedAgents.length === 0 && !visibleShellTrees && (
               <div className="mt-2 flex items-center gap-2 px-2 py-1.5 text-label text-ink-3">
