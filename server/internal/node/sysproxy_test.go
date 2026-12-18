@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -789,7 +790,7 @@ func TestAgyBridgeCommandInjectsSystemProxyEnv(t *testing.T) {
 func TestReadSystemProxyCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := readSystemProxy(ctx); got.hasProxy() || len(got.Exceptions) != 0 {
+	if got := readSystemProxy(ctx); got.HasProxy() || len(got.Exceptions) != 0 {
 		t.Fatalf("readSystemProxy(canceled) = %+v, want empty", got)
 	}
 }
@@ -819,14 +820,14 @@ func TestParseShellProxyOutput(t *testing.T) {
 					"ANTHROPIC_API_KEY=must-never-leak",
 				) + "\nexit trap noise\n",
 			want: shellProxy{
-				HTTPProxy:  "http://127.0.0.1:7890",
-				httpProxy:  "http://127.0.0.1:7890",
-				HTTPSProxy: "http://127.0.0.1:7890",
-				httpsProxy: "http://127.0.0.1:7890",
-				ALLProxy:   "socks5://127.0.0.1:7891",
-				allProxy:   "socks5://127.0.0.1:7891",
-				NoProxy:    ".corp.example.com,192.0.2.0/24",
-				noProxy:    "localhost,127.0.0.1",
+				HTTPProxy:       "http://127.0.0.1:7890",
+				HTTPProxyLower:  "http://127.0.0.1:7890",
+				HTTPSProxy:      "http://127.0.0.1:7890",
+				HTTPSProxyLower: "http://127.0.0.1:7890",
+				ALLProxy:        "socks5://127.0.0.1:7891",
+				ALLProxyLower:   "socks5://127.0.0.1:7891",
+				NoProxy:         ".corp.example.com,192.0.2.0/24",
+				NoProxyLower:    "localhost,127.0.0.1",
 			},
 		},
 		{
@@ -842,9 +843,9 @@ func TestParseShellProxyOutput(t *testing.T) {
 				"no_proxy=",
 			),
 			want: shellProxy{
-				httpProxy:  "http://127.0.0.1:7890",
-				httpsProxy: "http://127.0.0.1:7890",
-				allProxy:   "socks5://127.0.0.1:7890",
+				HTTPProxyLower:  "http://127.0.0.1:7890",
+				HTTPSProxyLower: "http://127.0.0.1:7890",
+				ALLProxyLower:   "socks5://127.0.0.1:7890",
 			},
 		},
 		{
@@ -860,10 +861,10 @@ func TestParseShellProxyOutput(t *testing.T) {
 				"no_proxy=*",
 			),
 			want: shellProxy{
-				httpProxy: "http://127.0.0.1:7890",
-				ALLProxy:  "socks5h://[::1]:1080",
-				NoProxy:   ".corp.example.com,.local,192.0.2.0/24,localhost:8080",
-				noProxy:   "*",
+				HTTPProxyLower: "http://127.0.0.1:7890",
+				ALLProxy:       "socks5h://[::1]:1080",
+				NoProxy:        ".corp.example.com,.local,192.0.2.0/24,localhost:8080",
+				NoProxyLower:   "*",
 			},
 		},
 		{
@@ -943,9 +944,9 @@ func TestApplyShellProxyEnvSyncsCaseAndPreservesLoopbackNoProxy(t *testing.T) {
 		base := []string{"PATH=/usr/bin"}
 		orig := slices.Clone(base)
 		got := applyShellProxyEnv(base, shellProxy{
-			httpProxy:  "http://127.0.0.1:7890",
-			httpsProxy: "http://127.0.0.1:7890",
-			allProxy:   "socks5://127.0.0.1:7891",
+			HTTPProxyLower:  "http://127.0.0.1:7890",
+			HTTPSProxyLower: "http://127.0.0.1:7890",
+			ALLProxyLower:   "socks5://127.0.0.1:7891",
 		})
 		if !slices.Equal(base, orig) {
 			t.Fatalf("input slice mutated: %v", base)
@@ -972,10 +973,10 @@ func TestApplyShellProxyEnvSyncsCaseAndPreservesLoopbackNoProxy(t *testing.T) {
 	t.Run("distinct upper and lower values stay distinct while merging base and shell NO_PROXY", func(t *testing.T) {
 		base := []string{"PATH=/usr/bin", "NO_PROXY=gateway.example.com,127.0.0.1"}
 		got := applyShellProxyEnv(base, shellProxy{
-			HTTPSProxy: "http://upper.example.com:8080",
-			httpsProxy: "http://lower.example.com:8080",
-			NoProxy:    ".corp.example.com,LOCALHOST",
-			noProxy:    "internal.example.org",
+			HTTPSProxy:      "http://upper.example.com:8080",
+			HTTPSProxyLower: "http://lower.example.com:8080",
+			NoProxy:         ".corp.example.com,LOCALHOST",
+			NoProxyLower:    "internal.example.org",
 		})
 		m := envMap(got)
 		if m["HTTPS_PROXY"] != "http://upper.example.com:8080" || m["https_proxy"] != "http://lower.example.com:8080" {
@@ -1063,10 +1064,10 @@ func TestAgyBridgeEnvProxyPrecedence(t *testing.T) {
 
 	sysProxy := systemProxy{HTTPS: "http://127.0.0.1:7890"}
 	shProxy := shellProxy{
-		httpProxy:  "http://127.0.0.1:9990",
-		httpsProxy: "http://127.0.0.1:9990",
-		allProxy:   "socks5://127.0.0.1:9991",
-		NoProxy:    ".corp.example.com",
+		HTTPProxyLower:  "http://127.0.0.1:9990",
+		HTTPSProxyLower: "http://127.0.0.1:9990",
+		ALLProxyLower:   "socks5://127.0.0.1:9991",
+		NoProxy:         ".corp.example.com",
 	}
 
 	t.Run("explicit process env beats system and shell without probing either", func(t *testing.T) {
@@ -1218,8 +1219,8 @@ func TestAgyBridgeCommandFallsBackToShellProxyEnv(t *testing.T) {
 	detectSystemProxy = func(context.Context) systemProxy { return systemProxy{} }
 	detectShellProxy = func(context.Context) shellProxy {
 		return shellProxy{
-			httpsProxy: "http://127.0.0.1:7890",
-			NoProxy:    ".corp.local",
+			HTTPSProxyLower: "http://127.0.0.1:7890",
+			NoProxy:         ".corp.local",
 		}
 	}
 
@@ -1254,7 +1255,7 @@ func TestReadShellProxyRealShell(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if got := readShellProxy(ctx); got.hasProxy() || spawned {
+		if got := readShellProxy(ctx); got.HasProxy() || spawned {
 			t.Fatalf("readShellProxy(canceled) = %+v spawned=%v, want empty and no spawn", got, spawned)
 		}
 	})
@@ -1314,7 +1315,7 @@ func TestReadShellProxyRealShell(t *testing.T) {
 		start := time.Now()
 		got := readShellProxy(context.Background())
 		elapsed := time.Since(start)
-		if got.hasProxy() {
+		if got.HasProxy() {
 			t.Fatalf("hanging shell returned proxy %+v, want empty", got)
 		}
 		if elapsed > 3*time.Second {
@@ -1357,9 +1358,9 @@ func TestReadShellProxyRealShell(t *testing.T) {
 
 		got := readShellProxy(context.Background())
 		want := shellProxy{
-			httpsProxy: "http://127.0.0.1:7890",
-			allProxy:   "socks5h://127.0.0.1:7891",
-			NoProxy:    ".corp.example.com",
+			HTTPSProxyLower: "http://127.0.0.1:7890",
+			ALLProxyLower:   "socks5h://127.0.0.1:7891",
+			NoProxy:         ".corp.example.com",
 		}
 		if got != want {
 			t.Fatalf("readShellProxy() =\n  %+v\nwant\n  %+v", got, want)
@@ -1408,7 +1409,7 @@ func TestReadShellProxyRealShell(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := readShellProxy(context.Background())
-			if got.httpsProxy != "http://127.0.0.1:7896" || got.httpProxy != "http://127.0.0.1:7896" {
+			if got.HTTPSProxyLower != "http://127.0.0.1:7896" || got.HTTPProxyLower != "http://127.0.0.1:7896" {
 				t.Fatalf("readShellProxy(launchd env) = %+v, want http/https proxy 7896", got)
 			}
 		})
@@ -1436,7 +1437,7 @@ func TestReadShellProxyRealShell(t *testing.T) {
 }
 
 func TestShellProxyTailBuffer(t *testing.T) {
-	b := &shellProxyTailBuffer{max: 10}
+	b := netdiag.NewShellProxyTailBuffer(10)
 	_, _ = b.Write([]byte("abc"))
 	if got := b.String(); got != "abc" {
 		t.Fatalf("after 3B: got %q, want abc", got)
