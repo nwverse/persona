@@ -462,7 +462,7 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	waitFor(t, "the stage handoff start", func() bool {
 		cur, ok := s.todoNow(todo.ID)
 		agent, linked := rolePipelineAgent(cur)
-		return ok && linked && agent.SessionID != "s0"
+		return ok && linked && agent.SessionID != "s0" && mustRolePipeline(t, s, todo.ID).Delivery == nil
 	})
 	cur, _ := s.todoNow(todo.ID)
 	next, ok := rolepipeline.StageSessionFor(mustRolePipeline(t, s, todo.ID), 1)
@@ -858,7 +858,7 @@ func TestRolePipelineToolReportDoesNotCloseOnAnIntermediateStage(t *testing.T) {
 	head := strings.Repeat("e", 40)
 	waitFor(t, "independent reviewer", func() bool {
 		active, ok := rolePipelineAgent(todoNow(s, todo.ID))
-		return ok && active.SessionID != "s1"
+		return ok && active.SessionID != "s1" && mustRolePipeline(t, s, todo.ID).Delivery == nil
 	})
 	reviewer, _ := rolePipelineAgent(todoNow(s, todo.ID))
 	out, err = s.reportToSupervisor(t.Context(), "box", reviewer.SessionID, json.RawMessage(
@@ -916,7 +916,7 @@ func TestRoleHotSwapStartsANewAgentWhenTheRuntimeChanges(t *testing.T) {
 	waitFor(t, "the hot-swapped stage's new Agent", func() bool {
 		cur, ok := s.todoNow(todo.ID)
 		agent, linked := rolePipelineAgent(cur)
-		return ok && linked && agent.SessionID != "s0" && agent.Agent == "codex"
+		return ok && linked && agent.SessionID != "s0" && agent.Agent == "codex" && mustRolePipeline(t, s, todo.ID).Delivery == nil
 	})
 	cur, _ := s.todoNow(todo.ID)
 	agent, _ := rolePipelineAgent(cur)
@@ -1118,7 +1118,7 @@ func TestRolePipelineCrossRuntimeReworkToStageZeroStartsTheAgent(t *testing.T) {
 	s.dispatchRoleStage(t.Context(), cur, p)
 	waitFor(t, "the rework's fresh Stage 0 Agent", func() bool {
 		active, linked := rolePipelineAgent(todoNow(s, todo.ID))
-		return linked && active.SessionID != "s9" && active.Agent == "claude"
+		return linked && active.SessionID != "s9" && active.Agent == "claude" && mustRolePipeline(t, s, todo.ID).Delivery == nil
 	})
 	if got := sentToAgent(f); len(got) != sentBefore {
 		t.Fatalf("Stage 1→0 messaged @codexreview instead of starting Stage 0: %v", got)
@@ -1153,7 +1153,7 @@ func TestRoleHotSwapWithoutStageSessionsStartsTheNewRuntime(t *testing.T) {
 	}
 	waitFor(t, "the hot-swapped runtime", func() bool {
 		active, linked := rolePipelineAgent(todoNow(s, todo.ID))
-		return linked && active.SessionID != "s0" && active.Agent == "codex"
+		return linked && active.SessionID != "s0" && active.Agent == "codex" && mustRolePipeline(t, s, todo.ID).Delivery == nil
 	})
 	starts := startsOf(f)
 	if len(starts) != 1 || starts[0]["launcher"] != "codex" {
