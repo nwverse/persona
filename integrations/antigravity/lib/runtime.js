@@ -1519,6 +1519,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   // Only the companion sees both queue edits and the exact ACP write boundary. A successful
   // send receipt upstream does not own the payload once this runtime answers queued:true.
   const queuedInputs = createQueuedInputs(agyDir, { runtime: runtimeId, launcher: launcherName, prefix }, {
+    log,
     onMediaChanged: (rawId, changedSeqs) => {
       bumpSentMsgVersion(rawId);
       deleteListedTranscript(rawId);
@@ -1526,6 +1527,12 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     },
   });
 
+  function queueRejected(pid, op, detail, error, code = error.code) {
+    try {
+      log(JSON.stringify({ event: "agy_queue_rpc_rejected", op, code, detail, queue_len: queuedTurns.get(pid)?.length ?? 0 }));
+    } catch { /* Preserve the original RPC error. */ }
+    return error;
+  }
   function queueFailure() {
     return new RpcError(queueNotice("unavailable"), "queue_unavailable", { delivered: "none" });
   }
@@ -1535,8 +1542,8 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
   function awaitingEcho(pid) {
     return queuedTurns.get(pid)?.some(entry => entry.input?.dispatch);
   }
-  function storeQueue(change) {
-    try { return change(); } catch { throw queueFailure(); }
+  function storeQueue(pid, op, change) {
+    try { return change(); } catch { throw queueRejected(pid, op, "checkpoint_error", queueFailure()); }
   }
   function restoreQueue(rawId) {
     const inputs = queuedInputs.restore(rawId);
@@ -1552,7 +1559,7 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (!queuedInputs.unavailable(rawId)) return;
     // Recheck only on explicit operations after an unreadable snapshot has been repaired.
     restoreQueue(rawId);
-    if (queuedInputs.unavailable(rawId)) throw queueFailure();
+    if (queuedInputs.unavailable(rawId)) throw queueRejected(toPersonaId(rawId), "check_queue", "unreadable_snapshot", queueFailure());
     rt.sessionsChanged(0);
   }
 
@@ -1662,16 +1669,16 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
       resumeKey: resumeKey(rawId, entry),
     };
   }
-  function replaceQueue(pid, next) {
+  function replaceQueue(pid, next, op = "send") {
     const inputs = queue => queue.map(entry => entry.input).filter(Boolean);
     const before = inputs(queuedTurns.get(pid) ?? []), after = inputs(next);
-    if (before.length || after.length) storeQueue(() => queuedInputs.replace(toAgyId(pid), before, after));
+    if (before.length || after.length) storeQueue(pid, op, () => queuedInputs.replace(toAgyId(pid), before, after));
     if (next.length) queuedTurns.set(pid, next);
     else queuedTurns.delete(pid);
   }
   function recordDispatch(rawId, entry, turn, ordinal = turn.inputCount) {
     if (!entry.input) return;
-    storeQueue(() => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax));
+    storeQueue(toPersonaId(rawId), "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax));
   }
   const queueChecks = new Map();
   function refreshQueueCacheDeps(rawId) {
@@ -4659,7 +4666,9 @@ const appendPollStamps=new Map,appendPollStats={checks:0,skips:0};function appen
     // Only the two facts leave the companion, never the header or its arguments.
     const inputStep = native?.last_user_input_step_index;
     if (inputStep > 0 || explicitInputCount > (subHead ? 0 : 1)) row.runtime_followup = true;
-    else if (inputStep === -1 && native.scheduledRun && row.started_by_persona) row.scheduled_run = true;
+    // The Node can restore launch ownership after this list. The manager
+    // checks that independently before accepting this scheduler hint.
+    else if (inputStep === -1 && native.scheduledRun) row.scheduled_run = true;
     rows[idx] = row;
   }
   const outRows=rows.filter(Boolean);for(const row of outRows){const rawId=toAgyId(row.session_id);if(personaSessions.has(rawId))continue;const parentRaw=knownSubagentParents.get(rawId.toLowerCase())||"";if(!parentRaw||parentRaw.toLowerCase()===rawId.toLowerCase())continue;row.agent_introduced=!0,row.is_subagent=!0,row.parent_session_id||=toPersonaId(parentRaw),assistants.delete(row.session_id);if((isAssistantDir(row.cwd,home,baseEnv)||isAssistantParent(parentRaw))&&row.read_only_reason!=="session_unreadable"){const caps=sessionCapabilitiesOf(rawId,!1);caps?row.capabilities=caps:delete row.capabilities}}const kept=new Set(outRows.map(r=>toAgyId(r.session_id)));for(const id of[...listSummaryBySession.keys()])kept.has(id)||deleteListSummary(id);for(const id of[...summaryLagCache.keys()])kept.has(id)||clearSummaryLag(id);for(const id of listedCutObservations.keys())kept.has(id)||listedCutObservations.delete(id);return reportUnknown(unknown),outRows}
@@ -5321,7 +5330,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
   checkQueue(rawId);
   switch (queuedInputs.lookup(rawId, params.client_msg_id)) {
     case "waiting": return { queued: true };
-    case "uncertain": throw unconfirmedQueue();
+    case "uncertain": throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
     case "confirmed": return {};
     case "withdrawn": throw new RpcError("request cancelled", "cancelled");
   }
@@ -5710,7 +5719,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     },
   });
   if (semantic || turn.compactStopping && (nativeResult?.stopReason === "cancelled" || isInterruptedErrorText(failure?.message))) return;
-  if (entry.input?.dispatch && !turn.written) throw unconfirmedQueue();
+  if (entry.input?.dispatch && !turn.written) throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
   if (continuation && !turn.written) {
     turn.failed = true;
     entry.steerFailed = true;
@@ -5752,7 +5761,7 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
   }
 }
 })}catch(err){if(retireUnreadable&&acp?.isAsst)try{await retireAssistantAcp(acp,void 0,"session_unreadable")}catch{}if(markedUnreadable&&!stopped)rt.sessionsChanged();if(isCompact&&(compactErr=err?.message||"Compaction failed"),readyReject?.(continuation && turn.written
-  ? new RpcError(err.message, "echo_unconfirmed", { delivered: "unknown" })
+  ? queueRejected(pid, "send", "continuation_written", new RpcError(err.message, "echo_unconfirmed", { delivered: "unknown" }))
   : err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}turn.failed=!0,turn.signInReplaced=err?.signInReplaced===!0,turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),err.code!=="echo_unconfirmed"&&(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),fields:{
   ...turn.signInReplaced || /^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message || "")
     ? { turn_error_kind: "stopped" } : err.resourceError ? { turn_error_kind: "user" } : turn.streamedError || (isInlineMediaBudgetError(err.message) ? { turn_error_kind: "user", turn_error_code: "media_budget_exceeded" } : void 0),
@@ -5777,10 +5786,11 @@ function editQueue({ session_id, keep, expected_queue, expected_unconfirmed }) {
       JSON.stringify(expected_unconfirmed) !== JSON.stringify(reviewIndexes(queued)));
   if (stale || !kept || kept.size !== indexes.length ||
       indexes.some(index => !Number.isInteger(index) || index < 0 || index >= queued.length)) {
-    throw new RpcError("The queue changed meanwhile: look again", "queue_changed");
+    throw queueRejected(pid, "edit_queue", stale ? "stale_snapshot" : "invalid_indexes",
+      new RpcError("The queue changed meanwhile: look again", "queue_changed"));
   }
   const images = queued.map(entry => entry.images.length ? entry.images : null);
-  replaceQueue(pid, indexes.map(index => queued[index]));
+  replaceQueue(pid, indexes.map(index => queued[index]), "edit_queue");
   for (const [index, entry] of queued.entries()) {
     if (!kept.has(index)) entry.reject?.(new RpcError("request cancelled", "cancelled", { delivered: "none" }));
   }
@@ -5797,9 +5807,11 @@ async function sendNow({ session_id, stop_background }) {
   // restoreQueue must not replace an active queue.
   if (!runner) restorePersonaSession(rawId);
   const queue = getQueue(pid), head = queue.find(sendable);
-  if (!head) throw unconfirmedQueue();
+  if (!head) throw queueRejected(pid, "send_now", "no_sendable_head", unconfirmedQueue());
   if (!runner) {
-    if (hasLiveWork(pid) || isNativeBusy(rawId)) throw queuedPromptBusy("agy_prompt_busy");
+    if (hasLiveWork(pid) || isNativeBusy(rawId)) {
+      throw queueRejected(pid, "send_now", "live_work", queuedPromptBusy("agy_prompt_busy"), "agy_prompt_busy");
+    }
     // A restart only restores visibility. Explicit Send Now is the owner's recovery decision.
     // The journal stores no env/write authority; the ACP layer rebuilds the dedicated-worker env on
     // spawn and the Node permission layer enforces the current write policy on every tool call.
@@ -5807,19 +5819,20 @@ async function sendNow({ session_id, stop_background }) {
     // dimension caused the gate, so migrate them only when the Node's persisted policy record proves
     // the write boundary is off; a missing/unreadable/on record stays fail-closed (ma-review P1).
     const historicalWriteOff = persistedWriteBoundaryOff();
+    const changed = detail => queueRejected(pid, "send_now", detail,
+      new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" }));
     const resumed = queue.map(entry => {
       if (!entry.recovered || !sendable(entry)) return entry;
-      const changed = () => new RpcError(queueNotice("review"), "queue_changed", { delivered: "none" });
       // Isolated sessions need fresh attestation tokens the journal never stores: never auto-resume.
-      if (isInboxSession(rawId) || isGuestSession(rawId)) throw changed();
+      if (isInboxSession(rawId) || isGuestSession(rawId)) throw changed("isolated_session");
       const storedKey = entry.input.resumeKey;
       // A per-turn orchestrator override is never journaled or rebuilt: always Edit/resend.
-      if (storedKey === RESUME_REVIEW_ORCH_KEY) throw changed();
+      if (storedKey === RESUME_REVIEW_ORCH_KEY) throw changed("orchestrator_key");
       // The journal stores only text/images/id/key. Rebuild the session-scoped params.
       const next = prepareEntry(rawId, pid, { ...entry.params });
-      if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed();
+      if (Object.keys(next.params).some(k => RESUME_HARD_REVIEW_PARAM_KEYS.has(k))) throw changed("protected_params");
       // An in-memory protected write profile is authority the snapshot cannot preserve.
-      if (hasActiveWriteAuthority(rawId, next.params)) throw changed();
+      if (hasActiveWriteAuthority(rawId, next.params)) throw changed("write_authority");
       // Persistent-settings fingerprint excludes the non-journaled env/context dimensions. Accepts
       // both the original six-element (#31491) and #34537 seven-element encodings.
       const fingerprint = resumeSettingsFingerprint(rawId, next);
@@ -5831,17 +5844,17 @@ async function sendNow({ session_id, stop_background }) {
         // #34537 marked entries conservatively for context/env/write-generation/unknown causes.
         // The live context is derived and its durable envelopes are in the message text; env is
         // rebuilt by ACP. Clear this opaque marker only with an explicit off write-boundary record.
-        if (!historicalWriteOff) throw changed();
+        if (!historicalWriteOff) throw changed("review_key");
         entry.input.resumeKey = fingerprint;
         return { ...next, input: entry.input };
       }
       if (typeof storedKey === "string" && storedKey) {
         // A present fingerprint matching neither encoding is a real settings/channel drift.
-        throw changed();
+        throw changed("fingerprint_mismatch");
       }
       // Keyless journals predate resume keys and may hide an authority dimension. Migrate once only
       // when the persisted Node policy proves the boundary is off; otherwise keep the review gate.
-      if (!historicalWriteOff) throw changed();
+      if (!historicalWriteOff) throw changed("keyless_boundary_unknown");
       entry.input.resumeKey = fingerprint;
       return { ...next, input: entry.input };
     });
@@ -5852,7 +5865,7 @@ async function sendNow({ session_id, stop_background }) {
   }
   if (runner.turn?.compactStopping || steerHead(rawId, pid, runner, head)) return;
   if (runner?.waiting && (!runner.finishPending || released(runner.turn))) {
-    if (runner.nativePrompt.open && !handoffEligible(rawId, runner, head)) throw queuedPromptBusy();
+    if (runner.nativePrompt.open && !handoffEligible(rawId, runner, head)) throw queueRejected(pid, "send_now", "background_tasks", queuedPromptBusy());
     runner.nativePrompt.wake();
     return;
   }
@@ -5869,9 +5882,9 @@ async function cancelPrompt(rawId,running){selfCancels.set(rawId,Date.now()),run
   try {
     checkQueue(rawId);
     queuedInputs.clear(rawId);
-  } catch {
+  } catch (error) {
     // Storage trouble must never suppress Stop or let the next input run after it.
-    failure = queueFailure();
+    failure = error?.code === "queue_unavailable" ? error : queueRejected(pid, "interrupt", "checkpoint_error", queueFailure());
     if (runner) runner.parkQueue = true;
   }
   if (!failure) {
