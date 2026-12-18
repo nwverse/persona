@@ -249,10 +249,16 @@ function http401Diagnostics(path: string, res: Response, isJson: boolean): SignO
   return { route: path, status: res.status, contentType: responseContentType(res.headers), isJson };
 }
 
+function lacksContentType(res: Response): boolean {
+  return !(res.headers?.get("Content-Type") ?? "").trim();
+}
+
 /** Only the Hub's own refusal may end the session. The header is authoritative; an older Hub is recognized by its
- *  JSON error body, while a proxy's non-JSON 401 was already handled as edge sign-in interception. */
+ *  JSON error body. A missing Content-Type is decided by the parsed body, while an explicit non-JSON type is an edge
+ *  interception. */
 function isHub401(res: Response, isJson: boolean, data: Record<string, unknown>): boolean {
-  return res.status === 401 && (hubAuthRejected(res) || (isJson && typeof data.error === "string" && !intercepted(res)));
+  return res.status === 401 && (hubAuthRejected(res)
+    || (isJson && typeof data.error === "string" && (!intercepted(res) || lacksContentType(res))));
 }
 /** What a 401 does from now on; returns what it did before, for a caller that sets it only for a while. */
 export function handleUnauthorized(fn: UnauthorizedHandler): UnauthorizedHandler {
@@ -582,7 +588,10 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
           throw unreachable(e);
         }
         const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
-        if (!notModified && !allowHtmlResponse && intercepted(res)) {
+        // Some test hubs (and a few proxies) omit Content-Type. Read that body once: a JSON Hub refusal still counts,
+        // while an empty or plain body is an edge interception rather than a credential rejection.
+        const deferredEdgeBody = res.status === 401 && !hubAuthRejected(res) && lacksContentType(res);
+        if (!notModified && !allowHtmlResponse && intercepted(res) && !deferredEdgeBody) {
           requestCrumb(method, path, res.status);
           if (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken()))) {
             reloadForSignIn();
@@ -598,6 +607,13 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         } catch {
           data = { error: /^\s*</.test(text) ? "" : text };
           isJson = false;
+        }
+        if (!notModified && !allowHtmlResponse && deferredEdgeBody && !isJson) {
+          requestCrumb(method, path, res.status);
+          if (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken()))) {
+            reloadForSignIn();
+          }
+          throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
         }
         if (!res.ok && !notModified) {
           requestCrumb(method, path, res.status);
@@ -641,9 +657,10 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   }
   // Hand a 304 to the caller that sent a validator or opted into handling a stray 304.
   const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
+  const deferredEdgeBody = res.status === 401 && !hubAuthRejected(res) && lacksContentType(res);
   // The session visualization route is the one /api route whose own answer is a text/html fragment (#10321): its
   // callers opt out of the sign-in-page guard, which otherwise assumes the hub only ever answers /api with JSON.
-  if (!notModified && !allowHtmlResponse && intercepted(res)) {
+  if (!notModified && !allowHtmlResponse && intercepted(res) && !deferredEdgeBody) {
     requestCrumb(method, path, res.status);
     // Retired requests cannot reload a replacement view or credential; an unowned pairing probe can still sign in.
     if ((isAuthContextCurrent?.() ?? true)
@@ -666,6 +683,14 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     // a proxy's HTML error page says nothing a person can use: the status stands in for it
     data = { error: /^\s*</.test(text) ? "" : text };
     isJson = false;
+  }
+  if (!notModified && !allowHtmlResponse && deferredEdgeBody && !isJson) {
+    requestCrumb(method, path, res.status);
+    if ((isAuthContextCurrent?.() ?? true)
+      && (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken())))) {
+      reloadForSignIn();
+    }
+    throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
   }
   if (!res.ok && !notModified) {
     requestCrumb(method, path, res.status);

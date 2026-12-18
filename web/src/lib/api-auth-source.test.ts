@@ -92,6 +92,13 @@ describe("confirmed Hub 401 responses sign out with redacted diagnostics", () =>
     expect(JSON.stringify(record)).not.toMatch(/machine-secret|session-secret|query-secret|dev_synthetic|synthetic-a/);
   });
 
+  it("reads a legacy JSON error body even when the response omits Content-Type", async () => {
+    answer(new Response(JSON.stringify({ error: "invalid token" }), { status: 401 }));
+    await expect(calls.request()).rejects.toMatchObject({ status: 401 });
+    expect(unauthorized).toHaveBeenCalledWith("http_401", expect.objectContaining({ isJson: true, status: 401 }));
+    expect(edge.reload).not.toHaveBeenCalled();
+  });
+
   it("the request path forwards the same diagnostics", async () => {
     unauthorized.mockImplementation((reason?: "http_401" | "ws_4001", details?: Parameters<typeof setToken>[3]) => {
       setToken("", undefined, reason, details);
