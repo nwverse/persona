@@ -235,8 +235,8 @@ func waitUntilExistingAnswer(id string, p *TaskReview) string {
 
 func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) {
 	if a.Background != "" {
-		p, err := dc.BuildBackgroundPark(dc.BackgroundParkArgs{Background: a.Background, Reason: a.Reason, UntilRaw: a.Until, DefaultUntil: defaultAgentWait, Now: now, ClipReason: clipOneLine, ParseUntil: parseParkUntil})
-		return Parked{Reason: p.Reason, Until: p.Until, WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: "external_event", Target: p.Target, Wake: p.Evidence, NextActor: nextActorExternal}}, err
+		p, err := dc.BuildBackgroundPark(dc.NewBackgroundParkArgs(a.Background, a.Reason, a.Until, defaultAgentWait, now, clipOneLine, parseParkUntil))
+		return Parked{Reason: p.Reason(), Until: p.Until(), WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: "external_event", Target: p.Target(), Wake: p.Evidence(), NextActor: nextActorExternal}}, err
 	}
 	watchMachine, deployCommit := "", ""
 	if a.Watch != nil {

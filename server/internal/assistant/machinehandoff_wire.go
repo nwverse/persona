@@ -107,5 +107,5 @@ func (s *Service) handoffMain(ctx context.Context) (string, error) {
 // The single-Agent handoff stops every active predecessor of a to-do. A batch selection authorizes moving only
 // the Agent named by that row, so a missing, closed or newly shared binding requires a fresh choice.
 func machineHandoffOwnsAgent(todo Todo, machine, session string) bool {
-	return dc.OwnsAgent(todo.DoneAt != nil, settledTodoView(todo).Agents, machine, session)
+	return dc.OwnsAgent(todo.DoneAt != nil, settledTodoView(todo).Agents(), machine, session)
 }

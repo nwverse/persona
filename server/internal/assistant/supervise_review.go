@@ -1520,7 +1520,7 @@ func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kin
 	reviews := v.Reviews
 	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(reviews), func(i int) dc.ReworkReview {
 		r := reviews[i]
-		return dc.ReworkReview{Verdict: r.Verdict, ReworkKind: r.ReworkKind, QualityDefect: r.QualityDefect, Round: r.Round, At: r.At, Checks: r.Checks}
+		return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
 	}, kind, text, publishSamples, s.logf)
 }
 

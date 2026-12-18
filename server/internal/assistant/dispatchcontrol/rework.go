@@ -14,12 +14,17 @@ const ReworkAcceptedVerdict = "accepted"
 
 // ReworkReview is the dispatch-relevant projection of one supervision review.
 type ReworkReview struct {
-	Verdict       string
-	ReworkKind    string
-	QualityDefect bool
-	Round         int
-	At            time.Time
-	Checks        []assistantwire.ReviewCheck
+	verdict       string
+	reworkKind    string
+	qualityDefect bool
+	round         int
+	at            time.Time
+	checks        []assistantwire.ReviewCheck
+}
+
+// NewReworkReview builds one supervision-review projection from root facts.
+func NewReworkReview(verdict, reworkKind string, qualityDefect bool, round int, at time.Time, checks []assistantwire.ReviewCheck) ReworkReview {
+	return ReworkReview{verdict: verdict, reworkKind: reworkKind, qualityDefect: qualityDefect, round: round, at: at, checks: checks}
 }
 
 // ReworkEscalate runs the original supervisor rework path: the shadow quality
@@ -45,10 +50,10 @@ func ReworkEscalate(
 	}
 	ctx, _, observeErr := Quality(ctx, samples, id, project, n, func(i int) (string, string, int, time.Time, []assistantwire.ReviewCheck) {
 		rv := read(i)
-		if reopenedAt != nil && rv.At.Before(*reopenedAt) {
+		if reopenedAt != nil && rv.at.Before(*reopenedAt) {
 			return ReworkAcceptedVerdict, "", 0, *reopenedAt, nil
 		}
-		return rv.Verdict, LadderKind(rv), rv.Round, rv.At, rv.Checks
+		return rv.verdict, LadderKind(rv), rv.round, rv.at, rv.checks
 	})
 	if observeErr != nil {
 		logf("dispatch review observation unavailable: %T", observeErr)
@@ -60,7 +65,7 @@ func ReworkEscalate(
 	vs, ks := make([]string, n), make([]string, n)
 	for i := 0; i < n; i++ {
 		rv := read(i)
-		vs[i] = rv.Verdict
+		vs[i] = rv.verdict
 		ks[i] = LadderKind(rv)
 	}
 	action, done, err := r.NewBridge(deps).Run(ctx, cfg, id, "", kind, text, vs, ks)
@@ -72,7 +77,7 @@ func ReworkEscalate(
 
 // LadderKind maps a review's rework attribution to the ladder kind vocabulary.
 func LadderKind(rv ReworkReview) string {
-	return r.LadderKind(rv.ReworkKind, rv.QualityDefect)
+	return r.LadderKind(rv.reworkKind, rv.qualityDefect)
 }
 
 func asSettingStore(store any) r.SettingStore {

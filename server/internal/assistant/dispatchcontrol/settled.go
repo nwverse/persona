@@ -7,31 +7,71 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// SettledAgent is the dispatch-relevant projection of one linked Agent.
+// SettledAgent is the dispatch-relevant projection of one linked Agent. Its
+// fields are private: the root adapter builds it through NewSettledAgent and
+// this package reads the facts while deciding ownership.
 type SettledAgent struct {
-	MachineID string
-	SessionID string
-	Active    bool
-	LinkedAt  time.Time
+	machine  string
+	session  string
+	active   bool
+	linkedAt time.Time
+}
+
+// NewSettledAgent builds one linked-Agent projection from scalar facts.
+func NewSettledAgent(machine, session string, active bool, linkedAt time.Time) SettledAgent {
+	return SettledAgent{machine: machine, session: session, active: active, linkedAt: linkedAt}
 }
 
 // SettledTodo is the dispatch-relevant projection of an open to-do and its
 // supervision ledger. The root maps its private types into this DTO;
 // dispatchcontrol never imports the root package.
 type SettledTodo struct {
-	ID               string
-	Project          string
-	Done             bool
-	HasSupervision   bool
-	SuperState       string
-	Waiting          bool // Supervision.Waits != nil
-	WaitStatePresent bool // Todo.WaitState != nil
-	Phase            string
-	Round            int
-	LastReviewAt     time.Time
-	DoneWhen         []string
-	Agents           []SettledAgent
+	id               string
+	project          string
+	done             bool
+	hasSupervision   bool
+	superState       string
+	waiting          bool // Supervision.Waits != nil
+	waitStatePresent bool // Todo.WaitState != nil
+	phase            string
+	round            int
+	lastReviewAt     time.Time
+	doneWhen         []string
+	agents           []SettledAgent
 }
+
+// NewSettledTodo builds the identity/phase part of the projection. The root
+// adapter layers supervision and agent facts on with the With builders.
+func NewSettledTodo(id, project string, done bool, phase string) SettledTodo {
+	return SettledTodo{id: id, project: project, done: done, phase: phase}
+}
+
+// WithWaitState records whether the root to-do carries a WaitState.
+func (t SettledTodo) WithWaitState(present bool) SettledTodo {
+	t.waitStatePresent = present
+	return t
+}
+
+// WithSupervision layers the supervision ledger facts. A non-nil ledger is
+// implied by this call.
+func (t SettledTodo) WithSupervision(state string, waiting bool, round int, lastReviewAt time.Time, doneWhen []string) SettledTodo {
+	t.hasSupervision = true
+	t.superState = state
+	t.waiting = waiting
+	t.round = round
+	t.lastReviewAt = lastReviewAt
+	t.doneWhen = doneWhen
+	return t
+}
+
+// WithAgents attaches the linked-agent projections.
+func (t SettledTodo) WithAgents(agents []SettledAgent) SettledTodo {
+	t.agents = agents
+	return t
+}
+
+// Agents exposes the linked-agent projections for host ownership checks.
+func (t SettledTodo) Agents() []SettledAgent { return t.agents }
 
 // OwnsAgents is the single-Agent handoff ownership predicate over an indexed
 // agent list. A finished to-do owns nothing; exactly one active Agent must
@@ -58,19 +98,19 @@ func OwnsAgents(done bool, n int, agent func(i int) (machine, session string, ac
 func OwnsAgent(done bool, agents []SettledAgent, machine, session string) bool {
 	return OwnsAgents(done, len(agents), func(i int) (string, string, bool) {
 		a := agents[i]
-		return a.MachineID, a.SessionID, a.Active
+		return a.machine, a.session, a.active
 	}, machine, session)
 }
 
 // OwnsAgent mirrors the root single-Agent handoff ownership predicate.
 func (t SettledTodo) OwnsAgent(machine, session string) bool {
-	return OwnsAgent(t.Done, t.Agents, machine, session)
+	return OwnsAgent(t.done, t.agents, machine, session)
 }
 
 // Eligible reports whether the to-do is a dispatch shadow candidate.
 func (t SettledTodo) Eligible(machine, session string) bool {
-	return t.HasSupervision && t.SuperState == "" && !t.Waiting && !t.WaitStatePresent &&
-		t.Phase != string(assistantwire.TaskPhaseWaiting) && t.OwnsAgent(machine, session)
+	return t.hasSupervision && t.superState == "" && !t.waiting && !t.waitStatePresent &&
+		t.phase != string(assistantwire.TaskPhaseWaiting) && t.OwnsAgent(machine, session)
 }
 
 // Criteria returns the Executor criteria for the owning Agent.
@@ -78,20 +118,20 @@ func (t SettledTodo) Criteria(machine, session string) ([]string, bool) {
 	if !t.OwnsAgent(machine, session) {
 		return nil, false
 	}
-	if !t.HasSupervision {
+	if !t.hasSupervision {
 		return nil, true
 	}
-	return t.DoneWhen, true
+	return t.doneWhen, true
 }
 
 // ActiveSince returns the later of the matching active Agent's link time and
 // the last review time.
 func (t SettledTodo) ActiveSince(machine, session string) (time.Time, bool) {
-	for _, a := range t.Agents {
-		if a.MachineID == machine && a.SessionID == session && a.Active {
-			since := a.LinkedAt
-			if t.LastReviewAt.After(since) {
-				since = t.LastReviewAt
+	for _, a := range t.agents {
+		if a.machine == machine && a.session == session && a.active {
+			since := a.linkedAt
+			if t.lastReviewAt.After(since) {
+				since = t.lastReviewAt
 			}
 			return since, true
 		}
@@ -122,7 +162,7 @@ func ObserveSettled(parent context.Context, store SettingStore, machine, session
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	t, ok := read(machine, session)
-	observe := ok && t.Eligible(machine, session) && ShadowProject(ctx, store, t.Project)
+	observe := ok && t.Eligible(machine, session) && ShadowProject(ctx, store, t.project)
 	if followed && !observe {
 		return
 	}
@@ -137,14 +177,14 @@ func ObserveSettled(parent context.Context, store SettingStore, machine, session
 		return
 	}
 	latest, ok := read(machine, session)
-	if !ok || latest.ID != t.ID || !latest.Eligible(machine, session) || latest.Round != t.Round {
+	if !ok || latest.id != t.id || !latest.Eligible(machine, session) || latest.round != t.round {
 		return
 	}
 	since, found := latest.ActiveSince(machine, session)
 	if !found {
 		return
 	}
-	if _, err := Turn(ctx, store, latest.ID, latest.Project, machine, session, since, page.Items); err != nil {
+	if _, err := Turn(ctx, store, latest.id, latest.project, machine, session, since, page.Items); err != nil {
 		logf("dispatch turn observation unavailable: %T", err)
 	}
 }

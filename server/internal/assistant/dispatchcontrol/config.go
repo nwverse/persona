@@ -100,11 +100,23 @@ func ModeChangeCard(l i18n.Lang, before, after string) string {
 
 // ModeChange is the root settings-change record the mode setter builds.
 type ModeChange struct {
-	Unchanged bool
-	Before    string
-	After     string
-	Apply     func(context.Context) (string, error)
+	unchanged bool
+	before    string
+	after     string
+	apply     func(context.Context) (string, error)
 }
+
+// Unchanged reports whether the mode already equals the requested value.
+func (m ModeChange) Unchanged() bool { return m.unchanged }
+
+// Before is the previous mode value.
+func (m ModeChange) Before() string { return m.before }
+
+// After is the requested mode value.
+func (m ModeChange) After() string { return m.after }
+
+// Apply commits the mode change.
+func (m ModeChange) Apply() func(context.Context) (string, error) { return m.apply }
 
 // PrepareModeChange prepares the mode setting and the exact change record
 // fields the root ownChange needs (card text is rendered by the root lang).
@@ -114,7 +126,7 @@ func PrepareModeChange(ctx context.Context, st SettingStore, raw json.RawMessage
 		return ModeChange{}, err
 	}
 	if apply == nil {
-		return ModeChange{Unchanged: true}, nil
+		return ModeChange{unchanged: true}, nil
 	}
-	return ModeChange{Before: before, After: after, Apply: apply}, nil
+	return ModeChange{before: before, after: after, apply: apply}, nil
 }

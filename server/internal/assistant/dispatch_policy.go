@@ -109,12 +109,11 @@ func (s *Service) dispatchConversationClass(ctx context.Context, machine, sid st
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine) // isTaskConversation compares machine ids as the task book keeps them
 	}
-	return dc.ConversationClass(dc.ClassInput{
-		SessionID: sid, MainID: cfg.Main, IsLeader: s.supervisionRoleOf(ctx, sid).IsLeader(),
-		IsBackground:       s.isBackgroundSession(ctx, sid),
-		IsTaskConversation: s.isTaskConversation(ctx, machine, sid),
-		OriginTask:         s.originIsTaskOn(machine, sid),
-	})
+	return dc.ConversationClass(dc.NewClassInput(
+		sid, cfg.Main, s.supervisionRoleOf(ctx, sid).IsLeader(),
+		s.isBackgroundSession(ctx, sid), s.isTaskConversation(ctx, machine, sid),
+		s.originIsTaskOn(machine, sid),
+	))
 }
 
 // originIsTaskOn says the origin book records sid as a conversation a scheduled task started on machine. The book is
@@ -241,19 +240,22 @@ func (s *Service) ownerWordsRelay(ctx context.Context, machine, self, text strin
 }
 
 func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, _ map[string]any) func(string, string, string, string) {
-	return dc.StartInitial(ctx, dc.InitialTask{PlanID: t.planID, PlanIndex: t.planIndex, TodoID: t.TodoID, TaskType: t.TaskType, Tier: t.Tier, Model: t.Model, Launcher: t.Launcher, Effort: t.Effort, Channel: t.Channel, Runtime: t.Runtime, Pool: t.Pool, RolePipeline: t.RolePipeline != nil, StartOpID: t.StartOpID, Run: t.run}, dc.InitialDeps{
-		Ext: s.ext, Store: s.store(), ReadRun: s.readTodoRun, Mode: s.getDispatchMode, Profile: s.ReworkProfile, Emit: s.workEvent,
-		Load: func(c context.Context, id string) (dc.InitialPlan, error) {
+	task := dc.NewInitialTask(t.planID, t.planIndex, t.TodoID, t.TaskType, t.Tier,
+		t.Model, t.Launcher, t.Effort, t.Channel, t.Runtime, t.Pool, t.RolePipeline != nil, t.StartOpID, t.run)
+	deps := dc.NewInitialDeps(s.ext, s.store(),
+		func(c context.Context, id string) (dc.InitialPlan, error) {
 			p, err := s.loadPlan(c, id)
 			if err != nil {
 				return dc.InitialPlan{}, err
 			}
-			plan := dc.InitialPlan{State: p.State, ID: p.ID, Tasks: make([]dc.SavedPlanTask, len(p.Tasks))}
+			tasks := make([]dc.SavedPlanTask, len(p.Tasks))
 			for i, r := range p.Tasks {
-				plan.Tasks[i] = dc.SavedPlanTask{TodoID: r.TodoID, TaskType: r.TaskType}
+				tasks[i] = dc.NewSavedPlanTask(r.TodoID, r.TaskType)
 			}
-			return plan, nil
+			return dc.NewInitialPlan(p.State, p.ID, tasks), nil
 		},
-		SetKey: func(k string) { t.dispatchActionKey = k },
-	})
+		s.readTodoRun, s.getDispatchMode, s.ReworkProfile, s.workEvent,
+		func(k string) { t.dispatchActionKey = k },
+	)
+	return dc.StartInitial(ctx, task, deps)
 }

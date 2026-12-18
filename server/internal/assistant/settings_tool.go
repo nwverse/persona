@@ -2774,8 +2774,8 @@ func (s *Service) setDispatchMode(ctx context.Context, raw json.RawMessage) (*ow
 	if err != nil {
 		return nil, err
 	}
-	if mc.Unchanged {
+	if mc.Unchanged() {
 		return &ownChange{summary: "Dispatch policy unchanged"}, nil
 	}
-	return &ownChange{cardText: func(l i18n.Lang) string { return dc.ModeChangeCard(l, mc.Before, mc.After) }, preview: &settingChangePreview{before: mc.Before, after: mc.After}, apply: mc.Apply}, nil
+	return &ownChange{cardText: func(l i18n.Lang) string { return dc.ModeChangeCard(l, mc.Before(), mc.After()) }, preview: &settingChangePreview{before: mc.Before(), after: mc.After()}, apply: mc.Apply()}, nil
 }

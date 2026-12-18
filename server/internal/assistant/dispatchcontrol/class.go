@@ -12,32 +12,44 @@ const (
 
 // ClassInput are the root-owned classification facts.
 type ClassInput struct {
-	SessionID          string
-	MainID             string
-	IsLeader           bool
-	IsBackground       bool
-	IsTaskConversation bool
-	// OriginTask already applies the origin book's machine match.
-	OriginTask bool
+	sessionID          string
+	mainID             string
+	isLeader           bool
+	isBackground       bool
+	isTaskConversation bool
+	// originTask already applies the origin book's machine match.
+	originTask bool
+}
+
+// NewClassInput gathers the host classification facts.
+func NewClassInput(sessionID, mainID string, isLeader, isBackground, isTaskConversation, originTask bool) ClassInput {
+	return ClassInput{
+		sessionID:          sessionID,
+		mainID:             mainID,
+		isLeader:           isLeader,
+		isBackground:       isBackground,
+		isTaskConversation: isTaskConversation,
+		originTask:         originTask,
+	}
 }
 
 // ConversationClass resolves the dispatch class most specific first. A task's
 // own conversation keeps its class even when schedule/task reads fail, so the
 // origin book facts are supplied by the host.
 func ConversationClass(in ClassInput) string {
-	if in.SessionID == "" {
+	if in.sessionID == "" {
 		return ClassOther
 	}
-	if in.MainID != "" && in.MainID == in.SessionID {
+	if in.mainID != "" && in.mainID == in.sessionID {
 		return ClassMain
 	}
-	if in.IsLeader {
+	if in.isLeader {
 		return ClassLeader
 	}
-	if in.IsBackground {
+	if in.isBackground {
 		return ClassBackgroundSupervisor
 	}
-	if in.IsTaskConversation || in.OriginTask {
+	if in.isTaskConversation || in.originTask {
 		return ClassScheduled
 	}
 	return ClassOther

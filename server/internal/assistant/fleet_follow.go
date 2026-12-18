@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
@@ -120,17 +121,19 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 
 // settledTodoView projects the root to-do ledger into the dispatchcontrol DTO.
 func settledTodoView(t Todo) dc.SettledTodo {
-	v := dc.SettledTodo{ID: t.ID, Project: t.Project, Done: t.DoneAt != nil, Phase: string(t.Phase), WaitStatePresent: t.WaitState != nil}
+	v := dc.NewSettledTodo(t.ID, t.Project, t.DoneAt != nil, string(t.Phase)).WithWaitState(t.WaitState != nil)
 	if s := t.Supervision; s != nil {
-		v.HasSupervision, v.SuperState, v.Waiting, v.Round, v.DoneWhen = true, s.state(t), s.Waits != nil, s.Round, s.DoneWhen
+		var lastReviewAt time.Time
 		if n := len(s.Reviews); n > 0 {
-			v.LastReviewAt = s.Reviews[n-1].At
+			lastReviewAt = s.Reviews[n-1].At
 		}
+		v = v.WithSupervision(s.state(t), s.Waits != nil, s.Round, lastReviewAt, s.DoneWhen)
 	}
+	agents := make([]dc.SettledAgent, 0, len(t.Agents))
 	for _, a := range t.Agents {
-		v.Agents = append(v.Agents, dc.SettledAgent{MachineID: a.MachineID, SessionID: a.SessionID, Active: a.active(), LinkedAt: a.LinkedAt})
+		agents = append(agents, dc.NewSettledAgent(a.MachineID, a.SessionID, a.active(), a.LinkedAt))
 	}
-	return v
+	return v.WithAgents(agents)
 }
 
 // followedItems: new items of a session; to the channels when it is followed (or an assistant conversation's answers
