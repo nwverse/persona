@@ -158,7 +158,8 @@ interface Trigger {
   ref: RefObject<HTMLButtonElement | null>;
   id: string;
   revealed: boolean;
-  onClick: () => void;
+  /** Opens the list pinned, or closes it: the trigger's click. */
+  toggleExpanded: () => void;
   onKeyDown: (e: KeyboardEvent) => void;
   controls: string;
 }
@@ -215,7 +216,7 @@ function PlanReveal({ todos, live, onClose, anchor, hover, children }: { todos: 
       onMouseEnter={hover ? () => !spatial() && setMode((m) => (m === "closed" ? "hover" : m)) : undefined}
       onMouseLeave={hover ? () => !spatial() && setMode((m) => (m === "hover" ? "closed" : m)) : undefined}
     >
-      {children({ ref: trigger, id: triggerId, revealed, onClick: () => setMode((m) => (m === "pinned" ? "closed" : "pinned")), onKeyDown: tabIn, controls: flyoutId })}
+      {children({ ref: trigger, id: triggerId, revealed, toggleExpanded: () => setMode((m) => (m === "pinned" ? "closed" : "pinned")), onKeyDown: tabIn, controls: flyoutId })}
       {exit.mounted &&
         place &&
         createPortal(
@@ -288,7 +289,7 @@ export function PlanChip({ id, plan, live }: { id: string; plan: PlanList; live:
           ref={tr.ref}
           id={tr.id}
           type="button"
-          onClick={tr.onClick}
+          onClick={tr.toggleExpanded}
           onKeyDown={tr.onKeyDown}
           aria-controls={tr.controls}
           aria-expanded={tr.revealed}
@@ -449,7 +450,7 @@ export function PlanPill({ todos, total, step, live, onClose }: { todos: Todo[];
             ref={tr.ref}
             id={tr.id}
             type="button"
-            onClick={tr.onClick}
+            onClick={tr.toggleExpanded}
             onKeyDown={tr.onKeyDown}
             aria-controls={tr.controls}
             aria-expanded={tr.revealed}
