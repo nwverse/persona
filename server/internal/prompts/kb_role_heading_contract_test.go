@@ -28,6 +28,9 @@ func TestProjectRoleHeadingMatchesKnowledgeMaps(t *testing.T) {
 	} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "..", filepath.FromSlash(path)))
 		if err != nil {
+			if os.IsNotExist(err) {
+				t.Skipf("client source is not checked out, so the cross-client heading contract cannot run: %s", path)
+			}
 			t.Fatalf("read knowledge map contract %s: %v", path, err)
 		}
 		if !strings.Contains(string(raw), marker) {
