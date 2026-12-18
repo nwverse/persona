@@ -229,6 +229,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         ErrorReports.installExceptionHandler(queue: .shared) // first: a crash while launching is reported too (#5621)
+        // MetricKit's crashes, hangs and slow launches for the same reports (#34775), subscribed off the main thread.
+        DispatchQueue.global(qos: .utility).async { MetricKitReporter.shared.start() }
         ExtensionSurfaceAppLease.install() // background time around the App Group store's lock, before anything writes it (#11360)
         LogWaterRefresh.writeSnapshot = { group in
             AppModel.shared.handle(.healthIntake, group: group)
