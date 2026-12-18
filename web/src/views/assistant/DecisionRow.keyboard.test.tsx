@@ -38,6 +38,27 @@ function render(props: Partial<ComponentProps<typeof DecisionRow>> = {}) {
   act(() => root.render(<DecisionRow todo={todo} ask={ask} trayKeys {...props} />));
 }
 
+function openQuestion(recommend?: string, count?: number) {
+  const question: TodoAsk = { ...ask, options: ask.options?.slice(0, count), recommend, why_owner: "visible_to_others" };
+  act(() => root.render(<div data-choice-start tabIndex={-1} onKeyDown={moveDecisionFocus}>
+    <DecisionRow todo={todo} ask={question} trayKeys />
+  </div>));
+  const row = host.querySelector<HTMLElement>("[data-choice-start]")!;
+  act(() => row.focus());
+  return row;
+}
+
+function expectChoices(expected: string[], armed = false) {
+  const choices = buttons();
+  const focused = choices[expected.indexOf("↵")];
+  expect(document.activeElement).toBe(focused);
+  expect(choices.map((button) => button.querySelector("[data-choice-number]")?.textContent))
+    .toEqual(expected.map((_, index) => String(index + 1)));
+  expect(choices.map((button) => button.querySelector("kbd[data-choice-key]")?.textContent)).toEqual(expected);
+  expect(host.querySelector("[data-decision-armed]")?.closest("button")).toBe(armed ? focused : undefined);
+  expect(acceptBrief).not.toHaveBeenCalled();
+}
+
 function press(target: HTMLElement, key: string, init: KeyboardEventInit = {}) {
   const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...init });
   act(() => { target.dispatchEvent(event); });
@@ -58,17 +79,16 @@ async function activate(button: HTMLButtonElement, key: "Enter" | " ") {
 
 describe("Keyboard navigation on a Needs you decision", () => {
   it("only takes an explicit visible recommendation from the open question, with its usual confirmation", async () => {
-    const show = (recommend?: string) => {
-      act(() => root.render(<div data-choice-start tabIndex={-1} onKeyDown={moveDecisionFocus}>
-        <DecisionRow todo={todo} ask={{ ...ask, recommend, why_owner: "visible_to_others" }} trayKeys />
-      </div>));
-      const row = host.querySelector<HTMLElement>("[data-choice-start]")!;
-      act(() => row.focus());
-      return row;
-    };
-    expect(press(show(), "Enter")).toBe(false);
-    expect(press(show("Friday"), "Enter")).toBe(false); // overflow
-    const row = show("Wednesday");
+    for (const recommend of [undefined, "Friday"]) { // missing or in overflow
+      const row = openQuestion(recommend);
+      expect(row.querySelector("[data-choice-default]")).toBeNull();
+      expect(row.querySelector("[data-choice-list]")?.textContent).not.toContain("↵");
+      expect(press(row, "Enter")).toBe(false);
+      expect(document.activeElement).toBe(row);
+      expect(row.querySelector("[data-decision-armed]")).toBeNull();
+      expect(acceptBrief).not.toHaveBeenCalled();
+    }
+    const row = openQuestion("Wednesday");
     press(row, "Enter", { repeat: true });
     expect(document.activeElement).toBe(row);
     expect(press(row, "Enter")).toBe(true);
@@ -79,8 +99,25 @@ describe("Keyboard navigation on a Needs you decision", () => {
     expect(acceptBrief).toHaveBeenCalledTimes(1);
   });
 
-  it("numbers only the four visible options and wraps in both directions without answering", () => {
-    render();
+  it("swaps Enter with the chosen shortcut and cancels confirmation on a move", async () => {
+    const row = openQuestion("Monday", 3);
+    const [first, second, third] = buttons();
+    expect(press(row, "2")).toBe(true);
+    expectChoices(["↑", "↵", "↓"]);
+    await activate(second, "Enter");
+    expectChoices(["↑", "↵", "↓"], true);
+    expect(press(second, "ArrowUp")).toBe(true);
+    expectChoices(["↵", "↑", "↓"]);
+    expect(press(first, "ArrowDown")).toBe(true);
+    expectChoices(["↓", "↑", "↵"]);
+    expect(press(third, "2")).toBe(true);
+    expectChoices(["↓", "↵", "↑"]);
+    expect(press(second, "ArrowUp")).toBe(true);
+    expectChoices(["↓", "↑", "↵"]);
+  });
+
+  it("keeps four numbers fixed, swaps only two shortcuts, and wraps left and right", () => {
+    render({ ask: { ...ask, recommend: "Tuesday" } });
     const options = buttons();
     expect(options).toHaveLength(4);
     for (const [index, button] of options.entries()) {
@@ -91,18 +128,18 @@ describe("Keyboard navigation on a Needs you decision", () => {
     }
     expect(options.map((button) => button.querySelector("kbd[data-choice-key]")?.getAttribute("data-choice-key"))).toEqual(["1", "2", "3", "4"]);
     expect(options.map((button) => button.getAttribute("aria-keyshortcuts"))).toEqual(["1", "2", "3", "4"]);
-    act(() => options[0].focus());
-    for (const [key, index] of [["4", 3], ["ArrowDown", 0], ["ArrowLeft", 3], ["ArrowRight", 0], ["ArrowUp", 3],
-      ["2", 1], ["3", 2], ["1", 0]] as const) {
+    act(() => options[1].focus());
+    const expected = ["↑", "↵", "↓", ""];
+    expectChoices(expected);
+    for (const [key, index] of [["4", 3], ["3", 2], ["1", 0], ["ArrowLeft", 3], ["ArrowRight", 0],
+      ["2", 1], ["ArrowUp", 2], ["ArrowDown", 3]] as const) {
+      const previous = expected.indexOf("↵");
+      [expected[previous], expected[index]] = [expected[index], expected[previous]];
       expect(press(document.activeElement as HTMLElement, key)).toBe(true);
-      expect(document.activeElement).toBe(options[index]);
-      expect(options[index].querySelector("kbd")!.textContent).toContain("↵");
-      expect(host.querySelector("[data-decision-armed]")).toBeNull();
-      expect(acceptBrief).not.toHaveBeenCalled();
+      expectChoices(expected);
     }
-    expect(press(options[0], "5")).toBe(false);
-    expect(document.activeElement).toBe(options[0]);
-    expect(acceptBrief).not.toHaveBeenCalled();
+    expect(press(options[3], "5")).toBe(false);
+    expectChoices(expected);
   });
 
   it("requires opt-in and focus on this row's own option", () => {
@@ -205,22 +242,17 @@ describe("Keyboard navigation on a Needs you decision", () => {
     const [first, second] = buttons();
     act(() => first.focus());
     expect(press(first, "2")).toBe(true);
+    expectChoices(["↑", "↵"]);
     await activate(second, "Enter");
-    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
-    expect(second.querySelector('kbd[data-choice-key="2"]')?.textContent).toBe("↵");
+    expectChoices(["↑", "↵"], true);
     expect(second.querySelector("svg")).toBeNull();
-    expect(first.querySelector('kbd[data-choice-key="1"]')?.textContent).toBe("↑");
     expect(press(second, "Enter", { repeat: true })).toBe(true);
     expect(press(second, away)).toBe(true);
-    expect(document.activeElement).toBe(first);
-    expect(host.querySelector("[data-decision-armed]")).toBeNull();
-    expect(acceptBrief).not.toHaveBeenCalled();
+    expectChoices(["↵", "↓"]);
     expect(press(first, back)).toBe(true);
-    expect(document.activeElement).toBe(second);
-    expect(host.querySelector("[data-decision-armed]")).toBeNull();
+    expectChoices(["↑", "↵"]);
     await activate(second, " ");
-    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
-    expect(acceptBrief).not.toHaveBeenCalled();
+    expectChoices(["↑", "↵"], true);
   });
 
   it("does not move focus or answer through a blocked row", () => {

@@ -35,8 +35,14 @@ export function moveDecisionFocus(event: KeyboardEvent<HTMLElement>) {
   const current = buttons.findIndex((button) => button === target);
   // Only an explicitly recommended, visible option is a default. A focused
   // header control still owns its Enter. The button retains its confirmation.
-  const index = useDefault ? buttons.findIndex(button => button.hasAttribute("data-choice-default")) : !step ? Number(event.key) - 1 : current >= 0 ? (current + step + count) % count
-    : count === 2 ? (step < 0 ? 0 : 1) : (step < 0 ? count - 1 : 0);
+  const arrow = event.key === "ArrowUp" ? "↑" : event.key === "ArrowDown" ? "↓" : undefined;
+  const assigned = arrow ? buttons.findIndex(button => button.dataset.choiceArrow === arrow) : -1;
+  let index: number;
+  if (useDefault) index = buttons.findIndex(button => button.hasAttribute("data-choice-default"));
+  else if (!step) index = Number(event.key) - 1;
+  else if (assigned >= 0) index = assigned;
+  else if (current >= 0) index = (current + step + count) % count;
+  else index = count === 2 ? (step < 0 ? 0 : 1) : (step < 0 ? count - 1 : 0);
   const next = buttons[index];
   if (!next || next.disabled || next.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) return;
   event.preventDefault();
@@ -46,13 +52,15 @@ export function moveDecisionFocus(event: KeyboardEvent<HTMLElement>) {
   if (useDefault && doc.activeElement === next && next.isConnected) next.click();
 }
 
-// Show what the next keystroke will focus. On the focused choice Enter runs
-// the existing button. Further options stay in the existing overflow menu.
-export function decisionHint(index: number, count: number, focused: number | null) {
-  if (index === focused) return "↵";
-  if (count < 2) return "";
-  if (count === 2) return index === 0 ? "↑" : "↓";
-  if (index === (focused === null ? 0 : (focused + 1) % count)) return "↓";
-  if (index === (focused === null ? count - 1 : (focused - 1 + count) % count)) return "↑";
-  return "";
+// For two choices each row owns its direction. With more choices, only
+// exchange Enter and the destination's key. A number-only row can trade too.
+export function decisionKeys(count: number, selected: number, previous?: readonly string[]) {
+  if (count < 3) return Array.from({ length: count }, (_, i) =>
+    i === selected ? "↵" : count === 1 ? "" : i === 0 ? "↑" : "↓");
+  const keys = previous?.length === count && previous.includes("↵")
+    ? [...previous] : ["↑", "↵", "↓", ""].slice(0, count);
+  const from = keys.indexOf("↵");
+  if (selected < 0 || selected >= count) keys[from] = "";
+  else [keys[from], keys[selected]] = [keys[selected], keys[from]];
+  return keys;
 }

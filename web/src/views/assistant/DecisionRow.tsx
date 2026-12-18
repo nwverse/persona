@@ -8,7 +8,7 @@
 // Option answers go through POST /todos/{id}/accept (lib/feed acceptBrief), as the recommendation's OK always did; a
 // written answer uses the decision's ask or routed answer on an older hub (DecisionReply).
 import { cardOffer } from "../../lib/card-actions";
-import { decisionHint, moveDecisionFocus } from "./decision-option-keys";
+import { decisionKeys, moveDecisionFocus } from "./decision-option-keys";
 import { openTask } from "../../lib/handoff";
 import { lazy, Suspense, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { t } from "../../i18n";
@@ -260,7 +260,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const admitted = admission ?? ownAdmission;
   const menu = useMenu();
   const fit = Math.min(options.length, OPTION_ROWS);
-  const [focusedChoice, setFocusedChoice] = useState<number | null>(null);
+  const [focusKeys, setFocusKeys] = useState<string[] | null>(null);
   const choiceList = useRef<HTMLUListElement>(null);
   const keys = trayKeys && !dock && !window.personaDesktop;
   const busy = answering.state === "busy";
@@ -366,7 +366,13 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
     setEvidenceOpen(false);
     setWriting(false);
     setArmed(null);
+    setFocusKeys(null);
   }, [todo.id, ask.asked_at]);
+  const activeKeys = focusKeys?.length === fit ? focusKeys : null;
+  const focusedChoice = activeKeys?.indexOf("↵") ?? null;
+  const defaultChoice = keys && !writing && !disabled && armed === null && recommended
+    ? options.slice(0, fit).indexOf(recommended) : -1;
+  const shortcuts = activeKeys ?? decisionKeys(fit, defaultChoice);
   // The hub appends "Earlier decision"/"What changed" to the detail (server decisionbrief.WithContext); lift them
   // out so the owner reads the new fact before the review log.
   const body = useMemo(() => parseDecisionBody(detail || (!headline ? question : "")), [detail, headline, question]);
@@ -539,9 +545,9 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
                 const isRecommended = o === recommended;
-                const isDefault = keys && isRecommended && !writing && !disabled && armed === null;
+                const isDefault = i === defaultChoice;
                 const showKey = keys && !disabled && (!isArmed || focusedChoice === i);
-                const hint = decisionHint(i, fit, focusedChoice);
+                const hint = shortcuts[i];
                 return (
                   <li key={i} className="flex min-w-0 [[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line">
                     <button
@@ -549,14 +555,15 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
                       disabled={disabled}
                       title={isRecommended ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
                       data-choice-index={keys ? i : undefined}
+                      data-choice-arrow={showKey && (hint === "↑" || hint === "↓") ? hint : undefined}
                       data-choice-default={isDefault || undefined}
                       aria-keyshortcuts={keys && !disabled ? String(i + 1) : undefined}
                       onFocus={keys ? () => {
-                        setFocusedChoice(i);
+                        setFocusKeys(decisionKeys(fit, i, shortcuts));
                         if (armed !== null && armed !== i) setArmed(null);
                       } : undefined}
-                      onBlur={keys ? () => {
-                        setFocusedChoice(null);
+                      onBlur={keys ? (event) => {
+                        if (!(event.relatedTarget instanceof Node) || !choiceList.current?.contains(event.relatedTarget)) setFocusKeys(null);
                         if (isArmed) setArmed(null);
                       } : undefined}
                       onClick={() => choose(o, i)}
@@ -591,12 +598,9 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
                       {showKey && (
                         <kbd aria-hidden data-choice-key={i + 1}
                           className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-chip border font-sans text-label font-medium empty:invisible pointer-coarse:hidden pointer-coarse:group-has-focus-visible/choices:inline-flex pointer-coarse:group-focus-visible/question:inline-flex",
-                            !hint && isDefault && "invisible group-focus/question:visible",
+                            isDefault && focusedChoice === null && "invisible group-focus/question:visible",
                             isArmed ? "border-current/30 bg-surface/10" : "border-line bg-inset text-ink-2")}>
-                          {isDefault && focusedChoice === null ? <>
-                            <span className="hidden group-focus/question:inline">↵</span>
-                            <span className="group-focus/question:hidden">{hint}</span>
-                          </> : hint}
+                          {hint}
                         </kbd>
                       )}
                       {/* The send icon would look like an Up shortcut beside a focused choice. */}
