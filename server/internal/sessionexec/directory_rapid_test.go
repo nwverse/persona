@@ -95,8 +95,11 @@ func TestRapidQueueSameKeySerializesAndKeysAreIndependent(t *testing.T) {
 		var wg sync.WaitGroup
 		active := make([]int32, keys)
 		maxActive := make([]int32, keys)
+		firstEntered := make([]atomic.Bool, keys)
 		var violations atomic.Int32
 		start := make(chan struct{})
+		entered := make(chan struct{}, keys)
+		hold := make(chan struct{})
 
 		for k := 0; k < keys; k++ {
 			key := string(rune('a' + k))
@@ -116,7 +119,10 @@ func TestRapidQueueSameKeySerializesAndKeysAreIndependent(t *testing.T) {
 					if cur > 1 {
 						violations.Add(1)
 					}
-					time.Sleep(time.Millisecond)
+					if firstEntered[k].CompareAndSwap(false, true) {
+						entered <- struct{}{}
+						<-hold
+					}
 					atomic.AddInt32(&active[k], -1)
 					release()
 				}(k, key)
@@ -124,11 +130,24 @@ func TestRapidQueueSameKeySerializesAndKeysAreIndependent(t *testing.T) {
 		}
 		close(start)
 
+		// Wait until every key has an active occupant concurrently, proving
+		// cross-key independence while same-key waiters remain blocked.
+		deadline := time.After(10 * time.Second)
+		for seen := 0; seen < keys; seen++ {
+			select {
+			case <-entered:
+			case <-deadline:
+				close(hold)
+				t.Fatal("different keys did not make parallel progress")
+			}
+		}
+		close(hold)
+
 		done := make(chan struct{})
 		go func() { wg.Wait(); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-deadline:
 			t.Fatal("queue workload deadlocked")
 		}
 		if violations.Load() != 0 {
