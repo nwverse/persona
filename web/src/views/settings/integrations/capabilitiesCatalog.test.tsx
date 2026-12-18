@@ -234,6 +234,81 @@ describe("Integrations capabilities catalog UI", () => {
     return fetcher;
   }
 
+  const voiceGuide = () => host.querySelector<HTMLElement>('[data-settings-group="voice-setup"]')!;
+
+  it("finds official realtime voice in an empty voice catalog and only opens the marketplace", async () => {
+    // The sample catalog includes a speech service for transcription, not a voice call provider.
+    const reads = stubCapabilitiesHub();
+    const onOpen = vi.fn();
+    await act(async () => root.render(<Integrations route={defaultRoute} onOpen={onOpen} onBack={() => {}} />));
+    const search = host.querySelector<HTMLInputElement>("[data-integrations-search] input")!;
+    const typeQuery = (query: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, query);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    for (const unrelated of ["up", "se", "setup"]) {
+      await typeQuery(unrelated);
+      expect(voiceGuide().querySelector('[aria-expanded="false"]')).not.toBeNull();
+    }
+    await typeQuery("duplex");
+    expect(voiceGuide().querySelector("[aria-expanded]")).toBeNull();
+    await typeQuery("voice");
+    expect(voiceGuide().textContent).toContain(t("settings-integrations.voice_setup_name"));
+    expect(voiceGuide().textContent).toContain("(voice)");
+    expect(onOpen).not.toHaveBeenCalled();
+    await act(async () => voiceGuide().querySelector<HTMLButtonElement>("button[data-row]")!.click());
+    expect(onOpen).toHaveBeenCalledWith({ ...defaultRoute, view: { kind: "catalog" } }, undefined);
+    expect(reads.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
+  it.each([
+    ["builtin_extension", "needs_setup", "status_not_configured"],
+    ["installed_extension", "disabled", "status_off"],
+    ["configured_extension", "read_only", "projection_read_only"],
+    ["installed_extension", "unknown-state", "voice_setup_unknown"],
+    ["installed_extension", "available", "open_settings"],
+  ])("links the selected assistant's %s without advertising another install", async (origin, state, status) => {
+    const roster = { ...MIXED_ROSTER, managers: [...MIXED_ROSTER.managers, { id: "work", name: "Work", online: true, capabilities_catalog_v1: true }] };
+    setRoster(roster);
+    stubCapabilitiesHub((url, manager) => {
+      if (url.startsWith("/api/v1/managers")) return Response.json(roster);
+      if (!url.startsWith("/api/v1/assistant/capabilities")) return;
+      const item = {
+        ref: { manager, kind: "extension", id: "talk" }, name: "Talk", origin, categories: ["voice_media"],
+        tier: "featured", availability: { state },
+        ...(origin === "builtin_extension"
+          ? { module_lifecycle: { module_id: "voice", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: false } }
+          : { contributions: [{ point: "voice", count: 1 }] }),
+      };
+      return Response.json({ categories: [], total: 1, items: [item] });
+    });
+    const onOpen = vi.fn();
+    const route: IntegrationsRoute = { ...defaultRoute, scope: { kind: "owned", manager: "work" } };
+    await act(async () => root.render(<Integrations route={route} onOpen={onOpen} onBack={() => {}} />));
+    await act(async () => voiceGuide().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(voiceGuide().textContent).toContain(t("settings-integrations.voice_setup_existing"));
+    expect(voiceGuide().textContent).toContain(t(status === "open_settings" ? "settings-extensionmarket.open_settings" : `settings-integrations.${status}`));
+    expect(voiceGuide().textContent).not.toContain("(voice)");
+    await act(async () => voiceGuide().querySelector<HTMLButtonElement>("button[data-row]")!.click());
+    expect(onOpen).toHaveBeenCalledWith({ ...route, view: { kind: "extension", id: "talk" } }, "push");
+  });
+
+  it("gives a voice setup check instead of a dead marketplace link when no market is listed", async () => {
+    stubCapabilitiesHub((path) => path.includes("/-/markets") ? Response.json({ markets: [] }) : undefined);
+    await act(async () => root.render(<Integrations route={defaultRoute} onOpen={vi.fn()} onBack={() => {}} />));
+    await act(async () => voiceGuide().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(voiceGuide().textContent).toContain(t("settings-integrations.voice_setup_check", { name: t("settings-integrations.voice_setup_name") }));
+    expect(voiceGuide().querySelector("[data-row]")).toBeNull();
+  });
+
+  it("does not infer a missing extension or offer installation from a failed catalog read", async () => {
+    stubCapabilitiesHub((url) => url.startsWith("/api/v1/assistant/capabilities") ? Response.json({}, { status: 503 }) : undefined);
+    await act(async () => root.render(<Integrations route={defaultRoute} onOpen={vi.fn()} onBack={() => {}} />));
+    await act(async () => voiceGuide().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect(voiceGuide().textContent).toContain(t("settings-integrations.voice_setup_unknown"));
+    expect(voiceGuide().querySelector("[data-row]")).toBeNull();
+  });
+
   it("hides zero-count categories, renders custom categories with unknown icon fallback, and folds advanced built-ins until expanded or filtered", async () => {
     stubCapabilitiesHub();
     const onOpen = vi.fn();

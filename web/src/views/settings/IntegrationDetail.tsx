@@ -1237,10 +1237,12 @@ function ExtensionCapabilityResource({
   ) : undefined;
 
   const setupGuide = hasSetupGuideSteps(p?.setup_guide) ? p.setup_guide : null;
-  const hasHeroBody = Boolean(p?.description || p?.clients?.length || (p && runNote(p)) || setupGuide);
+  const voiceSettings = p && (p.kind === "voice" || model.moduleLifecycle?.module_id === "voice");
+  const hasHeroBody = Boolean(voiceSettings || p?.description || p?.clients?.length || (p && runNote(p)) || setupGuide);
   const headerBody = hasHeroBody ? (
     <>
       {p?.description && <p className="text-meta leading-relaxed text-ink-2">{p.description}</p>}
+      {voiceSettings && <p className="text-meta leading-relaxed text-ink-2">{t("settings-integrations.voice_setup_existing")}</p>}
       <ExtensionClientSupport clients={p?.clients} />
       {p && runNote(p) && <p className="text-submeta text-ink-3">{runNote(p)}</p>}
       {setupGuide && (
