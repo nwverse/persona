@@ -323,6 +323,7 @@ type LaunchResolveReq struct {
 	// soft prompt-only escape and silently started writable. Strong-enforcing runtimes (Claude plan/sandbox,
 	// Codex sandbox) are unaffected.
 	FailClosedReadonly bool
+	requirePlanPhase   bool // A writable successor must preserve a pending approval.
 }
 
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -756,6 +757,10 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 				wire, pick, err = c.resolveLaunch(ctx, req, allowTierEffortFallback, effortRejectedCount > 0, rejected)
 			}
 		}
+		unsupportedPlan := err == nil && req.requirePlanPhase && wire.Capability != "readonly" && !dispatchcap.PlanRuntimeSupported(wire.Runtime)
+		if unsupportedPlan {
+			err = errors.New("the successor runtime cannot preserve the required plan phase")
+		}
 		if err == nil && len(skippedReadonly) > 0 {
 			wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{
 				Kind: assistantwire.LaunchNoticePairSwitchedReadonly, Original: strings.Join(skippedReadonly, ", "),
@@ -766,7 +771,8 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		}
 		retryEffort := allowTierEffortFallback && IsEffortRefusal(err) && pick != nil && !pick.Bypass
 		retryReadonly := allowTierReadonlyFallback && IsReadonlyRefusal(err) && pick != nil && !pick.Bypass && pick.Of > 1
-		if !retryEffort && !retryReadonly {
+		retryPlan := unsupportedPlan && noSelection && pick != nil && !pick.Bypass && pick.Of > 1
+		if !retryEffort && !retryReadonly && !retryPlan {
 			if pick == nil {
 				if effortRejectedCount == 0 && readonlyErr != nil {
 					return wire, pick, readonlyErr
@@ -795,7 +801,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		}
 		if retryEffort {
 			effortRejectedCount++
-		} else if readonlyErr == nil {
+		} else if retryReadonly && readonlyErr == nil {
 			readonlyErr = err
 		}
 		refusals = append(refusals, err)
@@ -1549,4 +1555,77 @@ func IsTerminalLauncherSource(source, agent string) bool {
 		return false // managed agy starts on its runtime (node/runtimes_start.go), not a pane
 	}
 	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
+}
+
+// ResolveTaskSuccessor chooses the next worker on the stopped session's computer.
+// A nil pick keeps the original launcher and legacy permission handling.
+func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.Device, last proto.Session, todoID, runtime string, prev *assistantwire.ResolvedLaunchWire) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	req := LaunchResolveReq{
+		Draft: assistantwire.LaunchDraftInput{
+			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
+			LegacyPermissionMode: last.PermissionMode, Todo: todoID,
+		},
+		DraftFn:            launchadapt.DraftFromTaskSuccessor,
+		KeepLegacyDefaults: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	}
+	// A role's previous selection must not become a space override. Only
+	// inherit a role recorded for this task, never another task's assignment.
+	assigned := prev != nil && prev.Preset != "" && prev.Todo == todoID
+	roles := c.collaborationRolesEnabled(sctx)
+	if runtime != "" && !roles {
+		return assistantwire.ResolvedLaunchWire{}, nil, errors.New("collaboration roles were disabled before takeover")
+	}
+	if roles && (assigned || runtime != "") {
+		if prev == nil {
+			prev = &assistantwire.ResolvedLaunchWire{}
+		}
+		req.KeepLegacyDefaults = false
+		req.TaskDispatch, req.FailClosedReadonly, req.Target = true, true, &m
+		req.Draft.Runtime, req.Draft.Launcher = runtime, ""
+		req.requirePlanPhase = last.PermissionMode == "plan"
+		req.Caller.Ceiling = cmp.Or(prev.Capability, dispatchcap.ModeRequiredCeiling(last.PermissionMode))
+		req.Caller.Outbound = cmp.Or(prev.Outbound, "allowed")
+		// The old runtime's mode can be writable even for enforced read-only work.
+		// Carry the ceiling separately and let a stricter role lower it.
+		req.Draft.LegacyPermissionMode = ""
+		if dispatchcap.ReadonlyIntent(false, last.PermissionMode, prev.Capability) {
+			req.Draft.Capability, req.Draft.LegacyPermissionMode, req.Draft.ReadonlyWork = "readonly", "plan", true
+		}
+		if assigned {
+			req.Draft.Preset = prev.Preset
+		}
+	} else if prev != nil {
+		d := prev.DefaultsInput()
+		req.SpaceDefaults = &d
+	}
+	resolved, pick, err := c.ResolveLaunch(sctx, req)
+	if err != nil {
+		return assistantwire.ResolvedLaunchWire{}, nil, err
+	}
+	if req.Draft.Runtime != "" && resolved.Runtime != req.Draft.Runtime {
+		return assistantwire.ResolvedLaunchWire{}, nil, errors.New("the requested successor runtime is unavailable")
+	}
+
+	if !req.KeepLegacyDefaults {
+		// A named workspace grant with a plan phase is still writable after approval.
+		// Passing its mode alone into the draft would instead request read-only work.
+		if resolved.Capability != "readonly" {
+			mode := last.PermissionMode
+			inherit := mode != "" && resolved.Sources.Capability == "launcher_default" &&
+				dispatchcap.Covers(resolved.Capability, dispatchcap.ModeRequiredCeiling(mode)) &&
+				PermissionModeSupported(resolved.Runtime, 0, mode)
+			if mode == "plan" || inherit {
+				resolved.LegacyMode, resolved.Sources.Capability = mode, "explicit"
+			}
+		}
+		if pick == nil {
+			return assistantwire.ResolvedLaunchWire{}, nil, errors.New("missing collaboration role")
+		}
+		pick = c.CheckResolvedTaskQuota(sctx, resolved, pick)
+		if pick != nil && pick.QuotaBlocked {
+			return assistantwire.ResolvedLaunchWire{}, nil, errors.New(pick.QuotaNote)
+		}
+	}
+	return resolved, pick, nil
 }

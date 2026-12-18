@@ -36,12 +36,7 @@ func busyAssistants() []busyAssistant {
 		p := k.(*assistantProc)
 		p.mu.Lock()
 		if p.alive() && (p.busy || p.compacting || len(p.tasks) > 0) {
-			out = append(out, busyAssistant{
-				id:         p.id,
-				busy:       p.busy,
-				compacting: p.compacting,
-				tasks:      len(p.tasks),
-			})
+			out = append(out, busyAssistant{id: p.id, busy: p.busy, compacting: p.compacting, tasks: len(p.tasks)})
 		}
 		p.mu.Unlock()
 		return true
@@ -171,7 +166,7 @@ func (k *assistantKeeper) registerSession(p *assistantProc) { // nil-keeper safe
 }
 func (n *Node) publishSession(p *assistantProc) {
 	n.mu.Lock()
-	n.processes.Register(p.id, "", p)
+	n.installAdoptedLocked(p.id, p) // keyed view+owner bind for normal starts and W6-3a direct restores (F6)
 	n.keeper().registerSession(p)
 	n.mu.Unlock()
 }
@@ -190,14 +185,14 @@ func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc) (st
 			k.sessions.DeleteIf(id, p)
 			k.rememberPendingTaskStopLocked(p)
 			keepLaunch(&k.launches, p)
+			k.recovery.DeleteIf(id, func(r *assistantTurnRecovery) bool { return r.proc == p }, nil) // exact chain only; a same-id replacement's rebound row stays (#33387 P2)
 			stop = append(stop, p)
 		}
 	}
 	return stop
 }
 
-// keepFallbacks takes an ended connection's holds on a fallback, and the models found unavailable, for the next one:
-// a hub restart does not move the conversations back onto a model that refused them or does not exist. The caller holds the owner's mu (the order keep takes them in).
+// keepFallbacks takes an ended connection's holds on a fallback and the models found unavailable for the next one: a hub restart must not move conversations back onto a model that refused or does not exist. Caller holds owner.mu (the order keep takes them in).
 func (k *assistantKeeper) keepFallbacks(fallbacks map[string]*assistantFallback, unavailable map[string]time.Time) {
 	if len(fallbacks) == 0 && len(unavailable) == 0 {
 		return
@@ -228,7 +223,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	snapshot := k.policy
 	k.policy = nil
 	k.mu.Unlock()
-	k.router.Bind(n) // one binding for every resident session; no per-proc traversal (#34694)
+	resident.BindIfCurrent(k.router, n) // W6-3a: direct birth bound n once; reconnect (other n) rebinds (#34694)
 	if snapshot != nil {
 		n.policy.Handover(*snapshot)
 	}
@@ -266,6 +261,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 				k.sessions.Delete(id)
 				reg.DeleteIf(id, func(r *assistantTurnRecovery) bool { return r.proc == p }, nil)
 			}
+			n.processes.ForgetProc(id, p) // W6-3a: direct birth may hold this view entry
 			k.mu.Unlock()
 			n.mu.Unlock()
 			continue
@@ -312,8 +308,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	}
 	n.mu.Lock()
 	k.mu.Lock()
-	// Last, so a process that exited while this ran (forget) is in it too.
-	// The keeper's, from this process's own connections, goes first over what the new Node read from the record.
+	// Last, so a process that exited while this ran (forget) is in it too; the keeper's own-connection launches go first over what the new Node read from the record.
 	n.policy.Adopt(&k.launches)
 	k.mu.Unlock()
 	n.adoptedFailures = append(n.adoptedFailures, resume...)
@@ -326,7 +321,8 @@ func (n *Node) installAdoptedLocked(id string, p *assistantProc) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n.bindOwner(p)
-	if p.stopped.Load() || !p.attributable() { // recheck the claim-to-install stop gap
+	if p.stopped.Load() || !p.attributable() { // recheck the claim-to-install stop gap; drop a direct-birth entry already in view
+		n.processes.ForgetProc(id, p)
 		return false
 	}
 	var key string
@@ -363,14 +359,14 @@ func (n *Node) resumeAdoptedFailures(loaded bool) {
 	}
 }
 
-func (k *assistantKeeper) forget(p *assistantProc) {
+func (k *assistantKeeper) forget(p *assistantProc, keepRecovery bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.sessions.Has(p.id, p) {
 		k.rememberPendingTaskStopLocked(p)
 		keepLaunch(&k.launches, p)
 		k.sessions.Delete(p.id)
-		k.recovery.DeleteIf(p.id, func(r *assistantTurnRecovery) bool { return r.proc == p }, nil) // only this proc's chain; a replacement's row stays
+		k.recovery.DeleteIf(p.id, func(r *assistantTurnRecovery) bool { return !keepRecovery && r.proc == p }, nil) // terminal retire clears only this proc's chain; a restart replacement keeps it for the successor rebind (#33387 P1)
 	}
 }
 
