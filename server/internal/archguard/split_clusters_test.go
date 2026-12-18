@@ -1039,6 +1039,7 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // micro-packages into it (-3 leaves, +1 domain), so the tree is 51: two below the W8-0 line.
 // Wave 4-7 scattered the node root's execution domains into these fifty-odd one-off flat children,
 // many under 300 lines; Plan X+ (docs/architecture/control-plane-evolution.md, section 3,
+
 // "Domain-convergence guardrails") forbids growing that scatter further.
 //
 // The number is a ceiling, not a target: the count may only fall. Wave 8's coarse domain convergence (the planned
