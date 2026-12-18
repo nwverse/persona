@@ -196,9 +196,12 @@ var movedClusters = []struct {
 	{"node", "node/steerrest", nil, nil},
 	// Subagent lifecycle (#32111) extracted from the retained subagents.go and assistant_*.go shell.
 	{"node", "node/subagentlife", nil, nil},
-	// Read-only capability ceiling (#26817) extracted while the five retained readonly_*.go start/report/socket/tool
-	// files stay root; the names lock the moved ceiling without touching those shells.
-	{"node", "node/readonlyguard", nil, nil},
+	// The security-gate coarse domain (W8-1d #33387) absorbs the former node/readonlyguard micro-package whole: the
+	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family now live
+	// in node/secgate together with the node root command-gate rule engine and the Codex sandbox-write guard core. The
+	// root keeps only *Node-coupled thin entry points (the read-only dispatch hooks and the Node sandbox wrapper); the
+	// automatic export check locks every secgate export out of the root.
+	{"node", "node/secgate", nil, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used.
 	{"node", "node/toolpath", nil, nil},

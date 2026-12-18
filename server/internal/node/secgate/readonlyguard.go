@@ -1,8 +1,9 @@
-// Package readonlyguard holds the node's pre-execution read-only tool classifier
-// and plan-then mode validation.
+// Package secgate is the node security-gate domain: the fail-closed pre-execution
+// read-only tool classifier and the plan-then permission-mode validation, plus the
+// custom command-gate rule engine and the Codex sandbox-write guard.
 //
 //persona:layer library
-package readonlyguard
+package secgate
 
 import (
 	"cmp"
