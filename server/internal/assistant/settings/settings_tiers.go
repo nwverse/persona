@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settings/rolefield"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -713,12 +714,7 @@ func TierCardText(l i18n.Lang, t *assistantwire.ModelTier) string {
 	if t.Balanced {
 		text += " — " + i18n.T(l, "assistant-model_profiles.candidate_policy_balanced")
 	}
-	if t.Delegation() == assistantwire.DelegationModeAlways {
-		text += " — " + i18n.T(l, "assistant-model_profiles.role_always_delegate")
-	}
-	if style, ok := assistantwire.CanonicalBriefingStyle(t.BriefingStyle); ok && style != "" {
-		text += " — " + i18n.T(l, "assistant-model_profiles.role_briefing_"+style)
-	}
+	text += rolefield.RoleCardSuffix(l, t)
 	if t.Readonly {
 		text += " — " + i18n.T(l, "assistant-model_profiles.role_readonly")
 	}
