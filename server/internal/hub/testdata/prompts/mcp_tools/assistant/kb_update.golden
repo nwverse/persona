@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "Write; merge/unmerge alone; tags win; remove_*. User-only: parent/milestones/sources/mode, refresh (rewrite now); retire: proj/lead.",
+  "description": "Write KB facts; dirs `machine:path`. Merge/unmerge alone; explicit tags win; remove_* unlink ids. User-only: parent (\"\"=root), milestones, sources, mode, refresh (rewrite now); omit milestone id to add. Reference-only keeps pointers. retire_memory (projects; main chat/bound lead only) tombstones kb_get memory ids out of snapshots.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "end/hash"
+        "description": "reviewed timeline_end; with ack_timeline_hash"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -122,7 +122,7 @@
         "items": {
           "type": "string"
         },
-        "description": "replace/clear"
+        "description": "replace; [] clears"
       },
       "status": {
         "type": "string",
@@ -143,7 +143,7 @@
       },
       "communication_style": {
         "type": "string",
-        "description": "chats/people"
+        "description": "chats/people; \"\" clears"
       },
       "importance": {
         "type": "string",
@@ -237,70 +237,6 @@
             },
             "reason": {
               "type": "string"
-            }
-          }
-        }
-      },
-      "relations_add": {
-        "type": "array",
-        "description": "owns/decides person-\u003eproject/topic; reports person-\u003eperson; depends project-\u003eproject/topic; consumes project-\u003eproject; overlap same",
-        "items": {
-          "type": "object",
-          "required": [
-            "kind",
-            "to"
-          ],
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "owns",
-                "reports_to",
-                "depends_on",
-                "consumes_from",
-                "overlaps_with",
-                "decides_for"
-              ]
-            },
-            "to": {
-              "type": "string",
-              "description": "kind/id"
-            },
-            "weight": {
-              "type": "integer"
-            },
-            "basis": {
-              "type": "string"
-            },
-            "source": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "relations_remove": {
-        "type": "array",
-        "items": {
-          "type": "object",
-          "required": [
-            "kind",
-            "to"
-          ],
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "owns",
-                "reports_to",
-                "depends_on",
-                "consumes_from",
-                "overlaps_with",
-                "decides_for"
-              ]
-            },
-            "to": {
-              "type": "string",
-              "description": "target kind/id"
             }
           }
         }

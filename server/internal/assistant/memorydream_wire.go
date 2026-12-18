@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
-	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -356,7 +355,7 @@ func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, sess
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
-	if check := kbtools.WriteCheckOf(ctx); check != nil {
+	if check := knowledge.KBWriteCheckOf(ctx); check != nil {
 		if err := check(text); err != nil {
 			return false
 		}

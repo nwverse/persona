@@ -1193,10 +1193,11 @@ unchanged.
   records those edges in the trash entry. Recreating the same slug therefore starts without the old graph. Restore
   puts the recorded edges back only when both endpoints still exist and are eligible. Forgetting a connector source
   removes edges with that source and edges touching people or topics physically removed by the operation.
-- **Writing through the assistant**: `kb_update` accepts `relations_add` entries with `kind`, `to`, optional `weight`,
-  `basis` and `source`, and `relations_remove` entries with `kind` and `to`. `to` is normally a full `projects/<id>`,
-  `people/<id>` or `topics/<id>` reference; a bare ID is resolved with the same entity lookup as other knowledge-base
-  writes. A call containing only relation changes does not run list locking, tree undo or ordinary entity update.
+- **Writing through the assistant**: the deferred `kb_relations` tool accepts `kind` and `id` for the source entity, plus
+  `relations_add` entries with `kind`, `to`, optional `weight`, `basis` and `source`, and `relations_remove` entries with
+  `kind` and `to`. `to` is a full `projects/<id>`, `people/<id>` or `topics/<id>` reference. The call requires a known
+  writable space, validates every complete edge with the same rules as the store, and never runs ordinary entity update,
+  list locking or tree-undo paths.
 - **Reading**: the deferred `kb_graph` tool takes `entity`, optional `depth` 1 or 2, optional relation `kinds`, and
   `max_bytes` (clamped to 1024–9000). It resolves merged projects, drops dangling endpoints, applies visibility before
   every count and truncation, and bounds the result to 40 root edges, 8 second-hop edges per node and 100 edges overall.

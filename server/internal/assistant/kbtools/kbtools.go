@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -178,20 +177,16 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			func(kind, id string) string { return c.recordingsAt(ctx, e, kind, id) },
 			keyPeople, selfPeople,
 		)
+	case "kb_relations":
+		return c.relationTool(ctx, e, args)
 	case "kb_update":
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
-		}
-		relationsRequested := hasRelationFields(args)
-		if relationsRequested && !kbrel.CanWrite(kbrel.CallerFromContext(ctx)) {
-			return "", errors.New("relations require a known writable assistant space; nothing was saved")
 		}
 		var a struct {
 			Kind string `json:"kind"`
 			ID   string `json:"id"`
 			kb.UserUpdate
-			RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
-			RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
 		}
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
@@ -199,23 +194,11 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := kb.ValidateTimelineAckPayload(args); err != nil {
 			return "", err
 		}
-		pureRelations := relationOnlyUpdate(args)
-		if a.AckTimelineThrough == nil && a.LockLists == nil && !pureRelations { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
-		}
-		if relationsRequested {
-			if err := validateRelationTargets(e, a.Kind, a.RelationsAdd, a.RelationsRemove); err != nil {
-				return "", err
-			}
-		}
-		if pureRelations {
-			if err := applyRelationArgs(ctx, e, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
-				return "", err
-			}
-			return "Saved relations for " + a.Kind + "/" + a.ID + ".", nil
 		}
 		// A conversation that writes to other people may be steered by what they wrote, and one the root marked is not
 		// the owner's at all (requestrole.NotOwner): neither can ask for a rewrite now, and their merges wait for the rewrite
@@ -260,12 +243,6 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		if a.Kind == kb.KindProject && (a.Parent != nil || a.Milestones != nil || a.Milestone != nil) {
 			out += knowledge.ProjectTreeSaved(e, id, undo)
-		}
-		if relationsRequested {
-			if err := applyRelationArgs(ctx, e, a.Kind, id, a.RelationsAdd, a.RelationsRemove); err != nil {
-				return out, err
-			}
-			out += "\nRelations updated."
 		}
 		return out, nil
 	}

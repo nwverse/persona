@@ -1,0 +1,88 @@
+{
+  "name": "kb_relations",
+  "description": "Add or remove knowledge relations in a known writable space. to=kind/id. owns/decides: people-\u003eprojects/topics; reports_to: people-\u003epeople; depends_on: projects-\u003eprojects/topics; consumes_from: projects-\u003eprojects; overlaps_with: same kind. Agent writes do not replace human edges.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "kind",
+      "id"
+    ],
+    "properties": {
+      "kind": {
+        "type": "string",
+        "enum": [
+          "projects",
+          "people",
+          "topics"
+        ]
+      },
+      "id": {
+        "type": "string"
+      },
+      "relations_add": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "to"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "owns",
+                "reports_to",
+                "depends_on",
+                "consumes_from",
+                "overlaps_with",
+                "decides_for"
+              ]
+            },
+            "to": {
+              "type": "string",
+              "description": "target kind/id"
+            },
+            "weight": {
+              "type": "integer"
+            },
+            "basis": {
+              "type": "string",
+              "description": "one line, \u003c=160 bytes"
+            },
+            "source": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "relations_remove": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "to"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "owns",
+                "reports_to",
+                "depends_on",
+                "consumes_from",
+                "overlaps_with",
+                "decides_for"
+              ]
+            },
+            "to": {
+              "type": "string",
+              "description": "target kind/id"
+            }
+          }
+        }
+      }
+    }
+  }
+}

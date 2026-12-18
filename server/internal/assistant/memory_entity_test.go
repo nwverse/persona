@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -82,7 +81,8 @@ func TestMainEntityMemoryRespectsBudget(t *testing.T) {
 	var entries []wire.MemoryEntry
 	for i := 0; i < 12; i++ {
 		entries = append(entries, wire.MemoryEntry{
-			ID: fmt.Sprintf("qa-b-%d", i), Text: fmt.Sprintf("qa: buildbox rule %02d %s", i, strings.Repeat("a", 220)),
+			ID:       fmt.Sprintf("qa-b-%d", i),
+			Text:     fmt.Sprintf("qa: buildbox rule %02d %s", i, strings.Repeat("a", 220)),
 			Subjects: []string{"buildbox"},
 			Rank:     900 - i,
 			Status:   "active",
@@ -197,8 +197,8 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		t.Fatalf("legacy chat unexpectedly contains communication_style:\n%s", gotLegacy)
 	}
 
-	// kbWriteCheckOf enforces sensitivity check on communication_style writes.
-	checkedCtx := kbtools.WithWriteCheck(ctx, func(text string) error {
+	// knowledge.KBWriteCheckOf enforces the sensitivity check on communication_style writes.
+	checkedCtx := knowledge.WithKBWriteCheck(ctx, func(text string) error {
 		if strings.Contains(text, "blood-pressure-secret") {
 			return errors.New("sensitive health content blocked")
 		}

@@ -52,6 +52,13 @@ func TestRestoreProjectRestoresRelationsOnlyForLiveEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	corrupt := []byte(`{"version":1,"relations":[
+		{"from":"people/person","kind":"owns","to":"projects/other","origin":"agent"},
+		{"from":"projects/atlas","kind":"owns","to":"projects/core","origin":"agent"}]}`)
+	if err := os.WriteFile(e.Store.relationsPath(), corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.Store.relations = relationCache{}
 	if err := removeForgottenFile(e.Store.path(KindPerson, "person", "meta.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +83,9 @@ func TestRestoreProjectRestoresRelationsOnlyForLiveEndpoints(t *testing.T) {
 }
 
 func TestDeleteAndForgetCompleteWithCorruptRelationLedger(t *testing.T) {
-	corrupt := []byte(`{"version":1,"relations":[{"from":"projects/atlas","kind":"owns","to":"projects/core","origin":"agent"}]}`)
+	corrupt := []byte(`{"version":1,"relations":[
+		{"from":"people/person","kind":"owns","to":"projects/other","origin":"agent"},
+		{"from":"projects/atlas","kind":"owns","to":"projects/core","origin":"agent"}]}`)
 	t.Run("delete", func(t *testing.T) {
 		e := trashFixture(t)
 		if err := os.WriteFile(e.Store.relationsPath(), corrupt, 0o600); err != nil {
@@ -85,6 +94,9 @@ func TestDeleteAndForgetCompleteWithCorruptRelationLedger(t *testing.T) {
 		e.Store.relations = relationCache{}
 		if _, err := e.DeleteProject("gone", time.Now()); err != nil {
 			t.Fatalf("delete blocked by corrupt ledger: %v", err)
+		}
+		if edges, err := e.Store.RelationsStrict(); err != nil || len(edges) != 1 || edges[0].From != "people/person" {
+			t.Fatalf("invalid entry not dropped or valid edge lost: %+v, %v", edges, err)
 		}
 	})
 	t.Run("forget", func(t *testing.T) {
@@ -98,6 +110,9 @@ func TestDeleteAndForgetCompleteWithCorruptRelationLedger(t *testing.T) {
 		e.Store.relations = relationCache{}
 		if _, err := e.ForgetSource("imessage"); err != nil {
 			t.Fatalf("forget blocked by corrupt ledger: %v", err)
+		}
+		if edges, err := e.Store.RelationsStrict(); err != nil || len(edges) != 1 || edges[0].From != "people/person" {
+			t.Fatalf("invalid entry not dropped or valid edge lost: %+v, %v", edges, err)
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -79,14 +80,58 @@ func relationGetPeople(ctx context.Context, engine *kb.Engine, kind, id string, 
 	return key, self
 }
 
-func validateRelationTargets(engine *kb.Engine, fromKind string, adds []relationAddArg, removes []relationRemoveArg) error {
+func (c *Component) relationTool(ctx context.Context, engine *kb.Engine, args json.RawMessage) (string, error) {
+	caller := kbrel.CallerFromContext(ctx)
+	if !kbrel.CanWrite(caller) {
+		return "", errors.New("relations require a known writable assistant space; nothing was saved")
+	}
+	var a struct {
+		Kind            string              `json:"kind"`
+		ID              string              `json:"id"`
+		RelationsAdd    []relationAddArg    `json:"relations_add,omitempty"`
+		RelationsRemove []relationRemoveArg `json:"relations_remove,omitempty"`
+	}
+	if err := knowledge.DecodeParams("kb_relations", args, &a); err != nil {
+		return "", err
+	}
+	if err := c.host.CheckWrite(ctx, args); err != nil {
+		return "", err
+	}
+	if err := validateRelationPayload(engine, caller, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
+		return "", err
+	}
+	if err := applyRelationArgs(ctx, engine, a.Kind, a.ID, a.RelationsAdd, a.RelationsRemove); err != nil {
+		return "", err
+	}
+	return "Saved relations for " + a.Kind + "/" + a.ID + ".", nil
+}
+
+func validateRelationPayload(engine *kb.Engine, caller *kbrel.Caller, fromKind, fromID string, adds []relationAddArg, removes []relationRemoveArg) error {
+	if fromKind != kb.KindProject && fromKind != kb.KindPerson && fromKind != kb.KindTopic {
+		return errors.New("relations are supported only for projects, people and topics")
+	}
+	from := fromKind + "/" + fromID
+	if resolved, _ := engine.ResolveEntityID(fromKind, fromID, nil); relationEntityExists(engine, fromKind, resolved) {
+		from = kbrel.Ref(fromKind, resolved)
+	}
 	for _, arg := range adds {
-		if _, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, true); err != nil {
+		to, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, true)
+		if err != nil {
+			return err
+		}
+		edge := kbwire.Relation{From: from, Kind: arg.Kind, To: to, Weight: arg.Weight, Basis: arg.Basis, Source: arg.Source,
+			Origin: kbwire.RelationOriginAgent, Space: caller.Space}
+		if _, err := kbrel.Normalize(edge); err != nil {
 			return err
 		}
 	}
 	for _, arg := range removes {
-		if _, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, false); err != nil {
+		to, err := resolveRelationTarget(engine, fromKind, arg.Kind, arg.To, false)
+		if err != nil {
+			return err
+		}
+		edge := kbwire.Relation{From: from, Kind: arg.Kind, To: to, Origin: kbwire.RelationOriginAgent, Space: caller.Space}
+		if _, err := kbrel.Normalize(edge); err != nil {
 			return err
 		}
 	}

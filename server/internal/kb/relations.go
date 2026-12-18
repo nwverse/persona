@@ -98,6 +98,10 @@ func normalizeForRemove(r kbwire.Relation) (kbwire.Relation, error) {
 // UpdateRelations applies removals and additions atomically. Additions must already name their canonical endpoints
 // and origin. Agent statements never replace a human statement for the same triple and space.
 func (s *Store) UpdateRelations(add, remove []kbwire.Relation) error {
+	return s.updateRelations(add, remove, false)
+}
+
+func (s *Store) updateRelations(add, remove []kbwire.Relation, recoverInvalid bool) error {
 	if s.ReadOnly() {
 		return ErrReadOnly
 	}
@@ -125,7 +129,17 @@ func (s *Store) UpdateRelations(add, remove []kbwire.Relation) error {
 	defer c.mu.Unlock()
 	edges, err := s.loadRelationsLocked()
 	if err != nil {
-		return err
+		if !recoverInvalid {
+			return err
+		}
+		raw, readErr := os.ReadFile(s.relationsPath())
+		if readErr != nil {
+			return readErr
+		}
+		edges, _, err = kbrel.DecodeRecover(raw)
+		if err != nil {
+			return err
+		}
 	}
 	byID := map[relationIdentity]kbwire.Relation{}
 	for _, edge := range edges {
@@ -351,7 +365,7 @@ func (s *Store) restoreRelations(edges []kbwire.Relation, deletedAt time.Time) e
 	if len(available) == 0 {
 		return nil
 	}
-	return s.UpdateRelations(available, nil)
+	return s.updateRelations(available, nil, true)
 }
 
 func (s *Store) relationEndpointRestorable(ref string, deletedAt time.Time) bool {

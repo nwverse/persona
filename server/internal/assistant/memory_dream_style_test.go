@@ -16,7 +16,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -175,6 +174,7 @@ func (env *dreamStyleTestEnv) addEditedCard(id int64, conn, chat, before, after 
 }
 
 func (env *dreamStyleTestEnv) ageCheckedAt(t *testing.T) {
+	t.Helper()
 	var p memorydream.StyleProgress
 	if _, err := env.st.Setting(context.Background(), memorydream.DreamStyleCheckpointKey, &p); err != nil {
 		t.Fatal(err)
@@ -767,7 +767,7 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityAndOriginIsolation(t *testi
 		addWithOrigin(70, "server", "main", "Dear team, formal draft 1", "Casual edit 1")
 		addWithOrigin(71, "server", "main", "Dear team, formal draft 2", "SENSITIVE_MARKER casual edit 2")
 
-		checkedCtx := kbtools.WithWriteCheck(ctx, func(text string) error {
+		checkedCtx := knowledge.WithKBWriteCheck(ctx, func(text string) error {
 			if strings.Contains(text, "SENSITIVE_MARKER") {
 				return errors.New("sensitive blocked")
 			}

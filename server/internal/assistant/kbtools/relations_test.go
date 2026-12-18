@@ -27,6 +27,10 @@ func seedRelationToolEntities(t *testing.T, h *fakeHost) {
 	}
 }
 
+func callKBRelations(h *fakeHost, ctx context.Context, args string) (string, error) {
+	return New(h).Tool(ctx, "kb_relations", json.RawMessage(args))
+}
+
 func callKBUpdate(h *fakeHost, ctx context.Context, args string) (string, error) {
 	return New(h).Tool(ctx, "kb_update", json.RawMessage(args))
 }
@@ -41,7 +45,7 @@ func TestKBUpdateRelationWriteGateIsUnconditional(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHost(t)
 			seedRelationToolEntities(t, h)
-			if _, err := callKBUpdate(h, ctx, args); err == nil {
+			if _, err := callKBRelations(h, ctx, args); err == nil {
 				t.Fatal("relation write accepted")
 			}
 			if len(h.e.Store.Relations()) != 0 {
@@ -65,7 +69,7 @@ func TestKBUpdateRelationBasisPassesThroughSensitivityText(t *testing.T) {
 	h := newHost(t)
 	seedRelationToolEntities(t, h)
 	h.checkErr = errors.New("sensitive")
-	_, err := callKBUpdate(h, relationToolContext(), `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"sensitive basis"}]}`)
+	_, err := callKBRelations(h, relationToolContext(), `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"sensitive basis"}]}`)
 	if err == nil {
 		t.Fatal("sensitive relation accepted")
 	}
@@ -87,7 +91,7 @@ func TestKBUpdatePureRelationsSkipEntityUpdateAndCanRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := relationToolContext()
-	out, err := callKBUpdate(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","weight":4,"basis":"owner","source":"manual"}]}`)
+	out, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","weight":4,"basis":"owner","source":"manual"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +113,7 @@ func TestKBUpdatePureRelationsSkipEntityUpdateAndCanRemove(t *testing.T) {
 	if edge.Origin != kbwire.RelationOriginAgent || edge.Space != "space-a" || edge.Basis != "owner" || edge.Weight != 4 {
 		t.Fatalf("stored edge = %+v", edge)
 	}
-	if _, err := callKBUpdate(h, ctx, `{"kind":"people","id":"alice","relations_remove":[{"kind":"owns","to":"projects/atlas"}]}`); err != nil {
+	if _, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_remove":[{"kind":"owns","to":"projects/atlas"}]}`); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.e.Store.Relations()) != 0 {
@@ -117,16 +121,26 @@ func TestKBUpdatePureRelationsSkipEntityUpdateAndCanRemove(t *testing.T) {
 	}
 }
 
-func TestMixedUpdateValidatesRelationTargetsBeforeEntityWrite(t *testing.T) {
-	h := newHost(t)
-	seedRelationToolEntities(t, h)
-	_, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"atlas","goal":"new goal","relations_add":[{"kind":"depends_on","to":"projects/missing"}]}`)
-	if err == nil {
-		t.Fatal("missing relation target accepted")
-	}
-	project, ok := h.e.Store.Project("atlas")
-	if !ok || project.Goal != "" {
-		t.Fatalf("entity changed before relation validation: %+v, ok=%v", project, ok)
+func TestRelationToolNormalizesBeforeWriting(t *testing.T) {
+	for name, relation := range map[string]string{
+		"self loop":       `{"kind":"depends_on","to":"projects/atlas"}`,
+		"long basis":      `{"kind":"depends_on","to":"projects/core","basis":"` + strings.Repeat("x", 161) + `"}`,
+		"multiline basis": `{"kind":"depends_on","to":"projects/core","basis":"one\ntwo"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			seedRelationToolEntities(t, h)
+			if err := h.e.Store.PutProject(&kb.Project{Slug: "core", Name: "Core", Status: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			args := `{"kind":"projects","id":"atlas","relations_add":[` + relation + `]}`
+			if _, err := callKBRelations(h, relationToolContext(), args); err == nil {
+				t.Fatal("invalid relation accepted")
+			}
+			if len(h.e.Store.Relations()) != 0 {
+				t.Fatal("invalid relation partially written")
+			}
+		})
 	}
 }
 
