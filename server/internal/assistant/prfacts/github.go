@@ -402,9 +402,17 @@ func checkRunNewer(a, b githubCheckRun) bool {
 	sa, sb := checkRunStartTime(a), checkRunStartTime(b)
 	bothHaveIDs := a.ID > 0 && b.ID > 0 && a.ID != b.ID
 	// A job cancelled before running can carry a cancellation-stamped started_at slightly after
-	// a newer run was already queued or started; let monotonic check-run IDs break that race.
-	if !sa.IsZero() && !sb.IsZero() && !sa.Equal(sb) &&
-		!(bothHaveIDs && (checkRunCancelledBeforeStart(a) || checkRunCancelledBeforeStart(b))) {
+	// a newer run was already queued or started; let monotonic check-run IDs break that race
+	// without letting a higher-ID cancelled-before-start run override a run that actually started later.
+	if !sa.IsZero() && !sb.IsZero() && !sa.Equal(sb) {
+		if bothHaveIDs {
+			if checkRunCancelledBeforeStart(b) && !checkRunCancelledBeforeStart(a) && a.ID > b.ID {
+				return true
+			}
+			if checkRunCancelledBeforeStart(a) && !checkRunCancelledBeforeStart(b) && b.ID > a.ID {
+				return false
+			}
+		}
 		return sa.After(sb)
 	}
 	if bothHaveIDs {

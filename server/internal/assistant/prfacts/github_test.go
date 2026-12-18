@@ -453,6 +453,14 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			wantFailingCnt:  1,
 			wantDigest:      "build",
 		},
+		{
+			name: "lower-id run started later beats higher-id run cancelled before start",
+			pages: []string{`{"total_count":2,"check_runs":[` +
+				`{"id":200,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-18T01:42:15Z","completed_at":"2026-12-18T01:42:15Z","check_suite":{"id":20}},` +
+				`{"id":100,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-18T01:42:24Z","completed_at":"2026-12-18T01:42:40Z","check_suite":{"id":10}}` +
+				`]}`},
+			wantChecks: "success",
+		},
 	}
 
 	for _, tc := range cases {
