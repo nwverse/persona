@@ -33,3 +33,21 @@ func managerFields() []managerField {
 		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2B()},
 	}
 }
+
+// deviceFeatures is every feature spec/features.yaml scopes to a device: the manager decides it only up to the
+// channel, and each device applies its own choice.
+func deviceFeatures() []featurechannel.Feature {
+	return []featurechannel.Feature{
+		featurechannel.FeatureTerminalWebGL(),
+		featurechannel.FeatureTerminalLocalOutput(),
+		featurechannel.FeatureGraphNarrow(),
+		featurechannel.FeatureKBTopicTree(),
+		featurechannel.FeatureSideWorkspace(),
+		featurechannel.FeatureSelectionMenu(),
+		featurechannel.FeatureSessionInsights(),
+		featurechannel.FeatureHealthWorkspace(),
+		featurechannel.FeatureHealthDashboard(),
+		featurechannel.FeatureTerminalNativeVT(),
+		featurechannel.FeatureMeetingEchoWithSpeaker(),
+	}
+}
