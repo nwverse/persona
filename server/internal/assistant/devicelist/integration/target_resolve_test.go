@@ -167,7 +167,12 @@ func (e *extTrackKindsStub) DomainTrackKindsJSON(context.Context) (json.RawMessa
 
 type offlineDeviceHub struct {
 	fleetTurnHub
+	hello     assistant.Hello
 	deviceErr atomic.Pointer[error]
+}
+
+func (h *offlineDeviceHub) Hello(context.Context) (assistant.Hello, error) {
+	return h.hello, nil
 }
 
 func (h *offlineDeviceHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -277,7 +282,11 @@ func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	hub := &offlineDeviceHub{}
+	hub := &offlineDeviceHub{
+		hello: assistant.Hello{
+			Assistant: assistantwire.Placement{Machines: []string{"box-1", "box-2"}},
+		},
+	}
 	offline := bus.ErrOffline
 	hub.deviceErr.Store(&offline)
 	local := &localSummaryDevices{
@@ -338,7 +347,11 @@ func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	hub := &offlineDeviceHub{}
+	hub := &offlineDeviceHub{
+		hello: assistant.Hello{
+			Assistant: assistantwire.Placement{Machines: []string{"box-1", "box-no-space", "box-2"}},
+		},
+	}
 	offline := bus.ErrOffline
 	hub.deviceErr.Store(&offline)
 	local := &localSummaryDevices{
