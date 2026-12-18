@@ -140,6 +140,12 @@ func TestCloseableTiersAndProtections(t *testing.T) {
 			want: Decision{},
 		},
 		{
+			name: "no open todo with ordinary idle off still needs work evidence",
+			edit: func(s *proto.Session) { s.Status = proto.StatusDone },
+			idle: 0, done: doneDelay,
+			want: Decision{},
+		},
+		{
 			name: "empty work phase is not done evidence",
 			edit: func(s *proto.Session) {
 				s.Status = proto.StatusDone

@@ -22,8 +22,8 @@ const (
 	MaxDoneCloseMinutes     = 24 * 365 * 60
 )
 
-// Tier names the rule that made a session eligible. The completed tier is deliberately separate: its shorter
-// grace does not depend on how recently an open to-do was updated.
+// Tier names the rule that made a session eligible. The completed tier has a shorter grace, but bypasses recent
+// open-to-do updates only when there is no open to-do or every bound to-do is an intentional decision wait.
 const (
 	TierIdle = "idle"
 	TierDone = "done"
@@ -174,6 +174,8 @@ func RetirableAfter(s proto.Session, since, now time.Time, quiet time.Duration) 
 
 // HasUnfinishedWork protects queued input, loops, open ports and background agents, shells and workflows.
 func HasUnfinishedWork(c proto.Session) bool {
+	// An open port can still serve the user after the turn finishes. Keep that protection against automatic
+	// retirement even for a daemon.
 	if len(c.Queued) > 0 || c.Loop != nil || len(c.Ports) > 0 {
 		return true
 	}

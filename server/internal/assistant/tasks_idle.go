@@ -29,10 +29,20 @@ type idleSeen map[[2]string]time.Time
 // idlePrimed is the mark of a machine whose running agents the pass has listed once since the hub started.
 func idlePrimed(machine string) [2]string { return [2]string{machine, ""} }
 
-// openTaskOf reports key's open tasks, their latest activity, and whether personal verification still protects one.
+// openTaskOf reports the activeBySession owner's open task, its last activity, and whether personal verification
+// protects it. Other callers (custody and archival) keep this single-owner meaning; idle sweeps use sessionTodoGate.
 func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userCheck bool) {
-	open, touched, userCheck, _ = s.sessionTodoGate(key)
-	return
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	id, ok := s.todos.activeBySession[key]
+	if !ok {
+		return false, time.Time{}, false
+	}
+	t := s.todos.todos[id]
+	if t == nil {
+		return true, time.Time{}, false
+	}
+	return true, t.UpdatedAt, t.Supervision.state(*t) == reviewUserCheck
 }
 
 // sessionTodoGate examines every open to-do linked to the session, not only the activeBySession owner. waiting is true
@@ -78,12 +88,7 @@ func (s *Service) sessionTodoGate(key [2]string) (open bool, touched time.Time, 
 	return
 }
 
-// idleCloseable keeps the original ordinary-idle predicate for root callers and tests.
-func idleCloseable(c proto.Session, since, now time.Time, idle time.Duration, openTask bool, taskTouched time.Time) bool {
-	return idleclose.Closeable(c, since, now, idle, 0, idleclose.NewTaskProtection(openTask, taskTouched, false)).ShouldClose()
-}
-
-// closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleCloseable).
+// closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleclose.Closeable).
 func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused, completed doneSeen, seen idleSeen) {
 	idle := idleclose.IdleAfter(s.settings(ctx).IdleCloseHours)
 	done := idleclose.DoneAfter(s.settings(ctx).DoneCloseMinutes)
