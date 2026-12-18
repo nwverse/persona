@@ -268,20 +268,20 @@ func TestStatementWorkCardsAnnouncedAgainAfterRestart(t *testing.T) {
 			noDirectionsTimers(s2)
 			s2.FleetUp(t.Context())
 			announceWorkCard(t, s2, card, true) // its row survived the restart
-			waitFor(t, "the card announced again and routed or told", func() bool {
-				s2.fleet.mu.Lock()
-				defer s2.fleet.mu.Unlock()
-				p := s2.fleet.interactions[card.ID]
-				return p != nil && (p.route != nil || p.told)
+			waitFor(t, "the card announced again, routed or the owner's", func() bool {
+				_, routed := s2.routedTo(card.ID, "lead1", false)
+				return routed || s2.escalatedUserSessions()[[2]string{"mac", "worker-1"}]
 			})
+			s2.superviseWatch(t.Context(), time.Now().Add(time.Hour)) // nor does the needs-you watch tell the supervisor of it
 			settleService(t, s2)
+			e.s.waitWorkEvents()
+			s2.waitWorkEvents()
+			repeats, _ := database.WorkEventsBetween(t.Context(), time.Time{}, time.Now().Add(time.Hour), []string{"ask_repeat_to_owner"}) // the repeat's one, not again
 			_, routed := s2.routedTo(card.ID, "lead1", false)
 			got, _ := s2.pendingIx(card.ID)
-			if routed == repeated || got.Delegating == repeated || e.pushesOf(card.ID) != map[bool]int{false: 0, true: 1}[repeated] {
-				t.Fatalf("routed %v, delegating %v, pushed %d", routed, got.Delegating, e.pushesOf(card.ID))
-			}
-			if repeated && len(e.f.noticesTo("lead1")) != told {
-				t.Fatalf("the supervisor was told after the restart: %q", e.f.noticesTo("lead1")[told:])
+			after, want := strings.Join(e.f.noticesTo("lead1")[told:], "\n"), map[bool]int{false: 0, true: 1}[repeated]
+			if routed == repeated || got.Delegating == repeated || e.pushesOf(card.ID) != want || len(repeats) != want || repeated && (strings.Contains(after, "work_2") || strings.Contains(after, "session_id=worker-1")) {
+				t.Fatalf("routed %v, delegating %v, pushed %d, repeat events %d, supervisor told %q", routed, got.Delegating, e.pushesOf(card.ID), len(repeats), after)
 			}
 		})
 	}
