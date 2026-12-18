@@ -227,30 +227,63 @@ func TestRepeatedStatementWorkCardGoesToTheUser(t *testing.T) {
 	}
 }
 
-// A repeat handed to the user stays the user's after a restart: its route to the supervisor is not rebuilt.
-func TestRepeatedStatementWorkCardStaysWithTheUserAfterRestart(t *testing.T) {
-	database := todoTestDB(t)
-	e := newRouteEnv(t, database, true)
-	e.raise(managerWorkCard(statementWork(), "work_1", "worker-1"))
-	e.noticeWith("lead1", "interaction_id=work_1")
-	repeat := managerWorkCard(statementWork(), "work_2", "worker-1")
-	repeat.Resumable = true
-	ctx, gone := context.WithCancel(context.Background())
-	wait := make(chan proto.Resolution, 1)
-	go func() { r, _ := e.s.waitInteraction(ctx, repeat); wait <- r }()
-	waitFor(t, "the repeat pushed", func() bool { return e.pushesOf("work_2") == 1 })
-	gone()
-	<-wait
-	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
-	shortSupervise(t, s2)
-	noDirectionsTimers(s2)
-	s2.FleetUp(context.Background())
-	settleService(t, s2)
-	if _, ok := s2.routedTo("work_2", "lead1", false); ok {
-		t.Fatal("the repeat handed to the user went back to its supervisor after a restart")
+// announceWorkCard puts card among s's own cards, as actOn opens one (with its session_work row unless kept is set),
+// and publishes: the snapshot announces it (askOnPhone).
+func announceWorkCard(t *testing.T, s *Service, card proto.Interaction, kept bool) {
+	mustDo(t, s.ensureTodosLoaded(t.Context()))
+	s.work.mu.Lock()
+	s.work.init()
+	s.work.cards[card.ID] = card
+	s.work.mu.Unlock()
+	if !kept {
+		s.putWork(t.Context(), db.SessionWork{MachineID: card.MachineID, SessionID: card.SessionID, TurnAt: time.Now(), Work: *statementWork(), InteractionID: card.ID})
 	}
-	if got, pending := s2.pendingIx("work_2"); !pending || got.Delegating {
-		t.Fatalf("the restored repeat: %+v %v", got, pending)
+	s.publish(t.Context())
+}
+
+// Work cards are not resumable: after a restart the manager's snapshot announces them again under their ids. A
+// statement card its supervisor holds stays with it; a repeat already handed to the user stays the user's, shown on
+// the app with no second push and nothing told to the supervisor.
+func TestStatementWorkCardsAnnouncedAgainAfterRestart(t *testing.T) {
+	for _, repeated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "first", true: "repeat"}[repeated], func(t *testing.T) {
+			database := todoTestDB(t)
+			e := newRouteEnv(t, database, true)
+			card := managerWorkCard(statementWork(), "work_1", "worker-1")
+			announceWorkCard(t, e.s, card, false)
+			e.noticeWith("lead1", "interaction_id=work_1")
+			if repeated { // its supervisor sets it aside, and the agent says the same again
+				if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1", "interaction_id": "work_1",
+					"answers": map[string]any{statementWork().Questions[0].Question: answerLabel("zh-Hans", answerSkip)}, "reason": "not now"}); err != nil {
+					t.Fatalf("the supervisor's answer: %v", err)
+				}
+				card = managerWorkCard(statementWork(), "work_2", "worker-1")
+				announceWorkCard(t, e.s, card, false)
+				waitFor(t, "the repeat pushed", func() bool { return e.pushesOf("work_2") == 1 })
+			}
+			settleService(t, e.s)
+			told := len(e.f.noticesTo("lead1"))
+			s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
+			shortSupervise(t, s2)
+			noDirectionsTimers(s2)
+			s2.FleetUp(t.Context())
+			announceWorkCard(t, s2, card, true) // its row survived the restart
+			waitFor(t, "the card announced again and routed or told", func() bool {
+				s2.fleet.mu.Lock()
+				defer s2.fleet.mu.Unlock()
+				p := s2.fleet.interactions[card.ID]
+				return p != nil && (p.route != nil || p.told)
+			})
+			settleService(t, s2)
+			_, routed := s2.routedTo(card.ID, "lead1", false)
+			got, _ := s2.pendingIx(card.ID)
+			if routed == repeated || got.Delegating == repeated || e.pushesOf(card.ID) != map[bool]int{false: 0, true: 1}[repeated] {
+				t.Fatalf("routed %v, delegating %v, pushed %d", routed, got.Delegating, e.pushesOf(card.ID))
+			}
+			if repeated && len(e.f.noticesTo("lead1")) != told {
+				t.Fatalf("the supervisor was told after the restart: %q", e.f.noticesTo("lead1")[told:])
+			}
+		})
 	}
 }
 
@@ -697,36 +730,34 @@ func TestRestoredApprovalStaysWithItsSupervisor(t *testing.T) {
 
 // A question restored after a restart stays with its supervisors when its time is up: never pushed, still pending.
 func TestRestoredQuestionStaysWithItsSupervisor(t *testing.T) {
-	for _, ix := range []proto.Interaction{askQuestion("ix1", "worker-1"), managerWorkCard(statementWork(), "ix1", "worker-1")} { // a statement work card too (#34975)
-		database := todoTestDB(t)
-		e := newRouteEnv(t, database, true)
-		ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour).UTC()
-		ctx, gone := context.WithCancel(context.Background())
-		wait := make(chan proto.Resolution, 1)
-		go func() { r, _ := e.s.waitInteraction(ctx, ix); wait <- r }()
-		e.waitPendingID(ix.ID)
-		gone()
-		<-wait
-		s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
-		shortSupervise(t, s2)
-		noDirectionsTimers(s2)
-		s2.FleetUp(context.Background())
-		if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
-			t.Fatal("the restored card has no route to its leader")
-		}
-		s2.askTick(time.Now().Add(2 * askHoldFor)) // its leader has had its time
-		e.noticeWith("lead1", "再交给你处理")
-		s2.askTick(time.Now().Add(3 * askHoldFor)) // the main conversation too: back to the leader
-		settleService(t, s2)
-		if n := e.pushesOf("ix1"); n != 0 {
-			t.Fatalf("a restored question was pushed %d times", n)
-		}
-		if got, pending := s2.pendingIx("ix1"); !pending || !got.Delegating {
-			t.Fatalf("the restored question left its supervisors: %+v %v", got, pending)
-		}
-		if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
-			t.Fatal("the restored question is not parked with its leader")
-		}
+	database := todoTestDB(t)
+	e := newRouteEnv(t, database, true)
+	ix := askQuestion("ix1", "worker-1")
+	ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour).UTC()
+	ctx, gone := context.WithCancel(context.Background())
+	wait := make(chan proto.Resolution, 1)
+	go func() { r, _ := e.s.waitInteraction(ctx, ix); wait <- r }()
+	e.waitPendingID(ix.ID)
+	gone()
+	<-wait
+	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: t.Logf, Devices: e.d})
+	shortSupervise(t, s2)
+	noDirectionsTimers(s2)
+	s2.FleetUp(context.Background())
+	if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
+		t.Fatal("the restored card has no route to its leader")
+	}
+	s2.askTick(time.Now().Add(2 * askHoldFor)) // its leader has had its time
+	s2.askTick(time.Now().Add(3 * askHoldFor)) // the main conversation too: back to the leader
+	settleService(t, s2)
+	if n := e.pushesOf("ix1"); n != 0 {
+		t.Fatalf("a restored question was pushed %d times", n)
+	}
+	if got, pending := s2.pendingIx("ix1"); !pending || !got.Delegating {
+		t.Fatalf("the restored question left its supervisors: %+v %v", got, pending)
+	}
+	if _, ok := s2.routedTo("ix1", "lead1", false); !ok {
+		t.Fatal("the restored question is not parked with its leader")
 	}
 }
 

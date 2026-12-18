@@ -236,6 +236,15 @@ func (s *Service) escalatedCardOf(ctx context.Context, ix proto.Interaction) (es
 	}
 	return escalatedCard{}, false
 }
+
+// escalatedByID: card id itself went to the owner as an escalation (a fingerprint match is a recreated card).
+func (s *Service) escalatedByID(ctx context.Context, id string) bool {
+	s.ensureEscalatedLoaded(ctx)
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	c, ok := s.askUp.escalated[id]
+	return ok && time.Since(c.at) <= escalatedKeep
+}
 func (s *Service) wasEscalated(ctx context.Context, ix proto.Interaction) bool {
 	_, ok := s.escalatedCardOf(ctx, ix)
 	return ok
@@ -569,6 +578,11 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	forget := func() {}
 	if !routable(ix) { // the same statement again after its supervisor had it: the owner's, not another wake (claimDelegate)
 		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
+		if s.escalatedByID(lookup, ix.ID) { // announced again after a restart: the owner's still, on the app only
+			done()
+			s.tellApps(ix)
+			return true
+		}
 		f, fresh := s.claimDelegate(lookup, ix)
 		done()
 		if !fresh {
@@ -595,6 +609,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	p := s.fleet.interactions[ix.ID]
 	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
 		s.fleet.mu.Unlock()
+		forget()
 		return true
 	}
 	now := time.Now()

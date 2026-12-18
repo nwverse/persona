@@ -140,7 +140,7 @@ func (s *Service) claimDelegate(ctx context.Context, ix proto.Interaction) (forg
 // rememberDelegated keeps the answer the assistant gave for ix (claimDelegate's) in the events, so a restart keeps it.
 func (s *Service) rememberDelegated(ix proto.Interaction) {
 	if text := cardpolicy.AskText(ix.Questions); text != "" {
-		s.workEvent(ix.MachineID, ix.SessionID, "delegated", map[string]any{"text": text})
+		s.workEvent(ix.MachineID, ix.SessionID, "delegated", map[string]any{"text": text, "id": ix.ID}) // the id: the same card announced again after a restart is no repeat
 	}
 }
 
@@ -188,7 +188,8 @@ func (s *Service) loadDelegated(ctx context.Context) {
 	s.work.mu.Unlock()
 	for _, e := range events {
 		if text, _ := e.Detail["text"].(string); e.Kind == "delegated" && text != "" {
-			s.addDelegated([2]string{e.MachineID, e.SessionID}, delegatedAsk{text: text, at: e.At})
+			id, _ := e.Detail["id"].(string)
+			s.addDelegated([2]string{e.MachineID, e.SessionID}, delegatedAsk{text: text, at: e.At, id: id})
 		}
 	}
 }
