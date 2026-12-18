@@ -206,8 +206,8 @@ func (v *Supervision) externalPRWake() *TaskReview {
 
 func (v *Supervision) externalPRConflictWoke(prURL, headOID string) bool {
 	r := v.externalPRWake()
-	if r == nil || r.ExternalPR == nil || !r.ExternalPR.conflictWakes() || headOID == "" {
-		return false
+	if r == nil || r.ExternalPR == nil || r.ExternalPR.State != "open" || !r.ExternalPR.Conflicts || headOID == "" {
+		return false // callers ask only about a PR the task delivers: the wake's facts decide, as for one saved before Delivers
 	}
 	return r.ExternalPR.HeadOID == headOID && normalizePRKey(r.ExternalPR.URL) == normalizePRKey(prURL)
 }

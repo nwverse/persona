@@ -1410,11 +1410,31 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 			t.Fatalf("the waiting task was told to chase a review of a PR it does not deliver: %+v, %s", got, waiter.Supervision.State)
 		}
 	})
-	t.Run("conflict wake saved before the delivery flag", func(t *testing.T) {
-		if got := (externalPRObservation{URL: pr(14), State: "open", HeadOID: "head", Conflicts: true}).detail(todoParking(waiter)); strings.Contains(got, "pullrequestreview-0") {
-			t.Fatalf("an earlier conflict wake reads as a review: %q", got)
+}
+
+// A conflict wake saved before the delivery flag (#33404) reads Delivers false and is still the conflict it told: after
+// the upgrade the next PR pass at that head queues no second notice, the digest tells none, and the wake reads as a conflict.
+func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
+	s, _, _, ids := prRoleTasks(t, prWorker("delivery", proto.StopUser)) // its owner stopped the Agent: the conflict wakes the park
+	ctx, id := t.Context(), ids["delivery"]
+	s.setTaskStage(ctx, id, "review", externalPRSource)
+	_, parkErr := reviewErr(s, id, externalPRParkArgs(externalPRSource))
+	now := time.Now().UTC() // after the park, so each sweep reads the PR again
+	s.deploy.forge = &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true}}}
+	s.sweepPRStatuses(ctx, now)
+	_, saved, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		r := v.externalPRWake()
+		if r != nil {
+			r.ExternalPR.Delivers = false // as a hub from before the flag saved the conflict's wake
 		}
+		return r != nil
 	})
+	s.sweepPRStatuses(ctx, now.Add(deployRecheck))
+	_, told := s.digestEntry(ctx, prConflictSignal(id, externalPRSource, "head-x"), "")
+	wake, _ := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
+	if got := pendingKinds(s, id); !saved || told || !slices.Equal(got, []string{sigReview}) || !strings.Contains(wake.Detail, "merge conflicts at head head-x") {
+		t.Fatalf("the conflict the wake told is told again (%v): saved %v, pending %v, the digest tells it %v, wake %q", errors.Join(parkErr, err), saved, got, told, wake.Detail)
+	}
 }
 
 // A PR a task removed is no longer its own, even when a review of the task linked it or its stage still names it (the
