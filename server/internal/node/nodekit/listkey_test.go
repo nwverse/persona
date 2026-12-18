@@ -10,6 +10,15 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+func TestListKeyRuntimeDispatch(t *testing.T) {
+	list := []proto.Session{{SessionID: "worker", Hierarchy: &proto.SessionHierarchy{}}}
+	before := listKey(list)
+	list[0].Hierarchy.RuntimeDispatch = true
+	if listKey(list) == before {
+		t.Fatal("changing only dispatch evidence must republish the list")
+	}
+}
+
 func TestListKeyQueueDelivery(t *testing.T) {
 	row := proto.Session{Queued: []string{"same", "same"}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}
 	before := listKey([]proto.Session{row})

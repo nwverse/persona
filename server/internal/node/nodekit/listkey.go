@@ -78,6 +78,9 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			if h.RuntimeFollowup {
 				w.b.WriteString("followup|")
 			}
+			if h.RuntimeDispatch {
+				w.b.WriteString("dispatch|")
+			}
 			if h.ScheduledRun {
 				w.b.WriteString("scheduled|")
 			}
