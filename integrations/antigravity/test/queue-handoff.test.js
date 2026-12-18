@@ -201,6 +201,10 @@ async function startFixture(t, initialControl = {}, runtimeOpts = {}) {
       if (line.includes('"agy_queue_rpc_rejected"')) rejections.push(JSON.parse(line))
     },
     ...runtimeOpts,
+    // identity.stateDir honors PERSONA_HOME. Default it to empty so the boundary record resolves
+    // under the fixture home instead of a developer machine's real state root; a test may override
+    // via runtimeOpts.env to exercise a custom state root.
+    env: { ...process.env, PERSONA_HOME: '', ...(runtimeOpts.env || {}) },
   })
   let runtime = makeRuntime()
   t.after(() => runtime.stop())
@@ -276,8 +280,8 @@ function rejection(op, code, detail, queue_len) {
   return { event: 'agy_queue_rpc_rejected', op, code, detail, queue_len }
 }
 
-async function heldQueue(t) {
-  const fx = await startFixture(t)
+async function heldQueue(t, options) {
+  const fx = await startFixture(t, {}, options)
   const history = heldPromptExport(fx)
   const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
   const queue = async (text, id, options) => {
@@ -409,11 +413,12 @@ test('native image receipts require the cursor, caption and every image in order
   assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed')
 })
 
-function nativeQueue(t, text, images = []) {
+function nativeQueue(t, text, images = [], options) {
   const dir = mkdtempSync(join(tmpdir(), 'queue-text-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const events = []
   const q = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' }, {
+    ...options,
     log: line => events.push(JSON.parse(line)),
   })
   const input = { text, images, clientMsgId: 'relay' }
@@ -426,6 +431,104 @@ function nativeQueue(t, text, images = []) {
   mkdirSync(logs, { recursive: true })
   return { events, dir, brain, q, input, step, logs, check: steps => q.reconcile(SESSION, steps, () => false) }
 }
+
+// The node tests verify the same vectors with the real encoder. Keep the companion suite Node-only.
+const jpegEchoes = JSON.parse(readFileSync(new URL('./fixtures/jpeg-echo.json', import.meta.url)))
+const jpegDigest = async ({ mime, data }) => {
+  const sample = jpegEchoes.find(s => s.mime === mime && s.data === data)
+  return sample && createHash('sha256').update('image/jpeg\0' + sample.jpeg).digest('hex')
+}
+
+for (const { mime, data, jpeg: encoded } of jpegEchoes) {
+  test(`queued ${mime} confirms only its exact JPEG transcode and pins the receipt across restart`, async t => {
+    const { events, q, dir, brain, step, check } = nativeQueue(t, 'Compare', [{ mime, data }], { jpegDigest })
+    const uri = '.user_uploaded/photo.jpg'
+    const path = join(brain, uri)
+    mkdirSync(join(brain, '.user_uploaded'))
+    const other = jpegEchoes.find(s => s.mime !== mime).jpeg
+    const media = [{ mime_type: 'image/jpeg', uri }]
+    const native = { ...step, media }
+    writeFileSync(path, Buffer.from(other, 'base64')) // Same dimensions and encoder, different pixels.
+    assert.equal(await check([native]), undefined)
+    assert.equal(q.hasDispatch(SESSION), true)
+    assert.equal(events.at(-1).reason, 'mismatch')
+    writeFileSync(path, Buffer.from(encoded, 'base64'))
+    assert.equal(await check([{ ...step, media: [...media, ...media] }]), undefined)
+    assert.equal(await check([{ ...step, media: [{ mime_type: 'image/jpeg', data: encoded }] }]), undefined)
+    assert.deepEqual(await check([native]), [])
+    assert.equal(q.hasDispatch(SESSION), false)
+    const id = queue => queue.clientMsgId(SESSION, 11, step.content, 1, step.created_at, undefined, native)
+    assert.equal(id(q), 'relay')
+    const restarted = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+    restarted.restore(SESSION)
+    await restarted.reconcile(SESSION, [native], () => false)
+    assert.equal(id(restarted), 'relay')
+    writeFileSync(path, Buffer.from(other, 'base64'))
+    assert.equal(id(restarted), undefined)
+    await restarted.reconcile(SESSION, [native], () => false)
+    assert.equal(id(restarted), undefined)
+  })
+}
+
+test('a missing encoder or a file swap during encoding cannot confirm an upload', async t => {
+  const [{ mime, data, jpeg: encoded }, other] = jpegEchoes
+  for (const swap of [false, true]) {
+    const uri = '.user_uploaded/image.jpg'
+    const { q, brain, step, check } = nativeQueue(t, '', [{ mime, data }], swap ? {
+      jpegDigest: async image => {
+        writeFileSync(join(brain, uri), Buffer.from(other.jpeg, 'base64'))
+        return jpegDigest(image)
+      },
+    } : {})
+    mkdirSync(join(brain, '.user_uploaded'))
+    writeFileSync(join(brain, uri), Buffer.from(encoded, 'base64'))
+    const native = { ...step, media: [{ mime_type: 'image/jpeg', uri }] }
+    assert.equal(await check([native]), undefined)
+    assert.equal(q.lookup(SESSION, 'relay'), 'uncertain')
+  }
+})
+
+test('compact and full exports must agree byte for byte on a transcoded upload', async t => {
+  for (const explicit of [false, true]) {
+    const [{ mime, data, jpeg: encoded }, other] = jpegEchoes
+    const { q, brain, logs, step, check } = nativeQueue(t, 'abcdef', [{ mime, data }], { jpegDigest })
+    mkdirSync(join(brain, '.user_uploaded'))
+    const uri = '.user_uploaded/image.jpg'
+    writeFileSync(join(brain, uri), Buffer.from(encoded, 'base64'))
+    const compact = { ...step, content: 'a<truncated 4 bytes>f', truncated_fields: ['content'],
+      media: [{ mime_type: 'image/jpeg', uri }], ...(explicit ? { client_msg_id: 'relay' } : {}) }
+    const full = { ...step, media: [{ mime_type: 'image/jpeg', data: encoded }] }
+    const log = join(logs, 'transcript_full.jsonl')
+    if (!explicit) {
+      writeFileSync(log, JSON.stringify({ ...step, media: [{ mime_type: 'image/jpeg', data: other.jpeg }] }) + '\n')
+      assert.equal(await check([compact]), undefined)
+    }
+    writeFileSync(log, JSON.stringify(full) + '\n')
+    assert.deepEqual(await check([compact]), [])
+    for (const s of [compact, full]) {
+      assert.equal(q.clientMsgId(SESSION, 11, s.content, 1, s.created_at, undefined, s), 'relay')
+    }
+  }
+})
+
+test('a shifted dispatch still reconciles on a live history read without marking the queued tail', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t, { exportPollMs: 60_000 })
+  await queue('First', 'first')
+  await queue('Later', 'later')
+  await call('session.queue.send_now')
+  await until('only the unsent tail is visible', () => history.prompts().length === 2 && fx.row()?.queued?.length === 1, SLOW)
+  assert.deepEqual(fx.row().queued, ['Later'])
+  assert.equal(fx.row().queued_unconfirmed, undefined)
+  const snapshot = () => JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.ok(snapshot().inputs[0].dispatch)
+  await call('session.queue.edit', { keep: [0], expected_queue: ['Later'], expected_unconfirmed: [] })
+  await call('session.items')
+  history.input('First')
+  await call('session.items')
+  assert.deepEqual(snapshot().inputs.map(i => i.clientMsgId), ['later'])
+  assert.deepEqual(snapshot().receipts.map(r => r.clientMsgId), ['first'])
+  assert.deepEqual(history.prompts(), ['Opening turn', 'First'])
+})
 
 test('queue diagnostics redact payloads and log once per dispatch and reason', async t => {
   const { events, brain, q, input, step, check } = nativeQueue(t, 'Private prompt', [photo])
@@ -3748,6 +3851,85 @@ test('a persisted enabled write boundary keeps historical review queues gated', 
   await fx.restart()
   await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
   assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('a failed whole-queue migration does not persist upgraded keys before the blocking entry is edited away', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  const personaDir = join(fx.dir, '.persona')
+  mkdirSync(personaDir, { recursive: true })
+  // Two historical review heads followed by an un-recoverable orchestrator tail.
+  await queue('Review head one', 'partial-one')
+  await queue('Review head two', 'partial-two')
+  await queue('Orchestrator tail', 'partial-three', { orchestrator: { planner: 'p' } })
+  await until('three queued before shutdown', () => fx.row()?.queued?.length === 3)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(data.inputs.length, 3)
+  data.inputs[0].resumeKey = 'persona-resume-review:v1'
+  data.inputs[1].resumeKey = 'persona-resume-review:v1'
+  data.inputs[2].resumeKey = 'persona-resume-review:orchestrator:v1'
+  writeFileSync(path, JSON.stringify(data))
+  // The Node record currently proves the boundary is off, so the first two heads are eligible.
+  writeFileSync(join(personaDir, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await fx.restart()
+  // The orchestrator tail fails the all-or-nothing validation; nothing is dispatched.
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+  // Remove only the blocking tail through queue.edit, exactly as the UI recovery path does.
+  await call('session.queue.edit', { keep: [0, 1] })
+  // The earlier review markers must survive the failed migration and the edit persistence.
+  const afterEdit = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(afterEdit.inputs.length, 2)
+  assert.equal(afterEdit.inputs[0].resumeKey, 'persona-resume-review:v1')
+  assert.equal(afterEdit.inputs[1].resumeKey, 'persona-resume-review:v1')
+  // If the off proof is later revoked (boundary enabled) and the companion restarts, the two heads
+  // must still be review-gated rather than accepted as fingerprints migrated during the failed pass.
+  writeFileSync(join(personaDir, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: { mode: 'enforce' } }), { mode: 0o600 })
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
+test('the write-boundary record resolves through PERSONA_HOME like the Node state directory', async t => {
+  const customRoot = join(tmpdir(), `agy-custom-home-${process.pid}-${Date.now()}`)
+  mkdirSync(customRoot, { recursive: true })
+  t.after(() => rmSync(customRoot, { recursive: true, force: true }))
+  // The fixture passes env to createAgyRuntime; identity.stateDir honors PERSONA_HOME. The default
+  // fixture home record below says enforce (the old hard-coded path), while the PERSONA_HOME root the
+  // Node actually writes says off and must be the one read.
+  const fx = await startFixture(t, {}, { env: { PERSONA_HOME: customRoot } })
+  const history = heldPromptExport(fx)
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('first prompt held by ACP', () => history.prompts().length === 1, SLOW)
+  history.input('Opening turn')
+  const brain = join(fx.agyDir, 'brain', SESSION)
+  const journal = () => join(brain, readdirSync(brain).find(name => name.startsWith('.persona-queue-')))
+  // Wrong-root record (must not be read): enforce under the fixture home's default state root.
+  mkdirSync(join(fx.dir, '.persona'), { recursive: true })
+  writeFileSync(join(fx.dir, '.persona', 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: { mode: 'enforce' } }), { mode: 0o600 })
+  // Correct PERSONA_HOME record: off.
+  writeFileSync(join(customRoot, 'write-boundary.json'),
+    JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
+  await call('session.send', { assistant: true, text: 'Custom root head', client_msg_id: 'custom-1' })
+  await until('custom-root head queued', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const data = JSON.parse(readFileSync(journal(), 'utf8'))
+  data.inputs[0].resumeKey = 'persona-resume-review:v1'
+  writeFileSync(journal(), JSON.stringify(data))
+  await fx.restart()
+  await call('session.queue.send_now')
+  await until('head recovered via PERSONA_HOME off record', () => history.prompts().length === 2, SLOW)
+  history.input('Custom root head')
+  history.reply('Ok')
+  history.respond(1)
+  await until('custom-root queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Custom root head'])
+  rmSync(customRoot, { recursive: true, force: true })
 })
 
 test('a stored resumeKey that no longer matches current settings still refuses Send Now for review', async t => {

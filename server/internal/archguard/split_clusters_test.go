@@ -44,12 +44,13 @@ var movedClusters = []struct {
 	// The auto export check covers the whole API; Relay is in autoScanNameSkip because node root still declares the
 	// unrelated byte-pipe helper func Relay in attach.go (the subpackage Relay type is reached by selector).
 	{"node", "node/runtimerelay", nil, nil},
-	// The resident kernel seam and its injectable handles (W6-1 #34717) and the session authority/owner routing
-	// (#34753): Resident, Router, Table, Sessions, Owner, RecordStore/Handle and the private record writer. The root
-	// keeps the transitional B-class shim and wiring, which match no prefix and declare none of these exports:
-	// node.go holds the Resident field, assistant_keep.go is the live-assistant keep shell (its NewRouter/Router/Sessions
-	// are selector calls into this package), attach.go calls resident.New, runner_handover.go builds the Handle and
-	// RecordStore, assistant.go uses Owner, and resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
+	// The resident kernel and the session authority/owner routing (#34753): Resident, Router, Sessions, Owner and the
+	// private record writer/RecordStore. W6-5 removed the transitional Handle/Table skeletons and the
+	// processHotUpgrade container; the root keeps the wiring, which match no prefix and declare none of these
+	// exports: node.go holds the Resident field, assistant_keep.go is the live-assistant keep shell (its
+	// NewRouter/Router/Sessions are selector calls into this package), attach.go calls resident.New,
+	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
+	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
@@ -101,10 +102,11 @@ var movedClusters = []struct {
 		"codexhooks.go", "codexhooks_trust.go", "codex_projectsdb.go", "codex_live_tools.go",
 		"codex_models_cache.go", "globalhooks.go", "traex.go"}, nil},
 	// The Cursor ACP bridge/history/interactions/lock/permissions/protocol/route and cursor ask/hooks/pane cluster
-	// (#34345) moved whole into agentexec/cursor. The root keeps the *_wire.go and *_aliases_gen.go wiring shells
+	// (#34345) moved whole into agentexec/cursor. The root keeps the *_wire.go wiring shells
 	// (cursoracp_bridge_wire.go, cursoracp_route_wire.go, cursorask_wire.go, cursor_history_wire.go,
-	// cursorhooks_wire.go, cursor_pane_wire.go, cursor_probe_wire.go, cursor_state_wire.go, cursor_aliases_gen.go),
-	// so only the exact moved basenames are prefixes.
+	// cursorhooks_wire.go, cursor_pane_wire.go, cursor_probe_wire.go, cursor_state_wire.go). W6-5 (#33387)
+	// deleted the cursor_aliases_gen.go pure-alias shell and its call sites now bind the leaf's exported surface
+	// directly (cursor.E…); only the exact moved basenames are prefixes.
 	{"node", "agentexec/cursor", []string{"cursoracp_bridge.go", "cursoracp_history.go",
 		"cursoracp_interactions.go", "cursoracp_lock_unix.go", "cursoracp_lock_windows.go",
 		"cursoracp_permissions.go", "cursoracp_protocol.go", "cursoracp_route.go", "cursor_history.go",
@@ -123,13 +125,15 @@ var movedClusters = []struct {
 	{"node", "agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
 	// The AGY transcript file and the model-run account-stat platform files moved into agentexec/agy (#34235, #34336).
-	// The root keeps modelrun_agy_account.go (the importer), modelrun_agy_pool.go and agyaliases.go; the exact moved
-	// basenames are the prefixes.
+	// The root keeps modelrun_agy_pool.go and agyaliases.go as wiring; W6-5 (#33387) deleted the
+	// modelrun_agy_account.go pure-alias shell and call sites bind the leaf directly (agy.X), with the node GOOS
+	// composition agyEffectiveSignInStamp retained in launchercheck.go. The exact moved basenames are the prefixes.
 	{"node", "agentexec/agy", []string{"agytranscript.go", "modelrun_agy_stat_unix.go",
 		"modelrun_agy_stat_other.go"}, nil},
 	// The Hermdr/ORCA terminal host stream/launch/layout/sessions/watch and the orca close platform files moved into
-	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, orca_close_shim*.go,
-	// herdrinstall.go, hostorca_procs.go and orca_terminal_close.go as wiring, so the hostherdr/orca_close stems are
+	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, herdrinstall.go,
+	// hostorca_procs.go and orca_terminal_close.go as wiring; the W6-5 orca_close_shim*.go forwarders were removed
+	// and hostorca.go/launcher_refresh_darwin.go call termhost directly, so the hostherdr/orca_close stems are
 	// unsafe; only the exact moved basenames are prefixes.
 	{"node", "agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
@@ -164,9 +168,12 @@ var movedClusters = []struct {
 	// Session search prefilter and snippet rendering moved whole (#31825); sessions_search.go,
 	// sessions_search_codexapp.go and sessions_search_scan.go stay as the root scan wiring.
 	{"node", "node/sessionsearch", []string{"sessions_search_prefilter.go", "sessions_search_snippet.go"}, nil},
-	// The tailcat reader moved whole as tailcat.go into tailcatnode (#32156); no root tailcat*.go remains and node.go
-	// is the caller.
-	{"node", "node/tailcatnode", []string{"tailcat"}, nil},
+	// The network/diagnostics coarse domain (W8-1c #33387) absorbs the former node/machdiag micro-package whole (the
+	// bounded machine diagnosis / cache-cleanup catalog), the former node/tailcatnode micro-package (the tailcat
+	// endpoint reader), and the node root's low-coupling port/proxy/expose/tunnel/health/doctor pure cores. The root
+	// keeps the *Node-coupled watchers, RPC sockets and launch wiring as thin forwarders. The automatic export check
+	// locks every netdiag export out of the root.
+	{"node", "node/netdiag", nil, nil},
 	// The display inventory moved whole as displays.go into displays (#32156); browser.go, computer.go and
 	// lcu_status.go stay as root callers.
 	{"node", "node/displays", []string{"displays"}, nil},
@@ -205,6 +212,15 @@ var movedClusters = []struct {
 	// import cycle) and the Codex launch wiring, and move with the W8-2b boundary work. The automatic export check
 	// locks every secgate export out of the root.
 	{"node", "node/secgate", nil, nil},
+	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
+	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
+	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide
+	// peripheral enrichment) and the builtin.go ego route, and nodekit holds the shared pure helpers; the exact
+	// ".go" basenames do not match the retained browser_bridge.go shell. The automatic export check additionally locks
+	// the module's eight bridge entry points (Status/Install/Open/Cancel/Call/DownloadInfo/DownloadChunk/Cookies) out
+	// of the root, where the same-named core symbols do not exist.
+	{"node", "modules/computer-use/nodebrowser", []string{"browser.go", "browser_cookies.go", "browser_fill.go",
+		"browser_fill_frame.go", "browser_fill_otp.go", "browser_fill_page.go"}, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used. W8-1a (#33387) folded the flat node/toolpath micro-package into the coarse
 	// node/workspace domain; the row now locks its exports against node/workspace.
@@ -1019,6 +1035,18 @@ var movedClusters = []struct {
 	// task-decision verification call sites stay untouched; the root must not redeclare the exported rule names.
 	{"assistant", "assistant/relayfold", nil, []string{
 		"QuoteExcerpt", "QuoteNote", "QuotePlaceName", "QuoteTime",
+		// The relay once-id identity rules (#34788, Lane C2) moved from relay_once.go to relayfold/identity.go.
+		// The root keeps the relayMsg/relayMsgID/... projections and lowercase forwarders; the exported identity
+		// vocabulary must not be redeclared at the root.
+		"Identity", "NewIdentity", "MessageID", "LegacyMessageID", "SameLegacyContinuation", "MessageIDText",
+	}},
+	// The A2A JSON-RPC admission/error rules (#34788, Lane C2) moved from a2a_http.go to relaypriority/a2a_rpc.go,
+	// beside the package's other stateless A2A helpers. The root keeps the a2aRPCError DTO, the HTTP handler and
+	// lowercase aliases/forwarders; the six session sentinels stay in a2a.go and are injected as RPCErrors.
+	{"assistant", "assistant/relaypriority", nil, []string{
+		"ProtocolVersion", "JSONRPCVersion", "HTTPRequestAllowed", "ValidRequestID", "ValidHistoryLength",
+		"Settled", "RPCFailure", "RPCErrors", "NewRPCErrors", "RoleFull", "RoleScoped",
+		"ErrUnsupported", "ErrContent", "ErrPush", "CodeExtendedCard",
 	}},
 	// The logical input delivery-deadline parser and its accepted bounds (#34788, Lane C1) moved from
 	// logical_undelivered.go to logicalrow/deadline.go, beside the undelivered projection it feeds. The root keeps the
@@ -1043,6 +1071,41 @@ var movedClusters = []struct {
 		"injectSharePageMeta", "indexASCIICaseInsensitiveBytes", "shareOGDefaultTitle", "shareOGDescription",
 		"shareTitleTagRe", "shareSocialTagRe", "firstShareEligible", "publicIP", "sharedCarrier",
 	}},
+	// The published-artifact pure rules (#34788, Lane H4/H5): platform-path/method/write-route predicates, owner
+	// cookie naming/filtering/extraction/writing, response security headers and JSON framing, the state list /
+	// If-Match / key query parsers and their bounds, ReturnTo validation, online-status and document-navigation
+	// predicates, the caller permission rules, the state JSON projections, the HTML head-insertion runtime injector
+	// and the secret-content scanner moved from artifacts_state.go, artifacts_inject.go and artifacts_scan.go into
+	// hub/artifactrules, a library with no Host. artifacts_inject.go and artifacts_scan.go are deleted outright, so
+	// their file prefixes are locked too. Lane H5 then moved the whole artifacts_bundle.go ingestion pipeline
+	// (MIME allowlist, credential/path hygiene, absolute-asset warnings, file/manifest validation, content digest,
+	// ZIP top-level unwrap and safe extraction) into the same package; artifacts_bundle.go is deleted and its prefix
+	// locked. artifacts_state.go stays in the root for the HTTP handlers, *Hub state, Store/Bus, rate limiters, wire
+	// DTOs and routing, and calls the package through its exported entry points. The bundle pipeline now uses
+	// artifactrules.File directly (the root artifactFileInput record is gone); only the rate-limit ingress tests
+	// stay in artifacts_bundle_test.go.
+	{"hub", "hub/artifactrules", []string{"artifacts_inject", "artifacts_scan", "artifacts_bundle"}, []string{
+		"isArtifactPlatformPath", "artifactPublishingMethodAllowed", "artifactPublishingWriteRoute",
+		"artifactOwnerCookieName", "onlyArtifactOwnerCookie", "artifactOwnerSID", "setArtifactOwnerCookie",
+		"artifactOwnerCookie", "artifactOwnerDevCookie", "artifactStateHeader",
+		"artifactStateHeaders", "writeArtifactStateJSON", "artifactStateErrKeys", "artifactAuthHeaders",
+		"artifactStateListDefault", "artifactStateListMax", "artifactStateValuesMax", "artifactStateValuesBytes",
+		"parseArtifactStateList", "parseArtifactIfMatch", "artifactStateKeyParam",
+		"artifactModeOwner", "artifactModeVisitor", "artifactModePreview", "artifactStateCaller",
+		"artifactOnline", "artifactReturnTo", "artifactDocumentNavigation",
+		"isWellFormedArtifactToken",
+		"injectArtifactRuntime", "injectArtifactHeadScript", "artifactHeadInsertAt",
+		"artifactSecretRule", "artifactSecretRules", "isArtifactTextFile", "isPlaceholderSecret",
+		"maskSecretSnippet", "scanArtifactSecrets",
+		// Lane H5: the artifacts_bundle.go pipeline names that left under their old root names.
+		"artifactFileInput", "artifactAllowedExtMIME", "artifactMIMEForPath", "isArtifactCredentialPath",
+		"cleanArtifactRelPath", "rootRelativeAssetRE", "detectAbsoluteAssetWarnings",
+		"validateArtifactFiles", "validateArtifactManifestEntries", "computeArtifactContentSHA256",
+		"canUnwrapArtifactZipTopDir", "extractArtifactZip",
+		// Lane H5 also folded the adjacent stateless expiry/source-kind rules into the package. The root
+		// isValidArtifactSHA256 stays as a one-line forwarder to artifactrules.ValidSHA256Hex, like the H4 aliases.
+		"parseArtifactExpiryDays", "artifactSourceKindOf", "defaultArtifactSourceKind",
+	}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
@@ -1050,12 +1113,14 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // nodeChildPackageCeiling is the measured number of direct child production packages under
 // internal/node (the same admission scan TestInternalPackagesAdmission uses). W8-0 measured 53.
 // Main then added startreceipt (#33358, +1) while W8-1d folded readonlyguard and vizguard into
-// the coarse node/secgate domain and added secgate (net -1), holding main at 53. W8-1a (#33387)
-// adds the coarse node/workspace domain and folds the flat githunk, toolpath and diskmap
-// micro-packages into it (-3 leaves, +1 domain), so the tree is 51: two below the W8-0 line.
+// the coarse node/secgate domain and added secgate (net -1), holding main at 53. Two Wave 8
+// convergence cuts then landed together: W8-1a (#33387) added coarse node/workspace and folded
+// the flat githunk, toolpath and diskmap micro-packages into it (-3 leaves, +1 domain, net -2);
+// W8-1c (#33387) added coarse node/netdiag and folded node/machdiag and node/tailcatnode into
+// it (-2 leaves, +1 domain, net -1). The merged tree is 50, two below the W8-0 line, so the
+// ceiling is lowered to 50 in this coordinated change.
 // Wave 4-7 scattered the node root's execution domains into these fifty-odd one-off flat children,
 // many under 300 lines; Plan X+ (docs/architecture/control-plane-evolution.md, section 3,
-
 // "Domain-convergence guardrails") forbids growing that scatter further.
 //
 // The number is a ceiling, not a target: the count may only fall. Wave 8's coarse domain convergence (the planned
@@ -1066,7 +1131,7 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // route is refused; converge it into an existing bounded context or land the coarse domain with the old children
 // folded in. When a convergence change actually lowers the count, lower this ceiling in the same coordinated change;
 // never raise it on its own.
-const nodeChildPackageCeiling = 51
+const nodeChildPackageCeiling = 50
 
 // nodeChildPackages returns the scanned admission packages that are direct children of internal/node. The root
 // package internal/node itself is not counted: only the flat children the micro-package ratchet guards.
