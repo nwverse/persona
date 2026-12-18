@@ -94,6 +94,22 @@ func (c *Component) ObserveReadSource(ctx context.Context, st ports.LogicalConve
 	return err
 }
 
+// ReadHandoffSource reads a runtime summary and local transcript reference together.
+// A fresh session or a cached summary only needs the reference, which never crosses machines.
+func (c *Component) ReadHandoffSource(ctx context.Context, source logwire.Segment, target string, referenceOnly bool, out any) error {
+	local := source.MachineID != "" && source.MachineID == target
+	if referenceOnly && !local {
+		return nil
+	}
+	params := map[string]any{"session_id": source.SessionID}
+	if referenceOnly {
+		params["reference_only"] = true
+	} else if local {
+		params["include_reference"] = true
+	}
+	return c.PhysicalCall(histguard.WithLiveRead(ctx), source.MachineID, assistantwire.DeviceAssistantHandoff, params, out)
+}
+
 func (c *Component) PhysicalCall(ctx context.Context, machine, method string, p any, out any) error {
 	ctx = context.WithValue(ctx, histguard.LogicalSourceKey{}, true)
 	raw, err := json.Marshal(p)
@@ -346,6 +362,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 		if p.Turns > 0 && !forward {
 			params["turns"] = min(p.Turns, 10)
 		}
+		agyHandoff := handoff && (proto.AssistantEngineKind(seg.Engine) == "agy" || seg.Engine == "antigravity")
 		segCtx := logicalSegmentContext(ctx, seg, p.Strict)
 		stopSegments := false
 		var pager histguard.BackwardPager
@@ -417,7 +434,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 				if seg.State == "retired" {
 					projected.RetiredSegment = true
 				}
-				if handoff && (seg.Engine == "agy" || seg.Engine == "antigravity") && projected.Kind == proto.KindText && projected.Role == "user" {
+				if agyHandoff && projected.Kind == proto.KindText && projected.Role == "user" {
 					projected.Text = compat.CleanAgyHandoffUserText(projected.Text)
 				}
 				page.Items = append(page.Items, projected)
