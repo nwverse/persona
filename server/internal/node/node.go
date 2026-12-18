@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
@@ -44,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -159,13 +161,15 @@ type Node struct {
 	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
 	usageMap usageMapState
 
-	home          string
-	listHomeAlias listHomeAlias
-	sessionScope  *nodeSessionScope
-	dir           string // ~/.persona
-	exe           string // this program's file, links followed: what an update replaces ("" in tests: bin)
-	bin           string // the spelling of this program handed to the processes it starts (selfprogram.go)
-	uid           string // the computer's own id (machineuid.go); empty when it could not be read or made
+	home                string
+	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
+	pruneBeforeRelock   func() // test seam: mutate liveness/configuration after disk checks and before relocking
+	listHomeAlias       listHomeAlias
+	sessionScope        *nodeSessionScope
+	dir                 string // ~/.persona
+	exe                 string // this program's file, links followed: what an update replaces ("" in tests: bin)
+	bin                 string // the spelling of this program handed to the processes it starts (selfprogram.go)
+	uid                 string // the computer's own id (machineuid.go); empty when it could not be read or made
 
 	// signingOnce caches the darwin code-signing probe behind node.info (#21415); signingProbe is a test seam.
 	signingOnce   sync.Once
@@ -705,7 +709,7 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		dir:     dir,
 		exe:     exe,
 		bin:     bin,
-		logger:  log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 		files:   map[string]*transcript.File{},
 		paths:   map[string]string{},
 		watches: map[string]*watch{},
@@ -718,11 +722,15 @@ func New(version string, bindings ...func(*Methods, string, string, *log.Logger)
 		modes:    map[string]sessionModes{},
 		driving:  map[string]bool{},
 		events:   newHerdrEvents(),
-		cdirs:    newClaudeDirs(),
-		hooks:    newHookTurns(),
-		codices:  newCodexRegistry(),
-		runtimes: newRuntimeRegistry(),
-		screens:  newScreenLogins(),
+		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
+		// isolated Codex fixture lives under the short /tmp root for socket length.
+		// Production keeps the temporary-home protection (#34815).
+		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
+		cdirs:               newClaudeDirs(),
+		hooks:               newHookTurns(),
+		codices:             newCodexRegistry(),
+		runtimes:            newRuntimeRegistry(),
+		screens:             newScreenLogins(),
 	}
 	for _, bind := range bindings {
 		bind(n.methods(), home, dir, n.logger)
@@ -2682,7 +2690,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			tab = *p.TabName
 		}
 		rp = runtimeStartParams{Cwd: p.Cwd, Prompt: taskFallback(taskFallback(p.Prompt, p.TaskInstructions), p.TaskAttachments), Launcher: p.Launcher, Model: p.Model, PermissionMode: p.PermissionMode,
-			Effort: p.Effort, PlanThen: p.PlanThen, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
+			Effort: p.Effort, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Orchestrator: p.Orchestrator, WorkspaceID: p.WorkspaceID, DesktopProjectID: p.DesktopProjectID, Resume: p.ResumeSessionID, AgentType: p.AgentType, ClientMsgID: p.ClientMsgID, Images: runtimeImages, RequireLauncher: p.RequireLauncher, DeferMCP: p.DeferMCP}
 		if (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) &&
 			strings.TrimSpace(p.Prompt) == "" && strings.TrimSpace(p.TaskAttachments) == "" {
 			// Platform instructions configure a task; they are not a desktop conversation's first message.
@@ -2766,6 +2774,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// The terminal worker owns the echo, including when the RPC returns before it starts.
 		terminalEcho := echo
 		echo = nil
+		if n.startAgentType(p.Launcher, p.AgentType) == agyAgent &&
+			(p.EnforceReadonly || (p.ResumeSessionID != "" && n.isDispatchReadonly(p.ResumeSessionID))) {
+			return nil, readonlyStartUnsupported()
+		}
 		if p.Async && p.ResumeSessionID == "" && n.startAgentType(p.Launcher, p.AgentType) == "claude" {
 			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
 			return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
@@ -2895,16 +2907,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if !isSyntheticSegmentMsgID(opts.ClientMsgID) {
 			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
+		sctx = runtimeextras.WithOnceID(sctx, opts.OnceID)
 		sctx = withSupervisionDelivery(sctx, p.MessageSource)
 		n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
-		sctx, queued := withSendQueued(sctx)
+		sctx, queued := sessionexec.WithQueueReceipt(sctx)
 		if p.SessionID == "" && p.NewSessionID == "" && p.OpID != "" {
 			existing, finishOp, err := n.beginStartOp(ctx, p.OpID)
 			if err != nil {
 				return nil, err
 			}
 			if existing != nil {
-				return n.assistantSendResult(existing.SessionID, false), nil
+				return n.assistantSendResult(existing.SessionID, sessionexec.QueueReceipt{}), nil
 			}
 			defer func() {
 				var sess *proto.Session
@@ -2932,20 +2945,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			return n.assistantSendResult(id, *queued), err
 		}
-		var once struct {
-			OnceID string `json:"once_id"`
-		}
-		_ = json.Unmarshal(params, &once)
-		if p.NewSessionID == "" && p.SessionID != "" && (once.OnceID != "" || opts.ClientMsgID != "") {
-			// A message its sender may try again under the same once_id or logical client_msg_id (relay_once.go,
-			// logical_calls.go): sent once and receipted so assistant.segment.input can reconcile an in-doubt reply
-			// without tagging relay/internal transcript lines as owner messages.
-			dedupKey := once.OnceID
-			if dedupKey == "" {
-				dedupKey = opts.ClientMsgID
-			}
+		if dedupKey := runtimeextras.ResolveAssistantDedupKey(opts.OnceID, opts.ClientMsgID); p.NewSessionID == "" && p.SessionID != "" && dedupKey != "" {
 			var id string
-			err := n.execution().Deliveries().Once(dedupKey, func() (err error) {
+			cachedQueued, err := n.execution().Deliveries().OnceQueued(dedupKey, func() (sessionexec.QueueReceipt, error) {
+				var err error
 				id, err = send()
 				if err == nil {
 					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
@@ -2953,18 +2956,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						n.recordSegmentInput(id, opts.ClientMsgID)
 					}
 				}
-				return err
+				return *queued, err
 			})
 			if err == nil {
 				if id == "" {
-					id = p.SessionID // the same message asked again while it went: the conversation it went to
+					id = p.SessionID
 				}
 				n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
 				if id != p.SessionID {
 					n.recordSegmentInput(id, opts.ClientMsgID)
 				}
 			}
-			return round.answer(n.assistantSendResult(id, *queued)), err
+			return round.answer(n.assistantSendResult(id, cachedQueued)), err
 		}
 		if p.NewSessionID == "" || opts.ClientMsgID == "" {
 			id, err := send()
