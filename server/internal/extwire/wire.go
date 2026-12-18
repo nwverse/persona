@@ -100,6 +100,7 @@ var Routes = []string{
 	"/api/v1/iphone",
 	"/api/v1/iphone/",
 	"/api/v1/error-reports",
+	"/api/v1/telemetry/web", // the web app's own timings, while the manager sends telemetry (feature telemetry)
 	"/api/v1/subscriptions",
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
