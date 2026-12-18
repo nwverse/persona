@@ -129,6 +129,18 @@ type historyAnchorsCache struct {
 	fullBytes      int64
 	maxAppendBytes int64
 	fullWrites     int
+
+	// Bounded in-memory LRU cache state (anchor_lru.go). When backingPath is set and the store
+	// exceeds maxEntries or maxBytes, Anchors/anchorIndex are released and hot chats stay in lru
+	// while evicted chats reload on demand from backingPath.
+	backingPath string
+	maxEntries  int
+	maxBytes    int64
+	lru         *anchorChatLRU
+	chatSources map[string]string
+	chatOrder   []string
+	evicted     bool
+	reloadCount int64
 }
 
 // since is how far back the gathered years go.
@@ -185,7 +197,7 @@ func loadHistoryAnchors(data, source string) (*historyAnchorsCache, error) {
 }
 
 func sanitizeHistoryAnchor(a *history.HistoryAnchor) {
-	if a.Message == nil {
+	if a.Message == nil || len(a.Message.SenderHandles) == 0 {
 		return
 	}
 	m := *a.Message // identity hints are kept in memory only
@@ -219,6 +231,7 @@ func (c *historyAnchorsCache) dedupeAnchors() {
 			out = append(out, a) // not usable as a search anchor; leave untouched rather than deleting user data
 			continue
 		}
+		c.recordChat(a.Chat, a.Source)
 		k := historyAnchorKey{chat: a.Chat, position: a.Position}
 		if i, ok := c.anchorIndex[k]; ok {
 			mergeHistoryAnchor(&out[i], a)
@@ -228,11 +241,55 @@ func (c *historyAnchorsCache) dedupeAnchors() {
 		out = append(out, a)
 	}
 	c.Anchors = out
+	if c.lru != nil {
+		c.lru = newAnchorChatLRU()
+		for _, a := range c.Anchors {
+			if a.Chat != "" && a.Position != "" {
+				c.lru.merge(a, true)
+			}
+		}
+	}
 }
 
 // Only new keys raise hit counts. Queue the merged value once per changed
 // key so overlapping pages with identical results add no anchor payload.
 func (c *historyAnchorsCache) addAnchor(a history.HistoryAnchor) (added, upgraded bool) {
+	if a.Chat == "" || a.Position == "" {
+		return false, false
+	}
+	if c.evicted {
+		_, knownChat := c.chatSources[a.Chat]
+		c.recordChat(a.Chat, a.Source)
+		if c.lru != nil {
+			if b := c.lru.get(a.Chat); b != nil && b.complete {
+				var merged history.HistoryAnchor
+				merged, added, upgraded = c.lru.merge(a, true)
+				if added || upgraded {
+					c.queuePendingAnchor(merged)
+				}
+				return added, upgraded
+			}
+			if !knownChat {
+				var merged history.HistoryAnchor
+				merged, added, upgraded = c.lru.merge(a, true)
+				if added || upgraded {
+					c.queuePendingAnchor(merged)
+				}
+				return added, upgraded
+			}
+		}
+		k := historyAnchorKey{chat: a.Chat, position: a.Position}
+		if c.pendingAnchorIndex == nil {
+			c.pendingAnchorIndex = make(map[historyAnchorKey]int)
+		}
+		if i, ok := c.pendingAnchorIndex[k]; ok {
+			return false, mergeHistoryAnchor(&c.pendingAnchors[i], a)
+		}
+		sanitizeHistoryAnchor(&a)
+		c.pendingAnchorIndex[k] = len(c.pendingAnchors)
+		c.pendingAnchors = append(c.pendingAnchors, a)
+		return true, false
+	}
 	added, upgraded = c.mergeAnchor(a)
 	if added || upgraded {
 		k := historyAnchorKey{chat: a.Chat, position: a.Position}
@@ -246,16 +303,33 @@ func (c *historyAnchorsCache) mergeAnchor(a history.HistoryAnchor) (added, upgra
 	if a.Chat == "" || a.Position == "" {
 		return false, false
 	}
+	c.recordChat(a.Chat, a.Source)
+	if c.evicted {
+		if c.lru != nil {
+			if b := c.lru.get(a.Chat); b != nil && b.complete {
+				_, added, upgraded = c.lru.merge(a, true)
+				return added, upgraded
+			}
+		}
+		return true, false
+	}
 	if c.anchorIndex == nil {
 		c.dedupeAnchors()
 	}
 	k := historyAnchorKey{chat: a.Chat, position: a.Position}
 	if i, ok := c.anchorIndex[k]; ok {
-		return false, mergeHistoryAnchor(&c.Anchors[i], a)
+		upgraded = mergeHistoryAnchor(&c.Anchors[i], a)
+		if c.lru != nil {
+			c.lru.merge(a, true)
+		}
+		return false, upgraded
 	}
 	sanitizeHistoryAnchor(&a)
 	c.anchorIndex[k] = len(c.Anchors)
 	c.Anchors = append(c.Anchors, a)
+	if c.lru != nil {
+		c.lru.merge(a, true)
+	}
 	return true, false
 }
 
@@ -481,17 +555,59 @@ func (c *historyAnchorsCache) recountYearHits(y *historyAnchorYear, catchAll boo
 	for i := range y.Periods {
 		y.Periods[i].Hits = 0
 	}
-	for _, a := range c.Anchors {
-		at := historyAnchorAt(a)
+	countOne := func(at time.Time) {
 		j := y.periodIndexAt(at)
 		if j < 0 {
 			insideYear := !at.IsZero() && !at.Before(y.Since) && !at.After(y.Until)
 			if !insideYear && !catchAll {
-				continue
+				return
 			}
 			j = 0
 		}
 		y.Periods[j].Hits++
+	}
+	if !c.evicted {
+		for _, a := range c.Anchors {
+			countOne(historyAnchorAt(a))
+		}
+		aggregateHistoryAnchorYear(y)
+		return
+	}
+	seen := make(map[historyAnchorKey]time.Time)
+	observe := func(a history.HistoryAnchor) {
+		at := historyAnchorAt(a)
+		if a.Chat == "" || a.Position == "" {
+			countOne(at)
+			return
+		}
+		k := historyAnchorKey{chat: a.Chat, position: a.Position}
+		if prev, ok := seen[k]; ok {
+			if prev.IsZero() && !at.IsZero() {
+				seen[k] = at
+			}
+			return
+		}
+		seen[k] = at
+	}
+	if c.backingPath != "" {
+		_, _, _ = streamAnchorFile(
+			c.backingPath,
+			func(historyAnchorMeta) {},
+			func(historyAnchorDelta) {},
+			observe,
+		)
+	} else if c.lru != nil {
+		for _, b := range c.lru.byChat {
+			for _, a := range b.anchors {
+				observe(a)
+			}
+		}
+	}
+	for _, a := range c.pendingAnchors {
+		observe(a)
+	}
+	for _, at := range seen {
+		countOne(at)
 	}
 	aggregateHistoryAnchorYear(y)
 }
@@ -920,7 +1036,7 @@ func (d *historyDriver) addUnlisted(ctx context.Context, cache *historyAnchorsCa
 	if err != nil || !ok {
 		return false, halt(false, "plan_gone")
 	}
-	added := unlistedChats(p, cache.Anchors)
+	added := cache.unlistedChats(p)
 	if len(added) == 0 {
 		return false, nil
 	}
@@ -974,9 +1090,13 @@ func addDroppedPositions(have, add []int64) []int64 {
 // Fallback is left empty, and non-numeric positions wait for cache.Done before falling back to AnchorFilter.
 // Once cache.Done is true, Fallback is populated before window finalization and an empty chat (no anchors and
 // no fallback years) transitions to HistoryDone.
-func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *history.HistoryState, dropped map[int64]bool) (changed, nonNumeric bool) {
+func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *history.HistoryState, dropped map[int64]bool) (changed, nonNumeric bool, err error) {
 	if st.Positions == nil && st.Filter != nil {
-		return false, false
+		return false, false, nil
+	}
+	chatAnchors, err := cache.anchorsForChat(w.chat.ID)
+	if err != nil {
+		return false, false, err
 	}
 	var isDropped map[int64]bool
 	if len(dropped) > 0 || (st.Positions != nil && len(st.Positions.Dropped) > 0) {
@@ -1001,7 +1121,7 @@ func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *his
 	cut := e.CutoffFor(w.need.Days)
 	var hits []history.PositionAnchor
 	hitIdx := map[int64]int{}
-	for _, a := range cache.Anchors {
+	for _, a := range chatAnchors {
 		if a.Chat != w.chat.ID {
 			continue
 		}
@@ -1013,9 +1133,9 @@ func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *his
 		if err != nil || p < 0 {
 			if cache.Done && st.Positions == nil {
 				st.Filter = &history.AnchorFilterState{} // not numbers: read backwards through the filter
-				return true, true
+				return true, true, nil
 			}
-			return false, true
+			return false, true, nil
 		}
 		if !mine && isDropped[p] {
 			continue
@@ -1034,7 +1154,7 @@ func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *his
 	psWasNil := ps == nil
 	if psWasNil {
 		if !cache.Done && len(hits) == 0 {
-			return false, false
+			return false, false, nil
 		}
 		ps = &history.PositionState{}
 		st.Positions = ps
@@ -1090,7 +1210,7 @@ func (cache *historyAnchorsCache) syncPositions(e Assets, w historyWork, st *his
 			}
 		}
 	}
-	return changed, false
+	return changed, false, nil
 }
 
 // hasUnreadWindow reports whether any anchor window still has positions not covered by have.
@@ -1121,8 +1241,8 @@ func (d *historyDriver) personalStateReadyDuringSearch(e Assets, w historyWork, 
 		cp.Fallback = slices.Clone(st.Positions.Fallback)
 		probe.Positions = &cp
 	}
-	_, nonNumeric := anchors.syncPositions(e, w, &probe, d.droppedMentionsFor(w.chat.ID))
-	if nonNumeric || probe.Positions == nil || len(probe.Positions.Anchors) == 0 {
+	_, nonNumeric, err := anchors.syncPositions(e, w, &probe, d.droppedMentionsFor(w.chat.ID))
+	if err != nil || nonNumeric || probe.Positions == nil || len(probe.Positions.Anchors) == 0 {
 		return false
 	}
 	return hasUnreadWindow(probe.Positions.Have, historyWindows(probe.Positions.Anchors, w.need.Context, w.need.MentionContext))
@@ -1716,10 +1836,14 @@ func (d *historyDriver) unreadableHits(ctx context.Context, e Assets, w historyW
 	}
 	cut := e.CutoffFor(w.need.Days)
 	rules := e.Selection().Anchors(d.source, w.chat.FiledAs)
+	chatAnchors, err := w.cache.anchorsForChat(w.chat.ID)
+	if err != nil {
+		return failed(ctx, "anchors_unreadable", err)
+	}
 	var msgs []history.SourceMessage
 	seen := map[string]bool{}
 	nearMine := map[string]bool{}
-	for _, a := range w.cache.Anchors {
+	for _, a := range chatAnchors {
 		if a.Chat != w.chat.ID || a.Message == nil || !a.At.IsZero() && a.At.Before(cut) {
 			continue
 		}

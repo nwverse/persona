@@ -100,13 +100,13 @@ func (d *historyDriver) completion(source string, p Plan, info *history.ArchiveS
 	if info != nil && info.HistoryAnchors {
 		u := unlistedNeed(sel, source)
 		if personal || u.Read {
-			cache, err := loadHistoryAnchors(d.data, source)
-			if err != nil || !cache.Done || (u.Read && u.Days > 0 && e != nil && !cache.covers(e.CutoffFor(u.Days))) {
+			summary, err := loadHistoryAnchorsSummary(d.data, source)
+			if err != nil || !summary.Done || (u.Read && u.Days > 0 && e != nil && !summary.covers(e.CutoffFor(u.Days))) {
 				return ""
 			}
 			// The last search page can be durable before the plan update,
 			// even if every listed chat already finished.
-			if u.Read && len(unlistedChats(p, cache.Anchors)) > 0 {
+			if u.Read && len(summary.unlistedChats(p)) > 0 {
 				return ""
 			}
 		}

@@ -10,8 +10,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// ManagerWriterLeaseKey is the manager settings key holding the active single-writer lease and monotonic epoch.
+// ManagerWriterLeaseKey is the lease key identifying the active single-writer lease and monotonic epoch.
 const ManagerWriterLeaseKey = "assistant.writer_lease"
+
+// managerWriterLeasesTable holds single-writer leases in a dedicated lightweight table so renewals and
+// write fences are isolated from large JSONB settings rows, settings TOAST autovacuum truncations, and
+// settings table-level absence fences.
+const managerWriterLeasesTable = "manager_writer_leases"
 
 // ErrWriterLeaseLost reports that this manager's writer lease was superseded by a newer epoch, expired, or released.
 var ErrWriterLeaseLost = errors.New("manager writer lease lost")
@@ -163,37 +168,79 @@ func (d *DB) acquireManagerWriterLease(ctx context.Context, holder string, ttl t
 	ttl = clampWriterLeaseTTL(ttl)
 	token := leaseRandom()
 	op := "acquire"
-	where := `WHERE COALESCE((s.value->>'released')::boolean, false) = true
-		OR (s.value->>'expires_at')::timestamptz <= clock_timestamp()
-		OR s.value->>'holder' = $2::text`
+	where := `WHERE l.released = true
+		OR l.expires_at <= clock_timestamp()
+		OR l.holder = $2::text
+		OR ($6::boolean AND l.epoch <= $5::bigint)`
 	if force {
 		op = "takeover"
 		where = ""
 	}
 	l := &ManagerWriterLease{Holder: holder, Token: token}
 	err := d.withWriterLeaseConn(ctx, op, func(ctx context.Context, conn *pgxpool.Conn) error {
-		err := conn.QueryRow(ctx, `INSERT INTO `+d.settingsTable()+` AS s (key, value, updated_at)
-		VALUES ($1, jsonb_build_object(
-			'epoch', 1,
-			'holder', $2::text,
-			'token', $3::text,
-			'acquired_at', to_jsonb(clock_timestamp()),
-			'expires_at', to_jsonb(clock_timestamp() + make_interval(secs => $4)),
-			'released', false
-		), now())
-		ON CONFLICT (key) DO UPDATE SET
-			value = jsonb_build_object(
-				'epoch', COALESCE((s.value->>'epoch')::bigint, 0) + 1,
-				'holder', $2::text,
-				'token', $3::text,
-				'acquired_at', to_jsonb(clock_timestamp()),
-				'expires_at', to_jsonb(clock_timestamp() + make_interval(secs => $4)),
-				'released', false
-			),
+		// Check whether an N-1 binary wrote a lease row into legacy settings (e.g. during
+		// a rolling upgrade or after a rollback). Only acquire/takeover inspects settings;
+		// steady-state renewals, reclaims, releases, and write fences never touch settings.
+		var legacyEpoch int64
+		var legacyHolder string
+		var legacyReleased bool
+		var legacyLive bool
+		legacyErr := conn.QueryRow(ctx, `SELECT
+			COALESCE(CASE WHEN jsonb_typeof(value) = 'object' AND COALESCE(value->>'epoch', '') ~ '^[1-9][0-9]{0,17}$'
+				THEN (value->>'epoch')::bigint END, 0),
+			CASE WHEN jsonb_typeof(value) = 'object' THEN COALESCE(value->>'holder', '') ELSE '' END,
+			CASE WHEN jsonb_typeof(value) = 'object' AND lower(COALESCE(value->>'released', '')) IN ('true', 'false')
+				THEN (value->>'released')::boolean ELSE false END,
+			CASE WHEN jsonb_typeof(value) = 'object' AND COALESCE(value->>'expires_at', '') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+				THEN (value->>'expires_at')::timestamptz > clock_timestamp() ELSE false END
+			FROM `+d.settingsTable()+`
+			WHERE key = $1`, ManagerWriterLeaseKey).Scan(&legacyEpoch, &legacyHolder, &legacyReleased, &legacyLive)
+		if legacyErr != nil && !errors.Is(legacyErr, pgx.ErrNoRows) {
+			return legacyErr
+		}
+		legacyReleasedCur := false
+		if legacyErr == nil && legacyEpoch > 0 {
+			var curEpoch int64
+			curErr := conn.QueryRow(ctx, `SELECT epoch FROM `+managerWriterLeasesTable+` WHERE lease_key = $1`,
+				ManagerWriterLeaseKey).Scan(&curEpoch)
+			if curErr != nil && !errors.Is(curErr, pgx.ErrNoRows) {
+				return curErr
+			}
+			if !force && legacyEpoch >= curEpoch && !legacyReleased && legacyLive && legacyHolder != holder {
+				l = nil
+				return nil
+			}
+			legacyReleasedCur = legacyReleased && legacyEpoch >= curEpoch
+		}
+
+		args := []any{ManagerWriterLeaseKey, holder, token, ttl.Seconds(), legacyEpoch}
+		if !force {
+			args = append(args, legacyReleasedCur)
+		}
+		err := conn.QueryRow(ctx, `INSERT INTO `+managerWriterLeasesTable+` AS l (
+			lease_key, epoch, holder, token, acquired_at, expires_at, released, updated_at
+		)
+		VALUES (
+			$1,
+			GREATEST($5::bigint, 0) + 1,
+			$2::text,
+			$3::text,
+			clock_timestamp(),
+			clock_timestamp() + make_interval(secs => $4),
+			false,
+			now()
+		)
+		ON CONFLICT (lease_key) DO UPDATE SET
+			epoch = GREATEST(l.epoch, $5::bigint) + 1,
+			holder = $2::text,
+			token = $3::text,
+			acquired_at = clock_timestamp(),
+			expires_at = clock_timestamp() + make_interval(secs => $4),
+			released = false,
 			updated_at = now()
 		`+where+`
-		RETURNING (value->>'epoch')::bigint, (value->>'expires_at')::timestamptz`,
-			ManagerWriterLeaseKey, holder, token, ttl.Seconds()).Scan(&l.Epoch, &l.ExpiresAt)
+		RETURNING epoch, expires_at`,
+			args...).Scan(&l.Epoch, &l.ExpiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			l = nil
 			return nil
@@ -233,20 +280,23 @@ func (d *DB) extendManagerWriterLease(ctx context.Context, l *ManagerWriterLease
 	}
 	var expiresAt time.Time
 	// A write can report expiry after the renewal loop has already extended the lease.
+	// Updating only expires_at and updated_at (neither part of any unique index) takes FOR NO KEY UPDATE,
+	// so renewals do not block on same-holder write transactions holding FOR KEY SHARE while still
+	// serializing against Acquire, Takeover, and Release (which update unique-indexed columns and take FOR UPDATE).
 	err := d.withWriterLeaseConn(ctx, op, func(ctx context.Context, conn *pgxpool.Conn) error {
-		err := conn.QueryRow(ctx, `UPDATE `+d.settingsTable()+`
-		SET value = jsonb_set(value, '{expires_at}', to_jsonb(GREATEST(
+		err := conn.QueryRow(ctx, `UPDATE `+managerWriterLeasesTable+`
+		SET expires_at = GREATEST(
 			clock_timestamp() + make_interval(secs => $5),
-			CASE WHEN $6::boolean THEN (value->>'expires_at')::timestamptz END
-		))),
+			CASE WHEN $6::boolean THEN expires_at END
+		),
 		    updated_at = now()
-		WHERE key = $1
-		  AND value->>'holder' = $2
-		  AND value->>'token' = $3
-		  AND (value->>'epoch')::bigint = $4
-		  AND COALESCE((value->>'released')::boolean, false) = false
-		  AND ($6::boolean OR (value->>'expires_at')::timestamptz > clock_timestamp())
-		RETURNING (value->>'expires_at')::timestamptz`,
+		WHERE lease_key = $1
+		  AND holder = $2
+		  AND token = $3
+		  AND epoch = $4
+		  AND released = false
+		  AND ($6::boolean OR expires_at > clock_timestamp())
+		RETURNING expires_at`,
 			ManagerWriterLeaseKey, l.Holder, l.Token, l.Epoch, ttl.Seconds(), allowExpired).Scan(&expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrWriterLeaseLost
@@ -272,34 +322,37 @@ func (d *DB) ReleaseManagerWriterLease(ctx context.Context, l *ManagerWriterLeas
 		return nil
 	}
 	return d.withWriterLeaseConn(ctx, "release", func(ctx context.Context, conn *pgxpool.Conn) error {
-		_, err := conn.Exec(ctx, `UPDATE `+d.settingsTable()+`
-		SET value = jsonb_set(value, '{released}', 'true'::jsonb),
+		_, err := conn.Exec(ctx, `UPDATE `+managerWriterLeasesTable+`
+		SET released = true,
 		    updated_at = now()
-		WHERE key = $1
-		  AND value->>'holder' = $2
-		  AND value->>'token' = $3
-		  AND (value->>'epoch')::bigint = $4`,
+		WHERE lease_key = $1
+		  AND holder = $2
+		  AND token = $3
+		  AND epoch = $4
+		  AND released = false`,
 			ManagerWriterLeaseKey, l.Holder, l.Token, l.Epoch)
 		return err
 	})
 }
 
 // checkWriterLeaseTx atomically verifies inside tx that l is still the live, active writer epoch.
-// Locking the lease row FOR SHARE allows concurrent writes from the same holder while serializing against
-// a takeover or release (which updates the lease row), closing any window between lease check and commit.
+// Locking the lease row FOR KEY SHARE allows concurrent writes and non-key expiry renewals (FOR NO KEY UPDATE)
+// from the same holder while still serializing against Acquire, Takeover, and Release (which modify
+// unique-indexed epoch/released columns and therefore take FOR UPDATE), closing any window between lease
+// check and commit.
 func (d *DB) checkWriterLeaseTx(ctx context.Context, tx pgx.Tx, l *ManagerWriterLease) error {
 	if l == nil || d.sets == HubSet {
 		return nil
 	}
 	var one int
-	err := tx.QueryRow(ctx, `SELECT 1 FROM `+d.settingsTable()+`
-		WHERE key = $1
-		  AND value->>'holder' = $2
-		  AND value->>'token' = $3
-		  AND (value->>'epoch')::bigint = $4
-		  AND COALESCE((value->>'released')::boolean, false) = false
-		  AND (value->>'expires_at')::timestamptz > clock_timestamp()
-		FOR SHARE`,
+	err := tx.QueryRow(ctx, `SELECT 1 FROM `+managerWriterLeasesTable+`
+		WHERE lease_key = $1
+		  AND holder = $2
+		  AND token = $3
+		  AND epoch = $4
+		  AND released = false
+		  AND expires_at > clock_timestamp()
+		FOR KEY SHARE`,
 		ManagerWriterLeaseKey, l.Holder, l.Token, l.Epoch).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrWriterLeaseLost
