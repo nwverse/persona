@@ -115,29 +115,17 @@ func (c *Component) PageToolListed(ctx context.Context, machine, session string,
 }
 
 // PageToolListedChecked also returns identity-read failures. With one, an attested routine gets no list and any other
-// caller gets tools without the page-routine-dependent ones (withoutPageRoutineTools): only those fail closed, every
+// caller gets tools without the page-routine-dependent ones: only those fail closed, every
 // other tool stays listed. Discovery must not turn that list into a cacheable one (mcpdiscovery gives it no revision).
 func (c *Component) PageToolListedChecked(ctx context.Context, machine, session string, tools []proto.Tool) ([]proto.Tool, error) {
 	if routine, routinePage, ok, err := c.host.PageRoutineOf(ctx, machine, session); err != nil {
 		if pageRoutineAttested(ctx) {
 			return nil, err
 		}
-		return withoutPageRoutineTools(tools), err
+		return routineTools(tools, "", false), err
 	} else if ok {
 		page, _, _, _, allowedErr := c.host.PageRoutineGrant(ctx, machine, session, routine, routinePage, "", "", true)
-		out := make([]proto.Tool, 0, len(tools))
-		for _, t := range tools {
-			switch {
-			case pageRoutineRefusedTool(t.Name):
-				continue
-			case t.Name == PageToolName:
-				if allowedErr == nil && pageOwnerSupported(page) {
-					out = append(out, pageRoutineTool(routinePage))
-				}
-			default:
-				out = append(out, t)
-			}
-		}
+		out := routineTools(tools, routinePage, allowedErr == nil && pageOwnerSupported(page))
 		return out, nil
 	}
 	dropPage := slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == PageToolName })
@@ -165,25 +153,14 @@ func (c *Component) WebPublishListed(ctx context.Context, machine, session strin
 	if _, guest, err := c.host.GuestOf(ctx, machine, session); err != nil || guest {
 		return false
 	}
-	if c.host.OutwardReader(ctx, machine, session) {
-		return false
-	}
-	return true
+	return !c.host.OutwardReader(ctx, machine, session)
 }
 
 // The database reserves owner kinds for later Managers. Only these two
 // shapes have a known reader, writer and delivery destination in this build.
 func pageOwnerSupported(p *db.AssistantPageRow) bool {
-	if p == nil {
-		return false
-	}
-	switch p.OwnerKind {
-	case db.AssistantPageOwnerMain:
-		return p.OwnerMachine == "" && p.OwnerRef == ""
-	case db.AssistantPageOwnerConversation:
-		return p.OwnerMachine != "" && p.OwnerRef != ""
-	}
-	return false
+	return p != nil && ((p.OwnerKind == db.AssistantPageOwnerMain && p.OwnerMachine == "" && p.OwnerRef == "") ||
+		(p.OwnerKind == db.AssistantPageOwnerConversation && p.OwnerMachine != "" && p.OwnerRef != ""))
 }
 
 // pageWrites: the caller may write page p (its owner is the main conversation and the caller is it now, or the caller is
@@ -192,13 +169,10 @@ func (s *Component) pageWrites(c PageCaller, p *db.AssistantPageRow) bool {
 	if !pageOwnerSupported(p) {
 		return false
 	}
-	switch p.OwnerKind {
-	case db.AssistantPageOwnerMain:
+	if p.OwnerKind == db.AssistantPageOwnerMain {
 		return c.main
-	case db.AssistantPageOwnerConversation:
-		return p.OwnerRef == c.session && s.host.SameMachine(p.OwnerMachine, c.machine)
 	}
-	return false
+	return p.OwnerRef == c.session && s.host.SameMachine(p.OwnerMachine, c.machine)
 }
 
 // pageToolInput is the page tool's arguments (prompts/mcp/assistant/page.md).
@@ -1179,41 +1153,10 @@ func PageConversationGranter(c PageCaller) string {
 
 // pageRoutineTool returns the narrowed page tool definition listed to a page-bound routine run (get and patch only).
 func pageRoutineTool(pageID string) proto.Tool {
-	type prop struct {
-		Type        string   `json:"type"`
-		Enum        []string `json:"enum,omitempty"`
-		MaxLength   int      `json:"maxLength,omitempty"`
-		MinLength   int      `json:"minLength,omitempty"`
-		Pattern     string   `json:"pattern,omitempty"`
-		Minimum     int64    `json:"minimum,omitempty"`
-		Maximum     int64    `json:"maximum,omitempty"`
-		Items       *prop    `json:"items,omitempty"`
-		Description string   `json:"description,omitempty"`
-	}
-	schema, _ := json.Marshal(struct {
-		Type                 string          `json:"type"`
-		Required             []string        `json:"required"`
-		AdditionalProperties bool            `json:"additionalProperties"`
-		Properties           map[string]prop `json:"properties"`
-	}{
-		Type:                 "object",
-		Required:             []string{"action", "id"},
-		AdditionalProperties: false,
-		Properties: map[string]prop{
-			"action":           {Type: "string", Enum: []string{"get", "patch"}},
-			"id":               {Type: "string", Description: "the dashboard id (" + pageID + ")"},
-			"reading":          {Type: "object", Description: "patch: new watch reading"},
-			"items":            {Type: "array", Items: &prop{Type: "object"}, Description: "patch: replace up to 50 existing components by key and type"},
-			"alert_text":       {Type: "string", MaxLength: db.AssistantPageAlertTextMost, Description: "patch: optional note for alert push if rule trips"},
-			"note":             {Type: "string", MaxLength: db.AssistantPageNoteMost, Description: "patch: one-line history note"},
-			"expected_version": {Type: "integer", Minimum: 1, Maximum: 9007199254740990},
-			"idempotency_key":  {Type: "string", MinLength: 1, MaxLength: 128, Pattern: `\S`},
-		},
-	})
 	return proto.Tool{
 		Name:        PageToolName,
 		Description: fmt.Sprintf("Read or patch dashboard %s (get and patch only; no create, update, list or remove).", pageID),
-		InputSchema: pageSlotSchema(schema, pageID),
+		InputSchema: pageSlotSchema(pageID),
 	}
 }
 

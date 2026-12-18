@@ -117,14 +117,6 @@ func (s *Service) beginPageRoutineStart(ctx context.Context, machine string, p S
 	return s.pageRoutine().Begin(ctx, machine, source.Routine, p.OriginRef, p.NewSessionID)
 }
 
-func (s *Service) bindPageRoutineStart(ctx context.Context, id, machine, session string) error {
-	return s.pageRoutine().Bind(ctx, id, machine, session)
-}
-
-func (s *Service) finishPageRoutineStart(ctx context.Context, id string, startErr error) {
-	s.pageRoutine().Finish(ctx, id, startErr)
-}
-
 func (s *Service) pendingPageRoutineStartBound(machine, session string) (*sessionauth.PageRoutineStart, bool) {
 	machine = s.canonical(machine)
 	return s.startingAssistants.PageRoutineStarts().Bound(machine, session, time.Now().UTC())

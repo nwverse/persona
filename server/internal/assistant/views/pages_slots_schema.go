@@ -9,24 +9,23 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/jsonsubset"
 )
 
-func pageSlotSchema(base json.RawMessage, id string) json.RawMessage {
-	var schema map[string]any
-	if json.Unmarshal(base, &schema) != nil {
-		return nil
+func pageSlotSchema(id string) json.RawMessage {
+	text := func(limit int, description string) map[string]any {
+		return map[string]any{"type": "string", "minLength": 1, "maxLength": limit, "pattern": `\S`, "description": description}
 	}
-	props := schema["properties"].(map[string]any)
-	props["id"] = struct {
-		Const string `json:"const"`
-		Type  string `json:"type"`
-	}{id, "string"}
-	props["expected_version"] = json.RawMessage(`{"maximum":9007199254740990,"minimum":1,"type":"integer"}`)
-	for _, name := range []string{"note", "alert_text"} {
-		prop := props[name].(map[string]any)
-		prop["minLength"], prop["pattern"] = 1, `\S`
+	props := map[string]any{
+		"action":           map[string]any{"type": "string", "enum": []string{"get", "patch"}},
+		"id":               map[string]string{"const": id, "type": "string"},
+		"alert_text":       text(db.AssistantPageAlertTextMost, "patch: optional note for alert push if rule trips"),
+		"note":             text(db.AssistantPageNoteMost, "patch: one-line history note"),
+		"expected_version": json.RawMessage(`{"maximum":9007199254740990,"minimum":1,"type":"integer"}`),
+		"idempotency_key":  map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "pattern": `\S`},
 	}
+	schema := map[string]any{"type": "object", "required": []string{"action", "id"}, "additionalProperties": false, "properties": props}
 	props["reading"] = json.RawMessage(`{"type":"object","oneOf":[
 		{"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{"type":"number","minimum":-1000000000000,"maximum":1000000000000}}},
 		{"type":"object","additionalProperties":false,"required":["status"],"properties":{"status":{"type":"string","enum":["ok","warning","problem"]},"text":{"type":"string","minLength":1,"maxLength":80,"pattern":"\\S"}}},
