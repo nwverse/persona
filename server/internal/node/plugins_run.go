@@ -149,7 +149,10 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 	}
 	var rtRelay *runtimerelay.Relay
 	if s.AgentRuntimes {
-		relay, env, rerr := runtimerelay.StartForPlugin(id, s.StorageKey(), s.Revision, filepath.Join(ph.dir, s.StorageKey()), ph.runtimePath())
+		if ph.runtimeRelayTarget == nil {
+			return nil, errors.New("plugin runtime relay target is unavailable")
+		}
+		relay, env, rerr := runtimerelay.StartForPlugin(id, s.StorageKey(), s.Revision, filepath.Join(ph.dir, s.StorageKey()), ph.runtimeRelayTarget(id))
 		if rerr != nil {
 			return nil, fmt.Errorf("plugin %s: runtime relay: %w", id, rerr)
 		}

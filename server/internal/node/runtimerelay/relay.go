@@ -171,8 +171,3 @@ func (r *Relay) Close() error {
 	r.wg.Wait()
 	return nil
 }
-
-// ErrRuntimeAway is the typed failure a Driver returns when its conn is gone.
-// It is defined here so callers can detect relay/connection absence without
-// importing the driver package.
-var ErrRuntimeAway = errors.New("runtime_away")

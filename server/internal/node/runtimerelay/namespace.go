@@ -97,3 +97,38 @@ func ResolveIdentity(extID, declaredRuntime string, ticket Claims, ticketPresent
 	}
 	return Identity{runtimeID: NamespacedRuntime(extID, declaredRuntime), extID: extID, authorized: false}, nil
 }
+
+// ResolveHello applies the w7-f3 identity policy to one runtime.hello and
+// returns the runtime id the host should register.
+//
+// relayExt is the trusted extension id the node's relay upstream attributes to
+// the connection; it is "" for a direct built-in/daemon/in-process-bridge
+// connection. A presented ticket is verified against the active grant and is
+// fail-closed: a forged/expired/stale ticket returns an error. A valid ticket
+// for the same extension lets the declared canonical id through. A ticket-less
+// relay connection is forced under ext:<ext-id>/<runtime>, so it can never
+// occupy a reserved built-in family. A ticket-less direct connection keeps its
+// declared id (the built-in runtimes and bridges).
+func ResolveHello(relayExt, declaredRuntime, ticket string) (string, error) {
+	return resolveHello(DefaultAuthority, relayExt, declaredRuntime, ticket)
+}
+
+func resolveHello(a *Authority, relayExt, declaredRuntime, ticket string) (string, error) {
+	if ticket != "" {
+		claims, err := a.Verify(ticket)
+		if err != nil {
+			return "", err
+		}
+		if relayExt != "" && claims.ExtID() != relayExt {
+			return "", fmt.Errorf("%w: ticket extension %q does not match relay %q", ErrTicket, claims.ExtID(), relayExt)
+		}
+		if strings.TrimSpace(declaredRuntime) == "" {
+			return claims.ExtID(), nil
+		}
+		return declaredRuntime, nil
+	}
+	if relayExt == "" {
+		return declaredRuntime, nil
+	}
+	return NamespacedRuntime(relayExt, declaredRuntime), nil
+}

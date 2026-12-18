@@ -229,6 +229,8 @@ type runtimeConn struct {
 	pools []runtimePoolReport
 	// daemon is its id in daemons.json when the node dialed it (daemons.go), "" for a socket runtime.
 	daemon string
+	// relayExt is the trusted extension id when this conn entered via a per-plugin runtimerelay upstream; "" for direct/daemon/bridge conns. It is node-set from the relay's grant, never from hello.
+	relayExt string
 	// builtinAgy is true only when registerRuntime verified this conn matches the built-in Antigravity companion it spawned (agybridge.go).
 	builtinAgy bool
 	// localAgy is true only when registerRuntime verified this external agy companion is, for model.run, the node's own

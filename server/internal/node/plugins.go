@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -63,11 +64,15 @@ func (n *Node) plugins() *pluginHost {
 		ph.lcu = n.lcuComputerCall
 		ph.mu.Unlock()
 	}
-	ph.runtimePath = func() string {
-		if n.runtimeHost == nil {
-			return ""
+	ph.runtimeRelayTarget = func(extID string) func(context.Context) (net.Conn, error) {
+		return func(context.Context) (net.Conn, error) {
+			if n.runtimeHost == nil {
+				return nil, errors.New("runtime host is not ready")
+			}
+			a, b := net.Pipe()
+			go n.runtimeHost.serveConn(context.Background(), b, "", extID)
+			return a, nil
 		}
-		return n.runtimeHost.dialPath()
 	}
 	return ph
 }
@@ -85,16 +90,16 @@ type pluginHost struct {
 	logf func(string, ...any)
 	now  func() time.Time
 
-	lifecycle      sync.Mutex // serializes identity, package replacement, start and destructive sync
-	identities     map[string]proto.PluginNodeIdentity
-	identityLoaded bool
-	mu             sync.Mutex
-	running        map[string]*pluginRun
-	uploads        map[string]*pluginUpload
-	notify         func(event string, params any)
-	hubCaller      func(ctx context.Context, method string, params, out any) error
-	lcu            lcuCaller     // the latest connection's, so LCU's confirmations reach the hub that is there now
-	runtimePath    func() string // this node's RuntimeHost endpoint for agent_runtimes relays
+	lifecycle          sync.Mutex // serializes identity, package replacement, start and destructive sync
+	identities         map[string]proto.PluginNodeIdentity
+	identityLoaded     bool
+	mu                 sync.Mutex
+	running            map[string]*pluginRun
+	uploads            map[string]*pluginUpload
+	notify             func(event string, params any)
+	hubCaller          func(ctx context.Context, method string, params, out any) error
+	lcu                lcuCaller                                                  // the latest connection's, so LCU's confirmations reach the hub that is there now
+	runtimeRelayTarget func(extID string) func(context.Context) (net.Conn, error) // tagged upstream for agent_runtimes relays
 }
 
 type pluginRun struct {

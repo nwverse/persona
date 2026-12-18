@@ -17,32 +17,19 @@ const (
 	SocketName = "runtime.sock"
 )
 
-// StartForPlugin starts the standard per-plugin relay at <runDir>/runtime.sock,
-// dialing the node RuntimeHost endpoint on demand for every connection. An
-// empty targetPath means the host is not ready and is a deterministic error.
+// StartForPlugin starts the standard per-plugin relay at <runDir>/runtime.sock.
+// target dials the node RuntimeHost endpoint for every accepted connection; the
+// node wiring supplies a trusted, extension-tagged in-process pipe (or a path
+// dialer via DialEndpoint). An empty target is a deterministic error.
 // The returned environment entries are appended to the program's env.
-func StartForPlugin(extID, installID string, revision int64, runDir, targetPath string) (*Relay, []string, error) {
-	if targetPath == "" {
-		return nil, nil, fmt.Errorf("runtimerelay: runtime host endpoint is not ready for %s", extID)
+func StartForPlugin(extID, installID string, revision int64, runDir string, target func(context.Context) (net.Conn, error)) (*Relay, []string, error) {
+	if target == nil {
+		return nil, nil, fmt.Errorf("runtimerelay: missing runtime host dialer for %s", extID)
 	}
 	sock := filepath.Join(runDir, SocketName)
-	cfg := NewConfig(extID, installID, sock, revision, func(ctx context.Context) (net.Conn, error) {
-		return DialEndpoint(ctx, targetPath)
-	})
-	r, ticket, err := Start(cfg)
+	r, ticket, err := Start(NewConfig(extID, installID, sock, revision, target))
 	if err != nil {
 		return nil, nil, err
 	}
 	return r, []string{SocketEnv + "=" + sock, TicketEnv + "=" + ticket}, nil
-}
-
-// CheckTicket verifies a hello-presented ticket against the active run grant.
-// An empty token is accepted: direct built-in/daemon connections and
-// ticket-less extension runs use the ext-namespace identity fallback instead.
-func CheckTicket(token string) error {
-	if token == "" {
-		return nil
-	}
-	_, err := DefaultAuthority.Verify(token)
-	return err
 }
