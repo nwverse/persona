@@ -46,7 +46,7 @@ func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, 
 	if items == nil {
 		items = []proto.Item{}
 	}
-	out := span.into(map[string]any{
+	out := span.Into(map[string]any{
 		"type":       "items",
 		"machine_id": opts.machineID,
 		"session_id": opts.sessionID,

@@ -762,9 +762,13 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		}
 	}
 	if !fromCache {
+		// Mint the read fence before the remote call: a clear/rewind/delete or structural switch landing while
+		// the call is in flight invalidates this ticket, so the late answer cannot overwrite the newer state and
+		// the offline fallback cannot serve the cleared tail.
+		readTicket := h.sessionCache.BeginRead(key)
 		err := m.call(ctx, "session.items", params, &res)
 		if err != nil && !strict && !userInputs && sessioncache.NodeUnavailable(err) {
-			if p, ok := h.sessionCache.Stale(key, session, cacheQuery); ok {
+			if p, ok := h.sessionCache.StaleRead(key, session, cacheQuery, readTicket); ok {
 				res = p
 				err = nil
 			}
@@ -778,7 +782,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			return
 		}
 		if !strict && !userInputs {
-			h.sessionCache.Store(key, session, cacheQuery, res)
+			h.sessionCache.StoreRead(key, readTicket, session, cacheQuery, res)
 		}
 	}
 	if !strict && !res.Stale() {
@@ -2889,26 +2893,6 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	}
 }
 
-// itemSpan passes the node's transcript bounds through to clients.
-type itemSpan struct {
-	History       string `json:"history,omitempty"`
-	FromSeq       *int   `json:"from_seq,omitempty"`
-	ToSeq         *int   `json:"to_seq,omitempty"`
-	ClearFloorSeq *int   `json:"clear_floor_seq,omitempty"`
-}
-
-func (sp itemSpan) into(m map[string]any) map[string]any {
-	if sp.History != "" {
-		m["history"] = sp.History
-	}
-	if sp.FromSeq != nil {
-		m["from_seq"] = *sp.FromSeq
-	}
-	if sp.ToSeq != nil {
-		m["to_seq"] = *sp.ToSeq
-	}
-	if sp.ClearFloorSeq != nil {
-		m["clear_floor_seq"] = *sp.ClearFloorSeq
-	}
-	return m
-}
+// itemSpan is the node transcript bounds carried on items frames; the shared wire shape lives in the
+// sessioncache package so the hub root stays thin and the cache and frames share one definition.
+type itemSpan = sessioncache.WireSpan
