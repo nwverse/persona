@@ -180,9 +180,9 @@ func staleTodoUnplannedReason(t Todo, now time.Time) staleTodoSkip {
 	if t.StartError != "" {
 		return staleSkipReview // the failed-start/remedy path already owns this to-do
 	}
-	if t.RemindAt != nil && t.RemindAt.After(now) {
-		// Only a future reminder is a next check. A past reminder, whether claimed or not, is not future work; if the
-		// reminder loop failed or the reminder was already pushed, stale supervision may still review the to-do.
+	// A due moment/date is a concrete deadline and the due/overdue paths own it. A future reminder is also a next
+	// check; a past reminder, whether claimed or not, is not future work.
+	if t.DueAt != nil || t.DueDate != "" || t.RemindAt != nil && t.RemindAt.After(now) {
 		return staleSkipReminder
 	}
 	if t.Responsible != nil {
