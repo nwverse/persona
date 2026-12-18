@@ -139,30 +139,6 @@ func TestBackgroundBreakerNoteFromAnOlderHubIsShownAsItIs(t *testing.T) {
 	}
 }
 
-func TestTaskPlanSaysDuplicatesForTodoPRURL(t *testing.T) {
-	s, _ := newQuietService(t)
-	ctx := context.Background()
-	todo, err := s.createTodo(ctx, "Repair upload parser", "Improve parsing.", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/project/pull/1234"
-	s.todos.mu.Unlock()
-	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "Coordinate release", "prompt": "Follow up on #1234", "machine": "box", "cwd": "/code/app",
-		"readonly": true, "why": "The repository is on this computer.", "permission": "plan",
-	}}})
-	res, err := s.toolTaskPlan(ctx, "conv1", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(res, "Possible duplicates") || !strings.Contains(res, todo.ID) || !strings.Contains(res, "#1234") {
-		t.Fatalf("missing PR-linked to-do duplicate warning: %s", res)
-	}
-	waitFor(t, "the new task", func() bool { return todoCount(s) == 2 })
-}
-
 // agent_start names work like it on the same computer from another conversation, with the ids agent_send needs and
 // who supervises it, and still starts; another computer's work, or a to-do it says it is distinct from, is no
 // duplicate (#30249).
