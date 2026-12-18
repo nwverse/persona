@@ -533,6 +533,19 @@ func TestRolePipelinePreviewDefersUnavailableCatalog(t *testing.T) {
 	p, err := s.previewRolePlan(t.Context(), task)
 	require(t, err == nil && p == nil && !s.pureReadOnlyRolePipeline(t.Context(), task), "unavailable catalog: %+v, %v", p, err)
 }
+func TestRolePipelinePreviewDefersUnavailableCatalog(t *testing.T) {
+	store := &memStore{}
+	s, _ := newQuietServiceOn(t, &memOver{memStore: store, setting: func(ctx context.Context, key string, out any) (bool, error) {
+		if key == models.ModelProfileStateKey {
+			return false, fmt.Errorf("catalog offline")
+		}
+		return store.Setting(ctx, key, out)
+	}})
+	enablePipelineOffline(t, s)
+	task := PlanTask{Title: "Inspect", RolePipeline: &assistantwire.RolePipelinePlanSpec{Enabled: true}}
+	p, err := s.previewRolePlan(t.Context(), task)
+	require(t, err == nil && p == nil && !s.pureReadOnlyRolePipeline(t.Context(), task), "unavailable catalog: %+v, %v", p, err)
+}
 func TestReadOnlyRolePipelinePlanAutoStarts(t *testing.T) {
 	s, f := newQuietService(t)
 	enablePipelineOffline(t, s)
