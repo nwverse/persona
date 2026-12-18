@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -27,24 +28,19 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Orca as the machine's engine (hostorca.go, engine.go), driven through the node's requests against a fake Orca
-// runtime socket (orcarttest) and a fake process table. No test here talks to a real Orca.
+// Orca as the machine's engine (hostorca.go, engine.go), driven through fake runtime sockets and process tables; no test here talks to a real Orca.
 
 // nodeTestHomeMarker carries the throw-away HOME across the partition children and the special re-exec modes.
 const nodeTestHomeMarker = "PERSONA_NODE_TEST_HOME"
 
-// isolateNodeTestHome points HOME at a throw-away directory for the whole test binary so a test reaching the
-// generated-config/hook installer can never rewrite the developer's real ~/.persona (the incident where a plain
-// `go test ./internal/node/` replaced the live hook commands with the deleted go-build test binary). The
-// partitioned run re-executes this binary with the marker set, so children reuse the parent's home instead of
-// each making one. It deliberately does not fail the run on a leftover .persona: generated plugin files are
-// expected in the sandbox, and CI already runs the suite under a temporary HOME (scripts/test/server_test_env.py).
+// isolateNodeTestHome points HOME at a throw-away directory so a generated-config/hook installer cannot rewrite the real ~/.persona.
+// Partition children and re-executed modes reuse it through the marker. Leftover generated plugin files are expected in
+// the sandbox; CI also runs the suite under a temporary HOME (scripts/test/server_test_env.py).
 func isolateNodeTestHome() (string, func()) {
 	if h := os.Getenv(nodeTestHomeMarker); h != "" {
 		return h, func() {}
 	}
-	// Resolve the Go paths under the real HOME before redirecting it: tests spawn `go build`, and an empty HOME
-	// would lose the developer's GOENV/GOPROXY and caches (#5191).
+	// Resolve Go paths under the real HOME before redirecting it, so tests spawning `go build` keep GOENV/GOPROXY and caches (#5191).
 	pinnedGo := testhome.PinnedGoEnv()
 	dir := "/tmp"
 	if _, err := os.Stat("/tmp"); err != nil {
@@ -63,8 +59,7 @@ func isolateNodeTestHome() (string, func()) {
 	for k, v := range pinnedGo {
 		_ = os.Setenv(k, v)
 	}
-	// Clear developer environment locators once in the top-level test process: partition children and re-executed
-	// fake CLI child processes inherit nodeTestHomeMarker and keep whatever the node under test passes them.
+	// Clear developer environment locators once; partition children and re-executed fake CLI children inherit the marker and the node-provided environment.
 	for _, k := range []string{
 		"PERSONA_HOME", legacyEnv("PERSONA_HOME"), "CLAUDE_CONFIG_DIR", "CODEX_HOME",
 		"ANTHROPIC_BASE_URL", "PERSONA_MANAGED_LAUNCHER_SETTINGS", "PERSONA_MANAGED_LAUNCHER_CONFIG",
@@ -84,6 +79,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runReadonlyReportsMCP())
 	}
 	_, cleanupHome := isolateNodeTestHome()
+	allowCodexTempFixtures = true
+	codexhome.RemoveStaleTempDirs("/tmp", "cxbus", time.Now())
 	code, done := nodeTestModes()
 	if !done {
 		// A plain run of the whole package: its tests in concurrent processes of this binary (partition_test.go, #5734).
@@ -95,6 +92,7 @@ func TestMain(m *testing.M) {
 	if externalAdapterStageDir != "" {
 		_ = os.RemoveAll(externalAdapterStageDir)
 	}
+	code = codexhome.CheckTempFixtures(code, "/tmp", "cxbus")
 	cleanupHome()
 	os.Exit(code)
 }
