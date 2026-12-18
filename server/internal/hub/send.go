@@ -229,9 +229,10 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		h.sendMessageOnce(w, r, m, p)
 		return
 	}
-	// Join before manager preparation, not just terminal delivery. A duplicate must neither prepare another turn nor
-	// reset an already executing turn's state. The annotation entry already single-flights through its target-bound
-	// client operation. Never borrow a plain send's result as proof of annotation delivery.
+	// Join before manager preparation, not just terminal delivery. A duplicate must
+	// neither prepare another turn nor reset an already executing turn's state.
+	// The annotation entry already single-flights through its target-bound client
+	// operation. Never borrow a plain send's result as proof of annotation delivery.
 	var f *sendFlight
 	first := true
 	if strict {
