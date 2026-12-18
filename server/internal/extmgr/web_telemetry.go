@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
@@ -26,19 +27,14 @@ func (h *Manager) postWebTelemetry(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusForbidden, "permission_denied", errors.New("the apps' own measures come from the user's own apps"))
 		return
 	}
-	var body struct {
-		Measures []struct {
-			Name  string `json:"name"`
-			Value int64  `json:"value"`
-		} `json:"measures"`
-	}
+	var body extwire.WebTelemetry
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, webMeasuresBodyMost)).Decode(&body); err != nil ||
 		len(body.Measures) > webMeasuresMost {
 		writeErr(w, http.StatusBadRequest, errors.New(`body: {"measures": [{"name", "value"}…]}, at most 50, 16 KB`))
 		return
 	}
 	if !telemetry.MetricsOn() {
-		writeJSON(w, map[string]any{"enabled": false, "recorded": 0})
+		writeJSON(w, extwire.WebTelemetryReply{})
 		return
 	}
 	recorded := 0
@@ -49,5 +45,5 @@ func (h *Manager) postWebTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
-	writeJSON(w, map[string]any{"enabled": true, "recorded": recorded})
+	writeJSON(w, extwire.WebTelemetryReply{Enabled: true, Recorded: recorded})
 }

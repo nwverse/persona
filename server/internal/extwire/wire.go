@@ -265,6 +265,25 @@ type Emit struct {
 	Params json.RawMessage `json:"params"`
 }
 
+// WebTelemetry is POST /api/v1/telemetry/web's body: the web app's own timings, numbers only (internal/telemetry's
+// WebMeasure says which names and ranges it records).
+type WebTelemetry struct {
+	Measures []WebMeasure `json:"measures"`
+}
+
+// WebMeasure is one of them: "ttfb", "dom_ready", "load", "lcp", "inp" or "long_frame" in milliseconds, or "cls",
+// the cumulative layout shift in thousandths.
+type WebMeasure struct {
+	Name  string `json:"name"`
+	Value int64  `json:"value"`
+}
+
+// WebTelemetryReply is its answer: whether the manager sends telemetry, and how many of the measures it recorded.
+type WebTelemetryReply struct {
+	Enabled  bool `json:"enabled"`
+	Recorded int  `json:"recorded"`
+}
+
 // ErrorReports is EventErrorReports' params.
 type ErrorReports struct {
 	Reports []wire.ErrorReport `json:"reports"`
