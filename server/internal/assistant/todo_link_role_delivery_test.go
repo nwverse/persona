@@ -411,6 +411,12 @@ func TestSupervisedClosedFollowupPRReleaseEndToEnd(t *testing.T) {
 			}, "explicit"); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "closed with merged main closes" {
+				if _, hintErr := acceptReview(s, todo.ID, nil); hintErr == nil ||
+					!strings.Contains(hintErr.Error(), "todo_repository_links_add") || !strings.Contains(hintErr.Error(), deadPR) {
+					t.Fatalf("closed redundant PR refusal should name the demotion tool: %v", hintErr)
+				}
+			}
 			args, _ := json.Marshal(map[string]any{"id": todo.ID, "links": []map[string]any{{"url": deadPR, "role": "reference"}}})
 			_, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", args)
 			if tc.wantDemote {

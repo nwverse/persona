@@ -158,7 +158,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 					return s.qualifyDelivery(ctx, *current)
 				}
 			}
-			return nil, err
+			return nil, s.closedFollowupHint(ctx, t.ID, pr, err)
 		}
 	}
 	if gate != deliveryGateOff {
@@ -360,19 +360,14 @@ func (s *Service) todoLinkedDeliveryRefs(ctx context.Context, id, pr string) (pr
 }
 
 // supervisedLinkEditContext marks a supervised task's edit owner-checked and
-// attaches narrow release keys when the host confirms a closed unmerged
-// redundant PR/issue beside a merged delivery sibling. Any read gap fails closed.
+// attaches narrow release keys when live reads confirm a closed redundant link
+// beside a merged delivery sibling. Any read gap fails closed.
 func (s *Service) supervisedLinkEditContext(ctx context.Context, id string) context.Context {
 	ctx = repositorystore.WithSupervisedLinkEdit(ctx)
-	st, ok := s.store().(deliveryReleaseKeyStore)
-	if !ok {
-		return ctx
+	if keys := s.releaseKeys(ctx, id); len(keys) > 0 {
+		ctx = repositorystore.WithDeliveryReleaseKeys(ctx, keys)
 	}
-	keys, err := st.DeliveryReleaseKeys(ctx, id, s.deliveryReleaseStatus)
-	if err != nil || len(keys) == 0 {
-		return ctx
-	}
-	return repositorystore.WithDeliveryReleaseKeys(ctx, keys)
+	return ctx
 }
 
 // deliveryReleaseKeyStore builds live-host release keys for a supervised edit.
@@ -380,18 +375,24 @@ type deliveryReleaseKeyStore interface {
 	DeliveryReleaseKeys(context.Context, string, func(context.Context, string) (repository.ReviewStatus, error)) (map[string]bool, error)
 }
 
+func (s *Service) releaseKeys(ctx context.Context, id string) map[string]bool {
+	st, ok := s.store().(deliveryReleaseKeyStore)
+	if !ok {
+		return nil
+	}
+	keys, _ := st.DeliveryReleaseKeys(ctx, id, s.deliveryReleaseStatus)
+	return keys
+}
+
+// closedFollowupHint appends the self-service demotion hint only for a live-confirmed redundant PR.
+func (s *Service) closedFollowupHint(ctx context.Context, id, pr string, cause error) error {
+	if !s.releaseKeys(ctx, id)[repository.CanonicalPR(pr)] {
+		return cause
+	}
+	return fmt.Errorf("%v\n%s", cause, taskapp.SupersededClosedPRGuidance(id, pr))
+}
+
 // deliveryReleaseStatus reads one delivery link's state for the release rule.
 func (s *Service) deliveryReleaseStatus(ctx context.Context, url string) (repository.ReviewStatus, error) {
-	if ciIssueURL.MatchString(url) {
-		state, err := s.deliveryIssueState(ctx, url)
-		if err != nil || state == "" {
-			return repository.ReviewStatus{}, errReviewUnsupported
-		}
-		return repository.ReviewStatus{State: state}, nil
-	}
-	host, _ := s.codeHostFor(ctx, url)
-	if host == nil {
-		return repository.ReviewStatus{}, errReviewUnsupported
-	}
-	return host.ReviewStatus(ctx, url)
+	return deliveryverify.ReleaseStatus(ctx, url, s.deliveryIssueState, s.codeHostFor)
 }
