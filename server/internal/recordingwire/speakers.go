@@ -276,13 +276,14 @@ func (s *SpeakerSignal) UnmarshalJSON(data []byte) error {
 // SpeakerTurnsFile is speaker_turns.json stored beside meta.json (part of the transcript: expires with it and
 // excluded from search).
 type SpeakerTurnsFile struct {
-	Run       SpeakerRunID             `json:"run"`
-	Source    SpeakerSource            `json:"source"`
-	Engine    string                   `json:"engine"`
-	Covered   []SpeakerSpan            `json:"covered"`
-	Turns     []SpeakerTurn            `json:"turns"`
-	Signals   map[string]SpeakerSignal `json:"signals,omitempty"`
-	RunDigest string                   `json:"run_digest,omitempty"`
+	Run          SpeakerRunID                  `json:"run"`
+	Source       SpeakerSource                 `json:"source"`
+	Engine       string                        `json:"engine"`
+	Covered      []SpeakerSpan                 `json:"covered"`
+	Turns        []SpeakerTurn                 `json:"turns"`
+	Signals      map[string]SpeakerSignal      `json:"signals,omitempty"`
+	SpeakerRoles map[SpeakerID]SpeakerRoleHint `json:"speaker_roles,omitempty"`
+	RunDigest    string                        `json:"run_digest,omitempty"`
 }
 
 // Clone returns a deep copy of f.
@@ -291,6 +292,16 @@ func (f SpeakerTurnsFile) Clone() SpeakerTurnsFile {
 	cp.Covered = slices.Clone(f.Covered)
 	cp.Turns = slices.Clone(f.Turns)
 	cp.Signals = maps.Clone(f.Signals)
+	if f.SpeakerRoles != nil {
+		cp.SpeakerRoles = make(map[SpeakerID]SpeakerRoleHint, len(f.SpeakerRoles))
+		for id, hint := range f.SpeakerRoles {
+			if hint.Confidence != nil {
+				confidence := *hint.Confidence
+				hint.Confidence = &confidence
+			}
+			cp.SpeakerRoles[id] = hint
+		}
+	}
 	return cp
 }
 
@@ -316,14 +327,74 @@ type SpeakerEditResponse struct {
 	Undo     []SpeakerEditOp `json:"undo"`
 }
 
+// SpeakerRole is an optional, generic role hint for one raw speaker cluster. It is not a name or an identity: the
+// hub only uses owner to mark its existing owner speaker when the user has not edited that roster.
+type SpeakerRole string
+
+const (
+	SpeakerRoleOwner   SpeakerRole = "owner"
+	SpeakerRoleOther   SpeakerRole = "other"
+	SpeakerRoleUnknown SpeakerRole = "unknown"
+)
+
+// Valid reports whether r is one of the closed role hints.
+func (r SpeakerRole) Valid() bool {
+	return r == SpeakerRoleOwner || r == SpeakerRoleOther || r == SpeakerRoleUnknown
+}
+
+// SpeakerRoleHint is one cluster's optional role and confidence. Confidence is a finite number in [0, 1].
+type SpeakerRoleHint struct {
+	Role       SpeakerRole `json:"role"`
+	Confidence *float64    `json:"confidence,omitempty"`
+}
+
+// MaxSpeakerRoleHints bounds the optional role map in one import.
+const MaxSpeakerRoleHints = 64
+
+// ValidateSpeakerRoleHints checks the optional cluster roles against this request's raw turns. The cluster keys must
+// occur in turns; at most one may say owner.
+func ValidateSpeakerRoleHints(turns []RawSpeakerTurn, hints map[SpeakerClusterID]SpeakerRoleHint) error {
+	if len(hints) > MaxSpeakerRoleHints {
+		return fmt.Errorf("%w: at most %d speaker roles", ErrBadSpeakers, MaxSpeakerRoleHints)
+	}
+	clusters := make(map[SpeakerClusterID]bool, len(turns))
+	for _, t := range turns {
+		clusters[SpeakerClusterID(strings.TrimSpace(string(t.Cluster)))] = true
+	}
+	owners := 0
+	for rawCluster, hint := range hints {
+		cluster := SpeakerClusterID(strings.TrimSpace(string(rawCluster)))
+		if cluster == "" || !clusters[cluster] {
+			return fmt.Errorf("%w: speaker role for a cluster not in turns", ErrBadSpeakers)
+		}
+		if !hint.Role.Valid() {
+			return fmt.Errorf("%w: invalid speaker role", ErrBadSpeakers)
+		}
+		if hint.Confidence != nil {
+			c := *hint.Confidence
+			if math.IsNaN(c) || math.IsInf(c, 0) || c < 0 || c > 1 {
+				return fmt.Errorf("%w: speaker confidence must be between 0 and 1", ErrBadSpeakers)
+			}
+		}
+		if hint.Role == SpeakerRoleOwner {
+			owners++
+			if owners > 1 {
+				return fmt.Errorf("%w: at most one owner speaker", ErrBadSpeakers)
+			}
+		}
+	}
+	return nil
+}
+
 // SpeakerTurnsImportRequest is the request body of PUT /api/v1/recordings/{id}/speakers/turns.
 type SpeakerTurnsImportRequest struct {
-	Run     SpeakerRunID             `json:"run"`
-	Engine  string                   `json:"engine"`
-	Covered []SpeakerSpan            `json:"covered"`
-	Turns   []RawSpeakerTurn         `json:"turns"`
-	Source  SpeakerSource            `json:"source"`
-	Signals map[string]SpeakerSignal `json:"signals,omitempty"`
+	Run      SpeakerRunID                         `json:"run"`
+	Engine   string                               `json:"engine"`
+	Covered  []SpeakerSpan                        `json:"covered"`
+	Turns    []RawSpeakerTurn                     `json:"turns"`
+	Source   SpeakerSource                        `json:"source"`
+	Signals  map[string]SpeakerSignal             `json:"signals,omitempty"`
+	Speakers map[SpeakerClusterID]SpeakerRoleHint `json:"speakers,omitempty"`
 }
 
 // SpeakerTurnsImportResponse is the 200 response body of PUT /api/v1/recordings/{id}/speakers/turns.
@@ -347,14 +418,15 @@ type SpeakerImportInput struct {
 
 // SpeakerImportOutput is the numbered timeline, updated roster fields, stats and quality verdict from ImportTimeline.
 type SpeakerImportOutput struct {
-	Turns      []SpeakerTurn
-	Covered    []SpeakerSpan
-	Next       int
-	People     []SpeakerPerson
-	Edits      SpeakerEdits
-	Stats      map[SpeakerID]SpeakerStat
-	Quality    SpeakerQuality
-	QualityWhy SpeakerQualityReason
+	Turns            []SpeakerTurn
+	Covered          []SpeakerSpan
+	Next             int
+	People           []SpeakerPerson
+	Edits            SpeakerEdits
+	Stats            map[SpeakerID]SpeakerStat
+	Quality          SpeakerQuality
+	QualityWhy       SpeakerQualityReason
+	ClusterToSpeaker map[SpeakerClusterID]SpeakerID
 }
 
 // SpeakerRecomputeInput bundles the wire data needed to trim (when TrimTo > 0) and recompute stats, minor marks and

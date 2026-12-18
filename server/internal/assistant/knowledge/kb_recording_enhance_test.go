@@ -21,6 +21,8 @@ type fakeRecordingEnhancements struct {
 	recordingwire.NoProvider
 	held        [][2]float64
 	heldErr     error
+	staging     recordingwire.AudioStagingMeta
+	stagingErr  error
 	ackID       string
 	clearOnRead bool
 	audio       []byte
@@ -32,8 +34,9 @@ type fakeRecordingEnhancements struct {
 	importChanged bool
 	importErr     error
 
-	askID  string
-	askErr error
+	askID     string
+	askErr    error
+	askSilent bool
 }
 
 func (f *fakeRecordingEnhancements) ImportSpeakerTurns(id string, req recordingwire.SpeakerTurnsImportRequest, _ time.Time) (bool, error) {
@@ -43,6 +46,10 @@ func (f *fakeRecordingEnhancements) ImportSpeakerTurns(id string, req recordingw
 
 func (f *fakeRecordingEnhancements) AudioHeld(string) ([][2]float64, error) {
 	return f.held, f.heldErr
+}
+
+func (f *fakeRecordingEnhancements) AudioStaging(string) (recordingwire.AudioStagingMeta, error) {
+	return f.staging, f.stagingErr
 }
 
 func (f *fakeRecordingEnhancements) AudioRead(_ string, from float64, p []byte) (int, error) {
@@ -59,6 +66,11 @@ func (f *fakeRecordingEnhancements) AudioRead(_ string, from float64, p []byte) 
 
 func (f *fakeRecordingEnhancements) AskMinutes(id string) error {
 	f.askID = id
+	return f.askErr
+}
+
+func (f *fakeRecordingEnhancements) AskMinutesSilent(id string, silent bool) error {
+	f.askID, f.askSilent = id, silent
 	return f.askErr
 }
 

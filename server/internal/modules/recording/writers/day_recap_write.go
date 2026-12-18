@@ -1301,7 +1301,11 @@ func (e *engine) dayPushWithRecap(cur *Recording, target *RecapTarget, rc *DayRe
 	switch {
 	case day.pushed:
 		cur.RecapWait = false
-	case cur.RecapWait || day.waits || rc.Final && cur.RecapVersion == 0 && !day.recapped:
+	case cur.RecapWait || day.waits:
+		// The normal evening push was already armed: a silent refresh must not swallow it.
+		dayPushDue(cur, now)
+	case !target.Silent && rc.Final && cur.RecapVersion == 0 && !day.recapped:
+		// Only a non-silent first final recap may arm a new push; historical and next-day silent refreshes stay quiet.
 		dayPushDue(cur, now)
 	}
 }

@@ -159,6 +159,8 @@ type (
 	SpeakerSource              = recordingwire.SpeakerSource
 	SpeakerRunID               = recordingwire.SpeakerRunID
 	SpeakerClusterID           = recordingwire.SpeakerClusterID
+	SpeakerRole                = recordingwire.SpeakerRole
+	SpeakerRoleHint            = recordingwire.SpeakerRoleHint
 	TranscriptTiming           = recordingwire.TranscriptTiming
 	SpeakerSpan                = recordingwire.SpeakerSpan
 	SpeakerTurn                = recordingwire.SpeakerTurn
@@ -220,6 +222,7 @@ const (
 
 	SpeakerStateWaiting = recordingwire.SpeakerStateWaiting
 	SpeakerStateReady   = recordingwire.SpeakerStateReady
+	SpeakerRoleOwner    = recordingwire.SpeakerRoleOwner
 	SpeakerStateFailed  = recordingwire.SpeakerStateFailed
 	SpeakerStateCleared = recordingwire.SpeakerStateCleared
 	SpeakerFailTimeout  = recordingwire.SpeakerFailTimeout

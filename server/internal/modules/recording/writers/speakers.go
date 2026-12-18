@@ -334,14 +334,29 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			return err
 		}
 
+		// Keep the numbered source roles even when a person the user named is protected from automatic owner marks.
+		speakerRoles := make(map[SpeakerID]SpeakerRoleHint, len(req.Speakers))
+		for cluster, hint := range req.Speakers {
+			cluster = SpeakerClusterID(strings.TrimSpace(string(cluster)))
+			id := out.ClusterToSpeaker[cluster]
+			if id == "" {
+				return fmt.Errorf("%w: speaker role cluster has no numbered speaker", ErrBadSpeakers)
+			}
+			speakerRoles[id] = hint
+		}
+		if m.Speakers == nil || m.Speakers.Edits.Name == 0 {
+			applyAutomaticOwnerRole(out.People, req.Speakers, out.ClusterToSpeaker)
+		}
+
 		turnsFile := SpeakerTurnsFile{
-			Run:       req.Run,
-			Source:    req.Source,
-			Engine:    strings.TrimSpace(req.Engine),
-			Covered:   out.Covered,
-			Turns:     out.Turns,
-			Signals:   maps.Clone(req.Signals),
-			RunDigest: reqDigest,
+			Run:          req.Run,
+			Source:       req.Source,
+			Engine:       strings.TrimSpace(req.Engine),
+			Covered:      out.Covered,
+			Turns:        out.Turns,
+			Signals:      maps.Clone(req.Signals),
+			SpeakerRoles: speakerRoles,
+			RunDigest:    reqDigest,
 		}
 		turnsRaw, err := json.MarshalIndent(turnsFile, "", "  ")
 		if err != nil {
@@ -620,6 +635,39 @@ func (e *engine) afterSpeakerTimelineStored(id string) {
 	}
 }
 
+// applyAutomaticOwnerRole updates only the hub's existing Me marks. The caller has established that the user has
+// never named or marked this roster (Edits.Name == 0); a roster with any such edit is skipped entirely. A merged
+// cluster's owner mark lands on the unmerged person the merge chain points to, as ownerSpeakerID expects.
+func applyAutomaticOwnerRole(people []SpeakerPerson, hints map[SpeakerClusterID]SpeakerRoleHint, clusterToSpeaker map[SpeakerClusterID]SpeakerID) {
+	for i := range people {
+		people[i].Me = false
+	}
+	for cluster, hint := range hints {
+		if hint.Role != SpeakerRoleOwner {
+			continue
+		}
+		id := clusterToSpeaker[SpeakerClusterID(strings.TrimSpace(string(cluster)))]
+		byID := make(map[SpeakerID]int, len(people))
+		for i := range people {
+			byID[people[i].ID] = i
+		}
+		seen := map[SpeakerID]bool{}
+		for id != "" && !seen[id] {
+			seen[id] = true
+			i, ok := byID[id]
+			if !ok {
+				return
+			}
+			if people[i].MergedInto == "" {
+				people[i].Me = true
+				return
+			}
+			id = people[i].MergedInto
+		}
+		return
+	}
+}
+
 func validateSpeakerImportRequest(req SpeakerTurnsImportRequest) error {
 	if len(req.Turns) > MaxSpeakerTurns {
 		return fmt.Errorf("%w: at most %d turns", ErrSpeakersTooLarge, MaxSpeakerTurns)
@@ -643,24 +691,26 @@ func validateSpeakerImportRequest(req SpeakerTurnsImportRequest) error {
 			return fmt.Errorf("%w: invalid turn", ErrBadSpeakers)
 		}
 	}
-	return nil
+	return recordingwire.ValidateSpeakerRoleHints(req.Turns, req.Speakers)
 }
 
 func speakerImportDigest(req SpeakerTurnsImportRequest) (string, error) {
 	canon := struct {
-		Run     SpeakerRunID             `json:"run"`
-		Engine  string                   `json:"engine"`
-		Source  SpeakerSource            `json:"source"`
-		Covered []SpeakerSpan            `json:"covered"`
-		Turns   []RawSpeakerTurn         `json:"turns"`
-		Signals map[string]SpeakerSignal `json:"signals,omitempty"`
+		Run      SpeakerRunID                         `json:"run"`
+		Engine   string                               `json:"engine"`
+		Source   SpeakerSource                        `json:"source"`
+		Covered  []SpeakerSpan                        `json:"covered"`
+		Turns    []RawSpeakerTurn                     `json:"turns"`
+		Signals  map[string]SpeakerSignal             `json:"signals,omitempty"`
+		Speakers map[SpeakerClusterID]SpeakerRoleHint `json:"speakers,omitempty"`
 	}{
-		Run:     req.Run,
-		Engine:  strings.TrimSpace(req.Engine),
-		Source:  req.Source,
-		Covered: req.Covered,
-		Turns:   req.Turns,
-		Signals: req.Signals,
+		Run:      req.Run,
+		Engine:   strings.TrimSpace(req.Engine),
+		Source:   req.Source,
+		Covered:  req.Covered,
+		Turns:    req.Turns,
+		Signals:  req.Signals,
+		Speakers: req.Speakers,
 	}
 	b, err := json.Marshal(canon)
 	if err != nil {
