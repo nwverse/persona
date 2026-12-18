@@ -110,7 +110,8 @@ function useFlyoutPlace(shown: boolean, trigger: RefObject<HTMLElement | null>, 
       const screen = document.documentElement.clientWidth || innerWidth;
       const widest = Math.max(0, Math.min(FLYOUT_MAX, screen - 2 * SCREEN_MARGIN));
       if (anchor === "trigger") {
-        const left = Math.max(SCREEN_MARGIN, Math.min(r.left, screen - SCREEN_MARGIN - Math.min(FLYOUT_MIN, widest)));
+        // from the trigger's left edge, moved left as far as a list at its widest needs (on a phone: the screen's width)
+        const left = Math.max(SCREEN_MARGIN, Math.min(r.left, screen - SCREEN_MARGIN - widest));
         const below = innerHeight - r.bottom >= ROOM_BELOW;
         setPlace({
           left,
