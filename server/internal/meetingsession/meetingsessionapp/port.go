@@ -78,10 +78,9 @@ func WithSameMachine(same func(a, b string) bool) Option {
 	}
 }
 
-// WithRoomCheck sets the live host predicate for whether a session is a meeting room. Until the guest/room book moves
-// into this domain (PR-B3-3), the host keeps that authoritative book and supplies its read here so the turn rules'
-// "a room is always a meeting turn" shortcut sees the current room state instead of this service's lazily cached
-// guest rows. When unset, IsRoom reads the service's own guest book.
+// WithRoomCheck sets the transitional live host predicate for whether a session is a meeting room while the assistant
+// root still owns the guest book. PR-B3-3 removes this option once the root delegates every guest read/write to the
+// resident service.
 func WithRoomCheck(check func(session string) bool) Option {
 	return func(s *Service) {
 		if check != nil {
