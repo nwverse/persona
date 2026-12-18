@@ -145,7 +145,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
 	if main && host != nil && host.agent() == agyAgent {
-		writeProfile.apply(params, host)
+		nodekit.ApplyWriteBoundaryProfile(params, writeProfile, host.supportsWriteProfiles())
 	}
 	if isGuest {
 		params["assistant"] = true
