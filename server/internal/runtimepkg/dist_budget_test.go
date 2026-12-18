@@ -736,6 +736,8 @@ func TestDistBudget(t *testing.T) {
 	// Paseo reads timelines in bounded pages (tail/before for a whole read, after until caught up), retrying a
 	// page Paseo cannot send with fewer entries (#35026). Main measured 527,783 B; this adds 859 B for an exact
 	// ceiling of 528,642 B.
+	// The cold-MCP bounded replacement/window change plus the shared-worker (ma-review P2) guard coexist with all
+	// of the above; the combined tree measures 529,064 B packed, the exact ceiling below (Go 1.27.1).
 	// Bounded cold MCP discovery replacement widens cold-start window (#34899). Main measured 528,642 B -> 529,064 B.
 	// Antigravity enforced read-only gates companion sessions via runtime-sdk caps, hello readonly_sandbox,
 	// isolated ACP pool scope, and local write/dispatch guards (#34995). Main measured 529,064 B; this adds
@@ -754,11 +756,9 @@ func TestDistBudget(t *testing.T) {
 	// Preserving truncated Antigravity `agy models` Google/refresh-token sign-in detection and rethrowing
 	// sign-out/timeout errors from `recycleForModel` (`integrations/antigravity/lib/{models,runtime}.js`, #34438)
 	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
-	// Keep the MCP receipt inode stable across discovery retries and retry one cold-failing load on the
-	// replacement worker inside the same request (#12-18 incident); this head also carries #35121's
-	// cross-client cold-replacement ledger. Main's #35257 Desktop dispatch refactor shrank the packed tree;
-	// the combined head's exact measured ceiling is filled from TestDistBudget (Go 1.27.1).
-	const budget = 532_005
+	// Preserving live-to-export step identities across whole-second CLI timestamp shifts and branched rewrites
+	// (`integrations/antigravity/lib/{map,runtime}.js`) adds 2,308 B packed (533,863 B -> 536,171 B, exact measured size).
+	const budget = 536_171
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
