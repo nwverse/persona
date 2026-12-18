@@ -2,6 +2,7 @@ package resident
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/sessionexec"
 )
@@ -25,7 +26,8 @@ import (
 // Connection, matching the zero value of the former per-process
 // sessionexec.ConnectionRef.
 type Router[C any] struct {
-	ref sessionexec.ConnectionRef[C]
+	ref   sessionexec.ConnectionRef[C]
+	bound atomic.Bool
 }
 
 // NewRouter returns an unbound Router.
@@ -38,7 +40,21 @@ func (r *Router[C]) Bind(c C) *sessionexec.Binding[C] {
 	if r == nil {
 		return nil
 	}
+	r.bound.Store(true)
 	return r.ref.Bind(c)
+}
+
+// BindOnce publishes c as the FIRST Connection exactly once: concurrent first
+// users all agree on one binding. Later reconnect generations use Bind. It
+// returns the published/current binding; a nil receiver returns nil.
+func (r *Router[C]) BindOnce(c C) *sessionexec.Binding[C] {
+	if r == nil {
+		return nil
+	}
+	if r.bound.CompareAndSwap(false, true) {
+		return r.ref.Bind(c)
+	}
+	return r.ref.Snapshot()
 }
 
 // Load returns the current Connection, or the zero value when unbound or r nil.

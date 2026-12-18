@@ -29,15 +29,16 @@ func (o *Owner[C]) Bind(c C, shared *Router[C]) {
 // Store installs r as the owner's router.
 func (o *Owner[C]) Store(r *Router[C]) { o.r.Store(r) }
 
-// Share installs shared as the owner's router and binds it to c only when it
-// has no published Connection yet. The first birth or restore of a Resident
-// process therefore resolves to its Node immediately (matching a per-process
-// bind); later reconnects rebind the same Router exactly once in adopt, so a
-// birth on an already bound generation never moves routing backwards.
+// Share installs shared as the owner's router and binds it to c only for its
+// first use. The first birth or restore of a Resident process therefore resolves
+// to its Node immediately (matching a per-process bind), and concurrent first
+// users agree on one generation; every later reconnect rebinds the same Router
+// exactly once in adopt via Bind, so a birth on an already bound generation
+// never moves routing backwards.
 func (o *Owner[C]) Share(c C, shared *Router[C]) {
 	o.r.Store(shared)
-	if shared != nil && shared.Snapshot() == nil {
-		shared.Bind(c)
+	if shared != nil {
+		shared.BindOnce(c)
 	}
 }
 

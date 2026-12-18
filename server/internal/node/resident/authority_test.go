@@ -392,6 +392,40 @@ func TestFailureForwardingStormNeverRoutesToStaleGeneration(t *testing.T) {
 	}
 }
 
+// TestRouterBindOnceConcurrent proves the shared router's first binding is
+// exactly one generation even when many owners Share it concurrently; all of
+// them resolve to the single winning Connection.
+func TestRouterBindOnceConcurrent(t *testing.T) {
+	router := NewRouter[*genConn]()
+	winner := &genConn{gen: 0}
+	const n = 64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			var o Owner[*genConn]
+			o.Share(winner, router)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := router.Load(); got != winner {
+		t.Fatalf("concurrent first bind resolved to %v, want winner", got)
+	}
+	if gen := router.Snapshot().Generation(); gen != 1 {
+		t.Fatalf("first bind generation = %d, want exactly 1", gen)
+	}
+	// A later reconnect is an explicit generation.
+	next := &genConn{gen: 1}
+	router.Bind(next)
+	if gen := router.Snapshot().Generation(); gen != 2 || router.Load() != next {
+		t.Fatalf("reconnect bind = gen %d conn %v, want gen 2 / next", gen, router.Load())
+	}
+}
+
 // TestStandalonePrivateRoutersEndWithConnection is the #4259 contrast: a
 // Node without a Resident keeper gives every process a PRIVATE router bound to
 // that one Connection. When the Connection ends, stopAtConnectionEnd stops
