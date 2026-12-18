@@ -611,6 +611,7 @@ type Component struct {
 	inFlightMu      sync.Mutex
 	inFlightPublish map[string]*inFlightPublishEntry
 	hook            *HookShadow
+	bridge          modeBridgeState
 }
 
 // New constructs a Component wired to Host's model_config.outbound.compose slot and anonymous

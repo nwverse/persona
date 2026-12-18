@@ -292,6 +292,7 @@ func (c *Component) HookPrepareInbox(ctx context.Context, snap InboxShadowSnapsh
 	if c == nil || c.hook == nil || !snap.Valid() {
 		return
 	}
+	c.runModeBridge(ctx)
 	// Classify with the same canonical table as ComposeInboxReply so the hook
 	// carries the real Core PrivacyScope instead of an empty string.
 	_, internalWS := ResolveInboxShadowTarget(snap.source, snap.larkFeedID, snap.larkIsGroup, snap.connThread, snap.mailThread, snap.mailFrom)
@@ -324,6 +325,7 @@ func (c *Component) HookPrepareMessageSend(ctx context.Context, channel, account
 	if c == nil || c.hook == nil {
 		return
 	}
+	c.runModeBridge(ctx)
 	c.hook.PrepareMessageShadow(ctx, outboundhookwire.PrepareRequest{
 		Surface:      outboundhookwire.SurfaceMessage,
 		Purpose:      HookPurpose(purpose),

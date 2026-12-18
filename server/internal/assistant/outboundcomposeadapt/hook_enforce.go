@@ -42,6 +42,10 @@ func (c *Component) composeEnforceViaHook(
 		c.logHookClassification("message", "hook_not_wired")
 		return freezeDirectBaseline(pendingID, env)
 	}
+	// One-time idempotent mode/model compatibility bridge before the first
+	// provider call so a legacy outbound.compose model pin is seeded onto the
+	// extension purpose slots. Best-effort; never blocks adoption.
+	c.runModeBridge(ctx)
 	prep := visiblewrite.PrepareEnvelope(env)
 	wireReq := buildMessageEnforceRequest(env, prep, req.contextReq)
 

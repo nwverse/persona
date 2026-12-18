@@ -45,6 +45,9 @@ func (c *Component) composeDocBriefViaHook(
 		)
 	}
 
+	// One-time idempotent model compatibility bridge (see mode_bridge.go).
+	c.runModeBridge(ctx)
+
 	scope := req.privacyScope
 	if !scope.Valid() {
 		scope = visiblewrite.PrivacyExternalShared
