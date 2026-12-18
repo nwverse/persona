@@ -62,6 +62,21 @@ func listedSpan(name string) string {
 	return name
 }
 
+// A manager's extensions: each one's calls (by method, the HTTP it relays by its route), as the admin page counts
+// them (extmgr's extension_metrics.go).
+var (
+	keyExtension        = listed(key{name: "persona.extension.id", kind: kindToken})
+	keyExtensionMethod  = listed(key{name: "persona.extension.method", kind: kindRoute})
+	keyExtensionOutcome = listed(key{name: "persona.extension.outcome", kind: kindEnum, values: []string{"error", "ok"}})
+
+	extensionKeys = []key{keyExtension, keyExtensionMethod, keyExtensionOutcome}
+
+	metricExtensionCalls = listedMetric(metricDef{name: "persona.extension.calls", unit: "{call}", kind: "counter",
+		desc: "Calls to a manager's extensions", keys: extensionKeys})
+	metricExtensionTime = listedMetric(metricDef{name: "persona.extension.duration", unit: "ms", kind: "histogram",
+		desc: "How long those calls took (a WebSocket's are not timed)", keys: extensionKeys})
+)
+
 // A message the hub sends to an Agent (sends.go): the whole send, and its phases.
 var (
 	spanSend       = listedSpan("message.send")

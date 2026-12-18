@@ -35,7 +35,7 @@ const (
 	scopeName = "persona"
 	// exportTimeout bounds one export; stopTimeout bounds the last flush when a program stops.
 	exportTimeout = 10 * time.Second
-	stopTimeout   = 5 * time.Second
+	stopTimeout   = 3 * time.Second
 	// egressEvery is how often the names free text hides are read again (computers come and go).
 	egressEvery = 30 * time.Second
 	// errorEvery is how often an export failure is logged at most: an unreachable Collector is said once in a while,
@@ -65,6 +65,19 @@ type Run struct {
 
 // current is the program's running telemetry, nil while off.
 var current atomic.Pointer[Run]
+
+// namesFrom is a part of the program that knows more names to hide than Start was given (Names), nil while none.
+var namesFrom atomic.Pointer[func() []string]
+
+// Names adds the names f gives to those free text hides, from the next egressEvery on: a part of the program that
+// learns of computers after Start (a manager's extensions, which see every computer). nil takes them back.
+func Names(f func() []string) {
+	if f == nil {
+		namesFrom.Store(nil)
+		return
+	}
+	namesFrom.Store(&f)
+}
 
 // Start starts sending for program ("persona-hub", "persona-manager" or "persona-node") at version when the
 // environment or block names an OTLP endpoint (settings.go); otherwise it does nothing and returns nil, and the
@@ -194,6 +207,9 @@ func (r *Run) egressNow() *Egress {
 	names := baseNames()
 	if r.names != nil {
 		names = append(names, r.names()...)
+	}
+	if f := namesFrom.Load(); f != nil {
+		names = append(names, (*f)()...)
 	}
 	e := NewEgress(names...)
 	r.egress.Store(e)

@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // How the manager runs this code: Run starts what the hub used to start (hub.go's start, in the same order), the
@@ -65,6 +66,8 @@ func (h *Manager) Run(ctx context.Context) error {
 		defer h.opts.ModuleAliasesChanged()
 	}
 	defer close(h.stopped)
+	telemetry.Names(h.scrubNames) // telemetry's free text hides the computers' names too
+	defer telemetry.Names(nil)
 	h.ctx = ctx
 	h.startMail()
 	h.initAgents()

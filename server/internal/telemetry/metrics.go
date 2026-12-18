@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -15,6 +16,8 @@ import (
 type instruments struct {
 	requests, bodySize, time, busFrames, busSize metric.Int64Counter
 	firstToken, feedback, execution              metric.Int64Histogram
+	extensionCalls                               metric.Int64Counter
+	extensionTime                                metric.Int64Histogram
 }
 
 func newInstruments(m metric.Meter) *instruments {
@@ -31,8 +34,10 @@ func newInstruments(m metric.Meter) *instruments {
 	return &instruments{requests: counter(metricRequests), bodySize: counter(metricBodySize), time: counter(metricTime),
 		busFrames: counter(metricBusFrames), busSize: counter(metricBusSize), firstToken: histogram(metricFirstToken, seconds...),
 		// feedback is meant to stay well under a second (docs/design/PRINCIPLES.md 7): its buckets are finer there
-		feedback:  histogram(metricFeedback, 5, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000),
-		execution: histogram(metricExecution, seconds...)}
+		feedback:       histogram(metricFeedback, 5, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000),
+		execution:      histogram(metricExecution, seconds...),
+		extensionCalls: counter(metricExtensionCalls),
+		extensionTime:  histogram(metricExtensionTime, 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000)}
 }
 
 // FirstToken records the milliseconds from a message sent to an Agent to its first streamed token, while metrics are
@@ -40,6 +45,25 @@ func newInstruments(m metric.Meter) *instruments {
 func FirstToken(ms int64) {
 	if in := meterOf(); in != nil && ms >= 0 {
 		in.firstToken.Record(context.Background(), ms)
+	}
+}
+
+// ExtensionCall records one call to the extension id, by method (an HTTP relay's route), while metrics are on; took < 0
+// is a call with no latency (a WebSocket).
+func ExtensionCall(id, method string, took time.Duration, failed bool) {
+	in := meterOf()
+	if in == nil {
+		return
+	}
+	outcome := "ok"
+	if failed {
+		outcome = "error"
+	}
+	attrs := metric.WithAttributes(attribute.String(keyExtension.name, id), attribute.String(keyExtensionMethod.name, method),
+		attribute.String(keyExtensionOutcome.name, outcome))
+	in.extensionCalls.Add(context.Background(), 1, attrs)
+	if took >= 0 {
+		in.extensionTime.Record(context.Background(), took.Milliseconds(), attrs)
 	}
 }
 
