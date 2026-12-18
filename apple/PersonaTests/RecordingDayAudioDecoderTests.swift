@@ -27,13 +27,15 @@ struct RecordingDayAudioDecoderTests {
         buffer.frameLength = AVAudioFrameCount(totalFrames)
         let samples = try #require(buffer.floatChannelData?[0])
         samples.update(repeating: 0, count: totalFrames)
-        let halfWidth = 16
+        let halfWidth = 32
         let start = max(0, pulseSample - halfWidth)
         let end = min(totalFrames, pulseSample + halfWidth)
         for i in start..<end {
-            // Short 1 kHz burst inside the pulse window for deterministic AAC energy peak recovery.
-            let phase = Double(i - start) * 2.0 * .pi * 1000.0 / RecordingAudioSpec.sampleRate
-            samples[i] = Float(0.85 * sin(phase))
+            // Symmetric Hann-windowed 1 kHz burst centered exactly at `pulseSample`.
+            let offset = Double(i - pulseSample)
+            let window = 0.5 * (1.0 + cos(.pi * offset / Double(halfWidth)))
+            let carrier = cos(offset * 2.0 * .pi * 1000.0 / RecordingAudioSpec.sampleRate)
+            samples[i] = Float(0.85 * window * carrier)
         }
 
         let writer = RecordingSegmentWriter(directory: dir)
@@ -60,7 +62,7 @@ struct RecordingDayAudioDecoderTests {
         #expect(decoded.count <= expectedSamples)
         #expect(abs(decoded.count - expectedSamples) <= 1024)
 
-        // Locate energy centroid around the peak sample to verify AAC priming offset <= 16 samples (1 ms).
+        // Locate energy peak and centroid to verify AAC priming offset <= 16 samples (1 ms).
         var peakIndex = 0
         var peakMag = 0
         for (i, s) in decoded.enumerated() {
@@ -71,8 +73,18 @@ struct RecordingDayAudioDecoderTests {
             }
         }
         #expect(peakMag > 4000, "decoded burst must remain strongly audible")
-        let drift = abs(peakIndex - pulseSample)
-        #expect(drift <= 16, "AAC priming drift \(drift) samples exceeded 1 ms (16 samples)")
+        let windowStart = max(0, peakIndex - 64)
+        let windowEnd = min(decoded.count, peakIndex + 64)
+        var weightedSum = 0.0
+        var energySum = 0.0
+        for i in windowStart..<windowEnd {
+            let energy = Double(decoded[i]) * Double(decoded[i])
+            weightedSum += Double(i) * energy
+            energySum += energy
+        }
+        let centroid = energySum > 0 ? (weightedSum / energySum).rounded() : Double(peakIndex)
+        let drift = abs(Int(centroid) - pulseSample)
+        #expect(drift <= 16, "AAC priming drift \(drift) samples (peak=\(peakIndex), centroid=\(centroid)) exceeded 1 ms (16 samples)")
 
         // Verify little-endian PCM16 encoding via encodeSlices.
         let samplePair: [Int16] = [0x1234, -0x0102]

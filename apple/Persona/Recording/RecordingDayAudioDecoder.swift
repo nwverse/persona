@@ -60,30 +60,32 @@ nonisolated enum RecordingDayAudioDecoder {
     /// unreadable, empty, or not 16 kHz mono. When `expectedDuration` is finite and positive, trailing AAC encoder
     /// padding beyond `round(expectedDuration * 16000)` samples is trimmed.
     static func decodeSamples(url: URL, expectedDuration: Double? = nil) -> [Int16]? {
-        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false) else {
+        guard let file = try? AVAudioFile(forReading: url) else {
             return nil
         }
         let format = file.processingFormat
         guard format.sampleRate == Double(sampleRate), format.channelCount == 1 else {
             return nil
         }
+        let totalLength = file.length
+        guard totalLength > 0 else { return nil }
         let step: AVAudioFrameCount = 32_768
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: step) else { return nil }
         var out: [Int16] = []
-        if file.length > 0 {
-            out.reserveCapacity(Int(min(file.length, Int64(maxSliceSamples))))
-        }
-        while true {
+        out.reserveCapacity(Int(min(totalLength, Int64(maxSliceSamples))))
+        while file.framePosition < totalLength {
+            let remaining = totalLength - file.framePosition
+            let want = AVAudioFrameCount(min(Int64(step), remaining))
+            guard want > 0 else { break }
             buffer.frameLength = 0
             do {
-                try file.read(into: buffer, frameCount: step)
+                try file.read(into: buffer, frameCount: want)
             } catch {
                 return nil
             }
             let readCount = Int(buffer.frameLength)
             guard readCount > 0 else { break }
-            guard let channel = buffer.int16ChannelData?[0] else { return nil }
-            out.append(contentsOf: UnsafeBufferPointer(start: channel, count: readCount))
+            out.append(contentsOf: MeetingPCM.samples(buffer))
             if Int64(out.count) >= maxAudioSamples { break }
         }
         if let expectedDuration, expectedDuration.isFinite, expectedDuration > 0 {
