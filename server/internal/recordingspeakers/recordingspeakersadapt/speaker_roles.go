@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -105,7 +106,7 @@ func SpeakerContextHash(meeting *recordingwire.Meeting, turns *recordingwire.Spe
 
 // SpeakerRecordingDuration is the recording duration a speaker import validates coverage against: the stored
 // duration, else the span from start to end, else the latest transcript segment end.
-func SpeakerRecordingDuration(r *recordingwire.Recording, segs []recordingwire.RecordingSegment) float64 {
+func SpeakerRecordingDuration(r *recordingwire.Recording, segs []kbwire.RecordingSegment) float64 {
 	if r != nil {
 		if r.Duration > 0 {
 			return r.Duration
