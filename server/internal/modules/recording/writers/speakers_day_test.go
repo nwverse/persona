@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The day recap sees labels only when a chunk has them; the plain line format stays byte for byte unchanged.
@@ -48,17 +47,17 @@ func TestSpeakerContextHashIgnoresStatsAndNames(t *testing.T) {
 		People: []SpeakerPerson{{ID: "s1"}}, Stats: map[SpeakerID]SpeakerStat{},
 	}}
 	turns := &SpeakerTurnsFile{Turns: []SpeakerTurn{{Start: 0, End: 10, Speaker: "s1"}}, Covered: []SpeakerSpan{{0, 10}}}
-	before := recordingwire.SpeakerContextHash(m, turns)
+	before := speakerContextHash(m, turns)
 	if before == "" {
 		t.Fatal("a roster without a block must be the only empty hash")
 	}
 	m.Speakers.Stats["s1"] = SpeakerStat{Seconds: 10, Lines: 1}
 	m.Speakers.People[0].Name = "Ada"
-	if got := recordingwire.SpeakerContextHash(m, turns); got != before {
+	if got := speakerContextHash(m, turns); got != before {
 		t.Fatalf("stats or a plain name changed the speaker hash: %s -> %s", before, got)
 	}
 	m.Speakers.People[0].Me = true
-	if got := recordingwire.SpeakerContextHash(m, turns); got == before {
+	if got := speakerContextHash(m, turns); got == before {
 		t.Fatal("the owner mapping did not change the speaker hash")
 	}
 }
