@@ -175,15 +175,6 @@ func (r DocBriefRequest) AudienceRegister() visiblewrite.AudienceRegister {
 	return visiblewrite.RegisterExecutive
 }
 
-// DocBriefGenerator returns the component's isolated DocBriefGenerator (its
-// own circuit breaker and model client, separate from the hook IM route).
-func (c *Component) DocBriefGenerator() *outboundcompose.DocBriefGenerator {
-	if c == nil {
-		return nil
-	}
-	return c.docBrief
-}
-
 // DocWriteLedger returns the component's local zero-migration document write ledger.
 func (c *Component) DocWriteLedger() *DocWriteLedger {
 	if c == nil {
@@ -230,19 +221,27 @@ func (c *Component) RecordNodeDocWrite(rawParams json.RawMessage) bool {
 	)
 }
 
-// RunProposalDecisionBrief orchestrates Persona's Phase 1.5 proposal Decision Brief pipeline:
-// reads assistant.outbound_doc_brief_mode (off | shadow | enforce), gates strictly on external
-// ChannelDoc + PurposeProposalReview + (DocOpNew | DocOpFullDraft), assembles a fail-closed local
-// Context Pack (zero RPCs), queries the local DocWriteLedger, runs PrecheckProposalDoc +
-// ComposeDecisionBrief, and records an agent write into DocWriteLedger when enforce inserts a brief.
+// RunProposalDecisionBrief orchestrates the proposal Decision Brief pipeline:
+// reads assistant.outbound_doc_brief_mode (off | shadow | enforce), gates
+// strictly on external ChannelDoc + PurposeProposalReview + (DocOpNew |
+// DocOpFullDraft) and the owner-private scope, assembles a fail-closed local
+// Context Pack (zero RPCs), queries the local DocWriteLedger, runs the Core
+// precheck snapshot, asks the outboundhook dispatcher for the document-brief
+// candidate, and runs Core's authoritative doc airlock re-check
+// (AdoptHookBrief). It records an agent write into DocWriteLedger when enforce
+// inserts a brief.
 //
-// In off or shadow mode, or on any eligibility miss / error / guard failure, FinalDoc() is always
-// 100% byte-for-byte untouched rawBody.
+// The legacy in-process Core DocBriefGenerator / completer / circuit / prompt
+// engine is gone: the hook dispatcher is the only candidate source (the
+// optional document-brief module owns the model call). In off mode, on
+// owner-private scope, any eligibility miss, missing provider, timeout,
+// provider error, or airlock rejection, FinalDoc() is always byte-for-byte
+// untouched rawBody (strict fail-open).
 func (c *Component) RunProposalDecisionBrief(ctx context.Context, req DocBriefRequest) outboundcompose.DocBriefResult {
-	if c == nil || c.docBrief == nil {
-		return outboundcompose.NewDocBriefGenerator(nil).ComposeDecisionBrief(
-			ctx, visiblewrite.Envelope{}, req.operation, req.rawBody, outboundcompose.ContextPack{}, outboundcompose.DocPrecheckReport{},
-			outboundcompose.WithDocBriefMode(outboundcompose.ModeOff),
+	if c == nil {
+		return outboundcompose.SkipDocBrief(
+			nil, visiblewrite.Envelope{}, req.operation, req.rawBody,
+			outboundcompose.ModeOff, outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone,
 		)
 	}
 	mode := c.docBriefMode(ctx)
@@ -270,31 +269,20 @@ func (c *Component) RunProposalDecisionBrief(ctx context.Context, req DocBriefRe
 	}
 	env := visiblewrite.NewEnvelope(pol, req.rawBody, envOpts...)
 
+	skip := func(kind outboundcompose.OutcomeKind, reason outboundcompose.FallbackReason) outboundcompose.DocBriefResult {
+		return outboundcompose.SkipDocBrief(c.now, env, req.operation, req.rawBody, mode, kind, reason)
+	}
+
 	if mode == outboundcompose.ModeOff {
-		return c.docBrief.ComposeDecisionBrief(
-			ctx, env, req.operation, req.rawBody, outboundcompose.ContextPack{}, outboundcompose.DocPrecheckReport{},
-			outboundcompose.WithDocBriefMode(outboundcompose.ModeOff),
-		)
+		return skip(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone)
 	}
 
 	// Fail closed on PrivacyOwnerPrivate and any other ineligible request before touching local KB or ledger.
 	if scope == visiblewrite.PrivacyOwnerPrivate {
-		return c.docBrief.ComposeDecisionBrief(
-			ctx, env, req.operation, req.rawBody, outboundcompose.ContextPack{}, outboundcompose.DocPrecheckReport{},
-			outboundcompose.WithDocBriefMode(mode),
-			outboundcompose.WithDocBriefTitle(req.docTitle),
-			outboundcompose.WithDocBriefVerbatim(req.verbatim),
-			outboundcompose.WithDocBriefUserEdited(req.userEdited),
-		)
+		return skip(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone)
 	}
 	if eligible, _ := outboundcompose.CheckDocBriefEligibility(env, req.operation, req.rawBody, req.verbatim, req.userEdited); !eligible {
-		return c.docBrief.ComposeDecisionBrief(
-			ctx, env, req.operation, req.rawBody, outboundcompose.ContextPack{}, outboundcompose.DocPrecheckReport{},
-			outboundcompose.WithDocBriefMode(mode),
-			outboundcompose.WithDocBriefTitle(req.docTitle),
-			outboundcompose.WithDocBriefVerbatim(req.verbatim),
-			outboundcompose.WithDocBriefUserEdited(req.userEdited),
-		)
+		return skip(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone)
 	}
 
 	ctxReq := NewContextRequest(
@@ -315,22 +303,11 @@ func (c *Component) RunProposalDecisionBrief(ctx context.Context, req DocBriefRe
 	}
 	precheck := outboundcompose.PrecheckProposalDoc(req.rawBody, humanCorpus, localRecPtr, c.now())
 
-	// Enforce/shadow main route: when a hook dispatcher is wired (always in
-	// production), the document-brief hook provider supplies the candidate and
-	// Core re-validates/re-assembles it through the doc airlock. A nil hook
-	// keeps the historical direct generator seam for tests/embedding.
-	var res outboundcompose.DocBriefResult
-	if c.hook != nil {
-		res = c.composeDocBriefViaHook(ctx, mode, env, req, pack, precheck)
-	} else {
-		res = c.docBrief.ComposeDecisionBrief(
-			ctx, env, req.operation, req.rawBody, pack, precheck,
-			outboundcompose.WithDocBriefMode(mode),
-			outboundcompose.WithDocBriefTitle(req.docTitle),
-			outboundcompose.WithDocBriefVerbatim(req.verbatim),
-			outboundcompose.WithDocBriefUserEdited(req.userEdited),
-		)
-	}
+	// The outboundhook dispatcher (the optional document-brief module in
+	// production) is the sole candidate source; Core re-validates/re-assembles
+	// through the doc airlock. A nil dispatcher fails open with the untouched
+	// baseline.
+	res := c.composeDocBriefViaHook(ctx, mode, env, req, pack, precheck)
 
 	if !req.skipLedgerRecord && mode == outboundcompose.ModeEnforce && res.Inserted() && req.docKey != "" && c.docLedger != nil {
 		c.docLedger.Record(req.docKey, c.now(), "", visiblewrite.ProvenanceAgent, "doc_brief", req.accountScope, scope)
