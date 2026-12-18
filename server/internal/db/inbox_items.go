@@ -3,6 +3,8 @@ package db
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -113,6 +115,46 @@ func (d *DB) InboxItems(ctx context.Context, doneSince time.Time, each func(raw 
 		}
 	}
 	return nil
+}
+
+// LarkxPeerUserForChat resolves the other person's numeric user id for a
+// larkx direct chat from the inbox projection's connector tags (the same
+// sender/chat ids the LarkAgentX extension records). It backs the
+// same-source send guard's larkx_send_dm match. It returns found=false when no
+// larkx inbox item names that chat; callers then fail open to the normal gate.
+func (d *DB) LarkxPeerUserForChat(ctx context.Context, chatID string) (string, bool, error) {
+	if chatID == "" {
+		return "", false, nil
+	}
+	chatTag, _ := json.Marshal(map[string]string{"key": "chat", "value": chatID})
+	var data []byte
+	err := d.pool.QueryRow(ctx,
+		`SELECT data FROM inbox_items
+		 WHERE source = 'larkx' AND (data->'connector'->'tags')::jsonb @> $1::jsonb
+		 ORDER BY updated_at DESC LIMIT 1`, string(chatTag)).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var item struct {
+		Connector struct {
+			Tags []struct {
+				Key   string `json:"key"`
+				Value string `json:"value"`
+			} `json:"tags"`
+		} `json:"connector"`
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		return "", false, err
+	}
+	for _, tag := range item.Connector.Tags {
+		if tag.Key == "sender" && tag.Value != "" {
+			return tag.Value, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // StoredInboxSources lists the distinct source ids of every retained item, open and completed. The source index lets
