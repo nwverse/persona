@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -89,16 +88,7 @@ func (s *Service) deviceSummaryNoDB(machine string) (devices.Summary, bool) {
 	if !ok {
 		return s.devs.Summary(machine)
 	}
-	if m, found := ld.Devices.Summary(machine); found {
-		m.ID = ld.Canonical(machine)
-		if !m.Online {
-			if target, live := ld.liveTarget(machine); live {
-				m.Online = true
-				if tm, ok := ld.Devices.Summary(target); ok {
-					m.Reachable = tm.Reachable
-				}
-			}
-		}
+	if m, found := fleetinventory.ResolvePhysicalSummary(machine, ld.Canonical, ld.Devices.Summary, ld.liveTarget); found {
 		return m, true
 	}
 	rows, _ := s.logicalIndexCached()
@@ -178,16 +168,7 @@ func (d *logicalDevices) Summary(machine string) (devices.Summary, bool) {
 }
 
 func (d *logicalDevices) machineSummary(machine string, useLastGood bool) (devices.Summary, bool) {
-	if m, ok := d.Devices.Summary(machine); ok {
-		m.ID = d.Canonical(machine)
-		if !m.Online {
-			if target, live := d.liveTarget(machine); live {
-				m.Online = true
-				if tm, found := d.Devices.Summary(target); found {
-					m.Reachable = tm.Reachable
-				}
-			}
-		}
+	if m, ok := fleetinventory.ResolvePhysicalSummary(machine, d.Canonical, d.Devices.Summary, d.liveTarget); ok {
 		return m, true
 	}
 	rows, _, err := d.s.readLogicalIndex(useLastGood)
@@ -203,37 +184,19 @@ func (d *logicalDevices) CurrentConnectionListed(machine string) bool {
 		target = t
 	} else if !d.Devices.Has(machine) {
 		if rows, _, err := d.s.readLogicalIndex(false); err == nil {
-			for _, c := range rows {
-				if c.MachineID == machine {
-					if a, ok := c.Active(); ok {
-						target = a.MachineID
-						break
-					}
-				}
+			if active, ok := fleetinventory.ActiveMachine(rows, machine); ok {
+				target = active
 			}
 		}
 	}
-	return currentConnectionFresh(d.Devices, target)
+	return fleetinventory.CurrentConnectionFresh(d.Devices, target)
 }
 
 func currentConnectionFresh(devs Devices, machine string) bool {
-	if devs == nil || machine == "" {
-		return true
-	}
 	if ld, ok := devs.(*logicalDevices); ok {
 		return ld.CurrentConnectionListed(machine)
 	}
-	if real, ok := devs.(*devices.Devices); ok {
-		return real.CurrentConnectionListed(machine)
-	}
-	sum, ok := devs.Summary(machine)
-	if !ok || !sum.Reachable {
-		return false
-	}
-	if shown, hasShown := devs.Shown(machine); hasShown && (!shown.Listed || !shown.Until.IsZero()) {
-		return false
-	}
-	return true
+	return fleetinventory.CurrentConnectionFresh(devs, machine)
 }
 
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
@@ -243,15 +206,9 @@ func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
 	if shown, ok := d.Devices.Shown(machine); ok {
 		return shown, true
 	}
-	rows, _, err := d.s.readLogicalIndex(false)
-	if err != nil {
-		return devices.Shown{}, false
-	}
-	for _, c := range rows {
-		if c.MachineID == machine {
-			if a, ok := c.Active(); ok {
-				return d.Devices.Shown(a.MachineID)
-			}
+	if rows, _, err := d.s.readLogicalIndex(false); err == nil {
+		if active, ok := fleetinventory.ActiveMachine(rows, machine); ok {
+			return d.Devices.Shown(active)
 		}
 	}
 	return devices.Shown{}, false
@@ -264,14 +221,9 @@ func (d *logicalDevices) ConnectedAt(machine string) time.Time {
 	if d.Devices.Has(machine) {
 		return d.Devices.ConnectedAt(machine)
 	}
-	rows, _, err := d.s.readLogicalIndex(false)
-	if err == nil {
-		for _, c := range rows {
-			if c.MachineID == machine {
-				if a, ok := c.Active(); ok {
-					return d.Devices.ConnectedAt(a.MachineID)
-				}
-			}
+	if rows, _, err := d.s.readLogicalIndex(false); err == nil {
+		if active, ok := fleetinventory.ActiveMachine(rows, machine); ok {
+			return d.Devices.ConnectedAt(active)
 		}
 	}
 	return time.Time{}
@@ -354,7 +306,11 @@ func (s *Service) notedSpaceForIDs(ctx context.Context, ids []string, existingSp
 			return "", false
 		}
 	}
-	return s.chooseNotedSpace(lookupCtx, ids, existingSpace, noted)
+	return logicalrow.ChooseSpace(ids, existingSpace, noted, s.spaceStrictness(lookupCtx))
+}
+
+func (s *Service) spaceStrictness(ctx context.Context) func(string) int {
+	return func(space string) int { return s.trackPolicy(ctx, space).strictness() }
 }
 
 // A missing segment is not negatively cached. Read all unresolved IDs for a list
@@ -366,25 +322,22 @@ func (s *Service) fillPlaceholderSpaces(machine string, list []proto.Session, in
 // Inventory only fills missing spaces. The assistant view supplies known to
 // recheck even explicit spaces and distinguish a confirmed default from a miss.
 func (s *Service) resolvePlaceholderSpaces(ctx context.Context, machine string, list []proto.Session, index map[[2]string]*db.LogicalConversation, known []bool) {
-	var ids []string
-	type span struct{ row, end int }
-	var spans []span
+	var batch logicalrow.SpaceBatch
 	for i := range list {
 		row := &list[i]
 		if !row.LogicalPlaceholder || (known == nil && (!row.Assistant || row.Space != "")) {
 			continue
 		}
-		if len(spans) == 0 && index == nil {
+		if batch.Empty() && index == nil {
 			var err error
 			_, index, err = s.readLogicalIndex(false)
 			if err != nil {
 				return
 			}
 		}
-		ids = append(ids, logicalrow.ConversationSpaceIDs(index[[2]string{machine, row.SessionID}], row.SessionID)...)
-		spans = append(spans, span{i, len(ids)})
+		batch.Add(i, index[[2]string{machine, row.SessionID}], row.SessionID)
 	}
-	if len(spans) == 0 {
+	if batch.Empty() {
 		return
 	}
 	if ctx == nil {
@@ -395,47 +348,8 @@ func (s *Service) resolvePlaceholderSpaces(ctx context.Context, machine string, 
 		ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 	}
-	noted, err := s.readNotedSpaces(ctx, ids)
-	start := 0
-	for _, group := range spans {
-		keys := ids[start:group.end]
-		start = group.end
-		// A failed lookup must not hide a fully cached sibling or resolve
-		// a root from incomplete information.
-		if err != nil && slices.ContainsFunc(keys, func(id string) bool { _, ok := noted[id]; return !ok }) {
-			continue
-		}
-		if space, ok := s.chooseNotedSpace(ctx, keys, list[group.row].Space, noted); ok {
-			if known != nil {
-				known[group.row] = true
-			}
-			list[group.row].Space = space
-		}
-	}
-}
-
-func (s *Service) chooseNotedSpace(lookupCtx context.Context, ids []string, existingSpace string, noted map[string]string) (string, bool) {
-	found := false
-	best := ""
-	bestRank := -1
-	consider := func(sp string) {
-		rank := 0
-		if sp != "" {
-			rank = 1 + s.trackPolicy(lookupCtx, sp).strictness()
-		}
-		if !found || rank > bestRank || (rank == bestRank && sp < best) {
-			found, best, bestRank = true, sp, rank
-		}
-	}
-	for _, id := range ids {
-		if sp, ok := noted[id]; ok {
-			consider(sp)
-		}
-	}
-	if existingSpace != "" {
-		consider(existingSpace)
-	}
-	return best, found
+	noted, err := s.readNotedSpaces(ctx, batch.LookupIDs())
+	batch.Apply(list, known, noted, err, s.spaceStrictness(ctx))
 }
 
 func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
@@ -454,21 +368,29 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 }
 
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
-	_, index, err := d.s.readLogicalIndex(false)
+	row, found, err := d.readSession(machine, session, false)
+	return row, found && err == nil
+}
+
+// readSession distinguishes a logical index read failure from an absent session.
+func (d *logicalDevices) readSession(machine, session string, useLastGood bool) (proto.Session, bool, error) {
+	_, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
 	if err != nil {
-		return proto.Session{}, false
+		return proto.Session{}, false, err
 	}
 	c, err := d.s.physicalLogicalIndex(index, machine, session)
 	if err != nil {
-		return proto.Session{}, false
+		return proto.Session{}, false, err
 	}
 	if c != nil {
 		if machine != c.MachineID || session != c.SessionID {
-			return proto.Session{}, false
+			return proto.Session{}, false, nil
 		}
-		return d.logicalRow(c, true)
+		row, ok := d.logicalRow(c, true)
+		return row, ok, nil
 	}
-	return d.Devices.Session(machine, session)
+	row, ok := d.Devices.Session(machine, session)
+	return row, ok, nil
 }
 
 func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
@@ -476,27 +398,27 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return list, found && err == nil
 }
 
-// readSessions distinguishes an index read error from a successful projection with no such machine.
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
-	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
-	if err != nil {
-		return nil, false, err
-	}
-	list, known := d.projectSessions(dst, machine, rows, index)
-	return list, known, nil
+	list, found, _, err := d.readSessionsSnapshot(dst, machine, useLastGood)
+	return list, found, err
 }
 
-func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool) {
-	out := dst
-	known := false
+// readSessionsSnapshot distinguishes an index read error from a successful projection and returns list completeness atomically with the physical snapshot.
+func (d *logicalDevices) readSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, bool, error) {
+	rows, index, err := d.s.readLogicalIndex(useLastGood, useLastGood)
+	if err != nil {
+		return nil, false, false, err
+	}
+	list, known, complete := d.projectSessions(dst, machine, rows, index)
+	return list, known, complete, nil
+}
+
+func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool, bool) {
+	out, known, complete := dst, false, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
-		if dst == nil {
-			physical, known = d.Devices.Sessions(machine)
-		} else {
-			physical, known = d.Devices.AppendSessions(dst, machine)
-		}
+		physical, known, complete = fleetinventory.SnapshotDeviceSessions(d.Devices, dst, machine)
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.
 		out = physical[:len(dst)]
 		aliases := d.s.physicalAliases(machine)
@@ -521,7 +443,7 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		}
 	}
 	d.s.fillPlaceholderSpaces(machine, out[start:], index)
-	return out, known
+	return out, known, complete
 }
 
 func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {

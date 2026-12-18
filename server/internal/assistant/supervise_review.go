@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
@@ -484,7 +486,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	checks, err := taskapp.PrepareReviewChecks(a.Checks, returnedCriteria, func(artifacts []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
-		return cleanCriterionArtifacts(t, artifacts)
+		return cleanCriterionArtifacts(t, toolCallerMachine(ctx), artifacts)
 	})
 	if err != nil {
 		return "", err
@@ -1135,7 +1137,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		t, _ = s.todoNow(t.ID)
 	}
 	if v.AutoReview != nil && v.AutoReview.State == autoRunning && (verdict != reviewAccepted || !v.AutoReview.StartedAt.IsZero()) {
-		s.endAutoReview(ctx, t.ID, v.AutoReview.ID, reviewEnd{cancelled: whyDecided})
+		s.endAutoReview(ctx, t.ID, v.AutoReview.ID, reviewEnd{cancelled: codereview.WhyDecided})
 	}
 	if a.Verdict == reviewRework { // after the judge's done, a wrong "done" in the work stats (agents_work_wrong_done.go)
 		s.workEvent("", "", reviewReworkEvent, map[string]any{"todo": t.ID, "judged_done": judgedDone})
@@ -1219,7 +1221,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			return fmt.Sprintf("Task %s is accepted by you and remains open awaiting the owner's verification (user_check). "+
 				"Its Agent stays available. The owner's \"Pass\" completes it; change feedback returns it to ongoing work. "+
-				"They can find it in the main conversation's Pending acceptance filter (also labeled To verify). Do not direct them to Needs you, the Inbox or Overview for this acceptance. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deferredScopeAdvisory + uncheckedDeliveryNotice(s.lang(ctx), reviewEvidence) + s.visualHandoffHint(ctx, t, nil, true), nil
+				"They can find it in the main conversation's Pending acceptance filter (also labeled To verify). Do not direct them to Needs you, the Inbox or Overview for this acceptance. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deferredScopeAdvisory + deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + s.visualHandoffHint(ctx, t, nil, true), nil
 		}
 		reason, closed := closing.reason, closing.closed
 		carded := false
@@ -1274,7 +1276,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if a.FollowUpMode == taskapp.FollowUpModeDecide && a.FollowUpTodoID != "" {
 			deferredScopeAdvisory += fmt.Sprintf(" Separate repair decision remains open on %s.", a.FollowUpTodoID)
 		}
-		against := terminalCleanupWords(cleanup) + result.words() + deferredScopeAdvisory + uncheckedDeliveryNotice(s.lang(ctx), reviewEvidence)
+		against := terminalCleanupWords(cleanup) + result.words() + deferredScopeAdvisory + deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence)
 		if gaps := result.unsettled(); len(gaps) > 0 {
 			against += " You accepted it with criteria of its brief not shown met: if one no longer applies, say so with task_scope before accepting next time."
 		}
@@ -1347,12 +1349,20 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				t.ID, park.Until.In(s.location(ctx)).Format(toolTimeLayout)), nil
 		}
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
-			held, notHeld = false, waitNotKept
+			held, notHeld = false, directionwake.NotKept
 		}
-		// A leader's or the background supervisor's: the main conversation hears of it too (supervise_leader.go); of one
-		// that is held, when it is pushed.
+		// A held decision that blocks the direction's only active work tells main now, without a
+		// phone push (#33596 A). The read fails closed: when state cannot be read, the sweep fallback
+		// (decision_wait.go) still tells main after the hold matures.
+		heldMainTold := false
+		if held && escalates && s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() {
+			if wake, ok := s.directionWakeCheck(ctx, self, t.ID, time.Now()); ok && wake.OnlyHeldDecisionLeft() && s.markAskMainTold(ctx, t.ID) {
+				heldMainTold = true
+				s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, true, false)
+			}
+		}
 		if !held && escalates {
-			s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend)
+			s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, false, false)
 		}
 		// A recommendation is also pushed to their phone, whose OK takes it (todo_ask.go), with the bot on or off. The hub
 		// taking the push does not say a device got it, nor that the app shows its OK: without a card the supervisor still
@@ -1382,6 +1392,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if !background {
 			waitBacklogHint = s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewNeedsUser)
 		}
+		heldMainNote := ""
+		if heldMainTold {
+			heldMainNote = " This was the direction's only active work, so the main conversation was told (no push)."
+		}
 		if held {
 			was := ""
 			if over {
@@ -1394,8 +1408,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					"is taken at its deadline"
 			}
 			return fmt.Sprintf("Task %s%s waits for the user (needs_user), and its decision can wait (can_wait): no push and no card went out. "+
-				"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s",
-				t.ID, was, where, pushed) + waitBacklogHint + visualNotice, nil
+				"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s%s",
+				t.ID, was, where, pushed, heldMainNote) + waitBacklogHint + visualNotice, nil
 		}
 		if notHeld != "" {
 			pushed += " can_wait was ignored (" + notHeld + "): it is pushed as usual."

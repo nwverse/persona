@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
@@ -79,11 +80,32 @@
 | [assistant-conversation-pins](#assistant-conversation-pins) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `experiment` |
 | [lark-bot-token-source](#lark-bot-token-source) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
-| [meetings-booking](#meetings-booking) | `P2` | `feature` | `experiment` | `gap` | `gap` | `gap` | `gap` |
+| [meetings-booking](#meetings-booking) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [meetings-auto-join-rules](#meetings-auto-join-rules) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [lark-meeting-join](#lark-meeting-join) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [live-swarm-board](#live-swarm-board) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 
 ## Item profiles
+
+### selective-background-unread
+
+**Title:** Selective background results in Agents Unread · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Use the manager's Unread group and count, with a per-visit reveal.
+   - Keep actual session origin for handoffs and ownership.
+2. **Impact**: People can inspect background results without losing human work in the same list.
+3. **Rollout**: Off by default. The previous filter and all read marks survive opting out.
+4. **Client status**:
+   - **Server** (`experiment`): Local projection, bounded lists, counts and legacy display copies.
+   - **Web** (`experiment`): Shared preference under Agents display settings and the existing reveal control.
+   - **iOS** (`gap`): Existing quiet mode can consume the projected display group. No separate native switch.
+   - **Android** (`gap`): The preference is set on Web. Independent native selection remains open.
+   - **Harmony** (`gap`): The preference is set on Web. Independent native selection remains open.
+5. **Exit bar**: Confirm opt-in use, owner takeovers and rollback on each client before wider rollout.
+6. **Evidence**:
+   - Issues: [#34961](https://github.com/nwverse/persona/issues/34961)
+   - Paths: `server/internal/assistant/fleetinventory/background_unread.go`, `server/internal/hub/assistant_subagent_test.go`, `web/src/views/settings/AgentsDisplayRow.tsx`
 
 ### extension-page-uploads
 
@@ -204,7 +226,7 @@
 5. **Exit bar**: Verify and ship Hub and Web; implement and verify native decoding and rendering.
 6. **Evidence**:
    - Issues: [#26180](https://github.com/nwverse/persona/issues/26180)
-   - Paths: `server/internal/assistant/sidebar/sidebar.go`, `server/internal/assistantwire/sidebar.go`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `harmony/entry/src/main/ets/components/AutoConversationsSheet.ets`, `harmony/entry/src/main/ets/components/PhoneAllChats.ets`, `harmony/tests/client-operations.test.mjs`, `harmony/tests/assistant-recent-chats.test.mjs`, `web/src/views/Sidebar.tsx`, `web/src/views/assistant/History.tsx`, `docs/protocol/protocol.md`
+   - Paths: `server/internal/assistant/sidebar/sidebar.go`, `server/internal/assistantwire/sidebar.go`, `harmony/entry/src/main/ets/models/ClientModel.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `harmony/entry/src/main/ets/components/AutoConversationsSheet.ets`, `harmony/entry/src/main/ets/components/PhoneAllChats.ets`, `harmony/tests/client-operations.test.mjs`, `harmony/tests/assistant-recent-chats.test.mjs`, `web/src/views/shell/navigation/Sidebar.tsx`, `web/src/views/assistant/History.tsx`, `docs/protocol/protocol.md`
 
 ### subscription-quota-account-label
 
@@ -244,7 +266,7 @@
 5. **Exit bar**: Verify and ship the server and Web action, then add native queue-strip parity or record a product decision.
 6. **Evidence**:
    - Issues: [#28393](https://github.com/nwverse/persona/issues/28393), [#30926](https://github.com/nwverse/persona/issues/30926), [#31884](https://github.com/nwverse/persona/issues/31884)
-   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`, `harmony/entry/src/main/ets/components/ComposerTopStrip.ets`, `harmony/entry/src/main/ets/models/RelayDelivery.ets`, `harmony/tests/composer-queue-craft.test.mjs`, `apple/Packages/PersonaKit/Sources/PersonaKit/QueuedRelay.swift`, `apple/Packages/PersonaKit/Tests/PersonaKitTests/QueuedRelayTests.swift`, `apple/Shared/APIClient.swift`, `apple/Persona/App/AppModel.swift`, `apple/Persona/Views/Chat/ComposerTopSlot.swift`, `apple/Persona/Views/Chat/QueueRows.swift`, `apple/PersonaTests/QueueSteerTests.swift`, `apple/PersonaUITests/PersonaQueueUITests.swift`
+   - Paths: `server/internal/assistantwire/relays_deliver.go`, `server/internal/assistant/keptwatch/deliver.go`, `web/src/views/shell/chat/QueuePanel.tsx`, `docs/assistant/quiet-relay-delivery.md`, `harmony/entry/src/main/ets/components/ComposerTopStrip.ets`, `harmony/entry/src/main/ets/models/RelayDelivery.ets`, `harmony/tests/composer-queue-craft.test.mjs`, `apple/Packages/PersonaKit/Sources/PersonaKit/QueuedRelay.swift`, `apple/Packages/PersonaKit/Tests/PersonaKitTests/QueuedRelayTests.swift`, `apple/Shared/APIClient.swift`, `apple/Persona/App/AppModel.swift`, `apple/Persona/Views/Chat/ComposerTopSlot.swift`, `apple/Persona/Views/Chat/QueueRows.swift`, `apple/PersonaTests/QueueSteerTests.swift`, `apple/PersonaUITests/PersonaQueueUITests.swift`
 
 ### park-watch-auto-approve
 
@@ -725,7 +747,7 @@
 3. **Rollout**: Additive optional item field; an older hub or a client that ignores it keeps today's button under every finished reply.
 4. **Client status**:
    - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`).
-   - **Web** (`shipped`): `offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/chat/MessageActions.tsx`).
+   - **Web** (`shipped`): `offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/shell/chat/MessageActions.tsx`).
    - **iOS** (`shipped`): `ReplyLanguage.offersTranslation` and `ReplyTranslations.menuAction` in `Views/Chat/ReplyUsage.swift`; Translate in the long-press bar.
    - **Android** (`shipped`): `Item.textLang`, `ReplyLanguage.offersTranslation`, `HttpTranslationTransport` streaming `/api/v1/translate/message`, `ReplyTranslationManager`, and `MessageActionBar`/`MessageMenu` hide the inline Translate button when `text_lang` matches the interface language family, offer Translate in the reply menu instead, bring the button back while translating/showing, and replay the shared fixture (#21713).
    - **Harmony** (`shipped`): `ReplyTranslation.ts` (`offersReplyTranslation`), `ClientModel.ets`, and `Conversation.ets` read `text_lang`, hide the inline Translate button when matching the interface language family, keep Translate in the reply menu, and pass the shared fixture.
@@ -752,7 +774,7 @@
 5. **Exit bar**: iOS, Android and HarmonyOS offer Accept all in the main conversation's verification tray against the same hub route.
 6. **Evidence**:
    - Issues: [#21863](https://github.com/nwverse/persona/issues/21863), [#26839](https://github.com/nwverse/persona/issues/26839)
-   - Paths: `server/internal/assistant/todo_accept_verifications.go`, `web/src/lib/accept-verifications.ts`, `web/src/views/assistant/AssistantTrayContents.tsx`, `apple/Persona/Views/Assistant/Tasks/AcceptAllVerifications.swift`, `apple/Persona/Views/Assistant/Tasks/AssistantActionBar.swift`, `apple/PersonaTests/AcceptAllVerificationsTests.swift`, `harmony/entry/src/main/ets/core/AcceptVerifications.ts`, `harmony/entry/src/main/ets/models/AssistantFeed.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`, `docs/assistant/todos.md`
+   - Paths: `server/internal/assistant/todo_accept_verifications.go`, `web/src/lib/accept-verifications.ts`, `web/src/views/shell/overlays/AssistantTrayContents.tsx`, `apple/Persona/Views/Assistant/Tasks/AcceptAllVerifications.swift`, `apple/Persona/Views/Assistant/Tasks/AssistantActionBar.swift`, `apple/PersonaTests/AcceptAllVerificationsTests.swift`, `harmony/entry/src/main/ets/core/AcceptVerifications.ts`, `harmony/entry/src/main/ets/models/AssistantFeed.ets`, `harmony/entry/src/main/ets/components/Conversation.ets`, `docs/assistant/todos.md`
 
 ### assistant-watches
 
@@ -1299,7 +1321,7 @@
 5. **Exit bar**: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
 6. **Evidence**:
    - Issues: [#31254](https://github.com/nwverse/persona/issues/31254), [#31271](https://github.com/nwverse/persona/issues/31271), [#31272](https://github.com/nwverse/persona/issues/31272), [#31273](https://github.com/nwverse/persona/issues/31273)
-   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `apple/PersonaTests/StarterCallTests.swift`, `apple/PersonaUITests/StarterCallUITests.swift`, `web/src/modules/voice/dialing.ts`, `web/src/views/PersonaAssistant.tsx`, `docs/assistant/voice.md`, `harmony/entry/src/main/ets/core/StarterCallCoordinator.ts`, `harmony/entry/src/main/ets/components/ConversationVoiceHost.ets`
+   - Paths: `server/internal/assistant/start_voice_test.go`, `server/internal/modules/voice/empty_target_test.go`, `apple/PersonaTests/StarterCallTests.swift`, `apple/PersonaUITests/StarterCallUITests.swift`, `web/src/modules/voice/dialing.ts`, `web/src/views/shell/overlays/PersonaAssistant.tsx`, `docs/assistant/voice.md`, `harmony/entry/src/main/ets/core/StarterCallCoordinator.ts`, `harmony/entry/src/main/ets/components/ConversationVoiceHost.ets`
 
 ### lark-bot-token-source
 
@@ -1333,7 +1355,7 @@
 3. **Rollout**: Additive provider-neutral routes and hello feature; an older hub omits meetings_join and clients keep the Feishu-only flow (lark_meeting_join). Not deployed; series instances, moved occurrences and occurrence ids are to be confirmed on a live calendar.
 4. **Client status**:
    - **Server** (`experiment`): Provider-neutral meetings layer with persisted bookings, series following, overlap rule and the Feishu provider behind the meetingwire.Provider seam (#33037).
-   - **Web** (`gap`): The booking interface follows in a separate change; the Feishu meeting option keeps working on the Feishu-only routes.
+   - **Web** (`experiment`): Online meetings card on /meetings against the generic API: upcoming meetings by day with one action each, a pasted link or number with an optional start, the bookings with skip and cancel, and the join's states; an optional placement (module/recording/online-meetings) the owner turns on in Settings › Labs › Integrations, hidden by default; while it is off the Feishu meeting option keeps working on the Feishu-only routes.
    - **iOS** (`gap`): Follows in a separate task.
    - **Android** (`gap`): Not started (#33038).
    - **Harmony** (`gap`): Generated MeetingsWire.ets, MeetingsBooking domain contract, MeetingsBookingModel state layer, 4-locale strings, and read-only Recordings summary section landed (#33039); interactive join/book/skip/cancel buttons await Core UI Governance placement binding or standalone page audit.
@@ -1341,6 +1363,26 @@
 6. **Evidence**:
    - Issues: [#33037](https://github.com/nwverse/persona/issues/33037), [#33038](https://github.com/nwverse/persona/issues/33038), [#33039](https://github.com/nwverse/persona/issues/33039)
    - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/bookings.go`, `server/internal/meetingwire/provider.go`, `server/internal/modules/lark/meetingbot/meeting_provider.go`, `harmony/entry/src/main/ets/models/MeetingsWire.ets`, `harmony/entry/src/main/ets/core/MeetingsBooking.ts`, `harmony/entry/src/main/ets/models/MeetingsBookingModel.ets`, `harmony/entry/src/main/ets/components/MeetingsBookingSection.ets`
+
+### meetings-auto-join-rules
+
+**Title:** Owner rules that make the assistant join meetings automatically · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Under the Feishu bot's Join online meetings, show the owner's auto-join rules from GET /api/v1/meetings/rules (organizer, title words, accepted; every rule off until turned on) with the exclusions (title words, skip private, skip not answered) and send the whole set with PUT /api/v1/meetings/rules; inactive with the reason while joining is off.
+   - List the meetings the rules booked (source rule) with when and why, each with Skip; say when none matches yet or the calendar cannot be read.
+2. **Impact**: The owner stops picking the meetings they always want the assistant in (the ones they organize, a recurring review), and still skips any one of them.
+3. **Rollout**: Additive routes and wire fields on the meetings layer; every rule is off by default, so nothing joins unless the owner turns a rule on. Not deployed; the Feishu answer status (self_rsvp_status) is to be confirmed on a live calendar.
+4. **Client status**:
+   - **Server** (`experiment`): Rule sets per provider account in the bookings store, evaluated by the meetings sweep into rule bookings; owner bookings win overlaps; skips and cancels stick (#34154).
+   - **Web** (`experiment`): Rules, exclusions and the coming-up list with Skip in the Feishu bot's Advanced tuning, behind the optional placement module/lark/meeting-auto-join (hidden by default, turned on in Settings › Labs); en, zh-Hans and ja strings (#34154).
+   - **iOS** (`gap`): Not started.
+   - **Android** (`gap`): Not started (#34164).
+   - **Harmony** (`gap`): Not started (#34165).
+5. **Exit bar**: Every client sets the rules and skips a match against the generic API.
+6. **Evidence**:
+   - Issues: [#34154](https://github.com/nwverse/persona/issues/34154), [#34164](https://github.com/nwverse/persona/issues/34164), [#34165](https://github.com/nwverse/persona/issues/34165)
+   - Paths: `schema/wire/meetings.schema.json`, `server/internal/meetings/rules.go`, `web/src/views/settings/integrations/MeetingRules.tsx`
 
 ### lark-meeting-join
 

@@ -300,6 +300,7 @@ func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapsh
 	if err != nil {
 		return todoListSnapshot{}, err
 	}
+	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg)) // keep todoViewsSeen fingerprints equal to the Core list
 	p := s.viewedWithSettings(ctx, list, s.todoViewNow(), cfg)
 	if p.err != nil {
 		return todoListSnapshot{}, p.err
@@ -374,6 +375,11 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 	t.Todo = s.withBrief(t.Todo)
 	if extension {
 		t.DecisionLater = nil
+		if t.Ask != nil { // web-only home hint: never hand the owner's session id to an extension token
+			ask := *t.Ask
+			ask.AskConversation = ""
+			t.Ask = &ask
+		}
 	}
 	return t, p.facts[i].Sessions, true, nil
 }
@@ -416,8 +422,7 @@ func (s *Service) todoViewRoutes() {
 	// (todoScoped).
 	s.handle("GET /api/v1/todos/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		s.todos.mu.RLock()

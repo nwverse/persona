@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,7 +50,7 @@ const retryWithMax = 3
 // computer that is offline or a link that dropped is not the launcher's, nor is Claude Code missing (every Claude Code
 // launcher needs it), nor the request's own refusal.
 func launcherSpecificFailure(err error) bool {
-	if err == nil || transientStartErr(err) || errors.Is(err, errMachineOffline) || models.StartRefused(err) || models.StartStalled(err) {
+	if err == nil || taskapp.TransientStartErr(err) || errors.Is(err, errMachineOffline) || models.StartRefused(err) || models.StartStalled(err) {
 		return false
 	}
 	var re *rpc.Error
@@ -238,9 +239,9 @@ func (s *Service) retryOn(ctx context.Context, t *PlanTask, m Device, with retry
 	if name == t.Launcher && t.Tier == "" && model == "" && t.Model == "" {
 		t.LauncherDefaultModel = true
 		// The plan name can differ from the launcher the failed try actually ran (a policy/tier pick): returning to
-		// the plan launcher is still a switch and must shed the old engine's binding.
+		// the plan launcher is still a switch and must shed the old engine's binding and resolution snapshot.
 		if models.SwitchingRetryLauncher(from, name) {
-			t.Effort, t.Speed, t.Runtime, t.Channel, t.Host = "", "", "", "", ""
+			t.Effort, t.Speed, t.Runtime, t.Channel, t.Host, t.Resolved = "", "", "", "", "", nil
 		}
 		return nil
 	}

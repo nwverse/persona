@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -129,7 +131,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	resets := settings.UILabResets(raw, in.UILabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
 		in.AutoApproveReversibleSettings != nil ||
-		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
+		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -335,7 +337,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_minutes"))
 		return
 	}
-	if err := settings.ValidateAgentNotesDispatchBytes(in.AgentNotesDispatchBytes); err != nil {
+	if err := settings.ValidateBudgetSettings(in.AgentNotesDispatchBytes, in.ToolBudgets); err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
@@ -352,7 +354,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		autoFreshPatch, err = decodeAutoFreshSegmentPatch(in.AutoFreshSegmentPatch)
+		autoFreshPatch, err = settings.DecodeAutoFreshSegmentPatch(in.AutoFreshSegmentPatch)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -362,7 +364,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_supervision_batch_minutes"))
 		return
 	}
-	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) ||
+	if in.StaleTodoAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoAfterMinutes) || in.StaleTodoUnstartedAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoUnstartedAfterMinutes) ||
 		in.StaleTodoBriefAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoBriefAfterMinutes) ||
 		in.StaleTodoOwnerAfterMinutes != nil && !validStaleTodoAfterMinutes(*in.StaleTodoOwnerAfterMinutes) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("stale todo thresholds must be integers from 1 to 10080 minutes"))
@@ -488,8 +490,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("main_compact_window must be 0 or 100000–10000000"))
 		return
 	}
-	if d := in.IdleCloseHours; d != nil && (*d < 0 || *d > maxIdleCloseHours) {
+	if d := in.IdleCloseHours; d != nil && (*d < 0 || *d > idleclose.MaxIdleCloseHours) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("idle_close_hours must be 0–8760"))
+		return
+	}
+	if d := in.DoneCloseMinutes; d != nil && !idleclose.ValidDoneMinutes(*d) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("done_close_minutes must be 0–525600"))
+		return
+	}
+	if d := in.DirectionIdleHours; d != nil && (*d < 0 || *d > directionwake.IdleHoursMax) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("direction_idle_hours must be 0–8760"))
 		return
 	}
 	if d := in.ArchiveClosedDays; d != nil && (*d < 0 || *d > maxArchiveClosedDays) {
@@ -829,6 +839,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.IdleCloseHours != nil {
 			v.IdleCloseHours = in.IdleCloseHours
 		}
+		if in.DoneCloseMinutes != nil {
+			v.DoneCloseMinutes = in.DoneCloseMinutes
+		}
+		if in.DirectionIdleHours != nil {
+			v.DirectionIdleHours = in.DirectionIdleHours
+		}
 		if in.ArchiveClosedDays != nil {
 			v.ArchiveClosedDays = in.ArchiveClosedDays
 		}
@@ -948,6 +964,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.StaleTodoAfterMinutes != nil {
 			v.StaleTodoAfterMinutes = in.StaleTodoAfterMinutes
 		}
+		if in.StaleTodoUnstartedAfterMinutes != nil {
+			v.StaleTodoUnstartedAfterMinutes = in.StaleTodoUnstartedAfterMinutes
+		}
 		if in.StaleTodoBriefAfterMinutes != nil {
 			v.StaleTodoBriefAfterMinutes = in.StaleTodoBriefAfterMinutes
 		}
@@ -961,6 +980,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.ParkWatchAutoApprove = in.ParkWatchAutoApprove
 		}
 		watchstall.ApplyPatch(&v.Settings, &in.Settings.Settings)
+		settings.ApplyToolBudgets(&v.ToolBudgets, in.ToolBudgets)
 		if in.RelayQueueAlertMinutes != nil {
 			v.RelayQueueAlertMinutes = in.RelayQueueAlertMinutes
 		}
@@ -1134,7 +1154,7 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 	case errors.Is(err, settings.ErrProfileConflict):
 		apierr.Write(w, http.StatusConflict, err)
-	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, errAutoFreshSegmentPatch):
+	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, settings.ErrAutoFreshSegmentPatch):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))

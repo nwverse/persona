@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/builtin"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -156,7 +157,7 @@ func validModesFor(launcher, mode, effort string) error {
 	if mode != "" && !slices.Contains(permissionModes, mode) {
 		return fmt.Errorf("unknown permission mode %q", mode)
 	}
-	if !proto.ValidModelRunEffort(launcherAgentType(launcher), effort) {
+	if !builtin.EffortSupported(launcherAgentType(launcher), effort) {
 		return fmt.Errorf("unknown effort level %q", effort)
 	}
 	return nil
@@ -528,6 +529,9 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	if observedAt.After(m.effortAt) {
 		effort = confirmed
 	}
+	if n.isDispatchReadonly(id) {
+		mode = proto.ModePlan
+	}
 	return mode, effort
 }
 
@@ -581,6 +585,10 @@ func (n *Node) setModes(ctx context.Context, id, mode, effort string) error {
 }
 
 func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string) error {
+	return n.updateModesWithInput(ctx, id, mode, effort, pending, changed, appliedKind, nil)
+}
+
+func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued *queuedModel) error {
 	markChanged := func() {
 		if changed != nil {
 			*changed = true
@@ -831,7 +839,11 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
 		return refusal(proto.CodeModesUnsupported, "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", map[string]any{"delivered": "none"})
 	}
-	if mode == "" && effort != "" {
+	if mode == proto.ModePlan && n.isDispatchReadonly(id) {
+		return refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"),
+			map[string]any{"delivered": "none", "reason": "session_modes_unavailable"})
+	}
+	if queued == nil && mode == "" && effort != "" {
 		if handled, err := n.ccPluginSetSettings(ctx, id, "", effort); handled {
 			if err != nil {
 				return err
@@ -899,7 +911,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			}
 		}
 	}
-	if effort != "" {
+	if effort != "" && queued == nil {
 		unlock, err := n.inputTurn(ctx, id)
 		if err != nil {
 			if applied {
@@ -909,8 +921,10 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 		}
 		defer unlock()
 	}
-	unlockModes := n.switches().modesInput.Take(id)
-	defer unlockModes()
+	if queued == nil {
+		unlockModes := n.switches().modesInput.Take(id)
+		defer unlockModes()
+	}
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		if !applied {
@@ -961,6 +975,11 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 		}
 	}
 	if effort != "" {
+		if queued != nil {
+			if _, err := n.queuedModelInputReady(ctx, id, pane, queued); err != nil {
+				return err
+			}
+		}
 		if c, ok := n.outsideClaude(id); ok && (c.Status == "busy" || c.Status == "waiting") {
 			err := refusal("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", map[string]any{"delivered": "none"})
 			if c.Status == "waiting" { // a dialog holds it, not a turn (as a send to it is refused)
@@ -971,7 +990,7 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 			}
 			return err
 		}
-		if err := n.setTerminalEffort(ctx, id, pane, effort, pending); err != nil {
+		if err := n.setTerminalEffort(ctx, id, pane, effort, pending, queued != nil); err != nil {
 			if applied {
 				return partialModesErr(err)
 			}
@@ -982,7 +1001,9 @@ func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending
 	if applied {
 		markChanged()
 	}
-	n.notifySessions()
+	if queued == nil {
+		n.notifySessions()
+	}
 	return nil
 }
 

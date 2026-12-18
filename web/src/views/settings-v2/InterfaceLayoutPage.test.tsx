@@ -2329,8 +2329,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     const hiddenToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
     expect(hiddenToggle.textContent).toContain("(13)");
-    expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge and the direction view switcher are all opt-in.
+    expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
+    // Auto Rename, the row direction badge, the direction view switcher and inbox hand-off images are all opt-in.
+    expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.leader-timeline:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
