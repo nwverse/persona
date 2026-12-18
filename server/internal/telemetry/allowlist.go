@@ -12,7 +12,7 @@ const (
 	kindInt              // an integer
 	kindFloat            // a number
 	kindBool             // true or false
-	kindRoute            // a route template a program serves ("/api/v1/agents/{id}"), never a path with ids in it
+	kindRoute            // a route template as a mux has it ("GET /api/v1/x/{id}") or a word naming a route; no id
 	kindToken            // a short ASCII word naming no machine: a version, an environment's name
 	kindID               // the random id of one run of a program (hex)
 )

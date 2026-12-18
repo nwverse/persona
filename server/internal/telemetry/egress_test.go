@@ -77,7 +77,7 @@ var neverLeaves = []string{userName, machine, "secret-plan", "example.net", "exa
 // Home-directory paths, emails, tokens, machine names and conversation go through the egress and none of it comes
 // out, while the line still says what happened.
 func TestNothingPrivateLeaves(t *testing.T) {
-	e := NewEgress([]string{hostName, userName}, nil)
+	e := NewEgress(hostName, userName)
 	for _, line := range privateLines {
 		got := e.Text(line)
 		for _, secret := range neverLeaves {
@@ -97,7 +97,7 @@ func TestNothingPrivateLeaves(t *testing.T) {
 
 // A long line is cut to TextMost characters; a nil Egress lets no text through.
 func TestTextIsCut(t *testing.T) {
-	got := NewEgress(nil, nil).Text("hub: " + strings.Repeat("retry ", 100))
+	got := NewEgress().Text("hub: " + strings.Repeat("retry ", 100))
 	if n := utf8.RuneCountInString(got); n != TextMost {
 		t.Errorf("%d characters, want %d", n, TextMost)
 	}
@@ -110,7 +110,7 @@ func TestTextIsCut(t *testing.T) {
 // Attributes leave only under listed keys and with values of their key's kind: no machine name, path, email or free
 // text under a token key, no path under a route key, nothing under a key the allowlist lacks.
 func TestAttributesLeaveOnlyAsListed(t *testing.T) {
-	e := NewEgress([]string{hostName, userName}, []string{"/api/v1/agents/{id}", "/api/v1/inbox"})
+	e := NewEgress(hostName, userName)
 	strs := []struct {
 		key, value string
 		ok         bool
@@ -143,19 +143,27 @@ func TestAttributesLeaveOnlyAsListed(t *testing.T) {
 	}
 }
 
-// Span names leave only when listed or "<METHOD> <route>" for a served route; anything else leaves as Unlisted.
+// Span names leave only when listed or a route template with its method; anything else leaves as Unlisted.
 func TestSpanNamesLeaveOnlyAsListed(t *testing.T) {
-	e := NewEgress(nil, []string{"/api/v1/agents/{id}", "/api/v1/agents/123", "/Users/x"})
+	e := NewEgress(hostName)
 	for name, want := range map[string]string{
-		"GET /api/v1/agents/{id}":        "GET /api/v1/agents/{id}",
-		"GET /api/v1/agents/123":         Unlisted, // not a template, so never served as one
-		"GET /Users/x":                   Unlisted,
-		"BREW /api/v1/agents/{id}":       Unlisted,
-		"chat with Grace about the trip": Unlisted,
-		"":                               Unlisted,
+		"GET /api/v1/agents/{id}":            "GET /api/v1/agents/{id}",
+		"POST /api/v1/agents/{id}/{rest...}": "POST /api/v1/agents/{id}/{rest...}",
+		"GET /api/v1/agents/123":             Unlisted, // an id, not a template
+		"GET /api/v1/agents/s3f9a2":          Unlisted,
+		"GET /api/v1/machines/" + machine:    Unlisted,
+		"GET /Users/x":                       Unlisted,
+		"/api/v1/agents/{id}":                Unlisted, // no method
+		"BREW /api/v1/agents/{id}":           Unlisted,
+		"chat with Grace about the trip":     Unlisted,
+		"":                                   Unlisted,
 	} {
 		if got := e.SpanName(name); got != want {
 			t.Errorf("SpanName(%q) = %q, want %q", name, got, want)
 		}
+	}
+	var none *Egress
+	if got := none.SpanName("GET /api/v1/agents/{id}"); got != Unlisted {
+		t.Errorf("nil Egress let span name %q through", got)
 	}
 }
