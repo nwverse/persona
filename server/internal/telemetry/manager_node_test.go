@@ -146,3 +146,56 @@ func TestExtensionCalls(t *testing.T) {
 		}
 	}
 }
+
+// The methods a caller chooses (the paths an extension relays) leave apart only up to extensionMostMethods per
+// extension in a run; the rest are counted, as extensionOther, so trying paths does not grow the series without bound.
+func TestExtensionMethodsAreBounded(t *testing.T) {
+	quietEnv(t)
+	rc, url := newReceiver(t)
+	r := Start("persona-manager", "v1", map[string]string{envEndpoint: url}, nil, t.Logf)
+	const tried = extensionMostMethods + 6
+	for i := range tried {
+		ExtensionCall("sentry", "HTTP /page"+string(rune('a'+i/26))+string(rune('a'+i%26)), time.Millisecond, false)
+	}
+	ExtensionCall("lark", "HTTP /models", time.Millisecond, false) // another extension's methods are its own
+	r.Stop()
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	methods, calls := map[string]int64{}, int64(0)
+	for _, body := range rc.bodies["/v1/metrics"] {
+		var req colmetrics.ExportMetricsServiceRequest
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
+		}
+		for _, rm := range req.ResourceMetrics {
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if m.Name != metricExtensionCalls.name {
+						continue
+					}
+					for _, p := range m.GetSum().GetDataPoints() {
+						calls += p.GetAsInt()
+						id, method := "", ""
+						for _, kv := range p.GetAttributes() {
+							switch kv.GetKey() {
+							case keyExtension.name:
+								id = kv.GetValue().GetStringValue()
+							case keyExtensionMethod.name:
+								method = kv.GetValue().GetStringValue()
+							}
+						}
+						methods[id+" "+method] += p.GetAsInt()
+					}
+				}
+			}
+		}
+	}
+	if calls != tried+1 {
+		t.Errorf("%d calls counted, want %d", calls, tried+1)
+	}
+	if len(methods) != extensionMostMethods+2 || methods["sentry "+extensionOther] != tried-extensionMostMethods ||
+		methods["lark HTTP /models"] != 1 {
+		t.Errorf("%d series (want %d), %d calls as %q (want %d)", len(methods), extensionMostMethods+2,
+			methods["sentry "+extensionOther], extensionOther, tried-extensionMostMethods)
+	}
+}

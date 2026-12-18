@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -19,7 +20,18 @@ type instruments struct {
 	extensionCalls                               metric.Int64Counter
 	extensionTime                                metric.Int64Histogram
 	webTiming, webShift                          metric.Int64Histogram
+
+	extensionMu      sync.Mutex
+	extensionMethods map[string]map[string]bool // by extension id, the methods sent apart in this run
 }
+
+// An extension's methods (an HTTP relay's routes, which its callers choose) are sent apart up to extensionMostMethods
+// per extension in a run, the rest as extensionOther, as the admin page counts them (extmgr's metricsMostMethod):
+// every value is a series the Collector keeps, and a caller trying paths must not grow them without bound.
+const (
+	extensionMostMethods = 64
+	extensionOther       = "other"
+)
 
 func newInstruments(m metric.Meter) *instruments {
 	counter := func(d metricDef) metric.Int64Counter {
@@ -43,6 +55,28 @@ func newInstruments(m metric.Meter) *instruments {
 		webShift:       histogram(metricWebShift, 10, 50, 100, 250, 500, 1000)}
 }
 
+// extensionMethod is method as extension id's calls send it: itself while it is one of the id's first
+// extensionMostMethods in this run, extensionOther after.
+func (in *instruments) extensionMethod(id, method string) string {
+	in.extensionMu.Lock()
+	defer in.extensionMu.Unlock()
+	if in.extensionMethods == nil {
+		in.extensionMethods = map[string]map[string]bool{}
+	}
+	seen := in.extensionMethods[id]
+	if seen == nil {
+		seen = map[string]bool{}
+		in.extensionMethods[id] = seen
+	}
+	if !seen[method] {
+		if len(seen) >= extensionMostMethods {
+			return extensionOther
+		}
+		seen[method] = true
+	}
+	return method
+}
+
 // FirstToken records the milliseconds from a message sent to an Agent to its first streamed token, while metrics are
 // on.
 func FirstToken(ms int64) {
@@ -51,8 +85,8 @@ func FirstToken(ms int64) {
 	}
 }
 
-// ExtensionCall records one call to the extension id, by method (an HTTP relay's route), while metrics are on; took < 0
-// is a call with no latency (a WebSocket).
+// ExtensionCall records one call to the extension id, by method (an HTTP relay's route; past extensionMostMethods of
+// them, extensionOther), while metrics are on; took < 0 is a call with no latency (a WebSocket).
 func ExtensionCall(id, method string, took time.Duration, failed bool) {
 	in := meterOf()
 	if in == nil {
@@ -62,8 +96,8 @@ func ExtensionCall(id, method string, took time.Duration, failed bool) {
 	if failed {
 		outcome = "error"
 	}
-	attrs := metric.WithAttributes(attribute.String(keyExtension.name, id), attribute.String(keyExtensionMethod.name, method),
-		attribute.String(keyExtensionOutcome.name, outcome))
+	attrs := metric.WithAttributes(attribute.String(keyExtension.name, id),
+		attribute.String(keyExtensionMethod.name, in.extensionMethod(id, method)), attribute.String(keyExtensionOutcome.name, outcome))
 	in.extensionCalls.Add(context.Background(), 1, attrs)
 	if took >= 0 {
 		in.extensionTime.Record(context.Background(), took.Milliseconds(), attrs)
