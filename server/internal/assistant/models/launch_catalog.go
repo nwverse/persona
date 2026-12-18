@@ -39,7 +39,10 @@ func (d ExecDecl) factsSnapshot(asked string, allowDefer ...func(string) bool) a
 }
 
 func (d ExecDecl) factsSnapshotWithDefer(asked string, allowDefer func(string) bool) assistantwire.LaunchFactsSnapshot {
-	snap := assistantwire.LaunchFactsSnapshot{ReadonlyUnsupported: d.readonlyUnsupported}
+	snap := assistantwire.LaunchFactsSnapshot{
+		ReadonlyUnsupported: d.readonlyUnsupported,
+		ReadonlyEnforced:    d.enforcedReadonlyRuntimes,
+	}
 	for _, name := range slices.Sorted(maps.Keys(d.Runtimes)) {
 		snap.Runtimes = append(snap.Runtimes, d.Runtimes[name])
 	}
@@ -461,10 +464,19 @@ func (c *Component) hydrateExecDeclTarget(
 			}
 			items := make([]assistantwire.LiveLauncherInput, 0, len(list))
 			delete(d.readonlyUnsupported, machine)
+			delete(d.enforcedReadonlyRuntimes, machine)
+			if !hostRuntime && !proto.IsEngineHost(effHost) {
+				for _, l := range list {
+					if l.Agent == "agy" && l.EnforceReadonly {
+						d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], "agy")
+					}
+				}
+			}
+			hasEnforcedAgy := slices.Contains(d.enforcedReadonlyRuntimes[machine], "agy")
 			for _, l := range list {
 				rt := snapshotRuntime(l)
-				if l.ReadonlyUnsupported {
-					d.readonlyUnsupported[machine] = append(d.readonlyUnsupported[machine], l.Name)
+				if l.ReadonlyUnsupported || (hasEnforcedAgy && l.Agent == "agy" && !l.EnforceReadonly) {
+					d.readonlyUnsupported[machine] = execAdd(d.readonlyUnsupported[machine], l.Name)
 				}
 				ch, kind := snapshotChannel(l, rt)
 				if existing, ok := d.Alias(l.Name); l.Source == "persona" && ok {
@@ -1233,6 +1245,12 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		name := cmp.Or(wire.LegacyLauncher, wire.Runtime)
 		if companionRuns(nodeLaunchers, name, c.managedAgy(ctx, string(wire.Machine), name)) {
 			wire.Host = "companion"
+		}
+	}
+	if wire.Runtime == "agy" && wire.Capability == "readonly" && !hostRuntime && !caller.PromptReadonly && wire.Host != "companion" {
+		return assistantwire.ResolvedLaunchWire{}, pick, &rpc.Error{
+			Code:    "readonly_unsupported",
+			Message: i18n.T(lang, "rpc-errors.readonly_unsupported"),
 		}
 	}
 	if req.OutAgent != nil {

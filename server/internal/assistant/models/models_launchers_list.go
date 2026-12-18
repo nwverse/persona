@@ -429,6 +429,9 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 	agyGuestIsolation := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
 		return l.Agent == "agy" && l.Assistant && l.GuestIsolation
 	})
+	agyEnforceReadonly := !res.HostRuntime && slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
+		return l.Agent == "agy" && l.EnforceReadonly
+	})
 	for _, m := range managed {
 		if m.Kind == "api" {
 			continue
@@ -439,7 +442,7 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 			}),
 			Assistant: m.Agent == "agy" && agyAssistant, SupervisionPolicy: m.Agent == "agy" && agyPolicy,
 			BuiltinCompanion: m.Agent == "agy" && agyBuiltin, InboxPolicy: m.Agent == "agy" && agyInboxPolicy,
-			GuestIsolation: m.Agent == "agy" && agyGuestIsolation,
+			GuestIsolation: m.Agent == "agy" && agyGuestIsolation, EnforceReadonly: m.Agent == "agy" && agyEnforceReadonly,
 			PromptOptional: m.Agent == "codex" && codexOptional, RunHere: m.Agent == "codex" && codexHere, Pi: m.PiAPI() != ""})
 	}
 	return out, res.HostRuntime

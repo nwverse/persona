@@ -247,9 +247,10 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		modelAliases:         map[execModelScope]execModelAliases{},
 		agyCatalogs:          map[execModelScope][]proto.AgentModel{},
 		noAliasContextMarker: map[string]bool{},
-		machineChannels:      map[string]map[string]proto.ChannelSupply{},
-		readonlyUnsupported:  map[string][]string{},
-		unhydratedChannels:   map[string]proto.ChannelSupply{},
+		machineChannels:          map[string]map[string]proto.ChannelSupply{},
+		readonlyUnsupported:      map[string][]string{},
+		enforcedReadonlyRuntimes: map[string][]string{},
+		unhydratedChannels:       map[string]proto.ChannelSupply{},
 		skippedOwnService:    map[execModelScope]bool{},
 	}
 	addRuntime := func(r string) {
@@ -384,6 +385,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			for _, l := range z.Launchers {
 				if l.ReadonlyUnsupported {
 					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
+				}
+				if l.Agent == "agy" && l.EnforceReadonly {
+					d.enforcedReadonlyRuntimes[dev.ID] = execAdd(d.enforcedReadonlyRuntimes[dev.ID], "agy")
 				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime

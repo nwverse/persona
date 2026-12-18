@@ -309,6 +309,7 @@ type MachineFact struct {
 	pairOffers          MachinePairOfferList
 	unhealthyPairs      UnhealthyPairList
 	readonlyUnsupported LauncherAliasList
+	readonlyEnforced    RuntimeNameList
 }
 
 // MachineFactBuilder builds a MachineFact. The zero MachineFactBuilder is an incomplete builder that Build refuses.
@@ -383,6 +384,13 @@ func (b MachineFactBuilder) WithReadonlyUnsupported(aliases LauncherAliasList) M
 	return MachineFactBuilder{machineFactBuilder: m}
 }
 
+// WithReadonlyEnforced sets the runtimes whose companion on this computer enforces read-only isolation.
+func (b MachineFactBuilder) WithReadonlyEnforced(runtimes RuntimeNameList) MachineFactBuilder {
+	m := b.machineFactBuilder
+	m.readonlyEnforced = runtimes
+	return MachineFactBuilder{machineFactBuilder: m}
+}
+
 // Build validates and returns the MachineFact.
 func (b MachineFactBuilder) Build() (out outcome.Of[MachineFact, Fail]) {
 	m := b.machineFactBuilder
@@ -399,6 +407,15 @@ func (b MachineFactBuilder) Build() (out outcome.Of[MachineFact, Fail]) {
 
 func (m MachineFact) hasRuntime(r RuntimeName) bool {
 	for _, x := range m.runtimes.runtimeNameList {
+		if x == r {
+			return true
+		}
+	}
+	return false
+}
+
+func (m MachineFact) hasReadonlyEnforced(r RuntimeName) bool {
+	for _, x := range m.readonlyEnforced.runtimeNameList {
 		if x == r {
 			return true
 		}

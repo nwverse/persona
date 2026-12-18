@@ -200,7 +200,9 @@ func (c *Component) compatibleReadonlyTiers(
 			if rt == "codex" && ((inLive && l.ReadonlyUnsupported) || slices.Contains(decl.readonlyUnsupported[target.ID], launcher)) {
 				continue
 			}
-			if !hostRuntime && !runtimeEnforcesReadonly(rt) {
+			agyEnforced := rt == "agy" && inLive && l.EnforceReadonly && !proto.IsEngineHost(tier.StartHost()) &&
+				!slices.Contains(decl.readonlyUnsupported[target.ID], launcher)
+			if !hostRuntime && !runtimeEnforcesReadonly(rt) && !agyEnforced {
 				continue
 			}
 			if hostRuntime && strings.TrimSpace(rt) == "" {
