@@ -26,7 +26,7 @@ import { storedValue, storeValue } from "../../../lib/compatibility";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { t } from "../../../i18n";
 import { NARROW, useMedia } from "../../../lib/viewport";
-import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, filterCounts, quietUnread, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../../lib/agent-filter";
+import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, filterCounts, isAgentIntroduced, isBotmux, isSpaceMuted, matchesFilter, matchingKeys, removeKept, shownFilters, unreadOf, withoutBotmux, type AgentFilter, type FilterCounts } from "../../../lib/agent-filter";
 import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent-chatlist-filter";
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
 import { activeFilterCount, agentFilterItem, agentFilterLit, AgentFilterMenuHost, chatListParts, filterChipsShown, type AgentFilterMenuControl, useAgentFilterMenu } from "../../agents/AgentFilterEntry";
@@ -1775,7 +1775,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     return Object.values(visit.snapshots).filter((s) =>
       isHeldSeen(s, mutes, heldOrder)
       && (!botmuxHidden || !isBotmux(s))
-      && (!(filter === "unread" && effectiveHideAgentIntroduced) || !quietUnread(s))
+      && (!(filter === "unread" && effectiveHideAgentIntroduced) || !isAgentIntroduced(s))
       && (!dimFilters.machines.length || dimFilters.machines.includes(s.machine_id))
       && !inFlightLaunchIds.has(runtimeIdentity(s))
       && !isMuted(s, mutes),
@@ -1874,7 +1874,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     if (filter !== "all" && locateSession) {
       const held = pagedHeldRows.some((s) => s.machine_id === machineId && s.session_id === sessionId);
       if (!held && !matchesFilter(locateSession, filter, mutes)) return true;
-      if (filter === "unread" && effectiveHideAgentIntroduced && quietUnread(locateSession) && !held) return true;
+      if (filter === "unread" && effectiveHideAgentIntroduced && isAgentIntroduced(locateSession) && !held) return true;
     }
     return false;
   }, [locateReq, launches, botmuxHidden, locateSession, dimFilters.machines, filter, pagedHeldRows, mutes, effectiveHideAgentIntroduced]);
