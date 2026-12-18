@@ -638,7 +638,7 @@ func TestRestoredQuestionStaysWithItsSupervisor(t *testing.T) {
 			t.Fatal("the restored card has no route to its leader")
 		}
 		s2.askTick(time.Now().Add(2 * askHoldFor)) // its leader has had its time
-		e.noticeWith("conv1", "interaction_id=ix1")
+		e.noticeWith("lead1", "再交给你处理")
 		s2.askTick(time.Now().Add(3 * askHoldFor)) // the main conversation too: back to the leader
 		settleService(t, s2)
 		if n := e.pushesOf("ix1"); n != 0 {
