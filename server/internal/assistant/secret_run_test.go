@@ -788,7 +788,7 @@ func TestSecretRunNamesTheComputerUnambiguously(t *testing.T) {
 			r.f.mu.Lock()
 			r.f.devices = append(r.f.devices, other)
 			r.f.mu.Unlock()
-			r.call(secretArgs)
+			r.call(strings.Replace(secretArgs, `"Mac mini"`, `"mac"`, 1))
 			ix := r.card()
 			var input struct {
 				MachineName string `json:"machine_name"`

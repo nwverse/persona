@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -78,6 +79,7 @@ func runPluginPollProbe(sock, sid, home, cwd string) int {
 		return 2
 	}
 	pid := os.Getpid()
+	_, procStart, _ := strings.Cut(procinfo.StartMark(pid), ":")
 	meta, _ := json.Marshal(map[string]any{
 		"pid":        pid,
 		"sessionId":  sid,
@@ -85,6 +87,7 @@ func runPluginPollProbe(sock, sid, home, cwd string) int {
 		"kind":       "interactive",
 		"entrypoint": "cli",
 		"startedAt":  time.Now().UnixMilli(),
+		"procStart":  procStart,
 	})
 	metaPath := filepath.Join(sessDir, strconv.Itoa(pid)+".json")
 	if err := os.WriteFile(metaPath, meta, 0o600); err != nil {
@@ -136,6 +139,7 @@ func runMCPDispatchProbe(sock, sid, home, cwd string) int {
 		return 2
 	}
 	pid := os.Getpid()
+	_, procStart, _ := strings.Cut(procinfo.StartMark(pid), ":")
 	meta, _ := json.Marshal(map[string]any{
 		"pid":        pid,
 		"sessionId":  sid,
@@ -143,6 +147,7 @@ func runMCPDispatchProbe(sock, sid, home, cwd string) int {
 		"kind":       "interactive",
 		"entrypoint": "cli",
 		"startedAt":  time.Now().UnixMilli(),
+		"procStart":  procStart,
 	})
 	metaPath := filepath.Join(sessDir, strconv.Itoa(pid)+".json")
 	if err := os.WriteFile(metaPath, meta, 0o600); err != nil {
@@ -1700,6 +1705,7 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o700); err != nil {
 			t.Fatal(err)
 		}
+		h.call(t, "launchers.list", map[string]any{"refresh": true})
 
 		// Simulate Codex starting up with a completed rollout when codex-start is typed, and Claude taking back over
 		// when switched back to Claude.

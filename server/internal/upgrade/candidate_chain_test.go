@@ -189,6 +189,7 @@ func TestPreflightRechecksManagerHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	p = p.WithClientFloors(proto.MinAppBuild, proto.MinClientProtocol)
 	compat := func(track db.MigrationTrack) db.CompatibilityPolicy {
 		if track == hub {
 			return bridgeCompatibility(track)
