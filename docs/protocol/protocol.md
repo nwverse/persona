@@ -8136,6 +8136,8 @@ unaudited write.
 | --- | --- | --- |
 | GET | `/api/v1/assistant/outbound-messages` | `{identity: "bot" \| "user", privacy: "rules_and_model" \| "rules_only" \| "model_only", approval_id?}`; default `bot`, for Lark via lark-cli only. An optional `approval_id` identifies the latest pending request. With query `approval=<id>`, returns `{status: "pending" \| "approved" \| "declined" \| "failed"}` for that card. |
 | POST | `/api/v1/assistant/outbound-messages` | `{identity}` requests a default-sender change; `{privacy}` requests a privacy mode change (default `rules_and_model`); `{revision, scope: {channel: "larkcli", target, scenario: "inbox_reply" \| "assistant_message", identity}}` requests a reversible `send` standing authorization. Empty `target` means all chats in this channel. Returns HTTP 202 with `{approval_id, status: "pending"}` after saving the card, or `{status: "unchanged"}` if the requested sender or privacy mode is already selected. An authenticated owner decision within 24 hours commits the exact change and card outcome together. The card survives a restart; a change to the original setting or registry revision needs a fresh card. Resolving a stale approval returns 409 `outbound_settings_changed`, and the receipt reports `failed`. Existing standing-authorizations GET/DELETE remains the inspect/revoke API. |
+| GET | `/api/v1/assistant/inbox-automation` | Returns `{config: <assistant.inbox_automation document>, audit: [<assistant.inbox_automation_audit entries>]}` for the manager-scoped owner. With query `approval=<id>` returns `{status: "pending" \| "approved" \| "declined" \| "failed"}` for an automation document card. |
+| POST | `/api/v1/assistant/inbox-automation` | Body `{config}` (a full `assistant.inbox_automation` document; a bare document is also accepted). The server re-validates every bound (`inboxrun.Config`): absolute fixed-argv paths, interval `60..86400`s, timeout `1..300`s, caps 32 sources/scripts/args and 128 rules. An unchanged normalized document returns `{status: "unchanged"}`; otherwise it returns HTTP 202 `{approval_id, status: "pending"}` with a `DecisionInPerson` owner card. The configuration is written only after the owner approves on the phone; a stale or invalidated document ends the card `failed`. |
 
 `app.call` AppInbox adds `inbox.message_policy {}` ->
 `{sender_identity: true}`. `inbox.reply` accepts optional outer
@@ -9477,7 +9479,10 @@ Actionable digests include `needs_you`, pending questions and options, owner ans
 decision. A2A requests and receipts that ask for input or authorization also keep their text inline.
 
 At or below the limit the payload goes in verbatim. Above it, a JSON summary gives the title, source, status,
-leading excerpt, original link when available, and `event_id` with `expand_event` arguments. The Manager writes the
+leading excerpt, original link when available, and `event_id` with `expand_event` arguments. Folded quiet relays
+use an index instead of a leading excerpt: every relay's usual header and the start of its text, sized so the whole
+block stays within 2,048 bytes, with relays that do not fit counted in a closing line (#34743). A relay the sender's wake
+cap held back goes in whole instead, ahead of the folded ones, when it fits 4,096 bytes (#34760). The Manager writes the
 original payload to its Postgres database before sending the reference. Existing provenance and delivery receipts
 continue to drive the folded transcript and retries. When a watch or relay opens a new chat, the payload is reserved
 before the start. It becomes readable when the node confirms the actual receiving session. An unconfirmed start

@@ -81,6 +81,7 @@ go sdk/go core
 go sdk/go/ext core
 go sdk/go/exttest core
 go sdk/go/history core
+go sdk/go/kbdoc core
 go sdk/go/mailwire core
 go sdk/go/textfmt core
 go sdk/go/wire core
@@ -347,6 +348,7 @@ go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/inboxreconcile core
 go server/internal/assistant/inboxread core
+go server/internal/assistant/inboxrun core
 go server/internal/assistant/inboxsend core
 go server/internal/assistant/inboxtranslate core
 go server/internal/assistant/inboxview core
@@ -362,6 +364,7 @@ go server/internal/assistant/inturn core
 go server/internal/assistant/isolatedreview core
 go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
+go server/internal/assistant/kbgraph core
 go server/internal/assistant/kbtools core
 go server/internal/assistant/keptwatch core
 go server/internal/assistant/keptwatch/integration core
@@ -484,6 +487,7 @@ go server/internal/assistant/quotaroute core
 go server/internal/assistant/readiness core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/reconcile/integration core
+go server/internal/assistant/relayfold core
 go server/internal/assistant/relaypriority core
 go server/internal/assistant/relaypriority/integration core
 go server/internal/assistant/remoteimagehttp core
@@ -790,6 +794,7 @@ go server/internal/kb core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kb/kblexicon core
+go server/internal/kb/kbrel core
 go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/knowledgeuihost core
@@ -825,6 +830,10 @@ go server/internal/mcptoolgolden core
 go server/internal/mcpwait core
 go server/internal/mdns core
 go server/internal/meetings core
+go server/internal/meetingsession core
+go server/internal/meetingsession/meetingsessionadapt core
+go server/internal/meetingsession/meetingsessionapp core
+go server/internal/meetingsessionwire core
 go server/internal/meetingwire core
 go server/internal/memguard core
 go server/internal/memtrim core
@@ -990,6 +999,7 @@ go server/internal/taskworkspace core
 go server/internal/taskworkspace/local core
 go server/internal/taskworkspace/local/managedworkspace core
 go server/internal/teamdocs core
+go server/internal/telemetry core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
 go server/internal/testkit core
@@ -1215,6 +1225,8 @@ web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/shell core
+web web/src/views/shell/chat core
+web web/src/views/shell/chat/composer-layout core
 web web/src/views/shell/navigation core
 web web/src/views/shell/overlays core
 web web/src/views/settings-v2 core
