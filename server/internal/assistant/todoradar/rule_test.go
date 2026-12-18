@@ -50,6 +50,42 @@ func TestEarlyMinutesSelection(t *testing.T) {
 	}
 }
 
+func TestEarlyAlertClearsWhenTheNextStepAppears(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-7 * time.Hour)
+	due := now.Add(48 * time.Hour)
+	if _, ok := EarlyMinutes(now, since, nil, "", "", DefaultUnstartedAfter); !ok {
+		t.Fatal("baseline should alert")
+	}
+	for name, check := range map[string]func() bool{
+		"due moment": func() bool { _, ok := EarlyMinutes(now, since, &due, "", "", DefaultUnstartedAfter); return ok },
+		"due date": func() bool {
+			_, ok := EarlyMinutes(now, since, nil, "2026-12-19", "", DefaultUnstartedAfter)
+			return ok
+		},
+		"wait": func() bool {
+			_, ok := EarlyMinutes(now, since, nil, "", "waiting_kind", DefaultUnstartedAfter)
+			return ok
+		},
+		"agent": func() bool { _, ok := EarlyMinutes(now, since, nil, "", "agent", DefaultUnstartedAfter); return ok },
+		"dependency": func() bool {
+			_, ok := EarlyMinutes(now, since, nil, "", "prerequisite", DefaultUnstartedAfter)
+			return ok
+		},
+		"parked": func() bool { _, ok := EarlyMinutes(now, since, nil, "", "review", DefaultUnstartedAfter); return ok },
+	} {
+		if check() {
+			t.Fatalf("%s did not clear the early alert", name)
+		}
+	}
+	if got := CandidateThreshold(24*time.Hour, 6*time.Hour, nil, ""); got != 6*time.Hour {
+		t.Fatalf("no-due threshold = %s, want early", got)
+	}
+	if got := CandidateThreshold(24*time.Hour, 6*time.Hour, &due, ""); got != 24*time.Hour {
+		t.Fatalf("due threshold = %s, want generic", got)
+	}
+}
+
 func TestPhaseKeyIsStableAndDistinct(t *testing.T) {
 	at := time.Date(2026, 12, 18, 6, 0, 0, 123456000, time.UTC)
 	if got := PhaseKey(at); got != PhaseKey(at) || !strings.HasPrefix(got, "unplanned@") {
