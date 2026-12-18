@@ -1,4 +1,4 @@
-package node
+package workspace
 
 import (
 	"os"
@@ -7,7 +7,7 @@ import (
 )
 
 // fileBirth is when the file of info was made (NTFS keeps it).
-func fileBirth(_ string, info os.FileInfo) (time.Time, bool) {
+func FileBirth(_ string, info os.FileInfo) (time.Time, bool) {
 	d, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	if !ok || d.CreationTime.Nanoseconds() <= 0 {
 		return time.Time{}, false

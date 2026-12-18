@@ -1,4 +1,4 @@
-package node
+package workspace
 
 import (
 	"os"
@@ -24,7 +24,7 @@ func TestFileBirth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	born, ok := fileBirth(path, info)
+	born, ok := FileBirth(path, info)
 	if !ok {
 		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 			t.Fatalf("%s keeps a file's birth time; none read", runtime.GOOS)
