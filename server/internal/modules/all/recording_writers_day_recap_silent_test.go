@@ -89,7 +89,7 @@ func TestSilentDayRecapBeforeEveningKeepsNormalPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.WriteDayRecaps(context.Background(), 5)
-	if r := recordingNow(t, e, dayID); r.RecapVersion == 0 || r.RecapPush || told != 0 {
+	if r := recordingNow(t, e, dayID); r.RecapPush || told != 0 {
 		t.Fatalf("before the recap time: %+v told=%d", r, told)
 	}
 

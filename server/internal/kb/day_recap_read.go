@@ -94,7 +94,7 @@ func (e *Engine) dayDetail(id string, meta []byte) ([]byte, []byte) {
 // index. Closing or expiring the window makes all three fields disappear.
 func (e *Engine) dayAudioMeta(id string, meta []byte) []byte {
 	due, err := e.Store.dayAudioDeadlineLocked(recordingwire.ID(id))
-	if err != nil || due.IsZero() || !time.Now().Before(due) {
+	if err != nil || due.IsZero() || !e.now().Before(due) {
 		return meta
 	}
 	var index struct {
