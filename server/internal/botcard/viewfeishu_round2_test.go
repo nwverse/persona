@@ -32,6 +32,42 @@ func TestViewFeishuTableCountCap(t *testing.T) {
 	}
 }
 
+func TestViewFeishuMarkdownTableCountCap(t *testing.T) {
+	// A single markdown element carrying six GFM pipe tables must not pass the per-card table
+	// budget (Feishu renders and counts them as tables).
+	var md strings.Builder
+	for i := 0; i < 6; i++ {
+		md.WriteString("| a | b |\n| --- | --- |\n| 1 | 2 |\n\n")
+	}
+	v := &wire.View{Fallback: "f", Sections: []wire.Section{{Items: []wire.Component{
+		{Type: wire.ComponentMarkdown, Text: md.String()},
+	}}}}
+	els := ViewFeishuElements(v)
+	for _, el := range els {
+		if m, ok := el.(map[string]any); ok && m["tag"] == "markdown" {
+			if n := CountMarkdownTables(m["content"].(string)); n > MaxCardTables {
+				t.Fatalf("markdown element with %d tables escaped the budget", n)
+			}
+		}
+	}
+	// The over-budget element is rejected entirely, so the card has no elements.
+	if len(els) != 0 {
+		t.Fatalf("expected over-table markdown to be skipped, got %d elements", len(els))
+	}
+
+	// Five markdown tables still fit.
+	md.Reset()
+	for i := 0; i < 5; i++ {
+		md.WriteString("| a | b |\n| --- | --- |\n| 1 | 2 |\n\n")
+	}
+	v = &wire.View{Fallback: "f", Sections: []wire.Section{{Items: []wire.Component{
+		{Type: wire.ComponentMarkdown, Text: md.String()},
+	}}}}
+	if els := ViewFeishuElements(v); len(els) != 1 {
+		t.Fatalf("five markdown tables should fit, got %d elements", len(els))
+	}
+}
+
 func TestViewFeishuUnsupportedChartFidelityFeatures(t *testing.T) {
 	cases := map[string]string{
 		"stacked": `{"fallback":"f","sections":[{"items":[{"type":"chart","kind":"bar","stacked":true,"series":[{"name":"a","points":[{"label":"x","value":1}]}]}]}]}`,

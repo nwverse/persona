@@ -212,8 +212,8 @@ func (b *feishuBudget) fit(el any) bool {
 	if elementBytes(el) > viewFeishuMaxElementBytes {
 		return false
 	}
-	if tag, _ := el.(map[string]any)["tag"].(string); tag == "table" && b.tables >= MaxCardTables {
-		return false // Feishu rejects a card past MaxCardTables tables
+	if b.tables+tableCountOf(el) > MaxCardTables {
+		return false // Feishu rejects a card past MaxCardTables tables (native or Markdown pipe)
 	}
 	c := CountComponents([]any{el})
 	n := elementBytes(el)
@@ -226,9 +226,26 @@ func (b *feishuBudget) add(el any) {
 	}
 	b.comps += CountComponents([]any{el})
 	b.bytes += elementBytes(el)
-	if tag, _ := el.(map[string]any)["tag"].(string); tag == "table" {
-		b.tables++
+	b.tables += tableCountOf(el)
+}
+
+// tableCountOf counts the Feishu-rendered tables an element contributes: one for a native table
+// block, or the number of GFM pipe tables inside a markdown element (Feishu renders those as
+// tables and counts them against the same per-card limit).
+func tableCountOf(el any) int {
+	m, ok := el.(map[string]any)
+	if !ok {
+		return 0
 	}
+	switch m["tag"] {
+	case "table":
+		return 1
+	case "markdown":
+		if content, ok := m["content"].(string); ok {
+			return CountMarkdownTables(content)
+		}
+	}
+	return 0
 }
 
 // staticVisible reports whether a Visible binding can be honored without evaluating $expr. A nil
