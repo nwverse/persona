@@ -75,6 +75,23 @@ func reserveRefusalText(available, reserved, budget int64) string {
 	})
 }
 
+func assertImmediateStartAllowed(t *testing.T, ctx context.Context, svc *assistant.Service, hub *diskTestHub, devs *diskTestDevices) {
+	t.Helper()
+	setMemoryAvailable(devs, "busy", 6*memGiB)
+	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
+	if start.IsError {
+		t.Fatalf("immediate start was refused, suggesting a leftover reservation: %+v", start)
+	}
+	select {
+	case machine := <-hub.starts:
+		if machine != "busy" {
+			t.Fatalf("immediate start ran on %q, want busy", machine)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("immediate start did not reach the node")
+	}
+}
+
 func TestSessionMemoryUnconfiguredAndDirectStartRefusal(t *testing.T) {
 	ctx := context.Background()
 	t.Run("unset keeps legacy hard line", func(t *testing.T) {
@@ -375,19 +392,7 @@ func TestAgentSendResumePlacementPreflight(t *testing.T) {
 
 	// Missing-to-do validation runs before the reservation, so it leaves no startup ledger entry and an immediate
 	// start on the same machine still has enough headroom.
-	setMemoryAvailable(devs, "busy", 6*memGiB)
-	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
-	if start.IsError {
-		t.Fatalf("start immediately after the rejected resume was refused: %+v", start)
-	}
-	select {
-	case machine := <-hub.starts:
-		if machine != "busy" {
-			t.Fatalf("start after rejected resume ran on %q, want busy", machine)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("start after rejected resume did not reach the node")
-	}
+	assertImmediateStartAllowed(t, ctx, svc, hub, devs)
 }
 
 func TestAgentSendResumeValidationFailureLeavesNoReservation(t *testing.T) {
@@ -406,14 +411,67 @@ func TestAgentSendResumeValidationFailureLeavesNoReservation(t *testing.T) {
 		t.Fatalf("resume with a user stop did not fail validation: %+v", res)
 	}
 
-	setMemoryAvailable(devs, "busy", 6*memGiB)
-	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
-	if start.IsError {
-		t.Fatalf("start after validation failure was refused, suggesting a leftover reservation: %+v", start)
+	assertImmediateStartAllowed(t, ctx, svc, hub, devs)
+}
+
+func TestAgentSendResumeDispatchedKeepsStartupReservation(t *testing.T) {
+	ctx := context.Background()
+	svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(4*memGiB))
+	installStoppedResumeWorker(hub)
+	setMemoryAvailable(devs, "busy", 28*memGiB)
+
+	res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", validResumeTaskArgs()))
+	if res.IsError {
+		t.Fatalf("valid resume did not pass validation and dispatch: %+v", res)
 	}
 	select {
 	case <-hub.starts:
 	case <-time.After(3 * time.Second):
-		t.Fatal("start after validation failure did not reach the node")
+		t.Fatal("valid resume did not reach the node")
 	}
+
+	// The claim release does not erase the bounded startup ledger after a real resume.
+	setMemoryAvailable(devs, "busy", 6*memGiB)
+	start := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_start", startToolArgs("busy")))
+	if !start.IsError || !strings.Contains(resultText(start), reserveRefusalText(6*memGiB, 4*memGiB, 4*memGiB)) {
+		t.Fatalf("start immediately after a dispatched resume was not stopped by the ledger: %+v", start)
+	}
+}
+
+func TestAgentSendResumeUnauthorizedTodoLeavesNoReservation(t *testing.T) {
+	ctx := context.Background()
+	svc, hub, devs, _ := newDiskService(t, settings.OrchestrationAutonomous, memoryAdmission(4*memGiB))
+	hub.mu.Lock()
+	hub.sessions["busy"] = append(hub.sessions["busy"],
+		proto.Session{SessionID: "other-sess", Assistant: true, Cwd: "/home/dev/.persona/assistant"},
+		proto.Session{
+			SessionID: "stopped-worker", Cwd: "/tmp/work", Status: proto.StatusOffline,
+			Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle},
+		})
+	hub.mu.Unlock()
+	setMemoryAvailable(devs, "busy", 28*memGiB)
+
+	created := svc.Tool(ctx, assistantToolCall("busy", "other-sess", "task_create",
+		json.RawMessage(`{"title":"Another conversation task"}`)))
+	if created.IsError {
+		t.Fatalf("could not seed another conversation's to-do: %+v", created)
+	}
+	var reply struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal([]byte(resultText(created)), &reply); err != nil || reply.Task.ID == "" {
+		t.Fatalf("could not read the created to-do id: %s (%v)", resultText(created), err)
+	}
+	args, _ := json.Marshal(map[string]any{
+		"machine": "busy", "session_id": "stopped-worker", "text": "Continue",
+		"resume": true, "resume_why": "Continue the existing investigation", "todo_id": reply.Task.ID,
+	})
+	res := svc.Tool(ctx, assistantToolCall("busy", "main-sess", "agent_send", args))
+	if !res.IsError || !strings.Contains(resultText(res), "was not opened from this conversation") {
+		t.Fatalf("resume onto another conversation's to-do was not refused: %+v", res)
+	}
+
+	assertImmediateStartAllowed(t, ctx, svc, hub, devs)
 }
