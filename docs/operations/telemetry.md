@@ -86,8 +86,13 @@ the way out.
   - extension calls by extension, method and outcome;
   - the web app's page load, largest paint, slowest interaction, long frames and layout shift.
 - **Traces**: a message's path through the hub (`message.send` with `message.processing`, `message.admission`,
-  `message.prepare`, `message.deliver`), each with an `ok` / `failed` / `unfinished` outcome.
+  `message.prepare`, `message.deliver`), each with an `ok` / `failed` / `unfinished` outcome. Every message that goes
+  ahead (told Processing, or handed to a node) is traced, whether or not the app gave it a client message id; a
+  duplicate that only joins the first leaves no trace. How many are kept is up to `OTEL_TRACES_SAMPLER`.
 - **Logs**: every line each program logs, `ERROR` for an error line and `INFO` otherwise, its text scrubbed as below.
+  A line is an error line as the error reports judge it: by its own level when it states one, otherwise by its words,
+  where a count of zero is not a failure ([Error reports](../extensions/extensions.md#error-reports)).
+- A metric export with no point in it is not sent.
 
 ### What is never sent
 
