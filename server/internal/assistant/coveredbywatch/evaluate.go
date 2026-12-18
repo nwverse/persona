@@ -14,10 +14,12 @@ import (
 )
 
 // DefaultHealthAfter is the conservative age after which one de-duplicated health revisit is
-// owed to the registering supervisor. It is deliberately longer than the watch-stall bound: a
-// covering task may legitimately run for hours, and the revisit is a single advisory look, not a
-// repeated nudge. It still fires inside one working day for the long-park silence this covers.
-const DefaultHealthAfter = 6 * time.Hour
+// owed to the registering supervisor. It matches watchstall's 4h max-wait backstop: in the
+// incident behind this fix the long park ran ~5h56m before the owner had to ask for a status,
+// so a 6h bound would fire after that nudge. Four hours wakes the supervisor within a workday
+// while leaving normal 1-3h replays alone; the revisit is a single advisory look per episode,
+// not a repeated nudge.
+const DefaultHealthAfter = 4 * time.Hour
 
 // Reasons name why a covering target is worth a health revisit.
 const (
