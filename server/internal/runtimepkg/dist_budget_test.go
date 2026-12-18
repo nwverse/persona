@@ -729,7 +729,11 @@ func TestDistBudget(t *testing.T) {
 	// After #34785 landed on main, both Antigravity deltas coexist in one packed tree; the merged
 	// tree (cold discovery replacement/window change plus the Send-Now queue state machine) measures
 	// 527,250 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 527_250
+	// Redacted Antigravity queue rejection and deduplicated reconciliation logs (#35019) add
+	// 714 B packed (526,868 B -> 527,582 B, exact measured ceiling, Go 1.27.1).
+	// The cold-MCP delta coexists with #34785 and #35019 on the merged tree; the combined tree
+	// measures 527,953 B packed, the exact ceiling below (Go 1.27.1).
+	const budget = 527_953
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
