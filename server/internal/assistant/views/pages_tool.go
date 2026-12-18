@@ -54,7 +54,7 @@ func pageOfferAction(action string) bool {
 }
 
 // PageCaller is a conversation that may write pages: its machine (canonical) and public id, and whether it is the
-// main conversation (it writes the main conversation's pages, and reads every page).
+// main conversation (it writes the main conversation's pages and may read other conversations' kept pages).
 type PageCaller struct {
 	machine, session, space string
 	main                    bool
@@ -124,14 +124,14 @@ func (c *Component) PageToolListedChecked(ctx context.Context, machine, session 
 		}
 		return withoutPageRoutineTools(tools), err
 	} else if ok {
-		_, _, _, _, allowedErr := c.host.PageRoutineGrant(ctx, machine, session, routine, routinePage, "", "", true)
+		page, _, _, _, allowedErr := c.host.PageRoutineGrant(ctx, machine, session, routine, routinePage, "", "", true)
 		out := make([]proto.Tool, 0, len(tools))
 		for _, t := range tools {
 			switch {
 			case pageRoutineRefusedTool(t.Name):
 				continue
 			case t.Name == PageToolName:
-				if allowedErr == nil {
+				if allowedErr == nil && pageOwnerSupported(page) {
 					out = append(out, pageRoutineTool(routinePage))
 				}
 			default:
@@ -171,9 +171,27 @@ func (c *Component) WebPublishListed(ctx context.Context, machine, session strin
 	return true
 }
 
-// writes: the caller may write page p (its owner is the main conversation and the caller is it now, or the caller is
+// The database reserves owner kinds for later Managers. Only these two
+// shapes have a known reader, writer and delivery destination in this build.
+func pageOwnerSupported(p *db.AssistantPageRow) bool {
+	if p == nil {
+		return false
+	}
+	switch p.OwnerKind {
+	case db.AssistantPageOwnerMain:
+		return p.OwnerMachine == "" && p.OwnerRef == ""
+	case db.AssistantPageOwnerConversation:
+		return p.OwnerMachine != "" && p.OwnerRef != ""
+	}
+	return false
+}
+
+// pageWrites: the caller may write page p (its owner is the main conversation and the caller is it now, or the caller is
 // the conversation that owns it).
 func (s *Component) pageWrites(c PageCaller, p *db.AssistantPageRow) bool {
+	if !pageOwnerSupported(p) {
+		return false
+	}
 	switch p.OwnerKind {
 	case db.AssistantPageOwnerMain:
 		return c.main
@@ -265,9 +283,12 @@ func (s *Component) ToolPage(ctx context.Context, machine, self string, args jso
 	if routine, routinePage, ok, err := s.host.PageRoutineOf(ctx, machine, self); err != nil {
 		return "", err
 	} else if ok {
-		_, runMachine, runSession, runID, err := s.host.PageRoutineGrant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
+		page, runMachine, runSession, runID, err := s.host.PageRoutineGrant(ctx, machine, self, routine, routinePage, in.Action, in.ID, false)
 		if err != nil {
 			return "", err
+		}
+		if !pageOwnerSupported(page) {
+			return "", db.ErrPageSlotDenied
 		}
 		writer := db.AssistantPageWriter{Kind: db.AssistantPageByRoutine, Machine: runMachine, Session: runSession, RunID: runID}
 		return s.usePageSlots(ctx, routine, writer, in, args)
@@ -413,6 +434,12 @@ func (s *Component) pageCreate(ctx context.Context, st PageStore, callMachine st
 	var taken *db.AssistantPageTitleTakenError
 	switch {
 	case errors.As(err, &taken):
+		// Return the existing page's ID only when the caller can read it.
+		existing, readErr := st.AssistantPage(ctx, taken.ID)
+		if readErr != nil || existing == nil || existing.Status != db.AssistantPageActive ||
+			(!s.pageWrites(c, existing) && !s.pageMainRead(ctx, c, existing)) {
+			return "", db.ErrAssistantPageTitleTaken
+		}
 		return assistantwire.ToolJSON(map[string]any{"error": "exists", "id": taken.ID})
 	case errors.Is(err, db.ErrAssistantPagesRate):
 		return "", PageWriteError(err)
@@ -608,8 +635,8 @@ func (s *Component) pageGet(ctx context.Context, st PageStore, c PageCaller, in 
 		return "", PageWriteError(err)
 	}
 	writes := s.pageWrites(c, p)
-	// the main conversation reads every kept page outside DenyMainRead spaces; a draft is its conversation's
-	if !writes && !(c.main && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p)) {
+	// The main conversation may also read eligible kept pages. Drafts are their owners' alone.
+	if !writes && !s.pageMainRead(ctx, c, p) {
 		return "", errors.New("forbidden: another conversation keeps this page")
 	}
 	if writes {
@@ -683,7 +710,7 @@ func (s *Component) pageList(ctx context.Context, st PageStore, c PageCaller) (s
 		switch {
 		case s.pageWrites(c, p):
 			mine = append(mine, e)
-		case c.main && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p):
+		case s.pageMainRead(ctx, c, p):
 			others = append(others, e)
 		}
 	}
@@ -692,6 +719,10 @@ func (s *Component) pageList(ctx context.Context, st PageStore, c PageCaller) (s
 		out["read_only"] = others // kept by other conversations: the owner may ask what they keep
 	}
 	return assistantwire.ToolJSON(out)
+}
+
+func (s *Component) pageMainRead(ctx context.Context, c PageCaller, p *db.AssistantPageRow) bool {
+	return c.main && pageOwnerSupported(p) && p.Status == db.AssistantPageActive && !s.pageOwnerSpaceHidden(ctx, c.space, p)
 }
 
 func (c *Component) pageOwnerSpaceHidden(ctx context.Context, callerSpace string, p *db.AssistantPageRow) bool {
