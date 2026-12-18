@@ -292,12 +292,14 @@ func (req LaunchResolveReq) WithPlacementHealth() LaunchResolveReq {
 
 type LaunchResolveReq struct {
 	placementHealth bool
-	Draft           assistantwire.LaunchDraftInput
-	DraftFn         func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
-	Space           string
-	DirectionID     string // the direction lead the start is for, whose pin it follows (direction_pins.go)
-	SpaceDefaults   *assistantwire.LaunchDefaultsInput
-	Caller          assistantwire.LaunchCallerInput
+	// compatibilityCheck limits target-specific health annotation to automatic placement's read-only check.
+	compatibilityCheck bool
+	Draft              assistantwire.LaunchDraftInput
+	DraftFn            func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
+	Space              string
+	DirectionID        string // the direction lead the start is for, whose pin it follows (direction_pins.go)
+	SpaceDefaults      *assistantwire.LaunchDefaultsInput
+	Caller             assistantwire.LaunchCallerInput
 	// EntryPoint names the dispatch tool for entry-specific refusal wording ("a2a_send", "agent_start", "task_plan").
 	EntryPoint     string
 	Keep           *TierKeep
@@ -1167,25 +1169,35 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		// A pinned channel or preset never authorizes a different launch. A flexible
 		// task may still run the very same named launcher on another computer.
 		canProbe := req.EntryPoint == "task_plan" || req.EntryPoint == "agent_start"
-		if canProbe && hasTargetDev && !req.RequireLauncher {
+		if canProbe && hasTargetDev && req.Draft.Channel == "" && req.Draft.Runtime == "" && req.Draft.Preset == "" && presetInput == nil && !req.RequireLauncher {
 			detail := launchadapt.InspectFailure(rf)
 			// A named agent start can recheck a failure, but must respect the sign-in check interval.
 			allowPlacement := req.EntryPoint == "task_plan" || req.Draft.Launcher == ""
 			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && detail.Code == assistantwire.LaunchFailChannelUnavailable && (detail.BlockReason == "unhealthy" || allowPlacement && detail.BlockReason == "not_logged_in") {
 				name := sel.launcher()
 				if name == "" {
-					name = d.launcherFor(cmp.Or(req.Draft.Runtime, draftIn.Runtime, spaceDefs.Runtime, modelDefs.Runtime, detail.Runtime), detail.Channel)
+					name = d.launcherFor(cmp.Or(spaceDefs.Runtime, modelDefs.Runtime), detail.Channel)
 				}
-				alias, found := d.Alias(name)
-				if !found || alias.Spec.Channel != detail.Channel {
-					for _, candidate := range d.Aliases {
-						if candidate.Spec.Channel == detail.Channel {
-							name, alias, found = candidate.Name, candidate, true
-							break
-						}
+				if alias, found := d.Alias(name); found && alias.Spec.Channel == detail.Channel {
+					refusal.Launcher = name
+				}
+			}
+		}
+		if req.compatibilityCheck && hasTargetDev {
+			detail := launchadapt.InspectFailure(rf)
+			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && refusal.Launcher == "" &&
+				detail.Code == assistantwire.LaunchFailChannelUnavailable &&
+				(detail.BlockReason == "unhealthy" || detail.BlockReason == "not_logged_in") {
+				selected := []string{req.Draft.Launcher, sel.launcher()}
+				runtimeFirst := []string{req.Draft.Runtime, detail.Runtime}
+				runtimeFallback := []string{draftIn.Runtime, spaceDefs.Runtime, modelDefs.Runtime}
+				targetLaunchers := list
+				if len(targetLaunchers) == 0 {
+					if actual, err := c.MachineLaunchers(ctx, targetMachine); err == nil {
+						targetLaunchers = actual
 					}
 				}
-				if found && alias.Spec.Channel == detail.Channel {
+				if name := targetCompatibilityLauncher(d, targetLaunchers, detail.Channel, selected, runtimeFirst, runtimeFallback); name != "" {
 					refusal.Launcher = name
 				}
 			}
@@ -1367,15 +1379,99 @@ func (c *Component) TaskStartLauncher(ctx context.Context, req LaunchResolveReq,
 	return c.StartLauncher(ctx, sel.launcher()), nil
 }
 
+// targetCompatibilityLauncher finds the failed channel's launcher among the launchers the target computer actually
+// reported. Aliases from other machines in the fleet-wide declaration never qualify. An explicitly requested runtime
+// wins over a default launcher name that happens to share a multi-runtime channel; a selected preset launcher wins when
+// no runtime was named. Only an unambiguous single channel match is used as the final fallback.
+func targetCompatibilityLauncher(d ExecDecl, target []proto.Launcher, channel string, selected, runtimeFirst, runtimeFallback []string) string {
+	channel = strings.TrimSpace(channel)
+	if channel == "" {
+		return ""
+	}
+	type targetAlias struct{ name, runtime string }
+	var matches []targetAlias
+	for _, l := range target {
+		rt := snapshotRuntime(l)
+		ch, _ := snapshotChannel(l, rt)
+		if l.Source == "persona" {
+			if alias, ok := d.Alias(l.Name); ok {
+				ch = alias.Spec.Channel
+				if alias.Spec.Runtime != "" {
+					rt = alias.Spec.Runtime
+				}
+			}
+		}
+		if ch == channel {
+			matches = append(matches, targetAlias{name: l.Name, runtime: rt})
+		}
+	}
+	byName := func(names []string) string {
+		for _, want := range names {
+			want = strings.TrimSpace(want)
+			if want == "" {
+				continue
+			}
+			for _, m := range matches {
+				if m.name == want {
+					return m.name
+				}
+			}
+		}
+		return ""
+	}
+	byRuntime := func(runtimes []string) string {
+		for _, want := range runtimes {
+			want = strings.TrimSpace(want)
+			if want == "" {
+				continue
+			}
+			for _, m := range matches {
+				if m.runtime == want {
+					return m.name
+				}
+			}
+		}
+		return ""
+	}
+	explicitRuntime := false
+	for _, runtime := range runtimeFirst {
+		if strings.TrimSpace(runtime) != "" {
+			explicitRuntime = true
+			break
+		}
+	}
+	if explicitRuntime {
+		// An explicit runtime that this target's launcher set cannot match must not fall back to another runtime on
+		// the same channel; that would certify the wrong launcher's health.
+		return byRuntime(runtimeFirst)
+	}
+	if name := byName(selected); name != "" {
+		return name
+	}
+	fallback := append([]string{}, runtimeFallback...)
+	if rt, ok := proto.NativeChannelRuntime(channel); ok {
+		fallback = append(fallback, rt)
+	}
+	if name := byRuntime(fallback); name != "" {
+		return name
+	}
+	if len(matches) == 1 {
+		return matches[0].name
+	}
+	return ""
+}
+
 // TaskStartCompatibility is TaskStartLauncher plus target-side validation of explicit runtime,
 // channel and speed choices. Automatic placement must not judge only the default launcher and then
 // choose a computer where the real start is refused for one of those constraints.
 func (c *Component) TaskStartCompatibility(ctx context.Context, req LaunchResolveReq, machine string) (string, error) {
-	if strings.TrimSpace(req.Draft.Runtime) == "" && strings.TrimSpace(req.Draft.Channel) == "" && strings.TrimSpace(req.Draft.Speed) == "" {
+	if strings.TrimSpace(req.Draft.Runtime) == "" && strings.TrimSpace(req.Draft.Channel) == "" &&
+		strings.TrimSpace(req.Draft.Speed) == "" && strings.TrimSpace(req.Draft.Preset) == "" {
 		return c.TaskStartLauncher(ctx, req, machine)
 	}
 	req.TaskDispatch, req.Target = true, nil
 	req.Draft.Machine = machine
+	req.compatibilityCheck = true
 	req.FailClosedReadonly = true
 	if req.DraftFn == nil {
 		req.DraftFn = launchadapt.DraftFromTaskPlan
