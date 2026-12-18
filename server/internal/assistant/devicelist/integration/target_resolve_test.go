@@ -331,7 +331,7 @@ func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
 	}
 }
 
-func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
+func TestResolveBotTargetPreservesPrimaryMachineAndSpacePolicy(t *testing.T) {
 	st := &trackRegistryStore{
 		MemStore: &platformtest.MemStore{},
 		kinds: []db.TrackKind{
@@ -343,6 +343,7 @@ func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
 	}
 	if err := st.PutSetting(t.Context(), settings.ProfileKey, map[string]any{
 		"machine_id":        "box-1",
+		"main_machine_id":   "box-2",
 		"machine_fallbacks": []string{"box-no-space", "box-2"},
 	}); err != nil {
 		t.Fatal(err)
@@ -372,31 +373,31 @@ func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
 	})
 	lh := captureLarkHost(t, s)
 
-	// 1. Ordinary registered space (strictness == 0), unpinned new chat: skips box-no-space and falls back to box-2.
+	// 1. Ordinary registered space uses settings.MachineID (matching Start) and never silently drifts to fallbacks.
 	rt, err := lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a"})
-	if err != nil || rt.Machine != "box-2" {
-		t.Fatalf("ordinary space fallback = (%+v, %v), want box-2", rt, err)
+	if err != nil || rt.Machine != "box-1" {
+		t.Fatalf("ordinary space = (%+v, %v), want settings.MachineID box-1", rt, err)
 	}
 
-	// 2. Sensitive built-in health space (strictness > 0): strictly fail-closed, never drifts to box-2.
+	// 2. Sensitive built-in health space stays pinned to settings.MachineID.
 	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: assistant.SpaceHealth})
 	if err != nil || rt.Machine != "box-1" {
-		t.Fatalf("health space = (%+v, %v), want pinned primary box-1 (no fallback)", rt, err)
+		t.Fatalf("health space = (%+v, %v), want pinned primary box-1", rt, err)
 	}
 
-	// 3. Unknown unregistered space slug (strictness == 5): strictly fail-closed, never drifts to box-2.
+	// 3. Unknown unregistered space slug stays fail-closed with an error.
 	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "unknown-space-x"})
 	if err == nil || rt.Machine == "box-2" {
 		t.Fatalf("unknown space = (%+v, %v), want error and no fallback to box-2", rt, err)
 	}
 
-	// 4. Explicitly pinned machine on ordinary space never drifts to fallback.
+	// 4. Explicitly pinned machine never drifts.
 	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a", MachineID: "box-1"})
 	if err != nil || rt.Machine != "box-1" {
 		t.Fatalf("explicitly pinned machine = (%+v, %v), want box-1", rt, err)
 	}
 
-	// 5. Existing session (SessionID != "") on ordinary space does not drift to fallback.
+	// 5. Existing session keeps settings.MachineID without drifting.
 	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a", SessionID: "sess-1"})
 	if err != nil || rt.Machine != "box-1" {
 		t.Fatalf("existing session = (%+v, %v), want box-1", rt, err)

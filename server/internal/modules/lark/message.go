@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -76,7 +75,7 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	busPrev, busRelease := s.t.busGate.Reserve()
 	s.handleInTurn(turn, func() {
 		defer busRelease()
-		if s.waitInboundBusReady(busPrev, busRelease, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID) {
+		if botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h, busPrev, busRelease, s.timing("bus_ready_wait"), s.fbot().clock, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, s.logf) {
 			return
 		}
 		if p.From == FeishuFromElsewhere {
@@ -116,7 +115,7 @@ func (s core) handleInTurn(turn *feishuTurn, handle func()) {
 }
 
 func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
 	msg := ev.Message
 	if s.botRecalled(msg.MessageID) {

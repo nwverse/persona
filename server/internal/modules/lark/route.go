@@ -43,7 +43,7 @@ func (s core) threadRoutes(ctx context.Context, todoID string, f FeishuFeatures)
 	return botcard.SelectThreadRoutes(l, append(s.h.ThreadRouteCandidates(ctx, todoID), botTarget{Kind: targetMain}),
 		func(c botTarget) error { return s.botAllowed(l, f, c) },
 		func(sid string) bool { return s.h.SessionExists(ctx, "", sid) },
-		func(c botTarget) error { _, err := s.resolveBotTarget(ctx, c); return err })
+		func(c botTarget) error { _, err := s.h.ResolveTarget(ctx, c); return err })
 }
 
 const (

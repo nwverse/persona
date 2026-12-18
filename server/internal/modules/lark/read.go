@@ -64,7 +64,7 @@ var readDirName = lazyre.New(`[^A-Za-z0-9_-]`)
 // the owner where the answer would go: privately (readHeldNote) unless the answer goes straight into the group, and
 // nothing else is said in the group.
 func (s core) feishuRead(ev botcard.MessageEvent, st FeishuStatus) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
 	msg := ev.Message
 	if ev.Sender.SenderType != "user" || st.Owner == "" || ev.Sender.SenderID.OpenID != st.Owner {

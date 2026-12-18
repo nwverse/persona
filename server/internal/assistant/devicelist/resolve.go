@@ -94,92 +94,34 @@ func Lookup(
 	return assistantwire.Device{}, false, nil
 }
 
-// ResolveTargetMachine picks the target machine for a chat route while preserving explicit bindings,
-// space isolation boundaries, and transient inventory errors.
+// ResolveTargetMachine picks the target machine for a chat route while preserving explicit bindings
+// and transient inventory errors.
 //
 // Rules:
-//   - An explicit binding (explicitMachine != "") never drifts to fallbacks.
-//   - Without an explicit binding, the route inherits primaryMachine.
-//   - Only when allowFallback is true (unpinned, non-sensitive ordinary space) and the primary machine
-//     is confirmed offline/unreachable or absent from a complete inventory, fallbacks are tried in order
-//     for the first online/reachable backup that satisfies spaceNodeOK.
-//   - Sensitive spaces (allowFallback == false) stay strictly fail-closed.
+//   - An explicit binding (explicitMachine != "") takes precedence over primaryMachine.
+//   - Without an explicit binding, the route uses primaryMachine (matching startConversationOn).
 //   - Transient inventory failures are returned verbatim (wrapped with ErrDeviceInventoryUnavailable),
 //     never converted into ErrNoAssistantMachine.
 func ResolveTargetMachine(
 	ctx context.Context,
 	explicitMachine, primaryMachine string,
-	fallbacks []string,
-	allowFallback bool,
-	spaceNodeOK func(string) bool,
 	lookup func(context.Context, string) (assistantwire.Device, bool, error),
 ) (assistantwire.Device, error) {
-	explicitMachine = strings.TrimSpace(explicitMachine)
-	primaryMachine = strings.TrimSpace(primaryMachine)
-	if explicitMachine != "" {
-		d, ok, err := lookup(ctx, explicitMachine)
-		if err != nil {
-			return assistantwire.Device{}, err
-		}
-		if !ok {
-			return assistantwire.Device{}, botcard.ErrNoAssistantMachine
-		}
-		return d, nil
+	id := strings.TrimSpace(explicitMachine)
+	if id == "" {
+		id = strings.TrimSpace(primaryMachine)
 	}
-
-	var primary assistantwire.Device
-	var primaryOK bool
-	var primaryErr error
-	if primaryMachine != "" {
-		primary, primaryOK, primaryErr = lookup(ctx, primaryMachine)
-		if primaryErr != nil {
-			return assistantwire.Device{}, primaryErr
-		}
-		if primaryOK && (primary.Online || primary.Reachable || !allowFallback) {
-			return primary, nil
-		}
+	if id == "" {
+		return assistantwire.Device{}, botcard.ErrNoAssistantMachine
 	}
-
-	if allowFallback {
-		var seen []string
-		if primaryMachine != "" {
-			seen = append(seen, primaryMachine)
-		}
-		var lastErr error
-		for _, raw := range fallbacks {
-			fb := strings.TrimSpace(raw)
-			if fb == "" || slices.Contains(seen, fb) {
-				continue
-			}
-			seen = append(seen, fb)
-			d, ok, err := lookup(ctx, fb)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if !ok || (!d.Online && !d.Reachable) {
-				continue
-			}
-			if spaceNodeOK != nil && !spaceNodeOK(d.ID) {
-				continue
-			}
-			return d, nil
-		}
-		if lastErr != nil && IsInventoryTransient(lastErr) {
-			return assistantwire.Device{}, lastErr
-		}
-		if primaryOK {
-			return primary, nil
-		}
-		if lastErr != nil {
-			return assistantwire.Device{}, lastErr
-		}
+	d, ok, err := lookup(ctx, id)
+	if err != nil {
+		return assistantwire.Device{}, err
 	}
-
-	if primaryOK {
-		return primary, nil
+	if !ok {
+		return assistantwire.Device{}, botcard.ErrNoAssistantMachine
 	}
-	return assistantwire.Device{}, botcard.ErrNoAssistantMachine
+	return d, nil
 }
 
 // FormatUndeliveredAlert formats a low-noise structured alert for the owner and main conversation
@@ -241,7 +183,7 @@ func CheckAgentTarget(l i18n.Lang, sess proto.Session, stopped bool) error {
 	if sess.SourceKind != "" && (sess.Capabilities == nil || !sess.Capabilities.Send) {
 		return botcard.WrapUserError("agent_read_only", i18n.T(l, "assistant-feishu.agent_read_only", i18n.Args{"reason": sess.ReadOnlyReason}))
 	}
-	if stopped {
+	if stopped { // read-only (#4754)
 		return botcard.WrapUserError("agent_stopped", i18n.T(l, "assistant-feishu.agent_stopped"))
 	}
 	return nil
@@ -302,10 +244,11 @@ func ParseExtensionTrackKinds(
 	visit func(id, title, owner string, cfg assistantwire.TrackKindConfig),
 ) bool {
 	var items []struct {
-		ID        string                        `json:"id"`
-		Title     string                        `json:"title"`
-		Config    assistantwire.TrackKindConfig `json:"config"`
-		Extension string                        `json:"extension"`
+		ID     string                        `json:"id"`
+		Title  string                        `json:"title"`
+		Config assistantwire.TrackKindConfig `json:"config"`
+		// Extension is the extension contributing the kind, as the hub knows it (extmgr/track_kinds.go).
+		Extension string `json:"extension"`
 	}
 	if err := json.Unmarshal(raw, &items); err != nil {
 		if logf != nil {

@@ -68,64 +68,48 @@ func TestLookupLocalOfflineChecksHubAndFallsBackToLocal(t *testing.T) {
 	}
 }
 
-func TestResolveTargetMachineControlledFallbackAndIsolation(t *testing.T) {
+func TestResolveTargetMachinePreservesBindingsAndTransientErrors(t *testing.T) {
 	inventory := map[string]assistantwire.Device{
 		"box-1": {ID: "box-1", Name: "Box One", Online: false, Reachable: false},
 		"box-2": {ID: "box-2", Name: "Box Two", Online: true, Reachable: true},
-		"box-3": {ID: "box-3", Name: "Box Three", Online: true, Reachable: true},
 	}
 	lookup := func(_ context.Context, id string) (assistantwire.Device, bool, error) {
 		d, ok := inventory[id]
 		return d, ok, nil
 	}
 
-	// Explicit machine never drifts even when offline and fallbacks exist.
-	got, err := ResolveTargetMachine(context.Background(), "box-1", "box-1", []string{"box-2", "box-3"}, true, nil, lookup)
+	// Explicit machine takes precedence over primary and never drifts.
+	got, err := ResolveTargetMachine(context.Background(), "box-1", "box-2", lookup)
 	if err != nil || got.ID != "box-1" {
 		t.Fatalf("explicit machine = (%+v, %v), want box-1", got, err)
 	}
 
-	// Explicit missing machine returns ErrNoAssistantMachine and never falls back.
-	if _, err := ResolveTargetMachine(context.Background(), "box-missing", "box-1", []string{"box-2"}, true, nil, lookup); !errors.Is(err, botcard.ErrNoAssistantMachine) {
+	// Explicit missing machine returns ErrNoAssistantMachine and never falls back to primary.
+	if _, err := ResolveTargetMachine(context.Background(), "box-missing", "box-2", lookup); !errors.Is(err, botcard.ErrNoAssistantMachine) {
 		t.Fatalf("explicit missing = %v, want ErrNoAssistantMachine", err)
 	}
 
-	// Non-sensitive space falls back in order, skipping a machine that cannot host space directories.
-	got, err = ResolveTargetMachine(context.Background(), "", "box-1", []string{"box-2", "box-3"}, true,
-		func(id string) bool { return id == "box-3" }, lookup)
-	if err != nil || got.ID != "box-3" {
-		t.Fatalf("controlled fallback = (%+v, %v), want box-3", got, err)
-	}
-
-	// Non-sensitive space with no space-capable fallback keeps primary when primary exists and no transient error occurred.
-	got, err = ResolveTargetMachine(context.Background(), "", "box-1", []string{"box-2"}, true,
-		func(string) bool { return false }, lookup)
+	// Default route uses primary machine directly even when offline (no silent drift before Start).
+	got, err = ResolveTargetMachine(context.Background(), "", "box-1", lookup)
 	if err != nil || got.ID != "box-1" {
-		t.Fatalf("fallback none eligible = (%+v, %v), want primary box-1", got, err)
+		t.Fatalf("primary offline = (%+v, %v), want box-1", got, err)
 	}
 
-	// Sensitive space (allowFallback=false) stays fail-closed when primary is absent.
-	if _, err := ResolveTargetMachine(context.Background(), "", "box-absent", []string{"box-2", "box-3"}, false, nil, lookup); !errors.Is(err, botcard.ErrNoAssistantMachine) {
-		t.Fatalf("sensitive space fail-closed = %v, want ErrNoAssistantMachine", err)
+	// Absent primary machine returns ErrNoAssistantMachine when inventory succeeded.
+	if _, err := ResolveTargetMachine(context.Background(), "", "box-absent", lookup); !errors.Is(err, botcard.ErrNoAssistantMachine) {
+		t.Fatalf("absent primary = %v, want ErrNoAssistantMachine", err)
 	}
 
-	// Transient inventory failure on primary is preserved and never turned into ErrNoAssistantMachine or fallback.
+	// Empty machine configuration returns ErrNoAssistantMachine.
+	if _, err := ResolveTargetMachine(context.Background(), "", "", lookup); !errors.Is(err, botcard.ErrNoAssistantMachine) {
+		t.Fatalf("empty machine = %v, want ErrNoAssistantMachine", err)
+	}
+
+	// Transient inventory failure on lookup is preserved verbatim instead of becoming ErrNoAssistantMachine.
 	transientLookup := func(_ context.Context, id string) (assistantwire.Device, bool, error) {
 		return assistantwire.Device{}, false, botcard.ErrDeviceInventoryUnavailable
 	}
-	if _, err := ResolveTargetMachine(context.Background(), "", "box-1", []string{"box-2"}, true, nil, transientLookup); !errors.Is(err, botcard.ErrDeviceInventoryUnavailable) {
+	if _, err := ResolveTargetMachine(context.Background(), "", "box-1", transientLookup); !errors.Is(err, botcard.ErrDeviceInventoryUnavailable) {
 		t.Fatalf("transient lookup = %v, want ErrDeviceInventoryUnavailable", err)
-	}
-
-	// When primary is offline and fallback lookup hits a transient error with no eligible backup,
-	// return the transient error so callers can retry rather than silently returning the offline primary.
-	fallbackTransient := func(_ context.Context, id string) (assistantwire.Device, bool, error) {
-		if id == "box-1" {
-			return assistantwire.Device{ID: "box-1", Online: false, Reachable: false}, true, nil
-		}
-		return assistantwire.Device{}, false, botcard.ErrDeviceInventoryUnavailable
-	}
-	if _, err := ResolveTargetMachine(context.Background(), "", "box-1", []string{"box-2"}, true, nil, fallbackTransient); !errors.Is(err, botcard.ErrDeviceInventoryUnavailable) {
-		t.Fatalf("offline primary + transient fallback = %v, want ErrDeviceInventoryUnavailable", err)
 	}
 }

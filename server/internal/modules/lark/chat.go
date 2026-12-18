@@ -158,8 +158,8 @@ func (s core) retryInbound(ctx context.Context, op string, isRetryable func(erro
 	return botcard.RetryInbound(ctx, s.h, s.timingList("inbound_retry_delays"), s.timing("bus_ready_wait"), op, isRetryable, s.logf, fn)
 }
 
-func (s core) waitInboundBusReady(prev <-chan struct{}, release func(), chatID, threadID, messageID string) bool {
-	return botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h, prev, release, s.timing("bus_ready_wait"), s.fbot().clock, chatID, threadID, messageID, s.logf)
+func (s core) inboundCtx(messageID string) (context.Context, context.CancelFunc) {
+	return botcard.InboundContext(&s.t.busGate, messageID, 3*time.Minute, s.timing("bus_ready_wait"), s.fbot().clock)
 }
 
 func (s core) classifyInboundFailure(ctx context.Context, chatID, threadID, messageID, space string, recorded bool, err error) string {

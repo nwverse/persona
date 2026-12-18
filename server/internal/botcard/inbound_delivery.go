@@ -232,8 +232,62 @@ func RetryTransient(
 // InboundBusGate orders inbound chat workers FIFO when the hub bus is reconnecting so messages
 // arriving during a hub switch or edge recreate wait for recovery in arrival order and resume cleanly.
 type InboundBusGate struct {
-	mu   sync.Mutex
-	tail chan struct{}
+	mu        sync.Mutex
+	tail      chan struct{}
+	deadlines map[string]time.Time
+}
+
+type inboundBusDeadlineKey struct{}
+
+// WithInboundBusDeadline attaches a shared hub-bus wait deadline to ctx so gate wait,
+// target resolution, and run start share a single bounded wait budget.
+func WithInboundBusDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, inboundBusDeadlineKey{}, deadline)
+}
+
+func (g *InboundBusGate) setDeadline(messageID string, deadline time.Time) {
+	if messageID == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.deadlines == nil {
+		g.deadlines = map[string]time.Time{}
+	}
+	g.deadlines[messageID] = deadline
+	g.mu.Unlock()
+}
+
+func (g *InboundBusGate) takeDeadline(messageID string) (time.Time, bool) {
+	if messageID == "" {
+		return time.Time{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d, ok := g.deadlines[messageID]
+	if ok {
+		delete(g.deadlines, messageID)
+	}
+	return d, ok
+}
+
+// InboundContext creates a bounded worker context carrying the shared hub-bus wait deadline
+// recorded when messageID entered the gate (or now+busWait when called directly).
+func InboundContext(gate *InboundBusGate, messageID string, turnTimeout, busWait time.Duration, now func() time.Time) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), turnTimeout)
+	if now == nil {
+		now = time.Now
+	}
+	if busWait <= 0 {
+		busWait = DefaultInboundBusWait
+	}
+	deadline, ok := gate.takeDeadline(messageID)
+	if !ok {
+		deadline = now().Add(busWait)
+	}
+	return WithInboundBusDeadline(ctx, deadline), cancel
 }
 
 // Reserve takes the next FIFO position in the gate. The caller must pass prev to Await and always call release.
@@ -369,6 +423,13 @@ func WaitInboundBus(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if now == nil {
+		now = time.Now
+	}
+	if timeout <= 0 {
+		timeout = DefaultInboundBusWait
+	}
+	deadline := now().Add(timeout)
 	bh, ok := host.(interface {
 		HubConnected() bool
 		WaitHubConnected(context.Context) error
@@ -385,6 +446,7 @@ func WaitInboundBus(
 		release()
 		return true
 	}
+	gate.setDeadline(messageID, deadline)
 	return false
 }
 
@@ -414,7 +476,10 @@ func RetryInbound(
 	if busWait <= 0 {
 		busWait = DefaultInboundBusWait
 	}
-	busDeadline := time.Now().Add(busWait)
+	busDeadline, ok := ctx.Value(inboundBusDeadlineKey{}).(time.Time)
+	if !ok || busDeadline.IsZero() {
+		busDeadline = time.Now().Add(busWait)
+	}
 	sleep := func(ctx context.Context, d time.Duration) error {
 		if hasBus && !bh.HubConnected() {
 			rem := time.Until(busDeadline)
@@ -512,7 +577,7 @@ func InboundHintDue(mu *sync.Mutex, hinted *map[string]time.Time, now time.Time,
 			delete(*hinted, k)
 		}
 	}
-	if len(*hinted) >= keep {
+	if len(*hinted) >= keep { // a flood of topics: the hints stop rather than the table grow
 		return false
 	}
 	(*hinted)[key] = now
@@ -536,7 +601,7 @@ func SelectThreadRoutes(
 			continue
 		}
 		if c.Kind == assistantwire.ChatPersona && !sessionExists(c.SessionID) {
-			continue
+			continue // A to-do outlives the conversation that opened it.
 		}
 		if err := resolve(c); err != nil {
 			last = err

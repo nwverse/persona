@@ -27,7 +27,7 @@ var (
 		"cot_answer_wait": 25 * time.Second,
 		// turn_wait is how long a message of the chat waits for the one before it (feishuTurnWait).
 		"turn_wait": feishuTurnWait,
-		// bus_ready_wait bounds how long an inbound message queues FIFO while the hub bus reconnects.
+		// bus_ready_wait is the shared total hub-bus reconnect wait budget across gate queueing, resolve_target, and start_run.
 		"bus_ready_wait": botcard.DefaultInboundBusWait,
 		// forward_note_wait is how long a private merged forward waits for the note Feishu sends separately.
 		"forward_note_wait": 3 * time.Second,

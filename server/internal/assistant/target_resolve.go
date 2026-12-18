@@ -75,9 +75,7 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 		if explicit == "" && sid != "" {
 			explicit = s.directionMachine(ctx, cfg, sid)
 		}
-		allowFallback := explicit == "" && t.Kind == targetPersona && sid == "" && t.Space != "" && s.trackPolicy(ctx, t.Space).strictness() == 0
-		d, err := devicelist.ResolveTargetMachine(ctx, explicit, cfg.mainRouteMachine(), cfg.MachineFallbacks, allowFallback,
-			func(id string) bool { return s.physicalDevices() == nil || s.trackSpaceNode(id) }, s.resolveDeviceForTarget)
+		d, err := devicelist.ResolveTargetMachine(ctx, explicit, cfg.MachineID, s.resolveDeviceForTarget)
 		if err != nil {
 			if errors.Is(err, botcard.ErrNoAssistantMachine) {
 				return resolvedTarget{}, botcard.WrapLocalizedError(botcard.ErrNoAssistantMachine, i18n.T(l, "assistant-feishu.no_assistant_machine"))

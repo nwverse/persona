@@ -353,3 +353,25 @@ func TestClassifyInboundFailureAndFormatExternalNotSent(t *testing.T) {
 		t.Fatalf("noMachine = (text=%q, code=%q, alert=%v)", text, code, alert)
 	}
 }
+
+func TestRetryInboundRespectsSharedBusDeadline(t *testing.T) {
+	var gate InboundBusGate
+	gate.setDeadline("om_budget", time.Now().Add(-time.Second))
+	host := &retryBusHostStub{
+		connected: false,
+		ready:     make(chan struct{}),
+		onWaitCalled: func() {
+			t.Fatal("WaitHubConnected must not be called once the shared bus budget is exhausted")
+		},
+	}
+	ctx, cancel := InboundContext(&gate, "om_budget", time.Minute, 55*time.Second, time.Now)
+	defer cancel()
+	attempts := 0
+	err := RetryInbound(ctx, host, []time.Duration{time.Millisecond}, 55*time.Second, "start_run", IsInboundNotDelivered, nil, func() error {
+		attempts++
+		return rpc.ErrNotSent
+	})
+	if !errors.Is(err, rpc.ErrNotSent) || attempts != 2 || host.waitCalls != 0 {
+		t.Fatalf("shared budget retry = (err=%v, attempts=%d, waitCalls=%d), want ErrNotSent, attempts=2, waitCalls=0", err, attempts, host.waitCalls)
+	}
+}
