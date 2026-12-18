@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"

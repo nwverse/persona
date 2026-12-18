@@ -1,7 +1,7 @@
 package dispatchwaitpg
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
 )
 
 // NewService builds the state machine over the Postgres store and binds the real

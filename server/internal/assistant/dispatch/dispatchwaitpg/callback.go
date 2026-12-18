@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwaitwire"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitwire"
 )
 
 // HandleBackgroundCompletion is the hub completion-path adapter. The existing background-job

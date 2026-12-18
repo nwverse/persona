@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	dw "github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	pg "github.com/nwverse/persona/server/internal/assistant/dispatchwaitpg"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	dw "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	pg "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitpg"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
@@ -51,7 +51,7 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	if admit() == nil {
 		t.Fatal("default admitted a new wait")
 	}
-	must(database.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(`{"mode":"shadow","provider":"dispatch-policy","wait":true,"projects":["project"]}`)))
+	must(database.PutSetting(ctx, dispatchcatalog.DispatchModeKey, json.RawMessage(`{"mode":"shadow","provider":"dispatch-policy","wait":true,"projects":["project"]}`)))
 	must(admit())
 	if AdmitBackground(ctx, database, "project", "other", "supervisor", "job", false) == nil || AdmitBackground(ctx, database, "project", "task", "supervisor", "job", true) == nil {
 		t.Fatal("unbound or mixed wait admitted")
@@ -65,7 +65,7 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	if hit() {
 		t.Fatal("running job woke")
 	}
-	must(database.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(`{"mode":"off"}`)))
+	must(database.PutSetting(ctx, dispatchcatalog.DispatchModeKey, json.RawMessage(`{"mode":"off"}`)))
 	if admit() == nil {
 		t.Fatal("closed switch admitted a new wait")
 	}

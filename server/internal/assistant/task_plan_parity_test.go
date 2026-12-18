@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcontrol/plancheck"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"

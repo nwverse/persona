@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -58,7 +58,7 @@ type SettingStore interface {
 func ReadMode(ctx context.Context, st SettingStore) (string, error) {
 	var raw json.RawMessage
 	if st != nil {
-		found, err := st.Setting(ctx, settings.DispatchModeKey, &raw)
+		found, err := st.Setting(ctx, dispatchcatalog.DispatchModeKey, &raw)
 		if err != nil {
 			return "", err
 		}
@@ -86,7 +86,7 @@ func PrepareMode(ctx context.Context, st SettingStore, raw json.RawMessage) (str
 		if err != nil || now != before || st == nil {
 			return "", errors.New("dispatch settings changed or unavailable")
 		}
-		if err := st.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(after)); err != nil {
+		if err := st.PutSetting(ctx, dispatchcatalog.DispatchModeKey, json.RawMessage(after)); err != nil {
 			return "", err
 		}
 		return "Dispatch settings saved for future decisions", nil

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	dw "github.com/nwverse/persona/server/internal/assistant/dispatchwait"
-	pg "github.com/nwverse/persona/server/internal/assistant/dispatchwaitpg"
+	dw "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
+	pg "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitpg"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 )
 

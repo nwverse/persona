@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -95,7 +95,7 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 		t.Fatal("dispatch off must reject a new background wait")
 	}
 
-	if err := database.PutSetting(ctx, settings.DispatchModeKey,
+	if err := database.PutSetting(ctx, dispatchcatalog.DispatchModeKey,
 		json.RawMessage(`{"mode":"shadow","provider":"dispatch-policy","wait":true}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func Probe(t *testing.T, database *db.DB, todo string, reg *seam.Registry, hist 
 
 	// Close the switch after the durable intent exists. The already-registered wait must still
 	// be processed; a brand-new wait (no pending review short-circuit) must be refused later.
-	if err := database.PutSetting(ctx, settings.DispatchModeKey, json.RawMessage(`{"mode":"off"}`)); err != nil {
+	if err := database.PutSetting(ctx, dispatchcatalog.DispatchModeKey, json.RawMessage(`{"mode":"off"}`)); err != nil {
 		t.Fatal(err)
 	}
 	second := register("logs2")

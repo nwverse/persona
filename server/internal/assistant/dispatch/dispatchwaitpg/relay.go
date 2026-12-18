@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchwaitwire"
+	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitwire"
 )
 
 // WakeSink is the assembly-owned delivery edge. The hub root Service implements it by resuming
