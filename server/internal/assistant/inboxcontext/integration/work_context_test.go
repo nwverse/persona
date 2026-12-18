@@ -684,6 +684,13 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 	visMerge1 := mkItem("lark:pg:vis-merge-1", "chat-public", "Public Merge 1", nil)
 	visMerge2 := mkItem("lark:pg:vis-merge-2", "chat-public", "Public Merge 2", nil)
 	visMerge3 := mkItem("lark:pg:vis-merge-3", "chat-public", "Public Merge 3", nil)
+	visSenderMute := mkItem("lark:pg:vis-sender-mute", "chat-pub-smute", "Public Sender Mute", nil)
+	visSenderMute.Lark.SenderID, visSenderMute.Sender = "ou_cross_mute", "CrossMuteSender"
+	visSenderPol := mkItem("lark:pg:vis-sender-pol", "chat-pub-spol", "Public Sender Policy", nil)
+	visSenderPol.Lark.SenderID, visSenderPol.Sender = "ou_cross_pol", "CrossPolSender"
+	visChatControl := mkItem("lark:pg:vis-chat-ctrl", "chat-pub-ctrl", "Public Chat Control", nil)
+	visChatPolCtrl := mkItem("lark:pg:vis-chat-pol-ctrl", "chat-pub-pol-ctrl", "Public Chat Policy Control", nil)
+	visFolderItem := mkItem("lark:pg:vis-folder", "chat-public", "Public Folder Item", nil)
 	hidDoneTarget := mkItem("lark:pg:hid-done-req", "chat-hidden", "PGSECRET_DONE", nil)
 	hidBulkReopen := mkItem("lark:pg:hid-bulk-reopen", "chat-hidden", "PGSECRET_REOPEN", &doneAt)
 	hidBulkFilter := mkItem("lark:pg:hid-bulk-filter", "chat-hidden", "PGSECRET_FILTER", nil)
@@ -700,16 +707,31 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 	hidMergeConn := mkConn("extconn:pg:hid-merge", "PGSECRET_MERGE_CONN")
 	hidLaterMember := mkItem("lark:pg:hid-later-member", "chat-later", "PGSECRET_LATER_MEMBER", nil)
 	hidConnMember := mkConn("extconn:pg:hid-conn-member", "PGSECRET_CONN_MEMBER")
+	hidCrossMute1 := mkItem("lark:pg:hid-cross-mute-1", "chat-hidden", "PGSECRET_CROSS_MUTE_1", nil)
+	hidCrossMute1.Lark.SenderID, hidCrossMute1.Sender = "ou_cross_mute", "CrossMuteSender"
+	hidCrossMute2 := mkItem("lark:pg:hid-cross-mute-2", "chat-hidden", "PGSECRET_CROSS_MUTE_2", nil)
+	hidCrossMute2.Lark.SenderID, hidCrossMute2.Sender = "ou_cross_mute", "CrossMuteSender"
+	hidCrossPol := mkItem("lark:pg:hid-cross-pol", "chat-hidden", "PGSECRET_CROSS_POL", nil)
+	hidCrossPol.Lark.SenderID, hidCrossPol.Sender = "ou_cross_pol", "CrossPolSender"
+	hidOwnerMuteChat := mkItem("lark:pg:hid-owner-mute-chat", "chat-hidden-omute", "PGSECRET_OWNER_MUTE_CHAT", nil)
+	hidOwnerMuteChat.Where = "PGSECRET_OWNER_MUTE_WHERE"
+	hidOwnerPolChat := mkItem("lark:pg:hid-owner-pol-chat", "chat-hidden-opol", "PGSECRET_OWNER_POL_CHAT", nil)
+	hidOwnerPolChat.Where = "PGSECRET_OWNER_POL_WHERE"
+	hidOwnerPolPeer := mkItem("lark:pg:hid-owner-pol-peer", "chat-hidden-opol", "PGSECRET_OWNER_POL_PEER", nil)
+	hidOwnerPolPeer.Where = "PGSECRET_OWNER_POL_WHERE"
+	hidFolderItem := mkItem("lark:pg:hid-folder", "chat-hidden", "PGSECRET_FOLDER_ITEM", nil)
 	for _, it := range []*assistant.InboxItem{
-		vis, visMerge1, visMerge2, visMerge3,
+		vis, visMerge1, visMerge2, visMerge3, visSenderMute, visSenderPol, visChatControl, visChatPolCtrl, visFolderItem,
 		hidDoneTarget, hidBulkReopen, hidBulkFilter, hidTodo, hidTodoUndo, hidRecheck, hidReply, hidParent,
 		hidMuteLark, hidMuteConn, hidPolicyLark, hidPolicyConn, hidMergeConn, hidLaterMember, hidConnMember,
+		hidCrossMute1, hidCrossMute2, hidCrossPol, hidOwnerMuteChat, hidOwnerPolChat, hidOwnerPolPeer, hidFolderItem,
 	} {
 		seedPG(it)
 	}
 
-	// Owner merges (a) visible + later-hidden Lark member, and (b) visible + undeclared-connector member.
-	// Then enable the full visibility config before running extension requests.
+	// Owner merges (a) visible + later-hidden Lark member, and (b) visible + undeclared-connector member,
+	// creates owner mute/policy/folder entries on hidden chats, then enables the full visibility config.
+	hiddenCfg.Visibility.Chats = append(hiddenCfg.Visibility.Chats, "chat-hidden-omute", "chat-hidden-opol")
 	ownerMerge := func(a, b string) string {
 		code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/merge",
 			`{"items":[{"id":"`+a+`"},{"id":"`+b+`"}]}`, nil)
@@ -725,6 +747,29 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 	}
 	laterSurvivor := ownerMerge(visMerge1.ID, hidLaterMember.ID)
 	connSurvivor := ownerMerge(visMerge2.ID, hidConnMember.ID)
+	var hiddenMuteID, hiddenPolicyID string
+	{
+		code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/mutes",
+			`{"item_id":"`+hidOwnerMuteChat.ID+`","tag":"chat"}`, nil)
+		if code != http.StatusOK {
+			t.Fatalf("owner mute setup: %d %s", code, raw)
+		}
+		mObj, _ := out["mute"].(map[string]any)
+		hiddenMuteID, _ = mObj["id"].(string)
+		code, out, raw = callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/policies",
+			`{"item_id":"`+hidOwnerPolChat.ID+`","tag":"chat","tier":"fyi"}`, nil)
+		if code != http.StatusOK {
+			t.Fatalf("owner policy setup: %d %s", code, raw)
+		}
+		pObj, _ := out["policy"].(map[string]any)
+		hiddenPolicyID, _ = pObj["id"].(string)
+		if code, _, raw = callWorkContext(t, svc, http.MethodPut, "/api/v1/inbox/"+hidFolderItem.ID+"/folder", `{"folder":"PGSECRET_FOLDER"}`, nil); code != http.StatusOK {
+			t.Fatalf("owner hidden folder setup: %d %s", code, raw)
+		}
+		if code, _, raw = callWorkContext(t, svc, http.MethodPut, "/api/v1/inbox/"+visFolderItem.ID+"/folder", `{"folder":"public-folder"}`, nil); code != http.StatusOK {
+			t.Fatalf("owner visible folder setup: %d %s", code, raw)
+		}
+	}
 	hub.mu.Lock()
 	hub.cfg = hiddenCfg
 	hub.mu.Unlock()
@@ -795,11 +840,60 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 		{http.MethodPost, "/api/v1/inbox/policies", `{"item_id":"` + hidConnMember.ID + `","tag":"chat","tier":"noise"}`},
 		{http.MethodPost, "/api/v1/inbox/merge/undo", `{"id":"` + laterSurvivor + `"}`},
 		{http.MethodPost, "/api/v1/inbox/merge/undo", `{"id":"` + connSurvivor + `"}`},
+		{http.MethodPatch, "/api/v1/inbox/policies/" + hiddenPolicyID, `{"tier":"noise"}`},
 	} {
 		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
 		if code != http.StatusNotFound || strings.Contains(raw, "PGSECRET") {
 			t.Fatalf("%s %s = %d %s, want 404 without secret", tc.method, tc.path, code, raw)
 		}
+	}
+
+	// Cross-chat rule keys (sender) from a visible item are refused (403 extension_rule_forbidden) while a
+	// visibility boundary applies to the source; chat-scoped rules on visible chats succeed and count only visible rows.
+	for _, tc := range []struct{ name, path, body string }{
+		{"sender mute", "/api/v1/inbox/mutes", `{"item_id":"` + visSenderMute.ID + `","tag":"sender"}`},
+		{"sender policy", "/api/v1/inbox/policies", `{"item_id":"` + visSenderPol.ID + `","tag":"sender","tier":"noise"}`},
+	} {
+		code, out, raw := callWorkContext(t, svc, http.MethodPost, tc.path, tc.body, extHeaders)
+		if code != http.StatusForbidden || out["code"] != inboxcontext.CodeExtensionRuleForbidden || strings.Contains(raw, "PGSECRET") {
+			t.Fatalf("ext %s = %d %s, want 403 %s", tc.name, code, raw, inboxcontext.CodeExtensionRuleForbidden)
+		}
+	}
+	{
+		code, out, raw := callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/mutes",
+			`{"item_id":"`+visChatControl.ID+`","tag":"chat"}`, extHeaders)
+		if code != http.StatusOK || out["settled"] != float64(1) {
+			t.Fatalf("ext visible chat mute = %d %s, want 200 settled=1", code, raw)
+		}
+		code, out, raw = callWorkContext(t, svc, http.MethodPost, "/api/v1/inbox/policies",
+			`{"item_id":"`+visChatPolCtrl.ID+`","tag":"chat","tier":"noise"}`, extHeaders)
+		if code != http.StatusOK || out["applied"] != float64(1) {
+			t.Fatalf("ext visible chat policy = %d %s, want 200 applied=1", code, raw)
+		}
+	}
+
+	// GET /mutes, GET /policies, GET /folders omit hidden chat rules/folders for extensions while showing visible ones;
+	// DELETE on hidden owner rules is a silent no-op (matching nonexistent rule IDs).
+	for _, tc := range []struct{ path, wantSub string }{
+		{"/api/v1/inbox/mutes", "chat-pub-ctrl"},
+		{"/api/v1/inbox/policies", "chat-pub-pol-ctrl"},
+		{"/api/v1/inbox/folders?sources=all", "public-folder"},
+	} {
+		code, _, raw := callWorkContext(t, svc, http.MethodGet, tc.path, "", extHeaders)
+		if code != http.StatusOK || strings.Contains(raw, "PGSECRET") || !strings.Contains(raw, tc.wantSub) {
+			t.Fatalf("ext GET %s = %d %s, want 200 with %q and no PGSECRET", tc.path, code, raw, tc.wantSub)
+		}
+	}
+	for _, delPath := range []string{"/api/v1/inbox/mutes/" + hiddenMuteID, "/api/v1/inbox/policies/" + hiddenPolicyID} {
+		if code, _, raw := callWorkContext(t, svc, http.MethodDelete, delPath, "", extHeaders); code != http.StatusOK || strings.Contains(raw, "PGSECRET") {
+			t.Fatalf("ext DELETE %s = %d %s, want 200 ok without secret", delPath, code, raw)
+		}
+	}
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/mutes", "", nil); code != http.StatusOK || !strings.Contains(raw, hiddenMuteID) {
+		t.Fatalf("owner hidden mute %s was deleted by extension: %d %s", hiddenMuteID, code, raw)
+	}
+	if code, _, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/policies", "", nil); code != http.StatusOK || !strings.Contains(raw, hiddenPolicyID) {
+		t.Fatalf("owner hidden policy %s was deleted by extension: %d %s", hiddenPolicyID, code, raw)
 	}
 
 	// POST /merge treats hidden Lark and undeclared-connector targets as missing (409 when <2 visible remain).
@@ -838,6 +932,10 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 		{hidPolicyLark.ID, false},
 		{hidPolicyConn.ID, false},
 		{hidMergeConn.ID, false},
+		{hidCrossMute1.ID, false},
+		{hidCrossMute2.ID, false},
+		{hidCrossPol.ID, false},
+		{hidOwnerPolPeer.ID, false},
 	} {
 		code, out, raw := callWorkContext(t, svc, http.MethodGet, "/api/v1/inbox/"+tc.id, "", nil)
 		if code != http.StatusOK {
@@ -847,8 +945,11 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 		if gotDone != tc.wantDone {
 			t.Fatalf("hidden item %s mutated: done_at=%v wantDone=%v raw=%s", tc.id, out["done_at"], tc.wantDone, raw)
 		}
-		if (tc.id == hidPolicyLark.ID || tc.id == hidPolicyConn.ID) && out["tier"] != assistant.TierAction {
+		if (tc.id == hidPolicyLark.ID || tc.id == hidPolicyConn.ID || tc.id == hidCrossPol.ID) && out["tier"] != assistant.TierAction {
 			t.Fatalf("hidden policy target %s tier mutated to %v", tc.id, out["tier"])
+		}
+		if tc.id == hidOwnerPolPeer.ID && out["tier"] != assistant.TierFYI {
+			t.Fatalf("hidden owner-policy peer %s tier mutated to %v, want fyi", tc.id, out["tier"])
 		}
 		if tc.id == hidMergeConn.ID && out["merged_into"] != nil && out["merged_into"] != "" {
 			t.Fatalf("hidden connector item %s was merged: %s", tc.id, raw)
@@ -881,6 +982,13 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 		{http.MethodPost, "/api/v1/inbox/" + vis.ID + "/task-link/recheck", `{}`},
 		{http.MethodPost, "/api/v1/inbox/" + vis.ID + "/reply", `{"text":"hi"}`},
 		{http.MethodPut, "/api/v1/inbox/" + vis.ID + "/parent", `{"kind":"inbox","id":"` + hidParent.ID + `"}`},
+		{http.MethodGet, "/api/v1/inbox/mutes", ``},
+		{http.MethodGet, "/api/v1/inbox/policies", ``},
+		{http.MethodGet, "/api/v1/inbox/folders?sources=all", ``},
+		{http.MethodPut, "/api/v1/inbox/folders", `{"enabled":false}`},
+		{http.MethodPatch, "/api/v1/inbox/policies/" + hiddenPolicyID, `{"tier":"noise"}`},
+		{http.MethodDelete, "/api/v1/inbox/mutes/" + hiddenMuteID, ``},
+		{http.MethodDelete, "/api/v1/inbox/policies/" + hiddenPolicyID, ``},
 	} {
 		code, _, raw := callWorkContext(t, svc, tc.method, tc.path, tc.body, extHeaders)
 		if code != http.StatusServiceUnavailable || strings.Contains(raw, "PGSECRET") {
@@ -889,9 +997,9 @@ func TestExtensionAllInboxWriteRoutesEnforceAIVisiblePostgres(t *testing.T) {
 	}
 }
 
-// TestExtensionInboxRoutesCoverageGuard enumerates every inbox.read and inbox.write route from
-// server/internal/hub/testdata/route_scopes.txt so adding a new extension-reachable inbox route
-// fails CI until its visibility guard is explicitly accounted for.
+// TestExtensionInboxRoutesCoverageGuard enumerates every extension-reachable /inbox route from
+// server/internal/hub/testdata/route_scopes.txt so adding a new route (or opening an inbox route
+// under a non-inbox scope) fails CI until its visibility guard is explicitly accounted for.
 func TestExtensionInboxRoutesCoverageGuard(t *testing.T) {
 	raw, err := os.ReadFile("../../../hub/testdata/route_scopes.txt")
 	if err != nil {
@@ -911,8 +1019,8 @@ func TestExtensionInboxRoutesCoverageGuard(t *testing.T) {
 		"POST /api/v1/inbox/bulk":                   "ServeBulk: hidden -> skipped(missing) / omitted in filter mode",
 		"POST /api/v1/inbox/todo":                   "ServeBulk: hidden -> skipped(missing) in request order",
 		"POST /api/v1/inbox/todo/undo":              "ServeBulk: hidden -> skipped(missing) in request order",
-		"POST /api/v1/inbox/mutes":                  "ServeInboxItemRule: hidden item_id -> 404 (503 config error)",
-		"POST /api/v1/inbox/policies":               "ServeInboxItemRule: hidden item_id -> 404 (503 config error)",
+		"POST /api/v1/inbox/mutes":                  "ServeInboxItemRule: hidden item -> 404; cross-chat key -> 403; visible-only apply",
+		"POST /api/v1/inbox/policies":               "ServeInboxItemRule: hidden item -> 404; cross-chat key -> 403; visible-only apply",
 		"POST /api/v1/inbox/merge":                  "ServeInboxMerge: hidden item/member -> skipped(missing) / 409",
 		"POST /api/v1/inbox/merge/undo":             "ServeInboxUnmerge: hidden survivor/member -> 404",
 		"POST /api/v1/inbox/{id}/doc/status":        "inboxItemUp: hidden -> 404 (503 config error)",
@@ -926,20 +1034,28 @@ func TestExtensionInboxRoutesCoverageGuard(t *testing.T) {
 		"POST /api/v1/inbox/{id}/task-link/recheck": "inboxItemUp: hidden -> 404 (503 config error)",
 		"PUT /api/v1/inbox/{id}/folder":             "inboxItemUp: hidden -> 404 (503 config error)",
 		"PUT /api/v1/inbox/{id}/parent":             "ServeSetInboxParent: hidden target or parent -> 404",
-		// Owner rule / folder configuration routes (not item-ID lookups; match main):
-		"GET /api/v1/inbox/folders":          "owner folder summary config (not item-ID lookup)",
-		"GET /api/v1/inbox/mutes":            "owner mute rules config (not item-ID lookup)",
-		"GET /api/v1/inbox/policies":         "owner policy rules config (not item-ID lookup)",
-		"PUT /api/v1/inbox/folders":          "owner folder display toggle (not item-ID lookup)",
-		"PATCH /api/v1/inbox/policies/{id}":  "owner policy rule update by rule id (not item-ID lookup)",
-		"DELETE /api/v1/inbox/mutes/{id}":    "owner mute rule delete by rule id (not item-ID lookup)",
-		"DELETE /api/v1/inbox/policies/{id}": "owner policy rule delete by rule id (not item-ID lookup)",
+		// Rule and folder routes (all enforce live ai_visible rule/folder filtering, 503 on config error):
+		"GET /api/v1/inbox/folders":          "ServeInboxFolders: aggregates only ai_visible items (503 config error)",
+		"GET /api/v1/inbox/mutes":            "ServeInboxRuleList: omits hidden/cross-chat/undeclared rules (503 config error)",
+		"GET /api/v1/inbox/policies":         "ServeInboxRuleList: omits hidden/cross-chat/undeclared rules (503 config error)",
+		"PUT /api/v1/inbox/folders":          "ServeInboxFoldersPut: fails closed on config error; returns filtered folders",
+		"PATCH /api/v1/inbox/policies/{id}":  "ServeInboxPolicyPatch: hidden/cross-chat rule -> 404; visible-only apply",
+		"DELETE /api/v1/inbox/mutes/{id}":    "ServeInboxRuleDelete: hidden/cross-chat rule -> no-op ok:true (503 config error)",
+		"DELETE /api/v1/inbox/policies/{id}": "ServeInboxRuleDelete: hidden/cross-chat rule -> no-op ok:true (503 config error)",
 	}
 	seen := map[string]bool{}
 	for _, line := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(line)
-		if len(f) < 3 || (f[0] != "inbox.read" && f[0] != "inbox.write") {
+		if len(f) < 3 || f[0] == "-" {
 			continue
+		}
+		isInboxScope := f[0] == "inbox.read" || f[0] == "inbox.write"
+		isInboxPath := strings.Contains(f[2], "/inbox")
+		if !isInboxScope && !isInboxPath {
+			continue
+		}
+		if isInboxPath && !isInboxScope {
+			t.Errorf("extension-reachable /inbox route %s %s uses non-inbox scope %q", f[1], f[2], f[0])
 		}
 		route := f[1] + " " + f[2]
 		seen[route] = true

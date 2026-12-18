@@ -156,4 +156,37 @@ func TestCheckExtensionSuggestionConfirmAndPartitionVisibleTargets(t *testing.T)
 			t.Fatalf("OrderSkips[%d] = %q, want %q (all=%v)", i, skips[i].id, w, skips)
 		}
 	}
+
+	// ExtensionRuleVisible enforces chat-only rules under an active boundary and fails closed on DirectChats.
+	boundCfg := &assistantwire.InboxVisibilityConfig{
+		Sources:     []string{"lark", "extconn"},
+		Chats:       []string{"chat-hidden"},
+		DirectChats: true,
+	}
+	allowed := map[string]bool{"lark": true, "mail": true}
+	isPubGroup := func(src, id string) bool { return src == "lark" && id == "chat-public" }
+	if ExtensionRuleVisible("lark", "sender", "ou_1", boundCfg, allowed, isPubGroup) {
+		t.Fatal("cross-chat sender rule must be hidden while visibility boundary applies")
+	}
+	if ExtensionRuleVisible("lark", "repo", "org/repo", boundCfg, allowed, isPubGroup) {
+		t.Fatal("cross-chat repo rule must be hidden while visibility boundary applies")
+	}
+	if ExtensionRuleVisible("lark", "chat", "chat-hidden", boundCfg, allowed, isPubGroup) {
+		t.Fatal("explicitly hidden chat rule must be hidden")
+	}
+	if ExtensionRuleVisible("lark", "chat", "dm-unknown", boundCfg, allowed, isPubGroup) {
+		t.Fatal("unknown chat under DirectChats=true must fail closed")
+	}
+	if ExtensionRuleVisible("extconn", "chat", "extchat", boundCfg, allowed, isPubGroup) {
+		t.Fatal("undeclared connector rule must be hidden")
+	}
+	if !ExtensionRuleVisible("lark", "chat", "chat-public", boundCfg, allowed, isPubGroup) {
+		t.Fatal("visible group chat rule should be visible")
+	}
+	if !ExtensionRuleVisible("mail", "sender", "a@example.com", boundCfg, allowed, isPubGroup) {
+		t.Fatal("unbounded source sender rule should stay visible")
+	}
+	if errExtensionRuleForbidden.Error() == "" || errExtensionConfirmForbidden.Error() == "" {
+		t.Fatal("localized extension forbidden error messages must be non-empty")
+	}
 }

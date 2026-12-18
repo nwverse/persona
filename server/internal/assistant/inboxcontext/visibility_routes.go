@@ -3,7 +3,6 @@ package inboxcontext
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 const (
@@ -24,9 +24,14 @@ const (
 
 	// CodeExtensionConfirmForbidden is the HTTP error code returned when an extension token attempts to confirm a suggestion.
 	CodeExtensionConfirmForbidden = "extension_confirm_forbidden"
+	// CodeExtensionRuleForbidden is the HTTP error code returned when an extension token attempts to create a cross-chat inbox rule while a visibility boundary applies to the source.
+	CodeExtensionRuleForbidden = "extension_rule_forbidden"
 )
 
-var errExtensionConfirmForbidden = errors.New("extensions cannot confirm inbox suggestions")
+var (
+	errExtensionConfirmForbidden = i18n.ErrEnglish("inbox-errors.extension_confirm_forbidden")
+	errExtensionRuleForbidden    = i18n.ErrEnglish("inbox-errors.extension_rule_forbidden")
+)
 
 type bulkVisibilityKey struct{}
 
@@ -568,14 +573,120 @@ func ServeInboxGroups[Q any, R any](
 	apierr.WriteJSON(w, build(q, time.Now().UTC(), visCfg, providerAllowed))
 }
 
+// VisibilityBoundaryActive reports whether cfg enforces any chat visibility limit for source.
+func VisibilityBoundaryActive(cfg *assistantwire.InboxVisibilityConfig, source string) bool {
+	return cfg != nil && (cfg.DirectChats || len(cfg.Chats) > 0) && cfg.AppliesTo(source)
+}
+
+// ChatExcludedByConfig reports whether chatID is explicitly listed in cfg.Chats (or empty).
+func ChatExcludedByConfig(cfg *assistantwire.InboxVisibilityConfig, chatID string) bool {
+	if cfg == nil {
+		return false
+	}
+	want := strings.TrimSpace(chatID)
+	if want == "" {
+		return true
+	}
+	for _, excluded := range cfg.Chats {
+		if strings.TrimSpace(excluded) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// VisibleIDSet returns nil for non-extension requests, or the map of currently visible item IDs
+// under the extension visibility snapshot carried in ctx.
+func VisibleIDSet[I any](
+	ctx context.Context,
+	items map[string]I,
+	visible func(I, *assistantwire.InboxVisibilityConfig, map[string]bool) bool,
+) map[string]bool {
+	visCfg, allowed, extVis := BulkVisibility(ctx)
+	if !extVis {
+		return nil
+	}
+	only := make(map[string]bool, len(items))
+	for id, it := range items {
+		if visible(it, visCfg, allowed) {
+			only[id] = true
+		}
+	}
+	return only
+}
+
+// ChatVisibleGroup reports whether items contain at least one item matching (source, chatID)
+// and none of those items are excluded by visCfg.
+func ChatVisibleGroup[I any](
+	items map[string]I,
+	source, chatID string,
+	matchesChat func(I, string, string) bool,
+	excluded func(I) bool,
+) bool {
+	want, found := strings.TrimSpace(chatID), false
+	for _, it := range items {
+		if !matchesChat(it, source, want) {
+			continue
+		}
+		if excluded(it) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// ExtensionRuleVisible reports whether an inbox mute or policy keyed by (source, tag, value)
+// is visible and editable by an extension caller under a live visibility snapshot. When a
+// visibility boundary applies to source, cross-chat rules (sender, repo) and hidden chats are
+// excluded; when DirectChats is enabled, chatIsVisibleGroup must positively confirm that the
+// chat is a visible non-direct chat (fail-closed when unknown).
+func ExtensionRuleVisible(
+	source, tag, value string,
+	visCfg *assistantwire.InboxVisibilityConfig,
+	providerAllowed map[string]bool,
+	chatIsVisibleGroup func(source, chatID string) bool,
+) bool {
+	if providerAllowed != nil && !providerAllowed[source] {
+		return false
+	}
+	if !VisibilityBoundaryActive(visCfg, source) {
+		return true
+	}
+	if tag != connector.TagChat {
+		return false
+	}
+	if ChatExcludedByConfig(visCfg, value) {
+		return false
+	}
+	if visCfg.DirectChats {
+		return chatIsVisibleGroup != nil && chatIsVisibleGroup(source, value)
+	}
+	return true
+}
+
+// FilterRules returns the subset of rules visible to an extension caller under the live snapshot.
+func FilterRules[R any](all []R, visible func(R) bool) []R {
+	out := make([]R, 0, len(all))
+	for _, rule := range all {
+		if visible(rule) {
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
 // ServeInboxItemRule handles item-backed rule creation routes (POST /inbox/mutes and
-// POST /inbox/policies), enforcing fail-closed ai_visible access on item_id for extension callers
-// (404 on hidden item, 503 on unreadable config) while keeping owner behaviour unchanged.
+// POST /inbox/policies), enforcing fail-closed ai_visible access on item_id and refusing
+// cross-chat rule keys (sender, repo) while a visibility boundary applies to the source for
+// extension callers (404 on hidden item, 403 on cross-chat rule, 503 on unreadable config)
+// while keeping owner behaviour unchanged.
 func ServeInboxItemRule[In any, Opt any](
 	g VisGate, w http.ResponseWriter, r *http.Request,
 	itemIDOf func(In) string,
 	validate func(In) error,
 	lookup func(In) (source string, opt Opt, found, hasOpt bool),
+	tagOf func(Opt) string,
 	noOptErr error,
 	save func(context.Context, In, string, Opt) (any, error),
 ) {
@@ -593,8 +704,26 @@ func ServeInboxItemRule[In any, Opt any](
 			return
 		}
 	}
-	if !g.CheckItemID(w, r, itemIDOf(in)) {
-		return
+	ctx := r.Context()
+	var visCfg *assistantwire.InboxVisibilityConfig
+	ext := IsExtensionRequest(r)
+	if ext {
+		var allowed map[string]bool
+		var visOK bool
+		visCfg, allowed, visOK = g.FilterConfig(w, ctx, true)
+		if !visOK {
+			return
+		}
+		visible, err := g.itemVisible(ctx, itemIDOf(in), visCfg, allowed)
+		if err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
+			return
+		}
+		if !visible {
+			apierr.Write(w, http.StatusNotFound, g.noItemErr)
+			return
+		}
+		ctx = WithBulkVisibility(ctx, visCfg, allowed)
 	}
 	src, opt, ok, hasOpt := lookup(in)
 	if !ok {
@@ -605,12 +734,170 @@ func ServeInboxItemRule[In any, Opt any](
 		apierr.Write(w, http.StatusBadRequest, noOptErr)
 		return
 	}
-	out, err := save(r.Context(), in, src, opt)
+	if ext && VisibilityBoundaryActive(visCfg, src) && tagOf(opt) != connector.TagChat {
+		apierr.WriteCode(w, http.StatusForbidden, CodeExtensionRuleForbidden, errExtensionRuleForbidden)
+		return
+	}
+	out, err := save(ctx, in, src, opt)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
 		return
 	}
 	apierr.WriteJSON(w, out)
+}
+
+// ServeInboxRuleList handles GET /api/v1/inbox/mutes and GET /api/v1/inbox/policies, filtering out
+// rules covering hidden chats, cross-chat rules under an active boundary, and undeclared sources
+// for extension callers (503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxRuleList[R any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	key string,
+	list func(*assistantwire.InboxVisibilityConfig, map[string]bool, bool) []R,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	if !IsExtensionRequest(r) {
+		apierr.WriteJSON(w, map[string]any{key: list(nil, nil, false)})
+		return
+	}
+	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), true)
+	if !ok {
+		return
+	}
+	apierr.WriteJSON(w, map[string]any{key: list(visCfg, allowed, true)})
+}
+
+// ServeInboxRuleDelete handles DELETE /api/v1/inbox/mutes/{id} and DELETE /api/v1/inbox/policies/{id},
+// refusing to delete hidden rules for extension callers (200 ok:true matching a nonexistent rule id,
+// 503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxRuleDelete(
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	remove func(context.Context, string, *assistantwire.InboxVisibilityConfig, map[string]bool, bool) error,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	var visCfg *assistantwire.InboxVisibilityConfig
+	var allowed map[string]bool
+	ext := IsExtensionRequest(r)
+	if ext {
+		var ok bool
+		visCfg, allowed, ok = g.FilterConfig(w, r.Context(), true)
+		if !ok {
+			return
+		}
+	}
+	if err := remove(r.Context(), r.PathValue("id"), visCfg, allowed, ext); err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	apierr.WriteJSON(w, map[string]any{"ok": true})
+}
+
+// ServeInboxPolicyPatch handles PATCH /api/v1/inbox/policies/{id}, treating hidden rules as 404
+// without mutation for extension callers (503 on unreadable config) and restricting immediate
+// application counts to visible items while keeping owner behaviour unchanged.
+func ServeInboxPolicyPatch[In any](
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	validate func(In) error,
+	exists func(id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) bool,
+	noPolicyErr error,
+	save func(context.Context, string, In) (any, error),
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	var in In
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if validate != nil {
+		if err := validate(in); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	ctx := r.Context()
+	var visCfg *assistantwire.InboxVisibilityConfig
+	var allowed map[string]bool
+	ext := IsExtensionRequest(r)
+	if ext {
+		var ok bool
+		visCfg, allowed, ok = g.FilterConfig(w, ctx, true)
+		if !ok {
+			return
+		}
+		ctx = WithBulkVisibility(ctx, visCfg, allowed)
+	}
+	id := r.PathValue("id")
+	if !exists(id, visCfg, allowed, ext) {
+		apierr.Write(w, http.StatusNotFound, noPolicyErr)
+		return
+	}
+	out, err := save(ctx, id, in)
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	apierr.WriteJSON(w, out)
+}
+
+// ServeInboxFolders handles GET /api/v1/inbox/folders, aggregating only ai_visible items for
+// extension callers (503 on unreadable config) while keeping owner behaviour unchanged.
+func ServeInboxFolders(
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	state func(all bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) map[string]any,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	all := r.URL.Query().Get("sources") == "all"
+	if !IsExtensionRequest(r) {
+		apierr.WriteJSON(w, state(all, nil, nil, false))
+		return
+	}
+	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), true)
+	if !ok {
+		return
+	}
+	apierr.WriteJSON(w, state(all, visCfg, allowed, true))
+}
+
+// ServeInboxFoldersPut handles PUT /api/v1/inbox/folders, failing closed on unreadable visibility
+// config for extension callers and filtering the returned folders snapshot.
+func ServeInboxFoldersPut(
+	g VisGate, w http.ResponseWriter, r *http.Request,
+	update func(context.Context, *bool, *string) error,
+	state func(all bool, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) map[string]any,
+) {
+	if !g.inboxUp(w, r) {
+		return
+	}
+	var in struct {
+		Enabled *bool   `json:"enabled"`
+		Rules   *string `json:"rules"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	var visCfg *assistantwire.InboxVisibilityConfig
+	var allowed map[string]bool
+	ext := IsExtensionRequest(r)
+	if ext {
+		var ok bool
+		visCfg, allowed, ok = g.FilterConfig(w, r.Context(), true)
+		if !ok {
+			return
+		}
+	}
+	if err := update(r.Context(), in.Enabled, in.Rules); err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	apierr.WriteJSON(w, state(r.URL.Query().Get("sources") == "all", visCfg, allowed, ext))
 }
 
 // MembersVisible reports whether every merged or retained-content member ref is allowed by the

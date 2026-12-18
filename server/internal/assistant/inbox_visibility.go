@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -238,6 +239,22 @@ func inboxVisibilityWithMembersAllowedLocked(
 			m := b.items[id]
 			return m == nil || inboxVisibilityAllowedLocked(b, m, visCfg, providerAllowed)
 		})
+}
+
+func inboxVisibleOnlyLocked(b *inboxBook, ctx context.Context) map[string]bool {
+	return inboxcontext.VisibleIDSet(ctx, b.items, func(it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+		return inboxVisibilityAllowedLocked(b, it, visCfg, allowed)
+	})
+}
+
+func inboxRuleVisibleLocked(b *inboxBook, source, tag, value string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+	return inboxcontext.ExtensionRuleVisible(source, tag, value, visCfg, allowed, func(src, chatID string) bool {
+		return inboxcontext.ChatVisibleGroup(b.items, src, chatID, func(it *InboxItem, s, want string) bool {
+			return it.Source == s && slices.ContainsFunc(mutesOf(it), func(o MuteOption) bool {
+				return o.Tag == connector.TagChat && strings.TrimSpace(o.Value) == want
+			})
+		}, func(it *InboxItem) bool { return inboxVisibilityMatch(it, visCfg) })
+	})
 }
 
 // inboxVisibilityModelAllowed authorizes one item immediately before any model prompt is built from its content.
