@@ -462,13 +462,14 @@ nonisolated final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, 
 
     init(queue: ErrorReportQueue) { self.queue = queue }
 
-    /// Subscribes, once; off the main thread. The system delivers what it has at a launch and about once a day.
+    /// Subscribes once, on a utility queue (any caller, the main actor included). The system delivers what it has at a
+    /// launch and about once a day.
     func start() {
         guard lock.withLock({ () -> Bool in
             defer { started = true }
             return !started
         }) else { return }
-        MXMetricManager.shared.add(self)
+        DispatchQueue.global(qos: .utility).async { [self] in MXMetricManager.shared.add(self) }
     }
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {

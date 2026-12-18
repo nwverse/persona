@@ -199,6 +199,7 @@ struct MetricKitReportsTests {
         let queue = ErrorReportQueue(directory: dir, now: { Date() })
         let reporter = MetricKitReporter(queue: queue)
         var d = crash()
+        d.time = Date() // within the queue's seven days
         d.objcExceptionName = "NSInvalidArgumentException"
         d.objcExceptionFormat = "unrecognized selector"
         queue.noteException(pid: 812, name: "NSInvalidArgumentException")
