@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/recordingspeakers/recordingspeakersadapt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -263,7 +262,7 @@ func (e *engine) alignDayRecapSpeakers(id string, meeting *Meeting, hub HubTrans
 	if meeting == nil || meeting.Speakers == nil {
 		return ""
 	}
-	owner := recordingspeakersadapt.OwnerSpeakerID(meeting.Speakers)
+	owner := recordingwire.OwnerSpeakerID(meeting.Speakers)
 	if meeting.Speakers.State != SpeakerStateReady || turns == nil || len(lines) == 0 ||
 		(meeting.Speakers.Quality != SpeakerQualityOk && meeting.Speakers.Quality != SpeakerQualityLow) {
 		return owner

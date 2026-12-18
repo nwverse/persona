@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/recordingspeakers/recordingspeakersadapt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -310,7 +309,7 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			speakerRoles[id] = hint
 		}
 		if m.Speakers == nil || m.Speakers.Edits.Name == 0 {
-			recordingspeakersadapt.ApplyAutomaticOwnerRole(out.People, req.Speakers, out.ClusterToSpeaker)
+			recordingwire.ApplyAutomaticOwnerRole(out.People, req.Speakers, out.ClusterToSpeaker)
 		}
 
 		turnsFile := SpeakerTurnsFile{
@@ -505,7 +504,7 @@ func (e *engine) rerenderMinutesLocked(r *Recording, meeting *Meeting, turns *Sp
 	if err != nil {
 		return false, err
 	}
-	speakers := recordingspeakersadapt.MeetingSpeakersOf(meeting)
+	speakers := recordingwire.MeetingSpeakersOf(meeting)
 	e.attributeDebates(&m, speakers, turns, timing, trimmed)
 	m.Markdown = e.renderMinutes(&m, r.StartedAt, st.Zone(), speakers)
 	afterJSON, err := json.Marshal(&m)
