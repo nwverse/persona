@@ -434,7 +434,7 @@ func TestQuotaRoutingUnknownOKBeforeHotAndAllUnknownStable(t *testing.T) {
 		Checks: []TierCandidateCheck{{Available: true}, {Available: true}, {Available: true}}, preview: true}
 	inputs = []ScoreInput{{Index: 0}, {Index: 1}, {Index: 2}}
 	routing, ranking = s.routeTier(ctx, in, inputs, CandidateStats{}, cfg, now)
-	if ranking.Index() != 0 || ranking.Reason != quotaroute.RankChosen {
+	if ranking.Index() != 0 || ranking.Reason() != quotaroute.RankChosen {
 		t.Fatalf("all unknown: chose %d (%s), want the first declared", ranking.Index(), ranking.Reason())
 	}
 	for i, c := range routing.Candidates {
