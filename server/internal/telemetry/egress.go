@@ -19,28 +19,21 @@ const Unlisted = "unlisted"
 // Egress holds what telemetry sends: names and keys only from the allowlist, values only of their key's kind, free
 // text only scrubbed. A nil *Egress lets no attribute and no text through.
 type Egress struct {
-	scrub  *errreport.Scrubber
-	routes map[string]bool
+	scrub *errreport.Scrubber
 }
 
-// NewEgress hides these machine names, host names and user names in free text (errreport.NewScrubber), and lets
-// through the route templates routes lists: the patterns a program serves.
-func NewEgress(names, routes []string) *Egress {
-	e := &Egress{scrub: errreport.NewScrubber(names...), routes: map[string]bool{}}
-	for _, r := range routes {
-		if routeShape.MatchString(r) {
-			e.routes[r] = true
-		}
-	}
-	return e
+// NewEgress hides these machine names, host names and user names wherever a value or free text could hold them
+// (errreport.NewScrubber).
+func NewEgress(names ...string) *Egress {
+	return &Egress{scrub: errreport.NewScrubber(names...)}
 }
 
 var (
-	// a route template: segments of lowercase words, versions and {params}
-	routeShape = lazyre.New(`^(/([a-z][a-z0-9._-]*|\{[A-Za-z_][A-Za-z0-9_]*(\.\.\.)?\}))+/?$|^/$`)
+	// a route template as a program's mux has it, its method first or not: segments of lowercase words, versions
+	// and {params}, never an id (no digits but a version's)
+	routeShape = lazyre.New(`^(?:(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) )?(?:/(?:[a-z][a-z._-]*|v[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*(?:\.\.\.)?\}))+/?$`)
 	token      = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
 	instanceID = lazyre.New(`^[0-9a-f]{16,32}$`)
-	methods    = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 	// a URL as scrubbing leaves it (scheme://<host>/path): the whole of it goes
 	urlWord = lazyre.New(`\b[A-Za-z][A-Za-z0-9+.-]{1,15}://\S*`)
 	// what is left of a path once scrubbed: any word with a slash or a backslash in it
@@ -51,16 +44,19 @@ var (
 	longNumber = lazyre.New(`\+?\d[\d-]{6,}`)
 )
 
-// SpanName is the name a span leaves with: its own when the allowlist has it or it is "<METHOD> <route>" for a served
-// route, Unlisted otherwise.
+// SpanName is the name a span leaves with: its own when the allowlist has it or it is a route template
+// ("GET /api/v1/agents/{id}"), Unlisted otherwise.
 func (e *Egress) SpanName(name string) string {
-	if spanNames[name] {
-		return name
-	}
-	if method, route, ok := strings.Cut(name, " "); ok && e != nil && slices.Contains(methods, method) && e.routes[route] {
+	if spanNames[name] || e.route(name) && strings.Contains(name, " ") {
 		return name
 	}
 	return Unlisted
+}
+
+// route says whether v is a route template or a short word naming one (what a push or a bus frame went by), and
+// names no machine.
+func (e *Egress) route(v string) bool {
+	return e != nil && (routeShape.MatchString(v) || token.MatchString(v)) && e.scrub.Text(v) == v
 }
 
 // String says whether the attribute key = v may leave: key is on the allowlist and v fits its kind.
@@ -73,7 +69,7 @@ func (e *Egress) String(name, v string) bool {
 	case kindEnum:
 		return slices.Contains(k.values, v)
 	case kindRoute:
-		return e.routes[v]
+		return e.route(v)
 	case kindToken:
 		return token.MatchString(v) && e.scrub.Text(v) == v
 	case kindID:
