@@ -217,3 +217,10 @@ func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ..
 	// key; the same old key across scans, restarts and managers is acknowledged once by supervision_dedup.
 	return todoradar.PhaseKey(baseline), int(now.Sub(baseline).Minutes()), true
 }
+
+// staleTodoOlderThan keeps the briefing's generic-threshold semantics: passing the same value as both bars prevents
+// the early no-due rule from lowering it.
+func staleTodoOlderThan(t Todo, now time.Time, threshold time.Duration) bool {
+	_, _, ok := staleTodoCandidate(t, now, threshold, threshold)
+	return ok
+}
