@@ -572,7 +572,7 @@ func runSysmon(ctx context.Context, n int) {
 	began := time.Now()
 	var took, health time.Duration
 	home, _ := os.UserHomeDir()
-	paths := node.HealthPaths(home, identity.DataDir(home), nil)
+	paths := netdiag.HealthPaths(home, identity.DataDir(home), nil)
 	taken := sysmonSamples(ctx, n, 10*time.Second, func() {
 		t := time.Now()
 		s := c.Sample(t)
