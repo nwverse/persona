@@ -2767,6 +2767,8 @@ final class AppModel {
 
     /// Another device updated assistant settings or Labs switches: refresh if it targets the currently shown assistant.
     private func assistantSettingsChanged(manager: String?) {
+        // Always refresh hub recording capabilities/toggles regardless of the currently shown assistant manager.
+        RecordingSync.shared.assistantSettingsChanged()
         guard Self.assistantSettingsConcerns(eventManager: manager, shownManager: assistantManagerID,
                                              defaultManager: managerRoster?.defaultID,
                                              loadedManager: assistantConfig?.manager) else { return }
@@ -2774,7 +2776,6 @@ final class AppModel {
         assistantSettingsRevision &+= 1
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         Task { await refreshAssistant() }
-        RecordingSync.shared.kick(reconcile: true)
     }
 
     /// Whether the main conversation folds its background rounds (docs/apple/ios.md "Background rounds"): on until the

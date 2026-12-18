@@ -26,6 +26,7 @@ private final class FakeDayAudioHub: Sendable {
         var fromSample: Int64
         var byteCount: Int
         var wifiOnly: Bool
+        var allowConstrained: Bool
         var body: Data
     }
 
@@ -106,6 +107,7 @@ private final class FakeDayAudioHub: Sendable {
                     fromSample: fromSample,
                     byteCount: body.count,
                     wifiOnly: request.wifiOnly,
+                    allowConstrained: request.allowConstrained,
                     body: body
                 ))
                 let sampleCount = Int64(body.count / 2)
@@ -165,6 +167,7 @@ private final class FakeDayAudioHub: Sendable {
     let dayID = UUID()
 
     var networkKind: MeetingNetworkKind = .unmetered
+    var isConstrained = false
     var tunnelStartedAt: Date? = nil
     var meteredUntilAt: Date? = nil
     var onDecode: (@Sendable (Int, URL) async -> Void)?
@@ -205,6 +208,7 @@ private final class FakeDayAudioHub: Sendable {
             audioDays: { 14 },
             appState: RecordingDayForeground(),
             network: { [unowned self] in self.networkKind },
+            constrained: { [unowned self] in self.isConstrained },
             tunnel: { [unowned self] in self.tunnelStartedAt },
             meteredUntil: { [unowned self] in self.meteredUntilAt },
             decode: { url, duration in
@@ -273,11 +277,17 @@ private final class FakeDayAudioHub: Sendable {
         #expect(RecordingDayAudioDefaults.wifiOnly(defaults) == true)
         #expect(RecordingDayAudioDefaults.stagingSupported(defaults) == false)
 
-        var req = URLRequest(url: URL(string: "https://hub.invalid/api/v1/recordings/test/audio")!)
-        req.keepOnWiFi(true)
-        #expect(req.allowsCellularAccess == false)
-        #expect(req.allowsExpensiveNetworkAccess == false)
-        #expect(req.allowsConstrainedNetworkAccess == false)
+        var meetingReq = URLRequest(url: URL(string: "https://hub.invalid/api/v1/recordings/test/audio")!)
+        meetingReq.keepOnWiFi(true)
+        #expect(meetingReq.allowsCellularAccess == false)
+        #expect(meetingReq.allowsExpensiveNetworkAccess == false)
+        #expect(meetingReq.allowsConstrainedNetworkAccess == true, "meeting transcription keeps existing Low Data Mode behavior")
+
+        var dayReq = URLRequest(url: URL(string: "https://hub.invalid/api/v1/recordings/test/audio")!)
+        dayReq.keepOnWiFi(true, allowConstrained: false)
+        #expect(dayReq.allowsCellularAccess == false)
+        #expect(dayReq.allowsExpensiveNetworkAccess == false)
+        #expect(dayReq.allowsConstrainedNetworkAccess == false)
     }
 
     @Test func skipsPartsThatAreNotCreatedOrPendingRepairAndTargetsPartHubID() async throws {
@@ -670,5 +680,272 @@ private final class FakeDayAudioHub: Sendable {
         #expect(failed == false)
         #expect(sync.uploadEnabled == true)
         #expect(sync.settingFailure != nil)
+    }
+
+    @Test func remoteSettingsEventBypasses600SecondThrottleAndStartsOrStopsUploadImmediately() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0, sentences: [RecordingSentence(start: 1, end: 2, text: "first")])
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+
+        let remoteState = OSAllocatedUnfairLock(initialState: (upload: false, reconciles: 0))
+        let hub = h.hub
+        let client = APIClient(
+            config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "test-token"),
+            transport: { req in
+                if req.method == "GET", req.path == "/api/v1/recordings" {
+                    let upload = remoteState.withLock { s -> Bool in
+                        s.reconciles += 1
+                        return s.upload
+                    }
+                    return Data("""
+                    {"days":14,"audio_days":14,"text_days":0,"day_audio_staging":true,"day_audio_upload":\(upload),"recordings":[],"deleted":[]}
+                    """.utf8)
+                }
+                return try await hub.handle(req)
+            }
+        )
+
+        let audioSync = RecordingDayAudioSync(
+            store: h.store,
+            library: h.library,
+            defaults: h.defaults,
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDays: { 14 },
+            appState: RecordingDayForeground(),
+            network: { [unowned h] in h.networkKind },
+            constrained: { [unowned h] in h.isConstrained },
+            tunnel: { [unowned h] in h.tunnelStartedAt },
+            meteredUntil: { [unowned h] in h.meteredUntilAt },
+            decode: { _, duration in
+                let count = max(1, Int(((duration ?? 10.0) * Double(RecordingDayAudioDecoder.sampleRate)).rounded()))
+                return Array(repeating: Int16(42), count: count)
+            },
+            onDayFinished: { _ in },
+            debounce: .zero
+        )
+        let recSync = RecordingSync(
+            library: h.library,
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDaysChanged: { _ in },
+            dayAudioStagingChanged: { staging, upload in
+                audioSync.stagingChanged(enabled: staging, remoteUploadEnabled: upload)
+            }
+        )
+
+        // Initial reconcile: staging supported, remote upload OFF -> zero audio PUTs.
+        await recSync.reconcileNow()
+        #expect(remoteState.withLock { $0.reconciles } == 1)
+        #expect(audioSync.stagingSupported == true)
+        #expect(audioSync.uploadEnabled == false)
+        #expect(h.hub.putCalls.isEmpty)
+
+        // Only 10 seconds later (well inside the 600s throttle), hub enables day_audio_upload and sends settings event.
+        h.clock.advance(10)
+        remoteState.withLock { $0.upload = true }
+        // Exact entry point called by AppModel.assistantSettingsChanged: bypasses 600s throttle and 1s debounce.
+        recSync.assistantSettingsChanged()
+        for _ in 0..<500 where h.hub.putCalls.count < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(remoteState.withLock { $0.reconciles } == 2)
+        #expect(audioSync.uploadEnabled == true)
+        #expect(h.hub.putCalls.count == 1)
+
+        // Add another chunk and hold its PUT at the gate; 10 seconds later hub disables day_audio_upload.
+        try await h.addChunk(seq: 1, offsetSeconds: 10, sentences: [RecordingSentence(start: 1, end: 2, text: "second")])
+        h.hub.holdGate()
+        audioSync.changed(h.dayID)
+        for _ in 0..<500 where h.hub.arrivedAtGate == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(h.hub.arrivedAtGate > 0)
+
+        h.clock.advance(10)
+        remoteState.withLock { $0.upload = false }
+        recSync.assistantSettingsChanged()
+        for _ in 0..<500 where audioSync.uploadEnabled || audioSync.uploading != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        h.hub.releaseGate()
+        #expect(remoteState.withLock { $0.reconciles } == 3)
+        #expect(audioSync.uploadEnabled == false)
+        #expect(audioSync.uploading == nil)
+        #expect(h.hub.putCalls.count == 1, "remote disable must cancel in-flight transfer before it completes")
+    }
+
+    @Test func remoteDisableCancelsInFlightTransferImmediately() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        let sync = h.makeSync(staging: true, uploadEnabled: true, wifiOnly: true)
+        h.hub.holdGate()
+
+        let task = Task { await sync.syncNow(h.dayID) }
+        for _ in 0..<500 where h.hub.arrivedAtGate == 0 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        // Staging remains true, only remote upload toggle flips false -> must cancel in-flight PUT immediately.
+        sync.stagingChanged(enabled: true, remoteUploadEnabled: false)
+        let outcome = await task.value
+        h.hub.releaseGate()
+        #expect(outcome == .cancelled)
+        #expect(sync.uploadEnabled == false)
+        #expect(h.hub.putCalls.isEmpty)
+    }
+
+    @Test func reconcileNowSerializesThroughWorkerWithoutConcurrentPassOverlap() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rec-sync-serial-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lib = RecordingLibrary(root: root)
+        let clk = AudioTestClock()
+        let gate = OSAllocatedUnfairLock(initialState: (
+            holdFirst: true,
+            firstEntered: false,
+            active: 0,
+            maxConcurrent: 0,
+            calls: 0
+        ))
+        let client = APIClient(
+            config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "t"),
+            transport: { req in
+                guard req.method == "GET", req.path == "/api/v1/recordings" else { throw audioRefusal(404) }
+                let callNumber = gate.withLock { s -> Int in
+                    s.calls += 1
+                    s.active += 1
+                    s.maxConcurrent = max(s.maxConcurrent, s.active)
+                    if s.calls == 1 { s.firstEntered = true }
+                    return s.calls
+                }
+                defer { gate.withLock { $0.active -= 1 } }
+                if callNumber == 1 {
+                    while gate.withLock({ $0.holdFirst }) {
+                        try await Task.sleep(for: .milliseconds(2))
+                    }
+                }
+                let upload = callNumber >= 2
+                return Data("""
+                {"days":14,"audio_days":14,"text_days":0,"day_audio_staging":true,"day_audio_upload":\(upload),"recordings":[],"deleted":[]}
+                """.utf8)
+            }
+        )
+        var captured: [(Bool, Bool?)] = []
+        let sync = RecordingSync(
+            library: lib,
+            api: { client },
+            now: { clk.now },
+            audioDaysChanged: { _ in },
+            dayAudioStagingChanged: { staging, upload in captured.append((staging, upload)) }
+        )
+
+        // Start a first pass via worker and pause it mid-reconcile.
+        sync.kick(reconcile: true, now: true)
+        for _ in 0..<500 where !gate.withLock({ $0.firstEntered }) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        // Call reconcileNow while the first pass is mid-flight: must queue behind worker and run a fresh second pass.
+        let waiting = Task { await sync.reconcileNow() }
+        for _ in 0..<20 { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(gate.withLock { $0.maxConcurrent } == 1, "reconcileNow must never overlap an in-flight worker pass")
+
+        gate.withLock { $0.holdFirst = false }
+        await waiting.value
+
+        let summary = gate.withLock { ($0.calls, $0.maxConcurrent) }
+        #expect(summary.0 == 2, "mid-reconcile reconcileNow must trigger a fresh second GET /api/v1/recordings")
+        #expect(summary.1 == 1, "passes must remain strictly serialized")
+        #expect(captured.last?.0 == true)
+        #expect(captured.last?.1 == true)
+    }
+
+    @Test func lowDataModeBlocksOnlyAllDayAudioUploadWhenWiFiOnlyIsOn() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+
+        let sync = h.makeSync(staging: true, uploadEnabled: true, wifiOnly: true)
+        h.networkKind = .unmetered
+        h.isConstrained = true
+        let constrainedOutcome = await sync.syncNow(h.dayID)
+        #expect(constrainedOutcome == .waitingForWiFi)
+        #expect(h.hub.putCalls.isEmpty)
+
+        // Leaving Low Data Mode permits upload with both wifiOnly=true and allowConstrained=false.
+        h.isConstrained = false
+        let unconstrainedOutcome = await sync.syncNow(h.dayID)
+        #expect(unconstrainedOutcome == .done)
+        #expect(h.hub.putCalls.count == 1)
+        #expect(h.hub.putCalls[0].wifiOnly == true)
+        #expect(h.hub.putCalls[0].allowConstrained == false)
+
+        // With wifiOnly disabled, Low Data Mode does not block and allowConstrained stays true.
+        try await h.addChunk(seq: 1, offsetSeconds: 10)
+        h.isConstrained = true
+        sync.setWiFiOnly(false)
+        let allowedOutcome = await sync.syncNow(h.dayID)
+        #expect(allowedOutcome == .done)
+        #expect(h.hub.putCalls.count == 2)
+        #expect(h.hub.putCalls[1].wifiOnly == false)
+        #expect(h.hub.putCalls[1].allowConstrained == true)
+    }
+
+    @Test func complete404NoDayAudioDoesNotFalselySealAndAllowsReupload() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.closedAt = audioAnchor.addingTimeInterval(10)
+            record.seqCount = 1
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        let sync = h.makeSync()
+        h.hub.failComplete(audioRefusal(404, "no_day_audio"))
+
+        let firstOutcome = await sync.syncNow(h.dayID)
+        #expect(firstOutcome == .failed)
+        let afterNoAudio = try #require(await h.store.record(h.dayID))
+        #expect(afterNoAudio.parts[0].audioSealed == false, "404 no_day_audio must never mark part sealed")
+        #expect(afterNoAudio.parts[0].audioStartedAt == nil)
+        #expect(afterNoAudio.chunks[0]?.audioUploadedParts == nil)
+
+        // Next pass re-uploads the missing chunk and seals cleanly.
+        let secondOutcome = await sync.syncNow(h.dayID)
+        #expect(secondOutcome == .done)
+        let sealed = try #require(await h.store.record(h.dayID))
+        #expect(sealed.parts[0].audioSealed == true)
+        #expect(h.hub.completeCalls.count == 1)
+
+        // Generic 404 (older hub without `/audio/complete`) still marks sealed without looping.
+        let oldHubDay = UUID()
+        h.library.adoptDay(id: oldHubDay, day: "2027-01-16", timeZone: "Asia/Shanghai", createdAt: audioAnchor)
+        let header = RecordingDayHeader(
+            recording: oldHubDay,
+            recordingStartedAt: audioAnchor,
+            tz: "Asia/Shanghai",
+            day: "2027-01-16",
+            seq: 0,
+            startedAt: audioAnchor,
+            duration: 10,
+            level: -25
+        )
+        _ = try h.store.store(header: header, audio: Data([1, 2, 3]))
+        await h.store.update(oldHubDay) { record in
+            record.chunks[0]?.state = .transcribed
+            record.closedAt = audioAnchor.addingTimeInterval(10)
+            record.seqCount = 1
+            record.parts = [RecordingDayPart(hubID: oldHubDay, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        h.hub.failComplete(audioRefusal(404))
+        let oldHubOutcome = await sync.syncNow(oldHubDay)
+        #expect(oldHubOutcome == .done)
+        let oldSealed = try #require(await h.store.record(oldHubDay))
+        #expect(oldSealed.parts[0].audioSealed == true)
     }
 }

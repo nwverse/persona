@@ -330,6 +330,7 @@ nonisolated enum RecordingDayAudioReaction: Equatable, Sendable {
     case closed
     case forbidden
     case notFound
+    case noDayAudio
     case unsupported
     case audioFull
     case badAudio
@@ -355,6 +356,8 @@ nonisolated enum RecordingDayAudioReaction: Equatable, Sendable {
             self = .forbidden
         case (404, "recording_not_found"), (410, _):
             self = .notFound
+        case (404, "no_day_audio"):
+            self = .noDayAudio
         case (404, _):
             self = .unsupported
         case (413, "audio_full"):
@@ -412,6 +415,7 @@ final class RecordingDayAudioSync {
     @ObservationIgnored private let audioDays: () -> Int
     @ObservationIgnored private let appState: RecordingDayAppState
     @ObservationIgnored private let network: () -> MeetingNetworkKind
+    @ObservationIgnored private let constrained: () -> Bool
     @ObservationIgnored private let tunnel: () -> Date?
     @ObservationIgnored private let meteredUntil: () -> Date?
     @ObservationIgnored private let decode: @Sendable (URL, Double?) async -> [Int16]?
@@ -450,6 +454,14 @@ final class RecordingDayAudioSync {
             return .unmetered
             #endif
         },
+        constrained: @escaping () -> Bool = {
+            #if os(iOS)
+            _ = MeetingNetwork.shared.isConstrained
+            return MeetingNetwork.shared.latest.isConstrained
+            #else
+            return false
+            #endif
+        },
         tunnel: @escaping () -> Date? = { AppModel.shared.api.flatMap { HubTransport.since($0.config.url) } },
         meteredUntil: @escaping () -> Date? = {
             #if os(iOS)
@@ -474,6 +486,7 @@ final class RecordingDayAudioSync {
         self.audioDays = audioDays
         self.appState = appState
         self.network = network
+        self.constrained = constrained
         self.tunnel = tunnel
         self.meteredUntil = meteredUntil
         self.decode = decode
@@ -503,21 +516,21 @@ final class RecordingDayAudioSync {
 
     #if os(iOS)
     private func observeNetwork() {
-        let kind = withObservationTracking {
-            MeetingNetwork.shared.kind
+        let (kind, isConstrained) = withObservationTracking {
+            (MeetingNetwork.shared.kind, MeetingNetwork.shared.isConstrained)
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.observeNetwork()
             }
         }
-        networkChanged(kind)
+        networkChanged(kind, constrained: isConstrained)
     }
     #endif
 
-    /// Called when the network path changes: cancels in-flight uploads if Wi-Fi is lost under `wifiOnly`, or resumes
-    /// pending days when unmetered Wi-Fi returns.
-    func networkChanged(_ kind: MeetingNetworkKind) {
-        if !mayUpload(networkOverride: kind) {
+    /// Called when the network path changes: cancels in-flight uploads if Wi-Fi is lost (or enters Low Data Mode) under
+    /// `wifiOnly`, or resumes pending days when unconstrained unmetered Wi-Fi returns.
+    func networkChanged(_ kind: MeetingNetworkKind, constrained: Bool? = nil) {
+        if !mayUpload(networkOverride: kind, constrainedOverride: constrained) {
             cancelInFlightTransfer()
             return
         }
@@ -541,6 +554,8 @@ final class RecordingDayAudioSync {
             if uploadEnabled {
                 enqueueRecentDays()
                 kick()
+            } else {
+                cancelInFlightTransfer()
             }
         } else {
             cancelInFlightTransfer()
@@ -722,8 +737,14 @@ final class RecordingDayAudioSync {
 
     // MARK: Network guard
 
-    func mayUpload(networkOverride: MeetingNetworkKind? = nil) -> Bool {
-        MeetingTranscriptionRule.mayStream(
+    func mayUpload(
+        networkOverride: MeetingNetworkKind? = nil,
+        constrainedOverride: Bool? = nil
+    ) -> Bool {
+        if wifiOnly, (constrainedOverride ?? constrained()) {
+            return false
+        }
+        return MeetingTranscriptionRule.mayStream(
             wifiOnly: wifiOnly,
             network: networkOverride ?? network(),
             tunnel: tunnel(),
@@ -1066,7 +1087,8 @@ final class RecordingDayAudioSync {
                         query: ["from_sample": "\(batch.fromSample)"],
                         data: batch.data,
                         timeout: 120,
-                        wifiOnly: wifi
+                        wifiOnly: wifi,
+                        allowConstrained: !wifi
                     )
                 }
             } catch {
@@ -1133,6 +1155,20 @@ final class RecordingDayAudioSync {
                 }
                 _ = await store.flush(id)
                 return .progressed
+            case .noDayAudio:
+                // Hub recognizes `/audio/complete` but has no staged audio for this part (e.g. lost or pruned): never
+                // mark sealed; reset local part audio progress so remaining local files can re-stage on backoff retry.
+                await store.update(id) { record in
+                    guard let i = record.parts.firstIndex(where: { $0.part == part.part && $0.hubID == part.hubID }) else { return }
+                    record.parts[i].audioStartedAt = nil
+                    for seq in Array(record.chunks.keys) {
+                        guard var uploaded = record.chunks[seq]?.audioUploadedParts else { continue }
+                        uploaded.removeAll { $0 == part.part }
+                        record.chunks[seq]?.audioUploadedParts = uploaded.isEmpty ? nil : uploaded
+                    }
+                }
+                _ = await store.flush(id)
+                return .stop(.failed)
             case .closed:
                 await markPartClosed(id: id, partNumber: part.part, hubID: part.hubID)
                 return .progressed
@@ -1169,7 +1205,7 @@ final class RecordingDayAudioSync {
         case .forbidden:
             forbiddenPaused = true
             return .stop(.blocked)
-        case .notFound, .unsupported:
+        case .notFound, .noDayAudio, .unsupported:
             return .stop(.done)
         case .audioFull:
             await markUploaded(id: id, partNumber: partNumber, seqs: seqs, startedAt: nil)

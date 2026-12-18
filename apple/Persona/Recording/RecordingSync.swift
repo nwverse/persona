@@ -276,6 +276,9 @@ final class RecordingSync {
     @ObservationIgnored private var debouncing = false
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var lastReconcile: Date?
+    /// Set when a forced reconcile is requested (e.g. remote settings change or background catch-up), ensuring even a
+    /// request arriving mid-reconcile triggers a fresh `GET /api/v1/recordings` pass.
+    @ObservationIgnored private var reconcileRequested = false
     @ObservationIgnored private var started = false
 
     init(library: RecordingLibrary = .shared, api: @escaping () -> APIClient? = { AppModel.shared.api },
@@ -412,11 +415,18 @@ final class RecordingSync {
     }
 
     /// Runs a pass soon (several saves in a row become one upload). `reconcile`: also ask the hub what it has, at most
-    /// every ten minutes.
-    func kick(reconcile: Bool = false, now immediately: Bool = false) {
-        if reconcile, automaticRetryPaused { automaticRetryPaused = false; lastReconcile = nil }
+    /// every ten minutes unless `forceReconcile` is true (used by remote settings-changed events and background catch-up).
+    func kick(reconcile: Bool = false, now immediately: Bool = false, forceReconcile: Bool = false) {
+        if reconcile || forceReconcile, automaticRetryPaused {
+            automaticRetryPaused = false
+            lastReconcile = nil
+            reconcileRequested = true
+        }
         guard !automaticRetryPaused else { return }
-        if reconcile, lastReconcile.map({ now().timeIntervalSince($0) > 600 }) ?? true { lastReconcile = nil }
+        if forceReconcile || (reconcile && (lastReconcile.map({ now().timeIntervalSince($0) > 600 }) ?? true)) {
+            lastReconcile = nil
+            reconcileRequested = true
+        }
         if backingOff { worker?.cancel(); worker = nil; backingOff = false }
         // Waiting out the save debounce: now is now (a pass already under way takes the urgent ones next).
         if immediately, debouncing { worker?.cancel(); worker = nil; debouncing = false }
@@ -436,11 +446,18 @@ final class RecordingSync {
         await pass()
     }
 
-    /// Forces a fresh `GET /api/v1/recordings` reconcile pass (used by `RecordingDayCatchUp` to pick up remote hub
-    /// staging/upload toggle changes while charging in the background).
+    /// Called when the hub emits `assistant_settings_changed`: bypasses the 10-minute reconcile throttle and save
+    /// debounce so remote changes to `assistant.recording_day_audio_upload` take effect immediately.
+    func assistantSettingsChanged() {
+        kick(reconcile: true, now: true, forceReconcile: true)
+    }
+
+    /// Forces a fresh `GET /api/v1/recordings` reconcile pass serialized through `worker` (used by `RecordingDayCatchUp`
+    /// to pick up remote hub staging/upload toggle changes while charging in the background without overlapping an
+    /// active foreground pass).
     func reconcileNow() async {
-        lastReconcile = nil
-        await pass()
+        kick(reconcile: true, now: true, forceReconcile: true)
+        await worker?.value
     }
 
     private func runPasses() async {
@@ -484,9 +501,10 @@ final class RecordingSync {
             lastProblem = nil
             return
         }
-        if lastReconcile == nil {
+        if lastReconcile == nil || reconcileRequested {
+            reconcileRequested = false
             guard await reconcile(api) else { return }
-            lastReconcile = now()
+            if !reconcileRequested { lastReconcile = now() }
         }
         // A meeting whose attendance the hub doesn't have yet goes first, also between the others: its live lines and
         // questions wait for it.
