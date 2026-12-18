@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
@@ -1088,7 +1089,7 @@ func (s *Service) previewRolePlan(ctx context.Context, t PlanTask) (*assistantwi
 		return nil, nil
 	}
 	roles := s.collaborationRoles(ctx)
-	in, _ := rolepipeline.StartRequest(t.RolePipeline, roles, t.Readonly || t.Capability == "readonly" || t.Permission == "plan")
+	in, _ := rolepipeline.StartRequest(t.RolePipeline, roles, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability))
 	return rolepipeline.Normalize("plan", t.Title, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), roles)
 }
 
