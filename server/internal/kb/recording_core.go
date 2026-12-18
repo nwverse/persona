@@ -90,21 +90,9 @@ func (c recordingCore) RecordSnapshot(id recordingwire.ID) (recordingwire.Files,
 	files, m, hub, err := c.e.Store.recordSnapshot(string(id))
 	return portFiles(files), m, hub, err
 }
-func (c recordingCore) ReadMinutes(id recordingwire.ID) (*Minutes, error) {
-	return c.e.Store.ReadMinutes(string(id))
-}
-func (c recordingCore) ReadRecap(id recordingwire.ID) (*DayRecap, error) {
-	return c.e.Store.readRecap(string(id))
-}
 func (c recordingCore) PhotoWords(p PhotoText, clipped bool) string { return photoWords(p, clipped) }
-func (c recordingCore) PhotoBook(id recordingwire.ID) (recordingwire.PhotoBook, error) {
-	return c.e.Store.readPhotos(string(id))
-}
 func (c recordingCore) ArtifactWords(a ArtifactText, clipped bool) string {
 	return artifactWords(a, clipped)
-}
-func (c recordingCore) ArtifactBook(id recordingwire.ID) (recordingwire.ArtifactBook, error) {
-	return c.e.Store.readArtifacts(string(id))
 }
 func (c recordingCore) Tombstoned(id recordingwire.ID) bool {
 	_, gone := c.e.Store.tombstones()[string(id)]

@@ -93,15 +93,10 @@ type Reader interface {
 	// hub's transcript (the transcript the minutes are made from is the rule TranscriptOfRecord of the two).
 	RecordingSnapshot(id ID) (Files, error)
 	RecordSnapshot(id ID) (Files, *Meeting, HubTranscript, error)
-	// ReadMinutes is recording id's minutes.json; ReadRecap its recap.json.
-	ReadMinutes(id ID) (*Minutes, error)
-	ReadRecap(id ID) (*DayRecap, error)
-	// PhotoWords is one photo's words as a line has them; PhotoBook recording id's photos as stored (photos.json;
-	// an empty book without one). ArtifactWords and ArtifactBook are the same for shared online-meeting artifacts.
+	// PhotoWords is one photo's words as a line has them; ArtifactWords is the same for a shared online-meeting
+	// artifact. The books themselves (photos.json / artifacts.json), minutes and recap are read through KBDoc().
 	PhotoWords(p PhotoText, clipped bool) string
-	PhotoBook(id ID) (PhotoBook, error)
 	ArtifactWords(a ArtifactText, clipped bool) string
-	ArtifactBook(id ID) (ArtifactBook, error)
 	// Deleted lists recordings deleted on purpose so the phone can drop its copies.
 	Deleted() []ID
 	// RecordingFile is file f of recording id as committed (read through a pending undo journal, like every read);
