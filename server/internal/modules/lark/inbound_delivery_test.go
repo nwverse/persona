@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type inboundAlert struct {
@@ -35,6 +37,8 @@ type inboundTestHost struct {
 	ensureTodoErr error
 	logs          []string
 	onLog         func(string)
+	startRunHook  func(messageID string) error
+	timings       map[string]time.Duration
 }
 
 func newInboundTestHost(t *testing.T, hub *fakeHub) (*inboundTestHost, *Layer) {
@@ -96,6 +100,33 @@ func (h *inboundTestHost) InboundSleep(_ context.Context, d time.Duration) error
 	h.sleeps = append(h.sleeps, d)
 	h.mu.Unlock()
 	return nil
+}
+
+func (h *inboundTestHost) Timings() (map[string]time.Duration, map[string][]time.Duration) {
+	h.mu.Lock()
+	one := h.timings
+	h.mu.Unlock()
+	baseOne, baseLists := h.Service.Timings()
+	if len(one) == 0 {
+		return baseOne, baseLists
+	}
+	return one, baseLists
+}
+
+func (h *inboundTestHost) StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error {
+	h.mu.Lock()
+	hook := h.startRunHook
+	h.mu.Unlock()
+	if hook != nil {
+		if err := hook(messageID); err != nil {
+			ch := h.ch()
+			h.Service.tmu.Lock()
+			ch.started = append(ch.started, startedRun{rt: rt, t: t, start: start, messageID: messageID, text: text, images: images, probe: probe, reaction: reaction, ext: ext})
+			h.Service.tmu.Unlock()
+			return err
+		}
+	}
+	return h.Service.StartRun(ctx, rt, t, messageID, text, images, probe, reaction, ext, start)
 }
 
 func (h *inboundTestHost) AlertLarkUndelivered(_ context.Context, chatID, threadID, messageID, space, code string) {
@@ -187,7 +218,7 @@ func TestFeishuInboundBusDisconnectQueuesFIFOAndRecovers(t *testing.T) {
 	var queuedOnce sync.Once
 	h.mu.Lock()
 	h.onLog = func(line string) {
-		if strings.Contains(line, "inbound bus disconnected, queueing") {
+		if strings.Contains(line, "waiting_on=bus") {
 			queuedOnce.Do(func() { close(queuedCh) })
 		}
 	}
@@ -232,15 +263,125 @@ func TestFeishuInboundBusDisconnectQueuesFIFOAndRecovers(t *testing.T) {
 	h.mu.Lock()
 	alerts := len(h.alerts)
 	recoveredLogged := slices.ContainsFunc(h.logs, func(line string) bool {
-		return strings.Contains(line, "inbound bus recovered after")
+		return strings.Contains(line, "inbound bus recovered after") && strings.Contains(line, "waiting_on=bus")
 	})
 	h.mu.Unlock()
 	if alerts != 0 {
 		t.Fatalf("unexpected undelivered alerts: %d", alerts)
 	}
 	if !recoveredLogged {
-		t.Fatalf("expected recovery log entry, got logs: %v", h.logs)
+		t.Fatalf("expected recovery log entry with waiting_on=bus, got logs: %v", h.logs)
 	}
+}
+
+func TestFeishuInboundConnectedBusReleasesGateImmediately(t *testing.T) {
+	hub, _ := setupInboundFeishuHub("ou_owner", map[string]string{"oc_group_1": "space-a"})
+	h, layer := newInboundTestHost(t, hub)
+	h.timings = map[string]time.Duration{"turn_wait": 20 * time.Millisecond, "bus_ready_wait": 5 * time.Second}
+
+	m1Entered := make(chan struct{})
+	m1Release := make(chan struct{})
+	m2Done := make(chan struct{})
+	h.startRunHook = func(messageID string) error {
+		if messageID == "om_slow_1" {
+			close(m1Entered)
+			<-m1Release
+			return nil
+		}
+		if messageID == "om_fast_2" {
+			close(m2Done)
+		}
+		return nil
+	}
+
+	if err := layer.Message(context.Background(), FeishuMessage{
+		Event: makeTextMessageRaw("group", "oc_group_1", "omt_conn_1", "om_slow_1", "ou_owner", "slow"),
+	}); err != nil {
+		t.Fatalf("FeishuMessage 1: %v", err)
+	}
+	<-m1Entered
+	if err := layer.Message(context.Background(), FeishuMessage{
+		Event: makeTextMessageRaw("group", "oc_group_1", "omt_conn_1", "om_fast_2", "ou_owner", "fast"),
+	}); err != nil {
+		t.Fatalf("FeishuMessage 2: %v", err)
+	}
+
+	// Because the bus is connected, om_fast_2 must proceed once turn_wait (20ms) elapses without waiting on busGate.
+	select {
+	case <-m2Done:
+	case <-time.After(2 * time.Second):
+		close(m1Release)
+		t.Fatal("connected bus held om_fast_2 behind om_slow_1 on busGate")
+	}
+	close(m1Release)
+	if err := layer.Wait(context.Background()); err != nil {
+		t.Fatalf("layer.Wait: %v", err)
+	}
+	h.mu.Lock()
+	badLog := slices.ContainsFunc(h.logs, func(line string) bool {
+		return strings.Contains(line, "inbound bus disconnected")
+	})
+	h.mu.Unlock()
+	if badLog {
+		t.Fatalf("unexpected disconnected log when bus was connected: %v", h.logs)
+	}
+}
+
+func TestFeishuInboundStartRunDoesNotRetryAmbiguousInFlightError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "deadline exceeded", err: context.DeadlineExceeded},
+		{name: "connection reset", err: errors.New("read tcp: connection reset by peer")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, _ := setupInboundFeishuHub("ou_owner", map[string]string{"oc_group_1": "space-a"})
+			h, layer := newInboundTestHost(t, hub)
+			h.ch().startErr = tc.err
+
+			if err := layer.Message(context.Background(), FeishuMessage{
+				Event: makeTextMessageRaw("group", "oc_group_1", "omt_noretry", "om_noretry_"+tc.name, "ou_owner", "start once"),
+			}); err != nil {
+				t.Fatalf("FeishuMessage: %v", err)
+			}
+			if err := layer.Wait(context.Background()); err != nil {
+				t.Fatalf("layer.Wait: %v", err)
+			}
+			ch := h.ch()
+			h.Service.tmu.Lock()
+			calls := len(ch.started)
+			h.Service.tmu.Unlock()
+			if calls != 1 {
+				t.Fatalf("StartRun attempts for %s = %d, want 1 (must not blind-retry ambiguous in-flight error)", tc.name, calls)
+			}
+		})
+	}
+
+	// Provably not-delivered error (rpc.ErrNotSent) IS retried safely and succeeds on recovery.
+	t.Run("not delivered retries safely", func(t *testing.T) {
+		hub, posts := setupInboundFeishuHub("ou_owner", map[string]string{"oc_group_1": "space-a"})
+		h, layer := newInboundTestHost(t, hub)
+		attempts := 0
+		h.startRunHook = func(string) error {
+			attempts++
+			if attempts <= 2 {
+				return rpc.ErrNotSent
+			}
+			return nil
+		}
+		if err := layer.Message(context.Background(), FeishuMessage{
+			Event: makeTextMessageRaw("group", "oc_group_1", "omt_safetry", "om_safetry_1", "ou_owner", "retry safely"),
+		}); err != nil {
+			t.Fatalf("FeishuMessage: %v", err)
+		}
+		if err := layer.Wait(context.Background()); err != nil {
+			t.Fatalf("layer.Wait: %v", err)
+		}
+		if attempts != 3 || len(*posts) != 0 {
+			t.Fatalf("attempts=%d posts=%d, want 3/0", attempts, len(*posts))
+		}
+	})
 }
 
 func TestFeishuInboundTransientRetryRecoversWithoutGroupError(t *testing.T) {

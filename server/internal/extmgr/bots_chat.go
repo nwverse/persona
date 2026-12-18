@@ -643,7 +643,8 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 	if from != "" {
 		// Under the owner's "/ai" message, and only there: were it gone, the note is lost rather than written into a
 		// group that is not the bot's to write in (replyOrSendOpt, no_detour).
-		if _, _, err := h.replyOrSendOpt(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, botcard.TextContent(text), feishuReplyUUIDIn(msg.MessageID, "n", text, false), false, true); err != nil {
+		content := botcard.TextContent(text)
+		if _, _, err := h.replyOrSendOpt(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, content, feishuReplyUUIDIn(msg.MessageID, "n", text, false), false, true); err != nil {
 			h.logf("bots: note: %v", err)
 		}
 		return

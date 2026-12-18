@@ -1,11 +1,13 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,15 +15,54 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/larkhost"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
+
+var (
+	larkHostSpyMu sync.Mutex
+	larkHostSpy   func(larkhost.Host)
+)
+
+func init() {
+	larkhost.Provide(larkhost.ModuleID, func(h larkhost.Host) larkhost.Layer {
+		larkHostSpyMu.Lock()
+		cb := larkHostSpy
+		larkHostSpyMu.Unlock()
+		if cb != nil {
+			cb(h)
+		}
+		return larkhost.None{}
+	})
+}
+
+func captureLarkHost(t *testing.T, svc *assistant.Service) larkhost.Host {
+	t.Helper()
+	var captured larkhost.Host
+	larkHostSpyMu.Lock()
+	larkHostSpy = func(h larkhost.Host) { captured = h }
+	larkHostSpyMu.Unlock()
+	t.Cleanup(func() {
+		larkHostSpyMu.Lock()
+		larkHostSpy = nil
+		larkHostSpyMu.Unlock()
+	})
+	_ = svc.FeishuView(t.Context())
+	if captured == nil {
+		t.Fatal("failed to capture larkhost.Host from assistant.Service")
+	}
+	return captured
+}
 
 type localSummaryDevices struct {
 	*devices.Devices
 	mu        sync.Mutex
 	summaries map[string]devices.Summary
+	caps      map[string][]string
 }
 
 func (d *localSummaryDevices) Canonical(id string) string { return id }
@@ -50,12 +91,48 @@ func (d *localSummaryDevices) List() []devices.Summary {
 	return out
 }
 
+func (d *localSummaryDevices) NodeAnnounced(machine, capability string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Contains(d.caps[machine], capability)
+}
+
 type trackRegistryStore struct {
 	*platformtest.MemStore
+	mu     sync.Mutex
 	tracks []db.Track
 }
 
-func (s *trackRegistryStore) Tracks(context.Context) ([]db.Track, error) { return s.tracks, nil }
+func (s *trackRegistryStore) Tracks(context.Context) ([]db.Track, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.tracks), nil
+}
+
+func (s *trackRegistryStore) InsertTrack(_ context.Context, row db.Track) error {
+	s.mu.Lock()
+	s.tracks = append(s.tracks, row)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *trackRegistryStore) UpdateTrack(context.Context, db.Track, int64) (int64, error) {
+	return 1, nil
+}
+
+func (s *trackRegistryStore) ArchiveTrack(context.Context, string) (bool, error) { return true, nil }
+
+func (s *trackRegistryStore) UnarchiveTrack(context.Context, string) (bool, error) { return true, nil }
+
+func (s *trackRegistryStore) TrackKinds(context.Context) ([]db.TrackKind, error) { return nil, nil }
+
+func (s *trackRegistryStore) InsertTrackKind(context.Context, db.TrackKind) error { return nil }
+
+func (s *trackRegistryStore) UpdateTrackKind(context.Context, db.TrackKind, int64) (int64, error) {
+	return 1, nil
+}
+
+func (s *trackRegistryStore) DeleteTrackKind(context.Context, string) (bool, error) { return true, nil }
 
 type extTrackKindsStub struct {
 	assistant.ExtensionTools
@@ -90,7 +167,7 @@ func (h *offlineDeviceHub) DeviceCall(ctx context.Context, call assistant.Device
 	return h.fleetTurnHub.DeviceCall(ctx, call)
 }
 
-func TestTrackRegistryDoesNotCacheFailedExtensionKindsFor30s(t *testing.T) {
+func TestTrackRegistryShortNegativeCacheAndInvalidation(t *testing.T) {
 	st := &trackRegistryStore{
 		MemStore: &platformtest.MemStore{},
 		tracks: []db.Track{
@@ -131,30 +208,53 @@ func TestTrackRegistryDoesNotCacheFailedExtensionKindsFor30s(t *testing.T) {
 		return false
 	}
 
-	// First read while extensions are not ready yet: space-a is not yet visible, and the incomplete list must not be cached for 30s.
+	// First read while extensions are not ready yet: space-a is absent.
 	if hasSpaceA(getTracks()) {
 		t.Fatal("space-a should not be visible while extension track kinds returned an error")
 	}
 
-	// Once extensions finish starting, the very next read immediately sees space-a without waiting 30s.
+	// Immediate second read hits the 2s short negative cache rather than stampeding DB + extensions.
+	_ = getTracks()
+	ext.mu.Lock()
+	callsDuringNegativeCache := ext.calls
+	ext.mu.Unlock()
+	if callsDuringNegativeCache != 1 {
+		t.Fatalf("DomainTrackKindsJSON calls inside 2s negative cache = %d, want 1", callsDuringNegativeCache)
+	}
+
+	// Once extensions become ready and tracksChanged() invalidates the cache (as extmgr.publishReady does),
+	// the next read immediately sees space-a without waiting 30s.
 	ext.mu.Lock()
 	ext.err = nil
 	ext.raw = json.RawMessage(`[{"id":"ext-kind-a","title":"Ext Kind A","extension":"ext-a","config":{"schema":1,"template":"space","context":"track","supervision":"none","assembly":"track","attention":{"push_cap":"P1","deep_default":"quick","enter_mode":"none"}}}]`)
 	ext.mu.Unlock()
 
+	// Trigger tracksChanged() through the tracks API write path (same invalidation hook as publishReady).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/tracks", bytes.NewBufferString(`{"slug":"space-b","kind":"space","title":"Space B"}`))
+	s.ServeHTTP(rec, req)
+	if rec.Code >= http.StatusMultipleChoices {
+		t.Fatalf("POST /api/v1/assistant/tracks status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
 	if !hasSpaceA(getTracks()) {
-		t.Fatal("space-a missing after extension kinds recovered; failed read was cached")
+		t.Fatal("space-a missing after extension kinds recovered and cache invalidated")
 	}
 	ext.mu.Lock()
 	calls := ext.calls
 	ext.mu.Unlock()
 	if calls < 2 {
-		t.Fatalf("DomainTrackKindsJSON calls = %d, want >= 2", calls)
+		t.Fatalf("DomainTrackKindsJSON calls after invalidation = %d, want >= 2", calls)
 	}
 }
 
 func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
-	st := &platformtest.MemStore{}
+	st := &trackRegistryStore{
+		MemStore: &platformtest.MemStore{},
+		tracks: []db.Track{
+			{Slug: "space-a", Kind: "space", Title: "Space A", Template: "space", DirName: "tracks/space-a"},
+		},
+	}
 	if err := st.PutSetting(t.Context(), "assistant.settings", map[string]any{
 		"machine_id":        "box-1",
 		"machine_fallbacks": []string{"box-2"},
@@ -169,16 +269,104 @@ func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
 		summaries: map[string]devices.Summary{
 			"box-1": {ID: "box-1", Name: "Box One", Online: true, Reachable: true},
 		},
+		caps: map[string][]string{
+			"box-1": {nodeproto.TrackSpaces},
+		},
 	}
 	s := assistant.New(assistant.Options{
 		Hub:     hub,
 		Devices: local,
 		Store:   func() assistant.Store { return st },
 	})
+	lh := captureLarkHost(t, s)
 
-	// FeishuView runs through the service without failing even while the hub device RPC is offline.
-	_ = s.FeishuView(t.Context())
+	// Real resolveBotTarget call hits in-process s.devs.Summary("box-1") with zero hub devices.list RPCs.
+	rt, err := lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a"})
+	if err != nil {
+		t.Fatalf("ResolveTarget with online local box-1 while hub bus offline: %v", err)
+	}
+	if rt.Machine != "box-1" {
+		t.Fatalf("resolved machine = %q, want box-1", rt.Machine)
+	}
 	if got := hub.reads.Load(); got != 0 {
-		t.Fatalf("hub devices.list RPC reads = %d, want 0 when local summary handles lookups", got)
+		t.Fatalf("hub devices.list RPC reads = %d, want 0 when local summary hits", got)
+	}
+
+	// When the machine is absent locally and hub bus is offline, ResolveTarget preserves the transient error
+	// instead of misreporting ErrNoAssistantMachine.
+	local.mu.Lock()
+	delete(local.summaries, "box-1")
+	local.mu.Unlock()
+	_, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a"})
+	if !errors.Is(err, botcard.ErrDeviceInventoryUnavailable) || errors.Is(err, botcard.ErrNoAssistantMachine) {
+		t.Fatalf("ResolveTarget when absent locally and hub offline = %v, want ErrDeviceInventoryUnavailable", err)
+	}
+	if got := hub.reads.Load(); got == 0 {
+		t.Fatal("expected hub devices.list fallback RPC when machine is absent locally")
+	}
+}
+
+func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
+	st := &trackRegistryStore{
+		MemStore: &platformtest.MemStore{},
+		tracks: []db.Track{
+			{Slug: "space-a", Kind: "space", Title: "Space A", Template: "space", DirName: "tracks/space-a"},
+		},
+	}
+	if err := st.PutSetting(t.Context(), "assistant.settings", map[string]any{
+		"machine_id":        "box-1",
+		"machine_fallbacks": []string{"box-no-space", "box-2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hub := &offlineDeviceHub{}
+	offline := bus.ErrOffline
+	hub.deviceErr.Store(&offline)
+	local := &localSummaryDevices{
+		Devices: devices.New(devices.Options{}),
+		summaries: map[string]devices.Summary{
+			"box-1":        {ID: "box-1", Name: "Box One", Online: false, Reachable: false},
+			"box-no-space": {ID: "box-no-space", Name: "Box No Space", Online: true, Reachable: true},
+			"box-2":        {ID: "box-2", Name: "Box Two", Online: true, Reachable: true},
+		},
+		caps: map[string][]string{
+			"box-2": {nodeproto.TrackSpaces},
+		},
+	}
+	s := assistant.New(assistant.Options{
+		Hub:     hub,
+		Devices: local,
+		Store:   func() assistant.Store { return st },
+	})
+	lh := captureLarkHost(t, s)
+
+	// 1. Ordinary registered space (strictness == 0), unpinned new chat: skips box-no-space and falls back to box-2.
+	rt, err := lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a"})
+	if err != nil || rt.Machine != "box-2" {
+		t.Fatalf("ordinary space fallback = (%+v, %v), want box-2", rt, err)
+	}
+
+	// 2. Sensitive built-in health space (strictness > 0): strictly fail-closed, never drifts to box-2.
+	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: assistant.SpaceHealth})
+	if err != nil || rt.Machine != "box-1" {
+		t.Fatalf("health space = (%+v, %v), want pinned primary box-1 (no fallback)", rt, err)
+	}
+
+	// 3. Unknown unregistered space slug (strictness == 5): strictly fail-closed, never drifts to box-2.
+	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "unknown-space-x"})
+	if err == nil || rt.Machine == "box-2" {
+		t.Fatalf("unknown space = (%+v, %v), want error and no fallback to box-2", rt, err)
+	}
+
+	// 4. Explicitly pinned machine on ordinary space never drifts to fallback.
+	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a", MachineID: "box-1"})
+	if err != nil || rt.Machine != "box-1" {
+		t.Fatalf("explicitly pinned machine = (%+v, %v), want box-1", rt, err)
+	}
+
+	// 5. Existing session (SessionID != "") on ordinary space does not drift to fallback.
+	rt, err = lh.ResolveTarget(t.Context(), assistantwire.ChatTarget{Kind: assistantwire.ChatPersona, Space: "space-a", SessionID: "sess-1"})
+	if err != nil || rt.Machine != "box-1" {
+		t.Fatalf("existing session = (%+v, %v), want box-1", rt, err)
 	}
 }

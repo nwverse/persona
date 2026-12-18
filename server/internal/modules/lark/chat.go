@@ -146,7 +146,7 @@ func (s core) hello(ctx context.Context) assistantwire.Hello { return s.h.Hello(
 
 func (s core) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTarget, error) {
 	var rt resolvedTarget
-	err := s.retryInboundTransient(ctx, "resolve_target", func() error {
+	err := s.retryInbound(ctx, "resolve_target", botcard.IsInboundTransient, func() error {
 		var rerr error
 		rt, rerr = s.h.ResolveTarget(ctx, t)
 		return rerr
@@ -154,46 +154,16 @@ func (s core) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTarget
 	return rt, err
 }
 
-func (s core) retryInboundTransient(ctx context.Context, op string, fn func() error) error {
-	sleep := botcard.SleepContext
-	if sh, ok := s.h.(interface {
-		InboundSleep(context.Context, time.Duration) error
-	}); ok {
-		sleep = sh.InboundSleep
-	}
-	return botcard.RetryTransient(ctx, s.timingList("inbound_retry_delays"), sleep, nil, func(attempt int, delay time.Duration, err error) {
-		s.logf("bots: %s transient failure (attempt %d, retry in %s): %v", op, attempt, delay, err)
-	}, fn)
+func (s core) retryInbound(ctx context.Context, op string, isRetryable func(error) bool, fn func() error) error {
+	return botcard.RetryInbound(ctx, s.h, s.timingList("inbound_retry_delays"), s.timing("bus_ready_wait"), op, isRetryable, s.logf, fn)
 }
 
-func (s core) waitInboundBusReady(prev <-chan struct{}, release func(), chatID, threadID, messageID string) {
-	bh, ok := s.h.(interface {
-		HubConnected() bool
-		WaitHubConnected(context.Context) error
-	})
-	if !ok {
-		release()
-		return
-	}
-	ctx := s.h.RunCtx()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if !s.t.busGate.WaitReady(ctx, prev, bh.HubConnected, bh.WaitHubConnected, s.timing("bus_ready_wait"), s.fbot().clock, chatID, threadID, messageID, s.logf) {
-		release()
-	}
+func (s core) waitInboundBusReady(prev <-chan struct{}, release func(), chatID, threadID, messageID string) bool {
+	return botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h, prev, release, s.timing("bus_ready_wait"), s.fbot().clock, chatID, threadID, messageID, s.logf)
 }
 
 func (s core) classifyInboundFailure(ctx context.Context, chatID, threadID, messageID, space string, recorded bool, err error) string {
-	text, code, alert := botcard.ClassifyInboundFailure(s.botLang(ctx), err, recorded)
-	if alert {
-		if ah, ok := s.h.(interface {
-			AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string)
-		}); ok {
-			ah.AlertLarkUndelivered(ctx, chatID, threadID, messageID, space, code)
-		}
-	}
-	return text
+	return botcard.ClassifyAndAlertInbound(ctx, s.h, s.botLang(ctx), chatID, threadID, messageID, space, recorded, err)
 }
 
 func (s core) notifyInboundFailure(ctx context.Context, to feishuTarget, chatID, threadID, messageID, space string, recorded bool, err error) {

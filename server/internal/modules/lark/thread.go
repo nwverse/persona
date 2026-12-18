@@ -187,6 +187,8 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 		note(i18n.T(l, "assistant-feishu.cannot_read"))
 		return
 	}
+	// A topic group bound to a domain space starts an isolated conversation in that space per topic,
+	// inheriting the space's directory, SPACE.md and context without disturbing the main conversation.
 	if space := strings.TrimSpace(st.TopicSpaces[topic.Chat]); space != "" {
 		target := botTarget{Kind: targetPersona, Space: space}
 		if err := s.botAllowed(l, st.Features, target); err != nil {
@@ -218,6 +220,7 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 	}
 }
 
+// threadHintDue says whether the topic key is to be told it has no open to-do now: once in threadHintEvery.
 func (s core) threadHintDue(key string) bool {
 	b := s.fbot()
 	return botcard.InboundHintDue(&b.mu, &b.hinted, b.clock(), key, threadHintEvery, threadHintsKeep)

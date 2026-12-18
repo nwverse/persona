@@ -80,6 +80,7 @@ func (s *Service) FeishuView(ctx context.Context) FeishuView { return s.larkModu
 
 // ---- the channels' page ----
 
+// feishuChannelTarget is the Feishu channel's target as the channels' page shows it.
 func (s *Service) feishuChannelTarget(ctx context.Context) channel.Target {
 	cur := s.larkModule().Route("", "")
 	t := botcard.ChannelTargetFromChat(cur)
@@ -89,6 +90,8 @@ func (s *Service) feishuChannelTarget(ctx context.Context) channel.Target {
 	return t
 }
 
+// updateFeishuChannel maps the channel's settings onto the bot's: its switch and features are the hub's
+// (feishu.configure), where its messages go is the chat's.
 func (s *Service) updateFeishuChannel(ctx context.Context, enabled *bool, target *channel.Target, features map[string]bool) error {
 	if enabled != nil || len(features) > 0 {
 		p := map[string]any{}
@@ -652,31 +655,21 @@ func (h larkHost) SendGroupGuest(ctx context.Context, machine, session, turn, te
 	return h.s.SendGroupGuest(ctx, machine, session, turn, text)
 }
 
-func (h larkHost) HubConnected() bool {
-	if c, ok := h.s.hub.(interface{ Connected() bool }); ok {
-		return c.Connected()
-	}
-	return true
-}
+func (h larkHost) HubConnected() bool { return devicelist.HubConnected(h.s.hub) }
 
 func (h larkHost) WaitHubConnected(ctx context.Context) error {
-	if w, ok := h.s.hub.(interface{ WaitConnected(context.Context) error }); ok {
-		return w.WaitConnected(ctx)
-	}
-	return nil
+	return devicelist.WaitHubConnected(ctx, h.s.hub)
 }
 
 func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string) {
-	s := h.s
-	if space != "" && s.trackPolicy(ctx, space).Redact {
-		space = ""
-	}
-	title, body := devicelist.FormatUndeliveredAlert(s.lang(ctx), chatID, threadID, messageID, space, code)
-	s.logf("bots: undelivered alert: chat=%s thread=%s message=%s space=%s code=%s", chatID, threadID, messageID, space, code)
-	if main := s.settings(ctx).Main; main != "" {
-		if _, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body}); err != nil {
-			s.logf("bots: undelivered alert feed: %v", err)
-		}
-		s.push(ctx, Notification{Kind: NotifyPush, Subtitle: "Persona", SessionID: main, Title: title, Body: body})
-	}
+	s, main := h.s, h.s.settings(ctx).Main
+	devicelist.AlertUndelivered(s.lang(ctx), main, chatID, threadID, messageID, space, code,
+		space != "" && s.trackPolicy(ctx, space).Redact, s.logf,
+		func(body string) error {
+			_, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body})
+			return err
+		},
+		func(title, body string) {
+			s.push(ctx, Notification{Kind: NotifyPush, Subtitle: "Persona", SessionID: main, Title: title, Body: body})
+		})
 }

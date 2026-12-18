@@ -12,10 +12,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// Which conversation a chat message resolves to (moved out of feishu_route.go, #13404).
+
+// botAllowed says, in l, why the chat may not send to t now (nil: it may).
 func botAllowed(l i18n.Lang, f FeishuFeatures, t botTarget) error {
 	return botcard.BotAllowed(l, f.Main, f.Agents, t.Agent())
 }
 
+// resolvedTarget is a target as it is now: the machine and conversation, and what to call it.
 type resolvedTarget struct {
 	machine     string
 	machineName string
@@ -23,7 +27,7 @@ type resolvedTarget struct {
 	label       string
 	secondary   string
 	main        bool
-	isNew       bool
+	isNew       bool // no conversation yet: the message starts one
 }
 
 func (s *Service) newChannelTarget(ctx context.Context, channelID string, m channel.Message) (resolvedTarget, error) {
@@ -95,7 +99,8 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 		}
 		sess, _ := s.session(ctx, d.ID, sid)
 		sess.SessionID, sess.MachineID = sid, d.ID
-		r.session, r.label = sess, conversationName(sess, cfg.Main)
+		r.session = sess
+		r.label = conversationName(sess, cfg.Main)
 		return r, nil
 	}
 }

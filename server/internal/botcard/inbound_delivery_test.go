@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestInboundBusGateImmediateWhenConnected(t *testing.T) {
@@ -84,6 +86,65 @@ func TestInboundBusGateFIFOAndRecovery(t *testing.T) {
 	}
 }
 
+func TestInboundBusGateDistinguishesBusAndPrevReasons(t *testing.T) {
+	var gate InboundBusGate
+	var mu sync.Mutex
+	connected := false
+	ready := make(chan struct{})
+	isConnected := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return connected
+	}
+	waitConnected := func(ctx context.Context) error {
+		select {
+		case <-ready:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	// Arrival 1 enters while disconnected -> reason="bus", and stays holding release after reconnect until released.
+	prev1, release1 := gate.Reserve()
+	m1Reason := make(chan string, 1)
+	m1Resumed := make(chan struct{})
+	m1AllowFinish := make(chan struct{})
+	go func() {
+		defer release1()
+		_, _ = gate.Await(context.Background(), prev1, isConnected, waitConnected, 5*time.Second, time.Now,
+			func(reason string, _ time.Duration) { m1Reason <- reason }, nil)
+		close(m1Resumed)
+		<-m1AllowFinish
+	}()
+	if got := <-m1Reason; got != "bus" {
+		t.Fatalf("arrival 1 wait reason = %q, want bus", got)
+	}
+
+	// Reconnect bus while arrival 1 is still finishing delivery.
+	mu.Lock()
+	connected = true
+	mu.Unlock()
+	close(ready)
+	<-m1Resumed
+
+	// Arrival 2 arrives after reconnect while arrival 1 still holds release -> reason="prev" (not "bus").
+	prev2, release2 := gate.Reserve()
+	m2Reason := make(chan string, 1)
+	m2Done := make(chan struct{})
+	go func() {
+		defer release2()
+		_, _ = gate.Await(context.Background(), prev2, isConnected, waitConnected, 5*time.Second, time.Now,
+			func(reason string, _ time.Duration) { m2Reason <- reason }, nil)
+		close(m2Done)
+	}()
+	if got := <-m2Reason; got != "prev" {
+		t.Fatalf("arrival 2 wait reason = %q, want prev", got)
+	}
+	close(m1AllowFinish)
+	<-m2Done
+}
+
 func TestInboundBusGateTimeoutAndCancel(t *testing.T) {
 	var gate InboundBusGate
 	ctx, cancel := context.WithCancel(context.Background())
@@ -106,6 +167,103 @@ func TestInboundBusGateTimeoutAndCancel(t *testing.T) {
 	}, time.Millisecond, time.Now, nil, nil)
 	if !waited || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timeout Await = (waited=%v, err=%v), want (true, context.DeadlineExceeded)", waited, err)
+	}
+}
+
+func TestIsInboundNotDeliveredRejectsInFlightErrors(t *testing.T) {
+	for _, err := range []error{
+		ErrDeviceInventoryUnavailable,
+		rpc.ErrNotSent,
+		rpc.ErrNotWritten,
+		&rpc.Error{Code: "stale_connection", Message: "stale"},
+		&rpc.Error{Code: assistantwire.CodeTryAgain, Message: "retry"},
+		errors.New("not connected to the hub"),
+		errors.New("hub stopping"),
+	} {
+		if !IsInboundNotDelivered(err) {
+			t.Fatalf("IsInboundNotDelivered(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		context.Canceled,
+		context.DeadlineExceeded,
+		errors.New("context deadline exceeded"),
+		errors.New("read tcp: connection reset by peer"),
+		errors.New("HTTP 503 service unavailable"),
+		ErrNoAssistantMachine,
+		WrapUserError("chat_off", "chat is off"),
+	} {
+		if IsInboundNotDelivered(err) {
+			t.Fatalf("IsInboundNotDelivered(%v) = true, want false (ambiguous or non-retryable)", err)
+		}
+	}
+}
+
+type retryBusHostStub struct {
+	mu           sync.Mutex
+	connected    bool
+	ready        chan struct{}
+	waitCalls    int
+	sleepCalls   []time.Duration
+	onWaitCalled func()
+}
+
+func (h *retryBusHostStub) HubConnected() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.connected
+}
+
+func (h *retryBusHostStub) WaitHubConnected(ctx context.Context) error {
+	h.mu.Lock()
+	h.waitCalls++
+	ch := h.ready
+	cb := h.onWaitCalled
+	h.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *retryBusHostStub) InboundSleep(_ context.Context, d time.Duration) error {
+	h.mu.Lock()
+	h.sleepCalls = append(h.sleepCalls, d)
+	h.mu.Unlock()
+	return nil
+}
+
+func TestRetryInboundWaitsForBusReconnectMidRetry(t *testing.T) {
+	host := &retryBusHostStub{connected: true, ready: make(chan struct{})}
+	host.onWaitCalled = func() {
+		host.mu.Lock()
+		host.connected = true
+		close(host.ready)
+		host.mu.Unlock()
+	}
+	attempts := 0
+	err := RetryInbound(context.Background(), host, DefaultInboundRetryDelays, 5*time.Second, "start_run", IsInboundNotDelivered, nil, func() error {
+		attempts++
+		if attempts == 1 {
+			// Half-open TCP drop detected mid-call: bus transitions to disconnected on attempt 1 failure.
+			host.mu.Lock()
+			host.connected = false
+			host.mu.Unlock()
+			return rpc.ErrNotSent
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("RetryInbound err = %v, want nil", err)
+	}
+	if attempts != 2 || host.waitCalls != 1 || len(host.sleepCalls) != 0 {
+		t.Fatalf("attempts=%d waitCalls=%d sleepCalls=%v, want 2/1/[]", attempts, host.waitCalls, host.sleepCalls)
 	}
 }
 

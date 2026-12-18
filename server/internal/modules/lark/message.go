@@ -76,13 +76,15 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	busPrev, busRelease := s.t.busGate.Reserve()
 	s.handleInTurn(turn, func() {
 		defer busRelease()
-		s.waitInboundBusReady(busPrev, busRelease, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID)
+		if s.waitInboundBusReady(busPrev, busRelease, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID) {
+			return
+		}
 		if p.From == FeishuFromElsewhere {
-			s.feishuElsewhere(ev, st)
+			s.feishuElsewhere(ev, st) // the owner's "@bot /ai …" from a group that is not opted in (elsewhere.go)
 			return
 		}
 		if p.From == FeishuFromRead {
-			s.feishuRead(ev, st)
+			s.feishuRead(ev, st) // the owner's "@bot /read …" from a group (read.go)
 			return
 		}
 		s.feishuMessage(ev, st, p.Action)
@@ -344,7 +346,7 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 			ext[assistantwire.FeishuTopicMayOpenTodo] = topic.Pairing
 		}
 	}
-	if err := s.retryInboundTransient(ctx, "start_run", func() error {
+	if err := s.retryInbound(ctx, "start_run", botcard.IsInboundNotDelivered, func() error {
 		return s.h.StartRun(ctx, rt, t, msg.MessageID, text, images, botProbe(in.Text, in), reaction, ext, start)
 	}); err != nil {
 		return err

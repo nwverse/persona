@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Inbound delivery sentinels shared across the assistant core, lark module, and extmgr.
@@ -92,6 +93,24 @@ func IsInboundTransient(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsInboundNotDelivered reports errors that prove an outbound call never reached its target,
+// so retrying is safe even for non-idempotent operations such as starting a new conversation.
+// Ambiguous in-flight failures (context.DeadlineExceeded, connection reset, 503) return false.
+func IsInboundNotDelivered(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ErrDeviceInventoryUnavailable) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+		return true
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == "stale_connection" || re.Code == assistantwire.CodeTryAgain) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "not connected to the hub") || strings.Contains(low, "hub stopping")
 }
 
 // ClassifyInboundFailure maps an inbound chat delivery failure to safe user-facing copy, an internal
@@ -229,6 +248,8 @@ func (g *InboundBusGate) Reserve() (prev <-chan struct{}, release func()) {
 
 // Await waits in arrival order when the hub bus is disconnected (or an earlier arrival is still waiting for recovery).
 // When the bus is already connected and no earlier waiter holds the gate, it returns immediately with waited=false.
+// onWait receives reason="bus" when the hub bus is currently disconnected, or reason="prev" when the bus is already
+// connected and this arrival is draining behind an earlier disconnected waiter.
 func (g *InboundBusGate) Await(
 	ctx context.Context,
 	prev <-chan struct{},
@@ -236,8 +257,8 @@ func (g *InboundBusGate) Await(
 	waitConnected func(context.Context) error,
 	timeout time.Duration,
 	now func() time.Time,
-	onWait func(timeout time.Duration),
-	onDone func(waited time.Duration, err error),
+	onWait func(reason string, timeout time.Duration),
+	onDone func(reason string, waited time.Duration, err error),
 ) (waited bool, err error) {
 	if connected == nil || waitConnected == nil {
 		return false, nil
@@ -250,7 +271,8 @@ func (g *InboundBusGate) Await(
 			prevPending = true
 		}
 	}
-	if !prevPending && connected() {
+	busUp := connected()
+	if !prevPending && busUp {
 		return false, nil
 	}
 	if now == nil {
@@ -259,9 +281,13 @@ func (g *InboundBusGate) Await(
 	if timeout <= 0 {
 		timeout = DefaultInboundBusWait
 	}
+	reason := "bus"
+	if busUp {
+		reason = "prev"
+	}
 	start := now()
 	if onWait != nil {
-		onWait(timeout)
+		onWait(reason, timeout)
 	}
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -271,16 +297,17 @@ func (g *InboundBusGate) Await(
 		case <-wctx.Done():
 			err = wctx.Err()
 			if onDone != nil {
-				onDone(now().Sub(start), err)
+				onDone(reason, now().Sub(start), err)
 			}
 			return true, err
 		}
 	}
 	if !connected() {
+		reason = "bus"
 		err = waitConnected(wctx)
 	}
 	if onDone != nil {
-		onDone(now().Sub(start), err)
+		onDone(reason, now().Sub(start), err)
 	}
 	return true, err
 }
@@ -296,25 +323,137 @@ func (g *InboundBusGate) WaitReady(
 	now func() time.Time,
 	chatID, threadID, messageID string,
 	logf func(string, ...any),
-) bool {
-	waited, _ := g.Await(ctx, prev, connected, waitConnected, timeout, now,
-		func(limit time.Duration) {
-			if logf != nil {
-				logf("bots: inbound bus disconnected, queueing message=%s chat=%s thread=%s wait_limit=%s", messageID, chatID, threadID, limit)
+) (waited bool, err error) {
+	return g.Await(ctx, prev, connected, waitConnected, timeout, now,
+		func(reason string, limit time.Duration) {
+			if logf == nil {
+				return
 			}
+			if reason == "prev" {
+				logf("bots: inbound bus recovery queue draining, message=%s chat=%s thread=%s waiting_on=prev wait_limit=%s", messageID, chatID, threadID, limit)
+				return
+			}
+			logf("bots: inbound bus disconnected, queueing message=%s chat=%s thread=%s waiting_on=bus wait_limit=%s", messageID, chatID, threadID, limit)
 		},
-		func(waited time.Duration, err error) {
+		func(reason string, waited time.Duration, err error) {
 			if logf == nil {
 				return
 			}
 			if err != nil {
-				logf("bots: inbound bus wait ended without reconnect after %s (message=%s chat=%s): %v; continuing with local inventory", waited, messageID, chatID, err)
+				logf("bots: inbound bus wait ended without reconnect after %s (message=%s chat=%s waiting_on=%s): %v; continuing with local inventory", waited, messageID, chatID, reason, err)
 				return
 			}
-			logf("bots: inbound bus recovered after %s (message=%s chat=%s); resuming delivery", waited, messageID, chatID)
+			if reason == "prev" {
+				logf("bots: inbound bus recovery queue clear after %s (message=%s chat=%s waiting_on=prev); resuming delivery", waited, messageID, chatID)
+				return
+			}
+			logf("bots: inbound bus recovered after %s (message=%s chat=%s waiting_on=bus); resuming delivery", waited, messageID, chatID)
 		},
 	)
-	return waited
+}
+
+// WaitInboundBus gates an inbound worker using optional HubConnected/WaitHubConnected methods on host.
+// When the bus is already connected and no earlier disconnected waiter is active, release is called immediately
+// so normal turns are never serialized behind slow downloads. Returns canceled=true if ctx is already done.
+func WaitInboundBus(
+	ctx context.Context,
+	gate *InboundBusGate,
+	host any,
+	prev <-chan struct{},
+	release func(),
+	timeout time.Duration,
+	now func() time.Time,
+	chatID, threadID, messageID string,
+	logf func(string, ...any),
+) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	bh, ok := host.(interface {
+		HubConnected() bool
+		WaitHubConnected(context.Context) error
+	})
+	if !ok {
+		release()
+		return ctx.Err() != nil
+	}
+	waited, _ := gate.WaitReady(ctx, prev, bh.HubConnected, bh.WaitHubConnected, timeout, now, chatID, threadID, messageID, logf)
+	if !waited {
+		release()
+	}
+	if ctx.Err() != nil {
+		release()
+		return true
+	}
+	return false
+}
+
+// RetryInbound retries fn with bounded delays using optional InboundSleep and HubConnected/WaitHubConnected hooks
+// on host. When a retryable failure coincides with a disconnected hub bus (for example after a half-open TCP cut
+// detected mid-call), the backoff waits for bus reconnection up to the remaining busWait budget before retrying.
+func RetryInbound(
+	ctx context.Context,
+	host any,
+	delays []time.Duration,
+	busWait time.Duration,
+	op string,
+	isRetryable func(error) bool,
+	logf func(string, ...any),
+	fn func() error,
+) error {
+	baseSleep := SleepContext
+	if sh, ok := host.(interface {
+		InboundSleep(context.Context, time.Duration) error
+	}); ok {
+		baseSleep = sh.InboundSleep
+	}
+	bh, hasBus := host.(interface {
+		HubConnected() bool
+		WaitHubConnected(context.Context) error
+	})
+	if busWait <= 0 {
+		busWait = DefaultInboundBusWait
+	}
+	busDeadline := time.Now().Add(busWait)
+	sleep := func(ctx context.Context, d time.Duration) error {
+		if hasBus && !bh.HubConnected() {
+			rem := time.Until(busDeadline)
+			if rem > 0 {
+				if logf != nil {
+					logf("bots: %s bus disconnected during retry; waiting up to %s for reconnect", op, rem.Round(time.Millisecond))
+				}
+				wctx, cancel := context.WithTimeout(ctx, rem)
+				werr := bh.WaitHubConnected(wctx)
+				cancel()
+				if werr == nil {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
+		}
+		return baseSleep(ctx, d)
+	}
+	return RetryTransient(ctx, delays, sleep, isRetryable, func(attempt int, delay time.Duration, err error) {
+		if logf != nil {
+			logf("bots: %s transient failure (attempt %d, retry in %s): %v", op, attempt, delay, err)
+		}
+	}, fn)
+}
+
+// ClassifyAndAlertInbound formats safe user-facing failure copy and invokes optional AlertLarkUndelivered on host.
+func ClassifyAndAlertInbound(ctx context.Context, host any, lang i18n.Lang, chatID, threadID, messageID, space string, recorded bool, err error) string {
+	text, code, alert := ClassifyInboundFailure(lang, err, recorded)
+	if alert {
+		if ah, ok := host.(interface {
+			AlertLarkUndelivered(ctx context.Context, chatID, threadID, messageID, space, code string)
+		}); ok {
+			ah.AlertLarkUndelivered(ctx, chatID, threadID, messageID, space, code)
+		}
+	}
+	return text
 }
 
 // BotAllowed returns a localized user-facing error when a chat target is disabled by feature switches.
@@ -378,4 +517,35 @@ func InboundHintDue(mu *sync.Mutex, hinted *map[string]time.Time, now time.Time,
 	}
 	(*hinted)[key] = now
 	return true
+}
+
+// SelectThreadRoutes filters candidate targets for a to-do topic, keeping those allowed, existing,
+// and resolvable; when none remain it returns the last failure (or a localized ErrNoAssistantMachine).
+func SelectThreadRoutes(
+	lang i18n.Lang,
+	candidates []assistantwire.ChatTarget,
+	allowed func(assistantwire.ChatTarget) error,
+	sessionExists func(string) bool,
+	resolve func(assistantwire.ChatTarget) error,
+) ([]assistantwire.ChatTarget, error) {
+	var out []assistantwire.ChatTarget
+	var last error
+	for _, c := range candidates {
+		if err := allowed(c); err != nil {
+			last = err
+			continue
+		}
+		if c.Kind == assistantwire.ChatPersona && !sessionExists(c.SessionID) {
+			continue
+		}
+		if err := resolve(c); err != nil {
+			last = err
+			continue
+		}
+		out = append(out, c)
+	}
+	if len(out) == 0 && last == nil {
+		last = WrapLocalizedError(ErrNoAssistantMachine, i18n.T(lang, "assistant-feishu.no_assistant_machine"))
+	}
+	return out, last
 }
