@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -101,6 +102,7 @@ type trackRegistryStore struct {
 	*platformtest.MemStore
 	mu     sync.Mutex
 	tracks []db.Track
+	kinds  []db.TrackKind
 }
 
 func (s *trackRegistryStore) Tracks(context.Context) ([]db.Track, error) {
@@ -124,9 +126,20 @@ func (s *trackRegistryStore) ArchiveTrack(context.Context, string) (bool, error)
 
 func (s *trackRegistryStore) UnarchiveTrack(context.Context, string) (bool, error) { return true, nil }
 
-func (s *trackRegistryStore) TrackKinds(context.Context) ([]db.TrackKind, error) { return nil, nil }
+func (s *trackRegistryStore) TrackKinds(context.Context) ([]db.TrackKind, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.kinds), nil
+}
 
-func (s *trackRegistryStore) InsertTrackKind(context.Context, db.TrackKind) error { return nil }
+func (s *trackRegistryStore) InsertTrackKind(_ context.Context, k db.TrackKind) error {
+	s.mu.Lock()
+	s.kinds = append(s.kinds, k)
+	s.mu.Unlock()
+	return nil
+}
+
+const validSpaceKindConfigJSON = `{"schema":1,"template":"space","context":"track","supervision":"none","assembly":"track","attention":{"push_cap":"P1","deep_default":"quick","enter_mode":"none"}}`
 
 func (s *trackRegistryStore) UpdateTrackKind(context.Context, db.TrackKind, int64) (int64, error) {
 	return 1, nil
@@ -229,12 +242,12 @@ func TestTrackRegistryShortNegativeCacheAndInvalidation(t *testing.T) {
 	ext.raw = json.RawMessage(`[{"id":"ext-kind-a","title":"Ext Kind A","extension":"ext-a","config":{"schema":1,"template":"space","context":"track","supervision":"none","assembly":"track","attention":{"push_cap":"P1","deep_default":"quick","enter_mode":"none"}}}]`)
 	ext.mu.Unlock()
 
-	// Trigger tracksChanged() through the tracks API write path (same invalidation hook as publishReady).
+	// Trigger tracksChanged() through the track-kinds API write path (same invalidation hook as publishReady).
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/tracks", bytes.NewBufferString(`{"slug":"space-b","kind":"space","title":"Space B"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/track-kinds", bytes.NewBufferString(`{"slug":"user-kind-b","title":"User Kind B","config":`+validSpaceKindConfigJSON+`}`))
 	s.ServeHTTP(rec, req)
 	if rec.Code >= http.StatusMultipleChoices {
-		t.Fatalf("POST /api/v1/assistant/tracks status = %d body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("POST /api/v1/assistant/track-kinds status = %d body = %s", rec.Code, rec.Body.String())
 	}
 
 	if !hasSpaceA(getTracks()) {
@@ -251,11 +264,14 @@ func TestTrackRegistryShortNegativeCacheAndInvalidation(t *testing.T) {
 func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
 	st := &trackRegistryStore{
 		MemStore: &platformtest.MemStore{},
+		kinds: []db.TrackKind{
+			{Slug: "space", Title: "Space", Config: json.RawMessage(validSpaceKindConfigJSON), Revision: 1},
+		},
 		tracks: []db.Track{
 			{Slug: "space-a", Kind: "space", Title: "Space A", Template: "space", DirName: "tracks/space-a"},
 		},
 	}
-	if err := st.PutSetting(t.Context(), "assistant.settings", map[string]any{
+	if err := st.PutSetting(t.Context(), settings.ProfileKey, map[string]any{
 		"machine_id":        "box-1",
 		"machine_fallbacks": []string{"box-2"},
 	}); err != nil {
@@ -309,11 +325,14 @@ func TestInProcessDevicesSurviveOfflineHubBus(t *testing.T) {
 func TestResolveBotTargetAllowFallbackPolicies(t *testing.T) {
 	st := &trackRegistryStore{
 		MemStore: &platformtest.MemStore{},
+		kinds: []db.TrackKind{
+			{Slug: "space", Title: "Space", Config: json.RawMessage(validSpaceKindConfigJSON), Revision: 1},
+		},
 		tracks: []db.Track{
 			{Slug: "space-a", Kind: "space", Title: "Space A", Template: "space", DirName: "tracks/space-a"},
 		},
 	}
-	if err := st.PutSetting(t.Context(), "assistant.settings", map[string]any{
+	if err := st.PutSetting(t.Context(), settings.ProfileKey, map[string]any{
 		"machine_id":        "box-1",
 		"machine_fallbacks": []string{"box-no-space", "box-2"},
 	}); err != nil {
