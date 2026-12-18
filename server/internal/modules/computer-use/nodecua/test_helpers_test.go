@@ -38,6 +38,6 @@ func waitWithin(t *testing.T, d time.Duration, what string, ok func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond) // sleep-ok: bounded poll backoff inside deadline-checked waitWithin; exits as soon as ok
 	}
 }
