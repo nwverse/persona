@@ -303,6 +303,18 @@ func TestSevenPhaseClosedLoop(t *testing.T) {
 			t.Fatal("history window returned no rows")
 		}
 
+		// The singular session.history alias named by the slice shares the
+		// same read-only history handler.
+		var aliasResp struct {
+			Rows []json.RawMessage `json:"rows"`
+		}
+		if err := h.call(ctx, "session.history", map[string]any{"since": since, "until": until, "limit": 50}, &aliasResp); err != nil {
+			t.Fatalf("session.history alias: %v", err)
+		}
+		if len(aliasResp.Rows) == 0 {
+			t.Fatal("session.history alias returned no rows")
+		}
+
 		// Half-written line must not be pushed; completing it must tail-push.
 		half := `{"timestamp":"2026-12-18T10:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"incremental `
 		appendRaw(t, h.home, seedID, half, false)

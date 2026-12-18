@@ -57,6 +57,7 @@ func (d *Driver) handlers() map[string]runtimesdk.RequestHandler {
 		runtimesdk.MethodSessionClose:     d.handleClose,
 		runtimesdk.MethodSessionItems:     d.handleItems,
 		runtimesdk.MethodSessionsHistory:  d.handleHistory,
+		"session.history":                 d.handleHistory,
 		"session.list":                    d.handleSessionList,
 		"session.read":                    d.handleSessionRead,
 	}
