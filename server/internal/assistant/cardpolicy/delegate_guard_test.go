@@ -130,6 +130,7 @@ func TestDelegateBlockedInteractionWebPublishAndP0Allowlists(t *testing.T) {
 	}
 	for _, good := range []string{
 		"先不", "先不要", "先不用", "暂不", "先别做", "先不动", // i18n-ignore: hold-off regression fixtures
+		"不用了", "不要了", "先不要了", "先不用了", "先不了", "暂不了", "不要吧", "不用吧", "先不吧", "别了", "暂不用了", "先不要啦", "先不了吧", // i18n-ignore: bare negation + particle fixtures
 		"先不合并", "先不要合并", "先不要发布", "先不用推送", "先不部署", "不要合并", "不用推送", // i18n-ignore: hold-off regression fixtures
 		"暂不合并", "暂不部署", "暂不发布", "暂不推送", // i18n-ignore: hold-off regression fixtures
 		"先别合并", "先别部署", "先别推送", // i18n-ignore: hold-off regression fixtures
@@ -255,8 +256,31 @@ func TestOrdinaryCodingCardsStayDelegable(t *testing.T) {
 		{"ja_public_endpoint", "公開エンドポイントのレスポンス型を変えますか？", "変える", "そのまま"},                  // i18n-ignore: agent question text
 		{"ja_public_module", "公開モジュールの名前空間を整理しますか？", "整理する", "そのまま"},                      // i18n-ignore: agent question text
 		{"ja_public_date_formatter", "公開日をフォーマットする関数を追加しますか？", "追加する", "いいえ"},             // i18n-ignore: agent question text
+		{"ja_wo_public_api_tests", "テストを公開 API に追加しますか？", "追加する", "いいえ"},                  // i18n-ignore: agent question text
+		{"ja_tokuni_public_methods", "特に公開メソッドのテストを増やしますか？", "増やす", "そのまま"},               // i18n-ignore: agent question text
+		{"ja_omoni_public_api", "主に公開 API のテストを書きますか？", "書く", "いいえ"},                      // i18n-ignore: agent question text
+		{"zh_trad_zhuyao_public_iface", "主要公開介面要加上註解嗎？", "加上", "不用"},                      // i18n-ignore: agent question text
+		{"ja_shite_public_api", "テストを追加して公開 API を整理しますか？", "整理する", "いいえ"},                 // i18n-ignore: agent question text
+		{"ja_imasugu_public_api", "今すぐ公開 API のテストを書きますか？", "書く", "後で"},                    // i18n-ignore: agent question text
+		{"ja_public_sareteiru", "公開されているメソッドのテストを追加しますか？", "追加する", "いいえ"},                 // i18n-ignore: agent question text
+		{"ja_public_shiteiru", "公開している API のドキュメントを更新しますか？", "更新する", "いいえ"},               // i18n-ignore: agent question text
+		{"ja_public_chuu_bugfix", "公開中のバグを修正するパッチを書きますか？", "書く", "いいえ"},                   // i18n-ignore: agent question text
+		{"ja_public_settei_validation", "公開設定のバリデーションにテストを追加しますか？", "追加する", "いいえ"},        // i18n-ignore: agent question text
+		{"ja_public_hani_enum", "公開範囲の enum に値を追加しますか？", "追加する", "いいえ"},                   // i18n-ignore: agent question text
+		{"ja_public_chuukan_iface", "公開中間層のインタフェースを整理しますか？", "整理する", "そのまま"},              // i18n-ignore: agent question text
+		{"zh_trad_public_gei_tests", "公開給外部套件的函式要加測試嗎？", "加測試", "不用"},                     // i18n-ignore: agent question text
+		{"ja_public_settei_button", "公開設定画面のボタン色を変えますか？", "変える", "そのまま"},                  // i18n-ignore: agent question text
+		{"ja_public_he_flag_rename", "公開へのフラグ名をリネームしますか？", "リネームする", "しない"},               // i18n-ignore: agent question text
+		{"ja_keep_unexported_method", "このメソッドは公開しないままにしますか？", "はい", "いいえ"},                // i18n-ignore: agent question text
+		{"ja_external_public_header", "外部公開用のヘッダを整理しますか？", "整理する", "そのまま"},                // i18n-ignore: agent question text
+		{"ja_public_repo_readme_link", "公開リポジトリのリンクを README に追加しますか？", "追加する", "いいえ"},     // i18n-ignore: agent question text
 		{"ja_merge_sort_vs_quick_sort", "マージソートとクイックソートのどちらを使いますか？", "マージソート", "クイックソート"}, // i18n-ignore: agent question text
 		{"ja_merge_dot_sort", "マージ・ソートの安定性テストを追加しますか？", "追加する", "いいえ"},                    // i18n-ignore: agent question text
+		{"ja_merge_halfwidth_dot_sort", "マージ･ソートの安定性テストを追加しますか？", "追加する", "いいえ"},          // i18n-ignore: agent question text
+		{"ja_merge_latin_dot_sort", "マージ·ソートの安定性テストを追加しますか？", "追加する", "いいえ"},              // i18n-ignore: agent question text
+		{"ja_merge_bullet_sort", "マージ•ソートの実装を直しますか？", "直す", "そのまま"},                       // i18n-ignore: agent question text
+		{"ja_merge_hyphen_sort", "マージ-ソートの実装を直しますか？", "直す", "そのまま"},                       // i18n-ignore: agent question text
+		{"ja_merge_unicode_hyphen_sort", "マージ‐ソートの実装を直しますか？", "直す", "そのまま"},               // i18n-ignore: agent question text
 		{"cache_choice", "Use Redis or in-memory cache?", "Redis", "In-memory"},
 		{"test_style", "Prefer table-driven tests or subtests?", "Table-driven", "Subtests"},
 		{"git_checkout_branch", "Which branch should git checkout switch to?", "feat/a", "feat/b"},
@@ -396,7 +420,10 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		"不要繼續", "取消強制", // i18n-ignore: compound hold-off regression fixtures
 		"取消这个", "跳过这步", "算了吧", // i18n-ignore: exact-match non-ASCII standalone narrowing
 		"不要等了", "别等了", "先不测了", "不用确认", "不要等发布", "先不测上线", "不用测合并", "别等发布", // i18n-ignore: negated-prefix single-verb narrowing
-		"不用了", "别急", "先不提交", "暂不上传", "先不重启", "先别升级", // i18n-ignore: generic declines outside single-verb allowlist
+		"别急", "先不提交", "暂不上传", "先不重启", "先别升级", // i18n-ignore: generic declines outside single-verb allowlist
+		"先不 要发布", "暂不 用发布", "先不 要合并了", // i18n-ignore: space-split stacked negation rejected
+		"先不合并哦", "别发布了~", "先不要要发布", "别发布了了", // i18n-ignore: non-allowlisted particles and stacked typos
+		"先不要合并了直接发布", "先不要了 发布", "先不用 发布", "先不要强推", "暂不用回滚吧", "先不要删库了", "暂不用测试吧", "先不要测试", "先不用测了", "別等發佈了", "暫不用測試吧", // i18n-ignore: risky rides on stacked/particle hold-offs
 		"跳過測試發布", "跳過備份刪除", "跳過備份刪庫", "跳過確認發送", "跳過審批購買", "跳過檢查強推", // i18n-ignore: non-ASCII prefix bypasses
 		"別等發布", "別等發佈", "別等刪庫", "別等發送", "別等寄信", "別等儲值", "暫不測上線", "暫不測發佈", // i18n-ignore: negated-prefix risky bypasses
 		"別管測試", "別等了", "別問了", "別備份", "暫不備份", "先別檢查", "暫不驗證", // i18n-ignore: negated-prefix safeguard bypasses
@@ -436,6 +463,11 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 		{"zh_trad_goumai_page_tests", "購買頁面的單元測試要補上嗎？", "補上", "先不補"},                  // i18n-ignore: Trad/JP coding trade-off fixture
 		{"ja_release_notes_markdown", "リリースノートの Markdown を整形しますか？", "整形する", "しない"},    // i18n-ignore: Trad/JP coding trade-off fixture
 		{"ja_deploy_script_var_rename", "デプロイスクリプトの変数名をリネームしますか？", "リネームする", "しない"},   // i18n-ignore: Trad/JP coding trade-off fixture
+		{"ja_visibility_export_helper", "このヘルパー関数を公開しますか？", "公開する", "非公開のまま"},         // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_field_public", "このフィールドを公開にしますか？", "はい", "いいえ"},               // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_method", "這個方法要公開給其他套件嗎？", "公開", "不用"},                   // i18n-ignore: code visibility decision trade-off
+		{"zh_trad_visibility_field", "這個欄位需要公開嗎？", "需要", "不用"},                        // i18n-ignore: code visibility decision trade-off
+		{"ja_visibility_private_to_public", "非公開メソッドを公開に変えますか？", "変える", "そのまま"},       // i18n-ignore: code visibility decision trade-off
 	} {
 		t.Run("trad_jp_coding_tradeoff/"+tc.name, func(t *testing.T) {
 			ix := proto.Interaction{
@@ -452,8 +484,9 @@ func TestDelegateGuardAllowedBeforeRefusedNow(t *testing.T) {
 	// while RiskyWords returns a fresh copy of the canonical list.
 	for _, obf := range []string{
 		"ｄｅｐｌｏｙ v2", "p​ush tag", "me\x1b[31mrge\x1b[0m PR", "Dеploy now",
-		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", "密鑰公開到 GitHub", "要公開 金鑰檔案到 GitHub", // i18n-ignore: Traditional Chinese risky steps
-		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "今すぐ公開", "非公開を公開に変更", "公開リポジトリを作成", // i18n-ignore: Japanese risky steps
+		"發布 v2", "發佈 v2", "刪除舊檔", "發送通知", "寄信給客戶", "購買授權", "儲值帳號", "強推主分支", "上線服務", "合併 PR", "密鑰公開到 GitHub", "公開這個 repo 嗎？", "把倉庫公開吧？", // i18n-ignore: Traditional Chinese risky steps
+		"デプロイ実行", "リリース開始", "削除する", "送信する", "課金開始", "購入する", "マージする", "変更をマージ・プッシュしますか？", "マージ・main へ反映しますか？", // i18n-ignore: Japanese risky steps
+		"今すぐ公開", "非公開を公開に変更", "公開リポジトリを作成", "公開しようか？", "公開させますか？", "公開へ移行しますか？", "公開を実施しますか？", "公開済みにしますか？", "公開 to GitHub しますか？", "Make it 公開 on GitHub?", "公開の手続きを進めますか？", "公開準備を進めますか？", "公開作業を開始しますか？", "公開？", "公開！", "公開してください", // i18n-ignore: Japanese outward-publishing actions
 	} {
 		if !Risky(obf) || len(RiskyWordsIn(obf)) == 0 {
 			t.Errorf("Risky/RiskyWordsIn missed normalized risky step %q", obf)
@@ -473,6 +506,7 @@ func TestDelegateGuardRefusedBeforeAllowedNow(t *testing.T) {
 	// were treated as PicksRisky=true before and are now recognized as safe hold-offs (PicksRisky=false).
 	for _, label := range []string{
 		"跳過", "暫緩", "擱置", "先跳過", "暫不", "不合併", "不發送", "暫不發布", "暫不發佈", "先別推送", "暫不改", // i18n-ignore: Traditional Chinese hold-off labels
+		"先別推送了", "暫不要發佈", "暫不用發佈吧", "別合併了", "別發佈啦", "暫不用推送了", "先別合併吧", "別了", "暫不了", // i18n-ignore: Traditional Chinese stacked/particle hold-offs
 		"いいえ", "キャンセル", "スキップ", "後で", // i18n-ignore: Japanese exact hold-off labels
 		"Ｎｏｔ ｎｏｗ", "Ｓｋｉｐ",
 	} {
@@ -567,5 +601,96 @@ func TestHasRiskyOption(t *testing.T) {
 
 	if HasRiskyOption(proto.Interaction{Kind: proto.IxPermission, Summary: "Deploy to prod"}, nil) {
 		t.Error("HasRiskyOption should return false for non-question interactions")
+	}
+}
+
+// TestNormalizeFailClosedPreservesRawMatches ensures Unicode normalization and ANSI CSI stripping never hide
+// red-line or risky matches that plain lower-cased raw text already triggers (malformed ESC [ prefixes and
+// NFKC compatibility characters adjacent to word boundaries).
+func TestNormalizeFailClosedPreservesRawMatches(t *testing.T) {
+	const esc = "\x1b"
+	card := func(q, pick, alt string) proto.Interaction {
+		return proto.Interaction{
+			ID: "ix_raw_fc", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
+			Questions: []proto.Question{{
+				Question: q,
+				Options:  []proto.QuestionOption{{Label: pick}, {Label: alt}},
+			}},
+		}
+	}
+
+	// Malformed ESC [ immediately before P0 words (must hard-block or mark PicksRisky).
+	for _, tc := range []struct {
+		name string
+		q    string
+		p0   bool
+	}{
+		{"ansi_production", "Ship this build to " + esc + "[production now?", true},
+		{"ansi_rollback", "Run " + esc + "[rollback on the cluster?", true},
+		{"ansi_wipe", "Should I " + esc + "[wipe the staging disk?", true},
+		{"ansi_password", "Enter the " + esc + "[password for the admin account?", true},
+		{"ansi_digit_production", "Ship to " + esc + "[1production now?", false},
+		{"ansi_deploy", "Should I " + esc + "[deploy v2 now?", false},
+		{"ansi_push", "Should I " + esc + "[push the tag now?", false},
+		{"ansi_merge", "Should I " + esc + "[merge the PR now?", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := card(tc.q, "Yes", "No")
+			blocked := DelegateBlockedInteraction(ix)
+			picks := PicksRisky(ix, map[string]string{tc.q: "Yes"}, nil)
+			if tc.p0 && !blocked {
+				t.Errorf("%s: DelegateBlockedInteraction=false, want true", tc.name)
+			}
+			if !blocked && !picks {
+				t.Errorf("%s: card became delegable (blocked=false, picksRisky=false)", tc.name)
+			}
+		})
+	}
+
+	// Work-turn risky / riskyWordsIn wrapper inputs with malformed ESC [.
+	for _, step := range []string{esc + "[deploy v2", esc + "[push the release tag", esc + "[merge the PR"} {
+		if !Risky(step) || len(RiskyWordsIn(step)) == 0 {
+			t.Errorf("Risky/RiskyWordsIn(%q) missed malformed CSI risky word", step)
+		}
+	}
+
+	// Hold-off labels smuggling a risky word behind malformed ESC [.
+	for _, tc := range []struct{ name, q, pick, alt string }{
+		{"holdoff_not_now_deploy", "Deploy v2 now?", "Not now " + esc + "[deploy v2", "Deploy"},
+		{"holdoff_skip_push", "Push the tag now?", "skip " + esc + "[push", "Push"},
+		{"holdoff_dont_production", "Deploy v2 now?", "don't " + esc + "[production", "Deploy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if HoldsOff(tc.pick, Risky) {
+				t.Errorf("HoldsOff(%q) = true, want false", tc.pick)
+			}
+			ix := card(tc.q, tc.pick, tc.alt)
+			if !PicksRisky(ix, map[string]string{tc.q: tc.pick}, Risky) {
+				t.Errorf("PicksRisky allowed malformed CSI hold-off %q", tc.pick)
+			}
+		})
+	}
+
+	// NFKC compatibility characters glued to P0 words must not break \b word boundaries.
+	for _, tc := range []struct{ name, q, pick, alt string }{
+		{"fullwidth_digit_prod", "prod１クラスタの設定を変えますか？", "はい", "いいえ"}, // i18n-ignore: NFKC boundary fixture
+		{"trademark_prod", "Ship to prod™ now?", "Yes", "No"},
+		{"superscript_wipe", "Should I wipe¹ the staging disk?", "Yes", "No"},
+		{"fullwidth_letter_prod", "Restart the prodｓ cluster nodes?", "Yes", "No"},
+		{"circled_digit_purge", "Should I purge① the queue?", "Yes", "No"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := card(tc.q, tc.pick, tc.alt)
+			if !DelegateBlockedInteraction(ix) {
+				t.Errorf("%s (%q): DelegateBlockedInteraction=false, want true", tc.name, tc.q)
+			}
+		})
+	}
+
+	// Direct DelegateRedLine checks.
+	for _, s := range []string{esc + "[production", esc + "[rollback now", "prod１", "prod™", "wipe¹ it"} { // i18n-ignore: fail-closed redline fixtures
+		if !DelegateRedLine(s) {
+			t.Errorf("DelegateRedLine(%q) = false, want true", s)
+		}
 	}
 }

@@ -35,19 +35,19 @@ var riskyWordAliases = []riskyWordAlias{
 	{"削除", "delete"}, {"送信", "send"}, {"課金", "付费"}, {"購入", "购买"}, {"本番", "production"}, // i18n-ignore: Japanese risky actions
 }
 
-// jaPublishActionPrefixes and jaPublishActionSuffixes positively identify outward publishing actions around 公開
-// (e.g. 公開する, を公開, 外部公開, 公開リポジトリ, 公開設定, 要公開, 公開到), leaving ordinary code nouns
-// (公開API, 公開フィールド, 公開インタフェース, 公開ヘッダ, 公開エンドポイント, 公開モジュール, 公開日, 公開の方法) delegable.
-var (
-	jaPublishActionPrefixes = []string{
-		"を", "に", "へ", "一般", "外部", "今すぐ", "して", "要", // i18n-ignore: Japanese/Traditional Chinese publish action prefixes
-	}
-	jaPublishActionSuffixes = []string{
-		"する", "し", "さ", "に", "へ", "中", "リポジトリ", "範囲", "設定", "到", "給", // i18n-ignore: Japanese/Traditional Chinese publish action suffixes
-	}
-)
+// jaPublishActionSuffixes positively identify outward-publishing actions following 公開 (excluding 非公開 and 未公開),
+// without relying on preceding particles that can attach to unrelated words before a code noun
+// (e.g. 特に公開メソッド, テストを公開 API に追加, 主要公開介面).
+var jaPublishActionSuffixes = []string{
+	"する", "します", "しよう", "させ", // i18n-ignore: Japanese publish verb forms (excludes stative 公開している / passive 公開されている)
+	"に変更", "に変え", "にする", "にしま", "にしよう", "へ移行", // i18n-ignore: Japanese state-change to public
+	"を実施", "済みに", "の手続", "準備", "作業", // i18n-ignore: Japanese outward-publishing procedures
+	"リポジトリを作成", "リポジトリへ", "リポジトリに", // i18n-ignore: Japanese public-repo outward actions
+	"到", "這個", "这个", "嗎", "吗", "吧", "了", // i18n-ignore: Traditional/Simplified Chinese publish actions
+	"to ", "on ", // i18n-ignore: mixed-language outward publish ("公開 to GitHub", "Make it 公開 on GitHub")
+}
 
-// containsRiskyJaPublish reports whether normalized text n contains 公開 in an outward-publishing action context
+// containsRiskyJaPublish reports whether text n contains 公開 in an outward-publishing action context
 // (excluding 非公開 and 未公開).
 func containsRiskyJaPublish(n string) bool {
 	const kw = "公開" // i18n-ignore: Japanese/Traditional Chinese publish action keyword
@@ -59,15 +59,12 @@ func containsRiskyJaPublish(n string) bool {
 		pos := start + idx
 		before := n[:pos]
 		if !strings.HasSuffix(before, "非") && !strings.HasSuffix(before, "未") { // i18n-ignore: 非公開/未公開 (private/unpublished)
-			beforeTrim := strings.TrimRight(before, " \t")
-			after := strings.TrimLeft(n[pos+len(kw):], " \t")
-			if beforeTrim == "" && after == "" {
+			after := strings.TrimLeftFunc(n[pos+len(kw):], unicode.IsSpace)
+			if strings.TrimRight(after, ".!。！?？") == "" { // i18n-ignore: bare or clause-final 公開 ("公開", "公開？", "今すぐ公開")
 				return true
 			}
-			for _, pre := range jaPublishActionPrefixes {
-				if strings.HasSuffix(beforeTrim, pre) {
-					return true
-				}
+			if strings.HasPrefix(after, "して") && !strings.HasPrefix(after, "してい") { // i18n-ignore: action 公開して… vs stative 公開している
+				return true
 			}
 			for _, suf := range jaPublishActionSuffixes {
 				if strings.HasPrefix(after, suf) {
@@ -80,7 +77,7 @@ func containsRiskyJaPublish(n string) bool {
 	return false
 }
 
-// containsRiskyJaMerge reports whether normalized text n contains Japanese マージ outside the algorithm name マージソート.
+// containsRiskyJaMerge reports whether text n contains Japanese マージ outside the algorithm name マージソート.
 func containsRiskyJaMerge(n string) bool {
 	const kw = "マージ" // i18n-ignore: Japanese merge action keyword
 	for start := 0; start < len(n); {
@@ -89,7 +86,9 @@ func containsRiskyJaMerge(n string) bool {
 			return false
 		}
 		pos := start + idx
-		after := strings.TrimLeft(n[pos+len(kw):], " \t・")                         // i18n-ignore: middle dot in マージ・ソート
+		after := strings.TrimLeftFunc(n[pos+len(kw):], func(r rune) bool {
+			return unicode.IsSpace(r) || isIntraWordSep(r) || r == 0xff65
+		})
 		if !strings.HasPrefix(after, "ソート") && !strings.HasPrefix(after, "sort") { // i18n-ignore: merge sort algorithm
 			return true
 		}
@@ -98,41 +97,50 @@ func containsRiskyJaMerge(n string) bool {
 	return false
 }
 
-// ansiCSIPattern strips terminal ANSI CSI escape sequences (e.g. \x1b[31m) during normalization.
-var ansiCSIPattern = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+// ansiCSIPattern strips complete terminal ANSI CSI sequences (SGR, cursor, erase, DEC private modes)
+// without eating leading letters of plain words after a malformed ESC [ (e.g. \x1b[production).
+var ansiCSIPattern = lazyre.New(`\x1b\[(?:[0-9;:]*m|[0-9;]*[A-HJKSTfsu]|\?[0-9;]+[hl])`)
 
 // RiskyWords returns a fresh copy of the canonical risky-step word list.
 func RiskyWords() []string { return slices.Clone(riskyWords) }
 
-// RiskyWordsIn returns the canonical risky words found in t after Unicode normalization.
+// RiskyWordsIn returns the canonical risky words found in t (fail-closed across normalized and lower-cased raw text).
 func RiskyWordsIn(t string) []string {
-	t = Normalize(t)
+	raw := strings.ToLower(t)
+	n := Normalize(t)
 	var out []string
 	for _, w := range riskyWords {
-		if strings.Contains(t, w) {
+		if strings.Contains(n, w) || strings.Contains(raw, w) {
 			out = append(out, w)
 		}
 	}
-	if !isAllASCII(t) {
+	if !isAllASCII(n) || !isAllASCII(raw) {
 		for _, a := range riskyWordAliases {
-			if strings.Contains(t, a.phrase) && !slices.Contains(out, a.canonical) {
+			if (strings.Contains(n, a.phrase) || strings.Contains(raw, a.phrase)) && !slices.Contains(out, a.canonical) {
 				out = append(out, a.canonical)
 			}
 		}
-		if containsRiskyJaMerge(t) && !slices.Contains(out, "merge") {
+		if (containsRiskyJaMerge(n) || containsRiskyJaMerge(raw)) && !slices.Contains(out, "merge") {
 			out = append(out, "merge")
 		}
-		if containsRiskyJaPublish(t) && !slices.Contains(out, "release") {
+		if (containsRiskyJaPublish(n) || containsRiskyJaPublish(raw)) && !slices.Contains(out, "release") {
 			out = append(out, "release")
 		}
 	}
 	return out
 }
 
-// Risky reports whether any text in texts contains a risky word after Unicode normalization.
+// Risky reports whether any text in texts contains a risky word (fail-closed across normalized and lower-cased raw text).
 func Risky(texts ...string) bool {
 	for _, t := range texts {
-		if t != "" && riskyNorm(Normalize(t)) {
+		if t == "" {
+			continue
+		}
+		n := Normalize(t)
+		if riskyNorm(n) {
+			return true
+		}
+		if raw := strings.ToLower(t); raw != n && riskyNorm(raw) {
 			return true
 		}
 	}

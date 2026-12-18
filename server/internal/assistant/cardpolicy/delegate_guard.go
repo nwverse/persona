@@ -129,8 +129,12 @@ func redLineText(t string) bool {
 	if redLineNorm(n) {
 		return true
 	}
-	if c := stripIntraWordPunct(n); c != n {
-		return redLineNorm(c)
+	if c := stripIntraWordPunct(n); c != n && redLineNorm(c) {
+		return true
+	}
+	// Fail closed: normalization must never drop a match present in lower-cased raw text.
+	if raw := strings.ToLower(t); raw != n {
+		return redLineNorm(raw)
 	}
 	return false
 }
@@ -248,13 +252,13 @@ func OptionDescriptionUnsafe(desc string, isRisky func(...string) bool) bool {
 		return false
 	}
 	n := Normalize(desc)
-	return holdOffCompoundPattern.MatchString(n) || (isRisky != nil && isRisky(desc)) || redLineText(desc)
+	return holdOffCompoundPattern.MatchString(n) || holdOffCompoundPattern.MatchString(strings.ToLower(desc)) || (isRisky != nil && isRisky(desc)) || redLineText(desc)
 }
 
 // HoldsOff reports whether label is a short, single-clause deferral ("Don't merge yet", "先不合并", "Not now", "いいえ").
 func HoldsOff(label string, isRisky func(...string) bool) bool {
 	l := Normalize(strings.TrimSpace(label))
-	if l == "" || utf8.RuneCountInString(l) > 16 || holdOffCompoundPattern.MatchString(l) {
+	if l == "" || utf8.RuneCountInString(l) > 16 || holdOffCompoundPattern.MatchString(l) || holdOffCompoundPattern.MatchString(strings.ToLower(label)) {
 		return false
 	}
 	checkRisky := isRisky
@@ -275,17 +279,21 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 		} else if trimmed != w {
 			continue
 		}
-		return !checkRisky(trimmed) && !redLineText(trimmed)
+		return !checkRisky(trimmed) && !redLineText(trimmed) && !checkRisky(label) && !redLineText(label)
 	}
 	for _, w := range holdOffNegatedPrefixes {
 		if !hasHoldOffPrefix(trimmed, w) {
 			continue
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, w))
-		if redLineText(rest) {
+		rawRest := strings.TrimPrefix(trimmed, w)
+		rest := strings.TrimSpace(rawRest)
+		if redLineText(rest) || redLineText(label) {
 			return false
 		}
 		if !isAllASCII(w) {
+			if rawRest != rest {
+				return false
+			}
 			if w == "先不" || w == "暂不" || w == "暫不" { // i18n-ignore: stacked Chinese negation prefixes
 				if after, ok := strings.CutPrefix(rest, "要"); ok { // i18n-ignore: stacked negation
 					rest = after
@@ -293,13 +301,18 @@ func HoldsOff(label string, isRisky func(...string) bool) bool {
 					rest = after
 				}
 			}
-			for _, suf := range []string{"了", "吧", "啦"} { // i18n-ignore: sentence-final Chinese particles
+			strippedParticle := false
+			for _, suf := range []string{"了吧", "了", "吧", "啦"} { // i18n-ignore: sentence-final Chinese particles
 				if after, ok := strings.CutSuffix(rest, suf); ok {
 					rest = after
+					strippedParticle = true
 					break
 				}
 			}
-			if rest == "" || strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
+			if rest == "" {
+				return slices.Contains(holdOffStandalone, w) || (strippedParticle && (w == "别" || w == "別" || w == "先别" || w == "先別")) // i18n-ignore: bare negation with particle ("先不要了", "不要了", "别了")
+			}
+			if strings.ContainsAny(rest, " \t") || utf8.RuneCountInString(rest) > 4 {
 				return false
 			}
 			return isExactRiskyWord(rest) || slices.Contains(holdOffNegatedSafeVerbs, rest)
