@@ -526,6 +526,11 @@ func TestIsErrorLineFieldsAreExact(t *testing.T) {
 		{"failed=0.0", "2026/12/18 19:15:10 sync: failed=0.0", true},
 		{"error=0x1f", "2026/12/18 19:15:10 driver: error=0x1f", true},
 		{"one point zero failed", "2026/12/18 19:15:10 import: 12 rows, 1.0 failed", true},
+		{"zero fields side by side", "2026/12/18 19:15:10 sync: failed=0 error=0", false},
+		{"zero fields with a comma", "2026/12/18 19:15:10 sync: done error=0,failure=0", false},
+		{"three zero fields", "2026/12/18 19:15:10 sync: failed=0 error=0 failure=0", false},
+		{"zero counts side by side", "2026/12/18 19:15:10 sync: 0 failed, 0 errors", false},
+		{"a zero field then a real one", "2026/12/18 19:15:10 sync: failed=0 error=3", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsErrorLine(tc.line); got != tc.want {
