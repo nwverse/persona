@@ -756,8 +756,9 @@ func TestDistBudget(t *testing.T) {
 	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
 	// Keep the MCP receipt inode stable across discovery retries and retry one cold-failing load on the
 	// replacement worker inside the same request (#12-18 incident); this head also carries #35121's
-	// cross-client cold-replacement ledger. Exact combined ceiling 534,532 B measured with Go 1.27.1.
-	const budget = 534_532
+	// cross-client cold-replacement ledger. Main's #35257 Desktop dispatch refactor shrank the packed tree
+	// to 531,308 B; the combined head measures 532,005 B with Go 1.27.1, the exact ceiling below.
+	const budget = 532_005
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
