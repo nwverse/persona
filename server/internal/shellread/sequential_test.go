@@ -27,6 +27,8 @@ func TestSequentialChain(t *testing.T) {
 		"(cd sub && cat f)",
 		"{ cd sub; cat f; }",
 		"cd sub &",
+		"! cd sub && cat f",
+		"! cd sub; cat f",
 		"for d in a b; do cd $d; done",
 		"if cd sub; then cat f; fi",
 		"cd sub && cat f | head",

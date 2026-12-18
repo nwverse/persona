@@ -2,6 +2,7 @@ package readonlycmd
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/shellread"
@@ -11,36 +12,47 @@ import (
 // segment. It is only reached for node-local dispatch scopes (policy.local),
 // where the filesystem can be inspected.
 //
-// When the line is a flat ordered chain (newlines / ';' / '&&'), every pure
-// literal `cd` is validated with the same protected/state/space/external rules
-// as other paths and the effective working directory is replaced by its physical
-// resolved directory for all later segments. Any control-flow shape that could
-// give `cd` a different scope (pipes, '||', subshells, groups) or any cd form
-// that is not a single literal directory fails closed.
+// The chain tracks two working directories, matching the shell:
+//   - logicCwd is the lexical PWD a default `cd` (-L) reports. `..` is popped
+//     lexically against this path, so a symlink component is NOT followed before
+//     the pop.
+//   - physCwd is the kernel/physical cwd used to resolve later relative paths.
+//
+// A `-P` cd resolves `..` physically. A default/-L cd is accepted only when its
+// lexical-`..` landing and the physical-first landing are the same directory;
+// a disagreement is the symlink-plus-`..` ambiguity and fails closed. Any
+// control-flow shape that could give `cd` a different scope (pipes, '||',
+// subshells, groups, negation) or any cd form that is not a single literal
+// directory also fails closed.
 func (policy scope) evaluateCDChain(segments [][]string, line, cwd string, external ExternalClassifier) (Verdict, bool) {
 	if !shellread.SequentialChain(line) {
 		return Verdict{Code: "deny_cd_chain", Subject: "cd"}, true
 	}
-	effCwd := cwd
+	physCwd := cwd
+	logicCwd := policy.logicalRoot
+	if logicCwd == "" {
+		logicCwd = cwd
+	}
 	for _, w := range segments {
 		if w[0] == "cd" {
 			// An external classifier owns gated tools, never the cd builtin in
 			// practice; honor a handled denial, but still validate and propagate
 			// the directory ourselves so cwd tracking cannot be bypassed.
 			if external != nil {
-				if handled, allowed := external(w[0], w[1:], effCwd); handled && !allowed {
+				if handled, allowed := external(w[0], w[1:], physCwd); handled && !allowed {
 					return Verdict{Code: "deny_gate_not_readonly", Subject: w[0]}, true
 				}
 			}
-			next, verdict := policy.evalCDSegment(w, effCwd)
+			nextPhys, nextLogic, verdict := policy.resolveCD(w, physCwd, logicCwd)
 			if !verdict.Allowed {
 				return verdict, true
 			}
-			effCwd = next
+			physCwd = nextPhys
+			logicCwd = nextLogic
 			continue
 		}
 		if external != nil {
-			if handled, allowed := external(w[0], w[1:], effCwd); handled {
+			if handled, allowed := external(w[0], w[1:], physCwd); handled {
 				if !allowed {
 					return Verdict{Code: "deny_gate_not_readonly", Subject: w[0]}, true
 				}
@@ -49,7 +61,7 @@ func (policy scope) evaluateCDChain(segments [][]string, line, cwd string, exter
 		}
 		denied := false
 		policy.denied = &denied
-		if !policy.safeReadonlySegment(w, effCwd) {
+		if !policy.safeReadonlySegment(w, physCwd) {
 			code := "deny_command_unproven"
 			if denied {
 				code = "deny_protected_path"
@@ -60,72 +72,114 @@ func (policy scope) evaluateCDChain(segments [][]string, line, cwd string, exter
 	return Verdict{Allowed: true}, true
 }
 
-// evalCDSegment validates one literal cd and returns its physical directory.
-func (policy scope) evalCDSegment(w []string, cwd string) (string, Verdict) {
-	dir, ok := parseLiteralCD(w[1:])
+// resolveCD validates one literal cd and returns the next physical and logical
+// working directories.
+func (policy scope) resolveCD(w []string, physCwd, logicCwd string) (string, string, Verdict) {
+	dir, physicalMode, ok := parseLiteralCD(w[1:])
 	if !ok {
 		// Bare `cd` (HOME), `cd -` (OLDPWD), extra arguments or unsupported
 		// flags are not a single provable literal directory. Variable and
 		// command-substitution forms already fail CheckedPipeline with
 		// deny_shell_syntax before reaching this propagator.
-		return "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
+		return "", "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
 	}
-	// Reuse the exact path gate other segments and `git -C` use (syntax,
-	// credential/protected targets, state, space and external rules).
+
+	// Physical-first interpretation (symlinks resolved before ".."). This is
+	// also the path gate every other segment and `git -C` use.
 	denied := false
 	policy.denied = &denied
-	if !policy.readPath(dir, cwd, false) {
+	if !policy.readPath(dir, physCwd, false) {
 		code := "deny_command_unproven"
 		if denied {
 			code = "deny_protected_path"
 		}
-		return "", Verdict{Code: code, Subject: "cd"}
+		return "", "", Verdict{Code: code, Subject: "cd"}
 	}
-	resolved, ok := policy.resolve(dir, cwd)
+	physFirst, ok := policy.resolve(dir, physCwd)
 	if !ok {
-		return "", Verdict{Code: "deny_protected_path", Subject: "cd"}
+		return "", "", Verdict{Code: "deny_protected_path", Subject: "cd"}
 	}
-	if policy.protectedAncestor(resolved) {
+	if policy.protectedAncestor(physFirst) {
 		// Refuse to land on a home/state root or a filesystem root, mirroring
 		// the `git -C` guard. Deeper ordinary subdirectories are unaffected.
-		return "", Verdict{Code: "deny_protected_path", Subject: "cd"}
+		return "", "", Verdict{Code: "deny_protected_path", Subject: "cd"}
 	}
-	info, err := os.Stat(resolved)
+	info, err := os.Stat(physFirst)
 	if err != nil || !info.IsDir() {
 		// A cd target that is missing or not a directory cannot be the effective
-		// cwd; tolerating it here would recreate the missing-relative-path
-		// confusion the propagation exists to close.
-		return "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
+		// cwd; tolerating it would recreate the missing-relative-path confusion.
+		return "", "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
 	}
-	return resolved, Verdict{Allowed: true}
+	if !dirSearchable(physFirst) {
+		// Deterministic runtime cd failure (no search permission). With a ';'
+		// separator the next segment would run in the old cwd, so do not
+		// propagate the target as if cd succeeded.
+		return "", "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
+	}
+
+	if physicalMode {
+		// cd -P resolves ".." physically and sets PWD to the physical path.
+		return physFirst, physFirst, Verdict{Allowed: true}
+	}
+
+	// cd -L / default: bash pops ".." lexically against the logical PWD.
+	newLogic := lexicalJoin(logicCwd, dir)
+	lexPhys, ok := physicalPath(newLogic)
+	if !ok {
+		return "", "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
+	}
+	// Consistency guard: when the lexical-`..` landing and the physical-first
+	// landing differ, a symlink was crossed by "..". The two models disagree
+	// about the effective cwd; fail closed instead of guessing.
+	if filepath.Clean(lexPhys) != filepath.Clean(physFirst) {
+		return "", "", Verdict{Code: "deny_cd_chain", Subject: "cd"}
+	}
+	// Consistent: the kernel cwd is physFirst. Keep the lexical logical path so
+	// a later ".." pops the symlink component the way bash -L does.
+	return physFirst, newLogic, Verdict{Allowed: true}
+}
+
+// lexicalJoin joins an absolute logical base with a cd argument using lexical
+// ".." handling. An absolute argument replaces the base.
+func lexicalJoin(base, arg string) string {
+	if filepath.IsAbs(arg) {
+		return filepath.Clean(arg)
+	}
+	return filepath.Clean(filepath.Join(base, arg))
 }
 
 // parseLiteralCD accepts only `cd [-P|-L|--] <single-literal-dir>`. The words
 // have already been proven literal (no expansion/glob) by CheckedPipeline.
-func parseLiteralCD(args []string) (string, bool) {
-	dir := ""
+// physicalMode reports the -P flag (physical ".." resolution).
+func parseLiteralCD(args []string) (dir string, physicalMode bool, ok bool) {
+	target := ""
 	afterDashDash := false
+	physical := false
 	for _, a := range args {
 		if !afterDashDash {
 			if a == "--" {
 				afterDashDash = true
 				continue
 			}
-			if a == "-P" || a == "-L" {
+			if a == "-P" {
+				physical = true
+				continue
+			}
+			if a == "-L" {
 				continue
 			}
 			// Reject `-` (OLDPWD), combined/unknown flags such as `-e`/`-PL`.
 			if strings.HasPrefix(a, "-") {
-				return "", false
+				return "", false, false
 			}
 		}
-		if dir != "" {
-			return "", false // more than one directory argument
+		if target != "" {
+			return "", false, false // more than one directory argument
 		}
-		dir = a
+		target = a
 	}
-	if dir == "" {
-		return "", false // bare `cd` resolves to $HOME
+	if target == "" {
+		return "", false, false // bare `cd` resolves to $HOME
 	}
-	return dir, true
+	return target, physical, true
 }

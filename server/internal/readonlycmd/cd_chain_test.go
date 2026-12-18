@@ -228,30 +228,31 @@ func TestEvalCDSegmentHomeAncestor(t *testing.T) {
 		}
 	}
 	policy := scope{root: root, home: home, state: []string{state}}
-	if _, v := policy.evalCDSegment([]string{"cd", home}, root); v.Allowed || v.Code != "deny_protected_path" {
+	if _, _, v := policy.resolveCD([]string{"cd", home}, root, root); v.Allowed || v.Code != "deny_protected_path" {
 		t.Fatalf("cd home verdict=%+v, want deny_protected_path", v)
 	}
-	if _, v := policy.evalCDSegment([]string{"cd", root}, root); !v.Allowed {
+	if _, _, v := policy.resolveCD([]string{"cd", root}, root, root); !v.Allowed {
 		t.Fatalf("cd sibling-of-home root should be allowed, got %+v", v)
 	}
 }
 
 func TestParseLiteralCD(t *testing.T) {
 	ok := []struct {
-		args []string
-		dir  string
+		args     []string
+		dir      string
+		physical bool
 	}{
-		{[]string{"sub"}, "sub"},
-		{[]string{"-P", "sub"}, "sub"},
-		{[]string{"-L", "sub"}, "sub"},
-		{[]string{"--", "-weird"}, "-weird"},
-		{[]string{"--", "sub"}, "sub"},
-		{[]string{"-P", "--", "sub"}, "sub"},
+		{[]string{"sub"}, "sub", false},
+		{[]string{"-P", "sub"}, "sub", true},
+		{[]string{"-L", "sub"}, "sub", false},
+		{[]string{"--", "-weird"}, "-weird", false},
+		{[]string{"--", "sub"}, "sub", false},
+		{[]string{"-P", "--", "sub"}, "sub", true},
 	}
 	for _, tc := range ok {
-		dir, good := parseLiteralCD(tc.args)
-		if !good || dir != tc.dir {
-			t.Errorf("parseLiteralCD(%v) = %q,%v want %q,true", tc.args, dir, good, tc.dir)
+		dir, physical, good := parseLiteralCD(tc.args)
+		if !good || dir != tc.dir || physical != tc.physical {
+			t.Errorf("parseLiteralCD(%v) = %q,%v,%v want %q,%v,true", tc.args, dir, physical, good, tc.dir, tc.physical)
 		}
 	}
 	bad := [][]string{
@@ -263,7 +264,7 @@ func TestParseLiteralCD(t *testing.T) {
 		{"--"},
 	}
 	for _, args := range bad {
-		if _, good := parseLiteralCD(args); good {
+		if _, _, good := parseLiteralCD(args); good {
 			t.Errorf("parseLiteralCD(%v) = true, want false", args)
 		}
 	}

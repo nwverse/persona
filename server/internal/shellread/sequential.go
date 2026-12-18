@@ -33,6 +33,11 @@ func SequentialChain(line string) bool {
 }
 
 func sequentialStmt(st *syntax.Stmt) bool {
+	if st == nil || st.Negated {
+		// `! cmd` inverts the exit status and changes how a following && / ;
+		// chain behaves; the linear cwd model cannot prove it.
+		return false
+	}
 	switch c := st.Cmd.(type) {
 	case *syntax.CallExpr:
 		return true
