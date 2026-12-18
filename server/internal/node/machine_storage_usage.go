@@ -21,7 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/diskmap"
-	"github.com/nwverse/persona/server/internal/node/machdiag"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -72,8 +72,8 @@ func (n *Node) diskMap() *diskmap.Map {
 		if n.home != "" {
 			persona = append(persona, identity.DataDir(n.home))
 		}
-		s.m = diskmap.New(diskmap.Options{Home: n.home, Caches: machdiag.CacheFolders(runtime.GOOS, n.home, os.Getenv),
-			CachesInUse: machdiag.CachesInUse, AgentDirs: agents, PersonaDirs: persona})
+		s.m = diskmap.New(diskmap.Options{Home: n.home, Caches: netdiag.CacheFolders(runtime.GOOS, n.home, os.Getenv),
+			CachesInUse: netdiag.CachesInUse, AgentDirs: agents, PersonaDirs: persona})
 	})
 	return s.m
 }

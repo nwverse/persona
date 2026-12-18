@@ -164,9 +164,12 @@ var movedClusters = []struct {
 	// Session search prefilter and snippet rendering moved whole (#31825); sessions_search.go,
 	// sessions_search_codexapp.go and sessions_search_scan.go stay as the root scan wiring.
 	{"node", "node/sessionsearch", []string{"sessions_search_prefilter.go", "sessions_search_snippet.go"}, nil},
-	// The tailcat reader moved whole as tailcat.go into tailcatnode (#32156); no root tailcat*.go remains and node.go
-	// is the caller.
-	{"node", "node/tailcatnode", []string{"tailcat"}, nil},
+	// The network/diagnostics coarse domain (W8-1c #33387) absorbs the former node/machdiag micro-package whole (the
+	// bounded machine diagnosis / cache-cleanup catalog), the former node/tailcatnode micro-package (the tailcat
+	// endpoint reader), and the node root's low-coupling port/proxy/expose/tunnel/health/doctor pure cores. The root
+	// keeps the *Node-coupled watchers, RPC sockets and launch wiring as thin forwarders. The automatic export check
+	// locks every netdiag export out of the root.
+	{"node", "node/netdiag", nil, nil},
 	// The display inventory moved whole as displays.go into displays (#32156); browser.go, computer.go and
 	// lcu_status.go stay as root callers.
 	{"node", "node/displays", []string{"displays"}, nil},
@@ -1013,10 +1016,12 @@ var movedClusters = []struct {
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
 
 // nodeChildPackageCeiling is the W8-0 measured number of direct child production packages under
-// internal/node (the same admission scan TestInternalPackagesAdmission uses: 53). W8-1d #33387 folds node/readonlyguard
-// and node/vizguard into the coarse node/secgate domain and adds secgate itself (net -1 for the two absorbed leaves).
-// That reduction lands against a main that concurrently gained the node/startreceipt split (#33341, +1), so the merged
-// tree holds at 53, exactly this ceiling: the secgate fold offsets the concurrent addition and keeps the W8-0 red line.
+// internal/node (the same admission scan TestInternalPackagesAdmission uses: 53). W8-1d #33387 folded node/readonlyguard
+// and node/vizguard into the coarse node/secgate domain and added secgate itself (net -1 for the two absorbed leaves).
+// That reduction landed against a main that concurrently gained the node/startreceipt split (#33341, +1), so the merged
+// tree held at 53, exactly the ceiling. W8-1c #33387 then folds node/machdiag and node/tailcatnode into the coarse
+// node/netdiag domain and adds netdiag itself: removing two leaves and adding one yields 52, so the ceiling is lowered
+// to 52 in the same coordinated change.
 // Wave 4-7 scattered the node root's execution domains into these fifty-odd one-off flat children, many under 300
 // lines; Plan X+ (docs/architecture/control-plane-evolution.md, section 3, "Domain-convergence guardrails") forbids
 // growing that scatter further.
@@ -1029,7 +1034,7 @@ const clusterHint = "put the code in the subpackage instead (docs/server/archite
 // route is refused; converge it into an existing bounded context or land the coarse domain with the old children
 // folded in. When a convergence change actually lowers the count, lower this ceiling in the same coordinated change;
 // never raise it on its own.
-const nodeChildPackageCeiling = 53
+const nodeChildPackageCeiling = 52
 
 // nodeChildPackages returns the scanned admission packages that are direct children of internal/node. The root
 // package internal/node itself is not counted: only the flat children the micro-package ratchet guards.

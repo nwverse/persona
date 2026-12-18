@@ -2,7 +2,7 @@
 // binary come in through it.
 //
 //persona:layer library
-package tailcatnode
+package netdiag
 
 import (
 	"context"
