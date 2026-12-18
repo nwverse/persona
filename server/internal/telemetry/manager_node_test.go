@@ -1,8 +1,12 @@
 package telemetry
 
 import (
+	"bytes"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,18 +35,59 @@ func TestHubBlock(t *testing.T) {
 	}
 }
 
-// Names registered after Start (a manager's computers) are hidden from the next egress on, and taken back with nil.
+// Names registered after Start (a manager's computers) are hidden from the very next export on, not some seconds
+// later; a name hidden once stays hidden, through Names(nil), once the program's own names drop it, and in a later run.
 func TestNamesAddToTheEgress(t *testing.T) {
+	t.Cleanup(func() {
+		namesMu.Lock()
+		namesFrom, namesKept = nil, map[string]bool{}
+		namesMu.Unlock()
+	})
+	own := []string{"studio-east"}
+	r := &Run{names: func() []string { return own }}
+	const line = "node studio-west went away from studio-east"
+	if got := r.egressNow().Text(line); !strings.Contains(got, "studio-west") || strings.Contains(got, "studio-east") {
+		t.Fatalf("before Names: %q", got)
+	}
 	Names(func() []string { return []string{"studio-west"} })
-	defer Names(nil)
-	r := &Run{}
-	if got := r.egressNow().Text("node studio-west went away"); strings.Contains(got, "studio-west") {
-		t.Errorf("a registered name left: %q", got)
+	if got := r.egressNow().Text(line); strings.Contains(got, "studio-west") {
+		t.Errorf("a name registered after an export left in the next: %q", got)
 	}
 	Names(nil)
-	r.built.Store(0) // read the names again
-	if got := r.egressNow().Text("node studio-west went away"); !strings.Contains(got, "studio-west") {
-		t.Errorf("a name taken back is still hidden: %q", got)
+	own = nil
+	if got := r.egressNow().Text(line); strings.Contains(got, "studio-west") || strings.Contains(got, "studio-east") {
+		t.Errorf("a name hidden once left once it was taken back: %q", got)
+	}
+	if got := (&Run{}).egressNow().Text(line); strings.Contains(got, "studio-west") {
+		t.Errorf("a name Names had last left in a later run: %q", got)
+	}
+}
+
+// While logs are sent, the package-level log (most of a node's lines) leaves too, still written where it was; Stop
+// puts it back.
+func TestPackageLogIsObserved(t *testing.T) {
+	quietEnv(t)
+	rc, url := newReceiver(t)
+	var out bytes.Buffer
+	before := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(before)
+	r := Start("persona-node", "v1", map[string]string{envEndpoint: url}, nil, t.Logf)
+	if r == nil {
+		t.Fatal("did not start")
+	}
+	log.Printf("terminal close failed: exit status 1")
+	r.Stop()
+	if log.Writer() != &out {
+		t.Error("Stop did not put the package-level log back")
+	}
+	if !strings.Contains(out.String(), "terminal close failed") {
+		t.Errorf("the line was not written where the log writes: %q", out.String())
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if !bytes.Contains(bytes.Join(rc.bodies["/v1/logs"], nil), []byte("terminal close failed")) {
+		t.Error("a package-level log line did not leave")
 	}
 }
 
@@ -52,13 +97,16 @@ func TestExtensionCalls(t *testing.T) {
 	quietEnv(t)
 	rc, url := newReceiver(t)
 	r := Start("persona-manager", "v1", map[string]string{envEndpoint: url}, func() []string { return []string{machine} }, t.Logf)
-	ExtensionCall("sentry", "error_reports.deliver", 12*time.Millisecond, false)
-	ExtensionCall("sentry", "POST /api/v1/ext/{id}", 30*time.Millisecond, true)
+	// methods as the extensions' host counts them: RPC methods, and the HTTP an extension relays (extmgr's httpRoute)
+	methods := []string{"error_reports.deliver", "POST /api/v1/ext/{id}", "HTTP /models", "HTTP /api/v1/inbox", "HTTP /"}
+	for i, m := range methods {
+		ExtensionCall("sentry", m, time.Duration(i+1)*time.Millisecond, i == 1)
+	}
 	ExtensionCall(machine, "GET /api/v1/machines/"+machine, -1, false)
 	r.Stop()
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	calls, timed := int64(0), uint64(0)
+	calls, timed, left := int64(0), uint64(0), map[string]bool{}
 	for _, body := range rc.bodies["/v1/metrics"] {
 		if strings.Contains(string(body), machine) {
 			t.Errorf("a machine's name left in an extension metric")
@@ -74,6 +122,11 @@ func TestExtensionCalls(t *testing.T) {
 					case metricExtensionCalls.name:
 						for _, p := range m.GetSum().GetDataPoints() {
 							calls += p.GetAsInt()
+							for _, kv := range p.GetAttributes() {
+								if kv.GetKey() == keyExtensionMethod.name {
+									left[kv.GetValue().GetStringValue()] = true
+								}
+							}
 						}
 					case metricExtensionTime.name:
 						for _, p := range m.GetHistogram().GetDataPoints() {
@@ -84,7 +137,12 @@ func TestExtensionCalls(t *testing.T) {
 			}
 		}
 	}
-	if calls != 3 || timed != 2 {
-		t.Errorf("%d calls, %d timed; want 3, 2", calls, timed)
+	if calls != 6 || timed != 5 {
+		t.Errorf("%d calls, %d timed; want 6, 5", calls, timed)
+	}
+	for _, m := range methods {
+		if !left[m] {
+			t.Errorf("method %q did not leave; left: %q", m, slices.Sorted(maps.Keys(left)))
+		}
 	}
 }

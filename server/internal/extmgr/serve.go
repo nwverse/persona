@@ -60,14 +60,14 @@ func AnswerLocalAssistant(ctx context.Context, answer rpc.Handler, method string
 // Run starts the extensions, connectors and bots and runs their loops until ctx ends; then it stops the programs.
 func (h *Manager) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
+	telemetry.Names(h.scrubNames) // telemetry's free text hides the computers' names too, through the shutdown
+	defer telemetry.Names(nil)
 	defer h.shutdown()
 	defer cancel()
 	if h.opts.ModuleAliasesChanged != nil {
 		defer h.opts.ModuleAliasesChanged()
 	}
 	defer close(h.stopped)
-	telemetry.Names(h.scrubNames) // telemetry's free text hides the computers' names too
-	defer telemetry.Names(nil)
 	h.ctx = ctx
 	h.startMail()
 	h.initAgents()
