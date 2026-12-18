@@ -568,7 +568,7 @@ func TestPlanStartCreatesAndProjectsRolePipeline(t *testing.T) {
 		{"no pipeline requested", &on, nil, false},
 		{"single agent", &on, &assistantwire.RolePipelinePlanSpec{}, false},
 		{"explicit stages", &on, request, true},
-		{"default stages", &on, &assistantwire.RolePipelinePlanSpec{Enabled: true}, true},
+		{"default stages with authorized implementation", &on, &assistantwire.RolePipelinePlanSpec{Enabled: true}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -582,6 +582,9 @@ func TestPlanStartCreatesAndProjectsRolePipeline(t *testing.T) {
 				Title: "Trace a retry", Prompt: "Trace the retry path.", Machine: "box", Cwd: "/code/app",
 				Readonly: true, Permission: "plan", RolePipeline: tc.spec,
 			}}}
+			if tc.spec != nil && tc.spec.Enabled && len(tc.spec.Stages) == 0 {
+				plan.Tasks[0].Readonly, plan.Tasks[0].Permission = false, "default"
+			}
 			require(t, s.savePlan(ctx, plan) == nil, "save plan")
 			setSettings(t, s, func(v *Settings) { v.CollaborationRoles = tc.labs })
 			_, err := s.startPlan(ctx, plan.ID, nil, false)
