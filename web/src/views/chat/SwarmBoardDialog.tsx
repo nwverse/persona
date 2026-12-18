@@ -485,7 +485,7 @@ export function SwarmBoardDialog({
                         open={goalExpanded}
                         controls={`${titleId}-goal`}
                         data-swarm-toggle-goal
-                        onToggle={toggleExpanded}
+                        onToggle={() => toggleExpanded()}
                       />
                     )}
                   </div>
