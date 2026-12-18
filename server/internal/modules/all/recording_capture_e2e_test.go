@@ -214,10 +214,11 @@ func (h *captureE2EHost) transcriptionReady() bool {
 }
 
 type captureE2EEnv struct {
-	host  *captureE2EHost
-	layer recordinghost.Layer
-	ext   *extmgr.Manager
-	cap   recordinghost.Capture
+	host    *captureE2EHost
+	layer   recordinghost.Layer
+	ext     *extmgr.Manager
+	cap     recordinghost.Capture
+	workers sync.WaitGroup
 }
 
 func newCaptureE2EEnv(t *testing.T, voiceCfg voice.Config, minutesJSON string) *captureE2EEnv {
@@ -268,15 +269,17 @@ func newCaptureE2EEnv(t *testing.T, voiceCfg voice.Config, minutesJSON string) *
 		t.Fatal("extmgr.Manager.RecordingCapture() returned nil")
 	}
 
+	env := &captureE2EEnv{host: host, layer: layer, ext: ext, cap: cap}
 	t.Cleanup(func() {
 		cancelRun()
+		env.workers.Wait()
 		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := layer.Wait(wctx); err != nil {
 			t.Errorf("recording layer Wait: %v", err)
 		}
 	})
-	return &captureE2EEnv{host: host, layer: layer, ext: ext, cap: cap}
+	return env
 }
 
 func waitUntil(t *testing.T, what string, cond func() bool) {
@@ -314,8 +317,8 @@ func TestCapturePortEndToEndFakeTranscriptionDialect(t *testing.T) {
 		`{"title":"Capture port review","decisions":[{"text":"Keep the capture port inside the server","line":1}],"actions":[{"who":"Alice","what":"Build session recovery","line":2}]}`)
 
 	// Start the real FinalPasses background loop and a minutes worker woken by KBWake.
-	go env.layer.FinalPasses(env.host.runCtx)
-	go func() {
+	env.workers.Go(func() { env.layer.FinalPasses(env.host.runCtx) })
+	env.workers.Go(func() {
 		for {
 			select {
 			case <-env.host.runCtx.Done():
@@ -324,7 +327,7 @@ func TestCapturePortEndToEndFakeTranscriptionDialect(t *testing.T) {
 				env.host.eng.RecordingProvider().WriteMinutes(env.host.runCtx, 10)
 			}
 		}
-	}()
+	})
 
 	ctx := context.Background()
 	id := "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1"

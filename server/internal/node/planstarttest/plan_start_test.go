@@ -491,6 +491,9 @@ func newPlanTestHarnessWithHub(t *testing.T, claudeVersion, cwd string, onReq fu
 	if err := os.MkdirAll(filepath.Join(home, ".claude", "projects"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(home, ".persona"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	fh := newFakeHerdrServer(t, cwd)
 	sockDir, err := os.MkdirTemp("/tmp", "plan-node-*")
@@ -1257,6 +1260,9 @@ func TestReadonlyClaudeResumeStaysOutOfPlanMode(t *testing.T) {
 	h.herdr.mu.Lock()
 	h.herdr.started = false
 	h.herdr.closed = false
+	h.herdr.resumeArgv = nil
+	h.herdr.resumeDone = make(chan struct{})
+	h.herdr.resumeOnce = sync.Once{}
 	h.herdr.mu.Unlock()
 	h.call(t, "sessions.list", map[string]any{})
 
@@ -1268,6 +1274,7 @@ func TestReadonlyClaudeResumeStaysOutOfPlanMode(t *testing.T) {
 		"launcher":          "claude",
 		"permission_mode":   "plan",
 	})
+	h.herdr.waitResumeArgv(t)
 	resumedCmd := h.herdr.lastTypedCommand()
 	if !strings.Contains(resumedCmd, "--resume "+sid) || !strings.Contains(resumedCmd, "--permission-mode default") || !strings.Contains(resumedCmd, nodeclient.DispatchReadonlyEnv+"=1") || strings.Contains(resumedCmd, "--permission-mode plan") {
 		t.Fatalf("resumed readonly Claude command = %s, want --resume %s with default mode and %s=1 without plan mode", resumedCmd, sid, nodeclient.DispatchReadonlyEnv)
