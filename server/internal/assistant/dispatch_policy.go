@@ -2,14 +2,11 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -109,25 +106,15 @@ func (s *Service) dispatchConversationClass(ctx context.Context, machine, sid st
 		return dispatchClassOther
 	}
 	cfg := s.settings(ctx)
-	if cfg.Main != "" && cfg.Main == sid {
-		return dispatchClassMain
-	}
-	if s.supervisionRoleOf(ctx, sid).IsLeader() {
-		return dispatchClassLeader
-	}
-	if s.isBackgroundSession(ctx, sid) {
-		return dispatchClassBackgroundSupervisor
-	}
 	if s.devs != nil {
 		machine = s.devs.Canonical(machine) // isTaskConversation compares machine ids as the task book keeps them
 	}
-	if s.isTaskConversation(ctx, machine, sid) {
-		return dispatchClassScheduled
-	}
-	if s.originIsTaskOn(machine, sid) {
-		return dispatchClassScheduled
-	}
-	return dispatchClassOther
+	return dc.ConversationClass(dc.ClassInput{
+		SessionID: sid, MainID: cfg.Main, IsLeader: s.supervisionRoleOf(ctx, sid).IsLeader(),
+		IsBackground:       s.isBackgroundSession(ctx, sid),
+		IsTaskConversation: s.isTaskConversation(ctx, machine, sid),
+		OriginTask:         s.originIsTaskOn(machine, sid),
+	})
 }
 
 // originIsTaskOn says the origin book records sid as a conversation a scheduled task started on machine. The book is
@@ -241,114 +228,32 @@ func (s *Service) dispatchRelayGuard(ctx context.Context, machine, self, targetC
 
 // dispatchRefusal builds the localized refusal line and appends the rule's own note when it has one.
 func (s *Service) dispatchRefusal(ctx context.Context, rule *DispatchRule, key string, args i18n.Args) error {
-	line := i18n.T(s.lang(ctx), "assistant-dispatch_policy."+key, args)
-	if rule != nil && strings.TrimSpace(rule.Message) != "" {
-		line += " " + strings.TrimSpace(rule.Message)
+	note := ""
+	if rule != nil {
+		note = rule.Message
 	}
-	return errors.New(line)
+	return dc.Refusal(s.lang(ctx), key, args, note)
 }
 
-// ownerWordsRelay says whether text may go from self to the main conversation as the owner's own words.
-//
-// A message counts as the owner's when it is a user text item with a client message id and no source marking it as a
-// scheduled run, a supervision message, a relay or a system notice. Two ways qualify: the latest such input that
-// started the current turn is the owner's, or the sent text starts with one of the owner's recent messages
-// verbatim. A node's transcript call that fails is an error: the caller fails closed rather than guessing.
+// ownerWordsRelay delegates the owner-words relay decision to dispatchcontrol.
 func (s *Service) ownerWordsRelay(ctx context.Context, machine, self, text string) (bool, error) {
-	if machine == "" || self == "" {
-		return false, errors.New("the calling conversation is unknown")
-	}
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems,
-		map[string]any{"session_id": self, "turns": briefOriginTurns, "lazy_images": true}, &res); err != nil {
-		s.logf("dispatch policy: read %s on %s: %v", short(self), machine, err)
-		return false, err
-	}
-	sent := strings.TrimSpace(text)
-	var turnStarterOwner bool
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		it := res.Items[i]
-		if it.Role != "user" || it.Kind != proto.KindText {
-			continue
-		}
-		ownerText := ownerMessageText(it)
-		if ownerText == "" {
-			continue // a scheduled run, a supervision message, a relay or a system notice
-		}
-		if sent != "" && strings.HasPrefix(sent, ownerText) {
-			return true, nil // the sent text starts with the owner's own words
-		}
-		// The latest non-queued user input is what started the current turn; a message the owner interjected while
-		// the turn was already running (Queued) does not change who started it, so it is not checked here.
-		if !it.Queued && !turnStarterOwner {
-			turnStarterOwner = latestTextInputIsTurnStarter(res.Items, i)
-		}
-	}
-	return turnStarterOwner, nil
+	return dc.OwnerWordsRelay(ctx, machine, self, text, s.call, s.logf, func(it proto.Item) string { return dc.OwnerMessageText(it, stripContext) }, briefOriginTurns)
 }
 
-// latestTextInputIsTurnStarter says whether the user text item at index i (an owner item) is the input that started
-// the current turn: the latest user text item which is neither queued nor a background task's notice.
-func latestTextInputIsTurnStarter(items []proto.Item, ownerIndex int) bool {
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.Queued {
-			continue
-		}
-		if it.Task != nil && !it.Wake {
-			continue // a background task's notice inside the turn, not an input that starts one
-		}
-		return i == ownerIndex
-	}
-	return false
-}
-
-// ownerMessageText returns the owner's own words from an item, or "" when the item is not theirs. The client message
-// id is the part briefOrigin lacks: Persona's own notices have no source of their own and would otherwise be taken
-// for the owner's words.
-func ownerMessageText(it proto.Item) string {
-	if it.ClientMsgID == "" || it.From != "" || it.Wake {
-		return ""
-	}
-	if prompts.ItemSource(it) != nil {
-		return ""
-	}
-	return strings.TrimSpace(stripContext(it.Text))
-}
-
-func dispatchKind(p *TaskPlan, t *PlanTask) string {
-	if p == nil || p.State != planStarted || p.ID == "" || p.ID != t.planID || t.planIndex < 0 || t.planIndex >= len(p.Tasks) {
-		return "unknown"
-	}
-	saved := p.Tasks[t.planIndex]
-	if t.TodoID == "" || saved.TodoID != t.TodoID || saved.TaskType != t.TaskType {
-		return "unknown"
-	}
-	switch saved.TaskType {
-	case "architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose":
-		return saved.TaskType
-	}
-	return "unknown"
-}
-
-func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, params map[string]any) func(string, string, string, string) {
-	if t.planID == "" || t.run == nil || s.ext == nil || t.StartOpID != "" {
-		return nil
-	}
-	return dc.Start(ctx, s.ext, t.Tier, nil, s.getDispatchMode, func(ctx context.Context, c dc.Config) (dc.Snapshot, error) {
-		p, err := s.loadPlan(ctx, t.planID)
-		if err != nil {
-			return dc.Snapshot{}, err
-		}
-		locked := t.Model != "" || t.Launcher != "" || t.Effort != "" || t.Channel != "" || t.Runtime != "" || t.Pool != "" || t.RolePipeline != nil
-		q, err := dc.StartSnapshot(ctx, s.store(), c, t.TodoID, t.planID, dispatchKind(p, t), locked, t.run, s.readTodoRun, s.ReworkProfile)
-		if err == nil {
-			t.dispatchActionKey = q.Key
-		}
-		return q, err
-	}, s.workEvent, nil)
+func (s *Service) initialDispatch(ctx context.Context, t *PlanTask, _ map[string]any) func(string, string, string, string) {
+	return dc.StartInitial(ctx, dc.InitialTask{PlanID: t.planID, PlanIndex: t.planIndex, TodoID: t.TodoID, TaskType: t.TaskType, Tier: t.Tier, Model: t.Model, Launcher: t.Launcher, Effort: t.Effort, Channel: t.Channel, Runtime: t.Runtime, Pool: t.Pool, RolePipeline: t.RolePipeline != nil, StartOpID: t.StartOpID, Run: t.run}, dc.InitialDeps{
+		Ext: s.ext, Store: s.store(), ReadRun: s.readTodoRun, Mode: s.getDispatchMode, Profile: s.ReworkProfile, Emit: s.workEvent,
+		Load: func(c context.Context, id string) (dc.InitialPlan, error) {
+			p, err := s.loadPlan(c, id)
+			if err != nil {
+				return dc.InitialPlan{}, err
+			}
+			plan := dc.InitialPlan{State: p.State, ID: p.ID, Tasks: make([]dc.SavedPlanTask, len(p.Tasks))}
+			for i, r := range p.Tasks {
+				plan.Tasks[i] = dc.SavedPlanTask{TodoID: r.TodoID, TaskType: r.TaskType}
+			}
+			return plan, nil
+		},
+		SetKey: func(k string) { t.dispatchActionKey = k },
+	})
 }

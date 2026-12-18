@@ -100,6 +100,16 @@ func RecoverBackground(ctx context.Context, store any) error {
 	return errors.Join(re, de)
 }
 
+// CompleteBackgroundSignal handles a completed background job signal: complete
+// the wait registry, log a failure, then kick the wait sweep. The root owns the
+// sweep clock and logger because they are Service methods.
+func CompleteBackgroundSignal(ctx context.Context, store any, id bgjobwire.JobID, logf func(string, ...any), sweep func(context.Context, time.Time)) {
+	if err := CompleteBackground(ctx, store, id); err != nil {
+		logf("background wait callback: %T", err)
+	}
+	sweep(ctx, time.Now())
+}
+
 // CompleteBackground accepts a notification only as a hint. Re-read the
 // trusted state and use the exact registered generation for the transition.
 func CompleteBackground(ctx context.Context, store any, id bgjobwire.JobID) error {
@@ -122,6 +132,21 @@ func CompleteBackground(ctx context.Context, store any, id bgjobwire.JobID) erro
 	}
 	_, err = svc.Resume(ctx, dw.Event{Key: r.Key, Generation: r.Generation, Revision: r.Revision})
 	return err
+}
+
+// BackgroundSweepHit resolves the background branch of the wait sweep. It
+// returns hit=false with skip=true when the status read fails so the caller
+// logs and continues; a non-background wait reports hit=false, skip=false.
+func BackgroundSweepHit(ctx context.Context, store any, hasBackground bool, todo, supervisor, attempt, job string, deadline time.Time, logf func(string, ...any)) (hit, skip bool) {
+	if !hasBackground {
+		return false, false
+	}
+	hit, err := BackgroundHit(ctx, store, todo, supervisor, attempt, job, deadline)
+	if err != nil {
+		logf("background wait status: %T", err)
+		return false, true
+	}
+	return hit, false
 }
 
 // BackgroundHit is reached only from a saved wait. The exact intent, including

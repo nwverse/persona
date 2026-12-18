@@ -47,6 +47,20 @@ func RequestTarget(ctx context.Context, store any, params map[string]any) *Recei
 	return &Receipt{Model: model, Effort: effort}
 }
 
+// ResolveStartTarget resolves the dispatch receipt target for a start. A replay
+// with a stored op id cannot prove the fresh arguments match the original, so
+// it returns an empty (non-nil) receipt; no run/handoff means no target.
+func ResolveStartTarget(ctx context.Context, store any, params map[string]any, hasRunOrHandoff bool, startOpID string) *Receipt {
+	if !hasRunOrHandoff {
+		return nil
+	}
+	target := RequestTarget(ctx, store, params)
+	if target != nil && startOpID != "" {
+		return &Receipt{}
+	}
+	return target
+}
+
 type bindingStore interface {
 	ReadTodoRun(context.Context, string) (db.TodoRun, error)
 	AddDispatchBinding(context.Context, string, db.TodoRun, db.WorkEvent, string, func(db.TodoAgentRow) map[string]any) error

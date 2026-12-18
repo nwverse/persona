@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
@@ -106,43 +105,32 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 	if s.devs == nil || !s.fleetOn() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
-	defer cancel()
-	followed := s.followed(machine, session)
-	t, ok := s.openTodoOfAgent(machine, session)
-	eligible := func(t Todo) bool {
-		v := t.Supervision
-		return v != nil && v.state(t) == "" && v.Waits == nil && t.WaitState == nil && t.Phase != assistantwire.TaskPhaseWaiting && machineHandoffOwnsAgent(t, machine, session)
-	}
-	observe := ok && eligible(t) && dc.ShadowProject(ctx, s.store(), t.Project)
-	if followed && !observe {
-		return
-	}
-	page := SessionItems{SessionID: session}
-	if err := s.nodeCall(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &page); err == nil {
-		if !followed {
-			s.observeToolItems(machine, nil, page)
-		}
-		if !observe || page.HasNewer || page.SessionID != session {
-			return
-		}
-		now, ok := s.openTodoOfAgent(machine, session)
-		if !ok || now.ID != t.ID || !eligible(now) || now.Supervision.Round != t.Supervision.Round {
-			return
-		}
-		for _, a := range now.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.active() {
-				since := a.LinkedAt
-				if n := len(now.Supervision.Reviews); n > 0 && now.Supervision.Reviews[n-1].At.After(since) {
-					since = now.Supervision.Reviews[n-1].At
-				}
-				if _, err := dc.Turn(ctx, s.store(), now.ID, now.Project, machine, session, since, page.Items); err != nil {
-					s.logf("dispatch turn observation unavailable: %T", err)
-				}
-				return
-			}
+	dc.ObserveSettled(parent, s.store(), machine, session, s.followed(machine, session),
+		func(m, sid string) (dc.SettledTodo, bool) {
+			t, ok := s.openTodoOfAgent(m, sid)
+			return settledTodoView(t), ok
+		},
+		func(ctx context.Context, m, sid string) (dc.SettledPage, error) {
+			page := SessionItems{SessionID: sid}
+			return page, s.nodeCall(ctx, m, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &page)
+		},
+		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
+		s.logf)
+}
+
+// settledTodoView projects the root to-do ledger into the dispatchcontrol DTO.
+func settledTodoView(t Todo) dc.SettledTodo {
+	v := dc.SettledTodo{ID: t.ID, Project: t.Project, Done: t.DoneAt != nil, Phase: string(t.Phase), WaitStatePresent: t.WaitState != nil}
+	if s := t.Supervision; s != nil {
+		v.HasSupervision, v.SuperState, v.Waiting, v.Round, v.DoneWhen = true, s.state(t), s.Waits != nil, s.Round, s.DoneWhen
+		if n := len(s.Reviews); n > 0 {
+			v.LastReviewAt = s.Reviews[n-1].At
 		}
 	}
+	for _, a := range t.Agents {
+		v.Agents = append(v.Agents, dc.SettledAgent{MachineID: a.MachineID, SessionID: a.SessionID, Active: a.active(), LinkedAt: a.LinkedAt})
+	}
+	return v
 }
 
 // followedItems: new items of a session; to the channels when it is followed (or an assistant conversation's answers

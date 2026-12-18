@@ -4,7 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // ValidateRules checks the existing organization policy without changing its stored representation.
@@ -54,4 +57,14 @@ func ValidateRules(count int, rule func(int) (string, []string, string), expiry 
 		}
 	}
 	return nil
+}
+
+// Refusal builds the localized dispatch refusal line and appends the rule's
+// own note when it has one.
+func Refusal(lang i18n.Lang, key string, args i18n.Args, note string) error {
+	line := i18n.T(lang, "assistant-dispatch_policy."+key, args)
+	if strings.TrimSpace(note) != "" {
+		line += " " + strings.TrimSpace(note)
+	}
+	return errors.New(line)
 }

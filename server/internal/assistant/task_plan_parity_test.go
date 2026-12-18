@@ -31,9 +31,13 @@ func TestDispatchPlanTypeRoundTrip(t *testing.T) {
 		p := planFromRow(db.TaskPlanRow{ID: "p", State: planStarted, Tasks: marshalPlanTasks([]PlanTask{in.PlanTask})})
 		task := p.Tasks[0]
 		task.planID = p.ID
-		got := dispatchKind(p, &task)
+		kindOf := func(p *TaskPlan, t *PlanTask) string {
+			r := p.Tasks[t.planIndex]
+			return dispatchcontrol.PlanKind(p.State, p.ID, t.planID, t.planIndex, t.TodoID, t.TaskType, &dispatchcontrol.SavedPlanTask{TodoID: r.TodoID, TaskType: r.TaskType})
+		}
+		got := kindOf(p, &task)
 		task.TaskType = "visual"
-		return got, task.Tier, dispatchKind(p, &task)
+		return got, task.Tier, kindOf(p, &task)
 	})
 }
 func TestDispatchOutcomesSwitchIndependent(t *testing.T) {

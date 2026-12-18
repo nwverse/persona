@@ -2770,14 +2770,12 @@ func (s *Service) getDispatchMode(ctx context.Context) (string, error) {
 	return dc.ReadMode(ctx, s.store())
 }
 func (s *Service) setDispatchMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	before, after, apply, err := dc.PrepareMode(ctx, s.store(), raw)
+	mc, err := dc.PrepareModeChange(ctx, s.store(), raw)
 	if err != nil {
 		return nil, err
 	}
-	if apply == nil {
+	if mc.Unchanged {
 		return &ownChange{summary: "Dispatch policy unchanged"}, nil
 	}
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_dispatch_mode", i18n.Args{"before": before, "after": after})
-	}, preview: &settingChangePreview{before: before, after: after}, apply: apply}, nil
+	return &ownChange{cardText: func(l i18n.Lang) string { return dc.ModeChangeCard(l, mc.Before, mc.After) }, preview: &settingChangePreview{before: mc.Before, after: mc.After}, apply: mc.Apply}, nil
 }
