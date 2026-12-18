@@ -102,8 +102,7 @@ func (s *Service) todoHandoffRoutes() {
 			return
 		}
 		id := r.PathValue("id")
-		if err := s.ensureTodosLoaded(r.Context()); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(r.Context(), w) {
 			return
 		}
 		if _, ok := s.todoNow(id); !ok {

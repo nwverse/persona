@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -51,15 +52,39 @@ func HistorySegments(c *db.LogicalConversation, includeBeforeClear bool) []logwi
 	return segs
 }
 
+// equivalentSourceHistoryStore is the optional narrow hook a store may implement to record
+// an equivalent transport-only source history token without rotating the logical
+// conversation's history. Stores without it simply ignore the equivalent observation on
+// the read path; the authoritative sweep still updates the literal token later.
+type equivalentSourceHistoryStore interface {
+	ObserveConversationSourceEquivalent(ctx context.Context, machine, session, history string) error
+}
+
 // ObserveReadSource records a newly discovered source history generation during a read path.
 // Unchanged generations skip Postgres entirely to avoid needless transactions and NOWAIT locks;
 // transient ErrConversationSwitchBusy contention during read-path metadata updates is treated
 // as non-fatal because CheckRead enforces snapshot consistency at the end of the read.
+// Equivalent transport-only suffix changes are recorded without rotating the conversation
+// history, and a retired frozen segment's pinned generation is never rewritten by a live
+// source observation.
 func (c *Component) ObserveReadSource(ctx context.Context, st ports.LogicalConversationStore, seg logwire.Segment, history string) error {
 	if history == "" {
 		return c.host.Refusal(ctx, "missing_generation")
 	}
 	if seg.SourceHistory == history {
+		return nil
+	}
+	if seg.FrozenEnd != nil && seg.State == "retired" && seg.SourceHistory != "" && db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		return nil
+	}
+	if db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		if narrow, ok := st.(equivalentSourceHistoryStore); ok {
+			err := narrow.ObserveConversationSourceEquivalent(ctx, seg.MachineID, seg.SessionID, history)
+			if errors.Is(err, db.ErrConversationSwitchBusy) {
+				return nil
+			}
+			return err
+		}
 		return nil
 	}
 	err := st.ObserveConversationSource(ctx, seg.MachineID, seg.SessionID, history)
@@ -104,7 +129,7 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 		if p.SkipBackground {
 			p.Turns = 10 // the page's most: the background rounds left out make room for the owner's
 		}
-		page, err := s.Page(ctx, st, c, p)
+		page, err := s.HandoffPage(ctx, st, c, p)
 		if err != nil {
 			return nil, err
 		}
@@ -233,6 +258,15 @@ func mergeLogicalSpan(coverage []logwire.Range, end int, seg logwire.Segment, fr
 // Physical line intervals, not normalized-item counts, compose the public cursor.
 // A second read of the root detects activation or source rewrites during a page.
 func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
+	return s.page(ctx, st, c, p, false)
+}
+
+// HandoffPage cleans user turns by source segment before recent excerpts or summaries are clipped.
+func (s *Component) HandoffPage(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
+	return s.page(ctx, st, c, p, true)
+}
+
+func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params, handoff bool) (durablehistory.Page, error) {
 	page := durablehistory.Page{History: c.History, Items: []proto.Item{}, ClearFloorSeq: c.ClearFloorSeq}
 	segs := HistorySegments(c, p.IncludeBeforeClear)
 	floor := 0
@@ -382,6 +416,9 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 				}
 				if seg.State == "retired" {
 					projected.RetiredSegment = true
+				}
+				if handoff && (seg.Engine == "agy" || seg.Engine == "antigravity") && projected.Kind == proto.KindText && projected.Role == "user" {
+					projected.Text = compat.CleanAgyHandoffUserText(projected.Text)
 				}
 				page.Items = append(page.Items, projected)
 			}

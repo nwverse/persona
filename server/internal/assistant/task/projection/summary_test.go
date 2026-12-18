@@ -1,6 +1,7 @@
 package projection
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestCountUsesTheProjectedCorePhase(t *testing.T) {
@@ -216,5 +218,198 @@ func TestSummaryShowsTheRecordedExternalWait(t *testing.T) {
 	facts.WaitingKind, facts.WaitingOn = "", ""
 	if open := Summary("assistant", &facts, todoview.View(facts, now), todoview.Wait(facts, now), false); open.Phase != assistantwire.CoreTaskPhaseIdle || open.Wait != nil {
 		t.Fatalf("with no wait recorded: %+v", open)
+	}
+}
+
+// The additive scalar fields carry the same objective facts the rich To-dos read exposes, so consumers can migrate
+// off /todos without a lossy projection (#34278, Plan C).
+func TestSummaryProjectsAdditiveFields(t *testing.T) {
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("UTC+2", 2*3600))
+	done := time.Date(2026, 12, 2, 11, 30, 0, 0, time.UTC)
+	cancelled := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	due := time.Date(2026, 12, 4, 8, 15, 0, 0, time.UTC)
+	facts := todoview.Facts{
+		ID: "todo_x", Title: "Ship it", CreatedAt: created, DoneAt: &done, CancelledAt: &cancelled, DueAt: &due,
+		Project: "proj-backend", EffectiveDirectionID: "dir_growth", EffectiveDirectionName: "Growth",
+		Ask: &todoview.Ask{Question: "Approve?"}, Quiet: true, Priority: "high",
+	}
+	got := Summary("assistant", &facts, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}, nil, false)
+	if !got.CreatedAt.Equal(created.UTC()) {
+		t.Errorf("created_at = %v, want %v UTC", got.CreatedAt, created.UTC())
+	}
+	if !got.DoneAt.Equal(done) || !got.CancelledAt.Equal(cancelled) || !got.DueAt.Equal(due) {
+		t.Errorf("times = done %v cancelled %v due %v", got.DoneAt, got.CancelledAt, got.DueAt)
+	}
+	if got.Project != "proj-backend" || got.EffectiveDirectionID != wireids.ConversationID("dir_growth") || got.EffectiveDirectionName != "Growth" {
+		t.Errorf("labels = project %q dir %q (%T) name %q", got.Project, got.EffectiveDirectionID, got.EffectiveDirectionID, got.EffectiveDirectionName)
+	}
+	if !got.AskPending {
+		t.Error("ask_pending = false, want true when facts carry an open ask")
+	}
+	if !got.Quiet {
+		t.Error("quiet = false, want true from facts")
+	}
+	if got.Priority != "high" {
+		t.Errorf("priority = %q, want %q stored verbatim", got.Priority, "high")
+	}
+
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]any{
+		"created_at": "2026-12-01T08:00:00Z", "done_at": done.Format(time.RFC3339),
+		"cancelled_at": cancelled.Format(time.RFC3339), "due_at": due.Format(time.RFC3339),
+		"project": "proj-backend", "effective_direction_id": "dir_growth",
+		"effective_direction_name": "Growth", "ask_pending": true, "quiet": true, "priority": "high",
+	} {
+		if wire[key] != want {
+			t.Errorf("wire[%q] = %v, want %v", key, wire[key], want)
+		}
+	}
+}
+
+// Empty optional scalars stay absent on the wire: the fields are additive omitempty/omitzero and must not introduce
+// zero values or the year-one time.
+func TestSummaryOmitsEmptyAdditiveFields(t *testing.T) {
+	got := Summary("assistant", &todoview.Facts{ID: "todo_y", Title: "Plain"}, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo}, nil, false)
+	if !got.CreatedAt.IsZero() || !got.DoneAt.IsZero() || !got.CancelledAt.IsZero() || !got.DueAt.IsZero() {
+		t.Fatalf("optional times should be zero: %+v", got)
+	}
+	if got.Project != "" || got.EffectiveDirectionID != "" || got.EffectiveDirectionName != "" || got.AskPending || got.Quiet || got.Priority != "" {
+		t.Fatalf("optional scalars should be empty: %+v", got)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"created_at", "done_at", "cancelled_at", "due_at", "project", "effective_direction_id", "effective_direction_name", "ask_pending", "quiet", "priority"} {
+		if _, ok := wire[key]; ok {
+			t.Errorf("wire should omit %q, got %v", key, wire[key])
+		}
+	}
+}
+
+// A cancellation without its own cancelled_at marker (the legacy done_by=cancelled/review-verdict rows formatTodo
+// normalizes) must still carry cancelled_at equal to the closed done_at, so /tasks summaries and the wide to-do/detail
+// reads agree on the cancellation time (#34745).
+func TestSummaryNormalizesLegacyCancelledAt(t *testing.T) {
+	done := time.Date(2026, 12, 10, 15, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		fact todoview.Facts
+	}{
+		{name: "done_by cancelled without marker", fact: todoview.Facts{DoneAt: &done, DoneBy: "cancelled"}},
+		{name: "review verdict cancelled without marker", fact: todoview.Facts{
+			DoneAt: &done, DoneBy: "review",
+			Supervision: &todoview.Supervision{State: "cancelled", Reviews: []todoview.Review{{At: done, Verdict: "cancelled"}}},
+		}},
+		{name: "failed start its supervisor cancelled", fact: todoview.Facts{
+			DoneAt: &done, StartError: "Worker did not start",
+			Supervision: &todoview.Supervision{State: "cancelled", Reviews: []todoview.Review{{At: done.Add(time.Minute), Verdict: "cancelled"}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := todoview.View(tc.fact, done.Add(30*24*time.Hour))
+			got := Summary("assistant", &tc.fact, view, nil, false)
+			if got.Phase != assistantwire.CoreTaskPhaseCancelled {
+				t.Fatalf("phase = %q, want cancelled", got.Phase)
+			}
+			if !got.CancelledAt.Equal(done) {
+				t.Fatalf("cancelled_at = %v, want done_at %v", got.CancelledAt, done)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if wire["cancelled_at"] != done.Format(time.RFC3339) {
+				t.Fatalf("wire cancelled_at = %v, want %s", wire["cancelled_at"], done.Format(time.RFC3339))
+			}
+		})
+	}
+}
+
+// An open task's done_at must not be borrowed as cancelled_at even when a stale review reason is present.
+func TestSummaryDoesNotDeriveCancelledAtForOpenTask(t *testing.T) {
+	done := time.Date(2026, 12, 10, 15, 4, 5, 0, time.UTC)
+	facts := todoview.Facts{DoneAt: &done, StartError: "Worker did not start"}
+	got := Summary("assistant", &facts, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}, nil, false)
+	if got.Phase != assistantwire.CoreTaskPhaseNeedsYou || !got.CancelledAt.IsZero() {
+		t.Fatalf("open failed start phase %q cancelled_at %v", got.Phase, got.CancelledAt)
+	}
+}
+
+// WithoutEffectiveDirections is the extension-list visibility gate: it removes only the resolved direction pair and
+// leaves the other additive fields intact.
+func TestWithoutEffectiveDirectionsHidesOnlyDirection(t *testing.T) {
+	got := Summary("assistant", &todoview.Facts{
+		ID: "todo_dir", Title: "Dir", Project: "proj", EffectiveDirectionID: "dir_growth",
+		EffectiveDirectionName: "Growth", Ask: &todoview.Ask{Question: "?"},
+	}, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseNeedsYou}, nil, false)
+	hidden := WithoutEffectiveDirections(got)
+	if hidden.EffectiveDirectionID != "" || hidden.EffectiveDirectionName != "" {
+		t.Fatalf("direction pair not cleared: %+v", hidden)
+	}
+	if hidden.Project != "proj" || !hidden.AskPending || hidden.ID != got.ID {
+		t.Fatalf("other fields changed: %+v vs %+v", hidden, got)
+	}
+	if got.EffectiveDirectionID == "" {
+		t.Fatal("input summary was mutated by the value receiver")
+	}
+	raw, err := json.Marshal(hidden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"effective_direction_id", "effective_direction_name"} {
+		if _, ok := wire[key]; ok {
+			t.Errorf("wire should omit %q after hiding, got %v", key, wire[key])
+		}
+	}
+	if wire["project"] != "proj" || wire["ask_pending"] != true {
+		t.Errorf("non-direction fields lost on wire: %v", wire)
+	}
+}
+
+// Fingerprint is the moved root digest and must cover the new fields so a projection change invalidates revisions.
+func TestFingerprintCoversAdditiveFields(t *testing.T) {
+	base := Summary("assistant", &todoview.Facts{ID: "todo_z", Title: "T"}, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo}, nil, false)
+	withProject := base
+	withProject.Project = "proj"
+	withAsk := base
+	withAsk.AskPending = true
+	withQuiet := base
+	withQuiet.Quiet = true
+	withPriority := base
+	withPriority.Priority = "high"
+	if Fingerprint(base) == Fingerprint(withProject) {
+		t.Error("fingerprint unchanged when project changes")
+	}
+	if Fingerprint(base) == Fingerprint(withAsk) {
+		t.Error("fingerprint unchanged when ask_pending changes")
+	}
+	if Fingerprint(base) == Fingerprint(withQuiet) {
+		t.Error("fingerprint unchanged when quiet changes")
+	}
+	if Fingerprint(base) == Fingerprint(withPriority) {
+		t.Error("fingerprint unchanged when priority changes")
+	}
+	if Fingerprint(base) != Fingerprint(base) {
+		t.Error("fingerprint is not deterministic")
 	}
 }

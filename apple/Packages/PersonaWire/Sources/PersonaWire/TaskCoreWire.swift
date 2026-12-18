@@ -253,8 +253,31 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var idle: CoreTaskIdle?
     /// The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
     public var rolePipeline: RolePipelineSummary?
+    /// When the task was created. Absent when the stored row does not carry a creation time.
+    public var createdAt: String?
+    /// When the task was completed; absent while it is open or its completion time is not stored.
+    public var doneAt: String?
+    /// When the task was cancelled; absent unless it was cancelled.
+    public var cancelledAt: String?
+    /// The task's due time; absent when no due time is set.
+    public var dueAt: String?
+    /// The slug of the project the task belongs to; absent when it belongs to no project.
+    public var project: String?
+    /// The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the
+    /// To-dos board; absent when the task resolves to no direction.
+    public var effectiveDirectionId: ConversationID?
+    /// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
+    public var effectiveDirectionName: String?
+    /// Whether the task currently has an open ask awaiting the owner.
+    public var askPending: Bool?
+    /// Whether the task is muted from supervision and digest nudges, aligned with PUT /api/v1/tasks/{id}/quiet and
+    /// the committed TaskWritten.Quiet; absent when the task is not quiet.
+    public var quiet: Bool?
+    /// The task's saved priority in the stored vocabulary high/normal/low (some newer rows also carry urgent or p0);
+    /// absent when no priority is stored. The value is passed through as stored rather than normalized.
+    public var priority: String?
 
-    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, rolePipeline: RolePipelineSummary? = nil) {
+    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: String? = nil) {
         self.id = id
         self.manager = manager
         self.title = title
@@ -263,6 +286,16 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.wait = wait
         self.idle = idle
         self.rolePipeline = rolePipeline
+        self.createdAt = createdAt
+        self.doneAt = doneAt
+        self.cancelledAt = cancelledAt
+        self.dueAt = dueAt
+        self.project = project
+        self.effectiveDirectionId = effectiveDirectionId
+        self.effectiveDirectionName = effectiveDirectionName
+        self.askPending = askPending
+        self.quiet = quiet
+        self.priority = priority
     }
 
     enum CodingKeys: String, CodingKey {
@@ -274,6 +307,16 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case wait
         case idle
         case rolePipeline = "role_pipeline"
+        case createdAt = "created_at"
+        case doneAt = "done_at"
+        case cancelledAt = "cancelled_at"
+        case dueAt = "due_at"
+        case project
+        case effectiveDirectionId = "effective_direction_id"
+        case effectiveDirectionName = "effective_direction_name"
+        case askPending = "ask_pending"
+        case quiet
+        case priority
     }
 
     public init(from decoder: Decoder) throws {
@@ -286,6 +329,16 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.wait = try c.decodeIfPresent(CoreTaskWait.self, forKey: .wait)
         self.idle = try c.decodeIfPresent(CoreTaskIdle.self, forKey: .idle)
         self.rolePipeline = try c.decodeIfPresent(RolePipelineSummary.self, forKey: .rolePipeline)
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        self.doneAt = try c.decodeIfPresent(String.self, forKey: .doneAt)
+        self.cancelledAt = try c.decodeIfPresent(String.self, forKey: .cancelledAt)
+        self.dueAt = try c.decodeIfPresent(String.self, forKey: .dueAt)
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.effectiveDirectionId = try c.decodeIfPresent(ConversationID.self, forKey: .effectiveDirectionId)
+        self.effectiveDirectionName = try c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
+        self.askPending = try c.decodeIfPresent(Bool.self, forKey: .askPending)
+        self.quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet)
+        self.priority = try c.decodeIfPresent(String.self, forKey: .priority)
     }
 }
 

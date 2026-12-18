@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func hookSocketPath(t *testing.T, n *Node) string {
@@ -343,6 +344,9 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 	hub.mu.Lock()
 	baseAnswer := hub.answer
 	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		if method == "assistant.gate.delivery_confirmed" {
+			return string(params) == `"card"`, nil, true
+		}
 		if method == proto.MethodLarkSent {
 			var s proto.LarkSent
 			if err := json.Unmarshal(params, &s); err != nil {
@@ -477,11 +481,7 @@ func (r *mcpGateProxyRig) ranCount() int {
 	if err != nil {
 		return 0
 	}
-	trimmed := strings.TrimSpace(string(b))
-	if trimmed == "" {
-		return 0
-	}
-	return len(strings.Split(trimmed, "\n"))
+	return len(strings.Fields(string(b))) // Each invocation appends one RAN line.
 }
 
 func (r *mcpGateProxyRig) sentCount() int {
@@ -651,56 +651,44 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 
 	t.Run("multi-account query and header bind rewrite grant to routed account", func(t *testing.T) {
 		r := newMCPGateProxyRig(t, "/agent/v1")
-		r.setResolve(func(ix proto.Interaction) proto.Resolution {
-			return proto.Resolution{Allow: boolp(true), EditedText: "account 2 edited"}
-		})
-		res := r.callMCP("POST", "/conversations/c1/messages?ol_account=2", `{"text":"account 2 draft"}`)
-		if res["is_error"] == true {
-			t.Fatalf("ol_account query edit = %v", res)
+		steps := []struct {
+			name, path, draft, edited, wantQuery, wantAccount, envAcct string
+			extraArgs                                                  []string
+		}{
+			{"ol_account", "/conversations/c1/messages?ol_account=2", "account 2 draft", "account 2 edited", "ol_account=2", "2", "", nil},
+			{"header", "/conversations/c1/messages", "header account 3 draft", "header account 3 edited", "", "3", "", []string{"-H", "x-example-account: 3"}},
+			{"env", "/conversations/c1/messages", "env account 4 draft", "env account 4 edited", "", "4", "4", nil},
 		}
-		if cards := r.askedCards(); len(cards) != 1 || cards[0].EditableText != "account 2 draft" {
-			t.Fatalf("ol_account card = %+v", cards)
-		}
-		reqs := r.api.requests()
-		if len(reqs) != 1 || reqs[0].Query != "ol_account=2" {
-			t.Fatalf("ol_account upstream = %+v", reqs)
-		}
-		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != "account 2 edited" {
-			t.Fatalf("ol_account upstream body = %s", reqs[0].Body)
-		}
-
-		r.setResolve(func(ix proto.Interaction) proto.Resolution {
-			return proto.Resolution{Allow: boolp(true), EditedText: "header account 3 edited"}
-		})
-		res = r.callMCP("POST", "/conversations/c1/messages", `{"text":"header account 3 draft"}`, "-H", "x-example-account: 3")
-		if res["is_error"] == true {
-			t.Fatalf("header account edit = %v", res)
-		}
-		reqs = r.api.requests()
-		if len(reqs) != 2 || reqs[1].Account != "3" {
-			t.Fatalf("header account upstream = %+v", reqs)
-		}
-		if _, gotText, ok := editableTextFields(reqs[1].Body); !ok || gotText != "header account 3 edited" {
-			t.Fatalf("header account upstream body = %s", reqs[1].Body)
-		}
-
-		// Configured default account via EXAMPLE_ACCOUNT env var.
-		r.n.mu.Lock()
-		r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_ACCOUNT"] = "4" })
-		r.n.mu.Unlock()
-		r.setResolve(func(ix proto.Interaction) proto.Resolution {
-			return proto.Resolution{Allow: boolp(true), EditedText: "env account 4 edited"}
-		})
-		res = r.callMCP("POST", "/conversations/c1/messages", `{"text":"env account 4 draft"}`)
-		if res["is_error"] == true {
-			t.Fatalf("configured default account edit = %v", res)
-		}
-		reqs = r.api.requests()
-		if len(reqs) != 3 || reqs[2].Account != "4" {
-			t.Fatalf("configured default account upstream = %+v", reqs)
-		}
-		if _, gotText, ok := editableTextFields(reqs[2].Body); !ok || gotText != "env account 4 edited" {
-			t.Fatalf("configured default account upstream body = %s", reqs[2].Body)
+		for i, tc := range steps {
+			if tc.envAcct != "" {
+				r.n.mu.Lock()
+				r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_ACCOUNT"] = tc.envAcct })
+				r.n.mu.Unlock()
+			}
+			r.setResolve(func(ix proto.Interaction) proto.Resolution {
+				return proto.Resolution{Allow: boolp(true), EditedText: tc.edited}
+			})
+			callArgs := append([]string{"POST", tc.path, `{"text":"` + tc.draft + `"}`}, tc.extraArgs...)
+			res := r.callMCP(callArgs...)
+			if res["is_error"] == true {
+				t.Fatalf("%s edit = %v", tc.name, res)
+			}
+			if i == 0 {
+				if cards := r.askedCards(); len(cards) != 1 || cards[0].EditableText != tc.draft {
+					t.Fatalf("%s card = %+v", tc.name, cards)
+				}
+			}
+			reqs := r.api.requests()
+			if len(reqs) != i+1 || (tc.wantQuery != "" && reqs[i].Query != tc.wantQuery) || (tc.wantQuery == "" && reqs[i].Account != tc.wantAccount) {
+				t.Fatalf("%s upstream = %+v", tc.name, reqs)
+			}
+			if _, gotText, ok := editableTextFields(reqs[i].Body); !ok || gotText != tc.edited {
+				t.Fatalf("%s upstream body = %s", tc.name, reqs[i].Body)
+			}
+			waitFor(t, tc.name+" LarkSent report", func() bool { return r.sentCount() == i+1 })
+			if got := r.lastSent().Account; got != tc.wantAccount {
+				t.Fatalf("%s LarkSent.Account = %q, want %q", tc.name, got, tc.wantAccount)
+			}
 		}
 	})
 
@@ -784,11 +772,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		Body:   map[string]any{"text": "blocked"},
 		Action: "deny",
 	}
-	forbidDelete := proto.LarkRule{
-		Method: http.MethodDelete,
-		Path:   "/forbidden",
-		Action: "deny",
-	}
+	forbidDelete := proto.LarkRule{Method: http.MethodDelete, Path: "/forbidden", Action: "deny"}
 	r := newMCPGateProxyRig(t, "/api/v1", denyRule, forbidDelete)
 
 	t.Run("applyLarkProxyEdit failure fails closed without running script or leaking grants", func(t *testing.T) {
@@ -1124,4 +1108,40 @@ func newStatusServer(t *testing.T, status int, body string) *fakeAPI {
 		_, _ = w.Write([]byte(body))
 	})
 	return srv
+}
+
+func TestExactActionBatchViaGateProxy(t *testing.T) {
+	const forbidden = "/conversations/blocked/messages"
+	r := newMCPGateProxyRig(t, "/agent/v1", proto.LarkRule{Method: "POST", Path: forbidden, Action: "deny"})
+	r.n.mu.Lock()
+	r.n.machineID = "machine"
+	r.n.mu.Unlock()
+	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Title = "Lark" })
+	r.setResolve(func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} })
+	b := proto.ActionBatch{MachineID: "machine", SessionID: wireids.SessionID(r.sid), InteractionID: "card", ExpiresAt: time.Now().Add(time.Minute)}
+	for _, path := range []string{"/conversations/A/messages", "/conversations/B/messages"} {
+		b.Items = append(b.Items, proto.ExternalAction{Connector: "lark", Command: "ex", Method: "POST", Path: path, Account: "1", Body: `{"text":"hello"}`})
+	}
+	if _, err := r.n.inspectActionBatch(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.n.approveActionBatch(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range b.Items {
+		if res := r.callMCP(a.Method, a.Path, a.Body); res["is_error"] == true || len(r.askedCards()) != 0 {
+			t.Fatalf("unexpected confirmation: %v", res)
+		}
+		waitFor(t, "batch send", func() bool { return r.sentCount() == i+1 })
+		if got := r.lastSent().LetThrough; got.InteractionID != "card" || got.BatchItem != i+1 {
+			t.Fatal(got)
+		}
+	}
+	if res := r.callMCP("POST", b.Items[0].Path, b.Items[0].Body); res["is_error"] != true || len(r.askedCards()) != 1 || r.ranCount() != 2 {
+		t.Fatalf("replay: %v", res)
+	}
+	b.InteractionID, b.Items[0].Path = "denied", forbidden
+	if _, err := r.n.inspectActionBatch(t.Context(), b); err == nil {
+		t.Fatal("rule denial accepted for approval")
+	}
 }

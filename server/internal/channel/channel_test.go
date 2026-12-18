@@ -419,6 +419,16 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 	}
 }
 
+func TestNoAnswerExplanationIsNotSuccess(t *testing.T) {
+	for _, answer := range []string{"", "No response requested."} {
+		res := Result{Answer: answer}
+		res.MarkNoAnswer(i18n.ZhHans)
+		if res.End != EndError || res.Answer == answer || !strings.Contains(res.Answer, answer) {
+			t.Fatalf("no answer %q: %+v", answer, res)
+		}
+	}
+}
+
 func TestPlaceholder(t *testing.T) {
 	for _, s := range []string{"No response requested.", " no response requested ", "(no content)"} {
 		if !Placeholder(s) {
@@ -444,6 +454,34 @@ func TestAnswerIsTheLastWords(t *testing.T) {
 	}
 	if got := Answer(items[:3]); len(got) != 1 || got[0].Text != "先看看" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The node projects a whole-reply sentinel ("No response requested.") as folded thinking for both background and
+// work-bearing foreground rounds. Answer must still take that sentinel as the terminal answer so channel recovery
+// recognizes the placeholder and explains it instead of dropping the turn as wordless. Ordinary thoughts stay out.
+func TestAnswerTakesANodeFoldedPlaceholder(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Do the check.", ClientMsgID: "feishu-1"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "closed"},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindThinking || got[0].Text != "No response requested." {
+		t.Fatalf("folded placeholder answer = %+v", got)
+	}
+	if !Placeholder(got[0].Text) {
+		t.Fatal("the folded answer must still classify as a placeholder")
+	}
+
+	ordinary := []proto.Item{
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "user", Kind: proto.KindToolResult},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "Checking the logs."},
+	}
+	if got := Answer(ordinary); len(got) != 0 {
+		t.Fatalf("ordinary thinking must not be an answer: %+v", got)
 	}
 }
 
