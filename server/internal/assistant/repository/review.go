@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -53,6 +54,28 @@ func (r ReviewStatus) Merged() bool { return r.State == ReviewMerged }
 // host's link parser recognizes it; otherwise the raw strings are compared.
 func SamePR(a, b string) bool {
 	return a == b || CanonicalPR(a) == CanonicalPR(b)
+}
+
+// otherReviewLinkRe matches a merge-request address the way the report parser
+// does (GitLab-style /merge_requests/ paths on any host).
+var otherReviewLinkRe = lazyre.New(`https?://[^/\s<>"()]+/(?:[^/\s<>"()]+/)+merge_requests/\d+\b`)
+
+// OtherReviewLink reports whether link is a review request on a host other than
+// github.com: a bare merge-request address, or a non-GitHub link the task parser
+// reads as a pull request. Plain github.com /pull URLs are delivery links the
+// caller's own GitHub pattern owns, so they answer false here.
+func OtherReviewLink(link string) bool {
+	if link == "" {
+		return false
+	}
+	if otherReviewLinkRe.FindString(link) == link {
+		return true
+	}
+	identity, parsed, err := ParseTaskLink(link)
+	if err != nil || parsed.Kind != "pull_request" || identity.Provider == "github" {
+		return false
+	}
+	return true
 }
 
 // CanonicalPR returns the canonical pull-request URL when raw parses as one, else raw unchanged.
