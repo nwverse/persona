@@ -57,6 +57,9 @@ func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.Ca
 	if err := json.Unmarshal(p.Event, &a); err != nil {
 		return nil, badRequest(err)
 	}
+	if p.VerifiedOwnerButton {
+		ctx = botcard.WithVerifiedOwnerProof(ctx)
+	}
 	if p.VerifiedOwnerButton && a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
 		ctx = withOwnerFindingDrop(ctx)
 	}
@@ -205,17 +208,32 @@ func (h larkHost) Allowed(l i18n.Lang, f FeishuFeatures, t botTarget) error {
 }
 
 func (h larkHost) StartRun(ctx context.Context, rt assistantwire.ChatResolved, t botTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error {
+	// pvact buttons carry the real card message separately from the stable idempotent client id; thread the answer
+	// under the card without leaking the reserved key into the run's channel ext.
+	replyTo := messageID
+	if ext != nil {
+		if v := ext[botcard.PVactReplyToExt]; v != "" {
+			replyTo = v
+			delete(ext, botcard.PVactReplyToExt)
+		}
+	}
 	r := resolvedTarget{machine: rt.Machine, machineName: rt.MachineName, session: rt.Session, label: rt.Label, secondary: rt.Secondary,
 		main: rt.Main, isNew: rt.IsNew}
-	return h.s.startBotRun(ctx, r, t, messageID, messageID, text, images, probe, reaction, ext, start)
+	return h.s.startBotRun(ctx, r, t, messageID, replyTo, text, images, probe, reaction, ext, start)
 }
 
-// ViewActionReply delivers a persona-view button reply as the owner's message. clientID is the stable per-button
-// identity (run id and client_msg_id); replyTo is the real card message the answer threads under.
-func (h larkHost) ViewActionReply(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, replyTo, clientID, text string) error {
-	r := resolvedTarget{machine: rt.Machine, machineName: rt.MachineName, session: rt.Session, label: rt.Label, secondary: rt.Secondary,
-		main: rt.Main, isNew: rt.IsNew}
-	return h.s.startBotRun(ctx, r, t, clientID, replyTo, text, nil, "", "", nil, nil)
+// PVactKey derives the purpose-specific HMAC key for pvact envelopes from the server secret.key. A missing/unreadable
+// key yields nil, which makes the lark side emit no buttons and reject presses (fail closed).
+func (h larkHost) PVactKey(_ context.Context) []byte {
+	if h.s.secretBox == nil {
+		return nil
+	}
+	key, err := h.s.secretBox.Derive("persona pvact callback v1", 32)
+	if err != nil {
+		h.s.logf("lark: pvact signing key: %v", err)
+		return nil
+	}
+	return key
 }
 
 func (h larkHost) Hello(ctx context.Context) Hello        { return h.s.hello(ctx) }
