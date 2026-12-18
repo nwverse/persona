@@ -47,8 +47,36 @@ that passes attributes through would send the text.
 
 `errreport.ObserveLines` hands each line to telemetry from inside `log.Logger`'s write. The observer must not log, block or call
 into code that may hold a lock while it logs. Asking the hub for its computers' names there would take the fleet lock
-that a machine's own logging can hold. So the names free text hides are read on the exporter's goroutine and cached
-for 30 seconds, never in the logging call.
+that a machine's own logging can hold. So the names free text hides are read on the exporter's goroutine, for each
+export, never in the logging call (#34887).
+
+## A logger prefix before the time stamp hid every line from the parsers (2026-12-19, #35251)
+
+The hub's slot process logs with `log.New(os.Stderr, "[slot a] ", log.LstdFlags)`, so its lines start with the prefix
+and then the time stamp. `errreport` cut a time stamp only at the very start of a line. Telemetry's parsers, which
+expect a message to begin with `traffic minute=` or `send_timing`, then matched nothing. A live hub exported a metric
+request every minute with the resource and no point, and the error rules missed its request lines. A test fed lines
+without the prefix and passed. Feed parsers lines the way the real logger writes them, and take the logger's prefix
+and time stamp off in one place (`errreport.logMessage`) before anything reads the message.
+
+## Keyword error rules need exact counter-examples (2026-12-19, #35245, #35268)
+
+Judging a log line by its words reported `…, 0 failed, 0 put off` as an error. The fixes then had to be exact:
+- `level=` counts only as a line's own leading field. Further on it can be text, such as a quoted close reason.
+- A zero count is only a standalone integer 0. `failed=0` must not match inside `failed=0.5`, and a field's `0` must
+  not be read as the start of a count (`error=0 failure=0`).
+- Go's regexp has no lookahead, so a replacement that consumes the delimiter after one field leaves the next field
+  without the prefix its match needs. Keep the delimiter and repeat the replacement until nothing changes.
+
+Pin every counter-example in a test, the lines that must stay errors as well as the ones that must not.
+
+## One value read by two features (2026-12-19, #35282, #35295)
+
+`hubttft.Timing.Start()` was both the start the latencies count from and the cut-off delivery recovery compares
+transcript lines with (`TriedAt`). Starting a client operation's message timing at its admission was right for the
+latencies and moved recovery's cut-off earlier with it. With a slow admission, an identical earlier message could pass
+as this attempt's and a needed resend was not made. Before changing what a shared value means, find every reader. Two
+meanings get two fields (`Start`, `Sent`).
 
 ## Exercise upgrades with rows older than their checks (#33772)
 
