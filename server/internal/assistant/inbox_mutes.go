@@ -310,16 +310,9 @@ func (s *Service) inboxMuteRoutes() {
 	s.handle("GET /api/v1/inbox/mutes", func(w http.ResponseWriter, r *http.Request) {
 		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "mutes",
 			func(visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) []InboxMute {
-				all := s.listedMutes()
-				if !ext {
-					return all
-				}
-				s.inbox.mu.Lock()
-				defer s.inbox.mu.Unlock()
-				groupVis := inboxVisibleGroupChatsLocked(&s.inbox, visCfg)
-				return inboxcontext.FilterRules(all, func(m InboxMute) bool {
-					return inboxcontext.ExtensionRuleVisible(m.Source, m.Tag, m.Value, visCfg, allowed, groupVis)
-				})
+				return inboxcontext.FilterVisibleRules(s.listedMutes(), ext, s.inbox.mu.Lock, s.inbox.mu.Unlock,
+					func() func(string, string) bool { return inboxVisibleGroupChatsLocked(&s.inbox, visCfg) },
+					func(m InboxMute) (string, string, string) { return m.Source, m.Tag, m.Value }, visCfg, allowed)
 			})
 	})
 	// Mute what an item has under a tag ({"item_id", "tag"}): the value is read off the item.

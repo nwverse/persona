@@ -703,6 +703,29 @@ func VisibleGroupChats[I any](
 	}
 }
 
+// FilterVisibleRules returns all when ext is false, or acquires the book lock once, builds the
+// visible-group lookup, and keeps only rules allowed by ExtensionRuleVisible.
+func FilterVisibleRules[R any](
+	all []R,
+	ext bool,
+	lock, unlock func(),
+	groupVis func() func(source, chatID string) bool,
+	keyOf func(R) (source, tag, value string),
+	visCfg *assistantwire.InboxVisibilityConfig,
+	allowed map[string]bool,
+) []R {
+	if !ext {
+		return all
+	}
+	lock()
+	defer unlock()
+	gv := groupVis()
+	return FilterRules(all, func(r R) bool {
+		src, tag, val := keyOf(r)
+		return ExtensionRuleVisible(src, tag, val, visCfg, allowed, gv)
+	})
+}
+
 // ExtensionRuleVisible reports whether an inbox mute or policy keyed by (source, tag, value)
 // is visible and editable by an extension caller under a live visibility snapshot. Sources without
 // an active visibility boundary are always visible; when a visibility boundary applies to source,

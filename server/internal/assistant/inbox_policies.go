@@ -272,16 +272,9 @@ func (s *Service) inboxPolicyRoutes() {
 	s.handle("GET /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
 		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "policies",
 			func(visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) []InboxPolicy {
-				all := s.listedPolicies()
-				if !ext {
-					return all
-				}
-				s.inbox.mu.Lock()
-				defer s.inbox.mu.Unlock()
-				groupVis := inboxVisibleGroupChatsLocked(&s.inbox, visCfg)
-				return inboxcontext.FilterRules(all, func(p InboxPolicy) bool {
-					return inboxcontext.ExtensionRuleVisible(p.Source, p.Tag, p.Value, visCfg, allowed, groupVis)
-				})
+				return inboxcontext.FilterVisibleRules(s.listedPolicies(), ext, s.inbox.mu.Lock, s.inbox.mu.Unlock,
+					func() func(string, string) bool { return inboxVisibleGroupChatsLocked(&s.inbox, visCfg) },
+					func(p InboxPolicy) (string, string, string) { return p.Source, p.Tag, p.Value }, visCfg, allowed)
 			})
 	})
 	s.handle("POST /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
