@@ -131,21 +131,7 @@ func (n *Node) writeBoundaryBash(ctx context.Context, policy execpolicy.Snapshot
 
 type runtimeMainConversationKey struct{}
 
-type runtimeWriteProfile struct {
-	active     bool
-	sandbox    []string
-	generation int64
-}
-
-func (p runtimeWriteProfile) apply(params map[string]any, h *runtimeConn) {
-	params["assistant_write_boundary"] = p.active
-	if len(p.sandbox) > 0 {
-		params["assistant_sandbox"] = p.sandbox
-	}
-	if h.supportsWriteProfiles() && p.generation > 0 {
-		params["assistant_write_generation"] = p.generation
-	}
-}
+type runtimeWriteProfile = writeboundary.RuntimeProfile
 
 func (h *runtimeConn) supportsWriteProfiles() bool {
 	h.mu.Lock()
@@ -158,11 +144,9 @@ func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd str
 		return runtimeWriteProfile{}, nil
 	}
 	cfg, generation, verified := n.policySnapshot(ctx).Boundary()
-	if !verified {
-		generation = 0 // seed/unfetched/invalidated: never fresh authority on the wire
-	}
-	profile := runtimeWriteProfile{active: !cfg.IsZero(), generation: generation}
-	if !profile.active {
+	active := !cfg.IsZero()
+	profile := writeboundary.NewRuntimeProfile(active, verified, generation, nil)
+	if !active {
 		return profile, nil
 	}
 	if h == nil {
@@ -174,9 +158,11 @@ func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd str
 	if h.agent() != agyAgent || !h.assistantEnvironment() || !supported {
 		return profile, errors.New("main conversation write boundary requires a compatible local Antigravity runtime")
 	}
-	var err error
-	profile.sandbox, err = n.agyWriteSandbox(cfg, cwd)
-	return profile, err
+	sandbox, err := n.agyWriteSandbox(cfg, cwd)
+	if err != nil {
+		return profile, err
+	}
+	return writeboundary.NewRuntimeProfile(true, verified, generation, sandbox), nil
 }
 
 func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id, cwd string, st sessionState, params map[string]any) error {
@@ -184,7 +170,7 @@ func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id,
 	if err != nil {
 		return err
 	}
-	p.apply(params, h)
+	writeboundary.ApplyRuntimeProfile(params, p, h.supportsWriteProfiles())
 	return nil
 }
 
@@ -226,17 +212,16 @@ func (n *Node) refreshRuntimeWriteProfiles(cfg proto.AssistantWriteBoundary, gen
 		if h == nil || !h.supportsWriteProfiles() || h.agent() != agyAgent || !h.assistantEnvironment() {
 			continue
 		}
-		policy := runtimeWriteProfile{active: !cfg.IsZero(), generation: generation}
-		var err error
-		policy.sandbox, err = n.agyWriteSandbox(cfg, n.runtimeAssistantCwd(id, "", st))
+		sandbox, sandboxErr := n.agyWriteSandbox(cfg, n.runtimeAssistantCwd(id, "", st))
+		policy := writeboundary.NewRuntimeProfile(!cfg.IsZero(), true, generation, sandbox)
 		params := map[string]any{"session_id": id, "assistant": true}
-		policy.apply(params, h)
-		if err != nil {
+		writeboundary.ApplyRuntimeProfile(params, policy, h.supportsWriteProfiles())
+		if sandboxErr != nil {
 			params["assistant_write_blocked"] = true
-			n.logf("main conversation %s: could not refresh Antigravity write sandbox: %v", short(id), err)
+			n.logf("main conversation %s: could not refresh Antigravity write sandbox: %v", short(id), sandboxErr)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = h.peer.Call(ctx, "session.modes", params, nil)
+		err := h.peer.Call(ctx, "session.modes", params, nil)
 		cancel()
 		if err != nil {
 			n.logf("main conversation %s: Antigravity write policy refresh: %v", short(id), err)
