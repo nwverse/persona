@@ -15,11 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
-	"github.com/nwverse/persona/server/internal/hooks/readonlyguard"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -414,8 +414,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
-		ix.LoopPathsVerified = !foldMeta && ix.Cwd == in.Cwd && readonlyguard.LoopPaths(in.ToolName, toolInput, in.Cwd)
-		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && readonlyguard.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
+		ix.LoopPathsVerified = !foldMeta && ix.Cwd == in.Cwd && secgate.LoopPaths(in.ToolName, toolInput, in.Cwd)
+		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && secgate.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
 		if foldOK {
 			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
 			ix.ToolInput = foldArgs
@@ -562,7 +562,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 		if i := gateOf(cfg.Gates, cmd); i >= 0 {
 			if gateUsageRequested(args) {
 				_, launch := n.assistantOriginCwd(sid)
-				return true, readonlyguard.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, stCwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
+				return true, secgate.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, stCwd, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
 			}
 			return true, valid && proveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
@@ -580,7 +580,7 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 	if in.MCPServer != nil && in.MCPServer.Name != "" {
 		mcpServer = in.MCPServer.Name
 	}
-	if verdict, enforced := readonlyguard.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced {
+	if verdict, enforced := secgate.EvaluateDispatchReadonly(in.HookEventName, sid, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), in.Cwd, req.ReportOnly, req.DispatchReadonly, lookup, func() error { return n.awaitStateLoaded(ctx) }, classify, n.dir, identity.DataDir(n.home)); enforced {
 		return n.hooks.ReadonlyDecision(ctx, in, verdict, n.reportReadonlyStop)
 	}
 	return nil, false

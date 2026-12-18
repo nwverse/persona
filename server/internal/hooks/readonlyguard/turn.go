@@ -1,3 +1,6 @@
+// Package readonlyguard tracks repeated refusals in runtime hook turns.
+//
+//persona:layer library
 package readonlyguard
 
 import (

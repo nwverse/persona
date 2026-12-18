@@ -3,6 +3,8 @@ package readonlyguard
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 func recordedTool(use, batch string) ToolMessages {
@@ -14,7 +16,7 @@ func TestReadonlyTurnRefusals(t *testing.T) {
 	key := func(command string) DenialKey {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]string{"command": command})
-		verdict := Evaluate("Bash", raw, cwd, nil)
+		verdict := readonlycmd.EvaluateForDispatch(raw, cwd, nil)
 		if verdict.Allowed {
 			t.Fatalf("fixture unexpectedly allowed: %q", command)
 		}
@@ -62,7 +64,7 @@ func TestReadonlyTurnDoesNotStopForUnattributedCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		verdict := Evaluate("Bash", raw, cwd, nil)
+		verdict := readonlycmd.EvaluateForDispatch(raw, cwd, nil)
 		if verdict.Allowed || verdict.Code != "deny_shell_syntax" || verdict.Subject != "Bash" {
 			t.Fatalf("fixture %d: want an unattributed shell refusal, got %+v", i, verdict)
 		}
@@ -88,10 +90,7 @@ func TestReadonlyTurnStopsOnlyAcrossAssistantMessages(t *testing.T) {
 				{"use-3", "next-message", tc.second},
 			} {
 				raw := json.RawMessage(call.input)
-				verdict := Evaluate(tc.tool, raw, t.TempDir(), nil)
-				if verdict.Allowed {
-					t.Fatal("fixture must be denied")
-				}
+				verdict := readonlycmd.Verdict{Code: "write_denied", Subject: tc.tool}
 				want := i == 2
 				if stop, alert := turn.Refuse("", call.id, recordedTool(call.id, call.batch), RefusalKey(tc.tool, verdict, raw)); stop != want || alert != want {
 					t.Fatalf("%s: stop=%v alert=%v, want %v", call.id, stop, alert, want)
@@ -119,7 +118,7 @@ func TestReadonlyTurnRequiresKnownMessageBoundary(t *testing.T) {
 func TestReadonlyStopsOnSixthCallAfterDelayedBoundary(t *testing.T) {
 	var turn Turn
 	turn.SetLimit(8) // Show that the recovered boundary works before the cap.
-	find := RefusalKey("Bash", Evaluate("Bash", json.RawMessage(`{"command":"find . -fprint /dev/null"}`), t.TempDir(), nil), nil)
+	find := RefusalKey("Bash", readonlycmd.EvaluateForDispatch(json.RawMessage(`{"command":"find . -fprint /dev/null"}`), t.TempDir(), nil), nil)
 	calls := []struct {
 		key      DenialKey
 		messages ToolMessages

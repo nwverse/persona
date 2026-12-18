@@ -24,14 +24,14 @@ import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
 import { MessageBody } from "../../ui/MessageBody";
-import { messageStream } from "./MessageStream";
-import { useMessageProcessBlocks } from "./message-display-mode";
+import { messageStream } from "../shell/chat/MessageStream";
+import { useMessageProcessBlocks } from "../shell/chat/message-display-mode";
 import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-card-actions";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
 import { CardReplyNote } from "./CardReplyNote";
-import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
+import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "../shell/chat/Messages";
 import { ModelChangeDivider } from "./ModelChangeDivider";
 import { ReplyModelLabel } from "./ReplyModel";
 import type { ReplyModel } from "../../lib/model-change";
@@ -44,7 +44,7 @@ import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
-import { MessageActions } from "./MessageActions";
+import { MessageActions } from "../shell/chat/MessageActions";
 import { replyTranslationId } from "../../lib/reply-translation-memory";
 import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
@@ -517,7 +517,7 @@ export const SegmentView = memo(function SegmentView({
   live,
   mid,
   sid,
-  streaming,
+  streaming: incomingStreaming,
   batchedWords,
   expandFold,
   beforeWords,
@@ -590,7 +590,10 @@ export const SegmentView = memo(function SegmentView({
   if (live) wasLive.current = true;
   const workAnswer = useRef<HTMLDivElement>(null);
   const replyAnswer = useRef<HTMLDivElement>(null);
-  const last = steps.at(-1);
+  const last = steps.findLast((s) => s.kind !== "thinking" || Boolean(s.item.text?.trim()));
+  // A finished segment that already holds its persisted non-narration final reply must never let a
+  // stale streaming/ended preview retire that final answer into the collapsed work group.
+  const streaming = !live && last?.kind === "text" && !last.item.narration ? undefined : incomingStreaming;
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
     () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),

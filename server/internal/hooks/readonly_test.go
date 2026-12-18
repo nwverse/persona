@@ -53,7 +53,7 @@ func TestReadonlyDecisionKeepsHookResponseAndReport(t *testing.T) {
 	report := func(_ context.Context, _ string, raw json.RawMessage) { reports <- raw }
 	in := hookwire.Input{SessionID: "abcdef12", AgentID: "child", ToolName: "Edit", HookEventName: "PreToolUse",
 		ToolInput: hookwire.Payload(`{"file_path":"private-input"}`)}
-	verdict := readonlyguard.Evaluate(in.ToolName, json.RawMessage(in.ToolInput), t.TempDir(), nil)
+	verdict := readonlycmd.Verdict{Code: "write_denied", Subject: in.ToolName}
 	if _, blocked := turns.ReadonlyDecision(t.Context(), in, verdict, report); !blocked {
 		t.Fatal("Edit was allowed")
 	}

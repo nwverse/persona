@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -16,7 +17,7 @@ func readonlyRetryLimit(v Settings) int {
 
 func agentRuntimeSettings(cfg Settings, policy assistantwire.AgyIdleCompaction) assistantwire.AgentRuntimeSettings {
 	return assistantwire.AgentRuntimeSettings{AgyIdleCompaction: policy, ReadonlyRetryLimit: readonlyRetryLimit(cfg),
-		WorktreeBuildCache: cfg.WorktreeBuildCache != nil && *cfg.WorktreeBuildCache}
+		WorktreeBuildCache: cfg.on(featurechannel.FeatureWorktreeBuildCache())}
 }
 
 func (s *Service) setReadonlyRetryLimit(ctx context.Context, raw json.RawMessage) (*ownChange, error) {

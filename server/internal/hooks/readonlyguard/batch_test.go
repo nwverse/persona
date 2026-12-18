@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 func TestToolMessageFindsAssistantMessageAcrossTranscriptRows(t *testing.T) {
@@ -78,7 +80,7 @@ func TestReadonlyRetryWithUnflushedClaudeToolCalls(t *testing.T) {
 			t.Fatalf("%s: the current tool call must still be unflushed", tc.use)
 		}
 		input := []byte(tc.input)
-		verdict := Evaluate("Bash", input, dir, nil)
+		verdict := readonlycmd.EvaluateForDispatch(input, dir, nil)
 		if verdict.Allowed || verdict.Code != "deny_command_unproven" {
 			t.Fatalf("%s: unexpected verdict %+v", tc.use, verdict)
 		}
