@@ -32,6 +32,8 @@ func newReconcileFixture(snapshots ...w.JobSnapshot) *reconcileFixture {
 	}
 }
 
+func (f *reconcileFixture) JobStore() Store { return f }
+
 func (f *reconcileFixture) HistorySupervisedJobs(context.Context) ([]w.Job, error) {
 	if f.readError != nil {
 		return nil, f.readError
