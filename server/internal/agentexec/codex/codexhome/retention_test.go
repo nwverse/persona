@@ -29,6 +29,7 @@ func TestTemporaryHomeUsesTheTempRootAndSymlinks(t *testing.T) {
 func TestStaleDiscoveredHomesKeepsDefaultLiveAndRecentHomes(t *testing.T) {
 	root := t.TempDir()
 	now := time.Now()
+	oldTime := now.Add(-30 * 24 * time.Hour)
 	mk := func(name string, modTime time.Time) string {
 		home := filepath.Join(root, name)
 		if err := os.MkdirAll(home, 0o700); err != nil {
@@ -49,7 +50,7 @@ func TestStaleDiscoveredHomesKeepsDefaultLiveAndRecentHomes(t *testing.T) {
 	if err := os.WriteFile(rollout, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(withRollout, old, old); err != nil {
+	if err := os.Chtimes(withRollout, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
 	live := mk("live", now.Add(-30*24*time.Hour))
@@ -60,7 +61,7 @@ func TestStaleDiscoveredHomesKeepsDefaultLiveAndRecentHomes(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(withAppDB, "state_1.sqlite"), now, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(withAppDB, old, old); err != nil {
+	if err := os.Chtimes(withAppDB, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
 	def := mk("default", now.Add(-30*24*time.Hour))
