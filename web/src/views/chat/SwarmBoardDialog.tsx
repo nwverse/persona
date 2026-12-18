@@ -26,6 +26,7 @@ import {
   type SwarmPlanThread,
 } from "../../lib/swarm-board";
 import { Button, IconButton, Loading, Spinner } from "../../ui/atoms";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { useEscapeClose, useModalFocus } from "../../ui/overlay";
@@ -470,19 +471,17 @@ export function SwarmBoardDialog({
                 </div>
                 {goalLine && (
                   <div className="sb-goal-line-wrap">
-                    <div className="sb-goal-line" data-clamped={(goalIsLong && !goalExpanded) || undefined}>
+                    <div id={`${titleId}-goal`} className="sb-goal-line" data-clamped={(goalIsLong && !goalExpanded) || undefined}>
                       {goalLine}
                     </div>
                     {goalIsLong && (
-                      <button
-                        type="button"
-                        className="sb-goal-toggle"
-                        aria-expanded={goalExpanded}
+                      <DisclosureButton
+                        kind="full"
+                        open={goalExpanded}
+                        controls={`${titleId}-goal`}
                         data-swarm-toggle-goal
-                        onClick={() => setGoalExpanded((v) => !v)}
-                      >
-                        {goalExpanded ? t("chat-swarmboard.collapse_goal") : t("chat-swarmboard.expand_goal")}
-                      </button>
+                        onToggle={() => setGoalExpanded((v) => !v)}
+                      />
                     )}
                   </div>
                 )}
@@ -814,7 +813,7 @@ export function SwarmBoardDialog({
                             )}
                           </div>
 
-                          <div className="sb-msg-body-wrap" data-collapsed={collapsed || undefined}>
+                          <div id={`${titleId}-message-${msg.seq}`} className="sb-msg-body-wrap" data-collapsed={collapsed || undefined}>
                             <MarkdownOnDemand
                               text={msg.text}
                               mid={board?.machine_id || target.mid}
@@ -824,16 +823,14 @@ export function SwarmBoardDialog({
                           </div>
 
                           {long && (
-                            <button
-                              type="button"
-                              className="sb-msg-toggle"
-                              aria-expanded={expanded}
-                              data-swarm-toggle-msg={msg.seq}
-                              onClick={() => setExpandedSeqs((prev) => ({ ...prev, [msg.seq]: !prev[msg.seq] }))}
-                            >
-                              <Icon name="chevron" size={12} className="sb-msg-toggle-icon" />
-                              <span>{expanded ? t("chat-swarmboard.collapse_message") : t("chat-swarmboard.expand_message")}</span>
-                            </button>
+                            <DisclosureButton
+                              kind="full"
+                              className="self-start"
+                              open={expanded}
+                              controls={`${titleId}-message-${msg.seq}`}
+                              data-swarm-toggle-msg={String(msg.seq)}
+                              onToggle={() => setExpandedSeqs((prev) => ({ ...prev, [msg.seq]: !prev[msg.seq] }))}
+                            />
                           )}
                         </article>
                       );
