@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -71,8 +72,11 @@ func (s *Service) turnSettling(machine, id string, now time.Time) bool {
 // recording that says no language of its own are written in.
 func (s *Service) kbOwnerLanguage() i18n.Lang { return s.lang(s.runCtx()) }
 
-// recordingHost is the core as the recording module reaches it (recordinghost.Host).
-type recordingHost struct{ s *Service }
+// recordingHost is the core as the recording module reaches it (recordinghost.Host), with the resident book's SessionPort embedded.
+type recordingHost struct {
+	s *Service
+	meetingbook.Port
+}
 
 var _ recordinghost.Host = recordingHost{}
 
@@ -241,17 +245,6 @@ func (h recordingHost) LastSeq(ctx context.Context, machine, sid string) int {
 	return h.s.lastSeq(ctx, machine, sid)
 }
 
-func (h recordingHost) GuestOf(ctx context.Context, machine, session string) ([]string, bool, error) {
-	return h.s.guestOf(ctx, machine, session)
-}
-func (h recordingHost) RoomOf(ctx context.Context, machine, session string) (string, bool, error) {
-	return h.s.roomOf(ctx, machine, session)
-}
-func (h recordingHost) GuestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error {
-	return h.s.guestSetRoom(ctx, machine, id, recording, tools...)
-}
-func (h recordingHost) GuestDrop(ctx context.Context, id string) error { return h.s.guestDrop(ctx, id) }
-func (h recordingHost) IsRoom(session string) bool                     { return h.s.isRoom(session) }
 func (h recordingHost) ConversationOrigins() (map[string]recordinghost.Origin, bool) {
 	m, ok := h.s.conversationOrigins()
 	if !ok {

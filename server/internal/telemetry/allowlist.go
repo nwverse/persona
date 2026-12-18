@@ -51,8 +51,45 @@ var (
 // resourceKeys are the resource's, in the order the allowlist shows them.
 var resourceKeys = []key{keyServiceName, keyServiceVersion, keyEnvironment, keyInstance}
 
-// spanNames are the span names telemetry may send besides "<METHOD> <route>" for a route template.
+// spanNames are the span names telemetry may send besides "<METHOD> <route>" for a route template; listedSpan fills it.
 var spanNames = map[string]bool{}
+
+func listedSpan(name string) string {
+	if spanNames[name] {
+		panic("telemetry: span " + name + " listed twice")
+	}
+	spanNames[name] = true
+	return name
+}
+
+// The web app's own timings, which it sends to its manager while telemetry is on (WebMeasure): its page loads, its
+// largest paint, its slowest interaction, its long frames, and how much its layout shifted.
+var (
+	keyWebMeasure = listed(key{name: "persona.web.measure", kind: kindEnum,
+		values: []string{"dom_ready", "inp", "lcp", "load", "long_frame", "ttfb"}})
+
+	metricWebTiming = listedMetric(metricDef{name: "persona.web.timing", unit: "ms", kind: "histogram",
+		desc: "The web app's timings: page load (ttfb, dom_ready, load), largest paint, slowest interaction, long frames",
+		keys: []key{keyWebMeasure}})
+	metricWebShift = listedMetric(metricDef{name: "persona.web.layout_shift", unit: "1", kind: "histogram",
+		desc: "The web app's cumulative layout shift per page, in thousandths"})
+)
+
+// A message the hub sends to an Agent (sends.go): the whole send, and its phases.
+var (
+	spanSend       = listedSpan("message.send")
+	spanProcessing = listedSpan("message.processing")
+	spanAdmission  = listedSpan("message.admission")
+	spanPrepare    = listedSpan("message.prepare")
+	spanDeliver    = listedSpan("message.deliver")
+
+	keySendOutcome = listed(key{name: "persona.send.outcome", kind: kindEnum, values: []string{"failed", "ok", "unfinished"}})
+
+	metricFeedback = listedMetric(metricDef{name: "persona.message.feedback", unit: "ms", kind: "histogram",
+		desc: "Time from the hub receiving a message to telling the apps it is Processing (feedback latency)"})
+	metricExecution = listedMetric(metricDef{name: "persona.message.execution", unit: "ms", kind: "histogram",
+		desc: "Time from the hub receiving a message to the Agent having it (execution latency)"})
+)
 
 // metricDef is one instrument telemetry may send: its name, unit, kind and description, and the keys its points
 // may carry.
