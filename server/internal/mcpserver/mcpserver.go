@@ -224,10 +224,15 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			default:
 				reply(res)
 			}
-			// Start only after the first successful list was sent. Older nodes/managers
-			// return no revision and retain their original one-shot behavior.
-			if listed != nil && listed.Revision != "" && !watching && werr == nil {
+			// A revisioned list starts the long poll. A failed first list starts bootstrap recovery too, so a slow
+			// hub cannot leave this session without tools for its whole lifetime. An older node that answered without
+			// a revision keeps its original one-shot behavior.
+			if req.Method == "tools/list" && !watching && werr == nil && (listed == nil || listed.Revision != "") {
 				watching = true
+				initial := toolSnapshot{}
+				if listed != nil {
+					initial = *listed
+				}
 				wg.Add(1)
 				go func(snapshot toolSnapshot) {
 					defer wg.Done()
@@ -236,7 +241,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 						defer mu.Unlock()
 						updateTools()
 					})
-				}(*listed)
+				}(initial)
 			}
 		}()
 	}
@@ -445,11 +450,11 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, toolsListTimeout)
 		defer cancel()
 		snapshot, err := listTools(ctx)
 		if err != nil {
-			return nil, &rpcError{Code: -32603, Message: "Persona tools are unavailable: " + err.Error()}
+			return nil, &rpcError{Code: -32603, Message: "Persona tools are unavailable: " + describeDiscoveryError(err).Error()}
 		}
 		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
 			flag.Store(snapshot.OpIDDedup)
@@ -605,6 +610,7 @@ func checkCallParams(name *string, args *json.RawMessage) *rpcError {
 var (
 	dialNode             = nodeclient.DialInterruptible
 	retryEvery           = 500 * time.Millisecond
+	toolsListTimeout     = 15 * time.Second
 	afterInflightCleanup func(key string)
 )
 
@@ -696,6 +702,11 @@ func listTools(ctx context.Context) (toolSnapshot, error) {
 		}
 		select {
 		case <-ctx.Done():
+			// Preserve a missing-node diagnosis. Any other failure that ran into the deadline is a discovery timeout
+			// or cancellation, not evidence that the node itself refused the connection.
+			if !errors.Is(err, nodeclient.ErrNoNode) && ctx.Err() != nil {
+				err = ctx.Err()
+			}
 			return toolSnapshot{}, err
 		case <-time.After(retryEvery):
 		}
@@ -713,6 +724,26 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		return toolSnapshot{}, err
 	}
 	return directory.accept(generation, next)
+}
+
+// errDiscoveryTimeout and errDiscoveryCanceled mark an error already translated for the MCP caller, so the list
+// retry loop and the RPC handler can both describe it without stacking the same explanation.
+var (
+	errDiscoveryTimeout  = errors.New("Persona tool discovery timed out while waiting for the node or hub; the MCP server keeps retrying in the background")
+	errDiscoveryCanceled = errors.New("Persona tool discovery was cancelled")
+)
+
+func describeDiscoveryError(err error) error {
+	switch {
+	case errors.Is(err, errDiscoveryTimeout), errors.Is(err, errDiscoveryCanceled):
+		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", errDiscoveryTimeout, err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w: %w", errDiscoveryCanceled, err)
+	default:
+		return err
+	}
 }
 
 func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapshot, error) {
@@ -742,7 +773,14 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	}
 	line, err := dialNode(ctx, req)
 	if err != nil {
-		return toolSnapshot{}, fmt.Errorf("Persona node is not reachable: %w", err)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			return toolSnapshot{}, describeDiscoveryError(err)
+		case errors.Is(err, nodeclient.ErrNoNode):
+			return toolSnapshot{}, fmt.Errorf("Persona node is not reachable: %w", err)
+		default:
+			return toolSnapshot{}, fmt.Errorf("Persona node tool discovery failed: %w", err)
+		}
 	}
 	var res assistantwire.MCPLocalToolsReply
 	if err := json.Unmarshal(line, &res); err != nil {

@@ -30,6 +30,11 @@ func Query(input json.RawMessage, session string, assistant, guest bool) assista
 	return params
 }
 
+// PrewarmQuery builds the ordinary discovery snapshot a runtime launch can warm before its first MCP list.
+func PrewarmQuery(session string, assistant bool) assistantwire.MCPToolsQuery {
+	return assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(session), Assistant: assistant, WithVisibility: true}
+}
+
 func Clone(res assistantwire.MCPToolsReply) assistantwire.MCPToolsReply {
 	out := res
 	out.SOTALoading = slices.Clone(res.SOTALoading)

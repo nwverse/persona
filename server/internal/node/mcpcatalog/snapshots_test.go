@@ -46,3 +46,28 @@ func TestSnapshotRetention(t *testing.T) {
 		t.Fatal("obsolete snapshot retained")
 	}
 }
+
+func TestPrewarmQueryUsesTheCacheableAssistantSnapshot(t *testing.T) {
+	for _, assistant := range []bool{true, false} {
+		query := PrewarmQuery("chat", assistant)
+		if query.SessionID != "chat" || query.Assistant != assistant || !query.WithVisibility ||
+			query.CatalogOnly || query.Revision != "" || query.Guest {
+			t.Fatalf("prewarm query = %+v", query)
+		}
+		key, ok := CacheKey(query)
+		if !ok {
+			t.Fatalf("prewarm query is not cacheable: %+v", query)
+		}
+		var cache Snapshots
+		now := time.Unix(100, 0)
+		cache.Put(key, 1, 1, assistantwire.MCPToolsReply{Revision: "r1"}, now)
+		if _, hit := cache.Get(key, 1, 1, now); !hit {
+			t.Fatal("prewarmed snapshot did not survive the ordinary cache path")
+		}
+		probe := query
+		probe.CatalogOnly = true
+		if _, ok := CacheKey(probe); ok {
+			t.Fatal("the launch catalog probe must not read or replace the prewarmed snapshot")
+		}
+	}
+}
