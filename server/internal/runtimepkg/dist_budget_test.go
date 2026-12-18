@@ -731,9 +731,10 @@ func TestDistBudget(t *testing.T) {
 	// 527,250 B packed, the exact ceiling below (Go 1.27.1).
 	// Redacted Antigravity queue rejection and deduplicated reconciliation logs (#35019) add
 	// 714 B packed (526,868 B -> 527,582 B, exact measured ceiling, Go 1.27.1).
-	// The cold-MCP delta coexists with #34785 and #35019 on the merged tree; the combined tree
-	// measures 527,953 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 527_953
+	// The cold-MCP delta coexists with #34785, #35019 and the transcoded-JPEG receipt change
+	// (#35016) on the merged tree; the combined tree measures 528,157 B packed, the exact ceiling
+	// below (Go 1.27.1).
+	const budget = 528_157
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
