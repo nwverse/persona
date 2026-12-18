@@ -789,12 +789,28 @@ test('dual-digest fullContent rejects mismatched identity, source, status, and t
     assert.equal(fx.q.lookup(SESSION, fx.input.clientMsgId), 'uncertain')
   }
   {
-    // 1c. Compact (no ID, truncated) + Full (same text, status: CANCELLED).
-    const fx = nativeQueue(t, text)
-    const compact = { ...fx.step, content: compactContent, truncated_fields: ['content'] }
-    writeFileSync(join(fx.logs, 'transcript_full.jsonl'), JSON.stringify({ ...fx.step, content: fullExport, status: 'CANCELLED' }) + '\n')
-    assert.equal(await fx.check([compact]), undefined)
-    assert.equal(fx.q.lookup(SESSION, fx.input.clientMsgId), 'uncertain')
+    // 1c. Compact (no ID, truncated) + Full (same text, cancelled status in short or Cortex enum form).
+    {
+      const fx = nativeQueue(t, text)
+      const compact = { ...fx.step, content: compactContent, truncated_fields: ['content'] }
+      writeFileSync(join(fx.logs, 'transcript_full.jsonl'), JSON.stringify({ ...fx.step, content: fullExport, status: 'CANCELLED' }) + '\n')
+      assert.equal(await fx.check([compact]), undefined)
+      assert.equal(fx.q.lookup(SESSION, fx.input.clientMsgId), 'uncertain')
+    }
+    for (const status of ['CANCELLED', 'CANCELED', 'CORTEX_STEP_STATUS_CANCELLED', 'CORTEX_STEP_STATUS_CANCELED']) {
+      const fx = nativeQueue(t, text)
+      const compact = { ...fx.step, content: compactContent, truncated_fields: ['content'], status }
+      writeFileSync(join(fx.logs, 'transcript_full.jsonl'), JSON.stringify({ ...fx.step, content: fullExport, status }) + '\n')
+      assert.equal(await fx.check([compact]), undefined, status)
+      assert.equal(fx.q.lookup(SESSION, fx.input.clientMsgId), 'uncertain', status)
+
+      // Full step with explicit client_msg_id and cancelled status must not pair with a compact record via compatibleFullRecord.
+      const fxFull = nativeQueue(t, text)
+      writeFileSync(join(fxFull.logs, 'transcript.jsonl'), JSON.stringify({ ...fxFull.step, content: compactContent, truncated_fields: ['content'], status }) + '\n')
+      const fullStep = { ...fxFull.step, content: fullExport, status, client_msg_id: fxFull.input.clientMsgId }
+      assert.deepEqual(await fxFull.check([fullStep]), [], status)
+      assert.equal(fxFull.q.clientMsgId(SESSION, fxFull.step.step_index, cleanUserText(compactContent), 1, fxFull.step.created_at), undefined, `${status} must not attach compact digest`)
+    }
   }
   {
     // 1d. Compact (explicit ID, truncated) + Full (no ID, completely different text): confirms compact only, never attaches unrelated full text digest.
@@ -3471,6 +3487,80 @@ test('cold queue preserves input for editing without serializing the original ex
   assert.deepEqual(history.prompts(), ['Opening turn'])
 })
 
+test('routine Assistant env and native channel still produce a resume key and Send Now recovers', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  // The node injects a session-scoped Assistant environment and a native channel on every send.
+  // Neither is a secret/authority that may veto recovery for an ordinary Assistant conversation.
+  await queue('With runtime env', 'env-one', {
+    env: { PERSONA_SPACE: 'assistant-space', PERSONA_ASSISTANT_BIN: '/tmp/persona-bin', PATH: '/usr/bin' },
+    channel: { id: 'native', auth_mode: 'oauth' },
+  })
+  await queue('Second plain', 'env-two')
+  await until('both queued before shutdown', () => fx.row()?.queued?.length === 2)
+  const snapshot = () => JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.ok(snapshot().inputs.every(i => typeof i.resumeKey === 'string' && i.resumeKey.length === 64))
+  assert.doesNotMatch(readFileSync(journal(), 'utf8'), /assistant-space|persona-bin/)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['With runtime env', 'Second plain'])
+  await call('session.queue.send_now')
+  await until('env-bearing head resumed', () => history.prompts().length === 2, SLOW)
+  history.input('With runtime env')
+  history.reply('Env ok')
+  history.respond(1)
+  await until('second head resumed', () => history.prompts().length === 3, SLOW)
+  history.input('Second plain')
+  history.reply('Plain ok')
+  history.respond(2)
+  await until('queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'With runtime env', 'Second plain'])
+})
+
+test('legacy journal entries without resumeKey migrate on explicit Send Now instead of locking the queue', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Legacy one', 'legacy-one')
+  await queue('Legacy two', 'legacy-two')
+  await until('both queued before shutdown', () => fx.row()?.queued?.length === 2)
+  // Reproduce journals written before routine Assistant settings earned a resume key: strip every key.
+  await fx.runtime.stop()
+  const path = journal()
+  const legacy = JSON.parse(readFileSync(path, 'utf8'))
+  assert.ok(legacy.inputs.length === 2)
+  for (const input of legacy.inputs) delete input.resumeKey
+  writeFileSync(path, JSON.stringify(legacy))
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['Legacy one', 'Legacy two'])
+  // The first explicit Send Now must migrate and dispatch the whole FIFO queue, not throw queue_changed.
+  await call('session.queue.send_now')
+  await until('legacy head sent after migration', () => history.prompts().length === 2, SLOW)
+  history.input('Legacy one')
+  history.reply('One')
+  history.respond(1)
+  await until('legacy second sent', () => history.prompts().length === 3, SLOW)
+  history.input('Legacy two')
+  history.reply('Two')
+  history.respond(2)
+  await until('legacy queue drained', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Legacy one', 'Legacy two'])
+  // Migration persists the current fingerprint for the surviving entries.
+  const migrated = JSON.parse(readFileSync(journal(), 'utf8'))
+  assert.ok(migrated.inputs.every(i => typeof i.resumeKey === 'string' && i.resumeKey.length === 64))
+})
+
+test('a stored resumeKey that no longer matches current settings still refuses Send Now for review', async t => {
+  const { fx, history, call, queue, journal } = await heldQueue(t)
+  await queue('Settings drifted', 'drift-one')
+  await until('queued before shutdown', () => fx.row()?.queued?.length === 1)
+  await fx.runtime.stop()
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.match(data.inputs[0].resumeKey, /^[0-9a-f]{64}$/)
+  data.inputs[0].resumeKey = '0'.repeat(64) // A different settings/authority fingerprint.
+  writeFileSync(path, JSON.stringify(data))
+  await fx.restart()
+  await assert.rejects(call('session.queue.send_now'), { code: 'queue_changed', data: { delivered: 'none' } })
+  assert.deepEqual(history.prompts(), ['Opening turn'])
+})
+
 test('cold queue returns main Assistant inputs for a fresh node request in order', async t => {
   const { fx, history, call, queue } = await heldQueue(t)
   // The node includes its write policy even when the boundary is currently disabled.
@@ -3693,6 +3783,42 @@ test('incompatible queue heads are refused for background work and left to the h
       assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
     })
   }
+})
+
+// #33670: when an incompatible assistant head expires and leaves the queue, PromptSession.next() must immediately
+// re-evaluate the newly promoted head so a compatible follow-up hands off instead of parking without a timer.
+test('compatible follow-up hands off immediately after an incompatible assistant head expires', async (t) => {
+  const fx = await startFixture(t, {}, {
+    promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 120,
+  })
+  const history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Hold the native request' })
+  await until('initial prompt written', () => history.prompts().length === 1)
+  history.input('Hold the native request')
+  history.reply('The foreground reply is complete.')
+  await until('foreground releases before the native reply', () => fx.row()?.status === 'done' && history.marker())
+
+  const firstText = 'Incompatible head.'
+  const secondText = 'Compatible follow-up.'
+  const first = fx.n.peer.call('session.send', {
+    session_id: fx.pid, assistant: true, text: firstText, client_msg_id: 'q-incompat', model: 'other-model',
+  })
+  await until('incompatible head queued', () => fx.row()?.queued?.[0] === firstText)
+  const second = fx.n.peer.call('session.send', {
+    session_id: fx.pid, assistant: true, text: secondText, client_msg_id: 'q-compat',
+  })
+
+  await assert.rejects(first, BACKGROUND_BUSY)
+  await until('compatible follow-up hands off onto the open prompt', () => history.prompts().length === 2, 1_500)
+  await second
+  assert.deepEqual(history.prompts(), ['Hold the native request', secondText])
+  assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
+
+  history.input(secondText)
+  history.reply('Follow-up finished.')
+  await until('follow-up settles', () => fx.row()?.status === 'done' && !fx.row().queued)
+  history.respond(0)
+  await until('the native request ends', () => fx.runtime.idle(), SLOW)
 })
 
 // A message already answered queued stays queued behind the background work. Send now says why and changes nothing

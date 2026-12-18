@@ -26,6 +26,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/execpolicy"
+	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,7 +46,7 @@ type apiSeen struct {
 
 // portProbeAgents are the User-Agents of the port probe of any node a machine may run: today's, and that of a node
 // installed before the Persona-only rename (#6079), which keeps sending it until it is replaced.
-var portProbeAgents = []string{portProbeAgent, compat.PortProbeAgent}
+var portProbeAgents = []string{localport.Agent, compat.PortProbeAgent}
 
 func isFakeAPICardContextPath(p string) bool {
 	parts := strings.Split(strings.Trim(p, "/"), "/")
@@ -103,7 +104,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 // runs the agents, the node probes the tests' servers too, and a count of the API's requests saw one more.
 func TestFakeAPIIgnoresPortProbes(t *testing.T) {
 	api := newFakeAPI(t)
-	if got := probePort(context.Background(), portOf(t, api.URL), "127.0.0.1"); !got.http {
+	if got := localport.Probe(context.Background(), portOf(t, api.URL), "127.0.0.1"); !got.HTTP() {
 		t.Fatalf("the probe did not reach the API: %+v", got)
 	}
 	// A node installed before the rename probes the same way under its old name.
@@ -410,7 +411,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 	api := newFakeAPI(t)
 	keeper := newAssistantKeeper()
 	discard := log.New(io.Discard, "", 0)
-	first := &Node{dir: t.TempDir(), keeper: keeper, logger: discard}
+	first := &Node{dir: t.TempDir(), keeperState: keeper, logger: discard}
 	first.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	t.Cleanup(func() { first.gates().close() })
 	base, release, err := first.gates().open("ex", "")
@@ -418,7 +419,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	next := &Node{dir: t.TempDir(), keeper: keeper, logger: discard}
+	next := &Node{dir: t.TempDir(), keeperState: keeper, logger: discard}
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	next.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_TOKEN"] = "rotated" })
 	next.grantGateCalls(next.policy.Snapshot(), next.policyConfig(), "", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard})
@@ -680,6 +681,18 @@ func TestGateProxyTellsTheManagerOfWritesTheAPITook(t *testing.T) {
 	}
 	if len(n2) != 2 || kinds[proto.LarkThroughCard] != "s-proc" || kinds[proto.LarkThroughRule] != "s-proc" {
 		t.Fatalf("the writes a card and a rule both cover: %+v", n2)
+	}
+	// Agent API gates carry the resolved routed account selector onto proto.LarkSent.Account.
+	n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].PathPrefix = "/agent/v1" })
+	if code, _ := send(t, "POST", base+"/agent/v1/notes/n3", `{"text":"hdr"}`, "X-Example-Account", "acct-work"); code != http.StatusOK {
+		t.Fatalf("header-routed agent write: %d", code)
+	}
+	if code, _ := send(t, "POST", base+"/agent/v1/notes/n4?ol_account=2", `{"text":"qry"}`); code != http.StatusOK {
+		t.Fatalf("query-routed agent write: %d", code)
+	}
+	gotAcct := hub.reports(t, 7)
+	if gotAcct["/notes/n3"].Account != "acct-work" || gotAcct["/notes/n4"].Account != "2" {
+		t.Fatalf("routed LarkSent.Account = (%q, %q), want (acct-work, 2)", gotAcct["/notes/n3"].Account, gotAcct["/notes/n4"].Account)
 	}
 }
 
@@ -2211,8 +2224,8 @@ func TestGateURLQueryLiteralDollarNeedsNoExpansion(t *testing.T) {
 	if !ok || deny != "" {
 		t.Fatalf("parseGateCall = ok %v, deny %q", ok, deny)
 	}
-	if c.queryUnknown || c.Query != "a=cost%24" {
-		t.Errorf("parseGateCall query = %q, unknown %v; want literal dollar a=cost%%24", c.Query, c.queryUnknown)
+	if c.QueryUnknown || c.Query != "a=cost%24" {
+		t.Errorf("parseGateCall query = %q, unknown %v; want literal dollar a=cost%%24", c.Query, c.QueryUnknown)
 	}
 }
 
@@ -2535,7 +2548,7 @@ func TestGateURLQueryStdinCannotBeConfirmed(t *testing.T) {
 }
 
 func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
-	snapshot := p.cur.Load().policy.Snapshot()
+	snapshot := p.cur.Load().gateStore().Snapshot()
 	for _, gate := range snapshot.Config().Gates {
 		if gate.Command == command {
 			p.issue(snapshot, gate, session, c, through, time.Now())

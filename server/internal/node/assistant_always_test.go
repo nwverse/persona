@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // An assistant conversation's permission card names what "Always allow in this session" grants, for the hub to keep past the process
@@ -27,11 +28,11 @@ func TestPermissionHookAlwaysKeys(t *testing.T) {
 	fh.mu.Unlock()
 	const assistant, agent = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	n.mu.Lock()
-	n.procs[assistant] = &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})}
+	n.processes.Register(assistant, "", &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})})
 	n.mu.Unlock()
 	hook := func(session string) any {
 		t.Helper()
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: "mcp__computer__click",
+		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: wireids.SessionID(session), ToolName: "mcp__computer__click",
 			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4]), ToolInput: hookwire.Payload(`{"x":1}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -160,11 +161,11 @@ func TestPermissionHookAlwaysFileScope(t *testing.T) {
 	fh.mu.Unlock()
 	const assistant, agent = "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"
 	n.mu.Lock()
-	n.procs[assistant] = &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})}
+	n.processes.Register(assistant, "", &assistantProc{id: assistant, agent: "claude", exited: make(chan struct{})})
 	n.mu.Unlock()
 	call := func(session, tool string) string {
 		t.Helper()
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: tool,
+		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: wireids.SessionID(session), ToolName: tool,
 			ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + tool), ToolInput: hookwire.Payload(`{"file_path":"/home/me/work/report.md"}`)})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -191,6 +191,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `imessagewire` | What the extension manager, the node and the iMessage connector module pass (manager.json's `imessage` section, the `Caller` to a Mac's node and its errors) and the `Remote` the manager drives and the node's `connector.*` handler (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `mailwire` | What the extension manager and the mail module pass (accounts, messages, sends) and the `Service` the manager reaches mail through (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `modapi` | The feature-module contract: a module's manifest, its registration and the `Host` it reaches the core through (`docs/architecture/core-and-modules.md`) |
+| `outboundhookwire` | The neutral outbound hook contract: `Surface`/`Purpose`/`Channel` and other DTOs, enumerations and the `Provider` interface that prepare outbound text and observe delivery carry; the bounded fail-open `Dispatcher` that fans providers out is the application-layer package `outboundhook`, not a contract |
 | `sdk/go/wire` (the SDK's module) | The extension protocol's types generated from its schema (an error report the bus carries, say), shared with extensions written against the SDK |
 
 The business packages alias the contract types so their callers keep the old names (`type InboxThing = connectorwire.InboxThing` in `connector`, `type Update = kbwire.Update` in `kb`).
@@ -1380,6 +1381,24 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
 - A2A sends carry their original parameters into the send path. A wake builds an automatic resume from the
   allowed fields only. Both continue after the same route fence. The outer reload slot stays occupied until
   `rpc.AfterReply` runs after the write, or until the handler returns for a direct call.
+
+### Resident session execution
+
+People sending or stopping a message should be able to reconnect without sending it twice. For maintainers
+adding a runtime adapter, the unit of ordering is the resolved session. Four lifetimes matter here.
+
+- The resident process owns the execution directory, delivery receipts and detached runner inventory.
+- A logical connection holds a generation of `sessionexec.ConnectionRef`. Transport recovery keeps that
+  generation. Full replacement invalidates outstanding admissions. A late release can only retire its own binding.
+- A session owns its input order, route lease and segment state. `sessionexec/assistant` also tracks the
+  provisional process key used before the runtime assigns a public thread ID.
+- Each operation takes a place in that order with its own context. Release state locks before waiting for startup,
+  probing a runtime or writing to it. Recheck the admission after waiting and before committing a side effect.
+  A definite refusal allows a retry. An uncertain write retains its receipt until the echo check permits a retry.
+
+During an update, `sessionhost/handover` writes the next generation with the applied output cursor and the last
+written input sequence. If publication fails, reclaim detached runners. The old owner still stops readers that
+never detached. The adapter supplies the runtime-specific snapshot and restore operations.
 
 ### Prompts
 
