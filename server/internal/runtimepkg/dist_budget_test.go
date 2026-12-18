@@ -720,7 +720,16 @@ func TestDistBudget(t *testing.T) {
 	// Bounding cold-worker MCP discovery replacement with a generation budget/cooldown and enlarging the
 	// cold-start receipt/backoff windows (`integrations/antigravity/lib/acp.js`, cold discovery incident
 	// 2026-12-18) adds 369 B packed (526,290 B -> 526,659 B, exact measured size, Go 1.27.1).
-	const budget = 526_659
+	// Follow-up to #34537 after its ma-review P0/P1 findings and the live context/write-generation
+	// review lock: accept both the original six-element and #34537 seven-element fingerprints, keep
+	// the enqueue review classification, and let an explicit owner Send Now clear opaque historical
+	// review/keyless markers only when the Node's persisted write-boundary record proves off;
+	// orchestrator overrides and active/unknown boundaries stay review-gated. The runtime.js state
+	// machine grows the packed tree 526,290 B -> 526,882 B (exact measured ceiling, Go 1.27.1).
+	// After #34785 landed on main, both Antigravity deltas coexist in one packed tree; the merged
+	// tree (cold discovery replacement/window change plus the Send-Now queue state machine) measures
+	// 527,250 B packed, the exact ceiling below (Go 1.27.1).
+	const budget = 527_250
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
