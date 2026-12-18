@@ -97,6 +97,8 @@ describe("Keyboard navigation on a Needs you decision", () => {
       expect(press(document.activeElement as HTMLElement, key)).toBe(true);
       expect(document.activeElement).toBe(options[index]);
       expect(options[index].querySelector("kbd")!.textContent).toContain("↵");
+      expect(host.querySelector("[data-decision-armed]")).toBeNull();
+      expect(acceptBrief).not.toHaveBeenCalled();
     }
     expect(press(options[0], "5")).toBe(false);
     expect(document.activeElement).toBe(options[0]);
@@ -143,6 +145,27 @@ describe("Keyboard navigation on a Needs you decision", () => {
     expect(acceptBrief).not.toHaveBeenCalled();
   });
 
+  it("returns to the question after closing an empty reply without reusing a confirmation", async () => {
+    act(() => root.render(<div data-choice-start tabIndex={-1} onKeyDown={moveDecisionFocus}>
+      <DecisionRow todo={todo} ask={{ ...ask, why_owner: "visible_to_others" }} trayKeys />
+    </div>));
+    const row = host.querySelector<HTMLElement>("[data-choice-start]")!;
+    const second = buttons()[1];
+    act(() => second.focus());
+    await activate(second, "Enter");
+    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>("[data-decision-write]")!.click());
+    const reply = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => reply.focus());
+    expect(host.querySelector("[data-decision-armed]")).toBeNull();
+    expect(press(reply, "Escape")).toBe(true);
+    expect(document.activeElement).toBe(row);
+    expect(press(row, "2")).toBe(true);
+    await activate(second, "Enter");
+    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
+    expect(acceptBrief).not.toHaveBeenCalled();
+  });
+
   it("ignores held, modified and composing keys and yields to a modal", () => {
     render();
     const [first] = buttons();
@@ -177,17 +200,26 @@ describe("Keyboard navigation on a Needs you decision", () => {
     expect(host.querySelector("[data-decision-done]")).not.toBeNull();
   });
 
-  it("disarms a previous choice when focus moves to a different answer", async () => {
-    render({ ask: { ...ask, why_owner: "irreversible" } });
+  it.each([["ArrowUp", "ArrowDown"], ["1", "2"]])("disarms the second choice on %s and keeps it disarmed on %s", async (away, back) => {
+    render({ ask: { ...ask, options: ask.options?.slice(0, 2), why_owner: "irreversible" } });
     const [first, second] = buttons();
     act(() => first.focus());
-    await activate(first, "Enter");
-    expect(press(first, "Enter", { repeat: true })).toBe(true);
-    press(first, "ArrowRight");
+    expect(press(first, "2")).toBe(true);
+    await activate(second, "Enter");
+    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
+    expect(second.querySelector('kbd[data-choice-key="2"]')?.textContent).toBe("↵");
+    expect(second.querySelector("svg")).toBeNull();
+    expect(first.querySelector('kbd[data-choice-key="1"]')?.textContent).toBe("↑");
+    expect(press(second, "Enter", { repeat: true })).toBe(true);
+    expect(press(second, away)).toBe(true);
+    expect(document.activeElement).toBe(first);
     expect(host.querySelector("[data-decision-armed]")).toBeNull();
-    press(second, "1");
-    await activate(first, " ");
-    expect(first.querySelector("[data-decision-armed]")).not.toBeNull();
+    expect(acceptBrief).not.toHaveBeenCalled();
+    expect(press(first, back)).toBe(true);
+    expect(document.activeElement).toBe(second);
+    expect(host.querySelector("[data-decision-armed]")).toBeNull();
+    await activate(second, " ");
+    expect(second.querySelector("[data-decision-armed]")).not.toBeNull();
     expect(acceptBrief).not.toHaveBeenCalled();
   });
 

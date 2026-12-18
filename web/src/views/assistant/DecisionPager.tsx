@@ -8,6 +8,7 @@ import type { Interaction, Item } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { InteractionCard } from "../chat/Interactions";
+import { focusOpenedPermission } from "../chat/permission-action-keys";
 import { DecisionCardContext } from "../chat/decision-card";
 import { useDecisionPager, type Pager } from "./decision-dock";
 import { watchDecisionScroll, type DecisionScroll } from "./decision-scroll";
@@ -21,15 +22,13 @@ export function DecisionPager({ pager, id, openSource, items = [], inCall = fals
   // A new request arriving or replacing an answered one must not take focus.
   const paging = useRef(false);
   const body = useRef<HTMLDivElement>(null);
+  const permissionId = pager.card?.interaction.kind === "permission" ? pager.card.interaction.id : undefined;
   useLayoutEffect(() => {
     const requested = paging.current;
     paging.current = false;
-    if (!requested || window.personaDesktop || document.activeElement !== document.body) return;
-    const allow = body.current?.querySelector('button[data-permission-action="allow"]:enabled');
-    if (allow && !allow.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) {
-      allow.closest<HTMLElement>("[data-card-keys]")?.focus({ preventScroll: true });
-    }
-  }, [pager.at, pager.key]);
+    if (!requested || !permissionId || window.personaDesktop || !body.current || document.activeElement !== document.body) return;
+    return focusOpenedPermission(body.current, document.body, card => card.closest<HTMLElement>("[data-card]")?.dataset.card === permissionId);
+  }, [pager.at, pager.key, permissionId]);
   const card = pager.card;
   if (!card) return null;
   const task = card.taskTitle !== undefined;

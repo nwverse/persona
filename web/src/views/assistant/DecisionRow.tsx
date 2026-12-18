@@ -261,6 +261,7 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const menu = useMenu();
   const fit = Math.min(options.length, OPTION_ROWS);
   const [focusedChoice, setFocusedChoice] = useState<number | null>(null);
+  const choiceList = useRef<HTMLUListElement>(null);
   const keys = trayKeys && !dock && !window.personaDesktop;
   const busy = answering.state === "busy";
   const done = answering.state === "done" || blockedDone;
@@ -355,10 +356,16 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   // the custom answer opens on request (#23364) and stays open for the round, so nothing typed is ever put away
   const [writing, setWriting] = useState(false);
+  // Opening the editor cancels an outstanding confirmation even on touch,
+  // where tapping an option need not focus the button or dispatch blur.
+  useLayoutEffect(() => {
+    if (writing) setArmed(null);
+  }, [writing]);
   useLayoutEffect(() => {
     setExpanded(false);
     setEvidenceOpen(false);
     setWriting(false);
+    setArmed(null);
   }, [todo.id, ask.asked_at]);
   // The hub appends "Earlier decision"/"What changed" to the detail (server decisionbrief.WithContext); lift them
   // out so the owner reads the new fact before the review log.
@@ -527,11 +534,14 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
             </div>
           ))}
           {!kept && !replyDone && options.length > 0 && (
-            <ul data-choice-list={keys || undefined} onKeyDown={keys ? moveDecisionFocus : undefined}
+            <ul ref={choiceList} data-choice-list={keys || undefined} onKeyDown={keys ? moveDecisionFocus : undefined}
               className="group/choices flex min-w-0 flex-col gap-1.5 pt-0.5">
               {options.slice(0, fit).map((o, i) => {
                 const isArmed = armed === i;
                 const isRecommended = o === recommended;
+                const isDefault = keys && isRecommended && !writing && !disabled && armed === null;
+                const showKey = keys && !disabled && (!isArmed || focusedChoice === i);
+                const hint = decisionHint(i, fit, focusedChoice);
                 return (
                   <li key={i} className="flex min-w-0 [[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line">
                     <button
@@ -539,13 +549,16 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
                       disabled={disabled}
                       title={isRecommended ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
                       data-choice-index={keys ? i : undefined}
-                      data-choice-default={keys && isRecommended && !writing && !disabled && armed === null || undefined}
+                      data-choice-default={isDefault || undefined}
                       aria-keyshortcuts={keys && !disabled ? String(i + 1) : undefined}
                       onFocus={keys ? () => {
                         setFocusedChoice(i);
                         if (armed !== null && armed !== i) setArmed(null);
                       } : undefined}
-                      onBlur={keys ? () => setFocusedChoice(null) : undefined}
+                      onBlur={keys ? () => {
+                        setFocusedChoice(null);
+                        if (isArmed) setArmed(null);
+                      } : undefined}
                       onClick={() => choose(o, i)}
                       className={cx(
                         "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45 @max-md/decision:py-2.5",
@@ -575,14 +588,19 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
                           </span>
                         )}
                       </span>
-                      {keys && !isArmed && !disabled && (
+                      {showKey && (
                         <kbd aria-hidden data-choice-key={i + 1}
-                          className="inline-flex size-5 shrink-0 items-center justify-center rounded-chip border border-line bg-inset font-sans text-label font-medium text-ink-2 empty:invisible pointer-coarse:hidden pointer-coarse:group-has-focus-visible/choices:inline-flex">
-                          {decisionHint(i, fit, focusedChoice)}
+                          className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-chip border font-sans text-label font-medium empty:invisible pointer-coarse:hidden pointer-coarse:group-has-focus-visible/choices:inline-flex pointer-coarse:group-focus-visible/question:inline-flex",
+                            !hint && isDefault && "invisible group-focus/question:visible",
+                            isArmed ? "border-current/30 bg-surface/10" : "border-line bg-inset text-ink-2")}>
+                          {isDefault && focusedChoice === null ? <>
+                            <span className="hidden group-focus/question:inline">↵</span>
+                            <span className="group-focus/question:hidden">{hint}</span>
+                          </> : hint}
                         </kbd>
                       )}
-                      {/* a press answers: no "›" (that opens something elsewhere); the armed second press shows that it sends */}
-                      {busy && answering.key === `option:${i}` ? <Spinner /> : isArmed && <Icon name="up" size={14} className="shrink-0" />}
+                      {/* The send icon would look like an Up shortcut beside a focused choice. */}
+                      {busy && answering.key === `option:${i}` ? <Spinner /> : isArmed && !showKey && <Icon name="up" size={14} className="shrink-0" />}
                     </button>
                   </li>
                 );
@@ -604,7 +622,12 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
           {replyTarget && !kept && (writing || replyDone || replyBusy || replyUncertain) && (
             <DecisionReply
               autoFocus={writing}
-              onClose={() => setWriting(false)}
+              onClose={() => {
+                setWriting(false);
+                if (keys && document.activeElement === document.body) {
+                  choiceList.current?.closest<HTMLElement>("[data-choice-start]")?.focus({ preventScroll: true });
+                }
+              }}
               key={`${todo.id}:${ask.asked_at}`}
               id={replyId}
               todo={todo}

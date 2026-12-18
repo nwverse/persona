@@ -2,6 +2,30 @@ import type { KeyboardEvent } from "react";
 import { overlayOpen } from "../../lib/inbox-keys";
 import { isShortcutsHeld } from "../../lib/shortcuts";
 
+// The permission chunk may still be loading after the user opens a tray or pages.
+// Stop waiting if focus leaves the opener or if this card cannot be approved.
+export function focusOpenedPermission(container: HTMLElement, opener: Element, matches: (card: HTMLElement) => boolean) {
+  const doc = container.ownerDocument;
+  const focus = () => {
+    if (doc.activeElement !== opener || !container.isConnected || overlayOpen(doc) ||
+      doc.querySelector("dialog[open], [data-shortcut-layer]")) return true;
+    const card = container.querySelector<HTMLElement>("[data-card-keys]");
+    if (!card) return false;
+    if (matches(card) && card.querySelector('button[data-permission-action="allow"]:enabled') &&
+      !card.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) card.focus({ preventScroll: true });
+    return true;
+  };
+  if (focus() || typeof MutationObserver === "undefined") return;
+  const observer = new MutationObserver(() => { if (focus()) stop(); });
+  const stop = () => {
+    observer.disconnect();
+    doc.removeEventListener("focusin", stop, true);
+  };
+  doc.addEventListener("focusin", stop, true);
+  observer.observe(container, { childList: true, subtree: true });
+  return stop;
+}
+
 // Keep approval in the existing handlers. Arrows can only focus one of the
 // displayed footer actions. Never turn a missing Allow into a different default.
 export function permissionActionKeys(event: KeyboardEvent<Element>, paused: boolean,
