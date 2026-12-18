@@ -18,6 +18,7 @@ import (
 	ai "github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingspeakers/recordingspeakersadapt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -1643,7 +1644,7 @@ func (e *engine) storeMinutes(ctx context.Context, r *Recording, m *Minutes, fin
 		st.recFilesMu.Lock()
 		defer st.recFilesMu.Unlock()
 		meeting, _ := st.readMeeting(string(cur.ID))
-		speakers := meetingSpeakersOf(meeting)
+		speakers := recordingspeakersadapt.MeetingSpeakersOf(meeting)
 		if cur.HubTranscribed() && speakers != nil && speakers.State == SpeakerStateReady {
 			turns, _ := st.readSpeakerTurnsLocked(string(cur.ID))
 			hub, _ := st.readHubLocked(string(cur.ID))

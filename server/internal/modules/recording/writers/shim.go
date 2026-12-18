@@ -134,8 +134,6 @@ type (
 	PhotoUpload                = recordingwire.PhotoUpload
 	Artifact                   = recordingwire.Artifact
 	ArtifactID                 = recordingwire.ArtifactID
-	ArtifactKind               = recordingwire.ArtifactKind
-	ArtifactSource             = recordingwire.ArtifactSource
 	ArtifactText               = recordingwire.ArtifactText
 	ArtifactUpsert             = recordingwire.ArtifactUpsert
 	MinutesReference           = recordingwire.MinutesReference
@@ -152,14 +150,8 @@ type (
 	MinutesDebateAlso          = recordingwire.MinutesDebateAlso
 	MinutesDebateOutcome       = recordingwire.MinutesDebateOutcome
 	SpeakerID                  = recordingwire.SpeakerID
-	SpeakerState               = recordingwire.SpeakerState
-	SpeakerFailReason          = recordingwire.SpeakerFailReason
-	SpeakerQuality             = recordingwire.SpeakerQuality
-	SpeakerQualityReason       = recordingwire.SpeakerQualityReason
-	SpeakerSource              = recordingwire.SpeakerSource
 	SpeakerRunID               = recordingwire.SpeakerRunID
 	SpeakerClusterID           = recordingwire.SpeakerClusterID
-	SpeakerRole                = recordingwire.SpeakerRole
 	SpeakerRoleHint            = recordingwire.SpeakerRoleHint
 	TranscriptTiming           = recordingwire.TranscriptTiming
 	SpeakerSpan                = recordingwire.SpeakerSpan
@@ -171,14 +163,12 @@ type (
 	MeetingSpeakers            = recordingwire.MeetingSpeakers
 	SpeakerSignal              = recordingwire.SpeakerSignal
 	SpeakerTurnsFile           = recordingwire.SpeakerTurnsFile
-	SpeakerEditOpKind          = recordingwire.SpeakerEditOpKind
 	SpeakerEditOp              = recordingwire.SpeakerEditOp
 	SpeakerEditRequest         = recordingwire.SpeakerEditRequest
 	SpeakerEditResponse        = recordingwire.SpeakerEditResponse
 	SpeakerTurnsImportRequest  = recordingwire.SpeakerTurnsImportRequest
 	SpeakerTurnsImportResponse = recordingwire.SpeakerTurnsImportResponse
 	DetailSpeakers             = recordingwire.DetailSpeakers
-	DetailSpeakerPerson        = recordingwire.DetailSpeakerPerson
 	photoBook                  = recordingwire.PhotoBook
 	storedPhoto                = recordingwire.StoredPhoto
 )
@@ -222,7 +212,6 @@ const (
 
 	SpeakerStateWaiting = recordingwire.SpeakerStateWaiting
 	SpeakerStateReady   = recordingwire.SpeakerStateReady
-	SpeakerRoleOwner    = recordingwire.SpeakerRoleOwner
 	SpeakerStateFailed  = recordingwire.SpeakerStateFailed
 	SpeakerStateCleared = recordingwire.SpeakerStateCleared
 	SpeakerFailTimeout  = recordingwire.SpeakerFailTimeout
@@ -230,11 +219,8 @@ const (
 	SpeakerQualityLow   = recordingwire.SpeakerQualityLow
 	SpeakerSourceHub    = recordingwire.SpeakerSourceHub
 	TimingExact         = recordingwire.TimingExact
-	TimingTurn          = recordingwire.TimingTurn
 	TimingSpread        = recordingwire.TimingSpread
 	SpeakerOpName       = recordingwire.SpeakerOpName
-	SpeakerOpMerge      = recordingwire.SpeakerOpMerge
-	SpeakerOpUnmerge    = recordingwire.SpeakerOpUnmerge
 	SpeakerOpClear      = recordingwire.SpeakerOpClear
 	MaxSpeakerTurns     = recordingwire.MaxSpeakerTurns
 
@@ -347,7 +333,6 @@ var (
 	recordChars         = recordingwire.RecordChars
 	GapsIn              = recordingwire.GapsIn
 	sameSpans           = recordingwire.SameSpans
-	atSample            = recordingwire.AtSample
 	sampleAt            = recordingwire.SampleAt
 	taggingFieldLocked  = kbwire.TaggingFieldLocked
 	clip                = textfmt.Clip

@@ -80,15 +80,24 @@ func (w *Writers) PutDayAudio(rawID string, from int64, pcm []byte) (held [][2]f
 	return rec.heldLocked(), nil
 }
 
-// SealDayAudio marks a day recording's staged upload complete. It is idempotent: the first seal keeps its timestamp,
-// and only that transition emits a metadata change. A late missing sample clears the mark in putLocked, so the
-// uploader can seal again after sending it.
+// dayAudioState is the knowledge-base-owned half of staging completion (kb/day_audio_state.go).
+type dayAudioState interface {
+	SealDayAudioState(id recordingwire.ID, now time.Time) ([][2]float64, recordingwire.AudioStagingMeta, bool, error)
+	ReadDayAudioState(id recordingwire.ID, now time.Time) (recordingwire.AudioStagingMeta, error)
+}
+
+type dayAudioAckState interface {
+	AckDayAudioState(id recordingwire.ID, held [][2]float64, now time.Time) error
+}
+
+// SealDayAudio marks a day recording's staged upload complete. The core stores the mark and held spans; only the
+// transition to complete emits a metadata change, after its file lock is released.
 func (w *Writers) SealDayAudio(rawID string) (held [][2]float64, meta recordingwire.AudioStagingMeta, err error) {
 	if os.Getenv("PERSONA_DAY_AUDIO_STAGING") != "1" {
 		return nil, recordingwire.AudioStagingMeta{}, ErrNotHub
 	}
 	e := w.engine()
-	id, rec, day, err := e.audioReader(rawID)
+	id, _, day, err := e.audioReader(rawID)
 	if err != nil {
 		return nil, recordingwire.AudioStagingMeta{}, err
 	}
@@ -99,54 +108,11 @@ func (w *Writers) SealDayAudio(rawID string) (held [][2]float64, meta recordingw
 	if st.ReadOnly() {
 		return nil, recordingwire.AudioStagingMeta{}, ErrReadOnly
 	}
-	changed := false
-	err = func() error {
-		rec.mu.Lock()
-		defer rec.mu.Unlock()
-		st.recFilesMu.RLock()
-		defer st.recFilesMu.RUnlock()
-		if err := rec.gone(); err != nil {
-			return err
-		}
-		if !st.photosHereLocked(id) {
-			return ErrNotFound
-		}
-		if st.trimmedLocked(id) {
-			return ErrTranscriptExpired
-		}
-		due, err := st.core.DayAudioDeadlineLocked(recordingwire.ID(id))
-		if err != nil {
-			return err
-		}
-		now := e.now()
-		if due.IsZero() {
-			return recordingwire.ErrNoDayAudio
-		}
-		if !now.Before(due) {
-			return ErrTranscriptionFinal
-		}
-		if err := rec.loadLocked(st, id); err != nil {
-			return err
-		}
-		if len(rec.chunks) == 0 {
-			return recordingwire.ErrNoDayAudio
-		}
-		if !rec.uploadComplete {
-			rec.uploadComplete = true
-			rec.sealedAt = now.UTC()
-			rec.dirty = true
-			changed = true
-		} else if rec.sealedAt.IsZero() { // repair a damaged index without emitting a second change
-			rec.sealedAt = now.UTC()
-			rec.dirty = true
-		}
-		if err := rec.syncLocked(st, id); err != nil {
-			return err
-		}
-		held = rec.heldLocked()
-		meta = recordingwire.AudioStagingMeta{UploadComplete: true, SealedAt: rec.sealedAt, Until: due}
-		return nil
-	}()
+	core, ok := w.core.(dayAudioState)
+	if !ok {
+		return nil, recordingwire.AudioStagingMeta{}, errors.New("day audio state is unavailable")
+	}
+	held, meta, changed, err := core.SealDayAudioState(recordingwire.ID(id), e.now())
 	if err != nil {
 		return nil, recordingwire.AudioStagingMeta{}, err
 	}
@@ -156,33 +122,19 @@ func (w *Writers) SealDayAudio(rawID string) (held [][2]float64, meta recordingw
 	return held, meta, nil
 }
 
-// AudioStaging reports the active day window's optional upload state. Meetings, missing windows, closed audio and
-// expired windows return a zero Until so callers omit all day-only fields.
+// AudioStaging reports the active day window's optional upload state. Meetings and closed or expired windows return
+// a zero Until so callers omit all day-only fields.
 func (w *Writers) AudioStaging(rawID string) (recordingwire.AudioStagingMeta, error) {
 	e := w.engine()
-	id, rec, day, err := e.audioReader(rawID)
-	if err != nil {
+	id, _, day, err := e.audioReader(rawID)
+	if err != nil || !day {
 		return recordingwire.AudioStagingMeta{}, err
 	}
-	if !day {
-		return recordingwire.AudioStagingMeta{}, nil
+	core, ok := w.core.(dayAudioState)
+	if !ok {
+		return recordingwire.AudioStagingMeta{}, errors.New("day audio state is unavailable")
 	}
-	st := e.Store
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	st.recFilesMu.RLock()
-	defer st.recFilesMu.RUnlock()
-	if rec.gone() != nil {
-		return recordingwire.AudioStagingMeta{}, nil
-	}
-	due, err := st.core.DayAudioDeadlineLocked(recordingwire.ID(id))
-	if err != nil || due.IsZero() || !e.now().Before(due) {
-		return recordingwire.AudioStagingMeta{}, err
-	}
-	if err := rec.loadLocked(st, id); err != nil {
-		return recordingwire.AudioStagingMeta{}, err
-	}
-	return recordingwire.AudioStagingMeta{UploadComplete: rec.uploadComplete, SealedAt: rec.sealedAt, Until: due}, nil
+	return core.ReadDayAudioState(recordingwire.ID(id), e.now())
 }
 
 // Refuse reads at the deadline even between retention passes and after restart.
@@ -191,11 +143,11 @@ func (e *engine) dayAudioActiveLocked(id string) bool {
 	return err == nil && e.now().Before(due)
 }
 
-// AckRecordingAudio consumes the complete staged snapshot. A concurrent upload
-// changes held and must be read before the consumer can close the recording.
+// AckRecordingAudio consumes the complete staged snapshot. A concurrent upload changes held and must be read before
+// the consumer can close the recording; the core checks that snapshot under the recording-files lock.
 func (w *Writers) AckRecordingAudio(rawID string, held [][2]float64) error {
 	e := w.engine()
-	id, rec, day, err := e.audioReader(rawID)
+	id, _, day, err := e.audioReader(rawID)
 	if err != nil {
 		return err
 	}
@@ -206,24 +158,9 @@ func (w *Writers) AckRecordingAudio(rawID string, held [][2]float64) error {
 	if st.ReadOnly() {
 		return ErrReadOnly
 	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	st.recFilesMu.Lock()
-	defer st.recFilesMu.Unlock()
-	due, err := st.core.DayAudioDeadlineLocked(recordingwire.ID(id))
-	if err != nil {
-		return err
+	core, ok := w.core.(dayAudioAckState)
+	if !ok {
+		return errors.New("day audio state is unavailable")
 	}
-	if due.IsZero() {
-		return recordingwire.ErrNoDayAudio
-	}
-	if e.now().Before(due) {
-		if err := rec.loadLocked(st, id); err != nil {
-			return err
-		}
-		if len(held) == 0 || !slices.Equal(held, rec.heldLocked()) {
-			return recordingwire.ErrAudioChanged
-		}
-	}
-	return st.core.CloseDayAudioLocked(recordingwire.ID(id))
+	return core.AckDayAudioState(recordingwire.ID(id), held, e.now())
 }

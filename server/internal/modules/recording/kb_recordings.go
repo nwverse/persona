@@ -269,17 +269,11 @@ func (s *Recordings) dayAudioUploadPut(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) != 1 || fields["enabled"] == nil {
-		apierr.Write(w, http.StatusBadRequest, errors.New("enabled must be the only field and a boolean"))
+	enabled, err := recordingwire.ParseDayAudioUploadEnabled(raw)
+	if err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	rawEnabled := strings.TrimSpace(string(fields["enabled"]))
-	if rawEnabled != "true" && rawEnabled != "false" {
-		apierr.Write(w, http.StatusBadRequest, errors.New("enabled must be true or false"))
-		return
-	}
-	enabled := rawEnabled == "true"
 	if err := s.h.PutSetting(r.Context(), dayAudioUploadSettingKey, enabled); err != nil {
 		apierr.Write(w, http.StatusInternalServerError, errors.New("the day-audio upload setting could not be saved"))
 		return

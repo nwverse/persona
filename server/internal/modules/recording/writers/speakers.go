@@ -2,8 +2,6 @@ package writers
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -12,44 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/recordingspeakers/recordingspeakersadapt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
-
-// speakersSupported reports whether the generic speaker layer accepts r: the hub-transcribed meetings it was built
-// for, and all-day recordings, whose transcript usually comes from the phone. Other device-transcribed recordings
-// keep the meeting behavior and its ErrNotMeeting refusal.
-func speakersSupported(r *Recording) bool {
-	return r != nil && (r.Kind == RecordingDay || (r.IsMeeting() && r.HubTranscribed()))
-}
-
-// ownerSpeakerID resolves the roster's "me" person through a merge to the unmerged id alignment returns. It returns
-// "" when no person was marked as the owner.
-func ownerSpeakerID(speakers *MeetingSpeakers) SpeakerID {
-	if speakers == nil {
-		return ""
-	}
-	byID := make(map[SpeakerID]SpeakerPerson, len(speakers.People))
-	for _, p := range speakers.People {
-		byID[p.ID] = p
-	}
-	for _, p := range speakers.People {
-		if !p.Me {
-			continue
-		}
-		id := p.ID
-		seen := map[SpeakerID]bool{}
-		for !seen[id] {
-			seen[id] = true
-			next, ok := byID[id]
-			if !ok || next.MergedInto == "" {
-				return id
-			}
-			id = next.MergedInto
-		}
-		return "" // a malformed merge chain: do not claim an owner id
-	}
-	return ""
-}
 
 // EditSpeakers applies speaker roster edits (name, merge, unmerge, clear) atomically to recording rawID under the
 // store lock order recMu -> meetMu -> recFilesMu (docs/assistant/meeting-minutes.md "Speakers (#17674)"). It bumps
@@ -88,7 +51,7 @@ func (e *engine) EditSpeakers(rawID string, rev int64, ops []SpeakerEditOp, owne
 		if st.ReadOnly() {
 			return ErrReadOnly
 		}
-		if !speakersSupported(r) {
+		if !recordingwire.SpeakerTimelineSupported(r) {
 			return ErrNotMeeting
 		}
 
@@ -231,10 +194,10 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 	if !ok {
 		return false, ErrNotFound
 	}
-	if err := validateSpeakerImportRequest(req); err != nil {
+	if err := recordingwire.ValidateSpeakerImportRequest(req); err != nil {
 		return false, err
 	}
-	reqDigest, err := speakerImportDigest(req)
+	reqDigest, err := recordingwire.SpeakerImportDigest(req)
 	if err != nil {
 		return false, err
 	}
@@ -255,7 +218,7 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 		if st.ReadOnly() {
 			return ErrReadOnly
 		}
-		if !speakersSupported(r) {
+		if !recordingwire.SpeakerTimelineSupported(r) {
 			return ErrNotMeeting
 		}
 		if r.Trimmed() {
@@ -325,7 +288,7 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			PrevSpeakers: m.Speakers,
 			RawTurns:     req.Turns,
 			Covered:      req.Covered,
-			Duration:     speakerRecordingDuration(r, record),
+			Duration:     recordingspeakersadapt.SpeakerRecordingDuration(r, record),
 			Segments:     record,
 			Timing:       hub.EffectiveTiming(),
 			Attendees:    attendees,
@@ -345,7 +308,7 @@ func (e *engine) ImportSpeakerTurns(rawID string, req SpeakerTurnsImportRequest,
 			speakerRoles[id] = hint
 		}
 		if m.Speakers == nil || m.Speakers.Edits.Name == 0 {
-			applyAutomaticOwnerRole(out.People, req.Speakers, out.ClusterToSpeaker)
+			recordingspeakersadapt.ApplyAutomaticOwnerRole(out.People, req.Speakers, out.ClusterToSpeaker)
 		}
 
 		turnsFile := SpeakerTurnsFile{
@@ -459,7 +422,7 @@ func (e *engine) recomputeSpeakersLocked(r *Recording, trimTo float64) ([]string
 		Covered:   turnsFile.Covered,
 		Speakers:  *m.Speakers,
 		TrimTo:    trimTo,
-		Duration:  speakerRecordingDuration(r, record),
+		Duration:  recordingspeakersadapt.SpeakerRecordingDuration(r, record),
 		Segments:  record,
 		Timing:    hub.EffectiveTiming(),
 		Attendees: attendees,
@@ -515,13 +478,6 @@ func (e *engine) recomputeSpeakersLocked(r *Recording, trimTo float64) ([]string
 }
 
 // meetingSpeakersOf returns m.Speakers or nil.
-func meetingSpeakersOf(m *Meeting) *MeetingSpeakers {
-	if m == nil {
-		return nil
-	}
-	return m.Speakers
-}
-
 // rerenderMinutesLocked recomputes debate speaker attribution and re-renders minutes.json and minutes.md without
 // calling a model, without pushing, and without bumping minutes.version. Caller holds recMu -> meetMu -> recFilesMu.
 // When trimmed is true, it never touches transcript files and recomputes only from stored position overlaps and roster.
@@ -545,7 +501,7 @@ func (e *engine) rerenderMinutesLocked(r *Recording, meeting *Meeting, turns *Sp
 	if err != nil {
 		return false, err
 	}
-	speakers := meetingSpeakersOf(meeting)
+	speakers := recordingspeakersadapt.MeetingSpeakersOf(meeting)
 	e.attributeDebates(&m, speakers, turns, timing, trimmed)
 	m.Markdown = e.renderMinutes(&m, r.StartedAt, st.Zone(), speakers)
 	afterJSON, err := json.Marshal(&m)
@@ -633,107 +589,4 @@ func (e *engine) afterSpeakerTimelineStored(id string) {
 	if e.SpeakersChanged != nil {
 		e.SpeakersChanged(id)
 	}
-}
-
-// applyAutomaticOwnerRole updates only the hub's existing Me marks. The caller has established that the user has
-// never named or marked this roster (Edits.Name == 0); a roster with any such edit is skipped entirely. A merged
-// cluster's owner mark lands on the unmerged person the merge chain points to, as ownerSpeakerID expects.
-func applyAutomaticOwnerRole(people []SpeakerPerson, hints map[SpeakerClusterID]SpeakerRoleHint, clusterToSpeaker map[SpeakerClusterID]SpeakerID) {
-	for i := range people {
-		people[i].Me = false
-	}
-	for cluster, hint := range hints {
-		if hint.Role != SpeakerRoleOwner {
-			continue
-		}
-		id := clusterToSpeaker[SpeakerClusterID(strings.TrimSpace(string(cluster)))]
-		byID := make(map[SpeakerID]int, len(people))
-		for i := range people {
-			byID[people[i].ID] = i
-		}
-		seen := map[SpeakerID]bool{}
-		for id != "" && !seen[id] {
-			seen[id] = true
-			i, ok := byID[id]
-			if !ok {
-				return
-			}
-			if people[i].MergedInto == "" {
-				people[i].Me = true
-				return
-			}
-			id = people[i].MergedInto
-		}
-		return
-	}
-}
-
-func validateSpeakerImportRequest(req SpeakerTurnsImportRequest) error {
-	if len(req.Turns) > MaxSpeakerTurns {
-		return fmt.Errorf("%w: at most %d turns", ErrSpeakersTooLarge, MaxSpeakerTurns)
-	}
-	if strings.TrimSpace(string(req.Run)) == "" || strings.ContainsAny(string(req.Run), "\n\r") {
-		return fmt.Errorf("%w: run is required", ErrBadSpeakers)
-	}
-	if strings.TrimSpace(req.Engine) == "" || strings.ContainsAny(req.Engine, "\n\r") {
-		return fmt.Errorf("%w: engine is required", ErrBadSpeakers)
-	}
-	if !req.Source.Valid() {
-		return fmt.Errorf("%w: source must be hub or extension", ErrBadSpeakers)
-	}
-	for _, sp := range req.Covered {
-		if !finite(sp[0]) || !finite(sp[1]) || sp[0] < 0 || sp[1] < sp[0] {
-			return fmt.Errorf("%w: invalid covered span", ErrBadSpeakers)
-		}
-	}
-	for _, t := range req.Turns {
-		if !finite(t.Start) || !finite(t.End) || t.Start < 0 || t.End <= t.Start || strings.TrimSpace(string(t.Cluster)) == "" {
-			return fmt.Errorf("%w: invalid turn", ErrBadSpeakers)
-		}
-	}
-	return recordingwire.ValidateSpeakerRoleHints(req.Turns, req.Speakers)
-}
-
-func speakerImportDigest(req SpeakerTurnsImportRequest) (string, error) {
-	canon := struct {
-		Run      SpeakerRunID                         `json:"run"`
-		Engine   string                               `json:"engine"`
-		Source   SpeakerSource                        `json:"source"`
-		Covered  []SpeakerSpan                        `json:"covered"`
-		Turns    []RawSpeakerTurn                     `json:"turns"`
-		Signals  map[string]SpeakerSignal             `json:"signals,omitempty"`
-		Speakers map[SpeakerClusterID]SpeakerRoleHint `json:"speakers,omitempty"`
-	}{
-		Run:      req.Run,
-		Engine:   strings.TrimSpace(req.Engine),
-		Source:   req.Source,
-		Covered:  req.Covered,
-		Turns:    req.Turns,
-		Signals:  req.Signals,
-		Speakers: req.Speakers,
-	}
-	b, err := json.Marshal(canon)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func speakerRecordingDuration(r *Recording, segs []RecordingSegment) float64 {
-	if r != nil {
-		if r.Duration > 0 {
-			return r.Duration
-		}
-		if r.EndedAt != nil && !r.StartedAt.IsZero() && r.EndedAt.After(r.StartedAt) {
-			return r.EndedAt.Sub(r.StartedAt).Seconds()
-		}
-	}
-	maxEnd := 0.0
-	for _, sg := range segs {
-		if sg.End > maxEnd {
-			maxEnd = sg.End
-		}
-	}
-	return maxEnd
 }

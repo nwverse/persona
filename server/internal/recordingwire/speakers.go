@@ -1,6 +1,8 @@
 package recordingwire
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -384,6 +386,62 @@ func ValidateSpeakerRoleHints(turns []RawSpeakerTurn, hints map[SpeakerClusterID
 		}
 	}
 	return nil
+}
+
+// ValidateSpeakerImportRequest checks the generic timeline before the recording store reads it. The source and
+// engine are provenance, not a name or profile; the optional roles have their own closed validation.
+func ValidateSpeakerImportRequest(req SpeakerTurnsImportRequest) error {
+	if len(req.Turns) > MaxSpeakerTurns {
+		return fmt.Errorf("%w: at most %d turns", ErrSpeakersTooLarge, MaxSpeakerTurns)
+	}
+	if strings.TrimSpace(string(req.Run)) == "" || strings.ContainsAny(string(req.Run), "\n\r") {
+		return fmt.Errorf("%w: run is required", ErrBadSpeakers)
+	}
+	if strings.TrimSpace(req.Engine) == "" || strings.ContainsAny(req.Engine, "\n\r") {
+		return fmt.Errorf("%w: engine is required", ErrBadSpeakers)
+	}
+	if !req.Source.Valid() {
+		return fmt.Errorf("%w: source must be hub or extension", ErrBadSpeakers)
+	}
+	finite := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+	for _, sp := range req.Covered {
+		if !finite(sp[0]) || !finite(sp[1]) || sp[0] < 0 || sp[1] < sp[0] {
+			return fmt.Errorf("%w: invalid covered span", ErrBadSpeakers)
+		}
+	}
+	for _, t := range req.Turns {
+		if !finite(t.Start) || !finite(t.End) || t.Start < 0 || t.End <= t.Start || strings.TrimSpace(string(t.Cluster)) == "" {
+			return fmt.Errorf("%w: invalid turn", ErrBadSpeakers)
+		}
+	}
+	return ValidateSpeakerRoleHints(req.Turns, req.Speakers)
+}
+
+// SpeakerImportDigest fingerprints one import attempt, including its optional role hints.
+func SpeakerImportDigest(req SpeakerTurnsImportRequest) (string, error) {
+	canon := struct {
+		Run      SpeakerRunID                         `json:"run"`
+		Engine   string                               `json:"engine"`
+		Source   SpeakerSource                        `json:"source"`
+		Covered  []SpeakerSpan                        `json:"covered"`
+		Turns    []RawSpeakerTurn                     `json:"turns"`
+		Signals  map[string]SpeakerSignal             `json:"signals,omitempty"`
+		Speakers map[SpeakerClusterID]SpeakerRoleHint `json:"speakers,omitempty"`
+	}{
+		Run:      req.Run,
+		Engine:   strings.TrimSpace(req.Engine),
+		Source:   req.Source,
+		Covered:  req.Covered,
+		Turns:    req.Turns,
+		Signals:  req.Signals,
+		Speakers: req.Speakers,
+	}
+	b, err := json.Marshal(canon)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // SpeakerTurnsImportRequest is the request body of PUT /api/v1/recordings/{id}/speakers/turns.

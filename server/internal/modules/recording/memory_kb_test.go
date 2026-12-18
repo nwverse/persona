@@ -417,6 +417,61 @@ func (e *memoryKB) DayAudioDeadlineLocked(id rw.ID) (time.Time, error) {
 	}
 	return due, nil
 }
+func (e *memoryKB) dayAudioIndexPath(id rw.ID) string {
+	return filepath.Join(e.s.kbDir, rw.KindRecording, string(id), string(rw.DirAttachments), rw.DirAudio, "index.json")
+}
+
+func (e *memoryKB) ReadDayAudioState(id rw.ID, now time.Time) (rw.AudioStagingMeta, error) {
+	due, err := e.DayAudioDeadlineLocked(id)
+	if err != nil || due.IsZero() || !now.Before(due) {
+		return rw.AudioStagingMeta{}, err
+	}
+	meta := rw.AudioStagingMeta{Until: due}
+	if raw, err := os.ReadFile(e.dayAudioIndexPath(id)); err == nil {
+		var index struct {
+			UploadComplete bool      `json:"upload_complete"`
+			SealedAt       time.Time `json:"sealed_at"`
+		}
+		if json.Unmarshal(raw, &index) == nil {
+			meta.UploadComplete, meta.SealedAt = index.UploadComplete, index.SealedAt
+		}
+	}
+	return meta, nil
+}
+
+func (e *memoryKB) SealDayAudioState(id rw.ID, now time.Time) ([][2]float64, rw.AudioStagingMeta, bool, error) {
+	due, err := e.DayAudioDeadlineLocked(id)
+	if err != nil {
+		return nil, rw.AudioStagingMeta{}, false, err
+	}
+	if due.IsZero() {
+		return nil, rw.AudioStagingMeta{}, false, rw.ErrNoDayAudio
+	}
+	if !now.Before(due) {
+		return nil, rw.AudioStagingMeta{}, false, rw.ErrTranscriptionFinal
+	}
+	path := e.dayAudioIndexPath(id)
+	var index struct {
+		Spans          [][2]float64 `json:"spans"`
+		UploadComplete bool         `json:"upload_complete"`
+		SealedAt       time.Time    `json:"sealed_at"`
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, rw.AudioStagingMeta{}, false, rw.ErrNoDayAudio
+	}
+	if err := json.Unmarshal(raw, &index); err != nil || len(index.Spans) == 0 {
+		return nil, rw.AudioStagingMeta{}, false, rw.ErrNoDayAudio
+	}
+	changed := !index.UploadComplete
+	index.UploadComplete, index.SealedAt = true, now.UTC()
+	raw, _ = json.MarshalIndent(index, "", "  ")
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		return nil, rw.AudioStagingMeta{}, false, err
+	}
+	return index.Spans, rw.AudioStagingMeta{UploadComplete: true, SealedAt: index.SealedAt, Until: due}, changed, nil
+}
+
 func (e *memoryKB) Logf(f string, a ...any)                                          { e.s.Logf(f, a...) }
 func (e *memoryKB) Index(rw.IndexEntry)                                              {}
 func (e *memoryKB) Notify(rw.ID, rw.Change)                                          {}

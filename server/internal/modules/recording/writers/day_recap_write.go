@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingspeakers/recordingspeakersadapt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -262,7 +263,7 @@ func (e *engine) alignDayRecapSpeakers(id string, meeting *Meeting, hub HubTrans
 	if meeting == nil || meeting.Speakers == nil {
 		return ""
 	}
-	owner := ownerSpeakerID(meeting.Speakers)
+	owner := recordingspeakersadapt.OwnerSpeakerID(meeting.Speakers)
 	if meeting.Speakers.State != SpeakerStateReady || turns == nil || len(lines) == 0 ||
 		(meeting.Speakers.Quality != SpeakerQualityOk && meeting.Speakers.Quality != SpeakerQualityLow) {
 		return owner
@@ -304,31 +305,6 @@ func (e *engine) daySpeakerTurns(id string, meeting *Meeting) *SpeakerTurnsFile 
 		return nil
 	}
 	return turns
-}
-
-// speakerContextHash fingerprints only what can change the labels or the owner mapping the recap prompt sees:
-// state, quality, merges, minor marks, the "me" person, and the timeline turns and covered spans. Speaker stats and
-// plain name edits deliberately do not change it, so an upload that only advances the day does not force every old
-// chunk's notes to be written again. It is "" for a recording with no speaker block, keeping old notes valid.
-func speakerContextHash(meeting *Meeting, turns *SpeakerTurnsFile) string {
-	if meeting == nil || meeting.Speakers == nil {
-		return ""
-	}
-	s := meeting.Speakers
-	h := sha256.New()
-	fmt.Fprintf(h, "state=%s\nquality=%s\n", s.State, s.Quality)
-	for _, p := range s.People {
-		fmt.Fprintf(h, "person=%s>%s minor=%t me=%t\n", p.ID, p.MergedInto, p.Minor, p.Me)
-	}
-	if turns != nil {
-		for _, t := range turns.Turns {
-			fmt.Fprintf(h, "turn=%g,%g,%s\n", t.Start, t.End, t.Speaker)
-		}
-		for _, c := range turns.Covered {
-			fmt.Fprintf(h, "covered=%g,%g\n", c[0], c[1])
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // dayChunk is a chunk of a day's lines: within one hour of its clock (hour), at most minutesChunk runes. Finished:
