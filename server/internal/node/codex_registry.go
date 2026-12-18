@@ -99,7 +99,6 @@ func newCodexRegistry() *codexRegistry {
 		autoHomes:       map[string]bool{},
 		remoteDiags:     map[string]codexRemoteDiag{},
 		remotes:         map[string]*codexRemote{},
-		remoteDiags:     map[string]codexRemoteDiag{},
 		scan:            scanCodexProcesses,
 		checked:         scanCodexProcessesChecked,
 		kick:            make(chan struct{}, 1),
