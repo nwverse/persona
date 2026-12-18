@@ -238,6 +238,12 @@ func TestCompletedSilentSupervisionRound(t *testing.T) {
 			{Role: "assistant", Kind: proto.KindText, Text: "Checked the task and everything looks fine."},
 			close,
 		}, want: true},
+		{name: "silent round with several localized closing sentences still folds", items: []proto.Item{
+			input, finish,
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"已核查任务，运行正常。","level":"triage","hint":"Now output one short closing sentence, in the same language as the summary."}`},
+			{Role: "assistant", Kind: proto.KindText, Text: "已核查该任务，当前运行正常。后续如有关键变化我会再同步。"},
+			close,
+		}, want: true},
 		{name: "agy wrapped silent receipt with fallback OK reply", items: []proto.Item{
 			input,
 			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp_persona_supervision_finish"},

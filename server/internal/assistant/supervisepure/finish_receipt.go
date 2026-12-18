@@ -8,7 +8,7 @@ import "encoding/json"
 // sentence that runtimes such as Antigravity/Gemini need instead of an empty final
 // reply (which they discard as a generation error). The sentence itself is folded
 // with the silent round and never pushed.
-const SilentFinishClosingHint = "Now output one short closing sentence restating the summary, then stop. Do not return empty text: some runtimes reject an empty final reply as a generation error. This sentence is folded with the silent supervision record and is not pushed."
+const SilentFinishClosingHint = "Now output one short closing sentence restating the summary, in the same language as the summary, then stop. Do not return empty text: some runtimes reject an empty final reply as a generation error. This sentence is folded with the silent supervision record and is not pushed."
 
 // FinishReceipt builds the persisted supervision_finish tool result. A silent
 // disposition carries the closing-sentence hint; a user-visible disposition already
