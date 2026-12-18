@@ -644,10 +644,10 @@ func (j *trJob) captionText(s *trSession, w *trWin) string {
 			}
 			if p.from < to {
 				// A late revision may finish a sentence already sent in full. Remove
-				// only that item's exact continuation across the adjacent boundary.
+				// only a matching continuation of this item in the next window.
 				// A fresh caption can legitimately repeat the same words.
 				if k > 0 && p.from > 0 && it.parts[k-1].window == w.n-1 && j.prevWin == w.n-1 &&
-					len(j.prev) > 0 && string(rs[:to]) == j.prev[len(j.prev)-1] {
+					len(j.prev) > 0 && trSameCaption(string(rs[:to]), j.prev[len(j.prev)-1]) {
 					continue
 				}
 				b.WriteString(string(rs[p.from:to]))

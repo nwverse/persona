@@ -37,6 +37,19 @@ func trTextRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r)
 // trHasText reports whether a caption has a letter or number.
 func trHasText(s string) bool { return strings.ContainsFunc(s, trTextRune) }
 
+// trSameCaption tolerates formatting changes in words. For numbers and symbols,
+// keep internal punctuation and spacing so 1.2 differs from 12 and C++ from C.
+func trSameCaption(a, b string) bool {
+	text := trNorm(a)
+	if len(text) == 0 || !slices.Equal(text, trNorm(b)) {
+		return false
+	}
+	const end = " .!?。！？"
+	a, b = strings.TrimRight(a, end), strings.TrimRight(b, end)
+	sensitive := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsSpace(r) && r != '-' }
+	return strings.EqualFold(a, b) || (!strings.ContainsFunc(a, sensitive) && !strings.ContainsFunc(b, sensitive))
+}
+
 // normDistance is the edit distance between a and b in characters, normalized (trNorm) and divided by the longer's
 // length: 0 the same, 1 nothing in common. Two empty texts are the same.
 func normDistance(a, b string) float64 {

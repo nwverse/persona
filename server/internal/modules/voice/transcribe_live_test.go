@@ -471,8 +471,16 @@ func TestLiveUntrustedDropsTrackedPerSession(t *testing.T) {
 // hypothesis for a sentence can cross the boundary even when both verbatim
 // sessions delivered that sentence in full, in the correct window.
 func TestTranscriptionRolloverLateCaptionTail(t *testing.T) {
-	for _, timing := range []string{"settled", "sent"} {
-		t.Run(timing, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, revision string
+		sent           bool
+	}{
+		{"settled", trScript[1].Text, false},
+		{"sent", trScript[1].Text, true},
+		{"settled_reformatted", "Bo owns the vendor followup", false},
+		{"sent_reformatted", "BO owns  the vendor follow up", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			j, frames := newLiveFinalizeJob(t)
 			w0 := &trWin{n: 0, from: 0, to: trAt(6.1)}
 			w1 := &trWin{n: 1, from: w0.to, to: trAt(10.1)}
@@ -511,15 +519,15 @@ func TestTranscriptionRolloverLateCaptionTail(t *testing.T) {
 				}
 				j.windows = j.windows[1:]
 			}
-			if timing == "sent" {
+			if tc.sent {
 				sendFirst()
 			}
-			caption(trScript[1].Text, 7.7)
+			caption(tc.revision, 7.7)
 			if parts := old.capCur.parts; !reflect.DeepEqual(parts, []trPart{{window: 0}, {window: 1, from: 4}}) {
 				t.Fatalf("did not exercise a late caption split: %+v", parts)
 			}
 			caption(trScript[2].Text, 10.7)
-			if timing == "settled" {
+			if !tc.sent {
 				sendFirst()
 			}
 			if !j.finalizeOne(w1) {
@@ -541,6 +549,8 @@ func TestCaptionTailPreservesNewSpeech(t *testing.T) {
 		continued, newItem, want string
 	}{
 		{"late completion only", 1, previous, "", ""},
+		{"late completion without punctuation", 1, "下周三见", "", ""},
+		{"reformatted then repeated", 1, "下周三见", "reused", previous},
 		{"same words again", 1, previous, "reused", previous},
 		{"another speaker repeats", 1, previous, "different", previous},
 		{"corrected date", 1, "下周二见。", "", "二见。"},
@@ -559,6 +569,30 @@ func TestCaptionTailPreservesNewSpeech(t *testing.T) {
 			}
 			if got := j.captionText(s, w); got != tc.want {
 				t.Fatalf("caption = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCaptionTailKeepsDistinctContent(t *testing.T) {
+	for _, tc := range []struct{ name, previous, revised string }{
+		{"new word", "Bo owns the vendor follow-up.", "Bo owns the vendor followup now"},
+		{"empty normalization", "...", "!!!"},
+		{"different number", "ETA 10.", "ETA 11"},
+		{"decimal", "Fee 1.2", "Fee 12"},
+		{"sign", "Change -3", "Change 3"},
+		{"symbol", "Use C", "Use C++"},
+		{"hash", "Use C#", "Use C"},
+		{"internal punctuation", "Live at a.b", "Live at ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, s := trCaptionJob()
+			j.prev, j.prevWin = []string{tc.previous}, 0
+			w := j.windows[0]
+			w.n = 1
+			s.items = []*trItem{{text: tc.revised, parts: []trPart{{window: 0}, {window: 1, from: 2}}}}
+			if got, want := j.captionText(s, w), string([]rune(tc.revised)[2:]); got != want {
+				t.Fatalf("caption tail = %q, want %q", got, want)
 			}
 		})
 	}
