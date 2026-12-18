@@ -1,4 +1,4 @@
-package githunk_test
+package workspace_test
 
 import (
 	"testing"

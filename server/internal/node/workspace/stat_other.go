@@ -1,6 +1,6 @@
 //go:build !linux && !darwin && !windows
 
-package diskmap
+package workspace
 
 import (
 	"errors"

@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package diskmap
+package workspace
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 
 func TestPlistStrings(t *testing.T) {
 	for _, f := range []string{"Info-xml.plist", "Info-binary.plist"} {
-		vals, err := readPlistStrings(filepath.Join("testdata", f))
+		vals, err := readPlistStrings(filepath.Join("diskmap_testdata", f))
 		if err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
@@ -43,7 +43,7 @@ func fakeMac(t *testing.T) (m *Map, home, apps, sys string) {
 	write(t, filepath.Join(home, "Library", "Application Support", "Example", "db"), 80_000)
 	write(t, filepath.Join(home, "Library", "Containers", "com.example.app", "Data", "z"), 50_000)
 	write(t, filepath.Join(home, "Library", "Preferences", "p.plist"), 4_000)
-	plist, err := os.ReadFile(filepath.Join("testdata", "Info-binary.plist"))
+	plist, err := os.ReadFile(filepath.Join("diskmap_testdata", "Info-binary.plist"))
 	if err != nil {
 		t.Fatal(err)
 	}

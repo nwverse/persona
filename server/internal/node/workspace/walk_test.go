@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package diskmap
+package workspace
 
 import (
 	"context"

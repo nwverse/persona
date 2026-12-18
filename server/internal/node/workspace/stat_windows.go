@@ -1,6 +1,6 @@
 //go:build windows
 
-package diskmap
+package workspace
 
 import (
 	"io/fs"

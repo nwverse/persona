@@ -1,4 +1,4 @@
-package githunk_test
+package workspace_test
 
 import (
 	"context"
@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/githunk"
+	workspace "github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 func runGit(t *testing.T, dir string, args ...string) string {
@@ -49,7 +49,7 @@ func TestParseSingleFilePatchValidAndRejected(t *testing.T) {
 		" line3",
 	}, "\n") + "\n"
 
-	got, err := githunk.ParseSingleFilePatch(valid)
+	got, err := workspace.ParseSingleFilePatch(valid)
 	if err != nil {
 		t.Fatalf("ParseSingleFilePatch(valid) err = %v", err)
 	}
@@ -66,7 +66,7 @@ func TestParseSingleFilePatchValidAndRejected(t *testing.T) {
 	}{
 		{"empty", "   \n"},
 		{"nul", "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\x00\n+b\n"},
-		{"oversized", "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n+" + strings.Repeat("x", githunk.MaxPatchBytes) + "\n"},
+		{"oversized", "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n+" + strings.Repeat("x", workspace.MaxPatchBytes) + "\n"},
 		{"multi-file", "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-c\n+d\n"},
 		{"new-file", "diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+hi\n"},
 		{"delete-file", "diff --git a/a.txt b/a.txt\ndeleted file mode 100644\n--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-hi\n"},
@@ -83,7 +83,7 @@ func TestParseSingleFilePatchValidAndRejected(t *testing.T) {
 		{"trailing-junk", "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\njunk\n"},
 	}
 	for _, tc := range rejected {
-		if _, err := githunk.ParseSingleFilePatch(tc.patch); err == nil {
+		if _, err := workspace.ParseSingleFilePatch(tc.patch); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
 		}
 	}
@@ -136,7 +136,7 @@ func TestApplyStageUnstageAndDiscardHunksInRealRepo(t *testing.T) {
 	}, "\n") + "\n"
 
 	// 1. Stage ONLY hunk 1.
-	if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, hunk1, []string{"app.txt"}, false, false, nil); err != nil {
+	if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, hunk1, []string{"app.txt"}, false, false, nil); err != nil {
 		t.Fatalf("stage hunk1: %v", err)
 	}
 	staged := runGit(t, repo, "diff", "--cached")
@@ -149,7 +149,7 @@ func TestApplyStageUnstageAndDiscardHunksInRealRepo(t *testing.T) {
 	}
 
 	// 2. Unstage hunk 1.
-	if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, hunk1, nil, true, false, nil); err != nil {
+	if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, hunk1, nil, true, false, nil); err != nil {
 		t.Fatalf("unstage hunk1: %v", err)
 	}
 	if cached := runGit(t, repo, "diff", "--cached"); cached != "" {
@@ -157,7 +157,7 @@ func TestApplyStageUnstageAndDiscardHunksInRealRepo(t *testing.T) {
 	}
 
 	// 3. Discard ONLY hunk 2 in working tree; hunk 1 must remain intact.
-	if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, hunk2, nil, false, true, nil); err != nil {
+	if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, hunk2, nil, false, true, nil); err != nil {
 		t.Fatalf("discard hunk2: %v", err)
 	}
 	after, err := os.ReadFile(target)
@@ -170,10 +170,10 @@ func TestApplyStageUnstageAndDiscardHunksInRealRepo(t *testing.T) {
 	}
 
 	// 4. Reject combining unstage and discard, and reject mismatched paths.
-	if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, hunk1, nil, true, true, nil); err == nil {
+	if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, hunk1, nil, true, true, nil); err == nil {
 		t.Fatal("expected error when combining unstage and discard")
 	}
-	if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, hunk1, []string{"other.txt"}, false, false, nil); err == nil {
+	if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, hunk1, []string{"other.txt"}, false, false, nil); err == nil {
 		t.Fatal("expected error when paths does not match patch target")
 	}
 
@@ -182,7 +182,7 @@ func TestApplyStageUnstageAndDiscardHunksInRealRepo(t *testing.T) {
 	_ = os.WriteFile(outside, []byte("secret\n"), 0o644)
 	if err := os.Symlink(outside, filepath.Join(repo, "link.txt")); err == nil {
 		symPatch := "--- a/link.txt\n+++ b/link.txt\n@@ -1 +1 @@\n-secret\n+pwned\n"
-		if _, _, err := githunk.Apply(context.Background(), gitFactory, repo, symPatch, nil, false, true, nil); err == nil {
+		if _, _, err := workspace.Apply(context.Background(), gitFactory, repo, symPatch, nil, false, true, nil); err == nil {
 			t.Fatal("expected symlink patch to be rejected")
 		}
 	}

@@ -1,4 +1,4 @@
-// Package diskmap is a computer's disk usage map (#14576, docs/server/machine-usage-map.md): the node method
+// diskmap: is a computer's disk usage map (#14576, docs/server/machine-usage-map.md): the node method
 // machine.storage.usage sizes the disk as a tree the apps draw as a treemap, and the protection rules here decide what
 // the map may offer to move to the trash or hand to an offload provider (machine.storage.check, and again before each
 // trash).
@@ -7,7 +7,7 @@
 // never follows a symbolic link or a Windows reparse point, counts a hard-linked file once, and is bounded by a
 // deadline and an entry budget. A call starts (or joins) the scan of its folder and waits at most wait_ms; what is
 // measured by then is the answer, and the scan goes on for the next call. Results stay in memory for a while.
-package diskmap
+package workspace
 
 import (
 	"context"

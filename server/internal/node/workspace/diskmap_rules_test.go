@@ -1,4 +1,4 @@
-package diskmap
+package workspace
 
 import (
 	"testing"
