@@ -18,15 +18,41 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/readonlyguard"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
+
+func (n *Node) modelQueuePane(id, pane, agent string) bool {
+	if agent != "claude" || pane == "" || n.hosts == nil || host.ParsePane(pane).Kind == host.Botmux || n.isAssistantSession(id) {
+		return false
+	}
+	h, _ := n.hosts.Pane(pane)
+	return h != nil && drivesScreen(h)
+}
+
+// ModelQueue is owned by the node's Claude terminal path. Runtime rows keep the
+// capabilities negotiated with their own runtime.
+func (n *Node) terminalModelQueueRow(s *proto.Session) {
+	if s.SourceKind != "" || s.Assistant || s.Archived || s.IsSubagent || s.Starting ||
+		s.Status == proto.StatusOffline || !n.modelQueuePane(s.SessionID, s.PaneID, s.Agent) {
+		return
+	}
+	caps := proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true, Terminal: true}
+	if s.Capabilities != nil {
+		caps = *s.Capabilities
+	}
+	if caps.Send && (caps.Model == nil || *caps.Model) {
+		caps.ModelQueue = true
+		s.Capabilities = &caps
+	}
+}
 
 // runtimeEvent takes a runtime's push for the hub (its list is the host's: RuntimeHost.event).
 func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage) {
@@ -826,7 +852,7 @@ func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Int
 		}, nil
 	}
 	classify := n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd })
-	v := readonlyguard.EvaluateWithServer(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, classify, n.dir, identity.DataDir(n.home))
+	v := secgate.EvaluateWithServer(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, classify, n.dir, identity.DataDir(n.home))
 	if v.Allowed {
 		return proto.Resolution{Allow: proto.Bool(true)}, nil
 	}

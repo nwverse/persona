@@ -240,18 +240,18 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	ctx = WithSettingsMemo(ctx)
 	modelCtx := WithLauncherPurpose(ctx, cmp.Or(purpose, launcherPurpose(ctx)))
 	d := ExecDecl{
-		Runtimes:             MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
-		Channels:             map[string]proto.ChannelSupply{},
-		Machines:             map[string]proto.MachineReadiness{},
-		purpose:              purpose,
-		modelAliases:         map[execModelScope]execModelAliases{},
-		agyCatalogs:          map[execModelScope][]proto.AgentModel{},
-		noAliasContextMarker: map[string]bool{},
+		Runtimes:                 MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
+		Channels:                 map[string]proto.ChannelSupply{},
+		Machines:                 map[string]proto.MachineReadiness{},
+		purpose:                  purpose,
+		modelAliases:             map[execModelScope]execModelAliases{},
+		agyCatalogs:              map[execModelScope][]proto.AgentModel{},
+		noAliasContextMarker:     map[string]bool{},
 		machineChannels:          map[string]map[string]proto.ChannelSupply{},
 		readonlyUnsupported:      map[string][]string{},
 		enforcedReadonlyRuntimes: map[string][]string{},
 		unhydratedChannels:       map[string]proto.ChannelSupply{},
-		skippedOwnService:    map[execModelScope]bool{},
+		skippedOwnService:        map[execModelScope]bool{},
 	}
 	addRuntime := func(r string) {
 		if _, ok := d.Runtimes[r]; !ok && r != "" {

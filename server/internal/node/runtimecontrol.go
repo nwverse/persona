@@ -219,7 +219,7 @@ type runtimeStartParams struct {
 	DeferMCP        bool `json:"defer_mcp"`
 	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
 	Shell           bool // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
-	OpenElsewhere bool // a running claude has Resume open: only a runtime running it may take it
+	OpenElsewhere   bool // a running claude has Resume open: only a runtime running it may take it
 }
 
 // engineRuntimes maps the engines that are a runtime to that runtime's id (engine.go).

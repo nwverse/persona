@@ -141,9 +141,9 @@ func dialFakeAgy(t *testing.T, sock string, caps map[string]any) *fakeAgyRuntime
 		mergedCaps[k] = v
 	}
 	hello := map[string]any{
-		"runtime": "agy",
-		"name":    "Antigravity",
-		"agent":   "agy",
+		"runtime":  "agy",
+		"name":     "Antigravity",
+		"agent":    "agy",
 		"launcher": "agy",
 		"launchers": []map[string]any{{
 			"name": "agy", "agent": "agy",
