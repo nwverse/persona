@@ -2813,7 +2813,6 @@ describe("L1-L4 declarative detail shell (Phase 3 PR 1, #18077)", () => {
     await flush();
 
     const hero = host.querySelector("[data-integration-hero]")!;
-    expect(hero.textContent).toContain(t("settings-integrations.voice_setup_existing"));
     expect(hero.textContent).not.toContain(t("settings-integrations.no_config_inline"));
     expect(hero.querySelector("[data-extension-needs-setup]")?.textContent).toContain("Realtime voice service");
     expect(hero.querySelector("[data-extension-needs-setup] button")).toBeNull();

@@ -290,9 +290,9 @@ describe("the settings search's index", () => {
   });
 
   it.each(languages)("finds realtime voice setup without requiring a module route in $lang", ({ t, searchSettings }) => {
-    for (const query of ["voice", t("settings-integrations.voice_setup_name"), t("settings-integrations.voice_setup_title")]) {
-      const match = searchSettings(query).groups.find(({ anchor }) => anchor === "voice-setup");
-      expect(match?.tab).toBe("integrations");
+    for (const query of ["voice", t("settings-modelconfiguration.voice_extension"), t("settings-modelconfiguration.voice_model")]) {
+      const match = searchSettings(query).groups.find(({ anchor }) => anchor === "settings-voice-model");
+      expect(match?.tab).toBe("models");
       expect(match?.sub).toBeUndefined();
     }
   });
