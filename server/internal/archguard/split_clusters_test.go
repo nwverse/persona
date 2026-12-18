@@ -44,12 +44,13 @@ var movedClusters = []struct {
 	// The auto export check covers the whole API; Relay is in autoScanNameSkip because node root still declares the
 	// unrelated byte-pipe helper func Relay in attach.go (the subpackage Relay type is reached by selector).
 	{"node", "node/runtimerelay", nil, nil},
-	// The resident kernel seam and its injectable handles (W6-1 #34717) and the session authority/owner routing
-	// (#34753): Resident, Router, Table, Sessions, Owner, RecordStore/Handle and the private record writer. The root
-	// keeps the transitional B-class shim and wiring, which match no prefix and declare none of these exports:
-	// node.go holds the Resident field, assistant_keep.go is the live-assistant keep shell (its NewRouter/Router/Sessions
-	// are selector calls into this package), attach.go calls resident.New, runner_handover.go builds the Handle and
-	// RecordStore, assistant.go uses Owner, and resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
+	// The resident kernel and the session authority/owner routing (#34753): Resident, Router, Sessions, Owner and the
+	// private record writer/RecordStore. W6-5 removed the transitional Handle/Table skeletons and the
+	// processHotUpgrade container; the root keeps the wiring, which match no prefix and declare none of these
+	// exports: node.go holds the Resident field, assistant_keep.go is the live-assistant keep shell (its
+	// NewRouter/Router/Sessions are selector calls into this package), attach.go calls resident.New,
+	// runner_handover.go owns the concrete RecordStore singleton, assistant.go uses Owner, and
+	// resident_reload.go plus resident_transport{,_unix,_other}.go stay root.
 	{"node", "node/resident", nil, nil},
 	// The unified Agent execution contracts (Wave 1 Track D1, #33403): the purpose-aware launcher resolver, the typed
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
