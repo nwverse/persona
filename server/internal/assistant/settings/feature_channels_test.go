@@ -29,9 +29,12 @@ func TestAcceptFeatureEditRefusesWithTheReason(t *testing.T) {
 		{"a choice the patch also sets by name", ProfileFields{"review_report": json.RawMessage("false")},
 			assistantwire.FeatureEdit{FeatureOverrides: map[string]*bool{"review_report": &on}}, http.StatusBadRequest,
 			"feature_set_twice"},
+		{"a feature of a module the manager does not run", nil,
+			assistantwire.FeatureEdit{FeatureOverrides: map[string]*bool{"health_strength_atlas": &on}}, http.StatusBadRequest,
+			"feature_module_off"},
 	} {
 		w := httptest.NewRecorder()
-		if AcceptFeatureEdit(w, tc.fields, tc.edit) {
+		if AcceptFeatureEdit(w, tc.fields, tc.edit, false) {
 			t.Errorf("%s: accepted", tc.name)
 			continue
 		}
@@ -44,7 +47,7 @@ func TestAcceptFeatureEditRefusesWithTheReason(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	if !AcceptFeatureEdit(w, ProfileFields{"feature_overrides": nil},
-		assistantwire.FeatureEdit{FeatureOverrides: map[string]*bool{"review_report": &on}}) {
+		assistantwire.FeatureEdit{FeatureOverrides: map[string]*bool{"review_report": &on, "health_strength_atlas": &on}}, true) {
 		t.Fatalf("refused a writable choice: %d %s", w.Code, w.Body.String())
 	}
 }

@@ -240,7 +240,7 @@ func RegistryAll() Registry {
 	r = r.With(NewEntry(FeatureWorktreeBuildCache(), StageBeta()))
 	r = r.With(NewEntry(FeatureReadableWorkRows(), StageBeta()))
 	r = r.With(NewEntry(FeatureCoveredByTask(), StageBeta()))
-	r = r.With(NewEntry(FeatureHealthStrengthAtlas(), StageBeta()))
+	r = r.With(NewEntry(FeatureHealthStrengthAtlas(), StageBeta()).NeedingModule(ModuleHealth()))
 	r = r.With(NewEntry(FeatureSidebarDerivedNav(), StageBeta()))
 	r = r.With(NewEntry(FeatureIntelligentUIV1(), StageBeta()))
 	r = r.With(NewEntry(FeatureVisualAnswersLane2B(), StageDev()))

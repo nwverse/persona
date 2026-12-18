@@ -9,15 +9,16 @@ import (
 
 // Channels is what GET /api/v1/assistant says about the feature channel of a manager whose owner chose labs and r,
 // health saying whether it runs the Health module. It lists the features the manager decides: those whose choice is a
-// manager setting, and those scoped to a device, up to the channel. Removed features, and those still decided by
-// manager.json or the environment outside featurechannel, are not listed.
+// manager setting, and those scoped to a device, up to the channel. Removed features, those still decided by
+// manager.json or the environment outside featurechannel, and those needing a module the manager does not run are not
+// listed.
 func Channels(labs assistantwire.UILabs, r Record, health bool) assistantwire.FeatureChannels {
 	var modules []featurechannel.Module
 	if health {
 		modules = append(modules, featurechannel.ModuleHealth())
 	}
 	decide := func(c featurechannel.Channel) []assistantwire.FeatureDecision {
-		listed := decisions{}
+		listed := decisions{modules: modules}
 		FromSettings(c, labs, r, modules...).Accept(&listed)
 		return listed.out
 	}
@@ -48,6 +49,22 @@ func changes(now, then []assistantwire.FeatureDecision) assistantwire.FeatureCha
 	return out
 }
 
+// moduleNeed is one module a feature needs.
+type moduleNeed struct {
+	feature featurechannel.Feature
+	module  featurechannel.Module
+}
+
+// runs says whether a manager running modules runs every module feature f needs.
+func runs(f featurechannel.Feature, modules []featurechannel.Module) bool {
+	for _, n := range moduleNeeds() {
+		if n.feature == f && !slices.Contains(modules, n.module) {
+			return false
+		}
+	}
+	return true
+}
+
 // listed says whether Channels lists feature f.
 func listed(f featurechannel.Feature) bool {
 	if slices.Contains(deviceFeatures(), f) {
@@ -58,12 +75,13 @@ func listed(f featurechannel.Feature) bool {
 
 // decisions collects the listed features' decisions, in the registry's order.
 type decisions struct {
-	out []assistantwire.FeatureDecision
+	modules []featurechannel.Module
+	out     []assistantwire.FeatureDecision
 }
 
 func (d *decisions) VisitFeature(f featurechannel.Feature, stage featurechannel.Stage, on featurechannel.Toggle,
 	from featurechannel.Source) {
-	if !listed(f) {
+	if !listed(f) || !runs(f, d.modules) {
 		return
 	}
 	var s stageWire

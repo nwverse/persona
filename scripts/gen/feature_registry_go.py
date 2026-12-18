@@ -3,8 +3,8 @@
 
 registry_gen.go in server/internal/assistant/featurechannel holds one constructor per registered feature and module and
 RegistryAll, every registered feature in the yaml's order. fields_gen.go in its adapter lists the manager settings that
-store the owner's choice for a feature (scope manager, stored in a field, no lock or manager.json default) and the
-features scoped to a device.
+store the owner's choice for a feature (scope manager, stored in a field, no lock or manager.json default), the
+features scoped to a device and the modules features need.
 scripts/ci/test_feature_registry.py checks the committed files are what this writes.
 
 Usage:
@@ -106,6 +106,13 @@ def render_fields(doc):
             "func deviceFeatures() []featurechannel.Feature {",
             "\treturn []featurechannel.Feature{"]
     out += [f"\t\tfeaturechannel.Feature{camel(fid)}()," for fid in device_features(doc)]
+    out += ["\t}", "}", "",
+            comment("moduleNeeds is every module a registered feature needs, by feature: while the manager does not run "
+                    "the module, Channels does not list the feature."),
+            "func moduleNeeds() []moduleNeed {",
+            "\treturn []moduleNeed{"]
+    out += [f"\t\t{{feature: featurechannel.Feature{camel(f['id'])}(), module: featurechannel.Module{camel(m)}()}},"
+            for f in doc["features"] if f["stage"] != "removed" for m in f.get("requires", {}).get("modules", [])]
     out += ["\t}", "}", ""]
     return "\n".join(out)
 

@@ -51,3 +51,13 @@ func deviceFeatures() []featurechannel.Feature {
 		featurechannel.FeatureMeetingEchoWithSpeaker(),
 	}
 }
+
+// moduleNeeds is every module a registered feature needs, by feature: while the manager does not run the module,
+// Channels does not list the feature.
+func moduleNeeds() []moduleNeed {
+	return []moduleNeed{
+		{feature: featurechannel.FeatureHealthMainChat(), module: featurechannel.ModuleHealth()},
+		{feature: featurechannel.FeatureHealthStrengthAtlas(), module: featurechannel.ModuleHealth()},
+		{feature: featurechannel.FeatureHealthDashboard(), module: featurechannel.ModuleHealth()},
+	}
+}

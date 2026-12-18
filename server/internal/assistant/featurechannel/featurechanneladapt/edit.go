@@ -16,12 +16,12 @@ import (
 // (assistant/settings PlanMenu), so feature_overrides does not set it.
 func ownWrite() featurechannel.Feature { return featurechannel.FeatureMainContextMenu() }
 
-// Check is why the manager refuses e before writing anything, or none: a channel this version does not know
-// (unknown_feature_channel), an id spec/features.yaml does not register (unknown_feature), a removed feature
-// (feature_removed), a feature whose choice is not a manager setting (feature_not_per_manager), or the context menu,
-// which keeps its ui_labs write (feature_set_through_ui_labs). An edit naming several is refused for the first id in
-// sorted order.
-func Check(e assistantwire.FeatureEdit) opt.Option[assistantwire.FeatureEditRejection] {
+// Check is why a manager running modules refuses e before writing anything, or none: a channel this version does not
+// know (unknown_feature_channel), an id spec/features.yaml does not register (unknown_feature), a removed feature
+// (feature_removed), a feature whose choice is not a manager setting (feature_not_per_manager), the context menu,
+// which keeps its ui_labs write (feature_set_through_ui_labs), or a feature needing a module the manager does not run
+// (feature_module_off). An edit naming several is refused for the first id in sorted order.
+func Check(e assistantwire.FeatureEdit, modules ...featurechannel.Module) opt.Option[assistantwire.FeatureEditRejection] {
 	if e.FeatureChannel != nil && ChannelFromWire(*e.FeatureChannel).IsNone() {
 		return opt.Some(assistantwire.FeatureEditRejection{Code: "unknown_feature_channel"})
 	}
@@ -44,6 +44,8 @@ func Check(e assistantwire.FeatureEdit) opt.Option[assistantwire.FeatureEditReje
 			code = "feature_set_through_ui_labs"
 		case !slices.ContainsFunc(managerFields(), func(m managerField) bool { return m.feature == f }):
 			code = "feature_not_per_manager"
+		case !runs(f, modules):
+			code = "feature_module_off"
 		}
 		if code != "" {
 			return opt.Some(assistantwire.FeatureEditRejection{Code: code, Feature: id})
@@ -57,7 +59,7 @@ func Check(e assistantwire.FeatureEdit) opt.Option[assistantwire.FeatureEditReje
 // what labs and r hold for a value e writes: the channel in effect, or the stored choice (nil being none). An edit
 // Check refuses is a defect.
 func Edit(labs assistantwire.UILabs, r Record, e assistantwire.FeatureEdit) (assistantwire.UILabs, Record, error) {
-	if !Check(e).IsNone() {
+	if !Check(e, featurechannel.ModuleHealth()).IsNone() {
 		defect.Raise("featurechanneladapt.Edit", "an edit Check refuses")
 	}
 	if e.FeatureChannel != nil && e.ExpectedFeatureChannel != nil && *e.ExpectedFeatureChannel != channelWire(r.Channel()) {

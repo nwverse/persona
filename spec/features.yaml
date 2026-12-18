@@ -201,6 +201,7 @@ features:
     scope: manager
     clients: [web]
     stored: {field: health_strength_atlas}
+    requires: {modules: [health]}
     beta_since: 2026-12-17
     refs: [31013]
   - id: sidebar_derived_nav

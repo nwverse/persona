@@ -23,7 +23,7 @@ func decision(t *testing.T, view assistantwire.FeatureChannels, id string) assis
 // A manager that chose nothing is on stable: Channels lists every feature it decides, in the registry's order, with
 // what stable turns on, and leaves out removed features and those manager.json or the environment still decide.
 func TestChannelsListsTheFeaturesTheManagerDecides(t *testing.T) {
-	view := Channels(assistantwire.UILabs{}, Record{}, false)
+	view := Channels(assistantwire.UILabs{}, Record{}, true)
 	if view.FeatureChannel != "stable" {
 		t.Fatalf("channel %q, want stable", view.FeatureChannel)
 	}
@@ -99,13 +99,20 @@ func TestAnUnknownStoredChannelIsStable(t *testing.T) {
 	}
 }
 
-// A feature that needs the Health module is off while the manager runs none, whatever the owner chose.
+// A feature that needs the Health module is not listed while the manager does not run it, so a switched-off module's
+// settings stay out of the view; with the module, the owner's choice decides it.
 func TestHealthFeaturesNeedTheModule(t *testing.T) {
 	labs, r := settingsWith(t, "health_main_chat", "true")
-	if d := decision(t, Channels(labs, r, false), "health_main_chat"); d.Effective || d.Source != "dependency" {
-		t.Errorf("without Health %+v, want off by its dependency", d)
+	for _, d := range Channels(labs, r, false).Features {
+		if slices.Contains([]string{"health_main_chat", "health_strength_atlas", "health_dashboard"}, d.Feature) {
+			t.Errorf("without Health, Channels lists %s", d.Feature)
+		}
 	}
 	if d := decision(t, Channels(labs, r, true), "health_main_chat"); !d.Effective || d.Source != "override" {
 		t.Errorf("with Health %+v, want on by the owner's choice", d)
+	}
+	if !FromSettings(featurechannel.ChannelStable(), labs, r, featurechannel.ModuleHealth()).On(featurechannel.FeatureHealthMainChat()) ||
+		FromSettings(featurechannel.ChannelStable(), labs, r).On(featurechannel.FeatureHealthMainChat()) {
+		t.Error("health_main_chat does not follow the module")
 	}
 }

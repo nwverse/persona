@@ -800,9 +800,9 @@ func (v Settings) collaborationRolesOn() bool {
 	return v.on(featurechannel.FeatureCollaborationRoles())
 }
 
-// on says whether feature f is on for this manager, on its feature channel (spec/features.yaml, #34178).
+// on says whether feature f is on for this manager on its channel, as if every module ran: a read needing one checks it.
 func (v Settings) on(f featurechannel.Feature) bool {
-	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record).On(f)
+	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record, featurechannel.ModuleHealth()).On(f)
 }
 
 // promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or

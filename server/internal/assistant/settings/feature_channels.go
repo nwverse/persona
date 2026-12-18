@@ -7,17 +7,23 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// AcceptFeatureEdit checks a profile patch's feature channel and per-feature choices before anything is written
-// (featurechanneladapt.Check), and refuses a choice the same patch also sets through its own setting
-// (feature_set_twice). It writes the refusal, 409 for a removed feature and 400 otherwise, and says false.
-func AcceptFeatureEdit(w http.ResponseWriter, fields ProfileFields, e assistantwire.FeatureEdit) bool {
+// AcceptFeatureEdit checks a profile patch's feature channel and per-feature choices before anything is written, health
+// saying whether the manager runs the Health module (featurechanneladapt.Check), and refuses a choice the same patch
+// also sets through its own setting (feature_set_twice). It writes the refusal, 409 for a removed feature and 400
+// otherwise, and says false.
+func AcceptFeatureEdit(w http.ResponseWriter, fields ProfileFields, e assistantwire.FeatureEdit, health bool) bool {
 	rejection, refused := assistantwire.FeatureEditRejection{}, false
-	featurechanneladapt.Check(e).Match(func(r assistantwire.FeatureEditRejection) { rejection, refused = r, true }, func() {})
+	var modules []featurechannel.Module
+	if health {
+		modules = append(modules, featurechannel.ModuleHealth())
+	}
+	featurechanneladapt.Check(e, modules...).Match(func(r assistantwire.FeatureEditRejection) { rejection, refused = r, true }, func() {})
 	for _, id := range slices.Sorted(maps.Keys(e.FeatureOverrides)) {
 		if !refused && fields.Has(id) {
 			rejection, refused = assistantwire.FeatureEditRejection{Code: "feature_set_twice", Feature: id}, true
@@ -42,6 +48,8 @@ func AcceptFeatureEdit(w http.ResponseWriter, fields ProfileFields, e assistantw
 		err = i18n.Err("assistant-profile.feature_set_through_ui_labs", args)
 	case "feature_set_twice":
 		err = i18n.Err("assistant-profile.feature_set_twice", args)
+	case "feature_module_off":
+		err = UnavailableModuleSetting(rejection.Feature)
 	default:
 		err = i18n.Err("assistant-profile.feature_not_per_manager", args)
 	}

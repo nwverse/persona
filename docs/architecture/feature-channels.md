@@ -96,7 +96,7 @@ device-local case [server-first-logic.md](server-first-logic.md) allows.
 | Field | Meaning |
 | --- | --- |
 | `feature_channel` | The channel in effect: `stable`, `beta` or `dev`. A stored channel this version does not know reads as `stable` |
-| `features` | Each feature the manager decides, in the registry's order: `id`, `stage`, `effective`, and `source`, the rule that decided it (`lock`, `dependency`, `override`, `file_default` or `channel`). A device feature stops at the channel. Removed features, and those `manager.json` or the environment still decide, are not listed |
+| `features` | Each feature the manager decides, in the registry's order: `id`, `stage`, `effective`, and `source`, the rule that decided it (`lock`, `dependency`, `override`, `file_default` or `channel`). A device feature stops at the channel. Removed features, those `manager.json` or the environment still decide, and those needing a module the manager does not run are not listed |
 | `feature_channel_changes` | For each other channel, `on` and `off`: the features moving there would turn on and off |
 
 A full-role `PUT /api/v1/assistant` that names its manager may send:
@@ -106,8 +106,9 @@ A full-role `PUT /api/v1/assistant` that names its manager may send:
   is written to the setting that already stores it, and `null` returns the feature to its channel.
   `main_context_menu` keeps its own write, which plans the menu change.
 - Refusals: 400 `unknown_feature_channel`, `unknown_feature`, `feature_not_per_manager`, `feature_set_through_ui_labs`,
-  or `feature_set_twice` when the same request also sets that setting by name; 409 `feature_removed`; and 409
-  `configuration_conflict` for a stale expected value. A channel change broadcasts `assistant_settings`.
+  `feature_module_off` for a feature whose module the manager does not run, or `feature_set_twice` when the same
+  request also sets that setting by name; 409 `feature_removed`; and 409 `configuration_conflict` for a stale expected
+  value. A channel change broadcasts `assistant_settings`.
 
 The Labs fields keep carrying the stored choice (`null`, `true` or `false`). The view's per-feature booleans, such as
 `timeline_highlights`, carry the effective value, and an `expected_*` value for one of them is compared with it.
