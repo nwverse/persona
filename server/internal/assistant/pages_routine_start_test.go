@@ -101,7 +101,7 @@ func newRoutineStartService(t *testing.T) (*Service, *fakeHub, *routineStartStor
 
 func putRoutineStartFixture(t *testing.T, s *Service, st *routineStartStore, routine, page, session string, started time.Time) {
 	t.Helper()
-	st.putPage(db.AssistantPageRow{ID: page, RoutineID: routine, Status: db.AssistantPageActive, Version: 1,
+	st.putPage(db.AssistantPageRow{ID: page, OwnerKind: db.AssistantPageOwnerMain, RoutineID: routine, Status: db.AssistantPageActive, Version: 1,
 		Watch: json.RawMessage(`{"question":"Status","display":"status"}`)}, true)
 	sc, err := s.schedule().LockedSchedule(context.Background())
 	if err != nil {
@@ -561,4 +561,34 @@ func routineStartToolNames(tools []proto.Tool) []string {
 		out[i] = tool.Name
 	}
 	return out
+}
+
+func TestPageRoutineDiscoveryOwnerCapture(t *testing.T) {
+	s, _, st := newRoutineStartService(t)
+	ctx := t.Context()
+	const routine, page = "rt_owner_capture", "pg_0000000000000024"
+	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().Add(-time.Minute).UTC())
+	s.originSet(ctx, "server", "current", OriginTask, routine, "")
+	for _, tc := range []struct {
+		kind, machine, ref string
+		grant, want        bool
+	}{
+		{db.AssistantPageOwnerMain, "", "", true, true},
+		{db.AssistantPageOwnerConversation, "server", "chat", true, true},
+		{db.AssistantPageOwnerConversation, "server", "", true, false},
+		{"space", "", "", true, false},
+		{db.AssistantPageOwnerMain, "", "", false, false},
+	} {
+		row := st.pageState(page)
+		row.OwnerKind, row.OwnerMachine, row.OwnerRef = tc.kind, tc.machine, tc.ref
+		st.putPage(row, tc.grant)
+		s.pageRoutineAccessChanged(ctx)
+		out, tools := routineDiscovery(t, s, ctx, "current", "older")
+		if out["error"] != nil {
+			t.Fatalf("discovery failed: %v", out["error"])
+		}
+		if got := slices.Contains(routineStartToolNames(tools), views.PageToolName); got != tc.want {
+			t.Errorf("owner %+v: page listed = %v", tc, got)
+		}
+	}
 }
