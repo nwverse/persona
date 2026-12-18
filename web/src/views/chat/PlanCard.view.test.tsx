@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
-// The plan pill's "is the plan card out of view" (usePlanOutOfView): an IntersectionObserver rooted at the chat's scroller
-// says so, so scrolling the chat queries no DOM and reads no layout; the body's ResizeObserver, a new body, or a scroll that
-// finds the watched card no longer in the DOM, looks for it again. Without IntersectionObserver it measures on every scroll.
+// The plan pill's "is the plan's chip out of view" (usePlanOutOfView, PlanCard.tsx watchPlan): an IntersectionObserver
+// rooted at the chat's scroller says so, so scrolling the chat queries no DOM and reads no layout; the body's
+// ResizeObserver, a new body, or a scroll that finds the watched chip no longer in the DOM, looks for it again. Without
+// IntersectionObserver it measures on every scroll. ("card" below: the element that carries the plan's id.)
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Todo } from "../../lib/work-groups";
-import { usePlanOutOfView } from "./latest-plan";
-import { PlanCard } from "./PlanCard";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { planWatch, usePlanOutOfView } from "./latest-plan";
 
 const observers = vi.hoisted(() => ({
   io: undefined as undefined | { cb: IntersectionObserverCallback; root: Element | Document | null | undefined; targets: Set<Element> },
@@ -47,11 +46,6 @@ vi.hoisted(() => {
   };
 });
 
-const todos: Todo[] = [
-  { content: "Read the code", status: "completed" },
-  { content: "Change it", status: "in_progress" },
-];
-
 const seen: boolean[] = [];
 
 /** A chat body of 200 rows with the plan cards `cards` under them (a new `gen` draws them again; a new `box` draws the
@@ -68,7 +62,7 @@ function Chat({ id, cards, gen = 0, box = 0, frame = 0, bare = false }: { id?: s
           </div>
         ))}
         {cards.map((c) => (
-          <PlanCard key={`${c}:${gen}`} id={c} todos={todos} />
+          <button key={`${c}:${gen}`} type="button" data-plan-id={c} />
         ))}
       </div>}
     </div>
@@ -84,6 +78,11 @@ const out = () => seen[seen.length - 1];
 const intersect = (target: Element, isIntersecting: boolean) =>
   act(() => observers.io!.cb([{ target, isIntersecting } as unknown as IntersectionObserverEntry], {} as IntersectionObserver));
 const resize = () => act(() => observers.ro!([], {} as ResizeObserver));
+
+// what watches loads with the plan's chunk: in before the first render here
+beforeAll(async () => {
+  await planWatch.load();
+});
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
