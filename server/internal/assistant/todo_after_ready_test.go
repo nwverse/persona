@@ -21,7 +21,7 @@ import (
 func TestTodoReadySupervisorDirectionFallbackAndTaskLeaderContract(t *testing.T) {
 	s, f := newTodoReadyService(t, &memStore{})
 	ctx := context.Background()
-	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv1", []string{"dir1"} })
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "dir1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	cfg := s.settings(ctx)

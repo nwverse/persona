@@ -317,7 +317,6 @@ func TestStaleEarlySweepRoutesToDirectionAndDueChangeClearsSignal(t *testing.T) 
 	now, at := time.Now().UTC(), time.Now().UTC().Add(-7*time.Hour)
 	task := Todo{ID: "todo_early_no_due", Title: "Early no due", CreatedAt: at, UpdatedAt: at, DirectionID: "dir1", Origin: "conv1"}
 	installStaleTestTodo(s, task)
-	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"dir1"} })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "dir1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	s.sweepStaleTodos(ctx, now)
