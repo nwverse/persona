@@ -363,6 +363,13 @@ func cmpOr(a, b string) string {
 // StageMessage renders the compact handoff an advancing stage receives on an existing or newly started Agent.
 func StageMessage(p *assistantwire.RolePipeline, stageIndex int, language, title, notes string) string {
 	stage := p.Stages[stageIndex]
+	if n := len(p.HotSwaps); n > 0 {
+		swap := p.HotSwaps[n-1]
+		if !swap.HandoffSent && swap.StageIndex == stageIndex && swap.ToRole == stage.Role {
+			summary, findings := HandoffEvidence(p, stageIndex)
+			return prompts.RenderRoleHotSwap(prompts.RoleHotSwapPrompt{Language: language, Index: stageIndex + 1, Total: len(p.Stages), FromRole: string(swap.FromRole), ToRole: string(swap.ToRole), Summary: summary, Findings: strings.Join(findings, "; "), Reason: swap.Reason, Prompt: stage.Prompt})
+		}
+	}
 	var rework *assistantwire.RolePipelineRework
 	if len(p.Reworks) > 0 && p.Reworks[len(p.Reworks)-1].Round == p.ReworkRounds && p.ReworkRounds > 0 {
 		rework = &p.Reworks[len(p.Reworks)-1]
@@ -486,4 +493,29 @@ func ReportRevision(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 		return 0
 	}
 	return p.Revision
+}
+
+// WorkerDraft carries only explicit swap dimensions. Ordinary starts use the live role.
+func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, machine, cwd string) assistantwire.LaunchDraftInput {
+	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
+	d.Capability, d.LegacyPermissionMode = StagePermission(stage)
+	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
+		swap := p.HotSwaps[i]
+		if swap.StageIndex == p.Current && swap.ToRole == stage.Role {
+			if !swap.HandoffSent {
+				d.Runtime, d.Model, d.Launcher = swap.Runtime, swap.Model, swap.Launcher
+			}
+			break
+		}
+	}
+	return d
+}
+
+// ResolvedStage compares and records the actual selection that reaches the node.
+func ResolvedStage(stage assistantwire.RolePipelineStage, r assistantwire.ResolvedLaunchWire) StageLaunch {
+	runtime := r.Runtime
+	if runtime == "unknown" {
+		runtime = ""
+	}
+	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: r.Capability == "readonly", Worktree: stage.Worktree}
 }
