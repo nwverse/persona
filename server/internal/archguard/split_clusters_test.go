@@ -212,6 +212,15 @@ var movedClusters = []struct {
 	// import cycle) and the Codex launch wiring, and move with the W8-2b boundary work. The automatic export check
 	// locks every secgate export out of the root.
 	{"node", "node/secgate", nil, nil},
+	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
+	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
+	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide
+	// peripheral enrichment) and the builtin.go ego route, and nodekit holds the shared pure helpers; the exact
+	// ".go" basenames do not match the retained browser_bridge.go shell. The automatic export check additionally locks
+	// the module's eight bridge entry points (Status/Install/Open/Cancel/Call/DownloadInfo/DownloadChunk/Cookies) out
+	// of the root, where the same-named core symbols do not exist.
+	{"node", "modules/computer-use/nodebrowser", []string{"browser.go", "browser_cookies.go", "browser_fill.go",
+		"browser_fill_frame.go", "browser_fill_otp.go", "browser_fill_page.go"}, nil},
 	// PATH de-duplication/strip (#32493) extracted; toolpath.go stays as the retained root file, so the toolpath prefix is
 	// deliberately not used. W8-1a (#33387) folded the flat node/toolpath micro-package into the coarse
 	// node/workspace domain; the row now locks its exports against node/workspace.
@@ -1096,6 +1105,22 @@ var movedClusters = []struct {
 		// Lane H5 also folded the adjacent stateless expiry/source-kind rules into the package. The root
 		// isValidArtifactSHA256 stays as a one-line forwarder to artifactrules.ValidSHA256Hex, like the H4 aliases.
 		"parseArtifactExpiryDays", "artifactSourceKindOf", "defaultArtifactSourceKind",
+	}},
+	// The Feishu/Lark liaison's stateless rules (#34788, Lane M2 Wave 1) moved from the three
+	// collab_lark*.go manager files into the existing collabport neutral port as Lark* rules
+	// (command/interjection parsing, mention/seat/roster selection, pair/digest fingerprints,
+	// chair and receipt classifications, change validation and preview shaping). The stateful
+	// liaison (consent state, delivery queue, bot host interaction, JSON persistence) stays in
+	// extmgr to keep the collab core vendor-neutral; collab_lark.go / _consent.go / _delivery.go
+	// keep their names and remain the host side, so there is no file prefix. The moved lowercase
+	// top-level names must not be redeclared at the manager root; the botcard-bound words adapter
+	// and the settings pair adapter intentionally remain.
+	{"extmgr", "collabport", nil, []string{
+		"collabLarkSeats", "collabLarkTrim", "collabLarkCommand", "splitCollabLarkMembers",
+		"collabLarkMemberLabels", "collabLarkAskRe", "collabLarkInterjection", "collabLarkFind",
+		"collabLarkDigest", "collabLarkRoster", "collabLarkChair",
+		"collabLarkStop", "collabLarkSummary", "collabLarkAsk", "collabLarkTakeover",
+		"collabLarkMaxRunes",
 	}},
 }
 
