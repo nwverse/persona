@@ -30,7 +30,7 @@ func TestIdentityHelpers(t *testing.T) {
 		t.Fatalf("legacy source id = %q", got)
 	}
 	id := SourceID("/tmp/home", "raw", "/tmp/legacy")
-	if len(id) != 21 || id[:5] != "c0de-" || id != SourceID("/tmp/home", "raw", "/tmp/legacy") {
+	if len(id) != 37 || id[:5] != "c0de-" || id != SourceID("/tmp/home", "raw", "/tmp/legacy") {
 		t.Fatalf("opaque source id = %q", id)
 	}
 }
