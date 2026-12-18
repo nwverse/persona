@@ -73,6 +73,8 @@ func TestDayAudioUploadSettingSharedWithAssistant(t *testing.T) {
 func TestDayAudioCompleteRouteIsIdempotentAndReopensAfterLateSample(t *testing.T) {
 	h := newHubFixture(t)
 	h.upload(meetingRec, 1, map[string]any{"kind": "day", "day": "2026-11-11", "tz": "UTC"})
+	t.Setenv("PERSONA_DAY_AUDIO_STAGING", "")
+	wantCode(t, h.do("POST", "/api/v1/recordings/"+meetingRec+"/audio/complete", "", nil, http.StatusConflict), codeNotHub)
 	t.Setenv("PERSONA_DAY_AUDIO_STAGING", "1")
 	route := "/api/v1/recordings/" + meetingRec + "/audio"
 	complete := route + "/complete"

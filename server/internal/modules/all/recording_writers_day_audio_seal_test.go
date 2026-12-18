@@ -117,6 +117,16 @@ func TestDayAudioSealRestartProjectionAndAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(dayAudioTTL)
+	if active, err := e.AudioStaging(dayID); err != nil || !active.Until.IsZero() {
+		t.Fatalf("staging survived expiry: %+v %v", active, err)
+	}
+	meta = recordingMetaFields(t, e, dayID)
+	for _, key := range []string{"audio_upload_complete", "audio_sealed_at", "audio_until"} {
+		if _, ok := meta[key]; ok {
+			t.Fatalf("%s survived expiry: %v", key, meta)
+		}
+	}
 	if err := e.AckRecordingAudio(dayID, held); err != nil {
 		t.Fatal(err)
 	}

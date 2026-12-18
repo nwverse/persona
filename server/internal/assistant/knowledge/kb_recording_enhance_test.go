@@ -182,19 +182,24 @@ func TestKBReadRecordingAudioRPCPaging(t *testing.T) {
 		t.Fatalf("read from %v, want 0.5", f.readFrom)
 	}
 
-	// A gap returns no bytes and jumps to the next held span.
+	// A gap returns no bytes and jumps to the next held span. Meeting/non-day staging has no day fields.
 	f.held = [][2]float64{{1, 2}}
 	f.readErr = io.EOF
+	f.staging = recordingwire.AudioStagingMeta{}
 	raw, code = callEnhancementRPC(t, c, assistantwire.MethodKBReadRecordingAudio,
 		`{"id":"`+enhancementRecordingID+`","from_seconds":0}`)
 	if code != "" {
 		t.Fatal(code)
 	}
+	got = assistantwire.KBReadRecordingAudioResult{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Bytes != 0 || got.Data != "" || got.NextFromSeconds == nil || *got.NextFromSeconds != 1 {
 		t.Fatalf("gap result: %+v", got)
+	}
+	if got.AudioUploadComplete != nil || got.AudioSealedAt != "" || got.AudioUntil != "" {
+		t.Fatalf("non-day staging fields were not omitted: %+v", got)
 	}
 }
 
