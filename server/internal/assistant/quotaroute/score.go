@@ -271,7 +271,7 @@ func ScoreBucket(b AccountBucket, q Query) BucketScore {
 		at := *b.cooldownUntil
 		out.state, out.reasons, out.recoversAt = StateBlocked, append(out.reasons, ReasonCooldown), &at
 	}
-	windows, _ := ApplicableWindows(b, q)
+	windows, ext := ApplicableWindows(b, q)
 	for _, w := range windows {
 		if s, ok := ScoreWindow(w, q.now, p); ok {
 			out.windows = append(out.windows, s)
