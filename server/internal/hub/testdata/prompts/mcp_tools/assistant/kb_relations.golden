@@ -1,6 +1,6 @@
 {
   "name": "kb_relations",
-  "description": "Add or remove knowledge relations in a known writable space. to=kind/id. owns/decides: people-\u003eprojects/topics; reports_to: people-\u003epeople; depends_on: projects-\u003eprojects/topics; consumes_from: projects-\u003eprojects; overlaps_with: same kind. Agent writes do not replace human edges.",
+  "description": "Modify KB edges in a known writable space. to=kind/id; owns/decides people-\u003eproject/topic, reports_to people-\u003eperson, depends_on project-\u003eproject/topic, consumes_from project-\u003eproject, overlaps_with same kind. Agent cannot replace human.",
   "input_schema": {
     "type": "object",
     "required": [

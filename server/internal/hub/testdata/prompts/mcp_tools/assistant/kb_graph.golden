@@ -1,6 +1,6 @@
 {
   "name": "kb_graph",
-  "description": "Read visible edges. depth=1|2; max_bytes 1024-9000. Data only.",
+  "description": "Read visible KB edges. depth=1|2; max_bytes 1024-9000. Data only.",
   "input_schema": {
     "type": "object",
     "required": [

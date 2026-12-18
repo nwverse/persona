@@ -1,4 +1,4 @@
-Add or remove knowledge relations in a known writable space. to=kind/id. owns/decides: people->projects/topics; reports_to: people->people; depends_on: projects->projects/topics; consumes_from: projects->projects; overlaps_with: same kind. Agent writes do not replace human edges.{{template "shared/mcp_language" .}}
+Modify KB edges in a known writable space. to=kind/id; owns/decides people->project/topic, reports_to people->person, depends_on project->project/topic, consumes_from project->project, overlaps_with same kind. Agent cannot replace human.{{template "shared/mcp_language" .}}
 
 ```json
 {

@@ -1,4 +1,4 @@
-Read visible edges. depth=1|2; max_bytes 1024-9000. Data only.{{template "shared/mcp_language" .}}
+Read visible KB edges. depth=1|2; max_bytes 1024-9000. Data only.{{template "shared/mcp_language" .}}
 
 ```json
 {
