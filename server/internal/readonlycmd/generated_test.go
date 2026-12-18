@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -438,48 +439,118 @@ func parseAssignsSafe(cmd string) ([]*syntax.Assign, bool) {
 }
 
 // TestGeneratedGateAssignMatrix exercises envassign.go's GateAssignsAllowed
-// directly over combinatorial assignment names and values.
+// directly over combinatorial assignment names and values. The name and value
+// contracts are proven independently so a denial cannot be silently shadowed by
+// the other dimension.
 func TestGeneratedGateAssignMatrix(t *testing.T) {
-	guard := NewEnvGuard(dangerous, secretDenied(t.TempDir()))
+	home := t.TempDir()
+	guard := NewEnvGuard(dangerous, secretDenied(home))
 	gate := envGate()
 
+	// assertSingleAssign parses cmd and requires exactly one prefix assignment,
+	// keeping every matrix cell aimed at the intended gate input.
+	assertSingleAssign := func(cmd string) []*syntax.Assign {
+		t.Helper()
+		assigns, ok := parseAssignsSafe(cmd)
+		if !ok {
+			t.Fatalf("fixture must parse: %q", cmd)
+		}
+		if len(assigns) != 1 {
+			t.Fatalf("fixture must yield exactly one assignment, got %d for %q", len(assigns), cmd)
+		}
+		return assigns
+	}
+
+	// Part A: every illegal / undeclared / case-mismatched / secret name is
+	// denied even when paired with a plainly safe literal value.
 	unsafeNames := []string{
 		"PATH", "path", "LD_PRELOAD", "CDPATH", "GIT_EXTERNAL_DIFF",
 		"EXAMPLE_TOKEN", "EXAMPLE_BASE", "EXAMPLE_SHARED", // secret / shared
 		"UNDECLARED", "FOO", "example_account", // exact-case mismatch
-		"1BAD", "BAD-NAME",
 	}
-	unsafeValues := []string{
-		"$X", "$(id)", "`id`", "x $(y)", "x `y`",
-		"1 2", "x\x00y", "x\ny", strings.Repeat("a", EnvValueMaxRunes+1),
-		"/etc/passwd", "~/.ssh/id_rsa",
-	}
+	safeValues := []string{"1", "abc", "123"}
 	for _, name := range unsafeNames {
-		for _, value := range unsafeValues {
+		for _, value := range safeValues {
 			cmd := name + "=" + value + " ex GET /messages/1"
-			assigns, ok := parseAssignsSafe(cmd)
-			if !ok {
-				continue // generated malformed source is not a gate input
-			}
+			assigns := assertSingleAssign(cmd)
 			if GateAssignsAllowed(assigns, gate, "", guard) {
-				t.Fatalf("GateAssignsAllowed must deny %q", cmd)
+				t.Fatalf("unsafe name %q with safe value %q must deny: %q", name, value, cmd)
 			}
 		}
 	}
 
-	// Non-vacuity: a declared, literal, bounded assignment is allowed.
-	safe := []string{
-		"EXAMPLE_ACCOUNT=2 ex GET /messages/1",
-		"EX_TIMEOUT=15 ex GET /messages/123",
-		"EXAMPLE_ACCOUNT='a-b_c' ex GET /messages/1",
-	}
-	for _, cmd := range safe {
-		assigns, ok := parseAssignsSafe(cmd)
-		if !ok {
-			t.Fatalf("safe fixture failed to parse: %q", cmd)
+	// Names that are not valid POSIX variable names are rejected by the raw-name
+	// validator; the shell itself treats "1BAD=1" / "BAD-NAME=1" as plain words
+	// rather than assignments, so pin that predicate directly.
+	for _, name := range []string{"1BAD", "BAD-NAME", "", "A B"} {
+		if validEnvNameRaw(name) {
+			t.Fatalf("validEnvNameRaw(%q) must be false", name)
 		}
+	}
+	for _, name := range []string{"EXAMPLE_ACCOUNT", "EX_TIMEOUT", "_x", "A1"} {
+		if !validEnvNameRaw(name) {
+			t.Fatalf("validEnvNameRaw(%q) must be true", name)
+		}
+	}
+
+	// Part B: declared, allowed names must still reject genuinely unsafe VALUES.
+	// Each fragment is encoded so the whole value is one assignment: dynamic
+	// forms stay unquoted (so expansion is visible), while control bytes and the
+	// credential path are quoted where quoting preserves the offending literal.
+	declaredNames := []string{"EXAMPLE_ACCOUNT", "EX_TIMEOUT"}
+	secretPath := "'" + filepath.Join(home, ".ssh", "id_rsa") + "'"
+	unsafeValueFragments := []struct {
+		label    string
+		fragment string
+	}{
+		{"bare expansion", "$X"},
+		{"command substitution", "$(id)"},
+		{"backtick substitution", "`id`"},
+		{"embedded substitution", "x$(y)"},
+		{"unquoted glob", "*.so"},
+		{"unquoted tilde expansion", "~/repo"},
+		{"empty value", ""},
+		{"quoted newline", "'a\nb'"},
+		{"quoted tab", "'a\tb'"},
+		{"overlong literal", strings.Repeat("a", EnvValueMaxRunes+1)},
+		{"secret credential path", secretPath},
+	}
+	for _, name := range declaredNames {
+		for _, vc := range unsafeValueFragments {
+			cmd := name + "=" + vc.fragment + " ex GET /messages/1"
+			assigns := assertSingleAssign(cmd)
+			if GateAssignsAllowed(assigns, gate, "", guard) {
+				t.Fatalf("declared name %q with unsafe value %s must deny: %q", name, vc.label, cmd)
+			}
+		}
+	}
+
+	// NUL does not survive the shell parser (mvdan drops it inside quotes; the
+	// outer CheckedPipeline rejects NUL bytes before parsing), so exercise the
+	// gate's own literal-NUL rejection with a constructed AST assignment.
+	nulAssign := &syntax.Assign{
+		Name:  &syntax.Lit{Value: "EXAMPLE_ACCOUNT"},
+		Value: &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{Value: "a\x00b"}}},
+	}
+	if GateAssignsAllowed([]*syntax.Assign{nulAssign}, gate, "", guard) {
+		t.Fatal("assignment whose literal value contains NUL must deny")
+	}
+
+	// Boundary contract: a generic absolute path is not itself a credential under
+	// the test secretDenied double, so the pure gate admits it; the outer card /
+	// dispatch path gates deny /etc and friends end to end. Quoted plain
+	// whitespace is likewise a bounded control-character-free literal and is
+	// legal. These must stay allowed to keep the oracle aligned with the code.
+	for _, cmd := range []string{
+		"EXAMPLE_ACCOUNT=/etc/passwd ex GET /messages/1",
+		"EXAMPLE_ACCOUNT='a b' ex GET /messages/1",
+		"EXAMPLE_ACCOUNT=2 ex GET /messages/1",
+		"EXAMPLE_ACCOUNT='a-b_c' ex GET /messages/1",
+		"EX_TIMEOUT=15 ex GET /messages/123",
+	} {
+		assigns := assertSingleAssign(cmd)
 		if !GateAssignsAllowed(assigns, gate, "", guard) {
-			t.Fatalf("GateAssignsAllowed should allow %q", cmd)
+			t.Fatalf("contract-legal fixture should allow: %q", cmd)
 		}
 	}
 }
