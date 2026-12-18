@@ -247,7 +247,10 @@ func (s *Component) ModelProfileCandidates(ctx context.Context, id string, machi
 			}
 			aliases := s.LauncherModelAliases(ctx, machine, c.Launcher, effModel)
 			obsOpt := s.recoveryOptForHealth(ctx, health, c.Launcher, effModel)
-			bad := known && health.Unusable() && !health.AgyQuota() && !multiModelUsageIgnored(multiModel, health, effModel, aliases)
+			// No health record (known=false) is not a sign-out: the launcher may have just been discovered and not
+			// checked yet, so it stays available. Confirmed current unavailability blocks here; the quota rank puts
+			// an unread candidate in the unknown layer rather than promoting it to the on-pace base score.
+			bad := unusableCachedHealth(health, known) && !health.AgyQuota() && !multiModelUsageIgnored(multiModel, health, effModel, aliases)
 			limited := !s.cachedQuota(ctx, machine, c.Launcher, target.QuotaScope, effModel, aliases, multiModel, health, obsOpt, avail.now).Reset.IsZero()
 			if health.AgyQuota() {
 				_, limited = s.agyModelQuotaUnavailable(ctx, machine, c.Launcher, c.Model, health)
