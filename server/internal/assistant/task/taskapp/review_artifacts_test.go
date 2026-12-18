@@ -75,7 +75,6 @@ func TestCriterionDeploymentPinValidation(t *testing.T) {
 // TestCleanCriterionArtifactsDefaultMachine pins the caller-machine fallback and the error locators.
 func TestCleanCriterionArtifactsDefaultMachine(t *testing.T) {
 	linked := func(machine wireids.MachineID) bool { return machine == "agent-machine" }
-	const secretPath = "/secret/evidence/do-not-leak-path-9f3a.png"
 	tests := []struct {
 		name        string
 		kind        assistantwire.CriterionArtifactKind
@@ -145,9 +144,6 @@ func TestCleanCriterionArtifactsDefaultMachine(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 				}
-				if strings.Contains(err.Error(), "do-not-leak-path") {
-					t.Fatalf("error leaked path content: %v", err)
-				}
 				return
 			}
 			if err != nil {
@@ -182,17 +178,39 @@ func TestCleanCriterionArtifactsSecondArtifactLocator(t *testing.T) {
 	}
 }
 
-// TestCleanCriterionArtifactsErrorNeverLeaksPath keeps real path content out of the returned error.
+// TestCleanCriterionArtifactsErrorNeverLeaksPath keeps real path content out of every file/image
+// rejection reason. The unique marker is placed in the path and must never appear in the error.
 func TestCleanCriterionArtifactsErrorNeverLeaksPath(t *testing.T) {
-	secret := "/secret/real/home/path/do-not-leak-4242"
-	linked := func(wireids.MachineID) bool { return false }
-	_, err := CleanCriterionArtifacts(
-		[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "bad", Path: secret}},
-		"agent-machine", nil, linked)
-	if err == nil {
-		t.Fatal("expected rejection")
+	const secret = "/secret/real/home/path/do-not-leak-4242/evidence.png"
+	linkedFalse := func(wireids.MachineID) bool { return false }
+	linkedTrue := func(wireids.MachineID) bool { return true }
+	cases := []struct {
+		name        string
+		machine     wireids.MachineID
+		defMachine  wireids.MachineID
+		path        string
+		linked      func(wireids.MachineID) bool
+		wantErrPart string
+	}{
+		{"unlinked explicit machine", "bad", "agent-machine", secret, linkedFalse, "not linked"},
+		{"unlinked caller default", "", "rogue-machine", secret, linkedFalse, "not linked"},
+		{"missing machine and no caller", "", "", secret, linkedTrue, "machine_id is required"},
+		{"relative path rejected before machine", "agent-machine", "agent-machine", "reports/do-not-leak-4242.png", linkedTrue, "absolute file path required"},
 	}
-	if strings.Contains(err.Error(), "do-not-leak-4242") || strings.Contains(err.Error(), "/secret/") {
-		t.Fatalf("error leaked path content: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CleanCriterionArtifacts(
+				[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: tc.machine, Path: tc.path}},
+				tc.defMachine, nil, tc.linked)
+			if err == nil {
+				t.Fatal("expected rejection")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErrPart)
+			}
+			if strings.Contains(err.Error(), "do-not-leak-4242") || strings.Contains(err.Error(), "/secret/") {
+				t.Fatalf("error leaked path content: %v", err)
+			}
+		})
 	}
 }

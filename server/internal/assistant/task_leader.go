@@ -810,7 +810,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	for i := range a.Checks {
 		artifacts, err := cleanCriterionArtifacts(t, lead.MachineID, a.Checks[i].Artifacts)
 		if err != nil {
-			return "", fmt.Errorf("checks[%d].%w", i, err)
+			return "", fmt.Errorf("checks[%d].%w", i+1, err)
 		}
 		a.Checks[i].Artifacts = artifacts
 	}

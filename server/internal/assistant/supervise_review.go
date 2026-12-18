@@ -485,6 +485,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	checks, err := taskapp.PrepareReviewChecks(a.Checks, returnedCriteria, func(artifacts []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
+		// The review call runs as the supervising conversation's machine. It only fills a missing
+		// machine_id; the unchanged linkedMachine membership check still rejects it unless that
+		// machine is itself an active linked task agent.
 		return cleanCriterionArtifacts(t, toolCallerMachine(ctx), artifacts)
 	})
 	if err != nil {

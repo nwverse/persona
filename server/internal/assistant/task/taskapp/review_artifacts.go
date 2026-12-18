@@ -17,9 +17,10 @@ import (
 // linkedMachine confirms whether a file or image belongs to a current task agent.
 //
 // defaultMachine is the verified machine of the caller reporting the evidence. A file or image that
-// omits machine_id is attributed to that machine before the same linkedMachine check runs; the check
-// is never skipped and an explicitly supplied other machine is never overwritten or trusted. An empty
-// defaultMachine means the caller is not a task agent, so a missing machine_id is rejected.
+// omits machine_id is attributed to it before the same linkedMachine check runs; the check is never
+// skipped, so a supervisor/conversation machine that is not an active task agent is rejected. An
+// empty defaultMachine means no caller machine is available, so a missing machine_id is rejected.
+// An explicitly supplied other machine is never overwritten or trusted.
 func CleanCriterionArtifacts(input []assistantwire.CriterionArtifact, defaultMachine wireids.MachineID, bindPR func(*assistantwire.CriterionArtifact) error, linkedMachine func(wireids.MachineID) bool) ([]assistantwire.CriterionArtifact, error) {
 	if len(input) > 8 {
 		return nil, fmt.Errorf("artifacts: at most 8 per criterion")

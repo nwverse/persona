@@ -6,17 +6,18 @@ import (
 )
 
 // TestSlimTaskHandoffDeliveryPRRole pins the role split in all three languages: implementation hints
-// name the task's own delivery PR only; non-implementation roles omit delivery_pr entirely.
+// name the full URL of the task's own delivery PR only; non-implementation roles omit delivery_pr.
 func TestSlimTaskHandoffDeliveryPRRole(t *testing.T) {
 	langs := []struct {
 		id            string
 		language      string
 		implementWord string
+		fullWord      string
 		referenceWord string
 	}{
-		{"zh-Hans-default", "", "本任务自己的交付 PR", "参考"},
-		{"en", "English", "this task's own delivery PR", "reference"},
-		{"ja", "日本語", "本タスク自身の PR", "参照"},
+		{"zh-Hans-default", "", "本任务自己交付 PR", "完整链接", "参考"},
+		{"en", "English", "this task's own delivery PR", "full URL", "reference"},
+		{"ja", "日本語", "本タスク自身の交付 PR", "完全な URL", "他 PR"},
 	}
 	for _, lang := range langs {
 		t.Run(lang.id, func(t *testing.T) {
@@ -31,12 +32,15 @@ func TestSlimTaskHandoffDeliveryPRRole(t *testing.T) {
 			if !strings.Contains(impl, lang.implementWord) {
 				t.Fatalf("implementation handoff (%q) lacks scoped wording %q:\n%s", lang.id, lang.implementWord, impl)
 			}
+			if !strings.Contains(impl, lang.fullWord) {
+				t.Fatalf("implementation handoff (%q) lost the full-URL meaning %q:\n%s", lang.id, lang.fullWord, impl)
+			}
 			if lang.referenceWord != "" && !strings.Contains(impl, lang.referenceWord) {
 				t.Fatalf("implementation handoff (%q) lacks tested/reference exclusion %q", lang.id, lang.referenceWord)
 			}
 
 			nonImpl := RenderSlimTaskHandoff(SlimTaskHandoff{
-				TaskHandoff:    TaskHandoff{Language: lang.id},
+				TaskHandoff:    TaskHandoff{Language: lang.language},
 				HasTodo:        true,
 				DeliveryPRHint: false,
 			})
@@ -47,9 +51,8 @@ func TestSlimTaskHandoffDeliveryPRRole(t *testing.T) {
 	}
 }
 
-// Read-only callers keep omitting the hint even if a renderer forgets the role bit: the template's
-// previous Readonly gate is no longer the condition, so the Go caller owns the decision; this test
-// documents that the boolean is the single switch.
+// The boolean is the single switch: callers own the role decision, so a direct renderer with the
+// hint off must not emit the sentence even though the embedded Readonly is false.
 func TestSlimTaskHandoffDeliveryPRHintIsExplicitSwitch(t *testing.T) {
 	off := RenderSlimTaskHandoff(SlimTaskHandoff{HasTodo: true, DeliveryPRHint: false})
 	on := RenderSlimTaskHandoff(SlimTaskHandoff{HasTodo: true, DeliveryPRHint: true})
@@ -66,7 +69,7 @@ func TestDeliveryPRHintAllowed(t *testing.T) {
 		mode string
 		want bool
 	}{
-		{"", true}, // legacy brief defaults to execute
+		{"", true}, // legacy undeclared brief keeps the old execute behaviour (F1 ruling)
 		{"execute", true},
 		{"research", false},
 		{"coordinate", false},
