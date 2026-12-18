@@ -1,7 +1,6 @@
 // githunk: validates and applies single-file unified diff hunks for git.stage
 // (hunk staging, hunk unstaging, and working-tree hunk discard) with fail-closed path,
 // symlink, and patch-structure checks.
-//
 package workspace
 
 import (

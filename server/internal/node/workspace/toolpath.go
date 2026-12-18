@@ -1,6 +1,5 @@
 // toolpath: manages the node's PATH composition: prepending default tool directories without duplication,
 // appending version-manager shims, and normalizing hub-configured extra_path entries.
-//
 package workspace
 
 import (

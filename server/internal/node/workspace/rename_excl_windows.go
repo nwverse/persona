@@ -1,4 +1,4 @@
-package node
+package workspace
 
 import (
 	"os"
@@ -8,11 +8,11 @@ import (
 )
 
 // Other callers retain their existing path-based fallback on Windows.
-func renameExcl(from, to string) error { return renameIfFree(from, to) }
+func RenameExclusive(from, to string) error { return RenameIfFree(from, to) }
 
-func renameNoReplace(from, to string) error { return errNoReplaceRename }
+func RenameNoReplace(from, to string) error { return ErrNoReplaceRename }
 
-func rootRenameNoReplace(root *os.Root, from, to string) error {
+func RootRenameNoReplace(root *os.Root, from, to string) error {
 	source, dest := filepath.Join(root.Name(), from), filepath.Join(root.Name(), to)
 	fromPath, err := windows.UTF16PtrFromString(source)
 	if err != nil {

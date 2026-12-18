@@ -1,4 +1,4 @@
-package node
+package workspace
 
 import (
 	"errors"
@@ -15,7 +15,7 @@ func TestRenameIfFreeMoves(t *testing.T) {
 	if err := os.WriteFile(from, []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameIfFree(from, to); err != nil {
+	if err := RenameIfFree(from, to); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(to); err != nil || string(b) != "a" {
@@ -35,7 +35,7 @@ func TestRenameIfFreeRefusesATakenName(t *testing.T) {
 	if err := os.WriteFile(to, []byte("b"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameIfFree(from, to); !errors.Is(err, os.ErrExist) {
+	if err := RenameIfFree(from, to); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("got %v, want os.ErrExist", err)
 	}
 	if b, _ := os.ReadFile(to); string(b) != "b" {
@@ -53,13 +53,13 @@ func TestRenameIfFreeKeepsAFileCreatedMeanwhile(t *testing.T) {
 	if err := os.WriteFile(from, []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { renameFreeCheckedHook = nil })
-	renameFreeCheckedHook = func() {
+	t.Cleanup(func() { SetRenameFreeCheckedHook(nil) })
+	SetRenameFreeCheckedHook(func() {
 		if err := os.WriteFile(to, []byte("meanwhile"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := renameIfFree(from, to); !errors.Is(err, os.ErrExist) {
+	})
+	if err := RenameIfFree(from, to); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("got %v, want os.ErrExist", err)
 	}
 	if b, _ := os.ReadFile(to); string(b) != "meanwhile" {
@@ -79,7 +79,7 @@ func TestRenameIfFreeMovesAFolder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(from, "sub", "f"), []byte("f"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameIfFree(from, to); err != nil {
+	if err := RenameIfFree(from, to); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(filepath.Join(to, "sub", "f")); err != nil || string(b) != "f" {
