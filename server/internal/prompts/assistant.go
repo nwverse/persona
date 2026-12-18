@@ -80,6 +80,12 @@ type AssistantClaudeMD struct {
 	// memory and to propose the user's own collaboration rules for lasting preferences instead.
 	AutoMemoryOff bool
 
+	// CompactInstructions selects the compaction block embedded in CLAUDE.md (#32648). Empty mode renders the shipped
+	// template; Custom uses CompactCustom verbatim; None emits no block (the runtime's built-in compact prompt).
+	CompactMode       string
+	CompactCustom     string
+	CompactSizeClause string
+
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
 	// Language is the language the user reads, by its own name ("English", or Japanese written in Japanese); "" is Chinese, as before i18n.
@@ -142,6 +148,14 @@ func UrgentRuleBuiltinIn(id, language string) string {
 }
 
 func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
+	// Callers that build the struct directly (tests, other render paths) get the historical 4 KB clause; the
+	// assistant service always supplies the configured clause explicitly (#32648).
+	if d.CompactMode == "" {
+		d.CompactMode = CompactModeDefault
+	}
+	if d.CompactMode == CompactModeDefault && d.CompactSizeClause == "" {
+		d.CompactSizeClause = CompactSizeClause(d.Language, DefaultCompactMaxBytes)
+	}
 	if d.Direct {
 		return render("assistant/direct_claude_md", d)
 	}
@@ -150,10 +164,11 @@ func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
 
 // AssistantHealthClaudeMD is the health space's CLAUDE.md (docs/assistant/health.md).
 type AssistantHealthClaudeMD struct {
-	Owner     string // "" is "user"
-	Assistant string // what the owner calls the assistant; "" is Persona
-	Notes     string // Settings › Assistant › About me, trimmed
-	StateDir  string
+	AutoCompact AutoCompact
+	Owner       string // "" is "user"
+	Assistant   string // what the owner calls the assistant; "" is Persona
+	Notes       string // Settings › Assistant › About me, trimmed
+	StateDir    string
 	// HealthDir is the health space's directory name in StateDir: "" is the built-in manager's "health", another's
 	// "health-<id>" (identity.HealthDirName).
 	HealthDir      string
@@ -168,6 +183,7 @@ type AssistantHealthClaudeMD struct {
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
+	d.AutoCompact.defaults(d.Language)
 	return render("assistant/health_claude_md", d)
 }
 
@@ -418,6 +434,7 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
+	MatterHealth       []MatterObservation `json:"-"` // restricted to the main conversation after a fresh visibility check
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
@@ -485,6 +502,8 @@ type Snapshot struct {
 	// Approvals: open tasks whose finished work waits for the user's nod to go live (merge, deploy, turn on, send),
 	// oldest first: told to the user as one list to approve at once (docs/assistant/todos.md "Delivery").
 	Approvals []SnapshotApproval
+	// Quota: the model allowances the computers and gateways report (#34143); nil leaves the line out (no fleet).
+	Quota *SnapshotQuota
 	// Scoped: the snapshot of a conversation other than the main one and its stand-ins: Tasks, Unaccepted and Approvals
 	// hold only the tasks it handed out or supervises, and OpenTodos only its open ones Tasks does not show; other
 	// conversations' tasks and the user's own to-dos are left to task_list.
@@ -644,6 +663,9 @@ type TaskRun struct {
 	PageHeader string
 	// Wake: for a one-off that waited for a reply in a chat, the rendered task_wake block (RenderTaskWake).
 	Wake string
+	// SpaceTargetWorkdir is a validated optional working directory for a Space task. The conversation itself starts
+	// in the Space directory; this asks the Agent to do the task's work in that directory.
+	SpaceTargetWorkdir string
 }
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
@@ -726,7 +748,7 @@ func RenderModelRetry() string { return render("assistant/model_retry", nil) }
 // cut off by the model service or did not start. The assistant decides what to tell the user.
 type TaskNotice struct {
 	Title, Machine string
-	State          string   // done | needs | interrupted | failed
+	State          string   // done | needs | interrupted | user_stopped | failed
 	Earlier        []string // what else it went through since the last notice ("waiting on the user", "done"), oldest first
 	Ask            string   // needs: what it asks
 	Text           string   // what its agent said last, or why it did not start
@@ -930,6 +952,8 @@ type SuperviseEntry struct {
 	LeaderGone      bool                // decide: its task leader agent cannot be reached, so the supervisor takes the task over
 	SupervisorGone  bool                // decide: its assigned Assistant supervisor cannot receive the relay, so main takes over
 	Background      bool                // escalated: by the background supervisor, not a leader conversation (#4927)
+	Held            bool                // escalated: the decision is still held for the briefing (can_wait, no push or card yet) (#33596)
+	HeldTimeout     bool                // escalated with Held: told by the 2h no-briefing fallback, not because it blocked the only work
 	DoneWhen        []string            // what done means
 	Round           int                 // reworks so far
 	Machine         string              // where its agent runs (a name)
@@ -943,6 +967,7 @@ type SuperviseEntry struct {
 	// Origin conversation that dispatched the task, preserved across hand-overs (#13657).
 	OriginID, OriginTitle, OriginLink string
 	Quiet                             bool               // the user was not pushed about it
+	UserStopped                       bool               // interrupted: user stopped the turn in the agent rather than a model error
 	Orphan                            string             // orphaned: why nobody works on it (error, closed, offline)
 	Review                            *SuperviseReviewed // review: what the independent reviewer found (#2173), nil when none ran
 	// report: what its agent reported (progress, question, blocked, done), its words, evidence and step.
@@ -1049,6 +1074,9 @@ type SuperviseInbox struct {
 	// #7346), "unhandled" when its bounded retry failed, "" when only the supervisor is told.
 	URL, ToAgent    string
 	AfterAcceptance bool // new feedback on a still-open PR of an accepted task
+	// PRs is the pull or merge requests the item is about, as comparison keys, kept with the signal so a restart or the
+	// item leaving memory cannot lose whose they are; absent before they were kept.
+	PRs []string `json:",omitempty"`
 }
 
 // InboxToAgent is the note a task's agent gets when someone else writes on the task's GitHub thread (#7346): who,

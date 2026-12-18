@@ -2,8 +2,10 @@ package taskapp
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
@@ -175,7 +177,16 @@ func ApplySupervisedWorking(
 
 // ResumedWorkError returns the refusal when task_review accepted answers an earlier round while newer work is unjudged.
 func ResumedWorkError(todoID string) error {
-	return fmt.Errorf("task %s cannot be accepted: its agent started a new round of work that has not been judged yet. Leave the task open and wait for the next supervision message", todoID)
+	return ResumedWorkErrorWithHint(todoID, "")
+}
+
+// ResumedWorkErrorWithDetail returns ResumedWorkError, replacing the generic wait hint when waitDetail explains
+// specifically what acceptance is waiting for (for example when all agents have stopped).
+func ResumedWorkErrorWithDetail(todoID, waitDetail string) error {
+	if waitDetail == "" {
+		return ResumedWorkError(todoID)
+	}
+	return fmt.Errorf("task %s cannot be accepted: its agent started a new round of work that has not been judged yet (%s)", todoID, waitDetail)
 }
 
 // CloneTime returns a copy of p, or nil when p is nil.
@@ -220,8 +231,13 @@ func FormatJudgeStopDetail(verdictWord, reason string, rawReasonOnly, deliveryHe
 
 // StaleAcceptRefusal refuses task_review accepted on an open task while resumed_at holds (#10839).
 func StaleAcceptRefusal(todoID, verdict string, openSnap, openNow bool, resumedAt *time.Time) error {
+	return StaleAcceptRefusalWithDetail(todoID, verdict, openSnap, openNow, resumedAt, "")
+}
+
+// StaleAcceptRefusalWithDetail is StaleAcceptRefusal with an optional specific wait explanation.
+func StaleAcceptRefusalWithDetail(todoID, verdict string, openSnap, openNow bool, resumedAt *time.Time, waitDetail string) error {
 	if verdict == "accepted" && (openSnap || openNow) && resumedAt != nil {
-		return ResumedWorkError(todoID)
+		return ResumedWorkErrorWithDetail(todoID, waitDetail)
 	}
 	return nil
 }
@@ -247,6 +263,42 @@ func PendingSince(before, after string, since *time.Time, now time.Time) *time.T
 		return &now
 	}
 	return since
+}
+
+// RestatedDecisionError checks a needs_user review against an earlier "You decide" owner response.
+func RestatedDecisionError(
+	verdict, prevVerdict, prevOwnerResponse, prevWhyOwner, prevHead, prevReason, headline, reason, decisionElse string,
+	neverDefault bool,
+	optionCount int,
+) error {
+	if verdict != reviewNeedsUserState || prevVerdict != reviewNeedsUserState || prevOwnerResponse != "decide_yourself" {
+		return nil
+	}
+	if neverDefault {
+		if optionCount != 2 {
+			return fmt.Errorf("the user answered this decision \"You decide\", and it cannot be taken for them (%s): restate it as a "+
+				"plain approval with exactly two options (go ahead, or not), each leads_to spelling out the consequence", prevWhyOwner)
+		}
+		return nil
+	}
+	sameQuestion := (headline != "" && prevHead != "" && strings.EqualFold(headline, prevHead)) ||
+		(reason != "" && prevReason != "" && strings.EqualFold(reason, prevReason))
+	if sameQuestion {
+		return errors.New("the user answered this decision \"You decide\": don't ask them the same thing again. Decide it, tell the " +
+			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
+	}
+	return nil
+}
+
+// WithdrawNeedsUserError validates task_review withdraw_needs_user authorization and task state.
+func WithdrawNeedsUserError(id string, hasSup, isMain bool, supervisor, self string, done bool, state string, hasWaits bool) error {
+	if !hasSup || !isMain && supervisor != self {
+		return fmt.Errorf("task %s: only its supervisor or the main conversation withdraws its needs_user", id)
+	}
+	if done || state != reviewNeedsUserState && !hasWaits {
+		return fmt.Errorf("task %s does not wait for the user (needs_user): nothing to withdraw; review it as usual", id)
+	}
+	return nil
 }
 
 // ReviewSince is when a task in pending_review began to wait for its review: since (its PendingSince), or its last
@@ -307,6 +359,19 @@ func SupervisionEffectiveState(state string, done, hasParking bool) string {
 func OwnerActionHeld(effectiveState string) bool {
 	switch effectiveState {
 	case reviewPendingState, "needs_user", UserCheckState:
+		return true
+	}
+	return false
+}
+
+// OwnerDecisionHeld reports whether the owner personally holds the action: an owner-only decision
+// (needs_user) or the owner's own verification (user_check). Unlike OwnerActionHeld it does not
+// include pending_review, which is the supervisor conversation's review turn. A worker bound to its
+// own task may attach a new external watch while the supervisor's review is pending; the watch wake
+// returns the task to pending_review. Worker watch admission must still refuse the two owner states.
+func OwnerDecisionHeld(effectiveState string) bool {
+	switch effectiveState {
+	case "needs_user", UserCheckState:
 		return true
 	}
 	return false

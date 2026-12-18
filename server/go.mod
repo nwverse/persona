@@ -30,11 +30,14 @@ require (
 	github.com/nwverse/persona/server/extensions/knowledge-history v0.0.0
 	github.com/nwverse/persona/server/extensions/lark v0.0.0
 	github.com/nwverse/persona/server/extensions/mail v0.0.0
+	github.com/nwverse/persona/server/extensions/outbound-style v0.0.0
+	github.com/nwverse/persona/server/extensions/proposal-brief v0.0.0
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
 	github.com/pion/webrtc/v4 v4.2.26
 	github.com/robfig/cron/v3 v3.0.1
+	github.com/santhosh-tekuri/jsonschema/v5 v5.3.1
 	github.com/srwiley/oksvg v0.0.0-20221011165216-be6e8873101c
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55
@@ -200,3 +203,7 @@ replace github.com/nwverse/persona/server/extensions/knowledge-history => ./exte
 replace github.com/nwverse/persona/server/extensions/lark => ./extensions/lark
 
 replace github.com/nwverse/persona/server/extensions/mail => ./extensions/mail
+
+replace github.com/nwverse/persona/server/extensions/outbound-style => ./extensions/outbound-style
+
+replace github.com/nwverse/persona/server/extensions/proposal-brief => ./extensions/proposal-brief

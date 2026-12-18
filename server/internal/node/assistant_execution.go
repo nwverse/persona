@@ -17,8 +17,8 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 		return out
 	}
 	n.mu.Lock()
-	p := n.procs[id]
-	recovery := n.recoveries[id]
+	p := n.processes.Session(id)
+	recovery := n.recoveryReg().Lookup(id)
 	restarting := recovery != nil && recovery.running
 	n.mu.Unlock()
 	if p != nil && p.alive() {

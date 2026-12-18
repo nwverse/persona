@@ -111,7 +111,7 @@ func pickFixture(t *testing.T) (*Service, *fakeHub) {
 	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}}
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "gw"},
+	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true, Launcher: "claude"}, // native: its picks stay in its profile
 		proto.Session{SessionID: "side", Assistant: true, Launcher: "cx", Model: "gpt-5"},
 		proto.Session{SessionID: "agent", Launcher: "claude"})
 	return s, f
@@ -479,13 +479,7 @@ func storeProfiles(t *testing.T, st *downStore, profiles ...models.ModelProfile)
 		t.Fatal(err)
 	}
 }
-func rpcCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func rpcCode(err error) string { return codeOf(err) }
 
 // usageStore keeps the counted calls in memory, added up by purpose as db.DB does.
 type usageStore struct {
@@ -1100,6 +1094,7 @@ type viaDevs struct {
 	runs  []proto.ModelRunParams // under viaMu
 	usage ai.Usage               // each run's usage
 	text  string                 // each run's answer, "": "answer to <prompt>"
+	onRun func()                 // optional hook invoked after recording a run
 }
 
 func (d *viaDevs) getErr() error                { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
@@ -1149,7 +1144,11 @@ func (d *viaDevs) answerRun(id, method string, params json.RawMessage) (json.Raw
 	}
 	d.viaMu.Lock()
 	d.runs = append(d.runs, p)
+	onRun := d.onRun
 	d.viaMu.Unlock()
+	if onRun != nil {
+		defer onRun()
+	}
 	if d.err != nil {
 		return nil, d.err
 	}

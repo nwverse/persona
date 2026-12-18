@@ -574,10 +574,7 @@ func TestAutoSupervisionPersonaSettingsToolSwitchesAtOnce(t *testing.T) {
 	g := superviseSignal{Todo: task.ID, Kind: sigInterrupted, Key: "queued", Detail: "cut off"}
 	s.updateSupervisePending(func(p map[string]superviseSignal) { p[g.id()] = g })
 	failSupervisionIf(t, !s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}), "not queued")
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "c1")
 	decide := func(allow bool, wantCard string) {
 		go func() {
 			q, ok := awaitCard(s)
@@ -691,7 +688,7 @@ func TestSupervisionSignalAllowedByMode(t *testing.T) {
 		{Kind: sigParkedDue}, {Kind: sigRecheck}, {Kind: sigOwnerPresent}, {Kind: sigOutageRecovery}, {Kind: sigTodoReady},
 		{Kind: sigBlockersUnblocked}, {Kind: sigMergeTrainTurn}, {Kind: sigWriteConflict}, {Kind: sigOwnerWords}, {Kind: sigBgJobAlert}, {Kind: sigBgJobEscalated}, {Kind: sigBgJobCompleted},
 		{Kind: sigReport, Report: upReportDone}, {Kind: sigReport, Report: upReportBlocked},
-		{Kind: sigReport, Report: upReportQuestion}, {Kind: sigCheck, Report: checkDecidedReport},
+		{Kind: sigReport, Report: upReportQuestion}, {Kind: sigCheck, Report: checkDecidedReport}, {Kind: sigLeaderDown},
 	}
 	routine := []superviseSignal{
 		{Kind: sigStalled}, {Kind: sigNoProgress}, {Kind: sigLeaderStuck}, {Kind: sigEstimateDue}, {Kind: sigOverdue},
@@ -944,6 +941,10 @@ func TestAutoSupervisionOutcomesToOffWithdrawsEverything(t *testing.T) {
 // The delivery boundaries under outcomes: a routine-only supervision message is neither queued nor sent, an outcome or
 // a legacy text message is, and an ordinary relay is never touched.
 func TestAutoSupervisionOutcomesRelayBoundaries(t *testing.T) {
+	audit := relayMsg{Tool: "compact_audit"}
+	if supervisionRelayAllowed(supervisionModeOff, audit) || !supervisionRelayAllowed(supervisionModeOutcomes, audit) {
+		t.Fatal("compaction wake ignored supervision mode")
+	}
 	ctx := context.Background()
 	s, f, todo := newSupervisedService(t)
 	setSupervisionModeQuietly(t, s, supervisionModeOutcomes)
@@ -1002,10 +1003,7 @@ func TestAutoSupervisionOutcomesLeaderRouting(t *testing.T) {
 func TestAutoSupervisionModePersonaSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newQuietServiceOn(t, &memStore{})
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "c1")
 	approve := func(wantCard string) {
 		go func() {
 			q, ok := awaitCard(s)

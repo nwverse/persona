@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -121,6 +122,10 @@ type ModelPurpose struct {
 	Circuit *assistantwire.PurposeModelHealth `json:"circuit,omitempty"`
 	// Pool is the node execution pool reference saved on this purpose, omitted when unset or when execution-pools is off.
 	Pool proto.ExecutionPoolID `json:"pool,omitempty"`
+	// CanDisable: the owner may switch this purpose off on its own (assistantwire.PurposeCanDisable); Disabled: it is.
+	// A switched-off purpose makes no calls; its callers go on as they do without a model (triage_operations.go).
+	CanDisable bool `json:"can_disable,omitempty"`
+	Disabled   bool `json:"disabled,omitempty"`
 
 	// Parent and CategoryID describe the legacy catalog. These are the two edges used to evaluate the model.
 	modelParent string
@@ -160,13 +165,13 @@ var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, Purpos
 // storage namespace but follows the conversation defaults, so it is not an Agents override.
 func AgentsOverride(id string) bool { return id == PurposeAgent }
 
-const PurposeMain = "assistant.main"
+const PurposeMain = dispatchcap.PurposeMain
 
-// LockModels takes the model configuration's lock (models.mu): the settings tool's model entries, the entity graph and
-// the schedule's model edits hold it while they read and write the configuration with the models' Locked methods.
+// LockModels remains for scheduled task grants and orphan task cleanup. Other callers use
+// ReadBinding and conditional edits owned by this component.
 func (c *Component) LockModels() { c.models.Mu.Lock() }
 
-// UnlockModels releases lockModels.
+// UnlockModels releases the scheduled task configuration lock.
 func (c *Component) UnlockModels() { c.models.Mu.Unlock() }
 
 // SetModelsSecret is the key the models seal launcher keys and derive channel key fingerprints with (secret.key).
@@ -204,7 +209,7 @@ func (view SettingsView) WithAutomaticLimitFallbacks(enabled bool) SettingsView 
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.
 const (
-	PurposeAgent = "inbox.agent" // the inbox's model 3: the AI twin's own conversation (a launcher)
+	PurposeAgent = dispatchcap.PurposeAgent // the inbox's model 3: the AI twin's own conversation (a launcher)
 	// PurposeTranslate translates mail and short texts (translation, internal/assistant/inboxtranslate).
 	PurposeTranslate = "translate"
 	// PurposeCaptureSort is the model use that sorts and tags a capture: Sorting's model until it is given its own.
@@ -220,13 +225,17 @@ const (
 	// PurposeSuggestNext is the small model that proposes a next message for a watched chat (suggest_next.go).
 	PurposeSuggestNext = "suggest.next"
 	// PurposeSupervise is the model purpose the background supervisor runs under; it inherits the main chat's.
-	PurposeSupervise = "assistant.supervise"
+	PurposeSupervise = dispatchcap.PurposeSupervise
 	// PurposeTimelineImportance judges a chat timeline's highlights (assistant/views/timeline_importance.go).
 	PurposeTimelineImportance = "timeline.importance"
+	// PurposeOrganize proposes groups for recent Persona chats from their titles (assistant/convorganize, #32854).
+	PurposeOrganize = "assistant.organize"
 	// PurposeReviewCode is the opt-in model purpose for independent code reviews.
 	PurposeReviewCode = "review.code"
 	// PurposeReviewPlan is the opt-in direct-API model purpose for second opinions on plans and decisions.
 	PurposeReviewPlan = "review.plan"
+	// PurposeOutboundCompose is the stateless, tool-free API model purpose for outbound message composition.
+	PurposeOutboundCompose = assistantwire.PurposeOutboundCompose
 )
 
 // inheritedModelPurpose gives a purpose its own record and the legacy grouping used for this model parent.
@@ -271,8 +280,20 @@ var ModelPurposes = []ModelPurpose{
 	// Judging which conversation turns set direction or reach a conclusion for timeline highlights
 	// (assistant/views/timeline_importance.go, #18813): short calls with no tools, always on Sorting's model.
 	sharedModelPurpose(ModelPurpose{ID: PurposeTimelineImportance, Group: "group_triage", Kind: "api"}, "inbox.triage"),
+	// Proposing groups for the recent Persona chats from their titles (assistant/convorganize, #32854): one short call
+	// with no tools when the owner asks, always on Sorting's model.
+	sharedModelPurpose(ModelPurpose{ID: PurposeOrganize, Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	// The owner-words triage (ownerwords/triage): Sorting's model until it is given its own (OwnModelRecord, #28773).
 	inheritedModelPurpose(ModelPurpose{ID: assistantwire.PurposeOwnerWordsTriage, Group: "group_triage", Kind: "api"}, "inbox.triage"),
+	// Sorting's operations (triage_operations.go): each with its own record and its own count, on Sorting's model
+	// until it is given its own.
+	triageOperation(assistantwire.PurposeInboxTriageItem),
+	triageOperation(assistantwire.PurposeInboxTriageGroup),
+	triageOperation(assistantwire.PurposeInboxTriageRecheck),
+	triageOperation(assistantwire.PurposeInboxTriagePromise),
+	triageOperation(assistantwire.PurposeInboxTriageTitle),
+	triageOperation(assistantwire.PurposeInboxTriageRoute),
+	triageOperation(assistantwire.PurposeAgentNaming),
 	sharedModelPurpose(ModelPurpose{ID: assistantwire.PurposeOwnerWordsProgressRead, Group: "group_processing", Kind: "api"}, "kb"), // ownerwords/progress
 	sharedModelPurpose(ModelPurpose{ID: "inbox.draft", Group: "group_processing", Kind: "api"}, "kb"),
 	sharedModelPurpose(ModelPurpose{ID: "kb.compress", Group: "group_processing", Kind: "api"}, "kb"),
@@ -297,6 +318,8 @@ var ModelPurposes = []ModelPurpose{
 	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingMinutes, Group: "group_processing", Kind: "api"}, "kb"),
 	// The next-message suggestion over an empty composer (suggest_next.go, #4644): one short call with no tools after a turn.
 	sharedModelPurpose(ModelPurpose{ID: PurposeSuggestNext, Group: "group_processing", Kind: "api"}, "kb"),
+	// Stateless outbound message composer: Processing's model until it is given its own provider, model, or effort.
+	inheritedModelPurpose(ModelPurpose{ID: PurposeOutboundCompose, Group: "group_processing", Kind: "api"}, "kb"),
 	// Scheduled tasks (the morning briefing…) run in the assistant's directory with its instructions, memory and tools: they are the
 	// assistant's conversations, on the main chat's model, not new Agents (#1544; #697 had them under Agents, plain Claude Code
 	// by default, which is not logged in on every hub machine).
@@ -470,6 +493,16 @@ func (c *Component) SaveModelRecord(ctx context.Context, id string, revision int
 // WriteModelRecord is saveModelRecord that also sets an extension purpose's candidate setting when setCandidates
 // (nil: the extension's own list); otherwise the stored setting is kept.
 func (c *Component) WriteModelRecord(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, pool ...*proto.ExecutionPoolID) error {
+	var poolPatch *proto.ExecutionPoolID
+	if len(pool) > 0 {
+		poolPatch = pool[0]
+	}
+	return c.writeModelRecordSwitch(ctx, id, revision, b, candidates, setCandidates, poolPatch, nil)
+}
+
+// writeModelRecordSwitch is WriteModelRecord that, with disable set, also switches purpose id off or back on in the
+// same write (writeRecordAndSwitch).
+func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, poolPatch *proto.ExecutionPoolID, disable *bool) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
 	}
@@ -478,10 +511,6 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		return i18n.Err("assistant-models.err_no_database")
 	}
 	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates}
-	var poolPatch *proto.ExecutionPoolID
-	if len(pool) > 0 {
-		poolPatch = pool[0]
-	}
 	if poolPatch != nil {
 		r.Pool = *poolPatch
 	}
@@ -509,6 +538,9 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		} else {
 			r.Candidates = old.Candidates // keep what the user decided about candidates
 		}
+	}
+	if disable != nil {
+		return c.writeRecordAndSwitch(ctx, st, id, revision, r, *disable)
 	}
 	if cas, ok := st.(interface {
 		CompareSetting(context.Context, string, int64, any) (bool, error)
