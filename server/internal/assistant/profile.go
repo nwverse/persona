@@ -200,7 +200,9 @@ type Settings struct {
 	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
-	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
+	SentinelRecoveryMaxNudges *int  `json:"sentinel_recovery_max_nudges,omitempty"`
+	EmptyTurnNudge            *bool `json:"empty_turn_nudge,omitempty"`
+	EmptyTurnNudgeMaxAttempts *int  `json:"empty_turn_nudge_max_attempts,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): active when
 	// orchestration_policy is "autonomous", auto_supervision_mode is
 	// "all" or "outcomes", and this flag is true; periodically wakes idle direction

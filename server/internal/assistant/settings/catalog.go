@@ -48,6 +48,10 @@ const (
 	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
 	// validation live in internal/assistant/models.
 	TerminalCooldownKey = "assistant.model_terminal_cooldown"
+	// EmptyTurnNudgeKey enables bounded tool-free follow-ups when an owner turn ends without final text.
+	EmptyTurnNudgeKey = "assistant.empty_turn_nudge"
+	// EmptyTurnNudgeMaxAttemptsKey caps those follow-ups per original owner turn.
+	EmptyTurnNudgeMaxAttemptsKey = "assistant.empty_turn_nudge_max_attempts"
 	// ReportLinesKey paces, or turns off, the one-line paraphrase of a task's progress reports (agent.triage); the
 	// document and its checks live in internal/assistant/reportline, whose Key is this same literal.
 	ReportLinesKey = "assistant.report_lines"
@@ -113,6 +117,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
+		},
+		EmptyTurnNudgeKey: {
+			Title: "Automatically ask for a missing reply",
+			About: "on (the default): when a normal owner turn ends without any final text, the hub sends a short, tool-free follow-up into the same conversation asking for a summary of what was done; it never replays the original message. After the attempt budget is spent, the usual No response returned row with Retry stays available. User stops, errors, /compact notices and silent supervision finishes are never nudged. off restores the manual Retry-only behavior.",
+			Value: "true or false (default true)",
+		},
+		EmptyTurnNudgeMaxAttemptsKey: {
+			Title: "Maximum automatic follow-ups for an empty reply",
+			About: "How many short follow-ups the hub sends per original owner turn before falling back to the Retry row. 1 to 5; 2 by default. Each follow-up is tool-free and asks for a written report without repeating side effects.",
+			Value: "a whole number from 1 to 5 (default 2)",
 		},
 		"assistant.watch_stall_guard": {
 			Title: "Watch stall guard",
@@ -1322,6 +1336,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
+	EmptyTurnNudgeKey:                               "title_empty_turn_nudge",
+	EmptyTurnNudgeMaxAttemptsKey:                    "title_empty_turn_nudge_max_attempts",
 	"assistant.watch_stall_guard":                   "title_watch_stall_guard",
 	"assistant.watch_max_wait_minutes":              "title_watch_max_wait_minutes",
 	"assistant.watch_stall_after_minutes":           "title_watch_stall_after_minutes",

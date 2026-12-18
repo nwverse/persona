@@ -1725,6 +1725,28 @@ export function emptyResponseKey(line: ChatLine): string | undefined {
   return `${line.id}|${line.seg.user.id}`;
 }
 
+/**
+ * The original owner segment ids whose bounded automatic empty-reply nudges are spent. The hub records this on the
+ * exhaustion feed notice (`empty_nudge_exhausted` + `owner_item_id`); the owner segment keeps its emptyResponse marker
+ * across the injected nudge blocks even though the nudges, not the owner, are the last transcript lines.
+ */
+export function exhaustedEmptyOwnerIds(feed: readonly { kind?: string; ref?: string; body?: Record<string, unknown> | null }[] | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const item of feed ?? []) {
+    if (item.kind !== "notice" || item.body?.empty_nudge_exhausted !== true) continue;
+    // The hub anchors the original owner item id in the feed item's Ref (a contract-free string slot).
+    if (item.ref) ids.add(item.ref);
+  }
+  return ids;
+}
+
+/** Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. */
+export function retryEmptyAllowed(line: ChatLine, lastLineId: string | undefined, exhaustedOwners: ReadonlySet<string>): boolean {
+  if (line.kind !== "segment" || !line.seg.emptyResponse) return false;
+  if (line.id === lastLineId) return true;
+  return Boolean(line.seg.user?.id && exhaustedOwners.has(line.seg.user.id));
+}
+
 /** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended
  *  without their reply in hand. They need not be the last line: a new message sent, queued or worked on right after
  *  pushes an unconfirmed turn up the timeline before its reply has been read. */
