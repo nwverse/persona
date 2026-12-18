@@ -28,9 +28,8 @@ func (c *Component) candidateHealth(ctx context.Context, machine, launcher, scop
 	if scope == "" {
 		health, bad = c.LauncherUnusable(ctx, machine, launcher)
 	} else {
-		var known bool
-		health, known = c.LauncherHealth(ctx, machine, launcher)
-		bad = unusableCachedHealth(health, known) && !health.AgyQuota() && (health.Kind != ErrKindUsageLimit || health.QuotaScope == scope)
+		health, _ = c.LauncherHealth(ctx, machine, launcher)
+		bad = health.Unusable() && !health.AgyQuota() && (health.Kind != ErrKindUsageLimit || health.QuotaScope == scope)
 	}
 	if bad && health.Kind != ErrKindUsageLimit {
 		return health, true

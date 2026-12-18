@@ -1293,17 +1293,6 @@ func (r LauncherHealth) Unusable() bool {
 	return r.UnusableForDispatch()
 }
 
-// unusableCachedHealth is the health part of a candidate-availability decision for a record found by
-// LauncherHealth. known=false deliberately never blocks: a launcher that just appeared, or whose first check has
-// not reported yet, has no record, and treating the missing record as signed out would keep a perfectly usable
-// launcher out of dispatch. Only a record that exists and is currently unusable blocks. For a native
-// not_logged_in record that means a recent explicit sign-in check (SignedOut, above): an error's words alone, or
-// evidence past the trust window, do not block either (#24277). Callers that need the quota- or model-specific
-// exceptions apply them afterwards.
-func unusableCachedHealth(h LauncherHealth, known bool) bool {
-	return known && h.Unusable()
-}
-
 // familyResetAhead: r's usage limit has a family whose own reset is known and still ahead (and not past
 // healthLimitMax from the record's evidence). Another family whose reset is unknown makes the limit's reset unknown
 // (familiesReset), and that family's evidence goes stale, but it takes nothing from this one: nothing a failure adds
@@ -1384,7 +1373,7 @@ func (r LauncherHealth) resetNote() string {
 // LauncherUnusable is launcher's record on machine when it does not work.
 func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, ok := c.launcherHealthWithSessionLimits(ctx, machine, launcher)
-	return r, unusableCachedHealth(r, ok) && !r.AgyQuota()
+	return r, ok && r.Unusable() && !r.AgyQuota()
 }
 
 func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {

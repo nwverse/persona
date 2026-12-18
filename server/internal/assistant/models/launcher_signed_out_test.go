@@ -59,23 +59,24 @@ func TestSignedOutNeedsASignInCheck(t *testing.T) {
 	}
 }
 
-func TestUnusableCachedHealthNeedsARecordAndAConfirmedSignOut(t *testing.T) {
+func TestSignedOutBoundaryForCandidatePreview(t *testing.T) {
 	// No record: the launcher may just have been discovered and not checked yet, so it is not blocked.
-	if unusableCachedHealth(LauncherHealth{}, false) {
+	var missing LauncherHealth
+	if missing.Unusable() {
 		t.Fatal("a missing health record blocks a candidate")
 	}
 	// Words alone say not_logged_in but are not an explicit sign-in check (#24277).
 	words := LauncherHealth{State: HealthNotLoggedIn, Kind: ErrKindNotLoggedIn}
-	if unusableCachedHealth(words, true) {
+	if words.Unusable() {
 		t.Fatal("sign-out read from error words alone blocks a candidate")
 	}
 	checked := words
 	checked.SignedOutAt = time.Now()
-	if !unusableCachedHealth(checked, true) {
+	if !checked.Unusable() {
 		t.Fatal("a recent explicit sign-in check does not block a candidate")
 	}
 	checked.SignedOutAt = time.Now().Add(-HealthSignedOutTrust - time.Minute)
-	if unusableCachedHealth(checked, true) {
+	if checked.Unusable() {
 		t.Fatal("an expired sign-in check still blocks a candidate")
 	}
 }
