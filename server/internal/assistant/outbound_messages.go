@@ -104,7 +104,7 @@ func (s *Service) outboundComposers() *outboundcomposeadapt.Component {
 	if c := s.backgroundComponents.outboundCompose.Load(); c != nil {
 		return c
 	}
-	c := outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext))
+	c := outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }))
 	if s.backgroundComponents.outboundCompose.CompareAndSwap(nil, c) {
 		return c
 	}

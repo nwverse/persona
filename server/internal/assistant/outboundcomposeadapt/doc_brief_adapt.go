@@ -316,9 +316,9 @@ func (c *Component) RunProposalDecisionBrief(ctx context.Context, req DocBriefRe
 	precheck := outboundcompose.PrecheckProposalDoc(req.rawBody, humanCorpus, localRecPtr, c.now())
 
 	// Enforce/shadow main route: when a hook dispatcher is wired (always in
-	// production), the proposal-brief provider supplies the candidate and Core
-	// re-validates/re-assembles it through the doc airlock. A nil hook keeps the
-	// historical direct generator seam for tests/embedding.
+	// production), the document-brief hook provider supplies the candidate and
+	// Core re-validates/re-assembles it through the doc airlock. A nil hook
+	// keeps the historical direct generator seam for tests/embedding.
 	var res outboundcompose.DocBriefResult
 	if c.hook != nil {
 		res = c.composeDocBriefViaHook(ctx, mode, env, req, pack, precheck)
