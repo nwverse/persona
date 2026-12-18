@@ -31,7 +31,6 @@ export function integrationSearchGroups(): SearchGroup[] {
     { tab: "integrations", group: flow, hint: joinWords(t("settings-nav.tab_sources"), t("settings-nav.hint_sources")), anchor: "inbox-sources", sub: "-sources" },
     { tab: "integrations", group: joinPath(flow, forward), hint: t("settings-assistantsettings.inbox_todo_forward_hint"), anchor: "inbox-todo-forward", sub: "-sources:rules" },
     { tab: "integrations", group: joinPath(flow, t("external-sources.flows")), hint: joinWords(t("external-sources.section"), t("external-sources.add_binding")), anchor: "inbox-sources", sub: "-sources:rules" },
-    { tab: "integrations", group: t("settings-integrations.voice_setup_title"), hint: joinWords(t("settings-integrations.voice_setup_name"), "voice"), anchor: "voice-setup" },
     { tab: "integrations", group: t("settings-integrations.group_extensions"), hint: t("settings-extensions.title"), anchor: "integrations" },
     { tab: "integrations", group: t("settings-extensions.secrets_title"), anchor: "integrations" },
     { tab: "integrations", group: t("settings-extensions.market_title"), anchor: "", sub: "-market" },
