@@ -692,7 +692,7 @@ func TestPREventsRouteUnparkedReviewFallback(t *testing.T) {
 	}
 }
 
-func githubCheckRunsForge(t *testing.T, head, reviews string, checkRuns func(page int) string) githubForge {
+func githubCheckRunsForge(t *testing.T, head, reviews string, checkRuns func(page int) string, workflowRuns ...string) githubForge {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.RequestURI() {
@@ -708,6 +708,14 @@ func githubCheckRunsForge(t *testing.T, head, reviews string, checkRuns func(pag
 			_, _ = fmt.Fprint(w, checkRuns(1))
 		case "/repos/example/app/commits/" + head + "/check-runs?per_page=100&filter=latest&page=2":
 			_, _ = fmt.Fprint(w, checkRuns(2))
+		case "/repos/example/app/actions/runs?head_sha=" + head + "&per_page=100":
+			if len(workflowRuns) > 0 && workflowRuns[0] == "ERR" {
+				http.Error(w, "actions unavailable", http.StatusInternalServerError)
+			} else if len(workflowRuns) > 0 && workflowRuns[0] != "" {
+				_, _ = fmt.Fprint(w, workflowRuns[0])
+			} else {
+				http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
+			}
 		default:
 			http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
 		}
@@ -917,48 +925,28 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 }
 
 func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testing.T) {
-	const head = "99311779420c"
+	const head, gha = "99311779420c", `"app":{"id":15368,"slug":"github-actions"},`
+	const sameWF = `{"total_count":4,"workflow_runs":[{"id":50183511792,"workflow_id":453312575,"check_suite_id":135632156295},{"id":50183507852,"workflow_id":453312575,"check_suite_id":135632146933},{"id":1000,"workflow_id":453312575,"check_suite_id":10},{"id":2000,"workflow_id":453312575,"check_suite_id":20}]}`
+	const diffWF = `{"total_count":2,"workflow_runs":[{"id":1000,"workflow_id":1001,"check_suite_id":10},{"id":2000,"workflow_id":2002,"check_suite_id":20}]}`
 	cases := []struct {
-		name, runs, wantChecks, wantCheckName, wantExclude string
-		wantFail                                           bool
+		name, runs, workflows, wantChecks, wantCheckName, wantExclude string
+		wantFail                                                      bool
 	}{
-		{
-			name:       "superseded cancelled run holds park",
-			runs:       `{"total_count":4,"check_runs":[{"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},{"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},{"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},{"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}]}`,
-			wantChecks: "success",
-		},
-		{
-			name:       "newest run failed routes ci_failure",
-			runs:       `{"total_count":2,"check_runs":[{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"delta gate failed"}}]}`,
-			wantChecks: "failure", wantFail: true, wantCheckName: "Go archguard Delta Gate",
-		},
-		{
-			name:       "cancelled run with no newer run keeps failure behaviour",
-			runs:       `{"total_count":1,"check_runs":[{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}]}`,
-			wantChecks: "failure", wantFail: true, wantCheckName: "Go archguard Delta Gate",
-		},
-		{
-			name:       "mixed superseded cancelled and genuine failure reports genuine failure only",
-			runs:       `{"total_count":3,"check_runs":[{"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},{"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/202"}]}`,
-			wantChecks: "failure", wantFail: true, wantCheckName: "Lint", wantExclude: "Go archguard Delta Gate",
-		},
-		{
-			name:       "other workflow passed later keeps real failure",
-			runs:       `{"total_count":2,"check_runs":[{"id":201,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T10:01:00Z","completed_at":"2026-12-17T10:05:00Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":20}},{"id":101,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-17T10:00:00Z","completed_at":"2026-12-17T10:03:00Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":10}}]}`,
-			wantChecks: "failure", wantFail: true, wantCheckName: "build",
-		},
-		{
-			name:       "re-triggered skipped run keeps real failure",
-			runs:       `{"total_count":2,"check_runs":[{"id":154847986879,"name":"build","status":"completed","conclusion":"skipped","started_at":"2026-12-18T02:22:21Z","completed_at":"2026-12-18T02:22:20Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":135696876830}},{"id":154843173420,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-18T02:12:22Z","completed_at":"2026-12-18T02:12:36Z","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":135693207904}}]}`,
-			wantChecks: "failure", wantFail: true, wantCheckName: "build",
-		},
+		{"superseded cancelled run holds park", `{"total_count":4,"check_runs":[{` + gha + `"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},{` + gha + `"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},{` + gha + `"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},{` + gha + `"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}]}`, sameWF, "success", "", "", false},
+		{"newest run failed routes ci_failure", `{"total_count":2,"check_runs":[{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{` + gha + `"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"delta gate failed"}}]}`, sameWF, "failure", "Go archguard Delta Gate", "", true},
+		{"cancelled run with no newer run keeps failure behaviour", `{"total_count":1,"check_runs":[{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}]}`, "", "failure", "Go archguard Delta Gate", "", true},
+		{"mixed superseded cancelled and genuine failure reports genuine failure only", `{"total_count":3,"check_runs":[{` + gha + `"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},{` + gha + `"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},{` + gha + `"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/202"}]}`, sameWF, "failure", "Lint", "Go archguard Delta Gate", true},
+		{"other workflow passed later keeps real failure", `{"total_count":2,"check_runs":[{` + gha + `"id":201,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T10:01:00Z","completed_at":"2026-12-17T10:05:00Z","check_suite":{"id":20}},{` + gha + `"id":101,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-17T10:00:00Z","completed_at":"2026-12-17T10:03:00Z","check_suite":{"id":10}}]}`, "", "failure", "build", "", true},
+		{"re-triggered skipped run keeps real failure", `{"total_count":2,"check_runs":[{` + gha + `"id":154847986879,"name":"build","status":"completed","conclusion":"skipped","started_at":"2026-12-18T02:22:21Z","completed_at":"2026-12-18T02:22:20Z","check_suite":{"id":135696876830}},{` + gha + `"id":154843173420,"name":"build","status":"completed","conclusion":"failure","started_at":"2026-12-18T02:12:22Z","completed_at":"2026-12-18T02:12:36Z","check_suite":{"id":135693207904}}]}`, "", "failure", "build", "", true},
+		{"timed-out job behind other workflow still wakes", `{"total_count":2,"check_runs":[{` + gha + `"id":201,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T10:01:00Z","completed_at":"2026-12-17T10:05:00Z","check_suite":{"id":20}},{` + gha + `"id":101,"name":"build","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T10:00:10Z","completed_at":"2026-12-17T10:30:12Z","check_suite":{"id":10}}]}`, diffWF, "failure", "build", "", true},
+		{"workflow lookup failure keeps cancelled run as failure", `{"total_count":2,"check_runs":[{` + gha + `"id":201,"name":"build","status":"completed","conclusion":"success","started_at":"2026-12-17T10:01:00Z","completed_at":"2026-12-17T10:05:00Z","check_suite":{"id":20}},{` + gha + `"id":101,"name":"build","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T10:00:10Z","completed_at":"2026-12-17T10:00:11Z","check_suite":{"id":10}}]}`, "ERR", "failure", "build", "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, _, ids := prRoleTasks(t, prWorker("delivery"))
 			turnPREventsRouteOn(t, s)
 			ctx, id := t.Context(), ids["delivery"]
-			s.deploy.forge = githubCheckRunsForge(t, head, `[]`, func(int) string { return tc.runs })
+			s.deploy.forge = githubCheckRunsForge(t, head, `[]`, func(int) string { return tc.runs }, tc.workflows)
 			s.setTaskStage(ctx, id, "review", externalPRSource)
 			if _, err := reviewErr(s, id, externalPRParkArgs(externalPRSource)); err != nil {
 				t.Fatal(err)

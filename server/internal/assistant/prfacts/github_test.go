@@ -338,6 +338,14 @@ func TestPRReviewWakeForgeEvidence(t *testing.T) {
 
 func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 	const head = "99311779420c"
+	const gha = `"app":{"id":15368,"slug":"github-actions"},`
+	const sameWorkflow = `{"total_count":6,"workflow_runs":[` +
+		`{"id":50183511792,"workflow_id":453312575,"check_suite_id":135632156295},` +
+		`{"id":50183507852,"workflow_id":453312575,"check_suite_id":135632146933},` +
+		`{"id":50175109987,"workflow_id":453312575,"check_suite_id":135610381257},` +
+		`{"id":50175107366,"workflow_id":453312575,"check_suite_id":135610374775},` +
+		`{"id":1000,"workflow_id":453312575,"check_suite_id":10},` +
+		`{"id":2000,"workflow_id":453312575,"check_suite_id":20}]}`
 	cases := []struct {
 		name            string
 		pages           []string
@@ -346,57 +354,63 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 		wantFailingID   int64
 		wantFailingCnt  int
 		wantDigest      string
+		wantActionsReqs int
 	}{
 		{
 			name: "superseded cancelled run with newer green run (newer first)",
 			pages: []string{`{"total_count":4,"check_runs":[` +
-				`{"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},` +
-				`{"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},` +
-				`{"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},` +
-				`{"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}` +
+				`{` + gha + `"id":154762491437,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T23:30:03Z","completed_at":"2026-12-17T23:36:29Z","check_suite":{"id":135632156295}},` +
+				`{` + gha + `"id":154762314751,"name":"Python Static Delta Guards","status":"completed","conclusion":"success","started_at":"2026-12-17T23:29:43Z","completed_at":"2026-12-17T23:30:00Z","check_suite":{"id":135632156295}},` +
+				`{` + gha + `"id":154762314640,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:41Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}},` +
+				`{` + gha + `"id":154762296376,"name":"Python Static Delta Guards","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T23:29:39Z","completed_at":"2026-12-17T23:29:40Z","check_suite":{"id":135632146933}}` +
 				`]}`},
-			wantChecks: "success",
+			wantChecks:      "success",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "superseded cancelled run with newer green run (older first)",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":154733094499,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":135610374775}},` +
-				`{"id":154733447326,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","completed_at":"2026-12-17T22:48:17Z","check_suite":{"id":135610381257}}` +
+				`{` + gha + `"id":154733094499,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":135610374775}},` +
+				`{` + gha + `"id":154733447326,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","completed_at":"2026-12-17T22:48:17Z","check_suite":{"id":135610381257}}` +
 				`]}`},
-			wantChecks: "success",
+			wantChecks:      "success",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "superseded cancelled run while newer run is queued without started_at",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":200,"name":"Go archguard Delta Gate","status":"queued","check_suite":{"id":20}},` +
-				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":10}}` +
+				`{` + gha + `"id":200,"name":"Go archguard Delta Gate","status":"queued","check_suite":{"id":20}},` +
+				`{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:44Z","check_suite":{"id":10}}` +
 				`]}`},
-			wantChecks: "pending",
+			wantChecks:      "pending",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "superseded cancelled run while newer run is queued with earlier timestamp than cancellation stamp",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":200,"name":"Go archguard Delta Gate","status":"queued","started_at":"2026-12-17T22:39:44Z","check_suite":{"id":20}},` +
-				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`{` + gha + `"id":200,"name":"Go archguard Delta Gate","status":"queued","started_at":"2026-12-17T22:39:44Z","check_suite":{"id":20}},` +
+				`{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","completed_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
 				`]}`},
-			wantChecks: "pending",
+			wantChecks:      "pending",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "newest run failed after older cancelled run",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
-				`{"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"archguard failed"}}` +
+				`{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":200,"name":"Go archguard Delta Gate","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20},"html_url":"https://github.com/example/app/runs/200","output":{"title":"archguard failed"}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Go archguard Delta Gate",
 			wantFailingID:   200,
 			wantFailingCnt:  1,
 			wantDigest:      "go archguard delta gate",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "cancelled run with no newer run stays failure",
 			pages: []string{`{"total_count":1,"check_runs":[` +
-				`{"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
+				`{` + gha + `"id":100,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Go archguard Delta Gate",
@@ -407,21 +421,22 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 		{
 			name: "mixed checks report only the genuinely failing check",
 			pages: []string{`{"total_count":3,"check_runs":[` +
-				`{"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},` +
-				`{"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
-				`{"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20}}` +
+				`{` + gha + `"id":201,"name":"Go archguard Delta Gate","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:27Z","check_suite":{"id":20}},` +
+				`{` + gha + `"id":101,"name":"Go archguard Delta Gate","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:45Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":202,"name":"Lint","status":"completed","conclusion":"failure","started_at":"2026-12-17T22:40:10Z","check_suite":{"id":20}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Lint",
 			wantFailingID:   202,
 			wantFailingCnt:  1,
 			wantDigest:      "lint",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "same check earlier success then newer cancelled stays failure",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":100,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:40:00Z","check_suite":{"id":10}},` +
-				`{"id":200,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:41:00Z","completed_at":"2026-12-17T22:41:00Z","check_suite":{"id":20}}` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:40:00Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:41:00Z","completed_at":"2026-12-17T22:41:00Z","check_suite":{"id":20}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Go Tests",
@@ -432,8 +447,8 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 		{
 			name: "newer skipped run does not supersede older cancelled run",
 			pages: []string{`{"total_count":2,"check_runs":[` +
-				`{"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
-				`{"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:40:00Z","completed_at":"2026-12-17T22:39:59Z","check_suite":{"id":20}}` +
+				`{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","completed_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}},` +
+				`{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"skipped","started_at":"2026-12-17T22:40:00Z","completed_at":"2026-12-17T22:39:59Z","check_suite":{"id":20}}` +
 				`]}`},
 			wantChecks:      "failure",
 			wantFailingName: "Go Tests",
@@ -444,10 +459,11 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 		{
 			name: "superseded cancelled run across pages is not truncated",
 			pages: []string{
-				`{"total_count":2,"check_runs":[{"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}}]}`,
-				`{"total_count":2,"check_runs":[{"id":200,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:00Z","check_suite":{"id":20}}]}`,
+				`{"total_count":2,"check_runs":[{` + gha + `"id":100,"name":"Go Tests","status":"completed","conclusion":"cancelled","started_at":"2026-12-17T22:39:00Z","check_suite":{"id":10}}]}`,
+				`{"total_count":2,"check_runs":[{` + gha + `"id":200,"name":"Go Tests","status":"completed","conclusion":"success","started_at":"2026-12-17T22:40:00Z","check_suite":{"id":20}}]}`,
 			},
-			wantChecks: "success",
+			wantChecks:      "success",
+			wantActionsReqs: 1,
 		},
 		{
 			name: "different github apps with same check name stay distinct",
@@ -465,6 +481,7 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			var actionsReqs atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.RequestURI() {
 				case "/repos/example/app/pulls/12":
@@ -481,6 +498,9 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 						return
 					}
 					http.Error(w, "unexpected page 2", http.StatusNotFound)
+				case "/repos/example/app/actions/runs?head_sha=" + head + "&per_page=100":
+					actionsReqs.Add(1)
+					_, _ = fmt.Fprint(w, sameWorkflow)
 				default:
 					http.Error(w, "unexpected: "+r.URL.RequestURI(), http.StatusNotFound)
 				}
@@ -490,6 +510,9 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 			got, _, err := prfacts.ReadGitHubPRStatus(context.Background(), httpGetter(srv), "example/app", 12, false)
 			if err != nil {
 				t.Fatalf("ReadGitHubPRStatus: %v", err)
+			}
+			if int(actionsReqs.Load()) != tc.wantActionsReqs {
+				t.Fatalf("actions/runs requests = %d, want %d", actionsReqs.Load(), tc.wantActionsReqs)
 			}
 			if got.Checks() != tc.wantChecks {
 				t.Fatalf("Checks() = %q, want %q (failing=%+v)", got.Checks(), tc.wantChecks, got.FailingCheck())
@@ -505,9 +528,15 @@ func TestReadGitHubChecksJudgesEachCheckByNewestRun(t *testing.T) {
 
 func readCheckRunsFixture(t *testing.T, status string, pages ...string) prfacts.GitHubPRStatus {
 	t.Helper()
+	return readCheckRunsFixtureWithWorkflows(t, status, nil, nil, pages...)
+}
+
+func readCheckRunsFixtureWithWorkflows(t *testing.T, status string, workflowHandler func(w http.ResponseWriter, r *http.Request), actionsReqs *atomic.Int32, pages ...string) prfacts.GitHubPRStatus {
+	t.Helper()
 	const head = "c0ffee1234567890"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		base := "/repos/example/app/commits/" + head
+		actionsBase := "/repos/example/app/actions/runs?head_sha=" + head + "&per_page=100"
 		switch uri := r.URL.RequestURI(); {
 		case uri == "/repos/example/app/pulls/12":
 			_, _ = fmt.Fprintf(w, `{"state":"open","head":{"sha":%q}}`, head)
@@ -525,6 +554,15 @@ func readCheckRunsFixture(t *testing.T, status string, pages ...string) prfacts.
 				return
 			}
 			_, _ = fmt.Fprint(w, `{"total_count":0,"check_runs":[]}`)
+		case uri == actionsBase || strings.HasPrefix(uri, actionsBase+"&page="):
+			if actionsReqs != nil {
+				actionsReqs.Add(1)
+			}
+			if workflowHandler != nil {
+				workflowHandler(w, r)
+				return
+			}
+			http.Error(w, "unexpected actions/runs: "+uri, http.StatusNotFound)
 		default:
 			http.Error(w, "unexpected: "+uri, http.StatusNotFound)
 		}
@@ -608,6 +646,7 @@ func TestReadGitHubChecksMatrixSiblingsSameNameKeepRealFailure(t *testing.T) {
 
 func TestReadGitHubChecksVerdictIndependentOfListingOrder(t *testing.T) {
 	const noStatus = `{"state":"success","total_count":0}`
+	const sameWorkflow = `{"total_count":3,"workflow_runs":[{"id":1000,"workflow_id":1001,"check_suite_id":10},{"id":1500,"workflow_id":1001,"check_suite_id":15},{"id":2000,"workflow_id":1001,"check_suite_id":20}]}`
 	for _, tc := range []struct {
 		name  string
 		first string
@@ -622,13 +661,113 @@ func TestReadGitHubChecksVerdictIndependentOfListingOrder(t *testing.T) {
 			b := checkRunJSON(200, "e2e", "completed", "success", "2026-12-17T10:00:20Z", "2026-12-17T10:00:35Z", 20, 2000)
 			perms := [][]string{{a, b, c}, {a, c, b}, {b, a, c}, {b, c, a}, {c, a, b}, {c, b, a}}
 			for i, p := range perms {
-				got := readCheckRunsFixture(t, noStatus, checkRunsPageJSON(3, p...))
+				got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprint(w, sameWorkflow)
+				}, nil, checkRunsPageJSON(3, p...))
 				if got.Checks() != tc.want {
 					t.Fatalf("permutation %d: Checks()=%q, want %q", i, got.Checks(), tc.want)
 				}
 			}
 		})
 	}
+}
+
+func TestReadGitHubChecksTimedOutJobNotHiddenBySameNamedJobInOtherWorkflow(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	const distinctWorkflows = `{"total_count":2,"workflow_runs":[{"id":1000,"workflow_id":1001,"check_suite_id":10},{"id":2000,"workflow_id":2002,"check_suite_id":20}]}`
+	timedOut := `{"id":101,"name":"build","status":"completed","conclusion":"cancelled","app":{"id":15368,"slug":"github-actions"},"check_suite":{"id":10},` +
+		`"details_url":"https://github.com/example/app/actions/runs/1000/job/101","html_url":"https://github.com/example/app/actions/runs/1000/job/101",` +
+		`"started_at":"2026-12-17T10:00:10Z","completed_at":"2026-12-17T10:30:12Z","output":{"title":"The job has exceeded the maximum execution time of 30m0s"}}`
+	release := checkRunJSON(201, "build", "completed", "success", "2026-12-17T10:01:00Z", "2026-12-17T10:05:00Z", 20, 2000)
+	for name, runs := range map[string][]string{"release first": {release, timedOut}, "ci first": {timedOut, release}} {
+		t.Run(name, func(t *testing.T) {
+			var actionsReqs atomic.Int32
+			got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, distinctWorkflows)
+			}, &actionsReqs, checkRunsPageJSON(2, runs...))
+			if actionsReqs.Load() != 1 {
+				t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
+			}
+			fc := got.FailingCheck()
+			if got.Checks() != "failure" || fc.Name() != "build" || fc.Digest() != "build" {
+				t.Fatalf("Checks()=%q name=%q digest=%q, want failure/build/build", got.Checks(), fc.Name(), fc.Digest())
+			}
+		})
+	}
+}
+
+func TestReadGitHubChecksWorkflowLookupFailureAndNonActionsKeepCancelledRun(t *testing.T) {
+	const noStatus = `{"state":"success","total_count":0}`
+	cancelled := checkRunJSON(100, "Go Tests", "completed", "cancelled", "2026-12-17T10:00:00Z", "2026-12-17T10:00:01Z", 10, 1000)
+	passed := checkRunJSON(200, "Go Tests", "completed", "success", "2026-12-17T10:01:00Z", "2026-12-17T10:02:00Z", 20, 2000)
+
+	t.Run("actions runs 500 keeps cancelled run without failing status read", func(t *testing.T) {
+		var actionsReqs atomic.Int32
+		got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "server error", http.StatusInternalServerError)
+		}, &actionsReqs, checkRunsPageJSON(2, passed, cancelled))
+		if actionsReqs.Load() != 1 {
+			t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
+		}
+		if got.Checks() != "failure" || got.FailingCheck().ID() != 100 {
+			t.Fatalf("Checks()=%q failing=%+v, want failure id=100", got.Checks(), got.FailingCheck())
+		}
+	})
+
+	t.Run("missing workflow_id for one suite keeps cancelled run", func(t *testing.T) {
+		var actionsReqs atomic.Int32
+		got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":2000,"workflow_id":1001,"check_suite_id":20}]}`)
+		}, &actionsReqs, checkRunsPageJSON(2, passed, cancelled))
+		if actionsReqs.Load() != 1 {
+			t.Fatalf("actions/runs requests = %d, want 1", actionsReqs.Load())
+		}
+		if got.Checks() != "failure" || got.FailingCheck().ID() != 100 {
+			t.Fatalf("Checks()=%q failing=%+v, want failure id=100", got.Checks(), got.FailingCheck())
+		}
+	})
+
+	t.Run("non-Actions app cancelled run is never dropped and skips workflow lookup", func(t *testing.T) {
+		var actionsReqs atomic.Int32
+		thirdCancelled := `{"id":100,"name":"build","status":"completed","conclusion":"cancelled","app":{"id":999,"slug":"thirdparty-ci"},"check_suite":{"id":10}}`
+		thirdPassed := `{"id":200,"name":"build","status":"completed","conclusion":"success","app":{"id":999,"slug":"thirdparty-ci"},"check_suite":{"id":20}}`
+		got := readCheckRunsFixtureWithWorkflows(t, noStatus, nil, &actionsReqs, checkRunsPageJSON(2, thirdPassed, thirdCancelled))
+		if actionsReqs.Load() != 0 {
+			t.Fatalf("actions/runs requests = %d, want 0", actionsReqs.Load())
+		}
+		if got.Checks() != "failure" || got.FailingCheck().ID() != 100 {
+			t.Fatalf("Checks()=%q failing=%+v, want failure id=100", got.Checks(), got.FailingCheck())
+		}
+	})
+
+	t.Run("no cancelled runs makes no workflow lookup", func(t *testing.T) {
+		var actionsReqs atomic.Int32
+		fail := checkRunJSON(100, "Go Tests", "completed", "failure", "2026-12-17T10:00:00Z", "2026-12-17T10:00:30Z", 10, 1000)
+		got := readCheckRunsFixtureWithWorkflows(t, noStatus, nil, &actionsReqs, checkRunsPageJSON(2, passed, fail))
+		if actionsReqs.Load() != 0 {
+			t.Fatalf("actions/runs requests = %d, want 0", actionsReqs.Load())
+		}
+		if got.Checks() != "failure" || got.FailingCheck().ID() != 100 {
+			t.Fatalf("Checks()=%q failing=%+v, want failure id=100", got.Checks(), got.FailingCheck())
+		}
+	})
+
+	t.Run("paginated actions runs resolves workflow identity across pages", func(t *testing.T) {
+		var actionsReqs atomic.Int32
+		got := readCheckRunsFixtureWithWorkflows(t, noStatus, func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.RequestURI(), "&page=2") {
+				_, _ = fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":2000,"workflow_id":1001,"check_suite_id":20}]}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"total_count":2,"workflow_runs":[{"id":1000,"workflow_id":1001,"check_suite_id":10}]}`)
+		}, &actionsReqs, checkRunsPageJSON(2, passed, cancelled))
+		if actionsReqs.Load() != 2 {
+			t.Fatalf("actions/runs requests = %d, want 2", actionsReqs.Load())
+		}
+		if got.Checks() != "success" {
+			t.Fatalf("Checks()=%q, want success", got.Checks())
+		}
+	})
 }
 
 func TestReadGitHubChecksCommitStatusFailureBesideSameNamedCheckRun(t *testing.T) {
