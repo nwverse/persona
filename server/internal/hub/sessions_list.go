@@ -412,7 +412,7 @@ func indexedRow(mid, id string, row *proto.Session, stamp bool, manager, root, r
 	// Only the list display copy gets the legacy group bit. A child's native
 	// is_subagent is part of its hierarchy and must never be repurposed.
 	if row.State == proto.StateUnread && !row.Assistant && !row.IsSubagent && row.Hierarchy != nil &&
-		row.Hierarchy.BackgroundUnread != nil && row.BackgroundUnread() != item.AgentIntroduced {
+		row.Hierarchy.BackgroundUnread != proto.BoolUnset && row.BackgroundUnread() != item.AgentIntroduced {
 		cp := *row
 		cp.Manager = cut.Manager
 		cp.SetAgentIntroduced(row.BackgroundUnread())
