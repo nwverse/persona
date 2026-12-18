@@ -1,6 +1,8 @@
 package larkxdm
 
 import (
+	"encoding/json"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -47,4 +49,48 @@ func DecisionCaller() (string, assistantwire.OutsideDecisionSourceKind) {
 // any other transport failure is retryable (the durable pending flag is kept).
 func StopOutcome(err error, retired bool) bool {
 	return err == nil || retired
+}
+
+// DecodeMemoryList invokes the assistant memory list RPC and returns a name -> content map.
+func DecodeMemoryList(call func(out any) error) (map[string]string, error) {
+	var res struct {
+		Files []struct {
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		} `json:"files"`
+	}
+	if err := call(&res); err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(res.Files))
+	for _, f := range res.Files {
+		out[f.Name] = f.Content
+	}
+	return out, nil
+}
+
+// RunReviewModel encodes question and draft, invokes the review model call, and returns action and reason.
+func RunReviewModel(question, answer string, call func(user string, out any) error) (string, string, error) {
+	var out struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+	}
+	raw, _ := json.Marshal(map[string]string{"question": question, "answer": answer})
+	if err := call(string(raw), &out); err != nil {
+		return "", "", err
+	}
+	return out.Action, out.Reason, nil
+}
+
+// SessionLiveReusable interprets a live session presence lookup after durable archive/deletion
+// checks already passed. Lookup errors or unknown presence keep the binding reusable so transient
+// connectivity issues do not fork sessions; confirmed absence or a live archived/deleted flag unbinds.
+func SessionLiveReusable(lookupErr, missing, present, archived, deleted bool) bool {
+	if lookupErr {
+		return true
+	}
+	if missing {
+		return false
+	}
+	return !present || (!archived && !deleted)
 }

@@ -33,15 +33,16 @@ type Host interface {
 	MachineID(ctx context.Context) string
 	KnowledgeDir() string
 	MemoryContents(ctx context.Context, names []string) (map[string]string, error)
-	Owner(ctx context.Context) string
-	Locale(ctx context.Context) string
-	Lang(ctx context.Context) i18n.Lang
+	OwnerLocale(ctx context.Context) (owner, locale string, lang i18n.Lang)
 	Logf(format string, args ...any)
 	NewSessionID() string
 	// StartGuest starts either an isolated visitor guest (fullSession=false) or an opt-in ordinary Persona
 	// conversation (fullSession=true), returning the runtime session id.
 	StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error)
 	SendOnce(ctx context.Context, machine, session, text, clientMessageID string) error
+	// SessionReusable reports whether a previously bound conversation is still active (not archived, deleted, or
+	// confirmed missing on machine). Returning false causes the next visitor turn to start a fresh session.
+	SessionReusable(ctx context.Context, machine, session string) bool
 	KnowsSession(ctx context.Context, key, requestSession, session string) bool
 	Audit(ctx context.Context, action, reason string, turn assistantwire.LarkxDMGuestTurn, session string)
 	// SendAnswer delivers one text piece to the visitor. class is SendClassAnswer for the reviewed draft or

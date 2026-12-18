@@ -23,8 +23,9 @@ func (s *Service) reviewModel(ctx context.Context, question, answer string, extr
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
+	_, locale, _ := s.host.OwnerLocale(ctx)
 	system := prompts.RenderLarkxDMReview(prompts.LarkxDMReview{
-		Language:     answerlang.Of(s.host.Locale(ctx)),
+		Language:     answerlang.Of(locale),
 		OwnerNote:    extra.OwnerBoundary,
 		CustomPrompt: extra.CustomPrompt,
 	})
