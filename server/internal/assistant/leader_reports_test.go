@@ -262,8 +262,38 @@ func TestDirectionIdleLeaderReportsSmoke(t *testing.T) {
 		if n := strings.Count(strings.Join(e.f.noticesTo("conv_main"), "\n"), "direction_idle"); n != 1 {
 			t.Fatalf("same stretch must notify once, got %d idle notices", n)
 		}
+		if got := e.f.pushed(); len(got) != 0 {
+			t.Fatalf("the idle line must not push the phone, pushed: %+v", got)
+		}
 	})
-
+	t.Run("private space direction name and detail are masked", func(t *testing.T) {
+		e := idleSmokeEnv(t, &memStore{}, stale)
+		// A private track exists, and the direction's own conversation lives in it. The direction seat itself carries
+		// no space (assistant_supervisors CHECK: direction space_slug='').
+		spaceSupervised(e.s, "private-space-x", "space-lead-x")
+		e.s.trackReg.mu.Lock()
+		for i := range e.s.trackReg.list {
+			if e.s.trackReg.list[i].Slug == "private-space-x" {
+				e.s.trackReg.list[i].Config.SpacePrivacy = true
+			}
+		}
+		e.s.trackReg.mu.Unlock()
+		e.s.directions.seats.Invalidate()
+		e.f.setSessions("server",
+			proto.Session{MachineID: "server", SessionID: "conv_main", Assistant: true, Status: proto.StateIdle},
+			proto.Session{MachineID: "server", SessionID: "conv_lead_a", Assistant: true, Status: proto.StateIdle, UpdatedAt: stale,
+				Space: "private-space-x", Title: "Secret direction name"})
+		got := idleMainNotices(t, e, now)
+		placeholder := e.s.privateSpaceName(context.Background())
+		if !strings.Contains(got, placeholder) || !strings.Contains(got, "direction_idle") {
+			t.Fatalf("private direction notice should use the placeholder: %q", got)
+		}
+		for _, secret := range []string{"Secret direction name", "idle 3h"} {
+			if strings.Contains(got, secret) {
+				t.Fatalf("private direction notice leaks %q: %q", secret, got)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		seed func(t *testing.T, e *todoEventEnv, now time.Time)
@@ -344,4 +374,23 @@ func TestDirectionIdleReceiptHintWiring(t *testing.T) {
 	if got := e.s.directionIdleReceiptHint(context.Background(), "conv_main", "todo_complete", nil, "Completed: x", nil); got != "Completed: x" {
 		t.Fatalf("main caller must not receive the leader hint: %q", got)
 	}
+
+	t.Run("running task keeps the receipt without the hint", func(t *testing.T) {
+		e := directionEnv(t, &memStore{})
+		e.leaders("conv_lead_a")
+		e.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "running001", Assistant: true, Status: proto.StatusWorking})
+		e.task("Busy work", func(todo *Todo) {
+			todo.DirectionID, todo.Origin = "conv_lead_a", "conv_lead_a"
+			todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+			todo.Agents = []TodoAgent{{MachineID: "server", SessionID: "running001"}}
+		})
+		setTasks(e.s, schedule.Task{ID: "fu2", Title: "fu", Prompt: "p", Repeat: schedule.RepeatOnce, At: time.Now().Add(time.Hour), Enabled: true, SessionID: "conv_lead_a"})
+		receipt, err := runJSON(t, e.s, "conv_lead_a", "cancel_followup", map[string]any{"id": "fu2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(receipt, "Nothing will wake this direction now") {
+			t.Fatalf("a running task must keep the receipt without the hint: %q", receipt)
+		}
+	})
 }

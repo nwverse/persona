@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionidle"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -560,12 +561,18 @@ func (h *directionIdleHost) LastTurnEnd(ctx context.Context, lead string) (time.
 	if !ok {
 		return time.Time{}, false
 	}
-	return endedAt(sess), true
+	return fleetstate.EndedAt(sess), true // the root endedAt helper moved into fleetstate (#34556)
 }
 
 func (h *directionIdleHost) Seat(ctx context.Context, lead string) (string, string) {
 	seat, _ := h.s.activeSupervisor(ctx, lead)
-	return h.names[lead], seat.Space
+	space := seat.Space
+	if !seat.IsSpace() {
+		// A direction seat carries no space_slug (assistant_supervisors CHECK); its space is the conversation's own,
+		// resolved the same way the tools resolve a caller's space (#33595 privacy).
+		space = h.s.agentCallerSpace(ctx, h.s.directionMachine(ctx, h.s.settings(ctx), lead), lead)
+	}
+	return h.names[lead], space
 }
 
 func (h *directionIdleHost) Raise(lead, space, key, detail string) {
