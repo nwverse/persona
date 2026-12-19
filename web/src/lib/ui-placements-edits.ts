@@ -4,6 +4,7 @@ import type { PublicPlacements } from "./ui-placements-client";
 import type {
   UIPlacementAdoptRecommendation, UIPlacementBucket, UIPlacementConfirmation, UIPlacementID,
   UIPlacementLeaf, UIPlacementOp, UIPlacementRegionID, UIPlacementScope, UIPlacementTarget,
+  UIPlacementUndoGroupedAdoption,
 } from "./ui-placements-wire";
 
 type LocalTarget = Omit<UIPlacementTarget, "scope">;
@@ -101,7 +102,10 @@ export function placementOrderEdits(
   return operations;
 }
 
-type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation>;
+// Compound ops are server-authoritative transitions over a whole batch, not single-leaf edits:
+// adopt_recommendation carries confirmed rows and undo_grouped_adoption restores a server-side
+// pre-image by revision. Neither has a target leaf to observe or replay.
+type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation | UIPlacementUndoGroupedAdoption>;
 const editedLeaf = {
   set_visibility: "visibility", move_before: "order", set_limit: "limit", set_variant: "variant",
   set_slot: "slot", set_entry_variant: "entry_variant", set_indent: "indent",
@@ -146,7 +150,9 @@ function observedLeaf(state: PublicPlacements, edit: LeafEdit, leaf: UIPlacement
 
 export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly UIPlacementOp[]) {
   return operations.every((edit) => {
-    if (edit.op === "adopt_recommendation") return false;
+    // Grouped adoption and its protected undo are whole-batch, server-side transitions; they are
+    // never replayed from observed leaves (the undo consumes its server marker and cannot repeat).
+    if (edit.op === "adopt_recommendation" || edit.op === "undo_grouped_adoption") return false;
     const leaf = edit.op === "clear_override" ? edit.leaf : editedLeaf[edit.op];
     if (leaf === "slot" || leaf === "entry_variant") return false;
     const before = observedLeaf(previous, edit, leaf);

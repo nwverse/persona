@@ -110,4 +110,11 @@ describe("copying effective host bindings", () => {
       { op: "move_before", target: { region_id, scope: ios, id: model }, before_id: meter },
     ])).toBe(false);
   });
+
+  it("never replays the revision-bound grouped-adoption undo", () => {
+    const snapshot = state();
+    expect(canReplayPlacementEdits(snapshot, snapshot, [
+      { op: "undo_grouped_adoption", revision: uIPlacementRevision("first") },
+    ])).toBe(false);
+  });
 });
