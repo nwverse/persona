@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -60,5 +61,43 @@ func TestReclaimExternallyRemovedCheckout(t *testing.T) {
 			}
 			workspaceGit(t, repo, "rev-parse", "--verify", "refs/heads/"+r.TaskBranch)
 		})
+	}
+}
+
+func TestReclaimMissingAndDirtySiblingLeavesReceiptReady(t *testing.T) {
+	home := workspaceTemp(t)
+	s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+	s.host = reclaimHost{}
+	plan := workspacePlan(t, home, repository.LayoutContainer, workspaceRemote(t, "main"), workspaceRemote(t, "main"))
+	req := taskworkspace.Request{WorkspaceID: "ws_siblings", OperationID: "op_siblings", Plan: plan}
+	call := func(method string) taskworkspace.Record {
+		t.Helper()
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := s.Execute(t.Context(), method, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(taskworkspace.Record)
+	}
+	ready := call("prepare")
+	if ready.State != "ready" || len(ready.Repositories) != 2 {
+		t.Fatalf("prepare: %+v", ready.Error)
+	}
+	missing, dirty := ready.Repositories[0], ready.Repositories[1]
+	workspaceGit(t, missing.CommonDir, "worktree", "remove", missing.Path)
+	if err := os.WriteFile(filepath.Join(dirty.Path, "local-edit"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.Reclaim = &taskworkspace.ReclaimRequest{Attempt: 1}
+	for range 2 {
+		// Replaying the same attempt reads the persisted receipt.
+		got := call(taskworkspace.ReclaimMethod)
+		if got.Error == nil || got.Error.Code != "worktree_dirty" || got.Error.RepoID != dirty.RepoID ||
+			got.State != "ready" || got.Cleanup != nil || got.Repositories[0].Removed {
+			t.Fatalf("unsafe partial cleanup: state=%s error=%+v cleanup=%+v", got.State, got.Error, got.Cleanup)
+		}
 	}
 }

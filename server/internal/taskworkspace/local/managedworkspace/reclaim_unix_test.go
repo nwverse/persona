@@ -3,9 +3,11 @@
 package managedworkspace
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -49,7 +51,11 @@ func TestReclaimAdvisoryAndGitLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("", "")
-	for _, name := range []string{"locked", "index.lock", "HEAD.lock", "packed-refs.lock", "refs/heads/task.lock", "MERGE_HEAD", "rebase-merge", "CHERRY_PICK_HEAD"} {
+	for _, name := range []string{"locked", "index.lock", "HEAD.lock", "packed-refs.lock", "refs/heads/task.lock",
+		"CHERRY_PICK_HEAD.lock", "REVERT_HEAD.lock", "REBASE_HEAD.lock", "AUTO_MERGE.lock",
+		"BISECT_HEAD.lock", "MERGE_AUTOSTASH.lock", "MERGE_RR.lock", "MERGE_RR.backup.lock",
+		"gc.pid.lock", "gc.log.lock", "next-index-123.lock", "maintenance.pid", "maintenance.pid.lock",
+		"MERGE_HEAD", "rebase-merge", "CHERRY_PICK_HEAD"} {
 		dir, code := admin, "worktree_locked"
 		if name == "packed-refs.lock" || strings.HasPrefix(name, "refs/") {
 			dir = common
@@ -76,20 +82,43 @@ func TestReclaimLargeStatusAndIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(".gitignore", "/target/\n")
+	write(".gitignore", "/target/*\n!/target/keep\n/zz-ignored\n")
 	if err := os.Mkdir(filepath.Join(wt, "target"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	write(filepath.Join("target", seededCacheMarkerFile), "")
-	// Each listing exceeds one MiB before the final, unsafe entry.
+	// Keep a tracked child so Git cannot collapse the ignored files into one directory.
+	write("target/keep", "")
 	for i := 0; i < 5000; i++ {
 		name := fmt.Sprintf("%s%04d", strings.Repeat("a", 210), i)
 		write(name, "")
 		write(filepath.Join("target", name), "")
 	}
 	write("z", "")
+	statusBytes := func(prefix string) {
+		t.Helper()
+		out, err := exec.Command("git", "-C", wt, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := 0
+		for record := range bytes.SplitSeq(out, []byte{0}) {
+			if bytes.HasPrefix(record, []byte(prefix)) {
+				size += len(record) + 1
+			}
+		}
+		if size <= 1<<20 {
+			t.Fatalf("%q status only produced %d bytes", prefix, size)
+		}
+		t.Logf("%q status records: %d bytes", prefix, size)
+	}
+	statusBytes("?? ")
+	if got := ReclaimProblem(t.Context(), wt, common); got != "worktree_dirty" {
+		t.Fatal(got)
+	}
 	runGitReclaimTest(t, wt, "add", ".")
 	runGitReclaimTest(t, wt, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "files")
+	statusBytes("!! ")
 	if got := ReclaimProblem(t.Context(), wt, common); got != "" {
 		t.Fatal(got)
 	}
@@ -97,9 +126,8 @@ func TestReclaimLargeStatusAndIndex(t *testing.T) {
 	if got := ReclaimProblem(t.Context(), wt, common); got != "worktree_index_unverified" {
 		t.Fatal(got)
 	}
-	if err := os.Remove(filepath.Join(wt, "target", seededCacheMarkerFile)); err != nil {
-		t.Fatal(err)
-	}
+	// An unmarked ignored file sorts after the entire allowed cache listing.
+	write("zz-ignored", "")
 	if got := ReclaimProblem(t.Context(), wt, common); got != "worktree_ignored_files" {
 		t.Fatal(got)
 	}

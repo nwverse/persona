@@ -71,6 +71,7 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 	if problem := e.InspectWorkspaceOccupancy(ctx); problem != nil {
 		return e.reclaimProblem(problem.Code, "", root)
 	}
+	var missing []*taskworkspace.Instance
 	for i := range j.Repositories {
 		r := &j.Repositories[i]
 		if !e.sameGitDir(r) || r.WorkspaceOrigin() == repository.WorkspaceOriginBorrowedLocal {
@@ -81,11 +82,8 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 			if err != nil || !missingCheckoutConfirmed(fields, r.Path) || e.ownershipProblem(r.Path) != "workspace_drift" {
 				return e.reclaimProblem("workspace_drift", r.RepoID, r.Path)
 			}
-			if j.Cleanup == nil {
-				j.Cleanup = &taskworkspace.CleanupResult{RetainedPaths: []string{}}
-			}
-			j.Cleanup.ReleasedBytes = nil
-			r.Removed = true
+			missing = append(missing, r)
+			continue
 		}
 		if r.Removed {
 			if _, err := os.Lstat(r.Path); !errors.Is(err, os.ErrNotExist) {
@@ -108,8 +106,18 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 	if code := e.reclaimOccupant(ctx, root); code != "" {
 		return e.reclaimProblem(code, "", root)
 	}
+	// A sibling check may take time. Never publish partial cleanup on a refusal.
+	for _, r := range missing {
+		if e.ownershipProblem(r.Path) != "workspace_drift" {
+			return e.reclaimProblem("identity_mismatch", r.RepoID, r.Path)
+		}
+	}
 	if j.Cleanup == nil {
 		j.Cleanup = &taskworkspace.CleanupResult{RetainedPaths: []string{}, ReleasedBytes: new(int64)}
+	}
+	for _, r := range missing {
+		j.Cleanup.ReleasedBytes = nil
+		r.Removed = true
 	}
 	for i := range j.Repositories {
 		r := &j.Repositories[i]

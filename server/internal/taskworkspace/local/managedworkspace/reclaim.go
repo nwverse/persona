@@ -21,6 +21,21 @@ func ReclaimProblem(ctx context.Context, checkout, common string) string {
 	return code
 }
 
+// Git protects metadata with exclusive file creation, without flock.
+func gitLock(name string) bool {
+	base, ok := strings.CutSuffix(name, ".lock")
+	if !ok {
+		return false
+	}
+	switch base {
+	case "index", "packed-refs", "config", "config.worktree", "shallow", "commondir", "gitdir":
+		return true
+	}
+	return strings.HasPrefix(base, "MERGE_RR") || strings.HasPrefix(base, "gc.") ||
+		strings.HasPrefix(base, "next-index-") || strings.HasSuffix(base, ".pid") ||
+		(base != "" && strings.Trim(base, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789-") == "")
+}
+
 // CheckReclaim returns the stable refusal code and a diagnostic without Git stderr.
 func CheckReclaim(ctx context.Context, checkout, common string) (string, string) {
 	admin, err := ReadGit(ctx, checkout, "rev-parse", "--absolute-git-dir")
@@ -38,12 +53,12 @@ func CheckReclaim(ctx context.Context, checkout, common string) (string, string)
 		for _, entry := range entries {
 			name := entry.Name()
 			switch name {
-			case "locked", "index.lock", "HEAD.lock", "packed-refs.lock", "config.lock", "config.worktree.lock", "shallow.lock", "FETCH_HEAD.lock", "ORIG_HEAD.lock":
+			case "locked":
 				return "worktree_locked", name
 			case "MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "BISECT_LOG", "sequencer", "gc.pid":
 				return "git_operation_in_progress", name
 			default:
-				if strings.HasSuffix(name, ".lock") && (!entry.Type().IsRegular() || !advisoryIdle(filepath.Join(dir, name))) {
+				if strings.HasSuffix(name, ".pid") || gitLock(name) || strings.HasSuffix(name, ".lock") && (!entry.Type().IsRegular() || !advisoryIdle(filepath.Join(dir, name))) {
 					return "worktree_locked", name
 				}
 			}

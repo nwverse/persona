@@ -153,30 +153,8 @@ func (d *Store) SaveWorkspaceReclaim(ctx context.Context, candidate taskworkspac
 		if err != nil {
 			return err
 		}
-		selected := r.ReclaimClaim != nil && r.ReclaimClaim.Attempt < 0
-		r.ReclaimError = reply.Error
-		if r.ReclaimClaim != nil && reply.ReclaimAttempt == taskworkspace.ClaimAttempt(*r) &&
-			reply.OperationID == r.OperationID && reply.NodeOperationID == r.OperationID && reply.WorkspaceID == r.WorkspaceID &&
-			reply.InputDigest == r.InputDigest && reply.Plan.Digest == r.Plan.Digest {
-			r.State = string(r.ReclaimClaim.PriorState)
-			if reply.Cleanup != nil {
-				if err := taskworkspace.ValidateCleanup(reply); err != nil {
-					r.ReclaimError = taskworkspace.Failure("result_mismatch", "reclaim", r.OperationID, "", r.Plan.RootPath)
-				} else {
-					r.Repositories, r.Cleanup = reply.Repositories, reply.Cleanup
-					r.State = "cancelled"
-					if reply.State == "removed" && reply.Cleanup.Removed {
-						r.State = "removed"
-					}
-				}
-			}
-			r.NodeOperationID, r.ReclaimClaim = reply.NodeOperationID, nil
-			r.Revision++
-		}
-		if !selected || r.ReclaimError == nil {
-			_, closed := candidate.Snapshot()
-			r.TrackReclaimResult(closed)
-		}
+		_, closed := candidate.Snapshot()
+		r.ApplyReclaimReply(closed, reply)
 		return writeTaskWorkspace(ctx, tx, r)
 	})
 }
