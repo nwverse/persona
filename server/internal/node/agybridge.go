@@ -2,8 +2,6 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -99,12 +98,7 @@ func (b *agyBridge) lastError() string {
 // agyChannelSpec carries per-session / per-probe channel routing and credentials to the Antigravity companion over
 // the local runtime socket so each (channel_id, auth_mode, channel_rev) runs in its own isolated ACP process pool.
 // Credentials stay in memory and are never placed in companion process env, arguments, files, or logs.
-type agyChannelSpec struct {
-	ID       string            `json:"id"`
-	AuthMode string            `json:"auth_mode"`
-	Rev      string            `json:"rev,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
-}
+type agyChannelSpec = panebind.ChannelSpec
 
 // agyChannelFor resolves the isolated channel pool spec for an Antigravity launcher on demand. Native `agy` (or a
 // managed agy launcher without API-key provider settings) returns nil so the companion routes it to the native OAuth pool.
@@ -169,47 +163,10 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 }
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
-	hasKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
-	hasBaseURL := strings.TrimSpace(envMap["GOOGLE_GEMINI_BASE_URL"]) != ""
-	provider := strings.TrimSpace(envMap["PERSONA_AGY_MODEL_PROVIDER"])
-	if (hasKey || hasBaseURL) && provider == "" {
-		envMap["PERSONA_AGY_MODEL_PROVIDER"] = agyGeminiProvider
-		provider = agyGeminiProvider
-	}
-	authMode := "oauth"
-	if strings.EqualFold(provider, agyGeminiProvider) || hasKey {
-		authMode = "gemini-api-key"
-	}
-	if authMode == "oauth" && len(envMap) == 0 {
-		return nil
-	}
-	rev = strings.TrimSpace(rev)
-	if rev == "" {
-		rev = agyChannelEnvHash(envMap)
-	}
-	return &agyChannelSpec{
-		ID:       id,
-		AuthMode: authMode,
-		Rev:      rev,
-		Env:      envMap,
-	}
+	return panebind.NewChannelSpec(id, rev, envMap)
 }
 
-func agyChannelEnvHash(env map[string]string) string {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	h := sha256.New()
-	for _, k := range keys {
-		_, _ = h.Write([]byte(k))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(env[k]))
-		_, _ = h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))[:12]
-}
+func agyChannelEnvHash(env map[string]string) string { return panebind.ChannelEnvHash(env) }
 
 func (rh *RuntimeHost) builtinAgyInstance() string {
 	rh.agy().mu.Lock()
