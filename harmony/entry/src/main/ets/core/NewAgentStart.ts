@@ -698,8 +698,8 @@ const UNCERTAIN_LAUNCH_ERROR_RE: RegExp =
 /**
  * Fail-closed classifier for failed Agent launches (#34321).
  * Discard is permitted ONLY when the launch failure is definitively rejected before start
- * (confirmed non-uncertain 4xx excluding 408/429, or an exact recognized pre-start rejection code).
- * Any unknown, pending, blocked, network/transport, malformed response, or unrecognized failure
+ * (confirmed non-uncertain 4xx in {400, 401, 403, 404, 422}, or an exact recognized pre-start rejection code).
+ * Any unknown, pending, blocked, 409/425/499, network/transport, malformed response, or unrecognized failure
  * stays non-discardable.
  */
 export function classifyAgentLaunchFailure(
@@ -732,7 +732,7 @@ export function classifyAgentLaunchFailure(
   if (explicitUncertain) {
     return { uncertain: true, desktopSetupIncomplete: false, definitive: false };
   }
-  const definitiveStatus = status >= 400 && status < 500 && status !== 408 && status !== 429;
+  const definitiveStatus = status === 400 || status === 401 || status === 403 || status === 404 || status === 422;
   const definitiveCode = (!!code && DEFINITIVE_LAUNCH_ERROR_CODES.has(code)) ||
     (!!msg && DEFINITIVE_LAUNCH_ERROR_CODES.has(msg));
   if (definitiveStatus || definitiveCode) {

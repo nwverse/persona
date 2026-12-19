@@ -729,11 +729,17 @@ test('Index.ets launch discard callbacks preserve unsent content on Close and re
 });
 
 test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertainty cleanup, poll opId guard, mid-read memory, 1-to-1 follow-up match & FoldInspectorPanel worker sync', async () => {
-  // R2-01: broad prefixes & omitted definitive are NOT discardable
+  // R2-01: broad prefixes & omitted definitive are NOT discardable; 409/425/499 fail closed as uncertain
   assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'invalid_response', status: 0 }).definitive, false);
   assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'missing_response_body', status: 0 }).definitive, false);
   assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'weird_error', status: 0 }).definitive, false);
   assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'codex_needs_prompt', status: 0 }).definitive, true);
+  for (const ambiguousStatus of [409, 425, 499]) {
+    const cls = newAgentMod.classifyAgentLaunchFailure({ message: 'rejected', status: ambiguousStatus });
+    assert.equal(cls.definitive, false, `HTTP ${ambiguousStatus} must not be definitive`);
+    assert.equal(cls.uncertain, true, `HTTP ${ambiguousStatus} must fail closed as uncertain`);
+  }
+  assert.equal(newAgentMod.classifyAgentLaunchFailure({ message: 'bad', status: 422 }).definitive, true);
   assert.equal(newAgentMod.canDiscardFailedAgentLaunch({ hasFailure: true, creating: false, uncertain: false, desktopSetupIncomplete: false }), false);
 
   // R2-03: 409 recovery with invalid epochs keeps invalidation lock
@@ -836,6 +842,15 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   assert.equal(await ctrlEcho.startNewSegment(cEcho, rowUnc, 'summary'), true);
   assert.equal(ctrlEcho.segmentEpoch, 5, 'missing epoch on success bumps epoch + 1');
 
+  const waitUntil = async (pred, timeoutMs = 6000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(pred(), 'timed out waiting for async poll state');
+  };
+
   // R2-04: poll with mismatched & missing operation_id is ignored without mutating state AND recovers on next valid poll
   let misPollCount = 0;
   const ctrlMis = new AssistantModelSwitchController();
@@ -859,19 +874,20 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   });
   await ctrlMis.load(cMis, rowMis);
   assert.equal(await ctrlMis.startNewSegment(cMis, rowMis, 'summary'), true);
-  await new Promise((r) => setTimeout(r, 1150));
-  assert.equal(misPollCount, 1);
+  await waitUntil(() => misPollCount >= 1);
   assert.equal(ctrlMis.segmentEpoch, 2);
   assert.equal(ctrlMis.newSegmentDoneRevision, 0);
   assert.equal(ctrlMis.newSegmentBusy, true, 'still polling after first mismatched opId');
-  await new Promise((r) => setTimeout(r, 2200));
+  await waitUntil(() => !ctrlMis.newSegmentBusy);
   assert.equal(misPollCount, 3);
   assert.equal(ctrlMis.segmentEpoch, 3, 'recovers and commits valid matching poll');
   assert.equal(ctrlMis.newSegmentDoneRevision, 1);
-  assert.equal(ctrlMis.newSegmentBusy, false);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.equal(misPollCount, 3, 'polling stops after commit');
 
-  // R2-04 bounded mismatch exhaustion transitions to recoverable uncertain state (never deadlocks)
+  // R2-04 bounded mismatch exhaustion + R4-01 differing POST opId retry alignment
   let badPollCount = 0;
+  let deadPostStep = 0;
   const ctrlDead = new AssistantModelSwitchController();
   const cDead = makeFakeClient({
     handler: async (path, method, body) => {
@@ -879,20 +895,62 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
       if (path.includes('/segments?')) return { enabled: true, epoch: 2 };
       if (path.includes('/launchers?purpose=')) return { launchers: [{ name: 'claude', runtime: 'claude' }], default: { provider: 'claude' } };
       if (path.includes('/models?purpose=')) return { models: [{ id: 'default', name: 'Default' }] };
-      if (path.endsWith('/new-segment') && method === 'POST') return { operation_id: body.operation_id, phase: 'preparing', epoch: 2 };
+      if (path.endsWith('/new-segment') && method === 'POST') {
+        deadPostStep++;
+        if (deadPostStep === 1) return { operation_id: 'srv-op-B', phase: 'preparing', epoch: 2 };
+        assert.equal(body.operation_id, 'srv-op-B');
+        return { operation_id: 'srv-op-B', phase: 'active', epoch: 3 };
+      }
       if (path.includes('/switch/')) { badPollCount++; return { operation_id: 'other-op', phase: 'active', epoch: 99 }; }
       return {};
     }
   });
   await ctrlDead.load(cDead, rowMis);
   assert.equal(await ctrlDead.startNewSegment(cDead, rowMis, 'summary'), true);
-  await new Promise((r) => setTimeout(r, 4300));
+  await waitUntil(() => !ctrlDead.newSegmentBusy);
   assert.equal(badPollCount, 4);
   assert.equal(ctrlDead.segmentEpoch, 2);
   assert.equal(ctrlDead.newSegmentDoneRevision, 0);
-  assert.equal(ctrlDead.newSegmentBusy, false, 'bounded mismatch exhaustion releases busy lock');
   assert.equal(ctrlDead.switchUncertain, true);
-  assert.ok(ctrlDead.newSegmentOpId.length > 0, 'preserves pinned retry opId');
+  assert.equal(ctrlDead.newSegmentOpId, 'srv-op-B');
+  assert.equal(ctrlDead.uncertainOperationId, 'srv-op-B');
+  assert.equal(await ctrlDead.startNewSegment(cDead, rowMis, 'summary'), true, 'retry succeeds using aligned server opId');
+  assert.equal(ctrlDead.segmentEpoch, 3);
+
+  // R4-01 (in_doubt poll with differing POST opId) + R4-03 (preparing epoch 6 -> active without epoch stays 6)
+  let r4PostStep = 0;
+  let r4PollStep = 0;
+  const ctrlR4 = new AssistantModelSwitchController();
+  const cR4 = makeFakeClient({
+    handler: async (path, method, body) => {
+      if (path.endsWith('/segments') && !path.includes('conversations/')) return { enabled: true };
+      if (path.includes('/segments?')) return { enabled: true, epoch: 5 };
+      if (path.includes('/launchers?purpose=')) return { launchers: [{ name: 'claude', runtime: 'claude' }], default: { provider: 'claude' } };
+      if (path.includes('/models?purpose=')) return { models: [{ id: 'default', name: 'Default' }] };
+      if (path.endsWith('/new-segment') && method === 'POST') {
+        r4PostStep++;
+        if (r4PostStep === 1) return { operation_id: 'srv-op-C', phase: 'preparing', epoch: 6 };
+        assert.equal(body.operation_id, 'srv-op-C');
+        return { operation_id: 'srv-op-C', phase: 'preparing', epoch: 6 };
+      }
+      if (path.includes('/switch/')) {
+        r4PollStep++;
+        if (r4PollStep === 1) return { operation_id: 'srv-op-C', phase: 'in_doubt' };
+        return { operation_id: 'srv-op-C', phase: 'active' }; // omitted epoch
+      }
+      return {};
+    }
+  });
+  await ctrlR4.load(cR4, rowMis);
+  assert.equal(await ctrlR4.startNewSegment(cR4, rowMis, 'summary'), true);
+  await waitUntil(() => !ctrlR4.newSegmentBusy);
+  assert.equal(ctrlR4.switchUncertain, true);
+  assert.equal(ctrlR4.newSegmentOpId, 'srv-op-C');
+  assert.equal(ctrlR4.uncertainOperationId, 'srv-op-C');
+  assert.equal(await ctrlR4.startNewSegment(cR4, rowMis, 'summary'), true);
+  await waitUntil(() => !ctrlR4.newSegmentBusy);
+  assert.equal(ctrlR4.segmentEpoch, 6, 'preparing epoch 6 followed by active without epoch must NOT double-advance to 7');
+  assert.equal(ctrlR4.newSegmentDoneRevision, 1);
 
   // R2-05: two coordinators sharing one memory — B saves mid-read, A yields to B's fresher entry
   const shared = new readingMod.DirectionReadingMemory(10);
@@ -919,6 +977,17 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   const fRes = fA.applyLoaded('k1', JSON.stringify({ id: 'old-floor-12', offset: 0, atEnd: false, clearFloorSeq: 12 }), fStart.remembered, 15, 'h1', fStart.hasMemory);
   assert.equal(fRes.cancelled, true);
   assert.equal(sharedFloor.get(mk)?.id, 'valid-floor-15', 'transition cancellation must NOT delete B newer valid floor-15 anchor');
+
+  // R4-02: skipMemory=true with unchanged live floor 15 must NOT delete B's newer valid floor-15 entry on stale disk read
+  const skipMem = new readingMod.DirectionReadingMemory(10);
+  const sA = new readingMod.DirectionReadingCoordinator(skipMem);
+  const sB = new readingMod.DirectionReadingCoordinator(skipMem);
+  const sStart = sA.begin('k1', mk, true, 15, 'h1');
+  sB.begin('k1', mk, false, 15, 'h1');
+  sB.save({ id: 'b-valid-15', offset: -6, atEnd: false });
+  const sRes = sA.applyLoaded('k1', JSON.stringify({ id: 'old-disk-12', offset: 0, atEnd: false, clearFloorSeq: 12 }), sStart.remembered, 15, 'h1', sStart.hasMemory);
+  assert.equal(sRes.cancelled, true);
+  assert.equal(skipMem.get(mk)?.id, 'b-valid-15', 'skipMemory stale disk read must preserve B newer valid floor-15 anchor');
 
   // Mid-read delete/clear must not resurrect stale remembered snapshot from begin(), and deleting missing key must not grow revisions
   const delMem = new readingMod.DirectionReadingMemory(2);
@@ -964,7 +1033,7 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   const selects = [];
   const binds = [];
   let rowData = { active_worker_session_id: 'wA' };
-  const owner = { scope: () => 'hub:1', selected: { id: 'c1', kind: 'conversation', key: () => 'conv:c1', data: () => rowData } };
+  const owner = { scope: () => 'hub:1', selected: { id: 'c1', kind: 'conversation', key: () => (owner.selected.id ? 'conv:' + owner.selected.id : ''), data: () => rowData } };
   Object.assign(fh, {
     activeOwner: () => owner,
     isTriFold: true,
@@ -1007,13 +1076,17 @@ test('R3 regressions: fail-closed launch codes, 409 epoch validation, uncertaint
   fh.embeddedToolsTab = 1;
   fh.workbenchTab = 1;
   fh.workbenchTabChanged();
+  assert.equal(binds.at(-1), 'wD', 'deferred bind must run for wD on explicit tab 1');
+  assert.equal(fh.pendingWorkerReset, false);
   assert.equal(fh.embeddedToolsTab, 1, 'explicit tools tab 1 must not collapse to files (0)');
   assert.equal(selects.at(-1), 1);
   // Empty selection transient D -> '' -> E while hidden still triggers reset on E
+  assert.equal(fh.pendingWorkerReset, false);
   fh.workbenchTab = 0;
   rowData = {};
   owner.selected.id = '';
   fh.followedSelectionChanged();
+  assert.equal(fh.followedWorkerKey, '', 'empty selection must clear followedWorkerKey');
   owner.selected.id = 'c1';
   rowData = { active_worker_session_id: 'wE' };
   fh.embeddedToolsTab = 2;

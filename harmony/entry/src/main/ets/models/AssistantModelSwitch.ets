@@ -362,7 +362,9 @@ export class AssistantModelSwitchController {
   }
 
   private settleNewSegmentSuccess(nextEpoch: number): void {
+    const pinned = this.newSegmentPinnedEpoch;
     if (nextEpoch >= 1) this.segmentEpoch = Math.floor(nextEpoch);
+    else if (pinned >= 1) this.segmentEpoch = Math.max(this.segmentEpoch, pinned + 1);
     else if (this.segmentEpoch >= 1) this.segmentEpoch = this.segmentEpoch + 1;
     this.switchPending = false;
     this.switchUncertain = false;
@@ -487,6 +489,7 @@ export class AssistantModelSwitchController {
         this.newSegmentError = msg;
         return false;
       } else {
+        this.newSegmentOpId = returnedOpId;
         this.switchPending = true;
         this.pendingNewSegmentOpId = returnedOpId;
         this.pendingNewSegmentRow = row;
@@ -1377,6 +1380,7 @@ export class AssistantModelSwitchController {
           this.switchUncertain = true;
           this.switchPending = false;
           this.uncertainOperationId = opId;
+          this.newSegmentOpId = opId;
           this.error = 'assistant_model_switch_uncertain';
           this.pendingNewSegmentOpId = '';
           this.pendingNewSegmentRow = undefined;
@@ -1396,6 +1400,7 @@ export class AssistantModelSwitchController {
           this.uncertainOperationId = opId;
           this.error = 'assistant_model_switch_uncertain';
           if (isSegPoll) {
+            this.newSegmentOpId = opId;
             this.pendingNewSegmentOpId = '';
             this.pendingNewSegmentRow = undefined;
             this.pendingNewSegmentGen = 0;

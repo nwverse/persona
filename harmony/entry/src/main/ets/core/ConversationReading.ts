@@ -100,6 +100,14 @@ export class DirectionReadingMemory {
     return found !== undefined ? found : this.clearRev;
   }
 
+  peek(k: string): ReadingAnchor | undefined {
+    const found = this.entries.get(k);
+    if (!found) return undefined;
+    const out: ReadingAnchor = { id: found.id, offset: found.offset, atEnd: found.atEnd };
+    if (found.clearFloorSeq !== undefined) out.clearFloorSeq = found.clearFloorSeq;
+    return out;
+  }
+
   get(k: string): ReadingAnchor | undefined {
     const found = this.entries.get(k);
     if (!found) return undefined;
@@ -129,6 +137,7 @@ export class DirectionReadingMemory {
     }
     if (this.entries.has(k)) this.entries.delete(k);
     this.entries.set(k, copy);
+    this.revisions.delete(k);
     this.revisions.set(k, ++this.rev);
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value;
@@ -235,6 +244,19 @@ export class DirectionReadingCoordinator {
     return { remembered: raw, hasMemory: true, cancelled: false };
   }
 
+  private clearMemoryIfStale(liveFloor: number | undefined, allowPreTransitionDelete: boolean): void {
+    if (!this.memoryKey) return;
+    const existing = this.memory.peek(this.memoryKey);
+    if (!existing) return;
+    if (isReadingAnchorStaleForClearFloor(existing, liveFloor)) {
+      this.memory.delete(this.memoryKey);
+      return;
+    }
+    if (allowPreTransitionDelete && this.memory.revision(this.memoryKey) === this.beginMemRev) {
+      this.memory.delete(this.memoryKey);
+    }
+  }
+
   applyLoaded(
     key: string,
     value: string,
@@ -255,16 +277,7 @@ export class DirectionReadingCoordinator {
     this.beginHistory = liveHistory;
     this.beginFloor = liveFloor;
     if (transitionCancelled) {
-      if (this.memoryKey) {
-        if (this.memory.revision(this.memoryKey) === this.beginMemRev) {
-          this.memory.delete(this.memoryKey);
-        } else {
-          const existing = this.memory.get(this.memoryKey);
-          if (existing && isReadingAnchorStaleForClearFloor(existing, liveFloor)) {
-            this.memory.delete(this.memoryKey);
-          }
-        }
-      }
+      this.clearMemoryIfStale(liveFloor, true);
       return { anchor: { id: '', offset: 0, atEnd: true }, cancelled: true };
     }
     // Check if another instance saved or removed an in-session position while lease.read() was pending (R2-05).
@@ -285,7 +298,7 @@ export class DirectionReadingCoordinator {
     }
     if (effectiveHasMemory && effectiveRemembered) {
       if (isReadingAnchorStaleForClearFloor(effectiveRemembered, liveFloor)) {
-        if (this.memoryKey) this.memory.delete(this.memoryKey);
+        this.clearMemoryIfStale(liveFloor, false);
         return { anchor: { id: '', offset: 0, atEnd: true }, cancelled: true };
       }
       const memOut: ReadingAnchor = { id: effectiveRemembered.id, offset: effectiveRemembered.offset, atEnd: effectiveRemembered.atEnd };
@@ -294,7 +307,7 @@ export class DirectionReadingCoordinator {
     }
     const parsed = parseReadingAnchor(value);
     if (isReadingAnchorStaleForClearFloor(parsed, liveFloor)) {
-      if (this.memoryKey) this.memory.delete(this.memoryKey);
+      this.clearMemoryIfStale(liveFloor, false);
       return { anchor: { id: '', offset: 0, atEnd: true }, cancelled: true };
     }
     const out: ReadingAnchor = { id: parsed.id, offset: parsed.offset, atEnd: parsed.atEnd };
