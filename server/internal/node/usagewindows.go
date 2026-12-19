@@ -37,10 +37,10 @@ import (
 // number for three days), and answers usage.windows from that. hub.json machines[].usage_windows false turns it off.
 
 const (
-	usageWindowsEvery  = 5 * time.Minute
-	usageWindowsFirst  = 20 * time.Second // the hub's node.configure (the off switch) comes first
-	usageWindowsTail   = 512 << 10        // how much of a rollout's end is searched for the last token_count
-	usageWindowsScan   = 12               // rollouts looked into per Codex home
+	usageWindowsEvery = 5 * time.Minute
+	usageWindowsFirst = 20 * time.Second // the hub's node.configure (the off switch) comes first
+	usageWindowsTail  = 512 << 10        // how much of a rollout's end is searched for the last token_count
+	usageWindowsScan  = 12               // rollouts looked into per Codex home
 )
 
 type usageWindowsState struct {

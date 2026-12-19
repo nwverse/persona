@@ -34,15 +34,15 @@ func init() {
 }
 
 func usageTempRoot(path string) string { return usageledger.TempRoot(path) }
-func usageTempDir(path string) bool     { return usageledger.TempDir(path) }
+func usageTempDir(path string) bool    { return usageledger.TempDir(path) }
 func homeRelative(path, home string) string {
 	return usageledger.HomeRelative(path, home)
 }
 func usageRemote(remote string) (host, path, key string, ok bool) {
 	return usageledger.Remote(remote)
 }
-func usageHost(h string) bool     { return usageledger.HostName(h) }
-func usageSegment(s string) bool  { return usageledger.Segment(s) }
+func usageHost(h string) bool            { return usageledger.HostName(h) }
+func usageSegment(s string) bool         { return usageledger.Segment(s) }
 func gitConfigOf(worktree string) string { return usageledger.GitConfigOf(worktree) }
 func configRemote(config string) (name, rawURL string, read bool) {
 	return usageledger.ConfigRemote(config)

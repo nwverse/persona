@@ -82,11 +82,11 @@ type meter struct {
 	// fork's copy in another file is not counted again.
 	Counted map[string]int64
 	// LauncherOf names the launcher of a session ("" unknown); nil: none.
-	LauncherOf func(session string) string
-	Sessions   bool   // live reports split by session, negotiated once per connection
+	LauncherOf  func(session string) string
+	Sessions    bool   // live reports split by session, negotiated once per connection
 	LegacyCodex string // the only registered home whose session IDs are raw thread IDs
-	Sent       bool   // the first report (full) is out
-	SentAt     time.Time
+	Sent        bool   // the first report (full) is out
+	SentAt      time.Time
 	// Backfill knobs: Step is bucket seconds (0 => a minute); Until stops
 	// counting; Seen hashes reply ids for the long backfill window.
 	Step  int64

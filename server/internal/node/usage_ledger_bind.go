@@ -36,7 +36,7 @@ func (usageLedgerZst) StreamLive(path string, size int64, open usageledger.OpenF
 }
 
 func (usageLedgerZst) FirstTime(b []byte) time.Time { return usagezst.FirstTime(b) }
-func (usageLedgerZst) FirstCwd(b []byte) string      { return usagezst.FirstCwd(b) }
+func (usageLedgerZst) FirstCwd(b []byte) string     { return usagezst.FirstCwd(b) }
 
 func (usageLedgerZst) HeadCwd(path string, open usageledger.OpenFunc, headMost int) string {
 	return usagezst.HeadCwd(path, func(p string) (*os.File, error) { return open(p) }, headMost)

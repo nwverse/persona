@@ -90,7 +90,7 @@ func TestRapidWeekConservation(t *testing.T) {
 		ranges := map[string]usageledger.Range{}
 		for _, a := range agents {
 			r := usageledger.Range{
-				Since: rapid.Int64Range(start.Unix()-100, end.Unix()).Draw(rt, a+"-since"),
+				Since:  rapid.Int64Range(start.Unix()-100, end.Unix()).Draw(rt, a+"-since"),
 				Before: rapid.Int64Range(start.Unix()+1, end.Unix()+100).Draw(rt, a+"-before"),
 			}
 			if r.Since >= r.Before {

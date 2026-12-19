@@ -34,9 +34,9 @@ func TestRapidRestoreFreshnessOracle(t *testing.T) {
 			case 1:
 				ageMinutes = 4321 // just past
 			case 2:
-				ageMinutes = -5   // exactly the future slack edge
+				ageMinutes = -5 // exactly the future slack edge
 			case 3:
-				ageMinutes = -6   // beyond future slack
+				ageMinutes = -6 // beyond future slack
 			default:
 				ageMinutes = rapid.Int64Range(-300, 4400).Draw(rt, "ageMinutes")
 			}

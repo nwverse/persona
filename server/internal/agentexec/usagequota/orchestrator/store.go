@@ -64,12 +64,12 @@ func writeAtomicDefault(path string, data []byte) error {
 
 // RestoreResult is what a restore produced.
 type restoreResult struct {
-	Accounts    map[string]proto.UsageNodeAccount
-	At          time.Time
-	Count       int
-	Removed     int
-	Sanitized   bool
-	Usable      bool // the file parsed into a map (even if empty)
+	Accounts  map[string]proto.UsageNodeAccount
+	At        time.Time
+	Count     int
+	Removed   int
+	Sanitized bool
+	Usable    bool // the file parsed into a map (even if empty)
 }
 
 // Restore reads and filters the cache. Unreadable/missing/corrupt files yield

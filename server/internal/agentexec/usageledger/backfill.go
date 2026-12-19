@@ -90,7 +90,7 @@ type requestType struct {
 	Through int64               `json:"through"`
 	Done    bool                `json:"done"`
 	Agents  []string            `json:"agents,omitempty"`
-	Dirs    []proto.UsageDir     `json:"dirs,omitempty"`
+	Dirs    []proto.UsageDir    `json:"dirs,omitempty"`
 	Zst     bool                `json:"zst,omitempty"`
 	Pass    string              `json:"pass,omitempty"`
 }
