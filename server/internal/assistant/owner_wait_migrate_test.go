@@ -57,7 +57,8 @@ func TestMigrateOwnerWaitsMovesOnlyTheJudgesToTheSupervisor(t *testing.T) {
 	}
 }
 
-// A snapshot can be what first loads the to-dos; the move's write publishes again, which must not wait on that snapshot.
+// The to-dos' first load writes (the wait's move) and so publishes; publishSnapshot runs it before its lock. While the
+// to-dos cannot be read the snapshot is partial without them, and once they can it has them.
 func TestFirstTodoLoadInsideSnapshotPublishes(t *testing.T) {
 	ctx, database := context.Background(), managerDB(t)
 	s, _ := newQuietServiceOn(t, database)
@@ -72,14 +73,25 @@ func TestFirstTodoLoadInsideSnapshotPublishes(t *testing.T) {
 	}); err != nil || werr != nil {
 		t.Fatal(err, werr)
 	}
-	published := make(chan *Service) // a fresh service's first publish (its settings) loads the to-dos in its snapshot
-	go func() { restarted, _ := newQuietServiceOn(t, database); restarted.publish(ctx); published <- restarted }()
-	select {
-	case restarted := <-published:
-		if v := todoNow(restarted, task.ID).Supervision; v.State != "" || v.Waits == nil {
-			t.Fatalf("owner wait after the first load: %+v", v)
+	restarted, f := newQuietServiceOn(t, newFailTodoLoadStore())
+	publish := func(when string) Snapshot {
+		published := make(chan struct{})
+		go func() { restarted.publish(ctx); close(published) }()
+		select {
+		case <-published:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("%s: the publish never finished: a to-do load under its lock published again", when)
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("the snapshot that loaded the to-dos never finished: its load's publish waited on it")
+		return f.lastSnapshot()
+	}
+	if snap := publish("unreadable"); !snap.Partial || snap.Todos != nil {
+		t.Fatalf("snapshot while the to-dos cannot be read: partial %v, to-dos %+v", snap.Partial, snap.Todos)
+	}
+	restarted.setStore(func() Store { return database })
+	if snap := publish("readable"); snap.Partial || snap.Todos == nil || len(snap.Todos.Origins) == 0 {
+		t.Fatalf("first snapshot with the to-dos: partial %v, to-dos %+v", snap.Partial, snap.Todos)
+	}
+	if v := todoNow(restarted, task.ID).Supervision; v.State != "" || v.Waits == nil {
+		t.Fatalf("owner wait after the first load: %+v", v)
 	}
 }

@@ -19,16 +19,8 @@ const organizationSnapshotRoute = assistantwire.OrganizationSnapshotPath
 
 type orgAvailability = organization.Availability
 type orgField[T any] = organization.Field[T]
-type orgLink = organization.Link
-type orgReviewSummary = organization.ReviewSummary
-type orgConcurrency = organization.Concurrency
 type orgNode = organization.Node
 type orgOpenTodo = organization.OpenTodo
-type orgMachine = organization.Machine
-type orgModelObservation = organization.ModelObservation
-type orgModelDay = organization.ModelDay
-type orgP0Item = organization.P0Item
-type orgP0Snapshot = organization.P0Snapshot
 type orgSnapshot = organization.Snapshot
 
 const (

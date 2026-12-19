@@ -1501,7 +1501,11 @@ func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
 
 func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	s.seedFleetSessionViews(ctx)
-	_ = s.ensureTodosLoaded(ctx) // the first load's hooks write and so publish: never under pubMu.build (snapshot)
+	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		s.logf("assistant: snapshot: to-dos: %v", err)
+	}
+	s.loadWorkReport(ctx)
 	s.pubMu.build.Lock()
 	snap := s.snapshot(ctx)
 	s.pubMu.Lock()
@@ -1587,7 +1591,8 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	return views, view, titles, partial
 }
 
-// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot.
+// snapshot reads the non-card parts; unreadable parts are left out of a partial snapshot. The to-dos and the work
+// must be loaded already (publishSnapshot): it only reads them, and is partial while they are not.
 func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
@@ -1606,9 +1611,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
 	snap.Partial = snap.Partial || snap.Tasks == nil
-	if s.todosLoaded() { // loading here would publish again from inside publishSnapshot's lock; unread is partial
-		snap.Todos = s.todoReport(ctx)
-	}
+	snap.Todos = s.loadedTodoReport()
 	snap.Partial = snap.Partial || snap.Todos == nil
 	snap.Profile = s.profile(ctx, snap.Tasks, snap.Todos)
 	snap.Partial = snap.Partial || snap.Profile == nil
