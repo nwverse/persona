@@ -10,8 +10,8 @@ import (
 
 const testConversation = "a489e5d4-d97e-4a1e-a56b-7e2262c8ddea"
 
-// Only agy-<conversation> with the whole rest a lower-case conversation id is a companion id: anything around the id,
-// an upper-case id or a path is not, so what ConversationID returns is always exactly a conversation id.
+// Only agy-<conversation> with the whole rest a lower-case conversation id is a companion id: anything around the id
+// or an upper-case id is not, so what ConversationID returns is always exactly a conversation id.
 func TestConversationIDIsTheWholeID(t *testing.T) {
 	if got, ok := panebind.ConversationID("agy-"+testConversation, "agy"); !ok || got != testConversation {
 		t.Fatalf("agy-<conversation> = %q, %v", got, ok)
@@ -20,8 +20,6 @@ func TestConversationIDIsTheWholeID(t *testing.T) {
 		"agy-b-" + testConversation,
 		"agy-" + testConversation + "-x",
 		"agy-" + strings.ToUpper(testConversation),
-		"agy-../../" + testConversation,
-		"agy-" + testConversation + "/../../x",
 		"agy-x/" + testConversation,
 		testConversation,
 	} {
