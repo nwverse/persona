@@ -209,13 +209,22 @@ func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, repla
 		}
 	}
 	before, _ := json.Marshal(current)
+	// PutProject stamps every attempt. Compare the protected result first,
+	// so a replay keeps both the file and the timestamp used by the index.
+	if kind == KindProject && !manual && current["updated"] != nil {
+		stamp := incoming["updated"]
+		incoming["updated"] = current["updated"]
+		if same, _ := json.Marshal(incoming); !bytes.Equal(before, same) {
+			incoming["updated"] = stamp
+		}
+	}
 	after, _ := json.Marshal(incoming)
 	changed = !exists || !bytes.Equal(before, after)
 	if changed {
 		err = writeJSON(path, incoming)
 	}
 	if err == nil {
-		if _, ok := v.(*Item); ok {
+		if _, ok := v.(*Item); ok && changed {
 			s.itemMeta.drop(path)
 		}
 		restoreWrittenEntity(after, v)

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -331,6 +332,15 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				p.MachineID, p.SessionID, row.id, row.seq, row.payload, row.complete, row.sourceBytes, row.position)
 			queueNavigationUpsert(b, p.MachineID, p.SessionID, p.History, row.nav, row.complete)
 		}
+		// The checkpoint tuple fences readers across short snapshots. An
+		// in-place item correction can change the contents without extending coverage.
+		changed := false
+		for _, q := range b.QueuedQueries {
+			q.Exec(func(tag pgconn.CommandTag) error {
+				changed = changed || tag.RowsAffected() > 0
+				return nil
+			})
+		}
 		if b.Len() > 0 {
 			if err := tx.SendBatch(ctx, b).Close(); err != nil {
 				return err
@@ -358,12 +368,12 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 			nav_history=$7,nav_coverage=$8,nav_clear_floor=$9,nav_backfill_seq=$10,nav_backfill_position=$11,
 			nav_backfill_item=$12,nav_backfill_done=$13,updated_at=now()
 			WHERE machine_id=$1 AND session_id=$2
-			AND (history,revision,coverage,tail_seq,nav_history,nav_coverage,nav_clear_floor,
+			AND ($14 OR (history,revision,coverage,tail_seq,nav_history,nav_coverage,nav_clear_floor,
 				nav_backfill_seq,nav_backfill_position,nav_backfill_item,nav_backfill_done)
 			 IS DISTINCT FROM ($3::text,$4::bigint,$5::jsonb,$6::integer,$7::text,$8::jsonb,$9::integer,
-				$10::integer,$11::integer,$12::text,$13::boolean)`,
+				$10::integer,$11::integer,$12::text,$13::boolean))`,
 			p.MachineID, p.SessionID, p.History, nextRevision, raw, tail,
-			navHistory, navRaw, navClearFloor, navBackfillSeq, navBackfillPos, navBackfillItem, navBackfillDone)
+			navHistory, navRaw, navClearFloor, navBackfillSeq, navBackfillPos, navBackfillItem, navBackfillDone, changed)
 		return err
 	})
 }
@@ -422,24 +432,26 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	if limit <= 0 || limit > 10000 {
 		return nil, errors.New("conversation item limit must be between 1 and 10000")
 	}
-	query := conversationItemsQuery(newest)
-	var out []logwire.Item
+	return d.readConversationPage(ctx, machine, session, history, conversationItemsQuery(newest), machine, session, history, after, through, limit)
+}
+
+func (d *DB) readConversationPage(ctx context.Context, machine, session, history, query string, args ...any) ([]logwire.Item, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var stored logread.StoredItems
 	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, query, machine, session, history, after, through, limit)
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			row, err := logread.ScanItem(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, row)
-		}
-		return rows.Err()
+		stored, err = logread.Collect(rows)
+		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return stored.Decode(ctx)
 }
 
 func (d *DB) readConversationHistory(ctx context.Context, machine, session, history string, read func(pgx.Tx) error) error {
@@ -480,15 +492,15 @@ const conversationHighlightsQuery = `WITH meta AS MATERIALIZED (
 		WHERE machine_id=$1 AND session_id=$2 AND seq=m.seq AND position=m.position AND item_id=m.item_id LIMIT 1
 	) i
 	WHERE m.keep OR m.relevant OR
-		(m.kind='tool_result' AND m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant))
+		(m.kind='tool_result' AND ($8 OR m.tool_use_id IN (SELECT tool_use_id FROM meta WHERE relevant)))
 	ORDER BY m.seq,m.position,m.item_id`
 
-// ConversationHighlights accumulates compact events in a single snapshot. Only
-// the classifier sees a candidate's body, and no caller holds the connection.
+// ConversationHighlights reads bounded batches. A replacement checkpoint
+// (including a new clear floor) invalidates the entire accumulated index.
 func (d *DB) ConversationHighlights(ctx context.Context, machine, session, history string, through int, pending, starred []string) (proto.UserInputIndex, error) {
 	if res, err := d.ConversationNavigationIndex(ctx, machine, session, history, through, true, true, pending, starred); err == nil && res.Covered {
 		return res.Index, nil
-	} else if errors.Is(err, ErrConversationHistoryChanged) {
+	} else if err != nil {
 		return proto.UserInputIndex{}, err
 	}
 	tools := transcript.HighlightToolNames()
@@ -496,29 +508,52 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 	for i, tool := range tools {
 		patterns[i] = "%" + tool
 	}
-	var index *transcript.CompactHighlightIndex
+	// Legacy rows need a JSON filter. Use the background pool when available.
+	ctx = Background(ctx)
+	index := transcript.NewCompactHighlightIndex(pending, starred)
 	var clearFloor *int
-	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
-		// Read the clear floor in the same repeatable-read snapshot as the highlight query so the fallback cannot
-		// mix a floor from one version with rows from another.
-		if err := tx.QueryRow(ctx, `SELECT nav_clear_floor FROM conversation_histories
-			WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&clearFloor); err != nil {
+	var version string
+	after := 0
+	for {
+		var page logread.StoredItems
+		var last int
+		first := version == ""
+		err := d.withNavigationSnapshot(ctx, machine, session, history, func(tx pgx.Tx, st conversationNavigationState) error {
+			if !first && st.version != version {
+				return ErrConversationHistoryChanged
+			}
+			version = st.version
+			clearFloor = st.clearFloor
+			if clearFloor != nil {
+				after = max(after, *clearFloor)
+			}
+			// Widen to a whole source line, as for ConversationItems. Seek by seq
+			// instead of walking empty sequence ranges or using an offset.
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(max(seq),$4) FROM (
+				SELECT seq FROM conversation_items WHERE machine_id=$1 AND session_id=$2
+				AND seq>$3 AND seq<=$4 ORDER BY seq,position,item_id LIMIT 256) batch`,
+				machine, session, after, through).Scan(&last); err != nil {
+				return err
+			}
+			// A result can refer to a call in a different batch. In that case
+			// let the compact index resolve pairs across the entire history.
+			rows, err := tx.Query(ctx, conversationHighlightsQuery, machine, session, last, patterns, pending, starred, after, !first || last < through)
+			if err != nil {
+				return err
+			}
+			page, err = logread.Collect(rows)
 			return err
-		}
-		floor := 0
-		if clearFloor != nil && *clearFloor > 0 {
-			floor = *clearFloor
-		}
-		rows, err := tx.Query(ctx, conversationHighlightsQuery, machine, session, through, patterns, pending, starred, floor)
+		})
 		if err != nil {
-			return err
+			return proto.UserInputIndex{}, err
 		}
-		defer rows.Close()
-		index, err = logread.Highlights(rows, pending, starred)
-		return err
-	})
-	if err != nil {
-		return proto.UserInputIndex{}, err
+		if err := page.AddHighlights(ctx, index); err != nil {
+			return proto.UserInputIndex{}, err
+		}
+		if last >= through {
+			break
+		}
+		after = last
 	}
 	out := index.Index(history)
 	// Report the floor on the fallback result exactly as the projection-hit path does, including an explicit zero
@@ -528,7 +563,7 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 		floor := *clearFloor
 		out.ClearFloorSeq = &floor
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
 // ConversationItemsContaining returns up to limit durable items of the expected generation
@@ -542,26 +577,10 @@ func (d *DB) ConversationItemsContaining(ctx context.Context, machine, session, 
 	if len(needle) == 0 || through <= after {
 		return nil, nil
 	}
-	var out []logwire.Item
-	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT payload,complete,source_bytes FROM conversation_items
+	return d.readConversationPage(Background(ctx), machine, session, history, `SELECT payload,complete,source_bytes FROM conversation_items
 			WHERE machine_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4 AND position($5::bytea in payload)>0
 			ORDER BY seq DESC,position DESC,item_id DESC LIMIT $6`,
-			machine, session, after, through, needle, limit)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			row, err := logread.ScanItem(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, row)
-		}
-		return rows.Err()
-	})
-	return out, err
+		machine, session, after, through, needle, limit)
 }
 
 func dropConversationHistoryTx(ctx context.Context, tx pgx.Tx, machine, session string) error {

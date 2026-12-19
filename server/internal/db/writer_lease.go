@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 // ManagerWriterLeaseKey is the lease key identifying the active single-writer lease and monotonic epoch.
@@ -388,7 +389,7 @@ func (d *DB) ReleaseManagerWriterLease(ctx context.Context, l *ManagerWriterLeas
 			if err := tx.QueryRow(ctx, `SELECT 1 FROM `+d.settingsTable()+` WHERE key = $1 FOR UPDATE`, ManagerWriterLeaseKey).Scan(&present); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE `+managerWriterLeasesTable+`
+			tag, err := tx.Exec(ctx, `UPDATE `+managerWriterLeasesTable+`
 			SET released = true,
 			    updated_at = now()
 			WHERE lease_key = $1
@@ -396,10 +397,14 @@ func (d *DB) ReleaseManagerWriterLease(ctx context.Context, l *ManagerWriterLeas
 			  AND token = $3
 			  AND epoch = $4
 			  AND released = false`,
-				ManagerWriterLeaseKey, l.Holder, l.Token, l.Epoch); err != nil {
+				ManagerWriterLeaseKey, l.Holder, l.Token, l.Epoch)
+			if err != nil || tag.RowsAffected() == 0 {
 				return err
 			}
-			_, err := tx.Exec(ctx, `UPDATE `+d.settingsTable()+`
+			if err := settingmap.Restore(ctx, tx); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE `+d.settingsTable()+`
 			SET value = jsonb_set(value, '{released}', 'true'::jsonb),
 			    updated_at = now()
 			WHERE key = $1

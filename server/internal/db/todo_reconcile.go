@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 var (
@@ -138,7 +139,7 @@ func (d *DB) ReadTodoReconcileProtectionTx(ctx context.Context, tx pgx.Tx, todoI
 		})
 	}
 	var rawAsk json.RawMessage
-	err = tx.QueryRow(ctx, `SELECT value -> $2 FROM settings WHERE key = $1 FOR UPDATE`, "assistant.acceptance", todoID).Scan(&rawAsk)
+	err = settingmap.LockedEntry(ctx, tx, "assistant.acceptance", todoID, false, &rawAsk)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return snapshot, nil, err
 	}
