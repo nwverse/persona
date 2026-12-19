@@ -20,7 +20,7 @@ import { coveredByTaskLabsSource } from "../../lib/labs-covered-by-task";
 import { sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { codeProjectsLabsSource } from "../../lib/labs-code-projects";
 import { sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
-import { SidebarDerivedClickPopoverOption } from "./SidebarDerivedClickPopoverOption";
+import { DerivedClickPopoverOption } from "./DerivedClickPopoverOption";
 import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { uiLabSource } from "../../lib/ui-lab-source";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
@@ -499,7 +499,7 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
         <>
           <SidebarDerivedNavPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />
           {(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true
-            ? <SidebarDerivedClickPopoverOption manager={manager} />
+            ? <DerivedClickPopoverOption manager={manager} />
             : null}
         </>
       ) : undefined,

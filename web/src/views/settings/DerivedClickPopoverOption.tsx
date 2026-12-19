@@ -9,7 +9,7 @@ import { ConfigurationController } from "../../lib/configuration/controller";
 import { Switch } from "../../ui/atoms";
 import { problemText } from "./configuration/ConfigurationForm";
 
-export function SidebarDerivedClickPopoverOption({ manager }: { manager: string }) {
+export function DerivedClickPopoverOption({ manager }: { manager: string }) {
   const [ctl, setCtl] = useState<ConfigurationController | null>(null);
   useEffect(() => {
     const controller = new ConfigurationController(sidebarDerivedClickPopoverLabsSource(manager));

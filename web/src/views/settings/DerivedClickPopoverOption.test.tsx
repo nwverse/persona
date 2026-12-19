@@ -2,11 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SidebarDerivedClickPopoverOption } from "./SidebarDerivedClickPopoverOption";
+import { DerivedClickPopoverOption } from "./DerivedClickPopoverOption";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe("SidebarDerivedClickPopoverOption", () => {
+describe("DerivedClickPopoverOption", () => {
   let host: HTMLDivElement;
   let root: Root;
 
@@ -44,7 +44,7 @@ describe("SidebarDerivedClickPopoverOption", () => {
       }),
     );
     await act(async () => {
-      root.render(<SidebarDerivedClickPopoverOption manager="assistant" />);
+      root.render(<DerivedClickPopoverOption manager="assistant" />);
     });
     await settle();
 
@@ -66,7 +66,7 @@ describe("SidebarDerivedClickPopoverOption", () => {
       vi.fn(async () => Response.json({ manager: "assistant", sidebar_derived_click_popover: false })),
     );
     await act(async () => {
-      root.render(<SidebarDerivedClickPopoverOption manager="assistant" />);
+      root.render(<DerivedClickPopoverOption manager="assistant" />);
     });
     await settle();
     const toggle = host.querySelector<HTMLButtonElement>("[data-sidebar-derived-click-popover] [role='switch']")!;
