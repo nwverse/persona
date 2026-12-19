@@ -7,46 +7,62 @@ import "time"
 // It is a 1:1 extraction of the acceptance conjunction so the node adapter and
 // the idempotency property test share one decision.
 type EvidenceFence struct {
-	// Conversation is the conversation the row currently belongs to.
-	Conversation string
-	// ReportConversation is the conversation the hook report names.
-	ReportConversation string
-	// InputDigest is the digest derived from the transcript turn.
-	InputDigest string
-	// ReportDigest is the prompt digest carried by the native report.
-	ReportDigest string
-	// InputSeq is the explicit-input ordinal of the turn evidence.
-	InputSeq int
-	// InputAt is when the input was observed.
-	InputAt time.Time
-	// ReportAt is when the native report was emitted.
-	ReportAt time.Time
-	// InvocationSteps is the report's invocation step ceiling.
-	InvocationSteps int
-	// LastSeq is the last transcript step ordinal.
-	LastSeq int
+	// conversation is the conversation the row currently belongs to.
+	conversation string
+	// reportConversation is the conversation the hook report names.
+	reportConversation string
+	// inputDigest is the digest derived from the transcript turn.
+	inputDigest string
+	// reportDigest is the prompt digest carried by the native report.
+	reportDigest string
+	// inputSeq is the explicit-input ordinal of the turn evidence.
+	inputSeq int
+	// inputAt is when the input was observed.
+	inputAt time.Time
+	// reportAt is when the native report was emitted.
+	reportAt time.Time
+	// invocationSteps is the report's invocation step ceiling.
+	invocationSteps int
+	// lastSeq is the last transcript step ordinal.
+	lastSeq int
+}
+
+// NewEvidenceFence builds the digest/sequence/time fence.
+func NewEvidenceFence(conversation, reportConversation, inputDigest, reportDigest string, inputSeq, invocationSteps, lastSeq int, inputAt, reportAt time.Time) EvidenceFence {
+	return EvidenceFence{
+		conversation:       conversation,
+		reportConversation: reportConversation,
+		inputDigest:        inputDigest,
+		reportDigest:       reportDigest,
+		inputSeq:           inputSeq,
+		inputAt:            inputAt,
+		reportAt:           reportAt,
+		invocationSteps:    invocationSteps,
+		lastSeq:            lastSeq,
+	}
 }
 
 // Accepts reports whether the report is current and aligned with the transcript
 // evidence. Every condition is the production fence conjunction.
 func (f EvidenceFence) Accepts() bool {
-	if f.Conversation != f.ReportConversation {
+	if f.conversation != f.reportConversation {
 		return false
 	}
-	if f.InputDigest == "" || f.ReportDigest != f.InputDigest {
+	if f.inputDigest == "" || f.reportDigest != f.inputDigest {
 		return false
 	}
-	if f.InputSeq == 0 || f.InputAt.IsZero() || f.InputAt.After(f.ReportAt) {
+	if f.inputSeq == 0 || f.inputAt.IsZero() || f.inputAt.After(f.reportAt) {
 		return false
 	}
-	if f.InvocationSteps < f.InputSeq || f.InvocationSteps > f.LastSeq {
+	if f.invocationSteps < f.inputSeq || f.invocationSteps > f.lastSeq {
 		return false
 	}
 	return true
 }
 
 // Native status/event constants mirror proto.StatusWorking/StatusDone and the
-// agy hook event names; kept as strings here so the kernel needs no wire import.
+// agy hook event names; kept as plain strings here so the kernel needs no wire
+// import. They are untyped constants, not a named primitive vocabulary.
 const (
 	NativeStatusWorking = "working"
 	NativeStatusDone    = "done"
@@ -58,36 +74,49 @@ const (
 // NativeVerdictInput is the status-dependent verification computation that
 // follows the fence acceptance in agyturn.go.
 type NativeVerdictInput struct {
-	Fence EvidenceFence
-	// Status is NativeStatusWorking or NativeStatusDone.
-	Status string
-	// Event is the report event name.
-	Event string
-	// ReportSettled is the Stop report's fully-idle/settled flag.
-	ReportSettled bool
-	FinalSeq      int
-	CancelledSeq  int
-	ReplyAt       time.Time
+	fence EvidenceFence
+	// status is NativeStatusWorking or NativeStatusDone.
+	status string
+	// event is the report event name.
+	event string
+	// reportSettled is the Stop report's fully-idle/settled flag.
+	reportSettled bool
+	finalSeq      int
+	cancelledSeq  int
+	replyAt       time.Time
+}
+
+// NewNativeVerdictInput builds the native verdict evidence.
+func NewNativeVerdictInput(fence EvidenceFence, status, event string, reportSettled bool, finalSeq, cancelledSeq int, replyAt time.Time) NativeVerdictInput {
+	return NativeVerdictInput{
+		fence:         fence,
+		status:        status,
+		event:         event,
+		reportSettled: reportSettled,
+		finalSeq:      finalSeq,
+		cancelledSeq:  cancelledSeq,
+		replyAt:       replyAt,
+	}
 }
 
 // NativeTurnVerified computes the stable NativeTurnVerified value for one
 // report/evidence pair. The same input always yields the same answer (the
 // idempotency property under test); a rejected fence yields false.
 func NativeTurnVerified(in NativeVerdictInput) bool {
-	if !in.Fence.Accepts() {
+	if !in.fence.Accepts() {
 		return false
 	}
-	switch in.Status {
+	switch in.status {
 	case NativeStatusWorking:
-		return in.Event == NativeEventPreInvocation &&
-			in.FinalSeq <= in.Fence.InvocationSteps &&
-			in.CancelledSeq <= in.Fence.InvocationSteps
+		return in.event == NativeEventPreInvocation &&
+			in.finalSeq <= in.fence.invocationSteps &&
+			in.cancelledSeq <= in.fence.invocationSteps
 	case NativeStatusDone:
-		return in.Event == NativeEventStop &&
-			in.ReportSettled &&
-			in.FinalSeq > in.Fence.InvocationSteps &&
-			!in.ReplyAt.IsZero() &&
-			!in.ReplyAt.After(in.Fence.ReportAt)
+		return in.event == NativeEventStop &&
+			in.reportSettled &&
+			in.finalSeq > in.fence.invocationSteps &&
+			!in.replyAt.IsZero() &&
+			!in.replyAt.After(in.fence.reportAt)
 	default:
 		return false
 	}

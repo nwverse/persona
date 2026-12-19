@@ -1,10 +1,8 @@
-package turnfsm_test
+package turnfsm
 
 import (
-	"testing"
-
-	"github.com/nwverse/persona/server/internal/agentexec/agy/turnfsm"
 	"pgregory.net/rapid"
+	"testing"
 )
 
 // TestTurnGeneration_SteerInvalidatesMarkerAtomically_Rapid covers I2/I3 and
@@ -14,7 +12,7 @@ import (
 // the round. The M1 mutation (steer keeps the old marker) kills this test.
 func TestTurnGeneration_SteerInvalidatesMarkerAtomically_Rapid(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		g := turnfsm.NewTurnGeneration()
+		g := NewTurnGeneration()
 		steps := rapid.IntRange(1, 80).Draw(t, "steps")
 		for i := 0; i < steps; i++ {
 			switch rapid.IntRange(0, 3).Draw(t, "op") {
@@ -31,31 +29,31 @@ func TestTurnGeneration_SteerInvalidatesMarkerAtomically_Rapid(t *testing.T) {
 			// I3: a present marker must belong to the current generation.
 			if !g.FenceSafe() {
 				t.Fatalf("I3 violated after step %d: marker gen %d != current %d",
-					i, g.Marker().Gen, g.Current())
+					i, g.Marker().gen.n, g.Current().n)
 			}
 			// I5: applied generation never leads the round.
-			if g.Applied() > g.Current() {
+			if g.Applied().n > g.Current().n {
 				t.Fatalf("I5 violated after step %d: applied %d > current %d",
-					i, g.Applied(), g.Current())
+					i, g.Applied().n, g.Current().n)
 			}
 			// The durable completion must not be a future generation.
-			if c := g.Completion(); c.Gen > g.Current() {
+			if c := g.Completion(); c.gen.n > g.Current().n {
 				t.Fatalf("I5 violated after step %d: completion gen %d > current %d",
-					i, c.Gen, g.Current())
+					i, c.gen.n, g.Current().n)
 			}
 		}
 
 		// Deterministic atomicity anchor: background settle then steer.
-		g = turnfsm.NewTurnGeneration()
+		g = NewTurnGeneration()
 		g.AdmitFresh()
 		g.Settle(7, true)
-		if !g.Marker().Active() || g.Marker().Gen != 1 {
+		if !g.Marker().Active() || g.Marker().gen.n != 1 {
 			t.Fatalf("setup: expected active marker gen 1, got %+v", g.Marker())
 		}
 		before := g.Current()
 		after := g.Steer()
-		if after != before+1 {
-			t.Fatalf("steer advanced %d -> %d, want %d", before, after, before+1)
+		if after.n != before.n+1 {
+			t.Fatalf("steer advanced %d -> %d, want %d", before.n, after.n, before.n+1)
 		}
 		if g.Marker().Active() {
 			t.Fatalf("steer left stale marker %+v (the #35511 defect)", g.Marker())
@@ -66,12 +64,12 @@ func TestTurnGeneration_SteerInvalidatesMarkerAtomically_Rapid(t *testing.T) {
 
 		// The cleared latch must unblock the production settle gate for the new
 		// cycle: a latch with no marker and aligned evidence settles.
-		latch := turnfsm.SettleLatch{ForegroundAt: 0}
-		ev := turnfsm.SettleEvidence{
-			Now: 1000, QuietMs: 10, HasBase: true, HasCompletedReply: true,
-			StepAligned: true,
+		latch := SettleLatch{foregroundAt: 0}
+		ev := SettleEvidence{
+			now: 1000, quietMs: 10, hasBase: true, hasCompletedReply: true,
+			stepAligned: true,
 		}
-		if d := turnfsm.SelectCompletion(latch, ev); !d.Allowed {
+		if d := SelectCompletion(latch, ev); !d.allowed {
 			t.Fatalf("new cycle should settle after atomic steer, got %+v", d)
 		}
 	})
@@ -82,7 +80,7 @@ func TestTurnGeneration_SteerInvalidatesMarkerAtomically_Rapid(t *testing.T) {
 // generation twice is an idempotent duplicate.
 func TestTurnGeneration_StaleCompletionRejected_Rapid(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		g := turnfsm.NewTurnGeneration()
+		g := NewTurnGeneration()
 		g.AdmitFresh() // current = 1
 
 		for i := 0; i < rapid.IntRange(1, 40).Draw(t, "steps"); i++ {
@@ -99,41 +97,42 @@ func TestTurnGeneration_StaleCompletionRejected_Rapid(t *testing.T) {
 		// The mixed loop above only asserts invariants. The strict apply
 		// semantics are pinned on a fresh, known generation so a prior apply in
 		// the loop cannot make the "first apply" assertion order-dependent.
-		g = turnfsm.NewTurnGeneration()
+		g = NewTurnGeneration()
 		g.AdmitFresh() // current = 1
 		cur := g.Current()
 
 		// A future generation is always rejected.
-		future := g.Apply(cur + turnfsm.Round(rapid.IntRange(1, 5).Draw(t, "ahead")))
-		if future.Accepted || future.Reason != turnfsm.ReasonFutureGeneration {
-			t.Fatalf("future apply accepted: %+v (current %d)", future, cur)
+		ahead := rapid.IntRange(1, 5).Draw(t, "ahead")
+		future := g.Apply(RoundOf(cur.n + uint64(ahead)))
+		if future.accepted || future.reason != ReasonFutureGeneration {
+			t.Fatalf("future apply accepted: %+v (current %d)", future, cur.n)
 		}
 
 		// The current generation applies exactly once.
 		first := g.Apply(cur)
-		if !first.Accepted || first.Duplicate {
+		if !first.accepted || first.duplicate {
 			t.Fatalf("first current apply = %+v", first)
 		}
 		second := g.Apply(cur)
-		if !second.Accepted || !second.Duplicate || second.Reason != turnfsm.ReasonDuplicate {
+		if !second.accepted || !second.duplicate || second.reason != ReasonDuplicate {
 			t.Fatalf("second apply must be idempotent duplicate, got %+v", second)
 		}
 
 		// Advancing the round makes the previous generation stale.
 		g.Steer()
 		stale := g.Apply(cur)
-		if stale.Accepted || stale.Reason != turnfsm.ReasonStaleGeneration {
-			t.Fatalf("old generation %d after steer to %d: %+v", cur, g.Current(), stale)
+		if stale.accepted || stale.reason != ReasonStaleGeneration {
+			t.Fatalf("old generation %d after steer to %d: %+v", cur.n, g.Current().n, stale)
 		}
 
 		// The recorded durable completion can only be applied at its own gen.
 		g.Settle(42, false)
 		rec := g.ApplyRecorded()
-		if !rec.Accepted {
+		if !rec.accepted {
 			t.Fatalf("recorded current completion should apply: %+v", rec)
 		}
-		if g.Applied() > g.Current() {
-			t.Fatalf("applied %d leads current %d", g.Applied(), g.Current())
+		if g.Applied().n > g.Current().n {
+			t.Fatalf("applied %d leads current %d", g.Applied().n, g.Current().n)
 		}
 	})
 }

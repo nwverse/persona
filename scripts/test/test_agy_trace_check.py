@@ -157,7 +157,7 @@ class PathTriggerTests(unittest.TestCase):
         should, hit = checker.should_run([
             "server/internal/agentexec/agy/turnfsm/queue.go",
             "server/internal/node/agy_stop.go",
-            "server/internal/node/agystop/agystop.go",
+            "server/internal/node/steerrest/agy_stop.go",
             "integrations/antigravity/src/turn-machine.ts",
             "integrations/antigravity/src/work-progress.ts",
             "server/internal/agentexec/agy/turnfsm/tla/AgyTurnRecon.tla",

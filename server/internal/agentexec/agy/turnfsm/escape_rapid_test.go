@@ -1,11 +1,9 @@
-package turnfsm_test
+package turnfsm
 
 import (
 	"testing"
 
 	"pgregory.net/rapid"
-
-	"github.com/nwverse/persona/server/internal/agentexec/agy/turnfsm"
 )
 
 // TestCancelEscape_BusyStillCancelsAndAdmits_Rapid is property #6 (I4 /
@@ -15,70 +13,70 @@ import (
 func TestCancelEscape_BusyStillCancelsAndAdmits_Rapid(t *testing.T) {
 	// --- SendNow escape ---------------------------------------------------
 	rapid.Check(t, func(rt *rapid.T) {
-		in := turnfsm.SendNowInput{
-			HasHead:         rapid.Bool().Draw(rt, "has-head"),
-			Waiting:         rapid.Bool().Draw(rt, "waiting"),
-			FinishPending:   rapid.Bool().Draw(rt, "finish-pending"),
-			Released:        rapid.Bool().Draw(rt, "released"),
-			NativeOpen:      rapid.Bool().Draw(rt, "native-open"),
-			HandoffEligible: rapid.Bool().Draw(rt, "eligible"),
-			CancelAvailable: rapid.Bool().Draw(rt, "cancel-available"),
+		in := SendNowInput{
+			hasHead:         rapid.Bool().Draw(rt, "has-head"),
+			waiting:         rapid.Bool().Draw(rt, "waiting"),
+			finishPending:   rapid.Bool().Draw(rt, "finish-pending"),
+			released:        rapid.Bool().Draw(rt, "released"),
+			nativeOpen:      rapid.Bool().Draw(rt, "native-open"),
+			handoffEligible: rapid.Bool().Draw(rt, "eligible"),
+			cancelAvailable: rapid.Bool().Draw(rt, "cancel-available"),
 		}
-		d := turnfsm.DecideSendNow(in)
+		d := DecideSendNow(in)
 
 		// Closed vocabulary.
-		switch d.Action {
-		case turnfsm.SendNowNoHead, turnfsm.SendNowWake,
-			turnfsm.SendNowCancelAndAdmit, turnfsm.SendNowFallthroughCancel,
-			turnfsm.SendNowRejectBusy:
+		switch d.action {
+		case SendNowNoHead, SendNowWake,
+			SendNowCancelAndAdmit, SendNowFallthroughCancel,
+			SendNowRejectBusy:
 		default:
-			rt.Fatalf("unknown action %q", d.Action)
+			rt.Fatalf("unknown action %q", d.action)
 		}
 
-		waitingGate := in.Waiting && (!in.FinishPending || in.Released)
-		conflict := waitingGate && in.NativeOpen && !in.HandoffEligible
+		waitingGate := in.waiting && (!in.finishPending || in.released)
+		conflict := waitingGate && in.nativeOpen && !in.handoffEligible
 
 		// Independent truth table for the decision.
-		var want turnfsm.SendNowAction
+		var want SendNowAction
 		switch {
-		case !in.HasHead:
-			want = turnfsm.SendNowNoHead
-		case conflict && !in.CancelAvailable:
-			want = turnfsm.SendNowRejectBusy
+		case !in.hasHead:
+			want = SendNowNoHead
+		case conflict && !in.cancelAvailable:
+			want = SendNowRejectBusy
 		case conflict:
-			want = turnfsm.SendNowCancelAndAdmit
+			want = SendNowCancelAndAdmit
 		case waitingGate:
-			want = turnfsm.SendNowWake
+			want = SendNowWake
 		default:
-			want = turnfsm.SendNowFallthroughCancel
+			want = SendNowFallthroughCancel
 		}
-		if d.Action != want {
-			rt.Fatalf("DecideSendNow(%+v)=%s want %s (%s)", in, d.Action, want, d.Reason)
+		if d.action != want {
+			rt.Fatalf("DecideSendNow(%+v)=%s want %s (%s)", in, d.action, want, d.reason)
 		}
 
 		// The #32423 core invariant: an open, non-handoff-eligible prompt in the
 		// waiting gate is cancel-and-admit whenever cancellation is available.
 		// The old code threw queuedPromptBusy for this whole cell.
-		if in.HasHead && conflict && in.CancelAvailable && d.Action != turnfsm.SendNowCancelAndAdmit {
-			rt.Fatalf("escape violated: conflict with cancel available gave %s", d.Action)
+		if in.hasHead && conflict && in.cancelAvailable && d.action != SendNowCancelAndAdmit {
+			rt.Fatalf("escape violated: conflict with cancel available gave %s", d.action)
 		}
 		// RejectBusy is reachable ONLY when cancellation is unavailable.
-		if d.Action == turnfsm.SendNowRejectBusy && in.CancelAvailable {
+		if d.action == SendNowRejectBusy && in.cancelAvailable {
 			rt.Fatalf("busy rejection with cancellation available: %+v", in)
 		}
 		// Eligible steers must wake, never cancel (and only with a head).
-		if in.HasHead && waitingGate && in.NativeOpen && in.HandoffEligible && d.Action != turnfsm.SendNowWake {
-			rt.Fatalf("eligible steer became %s", d.Action)
+		if in.hasHead && waitingGate && in.nativeOpen && in.handoffEligible && d.action != SendNowWake {
+			rt.Fatalf("eligible steer became %s", d.action)
 		}
 	})
 
 	// --- FIFO preservation across the cancel-and-admit escape -------------
 	rapid.Check(t, func(rt *rapid.T) {
 		n := rapid.IntRange(1, 8).Draw(rt, "queue-depth")
-		q := turnfsm.NewDispatchQueue()
+		q := NewDispatchQueue()
 		for i := 0; i < n; i++ {
 			id := string(rune('a'+i)) + "-msg"
-			if _, r := q.Enqueue(id, "c-"+id); r != turnfsm.QueueOK {
+			if _, r := q.Enqueue(id, "c-"+id); r != QueueOK {
 				rt.Fatalf("enqueue %s: %q", id, r)
 			}
 		}
@@ -87,77 +85,77 @@ func TestCancelEscape_BusyStillCancelsAndAdmits_Rapid(t *testing.T) {
 			rt.Fatal("expected a head")
 		}
 		// The runtime decides cancel-and-admit for the non-handoff cell.
-		d := turnfsm.DecideSendNow(turnfsm.SendNowInput{
-			HasHead: true, Waiting: true, FinishPending: false,
-			NativeOpen: true, HandoffEligible: false, CancelAvailable: true,
+		d := DecideSendNow(SendNowInput{
+			hasHead: true, waiting: true, finishPending: false,
+			nativeOpen: true, handoffEligible: false, cancelAvailable: true,
 		})
-		if d.Action != turnfsm.SendNowCancelAndAdmit {
-			rt.Fatalf("expected cancel_and_admit, got %s", d.Action)
+		if d.action != SendNowCancelAndAdmit {
+			rt.Fatalf("expected cancel_and_admit, got %s", d.action)
 		}
 		// Cancellation of the held wait must NOT remove the preserved queue
 		// head: the FIFO pump releases it as a fresh turn.
 		stillHead, ok := q.Head()
-		if !ok || stillHead.ID != head.ID {
-			rt.Fatalf("head lost after cancel escape: before=%s after=%+v ok=%v", head.ID, stillHead, ok)
+		if !ok || stillHead.id != head.id {
+			rt.Fatalf("head lost after cancel escape: before=%s after=%+v ok=%v", head.id, stillHead, ok)
 		}
 		got, r := q.DispatchHead()
-		if r != turnfsm.QueueOK || got.ID != head.ID {
-			rt.Fatalf("preserved head not dispatchable: got=%+v reason=%q want %s", got, r, head.ID)
+		if r != QueueOK || got.id != head.id {
+			rt.Fatalf("preserved head not dispatchable: got=%+v reason=%q want %s", got, r, head.id)
 		}
-		if q.Counts().Queued != n-1 || q.Counts().InFlight != 1 {
+		if q.Counts().queued != n-1 || q.Counts().inFlight != 1 {
 			rt.Fatalf("ledger wrong after admit: %+v", q.Counts())
 		}
 	})
 
 	// --- StopGate fail-closed matrix --------------------------------------
 	rapid.Check(t, func(rt *rapid.T) {
-		statuses := []turnfsm.StopStatus{
-			turnfsm.StopStatusWorking, turnfsm.StopStatusBlocked,
-			turnfsm.StopStatusDone, turnfsm.StopStatusIdle, turnfsm.StopStatusOther,
+		statuses := []StopStatus{
+			StopStatusWorking, StopStatusBlocked,
+			StopStatusDone, StopStatusIdle, StopStatusOther,
 		}
 		st := statuses[rapid.IntRange(0, len(statuses)-1).Draw(rt, "status")]
-		e := turnfsm.StopEvidence{
-			Status:           st,
-			ApprovalPending:  rapid.Bool().Draw(rt, "approval"),
-			ForegroundActive: rapid.Bool().Draw(rt, "fg-active"),
-			BackgroundHeld:   rapid.Bool().Draw(rt, "bg-held"),
+		e := StopEvidence{
+			status:           st,
+			approvalPending:  rapid.Bool().Draw(rt, "approval"),
+			foregroundActive: rapid.Bool().Draw(rt, "fg-active"),
+			backgroundHeld:   rapid.Bool().Draw(rt, "bg-held"),
 		}
-		d := turnfsm.DecideStopBackground(e)
+		d := DecideStopBackground(e)
 
 		// Independent oracle.
 		var wantAllow bool
-		var wantReason turnfsm.StopReason
+		var wantReason StopReason
 		switch {
-		case e.ApprovalPending || st == turnfsm.StopStatusBlocked:
-			wantAllow, wantReason = false, turnfsm.StopDenyApproval
-		case st == turnfsm.StopStatusWorking:
+		case e.approvalPending || st == StopStatusBlocked:
+			wantAllow, wantReason = false, StopDenyApproval
+		case st == StopStatusWorking:
 			switch {
-			case e.ForegroundActive:
-				wantAllow, wantReason = false, turnfsm.StopDenyTurn
-			case e.BackgroundHeld:
-				wantAllow, wantReason = true, turnfsm.StopAllow
+			case e.foregroundActive:
+				wantAllow, wantReason = false, StopDenyTurn
+			case e.backgroundHeld:
+				wantAllow, wantReason = true, StopAllow
 			default:
-				wantAllow, wantReason = false, turnfsm.StopDenyTurn
+				wantAllow, wantReason = false, StopDenyTurn
 			}
 		default:
-			wantAllow, wantReason = true, turnfsm.StopAllow
+			wantAllow, wantReason = true, StopAllow
 		}
-		if d.Allow != wantAllow || d.Reason != wantReason {
+		if d.allow != wantAllow || d.reason != wantReason {
 			rt.Fatalf("DecideStopBackground(%+v)=%+v want allow=%v reason=%s", e, d, wantAllow, wantReason)
 		}
 
 		// Hard safety invariants.
-		if e.ApprovalPending || st == turnfsm.StopStatusBlocked {
-			if d.Allow {
+		if e.approvalPending || st == StopStatusBlocked {
+			if d.allow {
 				rt.Fatalf("approval/blocked session allowed to stop background: %+v", e)
 			}
 		}
-		if st == turnfsm.StopStatusWorking && e.ForegroundActive && d.Allow {
+		if st == StopStatusWorking && e.foregroundActive && d.allow {
 			rt.Fatalf("foreground-active Working allowed: %+v", e)
 		}
 		// The one new allow path.
-		if st == turnfsm.StopStatusWorking && !e.ForegroundActive && e.BackgroundHeld && !e.ApprovalPending {
-			if !d.Allow || d.Reason != turnfsm.StopAllow {
+		if st == StopStatusWorking && !e.foregroundActive && e.backgroundHeld && !e.approvalPending {
+			if !d.allow || d.reason != StopAllow {
 				rt.Fatalf("background-held Working not allowed: %+v %+v", e, d)
 			}
 		}
@@ -165,16 +163,16 @@ func TestCancelEscape_BusyStillCancelsAndAdmits_Rapid(t *testing.T) {
 
 	// Deterministic anchors for the exact #32423 node regression shape:
 	// Working + BackgroundWaiting projection + no foreground step => allow.
-	if d := turnfsm.DecideStopBackground(turnfsm.StopEvidence{
-		Status: turnfsm.StopStatusWorking, BackgroundHeld: true,
-	}); !d.Allow {
+	if d := DecideStopBackground(StopEvidence{
+		status: StopStatusWorking, backgroundHeld: true,
+	}); !d.allow {
 		t.Fatalf("background-waiting Working must be allowed, got %+v", d)
 	}
 	// The pre-existing pinned shape: Working with background tasks but no
 	// positive background-held projection and unknown foreground => deny.
-	if d := turnfsm.DecideStopBackground(turnfsm.StopEvidence{
-		Status: turnfsm.StopStatusWorking,
-	}); d.Allow || d.Reason != turnfsm.StopDenyTurn {
+	if d := DecideStopBackground(StopEvidence{
+		status: StopStatusWorking,
+	}); d.allow || d.reason != StopDenyTurn {
 		t.Fatalf("ambiguous Working must fail closed, got %+v", d)
 	}
 }

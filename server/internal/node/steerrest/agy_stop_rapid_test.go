@@ -1,4 +1,4 @@
-package turnfsm_test
+package steerrest
 
 import (
 	"testing"
@@ -6,16 +6,15 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/turnfsm"
-	"github.com/nwverse/persona/server/internal/node/agystop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// TestStopAgyBackground_AdapterGate_Rapid is property #7: the Node adapter that
-// feeds stopAgyBackground's row into the turnfsm StopGate must preserve the
+// TestAgyStop_AdapterGate_Rapid is property #7: the Node adapter that feeds
+// stopAgyBackground's row into the turnfsm StopGate must preserve the
 // fail-closed safety boundary across random session projections. It is the
 // node-adapter half of the #32423 fix: a background-held Working row with no
 // active foreground driver is the single new allow cell.
-func TestStopAgyBackground_AdapterGate_Rapid(t *testing.T) {
+func TestAgyStop_AdapterGate_Rapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		statuses := []string{
 			proto.StatusIdle, proto.StatusWorking, proto.StatusBlocked,
@@ -29,8 +28,8 @@ func TestStopAgyBackground_AdapterGate_Rapid(t *testing.T) {
 		}
 		turnActive := rapid.Bool().Draw(rt, "turn-active")
 
-		d := agystop.Decide(row, turnActive)
-		k := turnfsm.DecideStopBackground(agystop.Evidence(row, turnActive))
+		d := decideAgyStop(row, turnActive)
+		k := turnfsm.DecideStopBackground(agyStopEvidence(row, turnActive))
 		if d != k {
 			rt.Fatalf("adapter decision %+v != kernel %+v for row=%+v turnActive=%v", d, k, row, turnActive)
 		}
@@ -45,23 +44,23 @@ func TestStopAgyBackground_AdapterGate_Rapid(t *testing.T) {
 		case row.Status == proto.StatusWorking:
 			wantAllow = held && !turnActive
 		}
-		if d.Allow != wantAllow {
+		if d.Allowed() != wantAllow {
 			rt.Fatalf("adapter Allow=%v want %v (reason=%q) row=%+v turnActive=%v",
-				d.Allow, wantAllow, d.Reason, row, turnActive)
+				d.Allowed(), wantAllow, d.Reason(), row, turnActive)
 		}
 
 		// Hard guarantees for the stop path.
 		if approval || row.Status == proto.StatusBlocked {
-			if d.Allow {
+			if d.Allowed() {
 				rt.Fatalf("approval/blocked session must never be stopped: %+v", row)
 			}
 		}
-		if row.Status == proto.StatusWorking && turnActive && d.Allow {
+		if row.Status == proto.StatusWorking && turnActive && d.Allowed() {
 			rt.Fatalf("active foreground turn must never be stopped: %+v", row)
 		}
 		// The #32423 allow cell is exactly background-held + no active driver.
 		if row.Status == proto.StatusWorking && held && !turnActive && !approval {
-			if !d.Allow {
+			if !d.Allowed() {
 				rt.Fatalf("background-held Working without active step must allow stop_background: %+v", row)
 			}
 		}
@@ -69,12 +68,12 @@ func TestStopAgyBackground_AdapterGate_Rapid(t *testing.T) {
 
 	// Deterministic anchor matching the real node regression shape: a Working
 	// row carrying only the BackgroundWaiting projection.
-	if !agystop.Allow(proto.Session{Status: proto.StatusWorking, BackgroundWaiting: true}, false) {
+	if !AgyStopAllow(proto.Session{Status: proto.StatusWorking, BackgroundWaiting: true}, false) {
 		t.Fatal("BackgroundWaiting Working row must be allowed")
 	}
 	// The pre-existing pinned shape: Working with background tasks but no held
 	// projection and an unknown driver stays denied.
-	if agystop.Allow(proto.Session{Status: proto.StatusWorking}, false) {
+	if AgyStopAllow(proto.Session{Status: proto.StatusWorking}, false) {
 		t.Fatal("unprojected Working row must remain fail-closed")
 	}
 }

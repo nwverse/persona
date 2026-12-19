@@ -900,7 +900,6 @@ go server/internal/node/actionbatchgate core
 go server/internal/node/agycompactiontest core
 go server/internal/node/agygeminidir core
 go server/internal/node/agyprofiletest core
-go server/internal/node/agystop core
 go server/internal/node/agysubagent core
 go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core

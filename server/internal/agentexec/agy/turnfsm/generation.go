@@ -1,56 +1,117 @@
 package turnfsm
 
+import "encoding/json"
+
 // Round is a monotonic admitted-input generation (the TLA `round`). Zero means
-// no turn has been admitted yet.
-type Round uint64
+// no turn has been admitted yet. It is a distinct value object (never a bare
+// uint64 alias) so a generation cannot be mixed with ordinary step counts.
+type Round struct{ n uint64 }
+
+// RoundOf builds a generation from its numeric value.
+func RoundOf(n uint64) Round { return Round{n: n} }
+
+// N returns the numeric generation.
+func (r Round) N() uint64 { return r.n }
+
+// Int returns the generation as a plain int for diagnostics and snapshots.
+func (r Round) Int() int { return int(r.n) }
+
+// MarshalJSON emits the generation as a bare JSON number so the JSONL trace
+// keeps the checker's numeric field shape.
+func (r Round) MarshalJSON() ([]byte, error) { return json.Marshal(r.n) }
 
 // Marker is the generation latch a background/foreground settle leaves behind.
 // It is the Go projection of the TypeScript `bgSettledIndex` paired with the
 // inputCount generation that owns it. The zero Marker is "no latch" (TLA NoM).
 type Marker struct {
-	// Step is the transcript step index the settle selected.
-	Step int
-	// Gen is the round the settle belonged to.
-	Gen Round
+	// step is the transcript step index the settle selected.
+	step int
+	// gen is the round the settle belonged to.
+	gen Round
 }
 
+// NewMarker builds a settle latch.
+func NewMarker(step int, gen Round) Marker { return Marker{step: step, gen: gen} }
+
+// Step is the selected transcript step index.
+func (m Marker) Step() int { return m.step }
+
+// Gen is the owning generation.
+func (m Marker) Gen() Round { return m.gen }
+
 // Active reports whether a settle latch is present.
-func (m Marker) Active() bool { return m.Gen != 0 }
+func (m Marker) Active() bool { return m.gen.n != 0 }
 
 // RejectReason is the closed set of typed fence decisions. It doubles as the
 // stable reason string emitted in traces and by the node refusal mapping.
-type RejectReason string
+type RejectReason struct{ v string }
+
+// String returns the stable reason code.
+func (r RejectReason) String() string { return r.v }
 
 const (
 	// ReasonNone is the zero reason (decision accepted).
-	ReasonNone RejectReason = ""
+	reasonNoneValue = ""
 	// ReasonStaleGeneration rejects a completion/apply from an older round.
-	ReasonStaleGeneration RejectReason = "stale_generation"
+	reasonStaleGenerationValue = "stale_generation"
 	// ReasonFutureGeneration rejects a completion/apply from a later round
 	// than the kernel has admitted (M2 / I5).
-	ReasonFutureGeneration RejectReason = "future_generation"
+	reasonFutureGenerationValue = "future_generation"
 	// ReasonDuplicate is an idempotent replay of an already applied round.
-	ReasonDuplicate RejectReason = "duplicate_apply"
+	reasonDuplicateValue = "duplicate_apply"
+)
+
+var (
+	// ReasonNone is the zero reason (decision accepted).
+	ReasonNone = RejectReason{v: reasonNoneValue}
+	// ReasonStaleGeneration rejects a completion/apply from an older round.
+	ReasonStaleGeneration = RejectReason{v: reasonStaleGenerationValue}
+	// ReasonFutureGeneration rejects a completion/apply from a later round
+	// than the kernel has admitted (M2 / I5).
+	ReasonFutureGeneration = RejectReason{v: reasonFutureGenerationValue}
+	// ReasonDuplicate is an idempotent replay of an already applied round.
+	ReasonDuplicate = RejectReason{v: reasonDuplicateValue}
 )
 
 // ApplyResult is the strongly typed outcome of applying a completion generation.
 type ApplyResult struct {
-	// Accepted is true when the apply moved state (or was an idempotent replay).
-	Accepted bool
-	// Duplicate is true when the same round was already applied.
-	Duplicate bool
-	// Reason is ReasonNone on success, otherwise the rejection family.
-	Reason RejectReason
-	// Applied is the generation now recorded as applied.
-	Applied Round
+	// accepted is true when the apply moved state (or was an idempotent replay).
+	accepted bool
+	// duplicate is true when the same round was already applied.
+	duplicate bool
+	// reason is ReasonNone on success, otherwise the rejection family.
+	reason RejectReason
+	// applied is the generation now recorded as applied.
+	applied Round
 }
+
+// Accepted reports whether the apply moved state or was an idempotent replay.
+func (r ApplyResult) Accepted() bool { return r.accepted }
+
+// Duplicate reports whether the same round was already applied.
+func (r ApplyResult) Duplicate() bool { return r.duplicate }
+
+// Reason is the rejection family (ReasonNone on success).
+func (r ApplyResult) Reason() RejectReason { return r.reason }
+
+// Applied is the generation now recorded as applied.
+func (r ApplyResult) Applied() Round { return r.applied }
 
 // Completion is the durable `.persona-turn-completion` record projection
 // (TLA disk.comp). Its generation must never be ahead of the admitted round.
 type Completion struct {
-	Step int
-	Gen  Round
+	step int
+	gen  Round
 }
+
+// NewCompletion builds a durable completion projection.
+func NewCompletion(step int, gen Round) Completion { return Completion{step: step, gen: gen} }
+
+// Step is the completed transcript step.
+func (c Completion) Step() int { return c.step }
+
+// Gen is the completion generation.
+func (c Completion) Gen() Round { return c.gen }
 
 // TurnGeneration is the monotonic generation fence (I2/I3/I5).
 //
@@ -77,7 +138,7 @@ func NewTurnGeneration() *TurnGeneration { return &TurnGeneration{} }
 func RestoreGeneration(current, applied Round, marker Marker, completion Completion) *TurnGeneration {
 	return &TurnGeneration{
 		current: current, applied: applied, marker: marker, completion: completion,
-		floor: marker.Step,
+		floor: marker.step,
 	}
 }
 
@@ -99,7 +160,7 @@ func (g *TurnGeneration) Applied() Round { return g.applied }
 // AdmitFresh admits the first/fresh head: it advances the round and clears any
 // latch in the same transition (TLA AdmitFresh).
 func (g *TurnGeneration) AdmitFresh() Round {
-	g.current++
+	g.current = Round{n: g.current.n + 1}
 	g.marker = Marker{}
 	return g.current
 }
@@ -109,9 +170,9 @@ func (g *TurnGeneration) AdmitFresh() Round {
 // The old marker step is retained as the cursor floor.
 func (g *TurnGeneration) Steer() Round {
 	if g.marker.Active() {
-		g.floor = g.marker.Step
+		g.floor = g.marker.step
 	}
-	g.current++
+	g.current = Round{n: g.current.n + 1}
 	g.marker = Marker{}
 	return g.current
 }
@@ -121,9 +182,9 @@ func (g *TurnGeneration) Steer() Round {
 // foreground settle clears it. The durable completion generation is always the
 // current round; writing anything else is the M2 future-generation defect.
 func (g *TurnGeneration) Settle(step int, backgroundHeld bool) Marker {
-	g.completion = Completion{Step: step, Gen: g.current}
+	g.completion = Completion{step: step, gen: g.current}
 	if backgroundHeld {
-		g.marker = Marker{Step: step, Gen: g.current}
+		g.marker = Marker{step: step, gen: g.current}
 	} else {
 		g.marker = Marker{}
 	}
@@ -132,7 +193,7 @@ func (g *TurnGeneration) Settle(step int, backgroundHeld bool) Marker {
 
 // ApplyRecorded applies the durable completion this kernel last wrote.
 func (g *TurnGeneration) ApplyRecorded() ApplyResult {
-	return g.Apply(g.completion.Gen)
+	return g.Apply(g.completion.gen)
 }
 
 // Apply completes a generation on the Go side exactly once (TLA GoApply).
@@ -142,22 +203,22 @@ func (g *TurnGeneration) ApplyRecorded() ApplyResult {
 // is an accepted idempotent duplicate and never moves state twice.
 func (g *TurnGeneration) Apply(gen Round) ApplyResult {
 	switch {
-	case gen == 0:
-		return ApplyResult{Accepted: false, Reason: ReasonStaleGeneration, Applied: g.applied}
-	case gen > g.current:
-		return ApplyResult{Accepted: false, Reason: ReasonFutureGeneration, Applied: g.applied}
-	case gen < g.current:
-		return ApplyResult{Accepted: false, Reason: ReasonStaleGeneration, Applied: g.applied}
-	case g.applied == gen:
-		return ApplyResult{Accepted: true, Duplicate: true, Reason: ReasonDuplicate, Applied: g.applied}
+	case gen.n == 0:
+		return ApplyResult{accepted: false, reason: ReasonStaleGeneration, applied: g.applied}
+	case gen.n > g.current.n:
+		return ApplyResult{accepted: false, reason: ReasonFutureGeneration, applied: g.applied}
+	case gen.n < g.current.n:
+		return ApplyResult{accepted: false, reason: ReasonStaleGeneration, applied: g.applied}
+	case g.applied.n == gen.n:
+		return ApplyResult{accepted: true, duplicate: true, reason: ReasonDuplicate, applied: g.applied}
 	default:
 		g.applied = gen
-		return ApplyResult{Accepted: true, Applied: g.applied}
+		return ApplyResult{accepted: true, applied: g.applied}
 	}
 }
 
 // FenceSafe reports the I3/I5 marker invariant for the current state: a present
 // marker must belong to the current generation (never a stale or future one).
 func (g *TurnGeneration) FenceSafe() bool {
-	return !g.marker.Active() || g.marker.Gen == g.current
+	return !g.marker.Active() || g.marker.gen.n == g.current.n
 }

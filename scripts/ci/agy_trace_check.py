@@ -45,7 +45,7 @@ TRACE_GO_PATH = ROOT / "server/internal/agentexec/agy/turnfsm/trace.go"
 TRIGGER_PATTERNS: Tuple[str, ...] = (
     "server/internal/agentexec/agy/turnfsm/**",
     "server/internal/node/agy*.go",
-    "server/internal/node/agystop/**",
+    "server/internal/node/steerrest/agy_stop*.go",
     "integrations/antigravity/src/turn-*.ts",
     "integrations/antigravity/src/work-progress.ts",
     "**/*.tla",
@@ -116,9 +116,14 @@ def parse_tla_edges(tla_path: Path = TLA_PATH) -> Set[str]:
 
 
 def parse_go_edges(trace_go_path: Path = TRACE_GO_PATH) -> Set[str]:
-    """Canonical edge string constants declared in trace.go."""
+    """Canonical edge names declared in trace.go.
+
+    The kernel declares one untyped ``edge<Action>Name = "Action"`` constant per
+    edge and builds the typed ``Edge`` value through ``edgeOf(...)``; the string
+    literal is the canonical wire/TLA action name.
+    """
     text = trace_go_path.read_text(encoding="utf-8")
-    return set(re.findall(r'Edge[A-Za-z0-9_]*\s+Edge\s*=\s*"([A-Za-z0-9_]+)"', text))
+    return set(re.findall(r"\bedge[A-Za-z0-9_]*Name\s*=\s*\"([A-Za-z0-9_]+)\"", text))
 
 
 def edge_set_problems() -> List[str]:

@@ -1,69 +1,106 @@
 package turnfsm
 
 // EntryState is the unique ledger state of one queued input. Every entry is in
-// exactly one state at any instant (I1 conservation).
-type EntryState string
+// exactly one state at any instant (I1 conservation). It is a closed value
+// object rather than a bare string.
+type EntryState struct{ v string }
 
-const (
-	StateQueued    EntryState = "queued"
-	StateInFlight  EntryState = "in_flight"
-	StateSettled   EntryState = "settled"
-	StateCancelled EntryState = "cancelled"
+// String returns the stable state code.
+func (s EntryState) String() string { return s.v }
+
+var (
+	StateQueued    = EntryState{v: "queued"}
+	StateInFlight  = EntryState{v: "in_flight"}
+	StateSettled   = EntryState{v: "settled"}
+	StateCancelled = EntryState{v: "cancelled"}
 )
 
 // ResumeState describes the recovery outcome for an entry rebuilt from the
 // durable journal. Recovered entries are not auto-dispatched until an explicit
 // resume validation succeeds (the production `recovered` head rule); they must
 // always retain a deterministic, retryable resume path (D11).
-type ResumeState string
+type ResumeState struct{ v string }
 
-const (
-	ResumeNone   ResumeState = ""
-	ResumeNeeded ResumeState = "needs_resume"
-	ResumeReady  ResumeState = "resume_ready"
+// String returns the stable resume code.
+func (s ResumeState) String() string { return s.v }
+
+var (
+	ResumeNone   = ResumeState{v: ""}
+	ResumeNeeded = ResumeState{v: "needs_resume"}
+	ResumeReady  = ResumeState{v: "resume_ready"}
 )
 
 // QueueReason is the closed result family for queue operations.
-type QueueReason string
+type QueueReason struct{ v string }
 
-const (
-	QueueOK              QueueReason = ""
-	QueueDuplicate       QueueReason = "duplicate"
-	QueueNotFound        QueueReason = "not_found"
-	QueueVersionConflict QueueReason = "version_conflict"
-	QueueNotQueued       QueueReason = "not_queued"
-	QueueNeedsResume     QueueReason = "needs_resume"
-	QueueResumeReview    QueueReason = "resume_review"
+// String returns the stable reason code.
+func (r QueueReason) String() string { return r.v }
+
+var (
+	QueueOK              = QueueReason{v: ""}
+	QueueDuplicate       = QueueReason{v: "duplicate"}
+	QueueNotFound        = QueueReason{v: "not_found"}
+	QueueVersionConflict = QueueReason{v: "version_conflict"}
+	QueueNotQueued       = QueueReason{v: "not_queued"}
+	QueueNeedsResume     = QueueReason{v: "needs_resume"}
+	QueueResumeReview    = QueueReason{v: "resume_review"}
 )
 
 // Entry is one strongly typed queued input. There is no map[string]any payload:
 // the fields that decide dispatch, dedup, concurrency and recovery are typed.
 type Entry struct {
-	ID          string
-	ClientMsgID string
-	State       EntryState
-	// Version is the optimistic-concurrency version; Edit requires the caller's
+	id          string
+	clientMsgID string
+	state       EntryState
+	// version is the optimistic-concurrency version; Edit requires the caller's
 	// expected version to equal it.
-	Version uint64
-	// Digest is the content/settings fingerprint used by echo/confirm.
-	Digest string
-	// Recovered marks an entry rebuilt from a durable journal after a crash.
-	Recovered bool
-	Resume    ResumeState
+	version uint64
+	// digest is the content/settings fingerprint used by echo/confirm.
+	digest string
+	// recovered marks an entry rebuilt from a durable journal after a crash.
+	recovered bool
+	resume    ResumeState
 }
+
+// ID is the stable input identifier.
+func (e Entry) ID() string { return e.id }
+
+// State is the ledger state.
+func (e Entry) State() EntryState { return e.state }
+
+// Version is the optimistic-concurrency version.
+func (e Entry) Version() uint64 { return e.version }
+
+// Recovered reports a journal-rebuilt entry.
+func (e Entry) Recovered() bool { return e.recovered }
+
+// Resume is the recovery barrier state.
+func (e Entry) Resume() ResumeState { return e.resume }
 
 // QueueCounts is the conservation ledger. Total == Queued+InFlight+Settled+
 // Cancelled at every instant.
 type QueueCounts struct {
-	Queued    int
-	InFlight  int
-	Settled   int
-	Cancelled int
+	queued    int
+	inFlight  int
+	settled   int
+	cancelled int
 }
+
+// Queued is the number waiting in FIFO.
+func (c QueueCounts) Queued() int { return c.queued }
+
+// InFlight is the number dequeued and not terminal.
+func (c QueueCounts) InFlight() int { return c.inFlight }
+
+// Settled is the number terminal-settled.
+func (c QueueCounts) Settled() int { return c.settled }
+
+// Cancelled is the number terminal-cancelled.
+func (c QueueCounts) Cancelled() int { return c.cancelled }
 
 // Total is the number of distinct inputs ever admitted.
 func (c QueueCounts) Total() int {
-	return c.Queued + c.InFlight + c.Settled + c.Cancelled
+	return c.queued + c.inFlight + c.settled + c.cancelled
 }
 
 // QueueSnapshot is the atomically persisted queue state (the temp+fsync+rename
@@ -72,10 +109,19 @@ func (c QueueCounts) Total() int {
 // ids currently being processed. Both are needed to restore a boundary where
 // the active head was dequeued but not yet settled.
 type QueueSnapshot struct {
-	Entries  []Entry
-	Order    []string
-	InFlight []string
+	entries  []Entry
+	order    []string
+	inFlight []string
 }
+
+// Entries returns the snapshotted entries in stable order.
+func (s QueueSnapshot) Entries() []Entry { return s.entries }
+
+// Order returns the queued FIFO ids.
+func (s QueueSnapshot) Order() []string { return s.order }
+
+// InFlight returns the in-flight ids in dispatch order.
+func (s QueueSnapshot) InFlight() []string { return s.inFlight }
 
 // DispatchQueue is the pure FIFO dispatch ledger (I1 + D11). `order` is the
 // strictly-queued FIFO; `inFlight` holds dequeued, not-yet-terminal ids.
@@ -100,11 +146,11 @@ func (q *DispatchQueue) Enqueue(id, clientMsgID string) (Entry, QueueReason) {
 		return existing, QueueDuplicate
 	}
 	for _, e := range q.entries {
-		if clientMsgID != "" && e.ClientMsgID == clientMsgID {
+		if clientMsgID != "" && e.clientMsgID == clientMsgID {
 			return e, QueueDuplicate
 		}
 	}
-	e := Entry{ID: id, ClientMsgID: clientMsgID, State: StateQueued, Version: 1}
+	e := Entry{id: id, clientMsgID: clientMsgID, state: StateQueued, version: 1}
 	q.entries[id] = e
 	q.order = append(q.order, id)
 	return e, QueueOK
@@ -118,11 +164,11 @@ func (q *DispatchQueue) Edit(id string, expectedVersion uint64, digest string) (
 	if !ok {
 		return Entry{}, QueueNotFound
 	}
-	if e.Version != expectedVersion {
+	if e.version != expectedVersion {
 		return e, QueueVersionConflict
 	}
-	e.Digest = digest
-	e.Version++
+	e.digest = digest
+	e.version++
 	q.entries[id] = e
 	return e, QueueOK
 }
@@ -146,11 +192,11 @@ func (q *DispatchQueue) DispatchHead() (Entry, QueueReason) {
 	}
 	id := q.order[0]
 	e := q.entries[id]
-	if e.Recovered && e.Resume == ResumeNeeded {
+	if e.recovered && e.resume == ResumeNeeded {
 		return e, QueueNeedsResume
 	}
 	q.order = q.order[1:]
-	e.State = StateInFlight
+	e.state = StateInFlight
 	q.entries[id] = e
 	q.inFlight = append(q.inFlight, id)
 	return e, QueueOK
@@ -164,15 +210,15 @@ func (q *DispatchQueue) Resume(id string, valid bool) (Entry, QueueReason) {
 	if !ok {
 		return Entry{}, QueueNotFound
 	}
-	if e.State != StateQueued || !e.Recovered {
+	if e.state != StateQueued || !e.recovered {
 		return e, QueueNotQueued
 	}
 	if !valid {
-		e.Resume = ResumeNeeded
+		e.resume = ResumeNeeded
 		q.entries[id] = e
 		return e, QueueResumeReview
 	}
-	e.Resume = ResumeReady
+	e.resume = ResumeReady
 	q.entries[id] = e
 	return e, QueueOK
 }
@@ -183,10 +229,10 @@ func (q *DispatchQueue) Confirm(id string) (Entry, QueueReason) {
 	if !ok {
 		return Entry{}, QueueNotFound
 	}
-	if e.State != StateInFlight {
+	if e.state != StateInFlight {
 		return e, QueueNotQueued
 	}
-	e.State = StateSettled
+	e.state = StateSettled
 	q.entries[id] = e
 	q.removeInFlightLocked(id)
 	return e, QueueOK
@@ -199,10 +245,10 @@ func (q *DispatchQueue) Requeue(id string) (Entry, QueueReason) {
 	if !ok {
 		return Entry{}, QueueNotFound
 	}
-	if e.State != StateInFlight {
+	if e.state != StateInFlight {
 		return e, QueueNotQueued
 	}
-	e.State = StateQueued
+	e.state = StateQueued
 	q.entries[id] = e
 	q.removeInFlightLocked(id)
 	q.order = append(q.order, id)
@@ -216,10 +262,10 @@ func (q *DispatchQueue) Cancel(id string) (Entry, QueueReason) {
 	if !ok {
 		return Entry{}, QueueNotFound
 	}
-	if e.State == StateSettled || e.State == StateCancelled {
+	if e.state == StateSettled || e.state == StateCancelled {
 		return e, QueueNotQueued
 	}
-	e.State = StateCancelled
+	e.state = StateCancelled
 	q.entries[id] = e
 	q.removeFromOrderLocked(id)
 	q.removeInFlightLocked(id)
@@ -266,15 +312,15 @@ func (q *DispatchQueue) InFlightOrder() []string {
 func (q *DispatchQueue) Counts() QueueCounts {
 	var c QueueCounts
 	for _, e := range q.entries {
-		switch e.State {
+		switch e.state {
 		case StateQueued:
-			c.Queued++
+			c.queued++
 		case StateInFlight:
-			c.InFlight++
+			c.inFlight++
 		case StateSettled:
-			c.Settled++
+			c.settled++
 		case StateCancelled:
-			c.Cancelled++
+			c.cancelled++
 		}
 	}
 	return c
@@ -285,8 +331,8 @@ func (q *DispatchQueue) Counts() QueueCounts {
 // terminal entries.
 func (q *DispatchQueue) Snapshot() QueueSnapshot {
 	snap := QueueSnapshot{
-		Order:    append([]string(nil), q.order...),
-		InFlight: append([]string(nil), q.inFlight...),
+		order:    append([]string(nil), q.order...),
+		inFlight: append([]string(nil), q.inFlight...),
 	}
 	seen := map[string]bool{}
 	emit := func(id string) {
@@ -295,7 +341,7 @@ func (q *DispatchQueue) Snapshot() QueueSnapshot {
 		}
 		seen[id] = true
 		if e, ok := q.entries[id]; ok {
-			snap.Entries = append(snap.Entries, e)
+			snap.entries = append(snap.entries, e)
 		}
 	}
 	for _, id := range q.order {
@@ -319,22 +365,22 @@ func (q *DispatchQueue) Snapshot() QueueSnapshot {
 // dropped (M3 is the one-line mutation that deletes it).
 func Reconcile(snap QueueSnapshot) *DispatchQueue {
 	q := NewDispatchQueue()
-	for _, e := range snap.Entries {
+	for _, e := range snap.entries {
 		e := e
-		if e.State == StateInFlight {
+		if e.state == StateInFlight {
 			// A fresh crash boundary reopens whether the in-flight side effect
 			// happened, so even an entry validated before the previous crash
 			// must pass the resume gate again.
-			e.State = StateQueued
-			e.Recovered = true
-			e.Resume = ResumeNeeded
+			e.state = StateQueued
+			e.recovered = true
+			e.resume = ResumeNeeded
 		}
-		q.entries[e.ID] = e
+		q.entries[e.id] = e
 	}
 	// Recovered in-flight heads go first, preserving dispatch order, then the
 	// previously queued tail.
-	q.order = make([]string, 0, len(snap.InFlight)+len(snap.Order))
-	q.order = append(q.order, snap.InFlight...)
-	q.order = append(q.order, snap.Order...)
+	q.order = make([]string, 0, len(snap.inFlight)+len(snap.order))
+	q.order = append(q.order, snap.inFlight...)
+	q.order = append(q.order, snap.order...)
 	return q
 }
