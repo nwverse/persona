@@ -981,8 +981,11 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if res := s.unheardPeersSettled(ctx, agents, provenStopped, last); res != settleTaken {
 			return res
 		}
-		if !heard && taskapp.TurnEndInterrupted(items) && (taskapp.IsLateNativeAbortAfterTurnEnd(items) || s.taskHasNoOpenRound(t.ID)) {
-			return settleRefused // a late native abort after a round already closed or was judged never reopens the task
+		// A late native abort after a round already closed or was judged never reopens the task. One that follows the
+		// last turn's end with nothing in between is refused even when a start was heard, as a told end is below: the
+		// heard turn's own prompt is not in the transcript yet, so the abort is the old turn's, not the heard one's.
+		if taskapp.TurnEndInterrupted(items) && (taskapp.IsLateNativeAbortAfterTurnEnd(items) || !heard && s.taskHasNoOpenRound(t.ID)) {
+			return settleRefused
 		}
 		if !heard {
 			s.logf("task %s: its agent %s/%s ended a turn with no start heard: taken up", t.ID, last.MachineID, short(last.SessionID))
