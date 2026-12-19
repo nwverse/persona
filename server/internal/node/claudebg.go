@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -66,27 +67,20 @@ var claudeBgStatus = map[string]string{
 	"busy": proto.StatusWorking, "idle": proto.StatusIdle, "shell": proto.StatusIdle, "waiting": proto.StatusBlocked,
 }
 
-// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to.
+// parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to. The
+// selection state machine lives in agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
+// the node parkedJob shape the placement code reads.
 func parkedClaudeSessions(procs []claudeProc) map[string]parkedJob {
-	parked, held := map[string]parkedJob{}, map[string]bool{}
-	jobs := map[string]claudeProc{}
+	in := make([]claude.ParkedProcess, 0, len(procs))
 	for _, c := range procs {
-		if c.Kind == "bg" && c.JobID != "" {
-			jobs[c.JobID] = c
-		}
+		in = append(in, claude.NewParkedProcess(c.Kind, c.JobID, c.ParkedJobID, c.SessionID, c.Name))
 	}
-	for _, c := range procs {
-		if c.ParkedJobID != "" {
-			j := jobs[c.ParkedJobID]
-			parked[c.SessionID] = parkedJob{SessionID: j.SessionID, Name: j.Name}
-		} else {
-			held[c.SessionID] = true
-		}
+	core := claude.ParkedSessions(in)
+	out := make(map[string]parkedJob, len(core))
+	for id, j := range core {
+		out[id] = parkedJob{SessionID: j.SessionID(), Name: j.Name()}
 	}
-	for id := range held {
-		delete(parked, id)
-	}
-	return parked
+	return out
 }
 
 // parkedJob is the live background session a parked session went to: its id and name ("" when it is not running).
@@ -270,7 +264,7 @@ func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePa
 		if desktopArchived && !s.Assistant && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			settleDownstreamArchived(&s)
 		}
-		hasActiveCard := n.activeAsks.Active(id) || n.ccPlugins.hasActivePermission(id)
+		hasActiveCard := n.activeAskTable().Active(id) || n.ccPlugins.hasActivePermission(id)
 		hasPublishedAsk := s.Capabilities != nil && s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability (#26490): a record whose
 		// message was taken or whose Held-dialog episode ended on the computer is pruned, so the Approve grant
@@ -434,7 +428,7 @@ func (n *Node) sendOutsidePriority(ctx context.Context, id, text string, images 
 	}
 	pane := outsidePane(c)
 	slash := strings.HasPrefix(strings.TrimSpace(text), "/")
-	if slash && (!ccPluginSafeSlash(text) || ownerDeliveryOf(ctx) == nil || forced != "" || pane != "" || len(images) > 0) {
+	if slash && (!claude.CCPluginSafeSlash(text) || ownerDeliveryOf(ctx) == nil || forced != "" || pane != "" || len(images) > 0) {
 		// Commands require native plugin owner input; the peer inbox and outside tmux route do not run them.
 		return true, refusal(peerCommand, peerCommandMsg, nil)
 	}
@@ -736,14 +730,14 @@ func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) st
 	return mode
 }
 
-// computerWaitKey is where sendOutside leaves, for session.send's answer, that the session took the message while
-// waiting on a dialog only the computer can answer (withComputerWait).
-type computerWaitKey struct{}
+// computerWaitKey is the node-visible alias of the extracted context key where
+// sendOutside leaves, for session.send's answer, that the session took the
+// message while waiting on a dialog only the computer can answer.
+type computerWaitKey = claude.ComputerWaitKey
 
 // withComputerWait gives sendOutside somewhere to say the message waits behind a dialog on the computer.
 func withComputerWait(ctx context.Context) (context.Context, *bool) {
-	w := new(bool)
-	return context.WithValue(ctx, computerWaitKey{}, w), w
+	return claude.WithComputerWait(ctx)
 }
 
 // askTool is Claude Code's question tool.

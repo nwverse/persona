@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,7 +62,7 @@ func (n *Node) sendThroughDesktopApp(ctx context.Context, id, text string, image
 	}
 	slash := strings.HasPrefix(strings.TrimSpace(text), "/")
 	owner := ownerDeliveryOf(ctx) != nil
-	if slash && (!ccPluginSafeSlash(text) || !owner || len(images) > 0) {
+	if slash && (!claude.CCPluginSafeSlash(text) || !owner || len(images) > 0) {
 		// Only safe commands from the owner may try the app's native plugin input after opening.
 		return true, refusal(peerCommand, peerCommandMsg, nil)
 	}
@@ -73,7 +75,7 @@ func (n *Node) sendThroughDesktopApp(ctx context.Context, id, text string, image
 			return true, refusal(desktopOpenFailed, desktopOpenTimeoutMsg, nil)
 		}
 	}
-	if err := openDesktopLink(ctx, "claude://claude.ai/epitaxy/"+local); err != nil {
+	if err := openDesktopLink(ctx, desktop.SessionLink(local)); err != nil {
 		log.Printf("send %s: could not ask the desktop app to open it: %v", id, err)
 		if ctx.Err() != nil {
 			return true, ctx.Err()

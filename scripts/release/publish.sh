@@ -251,18 +251,28 @@ if [ -n "$(git status --porcelain -- server web)" ]; then
   [ -n "${NO_DEPLOY:-}" ] || { echo "server/ or web/ has changes not committed: commit them first" >&2; exit 1; }
   STAMP="$COMMIT-dirty"
 fi
+# Policy gate for every build path, including the independent cli-web-release workflow, which passes no --plan:
+# verify the append-only release-policy ledger, the committed current snapshot and deterministic directed-graph
+# reachability before the expensive web/cross builds. The coupled release-PR chain additionally validates the plan.
+(cd server && go run ./cmd/personad release policy-check)
 OUT=build-publish
 rm -rf "$OUT"
 mkdir -p "$OUT/bin"
 
 # The web client goes into the binary (server/internal/hub/webdist, embedded); the placeholder stays.
 WEBDIST=server/internal/hub/webdist
+# The same build's index of its script files (web/source-offsets.ts) goes into the manager alone, never into web/dist:
+# it names the source file a long frame ran in (server/internal/telemetry/webindex, docs/web/web.md "Telemetry").
+WEBINDEX=server/internal/telemetry/webindex/data/offsets.json
 cleanup() { find "$WEBDIST" -mindepth 1 ! -name README.md -exec rm -rf {} + 2>/dev/null || true; }
-trap cleanup EXIT
+trap 'cleanup; rm -f "$WEBINDEX"' EXIT
+rm -f "$WEBINDEX"
 # The public registry, whatever this machine's npm is set to: package-lock.json resolves there, and a mirror can miss
 # a package (2026-11-06 one lacked elkjs and the release stopped here).
 NPM_REGISTRY="${PERSONA_NPM_REGISTRY:-https://registry.npmjs.org/}"
-(cd web && { [ -d node_modules ] || npm ci --no-audit --no-fund --registry="$NPM_REGISTRY"; } && npm run build) >/dev/null
+(cd web && { [ -d node_modules ] || npm ci --no-audit --no-fund --registry="$NPM_REGISTRY"; } &&
+  PERSONA_WEB_OFFSETS="$PWD/../$WEBINDEX" npm run build) >/dev/null
+[ -s "$WEBINDEX" ] || { echo "the web build wrote no index of its script files ($WEBINDEX)" >&2; exit 1; }
 cleanup
 cp -R web/dist/. "$WEBDIST/"
 # The binaries' privacy scan below reads printable strings, which gzip hides: scan the web client as built first. Then

@@ -66,7 +66,7 @@ func (d agyMetaDirs) matches(previous agyMetaDirs) bool {
 
 func (e *agyMetaEntry) reusable(path string, info os.FileInfo, now time.Time) bool {
 	return e != nil && info != nil && e.path == path && sameAgyFile(info, e.file) && now.Sub(info.ModTime()) > time.Second &&
-		(e.meta.background.nextExpiry.IsZero() || now.Before(e.meta.background.nextExpiry))
+		(e.meta.background.NextExpiry().IsZero() || now.Before(e.meta.background.NextExpiry()))
 }
 
 type agyMetaFiles struct {
@@ -150,15 +150,6 @@ type agyMetaResult struct {
 	readable bool
 }
 
-func firstPositive64(vals ...int64) int64 {
-	for _, v := range vals {
-		if v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
 func firstPositiveInt(vals ...int) int {
 	for _, v := range vals {
 		if v > 0 {
@@ -166,26 +157,6 @@ func firstPositiveInt(vals ...int) int {
 		}
 	}
 	return 0
-}
-
-func clampInt64ToInt(v int64) int {
-	if v <= 0 {
-		return 0
-	}
-	if v > math.MaxInt {
-		return math.MaxInt
-	}
-	return int(v)
-}
-
-func addSaturatingInt(a int, b int64) int {
-	if b <= 0 {
-		return a
-	}
-	if b > math.MaxInt-int64(a) {
-		return math.MaxInt
-	}
-	return a + int(b)
 }
 
 // extractAgyUsage forwards the pure token/usage summary to the execution domain.
@@ -633,7 +604,7 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 		return
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
-		u.background.apply(s)
+		u.background.Apply(s)
 		n.applyAgyActivity(s, u.Turn()) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.Model() != "" {
 			s.Model = u.Model()

@@ -1,6 +1,7 @@
 """Conversation header entry ratchet, including the lazy mount from #31234."""
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,11 +17,28 @@ from ui_governance import slots, web_host_guard as guard
 
 ROOT = Path(__file__).resolve().parents[2]
 CHAT = "web/src/views/chat/"
-HOST = CHAT + "ChatView.tsx"
+SHELL_CHAT = "web/src/views/shell/chat/"
+# 6C-2B1 and 6C-2B2 relocated the composer/status and the remaining conversation/stream/export hosts under
+# views/shell/chat; ordinary helpers and co-located tests stay in CHAT.
+SHELL_CHAT_FILES = frozenset({
+    "ForwardHost.tsx", "ReplyBar.tsx", "Composer.tsx", "ComposerPanel.tsx", "ComposerPinnedTool.tsx",
+    "CollapsibleComposer.tsx", "AgentStatusLine.tsx", "RefinedAgentStatusLine.tsx", "RunningStatusBar.tsx",
+    "StoppedAgentLine.tsx", "ReadOnlyAgentLine.tsx", "ContextRestartNotice.tsx", "QueueStrip.tsx", "QueuePanel.tsx",
+    "ChatView.tsx", "ConversationFrame.tsx", "ChatHeaderActions.tsx", "LeaderTimelineBar.tsx", "Messages.tsx",
+    "MessageStream.tsx", "message-action-model.ts", "message-display-mode.ts", "SelectionMenu.tsx", "Picking.tsx",
+    "share-image.ts", "ExportDialog.tsx", "ExportImage.tsx", "MessageActions.tsx",
+})
+
+
+def chat_path(file):
+    return (SHELL_CHAT if file in SHELL_CHAT_FILES else CHAT) + file
+
+
+HOST = SHELL_CHAT + "ChatView.tsx"
 WEB = slots.local().web
 BINDING = WEB["bindings"]["placements"]
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
-CHILD = CHAT + "Shell.tsx"
+CHILD = SHELL_CHAT + "Shell.tsx"
 TYPESCRIPT = ROOT / "web/node_modules/typescript/lib/typescript.js"
 
 
@@ -50,6 +68,160 @@ class CounterTests(unittest.TestCase):
         self.assertFalse(guard.violations([shown], [gated]))
         self.assertEqual(len(guard.violations([shown], [gated, gated])), 1)
         self.assertEqual(len(guard.violations([shown, gated], [shown, shown])), 1)
+
+
+class PathCanonTests(unittest.TestCase):
+    """Cross-directory moves must compare equal after one unified normalization choke point."""
+
+    SIDEBAR_OLD = "web/src/views/Sidebar.tsx"
+    SIDEBAR_NEW = "web/src/views/shell/navigation/Sidebar.tsx"
+    HOST_OLD = "web/src/views/FooHost.tsx"
+    HOST_NEW = "web/src/views/shell/FooHost.tsx"
+    LAZY = "web/src/LazyOverlay.tsx"
+
+    def canon(self, renames, *known):
+        paths = set(known)
+        for old, new in renames.items():
+            paths.update((old, new))
+        return guard.PathCanon(renames, paths)
+
+    def test_target_specifier_is_resolved_and_mapped_through_the_move_table(self):
+        canon = self.canon({self.SIDEBAR_OLD: self.SIDEBAR_NEW})
+        before = canon.canon_target("web/src/App.tsx", "./views/Sidebar#Sidebar")
+        after = canon.canon_target("web/src/App.tsx", "./views/shell/navigation/Sidebar#Sidebar")
+        self.assertEqual(before, after)
+        self.assertEqual(before, "web/src/views/shell/navigation/Sidebar#Sidebar")
+
+    def test_depth_change_of_a_moved_declarer_resolves_to_the_same_module(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW}, self.LAZY)
+        before = canon.canon_target(self.HOST_OLD, "../LazyOverlay#LazyOverlay")
+        after = canon.canon_target(self.HOST_NEW, "../../LazyOverlay#LazyOverlay")
+        self.assertEqual(before, after)
+        self.assertEqual(before, "web/src/LazyOverlay#LazyOverlay")
+
+    def test_chain_renames_follow_to_the_final_destination(self):
+        canon = self.canon({
+            "web/src/views/A.tsx": "web/src/views/shell/A.tsx",
+            "web/src/views/shell/A.tsx": "web/src/views/shell/navigation/A.tsx",
+        })
+        self.assertEqual(canon.canon_path("web/src/views/A.tsx"),
+                         "web/src/views/shell/navigation/A.tsx")
+        self.assertEqual(canon.canon_path("web/src/views/shell/A.tsx"),
+                         "web/src/views/shell/navigation/A.tsx")
+
+    def test_surface_owner_path_and_identity_are_canonicalized(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW})
+        entry = guard.Entry(
+            surface=f"Core UI in {self.HOST_OLD}", identity="FooToggle", guarded=False,
+            path=self.HOST_OLD, line=12, target="../LazyOverlay#LazyOverlay")
+        canonical = canon.entry(entry)
+        self.assertEqual(canonical.path, self.HOST_NEW)
+        self.assertIn(self.HOST_NEW, canonical.surface)
+        self.assertNotIn(self.HOST_OLD, canonical.surface)
+        self.assertEqual(canonical.target, "web/src/LazyOverlay#LazyOverlay")
+
+    def test_filter_text_rewrites_import_and_typeof_import_specifiers(self):
+        canon = self.canon({self.SIDEBAR_OLD: self.SIDEBAR_NEW})
+        cases = (
+            ('lazy(() => import("./views/Sidebar"))',
+             'lazy(() => import("web/src/views/shell/navigation/Sidebar"))'),
+            ('typeof import("./views/Sidebar")',
+             'typeof import("web/src/views/shell/navigation/Sidebar")'),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(canon.canon_text("web/src/App.tsx", text), expected)
+
+    def test_filter_counter_keys_match_across_a_move(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW}, self.LAZY)
+        before = Counter({(self.HOST_OLD, 'root loader import("../LazyOverlay")'): 1})
+        after = Counter({(self.HOST_NEW, 'root loader import("../../LazyOverlay")'): 1})
+        old_keys, new_keys = canon.filters(before), canon.filters(after)
+        self.assertEqual(old_keys, new_keys)
+        self.assertFalse(old_keys - new_keys)
+
+    def test_pure_move_entries_compare_equal_in_violations(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW}, self.LAZY)
+        before = [guard.Entry(
+            surface=f"Core UI in {self.HOST_OLD}", identity="FooToggle", guarded=False,
+            path=self.HOST_OLD, line=10, target="../LazyOverlay#LazyOverlay")]
+        after = [guard.Entry(
+            surface=f"Core UI in {self.HOST_NEW}", identity="FooToggle", guarded=False,
+            path=self.HOST_NEW, line=10, target="../../LazyOverlay#LazyOverlay")]
+        self.assertEqual(guard.violations(before, after, canon=canon), [])
+
+    def test_new_control_smuggled_into_a_move_is_still_reported(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW}, self.LAZY)
+        before = [guard.Entry(
+            surface=f"Core UI in {self.HOST_OLD}", identity="FooToggle", guarded=False,
+            path=self.HOST_OLD, line=10, target="../LazyOverlay#LazyOverlay")]
+        after = before + [guard.Entry(
+            surface=f"Core UI in {self.HOST_NEW}", identity="SecretButton", guarded=False,
+            path=self.HOST_NEW, line=40)]
+        failures = guard.violations(before, after, canon=canon)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("SecretButton", failures[0])
+        self.assertIn("new permanent", failures[0])
+
+    def test_removed_control_during_a_move_is_reported_as_migration_loss(self):
+        canon = self.canon({self.HOST_OLD: self.HOST_NEW}, self.LAZY)
+        old_control = guard.Entry(
+            surface=f"Core UI in {self.HOST_OLD}", identity="FooToggle", guarded=False,
+            path=self.HOST_OLD, line=10, target="../LazyOverlay#LazyOverlay")
+        before = [old_control, guard.Entry(
+            surface=f"Core UI in {self.HOST_OLD}", identity="BarButton", guarded=False,
+            path=self.HOST_OLD, line=11)]
+        after = [old_control]
+        failures = guard.violations(before, after, canon=canon)
+        self.assertTrue(any("migration loses BarButton" in line for line in failures), failures)
+
+    def test_without_a_canon_the_legacy_behavior_is_unchanged(self):
+        entry = guard.Entry("toolbar", "Foo", False, HOST, 3)
+        self.assertFalse(guard.violations([entry], [entry]))
+        self.assertEqual(len(guard.violations([entry], [entry, entry])), 1)
+
+    def test_same_module_equates_either_spelling_of_a_move(self):
+        old, new = "web/src/views/chat/ChatView.tsx", "web/src/views/shell/chat/ChatView.tsx"
+        canon = self.canon({old: new}, old, new)
+        self.assertTrue(canon.same_module(old, new))
+        self.assertTrue(canon.same_module(new, old))
+        self.assertTrue(canon.same_module(old, old))
+        self.assertTrue(canon.same_module(new, new))
+
+    def test_same_module_follows_rename_chains(self):
+        canon = self.canon({
+            "web/src/views/A.tsx": "web/src/views/shell/A.tsx",
+            "web/src/views/shell/A.tsx": "web/src/views/shell/navigation/A.tsx",
+        })
+        self.assertTrue(canon.same_module("web/src/views/A.tsx",
+                                         "web/src/views/shell/navigation/A.tsx"))
+
+    def test_same_module_rejects_an_unrelated_same_stem_file(self):
+        # The precise rename-key comparison must not collapse two same-named files in different
+        # directories that are not endpoints of one move (unlike the stem fallback in canon_path).
+        canon = self.canon({"web/src/views/chat/ChatView.tsx":
+                            "web/src/views/shell/chat/ChatView.tsx"})
+        self.assertFalse(canon.same_module("web/src/views/other/ChatView.tsx",
+                                           "web/src/views/shell/chat/ChatView.tsx"))
+        self.assertFalse(canon.same_module("web/src/views/chat/ChatView.tsx",
+                                           "web/src/views/chat/ReadOnlyChatView.tsx"))
+        self.assertFalse(canon.same_module("", "web/src/views/shell/chat/ChatView.tsx"))
+
+    def test_seam_host_matches_is_exact_without_a_canon(self):
+        host = "web/src/views/chat/ChatView.tsx"
+        self.assertTrue(guard.seam_host_matches(host, host))
+        self.assertFalse(guard.seam_host_matches(
+            "web/src/views/shell/chat/ChatView.tsx", host))
+        self.assertFalse(guard.seam_host_matches(None, host))
+        self.assertFalse(guard.seam_host_matches(host, None))
+
+    def test_seam_host_matches_uses_the_move_table(self):
+        old, new = "web/src/views/chat/ChatView.tsx", "web/src/views/shell/chat/ChatView.tsx"
+        canon = self.canon({old: new}, old, new)
+        self.assertTrue(guard.seam_host_matches(new, old, canon))
+        self.assertTrue(guard.seam_host_matches(old, new, canon))
+        # A different module must still not match, so the seam gate stays fail-closed.
+        self.assertFalse(guard.seam_host_matches("web/src/views/chat/Composer.tsx", old, canon))
 
 
 @unittest.skipUnless(TYPESCRIPT.is_file(), "requires npm ci in web (the scripts-only lane has no Web install)")
@@ -84,7 +256,7 @@ class WebHostTests(unittest.TestCase):
             self.assertIn(name, "\n".join(failures))
 
     def test_unregistered_core_surfaces_and_action_changes(self):
-        path = CHAT + "Composer.tsx"
+        path = SHELL_CHAT + "Composer.tsx"
         for before, after in [
             ("", (ROOT / (CHAT + "FollowUpModeToggle.tsx")).read_text(encoding="utf-8")),
             ("", "const view = <FeatureToggle />"),
@@ -117,6 +289,31 @@ class WebHostTests(unittest.TestCase):
         old, filters = guard.page_entries(before, self.parse, owners, catalog)
         new, kept = guard.page_entries(after, self.parse, owners, catalog)
         return guard.violations(old, new) or filters - kept
+
+    def test_lazy_loader_filter_survives_a_specifier_move_but_not_deletion(self):
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        app = "web/src/App.tsx"
+        before = (
+            'import React from "react";\n'
+            "const SidebarPeek = React.lazy(() => import(\"./views/SidebarPeek\"));\n"
+            "function Shell() { return <SidebarPeek />; }\n"
+        )
+        after = before.replace("./views/SidebarPeek", "./views/shell/overlays/SidebarPeek")
+        old_entries, old_filters = guard.page_entries({app: before}, self.parse, owners, catalog)
+        new_entries, new_filters = guard.page_entries({app: after}, self.parse, owners, catalog)
+        renames = {"web/src/views/SidebarPeek.tsx":
+                   "web/src/views/shell/overlays/SidebarPeek.tsx"}
+        canon = guard.PathCanon(renames, set(renames) | {
+            "web/src/views/SidebarPeek.tsx",
+            "web/src/views/shell/overlays/SidebarPeek.tsx", app})
+        # A pure specifier rewrite normalizes both the entries and the embedded filter text.
+        self.assertEqual(guard.violations(old_entries, new_entries, canon=canon), [])
+        self.assertEqual(canon.filters(old_filters), canon.filters(new_filters))
+        deleted = before.replace(
+            'const SidebarPeek = React.lazy(() => import("./views/SidebarPeek"));\n', "")
+        _, deleted_filters = guard.page_entries({app: deleted}, self.parse, owners, catalog)
+        self.assertTrue(canon.filters(old_filters) - canon.filters(deleted_filters))
 
     def test_module_descriptors_cannot_grant_themselves_a_shell_slot(self):
         voice = "web/src/modules/voice/module.ts"
@@ -184,7 +381,7 @@ class WebHostTests(unittest.TestCase):
         for path, old, new in (
             ("App.tsx", 'narrow && <ShellLive place="top" />', "false"),
             ("App.tsx", "{ idle: true }", "{ idle: false }"),
-            ("views/side-panel-chunks.ts", 'import("./SidePanel")', 'import("./OtherPanel")'),
+            ("views/shell/overlays/side-panel-chunks.ts", 'import("./SidePanel")', 'import("./OtherPanel")'),
             ("views/UsageBars.tsx", "lazyDialog<", "eagerDialog<"),
             ("views/assistant/Tasks.tsx", "activeTray && (", "true && ("),
         ):
@@ -200,7 +397,7 @@ class WebHostTests(unittest.TestCase):
             'export * from "/src/views/./shell/root-overlays.ts";',
             'const load = () => import("../../views/shell/root-overlays");',
             'import { registerContextCommands as add } from "../../lib/palette"; add(commands);',
-            'import { IncomingCallHost as Call } from "../../views/assistant/IncomingCallHost"; const view = <Call />;',
+            'import { IncomingCallHost as Call } from "../../views/shell/overlays/IncomingCallHost"; const view = <Call />;',
             'const entry = { role: "root-overlay", region: "core/shell.side-panel" };',
             'ReactDOM.createPortal(<Reminder />, document.body)',
             'createRoot(document.body).render(<Reminder />)',
@@ -232,20 +429,20 @@ class WebHostTests(unittest.TestCase):
             ("ContextRestartNotice.tsx", "disabled={starting}", "disabled={hidden || starting}"),
         ):
             with self.subTest(file=file, old=old):
-                path = CHAT + file
+                path = chat_path(file)
                 source = (ROOT / path).read_text(encoding="utf-8")
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
 
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
-            (CHAT + "message-display-mode.ts", "chrome.showLeaderTimeline", "true"),
-            (CHAT + "message-display-mode.ts", 'placements.visibility[id] === "pinned"', "true"),
-            (CHAT + "ChatView.tsx", "main: isMain, leaderTimelineMode,", 'main: isMain, leaderTimelineMode: "full",'),
+            (chat_path("message-display-mode.ts"), "chrome.showLeaderTimeline", "true"),
+            (chat_path("message-display-mode.ts"), 'placements.visibility[id] === "pinned"', "true"),
+            (chat_path("ChatView.tsx"), "main: isMain, leaderTimelineMode,", 'main: isMain, leaderTimelineMode: "full",'),
             (CHAT + "SegmentView.tsx", "useMessageProcessBlocks()", "DEFAULT_MESSAGE_PROCESS_BLOCKS"),
-            (CHAT + "MessageActions.tsx", "showsTurnUsage(footerPlacements)", "true"),
-            (CHAT + "ReplyBar.tsx", "showsTurnUsage(placements)", "override || showsTurnUsage(placements)"),
-            (CHAT + "LeaderTimelineBar.tsx", "</Button>", "</Button><Button onClick={expand}>Extra</Button>"),
+            (chat_path("MessageActions.tsx"), "showsTurnUsage(footerPlacements)", "true"),
+            (SHELL_CHAT + "ReplyBar.tsx", "showsTurnUsage(placements)", "override || showsTurnUsage(placements)"),
+            (chat_path("LeaderTimelineBar.tsx"), "</Button>", "</Button><Button onClick={expand}>Extra</Button>"),
             ("web/src/lib/turns.ts", "mainFullFold || leaderFold", "true"),
         ):
             with self.subTest(path=path, old=old):
@@ -258,7 +455,7 @@ class WebHostTests(unittest.TestCase):
         for file, component in (("MessageActions", "MessageActions"), ("SelectionMenu", "SelectionMenu"),
                                 ("Picking", "PickBar"), ("ExportDialog", "ExportDialogView"),
                                 ("ExportImage", "ExportImage")):
-            path = CHAT + file + ".tsx"
+            path = chat_path(file + ".tsx")
             with self.subTest(path=path):
                 source = 'function ' + component + '() { return <div>%s</div> }'
                 if file == "MessageActions":
@@ -282,7 +479,7 @@ class WebHostTests(unittest.TestCase):
             ("share-image.ts", "mountShareImage(source);", "mountShareImage(source); mountShareImage(source);"),
         ):
             with self.subTest(file=file):
-                path = CHAT + file
+                path = chat_path(file)
                 source = (ROOT / path).read_text(encoding="utf-8")
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
@@ -303,7 +500,7 @@ class WebHostTests(unittest.TestCase):
                 self.assertNotIn("showLeaderTimeline", guard.banner_placements(lambda paths: changed, self.parse))
 
     def test_banner_slots_count_passive_strips_and_keep_the_transcript_separate(self):
-        frame = CHAT + "ConversationFrame.tsx"
+        frame = chat_path("ConversationFrame.tsx")
         source = (ROOT / frame).read_text(encoding="utf-8")
         for replacement in ("<ReleaseNotice />", "{active && <SyncStrip />}", "<div>New banner</div>"):
             with self.subTest(replacement=replacement):
@@ -319,7 +516,7 @@ class WebHostTests(unittest.TestCase):
         self.assertTrue(self.page_diff(before, {HOST: page % ("<aside>Info</aside><Extra />", "")}))
 
     def test_banner_conjunctions_do_not_split_alternatives_or_negations(self):
-        frame = CHAT + "ConversationFrame.tsx"
+        frame = chat_path("ConversationFrame.tsx")
         source = 'export function ConversationFrame() { return %s && <Notice /> }'
         before = {frame: source % "enabled && !(busy && locked) && (embedded || !hidden)"}
         stricter = source % "((embedded || !hidden) && enabled) && hasItems && !(busy && locked)"
@@ -331,7 +528,7 @@ class WebHostTests(unittest.TestCase):
                 self.assertTrue(self.page_diff(before, {frame: source % exposed}))
 
     def test_frame_keeps_visibility_inherited_from_its_mount(self):
-        frame = CHAT + "ConversationFrame.tsx"
+        frame = chat_path("ConversationFrame.tsx")
         page = header(imports='import { ConversationFrame } from "./ConversationFrame";')
         page += 'const page = %s<ConversationFrame />;'
         source = 'export function ConversationFrame() { return enabled && <Notice /> }'
@@ -647,7 +844,7 @@ export function DetailDialog({ taskId }) {
         # a same-file or imported child component. Only close/dismiss stay name-atomic there.
         catalog = slots.local()
         owners = guard.discovery.Ownership("")
-        host = "web/src/views/chat/MessageStream.tsx"
+        host = "web/src/views/shell/chat/MessageStream.tsx"
         ordinary = "web/src/views/assistant/DetailBody.tsx"
 
         def violations_for(path, source, read=None):
@@ -667,7 +864,7 @@ export function DetailDialog({ taskId }) {
 
         # The imported-child reachability check must apply the same narrow rule to the managed host.
         child = "web/src/views/chat/RetryControl.tsx"
-        imported = ('import { RetryControl } from "./RetryControl";\n'
+        imported = ('import { RetryControl } from "../../chat/RetryControl";\n'
                     'export function MessageStream() { return <RetryControl />; }\n')
         child_retry = 'export function RetryControl({ onRetry }) {\n  return <Button onClick={onRetry}>Retry</Button>;\n}\n'
 
@@ -778,7 +975,7 @@ export function TypeSelect({ types, value, onChange }) {
                                         any(value.startswith(name + ":") for _, value in filters), name)
                     elif name in catalog.message_hosts.get(path, ()):
                         self.assertIn(name, mounts)
-                    elif path in (CHAT + "message-action-model.ts", CHAT + "message-display-mode.ts", "web/src/lib/turns.ts"):
+                    elif path in (chat_path("message-action-model.ts"), chat_path("message-display-mode.ts"), "web/src/lib/turns.ts"):
                         # A projection can own an authorization check without rendering a control.
                         self.assertTrue(any(value.startswith(name + ":") for _, value in filters), name)
                     else:
@@ -792,7 +989,7 @@ export function TypeSelect({ types, value, onChange }) {
                         self.assertIn(location, surfaces)
 
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
-        for path in ("web/src/ui/MessageBody.tsx", "web/src/views/chat/MessageStream.tsx"):
+        for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):
             before = {path: 'const Note = () => <span>Example</span>'}
             for attr in ('data-badge="new"', 'role="status"', 'placementId={MESSAGE_ANSWER_BODY}'):
                 with self.subTest(path=path, attr=attr):
@@ -800,7 +997,7 @@ export function TypeSelect({ types, value, onChange }) {
             self.assertFalse(self.page_diff(before, {path: 'const Note = () => <em className="prose">New text</em>'}))
 
     def test_conversation_marks_keep_their_projection_and_multiplicity(self):
-        path = "web/src/views/ConversationRowDecorations.tsx"
+        path = "web/src/views/shell/navigation/ConversationRowDecorations.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
         icon = '<Icon name="target" size={11} stroke={1.9} />'
         self.assertEqual(source.count(icon), 1)
@@ -815,7 +1012,7 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertFalse(self.page_diff({path: source}, {path: restyled}))
 
     def test_conversation_row_callers_still_reject_bare_marks(self):
-        for path in ("web/src/views/SidebarRows.tsx", "web/src/views/assistant/AllChatsPopover.tsx"):
+        for path in ("web/src/views/shell/navigation/SidebarRows.tsx", "web/src/views/shell/navigation/AllChatsPopover.tsx"):
             source = (ROOT / path).read_text(encoding="utf-8")
             anchor = "{renderConversationRowDecorations("
             self.assertEqual(source.count(anchor), 1)
@@ -827,13 +1024,13 @@ export function TypeSelect({ types, value, onChange }) {
             self.assertFalse(self.page_diff({path: source}, {path: restyled}))
 
     def test_search_and_button_artwork_are_outside_the_conversation_row(self):
-        path = "web/src/views/assistant/AllChatsPopover.tsx"
+        path = "web/src/views/shell/navigation/AllChatsPopover.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
         edited = source.replace('<Icon name="search"', '<Icon name="hint" /><Icon name="search"')
         edited = edited.replace('<Icon name="list"', '<Icon name="other" /><Icon name="list"')
         self.assertNotEqual(source, edited)
         self.assertFalse(self.page_diff({path: source}, {path: edited}))
-        path = "web/src/views/SidebarRows.tsx"
+        path = "web/src/views/shell/navigation/SidebarRows.tsx"
         row = '''function SessionRow() { return <a>{title}%s<button onClick={open}>%s</button></a> }
                  function NavRow() { const link = <a>%s{title}</a>; return link }'''
         icon = '<Icon name="sparkle" />'
@@ -841,7 +1038,7 @@ export function TypeSelect({ types, value, onChange }) {
                                         {path: row % ("<span aria-hidden>" + icon + "</span>", icon, icon)}))
 
     def test_busy_follow_up_beside_stop_32579(self):
-        path = CHAT + "Composer.tsx"
+        path = SHELL_CHAT + "Composer.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
         stop = "{showStop && <StopButton stopping={stopping} onStop={onStop!} />}"
         self.assertEqual(source.count(stop), 1)
@@ -860,11 +1057,11 @@ export function TypeSelect({ types, value, onChange }) {
              "id === MESSAGE_ANSWER_BODY || id === MESSAGE_THINKING_BLOCK", "fullOrder.filter"),
             ("web/src/views/inbox/InboxBar.tsx", "onClick={menu.open}", "onClick={exportAll}", "page-toolbar"),
             ("web/src/views/inbox/InboxList.tsx", "markFromRow(it, !done)", "exportItem(it)", "row-actions"),
-            ("web/src/views/ConversationRowDecorations.tsx", "data-direction-indicator",
+            ("web/src/views/shell/navigation/ConversationRowDecorations.tsx", "data-direction-indicator",
              "onClick={openDirection} data-direction-indicator", "conversation-row/react/bindings/renderConversationRowDecorations"),
-            ("web/src/views/SidebarRows.tsx", "{renderConversationRowDecorations(",
+            ("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations(",
              "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/link"),
-            ("web/src/views/assistant/AllChatsPopover.tsx", "{renderConversationRowDecorations(",
+            ("web/src/views/shell/navigation/AllChatsPopover.tsx", "{renderConversationRowDecorations(",
              "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/AllChatsPopover"),
             ("web/src/views/AgentRowMenu.tsx", "onSelect: () => onRename(s)", "onSelect: null", "context-menu"),
             ("web/src/views/extensions/ExtensionPlaces.tsx", "onLinkClick(e, to)", "exportCard(e, to)", "bindings/head"),
@@ -973,7 +1170,7 @@ export function TypeSelect({ types, value, onChange }) {
             ("web/src/views/agent-menu-layout.ts", "const top = ["),
             (CHAT + "SessionReviewMenuItem.tsx", "const items: ReviewItem[] = ["),
             (CHAT + "TimelineHighlightsMenuItem.tsx", "const items: HighlightsItem[] = ["),
-            (CHAT + "ComposerPanel.tsx", 'const actions: Extract<Entry, { kind: "action" }>[] = ['),
+            (SHELL_CHAT + "ComposerPanel.tsx", 'const actions: Extract<Entry, { kind: "action" }>[] = ['),
         ]:
             with self.subTest(path=path, marker=marker):
                 source = (ROOT / path).read_text(encoding="utf-8")
@@ -983,7 +1180,7 @@ export function TypeSelect({ types, value, onChange }) {
                 self.check({HOST: header(), path: added}, {path: added.replace('label: "Old"', 'label: "New"')})
 
     def test_real_composer_toolbar_rejects_an_extra_control(self):
-        path = CHAT + "Composer.tsx"
+        path = SHELL_CHAT + "Composer.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
         marker = "{composerPlacements.leadingPermission && leading}"
         self.assertEqual(source.count(marker), 1)
@@ -1013,7 +1210,7 @@ export function TypeSelect({ types, value, onChange }) {
                 changed = page.replace(marker, marker + "<Button />" if marker.startswith("end") else "<Button />" + marker)
                 self.check(before, {path: changed}, "Button")
         self.check(before, {path: page.replace("{Directory &&", "<Button />{Directory &&")})
-        path = CHAT + "MessageActions.tsx"
+        path = chat_path("MessageActions.tsx")
         source = (ROOT / path).read_text(encoding="utf-8")
         extra = 'out.push({key: "extra", onSelect: open});'
         self.check({HOST: header(), path: source}, {path: source.replace("return out;", extra + "return out;")}, "extra")
@@ -1054,7 +1251,7 @@ export function TypeSelect({ types, value, onChange }) {
         before = {
             HOST: header('<Suspense><Tools /></Suspense>', imports='''
                 const Tools = React.lazy(() => import("./tools").then(mod => ({default: mod.Panel})));'''),
-            CHAT + "tools/index.ts": 'export { Shell as Panel } from "../Shell";',
+            SHELL_CHAT + "tools/index.ts": 'export { Shell as Panel } from "../Shell";',
             CHILD: 'export const Shell = () => <span />;',
         }
         self.check(before, {CHILD: '''export const Shell = () => <><IconButton icon="pin" />
@@ -1082,13 +1279,13 @@ export function TypeSelect({ types, value, onChange }) {
             with self.subTest(added=added):
                 after_bar = bar.replace(
                     "</div>", f'<button onClick={{{added}}}>New</button></div>')
-                failures = guard.compare({HOST: host, CHAT + "ExtraBar.tsx": bar},
-                                         {HOST: host, CHAT + "ExtraBar.tsx": after_bar})
+                failures = guard.compare({HOST: host, SHELL_CHAT + "ExtraBar.tsx": bar},
+                                         {HOST: host, SHELL_CHAT + "ExtraBar.tsx": after_bar})
                 self.assertTrue(any(added in failure for failure in failures), failures)
         # A genuine dismiss action added inside the same lazy bar stays exempt.
         dismiss_bar = bar.replace("</div>", '<button onClick={close}>X</button></div>')
-        self.assertEqual(guard.compare({HOST: host, CHAT + "ExtraBar.tsx": bar},
-                                       {HOST: host, CHAT + "ExtraBar.tsx": dismiss_bar}), [])
+        self.assertEqual(guard.compare({HOST: host, SHELL_CHAT + "ExtraBar.tsx": bar},
+                                       {HOST: host, SHELL_CHAT + "ExtraBar.tsx": dismiss_bar}), [])
 
     def test_new_lazy_action_bar_and_direct_named_return_are_caught(self):
         base = {HOST: header()}
@@ -1096,14 +1293,14 @@ export function TypeSelect({ types, value, onChange }) {
         bare = 'const ExtraBar = lazy(() => import("./ExtraBar"));'
         default_bar = 'export default function ExtraBar() { return <button onClick={exportAll} />; }'
         failures = guard.compare(base, {HOST: header("<ExtraBar />", imports=bare),
-                                        CHAT + "ExtraBar.tsx": default_bar})
+                                        SHELL_CHAT + "ExtraBar.tsx": default_bar})
         self.assertTrue(any("ExtraBar" in f for f in failures), failures)
         self.assertTrue(any("exportAll" in f for f in failures), failures)
         # The direct `.then(m => m.ExtraBar)` named-return form must resolve the named child too.
         named = 'const ExtraBar = lazy(() => import("./ExtraBar").then((m) => m.ExtraBar));'
         named_bar = 'export function ExtraBar() { return <button onClick={exportAll} />; }'
         failures = guard.compare(base, {HOST: header("<ExtraBar />", imports=named),
-                                        CHAT + "ExtraBar.tsx": named_bar})
+                                        SHELL_CHAT + "ExtraBar.tsx": named_bar})
         self.assertTrue(any("exportAll" in f for f in failures), failures)
 
     def test_lazy_import_edge_is_parsed_without_a_disk_tree(self):
@@ -1142,13 +1339,13 @@ export function TypeSelect({ types, value, onChange }) {
     def test_nested_reexport_and_reachable_component_only(self):
         before = {
             HOST: header('<Tools />', imports='import Tools from "./tools";'),
-            CHAT + 'tools.ts': 'export {default} from "./Shell";',
+            SHELL_CHAT + 'tools.ts': 'export {default} from "./Shell";',
             CHILD: '''import {Leaf} from "./parts";
                 const Shell = () => <Leaf />; export default React.memo(Shell);''',
-            CHAT + 'parts.ts': 'export * from "./Leaf";',
-            CHAT + 'Leaf.tsx': 'export function Leaf() { return null; }',
+            SHELL_CHAT + 'parts.ts': 'export * from "./Leaf";',
+            SHELL_CHAT + 'Leaf.tsx': 'export function Leaf() { return null; }',
         }
-        self.check(before, {CHAT + 'Leaf.tsx': '''export function Leaf() {
+        self.check(before, {SHELL_CHAT + 'Leaf.tsx': '''export function Leaf() {
             const content = <button data-testid="jump" />;
             return <div>{content}</div>;
         }'''}, "jump")
@@ -1198,7 +1395,7 @@ export function TypeSelect({ types, value, onChange }) {
         after = source.replace('<MenuItem testId="move" />', '').replace('items={items} />',
             'items={items}><MenuItem testId="move" /></Menu>')
         self.check({HOST: source}, {HOST: after}, 'overflow')
-        path = CHAT + "ChatHeaderActions.tsx"
+        path = chat_path("ChatHeaderActions.tsx")
         renderer = (ROOT / path).read_text(encoding="utf-8")
         self.check({HOST: source, path: renderer}, {path: renderer.replace("{list.map", "<Button />{list.map")}, "Button")
 
@@ -1214,7 +1411,7 @@ export function TypeSelect({ types, value, onChange }) {
 
     def test_header_caller_aliases_actions_panel_and_ordinary_headers(self):
         caller = 'web/src/views/Caller.tsx'
-        source = '''import {ChatView as Conversation, Header as Bar} from "./chat/ChatView";
+        source = '''import {ChatView as Conversation, Header as Bar} from "./shell/chat/ChatView";
             import {Header} from "./unrelated";
             function Screen() {
               const rows = [{key: "old", onSelect: open}];
@@ -1230,14 +1427,14 @@ export function TypeSelect({ types, value, onChange }) {
         self.check(before, {caller: source.replace('<OpenPageButton />', '<NewButton />')}, 'NewButton')
         self.check(before, {caller: source.replace('<Existing />', '<><Existing /><Suspense><Extra /></Suspense></>')}, 'Extra')
         self.check(before, {caller: source.replace('<Other />', '<button />').replace('onSelect: open', 'onSelect: () => save()')}, 'save')
-        self.check({HOST: header()}, {caller: '''import {ChatView} from "./chat/ChatView";
+        self.check({HOST: header()}, {caller: '''import {ChatView} from "./shell/chat/ChatView";
             export function Screen() { return <ChatView embedded headerActions={<Hidden />} />; }'''})
-        self.check({HOST: header()}, {caller: '''import {ChatView} from "./chat/ChatView";
+        self.check({HOST: header()}, {caller: '''import {ChatView} from "./shell/chat/ChatView";
             export function Screen() { return <ChatView embedded={compact} headerActions={<Launch />} />; }'''}, 'Launch')
 
     def test_panel_page_launcher_is_a_control_not_an_independent_page(self):
         path = 'web/src/views/assistant/TaskPanel.tsx'
-        before = {HOST: header(), path: '''import {ChatView} from "../chat/ChatView";
+        before = {HOST: header(), path: '''import {ChatView} from "../shell/chat/ChatView";
             function AgentPanel() { return <ChatView panel={{openPage: <OpenAgentPage />}} />; }
             function OpenAgentPage() { return <IconButton icon="chat" />; }'''}
         self.check(before, {path: before[path].replace('icon="chat"', 'icon="edit"')})
@@ -1326,8 +1523,177 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertEqual(base["hookAliases"]["ChatView"], "web/src/views/chat/SeamBaseHost.tsx")
         self.assertEqual(merged["hookAliases"]["ChatView"], "web/src/views/chat/SeamMergedHost.tsx")
 
+    # --- Move-aware seam-alias matching (6C-2B2-prep) ---------------------------------------------
+    # Explicit pre/post-move spellings: the module-level HOST alias follows the current tree, while
+    # this fixture must name both endpoints of one move regardless of which side main now records.
+    SEAM_MOVE_CALLER = "web/src/views/SeamMoveCaller.tsx"
+    SEAM_MOVE_MODULE = "web/src/views/chat/chat-surface.tsx"
+    SEAM_MOVE_HOST_OLD = CHAT + "ChatView.tsx"
+    SEAM_MOVE_HOST_NEW = SHELL_CHAT + "ChatView.tsx"
+
+    @staticmethod
+    def _seam_move_host_source():
+        # A valid Header slot; the supplied controls come from the caller, not this host.
+        return ("function Header() { return <header><ChatHeaderActions actions={toolbar} /></header>; }\n"
+                "export function ChatView() { return <Header />; }\n")
+
+    @classmethod
+    def _seam_move_caller(cls, extra="", keep=True):
+        keep_button = '<button id="keep-action" onClick={keepAction}>Keep</button>' if keep else ""
+        children = keep_button + extra
+        return ('import { useChatSurface } from "./chat/chat-surface";\n'
+                "export function SeamMoveCaller() {\n"
+                "  const { ChatView } = useChatSurface();\n"
+                "  return <ChatView headerActions={<>" + children + "</>} />;\n"
+                "}\n")
+
+    def _seam_move_setup(self, config_host):
+        renames = {self.SEAM_MOVE_HOST_OLD: self.SEAM_MOVE_HOST_NEW}
+        canon = guard.PathCanon(
+            renames, {self.SEAM_MOVE_HOST_OLD, self.SEAM_MOVE_HOST_NEW,
+                      self.SEAM_MOVE_MODULE, self.SEAM_MOVE_CALLER})
+        catalog = slots.local()
+        config = guard.host_config(WEB, catalog)
+        config["container"] = {**WEB["container"], "path": config_host}
+        config["pathRenames"] = dict(renames)
+        return renames, canon, config
+
+    def _seam_move_snapshot(self, parse, canon, config, config_host, side, caller_source):
+        old, new = self.SEAM_MOVE_HOST_OLD, self.SEAM_MOVE_HOST_NEW
+        seam, caller = self.SEAM_MOVE_MODULE, self.SEAM_MOVE_CALLER
+        host_source = self._seam_move_host_source()
+        if side == "base":
+            # The base tree still owns the host at the old path and the seam re-exports it there.
+            physical = {
+                caller: caller_source,
+                seam: 'export { ChatView } from "./ChatView";\n',
+                old: host_source,
+            }
+        else:
+            # The merged tree moved the host and rewrote the seam specifier; the caller is untouched.
+            physical = {
+                caller: caller_source,
+                seam: 'export { ChatView } from "../shell/chat/ChatView";\n',
+                new: host_source,
+            }
+
+        def read(paths):
+            result = {}
+            for path in paths:
+                if path in physical:
+                    result[path] = physical[path]
+                elif path == config_host:
+                    # A catalog pass may label the moved root under its single-sided spelling; serve the
+                    # same host content under that label, mirroring check()'s move relabelling reader.
+                    result[path] = host_source
+            return result
+
+        return guard.snapshot(read, parse, [caller], config, canon=canon)
+
+    def test_moved_container_seam_alias_keeps_unchanged_callers_clean(self):
+        # Both catalog spellings must compare cleanly: the pass whose config carries the old path reads
+        # the new tree and vice versa, exactly the two cross-side snapshots that dropped the seam.
+        caller_source = self._seam_move_caller()
+        for config_host in (self.SEAM_MOVE_HOST_OLD, self.SEAM_MOVE_HOST_NEW):
+            with self.subTest(config_host=config_host):
+                renames, canon, config = self._seam_move_setup(config_host)
+                with guard.parser(config=config) as parse:
+                    before = self._seam_move_snapshot(
+                        parse, canon, config, config_host, "base", caller_source)
+                    after = self._seam_move_snapshot(
+                        parse, canon, config, config_host, "head", caller_source)
+                # The unchanged caller's control must actually be traced on both sides.
+                self.assertTrue(any(e.target == "keepAction" for e in before), before)
+                self.assertTrue(any(e.target == "keepAction" for e in after), after)
+                self.assertEqual(guard.violations(before, after, renames, canon), [])
+
+    def test_moved_container_seam_alias_still_reports_a_new_unregistered_control(self):
+        # Move-awareness must not launder a genuinely new control added to a seam caller.
+        config_host = self.SEAM_MOVE_HOST_OLD
+        renames, canon, config = self._seam_move_setup(config_host)
+        new_caller = self._seam_move_caller(
+            extra='<button id="brand-new-action" onClick={brandNew}>New</button>')
+        with guard.parser(config=config) as parse:
+            before = self._seam_move_snapshot(
+                parse, canon, config, config_host, "base", self._seam_move_caller())
+            after = self._seam_move_snapshot(
+                parse, canon, config, config_host, "head", new_caller)
+        failures = guard.violations(before, after, renames, canon)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("brand-new-action", failures[0])
+        self.assertIn("new permanent", failures[0])
+
+    def test_moved_container_seam_alias_still_reports_a_lost_managed_control(self):
+        # A real control removed together with the move must still be counted as a migration loss.
+        config_host = self.SEAM_MOVE_HOST_NEW
+        renames, canon, config = self._seam_move_setup(config_host)
+        lost_caller = self._seam_move_caller(keep=False)
+        with guard.parser(config=config) as parse:
+            before = self._seam_move_snapshot(
+                parse, canon, config, config_host, "base", self._seam_move_caller())
+            after = self._seam_move_snapshot(
+                parse, canon, config, config_host, "head", lost_caller)
+        failures = guard.violations(before, after, renames, canon)
+        self.assertTrue(any("migration loses action id=keep-action" in line for line in failures), failures)
+
+    def test_check_wires_move_aware_seam_matching_through_a_real_git_move(self):
+        # End-to-end guard.check() wiring: a real old->new git move of the ChatView container with an
+        # unchanged hook-seam caller must be clean, while a control added to that caller is caught.
+        old, new = self.SEAM_MOVE_HOST_OLD, self.SEAM_MOVE_HOST_NEW
+        seam, caller = self.SEAM_MOVE_MODULE, self.SEAM_MOVE_CALLER
+        host_source = self._seam_move_host_source()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                os.environ.pop(key, None)
+            root = Path(directory).resolve()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               encoding="utf-8", timeout=30).strip()
+
+            def commit(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                git("add", path)
+                git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "-qm", "fixture")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "-b", "base")
+            commit(guard.LOCK, (ROOT / guard.LOCK).read_text(encoding="utf-8"))
+            commit(old, host_source)
+            commit(seam, 'export { ChatView } from "./ChatView";\n')
+            base = commit(caller, self._seam_move_caller())
+            git("switch", "-q", "-c", "topic")
+            (root / old).unlink()
+            git("add", "-A")
+            commit(new, host_source)
+            commit(seam, 'export { ChatView } from "../shell/chat/ChatView";\n')
+            head = git("rev-parse", "HEAD")
+
+            catalog = slots.local()
+            config = dict(WEB)
+            config["container"] = {**WEB["container"], "path": old}
+            config["builders"] = {**WEB["builders"], "callers": [caller]}
+            canon = guard.PathCanon({old: new}, {old, new, seam, caller})
+
+            def run(head_sha):
+                change = changed_ratchets.Change(changed_ratchets.Repository(root), base, head_sha)
+                return guard.check(change, config, catalog=catalog, exact=True, extended=False,
+                                   moves={old: new}, canon=canon)
+
+            self.assertEqual(run(head), [])
+            commit(caller, self._seam_move_caller(
+                extra='<button id="brand-new-action" onClick={brandNew}>New</button>'))
+            head_with_control = git("rev-parse", "HEAD")
+            failures = run(head_with_control)
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("brand-new-action", failures[0])
+            self.assertIn("new permanent", failures[0])
+
     def test_real_callers_remain_roots_when_only_the_supplied_child_changes(self):
-        caller = 'web/src/views/PersonaAssistant.tsx'
+        caller = 'web/src/views/shell/overlays/PersonaAssistant.tsx'
         child = 'web/src/views/StartSessionButton.tsx'
         before = {HOST: header(), caller: (ROOT / caller).read_text(encoding='utf-8'),
                   child: (ROOT / child).read_text(encoding='utf-8')}
@@ -1358,7 +1724,7 @@ export function TypeSelect({ types, value, onChange }) {
 
     def test_registered_projection_is_not_credit_for_a_raw_mount_or_duplicate(self):
         imports = '''import {CONVERSATION_CHAT_WIDTH as WIDTH, resolveConversationHeaderPlacements}
-            from "./conversation-header-placements";'''
+            from "../../chat/conversation-header-placements";'''
         declarations = '''const offeredHeaderActions = [];
             const {toolbar} = resolveConversationHeaderPlacements(width, offeredHeaderActions, layout);'''
         offer = 'if (visible) offeredHeaderActions.push({ id: WIDTH, onSelect: toggle });'
@@ -1416,7 +1782,7 @@ export function TypeSelect({ types, value, onChange }) {
                 return git('rev-parse', 'HEAD')
 
             git('init', '-q', '-b', 'base')
-            (root / CHAT).mkdir(parents=True)
+            (root / SHELL_CHAT).mkdir(parents=True)
             commit(guard.LOCK, (ROOT / guard.LOCK).read_text(encoding="utf-8"))
             commit(HOST, header())
             initial = commit(CHILD, 'export default () => null;')

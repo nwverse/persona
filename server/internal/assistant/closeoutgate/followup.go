@@ -1,6 +1,7 @@
 package closeoutgate
 
 import (
+	"cmp"
 	"strings"
 	"time"
 
@@ -12,9 +13,10 @@ import (
 // finding coverage rules. Fields are unexported and built through NewFollowUp
 // so the package adds no exported-field record.
 type FollowUp struct {
-	id         string
-	parentID   string
-	partOf     string
+	id           string
+	parentID     string
+	parentPartOf string
+	partOf       string
 	title      string
 	notes      string
 	doneBy     string
@@ -36,6 +38,17 @@ func NewFollowUp(id, parentID, partOf, title, notes, doneBy, startError string, 
 		startError: startError, supervised: supervised}
 }
 
+// WithBindRoot sets the request root to which piece follow-ups must bind when
+// parent is itself a piece.
+func (f FollowUp) WithBindRoot(parentPartOf string) FollowUp {
+	f.parentPartOf = parentPartOf
+	return f
+}
+
+func (f FollowUp) bindRoot() string {
+	return cmp.Or(f.parentPartOf, f.parentID)
+}
+
 func (f FollowUp) usable() bool {
 	return f.id != f.parentID && !f.concern && !f.cancelled && f.startError == "" && f.supervised
 }
@@ -46,8 +59,20 @@ func (f FollowUp) HandoffBound(next string) bool {
 	if !f.usable() {
 		return false
 	}
-	return f.partOf == f.parentID || taskapp.FindingDoneWhenHas(f.doneWhen, next) ||
+	return f.partOf == f.bindRoot() || taskapp.FindingDoneWhenHas(f.doneWhen, next) ||
 		taskapp.FindingTextBinding(f.title, next) || taskapp.FindingTextBinding(f.notes, next)
+}
+
+// CriteriaSatisfy reports whether a bound follow-up already holds
+// supervisor-verified criteria covering next (even before DoneAt is set).
+func (f FollowUp) CriteriaSatisfy(next string) bool {
+	if !f.usable() || !f.HandoffBound(next) {
+		return false
+	}
+	if taskapp.FindingDoneWhenHas(f.doneWhen, next) {
+		return taskapp.FindingActionMet(f.criteria, next)
+	}
+	return taskapp.FindingCriteriaSupervisorMet(f.criteria)
 }
 
 // CompletedMet reports whether a finished follow-up proves the exact next
@@ -59,7 +84,7 @@ func (f FollowUp) CompletedMet(next string) bool {
 	if taskapp.FindingDoneWhenHas(f.doneWhen, next) {
 		return taskapp.FindingActionMet(f.criteria, next)
 	}
-	return f.doneBy == db.DoneByReview && taskapp.FindingCriteriaSupervisorMet(f.criteria)
+	return f.doneBy != db.DoneByAuto && taskapp.FindingCriteriaSupervisorMet(f.criteria)
 }
 
 // OpenCovered reports whether an open follow-up may satisfy a finding, with

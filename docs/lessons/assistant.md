@@ -1,5 +1,16 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- An empty Codex start can have a thread ID before it has a rollout. Recording the owner after
+  `assistant.send` returns can add `extension_discover` to the catalog. Check resumability before
+  replacing that live process for a catalog change. Keep its original digest so an idle send after
+  the first turn can still pick up the change. A registry entry alone cannot authorize a cold resume.
+
+- Putting a supervision signal back untold must carry its own wait (#34505). `restoreDigest` restores the
+  last-message time and forgets the told key, so a restored signal with no hold is due at once: the watch raises it
+  again, the timer fires immediately, and the same recheck runs many times a second for as long as the wake or the
+  busy recipient lasts. Hold it (`supervisequeue.Hold`) until its wake or a backoff, release a busy-recipient hold
+  when that turn ends, and log a delivery only after the message actually went in or was queued.
+
 - A runtime can accept a scheduled follow-up as steering for a user's ongoing turn (#34089).
   Recheck the target after preparation and on a restored dispatch. When the initial hold expires,
   keep a still-busy one-off in the durable retry path. Only an unsent occurrence can take this path.
@@ -248,6 +259,11 @@
   `pubMu`; read an already-open engine and retain the canonical cached project-name fallback rather than calling
   an accessor that may initialize storage. Let direction synchronization refresh project names asynchronously.
   Keep a regression proving that building a snapshot leaves an unopened knowledge base unopened.
+
+- A snapshot must not run a first load that publishes (#35433). The to-dos' load hooks and the work's card recovery
+  write, a write publishes, and `publish` takes `pubMu.build` again on the same goroutine. `publishSnapshot` loads
+  the to-dos and the work before it locks; `snapshot` reads only what is loaded and is partial otherwise, so a
+  failed load is retried by the next publish, outside the lock. Test with a restart whose load moves a to-do.
 
 - Handoff windows are already in tokens (#26447). Use the smallest positive destination limit under the handoff cap, then reserve room for the next prompt and context. Exercise the preset endpoints both with the Labs switch absent and with it explicitly enabled, since a default-off fixture represents an existing installation.
 
