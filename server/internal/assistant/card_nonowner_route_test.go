@@ -382,16 +382,17 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 			t.Fatal("the routed question relay is not marked internal")
 		}
 	}
+	until := routedRoute(t, e, q.ID).standaloneUntil // a routed question is released before it expires
+	if e.s.askTick(until); !until.Before(q.ExpiresAt) || e.lastShown(q.ID).Delegating {
+		t.Fatalf("routed question held until %v (expires %v), released %v", until, q.ExpiresAt, !e.lastShown(q.ID).Delegating)
+	}
 	scr := proto.Interaction{
 		ID: "scr_auto_mode", MachineID: "mac", SessionID: "standalone-scr",
 		Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		Dialog: &screen.Dialog{
 			Question: "Make auto mode your default permission mode?",
 			Rev:      "r1",
-			Options: []screen.Option{
-				{Key: "1", Label: "Yes, set auto mode", Keys: []string{"enter"}},
-				{Key: "2", Label: "No, keep manual mode", Keys: []string{"down", "enter"}},
-			},
+			Options:  []screen.Option{{Key: "1", Label: "Yes, set auto mode", Keys: []string{"enter"}}, {Key: "2", Label: "No, keep manual mode", Keys: []string{"down", "enter"}}},
 		},
 	}
 	scrDone := e.raise(scr)
@@ -404,10 +405,7 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 		Dialog: &screen.Dialog{
 			Question: "Quick safety check: Is this a project you trust?",
 			Rev:      "r2",
-			Options: []screen.Option{
-				{Key: "1", Label: "Yes, I trust this folder", Keys: []string{"enter"}},
-				{Key: "2", Label: "No, exit", Keys: []string{"down", "enter"}},
-			},
+			Options:  []screen.Option{{Key: "1", Label: "Yes, I trust this folder", Keys: []string{"enter"}}, {Key: "2", Label: "No, exit", Keys: []string{"down", "enter"}}},
 		},
 	}
 	trustDone := e.raise(trust)
