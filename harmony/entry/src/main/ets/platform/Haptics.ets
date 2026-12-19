@@ -1,9 +1,12 @@
 import { vibrator } from '@kit.SensorServiceKit';
 import {
   getHapticTierSpec,
+  getSemanticHapticSpec,
   resolveHapticPreset,
   shouldEmitHaptic,
-  type HapticTier
+  shouldEmitSemanticHaptic,
+  type HapticTier,
+  type SemanticHapticEvent
 } from '../core/HapticTiers';
 
 /**
@@ -12,11 +15,33 @@ import {
  */
 export class Haptics {
   static enabled: boolean = true;
+  static reduceHaptics: boolean = false;
+  static desktopPointerActive: boolean = false;
   private static effectSupportCache: Map<string, boolean> = new Map<string, boolean>();
   private static lastEmitByTier: Map<HapticTier, number> = new Map<HapticTier, number>();
+  private static lastEmitBySemantic: Map<SemanticHapticEvent, number> = new Map<SemanticHapticEvent, number>();
 
   static setEnabled(on: boolean): void {
     Haptics.enabled = on;
+  }
+
+  static setReduceHaptics(on: boolean): void {
+    Haptics.reduceHaptics = on;
+  }
+
+  static setDesktopPointerActive(active: boolean): void {
+    Haptics.desktopPointerActive = active;
+  }
+
+  static semantic(event: SemanticHapticEvent): void {
+    const now = Date.now();
+    const last = Haptics.lastEmitBySemantic.get(event) || 0;
+    if (!shouldEmitSemanticHaptic(Haptics.enabled, Haptics.reduceHaptics, Haptics.desktopPointerActive, event, now, last)) {
+      return;
+    }
+    if (Haptics.triggerTier(getSemanticHapticSpec(event).tier)) {
+      Haptics.lastEmitBySemantic.set(event, now);
+    }
   }
 
   private static isEffectSupported(effectId: string): boolean {
@@ -32,11 +57,11 @@ export class Haptics {
     return supported;
   }
 
-  private static triggerTier(tier: HapticTier): void {
+  private static triggerTier(tier: HapticTier): boolean {
     const spec = getHapticTierSpec(tier);
     const now = Date.now();
     const last = Haptics.lastEmitByTier.get(tier) || 0;
-    if (!shouldEmitHaptic(Haptics.enabled, now, last, spec.minIntervalMs)) return;
+    if (!shouldEmitHaptic(Haptics.enabled, now, last, spec.minIntervalMs)) return false;
     Haptics.lastEmitByTier.set(tier, now);
 
     const effectId = resolveHapticPreset(tier, (id: string): boolean => Haptics.isEffectSupported(id));
@@ -55,6 +80,7 @@ export class Haptics {
     } catch (_) {
       // Emulator or device without vibrator support: degrade quietly.
     }
+    return true;
   }
 
   static tick(): void {

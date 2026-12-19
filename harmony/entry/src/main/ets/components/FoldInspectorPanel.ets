@@ -225,6 +225,10 @@ export struct FoldInspectorPanel {
   }
 
   aboutToDisappear(): void {
+    const owner = this.activeOwner();
+    if (owner.profile.id && this.floatWindow.syncHub.currentEnvelope !== null) {
+      this.floatWindow.publishSwarmPulse(owner.scope(), owner.profile.id, 0, 0, 0);
+    }
     if (this.swarmController) {
       this.swarmController.dispose();
     } else {

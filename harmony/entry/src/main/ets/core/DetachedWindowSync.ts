@@ -185,7 +185,7 @@ export async function runReconcileScopeLifecycle<T>(
   nextHubId: string,
   connectedOrDemo: boolean,
   targetsToClose: readonly T[],
-  onSyncCleared: () => void,
+  onSyncUpdated: (env: DetachedSyncEnvelope | null) => void,
   isTargetStillStale: (target: T) => boolean,
   closeTarget: (target: T) => Promise<void>,
   isEpochCurrent: () => boolean
@@ -193,11 +193,19 @@ export async function runReconcileScopeLifecycle<T>(
   const cleanScope = cleanText(nextPrimaryScope);
   const cleanHub = cleanText(nextHubId);
   const active = hub.currentEnvelope;
-  const shouldClear = !connectedOrDemo ||
-    (active !== null && (active.ownerScope !== cleanScope || active.hubId !== cleanHub));
-  if (shouldClear) {
+  if (!connectedOrDemo) {
+    // Clear only the disconnected owner so another live hub/manager keeps its sync state and windows.
+    if (cleanScope) {
+      hub.clearForScope(cleanScope);
+    } else if (cleanHub) {
+      hub.clearForHub(cleanHub);
+    } else {
+      hub.clearAll();
+    }
+    onSyncUpdated(hub.currentEnvelope);
+  } else if (active !== null && (active.ownerScope !== cleanScope || active.hubId !== cleanHub)) {
     hub.clearAll();
-    onSyncCleared();
+    onSyncUpdated(null);
   }
   for (let i = 0; i < targetsToClose.length; i++) {
     if (!isEpochCurrent()) return;
