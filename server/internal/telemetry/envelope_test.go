@@ -93,20 +93,21 @@ func TestForwardEnvelope(t *testing.T) {
 	ctx := context.Background()
 	sdkTunnel.Store(nil)
 	t.Cleanup(func() { sdkTunnel.Store(nil) })
-	if _, err := ForwardEnvelope(ctx, []byte(envelopeIn)); !errors.Is(err, ErrEnvelopesOff) {
+	if _, _, err := ForwardEnvelope(ctx, []byte(envelopeIn)); !errors.Is(err, ErrEnvelopesOff) {
 		t.Fatalf("off: %v", err)
 	}
 
 	var got []string
-	status := http.StatusOK
+	answer := http.StatusOK
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		got = append(got, r.URL.Path+" "+r.Header.Get("X-Sentry-Auth")+" "+r.Header.Get("Content-Type")+"\n"+string(b))
-		if status == http.StatusTooManyRequests {
+		if answer == http.StatusTooManyRequests {
 			w.Header().Set("Retry-After", "30")
 			w.Header().Set("X-Sentry-Rate-Limits", "30:transaction:organization")
+			w.Header().Set("X-Other", "not passed on")
 		}
-		w.WriteHeader(status)
+		w.WriteHeader(answer)
 	}))
 	defer backend.Close()
 	configureTunnel(newSettings(map[string]string{envSentryDSN: strings.Replace(backend.URL, "://", "://key1@", 1) + "/7"},
@@ -115,25 +116,25 @@ func TestForwardEnvelope(t *testing.T) {
 		t.Fatal("not on with a DSN")
 	}
 
-	sent, err := ForwardEnvelope(ctx, []byte(envelopeIn))
-	if err != nil || sent.Status != http.StatusOK || len(got) != 1 {
-		t.Fatalf("%+v %v %d", sent, err, len(got))
+	status, _, err := ForwardEnvelope(ctx, []byte(envelopeIn))
+	if err != nil || status != http.StatusOK || len(got) != 1 {
+		t.Fatalf("%d %v %d", status, err, len(got))
 	}
 	if !strings.HasPrefix(got[0], "/api/7/envelope/ Sentry sentry_version=7, sentry_client=persona-tunnel/1, sentry_key=key1 application/x-sentry-envelope\n") ||
 		strings.Contains(got[0], "persona.invalid") || strings.Contains(got[0], "replay") || strings.Contains(got[0], "hello") {
 		t.Fatalf("forwarded: %s", got[0])
 	}
 
-	status = http.StatusTooManyRequests
-	if sent, err := ForwardEnvelope(ctx, []byte(envelopeIn)); err != nil || sent.Status != 429 || sent.RetryAfter != "30" ||
-		sent.RateLimits != "30:transaction:organization" {
-		t.Fatalf("429: %+v %v", sent, err)
+	answer = http.StatusTooManyRequests
+	if status, back, err := ForwardEnvelope(ctx, []byte(envelopeIn)); err != nil || status != 429 ||
+		back.Get("Retry-After") != "30" || back.Get("X-Sentry-Rate-Limits") != "30:transaction:organization" || len(back) != 2 {
+		t.Fatalf("429: %d %v %v", status, back, err)
 	}
 
-	if sent, err := ForwardEnvelope(ctx, []byte("{}\n{\"type\":\"replay_event\"}\n{}\n")); err != nil || sent.Status != 200 || len(got) != 2 {
-		t.Fatalf("nothing left: %+v %v, %d sent", sent, err, len(got))
+	if status, _, err := ForwardEnvelope(ctx, []byte("{}\n{\"type\":\"replay_event\"}\n{}\n")); err != nil || status != 200 || len(got) != 2 {
+		t.Fatalf("nothing left: %d %v, %d sent", status, err, len(got))
 	}
-	if _, err := ForwardEnvelope(ctx, []byte("not an envelope")); !errors.Is(err, ErrBadEnvelope) {
+	if _, _, err := ForwardEnvelope(ctx, []byte("not an envelope")); !errors.Is(err, ErrBadEnvelope) {
 		t.Fatalf("bad: %v", err)
 	}
 

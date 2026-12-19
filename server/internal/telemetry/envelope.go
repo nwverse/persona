@@ -88,43 +88,45 @@ func tunnelOf(dsn string) *tunnel {
 // EnvelopesOn says whether a backend for the apps' envelopes is configured.
 func EnvelopesOn() bool { return sdkTunnel.Load() != nil }
 
-// Forwarded is the backend's answer to one envelope: its status, and the headers that tell the SDK to back off.
-type Forwarded struct {
-	Status     int
-	RetryAfter string // Retry-After
-	RateLimits string // X-Sentry-Rate-Limits
-}
+// backOffHeaders are the headers of the backend's answer that tell an SDK to stop sending for a while.
+var backOffHeaders = []string{"Retry-After", "X-Sentry-Rate-Limits"}
 
 // ForwardEnvelope sends body, one envelope from an app's SDK (not compressed), to the backend once the items it may
-// not carry are taken out, and says how the backend answered; an envelope with no item left is not sent (200).
-// ErrEnvelopesOff while no backend is configured, ErrBadEnvelope for a body that is not an envelope within the limits.
-func ForwardEnvelope(ctx context.Context, body []byte) (Forwarded, error) {
+// not carry are taken out, and says how the backend answered: its status, and those of its headers that tell the SDK
+// to back off (Retry-After, X-Sentry-Rate-Limits). An envelope with no item left is not sent (200). ErrEnvelopesOff
+// while no backend is configured, ErrBadEnvelope for a body that is not an envelope within the limits.
+func ForwardEnvelope(ctx context.Context, body []byte) (int, http.Header, error) {
 	t := sdkTunnel.Load()
 	if t == nil {
-		return Forwarded{}, ErrEnvelopesOff
+		return 0, nil, ErrEnvelopesOff
 	}
 	out, items, err := filterEnvelope(body)
 	if err != nil {
-		return Forwarded{}, err
+		return 0, nil, err
 	}
 	if items == 0 {
-		return Forwarded{Status: http.StatusOK}, nil
+		return http.StatusOK, http.Header{}, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(out))
 	if err != nil {
-		return Forwarded{}, err
+		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-sentry-envelope")
 	req.Header.Set("X-Sentry-Auth", t.auth)
 	req.Header.Set("User-Agent", tunnelClient)
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return Forwarded{}, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	return Forwarded{Status: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"),
-		RateLimits: resp.Header.Get("X-Sentry-Rate-Limits")}, nil
+	back := http.Header{}
+	for _, name := range backOffHeaders {
+		if v := resp.Header.Get(name); v != "" {
+			back.Set(name, v)
+		}
+	}
+	return resp.StatusCode, back, nil
 }
 
 // filterEnvelope is body with its header's dsn taken out and only the items of the types in sdkItems, and how many

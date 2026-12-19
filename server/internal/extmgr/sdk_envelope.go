@@ -60,7 +60,7 @@ func (h *Manager) postSDKEnvelope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wait := h.sdkEnvelopes.take(who.Hub+"/"+who.ID, len(raw), time.Now()); wait > 0 {
-		backOff(w, strconv.Itoa(wait), strconv.Itoa(wait)+"::organization")
+		backOff(w, http.Header{"Retry-After": {strconv.Itoa(wait)}, "X-Sentry-Rate-Limits": {strconv.Itoa(wait) + "::organization"}})
 		return
 	}
 	body := raw
@@ -76,17 +76,17 @@ func (h *Manager) postSDKEnvelope(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), sdkEnvelopeForwardBy)
 	defer cancel()
-	sent, err := telemetry.ForwardEnvelope(ctx, body)
+	status, back, err := telemetry.ForwardEnvelope(ctx, body)
 	switch {
 	case errors.Is(err, telemetry.ErrBadEnvelope):
 		writeErr(w, http.StatusBadRequest, errors.New("body: one Sentry envelope"))
 	case errors.Is(err, telemetry.ErrEnvelopesOff):
 		writeJSON(w, map[string]bool{"enabled": false})
-	case err != nil || sent.Status >= 500 || sent.Status < 200:
+	case err != nil || status >= 500 || status < 200:
 		writeErr(w, http.StatusBadGateway, errors.New("the Sentry-compatible backend could not take the envelope"))
-	case sent.Status == http.StatusTooManyRequests:
-		backOff(w, sent.RetryAfter, sent.RateLimits)
-	case sent.Status >= 300:
+	case status == http.StatusTooManyRequests:
+		backOff(w, back)
+	case status >= 300:
 		writeErr(w, http.StatusBadGateway, errors.New("the Sentry-compatible backend refused the envelope"))
 	default:
 		writeJSON(w, map[string]bool{"enabled": true})
@@ -110,13 +110,12 @@ func gunzipEnvelope(raw []byte) ([]byte, error) {
 	return body, nil
 }
 
-// backOff answers 429 with the headers the SDK reads to stop sending for a while.
-func backOff(w http.ResponseWriter, retryAfter, rateLimits string) {
-	if retryAfter != "" {
-		w.Header().Set("Retry-After", retryAfter)
-	}
-	if rateLimits != "" {
-		w.Header().Set("X-Sentry-Rate-Limits", rateLimits)
+// backOff answers 429 with the headers the SDK reads to stop sending for a while (Retry-After, X-Sentry-Rate-Limits).
+func backOff(w http.ResponseWriter, headers http.Header) {
+	for name, values := range headers {
+		if len(values) > 0 && values[0] != "" {
+			w.Header().Set(name, values[0])
+		}
 	}
 	writeErr(w, http.StatusTooManyRequests, errors.New("too many envelopes this minute"))
 }
