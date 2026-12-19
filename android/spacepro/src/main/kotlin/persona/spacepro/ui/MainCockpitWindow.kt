@@ -65,7 +65,6 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Divider
 import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.LocalContentColor
 import com.pico.spatial.ui.design.NumberBadge
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
@@ -748,7 +747,7 @@ private fun CockpitContent(
         val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
         val assistantSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant
         val agentsSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents
-        val unselectedTabInk = if (isSystemInDarkTheme()) Color(0xFFF2F2F2) else Color(0xFF1A1C20)
+        val unselectedTabInk = SpatialPalettes.systemChromeInk(systemDark = isSystemInDarkTheme())
         if (state.workspaceMode != WorkspaceMode.Unpaired) TabBar(followViewpoints = followPoints) {
             item(
                 selected = assistantSelected,
@@ -1062,7 +1061,7 @@ private fun CockpitContextPane(
                             label = session.displayTitle,
                             detail = listOfNotNull(
                                 session.agentLabel.takeIf(String::isNotBlank),
-                                state.machines.firstOrNull { it.id == session.machineId }?.displayName,
+                                state.machineById[session.machineId]?.displayName,
                             ).joinToString(" · "),
                             selected = false,
                             leading = { SessionMark(R.drawable.ic_lucide_terminal) },
@@ -1078,7 +1077,7 @@ private fun CockpitContextPane(
                     item(key = "all-sessions") {
                         ContextPaneRow(stringResource(R.string.spacepro_all_sessions), selected = false,
                             leading = { SpatialLeadingIcon(R.drawable.ic_lucide_messages_square, tint = PicoTheme.colorScheme.labelSecondary) },
-                            trailing = { SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right) },
+                            trailing = { SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right, tint = PicoTheme.colorScheme.labelTertiary) },
                             onClick = {
                                 controller.selectPrimaryDestination(
                                     PrimaryDestination.Agents,
@@ -1138,7 +1137,7 @@ private fun CockpitContextPane(
                     ContextPaneRow(
                         label = stringResource(R.string.spacepro_section_workspace),
                         selected = false,
-                        leading = { SpatialLeadingIcon(R.drawable.ic_spacepro_folder) },
+                        leading = { SpatialLeadingIcon(R.drawable.ic_spacepro_folder, tint = PicoTheme.colorScheme.labelSecondary) },
                         trailing = {
                             val label = if (workspaceExpanded) R.string.spacepro_collapse else R.string.spacepro_expand
                             Text(stringResource(label), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)
@@ -1200,7 +1199,7 @@ private fun CockpitContextPane(
                         },
                     )
                 }
-                items(state.machines, key = { "machine-${it.id}" }) { machine ->
+                items(state.deduplicatedMachines, key = { "machine-${it.id}" }) { machine ->
                     val machinePending = actionableByMachine[machine.id] ?: 0
                     ContextPaneRow(
                         label = machine.displayName,
@@ -1340,7 +1339,7 @@ internal fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestin
     HubWebDestination.Inbox -> state.hubParity.openInboxCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Todos -> state.hubParity.openTodosCount.takeIf { it > 0 }?.toString()
     HubWebDestination.TokenUsage -> state.hubParity.tokenUsage.todayTokens.takeIf { it > 0L }?.let(::formatCompactTokens)
-    HubWebDestination.Machines -> state.machines.count { it.online }.takeIf { it > 0 }?.toString()
+    HubWebDestination.Machines -> state.onlineMachineCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Extensions -> state.hubParity.enabledExtensionsCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Knowledge, HubWebDestination.Settings -> null
 }

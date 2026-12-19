@@ -98,7 +98,7 @@ func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 }
 
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
-	return h.s.directionClearInProgress(ctx, machine, id)
+	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 }
 
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
@@ -152,6 +152,11 @@ func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) e
 }
 
 func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s.knownMain(ctx) }
+
+func (h scheduleHost) SchedulesPaused(ctx context.Context) bool {
+	v, _ := h.s.settingsLastGood(ctx)
+	return schedulesPausedOf(v)
+}
 
 func (h scheduleHost) LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool) {
 	return h.s.lastTurnItems(ctx, machine, sid)
