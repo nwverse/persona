@@ -69,6 +69,10 @@ func TestKBRPCBodylessItemsVisibilityObservedSinceAndSeen(t *testing.T) {
 		}
 		return got
 	}
+	host, err := ask(context.Background(), assistantwire.KBBodylessItemsParams{})
+	if err != nil || len(host.Items) != 6 || !ids(host)["health"] {
+		t.Fatalf("host backfill saw %v, err = %v; want all six stubs including health", ids(host), err)
+	}
 	res, err := ask(ctx("plain"), assistantwire.KBBodylessItemsParams{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +203,11 @@ func TestKBRPCListBodylessOnly(t *testing.T) {
 		ObservedSince: base.Add(4 * time.Hour).Format(time.RFC3339)})
 	if err != nil || res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "seen-meeting" {
 		t.Fatalf("observed_since boundary = %+v, err %v; want only seen-meeting", res, err)
+	}
+	res, err = ask(assistantwire.KBListParams{Kind: kb.KindDoc, IncludeUntitled: true,
+		ObservedSince: base.Add(6 * time.Hour).Format(time.RFC3339)})
+	if err != nil || res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "filled" {
+		t.Fatalf("ordinary list = %+v, err %v; want filled at equality and no earlier docs", res, err)
 	}
 	wantInvalid := func(label string, p assistantwire.KBListParams) {
 		t.Helper()

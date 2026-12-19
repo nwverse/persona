@@ -294,8 +294,12 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	hider := &grantHider{grant: c.kbRPCReaderGrant(ctx)}
-	found, err := e.BodylessItemsFiltered(ctx, kinds, strings.TrimSpace(p.ExcludeSource), p.Limit, observedSince, hider.entryHidden)
+	// Host backfill has no extension reader and must discover sensitive stubs too.
+	var hide func(bool, string) bool
+	if assistantwire.EntriesReader(ctx) != "" {
+		hide = (&grantHider{grant: c.kbRPCReaderGrant(ctx)}).entryHidden
+	}
+	found, err := e.BodylessItemsFiltered(ctx, kinds, strings.TrimSpace(p.ExcludeSource), p.Limit, observedSince, hide)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
