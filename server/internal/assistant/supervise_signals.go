@@ -108,6 +108,8 @@ var (
 	// bounds the routine cooldown in tests that shorten it (routineCooldown).
 	superviseEvery       = 10 * time.Minute
 	superviseUrgentEvery = 2 * time.Minute
+	// newSuperviseTimes are the timings the services made next take as their own (SetSuperviseTimings; nil: these).
+	newSuperviseTimes atomic.Pointer[superviseTimings]
 	// superviseNoMainLogEvery is how often a digest that still leaves signals waiting for a main conversation (none is
 	// set and no conversation that dispatched them can be told, or no machine) says so in the log: the watch's every
 	// pass (superviseTick) tries again, and each said it once before.
@@ -1956,10 +1958,6 @@ func (s *Service) planHistoryAfterRemedies(ctx context.Context, history func(con
 	})
 	return func(context.Context) ([]*TaskPlan, error) { return read() }
 }
-
-// newSuperviseTimes are the timings a Service made from now on takes as its own (SetSuperviseTimings; nil: the
-// package's). A Service never reads them after New, so a timer left running by a service made before never reads them.
-var newSuperviseTimes atomic.Pointer[superviseTimings]
 
 // SetSuperviseTimings makes the supervision messages of the services made from now on gather for gather and come at
 // most every every (urgent: urgent), and answers what puts them back: for end-to-end tests outside the package.

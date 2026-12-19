@@ -58,6 +58,19 @@ func (j *Judging) Enter(todo string) bool {
 	return true
 }
 
+// Go runs f on a goroutine of its own, counted as a turn end of task todo being handled (Enter), unless Stop was
+// called: then it runs nothing and says false.
+func (j *Judging) Go(todo string, f func()) bool {
+	if !j.Enter(todo) {
+		return false
+	}
+	go func() {
+		defer j.Add(todo, -1)
+		f()
+	}()
+	return true
+}
+
 // Has says whether a turn end of task todo is being handled.
 func (j *Judging) Has(todo string) bool {
 	j.mu.Lock()

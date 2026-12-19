@@ -14,7 +14,7 @@ import (
 )
 
 // taskDoneDeferredRetries is how many judgment passes the supervision sweep makes after the initial pass (which already
-// has one inline retry). With the 30-second sweep and turnRetryIn's 1m/2m backoff, exhaustion takes about four minutes.
+// has one inline retry). With the 30-second sweep and taskapp.TurnRetryBackoff's 1m/2m backoff, exhaustion takes about four minutes.
 // Four retries absorb short provider and parse failures without leaving a stopped task pending indefinitely or letting
 // one turn generate unbounded model calls during a longer outage.
 const taskDoneDeferredRetries = 4

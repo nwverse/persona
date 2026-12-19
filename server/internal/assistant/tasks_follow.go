@@ -502,7 +502,7 @@ func quietTurnKind(items []proto.Item, stopped bool) string {
 	return taskapp.QuietTurnKind(items, stopped)
 }
 
-// silentTurnErrorIn is the interrupted receipt's detail for a turn with no output at all (silentTurn, #2349), in l.
+// silentTurnErrorIn is the interrupted receipt's detail for a turn with no output at all (turnread.Silent, #2349), in l.
 // Not kept in a package variable: that would read the catalogs whenever personad starts, a hook too (#1308).
 func silentTurnErrorIn(l i18n.Lang) string { return i18n.T(l, "assistant-tasks.silent_turn") }
 

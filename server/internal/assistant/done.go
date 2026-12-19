@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -162,7 +163,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		if text == "" {
 			continue
 		}
-		if source == "" && sameRequest(ask, t.Notes) {
+		if source == "" && taskapp.SameTaskRequest(ask, t.Notes) {
 			ask = "" // the turn that answers the task's own prompt: the prompt is already in the input
 		}
 		r := taskDoneReply{
@@ -230,11 +231,6 @@ func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlie
 var splitLastTurn = turnread.SplitLastTurn
 
 const userStoppedNotice = turnread.UserStoppedNotice
-
-func silentTurn(items []proto.Item) bool { return turnread.Silent(items) }
-
-// sameRequest: ask is the task's own prompt (as sent, maybe with context around it).
-func sameRequest(ask, prompt string) bool { return taskapp.SameTaskRequest(ask, prompt) }
 
 // clipMiddle keeps a long text's first and last n runes: a final answer says what was done first and what is left last.
 func clipMiddle(s string, n int) string { return textfmt.ClipMiddle(s, n) }
@@ -698,7 +694,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
 	if cur, ok := s.todoNow(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round ||
-		!cur.Supervision.reviewedAt().Equal(t.Supervision.reviewedAt())) {
+		!slices.EqualFunc(cur.Supervision.Reviews, t.Supervision.Reviews, func(x, y TaskReview) bool { return x.At.Equal(y.At) })) {
 		return true // a review came since the task was read for this judgment (a rework, a park): its round is over
 	}
 	if closed, stored = s.turnJudged(ctx, t.ID, c, err, ""); stored { // on its ledger before its signal: judged once, told once

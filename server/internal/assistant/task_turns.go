@@ -228,8 +228,7 @@ type taskTurnsDoc struct {
 	// RoundsClosed is, by open task, when a judgment last closed its round (turnJudged, roundClosed): kept with the
 	// judgment, it outlives the turn, a restart and a round record that cannot be read (roundLink).
 	RoundsClosed map[string]time.Time `json:"rounds_closed,omitempty"`
-	// Started is, by open task in its first round (which gets no resumed mark), when the hub heard its work start and
-	// no judgment closed the round since (roundStarted): what stands for the resumed mark across a restart (roundResumedLocked).
+	// Started is, by open task, when its first round was heard to start, for the resumed mark it gets none of (roundStarted).
 	Started map[string]time.Time `json:"started,omitempty"`
 }
 
@@ -427,10 +426,6 @@ type turnRetry struct {
 	conn time.Time
 	n    int
 	at   time.Time
-}
-
-func turnRetryIn(n int) time.Duration {
-	return taskapp.TurnRetryBackoff(n, turnRetryBase, turnRetryMost)
 }
 
 // turnsLocked reads the ledger once; b.mu is held. False when the database could not be read: nothing is taken from
@@ -1285,7 +1280,7 @@ func (s *Service) proveStoppedRound(ctx context.Context, t Todo, listed []proto.
 // costs no call to a node unless the task's agents all look stopped and the last one's row moved since the sweep last
 // looked (once after a start of the manager); then one transcript read, at most turnRecoverMost going at a time. A
 // look that could not finish (the node did not answer, the judgment did not land) is tried again on the next tick and
-// then ever later while the row stays as it is (turnRetryIn). A usage limit that is waited out is not looked at until
+// then ever later while the row stays as it is (taskapp.TurnRetryBackoff). A usage limit that is waited out is not looked at until
 // the wait is over (its turn goes on then), nor an agent whose computer is not connected. An unchanged revision lets
 // the sweep replay a previous manager's untold signal from the ledger alone. Recorded recipients are recovered
 // independently of a working peer or another recipient's failed read. Reads remain serial within a task and bounded
@@ -1529,35 +1524,25 @@ func (s *Service) markResumedLooked(id string, resumedAt time.Time, target proof
 	b.mu.Unlock()
 }
 
-// roundResumedLocked is when task t's round resumed (Supervision.ResumedAt), or, in a first round, which gets no such
-// mark, when the hub heard its work start (Started); zero: neither, or t is not supervised. b.mu is held.
+// roundResumedLocked is roundbind.RoundResumed of task t (zero: not supervised); b.mu is held.
 func (b *turnsState) roundResumedLocked(t Todo) time.Time {
-	switch v := t.Supervision; {
-	case v == nil:
-		return time.Time{}
-	case v.ResumedAt != nil:
-		return *v.ResumedAt
-	case taskapp.ShouldMarkSupervisionResumed(v.State, len(v.Reviews), v.Waits != nil):
-		return time.Time{}
+	if v := t.Supervision; v != nil {
+		return roundbind.RoundResumed(v.ResumedAt, !taskapp.ShouldMarkSupervisionResumed(v.State, len(v.Reviews), v.Waits != nil), b.doc.Started[t.ID])
 	}
-	return b.doc.Started[t.ID]
+	return time.Time{}
 }
 
-// roundStarted keeps on the ledger that supervised task t's first round was heard to start, unless a start of it is
-// kept that no recovery took up yet: unlike a later round's resumed mark, nothing else outlives a restart, after which
-// the proofs of its links' ends are read again only for a round that resumed (recoverUnjudgedResumed).
+// roundStarted keeps when supervised task t's first round was heard to start (Started), and a later start once a
+// recovery took that one up: a restart forgets the proofs of its links' ends, which only a recovery reads again.
 func (s *Service) roundStarted(ctx context.Context, t Todo) {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if at, kept := b.doc.Started[t.ID]; t.Supervision == nil || !s.turnsLocked(ctx) || kept && !b.doc.ResumedRecovered[t.ID].Equal(at) {
-		return
+	loaded := t.Supervision != nil && s.turnsLocked(ctx)
+	if at, kept := b.doc.Started[t.ID]; loaded && (!kept || b.doc.ResumedRecovered[t.ID].Equal(at)) {
+		roundbind.KeepLater(&b.doc.Started, t.ID, time.Now().UTC())
+		s.saveTurnsLocked(ctx)
 	}
-	if b.doc.Started == nil {
-		b.doc.Started = map[string]time.Time{}
-	}
-	b.doc.Started[t.ID] = time.Now().UTC()
-	s.saveTurnsLocked(ctx)
 }
 
 func (s *Service) markResumedRecovered(ctx context.Context, id string, resumedAt time.Time) {
@@ -1581,7 +1566,7 @@ func (s *Service) recordTurnRetryLocked(key turnRecoveryKey, look turnLook, conn
 		r = turnRetry{look: look, conn: conn}
 	}
 	r.n++
-	r.at = time.Now().Add(turnRetryIn(r.n))
+	r.at = time.Now().Add(taskapp.TurnRetryBackoff(r.n, turnRetryBase, turnRetryMost))
 	b.retry[key] = r
 }
 
@@ -1599,11 +1584,9 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	// No review-state gate: a watch wake can enter pending_review while retaining resumed_at; downstream checks stay fail-closed.
 	b := &s.tasks.turns
 	b.mu.Lock()
-	var resumedAt time.Time
-	if s.turnsLocked(ctx) {
-		resumedAt = b.roundResumedLocked(cur)
-	}
-	if resumedAt.IsZero() || b.doc.ResumedRecovered[cur.ID].Equal(resumedAt) || b.settling(cur.ID) {
+	loaded := s.turnsLocked(ctx)
+	resumedAt := b.roundResumedLocked(cur)
+	if !loaded || resumedAt.IsZero() || b.doc.ResumedRecovered[cur.ID].Equal(resumedAt) || b.settling(cur.ID) {
 		b.mu.Unlock()
 		return
 	}
@@ -1711,11 +1694,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	}
 	// settleTaken: settleTurn handled the closed turn (judged turnDone, or recorded turnInterrupted/turnPlaceholder/turnLoopNoop).
 	s.markResumedRecovered(ctx, cur.ID, resumedAt)
-	after, ok := s.todoNow(cur.ID)
-	b.mu.Lock()
-	same := ok && after.DoneAt == nil && b.roundResumedLocked(after).Equal(resumedAt)
-	b.mu.Unlock()
-	if same {
+	if after, ok := s.todoNow(cur.ID); ok && after.DoneAt == nil && after.Supervision != nil && after.Supervision.ResumedAt != nil && after.Supervision.ResumedAt.Equal(resumedAt) {
 		if e, known := s.turnOf(ctx, cur.ID); known && e.of(target, end) && e.State == turnDone &&
 			e.Judged == nil && e.JudgeFailures == 0 && e.deferredAction() == nil && !b.settling(cur.ID) {
 			s.resumeTurn(ctx, after, e)

@@ -313,16 +313,13 @@ func (s *Service) requestTaskResult(ctx context.Context, id, resultID string) (*
 		return nil, err
 	}
 	s.todosChanged(ctx)
-	if s.tasks.turns.judging.Enter(id) { // the close waits for the release; a closed service leaves it to the next (resumeTurn)
-		go func() {
-			defer s.tasks.turns.judging.Add(id, -1)
-			send, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskDoneTimeout)
-			defer cancel()
-			if s.taskCompletionCurrent(send, t, e.Work) && !s.tasks.turns.judging.Stopped() {
-				s.resumeDeferredTaskAction(send, t, e)
-			}
-		}()
-	}
+	s.tasks.turns.judging.Go(id, func() { // the close waits for it; a closed service leaves the release to the next (resumeTurn)
+		send, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskDoneTimeout)
+		defer cancel()
+		if s.taskCompletionCurrent(send, t, e.Work) && !s.tasks.turns.judging.Stopped() {
+			s.resumeDeferredTaskAction(send, t, e)
+		}
+	})
 	return s.resultReport(ctx, e), nil
 }
 

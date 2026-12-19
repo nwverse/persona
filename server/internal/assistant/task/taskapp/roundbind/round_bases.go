@@ -113,6 +113,22 @@ func CloseRound(closed *map[string]time.Time, todo string, at time.Time) {
 	}
 }
 
+// KeepLater keeps at in times, by task, for todo, unless it keeps a later one there (CloseRound's rule, for any time).
+func KeepLater(times *map[string]time.Time, todo string, at time.Time) { CloseRound(times, todo, at) }
+
+// RoundResumed is when a supervised task's round resumed: resumed (its resumed mark), or, in a first round (first: no
+// review, owner wait or review state yet, so it gets no resumed mark), started (when the hub heard it start, as the
+// turn ledger keeps it); zero: neither.
+func RoundResumed(resumed *time.Time, first bool, started time.Time) time.Time {
+	switch {
+	case resumed != nil:
+		return *resumed
+	case first:
+		return started
+	}
+	return time.Time{}
+}
+
 // ClosedEarlier reports whether rs names a turn end already recorded in RoundBases when a judgment closed the round at
 // closed, with no newer round opened since (resumed or any timestamp in opens strictly after closed).
 func ClosedEarlier(closed time.Time, resumed bool, opens []*time.Time, rs RoundStart) bool {

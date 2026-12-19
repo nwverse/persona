@@ -87,15 +87,6 @@ type Parked struct {
 	Handoff          *taskHandoffTarget    `json:"handoff,omitempty"`
 }
 
-// reviewedAt is when v's last review was written (zero: none); a review written after a judgment read the task, park
-// or rework, opens the round after the one judged.
-func (v *Supervision) reviewedAt() time.Time {
-	if len(v.Reviews) == 0 {
-		return time.Time{}
-	}
-	return v.Reviews[len(v.Reviews)-1].At
-}
-
 // parking is what holds v parked now: its latest review, when the ledger's state is parked and that review parked it.
 // nil when it is not parked.
 func (v *Supervision) parking() *TaskReview {

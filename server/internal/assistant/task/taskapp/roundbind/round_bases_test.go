@@ -691,6 +691,23 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a_first_round_resumes_when_it_was_heard_to_start", func(t *testing.T) {
+		resumed, started := time.Now().UTC(), time.Now().UTC().Add(-time.Minute)
+		if got := RoundResumed(&resumed, true, started); !got.Equal(resumed) {
+			t.Fatalf("a resumed mark gave way to a kept start: %v", got)
+		}
+		if got := RoundResumed(nil, true, started); !got.Equal(started) {
+			t.Fatalf("a first round's kept start was not taken: %v", got)
+		}
+		if got := RoundResumed(nil, false, started); !got.IsZero() {
+			t.Fatalf("a reviewed round with no resumed mark took a first round's start: %v", got)
+		}
+		var times map[string]time.Time
+		KeepLater(&times, "todo", started)
+		if KeepLater(&times, "todo", started.Add(-time.Second)); !times["todo"].Equal(started) {
+			t.Fatalf("an earlier start replaced a later one: %v", times)
+		}
+	})
 	t.Run("a_task_reopened_with_a_stamp_before_keep_asks_keeps_its_mark", func(t *testing.T) {
 		// A reopening stamps ReopenedAt before its database write, so Keep can ask whether the task is open after that
 		// stamp, read it closed, and only then see the reopened round's Mark read it. Keep must not take the stamp
