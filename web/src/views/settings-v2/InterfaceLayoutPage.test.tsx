@@ -965,6 +965,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     ["core/navigation.sidebar-agents", "core/navigation.sidebar-agents-mark-all-seen", "pinned"],
     ["core/tasks.detail-toolbar", "core/tasks.add-gate", "more"],
     ["core/tasks.detail-toolbar", "core/tasks.split", "more"],
+    ["core/schedules.automation-toolbar", "core/schedules.usage-task-outcomes", "hidden"],
   ])("adopts only the selected action in %s and can reset %s", async (regionId, itemId, position) => {
     const id = uIPlacementID(itemId);
     const target = { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID(regionId) };
@@ -2331,7 +2332,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     const hiddenToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
-    expect(hiddenToggle.textContent).toContain("(14)");
+    // 14 pre-existing default-hidden controls on latest main plus the new
+    // hidden task-outcomes settings row added by this PR.
+    expect(hiddenToggle.textContent).toContain("(15)");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, and Keep in Unread are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

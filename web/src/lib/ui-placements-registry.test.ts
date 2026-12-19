@@ -5,6 +5,7 @@ import { agyAccountPlacementBinding } from "../views/chat/agy-account-placements
 import { agentsDirectoryPlacementBinding } from "../views/agents/agents-directory-placements";
 import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
 import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
+import { taskOutcomesPlacementBinding } from "../views/assistant/task-outcomes-placements";
 import { attachmentsMenuPlacementBinding, composerTrailingPlacementBinding, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "../views/chat/fixed-chat-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
@@ -141,8 +142,10 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/projects.spaces-actions:web/src/views/spaces/Space.tsx": projectsSpacesActionsPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/assistant/ExternalWatches.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/assistant/Routines.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/settings-v2/AutomationPage.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SourcesGraph.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SubscriptionsPage.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/usage.task-outcomes:web/src/views/assistant/TaskOutcomesSection.tsx": taskOutcomesPlacementBinding,
   "core/tasks.board-toolbar:web/src/core/TasksSlots.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskPanel.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskWorkspace.tsx": tasksBoardToolbarPlacementBinding,

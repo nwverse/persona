@@ -115,6 +115,18 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			Scope: "global", RegionID: "core/usage.task-outcomes",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/usage.task-outcomes.filter-all", hidden),
+				web("core/usage.task-outcomes.filter-upgraded", hidden),
+				web("core/usage.task-outcomes.filter-unknown", hidden),
+				web("core/usage.task-outcomes.filter-open", hidden),
+				web("core/usage.task-outcomes.nature-filter", hidden),
+				web("core/usage.task-outcomes.type-filter", hidden),
+				web("core/usage.task-outcomes.open-detail", hidden),
+			},
+		},
+		{
 			Scope: "global", RegionID: mobileTabBar, Limit: new(4),
 			Entries: []assistantwire.UIPlacementEntry{
 				web(phoneMessages, hidden),

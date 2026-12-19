@@ -1,0 +1,575 @@
+// @vitest-environment jsdom
+// Task outcomes (#33451): off/unknown switch mounts nothing and issues no request; on it renders reconciliation,
+// rates with sample counts, unknown evidence and opens the detail dialog. The hub owns attribution; these tests
+// pin the Web contract and the zero-intrusion closed state.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+interface Gate { resolve: (v: unknown) => void; reject: (e: unknown) => void }
+const hub = vi.hoisted(() => ({
+  calls: [] as string[],
+  enabled: true,
+  outcomes: true,
+  detail: true,
+  gaps: true,
+  reconcile: true,
+  forbidden: false,
+  // Optional replacement payload for the outcomes list (nature interop tests).
+  fixture: null as unknown,
+  // When armed, the next outcomes list call returns a promise the test resolves/rejects by hand.
+  armed: false,
+  gates: [] as Gate[],
+}));
+
+vi.mock("../../lib/api", async (orig) => {
+  const real = await orig<typeof import("../../lib/api")>();
+  return {
+    ...real,
+    api: (path: string) => {
+      hub.calls.push(path.split("?")[0]);
+      if (path.startsWith("/usage/task-outcomes/detail")) {
+        if (!hub.detail) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: DETAIL_FIXTURE });
+      }
+      if (path.startsWith("/usage/task-outcomes")) {
+        if (hub.armed) {
+          return new Promise((resolve, reject) => {
+            hub.gates.push({ resolve, reject });
+          });
+        }
+        if (hub.forbidden) return Promise.reject(new real.ApiError(403, "forbidden", {}));
+        if (!hub.outcomes) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: hub.fixture ?? OUTCOMES_FIXTURE });
+      }
+      if (path.startsWith("/usage/coverage-gaps")) {
+        if (!hub.gaps) return Promise.reject(new real.ApiError(404, "off", {}));
+        return Promise.resolve({ usage: GAPS_FIXTURE });
+      }
+      return Promise.reject(new Error(`unexpected ${path}`));
+    },
+  };
+});
+
+// The section reads the global assistant profile through the store; pin just the selector it uses.
+vi.mock("../../lib/store", () => ({
+  useStore: (sel: (s: { assistant: { usage_task_outcomes?: boolean } | null }) => unknown) =>
+    sel({ assistant: { usage_task_outcomes: hub.enabled } }),
+}));
+
+// Placement projection is driven by a mutable snapshot so the real layout states
+// (pre-load / initialized hidden baseline / explicit enablement) can be exercised.
+// Default is an explicitly enabled (all pinned) projection, the state after the owner
+// turns the feature on and enables its entries in the layout editor.
+const PO_IDS = [
+  "core/usage.task-outcomes.filter-all",
+  "core/usage.task-outcomes.filter-upgraded",
+  "core/usage.task-outcomes.filter-unknown",
+  "core/usage.task-outcomes.filter-open",
+  "core/usage.task-outcomes.nature-filter",
+  "core/usage.task-outcomes.type-filter",
+  "core/usage.task-outcomes.open-detail",
+];
+function enabledSnapshot() {
+  return {
+    layout: {
+      owner: { kind: "hub-public", hub_scope: "h", manager_id: "carrier" },
+      revision: "r-enabled",
+      baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+        PO_IDS.map((id) => ({ id, visibility: "hidden", binding: { hosts: ["web"] } })) }],
+      overrides: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+        PO_IDS.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })) }],
+    },
+    recommendation: { digest: "d", baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+      PO_IDS.map((id) => ({ id, visibility: "hidden", binding: { hosts: ["web"] } })) }] },
+  };
+}
+const placement = vi.hoisted(() => {
+  const ids = [
+    "core/usage.task-outcomes.filter-all",
+    "core/usage.task-outcomes.filter-upgraded",
+    "core/usage.task-outcomes.filter-unknown",
+    "core/usage.task-outcomes.filter-open",
+    "core/usage.task-outcomes.nature-filter",
+    "core/usage.task-outcomes.type-filter",
+    "core/usage.task-outcomes.open-detail",
+  ];
+  const entries = (visibility: string) => ids.map((id) => ({ id, visibility, binding: { hosts: ["web"] } }));
+  return {
+    // Default: owner explicitly enabled every entry via overrides.
+    snapshot: {
+      layout: {
+        owner: { kind: "hub-public", hub_scope: "h", manager_id: "carrier" },
+        revision: "r-enabled",
+        baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries: entries("hidden") }],
+        overrides: [{ scope: "global", region_id: "core/usage.task-outcomes", entries: entries("pinned") }],
+      },
+      recommendation: { digest: "d", baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries: entries("hidden") }] },
+    } as unknown,
+  };
+});
+vi.mock("../../lib/ui-placements-client", () => ({
+  usePublicUIPlacements: () => placement.snapshot,
+}));
+
+import { TaskOutcomesSection } from "./TaskOutcomesSection";
+
+const OUTCOMES_FIXTURE = {
+  schema_version: 1,
+  cutoff_at: "2026-12-16T07:59:51Z",
+  reconciliation: {
+    reconciled: true,
+    by_token_type: [
+      { token_type: "input", source_total: 120000, attributed: 98000, unattributed: 22000, diff: 0 },
+      { token_type: "output", source_total: 30000, attributed: 27000, unattributed: 3000, diff: 0 },
+    ],
+    unattributed_reasons: [
+      { reason: "no_binding", requests: 41, tokens: { input: 9000, output: 1200 } },
+      { reason: "missing_evidence", requests: 7, tokens: { input: 4000, output: 600 } },
+    ],
+    duplicates_removed: 12,
+  },
+  totals: { tasks: 2, delivered: 1, open: 1, attributed_tokens: { input: 98000 } },
+  rates: {
+    first_pass_rate: { value: 0.6, numerator: 3, denominator: 5 },
+    rework_rate: { value: null, numerator: 0, denominator: 0 },
+    upgrade_resolution_rate: { value: 1, numerator: 2, denominator: 2 },
+    route_fulfillment_rate: { value: 0.8, numerator: 40, denominator: 50 },
+    route_unknown_requests: 6,
+  },
+  tasks: [
+    {
+      todo_id: "t_1", title: "Complex architecture task", task_type: "architecture", nature: "real",
+      status: "delivered", duration_seconds: 1800,
+      tokens: { input: 12000, cache_read: 90000, cache_write: 2000, output: 4000 },
+      models: [{
+        requested_model: "gemini-4-neon-xhigh", requested_effort: "xhigh",
+        served_model: null, served_effort: null, evidence: "missing", requests: 1,
+        tokens: { input: 1000, output: 200 },
+      }],
+      outcome: { first_pass: false, quality_reworks: 1, upgrades: 1, handoffs: 1 },
+    },
+  ],
+  open_tasks: [
+    {
+      todo_id: "t_2", title: "Open frontend task", task_type: "frontend", nature: "real",
+      status: "open", duration_seconds: 600, tokens: { input: 1000, output: 200 },
+      models: [{
+        requested_model: "gpt-6.2-sol-max", requested_effort: "max",
+        served_model: "gpt-6.2-sol-max", served_effort: "max", evidence: "header", requests: 3,
+      }],
+    },
+  ],
+};
+
+const GAPS_FIXTURE = {
+  gaps: [{ source: "native_agy", kind: "served_model_missing", status: "unknown", estimated_requests: null }],
+  field_missing_rates: [{ field: "served_model", expected: 50, missing: 6, rate: 0.12 }],
+};
+
+const DETAIL_FIXTURE = {
+  todo_id: "t_1",
+  task: OUTCOMES_FIXTURE.tasks[0],
+  attempts: [{
+    attempt_id: "a_1", phase: "initial", started_at: "2026-12-16T02:40:00Z",
+    requested: { model: "gemini-4-neon-xhigh", effort: "xhigh" },
+    served: { model: null, effort: null, evidence: "none" },
+    tokens: { input: 12000, cache_read: 90000, output: 4000 },
+  }],
+  requests: [{
+    request_id: "r_safe_1", source: "relay_log", started_at: "2026-12-16T02:41:00Z",
+    tokens: { input: 1000, output: 200 }, requested_model: "gemini-4-neon-xhigh", evidence: "none",
+  }],
+  events: [{ at: "2026-12-16T03:10:00Z", kind: "quality_rework", detail: { reason_code: "acceptance" } }],
+};
+
+let root: Root;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  hub.calls = [];
+  hub.enabled = true;
+  hub.outcomes = true;
+  hub.detail = true;
+  hub.gaps = true;
+  hub.forbidden = false;
+  hub.armed = false;
+  hub.gates = [];
+  hub.fixture = null;
+  placement.snapshot = enabledSnapshot();
+  host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host);
+  globalThis.ResizeObserver ??= class { observe() {} disconnect() {} unobserve() {} } as unknown as typeof ResizeObserver;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+async function show(node: React.ReactNode) {
+  await act(async () => root.render(node));
+  await act(async () => {});
+}
+
+describe("TaskOutcomesSection gate", () => {
+  it("mounts nothing and issues no query when the switch is off", async () => {
+    hub.enabled = false;
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+    expect(hub.calls).toEqual([]);
+  });
+
+  it("stays fully hidden when the hub answers 404 (old hub or server-side switch off)", async () => {
+    hub.outcomes = false;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(hub.calls).toContain("/usage/task-outcomes"));
+    await act(async () => {});
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+  });
+
+  it("keeps the permission error visible instead of hiding it as off or showing fake data", async () => {
+    hub.forbidden = true;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.textContent).toContain("任务效果读取失败"));
+    // The error path must not render any task rows or reconciliation.
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    expect(host.querySelector("[data-reconcile]")).toBeNull();
+    expect(hub.calls).toContain("/usage/task-outcomes");
+  });
+});
+
+describe("TaskOutcomesSection on", () => {
+  it("shows reconciliation, rates with fractions and unknown evidence", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-reconcile=ok]")).not.toBeNull());
+    const text = host.textContent ?? "";
+    expect(text).toContain("已对平");
+    expect(text).toContain("125K"); // attributed input+output rows sum
+    expect(text).toContain("60%"); // 3/5 first pass
+    expect(text).toContain("不可计算"); // 0/0 rework
+    expect(text).toContain("已证实");
+    expect(text).toContain("缺回执");
+    // task type and agent kind are distinct labels
+    expect(text).toContain("复杂架构");
+    expect(text).toContain("前端");
+    // coverage unknown is never zero-filled into totals
+    expect(host.querySelector("[data-coverage-line]")).not.toBeNull();
+    expect(text).toContain("未知");
+  });
+
+  it("opens the detail dialog with attempts and request evidence", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+    const dlg = document.querySelector("[role=dialog]")!.textContent ?? "";
+    expect(dlg).toContain("第 a_1 次执行");
+    expect(dlg).toContain("gemini-4-neon-xhigh");
+    expect(dlg).toContain("r_safe_1");
+    expect(dlg).toContain("质量返工");
+  });
+
+  it("filters to drills and open tasks", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    const openChip = [...host.querySelectorAll<HTMLButtonElement>("[data-filter]")].find((b) => b.dataset.filter === "open")!;
+    await act(async () => openChip.click());
+    expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
+    expect(host.querySelector("[data-task-row=t_2]")).not.toBeNull();
+  });
+
+  it("clears old tasks, metrics, gaps and the open detail when a window reload returns 403", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    // Open the detail so the stale dialog is part of the previous view.
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+
+    // Switching window starts a fresh request; make it fail with 403.
+    hub.forbidden = true;
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(host.querySelector("[data-load-failed]")).not.toBeNull());
+
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    expect(host.querySelector("[data-reconcile]")).toBeNull();
+    expect(host.querySelector("[data-coverage-line]")).toBeNull();
+    expect(document.querySelector("[role=dialog]")).toBeNull();
+
+    // Restoring permission and pressing Retry reloads successfully.
+    hub.forbidden = false;
+    const retry = host.querySelector<HTMLButtonElement>("[data-load-failed] button")!;
+    await act(async () => retry.click());
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+  });
+
+  it("does not let a late response from an older window fill the current view", async () => {
+    // First window request hangs; switch window before it settles, then settle both out of order.
+    hub.armed = true;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(hub.gates.length).toBe(1));
+    const oldGate = hub.gates[0];
+
+    // Switch to today: a second gated request starts and the old view is cleared.
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(hub.gates.length).toBe(2));
+    expect(host.querySelector("[data-task-row]")).toBeNull();
+    const newGate = hub.gates[1];
+
+    // The new window answers first with a distinct marker task.
+    const todayOnly = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{ ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_today", title: "Today only task" }],
+      open_tasks: [],
+    };
+    await act(async () => newGate.resolve({ usage: todayOnly }));
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_today]")).not.toBeNull());
+
+    // The stale 7-day response arrives afterwards and must not overwrite the current window.
+    await act(async () => oldGate.resolve({ usage: OUTCOMES_FIXTURE }));
+    await act(async () => {});
+    expect(host.querySelector("[data-task-row=t_today]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_1]")).toBeNull();
+  });
+});
+
+// Real placement-layout states (mirror uiplacementsadapt.Initialize / owner overrides).
+// PO_IDS is the top-level list used by the default enabled mock above.
+function hiddenBaselineSnapshot() {
+  return {
+    layout: {
+      owner: { kind: "hub-public", hub_scope: "h", manager_id: "carrier" },
+      revision: "r1",
+      baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+        PO_IDS.map((id) => ({ id, visibility: "hidden", binding: { hosts: ["web"] } })) }],
+      overrides: [],
+    },
+    recommendation: { digest: "d1", baseline: [{ scope: "global", region_id: "core/usage.task-outcomes", entries:
+      PO_IDS.map((id) => ({ id, visibility: "hidden", binding: { hosts: ["web"] } })) }] },
+  };
+}
+function overrideSnapshot(entries: { id: string; visibility: string }[], scope = "global") {
+  const base = hiddenBaselineSnapshot();
+  return { ...base, layout: { ...base.layout, overrides: [{ scope, region_id: "core/usage.task-outcomes", entries }] } };
+}
+
+describe("TaskOutcomesSection placement layout states", () => {
+  it("switch off issues no request even with an enabled projection snapshot", async () => {
+    hub.enabled = false;
+    placement.snapshot = enabledSnapshot();
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-task-outcomes]")).toBeNull();
+    expect(hub.calls).toEqual([]);
+  });
+
+  it("before the placement snapshot loads: the section data loads but controls stay hidden (no flash)", async () => {
+    placement.snapshot = undefined;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-outcomes]")).not.toBeNull());
+    // Data-driven rows still render their neutral placeholder, but the credentialed
+    // filter/detail controls are not shown until the hidden default is overridden.
+    expect(host.querySelector('[data-filter="all"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/usage.task-outcomes.open-detail"]')).toBeNull();
+  });
+
+  it("fresh initialized all-hidden factory baseline keeps filter/detail hidden", async () => {
+    placement.snapshot = hiddenBaselineSnapshot();
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-outcomes]")).not.toBeNull());
+    expect(host.querySelector('[data-filter="open"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/usage.task-outcomes.open-detail"]')).toBeNull();
+  });
+
+  it("old hub layout missing the region keeps controls hidden until explicit enablement", async () => {
+    placement.snapshot = {
+      layout: { owner: { kind: "hub-public" }, revision: "old", baseline: [], overrides: [] },
+      recommendation: { digest: "old", baseline: [] },
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-outcomes]")).not.toBeNull());
+    expect(host.querySelector('[data-ui-placement="core/usage.task-outcomes.filter-all"]')).toBeNull();
+  });
+
+  it("owner explicit pin enables the entries and the row drill-down works", async () => {
+    placement.snapshot = enabledSnapshot();
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    expect(host.querySelector('[data-filter="open"]')).not.toBeNull();
+    const row = host.querySelector<HTMLButtonElement>("[data-task-row=t_1]")!;
+    expect(row.getAttribute("data-ui-placement")).toBe("core/usage.task-outcomes.open-detail");
+    await act(async () => row.click());
+    await vi.waitFor(() => expect(document.querySelector("[role=dialog] [data-task-detail]")).not.toBeNull());
+  });
+
+  it("explicit owner hidden override removes only that entry; others stay enabled", async () => {
+    placement.snapshot = overrideSnapshot([
+      ...PO_IDS.map((id) => ({ id, visibility: "pinned" })),
+      { id: "core/usage.task-outcomes.filter-open", visibility: "hidden" },
+      { id: "core/usage.task-outcomes.open-detail", visibility: "hidden" },
+    ]);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
+    expect(host.querySelector('[data-filter="open"]')).toBeNull();
+    expect(host.querySelector('[data-filter="all"]')).not.toBeNull();
+    // Hiding open-detail removes the drill-down button but the row stays fully readable:
+    // never an aria-hidden empty shell (owner enabled the feature switch but left the
+    // factory-hidden detail entry at default).
+    const row = host.querySelector("[data-task-row=t_1]")!;
+    expect(row.tagName).toBe("DIV");
+    expect(row.getAttribute("data-ui-placement")).toBeNull();
+    expect(row.getAttribute("aria-hidden")).toBeNull();
+    expect(row.textContent).toContain("Complex architecture task");
+    expect(row.textContent).toContain("gemini-4-neon-xhigh");
+    expect(row.querySelector("button")).toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection real-hub nature interop", () => {
+  const mixedFixture = {
+    ...OUTCOMES_FIXTURE,
+    tasks: [
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_unknown", nature: "unknown", title: "Unknown nature real task" },
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_real", nature: "real", title: "Real task" },
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_drill", nature: "drill", title: "Drill task" },
+    ],
+    open_tasks: [],
+  };
+
+  it("defaults to all nature so the hub's all-unknown wire never yields an empty list", async () => {
+    hub.fixture = mixedFixture;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull());
+    expect(host.querySelector("[data-task-row=t_real]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_drill]")).not.toBeNull();
+  });
+
+  it("treats unknown as real under the Real filter and excludes only explicit drills", async () => {
+    hub.fixture = mixedFixture;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull());
+    const realRadio = [...host.querySelectorAll<HTMLButtonElement>("[role=radio]")]
+      .find((b) => b.textContent?.includes("自然任务"))!;
+    await act(async () => realRadio.click());
+    expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_real]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_drill]")).toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection unattributed breakdown", () => {
+  it("collapses reasons into one compact summary and expands on click", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-unattributed-breakdown]")).not.toBeNull());
+    const toggle = host.querySelector<HTMLButtonElement>("[data-unattributed-toggle]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-unattributed-detail]")).toBeNull();
+    // Summary carries the collapsed total (no_binding 10200 + missing_evidence 4600).
+    expect(toggle.textContent).toContain("未归因明细");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const detail = host.querySelector("[data-unattributed-detail]")!;
+    expect(detail.querySelector("[data-unattributed=no_binding]")).not.toBeNull();
+    expect(detail.querySelector("[data-unattributed=missing_evidence]")).not.toBeNull();
+    expect(detail.querySelector("[data-coverage-unknown-row]")).not.toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection real-hub row fidelity", () => {
+  it("falls back to reported_model when requested_model is absent but keeps the missing-receipt pill", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: "t_reported", nature: "unknown", task_type: "unknown",
+        project_name: undefined, project_key: undefined,
+        models: [{
+          requested_model: null, requested_effort: null,
+          reported_model: "agy-neon-medium", served_model: null, served_effort: null,
+          evidence: "none", requests: 1,
+          tokens: { input: 1000, output: 200 },
+        }],
+      }],
+      open_tasks: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_reported]")).not.toBeNull());
+    const row = host.querySelector("[data-task-row=t_reported]")!;
+    expect(row.textContent).toContain("agy-neon-medium");
+    expect(row.textContent).not.toContain("未知模型");
+    // The source-reported name is not a verified serve receipt: the pill stays honest.
+    expect(row.textContent).toContain("缺回执");
+  });
+
+  it("omits the unknown-type pill and the empty project subline", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: "t_unknown_ui", nature: "unknown", task_type: "unknown",
+        project_name: null, project_key: null,
+      }],
+      open_tasks: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown_ui]")).not.toBeNull());
+    const row = host.querySelector("[data-task-row=t_unknown_ui]")!;
+    expect(row.textContent).not.toContain("未知分类");
+    expect(row.textContent).not.toContain("无项目");
+  });
+});
+
+describe("TaskOutcomesSection list preview", () => {
+  function manyTasks(n: number) {
+    return {
+      ...OUTCOMES_FIXTURE,
+      tasks: Array.from({ length: n }, (_, i) => ({
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: `t_bulk_${i}`,
+        title: `Bulk task ${i}`,
+        nature: "unknown",
+      })),
+      open_tasks: [],
+    };
+  }
+
+  it("shows only the first 10 rows with an expand-all control, then expands and collapses", async () => {
+    hub.fixture = manyTasks(12);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    const toggle = host.querySelector<HTMLButtonElement>("[data-task-list-toggle]")!;
+    expect(toggle.textContent).toContain("展开全部 12 条任务");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-task-row=t_bulk_10]")).toBeNull();
+
+    await act(async () => toggle.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(12));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toContain("收起任务列表");
+
+    await act(async () => toggle.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-row=t_bulk_10]")).toBeNull();
+  });
+
+  it("does not add the toggle for ten or fewer tasks", async () => {
+    hub.fixture = manyTasks(10);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-list-toggle]")).toBeNull();
+  });
+
+  it("resets the preview to collapsed when the window changes", async () => {
+    hub.fixture = manyTasks(12);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-list-toggle]")!.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(12));
+    // Switch window (7d -> today); the effect resets expansion and reloads.
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-list-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+  });
+});
