@@ -119,7 +119,7 @@ export function resolveMorphVisualMetrics(
     cardPaddingVp = 12;
     sectionGapVp = 12;
     itemGapVp = 8;
-    readingMaxWidthVp = 620;
+    readingMaxWidthVp = 640;
     modalWidthPercent = isElder ? '94%' : '90%';
     modalMaxWidthVp = 680;
   } else if (morph === 'dual_unfolded') {

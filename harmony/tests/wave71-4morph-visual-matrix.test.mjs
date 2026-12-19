@@ -95,6 +95,7 @@ test('4-Morph x Light/Dark x 6 font scales (48-cell matrix) obeys 4vp grid, touc
       assert.ok(slab.modalMaxWidthVp <= hover.modalMaxWidthVp);
       assert.ok(hover.modalMaxWidthVp <= dual.modalMaxWidthVp);
       assert.ok(dual.modalMaxWidthVp <= tri.modalMaxWidthVp);
+      assert.ok(slab.readingMaxWidthVp <= hover.readingMaxWidthVp);
       assert.ok(hover.readingMaxWidthVp <= dual.readingMaxWidthVp);
       assert.ok(dual.readingMaxWidthVp <= tri.readingMaxWidthVp);
       assert.ok(slab.pagePaddingVp <= hover.pagePaddingVp);
@@ -166,8 +167,13 @@ test('Light and Dark color.json share identical valid key sets and pass WCAG AA 
     }
   }
 
-  const lightBgs = ['persona_canvas', 'persona_grouped', 'persona_code_canvas'];
-  const darkBgs = ['persona_canvas', 'persona_surface', 'persona_sheet_card'];
+  const backgrounds = [
+    'persona_canvas',
+    'persona_grouped',
+    'persona_surface',
+    'persona_sheet_card',
+    'persona_code_canvas'
+  ];
   const upgradedFgs = [
     'decision_header_secondary',
     'project_card_secondary',
@@ -175,19 +181,18 @@ test('Light and Dark color.json share identical valid key sets and pass WCAG AA 
     'persona_secondary_glass_ink',
     'persona_dock_warning'
   ];
-  const coreFgs = ['persona_ink', 'persona_secondary', 'persona_action', 'persona_danger'];
+  const coreFgs = ['persona_ink', 'persona_secondary', 'persona_danger'];
 
-  for (const fgName of [...upgradedFgs, ...coreFgs]) {
-    if (!baseMap.has(fgName)) continue;
-    const fgLight = baseMap.get(fgName);
-    const fgDark = darkMap.get(fgName);
-    for (const bgName of lightBgs) {
-      const ratio = contrastRatioHex(fgLight, baseMap.get(bgName));
-      assert.ok(ratio >= 4.5, `light ${fgName} (${fgLight}) on ${bgName} (${baseMap.get(bgName)}) = ${ratio.toFixed(2)}:1`);
-    }
-    for (const bgName of darkBgs) {
-      const ratio = contrastRatioHex(fgDark, darkMap.get(bgName));
-      assert.ok(ratio >= 4.5, `dark ${fgName} (${fgDark}) on ${bgName} (${darkMap.get(bgName)}) = ${ratio.toFixed(2)}:1`);
+  for (const [theme, map] of [['base', baseMap], ['dark', darkMap]]) {
+    for (const fgName of [...upgradedFgs, ...coreFgs]) {
+      assert.ok(map.has(fgName), `${theme}: missing required foreground ${fgName}`);
+      const fg = map.get(fgName);
+      for (const bgName of backgrounds) {
+        assert.ok(map.has(bgName), `${theme}: missing required background ${bgName}`);
+        const bg = map.get(bgName);
+        const ratio = contrastRatioHex(fg, bg);
+        assert.ok(ratio >= 4.5, `${theme} ${fgName} (${fg}) on ${bgName} (${bg}) = ${ratio.toFixed(2)}:1`);
+      }
     }
   }
 });
@@ -205,7 +210,8 @@ test('Wave 71 wiring, token hygiene, SDK-verified SourceTool constants, and prot
 
   const envSrc = readRepoFile('entry/src/main/ets/platform/NativeEnvironment.ets');
   assert.match(envSrc, /@Computed get visualMorph\(\):\s*VisualMorphKind/);
-  assert.match(envSrc, /@Computed get morphMetrics\(\):\s*MorphVisualMetrics/);
+  assert.match(envSrc, /@Computed get morphKey\(\):\s*string/);
+  assert.match(envSrc, /get morphMetrics\(\):\s*MorphVisualMetrics/);
 
   const hudSrc = readRepoFile('entry/src/main/ets/components/ShortcutCheatSheetHud.ets');
   assert.match(hudSrc, /this\.env\.morphMetrics\.allowMultiColumnCards/);

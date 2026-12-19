@@ -4,7 +4,11 @@ import { display, window } from '@kit.ArkUI';
 import { accessibility } from '@kit.AccessibilityKit';
 import { classifyFoldPosture, selectHorizontalFoldCrease, widthClassFromBreakpoint } from '../core/FoldPosture';
 import type { FoldPostureKind } from '../core/FoldPosture';
-import { classifyVisualMorph, resolveMorphVisualMetrics } from '../core/VisualMorphMatrix';
+import {
+  classifyFontScaleBand,
+  classifyVisualMorph,
+  resolveMorphVisualMetrics
+} from '../core/VisualMorphMatrix';
 import type { MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
 
 class ViewerSystemBars {
@@ -59,6 +63,8 @@ export class NativeEnvironment {
   private avoidChanged: (event: window.AvoidAreaOptions) => void = (_event: window.AvoidAreaOptions): void => this.refreshWindow();
   private foldStatusListener: ((status: display.FoldStatus) => void) | undefined;
   private foldModeListener: ((mode: display.FoldDisplayMode) => void) | undefined;
+  private cachedMorphKey: string = '';
+  private cachedMorphMetrics: MorphVisualMetrics | undefined;
 
   viewingOrientation(): window.Orientation {
     const rect = this.windowRef?.getWindowProperties().windowRect;
@@ -128,14 +134,26 @@ export class NativeEnvironment {
     return classifyVisualMorph(this.foldPosture, this.isTriFold, this.windowWidthVp);
   }
 
-  @Computed get morphMetrics(): MorphVisualMetrics {
-    return resolveMorphVisualMetrics(
-      this.foldPosture,
-      this.isTriFold,
-      this.windowWidthVp,
-      this.fontScale,
-      this.dark
-    );
+  @Computed get morphKey(): string {
+    const morph = this.visualMorph;
+    const band = classifyFontScaleBand(this.fontScale);
+    const compact = morph === 'slab' && this.windowWidthVp > 0 && this.windowWidthVp <= 380 ? '1' : '0';
+    return `${morph}:${band}:${compact}:${this.dark ? '1' : '0'}`;
+  }
+
+  get morphMetrics(): MorphVisualMetrics {
+    const key = this.morphKey;
+    if (this.cachedMorphKey !== key || !this.cachedMorphMetrics) {
+      this.cachedMorphKey = key;
+      this.cachedMorphMetrics = resolveMorphVisualMetrics(
+        this.foldPosture,
+        this.isTriFold,
+        this.windowWidthVp,
+        this.fontScale,
+        this.dark
+      );
+    }
+    return this.cachedMorphMetrics;
   }
 
   get reduceMotion(): boolean {
