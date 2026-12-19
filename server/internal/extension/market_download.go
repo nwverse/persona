@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -115,7 +116,7 @@ func (m *Market) fromCache(ctx context.Context, pkg *MarketPackage, oci bool, fi
 		}
 	}
 	fi, statErr := os.Stat(file)
-	if got, err := fileSum(file); err == nil && strings.EqualFold(got, pkg.SHA256) && validName && statErr == nil && fi.Size() <= PackageMost && (pkg.Size <= 0 || fi.Size() == pkg.Size) {
+	if got, err := filehash.SHA256(file); err == nil && strings.EqualFold(got, pkg.SHA256) && validName && statErr == nil && fi.Size() <= PackageMost && (pkg.Size <= 0 || fi.Size() == pkg.Size) {
 		report(ctx, StepDownload, StepEvent{State: StepDone, Bytes: fi.Size(), Total: fi.Size(), Cached: true})
 		reportState(ctx, StepVerify, StepDone)
 		return name, true, nil
@@ -201,20 +202,6 @@ func sizeText(got, total int64) string {
 		return mb(got) + " / " + mb(total)
 	}
 	return mb(got)
-}
-
-// fileSum is the sha256 of a file, in hex.
-func fileSum(file string) (string, error) {
-	f, err := os.Open(file)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (m *Market) download(ctx context.Context, ref string, w io.Writer) (string, error) {

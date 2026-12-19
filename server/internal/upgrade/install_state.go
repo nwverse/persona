@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -509,7 +510,7 @@ func (s InstallState) lock(create bool) (func(), error) {
 	if err != nil || !exists {
 		return nil, err
 	}
-	unlock, err := managerconf.LockDir(s.dir)
+	unlock, err := fslock.LockDir(s.dir, "")
 	if err != nil {
 		return nil, fmt.Errorf("%w: lock journal: %v", ErrInstallState, err)
 	}

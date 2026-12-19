@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/qrtext"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -426,7 +427,7 @@ func authQR(p *connector.Prompt) error {
 		}
 		return nil
 	}
-	rows, size, err := qrRows(p.URL)
+	rows, size, err := qrtext.Rows(p.URL)
 	if err != nil {
 		return err
 	}

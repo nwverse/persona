@@ -760,7 +760,9 @@ go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extwire core
+go server/internal/filehash core
 go server/internal/filemime core
+go server/internal/fslock core
 go server/internal/githubwire core
 go server/internal/guestworkspace core
 go server/internal/imessagewire core
@@ -969,6 +971,7 @@ go server/internal/proxyproto core
 go server/internal/publicpage core
 go server/internal/pushcrypto core
 go server/internal/pushrefuse core
+go server/internal/qrtext core
 go server/internal/quota core
 go server/internal/quotacli core
 go server/internal/readonlycmd core

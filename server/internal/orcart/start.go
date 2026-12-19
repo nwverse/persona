@@ -8,7 +8,7 @@ import (
 )
 
 // Starting a chat (#17047): agent.launch with the chat surface (Orca 1.4.277, CapChatLaunch) opens a chat tab in the
-// background with the first message and options, as Orca's own New chat does; agentSession.create (CreateSupport) is
+// background with the first message and options, as Orca's own New chat does; agentSession.create is
 // the structured way, whose first message can carry pictures. Both take the session id the caller names, so a start
 // tried again finds the chat it made instead of making another. Checked on Orca 1.4.277
 // (docs/integrations/orca.md "Structured sessions").
@@ -62,17 +62,6 @@ func ChatSurfaceUnavailable(err error) bool { return IsCode(err, "agent_launch_s
 func ChatRuntimeMissing(err error) bool {
 	var e *Error
 	return ChatSurfaceUnavailable(err) && errors.As(err, &e) && strings.Contains(strings.ToLower(e.Message), "chat runtime")
-}
-
-// CreateSupport is agentSession.createSupport: Orca can create a chat of agent in worktree (a selector, "id:<id>").
-func (c *Client) CreateSupport(ctx context.Context, worktree, agent string) (bool, error) {
-	var res struct {
-		Supported bool `json:"supported"`
-	}
-	if err := c.Call(ctx, CallTimeout, "agentSession.createSupport", map[string]any{"worktree": worktree, "agent": agent}, &res); err != nil {
-		return false, err
-	}
-	return res.Supported, nil
 }
 
 // LaunchChat is agent.launch of a chat of agent named sessionID in worktree (a selector, "id:<id>"), in the background

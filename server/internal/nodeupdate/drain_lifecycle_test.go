@@ -8,6 +8,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 func spinUntil(t *testing.T, what string, cond func() bool) {
@@ -100,7 +103,7 @@ func TestCloseSynchronizesWithInFlightBeginDrain(t *testing.T) {
 	m.upload.AdoptionDeadline = sentinel
 	m.mu.Unlock()
 
-	unlock, err := lockDir(filepath.Dir(m.exe))
+	unlock, err := fslock.LockDir(filepath.Dir(m.exe), compat.NodeUpdateLock)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 // unixSocketSafeLen is the conservative maximum length of an AF_UNIX socket path we bind. Linux's sun_path holds
@@ -89,7 +89,7 @@ func recordedRunnerRoot(dataDir, conv string, bases []string, tempBase string) (
 	if err := os.MkdirAll(run, 0700); err != nil {
 		return "", err
 	}
-	unlock, err := managerconf.LockDir(run)
+	unlock, err := fslock.LockDir(run, "")
 	if err != nil {
 		return "", err
 	}

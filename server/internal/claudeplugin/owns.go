@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 // Owns says whether the plugin id that Claude Code asks a session of config directory dir to turn on is the one this
@@ -33,7 +35,7 @@ func (m *Manager) Owns(ctx context.Context, id, dir string) (ok bool, why string
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	unlock, err := lockFile(filepath.Join(m.DataDir, lockName))
+	unlock, err := fslock.LockFile(filepath.Join(m.DataDir, lockName))
 	if err != nil {
 		return false, err.Error()
 	}

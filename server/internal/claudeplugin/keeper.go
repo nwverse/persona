@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -191,7 +192,7 @@ func (k *Keeper) statusTime() time.Time {
 func (k *Keeper) publish(st proto.ClaudePlugin, save bool) {
 	var t time.Time
 	if save {
-		if unlock, err := lockFile(filepath.Join(k.m.DataDir, lockName)); err == nil {
+		if unlock, err := fslock.LockFile(filepath.Join(k.m.DataDir, lockName)); err == nil {
 			if !st.CheckedAt.IsZero() {
 				if cur, err := ReadStatus(k.m.DataDir); err == nil && (!cur.CheckedAt.Equal(st.CheckedAt) || !sameStatus(*cur, st)) {
 					st = *cur

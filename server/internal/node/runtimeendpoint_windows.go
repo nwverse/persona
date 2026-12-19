@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 func publishRuntimePipe(path, name string) error {
@@ -26,7 +26,7 @@ func publishRuntimePipe(path, name string) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	unlock, err := managerconf.LockDir(dir)
+	unlock, err := fslock.LockDir(dir, "")
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func clearRuntimePipe(path, name string) error {
 		return err
 	}
 	// Publication and compare/remove must share a cross-process lock during handover.
-	unlock, err := managerconf.LockDir(filepath.Dir(path))
+	unlock, err := fslock.LockDir(filepath.Dir(path), "")
 	if err != nil {
 		return err
 	}

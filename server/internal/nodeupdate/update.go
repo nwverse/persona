@@ -22,6 +22,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/filehash"
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -492,7 +495,7 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 				return err
 			}
 		}
-		oldHash, err := fileHash(m.exe)
+		oldHash, err := filehash.SHA256(m.exe)
 		if err != nil {
 			return err
 		}
@@ -570,7 +573,7 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 }
 
 func rollbackVersion(ctx context.Context, backup, oldHash, targetVersion string) (string, error) {
-	sum, err := fileHash(backup)
+	sum, err := filehash.SHA256(backup)
 	if err != nil {
 		return "", err
 	}
@@ -869,7 +872,7 @@ func (m *Manager) RollbackKeepCurrent(id string) error {
 			p.Deadline = time.Now().Add(timeout)
 			_ = savePending(p)
 		}
-		sum, err := fileHash(p.Exe)
+		sum, err := filehash.SHA256(p.Exe)
 		if err != nil {
 			armFallback()
 			return err
@@ -954,7 +957,7 @@ func (m *Manager) Confirm(version string) error {
 		if !p.Adopted && !time.Now().Before(p.Deadline) {
 			return errors.New("node update confirmation deadline expired")
 		}
-		sum, err := fileHash(m.exe)
+		sum, err := filehash.SHA256(m.exe)
 		if err != nil {
 			return err
 		}
@@ -1027,11 +1030,6 @@ func (m *Manager) armSweepLocked() {
 	})
 }
 
-func validate(ctx context.Context, path string, spec proto.NodeUpdateBeginParams) error {
-	_, err := validateReplacement(ctx, path, spec, false, false)
-	return err
-}
-
 func validateReplacement(ctx context.Context, path string, spec proto.NodeUpdateBeginParams, requireHandover, requireRuntimePackages bool) (Check, error) {
 	if err := ctx.Err(); err != nil {
 		return Check{}, err
@@ -1043,7 +1041,7 @@ func validateReplacement(ctx context.Context, path string, spec proto.NodeUpdate
 	if st.Size() != spec.Size {
 		return Check{}, errors.New("node executable size mismatch")
 	}
-	sum, err := fileHash(path)
+	sum, err := filehash.SHA256(path)
 	if err != nil {
 		return Check{}, err
 	}
@@ -1113,19 +1111,6 @@ func runCheck(ctx context.Context, path string) (Check, error) {
 		return Check{}, fmt.Errorf("node executable self-check: %w", err)
 	}
 	return check, nil
-}
-
-func fileHash(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 // errSuperseded marks a swap that stopped because the installed file was
@@ -1264,9 +1249,9 @@ func copyFile(src, dst string) (err error) {
 	return out.Close()
 }
 
-// locked runs fn holding the lock on the executable's directory (lockDir).
+// locked runs fn holding the lock on the executable's directory (fslock.LockDir).
 func locked(exe string, fn func() error) error {
-	unlock, err := lockDir(filepath.Dir(exe))
+	unlock, err := fslock.LockDir(filepath.Dir(exe), compat.NodeUpdateLock)
 	if err != nil {
 		return err
 	}

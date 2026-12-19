@@ -88,15 +88,10 @@ func envListing(env map[string]string) string {
 	return b.String()
 }
 
-// scanClaudeProcessesOS is scanClaudeProcesses from Windows' process table. The values are taken whole (a config
-// directory under a home with a space in it is common here), not through the listing parsers.
-func scanClaudeProcessesOS() map[int]procEnv {
-	out, _ := scanClaudeProcessesOSChecked()
-	return out
-}
-
-// scanClaudeProcessesOSChecked is scanClaudeProcessesOS and whether every matching process and its environment was
-// read. A process that could not be read might run a claude under any temporary root.
+// scanClaudeProcessesOSChecked scans Windows' process table for running Claude processes and reports whether
+// every matching process and its environment was read. Values are taken whole (a config directory under a home with
+// spaces is common on Windows) rather than through listing parsers; a process that could not be read might run a
+// claude under any temporary root.
 func scanClaudeProcessesOSChecked() (map[int]procEnv, bool) {
 	out := map[int]procEnv{}
 	procs, _, complete, err := listWinProcsChecked(func(name string) bool { return claudeImages[name] },

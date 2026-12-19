@@ -25,10 +25,8 @@ func windowsLoginShell() (string, error) {
 }
 func checkedClassicPowerShell(path string) (string, error) { return path, nil }
 
-// scanOrcaProcsOS and scanClaudeProcessesOS are Windows' scans; macOS and Linux use ps and /proc.
+// scanOrcaProcsOS and scanClaudeProcessesOSChecked are Windows' scans; macOS and Linux use ps and /proc.
 func scanOrcaProcsOS() (map[string][]orcaProc, error) { return nil, errors.New("no process scan here") }
-
-func scanClaudeProcessesOS() map[int]procEnv { return map[int]procEnv{} }
 
 func scanClaudeProcessesOSChecked() (map[int]procEnv, bool) { return map[int]procEnv{}, false }
 

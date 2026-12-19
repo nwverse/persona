@@ -77,10 +77,10 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 var Shared = []string{"internal/acceptloop", "internal/agentviewwire", "internal/aiwire", "internal/apierr", "internal/approval", "internal/assistantwire",
 	"internal/bgjobwire", "internal/browsersite", "internal/bus", "internal/buswire", "internal/changelogwire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog",
 	"internal/conversationlog/logread", "internal/conversationlog/logwire", "internal/cronrule", "internal/db",
-	"internal/devicewire", "internal/dialogwire", "internal/errreport", "internal/extension/negotiation", "internal/extwire", "internal/hubclient", "internal/i18n",
+	"internal/devicewire", "internal/dialogwire", "internal/errreport", "internal/extension/negotiation", "internal/extwire", "internal/filehash", "internal/fslock", "internal/hubclient", "internal/i18n",
 	"internal/identity", "internal/kbwire", "internal/larkmeetingwire", "internal/larksyncwire", "internal/lazyre", "internal/link", "internal/linkwire", "internal/mailwire", "internal/managerconf", "internal/meetingwire", "internal/memtrim", "internal/modapi", "internal/modelretry", "internal/netaddr",
 	"internal/netproxy", "internal/nodegraphwire", "internal/nodeproto", "internal/operations/backup", "internal/osproc", "internal/pgdocker", "internal/preview", "internal/procinfo", "internal/procs", "internal/prompts",
-	"internal/proto", "internal/recordingwire", "internal/repositorywire", "internal/rpc", "internal/screen", "internal/secretkey", "internal/secretref", "internal/sessionhandoff", "internal/sessionhistory",
+	"internal/proto", "internal/qrtext", "internal/recordingwire", "internal/repositorywire", "internal/rpc", "internal/screen", "internal/secretkey", "internal/secretref", "internal/sessionhandoff", "internal/sessionhistory",
 	"internal/sessionhistory/historyread", "internal/sessionhistory/historywire", "internal/sessionhost", "internal/sessionlist", "internal/sessionorigin", "internal/sessionsearch", "internal/streams",
 	"internal/telemetry", "internal/textfmt", "internal/tokenuse", "internal/toolfold", "internal/toolschema", "internal/transcript", "internal/transcript/diskindex", "internal/update", "internal/upgrade", "internal/usagemeter", "internal/wireids", "internal/workspaceboard"}
 

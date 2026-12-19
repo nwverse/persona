@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
@@ -114,7 +115,7 @@ func editHubJSON(dir string, edit func(o *jsonObject) error) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	unlock, err := managerconf.LockDir(dir)
+	unlock, err := fslock.LockDir(dir, "")
 	if err != nil {
 		return err
 	}

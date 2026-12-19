@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -96,7 +97,7 @@ func (m *Manager) Do(ctx context.Context, op Op) (proto.ClaudePlugin, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	unlock, err := lockFile(filepath.Join(m.DataDir, lockName))
+	unlock, err := fslock.LockFile(filepath.Join(m.DataDir, lockName))
 	if err != nil {
 		return proto.ClaudePlugin{State: proto.ClaudePluginError, Error: err.Error()}, err
 	}

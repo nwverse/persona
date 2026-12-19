@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -187,7 +188,7 @@ func developmentCached(p nodePackage, want string) (string, string, bool) {
 		!validDigest(r.SHA256) || want != "" && r.SHA256 != want {
 		return "", "", false
 	}
-	sum, err := fileSHA256(bin)
+	sum, err := filehash.SHA256(bin)
 	return bin, r.Source, err == nil && sum == r.SHA256 && (p.edition == "" || checkPackageEdition(bin, p.edition) == nil) &&
 		checkPackageRuntimePackages(bin, p.Program) == nil
 }
@@ -235,7 +236,7 @@ func (d *Devices) fetchDevelopment(ctx context.Context, p nodePackage) (string, 
 		source = sourceBuild
 		got, err = buildDevelopmentPackage(ctx, stage, p)
 		if err == nil {
-			sum, err = fileSHA256(got)
+			sum, err = filehash.SHA256(got)
 		}
 		if err != nil {
 			return "", "", err

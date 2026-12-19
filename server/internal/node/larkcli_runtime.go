@@ -22,7 +22,7 @@ import (
 
 // larkCLIRuntimeSession records a prepared argv shim, not a credential sandbox.
 func (n *Node) larkCLIRuntimeSession(session string) bool {
-	gp := n.gateProxyIfInit()
+	gp := n.existingGates()
 	if gp == nil || session == "" {
 		return false
 	}

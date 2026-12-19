@@ -151,12 +151,6 @@ func (c *Connector) replyMessageExcluded(message adapter.Message) bool {
 	return c.replyVisibilityPolicy().chatExcluded(message.ChatID, message.ChatType, message.ChatMode, message.IsGroup)
 }
 
-func (c *Connector) replyThingExcluded(thing connectorwire.InboxThing) bool {
-	c.inboxMu.Lock()
-	defer c.inboxMu.Unlock()
-	return c.replyThingExcludedLocked(thing)
-}
-
 func (c *Connector) replyThingExcludedLocked(thing connectorwire.InboxThing) bool {
 	chatID := ""
 	for _, tag := range thing.Tags {

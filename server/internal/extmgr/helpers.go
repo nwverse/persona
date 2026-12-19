@@ -14,8 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"rsc.io/qr"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -134,27 +132,6 @@ func prune(v any) any {
 		}
 	}
 	return v
-}
-
-func qrRows(text string) ([]string, int, error) {
-	code, err := qr.Encode(text, qr.L)
-	if err != nil {
-		return nil, 0, err
-	}
-	rows := make([]string, code.Size)
-	var b strings.Builder
-	for y := range code.Size {
-		b.Reset()
-		for x := range code.Size {
-			if code.Black(x, y) {
-				b.WriteByte('1')
-			} else {
-				b.WriteByte('0')
-			}
-		}
-		rows[y] = b.String()
-	}
-	return rows, code.Size, nil
 }
 
 func noDevice(id string) error { return fmt.Errorf("%w %q", assistantwire.ErrNoDevice, id) }

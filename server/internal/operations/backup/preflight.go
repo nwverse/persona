@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 // ControlledRestoreBudget reads database size and checks the role used by the existing restore path. That path
@@ -60,7 +60,7 @@ func ControlledBackupSpace(destination string, need int64) bool {
 	if err := checkControlledBackupRoot(destination); err != nil {
 		return errors.Is(err, os.ErrNotExist) && controlledBackupSpace(destination, need)
 	}
-	unlock, err := managerconf.LockDir(destination)
+	unlock, err := fslock.LockDir(destination, "")
 	if err != nil {
 		return false
 	}

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 func TestControlledRestoreBudgetUsesActualDatabaseRole(t *testing.T) {
@@ -80,7 +80,7 @@ func TestControlledBackupSpacePrunesPartialsUnderBackupLock(t *testing.T) {
 	}
 
 	// The active backup owns this lock. Its staging directory must survive until it releases the lock.
-	unlock, err := managerconf.LockDir(root)
+	unlock, err := fslock.LockDir(root, "")
 	if err != nil {
 		fatal(t, err)
 	}

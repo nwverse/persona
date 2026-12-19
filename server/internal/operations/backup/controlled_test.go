@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 )
 
 func TestControlledBackupSaveBlocksEnabledSubscription(t *testing.T) {
@@ -29,7 +29,7 @@ func TestControlledBackupSaveBlocksEnabledSubscription(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "backups")
 	stale := filepath.Join(root, ".partial-abandoned")
 	writeFixtureFile(t, filepath.Join(stale, "db-1.dump"), []byte("incomplete dump"))
-	unlock, err := managerconf.LockDir(root)
+	unlock, err := fslock.LockDir(root, "")
 	if err != nil {
 		fatal(t, err)
 	}

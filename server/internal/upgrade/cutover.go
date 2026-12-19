@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/managerconf"
+	"github.com/nwverse/persona/server/internal/fslock"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -158,7 +158,7 @@ func (s InstallState) ExecuteCutover(ctx context.Context, id AttemptID, registry
 	if err := backup.PrepareControlledBackupRoot(s.BackupRoot()); err != nil {
 		return err
 	}
-	unlock, err := managerconf.LockDir(s.BackupRoot())
+	unlock, err := fslock.LockDir(s.BackupRoot(), "")
 	if err != nil {
 		return err
 	}

@@ -61,14 +61,6 @@ func (r *pagesRuntime) wakeChan() chan struct{} {
 	return r.wake
 }
 
-// kickPages wakes the delivery loop.
-func (c *Component) kickPages() {
-	select {
-	case c.pages.wakeChan() <- struct{}{}:
-	default:
-	}
-}
-
 // tap is the owner tapping one of page p's own actions.
 func (r *pageRequest) tap(ctx context.Context, p *db.AssistantPageRow) (extension.ActionResult, error) {
 	root, err := wire.ParseStoredAgentPage(p.View)

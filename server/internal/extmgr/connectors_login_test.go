@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/qrtext"
 )
 
 // keepStore is memStore with settings and connector secrets kept in memory.
@@ -361,7 +362,7 @@ func TestConnectorLoginQR(t *testing.T) {
 	}
 	qr, _ := out["qr"].(map[string]any)
 	rows, _ := qr["rows"].([]any)
-	want, size, err := qrRows("https://example.com/scan/abc")
+	want, size, err := qrtext.Rows("https://example.com/scan/abc")
 	if err != nil {
 		t.Fatal(err)
 	}

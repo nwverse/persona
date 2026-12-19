@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/filehash"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -223,7 +224,7 @@ func TestRuntimePackagesGuardRejectsEmptyDistNodeBuilds(t *testing.T) {
 		if err := os.WriteFile(binPath, rawEmpty, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		sum, err := fileSHA256(binPath)
+		sum, err := filehash.SHA256(binPath)
 		if err != nil {
 			t.Fatal(err)
 		}
