@@ -2068,14 +2068,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// PrivateNetwork: the hub is in office network mode (hub.json security.private_network_only), so this node's
 			// tailcat endpoint stops (netdiag.StopTailcat); nil or false (an older hub) leaves it as it is.
 			PrivateNetwork *bool `json:"private_network"`
-			// AgyIdleCompaction: proactive idle auto-compaction policy for Antigravity sessions (agy_idle_compact.go);
-			// nil leaves the current policy (or defaults) unchanged.
-			AgyIdleCompaction *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
-			// PendingInteractionSessions: session IDs on this machine currently holding pending hub interaction cards
-			// (ask_user / approval), so idle auto-compaction does not compact sessions waiting on the user.
+			// Omitted runtime policy fields keep their current values.
+			AgyIdleCompaction  *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
+			ReadonlyRetryLimit int                              `json:"readonly_retry_limit"`
+			// Pending interactions protect sessions from idle compaction.
 			PendingInteractionSessions *[]string `json:"pending_interaction_sessions"`
-			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
-			// nil leaves the current setting unchanged.
+			// WorktreeBuildCache reuses warm Cargo targets across Git worktrees (#26264).
 			WorktreeBuildCache *bool `json:"worktree_build_cache"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (modules/engines-extra/botmuxhost/owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
@@ -2141,7 +2139,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setCursorDefaultPermissionMode(*c.CursorDefaultPermissionMode)
 		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
-			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
+			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.ReadonlyRetryLimit == 0 &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
 			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
@@ -2220,6 +2218,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.AgyIdleCompaction != nil {
 			n.setAgyIdleCompaction(*c.AgyIdleCompaction)
 		}
+		n.hooks.SetReadonlyRetryLimit(c.ReadonlyRetryLimit)
 		if c.PendingInteractionSessions != nil {
 			n.setPendingInteractionSessions(*c.PendingInteractionSessions)
 		}

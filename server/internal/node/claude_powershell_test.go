@@ -59,29 +59,28 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 	for _, assistant := range []bool{false, true} {
 		dir := t.TempDir()
 		s := hookSettingsForOS("windows", "personad.exe", dir, assistant)
-		hooks := s["hooks"].(map[string]any)
-		pre := hooks["PreToolUse"].([]any)
+		hooks := s.Hooks
+		pre := hooks["PreToolUse"]
 		want := []string{"AskUserQuestion", "Bash", secgate.ToolMatcher}
 		if len(pre) != len(want) {
 			t.Fatalf("assistant=%v: wrong PreToolUse lifecycle: %v", assistant, pre)
 		}
-		for i, item := range pre {
-			h := item.(map[string]any)
-			if h["matcher"] != want[i] {
+		for i, h := range pre {
+			if h.Matcher != want[i] {
 				t.Fatal("PowerShell review added or legacy hook changed", h)
 			}
-			command := h["hooks"].([]any)[0].(map[string]any)
-			if command["command"] != "personad.exe" || command["timeout"] != 86400 ||
-				!reflect.DeepEqual(command["args"], []string{"hook", "--persona-home", dir}) || command["onFailure"] != nil {
+			command := h.Hooks[0]
+			if command.Command != "personad.exe" || command.Timeout != 86400 ||
+				!slices.Equal(command.Args, []string{"hook", "--persona-home", dir}) || command.OnFailure != "" {
 				t.Fatal("legacy native hook invocation changed", command)
 			}
 		}
-		post := hooks["PostToolUse"].([]any)
-		if len(post) != 1 || post[0].(map[string]any)["matcher"] != nil || hooks["PostToolUseFailure"] == nil {
+		post := hooks["PostToolUse"]
+		if len(post) != 1 || post[0].Matcher != "" || hooks["PostToolUseFailure"] == nil {
 			t.Fatal("question lifecycle removed")
 		}
-		if p, ok := s["permissions"].(map[string]any); ok && slices.Contains(p["deny"].([]any), any("Bash")) {
-			t.Fatal("generated Bash deny")
+		if raw, err := json.Marshal(s); err != nil || strings.Contains(string(raw), `"permissions":`) {
+			t.Fatalf("unexpected generated permissions in %s (%v)", raw, err)
 		}
 	}
 	for _, tools := range []string{assistantBuiltinTools, assistantInboxBuiltinTools, roundBuiltinTools} {

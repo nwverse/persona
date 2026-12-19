@@ -269,7 +269,7 @@ func (s *Service) NodeAnswer(ctx context.Context, machine, method string, params
 }
 
 func (s *Service) NodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
-	if method == assistantwire.NodeTerminalReclaim {
+	if method == assistantwire.NodeTerminalReclaim || method == assistantwire.NodeReadonlyStop {
 		return s.nodeRequest(ctx, machine, method, params)
 	}
 	// A direction or quiet-send request's session_id names the outside coding Agent it reports for (#8236), files

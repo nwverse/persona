@@ -134,6 +134,9 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:200000", "agy_idle_auto_compact_tokens")
 	assistant(advanced, medium, "int:20", "idle_release_minutes")
 	assistant(advanced, high, "choice:sandbox", "readonly_mode")
+	add(account, advanced, medium, assistantwire.SettingDefaultID("int:"+strconv.Itoa(assistantwire.DefaultReadonlyRetryLimit)),
+		settings.ReadonlyRetryLimitKey,
+	)
 	assistant(advanced, high, "choice:guided", "orchestration_policy")
 	add(account, advanced, medium, "empty:overrides", settings.CapabilityPinningKey)
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)

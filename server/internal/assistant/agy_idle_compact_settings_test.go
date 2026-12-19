@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,6 +68,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		{"assistant.agy_idle_auto_compact", "true"},
 		{"assistant.agy_idle_auto_compact_minutes", "10"},
 		{"assistant.agy_idle_auto_compact_tokens", "200000"},
+		{settings.ReadonlyRetryLimitKey, "4"},
 	} {
 		if got, isErr := tool(fmt.Sprintf(`{"action":"get","key":%q}`, c.key)); isErr || got != c.want {
 			t.Fatalf("%s default: got %q err=%v want %q", c.key, got, isErr, c.want)
@@ -76,13 +78,12 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 		{"assistant.agy_idle_auto_compact", "null"},
 		{"assistant.agy_idle_auto_compact_minutes", "0"},
 		{"assistant.agy_idle_auto_compact_tokens", "9999"},
+		{settings.ReadonlyRetryLimitKey, "3"},
 	} {
 		if out, isErr := tool(fmt.Sprintf(`{"action":"set","key":%q,"value":%s}`, c.key, c.value)); !isErr || strings.TrimSpace(out) == "" {
 			t.Fatalf("invalid %s=%s: %q error=%v", c.key, c.value, out, isErr)
 		}
 	}
-
-	// Verify a new connection gets node.configure with agy_idle_compaction and pending_interaction_sessions.
 	s.fleet.mu.Lock()
 	if s.fleet.interactions == nil {
 		s.fleet.interactions = map[string]*pending{}
@@ -97,20 +98,17 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 			if call.Method != "node.configure" || !strings.Contains(string(call.Params), `"agy_idle_compaction"`) {
 				continue // Other node.configure calls carry settings such as the BotMux Owner Union ID.
 			}
-			var payload struct {
-				Policy  *assistantwire.AgyIdleCompaction `json:"agy_idle_compaction"`
-				Pending []string                         `json:"pending_interaction_sessions"`
-			}
+			var payload assistantwire.AgentRuntimeSettings
 			if err := json.Unmarshal(call.Params, &payload); err != nil {
 				t.Fatal(err)
 			}
-			if payload.Policy == nil {
-				t.Fatal("node.configure did not include an Antigravity idle compaction policy")
+			if payload.ReadonlyRetryLimit != readonlyRetryLimit(s.settings(ctx)) {
+				t.Fatalf("unexpected readonly_retry_limit: %d", payload.ReadonlyRetryLimit)
 			}
-			if len(payload.Pending) != 1 || payload.Pending[0] != "agy-11111111-2222-3333-4444-555555555555" {
-				t.Fatalf("unexpected pending_interaction_sessions: %v", payload.Pending)
+			if payload.PendingInteractionSessions == nil || !slices.Equal(*payload.PendingInteractionSessions, []string{"agy-11111111-2222-3333-4444-555555555555"}) {
+				t.Fatalf("unexpected pending_interaction_sessions: %v", payload.PendingInteractionSessions)
 			}
-			return *payload.Policy
+			return payload.AgyIdleCompaction
 		}
 		t.Fatalf("nodeConnectCalls did not include node.configure for AGY idle compaction: %+v", calls)
 		return assistantwire.AgyIdleCompaction{}
@@ -125,6 +123,7 @@ func TestAgyIdleCompactSettingsToolAndNodeConfig(t *testing.T) {
 	off, minutes, tokens := false, 45, 450_000
 	setSettings(t, s, func(v *Settings) {
 		v.IdleAutoCompact, v.IdleAutoCompactMinutes, v.IdleAutoCompactTokens = &off, &minutes, &tokens
+		v.ReadonlyRetryLimit = new(6)
 	})
 	want.AssistantOff, want.AssistantIdleMinutes, want.AssistantContextTokens = true, minutes, tokens
 	if got := connectedPolicy(); !reflect.DeepEqual(got, want) {

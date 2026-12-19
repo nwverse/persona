@@ -2,6 +2,7 @@ package assistantwire
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -38,6 +39,93 @@ type FeedReportBody struct {
 	Steps    int      `json:"steps,omitempty"`
 	// Later marks a question deferred without waking the supervisor.
 	Later bool `json:"later,omitempty"`
+}
+
+// WorkerReportFields is the content and runtime request shared by worker reports.
+type WorkerReportFields struct {
+	Kind        WorkerReportKind    `json:"kind"`
+	Text        string              `json:"text"`
+	Evidence    []string            `json:"evidence"`
+	Step        int                 `json:"step"`
+	Steps       int                 `json:"steps"`
+	Urgent      WorkerReportUrgency `json:"urgent"`
+	Phase       *TaskPhase          `json:"phase"`
+	Wait        *TaskWaitState      `json:"wait_state"`
+	PR          string              `json:"delivery_pr"`
+	Head        string              `json:"head"`
+	ArtifactRef string              `json:"artifact_ref"`
+	Verdict     string              `json:"verdict"`
+}
+
+// WorkerReportKind is the action requested by a worker report.
+type WorkerReportKind string
+
+const (
+	WorkerReportUnknown  WorkerReportKind = "unknown"
+	WorkerReportProgress WorkerReportKind = "progress"
+	WorkerReportQuestion WorkerReportKind = "question"
+	WorkerReportBlocked  WorkerReportKind = "blocked"
+	WorkerReportDone     WorkerReportKind = "done"
+)
+
+func (k WorkerReportKind) Valid() bool {
+	switch k {
+	case WorkerReportProgress, WorkerReportQuestion, WorkerReportBlocked, WorkerReportDone:
+		return true
+	}
+	return false
+}
+
+func (k *WorkerReportKind) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil // Match the original string field's handling of null.
+	}
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*k = WorkerReportKind(raw)
+	if !k.Valid() {
+		*k = WorkerReportUnknown
+	}
+	return nil
+}
+
+// WorkerReportUrgency preserves the optional urgency override for worker questions.
+type WorkerReportUrgency uint8
+
+const (
+	WorkerReportUrgencyDefault WorkerReportUrgency = iota
+	WorkerReportUrgencyNow
+	WorkerReportUrgencyLater
+)
+
+func (u *WorkerReportUrgency) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "null":
+		*u = WorkerReportUrgencyDefault
+	case "true":
+		*u = WorkerReportUrgencyNow
+	case "false":
+		*u = WorkerReportUrgencyLater
+	default:
+		var legacy bool
+		return json.Unmarshal(data, &legacy) // Keep the original field's JSON type error.
+	}
+	return nil
+}
+
+func (u WorkerReportUrgency) MarshalJSON() ([]byte, error) {
+	switch u {
+	case WorkerReportUrgencyDefault:
+		return []byte("null"), nil
+	case WorkerReportUrgencyNow:
+		return []byte("true"), nil
+	case WorkerReportUrgencyLater:
+		return []byte("false"), nil
+	default:
+		return nil, fmt.Errorf("invalid worker report urgency %d", u)
+	}
 }
 
 // FeedAnsweredBody is the body of a line of kind "answered", the conversation's record of a task's card the user dealt

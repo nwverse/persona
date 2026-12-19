@@ -1,12 +1,31 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+func readonlyRetryLimit(v Settings) int {
+	return assistantwire.EffectiveReadonlyRetryLimit(*cmp.Or(v.ReadonlyRetryLimit, new(0)))
+}
+
+func agentRuntimeSettings(cfg Settings, policy assistantwire.AgyIdleCompaction) assistantwire.AgentRuntimeSettings {
+	return assistantwire.AgentRuntimeSettings{AgyIdleCompaction: policy, ReadonlyRetryLimit: readonlyRetryLimit(cfg),
+		WorktreeBuildCache: cfg.on(featurechannel.FeatureWorktreeBuildCache())}
+}
+
+func (s *Service) setReadonlyRetryLimit(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	return s.setIntSetting(ctx, raw, assistantwire.ValidReadonlyRetryLimit,
+		"assistant-settings_tool.bad_readonly_retry_limit", readonlyRetryLimit(s.settings(ctx)), true,
+		"assistant-settings_tool.readonly_retry_limit_unchanged", "assistant-settings_tool.change_readonly_retry_limit", false,
+		func(v *Settings) **int { return &v.ReadonlyRetryLimit }, "assistant-settings_tool.readonly_retry_limit_saved")
+}
 
 const (
 	readonlyModeKey = "assistant.readonly_mode"

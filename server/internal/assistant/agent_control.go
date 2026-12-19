@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -23,11 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"reflect"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // The main conversation in charge of any agent (#5112, docs/assistant/unified-entry.md"Supervision"): stopping and redirecting one
@@ -982,29 +981,21 @@ func criteriaWords(list []string, v *Supervision) string {
 	if len(list) == 0 && v != nil {
 		list = v.DoneWhen
 	}
-	if len(list) == 0 {
-		return "not set (judge by what the task is for; set it with task_scope)"
-	}
-	return strconv.Quote(strings.Join(list, "; "))
+	return supervisequeue.CriteriaWords(list)
 }
 
 type reportBody = assistantwire.FeedReportBody
 
-// ---- report_to_supervisor ----
 const (
 	upReportProgress = "progress"
 	upReportQuestion = "question"
 	upReportBlocked  = "blocked"
 	upReportDone     = "done"
+	reportLimit      = supervisequeue.WorkerReportLimit
+	reportWindow     = supervisequeue.WorkerReportWindow
 )
 
-// reportLimit / reportWindow bound how often one agent reports (each report can start a turn of the main
-const (
-	reportLimit  = 10
-	reportWindow = 10 * time.Minute
-)
-
-// joinReports is two reports of the same kind waiting together (cur first, then g): what both said and showed, so
+// joinReports folds two queued reports of the same kind in arrival order.
 func joinReports(cur, g superviseSignal) superviseSignal {
 	g.LatestReportAt = supervisequeue.FoldReportTime(cur.Key, g.Key, cur.LatestReportAt, g.LatestReportAt)
 	if g.Key != "" && cur.Key == g.Key {
@@ -1013,9 +1004,7 @@ func joinReports(cur, g superviseSignal) superviseSignal {
 	g.At = cur.At
 	// A call's permission observation cannot vouch for a report made by another call.
 	g.SourcePermission = proto.SourcePermission{}
-	if cur.Detail != "" && cur.Detail != g.Detail {
-		g.Detail = clipMiddle(cur.Detail+"\n—\n"+g.Detail, 3000)
-	}
+	g.Detail = supervisequeue.JoinReportDetail(cur.Detail, g.Detail)
 	g.Evidence = supervisequeue.JoinReportEvidence(cur.Evidence, g.Evidence)
 	if g.Step == 0 {
 		g.Step, g.Steps = cur.Step, cur.Steps
@@ -1024,6 +1013,8 @@ func joinReports(cur, g superviseSignal) superviseSignal {
 }
 
 var errNoSupervisor = errors.New("no supervisor")
+
+type readonlyStopReportKey struct{}
 
 // agentTool runs one of the agents' own tools for agent session on machine.
 func (s *Service) agentTool(ctx context.Context, machine, session, name string, args json.RawMessage) proto.ToolResult {
@@ -1074,53 +1065,43 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 
 type queuedReportDeliveryKey struct{}
 
-// A feed write can commit before the manager stores its receipt. Use the
 func (s *Service) appendReportFeed(ctx context.Context, conversation, todo string, body reportBody) error {
 	if key, _ := ctx.Value(queuedReportDeliveryKey{}).(string); key != "" {
-		id := fmt.Sprintf("feed_report_%x", sha256.Sum256([]byte(key)))
-		_, err := s.appendFeedOnce(ctx, id, conversation, feedReport, todo, body)
+		// Keep the feed identity stable if delivery is retried after the write commits.
+		_, err := s.appendFeedOnce(ctx, supervisequeue.ReportFeedID(key), conversation, feedReport, todo, body)
 		return err
 	}
 	_, err := s.appendFeed(ctx, conversation, feedReport, todo, body)
 	return err
 }
 
-// reportToSupervisor turns agent machine/session's report into a signal for the supervisor of the task it works
 func (s *Service) reportToSupervisor(ctx context.Context, machine, session string, args json.RawMessage, now time.Time) (answer string, reportErr error) {
 	if err := codereview.RejectWorkerReviewSkip(args); err != nil {
 		return "", err
 	}
 	var a struct {
-		ReportID   string                       `json:"report_id"`
-		ReportTask string                       `json:"report_todo_id"`
-		ReportedAt time.Time                    `json:"reported_at"`
-		Kind       string                       `json:"kind"`
-		Text       string                       `json:"text"`
-		Evidence   []string                     `json:"evidence"`
-		Step       int                          `json:"step"`
-		Steps      int                          `json:"steps"`
-		Urgent     *bool                        `json:"urgent"`
-		Criteria   []criterionReport            `json:"criteria"`
-		Handoff    *taskHandoffReceipt          `json:"handoff_receipt"`
-		Findings   *[]investigationFinding      `json:"findings"`
-		Phase      *assistantwire.TaskPhase     `json:"phase"`
-		Wait       *assistantwire.TaskWaitState `json:"wait_state"`
-		PR         string                       `json:"delivery_pr"`
-		Watch      *agentParkWatchRequest       `json:"watch"`
-		// QuietUntil is an optional bounded declaration that the Agent expects no progress
-		// output until this RFC 3339 time (a long build/test run). The server caps it.
-		QuietUntil *string `json:"quiet_until"`
-		// The collaboration pipeline's stage contract (role_pipeline.go): the commit this stage produced or
-		Head        string `json:"head"`
-		ArtifactRef string `json:"artifact_ref"`
-		Verdict     string `json:"verdict"`
+		assistantwire.ReadonlyStopDetails
+		assistantwire.WorkerReportFields
+		ReportID   string                  `json:"report_id"`
+		ReportTask string                  `json:"report_todo_id"`
+		ReportedAt time.Time               `json:"reported_at"`
+		Criteria   []criterionReport       `json:"criteria"`
+		Handoff    *taskHandoffReceipt     `json:"handoff_receipt"`
+		Findings   *[]investigationFinding `json:"findings"`
+		Watch      *agentParkWatchRequest  `json:"watch"`
+		QuietUntil *string                 `json:"quiet_until"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
 	}
-	switch a.Kind {
-	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
-	default:
+	readonlyStop, _ := ctx.Value(readonlyStopReportKey{}).(bool)
+	if readonlyStop {
+		if a.ReportID == "" || a.ReportTask == "" {
+			return "", errNoSupervisor
+		}
+		a.Kind, a.Text = assistantwire.WorkerReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
+	}
+	if !a.Kind.Valid() {
 		return "", fmt.Errorf("kind must be progress, question, blocked or done")
 	}
 	quietNow := now // receipt time, before ReportID replay moves `now` to reported_at
@@ -1175,7 +1156,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if phase != "" || a.PR != "" {
 			return "", errors.New("task runtime fields belong to the task report, outside a handoff receipt")
 		}
-		res, err := s.reportTaskHandoff(ctx, machine, session, *a.Handoff, a.Kind, text, a.Evidence, now)
+		res, err := s.reportTaskHandoff(ctx, machine, session, *a.Handoff, string(a.Kind), text, a.Evidence, now)
 		if err == nil {
 			if a.Kind == upReportDone {
 				s.noteSpawnedDone(machine, session, now)
@@ -1214,6 +1195,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		now = a.ReportedAt.UTC()
 		ctx = context.WithValue(ctx, queuedReportDeliveryKey{}, receiptKey)
 	}
+	if readonlyStop {
+		return s.reportNowSignal(ctx, t, machine, session, upReportBlocked, text, text, nil, 0, 0, now, true)
+	}
 	if s.agentSupervised(t) {
 		// A leader whose task closed leaves the worker to the conversation above it: rehome it now, so this report is
 		if lead, _, _ := s.leaderAbove(t); lead.ID == "" || !s.leaderOpen(lead) {
@@ -1233,8 +1217,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if s.rolePipelineOn(ctx) && (a.Kind == upReportDone || a.Kind == upReportBlocked) {
-		// A collaboration pipeline's stage receipt (role_pipeline.go). The stage's contract decides whether this
-		out := s.rolePipelineReport(ctx, t, machine, session, a.Kind, a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
+		// Validate the pipeline contract even when the report omits stage fields.
+		out := s.rolePipelineReport(ctx, t, machine, session, string(a.Kind), a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
 		if out.Handled {
 			if out.Refused {
 				return out.Note, nil
@@ -1253,7 +1237,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				return out.Note + " Continue with the next stage when its prompt arrives; stop if you cannot go on.", nil
 			}
 			if out.NeedsUser {
-				a.Kind = upReportBlocked
+				a.Kind = assistantwire.WorkerReportBlocked
 			}
 		}
 	}
@@ -1330,7 +1314,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			fullReport = a.Wait.Reason + "\n" + fullReport
 			text = clip(a.Wait.Reason+"\n"+text, 2000)
 		}
-		a.Kind, phase, a.Wait = upReportBlocked, assistantwire.TaskPhaseWorking, nil
+		a.Kind, phase, a.Wait = assistantwire.WorkerReportBlocked, assistantwire.TaskPhaseWorking, nil
 	}
 	signalText := fullReport
 	if a.Kind == upReportDone && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
@@ -1358,7 +1342,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		// Keep the reporter/deadline for progress waits too. The report remains
 		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
-	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, string(a.Kind), phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
 			if st := s.store(); rejectionKey != "" && st != nil {
 				// Claim the notice under the receipt lock before raising it. The report itself can still succeed
@@ -1421,8 +1405,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		step = min(step, steps)
 	}
 	// A task leader's worker has no owner briefing to wait for: its report goes to the leader at once, urgent or not.
-	saidLater := a.Urgent != nil && !*a.Urgent
-	byMode := a.Urgent == nil && a.Kind == upReportQuestion && s.attentionDefersQuestion(ctx, t, machine, session)
+	saidLater := a.Urgent == assistantwire.WorkerReportUrgencyLater
+	byMode := a.Urgent == assistantwire.WorkerReportUrgencyDefault && a.Kind == upReportQuestion && s.attentionDefersQuestion(ctx, t, machine, session)
 	notUrgent := (saidLater || byMode) && !s.agentSupervised(t)
 	if notUrgent && a.Kind == upReportQuestion {
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)
@@ -1431,13 +1415,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
-		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
+		res, err := s.reportNowSignal(ctx, t, machine, session, string(a.Kind), text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
 		return prefix + res + receipt, err
 	}
-	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
+	res, err := s.reportNowSignal(ctx, t, machine, session, string(a.Kind), text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
@@ -1539,6 +1523,9 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine, Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+	if stop, _ := ctx.Value(readonlyStopReportKey{}).(bool); stop {
+		g.Key, g.To = supervisequeue.ReadonlyStopKey+g.Key, t.Supervision.Supervisor
+	}
 	if len(associationPR) > 0 {
 		g.DeliveryAssociationPR = associationPR[0]
 	}

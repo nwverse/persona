@@ -146,30 +146,35 @@ func TestEngineSwitchModeAndReadonlyHookHelpers(t *testing.T) {
 	}
 
 	posix := ReadonlyPreToolEntry("darwin", "/x/personad", "/tmp/p", "/x/personad hook --dispatch-readonly", "--persona-home", "--dispatch-readonly")
-	if posix["matcher"] != "*" || posix["hooks"].([]any)[0].(map[string]any)["onFailure"] != "block" {
+	if posix.Matcher != "*" || posix.Hooks[0].OnFailure != "block" {
 		t.Fatalf("unexpected POSIX readonly hook entry: %#v", posix)
 	}
 	win := ReadonlyPreToolEntry("windows", `C:\personad.exe`, `C:\p`, "", "--persona-home", "--dispatch-readonly")
-	winH := win["hooks"].([]any)[0].(map[string]any)
-	if win["matcher"] != "*" || winH["onFailure"] != "block" || len(winH["args"].([]string)) != 4 {
+	winH := win.Hooks[0]
+	if win.Matcher != "*" || winH.OnFailure != "block" || len(winH.Args) != 4 {
 		t.Fatalf("unexpected Windows readonly hook entry: %#v", win)
 	}
 	files, err := ReadonlyPluginFiles(posix)
 	if err != nil || len(files) != 2 {
 		t.Fatalf("ReadonlyPluginFiles = (%d, %v)", len(files), err)
 	}
-	merged, err := MergeReadonlyPreTool([]byte(`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[]}]}}`), posix)
+	merged, err := MergeReadonlyPreTool([]byte(`{"futureSetting":9007199254740993,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[],"futureField":"keep"}],"Stop":[]}}`), posix)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc struct {
-		Hooks struct {
+		FutureSetting json.RawMessage `json:"futureSetting"`
+		Hooks         struct {
 			PreToolUse []struct {
-				Matcher string `json:"matcher"`
+				Matcher     string `json:"matcher"`
+				FutureField string `json:"futureField"`
 			} `json:"PreToolUse"`
+			Stop []json.RawMessage `json:"Stop"`
 		} `json:"hooks"`
 	}
-	if err := json.Unmarshal(merged, &doc); err != nil || len(doc.Hooks.PreToolUse) != 2 || doc.Hooks.PreToolUse[1].Matcher != "*" {
+	if err := json.Unmarshal(merged, &doc); err != nil || len(doc.Hooks.PreToolUse) != 2 ||
+		doc.Hooks.PreToolUse[0].Matcher != "Bash" || doc.Hooks.PreToolUse[0].FutureField != "keep" ||
+		doc.Hooks.PreToolUse[1].Matcher != "*" || doc.Hooks.Stop == nil || string(doc.FutureSetting) != "9007199254740993" {
 		t.Fatalf("MergeReadonlyPreTool = %s (%v)", merged, err)
 	}
 }

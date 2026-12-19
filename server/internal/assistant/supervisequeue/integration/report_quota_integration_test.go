@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	devicestate "github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -101,6 +102,11 @@ func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock();
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
 	t.Helper()
+	return reportClientFor(t, "mcp.call")
+}
+
+func reportClientFor(t *testing.T, method string) (*reportQuotaStore, func(string) proto.ToolResult) {
+	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
 	base := newBacklogStore(false)
@@ -132,6 +138,11 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 	lead := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	worker := proto.Session{SessionID: "agy-worker-1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Status: proto.StatusWorking}
 	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}}
+	if method == assistantwire.NodeReadonlyStop {
+		base.supervision[0].Supervisor = "dispatch-conv"
+		base.supervision[0].SupervisorSource = "plan"
+		hub.sessions = append(hub.sessions, proto.Session{SessionID: "dispatch-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	}
 	svc := assistant.New(assistant.Options{
 		Hub:     hub,
 		Devices: reportQuotaDevices{},
@@ -150,9 +161,9 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 		if err != nil {
 			t.Fatal(err)
 		}
-		reply, handled, err := svc.NodeRequest(ctx, "box", "mcp.call", req)
+		reply, handled, err := svc.NodeRequest(ctx, "box", method, req)
 		if err != nil || !handled {
-			t.Fatalf("NodeRequest(mcp.call): handled=%v err=%v", handled, err)
+			t.Fatalf("NodeRequest(%s): handled=%v err=%v", method, handled, err)
 		}
 		res, ok := reply.(proto.ToolResult)
 		if !ok {
@@ -162,6 +173,33 @@ func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResul
 	}
 
 	return st, report
+}
+
+func TestReadonlyStopRecordsOnceForAssignedSupervisorDuringWork(t *testing.T) {
+	st, report := reportClientFor(t, assistantwire.NodeReadonlyStop)
+	raw, _ := json.Marshal(map[string]any{
+		"report_id": "10000000-0000-4000-8000-000000000004", "report_todo_id": "todo_agy_quota",
+		"reported_at": time.Now().UTC(), "readonly_tool": "Bash", "readonly_reason": "deny_shell_syntax",
+		"text": "private-input", "evidence": []string{"private-input"},
+	})
+	for range 2 {
+		if res := report(string(raw)); res.IsError {
+			t.Fatalf("stop report: %+v", res)
+		}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.reports) != 1 {
+		t.Fatalf("expected one durable feed entry, got %d", len(st.reports))
+	}
+	row := st.reports[0]
+	var body assistantwire.FeedReportBody
+	if err := json.Unmarshal(row.Body, &body); err != nil || row.Conversation != "dispatch-conv" ||
+		body.Kind != "blocked" || !strings.Contains(body.Text, "stopped after repeated refusals") ||
+		!strings.Contains(body.Text, "Bash") || !strings.Contains(body.Text, "shell syntax") ||
+		strings.Contains(body.Text, "private-input") || len(body.Evidence) != 0 {
+		t.Fatalf("expected a sanitized stop report in the assigned supervisor's feed, got %+v (%v)", row, err)
+	}
 }
 
 func TestWorkerReportReceiptRetryKeepsOneEntry(t *testing.T) {

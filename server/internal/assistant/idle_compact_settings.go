@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
@@ -220,22 +219,14 @@ func (s *Service) agyNodeConfigureCall(ctx context.Context, machine string) (dev
 	cfg := s.effective(ctx, saved)
 	policy := s.agyIdleCompactionPolicy(ctx, cfg)
 	policy.MainCompactSessions = s.agyMainCompactSessions(ctx, cfg)[machine]
-	encoded, err := json.Marshal(policy)
-	if err != nil {
-		return devicewire.NodeCall{}, false
-	}
 	pending := s.pendingInteractionSessionsFor(machine)
-	wbc := cfg.on(featurechannel.FeatureWorktreeBuildCache())
-	raw, err := json.Marshal(map[string]any{
-		"agy_idle_compaction":          json.RawMessage(encoded),
-		"pending_interaction_sessions": pending,
-		"worktree_build_cache":         wbc,
-	})
+	config := agentRuntimeSettings(cfg, policy)
+	config.PendingInteractionSessions = &pending
+	raw, err := json.Marshal(config)
 	if err != nil {
 		return devicewire.NodeCall{}, false
 	}
-	// Do not latch lastPolicy before the connect-time node.configure RPC succeeds: if delivery fails or times out,
-	// a later syncAgyIdleCompactionToNodes must still push the policy instead of mistaking it for already delivered.
+	// A failed connect-time delivery must leave the settings eligible for the next push.
 	s.agyNodePush.forgetPolicy(machine)
 	s.agyNodePush.mu.Lock()
 	if s.agyNodePush.pendingByID == nil {
@@ -260,28 +251,16 @@ func (s *Service) syncAgyIdleCompactionToNodes(ctx context.Context) {
 	cfg := s.effective(ctx, saved)
 	policy := s.agyIdleCompactionPolicy(ctx, cfg)
 	sessions := s.agyMainCompactSessions(ctx, cfg)
-	wbc := cfg.on(featurechannel.FeatureWorktreeBuildCache())
-	wbcTag := "0"
-	if wbc {
-		wbcTag = "1"
-	}
 	for _, m := range d.List() {
 		if !m.Online || s.machinePending(ctx, m.ID) {
 			continue
 		}
 		policy.MainCompactSessions = sessions[m.ID]
-		encoded, err := json.Marshal(policy)
+		raw, err := json.Marshal(agentRuntimeSettings(cfg, policy))
 		if err != nil {
 			continue
 		}
-		raw, err := json.Marshal(map[string]any{
-			"agy_idle_compaction":  json.RawMessage(encoded),
-			"worktree_build_cache": wbc,
-		})
-		if err != nil {
-			continue
-		}
-		key := string(encoded) + "|wbc=" + wbcTag
+		key := string(raw)
 		if !s.agyNodePush.rememberPolicy(m.ID, key) {
 			continue
 		}

@@ -15,9 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -27,8 +29,9 @@ func ReportQueuePath() string { return filepath.Join(identity.HomeDir(), "report
 // ReportSubmit is a local, report-only request. Older nodes reject an unknown
 // kind without running a tool. BoundReport is a private spool format, never a socket method.
 const (
-	ReportSubmit = "report.submit"
-	BoundReport  = "report.bound"
+	ReportSubmit       = "report.submit"
+	BoundReport        = "report.bound"
+	ReadonlyStopReport = "report.readonly_stop"
 )
 
 // BoundReportArgs replaces caller-supplied receipt fields with the node's own
@@ -65,6 +68,50 @@ func BoundReportTag(r Request, machine, key string) ([]byte, error) {
 	mac.Write([]byte("persona-worker-report-v1\x00" + machine + "\x00"))
 	mac.Write(raw)
 	return mac.Sum(nil), nil
+}
+
+func ReportRefused() proto.ToolResult {
+	return proto.ErrorResult(proto.ToolErrorDeclined, "This report could not be accepted for the current worker session.", 0)
+}
+
+func VerifyBoundReportTag(input json.RawMessage, expected []byte) bool {
+	var tag []byte
+	return json.Unmarshal(input, &tag) == nil && hmac.Equal(expected, tag)
+}
+
+func BoundReportTodo(args json.RawMessage) (string, error) {
+	var binding struct {
+		Todo string `json:"report_todo_id"`
+	}
+	err := json.Unmarshal(args, &binding)
+	return binding.Todo, err
+}
+
+func CallBoundReport(ctx context.Context, r Request, session string, call func(context.Context, string, any, any) error) (proto.ToolResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	method := "mcp.call"
+	if r.Kind == ReadonlyStopReport {
+		method = assistantwire.NodeReadonlyStop
+	}
+	params := map[string]any{"name": r.Name, "args": r.Args, "session_id": session, "assistant": false, "guest": false}
+	var result proto.ToolResult
+	err := call(ctx, method, params, &result)
+	if ReadonlyStopUnsupported(r.Kind, err) {
+		return ReportRefused(), nil
+	}
+	return result, err
+}
+
+// ReadonlyStopUnsupported recognizes explicit replies from an older manager or hub.
+func ReadonlyStopUnsupported(kind string, err error) bool {
+	var reply *rpc.Error
+	if kind != ReadonlyStopReport || !errors.As(err, &reply) {
+		return false
+	}
+	return reply.Code == "method_not_found" ||
+		reply.Code == "" && (reply.Message == "unknown method agent.readonly_stop" ||
+			reply.Message == "no handler for agent.readonly_stop")
 }
 
 // DurableReportCall keeps a worker report until delivery is acknowledged or permanently refused.
@@ -167,7 +214,7 @@ func storeReport(r Request, id string) (string, error) {
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", err
 	}
-	if r.Kind == BoundReport {
+	if r.Kind == BoundReport || r.Kind == ReadonlyStopReport {
 		// Also commit the outbox entry in its parent on the first write.
 		if err := secretkey.SyncDir(filepath.Dir(dir)); err != nil {
 			_ = os.Remove(path)
@@ -264,7 +311,7 @@ func ReplayReports(ctx context.Context, send Dialer) error {
 			return err
 		}
 		var req Request
-		if json.Unmarshal(raw, &req) != nil || req.Name != "report_to_supervisor" || req.Assistant || req.Guest || (req.Kind != "cli.call" && req.Kind != BoundReport) {
+		if json.Unmarshal(raw, &req) != nil || req.Name != "report_to_supervisor" || req.Assistant || req.Guest || (req.Kind != "cli.call" && req.Kind != BoundReport && req.Kind != ReadonlyStopReport) {
 			continue
 		}
 		var args struct {

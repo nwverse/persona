@@ -186,7 +186,8 @@ type Settings struct {
 	HerdrTerminalGraceMinutes *int   `json:"herdr_terminal_grace_minutes,omitempty"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
-	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	ReadonlyMode       string `json:"readonly_mode,omitempty"`
+	ReadonlyRetryLimit *int   `json:"readonly_retry_limit,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
 	ExtensionInstructionsMode string `json:"extension_instructions_mode,omitempty"`
 	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,

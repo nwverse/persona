@@ -14,7 +14,29 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestReadonlyStopUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		err  error
+		want bool
+	}{
+		{ReadonlyStopReport, &rpc.Error{Message: "unknown method agent.readonly_stop"}, true},
+		{ReadonlyStopReport, &rpc.Error{Message: "no handler for agent.readonly_stop"}, true},
+		{ReadonlyStopReport, &rpc.Error{Code: "method_not_found"}, true},
+		{BoundReport, &rpc.Error{Code: "method_not_found"}, false},
+		{ReadonlyStopReport, &rpc.Error{Message: "unknown method mcp.call"}, false},
+		{ReadonlyStopReport, &rpc.Error{Code: "unavailable", Message: "unknown method agent.readonly_stop"}, false},
+		{ReadonlyStopReport, rpc.ErrClosed, false},
+		{ReadonlyStopReport, context.DeadlineExceeded, false},
+	} {
+		if got := ReadonlyStopUnsupported(tc.kind, tc.err); got != tc.want {
+			t.Errorf("%s with %v: permanent = %v, want %v", tc.kind, tc.err, got, tc.want)
+		}
+	}
+}
 
 func TestDurableReportDeadLettersPermanentRefusal(t *testing.T) {
 	oldAlert := deadLetterAlertFunc

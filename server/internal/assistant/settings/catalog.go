@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ const (
 	PinnedSkillSummaryBytesKey     = "assistant.pinned_skill_summary_bytes"
 	PinnedSkillSummaryItemBytesKey = "assistant.pinned_skill_summary_item_bytes"
 	AgentBackgroundSearchKey       = "assistant.agent_background_search"
+	ReadonlyRetryLimitKey          = "assistant.readonly_retry_limit"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
@@ -81,16 +83,9 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 	return entry
 }
 
-// CatalogKeys returns every key described by the manager settings catalog, sorted. It lets guards verify that each
-// catalog entry is actually bound to the settings tool instead of remaining catalog-only.
+// CatalogKeys lists the keys that the manager must bind to the settings tool.
 func CatalogKeys() []string {
-	catalog := managerCatalog()
-	keys := make([]string, 0, len(catalog))
-	for key := range catalog {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
+	return slices.Sorted(maps.Keys(managerCatalog()))
 }
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
@@ -382,6 +377,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"mode or a read-only sandbox; normal launcher permissions still apply. Instructions are not a security boundary. " +
 				"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
 			Value: "sandbox or prompt",
+		},
+		ReadonlyRetryLimitKey: {
+			Title: "Read-only refusal limit",
+			About: "stop a read-only Agent after this many consecutive identical kinds of refusals, even when its message boundaries are delayed; default 4",
+			Value: "a whole number of at least 4",
 		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
