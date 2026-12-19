@@ -18,6 +18,7 @@ const CURRENT_MODEL = 'gemini-flash-high'
 const NEON_ID = 'gemini-4-neon-xhigh'
 const NEON_NAME = 'Gemini Neon (XHigh)'
 const OLD_NEON_NAME = 'Gemini 4 Neon (XHigh)'
+const RETIRED_NAME = 'Gemini 9 Retired (XHigh)'
 const NEON_CATALOG = [model(CURRENT_MODEL, 'Gemini Flash (High)'), model(NEON_ID, NEON_NAME)]
 
 async function fixture(t, models, configured = CARBON_NAME, options = {}) {
@@ -341,14 +342,32 @@ test('an Unknown model ID alongside a signed-out agy models failure surfaces the
   assert.ok(logs.some((line) => /agy model discovery error: .*sign-in required/.test(line)))
 })
 
-test('an unresolved implicit settings display name falls back to the ACP current model', async (t) => {
+test('an implicit settings label agy still accepts starts on the catalog ID it spells (#35881)', async (t) => {
+  // agy 1.6.1 resolves its older label "Gemini 4 Neon (XHigh)" to the model the catalog now names "Gemini Neon (XHigh)".
   const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME)
+  const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
+
+  const { session } = await f.n.peer.call('session.start', { cwd: f.home })
+  assert.equal(session.model, NEON_ID)
+  assert.deepEqual(setModels(), [NEON_ID], 'agy gets the model ID, never the settings label')
+  assert.equal(f.launcherModel(), NEON_ID)
+  assert.deepEqual((await f.n.peer.call('launchers.models', {})).models.filter((entry) => entry.default).map((entry) => entry.id), [NEON_ID])
+
+  const check = await f.check()
+  assert.equal(check.ok, true)
+  assert.equal(check.model, NEON_ID)
+  assert.ok(setModels().every((value) => value === NEON_ID))
+  assert.deepEqual(f.logs.filter((line) => /unknown settings\.json model/.test(line)), [])
+})
+
+test('an unresolved implicit settings display name falls back to the ACP current model', async (t) => {
+  const f = await fixture(t, NEON_CATALOG, RETIRED_NAME)
   const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
 
   const { session } = await f.n.peer.call('session.start', { cwd: f.home })
   assert.equal(session.model, CURRENT_MODEL)
   assert.deepEqual(setModels(), [], 'the stale display name must not be sent when the catalog is known')
-  assert.ok(f.logs.some((line) => /unknown settings\.json model "Gemini 4 Neon \(XHigh\)"/.test(line)))
+  assert.ok(f.logs.some((line) => /unknown settings\.json model "Gemini 9 Retired \(XHigh\)"/.test(line)))
   assert.equal(f.launcherModel(), undefined)
 
   const check = await f.check()
@@ -379,19 +398,29 @@ test('an explicitly supplied unknown model still fails instead of falling back',
   assert.deepEqual(f.logs.filter((line) => /unknown settings\.json model/.test(line)), [])
 })
 
-test('a cold catalog that rejects the implicit settings display name recovers after refresh', async (t) => {
-  const f = await fixture(t, NEON_CATALOG, OLD_NEON_NAME, { waitForCatalog: false, holdDiscovery: true })
-  // Keep currentModelId visible while withholding availableModels, so startup cannot resolve the name early.
-  f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+test('a cold catalog resolves the implicit settings label after a refresh instead of sending it (#35881)', async (t) => {
+  for (const [label, configured, model, warned] of [
+    ['a label agy still accepts', OLD_NEON_NAME, NEON_ID, false],
+    ['a label nothing spells', RETIRED_NAME, CURRENT_MODEL, true],
+  ]) {
+    await t.test(label, async (t) => {
+      const f = await fixture(t, NEON_CATALOG, configured, { waitForCatalog: false, holdDiscovery: true })
+      // Keep currentModelId visible while withholding availableModels, so startup cannot resolve the name early.
+      f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+      const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
 
-  const starting = f.n.peer.call('session.start', { cwd: f.home })
-  await until('the cold implicit model is rejected', () => f.calls().some((call) =>
-    call.method === 'session/set_model' && call.params.modelId === OLD_NEON_NAME))
-  f.holdDiscovery(false)
+      const starting = f.n.peer.call('session.start', { cwd: f.home })
+      await until('the cold session', () => f.calls().some((call) => call.method === 'session/new'))
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.deepEqual(setModels(), [], 'nothing is sent while the catalog is still unknown')
+      f.holdDiscovery(false)
 
-  const { session } = await starting
-  assert.equal(session.model, CURRENT_MODEL)
-  assert.ok(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)))
+      const { session } = await starting
+      assert.equal(session.model, model)
+      assert.deepEqual(setModels(), warned ? [] : [model], 'agy never gets the settings label')
+      assert.equal(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)), warned)
+    })
+  }
 })
 
 test('launcher publication hides an unresolved ID-like settings value once the catalog is known', async (t) => {

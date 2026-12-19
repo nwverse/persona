@@ -2106,6 +2106,11 @@ recorded turn when the catalog still advertises it. Use the configured default w
 Retry persisting the accepted model after the turn because the native brain directory can appear after `session/new`.
 Leave history reads passive and announce a model only after ACP accepts it.
 
+`settings.json` can keep a label from before the catalog renamed the model (`Gemini 4 Neon (XHigh)` for
+`Gemini Neon (XHigh)`). agy still resolves it, but ACP `session/set_model` accepts only IDs (#35881). Map an exact ID or
+name, else the one catalog ID the label's words spell (`gemini-4-neon-xhigh`). Never send a label: with no match, keep
+ACP's model and warn.
+
 ## A long-running agy acp keeps the account it saw (#10368)
 
 `agy acp` kept the model list it read when the plan lapsed after the user renewed and signed in again: `session/set_model`
