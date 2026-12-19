@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -88,7 +89,7 @@ func TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices(t *testing.T) {
 				return true
 			}
 			if star, ok := a.Type.(*ast.StarExpr); ok {
-				if id, ok := star.X.(*ast.Ident); ok && id.Name == "logicalDevices" {
+				if name := types.ExprString(star.X); name == "logicalDevices" || name == "logicalhistory.LogicalDevices" {
 					return true
 				}
 			}
