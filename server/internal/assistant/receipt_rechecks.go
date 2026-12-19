@@ -81,17 +81,21 @@ func (s *Service) runReconnectEndRecheck(ctx context.Context, w schedule.Delayed
 	return false
 }
 
-// verifyReconnectRows checks that every row in a reconnect batch has a readable, closed, non-awaiting transcript
-// on connection connAt (an interrupted one only once another link of its task stands for its round:
-// roundbind.RoundProofs) and picks the representative session. On read failure it returns retry=true (and when
+// verifyReconnectRows checks that every row in a reconnect batch, still one task's, has a readable, closed,
+// non-awaiting transcript on connection connAt (an interrupted one only once another link of its task stands for its
+// round: roundbind.RoundProofs) and picks the representative session. On read failure it returns retry=true (and when
 // scheduleOnReadFail is true, persists a batch ReconnectConfirm recheck).
 func (s *Service) verifyReconnectRows(ctx context.Context, machine string, connAt time.Time, rows []proto.Session, scheduleOnReadFail bool) (rep proto.Session, retry, ok bool) {
 	gen, curConn := s.machineProofEpoch(machine)
 	if !connAt.IsZero() && !curConn.Equal(connAt) || len(rows) == 0 {
 		return proto.Session{}, false, false
 	}
+	t, _ := s.taskOf(ctx, machine, rows[0].SessionID)
 	ends, interrupted, prev := map[string]string{}, map[string]bool{}, s.fleetPrevious(machine)
 	for _, row := range rows {
+		if o, _ := s.taskOf(ctx, machine, row.SessionID); o.ID != t.ID {
+			return proto.Session{}, false, false // linked to another task since the batch was made: no end of one task's
+		}
 		items, read := s.lastTurnItems(ctx, machine, row.SessionID)
 		if !read {
 			if scheduleOnReadFail {
@@ -108,7 +112,6 @@ func (s *Service) verifyReconnectRows(ctx context.Context, machine string, connA
 			return proto.Session{}, false, false
 		}
 	}
-	t, _ := s.taskOf(ctx, machine, rows[0].SessionID)
 	p := roundbind.NewRoundProofs(rows, s.roundLink(ctx, t), func(c proto.Session) (bool, bool, string) {
 		return !interrupted[c.SessionID], interrupted[c.SessionID], ends[c.SessionID]
 	})

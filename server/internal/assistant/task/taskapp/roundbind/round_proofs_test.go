@@ -2,6 +2,7 @@ package roundbind
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -230,5 +231,63 @@ func TestRoundProofsKeepWhatTheyRead(t *testing.T) {
 	})
 	if earlier.Clean() || earlier.Released(child) || !earlier.Aborted(child) {
 		t.Error("relinked to a round that starts at the parent's end, the child is still released")
+	}
+}
+
+// TestProvenByTaskKeepsEachTasksProofs: two tasks share an all-stopped group. Each task's round starts on its own
+// links where its bases say, and a clean end counts only for the task the session is linked to. The task whose
+// parent closed within its round has its interrupted sub-agents proven; the other task's interrupted sub-agents (one
+// under its parent, one under it only by its root session) are not proven by that end, in either direction.
+func TestProvenByTaskKeepsEachTasksProofs(t *testing.T) {
+	at := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	parentA, childA := historyRow("parent-a", false, at), historyRow("child-a", true, at)
+	parentB, childB, grandB := historyRow("parent-b", false, at), historyRow("child-b", true, at), historyRow("grand-b", true, at)
+	childA.ParentSessionID, childB.ParentSessionID = "parent-a", "parent-b"
+	grandB.ParentSessionID, grandB.RootSessionID = "child-b", "parent-b" // under B by its root session alone
+	stray := historyRow("stray", true, at)
+	listed := []proto.Session{parentA, childA, parentB, childB, grandB, stray}
+	links := []map[[2]string]bool{{{"box", "parent-a"}: true, {"box", "child-a"}: true}, {{"box", "parent-b"}: true, {"box", "child-b"}: true}}
+	ends := map[string]string{"parent-a": "a1", "parent-b": "b1"} // each parent's last turn closed cleanly with this end
+	for _, tc := range []struct {
+		name          string
+		bases         [2]string // where task A's and task B's rounds start on their parents
+		proven, apart []string
+	}{
+		{"a_closed_within_its_round", [2]string{"a0", "b1"}, []string{"parent-a", "child-a", "parent-b"}, []string{"child-b", "grand-b", "stray"}},
+		{"b_closed_within_its_round", [2]string{"a1", "b0"}, []string{"parent-b", "child-b", "grand-b", "parent-a"}, []string{"child-a", "stray"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked [][]string
+			proven := ProvenByTask(listed, links, func(i int, own []proto.Session) RoundProofs {
+				var ids []string
+				for _, c := range own {
+					ids = append(ids, c.SessionID)
+				}
+				asked = append(asked, ids)
+				return NewRoundProofs(own, func(c proto.Session, end string) (bool, RoundStart) {
+					linked := links[i][[2]string{c.MachineID, c.SessionID}]
+					return c.IsSubagent, RoundStart{end: end, base: tc.bases[i], known: linked && strings.HasPrefix(c.SessionID, "parent-"), linked: linked}
+				}, func(c proto.Session) (bool, bool, string) {
+					end, clean := ends[c.SessionID]
+					return clean, !clean, end
+				})
+			})
+			for _, id := range tc.proven {
+				if !proven[[2]string{"box", id}] {
+					t.Errorf("%s is not proven by its own task's round: %v", id, proven)
+				}
+			}
+			for _, id := range tc.apart {
+				if proven[[2]string{"box", id}] {
+					t.Errorf("%s is proven by the other task's clean end: %v", id, proven)
+				}
+			}
+			if want := [][]string{{"parent-a", "child-a"}, {"parent-b", "child-b", "grand-b"}}; !slices.EqualFunc(asked, want, slices.Equal[[]string]) {
+				t.Errorf("each task's proofs read %v, want %v", asked, want)
+			}
+		})
+	}
+	if Under(stray, links[0]) || !Under(childA, links[0]) || !Under(grandB, links[1]) || Under(grandB, links[0]) || Under(childB, links[0]) {
+		t.Fatal("Under: a session is under the links it is one of, or whose parent or root session is one")
 	}
 }

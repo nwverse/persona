@@ -215,6 +215,26 @@ func (p RoundProofs) ProvenSet(listed []proto.Session) map[[2]string]bool {
 	return out
 }
 
+// Under reports whether c is one of links, a task's linked sessions by machine and session, or a session under one of
+// them: its parent or root session is.
+func Under(c proto.Session, links map[[2]string]bool) bool {
+	return links[[2]string{c.MachineID, c.SessionID}] || links[[2]string{c.MachineID, c.ParentSessionID}] ||
+		links[[2]string{c.MachineID, c.RootSessionID}]
+}
+
+// ProvenByTask is the sessions of listed proven for a task they are under (Under; links[i] are task i's linked
+// sessions), each task's by its own proofs over its own sessions (proofs; ProvenSet): one task's clean end never stands
+// for another task's child.
+func ProvenByTask(listed []proto.Session, links []map[[2]string]bool, proofs func(task int, own []proto.Session) RoundProofs) map[[2]string]bool {
+	out := map[[2]string]bool{}
+	for i, l := range links {
+		if own := slices.DeleteFunc(slices.Clone(listed), func(c proto.Session) bool { return !Under(c, l) }); len(own) > 0 {
+			maps.Copy(out, proofs(i, own).ProvenSet(own))
+		}
+	}
+	return out
+}
+
 // SettledRows is listed with each proven session (Proven) whose row says it stopped, or not what it does, read as idle;
 // listed itself when there is none.
 func (p RoundProofs) SettledRows(listed []proto.Session) []proto.Session {
