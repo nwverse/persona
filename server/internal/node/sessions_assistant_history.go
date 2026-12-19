@@ -8,10 +8,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historyread"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // assistantSessionsHistory answers sessions.history with assistant:true: the Persona assistant conversations
@@ -44,7 +44,11 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query
 		}
 	}
 	ans := historyread.Answer(parts, sources, q.Limit)
-	return sessionexec.FinalizeAssistantHistoryAnswer(ans)
+	for i := range ans.Rows {
+		session := &ans.Rows[i].Session
+		session.Title = transcript.ListTitle(session.Title)
+	}
+	return ans
 }
 
 // assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation. The
