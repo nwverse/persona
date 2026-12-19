@@ -529,8 +529,6 @@ func detectDivergingProgress(old recoveryTarget, other TodoAgent, otherSess prot
 		other.MachineID, other.SessionID, other.Title, other.LinkedAt, otherListed, otherSess, outageStart)
 }
 
-func sessionHasCommitProgress(c proto.Session) bool { return taskapp.SessionHasCommitProgress(c) }
-
 // releaseCoveredNodeAgents releases old Agents on the returning node whose work
 // has already been covered elsewhere, stops live ones, and withdraws their
 // leftover background waits and pending approval gates.
