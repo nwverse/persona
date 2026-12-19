@@ -3,16 +3,14 @@ package node
 import (
 	"cmp"
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // agyIdleCompactMaxConcurrent bounds how many automatic idle compactions can run concurrently across a node
@@ -71,7 +69,7 @@ type agyIdleState struct {
 	attempted          bool
 	compactedRowAt     time.Time
 	lastAttempt        time.Time
-	failures           int // failed attempts in a row, for compactbeforeinput.AgyRetryDelay
+	failures           int // failed attempts in a row, for agy.RetryDelay
 	uncompactable      bool
 	uncompactableRowAt time.Time
 }
@@ -302,7 +300,7 @@ func (n *Node) agySessionSafeIdleCheck(h *runtimeConn, row proto.Session, checkG
 	if h == nil || h.peer == nil || runtimeConnClosed(h) || h.agent() != agyAgent {
 		return false
 	}
-	if !compactbeforeinput.AgyRowSafeIdle(row) {
+	if !agy.RowSafeIdle(row) {
 		return false
 	}
 	if n.reload.Preparing() {
@@ -395,7 +393,7 @@ func (n *Node) observeAgySessions(h *runtimeConn, list []proto.Session) {
 		}
 		// A turn that ended at or above the soft window compacts now, not before the next input (#35565).
 		if _, settled := n.updateAgyIdleState(h, row, safe, thresholds, now); settled && thresholds.Enabled && thresholds.assistant &&
-			compactbeforeinput.AgyWarmDue(thresholds.warmTokens, int(row.ContextTokens), 0, row.UpdatedAt, now, true) {
+			agy.WarmDue(thresholds.warmTokens, int(row.ContextTokens), 0, row.UpdatedAt, now, true) {
 			ended = append(ended, row.SessionID)
 		}
 	}
@@ -562,28 +560,6 @@ func agyIdleQuotaScope(h *runtimeConn, row proto.Session) string {
 	return proto.AgyAccountScope(launcher, runtimeQuotaScope(h.id(), launcher))
 }
 
-func agyQuotaFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		switch strings.ToLower(re.Code) {
-		case proto.TurnErrorUsageLimit, "resource_exhausted", "resourceexhausted", "quota_exhausted", "insufficient_quota", "429":
-			return true
-		}
-	}
-	message := err.Error()
-	if message == "" || assistantwire.GatewayCapacityText(message) {
-		return false
-	}
-	lower := strings.ToLower(strings.TrimSpace(message))
-	return classifyAgyTurnErrorKind(message) == proto.TurnErrorUsageLimit || modelretry.RateLimited(message) ||
-		strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted") ||
-		strings.HasPrefix(lower, "quota exceeded") || strings.HasPrefix(lower, "quota exhausted") ||
-		strings.HasPrefix(lower, "usage_limit")
-}
-
 type agyIdleMatch struct {
 	scope     string
 	idleFor   time.Duration
@@ -596,7 +572,7 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	tokens := int(row.ContextTokens)
 	age := now.Sub(row.UpdatedAt)
 	// A proactive check runs at a turn's end or on the reaper's sweep; one before an input only near the hard limit.
-	warm := policy.assistant && compactbeforeinput.AgyWarmDue(policy.warmTokens, tokens, n.agyHardLimit(row), row.UpdatedAt, now, proactive)
+	warm := policy.assistant && agy.WarmDue(policy.warmTokens, tokens, n.agyHardLimit(row), row.UpdatedAt, now, proactive)
 	if !policy.Enabled || (!warm && tokens < policy.ContextTokens) {
 		return agyIdleMatch{}
 	}
@@ -644,7 +620,7 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	st := n.agyIdleSessions[row.SessionID]
 	latched := st != nil && st.attempted
 	uncompactable := st != nil && st.uncompactable
-	cooling := st != nil && !st.lastAttempt.IsZero() && now.Sub(st.lastAttempt) < compactbeforeinput.AgyRetryDelay(st.failures)
+	cooling := st != nil && !st.lastAttempt.IsZero() && now.Sub(st.lastAttempt) < agy.RetryDelay(st.failures)
 	n.agyIdleMu.Unlock()
 	if latched || uncompactable || cooling {
 		return agyIdleMatch{idleFor: match.idleFor}
@@ -734,8 +710,8 @@ func (n *Node) completeAgyIdleAttempt(h *runtimeConn, id string, rowUpdatedAt ti
 		n.recordAgyIdleSuccess(h, id, attempt, rowUpdatedAt)
 		return
 	}
-	permanent := compactbeforeinput.AgyUnreadable(err)
-	n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, agyQuotaFailure(err), rowUpdatedAt)
+	permanent := agy.UnreadableError(err)
+	n.recordAgyIdleFailureWithCause(h, id, n.agyNow(), attempt, permanent, agy.QuotaFailure(err), rowUpdatedAt)
 	if permanent {
 		n.logger.Printf("agy %s: %s auto-compact skipped until activity (unreadable session): %v", id, trigger, err)
 	} else {
@@ -884,28 +860,24 @@ func (n *Node) sweepAgyIdleCompactions(ctx context.Context, now time.Time) {
 		if !n.tryAcquireAgyIdleSlot() {
 			break
 		}
-		go n.runAgyIdleCompaction(ctx, snap.host, snap.row.SessionID)
+		go n.runAgyIdleCompaction(ctx, snap.host, snap.row.SessionID, n.execution().Writes().TryTake)
 	}
 }
 
-func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id string) {
-	unlock, ok := n.execution().Writes().TryTake(id)
-	if !ok {
-		n.releaseAgyIdleSlot()
-		return
-	}
-	defer unlock()
-	n.runAgyIdleCompactionLocked(ctx, h, id)
-}
-
-// runAgyIdleCompactionLocked runs with the session's write lock and an idle slot, which it hands to the compaction.
-func (n *Node) runAgyIdleCompactionLocked(ctx context.Context, h *runtimeConn, id string) {
+// runAgyIdleCompaction runs with an idle slot, which it hands to the compaction, under the session's write lock as
+// take gives it: the sweep's TryTake, or the turn end's TakeIdle.
+func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id string, take func(string) (func(), bool)) {
 	handOffSlot := false
 	defer func() {
 		if !handOffSlot {
 			n.releaseAgyIdleSlot()
 		}
 	}()
+	unlock, ok := take(id)
+	if !ok {
+		return
+	}
+	defer unlock()
 	if ctx.Err() != nil {
 		return
 	}
@@ -944,26 +916,14 @@ func (n *Node) runAgyIdleCompactionLocked(ctx context.Context, h *runtimeConn, i
 // compactAgyAtTurnEnd starts the silent compaction of the Assistant conversations whose turn just ended at or above
 // their soft window, in the pause after it rather than in front of the next input. An input on its way goes first,
 // and the end of its own turn tries again; a session list being built holds the write lock only for a moment, so that
-// is waited for. runAgyIdleCompactionLocked checks the session again under the lock. The start is bounded by its own
-// call timeout, as the companion's runtime.sessions that report the end carry no context of their own.
+// is waited for (TakeIdle). runAgyIdleCompaction checks the session again under the lock. The start is bounded by its
+// own call timeout, as the companion's runtime.sessions that report the end carry no context of their own.
 func (n *Node) compactAgyAtTurnEnd(h *runtimeConn, ids []string) {
 	for _, id := range ids {
 		if !n.tryAcquireAgyIdleSlot() {
 			return // the reaper's sweep tries again while the turn is recent
 		}
-		go func() {
-			if !n.execution().Input().Idle(id, 0) {
-				n.releaseAgyIdleSlot()
-				return
-			}
-			unlock := n.execution().Writes().Take(id)
-			defer unlock()
-			if !n.execution().Input().Idle(id, 0) { // it arrived meanwhile and waits behind this
-				n.releaseAgyIdleSlot()
-				return
-			}
-			n.runAgyIdleCompactionLocked(context.Background(), h, id)
-		}()
+		go n.runAgyIdleCompaction(context.Background(), h, id, n.execution().TakeIdle)
 	}
 }
 
@@ -987,7 +947,7 @@ func (n *Node) awaitAgySilentCompaction(ctx context.Context, h *runtimeConn, id 
 	st := n.agyIdleSessions[id]
 	warm := st != nil && st.attemptToken != 0 && st.warmAttempt
 	n.agyIdleMu.Unlock()
-	if row, _ := h.row(id); warm && !compactbeforeinput.AgyPreInputDue(int(row.ContextTokens), n.agyHardLimit(row)) {
+	if row, _ := h.row(id); warm && !agy.PreInputDue(int(row.ContextTokens), n.agyHardLimit(row)) {
 		return nil
 	}
 	select {
@@ -1010,7 +970,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return nil
 	}
-	if compactbeforeinput.AgySkipsPreInput(text, len(images)) {
+	if agy.SkipPreInputCommand(text, len(images)) {
 		return nil
 	}
 	// A silent compaction already running is waited for before taking the input lock or delivering the message.

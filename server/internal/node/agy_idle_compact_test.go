@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -903,7 +903,7 @@ func TestAgyIdleAutoCompactFailoverWindowReconnectStaleSnapshotAndClockRollback(
 		t.Fatalf("stale snapshot reverted st.host to %v, want h2 (%v)", ownerAfterStaleSnap, h2)
 	}
 	// Non-owner h1 still has rowS1 in h1.sessions, so h1.row(s1) is true; runAgyIdleCompaction must refuse it.
-	n.runAgyIdleCompaction(t.Context(), h1, s1)
+	n.runAgyIdleCompaction(t.Context(), h1, s1, n.execution().Writes().TryTake)
 	if sends := host1.got("session.send"); len(sends) != 0 {
 		t.Fatalf("non-owner companion unexpectedly received /compact: %s", sends)
 	}
@@ -975,7 +975,7 @@ func TestAgyIdleAutoCompactFailoverWindowReconnectStaleSnapshotAndClockRollback(
 		t.Fatalf("sweep wiped latch during peer.Close()->reg.remove failover window: %+v", stClosing)
 	}
 	// Also verify closed hClosed cannot execute runAgyIdleCompaction.
-	n.runAgyIdleCompaction(t.Context(), hClosed, s3)
+	n.runAgyIdleCompaction(t.Context(), hClosed, s3, n.execution().Writes().TryTake)
 	n.runtimes.remove(hClosed)
 	// After remove(hClosed), s3 is truly unowned -> sweep prunes it.
 	n.sweepAgyIdleCompactions(t.Context(), clock.get())
@@ -1287,7 +1287,7 @@ func TestAgyWarmCompactionRequiresRecentSafeIdle(t *testing.T) {
 	if !ready(time.Minute) {
 		t.Fatal("once the guard clears, the soft threshold should apply at once, below the backstop's token threshold too")
 	}
-	if ready(compactbeforeinput.AgyWarmMaxAge + time.Second) {
+	if ready(agy.WarmCompactMaxAge + time.Second) {
 		t.Fatal("a stale turn should wait for the idle backstop")
 	}
 }
@@ -1332,7 +1332,7 @@ func TestAgyWarmCompactionSharesBackoffWithIdleBackstop(t *testing.T) {
 		if !n.tryAcquireAgyIdleSlot() {
 			t.Fatal("failed to reserve a slot")
 		}
-		n.runAgyIdleCompaction(t.Context(), owner, id)
+		n.runAgyIdleCompaction(t.Context(), owner, id, n.execution().Writes().TryTake)
 		if got := len(host.got("session.send")); got != check.want {
 			t.Fatalf("at %s got %d compaction attempts, want %d", check.at, got, check.want)
 		}
@@ -1370,7 +1370,7 @@ func TestAgyIdleAutoCompactFailedStartsBackOff(t *testing.T) {
 			t.Fatal("failed to reserve a sweep slot for the compaction attempt")
 		}
 		// Run the sweep's worker synchronously so the failure uses this exact clock reading.
-		n.runAgyIdleCompaction(t.Context(), h, taskID)
+		n.runAgyIdleCompaction(t.Context(), h, taskID, n.execution().Writes().TryTake)
 		if got := len(host.got("session.send")); got != want {
 			t.Fatalf("compaction attempts at %s after start = %d, want %d", at.Sub(base), got, want)
 		}
@@ -1541,7 +1541,7 @@ func TestAgyIdleAutoCompactPermanentUnreadableSkipsUntilActivityOrReset(t *testi
 				if !n.tryAcquireAgyIdleSlot() {
 					t.Fatal("failed to reserve sweep slot")
 				}
-				n.runAgyIdleCompaction(t.Context(), h, taskID)
+				n.runAgyIdleCompaction(t.Context(), h, taskID, n.execution().Writes().TryTake)
 				if got := len(host.got("session.send")); got != want {
 					t.Fatalf("compaction attempts at +%s = %d, want %d", at.Sub(base), got, want)
 				}
@@ -1621,7 +1621,7 @@ func TestAgyIdleAutoCompactPermanentUnreadableSurvivesNodeRestart(t *testing.T) 
 	if !n1.tryAcquireAgyIdleSlot() {
 		t.Fatal("failed to reserve sweep slot on node1")
 	}
-	n1.runAgyIdleCompaction(t.Context(), n1.runtimes.ownerOf(taskID), taskID)
+	n1.runAgyIdleCompaction(t.Context(), n1.runtimes.ownerOf(taskID), taskID, n1.execution().Writes().TryTake)
 	if got := len(host1.got("session.send")); got != 1 {
 		t.Fatalf("node1 attempts = %d, want 1", got)
 	}
@@ -2389,7 +2389,7 @@ func TestAgyQuotaBlocksPeerDuringCooldownAndProbe(t *testing.T) {
 		if !n.tryAcquireAgyIdleSlot() {
 			t.Fatal("no idle slot")
 		}
-		n.runAgyIdleCompaction(t.Context(), n.runtimes.ownerOf(id), id)
+		n.runAgyIdleCompaction(t.Context(), n.runtimes.ownerOf(id), id, n.execution().Writes().TryTake)
 		if got := len(host.got("session.send")); got != want {
 			t.Fatalf("at %v got %d sends, want %d", clock.get(), got, want)
 		}
@@ -2499,25 +2499,5 @@ func TestAgyQuotaManagerAutoCompactSharesProbe(t *testing.T) {
 	waitFor(t, "probe result to reach manager", func() bool { return len(saved) != 0 })
 	if result := <-saved; result.Failures != 2 || !result.FailedAt.Equal(clock.get()) {
 		t.Fatalf("probe did not extend cooldown: %+v", result)
-	}
-}
-
-func TestAgyQuotaFailureClassification(t *testing.T) {
-	for message, want := range map[string]bool{
-		"Individual quota reached. Resets in 62h.":                  true,
-		"RESOURCE_EXHAUSTED (code 429): Third-party quota reached.": true,
-		"HTTP 429 Too Many Requests":                                true,
-		"rpc error: code = ResourceExhausted":                       true,
-		"usage_limit":                                               true,
-		"Payment required for model":                                false,
-		"Please sign in":                                            false,
-		"Verification Required":                                     false,
-		"Request rejected (429) · upstream account capacity is temporarily unavailable": false,
-		"Failed to read session 14291": false,
-		"disk quota exceeded":          false,
-	} {
-		if got := agyQuotaFailure(errors.New(message)); got != want {
-			t.Errorf("quota failure for %q = %t, want %t", message, got, want)
-		}
 	}
 }
