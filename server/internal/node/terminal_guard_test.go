@@ -45,14 +45,12 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tree := range []string{filepath.Join("..", "agentexec", "termhost"), filepath.Join("..", "agentexec", "codex", "codexstart")} {
-		_ = filepath.WalkDir(tree, func(p string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() && !strings.Contains(filepath.ToSlash(p), "/testdata/") && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
-				files = append(files, p)
-			}
-			return nil
-		})
-	}
+	_ = filepath.WalkDir(filepath.Join("..", "agentexec"), func(p string, d os.DirEntry, err error) error {
+		if s := filepath.ToSlash(p); err == nil && !d.IsDir() && (strings.Contains(s, "/termhost/") || strings.Contains(s, "/codex/codexstart/")) && !strings.Contains(s, "/testdata/") && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+			files = append(files, p)
+		}
+		return nil
+	})
 	fset := token.NewFileSet()
 	var found []string
 	for _, name := range files {
