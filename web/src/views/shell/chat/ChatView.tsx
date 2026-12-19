@@ -3371,9 +3371,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!needsEmptyGrace || !emptyCandidateKey) return;
     const targetChat = chatScope;
     const targetKey = emptyCandidateKey;
+    const targetEpisode = verifyEpisode;
     const timer = window.setTimeout(() => {
       if (emptyVerifyRef.current.chat !== targetChat) return;
-      setEmptyGraceDone({ chat: targetChat, key: targetKey, episode: verifyEpisode });
+      setEmptyGraceDone({ chat: targetChat, key: targetKey, episode: targetEpisode });
     }, EMPTY_TURN_SETTLE_MS);
     return () => clearTimeout(timer);
   }, [needsEmptyGrace, emptyCandidateKey, chatScope, verifyEpisode]);
@@ -3396,7 +3397,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (openTurnsRef.current !== openTurns) return;
       if (!ok || staleRef.current) {
         for (const key of keys) openTurns.failedAt.set(key, triggerEpoch);
-        while (openTurns.failedAt.size > OPEN_TURNS_KEPT) openTurns.failedAt.delete(openTurns.failedAt.keys().next().value!);
         setOpenTurnsChecked((n) => n + 1);
         return;
       }
