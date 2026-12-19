@@ -232,12 +232,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     #endif
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        ErrorReports.installExceptionHandler(queue: .shared) // first: a crash while launching is reported too (#5621)
         #if os(iOS) && canImport(Sentry)
-        // First: the Sentry SDK when the last hello offered it (#35649), so a crash while launching is caught; it then
-        // has the app's reports, and the app's own handler is not installed.
+        // Whether the Sentry SDK is to run (#35649): it starts right after the first frame (`SDKTelemetry.firstFrameShown`),
+        // and until then the handler above and MetricKit cover a crash.
         SDKTelemetry.launch()
         #endif
-        if !ErrorReports.handedOff { ErrorReports.installExceptionHandler(queue: .shared) } // a crash while launching is reported too (#5621)
         ExtensionSurfaceAppLease.install() // background time around the App Group store's lock, before anything writes it (#11360)
         LogWaterRefresh.writeSnapshot = { group in
             AppModel.shared.handle(.healthIntake, group: group)

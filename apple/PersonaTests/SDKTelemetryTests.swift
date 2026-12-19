@@ -237,4 +237,71 @@ struct SDKTelemetryTests {
         #expect(result == ErrorReportSender.Result(kept: 1))
         #expect(hub.sent("POST", ErrorReports.path).isEmpty && q.pending().count == 1)
     }
+
+    // MARK: Before the SDK starts
+
+    @Test func theProcessesThatStartedTheSDKAreTheNewestFifty() {
+        let file = URL.temporaryDirectory.appending(path: "sdk-processes-" + UUID().uuidString)
+        for pid in Int32(1)...Int32(60) { SDKProcesses.note(pid, file: file) }
+        SDKProcesses.note(7, file: file) // again: it moves to the end
+        #expect(SDKProcesses.started(60, file: file) && SDKProcesses.started(7, file: file))
+        #expect(!SDKProcesses.started(5, file: file))
+        #expect(!SDKProcesses.started(1, file: URL.temporaryDirectory.appending(path: "none-" + UUID().uuidString)))
+    }
+
+    @Test func whileTheSDKIsToRunMetricKitKeepsOnlyACrashOfAProcessThatNeverStartedIt() {
+        let taken = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let handOff = ErrorReports.HandOff(initialState: { report in taken.withLock { $0.append(report.kind) } })
+        let expected = OSAllocatedUnfairLock(initialState: true)
+        let q = ErrorReportQueue(directory: URL.temporaryDirectory.appending(path: "sdk-mk-" + UUID().uuidString),
+                                 handOff: handOff, sdkExpected: expected)
+        let processes = URL.temporaryDirectory.appending(path: "sdk-processes-" + UUID().uuidString)
+        SDKProcesses.note(812, file: processes)
+        let reporter = MetricKitReporter(queue: q, sdkProcesses: processes)
+        func diagnostic(_ kind: MetricKitReports.Diagnostic.Kind, pid: Int32) -> MetricKitReports.Diagnostic {
+            var d = MetricKitReports.Diagnostic(kind: kind, callStackTree: Data(#"{"callStacks":[]}"#.utf8), time: Date())
+            d.pid = pid
+            d.duration = 3
+            d.signal = 9
+            return d
+        }
+        reporter.keep(diagnostic(.crash, pid: 812)) // it started the SDK: the SDK's own
+        reporter.keep(diagnostic(.hang, pid: 900)) // the SDK's MetricKit integration has it
+        reporter.keep(diagnostic(.crash, pid: 900)) // died before its first frame: kept, and handed to the SDK
+        #expect(taken.withLock { $0 } == ["crash"])
+        #expect(q.pending().isEmpty)
+    }
+
+    @Test func whatTheAppKeptBeforeTheSDKStartedGoesToItAndLeavesTheQueue() {
+        let q = ErrorReportQueue(directory: URL.temporaryDirectory.appending(path: "sdk-kept-" + UUID().uuidString),
+                                 handOff: ErrorReports.HandOff(initialState: nil), sdkExpected: OSAllocatedUnfairLock(initialState: false))
+        q.write(ErrorReports.report(kind: "crash", level: "fatal", message: "NSRangeException"))
+        q.write(ErrorReports.report(kind: "log", level: "warning", message: "new_chat_check from=main"))
+        #expect(q.pending().count == 2)
+        SDKTelemetry.forwardKept(queue: q)
+        #expect(q.pending().isEmpty)
+    }
+
+    #if os(iOS)
+    @Test func aCrashReportBecomesAnEventTheDSYMsSymbolicate() throws {
+        var r = ErrorReports.report(kind: "crash", level: "fatal", message: "EXC_CRASH (SIGKILL)",
+                                    exceptions: [ExtensionErrorException(type: "EXC_CRASH (SIGKILL)", value: "code 0",
+                                                                         frames: [ExtensionErrorFrame(function: "Persona + 16", module: "Persona",
+                                                                                                      inApp: true, address: "0x100000010")])])
+        r.release = "1.0.0"
+        r.build = "406"
+        r.tags = ["mechanism": "metrickit"]
+        r.images = [ExtensionErrorImage(name: "Persona", uuid: "70b89f27-1634-3580-a695-57cdb41d7743", address: "0x100000000", size: 4096)]
+        let e = SDKTelemetry.eventValues(r)
+        #expect(e["level"] as? String == "fatal" && e["release"] as? String == "persona-ios@1.0.0+406" && e["dist"] as? String == "406")
+        let exception = try #require(((e["exception"] as? [String: Any])?["values"] as? [[String: Any]])?.first)
+        #expect(exception["type"] as? String == "EXC_CRASH (SIGKILL)" && exception["value"] as? String == "code 0")
+        #expect((exception["mechanism"] as? [String: Any])?["type"] as? String == "metrickit")
+        let frame = try #require(((exception["stacktrace"] as? [String: Any])?["frames"] as? [[String: Any]])?.first)
+        #expect(frame["instruction_addr"] as? String == "0x100000010" && frame["in_app"] as? Bool == true)
+        let image = try #require(((e["debug_meta"] as? [String: Any])?["images"] as? [[String: Any]])?.first)
+        #expect(image["debug_id"] as? String == "70b89f27-1634-3580-a695-57cdb41d7743" && image["image_addr"] as? String == "0x100000000")
+        #expect((e["tags"] as? [String: String])?["kind"] == "crash")
+    }
+    #endif
 }

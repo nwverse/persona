@@ -17,14 +17,13 @@ import PersonaWire
 nonisolated enum SDKTelemetry {
     static let feature = "telemetry_sdk"
     static let path = "/api/v1/telemetry/envelope"
-    /// The last hello of the hub-level group offered the SDK: the next launch starts it first thing, so a crash while
-    /// launching is caught too.
+    /// The last hello of the hub-level group offered the SDK: the next launch starts it right after the first frame.
     static let onKey = "telemetry.sdk.on"
     /// The host of the placeholder DSN the SDK needs to start; `EnvelopeProtocol` answers it, nothing dials it.
     static let host = "persona.invalid"
     static let dsn = "https://persona@\(host)/1"
-    /// The share of screen loads and launches traced.
-    static let tracesSampleRate = 0.2
+    /// The share of screen loads and launches traced: all of them.
+    static let tracesSampleRate = 1.0
 
     /// What the SDK is told about one envelope it sent.
     enum Answer: Equatable, Sendable {
@@ -110,19 +109,47 @@ nonisolated enum SDKTelemetry {
 
 #if os(iOS) && canImport(Sentry)
 nonisolated extension SDKTelemetry {
-    /// At launch, first: starts the SDK when the last hello offered it.
+    // MARK: Starting and stopping
+
+    /// The SDK is to run: the last hello offered it, or this one does.
+    @MainActor private static var wanted = false
+    /// The first frame is out.
+    @MainActor private static var shown = false
+    /// When the root first appeared, for the launch's transaction.
+    @MainActor private static var firstFrameAt: Date?
+
+    /// At launch: whether the last hello offered the SDK. It does not start here: its start holds the main thread for
+    /// some 150 ms (#35649), which would hold back the first frame. It starts right after it (`firstFrameShown`); until
+    /// then the app's own uncaught-exception handler and MetricKit cover a crash, and the SDK gets those reports when it
+    /// starts (`forwardKept`, `MetricKitReporter.keep`).
     @MainActor static func launch() {
-        guard UserDefaults.standard.bool(forKey: onKey) else { return }
-        start()
+        let on = UserDefaults.standard.bool(forKey: onKey)
+        wanted = on
+        ErrorReports.sdkExpected.withLock { $0 = on }
     }
 
-    /// A hello or a `machines` message of the hub-level group: the client to send through, and the SDK started or
-    /// stopped as its `features` say.
+    /// The root's first appearance (`RootView`): when the SDK is to run, it starts on the run loop's next turn, once this
+    /// frame is committed.
+    @MainActor static func firstFrameShown() {
+        guard !shown else { return }
+        shown = true
+        firstFrameAt = Date()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if wanted, !SentrySDK.isEnabled { start() }
+            }
+        }
+    }
+
+    /// A hello or a `machines` message of the hub-level group: the client to send through, and the SDK started (after the
+    /// first frame) or stopped as its `features` say.
     @MainActor static func hubSaid(features: Set<String>, api: APIClient) {
         setClient(api)
         let on = features.contains(feature)
         if UserDefaults.standard.bool(forKey: onKey) != on { UserDefaults.standard.set(on, forKey: onKey) }
-        if on, !SentrySDK.isEnabled {
+        wanted = on
+        ErrorReports.sdkExpected.withLock { $0 = on }
+        if on, shown, !SentrySDK.isEnabled {
             start()
         } else if !on, SentrySDK.isEnabled {
             stop()
@@ -134,14 +161,38 @@ nonisolated extension SDKTelemetry {
         RequestClientMetadata.traceparent.withLock { $0 = { currentTraceparent() } }
         ErrorReports.handOff.withLock { $0 = { report in capture(report) } }
         lastScreen.withLock { $0 = nil }
+        recordLaunch()
+        let pid = getpid()
+        Task.detached(priority: .utility) {
+            SDKProcesses.note(pid)
+            forwardKept()
+        }
         #if DEBUG
         // `-telemetrySDKCheck YES`: one message to read in what the mock hub kept (docs/operations/testing.md, MOCK_TELEMETRY_SDK).
         if checking { SentrySDK.capture(message: "telemetry_sdk_check") }
         #endif
     }
 
+    /// The launch, from the process's start to the first frame, as an `app.start` transaction: the SDK's own launch
+    /// measurement needs it to start before the first frame, which it does not.
+    @MainActor private static func recordLaunch() {
+        guard let start = ProcessLaunch.date, let end = firstFrameAt, end > start, end.timeIntervalSince(start) < 180 else { return }
+        let launch = SentrySDK.startTransaction(name: "launch", operation: "app.start")
+        launch.startTimestamp = start
+        launch.timestamp = end // kept: the SDK sets the end only when it has none
+        launch.finish()
+    }
+
+    /// The reports the app kept before the SDK started (an uncaught exception at launch, a crash MetricKit reported of a
+    /// process that never started the SDK, a log line): each goes to the SDK, then leaves the queue.
+    static func forwardKept(queue: ErrorReportQueue = .shared) {
+        let kept = queue.pending()
+        for entry in kept { capture(entry.report) }
+        queue.delete(kept)
+    }
+
     #if DEBUG
-    /// `-telemetrySDKCheck YES`: every screen load traced and a check message sent, to see what leaves.
+    /// `-telemetrySDKCheck YES`: a check message sent, to see what leaves.
     static var checking: Bool { UserDefaults.standard.bool(forKey: "telemetrySDKCheck") }
     #endif
 
@@ -163,19 +214,17 @@ nonisolated extension SDKTelemetry {
         o.dist = build
         o.environment = environment
         o.urlSession = session
-        // What it records: crashes, app hangs (2 s, the SDK's default) and watchdog terminations, sessions, screen loads
-        // and launches; MetricKit's CPU, disk-write, memory and slow-launch diagnostics (its hang reports would repeat the
-        // SDK's own). Not taps, requests or file access (their spans name hosts and paths).
+        // What it records: crashes, app hangs (2 s, the SDK's default) and watchdog terminations, sessions, every screen
+        // load; MetricKit's hang, CPU, disk-write, memory and slow-launch diagnostics (its hang reports also cover a hang
+        // before the SDK started, which its own tracker cannot; one it caught may show up twice). Not taps, requests or
+        // file access (their spans name hosts and paths).
         o.tracesSampleRate = NSNumber(value: tracesSampleRate)
-        #if DEBUG
-        if checking { o.tracesSampleRate = 1 }
-        #endif
         o.enableUserInteractionTracing = false
         o.enableNetworkTracking = false
         o.enableFileIOTracing = false
         o.enableCoreDataTracing = false
         o.enableMetricKit = true
-        o.experimental.metrickit.enabledDiagnosticReports = [.cpuException, .diskWriteException, .appLaunch, .memoryException]
+        o.experimental.metrickit.enabledDiagnosticReports = [.hang, .cpuException, .diskWriteException, .appLaunch, .memoryException]
         // Frames are counted from the display's updates, not a CADisplayLink that wakes the main thread every frame.
         o.experimental.enableUIUpdateLinkFramesTracking = true
         // Never: a screenshot, the view hierarchy, a session replay, the user's IP address, network breadcrumbs, an event
@@ -223,20 +272,73 @@ nonisolated extension SDKTelemetry {
         return traceparent(trace: span.traceId.sentryIdString, span: span.spanId.sentrySpanIdString, sampled: span.sampled == .yes)
     }
 
-    /// A report the app made while the SDK has its reports (a `log` line such as the New Chat check's): a message
-    /// with the report's level and tags.
+    /// A report of the app's own while the SDK has its reports: a `log` line (the New Chat check's) as a message with its
+    /// level and tags, anything else (a crash from before the SDK started) as an event (`event`).
     static func capture(_ r: ExtensionErrorReport) {
-        let level: SentryLevel = switch r.level {
-        case "fatal": .fatal
-        case "error": .error
-        case "warning": .warning
-        default: .info
+        guard r.kind == "log" else {
+            SentrySDK.capture(event: event(r))
+            return
         }
+        let level = level(r.level)
         SentrySDK.capture(message: r.message ?? r.kind) { scope in
             scope.setLevel(level)
             scope.setTag(value: r.kind, key: "kind")
             for (key, value) in r.tags ?? [:] { scope.setTag(value: value, key: key) }
         }
+    }
+
+    static func level(_ level: String) -> SentryLevel {
+        switch level {
+        case "fatal": .fatal
+        case "error": .error
+        case "warning": .warning
+        default: .info
+        }
+    }
+
+    /// `event(r)` as the JSON the SDK sends, for the tests (which do not import the SDK).
+    static func eventValues(_ r: ExtensionErrorReport) -> [String: Any] { event(r).serialize() }
+
+    /// An error report as the SDK's event: its exceptions with their frames (innermost last, the instruction addresses
+    /// the dSYMs symbolicate), its images as debug images, the release and build it happened in, its tags and its kind.
+    static func event(_ r: ExtensionErrorReport) -> Event {
+        let e = Event(level: level(r.level))
+        if let message = r.message { e.message = SentryMessage(formatted: message) }
+        if let at = ErrorReports.date(r.time) { e.timestamp = at }
+        if let version = r.release, let build = r.build {
+            e.releaseName = "persona-ios@\(version)+\(build)"
+            e.dist = build
+        }
+        e.exceptions = (r.exceptions ?? []).map { x in
+            let exception = Exception(value: x.value ?? "", type: x.type)
+            let mechanism = Mechanism(type: r.tags?["mechanism"] ?? "app_report")
+            mechanism.handled = false
+            exception.mechanism = mechanism
+            if let frames = x.frames, !frames.isEmpty {
+                exception.stacktrace = SentryStacktrace(frames: frames.map { f in
+                    let frame = Frame()
+                    frame.function = f.function
+                    frame.package = f.module
+                    frame.instructionAddress = f.address
+                    frame.inApp = f.inApp.map { NSNumber(value: $0) }
+                    return frame
+                }, registers: [:])
+            }
+            return exception
+        }
+        e.debugMeta = (r.images ?? []).map { image in
+            let meta = DebugMeta()
+            meta.type = "macho"
+            meta.debugID = image.uuid
+            meta.imageAddress = image.address
+            meta.imageSize = image.size.map { NSNumber(value: $0) }
+            meta.codeFile = image.name
+            return meta
+        }
+        var tags = r.tags ?? [:]
+        tags["kind"] = r.kind
+        e.tags = tags
+        return e
     }
 
     private static let lastScreen = OSAllocatedUnfairLock<String?>(initialState: nil)

@@ -303,6 +303,10 @@ nonisolated enum ErrorReports {
     /// Whether the Sentry SDK has taken the reports.
     static var handedOff: Bool { handOff.withLock { $0 != nil } }
 
+    /// The Sentry SDK is to run in this process (the last hello offered it), though it starts only after the first frame:
+    /// MetricKit's reports already keep to what the SDK will not report itself (`MetricKitReporter.keep`).
+    static let sdkExpected = OSAllocatedUnfairLock(initialState: false)
+
     // MARK: Uncaught exceptions
 
     nonisolated(unsafe) private static var crashQueue: ErrorReportQueue?
@@ -323,6 +327,30 @@ nonisolated enum ErrorReports {
             }
             ErrorReports.previousHandler?(exception)
         }
+    }
+}
+
+/// The processes that started the Sentry SDK (`SDKTelemetry`, #35649), the newest `maxCount` process ids one a line: a
+/// crash or a hang in one of them is the SDK's own to report. A MetricKit crash of any other process (one that died before
+/// its first frame, when the SDK starts, or ran before the SDK was offered) goes to the SDK from `MetricKitReporter`.
+nonisolated enum SDKProcesses {
+    static let maxCount = 50
+    static let file = URL.applicationSupportDirectory.appending(path: "error-reports/sdk-processes")
+
+    /// Notes that process `pid` started the SDK. Off the main actor: it writes a file.
+    static func note(_ pid: Int32, file: URL = file) {
+        var pids = read(file).filter { $0 != pid }
+        pids.append(pid)
+        let text = pids.suffix(maxCount).map(String.init).joined(separator: "\n")
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(text.utf8).write(to: file, options: .atomic)
+    }
+
+    static func started(_ pid: Int32, file: URL = file) -> Bool { read(file).contains(pid) }
+
+    private static func read(_ file: URL) -> [Int32] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { Int32($0) }
     }
 }
 
@@ -352,15 +380,22 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
     private let lock = NSLock()
     /// Who has the reports instead of this queue (the Sentry SDK, `ErrorReports.handOff`).
     private let handOff: ErrorReports.HandOff
+    /// The Sentry SDK is to run in this process (`ErrorReports.sdkExpected`).
+    private let sdkExpected: OSAllocatedUnfairLock<Bool>
 
-    init(directory: URL, now: @escaping @Sendable () -> Date = { Date() }, handOff: ErrorReports.HandOff = ErrorReports.handOff) {
+    init(directory: URL, now: @escaping @Sendable () -> Date = { Date() }, handOff: ErrorReports.HandOff = ErrorReports.handOff,
+         sdkExpected: OSAllocatedUnfairLock<Bool> = ErrorReports.sdkExpected) {
         self.directory = directory
         self.now = now
         self.handOff = handOff
+        self.sdkExpected = sdkExpected
     }
 
     /// Whether the Sentry SDK has the reports: nothing is written or sent.
     var handedOff: Bool { handOff.withLock { $0 != nil } }
+
+    /// Whether the Sentry SDK runs or is to run in this process (it starts after the first frame).
+    var sdkMayRun: Bool { sdkExpected.withLock { $0 } || handedOff }
 
     /// Writes `report` at once (the crash handler calls it right before the app dies); false when it could not.
     /// While the Sentry SDK has the reports (`ErrorReports.handOff`) nothing is written: a `log` report goes to the SDK,
