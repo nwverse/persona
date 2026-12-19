@@ -4,7 +4,7 @@
 CREATE TABLE IF NOT EXISTS setting_map_entries (
     setting_key text NOT NULL REFERENCES settings(key) ON DELETE CASCADE,
     member text NOT NULL,
-    payload jsonb NOT NULL,
+    payload jsonb NOT NULL, -- opaque: existing map members retain their complete, version-specific JSON shape
     PRIMARY KEY (setting_key, member)
 ) WITH (vacuum_truncate = false, toast.vacuum_truncate = false);
 
