@@ -33,7 +33,7 @@ import (
 //     single do sends;
 //   - when the tool also declares sensitivity outward, the assistant lints everything it sends (every visible text
 //     field) before the owner sees the card (outboundvoice.LintOutwardIngress, OutwardWrite), and the write refuses a
-//     final text that still carries a hard block the owner did not acknowledge (outboundvoice.OutwardSentLint);
+//     final text that still carries a hard block the owner did not acknowledge (outwardSentLint);
 //   - the card detaches from the conversation after mcpOutwardInitialWait while it stays answerable for its full
 //     lifetime (approval.Operation.InitialWait);
 //   - an approved write leaves a sent-as-user row with every visible text field it sent and that text's lint hits,
@@ -309,15 +309,15 @@ type mcpOutwardAuditStore interface {
 
 // mcpOutwardApply is an approved outward write's step before its single do: it resolves the text the owner approved
 // on the card as they saw it (outboundvoice.OutwardCardOf; their edit of field replaces it in args), checks the whole
-// text the write now sends against the card's lint (outboundvoice.OutwardSentLint), records the sent-as-user row with
-// that text and returns the arguments the do sends with settle, which records the do's outcome ("sent", or
-// "failed_or_unknown" when the do did not return its text) on that row. An answer the voice gate refuses (an
-// unacknowledged hard block, a bad edit reason) runs nothing.
+// text the write now sends against the card's lint (outwardSentLint), records the sent-as-user row with that text and
+// returns the arguments the do sends with settle, which records the do's outcome ("sent", or "failed_or_unknown" when
+// the do did not return its text) on that row. An answer the voice gate refuses (an unacknowledged hard block, a bad
+// edit reason) runs nothing.
 func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, ix proto.Interaction, res proto.Resolution, args json.RawMessage, field string) (json.RawMessage, func(bool), error) {
 	card, mode, linted := outboundvoice.OutwardCardOf(ctx, ix)
 	draft := mcpOutwardSentText(t.item, args)
 	if field != "" {
-		text, from, err := outboundvoice.EffectiveOutwardWriteText(card, res, "")
+		text, from, err := effectiveOutwardWriteText(card, res, "")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -328,7 +328,7 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 		}
 	}
 	sent := mcpOutwardSentText(t.item, args)
-	hits, err := outboundvoice.OutwardSentLint(card, mode, linted, res, sent)
+	hits, err := outwardSentLint(card, mode, linted, res, sent)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -341,7 +341,7 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 		return args, func(bool) {}, nil
 	}
 	audit := func(s string) string { return cutRunes(cleanText(s), connector.SentTextMost) }
-	row := outboundvoice.BuildOutwardWriteAuditRow(ix.ID, by.machine, by.session, string(t.ext.Record.ID), string(t.item.ID),
+	row := buildOutwardWriteAuditRow(ix.ID, by.machine, by.session, string(t.ext.Record.ID), string(t.item.ID),
 		audit(sent), audit(draft), audit(editedFrom), connectorwire.SentOriginAPI, hits, outboundvoice.AttestedEditReason(card.EditableText, &res),
 		proto.ToneCardRef{}, time.Now())
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -362,6 +362,72 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 			h.logf("sent ledger: %s outcome: %v", t.item.ID, err)
 		}
 	}, nil
+}
+
+// outwardSentLint is the voice gate's last check on an approved outward write, on sent, the whole text it sends after
+// the owner's edit, and the lint hits its sent-as-user row keeps. outboundvoice.ValidateVoiceGateResolution relints
+// only the edited text; a write with several visible text fields sends more than that, so a card that showed a hard
+// block the owner did not acknowledge refuses a write whose text still has one anywhere (outboundvoice.ErrAckRequired).
+// The hits are sent's lint in the card's gate mode, nil when the card was not linted (linted false) or the mode is off.
+func outwardSentLint(card proto.Interaction, mode proto.OutboundVoiceGateMode, linted bool, res proto.Resolution, sent string) (*proto.VoiceLintReport, error) {
+	if !linted {
+		return nil, nil
+	}
+	_, hits, _ := outboundvoice.LintMessageSend(mode, sent, "", string(connectorwire.OutboundIdentityUser), nil, nil)
+	if card.HasVoiceLintHardBlocks() && !res.AckHardBlocks && hits != nil && len(hits.HardBlocks) > 0 {
+		return nil, outboundvoice.ErrAckRequired
+	}
+	return hits, nil
+}
+
+// effectiveOutwardWriteText resolves the text the owner approved on an outward write card (EditedText when they
+// changed it) after the voice-gate checks (hard-block acknowledgement, draft hash, edit reason). editedFrom is the
+// card's text when the owner changed it, else empty.
+func effectiveOutwardWriteText(ix proto.Interaction, res proto.Resolution, sourceFacts string) (text, editedFrom string, err error) {
+	if err := outboundvoice.ValidateVoiceGateResolution(ix, res, sourceFacts); err != nil {
+		return "", "", err
+	}
+	edited := strings.TrimSpace(res.EditedText)
+	if edited != "" && edited != strings.TrimSpace(ix.EditableText) {
+		return edited, ix.EditableText, nil
+	}
+	return strings.TrimSpace(ix.EditableText), "", nil
+}
+
+// buildOutwardWriteAuditRow is the sent-as-user row of an approved outward write: the extension (connector) and tool
+// (action) that sent it, the conversation that asked, the card that let it through with the draft the owner changed,
+// and the text that went out, stamped with the voice meta and authorship every audited outward write carries.
+func buildOutwardWriteAuditRow(
+	cardID, machine, session, extension, action, sentText, rawDraft, editedFrom string,
+	originKind connectorwire.SentOriginKind,
+	lintReport *proto.VoiceLintReport,
+	editReason proto.VoiceLintEditReason,
+	toneCard proto.ToneCardRef,
+	now time.Time,
+) connectorwire.SentAsUser {
+	identity := string(connectorwire.OutboundIdentityUser)
+	through, _ := json.Marshal(outboundvoice.AuditThrough("card", cardID, "app", action, "", editedFrom, "approved", ""))
+	target, _ := json.Marshal(outboundvoice.AuditTarget(extension, "", identity, "", "", "", "", false))
+	origin := map[string]string{}
+	if machine != "" {
+		origin["machine_id"] = machine
+	}
+	if session != "" {
+		origin["session_id"] = session
+	}
+	originJSON, _ := json.Marshal(origin)
+	row := connectorwire.SentAsUser{
+		At:         now.UTC(),
+		Connector:  extension,
+		Action:     action,
+		Target:     target,
+		Text:       sentText,
+		Origin:     originJSON,
+		LetThrough: through,
+	}
+	outboundvoice.StampSentVoiceMeta(&row, identity, originKind, machine, "", lintReport, editReason)
+	outboundvoice.StampSentAuthorship(&row, identity, "approval", "app", sentText, toneCard, rawDraft, editedFrom)
+	return row
 }
 
 // mcpOutwardCard marks ix as an outward write's card when item is one, with the text its owner may edit, and returns
