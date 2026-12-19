@@ -194,16 +194,18 @@ export async function runReconcileScopeLifecycle<T>(
   const cleanHub = cleanText(nextHubId);
   const active = hub.currentEnvelope;
   if (!connectedOrDemo) {
-    // Clear only the disconnected owner so another live hub/manager keeps its sync state and windows.
-    if (cleanScope) {
-      hub.clearForScope(cleanScope);
-    } else if (cleanHub) {
-      hub.clearForHub(cleanHub);
-    } else {
+    // Clear both the disconnected scope and disconnected hub so a prior-scope envelope
+    // on the same disconnected hub cannot survive, while unrelated live hubs keep their state.
+    if (!cleanScope && !cleanHub) {
       hub.clearAll();
+    } else {
+      if (cleanScope) hub.clearForScope(cleanScope);
+      if (cleanHub) hub.clearForHub(cleanHub);
     }
     onSyncUpdated(hub.currentEnvelope);
   } else if (active !== null && (active.ownerScope !== cleanScope || active.hubId !== cleanHub)) {
+    // Connected primary-owner switch (Index.ets scopeChanged): replace the single main-window
+    // sync envelope for the newly active primary owner; non-matching subwindows close below.
     hub.clearAll();
     onSyncUpdated(null);
   }

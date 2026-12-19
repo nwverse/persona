@@ -569,17 +569,71 @@ test('Wave 69 ma-review fix #1: scoped disconnect preserves another live hub env
   assert.equal(hub.currentEnvelope, null);
   assert.equal(updates[1], null);
 
+  // P2-R2-01: disconnect with a newer scope on hub-a MUST still clear hub-a's prior-scope envelope
+  hub.publishMainSelection('old-scope-a', 'hub-a', 'm1', 's1', 'Old Hub A', 1, 400);
+  await runReconcileScopeLifecycle(
+    hub,
+    'new-scope-a',
+    'hub-a',
+    false,
+    [],
+    (env) => { updates.push(env); },
+    () => false,
+    async () => {},
+    () => true
+  );
+  assert.equal(hub.currentEnvelope, null);
+  assert.equal(updates[2], null);
+
+  // P2-R2-01: disconnect with mismatched scope on hub-a MUST still preserve unrelated live hub-b
+  hub.publishMainSelection('scope-b', 'hub-b', 'm2', 's2', 'Live Hub B', 2, 500);
+  await runReconcileScopeLifecycle(
+    hub,
+    'new-scope-a',
+    'hub-a',
+    false,
+    [],
+    (env) => { updates.push(env); },
+    () => false,
+    async () => {},
+    () => true
+  );
+  assert.equal(hub.currentEnvelope?.ownerScope, 'scope-b');
+  assert.equal(hub.currentEnvelope?.hubId, 'hub-b');
+  assert.equal(updates[3]?.hubId, 'hub-b');
+
+  // P2-R2-02: connected primary-owner switch replaces single main-window envelope and emits null
+  hub.publishMainSelection('scope-a', 'hub-a', 'm1', 's1', 'Primary A', 1, 600);
+  await runReconcileScopeLifecycle(
+    hub,
+    'scope-b',
+    'hub-b',
+    true,
+    [],
+    (env) => { updates.push(env); },
+    () => false,
+    async () => {},
+    () => true
+  );
+  assert.equal(hub.currentEnvelope, null);
+  assert.equal(updates[4], null);
+
   // NativeFloatWindow forwards the updated envelope directly
   const nfw = readRepoFile('entry/src/main/ets/platform/NativeFloatWindow.ets');
   assert.match(nfw, /\(env:\s*DetachedSyncEnvelope\s*\|\s*null\):\s*void\s*=>\s*\{\s*this\.applySyncEnvelope\(env\);\s*\}/);
 });
 
-test('Wave 69 ma-review fix #2: FoldInspectorPanel clears stale swarm pulse on disappear when envelope exists', () => {
+test('Wave 69 ma-review fix #2: FoldInspectorPanel disposes before owner-guarded zero swarm pulse (P2-R2-03)', () => {
   const src = readRepoFile('entry/src/main/ets/components/FoldInspectorPanel.ets');
-  assert.match(
-    src,
-    /aboutToDisappear\(\):\s*void\s*\{[\s\S]{0,220}this\.floatWindow\.syncHub\.currentEnvelope\s*!==\s*null[\s\S]{0,120}this\.floatWindow\.publishSwarmPulse\(owner\.scope\(\),\s*owner\.profile\.id,\s*0,\s*0,\s*0\);/
-  );
+  const match = src.match(/aboutToDisappear\(\):\s*void\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(match, 'aboutToDisappear block missing');
+  const body = match[1];
+  const disposeIdx = body.indexOf('this.swarmController.dispose();');
+  const resetIdx = body.indexOf('this.swarmModel.reset();');
+  const pulseIdx = body.indexOf('this.floatWindow.publishSwarmPulse(owner.scope(), owner.profile.id, 0, 0, 0);');
+  assert.ok(disposeIdx >= 0 && resetIdx >= 0 && pulseIdx > disposeIdx && pulseIdx > resetIdx);
+  assert.match(body, /activeEnv\.ownerScope === owner\.scope\(\) &&/);
+  assert.match(body, /activeEnv\.hubId === owner\.profile\.id/);
 });
 
 test('Wave 69 ma-review fix #3: duplicateExistingCount separates quiet repeat drops from rejected drops', () => {

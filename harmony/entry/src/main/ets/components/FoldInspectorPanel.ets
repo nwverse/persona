@@ -225,14 +225,20 @@ export struct FoldInspectorPanel {
   }
 
   aboutToDisappear(): void {
-    const owner = this.activeOwner();
-    if (owner.profile.id && this.floatWindow.syncHub.currentEnvelope !== null) {
-      this.floatWindow.publishSwarmPulse(owner.scope(), owner.profile.id, 0, 0, 0);
-    }
     if (this.swarmController) {
       this.swarmController.dispose();
     } else {
       this.swarmModel.reset();
+    }
+    const owner = this.activeOwner();
+    const activeEnv = this.floatWindow.syncHub.currentEnvelope;
+    if (
+      owner.profile.id &&
+      activeEnv !== null &&
+      activeEnv.ownerScope === owner.scope() &&
+      activeEnv.hubId === owner.profile.id
+    ) {
+      this.floatWindow.publishSwarmPulse(owner.scope(), owner.profile.id, 0, 0, 0);
     }
   }
 
