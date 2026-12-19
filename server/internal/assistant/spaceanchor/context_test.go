@@ -1,6 +1,7 @@
 package spaceanchor
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -124,6 +125,19 @@ func TestResolveTodoSpace(t *testing.T) {
 				t.Fatalf("got %q,%v want %q,%v", got, ok, tc.want, tc.ok)
 			}
 		})
+	}
+}
+
+func TestActiveAllowsJSONBWhitespaceExpansion(t *testing.T) {
+	row := activeFixture(t)
+	row.Payload = append(row.Payload, bytes.Repeat([]byte(" "), MaxCardBytes+1)...)
+	if len(row.Payload) <= MaxCardBytes || len(row.Payload) > MaxStoredPayloadBytes {
+		t.Fatalf("raw fixture size = %d", len(row.Payload))
+	}
+	repo := &contextRepo{active: row}
+	card, ok, err := Active(context.Background(), repo, "space-a", []string{"persona"})
+	if err != nil || !ok || card.ID != row.ID {
+		t.Fatalf("Active rejected expanded JSONB: ok=%v err=%v", ok, err)
 	}
 }
 
