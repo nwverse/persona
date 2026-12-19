@@ -26,7 +26,22 @@ func TestJudgingWaitsForTheLastTurnEnd(t *testing.T) {
 	if j.Stopped() {
 		t.Fatal("stopped before Stop")
 	}
+	if !j.Enter("c") || !j.Has("c") {
+		t.Fatal("Enter before Stop counted nothing")
+	}
 	if j.Stop(); !j.Stopped() {
 		t.Fatal("not stopped after Stop")
 	}
+	if j.Enter("d") || j.Has("d") {
+		t.Fatal("Enter after Stop counted a turn end that Wait could miss")
+	}
+	waited = make(chan struct{})
+	go func() { j.Wait(); close(waited) }()
+	select {
+	case <-waited:
+		t.Fatal("Wait returned while the turn end entered before Stop was still handled")
+	default:
+	}
+	j.Add("c", -1)
+	<-waited
 }

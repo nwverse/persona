@@ -43,6 +43,21 @@ func (j *Judging) Add(todo string, n int) {
 	}
 }
 
+// Enter counts one more turn end of task todo being handled, unless Stop was called: then it counts nothing and says
+// false, and the caller handles nothing (the next service does), so that Wait never misses a turn end begun after it.
+func (j *Judging) Enter(todo string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.stopped {
+		return false
+	}
+	if j.n == nil {
+		j.n = map[string]int{}
+	}
+	j.n[todo]++
+	return true
+}
+
 // Has says whether a turn end of task todo is being handled.
 func (j *Judging) Has(todo string) bool {
 	j.mu.Lock()

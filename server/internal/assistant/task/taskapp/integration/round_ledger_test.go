@@ -653,6 +653,7 @@ func TestCloseStopsTheJudgmentBeingMade(t *testing.T) {
 	}) {
 		t.Fatal("no judgment began")
 	}
+	callsAtClose := hub.judgeCalls.Load()
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -670,6 +671,9 @@ func TestCloseStopsTheJudgmentBeingMade(t *testing.T) {
 	}
 	release()
 	<-closed
+	if calls := hub.judgeCalls.Load() - callsAtClose; calls != 0 {
+		t.Fatalf("the closed service asked the model %d time(s) for a judgment it applies nothing of", calls)
+	}
 	s = restartOnStore(t, hub, st)
 	if state := readStaleTodo(t, s, todoID).Supervision.State; state == "pending_review" {
 		t.Fatalf("the closed service's judgment asked for its review: state=%q", state)
@@ -680,5 +684,79 @@ func TestCloseStopsTheJudgmentBeingMade(t *testing.T) {
 		cur := readStaleTodo(t, s, todoID)
 		t.Fatalf("the turn was not judged again after the close: state=%q judged=%d accept=%v receipts=%+v",
 			cur.Supervision.State, hub.judgeCalls.Load(), err, readTodoReceipts(t, database, todoID))
+	}
+}
+
+// TestCloseWaitsForTheOwnersResultRelease: the owner sends a deferred result, and the service is closed while the
+// release is being written (held at the turn ledger's write after its pending review). Closing waits for the release,
+// as for a judgment, so nothing of the closed service is written after the next one reads the store; that one finds
+// the review asked for, and its supervisor's next review is written over it.
+func TestCloseWaitsForTheOwnersResultRelease(t *testing.T) {
+	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(restore)
+	parentID, peerID := "01a27901-release-parent", "01a27901-release-peer"
+	var st *ledgerStore
+	s, hub, database, todoID := ledgerTask(t, `{"verdict":"done","reason":"verified"}`,
+		func(d *db.DB) assistant.Store { st = &ledgerStore{DB: d}; return st }, parentID, peerID)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	hub.setConnectedAt("box", now)
+	pWork := rr5Codex(parentID, "box", "Codex parent", proto.StatusWorking, proto.StateWorking, now, 11)
+	aWork := rr5Codex(peerID, "box", "Peer", proto.StatusWorking, proto.StateWorking, now, 11)
+	hub.setSessions("box", pWork, aWork)
+	rr5NodeSessions(s, "box", pWork, aWork)
+	s.UserSpoke(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID}) // the owner spoke: the review waits
+	s.TurnStarted(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
+	endRound(s, hub, parentID, peerID, "release", now)
+	var resultID string
+	if !runLoopFor(t, s, 5*time.Second, func() bool {
+		report, _ := rr5RawTodo(t, s, todoID)["result_report"].(map[string]any)
+		resultID, _ = report["id"].(string)
+		return hub.judgeCalls.Load() >= 1 && resultID != ""
+	}) {
+		t.Fatal("no deferred result to send")
+	}
+	entered, release := st.holdTurnsAfterReview()
+	defer release()
+	if code, body := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoID+"/send-result", map[string]any{"result_id": resultID}); code != http.StatusOK && code != http.StatusAccepted {
+		t.Fatalf("POST send-result = %d: %s", code, body)
+	}
+	if !pollUntil(5*time.Second, func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatal("the release never reached its pending review")
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		s.Close()
+	}()
+	if pollUntil(500*time.Millisecond, func() bool {
+		select {
+		case <-closed:
+			return true
+		default:
+			return false
+		}
+	}) {
+		release()
+		t.Fatal("the service closed while the owner's result release was still being written")
+	}
+	release()
+	<-closed
+	s = restartOnStore(t, hub, database)
+	if state := readStaleTodo(t, s, todoID).Supervision.State; state != "pending_review" {
+		t.Fatalf("the released review is not what the next service reads: state=%q", state)
+	}
+	res, err := runToolOn(t, s, "server", "main0001", "task_review", map[string]any{
+		"todo_id": todoID, "verdict": "rework", "note": "One more check after the restart",
+	})
+	if state := readStaleTodo(t, s, todoID).Supervision.State; err != nil || state != "rework" {
+		t.Fatalf("a review after the close: state=%q err=%v res=%s", state, err, res)
 	}
 }

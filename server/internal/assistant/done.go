@@ -482,6 +482,10 @@ func (s *Service) autoFinishTaskRetry(t Todo, work time.Time, worked bool) {
 func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immediateRetry bool, recovery *taskTurn) {
 	ctx, cancel := context.WithTimeout(context.Background(), taskDoneTimeout)
 	defer cancel()
+	if !s.tasks.turns.judging.Enter(t.ID) { // a closed service judges nothing: the next one judges the turn (Close)
+		return
+	}
+	defer s.tasks.turns.judging.Add(t.ID, -1) // the sweep leaves a turn alone while it is judged (resumeTurn)
 	if skip := autoDoneSkip(t, work, worked); skip != "" {
 		if skip == "reopened" {
 			s.logf("task %s: reopened by the user and no new turn since: not judged", t.ID)
@@ -489,16 +493,12 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		s.turnJudged(ctx, t.ID, taskDoneCheck{}, nil, skip) // nothing to judge: the sweep does not ask again (task_turns.go)
 		return
 	}
-	s.tasks.turns.judging.Add(t.ID, 1) // the sweep leaves a turn alone while it is judged (resumeTurn)
-	defer s.tasks.turns.judging.Add(t.ID, -1)
 	defer s.judgingTurn(t.ID)() // another look at the same turn waits for this judgment (turnAgain)
 	if !worked {
 		work = t.CreatedAt
 	}
-	if !s.taskCompletionCurrent(ctx, t, work) {
-		return
-	}
-	if recovery != nil && !s.failedJudgmentCurrent(ctx, t, *recovery) {
+	if !s.taskCompletionCurrent(ctx, t, work) || recovery != nil && !s.failedJudgmentCurrent(ctx, t, *recovery) ||
+		s.tasks.turns.judging.Stopped() { // closed meanwhile: nothing is released (Close)
 		return
 	}
 	if e, ok := s.turnOf(ctx, t.ID); ok && e.Work.Equal(work) && e.deferredAction() != nil {
@@ -508,6 +508,9 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 	run, err := s.readTodoRun(ctx, t.ID)
 	if err != nil {
 		s.logf("task %s: read the round to judge: %v", t.ID, err)
+		return
+	}
+	if s.tasks.turns.judging.Stopped() { // closed meanwhile: no model is asked, and the next service judges the turn
 		return
 	}
 	c, err := s.judgeTaskDone(ctx, t)
