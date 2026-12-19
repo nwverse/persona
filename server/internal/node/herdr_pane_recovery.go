@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -71,19 +72,19 @@ func (n *Node) recoverHerdrStartPane(ctx context.Context, h *herdrHost) error {
 	}
 
 	// 2. One rate-limited, serialized recycle of the classic server.
-	n.hstart.mu.Lock()
-	if flight := n.hstart.recycle; flight != nil {
-		n.hstart.mu.Unlock()
+	n.hstart.Lock()
+	if flight := n.hstart.Recycle(); flight != nil {
+		n.hstart.Unlock()
 		n.logf("herdr pane recovery: a recycle is already in flight; waiting for it before retrying the start")
 		select {
-		case <-flight.done:
-			return flight.err
+		case <-flight.Done():
+			return flight.Err()
 		case <-rcctx.Done():
 			return rcctx.Err()
 		}
 	}
-	if !n.hstart.lastRecycle.IsZero() && time.Since(n.hstart.lastRecycle) < herdrRecycleCooldown {
-		n.hstart.mu.Unlock()
+	if last := n.hstart.LastRecycle(); !last.IsZero() && time.Since(last) < herdrRecycleCooldown {
+		n.hstart.Unlock()
 		n.logf("herdr pane recovery: a recycle happened within %s; waiting for the server and retrying the start", herdrRecycleCooldown)
 		// A recent recovery already recycled the server; wait briefly for its socket to answer before retrying.
 		deadline := time.Now().Add(15 * time.Second)
@@ -99,22 +100,22 @@ func (n *Node) recoverHerdrStartPane(ctx context.Context, h *herdrHost) error {
 		}
 		return errors.New("herdr pane recovery: recycled server did not answer within 15s")
 	}
-	flight := &herdrRecycleFlight{done: make(chan struct{})}
-	n.hstart.recycle = flight
-	n.hstart.mu.Unlock()
+	flight := termherdr.NewRecycleFlight()
+	n.hstart.SetRecycle(flight)
+	n.hstart.Unlock()
 
 	recycleErr := errors.New("herdr pane recovery aborted")
 	defer func() {
-		flight.err = recycleErr
-		n.hstart.mu.Lock()
+		flight.SetErr(recycleErr)
+		n.hstart.Lock()
 		if recycleErr == nil {
-			n.hstart.lastRecycle = time.Now().UTC()
+			n.hstart.MarkRecycle(time.Now().UTC())
 		}
-		if n.hstart.recycle == flight {
-			n.hstart.recycle = nil
+		if n.hstart.Recycle() == flight {
+			n.hstart.SetRecycle(nil)
 		}
-		n.hstart.mu.Unlock()
-		close(flight.done)
+		n.hstart.Unlock()
+		flight.Finish()
 	}()
 
 	if err := h.Client().ServerStop(rcctx); err != nil {
@@ -179,7 +180,7 @@ func (n *Node) start(ctx context.Context, cwd, launcher, prompt, resume, workspa
 	// With herdr_autostart off the owner runs herdr themselves and the node must never stop/restart their server
 	// (documented contract: "herdr stays down after `herdr server stop`", node does not restart it; ARK r1 P2 on
 	// #19991). Do not recycle; return the actionable degraded refusal so the owner restarts herdr manually.
-	if n.hstart.off.Load() {
+	if n.hstart.AutostartOff() {
 		n.logf("start %s: herdr pane_not_found but herdr_autostart is off; leaving the owner-managed server untouched", newID)
 		return nil, herdrDegradedRefusal(ctx, err, errors.New("herdr automatic start is disabled; restart herdr on this computer manually"))
 	}

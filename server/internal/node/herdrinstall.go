@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost"
+	herdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 )
 
 // A machine with no herdr at all (a new computer joined as a service, #2847) had the Agents list's "Start" answer only
@@ -44,8 +43,12 @@ var herdrRelease = struct {
 }
 
 // herdrInstallWait is how long "Start" waits for an install before saying it goes on (the hub gives the call 40 s,
-// starting the server takes up to herdrReadyWait more); herdrInstallTimeout bounds one install.
-var herdrInstallWait, herdrInstallTimeout = 15 * time.Second, 15 * time.Minute
+// starting the server takes up to herdrReadyWait more). herdrInstallTimeout bounds one download; the core's background
+// run applies the same 15-minute bound to its job context.
+var (
+	herdrInstallWait    = 15 * time.Second
+	herdrInstallTimeout = 15 * time.Minute
+)
 
 // herdrInstallDir is where it goes; tests replace it.
 var herdrInstallDir = func() (string, error) {
@@ -59,28 +62,22 @@ var herdrInstallDir = func() (string, error) {
 // errHerdrInstalling: "Start" waited and the download still runs; the node starts herdr when it is done.
 var errHerdrInstalling = errors.New("正在安装 herdr " + herdrRelease.Version + "（从 GitHub 下载），装好后会自动启动，稍等一会儿再看")
 
-// herdrInstaller is the node's state of installing herdr: one install at a time, the ones asking meanwhile wait for
-// it.
-type herdrInstaller struct {
-	auto atomic.Bool // hub.json machines[].herdr_autoinstall: the node's own starts may install too
-	mu   sync.Mutex
-	done chan struct{}  // the install running, nil when none
-	err  error          // the last one's
-	bg   sync.WaitGroup // the background installs, start included (tests wait for them)
-}
+// herdrInstaller is the single-flight install state machine; the body lives in
+// termhost/herdr/installer.go. The Node keeps the release pin, directory and
+// the install/start work as callbacks.
+type herdrInstaller = herdr.Installer
 
 // setHerdrAutoinstall is the hub's word (node.configure herdr_autoinstall).
-func (n *Node) setHerdrAutoinstall(on bool) { n.hinstall.auto.Store(on) }
+func (n *Node) setHerdrAutoinstall(on bool) { n.hinstall.SetAuto(on) }
 
 // herdrInstalling says whether an install runs now and why the last one failed ("" when it did not): herdr.server.status.
 func (n *Node) herdrInstalling() (bool, string) {
-	n.hinstall.mu.Lock()
-	defer n.hinstall.mu.Unlock()
+	running, err := n.hinstall.Status()
 	msg := ""
-	if n.hinstall.err != nil {
-		msg = n.hinstall.err.Error()
+	if err != nil {
+		msg = err.Error()
 	}
-	return n.hinstall.done != nil, msg
+	return running, msg
 }
 
 // startOrInstallHerdr is startHerdr, and when herdr is not installed and install says it may, installs it and
@@ -103,57 +100,29 @@ func (n *Node) installHerdrFor(ctx context.Context, h *herdrHost) error {
 	if findHerdr(ctx, h.Client().Bin) != "" {
 		return nil
 	}
-	n.hinstall.mu.Lock()
-	done := n.hinstall.done
-	if done == nil {
-		done = make(chan struct{})
-		n.hinstall.done, n.hinstall.err = done, nil
-		n.hinstall.bg.Add(1)
-		go func() {
-			defer n.hinstall.bg.Done()
-			n.runHerdrInstall(h, done)
-		}()
-	}
-	n.hinstall.mu.Unlock()
-	wait := time.NewTimer(herdrInstallWait)
-	defer wait.Stop()
-	select {
-	case <-done:
-		n.hinstall.mu.Lock()
-		defer n.hinstall.mu.Unlock()
-		return n.hinstall.err
-	case <-wait.C:
-		return errHerdrInstalling
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// runHerdrInstall is the background install: download, check, install, then start the server (for an asker that
-// stopped waiting).
-func (n *Node) runHerdrInstall(h *herdrHost, done chan struct{}) {
-	ctx, cancel := context.WithTimeout(context.Background(), herdrInstallTimeout)
-	defer cancel()
-	start := time.Now()
-	n.logf("herdr: not installed, installing herdr %s", herdrRelease.Version)
-	path, err := installHerdr(ctx)
-	if err == nil && findHerdr(ctx, h.Client().Bin) == "" {
-		err = fmt.Errorf("装好了 %s，可这台电脑上的 Persona 还是找不到 herdr 命令", path)
-	}
-	if err != nil {
-		n.logf("herdr: install failed: %v", err)
-	} else {
-		n.logf("herdr: installed %s to %s in %s", herdrRelease.Version, path, time.Since(start).Round(time.Second))
-	}
-	n.hinstall.mu.Lock()
-	n.hinstall.err, n.hinstall.done = err, nil
-	n.hinstall.mu.Unlock()
-	close(done)
-	if err == nil {
-		if err := n.startHerdr(ctx, h, "herdr was just installed"); err != nil {
+	started := time.Now()
+	err := n.hinstall.Ensure(ctx, herdrInstallWait, func(jobCtx context.Context) error {
+		n.logf("herdr: not installed, installing herdr %s", herdrRelease.Version)
+		path, err := installHerdr(jobCtx)
+		if err == nil && findHerdr(jobCtx, h.Client().Bin) == "" {
+			err = fmt.Errorf("装好了 %s，可这台电脑上的 Persona 还是找不到 herdr 命令", path)
+		}
+		if err != nil {
+			n.logf("herdr: install failed: %v", err)
+		} else {
+			n.logf("herdr: installed %s to %s in %s", herdrRelease.Version, path, time.Since(started).Round(time.Second))
+		}
+		return err
+	}, func(afterCtx context.Context) {
+		// The install finished; start the server for an asker that stopped waiting.
+		if err := n.startHerdr(afterCtx, h, "herdr was just installed"); err != nil {
 			n.logf("herdr: installed but not started: %v", err)
 		}
+	})
+	if errors.Is(err, herdr.ErrInstalling) {
+		return errHerdrInstalling
 	}
+	return err
 }
 
 // The pinned herdr download/checksum/install mechanics live in the execution

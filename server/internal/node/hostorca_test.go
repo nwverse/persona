@@ -828,7 +828,7 @@ func TestOrcaPollsEverySecond(t *testing.T) {
 	if got := o.Count("terminal.list"); got < 3 {
 		t.Errorf("%d snapshots in 3 s", got)
 	}
-	if n.events.isLive() {
+	if n.events.IsLive() {
 		t.Error("a change stream counts as live for Orca")
 	}
 }
