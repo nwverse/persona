@@ -51,6 +51,7 @@ import type {
 } from '../core/CardActions';
 import {
   DecisionEvidenceRetryTracker,
+  changedDecisionEvidenceUrls,
   decisionEvidenceShotsKey
 } from '../core/DecisionEvidenceState';
 import {
@@ -959,8 +960,71 @@ export struct AssistantCards {
     this.decisionImageFailed = failNext;
   }
 
-  private async decodeDecisionImageBytes(cacheKey: string, bytes: ArrayBuffer, scope: string): Promise<void> {
-    if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+  private isDecisionImageRequestCurrent(cacheKey: string, scope: string, loadGen: number, reqToken: number): boolean {
+    return !this.decisionImagesUnmounted &&
+      this.active &&
+      this.trayScope() === scope &&
+      this.decisionImagesGeneration === loadGen &&
+      this.loadingDecisionImageTokens.get(cacheKey) === reqToken;
+  }
+
+  private retireDecisionImageBaseKey(scope: string, baseKey: string): void {
+    this.decisionEvidenceTracker.resetForManualRetry(scope, baseKey);
+    const keyPrefix = baseKey + '#';
+    const dropLoading: string[] = [];
+    this.loadingDecisionImageKeys.forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) dropLoading.push(k);
+    });
+    for (let i = 0; i < dropLoading.length; i++) {
+      this.loadingDecisionImageKeys.delete(dropLoading[i]);
+      this.loadingDecisionImageTokens.delete(dropLoading[i]);
+    }
+    const dropPixels: image.PixelMap[] = [];
+    const nextPixels: Record<string, image.PixelMap> = {};
+    let droppedPixel = false;
+    Object.keys(this.decisionImagePixels).forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) {
+        dropPixels.push(this.decisionImagePixels[k]);
+        droppedPixel = true;
+      } else {
+        nextPixels[k] = this.decisionImagePixels[k];
+      }
+    });
+    if (droppedPixel) {
+      this.decisionImagePixels = nextPixels;
+      this.decisionImageOrder = this.decisionImageOrder.filter((k: string) => !k.startsWith(keyPrefix));
+      if (this.enlargedImageKey.startsWith(keyPrefix)) this.enlargedImageKey = '';
+      for (let i = 0; i < dropPixels.length; i++) {
+        try { dropPixels[i].release(); } catch (_) {}
+      }
+    }
+    const nextFail: Record<string, boolean> = {};
+    let droppedFail = false;
+    Object.keys(this.decisionImageFailed).forEach((k: string) => {
+      if (k.startsWith(keyPrefix)) {
+        droppedFail = true;
+      } else {
+        nextFail[k] = this.decisionImageFailed[k];
+      }
+    });
+    if (droppedFail) this.decisionImageFailed = nextFail;
+    if (this.decisionImageAttempt[baseKey] !== undefined) {
+      const nextAttempt: Record<string, number> = {};
+      Object.keys(this.decisionImageAttempt).forEach((k: string) => {
+        if (k !== baseKey) nextAttempt[k] = this.decisionImageAttempt[k];
+      });
+      this.decisionImageAttempt = nextAttempt;
+    }
+  }
+
+  private async decodeDecisionImageBytes(
+    cacheKey: string,
+    bytes: ArrayBuffer,
+    scope: string,
+    loadGen: number,
+    reqToken: number
+  ): Promise<void> {
+    if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
     if (!bytes || bytes.byteLength === 0) {
       this.markDecisionImageFailed(cacheKey, scope);
       return;
@@ -969,7 +1033,7 @@ export struct AssistantCards {
     let pixels: image.PixelMap | undefined = undefined;
     try {
       const info = await source.getImageInfo();
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) return;
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) return;
       const w = info.size.width;
       const h = info.size.height;
       if (!(w > 0 && h > 0) || w * h > 40000000) throw new Error('preview_unavailable');
@@ -977,7 +1041,7 @@ export struct AssistantCards {
       pixels = await source.createPixelMap({
         desiredSize: { width: Math.max(1, Math.round(w * factor)), height: Math.max(1, Math.round(h * factor)) }
       });
-      if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope) {
+      if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
         try { pixels.release(); } catch (_) {}
         pixels = undefined;
         return;
@@ -1054,8 +1118,8 @@ export struct AssistantCards {
         return;
       }
       if (res.bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
-        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope, loadGen, reqToken);
+        if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
           this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
           return;
         }
@@ -1108,8 +1172,8 @@ export struct AssistantCards {
         return;
       }
       if (res.bytes) {
-        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope);
-        if (this.decisionImagesUnmounted || !this.active || this.trayScope() !== scope || this.decisionImagesGeneration !== loadGen) {
+        await this.decodeDecisionImageBytes(cacheKey, res.bytes, scope, loadGen, reqToken);
+        if (!this.isDecisionImageRequestCurrent(cacheKey, scope, loadGen, reqToken)) {
           this.decisionEvidenceTracker.cancelLoading(scope, baseKey, reqToken);
           return;
         }
@@ -1147,18 +1211,10 @@ export struct AssistantCards {
     const prevShotsKey = this.decisionShotsKeys.get(scopeKey);
     if (prevShotsKey !== nextShotsKey) {
       if (prevShotsKey !== undefined) {
-        const prefix = 'vs:' + todoId + ':';
-        this.decisionEvidenceTracker.clearPrefix(scope, prefix);
-        const failNext: Record<string, boolean> = {};
-        let droppedFail = false;
-        Object.keys(this.decisionImageFailed).forEach((k: string) => {
-          if (k.startsWith(prefix)) {
-            droppedFail = true;
-          } else {
-            failNext[k] = this.decisionImageFailed[k];
-          }
-        });
-        if (droppedFail) this.decisionImageFailed = failNext;
+        const changedUrls = changedDecisionEvidenceUrls(prevShotsKey, nextShotsKey);
+        for (let i = 0; i < changedUrls.length; i++) {
+          this.retireDecisionImageBaseKey(scope, 'vs:' + todoId + ':' + changedUrls[i]);
+        }
       }
       this.decisionShotsKeys.delete(scopeKey);
       this.decisionShotsKeys.set(scopeKey, nextShotsKey);

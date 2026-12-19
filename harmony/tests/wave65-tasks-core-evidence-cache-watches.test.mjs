@@ -300,6 +300,20 @@ test('Pillar 1 (#34459/#34820/#34885/#34567/#34496/#34925/#35421): TaskSummary v
   assert.equal(afterCancel.cancelled_at, '2026-12-19T03:00:00Z', 'phase-only cancel must preserve existing cancelled_at');
   assert.equal(afterCancel.priority, 'low', 'omitted priority must preserve existing priority');
 
+  // Partial cancel with done_at:B and omitted cancelled_at must preserve existing explicit cancelled_at:A
+  const cancelWithDoneOnly = tasksKernel.parseTasksKernelWritten({
+    id: 't-open',
+    manager: 'm1',
+    phase: 'cancelled',
+    done_at: '2026-12-19T04:00:00Z'
+  });
+  const afterCancelWithDone = tasksKernel.applyTaskWrittenToSummary(afterCancel, cancelWithDoneOnly);
+  assert.equal(afterCancelWithDone.cancelled_at, '2026-12-19T03:00:00Z', 'partial done_at must not overwrite explicit cancelled_at');
+  assert.equal(afterCancelWithDone.done_at, '2026-12-19T04:00:00Z');
+  // When no cancelled_at existed, merged done_at still serves as fallback
+  const openCancel = tasksKernel.applyTaskWrittenToSummary(open, cancelWithDoneOnly);
+  assert.equal(openCancel.cancelled_at, '2026-12-19T04:00:00Z');
+
   const clearPriority = tasksKernel.parseTasksKernelWritten({ id: 't-open', manager: 'm1', priority: null });
   const afterClearPriority = tasksKernel.applyTaskWrittenToSummary(afterCancel, clearPriority);
   assert.equal(afterClearPriority.priority, undefined, 'priority:null must clear existing priority');
@@ -406,6 +420,19 @@ test('Pillar 2 (#34543/#34591): stable shotsKey, transient exponential backoff r
   bounded.clearPrefix('s1', 'vs:t2:');
   assert.equal(bounded.state('s1', 'vs:t2:c'), undefined);
 
+  // Per-URL shot reconciliation returns only removed or availability-flipped URLs
+  const shotKeyBefore = evidenceMod.decisionEvidenceShotsKey([
+    { imageUrl: '/img/a', unavailable: false },
+    { imageUrl: '/img/b', unavailable: false },
+    { imageUrl: '/img/c', unavailable: true }
+  ]);
+  const shotKeyAfter = evidenceMod.decisionEvidenceShotsKey([
+    { imageUrl: '/img/a', unavailable: false },
+    { imageUrl: '/img/c', unavailable: false },
+    { imageUrl: '/img/d', unavailable: false }
+  ]);
+  assert.deepEqual(evidenceMod.changedDecisionEvidenceUrls(shotKeyBefore, shotKeyAfter).sort(), ['/img/b', '/img/c']);
+
   // cancelLoading clears fresh 'loading' (attempts===0) and restores prior transient_failed immediately
   tracker.markLoading('s1', 'img-abort-fresh');
   assert.equal(tracker.shouldFetch('s1', 'img-abort-fresh', 1000), false);
@@ -475,9 +502,23 @@ test('Pillar 3 (#34654/#34159): cached delta cursor validation, multi-page more_
     feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 15, items: [{ seq: 9 }] }).reason,
     'item_before_from_seq'
   );
+  // Lagging committedToSeq <= toSeq is valid (uncommitted tail items are normal)
+  assert.deepEqual(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 12, committedToSeq: 8, items: [{ seq: 11 }] }),
+    { action: 'apply', reason: 'ok', continuesAfter: false }
+  );
+  // Fractional and unsafe-integer cursors must trigger authoritative refetch
   assert.equal(
-    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: 15, committedToSeq: 8, items: [] }).reason,
-    'committed_shrunk'
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 11.5, moreAfter: true, items: [{ seq: 11 }] }).reason,
+    'non_finite_cursor'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: Number.MAX_SAFE_INTEGER + 1, items: [] }).reason,
+    'non_finite_cursor'
+  );
+  assert.equal(
+    feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', fromSeq: 10, toSeq: 12, items: [{ seq: 10.5 }] }).reason,
+    'invalid_item_seq'
   );
   assert.equal(
     feedCacheMod.validateCachedDeltaBatch(10, 'h1', { history: 'h1', toSeq: 15, items: [] }).reason,

@@ -32,8 +32,8 @@ export interface CachedDeltaValidation {
   readonly continuesAfter: boolean;
 }
 
-function isFiniteNonNegative(value: number | null | undefined): boolean {
-  return value === undefined || value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+function isSafeNonNegativeInt(value: number | null | undefined): boolean {
+  return value === undefined || value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
 }
 
 /**
@@ -48,7 +48,7 @@ export function validateCachedDeltaBatch(
   if (batch.fallback === true) {
     return { action: 'refetch_authoritative', reason: 'fallback_page', continuesAfter: false };
   }
-  if (!Number.isFinite(cachedCovered) || cachedCovered < 0) {
+  if (!Number.isSafeInteger(cachedCovered) || cachedCovered < 0) {
     return { action: 'refetch_authoritative', reason: 'invalid_cached_cursor', continuesAfter: false };
   }
   const incomingHistory = typeof batch.history === 'string' ? batch.history.trim() : '';
@@ -56,7 +56,7 @@ export function validateCachedDeltaBatch(
   if (currentHistory && incomingHistory && currentHistory !== incomingHistory) {
     return { action: 'reset_history', reason: 'history_changed', continuesAfter: false };
   }
-  if (!isFiniteNonNegative(batch.fromSeq) || !isFiniteNonNegative(batch.toSeq) || !isFiniteNonNegative(batch.committedToSeq)) {
+  if (!isSafeNonNegativeInt(batch.fromSeq) || !isSafeNonNegativeInt(batch.toSeq) || !isSafeNonNegativeInt(batch.committedToSeq)) {
     return { action: 'refetch_authoritative', reason: 'non_finite_cursor', continuesAfter: false };
   }
   if (typeof batch.fromSeq === 'number' && batch.fromSeq > cachedCovered + 1) {
@@ -68,15 +68,12 @@ export function validateCachedDeltaBatch(
   if (typeof batch.toSeq === 'number' && batch.toSeq < cachedCovered) {
     return { action: 'refetch_authoritative', reason: 'tail_shrunk', continuesAfter: false };
   }
-  if (typeof batch.committedToSeq === 'number' && batch.committedToSeq < cachedCovered) {
-    return { action: 'refetch_authoritative', reason: 'committed_shrunk', continuesAfter: false };
-  }
   let maxSeq = Number.NEGATIVE_INFINITY;
   if (batch.items.length > 0) {
     let minSeq = Number.POSITIVE_INFINITY;
     for (let i = 0; i < batch.items.length; i++) {
       const seq = batch.items[i].seq;
-      if (typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
         return { action: 'refetch_authoritative', reason: 'invalid_item_seq', continuesAfter: false };
       }
       if (seq < minSeq) minSeq = seq;

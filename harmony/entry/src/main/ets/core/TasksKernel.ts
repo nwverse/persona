@@ -899,9 +899,7 @@ export function parseTasksKernelWritten(raw: Object | undefined): TasksKernelWri
   const doneAt = hasDone ? nullableTrimmedString(taskObj, 'done_at') : undefined;
   const hasCancelled = Object.keys(taskObj).includes('cancelled_at');
   const rawCancelled = hasCancelled ? nullableTrimmedString(taskObj, 'cancelled_at') : undefined;
-  const cancelledAt = (hasCancelled || hasDone)
-    ? (phase !== undefined ? normalizeCancelledAt(phase, rawCancelled || '', doneAt || '') : rawCancelled)
-    : undefined;
+  const cancelledAt = hasCancelled ? rawCancelled : undefined;
   const hasPriority = Object.keys(taskObj).includes('priority');
   const prio = hasPriority ? parseCoreTaskPriorityField(taskObj['priority']) : undefined;
   return {

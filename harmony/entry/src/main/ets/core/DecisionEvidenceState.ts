@@ -42,6 +42,38 @@ export function decisionEvidenceShotsKey(shots: readonly DecisionEvidenceShotIde
   return JSON.stringify(parts);
 }
 
+/**
+ * Returns screenshot URLs from `prevShotsKey` that were removed or whose availability flag
+ * flipped in `nextShotsKey`, so reconciliation preserves unchanged retry state and in-flight loads.
+ */
+export function changedDecisionEvidenceUrls(prevShotsKey: string, nextShotsKey: string): string[] {
+  if (!prevShotsKey || prevShotsKey === nextShotsKey) return [];
+  const parseEntries = (encoded: string): Map<string, string> => {
+    const map = new Map<string, string>();
+    try {
+      const parsed: Object = JSON.parse(encoded) as Object;
+      if (!Array.isArray(parsed)) return map;
+      for (let i = 0; i < parsed.length; i++) {
+        const pair: Object = parsed[i] as Object;
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const flag = typeof pair[0] === 'string' ? pair[0] : '';
+        const url = typeof pair[1] === 'string' ? pair[1].trim() : '';
+        if (url) map.set(url, flag);
+      }
+    } catch (_) {}
+    return map;
+  };
+  const prevMap = parseEntries(prevShotsKey);
+  const nextMap = parseEntries(nextShotsKey);
+  const changed: string[] = [];
+  prevMap.forEach((flag: string, url: string) => {
+    if (!nextMap.has(url) || nextMap.get(url) !== flag) {
+      changed.push(url);
+    }
+  });
+  return changed;
+}
+
 /** True only for HTTP statuses that indicate a permanent refusal/absence (never transient). */
 export function isPermanentDecisionEvidenceStatus(status: number): boolean {
   return status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
