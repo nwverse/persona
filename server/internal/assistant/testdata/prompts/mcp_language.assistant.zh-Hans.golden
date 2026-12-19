@@ -3520,7 +3520,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.",
+    "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3869,7 +3869,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "Set research to review/test another PR (no delivery_pr)"
+                "description": "research to check another PR (no delivery_pr)"
               },
               "completion_mode": {
                 "type": "string",
@@ -3883,7 +3883,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "if user's last message asked"
+                "description": "user's last msg asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3903,7 +3903,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable (Chinese); only guided writes require"
+                "description": "Checkable (Chinese); only guided writes need"
               },
               "goal": {
                 "type": "string",
@@ -3969,11 +3969,11 @@
               },
               "project": {
                 "type": "string",
-                "description": "existing kb project"
+                "description": "existing kb"
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous: caller; human: owner",
+                "description": "autonomous=caller; human=owner",
                 "enum": [
                   "human",
                   "autonomous"
@@ -3999,7 +3999,7 @@
               },
               "inbox_item": {
                 "type": "string",
-                "description": "Inbox id/none"
+                "description": "id/none"
               },
               "tier": {
                 "type": "string",
@@ -4011,7 +4011,8 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ]
+                ],
+                "description": "standard/fast/ultrafast speed"
               },
               "effort": {
                 "type": "string"
