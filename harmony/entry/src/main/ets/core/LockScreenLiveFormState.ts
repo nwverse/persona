@@ -86,17 +86,17 @@ function clipText(raw: string, maxChars: number): string {
  * Returns an empty string with `redacted: true` whenever sensitive material is detected.
  */
 export function sanitizeLockScreenText(raw: string): LockScreenSanitizeResult {
-  const clean = clipText(raw, 96);
-  if (!clean) return { text: '', redacted: false };
-  if (containsSecretOrCredentialText(clean) || containsRootEscalationText(clean)) {
+  const normalized = (raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return { text: '', redacted: false };
+  if (containsSecretOrCredentialText(normalized) || containsRootEscalationText(normalized)) {
     return { text: '', redacted: true };
   }
   for (let i = 0; i < LOCKSCREEN_SENSITIVE_PATTERNS.length; i++) {
-    if (LOCKSCREEN_SENSITIVE_PATTERNS[i].test(clean)) {
+    if (LOCKSCREEN_SENSITIVE_PATTERNS[i].test(normalized)) {
       return { text: '', redacted: true };
     }
   }
-  return { text: clean, redacted: false };
+  return { text: clipText(normalized, 96), redacted: false };
 }
 
 /**
@@ -125,7 +125,11 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
   const sanitized = sanitizeLockScreenText(candidateLabel);
   const rawMeetingPhase = readStr(map, 'meetingPhase').trim();
   const meetingPhase: LockScreenMeetingPhase =
-    rawMeetingPhase === 'upcoming' || rawMeetingPhase === 'live' ? rawMeetingPhase : 'none';
+    rawMeetingPhase === 'live'
+      ? 'live'
+      : rawMeetingPhase === 'upcoming' || rawMeetingPhase === 'starting_soon'
+        ? 'upcoming'
+        : 'none';
   const rawMeetingLabel = readStr(map, 'meetingLabel') || readStr(map, 'meetingTitle');
   const sanitizedMeeting = sanitizeLockScreenText(rawMeetingLabel);
   const lockDetailsAllowed = !(
@@ -153,7 +157,7 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
     pendingCount: pendingCount,
     unreadCount: unreadCount,
     phase: phase,
-    statusLabel: hasSensitiveHint ? '' : sanitized.text,
+    statusLabel: anyRedacted || !lockDetailsAllowed ? '' : sanitized.text,
     meetingPhase: meetingPhase,
     meetingLabel: anyRedacted || !lockDetailsAllowed ? '' : sanitizedMeeting.text,
     swarmWorkingCount: swarmWorkingCount,

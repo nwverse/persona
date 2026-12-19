@@ -851,7 +851,8 @@ export function buildMeetingLiveViewSpec(
   if (state.autoJoinEnabled) statusParts.push(strings.autoJoinBadge);
   const statusLine = statusParts.join(' · ');
   const body = statusLine ? (topic + ' · ' + statusLine).slice(0, 120) : topic.slice(0, 120);
-  const safeMeetingId = (state.meetingId || '').trim().slice(0, 128);
+  const sanitizedMeetingId = sanitizeLiveViewLabel(state.meetingId, 128);
+  const safeMeetingId = sanitizedMeetingId.redacted ? '' : sanitizedMeetingId.text;
   const customParams: Record<string, string> = {
     mode: 'meeting',
     phase: state.phase,
@@ -959,6 +960,8 @@ export function buildSwarmLiveViewSpec(
   const machine = (state.machine || '').trim().slice(0, 256);
   const session = (state.session || '').trim().slice(0, 256);
   const targetDest = machine && session ? 'session' : 'agents';
+  const sanitizedSwarmId = sanitizeLiveViewLabel(state.swarmId, 128);
+  const safeSwarmId = sanitizedSwarmId.redacted ? '' : sanitizedSwarmId.text;
   const customParams: Record<string, string> = {
     mode: 'swarm',
     phase: state.phase,
@@ -967,7 +970,7 @@ export function buildSwarmLiveViewSpec(
     working: String(working),
     total: String(total),
     progress: String(progress),
-    swarmId: (state.swarmId || '').trim().slice(0, 128)
+    swarmId: safeSwarmId
   };
 
   return {

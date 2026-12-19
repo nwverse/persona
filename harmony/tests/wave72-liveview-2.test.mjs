@@ -12,7 +12,8 @@ const liveState = {
   startErrorCode: 0,
   updateErrorCode: 0,
   wants: [],
-  delayIsEnabled: null
+  delayIsEnabled: null,
+  delayStartLiveView: null
 };
 globalThis.__wave72LiveViewMock = liveState;
 
@@ -62,6 +63,7 @@ registerHooks({
               return s.systemEnabled;
             },
             async startLiveView(view) {
+              if (s.delayStartLiveView) await s.delayStartLiveView;
               if (s.startErrorCode) { const e = new Error('start'); e.code = s.startErrorCode; s.startErrorCode = 0; throw e; }
               s.started.push(view);
               return { resultCode: 0, message: 'ok' };
@@ -118,7 +120,7 @@ const {
   emptySwarmLiveState,
   parseLiveViewOpenRoute
 } = await import('../entry/src/main/ets/core/FleetLiveState.ts');
-const { parseLockScreenState } = await import('../entry/src/main/ets/core/LockScreenLiveFormState.ts');
+const { parseLockScreenState, sanitizeLockScreenText } = await import('../entry/src/main/ets/core/LockScreenLiveFormState.ts');
 const { NativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
 
 const meetingStrings = {
@@ -156,6 +158,7 @@ function resetMock() {
   liveState.updateErrorCode = 0;
   liveState.wants.length = 0;
   liveState.delayIsEnabled = null;
+  liveState.delayStartLiveView = null;
 }
 
 test('buildMeetingLiveViewSpec handles countdown, starting_soon, live timer, ended teardown, and privacy redaction', () => {
@@ -485,4 +488,134 @@ test('Wave 72 wiring, 4-locale string parity, zero interactive controls on LiveV
   const convLines = readRepoFile('entry/src/main/ets/components/Conversation.ets').split('\n').length;
   assert.ok(indexLines < 6800, `Index.ets line count ${indexLines} must stay < 6800`);
   assert.ok(convLines < 6500, `Conversation.ets line count ${convLines} must stay < 6500`);
+});
+
+test('Wave 72 hardening: pre-truncation redaction, ID sanitization, starting_soon mapping, and lockDetails=false status redaction', () => {
+  const paddedSecret = 'A'.repeat(110) + ' sk-live1234567890abcd';
+  assert.deepEqual(sanitizeLockScreenText(paddedSecret), { text: '', redacted: true });
+
+  const startingSoon = parseLockScreenState({
+    statusLabel: 'Sync ready',
+    meetingPhase: 'starting_soon',
+    meetingLabel: 'Architecture Sync',
+    lockDetails: true
+  });
+  assert.equal(startingSoon.meetingPhase, 'upcoming');
+  assert.equal(startingSoon.meetingLabel, 'Architecture Sync');
+  assert.equal(startingSoon.statusLabel, 'Sync ready');
+
+  const lockHidden = parseLockScreenState({
+    statusLabel: 'Sensitive task name',
+    meetingPhase: 'live',
+    meetingLabel: 'Private 1:1',
+    lockDetails: false
+  });
+  assert.equal(lockHidden.statusLabel, '');
+  assert.equal(lockHidden.meetingLabel, '');
+
+  const meetingSpec = buildMeetingLiveViewSpec({
+    phase: 'upcoming',
+    meetingId: 'mtg?token=supersecretvalue',
+    title: 'Planning',
+    provider: 'Feishu',
+    startsAtMs: 1_700_000_300_000,
+    elapsedMs: 0,
+    autoJoinEnabled: false,
+    participantCount: 3,
+    lockDetails: true
+  }, meetingStrings, 1_700_000_000_000);
+  assert.equal(meetingSpec.customAbilityParams?.meetingId, '');
+
+  const swarmSpec = buildSwarmLiveViewSpec({
+    phase: 'active',
+    swarmId: 'ssh -i id_ed25519 root@prod',
+    title: 'Refactor',
+    machine: 'mac-studio',
+    session: 's1',
+    workingCount: 1,
+    waitingCount: 0,
+    totalCount: 1,
+    doneThreads: 0,
+    totalThreads: 1,
+    lockDetails: true
+  }, swarmStrings);
+  assert.equal(swarmSpec.customAbilityParams?.swarmId, '');
+});
+
+test('Wave 72 hardening: owner-scoped teardown, raw lockDetails preservation, manager isolation, and in-flight orphan stop cleanup', async () => {
+  resetMock();
+  const lv = new NativeLiveView();
+  lv.enabled = true;
+  lv.lockDetails = false;
+
+  // Meeting published with caller lockDetails=false MUST stay redacted when global lockDetails turns true
+  assert.equal(await lv.startOrUpdateMeeting({
+    phase: 'upcoming',
+    meetingId: 'mtg-private',
+    title: 'Secret Board Meeting',
+    provider: 'Zoom',
+    startsAtMs: 1_700_000_300_000,
+    elapsedMs: 0,
+    autoJoinEnabled: false,
+    participantCount: 2,
+    lockDetails: false
+  }, 1_700_000_000_000, 'hub-a', 'mgr-a'), true);
+
+  // Swarm published with caller lockDetails=true starts redacted under global false, then restores on global true
+  assert.equal(await lv.startOrUpdateSwarm({
+    phase: 'active',
+    swarmId: 'sw-public',
+    title: 'Build Squad',
+    machine: 'mac-studio',
+    session: 'sess-a',
+    workingCount: 1,
+    waitingCount: 0,
+    totalCount: 2,
+    doneThreads: 1,
+    totalThreads: 2,
+    lockDetails: true
+  }, 1_700_000_000_000, 'hub-a', 'mgr-a'), true);
+
+  assert.equal(liveState.wants.at(-1).wants[0].parameters.profile, 'hub-a');
+  assert.equal(liveState.wants.at(-1).wants[0].parameters.manager, 'mgr-a');
+
+  await lv.setLockDetails(true);
+  const meetingUpdate = liveState.updated.filter((v) => v.id === MEETING_LIVE_VIEW_ID).at(-1);
+  const swarmUpdate = liveState.updated.filter((v) => v.id === SWARM_LIVE_VIEW_ID).at(-1);
+  assert.equal(meetingUpdate.liveViewData.primary.layoutData.abilityParameters.topic, 'live_view_meeting_redacted');
+  assert.equal(swarmUpdate.liveViewData.primary.layoutData.abilityParameters.title, 'Build Squad');
+
+  // hub-b sending phase:'none' MUST NOT stop hub-a's active meeting or swarm
+  assert.equal(await lv.startOrUpdateMeeting(emptyMeetingLiveState(false), 1_700_000_000_000, 'hub-b', 'mgr-b'), true);
+  assert.equal(await lv.startOrUpdateSwarm(emptySwarmLiveState(false), 1_700_000_000_000, 'hub-b', 'mgr-b'), true);
+  assert.equal(lv.meetingActive, true);
+  assert.equal(lv.swarmActive, true);
+
+  // Stop both, then verify stopMeeting() arriving while startLiveView() is in-flight emits orphan stopLiveView()
+  await lv.stopMeeting('hub-a');
+  await lv.stopSwarm('hub-a');
+  resetMock();
+
+  let releaseStart;
+  liveState.delayStartLiveView = new Promise((r) => { releaseStart = r; });
+  const inFlight = lv.startOrUpdateMeeting({
+    phase: 'live',
+    meetingId: 'mtg-race',
+    title: 'Race Call',
+    provider: 'Feishu',
+    startsAtMs: 0,
+    elapsedMs: 1000,
+    autoJoinEnabled: false,
+    participantCount: 2,
+    lockDetails: true
+  }, 1_700_000_000_000, 'hub-a', 'mgr-a');
+  // Yield until startLiveView() is awaiting delayStartLiveView
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await lv.stopMeeting('hub-a');
+  releaseStart();
+  liveState.delayStartLiveView = null;
+  assert.equal(await inFlight, false);
+  assert.equal(lv.meetingActive, false);
+  assert.equal(liveState.stopped.some((v) => v.id === MEETING_LIVE_VIEW_ID), true);
 });

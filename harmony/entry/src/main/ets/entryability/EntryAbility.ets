@@ -368,8 +368,8 @@ export default class EntryAbility extends UIAbility {
         if (decision.kind === 'route') {
           this.pendingNotification = undefined;
           this.pendingXiaoYiRoute = decision.routeJson;
-          this.dispatchXiaoYiRoute();
         } else if (decision.kind === 'notification') {
+          this.pendingXiaoYiRoute = '';
           this.pendingNotification = wantParams;
           this.dispatchNotification();
         }
