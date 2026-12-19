@@ -348,7 +348,7 @@ func TestAgentTransferInDoubtCardKeepsRelayIdentityAndMovesPendingQuestion(t *te
 	waitFor(t, "queued question", func() bool { return e.s.queuedFor("conv1") == 1 })
 	e.s.relays.mu.Lock()
 	original := e.s.relays.st.Queue["conv1"][0]
-	original.TriedAt = time.Now()
+	original.TriedAt = time.Now().Round(0) // no monotonic reading: the relay cache holds what was committed, as stored
 	e.s.relays.st.Queue["conv1"][0] = original
 	e.s.relays.mu.Unlock()
 	transferPlannedTask(t, e.s, e.f, todoNow(e.s, e.todo.ID), "lead1")
