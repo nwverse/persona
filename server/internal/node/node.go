@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/machineops"
+	filelocal "github.com/nwverse/persona/server/internal/machineops/local"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -405,10 +406,11 @@ type Node struct {
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
-	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
-	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
-	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
-	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
+	machineFileUploadMaxBytes    int64                 // test override (0 = proto.MachineFileUploadMaxBytes)
+	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
+	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
+	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made on first use
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
