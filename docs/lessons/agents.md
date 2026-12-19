@@ -2109,7 +2109,8 @@ Leave history reads passive and announce a model only after ACP accepts it.
 `settings.json` can keep a label from before the catalog renamed the model (`Gemini 4 Neon (XHigh)` for
 `Gemini Neon (XHigh)`). agy still resolves it, but ACP `session/set_model` accepts only IDs (#35881). Map an exact ID or
 name, else the one catalog ID the label's words spell (`gemini-4-neon-xhigh`). Send only an ID the catalog lists, refreshing
-a cold catalog first, whatever the value looks like: with no unique match, keep ACP's model and warn.
+a cold catalog first (within its retry backoff), whatever the value looks like, and derive effort siblings and rollbacks
+only from the resolved ID: with no unique match, keep ACP's model and warn.
 
 ## A long-running agy acp keeps the account it saw (#10368)
 

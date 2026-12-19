@@ -22,7 +22,7 @@ const RETIRED_NAME = 'Gemini 9 Retired (XHigh)'
 const NEON_CATALOG = [model(CURRENT_MODEL, 'Gemini Flash (High)'), model(NEON_ID, NEON_NAME)]
 
 async function fixture(t, models, configured = CARBON_NAME, options = {}) {
-  const { holdDiscovery: startDiscoveryHeld, waitForCatalog = true, ...runtimeOptions } = options
+  const { holdDiscovery: startDiscoveryHeld, modelsFail, waitForCatalog = true, ...runtimeOptions } = options
   const home = mkdtempSync(join(tmpdir(), 'agy-stale-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const account = (value) => writeFileSync(join(home, 'account.json'), JSON.stringify(value))
@@ -35,6 +35,7 @@ async function fixture(t, models, configured = CARBON_NAME, options = {}) {
   writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${fake}' '${home}' "$@"\n`)
   chmodSync(bin, 0o755)
   if (startDiscoveryHeld) writeFileSync(join(home, 'models-hold'), '')
+  if (modelsFail) writeFileSync(join(home, 'models-fail'), modelsFail)
   const n = await startFakeNode(t)
   const logs = []
   const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, personadBin: join(home, 'no-personad'), jarvisdBin: join(home, 'no-personad'), stateHome: join(home, '.persona'), socketPath: n.path, catalogIdleMs: 50, log: (m) => logs.push(m), ...runtimeOptions })
@@ -466,6 +467,54 @@ test('a cold availability check and a cold resume send only a resolved settings 
       assert.deepEqual(setModels(), warned ? [] : [model])
     })
   }
+})
+
+test('a cold effort-only mode change derives the model only from the resolved settings ID (#35881)', async (t) => {
+  for (const [label, configured, model] of [
+    ['a label agy still accepts', OLD_NEON_NAME, NEON_ID],
+    ['a mixed-case spelling of an ID', 'Gemini-4-Neon-XHigh', NEON_ID],
+    ['a single-word unknown label', 'RetiredModel', undefined],
+    ['a retired model ID', 'gemini-9-retired-xhigh', undefined],
+  ]) {
+    await t.test(label, async (t) => {
+      const f = await fixture(t, NEON_CATALOG, configured, { waitForCatalog: false, holdDiscovery: true })
+      // The resumed session reports no model of its own, so an effort-only change falls back to settings.json, and the
+      // effort switch reports another model, which exercises the rollback to the remembered model.
+      f.account({ models: NEON_CATALOG, omitSessionModels: true, configModel: 'gemini-flash-low' })
+      const setModels = () => f.calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId)
+      const raw = '22222222-3333-4444-8555-666666666666'
+      mkdirSync(join(f.agyDir, 'brain', raw), { recursive: true })
+
+      const changing = f.n.peer.call('session.modes', { session_id: `agy-${raw}`, effort: 'low' })
+      await until('the cold resume', () => f.calls().some((call) => call.method === 'session/resume' || call.method === 'session/load'))
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.deepEqual(setModels(), [], 'nothing is sent while the catalog is still unknown')
+      f.holdDiscovery(false)
+
+      await changing
+      if (model) {
+        assert.ok(setModels().length > 0 && setModels().every((value) => value === model), `only ${model} is sent: ${JSON.stringify(setModels())}`)
+      } else {
+        assert.deepEqual(setModels(), [], 'no settings-derived model is sent')
+        assert.ok(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)))
+      }
+    })
+  }
+})
+
+test('cold starts honour the catalog retry backoff instead of rediscovering on every start (#35881)', async (t) => {
+  const f = await fixture(t, NEON_CATALOG, RETIRED_NAME, { waitForCatalog: false, modelsFail: 'temporary network glitch' })
+  f.account({ models: NEON_CATALOG, omitAvailableModels: true })
+  await until('the failed first discovery', () => f.discoveries() >= 1 && f.logs.some((line) => /agy model discovery error/.test(line)))
+  const failed = f.discoveries()
+
+  for (let i = 0; i < 3; i++) {
+    const { session } = await f.n.peer.call('session.start', { cwd: f.home })
+    assert.equal(session.model, CURRENT_MODEL)
+  }
+  assert.equal(f.discoveries(), failed, 'no start runs agy models again before the retry time')
+  assert.deepEqual(f.calls().filter((call) => call.method === 'session/set_model'), [])
+  assert.ok(f.logs.some((line) => /unknown settings\.json model .* after catalog refresh/.test(line)))
 })
 
 test('launcher publication hides an unresolved ID-like settings value once the catalog is known', async (t) => {
