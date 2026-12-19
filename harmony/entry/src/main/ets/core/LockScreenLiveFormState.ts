@@ -56,7 +56,10 @@ const LOCKSCREEN_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\bkeychain\b/i,
   /\bcookie\s*[:=]/i,
   /---\s*a\/|\+\+\+\s*b\//,
-  /\bsecret_handoff\b|\bsecret_run\b/i
+  /\bsecret_handoff\b|\bsecret_run\b/i,
+  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd))\s*[:=]\s*\S+/i,
+  /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
+  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password)=[^&\s]+/i
 ];
 
 function readStr(map: Record<string, Object>, key: string): string {
@@ -86,7 +89,12 @@ function clipText(raw: string, maxChars: number): string {
  * Returns an empty string with `redacted: true` whenever sensitive material is detected.
  */
 export function sanitizeLockScreenText(raw: string): LockScreenSanitizeResult {
-  const normalized = (raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const source = raw || '';
+  const nfkc = typeof source.normalize === 'function' ? source.normalize('NFKC') : source;
+  const normalized = nfkc
+    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!normalized) return { text: '', redacted: false };
   if (containsSecretOrCredentialText(normalized) || containsRootEscalationText(normalized)) {
     return { text: '', redacted: true };
@@ -134,6 +142,7 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
   const sanitizedMeeting = sanitizeLockScreenText(rawMeetingLabel);
   const lockDetailsAllowed = !(
     map['lockDetails'] === false ||
+    map['lockDetails'] === 0 ||
     readStr(map, 'lockDetails') === '0' ||
     readStr(map, 'lockDetails') === 'false'
   );

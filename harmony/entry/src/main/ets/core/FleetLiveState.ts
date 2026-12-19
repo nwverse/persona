@@ -757,9 +757,10 @@ export function sampleFleetState(phase: string, lockDetails: boolean, nowMs: num
 }
 
 const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /\b(?:sk|pk|ghp|gho|ghs|glpat|xoxb|xoxp|AKIA)[-_A-Za-z0-9]{8,}/,
+  /\b(?:(?:sk|pk)[-_]|(?:ghp|gho|ghs|glpat|xoxb|xoxp|AKIA|AIza)[-_]?)[A-Za-z0-9_-]{8,}/,
   /\bbearer\s+[A-Za-z0-9._\-]{8,}/i,
-  /\b(?:api[_-]?key|token|secret|password|passwd|cookie)\s*[:=]\s*\S+/i,
+  /(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie))\s*[:=]\s*\S+/i,
+  /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /\bbypasspermissions\b/i,
   /\bssh(?::\/\/|\s+-[a-zA-Z]|\s+[^\s]+@)/i,
   /\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i,
@@ -767,7 +768,7 @@ const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\bsecret_handoff\b|\bsecret_run\b/i,
   /---\s*a\/|\+\+\+\s*b\//,
   /\bsudo\s+|\brm\s+-rf\b/i,
-  /[?&](?:token|key|secret|sig|signature|auth)=[^&\s]+/i
+  /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password)=[^&\s]+/i
 ];
 
 interface LiveViewSanitizedLabel {
@@ -775,22 +776,40 @@ interface LiveViewSanitizedLabel {
   readonly redacted: boolean;
 }
 
+function clipLiveViewText(text: string, maxChars: number): string {
+  const chars = Array.from(text || '');
+  if (chars.length <= maxChars) return text || '';
+  return chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
+}
+
+function normalizeLiveViewInput(raw: string): string {
+  const source = raw || '';
+  const normalized = typeof source.normalize === 'function' ? source.normalize('NFKC') : source;
+  return normalized
+    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function sanitizeLiveViewLabel(raw: string, maxChars: number): LiveViewSanitizedLabel {
-  const clean = (raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const clean = normalizeLiveViewInput(raw);
   if (!clean) return { text: '', redacted: false };
   for (let i = 0; i < LIVE_VIEW_SENSITIVE_PATTERNS.length; i++) {
     if (LIVE_VIEW_SENSITIVE_PATTERNS[i].test(clean)) {
       return { text: '', redacted: true };
     }
   }
-  const chars = Array.from(clean);
-  const clipped = chars.length <= maxChars ? clean : chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
-  return { text: clipped, redacted: false };
+  return { text: clipLiveViewText(clean, maxChars), redacted: false };
 }
 
-function clampLiveCount(value: number): number {
+function nonNegativeInt(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
-  return Math.min(999, Math.floor(value));
+  return Math.floor(value);
+}
+
+function formatLiveCount(value: number): string {
+  const safe = nonNegativeInt(value);
+  return safe > 999 ? '999+' : String(safe);
 }
 
 export function emptyMeetingLiveState(lockDetails: boolean = false): MeetingLiveState {
@@ -850,15 +869,19 @@ export function buildMeetingLiveViewSpec(
   if (provider) statusParts.push(provider);
   if (state.autoJoinEnabled) statusParts.push(strings.autoJoinBadge);
   const statusLine = statusParts.join(' · ');
-  const body = statusLine ? (topic + ' · ' + statusLine).slice(0, 120) : topic.slice(0, 120);
+  const body = clipLiveViewText(statusLine ? (topic + ' · ' + statusLine) : topic, 120);
   const sanitizedMeetingId = sanitizeLiveViewLabel(state.meetingId, 128);
   const safeMeetingId = sanitizedMeetingId.redacted ? '' : sanitizedMeetingId.text;
+  const safeHeaderTitle = clipLiveViewText(title, 120);
+  const safeTopic = clipLiveViewText(topic, 120);
+  const safeStatus = clipLiveViewText(statusLine, 120);
+  const safeCapsuleTitle = clipLiveViewText(capsuleTitle, 32);
   const customParams: Record<string, string> = {
     mode: 'meeting',
     phase: state.phase,
-    title: title.slice(0, 120),
-    topic: topic.slice(0, 120),
-    status: statusLine.slice(0, 120),
+    title: safeHeaderTitle,
+    topic: safeTopic,
+    status: safeStatus,
     autoJoin: state.autoJoinEnabled ? '1' : '0',
     meetingId: safeMeetingId
   };
@@ -866,20 +889,20 @@ export function buildMeetingLiveViewSpec(
   return {
     id: MEETING_LIVE_VIEW_ID,
     event: 'TIMER',
-    title: title.slice(0, 120),
+    title: safeHeaderTitle,
     content: [{ text: body }],
     capsuleKind: 'timer',
-    capsuleTitle: capsuleTitle.slice(0, 32),
-    capsuleContent: topic.slice(0, 48),
+    capsuleTitle: safeCapsuleTitle,
+    capsuleContent: clipLiveViewText(topic, 48),
     capsuleBackgroundColor: capsuleBg,
     timerElapsedMs: timerMs,
     timerPaused: !alive,
     timerCountdown: isCountdown,
-    extensionText: capsuleTitle.slice(0, 16),
+    extensionText: clipLiveViewText(capsuleTitle, 16),
     layoutKind: 'pickup',
     progressPercent: 0,
     progressColor: capsuleBg,
-    pickupTitle: topic.slice(0, 64),
+    pickupTitle: clipLiveViewText(topic, 64),
     pickupContent: '${placeholder.timer}',
     targetMachine: '',
     targetSession: '',
@@ -910,8 +933,8 @@ export function emptySwarmLiveState(lockDetails: boolean = false): SwarmLiveStat
 export function computeSwarmProgressPercent(state: SwarmLiveState): number {
   if (state.phase === 'none') return 0;
   if (state.phase === 'done') return 100;
-  const totalThreads = clampLiveCount(state.totalThreads);
-  const doneThreads = Math.min(clampLiveCount(state.doneThreads), totalThreads);
+  const totalThreads = nonNegativeInt(state.totalThreads);
+  const doneThreads = Math.min(nonNegativeInt(state.doneThreads), totalThreads);
   if (totalThreads > 0) {
     return Math.max(1, Math.min(100, Math.round((doneThreads / totalThreads) * 100)));
   }
@@ -924,11 +947,11 @@ export function buildSwarmLiveViewSpec(
   _nowMs: number = Date.now()
 ): FleetLiveViewSpec {
   const alive = state.phase !== 'none';
-  const working = clampLiveCount(state.workingCount);
-  const waiting = clampLiveCount(state.waitingCount);
-  const total = Math.max(clampLiveCount(state.totalCount), working + waiting);
-  const totalThreads = clampLiveCount(state.totalThreads);
-  const doneThreads = Math.min(clampLiveCount(state.doneThreads), totalThreads);
+  const working = nonNegativeInt(state.workingCount);
+  const waiting = nonNegativeInt(state.waitingCount);
+  const total = Math.max(nonNegativeInt(state.totalCount), working + waiting);
+  const totalThreads = nonNegativeInt(state.totalThreads);
+  const doneThreads = Math.min(nonNegativeInt(state.doneThreads), totalThreads);
   const progress = computeSwarmProgressPercent(state);
 
   const safeTitle = state.lockDetails ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
@@ -946,29 +969,39 @@ export function buildSwarmLiveViewSpec(
     capsuleBg = '#FF1F8F54';
   }
 
+  const workingLabel = formatLiveCount(working);
+  const totalLabel = formatLiveCount(total);
   const workersLine = strings.workersSummary
-    .replace(/\{working\}/g, String(working))
-    .replace(/\{total\}/g, String(total));
+    .replace(/\{working\}/g, workingLabel)
+    .replace(/\{total\}/g, totalLabel);
   const threadsLine = totalThreads > 0
     ? strings.threadsSummary
-        .replace(/\{done\}/g, String(doneThreads))
-        .replace(/\{total\}/g, String(totalThreads))
+        .replace(/\{done\}/g, formatLiveCount(doneThreads))
+        .replace(/\{total\}/g, formatLiveCount(totalThreads))
     : '';
-  const subtitle = threadsLine ? (workersLine + ' · ' + threadsLine) : workersLine;
-  const body = (displayName + ' · ' + subtitle).slice(0, 120);
+  const subtitle = clipLiveViewText(threadsLine ? (workersLine + ' · ' + threadsLine) : workersLine, 120);
+  const body = clipLiveViewText(displayName + ' · ' + subtitle, 120);
+  const safeDisplayName = clipLiveViewText(displayName, 120);
+  const safeHeaderTitle = clipLiveViewText(headerTitle, 120);
+  const countRatio = workingLabel + '/' + totalLabel;
 
-  const machine = (state.machine || '').trim().slice(0, 256);
-  const session = (state.session || '').trim().slice(0, 256);
-  const targetDest = machine && session ? 'session' : 'agents';
+  const rawMachine = (state.machine || '').trim();
+  const rawSession = (state.session || '').trim();
+  const validMachine = rawMachine.length > 0 && rawMachine.length <= 256 && !sanitizeLiveViewLabel(rawMachine, 256).redacted;
+  const validSession = rawSession.length > 0 && rawSession.length <= 256 && !sanitizeLiveViewLabel(rawSession, 256).redacted;
+  const hasValidSessionRoute = validMachine && validSession;
+  const machine = hasValidSessionRoute ? rawMachine : '';
+  const session = hasValidSessionRoute ? rawSession : '';
+  const targetDest = hasValidSessionRoute ? 'session' : 'agents';
   const sanitizedSwarmId = sanitizeLiveViewLabel(state.swarmId, 128);
   const safeSwarmId = sanitizedSwarmId.redacted ? '' : sanitizedSwarmId.text;
   const customParams: Record<string, string> = {
     mode: 'swarm',
     phase: state.phase,
-    title: displayName.slice(0, 120),
-    subtitle: subtitle.slice(0, 120),
-    working: String(working),
-    total: String(total),
+    title: safeDisplayName,
+    subtitle: subtitle,
+    working: workingLabel,
+    total: totalLabel,
     progress: String(progress),
     swarmId: safeSwarmId
   };
@@ -976,15 +1009,15 @@ export function buildSwarmLiveViewSpec(
   return {
     id: SWARM_LIVE_VIEW_ID,
     event: 'PROGRESS',
-    title: headerTitle.slice(0, 120),
+    title: safeHeaderTitle,
     content: [{ text: body }],
     capsuleKind: 'progress',
-    capsuleTitle: strings.capsuleSwarm.slice(0, 32),
-    capsuleContent: (String(working) + '/' + String(total)).slice(0, 48),
+    capsuleTitle: clipLiveViewText(strings.capsuleSwarm, 32),
+    capsuleContent: clipLiveViewText(countRatio, 48),
     capsuleBackgroundColor: capsuleBg,
     timerElapsedMs: 0,
     timerPaused: true,
-    extensionText: (String(working) + '/' + String(total)).slice(0, 16),
+    extensionText: clipLiveViewText(countRatio, 16),
     layoutKind: 'progress',
     progressPercent: progress,
     progressColor: capsuleBg,
@@ -1027,7 +1060,7 @@ export function parseLiveViewOpenRoute(
       routeJson: JSON.stringify({ dest: 'agents', profile, manager })
     };
   }
-  if (profile && machine && session) {
+  if ((dest === '' || dest === 'session') && profile && machine && session) {
     return { kind: 'notification', routeJson: '' };
   }
   return { kind: 'none', routeJson: '' };

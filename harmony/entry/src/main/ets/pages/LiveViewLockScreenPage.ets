@@ -46,6 +46,7 @@ struct LiveViewLockScreenPage {
       this.state.pendingCount === 0 &&
       this.state.unreadCount === 0 &&
       this.state.swarmTotalCount === 0 &&
+      this.state.swarmWorkingCount === 0 &&
       this.state.meetingPhase === 'none'
     ) {
       return tr('xy2_lockscreen_all_clear');
@@ -116,7 +117,7 @@ struct LiveViewLockScreenPage {
             this.countPill(
               tr('xy2_lockscreen_swarm')
                 .replace('{working}', String(this.state.swarmWorkingCount))
-                .replace('{total}', String(this.state.swarmTotalCount)),
+                .replace('{total}', String(Math.max(this.state.swarmTotalCount, this.state.swarmWorkingCount))),
               Colors.action,
               Colors.accentWell
             )

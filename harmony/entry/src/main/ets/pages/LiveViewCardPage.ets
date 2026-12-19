@@ -108,6 +108,24 @@ struct LiveViewCardPage {
     return Math.min(100, Math.round(parsed));
   }
 
+  private swarmBadgeText(): string {
+    const w = (this.working || '').trim();
+    const t = (this.total || '').trim();
+    if (w && t) return w + '/' + t;
+    if (w) return w;
+    return '';
+  }
+
+  private swarmBadgeA11yText(): string {
+    const w = (this.working || '').trim();
+    const t = (this.total || '').trim();
+    if (w && t) {
+      return tr('live_view_swarm_workers_summary').replace('{working}', w).replace('{total}', t);
+    }
+    if (w) return tr('live_view_swarm_capsule') + ' ' + w;
+    return '';
+  }
+
   @Builder
   private countPill(label: string, count: string, accentText: ResourceColor, accentBg: ResourceColor) {
     Row({ space: Tokens.fine }) {
@@ -216,16 +234,19 @@ struct LiveViewCardPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
-          Text(this.working + '/' + this.total)
-            .fontSize(Tokens.typeSize('badge'))
-            .minFontScale(Tokens.typeMinScale('badge'))
-            .maxFontScale(Tokens.typeMaxScale('badge'))
-            .fontFeature(Tokens.tabularNumerals)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.swarmAccentColor())
-            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.hairline, bottom: Tokens.hairline })
-            .borderRadius(Tokens.radiusBadge)
-            .backgroundColor(Colors.accentWell)
+          if (this.swarmBadgeText()) {
+            Text(this.swarmBadgeText())
+              .fontSize(Tokens.typeSize('badge'))
+              .minFontScale(Tokens.typeMinScale('badge'))
+              .maxFontScale(Tokens.typeMaxScale('badge'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.swarmAccentColor())
+              .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.hairline, bottom: Tokens.hairline })
+              .borderRadius(Tokens.radiusBadge)
+              .backgroundColor(Colors.accentWell)
+              .accessibilityText(this.swarmBadgeA11yText())
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -251,6 +272,12 @@ struct LiveViewCardPage {
               .backgroundColor(this.swarmAccentColor())
           }
         }.width('100%').height(4).clip(true)
+          .accessibilityText(
+            this.swarmProgressPercent() > 0
+              ? (tr('live_view_swarm_capsule') + ' ' + String(this.swarmProgressPercent()) + '%')
+              : ''
+          )
+          .accessibilityLevel(this.swarmProgressPercent() > 0 ? 'yes' : 'no')
       } else {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
           if (Number(this.needsYou) > 0) {
