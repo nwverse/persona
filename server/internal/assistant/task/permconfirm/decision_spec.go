@@ -139,6 +139,29 @@ func ValidateDecisionSpec(
 	return moveToFront, resolvedRecommend, resolvedCost, nil
 }
 
+// MoveRecommendedFirst moves options[i], the recommendation ValidateDecisionSpec found (moveToFront), to the front and
+// keeps the others in order; leadsFull and followUps move with it when they run alongside options. It reads each
+// element before shifting the rest: an argument read next to a slices.Delete call is not guaranteed to see the element
+// Delete removed.
+func MoveRecommendedFirst[F any](i int, options []assistantwire.TodoDecisionOption, leadsFull []string, followUps []*F) {
+	if i <= 0 || i >= len(options) {
+		return
+	}
+	moveFirst(options, i)
+	if len(leadsFull) == len(options) {
+		moveFirst(leadsFull, i)
+	}
+	if len(followUps) == len(options) {
+		moveFirst(followUps, i)
+	}
+}
+
+func moveFirst[T any](s []T, i int) {
+	v := s[i]
+	copy(s[1:i+1], s[:i])
+	s[0] = v
+}
+
 // DecisionOriginShort renders a concise source title + date reference for a decision card.
 func DecisionOriginShort(l i18n.Lang, loc *time.Location, outsideID, outsideKind, outsideSource string, from *assistantwire.TodoDecisionOrigin, clipWord func(string, int) string) string {
 	if outsideID != "" {

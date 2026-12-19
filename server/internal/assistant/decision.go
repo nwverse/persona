@@ -206,25 +206,8 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 		return reviewDecision{}, err
 	}
 	d.Recommend, d.CostOfWaiting = rec, cost
-	if moveToFront > 0 { // the recommended one goes first, its full leads_to and follow-up in lockstep
-		n := len(d.Options)
-		moveFirst(d.Options, moveToFront)
-		if len(d.OptionLeadsFull) == n {
-			moveFirst(d.OptionLeadsFull, moveToFront)
-		}
-		if len(d.OptionFollowUps) == n {
-			moveFirst(d.OptionFollowUps, moveToFront)
-		}
-	}
+	permconfirm.MoveRecommendedFirst(moveToFront, d.Options, d.OptionLeadsFull, d.OptionFollowUps)
 	return d, nil
-}
-
-// moveFirst moves s[i] to the front in place, keeping the others in order. It takes s[i] before shifting: an argument
-// read alongside a slices.Delete call is not guaranteed to see the element Delete removed.
-func moveFirst[T any](s []T, i int) {
-	v := s[i]
-	copy(s[1:i+1], s[:i])
-	s[0] = v
 }
 
 // askFrom is where a decision's task came from, as the hub knows it: the conversation that opened it (Main: the main
