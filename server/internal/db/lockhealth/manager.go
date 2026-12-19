@@ -16,6 +16,15 @@ func LockReason(waiting int, rows []assistantwire.LockWaitView) string {
 	return Reason(waiting, waits)
 }
 
+// HubReason returns the readiness reason for Hub-local lock waits, or "". Hub callers keep this
+// separate from manager saturation so it cannot trigger a manager restart.
+func HubReason(waiting int, rows []assistantwire.LockWaitView) string {
+	if reason := LockReason(waiting, rows); reason != "" {
+		return "hub_" + reason
+	}
+	return ""
+}
+
 // LockWaitViews converts database lock-wait rows for the deep-health response and classifier.
 func LockWaitViews(rows []db.LockWait) []assistantwire.LockWaitView {
 	out := make([]assistantwire.LockWaitView, 0, len(rows))

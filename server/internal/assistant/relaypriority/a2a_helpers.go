@@ -592,7 +592,7 @@ func ValidateA2ALaunchParams(callerSession, targetMachine, targetSession, contex
 
 // A2AAliasTarget returns the currently listed id for a session reference. A direct listing returns
 // session without calling rows. A unique alias owner supplies the current id; no match or two
-// claimants return "".
+// claimants return the original session unchanged.
 func A2AAliasTarget(session string, listed bool, rows func() []proto.Session) string {
 	if listed {
 		return session
@@ -608,8 +608,8 @@ func A2AAliasTarget(session string, listed bool, rows func() []proto.Session) st
 			found = row.SessionID
 		}
 	}
-	if ambiguous {
-		return ""
+	if ambiguous || found == "" {
+		return session
 	}
 	return found
 }

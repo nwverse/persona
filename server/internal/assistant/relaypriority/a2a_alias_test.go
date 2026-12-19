@@ -18,11 +18,11 @@ func TestA2AAliasTarget(t *testing.T) {
 	if got := A2AAliasTarget("old-a", false, list); got != "current-a" {
 		t.Fatalf("old-a resolved to %q, want current-a", got)
 	}
-	if got := A2AAliasTarget("missing", false, list); got != "" {
-		t.Fatalf("missing id resolved to %q", got)
+	if got := A2AAliasTarget("missing", false, list); got != "missing" {
+		t.Fatalf("missing id resolved to %q, want original reference", got)
 	}
 	rows = append(rows, proto.Session{SessionID: "current-c", Hierarchy: &proto.SessionHierarchy{Aliases: []string{"old-a"}}})
-	if got := A2AAliasTarget("old-a", false, list); got != "" {
-		t.Fatalf("ambiguous alias resolved to %q, want no remap", got)
+	if got := A2AAliasTarget("old-a", false, list); got != "old-a" {
+		t.Fatalf("ambiguous alias resolved to %q, want original reference", got)
 	}
 }

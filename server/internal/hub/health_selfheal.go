@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/lockhealth"
 	"github.com/nwverse/persona/server/internal/hubhealth"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // EnvSelfHealAutoRestart controls whether threshold 4 actively restarts a saturated child manager.
@@ -34,8 +33,6 @@ type healthProbeStore interface {
 	AgedIdleInTx(ctx context.Context, minAge time.Duration) ([]db.IdleInTx, error)
 	LockWaits(ctx context.Context, minAge time.Duration) ([]db.LockWait, error)
 }
-
-const hubLockCircuitID = "hub-db-lock"
 
 // healthMonitor holds per-manager deep-health circuits and optional test hooks.
 type healthMonitor struct {
@@ -56,15 +53,11 @@ func (h *Hub) managerCircuit(id string) *hubhealth.Circuit {
 		if id == assistantwire.AssistantID {
 			onRestart = func() bool { return h.assistantProc.restartIfRunning() }
 		}
-		var onDump func() hubhealth.DumpResult
-		if id != hubLockCircuitID {
-			onDump = func() hubhealth.DumpResult { return h.requestManagerGoroutineDump(id) }
-		}
 		return hubhealth.NewCircuit(
 			id,
 			hubhealth.DefaultConfig(),
 			selfHealAutoRestartEnabled,
-			onDump,
+			func() hubhealth.DumpResult { return h.requestManagerGoroutineDump(id) },
 			onRestart,
 			h.logf,
 		)
@@ -179,18 +172,6 @@ func (h *Hub) probeHubDB(ctx context.Context) hubDeepSection {
 	return sec
 }
 
-func isUnknownMethodErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	var coded *rpc.Error
-	if errors.As(err, &coded) && coded.Code == bus.CodeUnknownMethod {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unknown method") || strings.Contains(msg, "no handler for")
-}
-
 // requestManagerGoroutineDump asks the target manager for its goroutine stacks over the bus
 // control lane. It never falls back to dumping the hub's own goroutines.
 func (h *Hub) requestManagerGoroutineDump(id string) hubhealth.DumpResult {
@@ -205,7 +186,7 @@ func (h *Hub) requestManagerGoroutineDump(id string) hubhealth.DumpResult {
 	res, err := buswire.Call(dctx, h.managerCaller(id), assistantwire.DebugGoroutineDumpMethod, buswire.None{})
 	if err != nil {
 		switch {
-		case isUnknownMethodErr(err):
+		case buswire.IsUnknownMethodErr(err):
 			return hubhealth.DumpFailed("unsupported_legacy_manager")
 		case errors.Is(err, context.DeadlineExceeded):
 			return hubhealth.DumpFailed("timeout")
@@ -232,11 +213,11 @@ type managerProbeOutcome struct {
 func (h *Hub) probeOneManager(ctx context.Context, id string) managerProbeOutcome {
 	if h.healthMon.probeManagerByID != nil {
 		rep, conn, err := h.healthMon.probeManagerByID(ctx, id)
-		return managerProbeOutcome{id: id, connected: conn, unsupported: isUnknownMethodErr(err), report: rep, err: err}
+		return managerProbeOutcome{id: id, connected: conn, unsupported: buswire.IsUnknownMethodErr(err), report: rep, err: err}
 	}
 	if id == assistantwire.AssistantID && h.healthMon.probeManager != nil {
 		rep, conn, err := h.healthMon.probeManager(ctx)
-		return managerProbeOutcome{id: id, connected: conn, unsupported: isUnknownMethodErr(err), report: rep, err: err}
+		return managerProbeOutcome{id: id, connected: conn, unsupported: buswire.IsUnknownMethodErr(err), report: rep, err: err}
 	}
 	conn := h.busConnOf(id)
 	if conn == nil {
@@ -249,7 +230,7 @@ func (h *Hub) probeOneManager(ctx context.Context, id string) managerProbeOutcom
 	defer cancel()
 	rep, err := buswire.Call(mctx, conn, assistantwire.HealthDeepMethod, buswire.None{})
 	if err != nil {
-		unsupported := isUnknownMethodErr(err)
+		unsupported := buswire.IsUnknownMethodErr(err)
 		if unsupported {
 			conn.healthDeepUnsupported.Store(true)
 		}
@@ -292,7 +273,6 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 	now := time.Now().UTC()
 	hubSec := h.probeHubDB(ctx)
 	outcomes, connected := h.probeAllManagers(ctx)
-	connected[hubLockCircuitID] = true // the Hub-lock readiness circuit is not a manager and must survive pruning
 	if advanceCircuit {
 		h.healthMon.registry.PruneExcept(assistantwire.AssistantID, connected)
 	}
@@ -371,20 +351,11 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 			}
 		}
 	}
-	hubLocks := h.managerCircuit(hubLockCircuitID)
-	hubLockState := hubLocks.State()
-	if advanceCircuit {
-		lockReason := lockhealth.LockReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows)
-		reason := ""
-		if lockReason != "" {
-			reason = "hub_" + lockReason
-		}
-		hubLockState = hubLocks.Evaluate(hubhealth.NewSample(now, hubSec.DBReachable, lockReason != "", reason))
-	}
-	if !hubLockState.Ready() {
+	reason := lockhealth.HubReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows)
+	if lockState := h.healthMon.registry.EvaluateHubLocks(now, hubSec.DBReachable, advanceCircuit, reason); !lockState.Ready() {
 		resp.Ready = false
 		if resp.Reason == "" {
-			resp.Reason = hubLockState.Reason()
+			resp.Reason = lockState.Reason()
 		}
 	}
 	resp.Circuit = assistantState

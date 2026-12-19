@@ -24,9 +24,6 @@ func (s *Service) a2aResolve(ctx context.Context, cfg assistantwire.A2AConfig, r
 		return ref // Never remap an address from an unreadable logical index.
 	}
 	target := relaypriority.A2AAliasTarget(ref.Session, listed, func() []proto.Session { return s.a2aSessionsOn(ctx, ref.Machine) })
-	if target == "" {
-		return ref
-	}
 	if target != ref.Session {
 		s.logf("a2a: %s on %s is listed as %s now", ref.Session, ref.Machine, target)
 	}
