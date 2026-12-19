@@ -117,3 +117,14 @@ func TestLatestDBWithGlobMetacharacters(t *testing.T) {
 		t.Fatalf("LatestDB(%q) = %q, want %q", bracketed, got, want)
 	}
 }
+
+func TestLatestDBEmptyHomeKeepsWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "queue_3.sqlite"), []byte("cwd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	if got := codexqueue.LatestDB(""); got != "queue_3.sqlite" {
+		t.Fatalf("LatestDB(\"\") = %q, want %q", got, "queue_3.sqlite")
+	}
+}

@@ -65,10 +65,11 @@ func PickLatestCodexQueueDB(home string, names []string) string {
 
 // LatestDB returns the highest-numbered queue_*.sqlite path inside home.
 func LatestDB(home string) string {
-	if home == "" {
-		return ""
+	dir := home
+	if dir == "" {
+		dir = "." // filepath.Glob read "" as the working directory; keep that
 	}
-	entries, err := os.ReadDir(home)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return ""
 	}
