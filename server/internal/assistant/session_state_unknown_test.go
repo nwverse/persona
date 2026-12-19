@@ -6,11 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,6 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 )
 
 // Reproduces the incident where the hub's cached session list lags behind the node:
@@ -41,7 +40,6 @@ func TestAgentReadStaleHubCacheLiveOnNodeReturnsUnknownNotNoAgent(t *testing.T) 
 		_ = json.Unmarshal(raw, &p)
 		return map[string]any{"exists": p.SessionID == liveID}, nil
 	})
-
 	_, err := e.s.toolAgentRead(context.Background(), "box", liveID, 5, "")
 	if err == nil {
 		t.Fatal("expected error when session is absent from hub cache while live on node, got nil")
@@ -74,10 +72,8 @@ func TestAgentReadStaleHubCacheLiveOnNodeReturnsUnknownNotNoAgent(t *testing.T) 
 		}
 	}
 }
-
 func TestFindAgentThreeStateMatrix(t *testing.T) {
 	const targetID = "claude-target-123456"
-
 	t.Run("probe_error_returns_unknown", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -89,7 +85,6 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 			t.Fatalf("expected errAgentStateUnknown on probe error, got: %v", err)
 		}
 	})
-
 	t.Run("sessions_list_error_is_surfaced_not_swallowed", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -113,7 +108,6 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 			}
 		}
 	})
-
 	t.Run("confirmed_missing_only_when_current_connection_listed_and_node_says_false", func(t *testing.T) {
 		ft := newFleetTest(t)
 		ft.f.mu.Lock()
@@ -125,7 +119,6 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 		}
 		ft.s.devs = probe.devs()
 		ft.d.setSessions("mac", nil)
-
 		// Listed connection + node says exists:false -> "no agent".
 		_, _, err := ft.s.findAgent(context.Background(), "mac", targetID)
 		if err == nil || !strings.HasPrefix(err.Error(), "no agent ") || errors.Is(err, errAgentStateUnknown) {
@@ -134,7 +127,6 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 		if probe.calls != 1 {
 			t.Fatalf("sessions.exists calls = %d, want 1", probe.calls)
 		}
-
 		// Current connection not listed -> unknown, without trusting exists:false.
 		ft.d.mu.Lock()
 		ft.d.machines["mac"].unlisted = true
@@ -148,7 +140,6 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 			t.Fatalf("expected 0 sessions.exists calls when connection is unlisted, got %d", probe.calls)
 		}
 	})
-
 	t.Run("privacy_space_filter_stays_no_agent_without_probing_node", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box", proto.Session{
@@ -171,14 +162,11 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 		}
 	})
 }
-
 func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 	const liveID = "claude-live-55555555"
-
 	t.Run("sessionState_three_states", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
-
 		// Unknown when node says exists:true despite cache miss.
 		e.f.answerNode(devicewire.MethodSessionsExists, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"exists": true}, nil
@@ -186,7 +174,6 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		if _, p, err := e.s.sessionState(context.Background(), "box", liveID); err != nil || p != sessionPresenceUnknown {
 			t.Fatalf("got presence=%v err=%v, want sessionPresenceUnknown", p, err)
 		}
-
 		// Confirmed missing when node says exists:false.
 		e.f.answerNode(devicewire.MethodSessionsExists, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"exists": false}, nil
@@ -194,14 +181,12 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		if _, p, err := e.s.sessionState(context.Background(), "box", liveID); err != nil || p != sessionPresenceMissing {
 			t.Fatalf("got presence=%v err=%v, want sessionPresenceMissing", p, err)
 		}
-
 		// Present when cached.
 		e.sessions("box", proto.Session{SessionID: liveID, Status: proto.StatusWorking})
 		if c, p, err := e.s.sessionState(context.Background(), "box", liveID); err != nil || p != sessionPresencePresent || c.SessionID != liveID {
 			t.Fatalf("got sess=%+v presence=%v err=%v, want sessionPresencePresent", c, p, err)
 		}
 	})
-
 	t.Run("interruptLanded_does_not_treat_unknown_as_stopped", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box") // stale cache misses liveID
@@ -211,12 +196,10 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		oldWait, oldEvery := interruptSettleWait, interruptSettleEvery
 		interruptSettleWait, interruptSettleEvery = 60*time.Millisecond, 15*time.Millisecond
 		t.Cleanup(func() { interruptSettleWait, interruptSettleEvery = oldWait, oldEvery })
-
 		if e.s.interruptLanded(context.Background(), "box", liveID) {
 			t.Fatal("interruptLanded returned true when session state was unknown")
 		}
 	})
-
 	t.Run("resolveBotTarget_reports_unknown_not_not_found", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -231,7 +214,6 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 			t.Fatalf("resolveBotTarget collapsed unknown state into agent_not_found: %v", err)
 		}
 	})
-
 	t.Run("todoHasActiveAgent_and_overlap_fail_closed_on_unknown", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -249,7 +231,6 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 			t.Fatalf("todoOverlapState = %q, want %q", got, assistantwire.PlanOverlapTodoStateWorking)
 		}
 	})
-
 	t.Run("taskAgentsReached_stays_unreached_on_unknown_unlisted_agent", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -265,7 +246,6 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 			t.Fatal("taskAgentsReached returned reached=true while unlisted active agent exists on node")
 		}
 	})
-
 	t.Run("assignAgentUnder_returns_unknown_not_not_found", func(t *testing.T) {
 		e := newThreadEnv(t, nil)
 		e.sessions("box")
@@ -284,7 +264,6 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 // refuse with an unknown-state hint and must never call session.stop or session.close.
 func TestStopContinuedTaskAgentsRefusesUnknownUnlistedSession(t *testing.T) {
 	const liveID = "claude-live-33333333"
-
 	cases := []struct {
 		name  string
 		setup func(e *todoEnv)
@@ -330,7 +309,6 @@ func TestStopContinuedTaskAgentsRefusesUnknownUnlistedSession(t *testing.T) {
 			},
 		},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTodoEnv(t, nil)
@@ -344,7 +322,6 @@ func TestStopContinuedTaskAgentsRefusesUnknownUnlistedSession(t *testing.T) {
 				closeCalls.Add(1)
 				return map[string]any{"ok": true}, nil
 			})
-
 			todo := Todo{
 				ID:     "todo_live_unknown",
 				Agents: []TodoAgent{{MachineID: "server", SessionID: liveID}},
@@ -381,7 +358,6 @@ func TestStopContinuedTaskAgentsRefusesUnknownUnlistedSession(t *testing.T) {
 		})
 	}
 }
-
 func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T) {
 	t.Run("task_plan_continues_refuses_unknown_predecessor", func(t *testing.T) {
 		const liveID = "claude-live-77777777"
@@ -405,7 +381,6 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 			Origin: "m1",
 			Agents: []TodoAgent{{MachineID: "box", SessionID: liveID}},
 		})
-
 		args, _ := json.Marshal(map[string]any{
 			"plan_id": "plan_cont_unknown",
 			"tasks": []map[string]any{{
@@ -427,14 +402,12 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 				stopCalls.Load(), closeCalls.Load(), len(e.f.starts))
 		}
 	})
-
 	t.Run("manual_retry_refuses_unlisted_connection_dedicated_workspace", func(t *testing.T) {
 		ft := newFleetTest(t)
 		ft.d.mu.Lock()
 		ft.d.machines["mac"].unlisted = true
 		ft.d.mu.Unlock()
 		ft.d.setSessions("mac", nil)
-
 		doneAt := time.Now().UTC().Add(-time.Minute)
 		cur := Todo{
 			ID:     "todo_retry_unlisted",
@@ -465,7 +438,6 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 			t.Fatalf("expected retryRefused wrapping errAgentStateUnknown, worded without the tasks tool's field: %T (%v)", err, err)
 		}
 	})
-
 	t.Run("stopContinuedTaskAgents_refuses_unlisted_current_connection", func(t *testing.T) {
 		ft := newFleetTest(t)
 		ft.f.mu.Lock()
@@ -480,7 +452,6 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 		ft.d.machines["mac"].unlisted = true
 		ft.d.mu.Unlock()
 		ft.d.setSessions("mac", nil)
-
 		todo := Todo{
 			ID:     "todo_unlisted_conn",
 			Agents: []TodoAgent{{MachineID: "mac", SessionID: "claude-unlisted-9999"}},

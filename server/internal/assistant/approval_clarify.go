@@ -608,7 +608,6 @@ func (s *Service) refreshPreparedStaleness(p *pending) {
 	s.show(ix)
 }
 
-
 func applyPreparedStalenessNotice(ix proto.Interaction, lang i18n.Lang, now time.Time) proto.Interaction {
 	return cardpolicy.ApplyStalenessNotice(ix, lang, now)
 }

@@ -96,7 +96,6 @@ func (h secretsHost) VerifySession(ctx context.Context, machine, sid string, ass
 func (h secretsHost) AssistantCaller(ctx context.Context, machine, session string) bool {
 	return h.s.assistantCaller(ctx, machine, session)
 }
-
 func (h secretsHost) IsGuestSession(ctx context.Context, machine, session string) (bool, error) {
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	return guest, err

@@ -633,6 +633,10 @@ var genericTitleText = lazyre.New(`(?i)^(?:[\s\p{Zs}\p{P}]+|\b(?:` +
 	`处理|探索|总结|跟进|继续|这个|那个|问题|日志|上线前|发布前|只读|新对话|好的|收到|` + // i18n-ignore: as above
 	`お願い|お願いします|確認|調査|調べて|見て|見てください|して|ください|レビュー|修正|続けて|この|それ|問題|対応|了解)*$`) // i18n-ignore: as above
 
+func titleExchangeHasDetail(exchange prompts.SessionTitleExchange) bool {
+	return !genericTitleText.MatchString(exchange.User) || !genericTitleText.MatchString(exchange.Reply) || len(exchange.Contexts) > 0
+}
+
 // makeTitle asks the model for "kind | topic" and falls back to "explore | the first message's first 14 characters".
 // Each way an answer can go wrong gets one more call, within the naming's time: no answer (the call ran out of time,
 // a gateway error: ai.Transient), a reply stopped at max_tokens (half a title even when it has the format: the
