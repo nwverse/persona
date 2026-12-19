@@ -229,7 +229,7 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 // The watch runner routes by canonical configured id; an unknown value must fail at admission rather than park and
 // fail later with an offline/unsupported observation.
 func (s *Service) resolveWaitMachine(ctx context.Context, caller, requested string) (string, error) {
-	return dc.ResolveWaitMachine(caller, requested, s.canonical, func(id string) bool { _, ok := s.fleetMachineByID(id, true); return ok }, s.devs, s.physicalDevices())
+	return dc.ResolveWaitMachine(caller, requested, s.canonical, func(id string) bool { _, ok := s.fleetMachineByID(id, true); return ok }, s.devs, s.logicalHistory().PhysicalDevices())
 }
 
 func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) {

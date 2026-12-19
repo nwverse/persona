@@ -65,7 +65,6 @@ import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.Divider
 import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.LocalContentColor
 import com.pico.spatial.ui.design.NumberBadge
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
@@ -488,6 +487,59 @@ private fun CockpitContent(
                                         },
                                     )
                                 }
+                                val serverSettingsActions = remember(controller) {
+                                    ServerSettingsActions(
+                                        onRefreshUpdates = { gen -> controller.refreshServerUpdates(expectedHubGen = gen) },
+                                        onCheckUpdates = { gen -> controller.checkServerUpdates(expectedHubGen = gen) },
+                                        onStopUpdateCheck = { gen -> controller.stopServerUpdateCheck(expectedHubGen = gen) },
+                                        onStartUpdate = { now, gen, candidate ->
+                                            controller.startServerUpdate(
+                                                now = now,
+                                                expectedHubGen = gen,
+                                                expectedCandidate = candidate,
+                                            )
+                                        },
+                                        onConfirmClientCompatUpdate = { gen, tok, candidate ->
+                                            controller.confirmClientCompatUpdate(
+                                                expectedConfirmToken = tok,
+                                                expectedHubGen = gen,
+                                                expectedCandidate = candidate,
+                                            )
+                                        },
+                                        onDismissClientCompatUpdate = { gen, tok, candidate ->
+                                            controller.dismissClientCompatConfirmation(
+                                                expectedHubGen = gen,
+                                                expectedConfirmToken = tok,
+                                                expectedCandidate = candidate,
+                                            )
+                                        },
+                                        onSetAutoUpdate = { enabled, gen, source ->
+                                            controller.setServerAutoUpdate(
+                                                enabled = enabled,
+                                                expectedHubGen = gen,
+                                                expectedSource = source,
+                                            )
+                                        },
+                                        onCancelUpdate = { gen, target ->
+                                            controller.cancelServerUpdate(expectedHubGen = gen, expectedTarget = target)
+                                        },
+                                        onRefreshDevices = { gen -> controller.refreshPairedDevices(expectedHubGen = gen) },
+                                        onRequestRevokeDevice = { id, gen -> controller.requestRevokePairedDevice(id, expectedHubGen = gen) },
+                                        onConfirmRevokeDevice = { id, gen -> controller.confirmRevokePairedDevice(id, expectedHubGen = gen) },
+                                        onDismissRevokeDevice = { gen -> controller.dismissRevokePairedDevice(expectedHubGen = gen) },
+                                        onRefreshNotifications = { gen -> controller.refreshServerNotifications(expectedHubGen = gen) },
+                                        onSetLowDistraction = { enabled, gen -> controller.setLowDistractionMode(enabled, expectedHubGen = gen) },
+                                        onSaveQuietHours = { enabled, start, end, gen ->
+                                            controller.saveQuietHours(enabled, start, end, expectedHubGen = gen)
+                                        },
+                                        onUpdateQuietHoursDraft = { draft, gen ->
+                                            controller.updateQuietHoursDraft(draft, expectedHubGen = gen)
+                                        },
+                                        onUpdateNotificationPrefs = { input, done, gen ->
+                                            controller.updateServerNotificationPrefs(input = input, done = done, expectedHubGen = gen)
+                                        },
+                                    )
+                                }
                                 SettingsPane(
                                 state = state,
                                 onSelectSection = controller::selectSettingsSection,
@@ -514,6 +566,7 @@ private fun CockpitContent(
                                 sshTunnel = sshTunnel,
                                 sshActions = sshActions,
                                 deskPresetsActions = deskPresetsActions,
+                                serverSettingsActions = serverSettingsActions,
                                 prepareWebViewSession = controller::prepareWebViewSession,
                             )
                             }
@@ -694,7 +747,7 @@ private fun CockpitContent(
         val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
         val assistantSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant
         val agentsSelected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents
-        val unselectedTabInk = if (isSystemInDarkTheme()) Color(0xFFF2F2F2) else Color(0xFF1A1C20)
+        val unselectedTabInk = SpatialPalettes.systemChromeInk(systemDark = isSystemInDarkTheme())
         if (state.workspaceMode != WorkspaceMode.Unpaired) TabBar(followViewpoints = followPoints) {
             item(
                 selected = assistantSelected,
@@ -1024,7 +1077,7 @@ private fun CockpitContextPane(
                     item(key = "all-sessions") {
                         ContextPaneRow(stringResource(R.string.spacepro_all_sessions), selected = false,
                             leading = { SpatialLeadingIcon(R.drawable.ic_lucide_messages_square, tint = PicoTheme.colorScheme.labelSecondary) },
-                            trailing = { SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right) },
+                            trailing = { SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right, tint = PicoTheme.colorScheme.labelTertiary) },
                             onClick = {
                                 controller.selectPrimaryDestination(
                                     PrimaryDestination.Agents,
@@ -1084,7 +1137,7 @@ private fun CockpitContextPane(
                     ContextPaneRow(
                         label = stringResource(R.string.spacepro_section_workspace),
                         selected = false,
-                        leading = { SpatialLeadingIcon(R.drawable.ic_spacepro_folder) },
+                        leading = { SpatialLeadingIcon(R.drawable.ic_spacepro_folder, tint = PicoTheme.colorScheme.labelSecondary) },
                         trailing = {
                             val label = if (workspaceExpanded) R.string.spacepro_collapse else R.string.spacepro_expand
                             Text(stringResource(label), style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelSecondary)

@@ -2693,6 +2693,49 @@ Clients report their errors and crashes only while `features` has `error_reports
 - **What clients put in**: no user content (message text, mail, documents, prompts, notification bodies, file names the user chose), no device ids, account, hub address or machine names; breadcrumbs carry short code-chosen text (a screen's name, a route pattern). The manager scrubs again whatever slips through.
 - **Keeping and retrying**: a client keeps reports locally until it gets a 2xx (a crash is written before the process dies and sent at the next start with `previous_launch`), at most 50 for at most 7 days, and makes each report's `id` once so a retry is recognized.
 
+## Sentry SDK envelopes (feature `telemetry_sdk`, #35621)
+
+An app may send through a stock Sentry SDK (`@sentry/react` in the web app, `sentry-cocoa` on the iPhone) while
+`features` has `telemetry_sdk`: the manager adds it while the operator has configured a Sentry-compatible backend
+(`PERSONA_SENTRY_DSN`, below). The SDK posts each envelope to the Persona server, which forwards it; an app never has
+the backend's address or key, and without the feature it sends nothing.
+
+`POST /api/v1/telemetry/envelope` (full device credentials, `Authorization: Bearer <device token>` like any other
+request: the phone, the web; not the watch, pairing tokens or extension tokens; `server/internal/extmgr/sdk_envelope.go`)
+
+- **Body**: one envelope as the Sentry SDKs write it (a JSON header line, then each item's header line and payload),
+  plain or with `Content-Encoding: gzip`; at most 6 MiB as sent and 20 MiB decompressed (413 beyond, 415 for another
+  encoding, 400 for a body that is not an envelope or has more than 100 items). `Content-Type` is not read. The sizes
+  follow the SDKs' own ceilings (#35663): the browser SDK sends a span batch at 1,000 spans or 5,000,000 estimated
+  bytes, uncompressed where the browser cannot gzip, and an on-error replay segment holds at most 20,000,000 bytes
+  before it is compressed. On the repository's mock data a page load's span batch was 448,630 bytes (20,121 gzipped)
+  and a first replay segment 617,422 bytes (82,951 gzipped).
+- **Items forwarded**: `event`, `transaction`, `span`, `session`, `sessions`, `client_report`, `profile`,
+  `profile_chunk`, and an on-error replay's `replay_event` and `replay_recording` (masked and scrubbed by the app).
+  Any other item (attachments such as screenshots or view hierarchies, feedback, logs,
+  metrics, check-ins) is dropped without an error; an envelope with nothing left is answered as forwarded. The
+  envelope header's `dsn` is dropped: the DSN an SDK needs in order to start is a placeholder of the app's own. An
+  envelope over 64 KiB goes to the backend gzipped.
+- **Limits**: each device at most 120 envelopes and 24 MiB (as sent) a clock minute; beyond that `429` with
+  `Retry-After` and `X-Sentry-Rate-Limits` (`<seconds>::organization`) until the minute is over, which the SDKs
+  honour.
+- **Answers**: `200 {"enabled": true}` forwarded (or nothing in it to forward); `200 {"enabled": false}` no backend
+  is configured (stop sending until a hello has the feature again); `422` the backend refused it for good (any 4xx
+  but 429; never passed on as a 401 or 403, which an app would take for its own credentials), so drop it; `429` from
+  the backend passes on with its `Retry-After` and `X-Sentry-Rate-Limits`; `502` only when it was not forwarded (the
+  backend could not be reached or answered 5xx), so an app may keep it and try again. A 2xx never means "not
+  forwarded" and a 5xx never means "forwarded". Nothing is kept or retried by the server.
+- **What apps put in**: the same rule as error reports: no user content, no device ids, account, hub address or
+  machine names, URLs only as route templates, no console output; `sendDefaultPii` off. The forwarder does not
+  rewrite items (not `release`, `environment` or anything else), and the backend scrubs again.
+- **Errors**: while an app sends through its SDK, it must stop sending its errors to `/api/v1/error-reports`: they
+  would be counted twice. The app's errors are then in the backend project `PERSONA_SENTRY_DSN` names, next to its
+  traces; the error reports an extension takes keep the server's own errors and the apps that do not use the SDK.
+- **Configuration**: `PERSONA_SENTRY_DSN` (`https://<public key>@<host>[:port][/<path>]/<project id>`) in the
+  manager's environment or the `telemetry` block of `hub.json`, next to the OTLP settings
+  (`server/internal/telemetry/envelope.go`). The manager posts to `<host>[/<path>]/api/<project id>/envelope/` with
+  `X-Sentry-Auth` carrying the key. Unset or not a DSN: the feature is not offered.
+
 ## Counts view (#15512)
 
 The counts people see (badges, tab numbers, switcher counts) come from one view per manager, `CountsView` in
@@ -6568,6 +6611,12 @@ while it exports traces itself, about every 10 seconds.
   `status` (`ok`, `error`, `unset`), and attributes by the type of their value in `ints`, `strings` (64 characters at
   most) and `bools`. Every span has a parent: a node only continues a trace its manager handed it (the `trace` field
   of `session.send`), so today the only one is `message.node`.
+- **`message.node`.** The node's part of a `session.send`, from receiving it to the Agent having it
+  (`input_written`), whichever way it goes in. `persona.node.route` says which: `assistant` (the assistant's own
+  session), `terminal`, `codex_app` (a Codex app-server's turn or queue), `runtime`, `outside` (an outside Claude's
+  inbox) or `desktop_app`. Each phase on the way is `persona.node.t.<phase>`, its milliseconds since the node received
+  the send: on a terminal's path `checkpoint_waited`, `typing_locked`, `preflight_done`, `input_written`
+  (`telemetry.NodeSendTiming`; the same marks are the node's `send_timing` lines).
 - **Egress.** A span goes through the node's telemetry egress before it waits: an unlisted name or attribute key, or a
   value of the wrong kind, never leaves the node (`server/internal/telemetry`). The manager checks and exports what
   it takes under `persona-node`.
@@ -6764,7 +6813,7 @@ hub → node requests:
 | `launchers.check` | `{name, model?, host?, purpose?, assistant_turn?, effort?, conversation?, config_dir?}` → `{ok, agent?, model?, answer?, millis?, error?, assistant_turn?}`: a real one-word availability probe. Optional `model` is validated as a model id and forwarded to the CLI or native runtime, to verify a model-family quota limit. A returned model from another family cannot clear that limit; this keeps older nodes/runtimes that ignore the field conservative. `assistant_turn: true` (the main chat readiness probe; capability `launcher_check_assistant_turn`) runs a Claude Code launcher's check as an assistant turn of `conversation` runs: in that conversation's recorded profile (else `config_dir`, else the launcher's own, else Persona's for it; only read, never chosen or saved), with `PERSONA_ASSISTANT=1`, the turn's `ENABLE_TOOL_SEARCH`, the launcher started as the assistant starts it, Persona's own MCP server alone (`--strict-mcp-config`) with the chat's `--tools` / `--allowedTools`, and `--model` / `--effort`; still one word, one turn, nothing saved, no hooks. A tool call the one turn did not run (`error_max_turns`) counts as an answer. The answer says `assistant_turn: true` when it ran so; an older node, or a launcher that is not Claude Code, runs the plain check. Without it the check is unchanged (Settings › Models' Test, launcher health). |
 | `launchers.own_service` | `{agent}` → `{agent, known, own, via?}`: whether the harness (`claude`, `codex`) already has a usable service of its own on this computer (`via`: `login`, `api_key`, `launcher`); others are `known: false`. Cached ten minutes; old nodes return `unknown method`, read as not known |
 | `launchers.models` | `{name, agent_type?, refresh?, host?}` → `{agent, models, effort_rule?, local_default?, locked?, supports_start_service_tier?}`: same as REST `…/launchers/{name}/models` (including `effort_rule`, `AgentModel.effort_options`, `AgentModel.effort_models`, `AgentModel.orchestrator`, and `local_default`); `agent_type` is this launcher's type in the hub config (if omitted, whatever the node detects itself). `host` is the start's host, the machine's default when omitted: where it is an engine runtime that runs only its own launchers, a name it offers is its provider's, whatever launcher of the shell's or of Persona's has the name too (#8140). `launchers.check`, `launchers.model.check` and `session.start.options` take `host` the same way. A node sets `resolved_offered:true` on an alias row when the gateway catalog independently lists its complete `resolved` spelling as a selectable ID. An omitted field leaves this unknown. The manager uses this for legacy sessions and keeps the REST picker rows in their original order. A locally registered external adapter returns its bounded inventory models without running a shell probe; `refresh:true` joins a fresh inventory read. |
-| event `launchers.changed` | node → manager `{}`: an opted-in local adapter's sanitized inventory or stale status changed. The manager invalidates that machine's model cache and refreshes its existing launcher snapshot in the background; this event grants no execution authority and does not restart conversations. |
+| event `launchers.changed` | node → manager `{}`: an opted-in local adapter's sanitized inventory or stale status changed, or a background read of the login shell's launchers found a different list than the one `launchers.list` last answered, the first list a node reads included (`docs/integrations/launchers.md` "Detecting launchers in ~/.zshrc"). The manager invalidates that machine's model cache and refreshes its existing launcher snapshot in the background; this event grants no execution authority and does not restart conversations. |
 | `session.skills` | Manager-owned `{session_id,skill_owner}` → the versioned ordinary Agent catalog above. Derives live Claude terminal launcher/cwd/profile, or the uniquely owning Codex app-server and its actual home/cwd/connection. Reads do not join or resume threads. `session.send` validates explicit leading skill contexts before delivery; Claude receives exact-file instructions, Codex native typed skill input. Plain text requires no catalog. Unsupported nodes must not receive selected references as literal text. |
 | `skills.list` | `{cwd?}` → `{skills: [{name, description, source}]}`: the legacy prepared inventory, unchanged. Optional manager-owned catalog mode `{catalog:true,skill_owner,machine_id,cwd,session_id?,launcher?,runtime?,config_dir?}` → `{catalog_version:1,skills:[{id,name,description?,source}],complete}` resolves the actual supported execution environment; paths stay on the node. The new manager requires `catalog_version:1` so an old node's legacy inventory is not mistaken for a complete runtime catalog. See `docs/assistant/assistant.md` ("Explicit skill mentions"). |
 | `skills.inspect` | `{scope,name,file,cwd,launcher?,config_dir?,skill_owner?,machine_id?}` → one skill's inspection manifest and selected text. The Manager supplies the Assistant directory and resolved launcher configuration. The Node looks up `name` in the requested catalog and keeps physical paths local. |
