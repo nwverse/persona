@@ -19,19 +19,19 @@ func TestKBToolTruthfulnessGuard(t *testing.T) {
 		}, []string{"未拿到知识库工具", "连不上", "JSON-RPC", "personad"}},
 		{"standard-zh", func() string {
 			return RenderAssistantClaudeMD(AssistantClaudeMD{Language: "zh-Hans"})
-		}, []string{"未拿到知识库工具", "知识库连不上", "JSON-RPC", "personad"}},
+		}, []string{"缺失须明说", "谎称故障", "JSON-RPC", "personad"}},
 		{"standard-en", func() string {
 			return RenderAssistantClaudeMD(AssistantClaudeMD{Language: "English"})
-		}, []string{"knowledge-base tools were not provided", "unreachable", "JSON-RPC", "personad"}},
+		}, []string{"say so", "fake an outage", "JSON-RPC", "personad"}},
 		{"standard-ja", func() string {
 			return RenderAssistantClaudeMD(AssistantClaudeMD{Language: "日本語"})
-		}, []string{"ナレッジベースツールが渡されていない", "接続不能", "JSON-RPC", "personad"}},
+		}, []string{"正直に述べ", "障害の嘘", "JSON-RPC", "personad"}},
 		{"space-zh", func() string {
 			return RenderAssistantSpaceClaudeMD(AssistantSpaceClaudeMD{Language: "zh-Hans"})
-		}, []string{"未拿到知识库工具", "知识库连不上", "JSON-RPC", "personad"}},
+		}, []string{"缺失须明说", "谎称故障", "JSON-RPC", "personad"}},
 		{"space-en", func() string {
 			return RenderAssistantSpaceClaudeMD(AssistantSpaceClaudeMD{Language: "English"})
-		}, []string{"knowledge-base tools were not provided", "unreachable", "JSON-RPC", "personad"}},
+		}, []string{"say so", "fake an outage", "JSON-RPC", "personad"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

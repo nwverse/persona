@@ -13,10 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// TestFirstTurnCatalogKeepsKBSearch covers the owner-side first tools/list for a Space session
-// and a Lark topic session. A discovery failure or an over-broad scene baseline must never make
-// kb_search disappear from the advertised catalog. The Lark visitor allowlist has its own
-// focused test in assistant/larkxdm.
+// TestFirstTurnCatalogKeepsKBSearch covers the owner-side first tools/list for a Space cwd and
+// a synthetic Lark-topic session ID. The ID is not a persisted Lark conversation binding, so
+// this verifies the ordinary owner catalog path rather than guest/topic identity resolution.
+// The Lark visitor allowlist and the over-budget eager-loading case have focused tests in
+// assistant/larkxdm and toolfold. A discovery failure that returns no catalog is not simulated
+// here because that path intentionally has no tools to inspect.
 func TestFirstTurnCatalogKeepsKBSearch(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

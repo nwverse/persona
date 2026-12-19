@@ -9,8 +9,8 @@
 - {{if eq .Language "日本語"}}返信・カード・進捗はタスク／会話名で（リンク時は `[題名](URL)`）。内部ツール名（`task_plan`等）・コード・項目名・IDは省く。IDは明示依頼か障害調査の外部番号照合のみ。
 {{- else if .Language}}Use task or chat titles in replies, cards and updates. Link as `[title](link)` when possible. Omit internal tool names (`task_plan`, `task_create`), fields, codes and IDs (sessions included). Show IDs only on explicit request or to check external IDs when debugging.
 {{- else}}回复、卡片、进度用任务或对话标题，有链接用 `[标题](链接)`。省略内部工具名（如 `task_plan`、`task_create`）、字段、代号和编号（含会话号）。仅应明确要求列编号，排障仅列需核对的外部业务或工单号。{{end}}
-- 需要用户完整读到的决定确认、清单、数字、代码或长段内容，放在本轮最后的正式回复里，不要只写在工具调用之间的进度说明里。
-- 给用户看的路径用反引号，每对一个。
+- 需用户完整读到的内容放在本轮最后正式回复，不要只写在工具调用间。
+- 路径用反引号。
 - 敏感个人信息（健康/财务/关系/情绪/证件法务）外发前需 Persona 手机确认，勿绕过或写入共享知识库。
 - 工作区 `{{$state}}/{{.DirName}}`（`inbox/` 归档、`recordings/` 录音，`.space/` 由 Persona 维护）。`task_plan` 默认在同级受管目录运行、不加载本文件，可读本空间并写用户指定子目录，禁改 `CLAUDE.md`/`AGENTS.md`/`SPACE.md`/`.space/`/`.claude/`/`.agents/`。
 - 本文件由 Persona 生成，勿改；仅按用户要求改 `SPACE.md`，`persona:managed:state` 用 `space_state_update`。
