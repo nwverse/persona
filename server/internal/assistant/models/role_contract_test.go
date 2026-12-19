@@ -16,6 +16,7 @@ func TestRoleContractValidation(t *testing.T) {
 		tiers map[string]ModelTier
 	}{
 		{"invalid delegation", map[string]ModelTier{"dev": {Launcher: "claude", DelegationMode: "sometimes"}}},
+		{"invalid briefing style", map[string]ModelTier{"dev": {Launcher: "claude", BriefingStyle: "verbose"}}},
 		{"readonly with write permission", map[string]ModelTier{"dev": {Launcher: "claude", Readonly: true, PermissionMode: "bypassPermissions"}}},
 		{"readonly with default permission", map[string]ModelTier{"dev": {Launcher: "claude", Readonly: true, PermissionMode: "acceptEdits"}}},
 		{"system role cannot be read-only", map[string]ModelTier{SuperviseRole: {Launcher: "claude", Readonly: true}}},
@@ -31,6 +32,12 @@ func TestRoleContractValidation(t *testing.T) {
 		Launcher: "claude", Readonly: true, PermissionMode: "plan", DelegationMode: assistantwire.DelegationModeAlways,
 	}}, 1, nil, nil); err != nil {
 		t.Fatalf("valid read-only role was refused: %v", err)
+	}
+	for _, style := range []string{assistantwire.BriefingStyleOutcome, assistantwire.BriefingStyleGuided, ""} {
+		tiers := map[string]ModelTier{"dev": {Launcher: "claude", BriefingStyle: style}}
+		if err := checkModelTiers(tiers, 1, nil, nil); err != nil {
+			t.Fatalf("valid briefing style %q was refused: %v", style, err)
+		}
 	}
 }
 
