@@ -13,6 +13,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestAnchorTodoSpaceChecksConversationSources(t *testing.T) {
+	s, _ := newTestService(t, newFakeHub())
+	s.convSpaces.learnLocked("a", "space-a")
+	s.convSpaces.learnLocked("b", "space-b")
+	putTodo(s, Todo{ID: "t1", ConversationID: "a", Origin: "a", Supervision: &Supervision{Supervisor: "a"}})
+	if space, ok := s.anchorTodoSpace(context.Background(), "t1"); space != "space-a" || !ok {
+		t.Fatalf("agreeing sources: got %q,%v", space, ok)
+	}
+	putTodo(s, Todo{ID: "t2", ConversationID: "a", Origin: "b"})
+	if _, ok := s.anchorTodoSpace(context.Background(), "t2"); ok {
+		t.Fatal("conflicting Origin and ConversationID were admitted")
+	}
+}
+
 // Track conversations stay isolated while the main space keeps its snapshot.
 func TestContextOfATrackConversationIsItsOwn(t *testing.T) {
 	f := newFakeHub().withMachine()

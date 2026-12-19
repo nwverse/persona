@@ -97,6 +97,11 @@ func Delete(ctx context.Context, repo Repository, spaceSlug, id string, baseRevi
 	return mapStoreError(repo.DeleteSpaceAnchor(ctx, spaceSlug, id, baseRevision))
 }
 
+// MaxStoredPayloadBytes is the raw JSONB read guard. PostgreSQL expands JSONB whitespace when it returns a row, so
+// this is deliberately wider than the canonical 2048-byte write limit; Validate applies that canonical limit after
+// decoding.
+const MaxStoredPayloadBytes = 4096
+
 // Active returns the active row decoded and validated against the space's current bindings. ok=false means there is
 // no active card. A damaged row returns ErrDirty; callers must not fall back to derivation as if it were absent.
 func Active(ctx context.Context, repo Repository, spaceSlug string, boundProjects []string) (Card, bool, error) {
@@ -108,8 +113,8 @@ func Active(ctx context.Context, repo Repository, spaceSlug string, boundProject
 	if err != nil {
 		return Card{}, true, err
 	}
-	if len(row.Payload) > MaxCardBytes {
-		return Card{}, true, fmt.Errorf("%w: payload is larger than %d bytes", ErrDirty, MaxCardBytes)
+	if len(row.Payload) > MaxStoredPayloadBytes {
+		return Card{}, true, fmt.Errorf("%w: payload is larger than %d raw bytes", ErrDirty, MaxStoredPayloadBytes)
 	}
 	if err := Validate(c, boundProjects); err != nil {
 		return Card{}, true, fmt.Errorf("%w: %w", ErrDirty, err)

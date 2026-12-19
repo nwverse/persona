@@ -126,6 +126,36 @@ func TestDeriveDecisionsOwnerAcceptedAndTodoSpaceFilter(t *testing.T) {
 	}
 }
 
+func TestDeriveClipsAndBudgetsLongBoundaries(t *testing.T) {
+	knowledge, opt := deriveFixture()
+	projects := knowledge.Projects.(*fakeProjects)
+	projects.projects["p1"].Pinned = strings.Repeat("p", 1000)
+	projects.projects["p1"].Goal = strings.Repeat("g", 1000)
+	mem := knowledge.Memory.(*fakeMemory)
+	for i := 0; i < MaxBoundaries; i++ {
+		id := "todo-long-" + string(rune('a'+i))
+		mem.decisions["p1"] = append(mem.decisions["p1"], kb.ProjectMemoryRecord{
+			ID: "decision-" + id, TodoID: id, Type: kb.ProjectMemoryDecision,
+			Decision: strings.Repeat("d", 1000), Verification: kb.ProjectMemoryAccepted,
+		})
+	}
+	c, ok := Derive(context.Background(), knowledge, opt)
+	if !ok || len(c.Boundaries) == 0 {
+		t.Fatalf("long boundaries produced no card: %+v", c)
+	}
+	for _, b := range c.Boundaries {
+		if len(b.Text) > MaxBoundaryBytes {
+			t.Fatalf("boundary is %d bytes, want <= %d", len(b.Text), MaxBoundaryBytes)
+		}
+	}
+	if len(c.Goal) > MaxGoalBytes {
+		t.Fatalf("goal is %d bytes", len(c.Goal))
+	}
+	if out, fits := Render(c, nil); !fits {
+		t.Fatalf("derived card does not fit after boundary budgeting (%d bytes):\n%s", len(out), out)
+	}
+}
+
 func TestDeriveRelationsCoverEveryBindingWhileProjectsListFive(t *testing.T) {
 	knowledge, opt := deriveFixture()
 	opt.Projects = []string{"p1", "p2", "p3", "p4", "p5", "p6"}

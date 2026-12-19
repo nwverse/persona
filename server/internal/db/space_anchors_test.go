@@ -64,6 +64,9 @@ func TestSpaceAnchorsCASLimitAndActiveSwitch(t *testing.T) {
 			t.Fatalf("create %d: %v", i, err)
 		}
 	}
+	if _, err := d.SaveSpaceAnchor(ctx, anchorRow("second", false), 0); !errors.Is(err, ErrSpaceAnchorConflict) {
+		t.Fatalf("base 0 duplicate at the eight-card limit: got %v, want conflict", err)
+	}
 	if _, err := d.SaveSpaceAnchor(ctx, anchorRow("over-limit", false), 0); !errors.Is(err, ErrSpaceAnchorLimit) {
 		t.Fatalf("ninth card: got %v, want limit", err)
 	}

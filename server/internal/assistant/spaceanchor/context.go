@@ -108,6 +108,36 @@ func deriveOptions(slug string, current Space, spaces []Space,
 	}
 }
 
+// ConversationSpace is one conversation's resolved discussion space. Known=false covers missing, unknown and
+// ambiguous resolutions. Its fields are unexported so the application package adds no exported-field record.
+type ConversationSpace struct {
+	space string
+	known bool
+}
+
+// NewConversationSpace bundles one resolved conversation space for ResolveTodoSpace.
+func NewConversationSpace(space string, known bool) ConversationSpace {
+	return ConversationSpace{space: space, known: known}
+}
+
+// ResolveTodoSpace agrees the spaces of a todo's ConversationID, Origin and Supervisor. No identities means an
+// unscoped/main todo; any unknown identity or disagreement, including "" versus a named space, fails closed.
+func ResolveTodoSpace(rows []ConversationSpace) (string, bool) {
+	if len(rows) == 0 {
+		return "", true
+	}
+	first := rows[0]
+	if !first.Known {
+		return "", false
+	}
+	for _, row := range rows[1:] {
+		if !row.Known || row.Space != first.Space {
+			return "", false
+		}
+	}
+	return first.Space, true
+}
+
 func findSpace(spaces []Space, slug string) (Space, bool) {
 	for _, sp := range spaces {
 		if sp.Slug == slug {

@@ -125,6 +125,11 @@ func (h HTTP) put(w http.ResponseWriter, r *http.Request, space Space) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("invalid anchor revision"))
 		return
 	}
+	if meta.BaseRevision < 0 || meta.ExpectedRevision < 0 ||
+		meta.BaseRevision > 0 && meta.ExpectedRevision > 0 && meta.BaseRevision != meta.ExpectedRevision {
+		apierr.Write(w, http.StatusBadRequest, errors.New("base_revision and expected_revision must be non-negative and agree"))
+		return
+	}
 	base := meta.BaseRevision
 	if base == 0 {
 		base = meta.ExpectedRevision

@@ -126,30 +126,31 @@ func (s *Service) anchorContext(ctx context.Context, slug string) string {
 		TodoSpace: s.anchorTodoSpace, Logf: s.logf})
 }
 
-// anchorTodoSpace resolves a memory todo through its explicit space links first and its conversation second. Several
-// different linked spaces, a missing todo and an unknown conversation all fail closed.
+// anchorTodoSpace resolves the todo's conversation identities through the same conversation-space registry the
+// rest of the assistant uses. Code-workspace Todo.Spaces are deliberately not discussion-space evidence. Missing
+// identities, unknown conversations and any disagreement between ConversationID, Origin and Supervisor fail closed.
 func (s *Service) anchorTodoSpace(ctx context.Context, id string) (string, bool) {
 	t, ok, err := s.todo(ctx, id)
 	if err != nil || !ok {
 		return "", false
 	}
-	spaces := map[string]bool{}
-	for _, link := range t.Spaces {
-		if link.Space != "" {
-			spaces[link.Space] = true
+	var ids []string
+	for _, conversation := range []string{t.ConversationID, t.Origin} {
+		if conversation != "" {
+			ids = append(ids, conversation)
 		}
 	}
-	if len(spaces) > 1 {
-		return "", false
+	if t.Supervision != nil && t.Supervision.Supervisor != "" {
+		ids = append(ids, t.Supervision.Supervisor)
 	}
-	if len(spaces) == 1 {
-		for space := range spaces {
-			return space, true
-		}
-	}
-	conversation := cmp.Or(t.ConversationID, t.Origin)
-	if conversation == "" {
+	if len(ids) == 0 {
 		return "", true
 	}
-	return s.conversationSpace(ctx, conversation)
+	told := s.conversationSpaces(ctx, ids)
+	rows := make([]spaceanchor.ConversationSpace, 0, len(ids))
+	for _, conversation := range ids {
+		row := told[conversation]
+		rows = append(rows, spaceanchor.NewConversationSpace(row.space, row.known))
+	}
+	return spaceanchor.ResolveTodoSpace(rows)
 }

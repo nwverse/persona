@@ -33,6 +33,26 @@ func TestHTTPPutOversizedCardReturns413(t *testing.T) {
 	}
 }
 
+func TestHTTPPutRejectsInvalidRevisionCombinations(t *testing.T) {
+	h := NewHTTP(func() any { return &contextRepo{} }, func(_ context.Context, slug string) (Space, bool) {
+		return Space{Slug: slug}, true
+	}, nil, nil)
+	for _, body := range []string{
+		`{"title":"T","goal":"G","base_revision":-1}`,
+		`{"title":"T","goal":"G","expected_revision":-2}`,
+		`{"title":"T","goal":"G","base_revision":3,"expected_revision":4}`,
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/assistant/tracks/space-a/anchors/card-1", strings.NewReader(body))
+		req.SetPathValue("slug", "space-a")
+		req.SetPathValue("id", "card-1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("body %s: status %d, want 400", body, rec.Code)
+		}
+	}
+}
+
 func TestHTTPStoreErrorStatuses(t *testing.T) {
 	h := HTTP{}
 	for _, tc := range []struct {

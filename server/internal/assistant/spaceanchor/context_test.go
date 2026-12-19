@@ -104,6 +104,46 @@ func containsAll(s string, parts ...string) bool {
 	return true
 }
 
+func TestResolveTodoSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []ConversationSpace
+		want string
+		ok   bool
+	}{
+		{"no identities", nil, "", true},
+		{"all agree", []ConversationSpace{NewConversationSpace("space-a", true), NewConversationSpace("space-a", true), NewConversationSpace("space-a", true)}, "space-a", true},
+		{"unscoped agrees", []ConversationSpace{NewConversationSpace("", true), NewConversationSpace("", true)}, "", true},
+		{"unknown", []ConversationSpace{NewConversationSpace("space-a", true), NewConversationSpace("", false)}, "", false},
+		{"different spaces", []ConversationSpace{NewConversationSpace("space-a", true), NewConversationSpace("space-b", true)}, "", false},
+		{"main versus space", []ConversationSpace{NewConversationSpace("", true), NewConversationSpace("space-a", true)}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ResolveTodoSpace(tc.rows)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("got %q,%v want %q,%v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestContextAssemblesActiveCardAndOtherTitles(t *testing.T) {
+	active := activeFixture(t)
+	other, err := rowFromCard(Card{ID: "card-2", Title: "Alternate title", Goal: "Other goal"}, "space-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &contextRepo{active: active, rows: []db.SpaceAnchor{*active, other}}
+	req := ContextRequest{Slug: "space-a", ContextSpace: "space-a", Store: repo,
+		Spaces: []Space{{Slug: "space-a", Projects: []string{"persona"}, ContextMode: "track"}}}
+	out := Context(context.Background(), req)
+	for _, want := range []string{"Current goal", "Ship the increment", "Alternate title", "Other anchors", "latest original message wins"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("assembled context lacks %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestContextWrongSpaceRowNeverInjects(t *testing.T) {
 	row := activeFixture(t)
 	row.SpaceSlug = "space-b"

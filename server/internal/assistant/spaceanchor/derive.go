@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ProjectStore is the read side of the KB needed for derivation. *kb.Store implements it.
@@ -56,7 +57,7 @@ func Derive(ctx context.Context, knowledge Knowledge, opt DeriveOptions) (Card, 
 		}
 	}
 	if p := loaded[projects[0]]; p != nil {
-		c.Goal = p.Goal
+		c.Goal = textfmt.ClipBytes(p.Goal, MaxGoalBytes)
 		if c.Title == "" {
 			c.Title = p.Name
 		}
@@ -70,10 +71,11 @@ func Derive(ctx context.Context, knowledge Knowledge, opt DeriveOptions) (Card, 
 	}
 	// Pinned facts come only from the default project and never from a project shared with another denying space.
 	if p := loaded[projects[0]]; p != nil && p.Pinned != "" && !sensitive[projects[0]] {
-		c.Boundaries = append(c.Boundaries, Boundary{Text: p.Pinned, Source: "projects/" + projects[0] + "#pinned"})
+		c.Boundaries = append(c.Boundaries, Boundary{Text: clipDerivedBoundary(p.Pinned), Source: "projects/" + projects[0] + "#pinned"})
 	}
 	c.Boundaries = appendDecisionBoundaries(ctx, knowledge, opt, allProjects, sensitive, c.Boundaries)
 	c.Relations = deriveRelations(ctx, knowledge, opt, allProjects, loaded)
+	c.Boundaries = fitDerivedBoundaries(c)
 	return c, true
 }
 
@@ -154,7 +156,7 @@ func appendDecisionBoundaries(ctx context.Context, knowledge Knowledge, opt Deri
 			default:
 				continue
 			}
-			b := Boundary{Text: text, Source: "todo/" + r.TodoID}
+			b := Boundary{Text: clipDerivedBoundary(text), Source: "todo/" + r.TodoID}
 			key := b.Source + "\x00" + b.Text
 			if seen[key] {
 				continue
@@ -276,4 +278,26 @@ func boundFirst(projects []string, limit int) []string {
 		}
 	}
 	return out
+}
+
+// clipDerivedBoundary keeps one derived provenance line within the write-side boundary byte bound without cutting
+// UTF-8 in the middle.
+func clipDerivedBoundary(text string) string {
+	return textfmt.ClipBytes(strings.TrimSpace(text), MaxBoundaryBytes)
+}
+
+// fitDerivedBoundaries adds candidates in priority order only while the whole card still renders within its
+// independent 2048-byte budget. Render may drop relation names/relations to make room, but never cuts a boundary; a
+// candidate that still does not fit is skipped in favor of the next, shorter one.
+func fitDerivedBoundaries(c Card) []Boundary {
+	candidates := c.Boundaries
+	kept := make([]Boundary, 0, len(candidates))
+	for _, b := range candidates {
+		trial := c
+		trial.Boundaries = append(append([]Boundary{}, kept...), b)
+		if _, ok := Render(trial, nil); ok {
+			kept = append(kept, b)
+		}
+	}
+	return kept
 }

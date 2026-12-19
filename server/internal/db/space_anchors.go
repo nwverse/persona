@@ -99,6 +99,17 @@ func (d *DB) SaveSpaceAnchor(ctx context.Context, a SpaceAnchor, baseRevision in
 			return err
 		}
 		if baseRevision == 0 {
+			// An existing id is a creation conflict even when the space already has eight cards: conflict semantics
+			// must not depend on which limit the request hits first.
+			var existing int
+			err := tx.QueryRow(ctx, `SELECT 1 FROM assistant_space_anchors WHERE space_slug = $1 AND id = $2`,
+				a.SpaceSlug, a.ID).Scan(&existing)
+			if err == nil {
+				return ErrSpaceAnchorConflict
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
 			var count int
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM assistant_space_anchors WHERE space_slug = $1`,
 				a.SpaceSlug).Scan(&count); err != nil {
