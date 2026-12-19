@@ -641,8 +641,8 @@ func (o DBOverride) TurnExecutionExists(ctx context.Context, machine, session, c
 	return o.DB.TurnExecutionExists(ctx, machine, session, clientMsgID)
 }
 
-// WaitErrStore is a DBOverride fake that simulates a store outage on supervision writes and turn-execution checks
-// while treating conversations as non-deleted.
+// WaitErrStore is a DBOverride fake that simulates a store outage on supervision writes, turn-execution checks,
+// and settings reads/writes while treating conversations as non-deleted.
 type WaitErrStore struct{}
 
 func (WaitErrStore) PutTodoSupervision(context.Context, db.TodoSupervisionRow) error {
@@ -655,4 +655,12 @@ func (WaitErrStore) ConversationDeletion(context.Context, string, string) (json.
 
 func (WaitErrStore) TurnExecutionExists(context.Context, string, string, string) (bool, error) {
 	return false, errors.New("injected store outage")
+}
+
+func (WaitErrStore) Setting(context.Context, string, any) (bool, error) {
+	return false, errors.New("injected store outage")
+}
+
+func (WaitErrStore) PutSetting(context.Context, string, any) error {
+	return errors.New("injected store outage")
 }
