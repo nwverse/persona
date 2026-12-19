@@ -111,3 +111,41 @@ func TestWorkspaceMergeProofRequiresCurrentDeliveryBinding(t *testing.T) {
 		t.Fatalf("merge history or refusal lost: %+v", saved)
 	}
 }
+
+func TestReclaimDeadLetterStopsAutomaticCandidates(t *testing.T) {
+	st := backendDB(t)
+	ctx := t.Context()
+	const todo, op = "backend", "op_blocked"
+	backendPlan(t, st, op, nil)
+	r, err := st.BeginTaskWorkspace(ctx, todo, op, "assistant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.State = "failed"
+	if _, err := st.SaveTaskWorkspaceResult(ctx, todo, op, r.Revision, *r); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := st.UpdateTodo(ctx, todo, nil, nil, new(true), now); err != nil {
+		t.Fatal(err)
+	}
+	window := taskworkspace.ReclaimWindow{Setting: taskworkspace.RetentionSetting{Since: now.Add(-time.Hour)}, Cutoff: now}
+	for i := 0; i < 8; i++ {
+		rows, err := st.ReclaimCandidates(ctx, "assistant", window)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("attempt %d: %v %v", i, rows, err)
+		}
+		p := taskworkspace.Failure("inspection_failed", "reclaim", op, "web", "checkout")
+		p.Reason = "output_limit"
+		if err := st.SaveWorkspaceReclaim(ctx, rows[0], taskworkspace.Record{Error: p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows, err := st.ReclaimCandidates(ctx, "assistant", window); err != nil || len(rows) != 0 {
+		t.Fatalf("scheduled dead letter: %v %v", rows, err)
+	}
+	saved, err := st.TaskWorkspace(ctx, todo, op)
+	if err != nil || saved == nil || !saved.ReclaimPaused(now) || saved.ReclaimError == nil || saved.ReclaimError.Reason != "output_limit" || saved.ReclaimError.Path != "checkout" {
+		t.Fatalf("lost dead letter: %+v %v", saved, err)
+	}
+}

@@ -61,3 +61,36 @@ func (s StorageTask) Snapshot() (r *Record, title string, closedAt time.Time, re
 func ClaimAttempt(r Record) int64 {
 	return max(r.ReclaimClaim.Attempt, -r.ReclaimClaim.Attempt)
 }
+
+// ReclaimFailures belongs to one completion. Reopening and closing the task
+// starts a new retry budget without changing the workspace lifecycle state.
+type ReclaimFailures struct {
+	ClosedAt   time.Time `json:"closed_at"`
+	Count      int       `json:"count"`
+	DeadLetter bool      `json:"dead_letter,omitempty"`
+}
+
+const reclaimFailureLimit = 8
+
+func (r Record) ReclaimPaused(closed time.Time) bool {
+	f := r.ReclaimFailures
+	return r.ReclaimClaim == nil && f != nil && f.ClosedAt.Equal(closed) && f.DeadLetter
+}
+
+// Pending claims must keep replaying until the Node acknowledges the fence.
+func (r *Record) TrackReclaimResult(closed time.Time) {
+	if r.ReclaimClaim != nil {
+		return
+	}
+	if r.ReclaimError == nil || r.ReclaimError.Code == "reclaim_cancelled" {
+		r.ReclaimFailures = nil
+		return
+	}
+	f := r.ReclaimFailures
+	if f == nil || !f.ClosedAt.Equal(closed) {
+		f = &ReclaimFailures{ClosedAt: closed}
+	}
+	f.Count++
+	f.DeadLetter = f.Count >= reclaimFailureLimit
+	r.ReclaimFailures = f
+}

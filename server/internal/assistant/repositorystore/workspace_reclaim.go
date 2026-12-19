@@ -42,6 +42,9 @@ func (d *Store) ReclaimCandidates(ctx context.Context, manager string, window ta
 			if err := json.Unmarshal(raw, &r); err != nil {
 				return err
 			}
+			if r.ReclaimPaused(closed) {
+				continue
+			}
 			r.InferLegacyOrigins()
 			r.Revision = revision
 			candidates = append(candidates, taskworkspace.NewReclaimCandidate(r, closed))
@@ -91,7 +94,7 @@ func (d *Store) claimWorkspaceReclaim(ctx context.Context, candidate taskworkspa
 			return err
 		}
 		_, closedAt := candidate.Snapshot()
-		eligible := window.Includes(closedAt)
+		eligible := window.Includes(closedAt) && !r.ReclaimPaused(closedAt)
 		if selected != nil {
 			var currentEpoch int64
 			if err := tx.QueryRow(ctx, `SELECT reopen_epoch FROM todos WHERE id=$1`, r.Plan.Source.TodoID).Scan(&currentEpoch); err != nil {
@@ -150,6 +153,7 @@ func (d *Store) SaveWorkspaceReclaim(ctx context.Context, candidate taskworkspac
 		if err != nil {
 			return err
 		}
+		selected := r.ReclaimClaim != nil && r.ReclaimClaim.Attempt < 0
 		r.ReclaimError = reply.Error
 		if r.ReclaimClaim != nil && reply.ReclaimAttempt == taskworkspace.ClaimAttempt(*r) &&
 			reply.OperationID == r.OperationID && reply.NodeOperationID == r.OperationID && reply.WorkspaceID == r.WorkspaceID &&
@@ -168,6 +172,10 @@ func (d *Store) SaveWorkspaceReclaim(ctx context.Context, candidate taskworkspac
 			}
 			r.NodeOperationID, r.ReclaimClaim = reply.NodeOperationID, nil
 			r.Revision++
+		}
+		if !selected || r.ReclaimError == nil {
+			_, closed := candidate.Snapshot()
+			r.TrackReclaimResult(closed)
 		}
 		return writeTaskWorkspace(ctx, tx, r)
 	})

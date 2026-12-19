@@ -62,7 +62,7 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 		return e.reclaimProblem("identity_mismatch", "", root)
 	}
 	_, rootErr := os.Lstat(root)
-	missingRoot := errors.Is(rootErr, os.ErrNotExist) && j.Cleanup != nil
+	missingRoot := errors.Is(rootErr, os.ErrNotExist) && (j.Cleanup != nil || e.ownershipProblem(root) == "workspace_drift")
 	if !missingRoot {
 		if code := e.ownershipProblem(root); code != "" {
 			return e.reclaimProblem(code, "", root)
@@ -76,14 +76,16 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 		if !e.sameGitDir(r) || r.WorkspaceOrigin() == repository.WorkspaceOriginBorrowedLocal {
 			return e.reclaimProblem("identity_mismatch", r.RepoID, r.Path)
 		}
-		if j.Cleanup != nil && !r.Removed {
-			if _, err := os.Lstat(r.Path); errors.Is(err, os.ErrNotExist) {
-				fields, err := managedworkspace.WorktreeList(ctx, r.CommonDir)
-				if err == nil && !managedworkspace.Listed(fields, r.Path) {
-					r.Removed = true // removal finished before its progress write
-					j.Cleanup.ReleasedBytes = nil
-				}
+		if _, err := os.Lstat(r.Path); !r.Removed && errors.Is(err, os.ErrNotExist) && e.ownershipProblem(r.Path) == "workspace_drift" {
+			fields, err := managedworkspace.WorktreeList(ctx, r.CommonDir)
+			if err != nil || !missingCheckoutConfirmed(fields, r.Path) || e.ownershipProblem(r.Path) != "workspace_drift" {
+				return e.reclaimProblem("workspace_drift", r.RepoID, r.Path)
 			}
+			if j.Cleanup == nil {
+				j.Cleanup = &taskworkspace.CleanupResult{RetainedPaths: []string{}}
+			}
+			j.Cleanup.ReleasedBytes = nil
+			r.Removed = true
 		}
 		if r.Removed {
 			if _, err := os.Lstat(r.Path); !errors.Is(err, os.ErrNotExist) {
@@ -91,8 +93,8 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 			}
 			continue
 		}
-		if code := e.checkReclaimCheckout(ctx, r); code != "" {
-			return e.reclaimProblem(code, r.RepoID, r.Path)
+		if problem := e.checkReclaimCheckout(ctx, r); problem != nil {
+			return problem
 		}
 		if code := e.proveReclaimHead(ctx, r, merges, true); code != "" {
 			return e.reclaimProblem(code, r.RepoID, r.Path)
@@ -120,8 +122,8 @@ func (e *Executor) reclaimCheckouts(ctx context.Context, merges []taskworkspace.
 		// A network check or removal of a sibling may have taken time. Git's
 		// own final check will also refuse a dirty or locked worktree.
 		head := r.CurrentHead
-		if code := e.checkReclaimCheckout(ctx, r); code != "" {
-			return e.reclaimProblem(code, r.RepoID, r.Path)
+		if problem := e.checkReclaimCheckout(ctx, r); problem != nil {
+			return problem
 		}
 		if r.CurrentHead != head {
 			return e.reclaimProblem("workspace_drift", r.RepoID, r.Path)
@@ -214,15 +216,37 @@ func (e *Executor) finishReclaimRoot() (*taskworkspace.Problem, *int64) {
 	return nil, released
 }
 
-func (e *Executor) checkReclaimCheckout(ctx context.Context, r *taskworkspace.Instance) string {
+// An external deletion may leave a prunable Git registration. Retain the
+// common store and branch, and never prune other worktrees or a locked entry.
+func missingCheckoutConfirmed(fields []string, checkout string) bool {
+	if !managedworkspace.Listed(fields, checkout) {
+		return true
+	}
+	match, prunable := false, false
+	for _, field := range fields {
+		if path, ok := strings.CutPrefix(field, "worktree "); ok {
+			match = managedworkspace.GitPath(path) == checkout
+		} else if match {
+			if field == "locked" || strings.HasPrefix(field, "locked ") {
+				return false
+			}
+			prunable = prunable || field == "prunable" || strings.HasPrefix(field, "prunable ")
+		}
+	}
+	return prunable
+}
+
+func (e *Executor) checkReclaimCheckout(ctx context.Context, r *taskworkspace.Instance) *taskworkspace.Problem {
 	if code := e.inspectCheckout(ctx, r); code != "" {
-		return code
+		return e.reclaimProblem(code, r.RepoID, r.Path)
 	}
-	code := managedworkspace.ReclaimProblem(ctx, r.Path, r.CommonDir)
-	if code == "" {
-		r.Dirty, r.Error = false, nil
+	if code, reason := managedworkspace.CheckReclaim(ctx, r.Path, r.CommonDir); code != "" {
+		problem := e.reclaimProblem(code, r.RepoID, r.Path)
+		problem.Reason = reason
+		return problem
 	}
-	return code
+	r.Dirty, r.Error = false, nil
+	return nil
 }
 
 func (e *Executor) proveReclaimHead(ctx context.Context, r *taskworkspace.Instance, merges []taskworkspace.MergeProof, allowFetch bool) string {
