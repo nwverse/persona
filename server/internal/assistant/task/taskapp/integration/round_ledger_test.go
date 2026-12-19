@@ -760,3 +760,65 @@ func TestCloseWaitsForTheOwnersResultRelease(t *testing.T) {
 		t.Fatalf("a review after the close: state=%q err=%v res=%s", state, err, res)
 	}
 }
+
+// TestRecheckOvertakenByAParkAppliesNothing: a Re-check reads the task, and its supervisor parks the task while the
+// Re-check is still judging (held at its read of the task's run). A park writes a review without a new rework round, so
+// the Re-check's judgment is of a round that is over: it applies nothing, says so, and the task stays parked.
+func TestRecheckOvertakenByAParkAppliesNothing(t *testing.T) {
+	restore := assistant.SetSuperviseTimings(10*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond)
+	t.Cleanup(restore)
+	parentID, peerID := "01a27901-parked-parent", "01a27901-parked-peer"
+	var st *ledgerStore
+	s, hub, _, todoID := ledgerTask(t, `{"verdict":"done","reason":"round 1 verified"}`,
+		func(d *db.DB) assistant.Store { st = &ledgerStore{DB: d}; return st }, parentID, peerID)
+	t1 := time.Now().UTC()
+	hub.setConnectedAt("box", t1)
+	hub.setItems(parentID, closedCodexItems(t1, "parked-p1", "Parent round 1 done.")...)
+	hub.setItems(peerID, closedCodexItems(t1, "parked-a1", "Peer round 1 done.")...)
+	parent := exitedRow("box", parentID, "Codex parent", "codex", "codex_history", false, "", proto.SessionCapabilities{Read: true}, t1, 21)
+	peer := exitedRow("box", peerID, "Peer", "codex", "codex_history", false, "", proto.SessionCapabilities{Read: true}, t1, 21)
+	hub.setSessions("box", peer, parent)
+	entered, release := st.holdRun()
+	defer release()
+	applied := make(chan bool, 1)
+	go func() {
+		code, body := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoID+"/done-check", map[string]any{"apply": true})
+		var out struct {
+			Applied bool `json:"applied"`
+		}
+		if code != http.StatusOK || json.Unmarshal(body, &out) != nil {
+			t.Errorf("POST done-check = %d: %s", code, body)
+		}
+		applied <- out.Applied
+	}()
+	if !pollUntil(5*time.Second, func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	}) {
+		t.Fatal("the Re-check never began its judgment")
+	}
+	if res, err := runToolOn(t, s, "server", "main0001", "task_review", map[string]any{
+		"todo_id": todoID, "verdict": "parked", "until": "2h", "waiting_on": "external_event", "reason": "Waiting on CI",
+		"evidence": map[string]any{"kind": "external_event", "target": "CI pipeline", "url": "https://example.com/ci/runs/1",
+			"wake": "CI pipeline turns green", "next_actor": "external"},
+	}); err != nil {
+		release()
+		t.Fatalf("park while the Re-check judges: %v (%s)", err, res)
+	}
+	release()
+	if <-applied {
+		t.Fatal("a Re-check overtaken by a park says it applied")
+	}
+	if state := readStaleTodo(t, s, todoID).Supervision.State; state != "parked" {
+		t.Fatalf("a Re-check overtaken by a park wrote over it: state=%q", state)
+	}
+	calls := hub.judgeCalls.Load()
+	runSupervisionSweeps(t, s, hub.settleIntegrationHub, 4)
+	if state := readStaleTodo(t, s, todoID).Supervision.State; state != "parked" || hub.judgeCalls.Load() != calls {
+		t.Fatalf("the sweep judged the parked round again: state=%q judged=%d", state, hub.judgeCalls.Load()-calls)
+	}
+}
