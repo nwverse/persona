@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Task outcomes (#33451): off/unknown switch mounts nothing and issues no request; on it renders reconciliation,
-// rates with sample counts, unknown evidence and opens the detail dialog. The hub owns attribution; these tests
+// rates with sample counts, meaningful evidence and opens the detail dialog. The hub owns attribution; these tests
 // pin the Web contract and the zero-intrusion closed state.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -126,8 +126,8 @@ const OUTCOMES_FIXTURE = {
       { token_type: "output", source_total: 30000, attributed: 27000, unattributed: 3000, diff: 0 },
     ],
     unattributed_reasons: [
-      { reason: "no_binding", requests: 41, tokens: { input: 9000, output: 1200 } },
-      { reason: "missing_evidence", requests: 7, tokens: { input: 4000, output: 600 } },
+      { reason: "no_binding", requests: 41, tokens: { in: 9000, out: 1200 } },
+      { reason: "missing_evidence", requests: 7, tokens: { in: 4000, out: 600 } },
     ],
     duplicates_removed: 12,
   },
@@ -243,22 +243,53 @@ describe("TaskOutcomesSection gate", () => {
 });
 
 describe("TaskOutcomesSection on", () => {
-  it("shows reconciliation, rates with fractions and unknown evidence", async () => {
+  it("shows reconciliation, sampled rates and verified evidence", async () => {
     await show(<TaskOutcomesSection range={2} />);
     await vi.waitFor(() => expect(host.querySelector("[data-reconcile=ok]")).not.toBeNull());
     const text = host.textContent ?? "";
     expect(text).toContain("已对平");
     expect(text).toContain("125K"); // attributed input+output rows sum
     expect(text).toContain("60%"); // 3/5 first pass
+    expect(host.querySelector('[data-metric="选路兑现率"]')?.textContent).toContain("80%");
     expect(text).toContain("不可计算"); // 0/0 rework
     expect(text).toContain("已证实");
-    expect(text).toContain("缺回执");
     // task type and agent kind are distinct labels
     expect(text).toContain("复杂架构");
     expect(text).toContain("前端");
-    // coverage unknown is never zero-filled into totals
-    expect(host.querySelector("[data-coverage-line]")).not.toBeNull();
-    expect(text).toContain("未知");
+    expect(host.querySelector("[data-evidence=unknown]")).toBeNull();
+    expect(host.querySelector("[data-coverage-line]")).toBeNull();
+  });
+
+  it.each([
+    { value: 0, numerator: 0, denominator: 0 },
+    { value: null, numerator: 2, denominator: 3 },
+  ])("shows four metrics when route fulfillment is unavailable (%j) and wait reliability is null", async (routeRate) => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      rates: { ...OUTCOMES_FIXTURE.rates, route_fulfillment_rate: routeRate, wait_reliability: null },
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    const metrics = [...host.querySelectorAll("[data-metric]")];
+    expect(metrics.map((metric) => metric.getAttribute("data-metric"))).toEqual([
+      "首次通过率", "质量返工率", "升级后解决率", "用时 P50 / P95",
+    ]);
+    expect(host.querySelector("[data-reconcile=ok]")?.nextElementSibling).toBe(metrics[0].parentElement);
+  });
+
+  it("shows a measured zero route fulfillment and only shows wait reliability when provided", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      rates: {
+        ...OUTCOMES_FIXTURE.rates,
+        route_fulfillment_rate: { value: 0, numerator: 0, denominator: 3 },
+        wait_reliability: { missed_wakes: 0 },
+      },
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    const route = host.querySelector('[data-metric="选路兑现率"]');
+    expect(route?.textContent).toContain("0%");
+    expect(route?.textContent).toContain("0 / 3");
+    expect(host.querySelector('[data-metric="等待可靠性"]')).not.toBeNull();
   });
 
   it("opens the detail dialog with attempts and request evidence", async () => {
@@ -460,25 +491,45 @@ describe("TaskOutcomesSection real-hub nature interop", () => {
 });
 
 describe("TaskOutcomesSection unattributed breakdown", () => {
-  it("collapses reasons into one compact summary and expands on click", async () => {
+  it("keeps coverage out of the total and shows it only after the attribution reasons", async () => {
     await show(<TaskOutcomesSection range={2} />);
     await vi.waitFor(() => expect(host.querySelector("[data-unattributed-breakdown]")).not.toBeNull());
     const toggle = host.querySelector<HTMLButtonElement>("[data-unattributed-toggle]")!;
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector("[data-unattributed-detail]")).toBeNull();
+    expect(host.querySelector("[data-coverage-line]")).toBeNull();
     // Summary carries the collapsed total (no_binding 10200 + missing_evidence 4600).
     expect(toggle.textContent).toContain("未归因明细");
+    expect(toggle.textContent).toContain("14.8K");
+    const formula = host.querySelector("[data-reconcile=ok]")?.textContent;
     await act(async () => toggle.click());
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     const detail = host.querySelector("[data-unattributed-detail]")!;
     expect(detail.querySelector("[data-unattributed=no_binding]")).not.toBeNull();
     expect(detail.querySelector("[data-unattributed=missing_evidence]")).not.toBeNull();
-    expect(detail.querySelector("[data-coverage-unknown-row]")).not.toBeNull();
+    const coverage = detail.querySelector("[data-coverage-line]");
+    expect(coverage).toBe(detail.lastElementChild);
+    expect(coverage?.textContent).toContain("原生 Antigravity 缺关联证据请求：未知");
+    expect(coverage?.textContent).toContain("缺实际回执 6 条");
+    expect(coverage?.textContent).toContain("Magpie 仅用于核实，不叠加计量");
+    expect(host.querySelector("[data-reconcile=ok]")?.textContent).toBe(formula);
+    await act(async () => toggle.click());
+    expect(host.querySelector("[data-coverage-line]")).toBeNull();
+  });
+
+  it("keeps received coverage details accessible when reconciliation is missing", async () => {
+    hub.fixture = { ...OUTCOMES_FIXTURE, reconciliation: null };
+    await show(<TaskOutcomesSection range={2} />);
+    expect(host.querySelector("[data-reconcile]")).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>("[data-unattributed-toggle]")!;
+    expect(toggle.textContent).toBe("未归因明细（点击展开）");
+    await act(async () => toggle.click());
+    expect(host.querySelector("[data-unattributed-detail] [data-coverage-line]")?.textContent).toContain("缺实际回执 6 条");
   });
 });
 
 describe("TaskOutcomesSection real-hub row fidelity", () => {
-  it("falls back to reported_model when requested_model is absent but keeps the missing-receipt pill", async () => {
+  it("shows the reported model quietly and still includes it in the unknown-evidence filter", async () => {
     hub.fixture = {
       ...OUTCOMES_FIXTURE,
       tasks: [{
@@ -499,8 +550,9 @@ describe("TaskOutcomesSection real-hub row fidelity", () => {
     const row = host.querySelector("[data-task-row=t_reported]")!;
     expect(row.textContent).toContain("agy-neon-medium");
     expect(row.textContent).not.toContain("未知模型");
-    // The source-reported name is not a verified serve receipt: the pill stays honest.
-    expect(row.textContent).toContain("缺回执");
+    expect(row.querySelector("[data-evidence]")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-filter=unknown]")!.click());
+    expect(host.querySelector("[data-task-row=t_reported]")).not.toBeNull();
   });
 
   it("omits the unknown-type pill and the empty project subline", async () => {

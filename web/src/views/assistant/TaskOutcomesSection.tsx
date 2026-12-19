@@ -101,12 +101,6 @@ function pct(v: number | null | undefined): string {
   return formatNumber(v, { style: "percent", maximumFractionDigits: 1 });
 }
 
-/** Wait reliability is a contract placeholder until the wait slice ships evidence; null stays 未知, never 0%. */
-function waitReliabilityText(wait: unknown): string {
-  if (wait === null || wait === undefined) return t("dispatch.tasks.unknown");
-  return t("dispatch.tasks.rate_na");
-}
-
 /** Median and nearest-rank P95 of task durations among the returned tasks; null without durations. */
 function latencyStats(tasks: OutcomeTask[]): { p50: number | null; p95: number | null } {
   const xs = tasks.map((x) => x.durationSeconds).filter((x): x is number => x !== null && x > 0).sort((a, b) => a - b);
@@ -118,9 +112,9 @@ function latencyStats(tasks: OutcomeTask[]): { p50: number | null; p95: number |
 function Metric({ label, value, sub, title }: { label: string; value: string; sub?: string; title?: string }) {
   return (
     <div className="min-w-0 rounded-control bg-inset px-2.5 py-2" data-metric={label}>
-      <div className="truncate text-submeta text-ink-3">{label}</div>
-      <div className="mt-0.5 truncate text-card-title font-semibold text-ink tabular-nums">{value}</div>
-      {sub && <div className="truncate text-submeta text-ink-3 tabular-nums" title={title ?? sub}>{sub}</div>}
+      <div className="wrap-anywhere text-submeta text-ink-3">{label}</div>
+      <div className="mt-0.5 wrap-anywhere text-card-title font-semibold text-ink tabular-nums">{value}</div>
+      {sub && <div className="wrap-anywhere text-submeta text-ink-3 tabular-nums" title={title ?? sub}>{sub}</div>}
     </div>
   );
 }
@@ -157,11 +151,11 @@ function ReconcileStrip({ data }: { data: TaskOutcomesResponse }) {
   );
 }
 
-function CoverageLine({ gaps }: { gaps: CoverageGapsResponse | null }) {
+function CoverageFootnote({ gaps }: { gaps: CoverageGapsResponse | null }) {
   const unknown = (gaps?.gaps ?? []).filter((g) => g.status === "unknown");
   const missing = gaps?.fieldMissingRates.find((f) => f.field === "served_model");
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-submeta text-ink-3" data-coverage-line>
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-2 text-submeta text-ink-3" data-coverage-line>
       <Icon name="info" size={12} />
       <span>{t("dispatch.coverage.title")}</span>
       <span className="text-ink-2">{t("dispatch.coverage.native_agy_unknown")}</span>
@@ -178,6 +172,7 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
   const publicPlacements = usePublicUIPlacements();
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const state = taskEvidenceState(task);
+  const evidence = state === "unknown" ? null : <EvidencePill state={state} />;
   const hit = taskCacheHit(task);
   const o = task.outcome;
   // Open tasks stay open even when an upgrade is already in progress; only delivered tasks get pass/rework words.
@@ -192,12 +187,12 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
           : t("dispatch.row.delivered");
   // Prefer the requested model, but fall back to the source-reported model when the
   // request name is absent: the hub still has a real reported_model for those rows.
-  // The evidence pill stays independent and keeps saying the serve receipt is missing.
   const route = Array.from(new Set(
     task.models
       .map((m) => m.requestedModel || m.reportedModel)
       .filter((m): m is string => !!m),
   ));
+  const routeLabel = route.join(" → ") || t("dispatch.detail.unknown_model");
   const projectLabel = task.projectName ?? task.projectKey ?? null;
   const knownType = !!task.taskType && task.taskType !== "unknown";
   const tokens = (task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0);
@@ -208,10 +203,10 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
         <span className="min-w-0 flex-1 truncate text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
         {projected.openDetailVisible && <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />}
       </span>
-      <span className="flex items-center gap-1.5 text-submeta text-ink-3">
-        <Icon name="sparkles" size={12} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate font-mono">{route[0] ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
-        <EvidencePill state={state} />
+      <span className="flex items-start gap-1.5 text-submeta text-ink-3">
+        <Icon name="sparkles" size={12} className="mt-0.5 shrink-0" />
+        <span className="min-w-0 flex-1 wrap-anywhere font-mono">{routeLabel}</span>
+        {evidence}
       </span>
       <span className="flex items-center justify-between gap-2 text-submeta text-ink-3">
         <span className="truncate">{result}</span>
@@ -230,11 +225,11 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
         )}
       </span>
       <span className="min-w-0">
-        <span className="flex items-center gap-1 text-label text-ink-2">
-          <Icon name="sparkles" size={12} className="shrink-0 text-ink-3" />
-          <span className="truncate font-mono">{route.length ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
+        <span className="flex items-start gap-1 text-label text-ink-2">
+          <Icon name="sparkles" size={12} className="mt-0.5 shrink-0 text-ink-3" />
+          <span className="min-w-0 wrap-anywhere font-mono">{routeLabel}</span>
         </span>
-        <span className="mt-1"><EvidencePill state={state} /></span>
+        {evidence && <span className="mt-1 block">{evidence}</span>}
       </span>
       <span className="truncate text-label text-ink-2">{result}</span>
       <span className="text-right text-label text-ink-2 tabular-nums">{formatTokens(tokens)}</span>
@@ -283,10 +278,14 @@ function QuietAttributionRow({ reason, tokens }: { reason: string; tokens: { in?
 }
 
 /** Unattributed reasons are supporting detail: collapsed to one compact summary line by default. */
-function UnattributedBreakdown({ reconciliation }: { reconciliation: NonNullable<TaskOutcomesResponse["reconciliation"]> }) {
+function UnattributedBreakdown({ reconciliation, gaps }: {
+  reconciliation: TaskOutcomesResponse["reconciliation"];
+  gaps: CoverageGapsResponse | null;
+}) {
   const [open, setOpen] = useState(false);
   const toggleExpanded = () => setOpen((v) => !v);
-  const total = reconciliation.reasons.reduce(
+  const reasons = reconciliation?.reasons ?? [];
+  const total = reasons.reduce(
     (sum, r) => sum + (r.tokens.in ?? 0) + (r.tokens.out ?? 0) + (r.tokens.cache_read ?? 0) + (r.tokens.cache_write ?? 0),
     0,
   );
@@ -301,17 +300,14 @@ function UnattributedBreakdown({ reconciliation }: { reconciliation: NonNullable
       >
         <Icon name="chevronRight" size={13} className={cx("shrink-0 text-ink-3 transition-transform", open && "rotate-90")} />
         <span className="min-w-0 truncate">{t("dispatch.unattributed.toggle")}</span>
-        <span className="shrink-0 tabular-nums text-ink-3">{formatTokens(total)}</span>
+        {reconciliation && <span className="shrink-0 tabular-nums text-ink-3">{formatTokens(total)}</span>}
       </button>
       {open && (
         <div className="max-w-xl pb-1 pl-5" data-unattributed-detail>
-          {reconciliation.reasons.map((r) => (
+          {reasons.map((r) => (
             <QuietAttributionRow key={r.reason} reason={r.reason} tokens={r.tokens} />
           ))}
-          <div className="flex items-center justify-between gap-3 py-1.5 text-label text-ink-3" data-coverage-unknown-row>
-            <span>{t("dispatch.unattributed.coverage_gap")}</span>
-            <span className="shrink-0">{t("dispatch.tasks.unknown")}</span>
-          </div>
+          <CoverageFootnote gaps={gaps} />
         </div>
       )}
     </div>
@@ -372,10 +368,11 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   // unattributed breakdown (no new registered placement required).
   const toggleExpanded = () => setListExpanded((v) => !v);
 
-  // Closed switch or a hub without the route (404/403): render nothing at all (the page's original DOM stays untouched).
+  // A disabled switch or an unavailable route (404) removes the section from the page.
   if (!enabled || unavailable) return null;
 
   const rates = data?.rates ?? null;
+  const routeFulfillment = rates?.routeFulfillmentRate;
   const latency = latencyStats(allTasks);
   const totalMissingRate = (() => {
     const f = gaps?.fieldMissingRates.find((x) => x.field === "served_model");
@@ -418,22 +415,25 @@ export function TaskOutcomesSection({ range }: { range: number }) {
         ) : (
           <div className="flex flex-col gap-3">
             <ReconcileStrip data={data} />
-            <CoverageLine gaps={gaps} />
 
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-2 lg:grid-flow-col lg:auto-cols-fr lg:grid-cols-none">
               <RateMetric label={t("dispatch.metric.first_pass")} rate={rates?.firstPassRate ?? null} />
               <RateMetric label={t("dispatch.metric.rework")} rate={rates?.reworkRate ?? null} />
               <RateMetric label={t("dispatch.metric.upgrade_resolved")} rate={rates?.upgradeResolutionRate ?? null} />
-              <RateMetric
-                label={t("dispatch.metric.route_fulfillment")}
-                rate={rates?.routeFulfillmentRate ?? null}
-                extra={rates?.routeUnknownRequests ? t("dispatch.metric.unknown_requests", { count: rates.routeUnknownRequests }) : undefined}
-              />
-              <Metric
-                label={t("dispatch.metric.wait_reliability")}
-                value={waitReliabilityText(rates?.waitReliability)}
-                sub={t("dispatch.metric.wait_pending")}
-              />
+              {routeFulfillment && routeFulfillment.denominator > 0 && routeFulfillment.value !== null && (
+                <RateMetric
+                  label={t("dispatch.metric.route_fulfillment")}
+                  rate={routeFulfillment}
+                  extra={rates?.routeUnknownRequests ? t("dispatch.metric.unknown_requests", { count: rates.routeUnknownRequests }) : undefined}
+                />
+              )}
+              {rates?.waitReliability != null && (
+                <Metric
+                  label={t("dispatch.metric.wait_reliability")}
+                  value={t("dispatch.tasks.rate_na")}
+                  sub={t("dispatch.metric.wait_pending")}
+                />
+              )}
               <Metric
                 label={t("dispatch.metric.latency")}
                 value={`${durationText(latency.p50)} / ${durationText(latency.p95)}`}
@@ -558,8 +558,8 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               <p className="py-6 text-center text-meta text-ink-3">{t("dispatch.list.empty")}</p>
             )}
 
-            {data.reconciliation && (
-              <UnattributedBreakdown reconciliation={data.reconciliation} />
+            {(data.reconciliation || gaps) && (
+              <UnattributedBreakdown reconciliation={data.reconciliation} gaps={gaps} />
             )}
           </div>
         )}

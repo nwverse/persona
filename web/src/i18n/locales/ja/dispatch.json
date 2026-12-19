@@ -55,7 +55,6 @@
   "unattributed.multi_binding": "未帰属 · 複数束縛",
   "unattributed.summary_only": "未帰属 · 集計のみのソース",
   "unattributed.missing_evidence": "未帰属 · 関連証拠不足",
-  "unattributed.coverage_gap": "採取漏れ · ソース未採取",
   "unattributed.toggle": "未帰属の内訳（クリックで展開）",
   "detail.title": "タスク詳細",
   "detail.task_type": "タスク種別",

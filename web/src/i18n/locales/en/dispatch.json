@@ -55,7 +55,6 @@
   "unattributed.multi_binding": "Unattributed · multiple bindings",
   "unattributed.summary_only": "Unattributed · summary-only source",
   "unattributed.missing_evidence": "Unattributed · missing association evidence",
-  "unattributed.coverage_gap": "Coverage gap · source not captured",
   "unattributed.toggle": "Unattributed breakdown (click to expand)",
   "detail.title": "Task detail",
   "detail.task_type": "Task type",
