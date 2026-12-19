@@ -172,11 +172,10 @@ func activeHubPool(h *Hub) *db.DB {
 }
 
 func (u *updater) preflightRequesters(ctx context.Context) []upgradeRequester {
+	requests := []upgradeRequester{upgradeRequestedBy(ctx)} // the client asking now, with what its request says
 	u.mu.Lock()
-	job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun)
-	var requests []upgradeRequester
-	if job != nil {
-		requests = append(requests, job.requesters...)
+	if job, _ := ctx.Value(updateCheckKey{}).(*updateCheckRun); job != nil {
+		requests = append([]upgradeRequester(nil), job.requesters...)
 	}
 	u.mu.Unlock()
 	return requests
