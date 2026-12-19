@@ -855,8 +855,57 @@ body {
    the words stand apart from it in every tone and theme color (#28581; --accent-tint, mixed over the white surface,
    nearly matched the gray page). A quote keeps its own colors (below). The dark mix is at its edge: --ink on it is
    4.79:1 at worst against the 4.5:1 floor, so a deeper fill needs a new text color designed with it. */
-:root { --comment-pending: color-mix(in srgb, var(--accent) 15%, var(--page)); }
-.dark { --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page)); }
+:root {
+  --comment-pending: color-mix(in srgb, var(--accent) 15%, var(--page));
+  --comment-bar-edge-start: color-mix(in srgb, var(--accent) 82%, var(--surface));
+  --comment-bar-edge-mid: var(--accent);
+  --comment-bar-edge-end: color-mix(in srgb, var(--accent) 54%, var(--ai));
+  --comment-bar-glow-start-alpha: 22%;
+  --comment-bar-glow-mid-alpha: 14%;
+  --comment-bar-glow-end-alpha: 20%;
+}
+.dark {
+  --comment-pending: color-mix(in srgb, var(--accent) 50%, var(--page));
+  --comment-bar-edge-start: color-mix(in srgb, var(--accent) 78%, var(--ink));
+  --comment-bar-edge-mid: var(--accent);
+  --comment-bar-edge-end: color-mix(in srgb, var(--accent) 44%, var(--ai));
+  --comment-bar-glow-start-alpha: 34%;
+  --comment-bar-glow-mid-alpha: 22%;
+  --comment-bar-glow-end-alpha: 32%;
+}
+@supports (color: oklch(from red l c h)) {
+  :root {
+    --comment-bar-edge-start: oklch(from var(--accent) clamp(0.58, calc(l + 0.02), 0.70) calc(c * 0.92) calc(h - 14));
+    --comment-bar-edge-mid: oklch(from var(--accent) clamp(0.56, l, 0.68) calc(c * 0.96) calc(h + 16));
+    --comment-bar-edge-end: oklch(from var(--accent) clamp(0.58, calc(l + 0.02), 0.70) calc(c * 0.96) calc(h + 52));
+  }
+  .dark {
+    --comment-bar-edge-start: oklch(from var(--accent) clamp(0.72, calc(l + 0.08), 0.84) calc(c * 0.92) calc(h - 16));
+    --comment-bar-edge-mid: oklch(from var(--accent) clamp(0.68, calc(l + 0.02), 0.78) calc(c * 0.96) calc(h + 18));
+    --comment-bar-edge-end: oklch(from var(--accent) clamp(0.70, calc(l + 0.04), 0.80) calc(c * 1.0) calc(h + 56));
+  }
+}
+/* Focused CommentBar ring: accent-derived gradient stroke plus soft dual-sided ambient glow, keeping inner padding steady. */
+.comment-bar-focused {
+  border-width: 1.5px;
+  border-color: transparent;
+  padding: calc(0.375rem - 0.5px);
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(100deg, var(--comment-bar-edge-start) 0%, var(--comment-bar-edge-mid) 52%, var(--comment-bar-edge-end) 100%) border-box;
+  box-shadow:
+    -4px 0 16px -4px color-mix(in srgb, var(--comment-bar-edge-start) var(--comment-bar-glow-start-alpha), transparent),
+    4px 0 16px -4px color-mix(in srgb, var(--comment-bar-edge-end) var(--comment-bar-glow-end-alpha), transparent),
+    0 0 12px -2px color-mix(in srgb, var(--comment-bar-edge-mid) var(--comment-bar-glow-mid-alpha), transparent),
+    var(--shadow-overlay);
+}
+@media (forced-colors: active) {
+  .comment-bar-focused {
+    border-color: Highlight;
+    background: Canvas;
+    box-shadow: none;
+  }
+}
 :is([data-chat-scroll], [data-pinned-message-body]) ::selection { background-color: var(--comment-pending); color: var(--ink); }
 ::highlight(persona-comment-draft) { background-color: var(--comment-pending); color: var(--ink); }
 .prose-j :is(blockquote, blockquote *)::highlight(persona-comment-draft) { background-color: var(--accent-ink); color: var(--page); }
