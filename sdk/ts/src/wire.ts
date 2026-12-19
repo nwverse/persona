@@ -8933,19 +8933,28 @@ export interface KBHandle {
 }
 
 /**
- * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
+ * kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed). With
+ * bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only stubs
+ * are included, sensitive entries hidden from the caller are omitted before paging, limit defaults to 500 and may be
+ * at most 2000, and observed_since filters on max(at, seen).
  */
 export interface KBListParams {
-  kind: KBKind;
+  kind?: KBKind;
   /** Match any listed body state before pagination. An empty list allows all states. */
   body_state?: string[];
   include_untitled?: boolean;
   tag?: string;
-  /** 0 is 30. */
+  /** 0 is 30, or 500 with bodyless_only. Ordinary lists reject more than 200; bodyless_only allows up to 2000. */
   limit?: number;
   offset?: number;
   /** An RFC 3339 time: only entities updated at or after it (a chat: its last message). */
   since?: string;
+  /** Return only URL-bearing items with no stored body content or body hash. */
+  bodyless_only?: boolean;
+  /** An optional RFC 3339 lower bound on max(at, seen), inclusive; empty or omitted disables it. */
+  observed_since?: string;
+  /** With bodyless_only, an optional connector/source id to skip. */
+  exclude_source?: string;
 }
 
 export interface KBListResult {
@@ -8955,6 +8964,8 @@ export interface KBListResult {
   total: number;
   /** Where the next page starts; none at the end. */
   next_offset?: number;
+  /** True when this answer is a bodyless_only request; absent from older hubs and ordinary lists. */
+  bodyless_only?: boolean;
 }
 
 export interface KBEntry {
@@ -8968,6 +8979,8 @@ export interface KBEntry {
   relevance: number;
   tags?: string[];
   updated: string;
+  /** When the source last observed the item; absent when unknown. */
+  seen?: string;
   body_state?: string;
   body_bytes?: number;
   body_fetched_at?: string;
@@ -9006,37 +9019,6 @@ export interface KBEntry {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
-}
-
-/**
- * kb.bodyless_items (kb.read): link-only documents, meetings and events whose body has not been fetched. Sensitive
- * entries hidden from the caller are omitted before the limit. observed_since uses the later of at and seen and
- * includes the boundary.
- */
-export interface KBBodylessItemsParams {
-  /** None is docs and meetings; events may also be requested. */
-  kinds?: KBKind[];
-  /** Optional connector/source id to skip. */
-  exclude_source?: string;
-  /** 0 is 500. */
-  limit?: number;
-  /** Optional RFC 3339 lower bound on max(at, seen); omitted or empty disables the filter. */
-  observed_since?: string;
-}
-
-export interface KBBodylessItem {
-  kind: KBKind;
-  id: string;
-  source?: string;
-  url: string;
-  /** The item's event time, falling back to seen when at is absent. */
-  at?: string;
-  /** When the source last observed the item; absent when unknown. */
-  seen?: string;
-}
-
-export interface KBBodylessItemsResult {
-  items: KBBodylessItem[];
 }
 
 /**

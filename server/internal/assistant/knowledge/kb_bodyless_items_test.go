@@ -137,3 +137,72 @@ func TestKBRPCBodylessItemsVisibilityObservedSinceAndSeen(t *testing.T) {
 	}
 	t.Fatal("seen-later row missing from response")
 }
+
+func TestKBRPCListBodylessOnly(t *testing.T) {
+	hub := newFakeHub()
+	hub.grants = map[string]DocGrant{"plain": docGrant{}}
+	s := kbServiceOn(t, hub, newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	base := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	for _, it := range []*kb.Item{
+		{Kind: kb.KindDoc, ID: "public-doc", Source: "example", URL: "https://example.com/doc", At: base.Add(2 * time.Hour), Seen: base.Add(time.Hour)},
+		{Kind: kb.KindMeeting, ID: "seen-meeting", Source: "example", URL: "https://example.com/minutes", At: base, Seen: base.Add(4 * time.Hour)},
+		{Kind: kb.KindDoc, ID: "hidden", Source: "example", URL: "https://example.com/hidden", At: base.Add(5 * time.Hour),
+			Tagging: kb.Tagging{SensitiveCategories: []string{"health"}}},
+		{Kind: kb.KindDoc, ID: "filled", Source: "example", URL: "https://example.com/filled", Content: "body", At: base.Add(6 * time.Hour)},
+	} {
+		if err := e.Store.PutItem(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(p assistantwire.KBListParams) (assistantwire.KBListResult, error) {
+		t.Helper()
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := assistantwire.WithEntriesReader(context.Background(), "plain")
+		out, handled, err := s.Request(ctx, assistantwire.MethodKBList, raw)
+		if !handled {
+			t.Fatal("kb.list was not handled")
+		}
+		if err != nil {
+			return assistantwire.KBListResult{}, err
+		}
+		return out.(assistantwire.KBListResult), nil
+	}
+	res, err := ask(assistantwire.KBListParams{BodylessOnly: true, Limit: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.BodylessOnly || res.Total != 2 || len(res.Items) != 2 {
+		t.Fatalf("bodyless list = marker %v total %d items %d; want true, 2, 2", res.BodylessOnly, res.Total, len(res.Items))
+	}
+	for _, en := range res.Items {
+		switch en.ID {
+		case "seen-meeting":
+			if en.Extra != "https://example.com/minutes" || !en.Seen.Equal(base.Add(4*time.Hour)) {
+				t.Fatalf("seen meeting entry = %+v, want URL and seen metadata", en)
+			}
+		case "public-doc":
+		default:
+			t.Fatalf("unexpected bodyless entry %q", en.ID)
+		}
+	}
+	res, err = ask(assistantwire.KBListParams{BodylessOnly: true, Limit: 2000,
+		ObservedSince: base.Add(4 * time.Hour).Format(time.RFC3339)})
+	if err != nil || res.Total != 1 || len(res.Items) != 1 || res.Items[0].ID != "seen-meeting" {
+		t.Fatalf("observed_since boundary = %+v, err %v; want only seen-meeting", res, err)
+	}
+	_, err = ask(assistantwire.KBListParams{BodylessOnly: true, ObservedSince: "bad-time"})
+	var rpcErr *rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != bus.CodeInvalidParams {
+		t.Fatalf("bad observed_since error = %v, want invalid_params", err)
+	}
+	if _, err = ask(assistantwire.KBListParams{Kind: kb.KindDoc, Limit: 2001}); err == nil {
+		t.Fatal("ordinary kb.list accepted a bodyless-scale limit")
+	}
+	if _, err = ask(assistantwire.KBListParams{BodylessOnly: true, Kind: kb.KindProject}); err == nil {
+		t.Fatal("bodyless list accepted a non-item kind")
+	}
+}

@@ -26,8 +26,8 @@ var (
 
 func TestKnowledgeBaseRPCMethodsWire(t *testing.T) {
 	checkMethodWire(t, assistantwire.KBListMethod, "kb.list",
-		`{"kind":"projects","tag":"example","limit":1,"offset":2,"since":"2026-01-02T00:00:00Z"}`,
-		`{"items":[],"tags":["example"],"total":4,"next_offset":3}`)
+		`{"kind":"docs","tag":"example","limit":2000,"offset":2,"since":"2026-01-02T00:00:00Z","bodyless_only":true,"observed_since":"2026-01-01T00:00:00Z","exclude_source":"example-source"}`,
+		`{"items":[],"tags":[],"total":4,"next_offset":3,"bodyless_only":true}`)
 	checkMethodWire(t, assistantwire.KBRecentMethod, "kb.recent",
 		`{"since":"2026-01-02T00:00:00Z","until":"2026-01-03T00:00:00Z","kinds":["recordings"],"limit":1}`,
 		`{"items":[],"total":2,"next_offset":1}`)

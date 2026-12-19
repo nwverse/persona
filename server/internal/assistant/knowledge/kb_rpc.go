@@ -155,13 +155,6 @@ func (c *Component) RPCRequest(ctx context.Context, method string, raw json.RawM
 	}
 }
 
-func entryTime(en kb.Entry, byModified bool) time.Time {
-	if byModified && !en.ModifiedAt.IsZero() {
-		return en.ModifiedAt
-	}
-	return en.Updated
-}
-
 // kbDayOwnRPC is kb.day: a chat's messages of one day as the knowledge base keeps them.
 func (c *Component) kbDayOwnRPC(ctx context.Context, p assistantwire.KBDayParams) (*assistantwire.KBDayResult, error) {
 	return c.kbDayRPC(ctx, p, false)
@@ -201,11 +194,31 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	if !kbwire.ValidBodyFilter(list.BodyState) {
 		return nil, kbInvalidParams(method, "invalid body_state filter")
 	}
-	if !list.Kind.Valid() || list.Limit < 0 || list.Limit > 200 || list.Offset < 0 {
-		return nil, kbInvalidParams(method, "kind must name an entity kind; limit must be between 0 and 200; offset must be nonnegative")
+	maxLimit := 200
+	if list.BodylessOnly {
+		maxLimit = 2000
+	}
+	if list.Limit < 0 || list.Limit > maxLimit || list.Offset < 0 {
+		return nil, kbInvalidParams(method, "limit must be between 0 and 200 (2000 with bodyless_only); offset must be nonnegative")
+	}
+	var bodylessKinds []string
+	if list.BodylessOnly {
+		var ok bool
+		if bodylessKinds, ok = kb.BodylessKinds(list.Kind.String()); !ok {
+			return nil, kbInvalidParams(method, "bodyless_only kind must be docs, meetings or events, or empty for docs and meetings")
+		}
+	} else if !list.Kind.Valid() {
+		return nil, kbInvalidParams(method, "kind must name an entity kind")
 	}
 	if list.Limit == 0 {
 		list.Limit = 30
+		if list.BodylessOnly {
+			list.Limit = 500
+		}
+	}
+	observedSince, observedErr := time.Parse(time.RFC3339, list.ObservedSince)
+	if list.ObservedSince != "" && observedErr != nil {
+		return nil, kbInvalidParams(method, "observed_since must be an RFC 3339 time")
 	}
 	var since time.Time
 	if list.Since != "" {
@@ -218,16 +231,23 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
+	hider := &grantHider{e: e, grant: c.kbRPCReaderGrant(ctx)}
+	if list.BodylessOnly {
+		page, total := e.BodylessEntriesPage(bodylessKinds, strings.TrimSpace(list.ExcludeSource), observedSince,
+			hider.entryHidden, list.Offset, list.Limit)
+		_, _, next := kb.Page(total, list.Offset, list.Limit)
+		return &assistantwire.KBListResult{Items: page, Total: total, NextOffset: next, BodylessOnly: true}, nil
+	}
 	all, err := e.ListByBodyStateContext(ctx, list.Kind.String(), "", list.IncludeUntitled, list.BodyState)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	hider := &grantHider{e: e, grant: c.kbRPCReaderGrant(ctx)}
 	all = kb.FilterVisibleSensitive(all, hider.entryHidden)
 	items := kb.Tagged(all, list.Tag)
 	if list.Since != "" {
 		items = slices.DeleteFunc(slices.Clone(items), func(en kb.Entry) bool { return en.Updated.Before(since) })
 	}
+	items = kb.FilterObservedSince(items, observedSince)
 	items = append([]kb.Entry{}, items...)
 	total := len(items)
 	start, end, next := kb.Page(total, list.Offset, list.Limit)
@@ -330,14 +350,14 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 			return nil, kbRPCError(listErr)
 		}
 		for _, en := range kb.FilterVisibleSensitive(entries, hider.entryHidden) {
-			ts := entryTime(en, recent.ByModified)
+			ts := kb.EntryTime(en, recent.ByModified)
 			if !ts.Before(since) && (until.IsZero() || ts.Before(until)) {
 				items = append(items, en)
 			}
 		}
 	}
 	slices.SortStableFunc(items, func(a, b kb.Entry) int {
-		if c := entryTime(b, recent.ByModified).Compare(entryTime(a, recent.ByModified)); c != 0 {
+		if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
 			return c
 		}
 		return b.Updated.Compare(a.Updated)

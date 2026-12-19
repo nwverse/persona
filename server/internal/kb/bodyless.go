@@ -1,6 +1,65 @@
 package kb
 
-import "time"
+import (
+	"slices"
+	"time"
+)
+
+// BodylessKinds resolves the kinds a bodyless list may read. An empty kind means the default document and meeting
+// stubs; events are available when named explicitly.
+func BodylessKinds(kind string) ([]string, bool) {
+	switch kind {
+	case "":
+		return []string{KindDoc, KindMeeting}, true
+	case KindDoc, KindMeeting, KindEvent:
+		return []string{kind}, true
+	default:
+		return nil, false
+	}
+}
+
+// EntryTime chooses an entry's modification time for recent feeds when requested, falling back to updated.
+func EntryTime(en Entry, byModified bool) time.Time {
+	if byModified && !en.ModifiedAt.IsZero() {
+		return en.ModifiedAt
+	}
+	return en.Updated
+}
+
+// EntryObservedAt is the later of an entry's event/update time and the last time the source observed it.
+func EntryObservedAt(en Entry) time.Time {
+	if en.Updated.After(en.Seen) {
+		return en.Updated
+	}
+	return en.Seen
+}
+
+// FilterObservedSince drops entries whose max(updated, seen) is before since. A zero since keeps every entry.
+func FilterObservedSince(entries []Entry, since time.Time) []Entry {
+	if since.IsZero() {
+		return entries
+	}
+	return slices.DeleteFunc(slices.Clone(entries), func(en Entry) bool { return EntryObservedAt(en).Before(since) })
+}
+
+// BodylessEntriesPage returns one page of exact bodyless entries and the total before paging. It uses metadata only.
+func (e *Engine) BodylessEntriesPage(kinds []string, excludeSource string, observedSince time.Time,
+	hide func(sensitive bool, category string) bool, offset, limit int) ([]Entry, int) {
+	found := e.bodylessItemsFiltered(kinds, excludeSource, -1, observedSince, hide)
+	total := len(found)
+	if offset > total {
+		offset = total
+	}
+	end := total
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	out := make([]Entry, 0, end-offset)
+	for _, it := range found[offset:end] {
+		out = append(out, itemEntry(it.Kind, it))
+	}
+	return out, total
+}
 
 // bodylessFilter narrows a bodyless-item read before its limit is applied. Hide receives the same effective
 // sensitivity and category that kb.list derives from the item's own metadata, so callers never need a body read.

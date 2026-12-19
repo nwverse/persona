@@ -268,6 +268,12 @@ func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, lim
 	if limit <= 0 {
 		return nil
 	}
+	return e.bodylessItemsFiltered(kinds, excludeSource, limit, observedSince, hide)
+}
+
+// bodylessItemsFiltered implements the read; a negative limit keeps every match for total-and-page callers.
+func (e *Engine) bodylessItemsFiltered(kinds []string, excludeSource string, limit int, observedSince time.Time,
+	hide func(sensitive bool, category string) bool) []*Item {
 	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
 	var memo VisibilityMemo
@@ -313,7 +319,7 @@ func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, lim
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out
@@ -990,6 +996,7 @@ func itemEntry(kind string, it *Item) Entry {
 		Relevance:           it.Relevance,
 		Tags:                it.Tags,
 		Updated:             it.At,
+		Seen:                it.Seen,
 		ModifiedAt:          it.ModifiedAt,
 		BodyState:           it.BodyState,
 		BodyBytes:           it.BodyBytes,

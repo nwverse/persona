@@ -17,7 +17,7 @@ import (
 func (ps *extensions) extensionKBCall(ctx context.Context, id, method string, params json.RawMessage) (any, error) {
 	var scope string
 	switch method {
-	case assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay, assistantwire.MethodKBSearch, assistantwire.MethodKBOwner, assistantwire.MethodKBRecent, assistantwire.MethodKBBodylessItems:
+	case assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay, assistantwire.MethodKBSearch, assistantwire.MethodKBOwner, assistantwire.MethodKBRecent:
 		scope = extension.ScopeKBRead
 	case assistantwire.MethodKBUpdate, assistantwire.MethodKBPutRecording, assistantwire.MethodKBPutDoc:
 		scope = extension.ScopeKBWrite
@@ -48,8 +48,6 @@ func (ps *extensions) extensionKBCall(ctx context.Context, id, method string, pa
 		out, err = callExtensionKBRead(readCtx, call, assistantwire.KBListMethod, params)
 	case assistantwire.MethodKBRecent:
 		out, err = callExtensionKBRead(readCtx, call, assistantwire.KBRecentMethod, params)
-	case assistantwire.MethodKBBodylessItems:
-		out, err = callExtensionKBRead(readCtx, call, assistantwire.KBBodylessItemsMethod, params)
 	case assistantwire.MethodKBGet:
 		out, err = callExtensionKBRead(readCtx, call, assistantwire.KBGetMethod, params)
 	case assistantwire.MethodKBSearch:

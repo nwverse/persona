@@ -8612,17 +8612,26 @@ type KBHandle struct {
 }
 
 // KBListParams: kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
+// With bodyless_only, kind may be empty for docs and meetings or name docs, meetings or events; untitled link-only
+// stubs are included, sensitive entries hidden from the caller are omitted before paging, limit defaults to 500 and
+// may be at most 2000, and observed_since filters on max(at, seen).
 type KBListParams struct {
-	Kind string `json:"kind"`
+	Kind string `json:"kind,omitempty"`
 	// Match any listed body state before pagination. An empty list allows all states.
 	BodyState       []string `json:"body_state,omitempty"`
 	IncludeUntitled bool     `json:"include_untitled,omitempty"`
 	Tag             string   `json:"tag,omitempty"`
-	// 0 is 30.
+	// 0 is 30, or 500 with bodyless_only. Ordinary lists reject more than 200; bodyless_only allows up to 2000.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`
 	// An RFC 3339 time: only entities updated at or after it (a chat: its last message).
 	Since string `json:"since,omitempty"`
+	// Return only URL-bearing items with no stored body content or body hash.
+	BodylessOnly bool `json:"bodyless_only,omitempty"`
+	// An optional RFC 3339 lower bound on max(at, seen), inclusive; empty or omitted disables it.
+	ObservedSince string `json:"observed_since,omitempty"`
+	// With bodyless_only, an optional connector/source id to skip.
+	ExcludeSource string `json:"exclude_source,omitempty"`
 }
 
 type KBListResult struct {
@@ -8632,6 +8641,8 @@ type KBListResult struct {
 	Total int      `json:"total"`
 	// Where the next page starts; none at the end.
 	NextOffset *int `json:"next_offset,omitempty"`
+	// True when this answer is a bodyless_only request; absent from older hubs and ordinary lists.
+	BodylessOnly bool `json:"bodyless_only,omitempty"`
 }
 
 type KBEntry struct {
@@ -8642,9 +8653,11 @@ type KBEntry struct {
 	// P0 (critical) … P3 (ignorable).
 	Importance string `json:"importance,omitempty"`
 	// 0–100: how much it concerns the owner.
-	Relevance           int       `json:"relevance"`
-	Tags                []string  `json:"tags,omitempty"`
-	Updated             time.Time `json:"updated"`
+	Relevance int       `json:"relevance"`
+	Tags      []string  `json:"tags,omitempty"`
+	Updated   time.Time `json:"updated"`
+	// When the source last observed the item; absent when unknown.
+	Seen                time.Time `json:"seen,omitzero"`
 	BodyState           string    `json:"body_state,omitempty"`
 	BodyBytes           int       `json:"body_bytes,omitempty"`
 	BodyFetchedAt       time.Time `json:"body_fetched_at,omitzero"`
@@ -8677,35 +8690,6 @@ type KBEntry struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
-}
-
-// KBBodylessItemsParams: kb.bodyless_items (kb.read): link-only documents, meetings and events whose body has not
-// been fetched. Sensitive entries hidden from the caller are omitted before the limit. observed_since uses the later
-// of at and seen and includes the boundary.
-type KBBodylessItemsParams struct {
-	// None is docs and meetings; events may also be requested.
-	Kinds []string `json:"kinds,omitempty"`
-	// Optional connector/source id to skip.
-	ExcludeSource string `json:"exclude_source,omitempty"`
-	// 0 is 500.
-	Limit int `json:"limit,omitempty"`
-	// Optional RFC 3339 lower bound on max(at, seen); omitted or empty disables the filter.
-	ObservedSince time.Time `json:"observed_since,omitzero"`
-}
-
-type KBBodylessItem struct {
-	Kind   string `json:"kind"`
-	ID     string `json:"id"`
-	Source string `json:"source,omitempty"`
-	URL    string `json:"url"`
-	// The item's event time, falling back to seen when at is absent.
-	At time.Time `json:"at,omitzero"`
-	// When the source last observed the item; absent when unknown.
-	Seen time.Time `json:"seen,omitzero"`
-}
-
-type KBBodylessItemsResult struct {
-	Items []KBBodylessItem `json:"items"`
 }
 
 // KBRecentParams: kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds:
@@ -16244,9 +16228,6 @@ var newDef = map[string]func() any{
 	"KBListParams":                        func() any { return new(KBListParams) },
 	"KBListResult":                        func() any { return new(KBListResult) },
 	"KBEntry":                             func() any { return new(KBEntry) },
-	"KBBodylessItemsParams":               func() any { return new(KBBodylessItemsParams) },
-	"KBBodylessItem":                      func() any { return new(KBBodylessItem) },
-	"KBBodylessItemsResult":               func() any { return new(KBBodylessItemsResult) },
 	"KBRecentParams":                      func() any { return new(KBRecentParams) },
 	"KBRecentResult":                      func() any { return new(KBRecentResult) },
 	"KBGetParams":                         func() any { return new(KBGetParams) },

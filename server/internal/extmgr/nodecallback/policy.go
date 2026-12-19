@@ -51,7 +51,7 @@ func (p MethodPolicy) Category() string { return p.category }
 // NodeSafe reports whether the method belongs to the explicit closed NodeSafe set.
 func (p MethodPolicy) NodeSafe() bool { return p.nodeSafe }
 
-// LegacyKB reports whether the method is one of the 14 legacy KB node callbacks.
+// LegacyKB reports whether the method is one of the 13 legacy KB node callbacks.
 func (p MethodPolicy) LegacyKB() bool { return p.legacyKB }
 
 // RequiresOptIn reports whether the method is gated behind the default-off v1 opt-in switch.
@@ -64,9 +64,8 @@ var methodCatalog = buildMethodCatalog()
 
 func buildMethodCatalog() map[string]MethodPolicy {
 	entries := []MethodPolicy{
-		// Legacy KB callbacks (14 methods): always enabled, wire and scopes unchanged.
+		// Legacy KB callbacks (13 methods): always enabled, wire and scopes unchanged.
 		{method: assistantwire.MethodKBList, scope: extension.ScopeKBRead, category: CategoryKB, nodeSafe: true, legacyKB: true},
-		{method: assistantwire.MethodKBBodylessItems, scope: extension.ScopeKBRead, category: CategoryKB, nodeSafe: true, legacyKB: true},
 		{method: assistantwire.MethodKBGet, scope: extension.ScopeKBRead, category: CategoryKB, nodeSafe: true, legacyKB: true},
 		{method: assistantwire.MethodKBDay, scope: extension.ScopeKBRead, category: CategoryKB, nodeSafe: true, legacyKB: true},
 		{method: assistantwire.MethodKBSearch, scope: extension.ScopeKBRead, category: CategoryKB, nodeSafe: true, legacyKB: true},
