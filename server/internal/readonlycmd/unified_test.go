@@ -422,3 +422,222 @@ func TestReadOnlyPsDockerPipedStagesAndDuDfFalsePositives(t *testing.T) {
 		}
 	}
 }
+
+func TestReadOnlyRipgrepPasteStdinDuExplicitAndMultiFileFilterFalsePositives(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join(root, "a.go"),
+		filepath.Join(root, "b.go"),
+		filepath.Join(root, "a.json"),
+		filepath.Join(root, "b.json"),
+		filepath.Join(root, "a.yaml"),
+		filepath.Join(root, "b.yaml"),
+		filepath.Join(sub, "item.txt"),
+	} {
+		if err := os.WriteFile(p, []byte("ok\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allowed := []string{
+		"git log --oneline | rg -S fix",
+		"git log --oneline | rg --smart-case --no-line-number fix",
+		"git log --oneline | rg --color never fix",
+		"git diff | grep -a -P 'func'",
+		"cat a.yaml | yq '.a'",
+		"git log --oneline | paste -sd, -",
+		"git log --oneline | paste -s -d ',' -",
+		"git log --oneline | paste -s",
+		"git log --oneline | paste -d ',' - -",
+		"git log --oneline | sort -u -",
+		"git log --oneline | cut -d ' ' -f 1 -",
+		"cat a.go | nl -ba -",
+		"cat a.go | uniq -c -",
+		"sed -n '1,20p' a.go b.go",
+		"sed -n '1,20p' -- a.go",
+		"sed -e '1p' -e '2p' a.go b.go",
+		"jq -r '.name' a.json b.json",
+		"jq -r '.name' -- a.json b.json",
+		"awk -F: '{print $1}' a.go b.go",
+		"awk -F: '{print $1}' -- a.go",
+		"yq '.a' a.yaml b.yaml",
+		"yq '.a' -- a.yaml",
+		"du -sh sub",
+	}
+	for _, line := range allowed {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); !v.Allowed {
+			t.Errorf("dispatch %q = %+v, want allowed", line, v)
+		}
+		if !Safe(raw, root) {
+			t.Errorf("card %q = false, want true", line)
+		}
+	}
+
+	// When cwd is an ancestor of a runtime state directory, explicit `du -sh sub` must not
+	// be blocked by an unnecessary recursive check of `.`, while `du -sh .`, `du -sh`, and
+	// `du -sh state` remain denied.
+	stateDir := filepath.Join(root, "runtime-state")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cmd  string
+		want bool
+	}{
+		{"du -sh sub", true},
+		{"du -sh .", false},
+		{"du -sh", false},
+		{"du -sh runtime-state", false},
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+		if v := EvaluateForDispatch(raw, root, nil, stateDir); v.Allowed != tc.want {
+			t.Errorf("dispatch with nested stateDir %q = %+v, want %t", tc.cmd, v, tc.want)
+		}
+	}
+
+	refused := []string{
+		"cat a.yaml | yq '.a' b.yaml",
+		"cat a.go | paste -sd, - .env",
+		"cat a.go | paste -sd, - b.go",
+		"cat a.go | paste -- -",
+		"cat a.go | sort -- -",
+		"cat a.go | uniq -c - -",
+		"sed -n '1,20p' a.go .env",
+		"sed -n '1,20p' -- .env",
+		"sed -n '1,20p' a.go -i",
+		"sed -e '1p' -f script.sed a.go",
+		"jq -r '.name' a.json .env",
+		"jq -r '.name' --rawfile k .env",
+		"awk -F: '{print $1}' a.go OFS=x",
+		"awk -F: '{print $1}' -- OFS=x",
+		"awk -F: '{print $1}' a.go .env",
+		"yq '.a' a.yaml .env",
+		"yq '.a' -i a.yaml",
+	}
+	for _, line := range refused {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); v.Allowed {
+			t.Errorf("dispatch %q = allowed, want denied", line)
+		}
+		if Safe(raw, root) {
+			t.Errorf("card %q = true, want false", line)
+		}
+	}
+}
+
+func TestReadOnlyJqBareStdinSedGrepRgFalsePositives(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.go", "a.json", "a.txt", ".env"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	allowed := []string{
+		"cat a.json | jq",
+		"cat a.json | jq -S",
+		"cat a.json | jq --unbuffered",
+		"cat a.json | jq --indent 2 .name",
+		"jq --indent 2 .name a.json",
+		"sed -z 's/a/b/g' a.txt",
+		"sed --sandbox '1,5p' a.txt",
+		"grep --context=2 '.env' a.go",
+		"grep --group-separator '===' -C 2 '.env' a.go",
+		"grep --no-group-separator -C 2 'func' a.go",
+		"grep --no-ignore-case 'func' a.go",
+		"cat a.go | rg --passthrough 'func'",
+		"cat a.go | rg --no-column --no-unicode 'func'",
+	}
+	for _, line := range allowed {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); !v.Allowed {
+			t.Errorf("dispatch %q = %+v, want allowed", line, v)
+		}
+		if !Safe(raw, root) {
+			t.Errorf("card %q = false, want true", line)
+		}
+	}
+
+	refused := []string{
+		"jq -S 'env' a.json",
+		"jq -S -- .name .env",
+		"jq -S .name .env",
+		"grep -e . --context .env",
+		"grep --group-separator '===' 'func' .env",
+		"sed -z '1p' .env",
+		"sed -z 's/a/b/e' a.txt",
+	}
+	for _, line := range refused {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); v.Allowed {
+			t.Errorf("dispatch %q = allowed, want denied", line)
+		}
+		if Safe(raw, root) {
+			t.Errorf("card %q = true, want false", line)
+		}
+	}
+}
+
+func TestReadOnlyGHTreeValuedLongFlagsFalsePositives(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	secretDir := filepath.Join(base, "secret")
+	for _, d := range []string{filepath.Join(root, "src"), secretDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(secretDir, ".env"), []byte("KEY=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []string{
+		"tree --sort mtime src",
+		"tree --sort=size src",
+		"tree --filelimit 50 src",
+		"tree --filelimit=50 src",
+		"tree --charset ascii src",
+		"tree --timefmt %Y-%m-%d src",
+		"gh auth status",
+		"gh gist list -L 10",
+		"gh project list --owner @me --format json",
+		"gh ruleset list -o nwverse",
+		"gh cache list -R owner/repo",
+		"gh alias list",
+		"gh extension list",
+		"gh api repos/o/r/pulls/1 -H 'Accept: application/vnd.github.diff'",
+	}
+	for _, line := range allowed {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); !v.Allowed {
+			t.Errorf("dispatch %q = %+v, want allowed", line, v)
+		}
+		if !Safe(raw, root) {
+			t.Errorf("card %q = false, want true", line)
+		}
+	}
+
+	refused := []string{
+		"tree --sort mtime ../secret",
+		"tree --filelimit 50 ../secret",
+		"gh auth status --show-token",
+		"gh auth status -t",
+		"gh api repos/o/r -H 'Authorization: Bearer secret'",
+		"gh ruleset list --web",
+	}
+	for _, line := range refused {
+		raw, _ := json.Marshal(map[string]string{"command": line})
+		if v := EvaluateForDispatch(raw, root, nil); v.Allowed {
+			t.Errorf("dispatch %q = allowed, want denied", line)
+		}
+		if Safe(raw, root) {
+			t.Errorf("card %q = true, want false", line)
+		}
+	}
+}

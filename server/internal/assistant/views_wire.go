@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -75,7 +76,7 @@ func (h viewsHost) BusyTaskRun(ctx context.Context, id string, err error) (proto
 	return h.s.pageRoutine().BusyRun(ctx, id, err)
 }
 
-func (h viewsHost) CanonicalMachine(machine string) string { return h.s.canonicalMachine(machine) }
+func (h viewsHost) CanonicalMachine(machine string) string { return h.s.canonical(machine) }
 
 func (h viewsHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
@@ -151,9 +152,13 @@ func (h viewsHost) PageRoutineDeleted(ctx context.Context, id string, routineID 
 	h.s.pageRoutine().Deleted(ctx, id, routineID)
 }
 
-func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, error) {
-	return h.s.pageRoutine().Grant(ctx, machine, session, id, routinePage, action, pageID, listing)
+func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
+	return h.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
 }
+
+// PageRoutineAccessChanged is an optional views-host port used by owner pause/resume actions. Keeping it optional
+// leaves lightweight views test hosts and other compositions unchanged.
+func (h viewsHost) PageRoutineAccessChanged(ctx context.Context) { h.s.pageRoutineAccessChanged(ctx) }
 
 func (h viewsHost) PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error) {
 	return h.s.pageRoutine().Of(ctx, machine, session)
@@ -300,13 +305,6 @@ func (s *Service) timelineImportanceFingerprint(ctx context.Context) (string, er
 	return s.models().ModelFingerprint(ctx, models.PurposeTimelineImportance)
 }
 
-func (s *Service) canonicalMachine(machine string) string {
-	if s.devs != nil {
-		return s.devs.Canonical(machine)
-	}
-	return machine
-}
-
 // viewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
 // pending for retry, together with the localized waiting reason shown on the card.
 func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
@@ -349,7 +347,7 @@ const (
 
 func (s *Service) timelineHighlightsEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
-	return v.timelineHighlightsOn()
+	return v.on(featurechannel.FeatureTimelineHighlights())
 }
 
 func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid string) bool {

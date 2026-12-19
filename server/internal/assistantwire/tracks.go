@@ -16,6 +16,9 @@ var trackRoutes = []string{
 	"GET /api/v1/assistant/tracks",
 	"POST /api/v1/assistant/tracks",
 	"PUT /api/v1/assistant/tracks/{slug}",
+	"GET /api/v1/assistant/tracks/{slug}/anchors",
+	"PUT /api/v1/assistant/tracks/{slug}/anchors/{id}",
+	"DELETE /api/v1/assistant/tracks/{slug}/anchors/{id}",
 	"GET /api/v1/assistant/track-kinds",
 	"POST /api/v1/assistant/track-kinds",
 	"PUT /api/v1/assistant/track-kinds/{slug}",
@@ -30,7 +33,9 @@ const TrackKindSchema = 1
 // TrackKindConfig is what a track of a kind does, each field one of the options the assistant defines (a new option is
 // a code change; a new combination of options is a new kind, config only). Nothing branches on a kind's name.
 type TrackKindConfig struct {
-	SpacePrivacy bool `json:"space_privacy,omitempty"`
+	Domain       string   `json:"domain,omitempty"`
+	Projects     []string `json:"projects,omitempty"`
+	SpacePrivacy bool     `json:"space_privacy,omitempty"`
 	// Schema is the config's version (TrackKindSchema).
 	Schema int `json:"schema"`
 	// Template is the instructions the track's conversations get: "assistant" (the main chat's), "space" (a short

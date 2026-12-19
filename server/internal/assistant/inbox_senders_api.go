@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -366,7 +367,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	switch sent, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft); sel.surface {
 	case inboxSurfaceSuggestion, inboxSurfaceHandoff: // a handoff card's is its conversation's suggestion
 		if g := cmp.Or(frozen, currentSuggestion(live)); g != nil {
-			lintReport, draft, card = outboundvoice.TelemetryLintReport(g.TelemetryLintReport, g.LintReport), g.Text, g.ToneCard
+			lintReport, draft, card = outboundvoice.TelemetryLintReportForCard(g.TelemetryLintReport, g.LintReport, g.ComposeAnnotated), g.Text, g.ToneCard
 		}
 	case inboxSurfaceTaskDraft:
 		draft, card = sent.Text(), sent.Card() // the message card's (sentDraft)
@@ -378,7 +379,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		}
 		draft = handed
 	}
-	repeated := !suggestionSendOnly(ctx) && r.once.repeated(live, r.sendID)
+	repeated := !suggestionSendOnly(ctx) && r.once.Repeated(r.sendID, live.DoneBy == "replied", live.open())
 	b.mu.Unlock()
 
 	if excluded {
@@ -407,7 +408,7 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		// Return already=false so replyInboxDoFull still converges archival
 		// (noteSent / it.done / saveReplied) after a crash between send
 		// settlement and item archival; subsequent retries hit r.once.repeated.
-		r.once.clientID = r.sendID
+		r.once.SetClientID(r.sendID)
 		return false, nil
 	case "":
 	default:
@@ -456,7 +457,17 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	if surface == "" {
 		surface = inboxSurfaceReply
 	}
+	sendReplyTo := spec.replyTo
+	if chosen.Connector != spec.channel {
+		// Never forward a connector-private reply_to reference across
+		// connectors. Plain quote-replies send as a new chat message;
+		// reply_in_thread=true fails closed in extmgr if ever reached.
+		sendReplyTo = ""
+	}
+	accountScope := approvaldurable.ResolveOptionAccountScope(spec.sourceAccount, chosen.OptionKey)
+	targetKind, _ := connectorwire.TargetKindFromChatScope(chosen.ChatScope)
 	approval := outboundApproval{
+		EventID:               outboundvoice.NewOutboundEventID(),
 		Kind:                  "user_direct",
 		Surface:               surface,
 		Scenario:              "inbox_reply",
@@ -465,6 +476,13 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		Session:               session,
 		Thread:                spec.thread,
 		SelectedSender:        string(chosen.Key),
+		AccountScope:          accountScope,
+		TargetKind:            targetKind,
+		ResolvedTarget:        chosen.ResolvedTarget,
+		InboxItemID:           r.id,
+		SuggestionVersion:     confirmedOrEmpty.Version,
+		ReplyTo:               sendReplyTo,
+		ReplyInThread:         spec.replyInThread,
 		LintReport:            lintReport,
 		EditedFrom:            outboundvoice.EditedDraft(draft, r.text),
 		Draft:                 outboundvoice.HandedDraftSent(handed, r.text, auditText),
@@ -472,13 +490,6 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 		DraftPayloadHash:      draftPayloadHash,
 		ApprovedPayloadHash:   approvedPayloadHash,
 		UnresolvedEntityCount: unresolvedEntityCount,
-	}
-	sendReplyTo := spec.replyTo
-	if chosen.Connector != spec.channel {
-		// Never forward a connector-private reply_to reference across
-		// connectors. Plain quote-replies send as a new chat message;
-		// reply_in_thread=true fails closed in extmgr if ever reached.
-		sendReplyTo = ""
 	}
 	if confirmed != nil {
 		sentHash := inboxDispatchPayloadHash(&liveCopy, sel.key, r.text, r.mentions, r.changes)
@@ -515,6 +526,8 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 				Mentions:       wireMentions,
 				ReplyTo:        sendReplyTo,
 				ReplyInThread:  spec.replyInThread,
+				AccountScope:   approval.AccountScope,
+				ChatScope:      chosen.ChatScope,
 			}, &out); callErr != nil {
 				return outboundSendSettlement{}, unknownSuggestionReply()
 			}
@@ -554,6 +567,6 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	}); err != nil {
 		return false, err
 	}
-	r.once.clientID = r.sendID
+	r.once.SetClientID(r.sendID)
 	return false, nil
 }

@@ -17,11 +17,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentlookup"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -362,10 +364,9 @@ func managedSettingsEnv(l proto.ManagedLauncher) map[string]string {
 	return unpinnedOutput(pinnedEnv(providerEnv(l, "", "", false)))
 }
 
-var (
-	agentExecutableMu    sync.Mutex
-	agentExecutableCache = map[string]string{}
-)
+// agentExecutables is where the login shell found each CLI, and where it did not while the launcher list stands (#35407).
+// shellAgentPathFunc is shellAgentPath (a variable: tests count the login shells).
+var agentExecutables, shellAgentPathFunc = agentlookup.New(launcherListTTL, 15*time.Second), shellAgentPath
 
 // agentSystemDirs are the system-wide install directories agentExecutable and commonNodePaths look in (Homebrew,
 // /usr/local). A test that must not find the machine's own install points them elsewhere, as it does PATH and HOME.
@@ -427,27 +428,11 @@ func agentExecutable(bin string) (string, error) {
 	if p := agentExecutableOnDisk(bin); p != "" {
 		return p, nil
 	}
-	agentExecutableMu.Lock()
-	cached := agentExecutableCache[bin]
-	agentExecutableMu.Unlock()
-	if cached != "" {
-		if st, err := os.Stat(cached); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-			return cached, nil
-		}
-		agentExecutableMu.Lock()
-		delete(agentExecutableCache, bin)
-		agentExecutableMu.Unlock()
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if path := shellAgentPath(ctx, bin); path != "" {
-		if st, err := os.Stat(path); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-			agentExecutableMu.Lock()
-			agentExecutableCache[bin] = path
-			agentExecutableMu.Unlock()
-			return path, nil
-		}
+	launcherCache.Lock() // a list read again (a refresh) or an extra PATH change looks in the login shell again
+	listed := agentlookup.ListedAs(launcherCache.generation, launcherCache.invalidated)
+	launcherCache.Unlock()
+	if path := agentExecutables.Find(bin, listed, time.Now(), shellAgentPathFunc); path != "" {
+		return path, nil
 	}
 
 	if bin == "codex" {
@@ -853,7 +838,7 @@ func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(strin
 func launchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, codexCatalog string) []string {
 	if agent == agyAgent && slices.Equal(args, []string{"models"}) {
 		// Discovery needs the same provider settings as a start, with no model selected.
-		respArgs = withoutModelArgs(respArgs)
+		respArgs = agentexec.WithoutModelArgs(respArgs)
 		respModel = ""
 	}
 	hasModelArg := false
@@ -865,7 +850,7 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 		}
 		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
 			hasModelArg = true
-			cleanRespArgs = withoutModelArgs(cleanRespArgs)
+			cleanRespArgs = agentexec.WithoutModelArgs(cleanRespArgs)
 		}
 		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
 			hasSettingsArg = true

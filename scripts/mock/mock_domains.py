@@ -84,6 +84,7 @@ DOMAINS = [
     "meeting_finishing_mock",  # a meeting's final pass in progress for shots of the minutes line (#13461), MOCK_MEETING_FINISHING
     "recordings_now_mock",  # meetings recorded now (GET /api/v1/recordings?now=1, #21156), MOCK_RECORDING_NOW
     "lark_meeting_join_mock",  # the Feishu meeting bot joins a meeting the owner picks (/api/v1/meetings/lark/…), MOCK_LARK_MEETING_JOIN; before recording_stop_mock, whose stop it hands a recording
+    "meetings_mock",  # the assistant joins and books online meetings at any provider (/api/v1/meetings/…), MOCK_MEETINGS
     "recording_stop_mock",  # stopping a meeting from any device (…/stop, #22551) and its reminders (…/keep, #22603), MOCK_STOP_GRACE
     "weekly_review_mock",  # a ready weekly review with its meeting booked and its call (#19127), MOCK_WEEKLY_REVIEW
     "live_calls_mock",  # the calls going on now on the owner's devices (#21320), MOCK_LIVE_CALLS
@@ -108,6 +109,7 @@ DOMAINS = [
     "orca_chat_launchers_mock",  # the server's Orca chat launchers in New Agent (#17047), MOCK_ORCA_CHAT_LAUNCHERS
     "orca_chat_starts_mock",  # the server's "Start new Agents as Orca chats" switch (#17650), MOCK_ORCA_CHAT_STARTS
     "signed_out_launcher_mock",  # the Mac Studio's default claude signed out, in New Agent (#24277), MOCK_SIGNED_OUT_LAUNCHER
+    "own_service_signed_in_mock",  # which computers are signed in for MOCK_OWN_SERVICE_SKIP, MOCK_OWN_SERVICE_SIGNED_IN
     "prompt_cache_mock",  # an idle Agent whose prompt cache expired, for the line over its composer (#18249), MOCK_PROMPT_CACHE
     "plan_start_mock",  # open plan start presentation reason and legacy variant (#17853, #18546), MOCK_PLAN_START_REASON
     "feishu_group_access_mock",  # Lark bot group access policy and fixtures (#16848, #18546), MOCK_BOT_GROUP
@@ -124,6 +126,7 @@ DOMAINS = [
     "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
     "reply_files_mock",  # answers naming files on the computer: pictures as thumbnails, the rest folded (#25541), MOCK_REPLY_FILES
     "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
+    "agent_autoname_mock",  # Auto Rename on request (POST …/autoname, GET /mock/agent-autoname), MOCK_AGENT_AUTONAME (#32843)
     "schedule_outcomes_mock",  # scheduled runs in every phase from the start (#31885, #32067), MOCK_SCHEDULE_OUTCOMES
     "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
     "inbox_scopes_mock",  # connector items with channels and an extension's Inbox scopes (#21259), MOCK_INBOX_SCOPES
@@ -137,6 +140,7 @@ DOMAINS = [
     "turn_changes_mock",  # the Changed files card's switch, GET / PUT /api/v1/agents/turn-changes/settings (#23287), MOCK_TURN_CHANGES
     "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES
     "conversation_order_mock",  # the Assistant's own conversation order on GET / PUT /api/v1/assistant (#23285), MOCK_CONVERSATION_ORDER
+    "feature_channels_mock",  # the feature channel and each lab's decision on GET / PUT /api/v1/assistant (#35374), MOCK_FEATURE_CHANNELS
     "refusal_answering_mock",  # after an upstream refusal the fallback model answers (#24276), MOCK_MODEL_FALLBACK=answering
     "home_terminal_mock",  # each computer's home space, My terminals (POST …/panes {home}, #24421), MOCK_HOME_TERMINAL
     "put_in_terminal_mock",  # replies with commands to put in a terminal, a chat in a folder (#24423), MOCK_PUT_IN_TERMINAL

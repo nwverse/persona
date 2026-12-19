@@ -471,6 +471,37 @@ func (d *DB) SettingWithRevision(ctx context.Context, key string, out any) (int6
 	return rev, true, json.Unmarshal(raw, out)
 }
 
+// SettingsWithRevisions decodes manager settings and their row revisions in one statement
+// snapshot. Include absent keys with revision zero so CompareSettingsRevisions also checks
+// concurrent first inserts. Missing rows leave their destinations unchanged.
+func (d *DB) SettingsWithRevisions(ctx context.Context, out map[string]any) (map[string]int64, error) {
+	if d.sets == HubSet {
+		return nil, errors.New("setting revisions require a manager database")
+	}
+	revisions := make(map[string]int64, len(out))
+	for key := range out {
+		revisions[key] = 0
+	}
+	rows, err := d.pool.Query(ctx, `SELECT key, value, revision FROM `+d.settingsTable()+` WHERE key = ANY($1)`, slices.Collect(maps.Keys(out)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var raw []byte
+		var revision int64
+		if err := rows.Scan(&key, &raw, &revision); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, out[key]); err != nil {
+			return nil, err
+		}
+		revisions[key] = revision
+	}
+	return revisions, rows.Err()
+}
+
 // CompareSettingRevision atomically replaces a manager setting only if its row revision equals expectedRev
 // (0 means the row must not exist yet), returning the new row revision and true on success.
 // Works for all JSON shapes (arrays, maps, objects) without changing the stored JSON format.
@@ -569,7 +600,7 @@ func (d *DB) settingsRevisionTransaction(ctx context.Context, expected map[strin
 		if checkAbsent {
 			// PostgreSQL has no row to lock for a missing key. Only a read-only absence check needs this fence:
 			// inserts (including older binaries) take ROW EXCLUSIVE, and a checked *write* of a missing row
-			// uses the primary key instead. Acquire before even the writer lease (FOR SHARE). EXCLUSIVE also
+			// uses the primary key instead. Acquire before even the writer lease (FOR KEY SHARE). EXCLUSIVE also
 			// orders against row lockers that can later write; plain reads still run. Check on a fresh snapshot.
 			if _, err := tx.Exec(ctx, `LOCK TABLE `+table+` IN EXCLUSIVE MODE`); err != nil {
 				return err
@@ -671,4 +702,31 @@ func (d *DB) PutSettingIfUnset(ctx context.Context, key string, value any) error
 	_, err = d.pool.Exec(ctx, `INSERT INTO `+d.settingsTable()+` (key, value, updated_at)
  VALUES ($1, $2, now()) ON CONFLICT (key) DO NOTHING`, key, raw)
 	return err
+}
+
+// Settings reads several JSON settings in one statement. A caller merging a base
+// configuration with a layer therefore sees one statement-consistent generation,
+// rather than two reads that a concurrent writer could tear apart.
+func (d *DB) Settings(ctx context.Context, keys []string) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT key, value FROM `+d.settingsTable()+` WHERE key = ANY($1)`, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var value json.RawMessage
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

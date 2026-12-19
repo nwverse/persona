@@ -7,7 +7,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestListKeyRuntimeHints(t *testing.T) {
+	seen := make(map[string]bool)
+	for bits := range 16 {
+		h := &proto.SessionHierarchy{RuntimeFollowup: bits&1 != 0, RuntimeDispatch: bits&2 != 0, ScheduledRun: bits&4 != 0, AgentIntroduced: bits&8 != 0}
+		rows := []proto.Session{{SessionID: "worker", Hierarchy: h}}
+		key := listKey(rows)
+		if seen[key] || key != listKeyFmt(rows) {
+			t.Fatalf("runtime evidence must republish independently of origin: %04b", bits)
+		}
+		seen[key] = true
+	}
+}
 
 func TestListKeyQueueDelivery(t *testing.T) {
 	row := proto.Session{Queued: []string{"same", "same"}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}
@@ -15,6 +29,20 @@ func TestListKeyQueueDelivery(t *testing.T) {
 	row.Hierarchy.QueuedUnconfirmed = []int{1}
 	if listKey([]proto.Session{row}) == before {
 		t.Fatal("a change of delivery state must publish even when the text is unchanged")
+	}
+}
+
+func TestListKeyWithdrawnQueuedIDs(t *testing.T) {
+	row := proto.Session{SessionID: "s1", Status: proto.StatusWorking}
+	before := listKey([]proto.Session{row})
+	row.SetWithdrawnQueuedIDs([]wireids.ClientMsgID{"msg-1"})
+	after := listKey([]proto.Session{row})
+	if after == before {
+		t.Fatal("adding withdrawn_queued_ids must change ListKey so clients settle deleted queued bubbles")
+	}
+	row.SetWithdrawnQueuedIDs([]wireids.ClientMsgID{"msg-1", "msg-2"})
+	if listKey([]proto.Session{row}) == after {
+		t.Fatal("appending another withdrawn queued ID must change ListKey")
 	}
 }
 
@@ -30,7 +58,11 @@ func listKeyFmt(list []proto.Session) string {
 			fmt.Fprintf(&b, "current-place:%q/%q/%q\n", h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch)
 		}
 		if h := s.Hierarchy; h != nil {
-			fmt.Fprintf(&b, "lineage:%q/%d\n", h.AskingParentSessionID, unixOf(&h.StartedAt))
+			fmt.Fprintf(&b, "lineage:%q/%d/", h.AskingParentSessionID, unixOf(&h.StartedAt))
+			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
+				fmt.Fprintf(&b, "%t/%t/%t/", h.RuntimeFollowup, h.RuntimeDispatch, h.ScheduledRun)
+			}
+			fmt.Fprintf(&b, "%t\n", h.AgentIntroduced)
 		}
 		if a := s.Aliases(); len(a) > 0 {
 			fmt.Fprintf(&b, "aliases:%q\n", a)
@@ -498,5 +530,36 @@ func TestListKeyModelFallbackPointerStable(t *testing.T) {
 	b[0].ModelFallback.RecoveryReset = &t3
 	if listKey(a) == listKey(b) {
 		t.Fatal("changing ModelFallback.RecoveryReset did not change ListKey")
+	}
+}
+
+// A native error probe can finish after the idle session is already on the
+// hub. There may be no new transcript revision, timestamp, text or error code.
+func TestListKeyLateTurnError(t *testing.T) {
+	row := proto.Session{SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Unix(100, 0), Rev: 2}
+	key := func() string { return ListKey([]proto.Session{row}, 0) }
+	before := key()
+	row.TurnError = "unexpected upstream response"
+	failed := key()
+	if failed == before || strings.Contains(failed, row.TurnError) || failed != key() {
+		t.Fatal("a late error must publish once without keeping its text in the list key")
+	}
+	row.TurnErrorKind = proto.TurnErrorTransient
+	typed := key()
+	if typed == failed {
+		t.Fatal("missed the error classification")
+	}
+	row.TurnErrorAfterWork = true
+	worked := key()
+	if worked == typed {
+		t.Fatal("missed work before the failure")
+	}
+	row.TurnError = "unexpected response from the provider"
+	if key() == worked {
+		t.Fatal("missed a changed diagnosis")
+	}
+	row.TurnError, row.TurnErrorKind, row.TurnErrorAfterWork = "", "", false
+	if key() != before {
+		t.Fatal("clearing the error must restore the original list key")
 	}
 }

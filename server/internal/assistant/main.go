@@ -479,6 +479,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
 		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+	// Bind document delivery before exposing the service to requests or reconnects.
+	svc.initSpaceDocs(ctx)
 	// The assistant's pages (Dashboards, #15017) are the built-in manager's: the hub relays the extensions' routes to
 	// the default manager, and no other has pages (views/pages_ui.go).
 	var pages extmgr.Pages
@@ -515,9 +517,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			}
 			return nil
 		},
-		Lang:     func() i18n.Lang { return svc.lang(context.Background()) },
-		Timezone: svc.userTZ,
-		Pages:    pages, LegacyUIPlaces: legacyUIPlacementFeed}, bh, svc)
+		Lang:       func() i18n.Lang { return svc.lang(context.Background()) },
+		Timezone:   svc.userTZ,
+		OnSendFact: svc.approvalDurable().NotifySentRow,
+		Pages:      pages, LegacyUIPlaces: legacyUIPlacementFeed}, bh, svc)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)
@@ -536,8 +539,6 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	if filepath.IsAbs(o.HostDataDir) && svc.decisionScratchRoot == "" {
 		svc.decisionScratchRoot = filepath.Join(o.HostDataDir, "assistant", ".scratch")
 	}
-	// A node can reconnect before the scheduler starts. Its restored approval
-	// timers and storage retries belong to this manager's lifetime too.
 	svc.running.Store(&ctx)
 	svc.setWriterLeaseLostHandler(stop)
 	// When the north star's recording began (northstar/north_star.go).

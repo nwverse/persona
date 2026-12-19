@@ -46,6 +46,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
 
@@ -992,6 +993,7 @@ func (e *todoEventEnv) leaders(ids ...string) {
 	for _, id := range ids {
 		if id != "" {
 			rows = append(rows, db.ConversationSpace{MachineID: machine, SessionID: id})
+			e.f.listSession(machine, id) // a direction's conversation is listed: its space is read from it (#34853)
 		}
 	}
 	e.s.noteConversationSpaces(ctx, rows)
@@ -3712,46 +3714,30 @@ type spaceMDNode struct {
 	offline bool
 }
 
-// spaceMDService is spaceTrackService with nodes that keep SPACE.md, a conversation in qa-plain (plain-00-0000), and
-// a node answering assistant.space_md the way node/assistant_space_md.go does, its digest the content's length.
 func spaceMDService(t *testing.T) (*Service, *fakeHub, *spaceMDNode) {
 	t.Helper()
 	s, f := spaceTrackService(t)
 	f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "plain-00-0000", Cwd: "/home/me/.persona/tracks/qa-plain",
 		Assistant: true, Space: "qa-plain", Title: "QA plain", LastText: "budget"})
-	// With devices the manager answers session.get from its own nodes' lists, never the fake hub's: the server's node
-	// lists the same conversations, so selfSpace finds plain-00-0000 in qa-plain.
 	fd := newFleetDevs()
 	fd.add("server", "server").home = "/home/me"
 	fd.setSessions("server", append([]proto.Session(nil), f.sessions["server"]...))
 	s.devs = spaceDevs{fleetDevs: fd}
 	n := &spaceMDNode{content: "# QA plain\n\n" + spaceStateBegin + "\n" + spaceStateEnd + "\n"}
-	digest := func(s string) string { return fmt.Sprint(len(s)) }
+
 	f.answerNode(assistantwire.DeviceAssistantSpaceMD, func(_ string, raw json.RawMessage) (any, error) {
-		var c assistantwire.SpaceMDCall
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return nil, err
-		}
+		c := pureCoreJSON[assistantwire.SpaceMDCall](t, raw)
 		n.calls = append(n.calls, c)
 		if n.offline {
 			return nil, fmt.Errorf("server: %w", apierr.ErrOffline)
 		}
-		cur := assistantwire.SpaceMD{Content: n.content, Digest: digest(n.content)}
 		switch c.Op {
 		case assistantwire.SpaceMDPutHuman:
-			switch {
-			case c.BaseDigest != cur.Digest:
-				cur.Refused = assistantwire.SpaceMDStale
-			case !strings.Contains(c.Content, spaceStateBegin+"\n"+spaceStateEnd):
-				cur.Refused = assistantwire.SpaceMDManaged
-			default:
-				n.content = c.Content
-				cur = assistantwire.SpaceMD{Content: n.content, Digest: digest(n.content)}
-			}
+			n.content = c.Content
 		case assistantwire.SpaceMDPutState:
-			cur.State = c.State
+			n.content = spacedocadapt.ApplyStateUpdate(n.content, c.State).Content
 		}
-		return cur, nil
+		return assistantwire.SpaceMD{Content: n.content, Digest: spacedocadapt.Read(n.content).Digest}, nil
 	})
 	return s, f, n
 }
@@ -3920,7 +3906,7 @@ func (d *boardDevs) List() []devices.Summary {
 	out := []devices.Summary{}
 	for _, id := range d.order {
 		if m := d.machines[id]; m != nil {
-			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online, Home: m.home, HomeReal: m.homeReal})
+			out = append(out, devices.Summary{ID: id, Name: id, Online: m.online, Reachable: m.online, Home: m.home, HomeReal: m.homeReal})
 		}
 	}
 	return out
@@ -4115,6 +4101,18 @@ func spaceSupervised(s *Service, space, lead string) {
 	s.directions.seats.Invalidate()
 }
 
+// privateSpace turns space's privacy on (SpacePrivacy), as the owner does in its settings.
+func privateSpace(s *Service, space string) {
+	s.trackReg.mu.Lock()
+	for i := range s.trackReg.list {
+		if s.trackReg.list[i].Slug == space {
+			s.trackReg.list[i].Config.SpacePrivacy = true
+		}
+	}
+	s.trackReg.mu.Unlock()
+	s.directions.seats.Invalidate()
+}
+
 // briefingOn gives s one daily routine with facts on (enabled as given), due within the hour: what a held decision
 // counts on.
 func briefingOn(s *Service, enabled bool) {
@@ -4294,4 +4292,20 @@ func ryokanDecision() map[string]any {
 			{"label": "Tsuki", "leads_to": "The quietest, at the top of the budget"},
 		},
 		"cost_of_waiting": "Rooms for that weekend sell out", "prior_decision": fixturePriorDecision, "new_context": fixtureNewContext}
+}
+
+func ptrBool(b bool) *bool { return &b }
+
+func useAdmissionSettings[T AdmissionSettings | string](t *testing.T, s *Service, setting T) {
+	t.Helper()
+	var cfg AdmissionSettings
+	switch v := any(setting).(type) {
+	case AdmissionSettings:
+		cfg = v
+	case string:
+		if err := json.Unmarshal([]byte(v), &cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.admission.cached, s.admission.at = &cfg, time.Now()
 }

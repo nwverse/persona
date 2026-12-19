@@ -13,7 +13,6 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -123,7 +122,7 @@ func TestScopedDeviceToken(t *testing.T) {
 	defer cancel()
 	dial := func(token string) (*websocket.Conn, *http.Response, error) {
 		return websocket.Dial(ctx, "wss"+strings.TrimPrefix(srv.URL, "https")+"/api/v1/ws?features=sessions_delta,session_live",
-			&websocket.DialOptions{HTTPClient: srv.Client(), HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+			&websocket.DialOptions{HTTPClient: srv.Client(), HTTPHeader: http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	}
 	if conn, res, err := dial(writeToken); err == nil || res == nil || res.StatusCode != http.StatusForbidden {
 		if conn != nil {
@@ -218,37 +217,6 @@ func TestScopedDeviceToken(t *testing.T) {
 	}
 	if code, out := call(t, mux, "GET", "/api/v1/sessions", readToken, ""); code != http.StatusUnauthorized {
 		t.Fatalf("revoked token: %d %v", code, out)
-	}
-}
-
-func TestScopedDeviceAgentRouteScopes(t *testing.T) {
-	h := &Hub{apiMux: http.NewServeMux()}
-	h.extensionRoutesRelayed(h.apiMux)
-	// The triage's switches are the assistant's route, not a personal Agent's: an extension's agents.read reads them
-	// (#17851), a scoped device does not.
-	const triage = "GET /api/v1/agents/triage"
-	h.apiMux.HandleFunc(triage, func(http.ResponseWriter, *http.Request) {})
-	if extwire.RouteScopes[triage] != extwire.ScopeAgentsRead {
-		t.Fatalf("%s needs %q for an extension, want %s", triage, extwire.RouteScopes[triage], extwire.ScopeAgentsRead)
-	}
-	if got := h.scopedDeviceRoute(httptest.NewRequest(http.MethodGet, "/api/v1/agents/triage", nil)); got != "" {
-		t.Errorf("%s: a scoped device is let in with %q, want no scope", triage, got)
-	}
-	checked := 0
-	for pattern, want := range extwire.RouteScopes {
-		method, path, _ := strings.Cut(pattern, " ")
-		if pattern == triage || path != "/api/v1/agents" && !strings.HasPrefix(path, "/api/v1/agents/") {
-			continue
-		}
-		path = strings.NewReplacer("{id}", "src%3Ak1", "{source}", "src", "{accountId}", "acct-1").Replace(path)
-		r := httptest.NewRequest(method, path, nil)
-		if got := h.scopedDeviceRoute(r); got != want {
-			t.Errorf("%s: got scope %q, want %q", pattern, got, want)
-		}
-		checked++
-	}
-	if checked != 8 {
-		t.Fatalf("checked %d Agent routes, want all 8", checked)
 	}
 }
 

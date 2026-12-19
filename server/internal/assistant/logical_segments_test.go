@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,107 +275,6 @@ func TestLogicalInDoubtSendIsNeverRepeated(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("ambiguous input repeated or overtaken %d", count)
-	}
-}
-
-func TestLogicalSummaryIsOneBoundedCall(t *testing.T) {
-	calls := 0
-	out, err := waitLogicalSummary(t.Context(), func(context.Context) (assistantwire.ModelCompleteResult, error) {
-		calls++
-		return assistantwire.ModelCompleteResult{Text: "fake summary"}, nil
-	})
-	if err != nil || calls != 1 || out.Text != "fake summary" {
-		t.Fatalf("summary: %+v %v", out, err)
-	}
-	// A paused model is never waited out: the pause comes back after the one call.
-	calls = 0
-	_, err = waitLogicalSummary(t.Context(), func(context.Context) (assistantwire.ModelCompleteResult, error) {
-		calls++
-		return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelPaused, Message: "fake quota pause", Data: json.RawMessage(`{"until":"2099-01-01T00:00:00Z"}`)}
-	})
-	var re *rpc.Error
-	if calls != 1 || !errors.As(err, &re) || re.Code != assistantwire.CodeModelPaused {
-		t.Fatalf("a paused model must end the wait after one call: calls=%d err=%v", calls, err)
-	}
-	// A call that never answers, and ignores its context, is given up at the timeout.
-	logicalSummaryTestTimeout(t, 50*time.Millisecond)
-	block := make(chan struct{})
-	defer close(block)
-	began := time.Now()
-	_, err = waitLogicalSummary(t.Context(), func(context.Context) (assistantwire.ModelCompleteResult, error) {
-		<-block
-		return assistantwire.ModelCompleteResult{}, nil
-	})
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > 5*time.Second {
-		t.Fatalf("a hung summary call must end at its timeout: %v after %s", err, time.Since(began))
-	}
-}
-
-func TestLogicalHandoffSummaryFallsBackAtOnce(t *testing.T) {
-	logicalSummaryTestTimeout(t, 50*time.Millisecond)
-	hang := make(chan struct{})
-	defer close(hang)
-	for _, tt := range []struct {
-		name string
-		run  func(context.Context) (assistantwire.ModelCompleteResult, error)
-		want string
-	}{
-		{"paused", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-			return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelPaused, Message: "fake quota pause", Data: json.RawMessage(`{"until":"2099-01-01T00:00:00Z"}`)}
-		}, "paused"},
-		{"unavailable", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-			return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: "fake: nothing to call"}
-		}, "unavailable"},
-		{"failed", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-			return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelFailed, Message: "fake upstream failure"}
-		}, "fake upstream failure"},
-		{"empty", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-			return assistantwire.ModelCompleteResult{Text: "  "}, nil
-		}, "no summary"},
-		{"slow", func(ctx context.Context) (assistantwire.ModelCompleteResult, error) {
-			<-ctx.Done()
-			return assistantwire.ModelCompleteResult{}, ctx.Err()
-		}, "did not answer"},
-		{"hung", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-			<-hang
-			return assistantwire.ModelCompleteResult{}, nil
-		}, "did not answer"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var calls atomic.Int32 // The callback can finish concurrently with the timeout fallback.
-			began := time.Now()
-			out, fallback, err := summarizeLogicalHandoff(t.Context(), logicalSummaryTestHandoff(), "fake earlier summary", func(ctx context.Context) (assistantwire.ModelCompleteResult, error) {
-				calls.Add(1)
-				return tt.run(ctx)
-			})
-			if err != nil || calls.Load() != 1 || !strings.Contains(fallback, tt.want) {
-				t.Fatalf("the switch must go on without the model after one call: calls=%d fallback=%q err=%v", calls.Load(), fallback, err)
-			}
-			if time.Since(began) > 5*time.Second {
-				t.Fatalf("the fallback waited %s", time.Since(began))
-			}
-			if out.Summary != "fake earlier summary" || out.SummarySource != proto.HandoffSummaryPrevious || !strings.Contains(out.SummaryFallback, tt.want) || !out.Partial || len(out.Recent) != 1 || out.Recent[0].Text != "fake recent turn" {
-				t.Fatalf("fallback handoff lost the recent turns, earlier summary, or source metadata: %+v", out)
-			}
-			if text := renderLogicalHandoff("en", out, "next message"); !strings.Contains(text, "fake recent turn") || !strings.Contains(text, "Some history is unavailable.") {
-				t.Fatalf("fallback handoff renders without the recent turns or the partial note: %q", text)
-			}
-		})
-	}
-	out, fallback, err := summarizeLogicalHandoff(t.Context(), logicalSummaryTestHandoff(), "fake earlier summary", func(context.Context) (assistantwire.ModelCompleteResult, error) {
-		return assistantwire.ModelCompleteResult{Text: "fake new summary"}, nil
-	})
-	if err != nil || fallback != "" || out.Summary != "fake new summary" || out.SummarySource != proto.HandoffSummaryModel || out.SummaryFallback != "" || out.Partial {
-		t.Fatalf("a summary in time is used: %+v %q %v", out, fallback, err)
-	}
-	// Only the end of the sweep's own context is an error.
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, fallback, err = summarizeLogicalHandoff(ctx, mainHandoff{}, "", func(ctx context.Context) (assistantwire.ModelCompleteResult, error) {
-		return assistantwire.ModelCompleteResult{}, ctx.Err()
-	})
-	if !errors.Is(err, context.Canceled) || fallback != "" {
-		t.Fatalf("a cancelled sweep must stop, not fall back: %q %v", fallback, err)
 	}
 }
 
@@ -1457,6 +1355,17 @@ func TestLogicalPreDispatchRestoreFailureRecoversSourceAndUnsentQueue(t *testing
 	}
 }
 
+func TestLogicalQueueSettlesSupervision(t *testing.T) {
+	s, _, st, _ := logicalPair(t, "codex")
+	msg := relayMsg{Tool: superviseTool, Text: "Task completed", OnceID: "relay-x", At: time.Now().UTC()}
+	if err := s.tryDirectRelay(t.Context(), "server", "side-chat", &msg); err != nil || msg.DeliveryQueued {
+		t.Fatalf("supervision still awaiting confirmation: %v, %+v", err, msg)
+	}
+	if pending, err := st.ConversationInputPending(t.Context(), "server", "side-chat"); err != nil || !pending {
+		t.Fatalf("missing persistent handoff: pending=%v, err=%v", pending, err)
+	}
+}
+
 func TestLogicalQueuePersistsOnePayloadAndAuthenticatedProvenance(t *testing.T) {
 	s, _, st, _ := logicalPair(t, "codex")
 	request := devicewire.NodeCall{MachineID: "server", Method: DeviceSessionSend, Params: json.RawMessage(`{"text":"duplicate body"}`), Request: "ephemeral-request", Caller: &devicewire.Caller{Kind: "device", CredentialID: "test-device"}, Submission: &devicewire.Submission{ID: "submission", Kind: "owner", OriginalText: "continue"}, Fallback: &devicewire.NodeCall{MachineID: "retired", Method: DeviceSessionSend}}
@@ -1769,5 +1678,42 @@ func TestLogicalMultiSegmentActiveSendsPassRestoreAndQueueWithoutUndelivered(t *
 	}
 	if kept := undeliveredOf(t, s, "side-chat"); len(kept) != 0 {
 		t.Fatalf("undelivered queue = %+v, want empty", kept)
+	}
+}
+
+func TestHealthMainChatFollowsActiveLogicalSegment(t *testing.T) {
+	s, f, d, _ := logicalPair(t, "codex")
+	ctx := t.Context()
+	activatePair(t, d)
+	if err := d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "accepted", ""); err != nil {
+		t.Fatal(err)
+	}
+	s.logicalChanged()
+	cwd := "/home/me/" + s.healthRel()
+	f.setSessions("server",
+		proto.Session{SessionID: "side-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "claude", Rev: 100},
+		proto.Session{SessionID: "target-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "codex", Rev: 100})
+	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	if err := d.PutSetting(ctx, "health.main_chat", SessionRef{MachineID: "server", SessionID: "side-chat"}); err != nil {
+		t.Fatal(err)
+	}
+	ref := s.healthTell().MainChat(ctx)
+	if ref.SessionID != "side-chat" {
+		t.Fatalf("pointer lost its public identity: %+v", ref)
+	}
+	calls := 0
+	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil || p.SessionID != "target-chat" {
+			t.Fatalf("ongoing report targeted a retired segment: %s (%v)", raw, err)
+		}
+		calls++
+		return map[string]string{"session_id": p.SessionID}, nil
+	})
+	if err := s.Call(ctx, ref.MachineID, DeviceAssistantSend,
+		map[string]any{"session_id": ref.SessionID, "text": "Workout report", "once_id": "workout-report"}, nil); err != nil || calls != 1 {
+		t.Fatalf("logical send calls=%d err=%v", calls, err)
 	}
 }

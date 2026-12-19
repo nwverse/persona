@@ -56,7 +56,8 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["agents", { category: "agents" }, [
     "settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "turn-changes-card",
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
-    "agents-keep-seen-unread", "quiet-agent-introduced-unread", "settings-herdr-sessions",
+    "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
+    "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions",
   ]],
   ["knowledge", { category: "knowledge" }, [
     "knowledge-topics", "knowledge-topics-switch", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
@@ -72,6 +73,8 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["labs", { category: "labs" }, [
     "labs", "health-workspace-lab", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
     "leader-timeline-lab",
+    "meeting-auto-join-lab",
+    "online-meetings-lab",
     "health-dashboard-lab",
     "task-detail-tabs-lab",
     "collaboration-workspace-lab",
@@ -84,6 +87,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-terminal-renderer",
     "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",
+    "health-main-chat-lab",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
   ["integrations", { category: "integrations" }, [

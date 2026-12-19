@@ -1,4 +1,6 @@
 /// <reference types="vitest/config" />
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, minify, normalizePath, type Logger, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -16,6 +18,7 @@ import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
 import { browserExtensionAsset } from "./scripts/browser-extension-zip";
+import { sourceOffsets } from "./source-offsets";
 
 // `npm run dev` talks to a hub through Vite's proxy: PERSONA_HUB_URL (eval "$(python3 ../scripts/persona_config.py env)").
 const environment = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
@@ -137,10 +140,11 @@ function startupPreload(idle: Set<string>): Plugin {
     },
     async writeBundle({ dir }, bundle) {
       if (!startup) this.error("startup-preload: index.html was not transformed, so the first screen's files are unknown");
-      await brotliCopies(dir!, [...new Set([...startup, ...earlyFiles])]);
-      // The Web development updater gates on compilation. Release builds retain
-      // their performance budgets; all modes still validate modules and resources.
+      // Vite copies public/ verbatim. Keep the local build cache out of the deployed client.
+      await rm(join(dir!, "pake/.pake-build-stamp.json"), { force: true });
+      // Development updates still validate modules and resources, but skip release compression and budgets.
       if (!enforceBudgets) return;
+      await brotliCopies(dir!, [...new Set([...startup, ...earlyFiles])]);
       const bytes = await firstScreenBytes(dir!, screens, Object.keys(bundle));
       const overBudget = firstScreenOverBudget(bytes);
       if (overBudget) this.error(overBudget);
@@ -305,7 +309,7 @@ const IDLE_PAGES = new Set<string>();
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
   plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
-    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url)))],
+    compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), sourceOffsets()],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   css: { postcss: { plugins: [textScale()] } },
   server: {

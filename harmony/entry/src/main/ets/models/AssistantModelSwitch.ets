@@ -5,6 +5,7 @@ import type { HubRepository } from './HubRepository';
 import { segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
 import type { JsonObject } from '../core/Domain';
+import type { DriverDescriptorWire } from '../core/DriverDescriptor';
 import {
   isPiEffortSwitchingAllowed,
   isPiSessionRow,
@@ -20,11 +21,14 @@ import type {
   AssistantSessionSnapshot
 } from '../core/AssistantModelSwitchLogic';
 import {
+  ASSISTANT_MODEL_PICK_PIN_FEATURE,
   ASSISTANT_SEGMENTS_FEATURE,
   buildModelPickBody,
+  buildModelPickPinBody,
   buildStrictSwitchRequest,
   defaultRuleForConversation,
   effectiveAssistantSetup,
+  isExplicitSwitchHandoffRequired,
   isLauncherPickableUnderSupervision,
   isOtherEngine,
   isSuccessSwitchPhase,
@@ -64,6 +68,9 @@ function parseLauncherOption(raw: Record<string, Object>): AssistantLauncherOpti
   if (!runtimeAgent && name.startsWith('execution:')) {
     runtimeAgent = executionRouteParts(name).runtime;
   }
+  // Pass the raw descriptor through; the core comparison helpers parse it.
+  const driverRaw = Wire.object(raw, 'driver');
+  const driver = Object.keys(driverRaw).length > 0 ? driverRaw as Object as DriverDescriptorWire : undefined;
   return {
     name,
     displayName: Wire.text(raw, 'display_name', Wire.text(raw, 'name')).trim(),
@@ -73,7 +80,8 @@ function parseLauncherOption(raw: Record<string, Object>): AssistantLauncherOpti
     effort: Wire.text(raw, 'effort').trim(),
     assistant: Wire.bool(raw, 'assistant'),
     supervisionPolicy: Wire.bool(raw, 'supervision_policy'),
-    unavailableReason
+    unavailableReason,
+    driver
   };
 }
 
@@ -103,7 +111,8 @@ function parseModelOption(raw: Record<string, Object>): AssistantModelOption {
     disabled: Wire.bool(raw, 'disabled'),
     unavailableUntil: unavailObj,
     efforts: Wire.strings(raw, 'efforts'),
-    aliases: Wire.strings(raw, 'aliases')
+    aliases: Wire.strings(raw, 'aliases'),
+    ownedBy: Wire.text(raw, 'owned_by').trim() || undefined
   };
 }
 
@@ -117,7 +126,8 @@ function parsePickState(data: Record<string, Object>): AssistantPickState | unde
     model: Wire.text(pick, 'model').trim(),
     effort: Wire.text(pick, 'effort').trim(),
     runtime: Wire.text(pick, 'runtime').trim(),
-    channel: Wire.text(pick, 'channel').trim()
+    channel: Wire.text(pick, 'channel').trim(),
+    pinned: Wire.bool(pick, 'pinned')
   };
 }
 
@@ -127,6 +137,8 @@ export function sessionSnapshotFromRow(row: ResourceRow): AssistantSessionSnapsh
   const agent = Wire.text(data, 'agent').trim();
   const sourceKind = Wire.text(data, 'source_kind').trim();
   const sourceInstanceId = Wire.text(data, 'source_instance_id').trim();
+  const driverRaw = Wire.object(data, 'driver');
+  const driver = Object.keys(driverRaw).length > 0 ? driverRaw as Object as DriverDescriptorWire : undefined;
   return {
     launcher,
     model: row.kind === 'conversation' ? '' : Wire.text(data, 'model').trim(),
@@ -136,7 +148,8 @@ export function sessionSnapshotFromRow(row: ResourceRow): AssistantSessionSnapsh
     sourceKind,
     sourceInstanceId,
     isCodex: Wire.bool(data, 'codex') || agent === 'codex' || launcher === 'codex' || launcher === 'codex-app',
-    pick: parsePickState(data)
+    pick: parsePickState(data),
+    driver
   };
 }
 
@@ -189,6 +202,7 @@ export class AssistantModelSwitchController {
   @Trace segmentsEnabled: boolean = false;
   @Trace segmentEpoch: number = 1;
   @Trace supervisionRequired: boolean = false;
+  @Trace pickPinned: boolean = false;
   @Trace activeSwitchOp: string = '';
   @Trace activeSwitchPhase: string = '';
   @Trace activeSwitchError: string = '';
@@ -273,6 +287,7 @@ export class AssistantModelSwitchController {
     this.segmentsEnabled = false;
     this.segmentEpoch = 1;
     this.supervisionRequired = false;
+    this.pickPinned = false;
     this.clearSwitchTarget();
   }
 
@@ -332,6 +347,7 @@ export class AssistantModelSwitchController {
 
   private showSelection(snap: AssistantSessionSnapshot): void {
     this.effectiveSetup = effectiveAssistantSetup(snap, this.mainCatalogCache, this.defaultRule, this.superviseCatalogCache);
+    this.pickPinned = snap.pick?.pinned === true;
     const saved = snap.pick?.launcher || '';
     this.missingSavedLauncher = saved && !this.launchers.some((l: AssistantLauncherOption) => l.name === saved) ? saved : '';
   }
@@ -641,7 +657,7 @@ export class AssistantModelSwitchController {
 
   isOtherEngineLauncher(row: ResourceRow, option: AssistantLauncherOption): boolean {
     const snap = sessionSnapshotFromRow(row);
-    return isOtherEngine(sessionEngine(snap), launcherEngine(option));
+    return isOtherEngine(sessionEngine(snap), launcherEngine(option), snap.driver, option.driver);
   }
 
   requiresExplicitSwitch(row: ResourceRow, option: AssistantLauncherOption): boolean {
@@ -656,7 +672,7 @@ export class AssistantModelSwitchController {
   }
 
   otherEngineDisplay(option: AssistantLauncherOption): string {
-    return otherEngineName(launcherEngine(option));
+    return otherEngineName(launcherEngine(option), option.driver);
   }
 
   async toggleSegments(client: ClientModel, row: ResourceRow, enabled: boolean): Promise<boolean> {
@@ -705,6 +721,91 @@ export class AssistantModelSwitchController {
     return !!source && !!target && source !== target;
   }
 
+  private canOfferExplicitSwitch(client: ClientModel, row: ResourceRow): boolean {
+    const segmentsAvailable = this.segmentsEnabled && Array.isArray(client.features) &&
+      client.features.includes(ASSISTANT_SEGMENTS_FEATURE);
+    return segmentsAvailable || this.isCrossComputerSwitch(row, client);
+  }
+
+  private stageSwitchConfirmation(
+    client: ClientModel,
+    row: ResourceRow,
+    launcherName: string,
+    modelId: string,
+    effort: string,
+    runtime: string,
+    channel: string,
+    option?: AssistantLauncherOption
+  ): void {
+    const routeParts = executionRouteParts(launcherName);
+    const crossComputer = this.isCrossComputerSwitch(row, client);
+    this.pendingSwitchTargetLauncher = option ? option.name : launcherName;
+    this.pendingSwitchTargetLabel = option ? (option.displayName || option.name) : launcherName;
+    this.pendingSwitchTargetModel = modelId;
+    this.pendingSwitchTargetEffort = effort;
+    this.pendingSwitchTargetRuntime = runtime || routeParts.runtime;
+    this.pendingSwitchTargetChannel = channel || routeParts.channel;
+    this.pendingSwitchTargetReason = crossComputer
+      ? client.machineName(this.targetMachineId)
+      : (option && this.isOtherEngineLauncher(row, option))
+        ? this.otherEngineDisplay(option)
+        : (option ? (option.displayName || option.name) : launcherName);
+    this.frozenSwitchPayload = undefined;
+    this.frozenSwitchOpId = '';
+    this.uncertainOperationId = '';
+    this.switchUncertain = false;
+    this.error = '';
+    this.confirmSwitchOpen = true;
+  }
+
+  canPinCurrentPick(client: ClientModel, row: ResourceRow): boolean {
+    return this.effectiveSetup.picked &&
+      this.sameConversation(client, row) &&
+      Array.isArray(client.features) &&
+      client.features.includes(ASSISTANT_MODEL_PICK_PIN_FEATURE);
+  }
+
+  async setPickPinned(client: ClientModel, row: ResourceRow, pinned: boolean): Promise<boolean> {
+    const cid = this.conversationId(row);
+    const machineId = row.machine || client.mainMachineId;
+    if (!cid || this.saving || !this.canPinCurrentPick(client, row)) return false;
+    if (this.pickPinned === pinned) return false;
+    const seq = this.sequence, selection = this.liveSession;
+    const before = this.pickPinned;
+    this.pickPinned = pinned;
+    this.saving = true;
+    this.error = '';
+    try {
+      const resp = await client.repo().call(
+        '/api/v1/assistant/conversations/' + segment(cid) + '/model',
+        'PUT',
+        buildModelPickPinBody(pinned, machineId),
+        util.generateRandomUUID(),
+        (): boolean => this.current(seq) && this.sameConversation(client, row) && selection === this.liveSession
+      );
+      if (!this.current(seq) || selection !== this.liveSession) return false;
+      const pick = Wire.object(resp, 'model_pick');
+      this.pickPinned = Wire.has(pick, 'pinned') ? Wire.bool(pick, 'pinned') : pinned;
+      if (this.liveSession && this.liveSession.pick) {
+        this.liveSession.pick.pinned = this.pickPinned;
+      }
+      try {
+        await client.refresh();
+      } catch (_) {
+        // The PUT already committed on the server; keep the updated pin state if refresh fails.
+      }
+      return this.current(seq);
+    } catch (e) {
+      if (!this.current(seq) || selection !== this.liveSession) return false;
+      this.pickPinned = before;
+      const errObj = e as Object as Record<string, Object>;
+      this.error = mapAssistantSwitchError(errObj);
+      return false;
+    } finally {
+      if (seq === this.sequence) this.saving = false;
+    }
+  }
+
   async chooseModelOrStageSwitch(
     client: ClientModel,
     row: ResourceRow,
@@ -728,27 +829,8 @@ export class AssistantModelSwitchController {
     const snap = sessionSnapshotFromRow(row);
     const crossComputer = this.isCrossComputerSwitch(row, client);
     if (option && (switchNeeded(snap, option) || crossComputer)) {
-      const segmentsAvailable = this.segmentsEnabled && Array.isArray(client.features) &&
-        client.features.includes(ASSISTANT_SEGMENTS_FEATURE);
-      if (segmentsAvailable || crossComputer) {
-        const routeParts = executionRouteParts(option.name);
-        this.pendingSwitchTargetLauncher = option.name;
-        this.pendingSwitchTargetLabel = option.displayName || option.name;
-        this.pendingSwitchTargetModel = modelId;
-        this.pendingSwitchTargetEffort = effort;
-        this.pendingSwitchTargetRuntime = routeParts.runtime;
-        this.pendingSwitchTargetChannel = routeParts.channel;
-        this.pendingSwitchTargetReason = crossComputer
-          ? client.machineName(this.targetMachineId)
-          : this.isOtherEngineLauncher(row, option)
-            ? this.otherEngineDisplay(option)
-            : (option.displayName || option.name);
-        this.frozenSwitchPayload = undefined;
-        this.frozenSwitchOpId = '';
-        this.uncertainOperationId = '';
-        this.switchUncertain = false;
-        this.error = '';
-        this.confirmSwitchOpen = true;
+      if (this.canOfferExplicitSwitch(client, row)) {
+        this.stageSwitchConfirmation(client, row, option.name, modelId, effort, '', '', option);
         return false;
       }
       if (this.isOtherEngineLauncher(row, option)) {
@@ -785,7 +867,8 @@ export class AssistantModelSwitchController {
     this.error = '';
     this.notice = '';
     try {
-      const body = buildModelPickBody(launcherName, modelId, effort, effectiveRuntime, effectiveChannel, machineId);
+      const keepPinned = this.pickPinned && this.effectiveSetup.picked ? true : undefined;
+      const body = buildModelPickBody(launcherName, modelId, effort, effectiveRuntime, effectiveChannel, machineId, keepPinned);
       const resp = await client.repo().call(
         '/api/v1/assistant/conversations/' + segment(cid) + '/model',
         'PUT',
@@ -796,13 +879,16 @@ export class AssistantModelSwitchController {
       if (!this.current(seq) || selection !== this.liveSession) return false;
       const pick = Wire.object(resp, 'model_pick');
       const snap = sessionSnapshotFromRow(row);
+      const nextPinned = Wire.has(pick, 'pinned') ? Wire.bool(pick, 'pinned') : (keepPinned === true);
       snap.pick = {
         launcher: Wire.text(pick, 'launcher', launcherName),
         model: Wire.text(pick, 'model', modelId),
         effort: Wire.text(pick, 'effort', effort),
         runtime: Wire.text(pick, 'runtime', effectiveRuntime),
-        channel: Wire.text(pick, 'channel', effectiveChannel)
+        channel: Wire.text(pick, 'channel', effectiveChannel),
+        pinned: nextPinned
       };
+      this.pickPinned = nextPinned;
       this.showSelection(snap);
       this.notice = 'assistant_model_picked_notice';
       await client.refresh();
@@ -810,6 +896,16 @@ export class AssistantModelSwitchController {
     } catch (e) {
       if (!this.current(seq) || selection !== this.liveSession) return false;
       const errObj = e as Object as Record<string, Object>;
+      const status = Wire.number(errObj, 'status');
+      const code = Wire.text(errObj, 'code');
+      const fields = Wire.object(errObj, 'fields');
+      const reason = Wire.text(errObj, 'reason', Wire.text(fields, 'reason'));
+      const delivered = Wire.text(errObj, 'delivered', Wire.text(fields, 'delivered'));
+      if (isExplicitSwitchHandoffRequired(status, code, reason, delivered, this.canOfferExplicitSwitch(client, row)) &&
+        !this.switchPending && !this.switchUncertain && !this.confirmSwitchOpen) {
+        this.stageSwitchConfirmation(client, row, launcherName, modelId, effort, effectiveRuntime, effectiveChannel, option);
+        return false;
+      }
       this.error = mapAssistantSwitchError(errObj);
       return false;
     } finally {
@@ -838,6 +934,7 @@ export class AssistantModelSwitchController {
       if (!this.current(seq) || selection !== this.liveSession) return false;
       const snap = sessionSnapshotFromRow(row);
       snap.pick = undefined;
+      this.pickPinned = false;
       this.showSelection(snap);
       this.notice = 'assistant_model_picked_notice';
       await client.refresh();
