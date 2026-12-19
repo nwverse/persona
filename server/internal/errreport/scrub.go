@@ -251,7 +251,7 @@ func (s *Scrubber) Report(r *wire.ErrorReport) {
 	r.Commit = cut(s.Text(r.Commit), FieldMost)
 	r.OS = cut(s.Text(r.OS), 32)
 	r.OSVersion = cut(s.Text(r.OSVersion), FieldMost)
-	r.DeviceModel = cut(s.Text(r.DeviceModel), FieldMost)
+	r.DeviceModel = cut(s.model(r.DeviceModel), FieldMost)
 	if len(r.Exceptions) > ExceptionsMost {
 		r.Exceptions = r.Exceptions[len(r.Exceptions)-ExceptionsMost:] // the innermost cause is last: keep it
 	}
@@ -292,6 +292,20 @@ func (s *Scrubber) Report(r *wire.ErrorReport) {
 		}
 		r.Tags = tags
 	}
+}
+
+// modelID is a hardware model identifier as the apps send it (iPhone17,1, iPad16,3, Mac15,3, Watch7,1): the system's
+// name for the hardware, never one a person chose.
+var modelID = lazyre.New(`^[A-Za-z]+[0-9]+,[0-9]+$`)
+
+// model scrubs a device model: a hardware model identifier stays as it is, anything else is scrubbed as text. An
+// iPhone's own name is often only its kind ("iPhone", what the system gives an app), which the app's report brings as a
+// name to hide; scrubbed as text, the model "iPhone17,1" would lose it.
+func (s *Scrubber) model(v string) string {
+	if modelID.MatchString(v) {
+		return v
+	}
+	return s.Text(v)
 }
 
 // Addresses and image UUIDs are kept only in their exact form: they are not text, and the text rules would take a UUID

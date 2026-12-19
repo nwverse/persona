@@ -235,6 +235,26 @@ func TestScrubReportLimits(t *testing.T) {
 	}
 }
 
+// A device model that is a hardware model identifier stays whole, though the sender's name ("iPhone", what an iPhone
+// tells an app it is called) is hidden everywhere else; any other model is scrubbed as text.
+func TestScrubDeviceModel(t *testing.T) {
+	s := NewScrubber("iPhone", "studio")
+	for in, want := range map[string]string{
+		"iPhone19,7":                "iPhone19,7",
+		"Mac15,3":                   "Mac15,3",
+		"RealityDevice14,1":         "RealityDevice14,1",
+		"Pixel 9":                   "Pixel 9",
+		"iPhone of studio":          "<machine> of <machine>",
+		"iPhone19,7 me@example.com": "<machine>19,7 <email>",
+	} {
+		r := wire.ErrorReport{DeviceModel: in, Message: "on iPhone"}
+		s.Report(&r)
+		if r.DeviceModel != want || r.Message != "on <machine>" {
+			t.Errorf("%q: model %q, message %q", in, r.DeviceModel, r.Message)
+		}
+	}
+}
+
 func TestScrubCrumbLevelAndTime(t *testing.T) {
 	r := wire.ErrorReport{Breadcrumbs: []wire.ErrorBreadcrumb{
 		{Category: "nav", Level: "/home/alice", Time: "token=abcdefghijk me@example.com"},
