@@ -169,6 +169,36 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 		if len(out.(assistantwire.KBListResult).Items) != 0 {
 			t.Fatalf("plain-ext kb.list %s leaked: %+v", target.kind, out)
 		}
+		listed := e.List(target.kind, "")
+		var row *kb.Entry
+		for i := range listed {
+			if listed[i].ID == target.id {
+				row = &listed[i]
+			}
+		}
+		if row == nil && target.kind == kb.KindTopic {
+			continue // a topic without points is intentionally absent from List
+		}
+		if row == nil || !row.Sensitive {
+			t.Fatalf("real List %s/%s did not carry sensitivity: %+v", target.kind, target.id, row)
+		}
+		for _, tc := range []struct {
+			name string
+			h    *grantHider
+			want int
+		}{
+			{name: "no grant", h: &grantHider{}, want: 0},
+			{name: "matching category", h: &grantHider{grant: docGrant{categories: []string{row.Category}}}, want: map[bool]int{true: 1, false: 0}[row.Category != ""]},
+			{name: "owner", h: &grantHider{grant: docGrant{owner: true}}, want: 1},
+		} {
+			visible := kb.FilterVisibleSensitive([]kb.Entry{*row}, tc.h.entryHidden)
+			if len(visible) != tc.want {
+				t.Fatalf("%s %s/%s visible=%d want %d (category %q)", tc.name, target.kind, target.id, len(visible), tc.want, row.Category)
+			}
+			if tc.h.memo.Len() != 0 {
+				t.Fatalf("%s reread linked entities for %s/%s", tc.name, target.kind, target.id)
+			}
+		}
 		srch, err := callRPC("plain-ext", assistantwire.MethodKBSearch, `{"query":"`+target.token+`"}`)
 		if err != nil {
 			t.Fatalf("plain-ext kb.search %s: %v", target.token, err)
@@ -182,6 +212,14 @@ func TestKBAllEntityKindsSensitivityGatingRPCAndHTTP(t *testing.T) {
 		if rec := httpGet("plain-ext", "/api/v1/kb-search?results=1&q="+target.token); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), target.id) {
 			t.Fatalf("plain-ext HTTP kb-search leaked %s: %d %s", target.id, rec.Code, rec.Body.String())
 		}
+	}
+	docReadsBefore := e.Store.ItemReadCount()
+	docCount := uint64(len(e.Store.IDs(kb.KindDoc)))
+	if rec := httpGet("plain-ext", "/api/v1/kb/docs"); rec.Code != http.StatusOK {
+		t.Fatalf("plain-ext HTTP docs list = %d, want 200", rec.Code)
+	}
+	if got := e.Store.ItemReadCount() - docReadsBefore; got != docCount {
+		t.Fatalf("HTTP docs list item reads = %d, want %d (one load, no filter rereads)", got, docCount)
 	}
 	recentOut, err := callRPC("plain-ext", assistantwire.MethodKBRecent, `{"since":"`+now.Add(-time.Hour).Format(time.RFC3339)+`"}`)
 	if err != nil || len(recentOut.(assistantwire.KBRecentResult).Items) != 0 {
