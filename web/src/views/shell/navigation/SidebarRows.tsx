@@ -538,6 +538,8 @@ type SessionRowProps = { spawned?: boolean; menuLabel?: string; /** The mark at 
   onRowClick?: (s: Session, anchor: HTMLElement) => void;
   hasPopover?: boolean;
   popoverOpen?: boolean;
+  /** When the row itself does not open the popover on click, its trailing hint acts as the keyboard-accessible opener. */
+  hintAction?: { label: string; onOpen: (anchor: HTMLElement) => void; open?: boolean };
   /** Session-pinned indicator shown alongside row trailing metadata (used by Highlights). */
   pinned?: boolean;
   /** Subtle direction lead indicator shown in orthogonal mode so direction rows stay recognizable in Pinned and Recent. */
@@ -565,7 +567,7 @@ export function isSplitStagePath(pathname: string, base?: string): boolean {
   return parse(stripBase(pathname, base)).name === "split";
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -632,6 +634,33 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const hoverCard = useContext(InSidebarRoot);
   const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
   const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
+  // When the row itself no longer opens the derived popover on click, its derived hint becomes the explicit,
+  // keyboard-reachable opener. It stays inside the row link but stops propagation so activating it opens only the
+  // popover instead of navigating too.
+  const hintActionNode = hintAction && hint ? (
+    <span
+      data-derived-open=""
+      role="button"
+      tabIndex={0}
+      aria-haspopup="dialog"
+      aria-expanded={hintAction.open}
+      aria-label={hintAction.label}
+      title={hintAction.label}
+      className="cursor-pointer rounded transition-colors hover:text-ink-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+      onClick={(event) => {
+        event.stopPropagation();
+        hintAction.onOpen((event.currentTarget.closest("a") as HTMLElement | null) ?? event.currentTarget);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        // Route through click so the row's click-detail tracking marks this as keyboard activation.
+        event.currentTarget.click();
+      }}
+    >
+      {hint}
+    </span>
+  ) : null;
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -1032,7 +1061,9 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           "text-[11px] text-ink-3",
           hasUrgentTail ? (pendingCount === 0 ? urgentShift : undefined) : aside,
           asideItemsGiveWay,
-        )}>{tail}</span>
+        )}>
+          {hintActionNode ?? tail}
+        </span>
       )}
       {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
           same green), else when it last moved, by the one time rule (<When>, DESIGN_SYSTEM.md "5.8 Times": "Just now",
