@@ -7,9 +7,9 @@ import type { FoldPostureKind } from '../core/FoldPosture';
 import {
   classifyFontScaleBand,
   classifyVisualMorph,
-  resolveMorphVisualMetrics
+  resolveMorphVisualMetricsFromBand
 } from '../core/VisualMorphMatrix';
-import type { MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
+import type { FontScaleBand, MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
 
 class ViewerSystemBars {
   layoutFull: boolean;
@@ -142,16 +142,17 @@ export class NativeEnvironment {
   }
 
   get morphMetrics(): MorphVisualMetrics {
+    // Read ONLY @Computed morphKey so ArkUI V2 consumers never subscribe directly to raw
+    // @Trace width/fontScale fields on a cache miss.
     const key = this.morphKey;
     if (this.cachedMorphKey !== key || !this.cachedMorphMetrics) {
+      const parts = key.split(':');
+      const morph = parts[0] as VisualMorphKind;
+      const band = parts[1] as FontScaleBand;
+      const compact = parts[2] === '1';
+      const dark = parts[3] === '1';
       this.cachedMorphKey = key;
-      this.cachedMorphMetrics = resolveMorphVisualMetrics(
-        this.foldPosture,
-        this.isTriFold,
-        this.windowWidthVp,
-        this.fontScale,
-        this.dark
-      );
+      this.cachedMorphMetrics = resolveMorphVisualMetricsFromBand(morph, band, compact, dark);
     }
     return this.cachedMorphMetrics;
   }

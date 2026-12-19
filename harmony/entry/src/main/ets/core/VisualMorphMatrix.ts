@@ -75,18 +75,12 @@ export function classifyVisualMorph(
   return 'slab';
 }
 
-export function resolveMorphVisualMetrics(
-  posture: FoldPostureKind,
-  isTriFold: boolean,
-  windowWidthVp: number,
-  fontScale: number,
+export function resolveMorphVisualMetricsFromBand(
+  morph: VisualMorphKind,
+  fontBand: FontScaleBand,
+  isCompactSlabWidth: boolean,
   dark: boolean
 ): MorphVisualMetrics {
-  const morph = classifyVisualMorph(posture, isTriFold, windowWidthVp);
-  const scale = clampFontScale(fontScale);
-  const fontBand = classifyFontScaleBand(scale);
-  const w = Number.isFinite(windowWidthVp) && windowWidthVp > 0 ? windowWidthVp : 0;
-  const isCompactSlabWidth = morph === 'slab' && w > 0 && w <= 380;
   const isElder = fontBand === 'elder';
 
   let density: MorphChromeDensity = 'regular';
@@ -160,6 +154,21 @@ export function resolveMorphVisualMetrics(
     dark,
     hairlineOpacity: dark ? 0.16 : 0.10
   };
+}
+
+export function resolveMorphVisualMetrics(
+  posture: FoldPostureKind,
+  isTriFold: boolean,
+  windowWidthVp: number,
+  fontScale: number,
+  dark: boolean
+): MorphVisualMetrics {
+  const morph = classifyVisualMorph(posture, isTriFold, windowWidthVp);
+  const scale = clampFontScale(fontScale);
+  const fontBand = classifyFontScaleBand(scale);
+  const w = Number.isFinite(windowWidthVp) && windowWidthVp > 0 ? windowWidthVp : 0;
+  const isCompactSlabWidth = morph === 'slab' && w > 0 && w <= 380;
+  return resolveMorphVisualMetricsFromBand(morph, fontBand, isCompactSlabWidth, dark);
 }
 
 /**

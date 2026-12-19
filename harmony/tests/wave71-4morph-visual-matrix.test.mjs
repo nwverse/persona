@@ -211,7 +211,12 @@ test('Wave 71 wiring, token hygiene, SDK-verified SourceTool constants, and prot
   const envSrc = readRepoFile('entry/src/main/ets/platform/NativeEnvironment.ets');
   assert.match(envSrc, /@Computed get visualMorph\(\):\s*VisualMorphKind/);
   assert.match(envSrc, /@Computed get morphKey\(\):\s*string/);
-  assert.match(envSrc, /get morphMetrics\(\):\s*MorphVisualMetrics/);
+  const metricsGetterMatch = envSrc.match(/get morphMetrics\(\):\s*MorphVisualMetrics\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(metricsGetterMatch, 'get morphMetrics() body missing');
+  const metricsBody = metricsGetterMatch[1];
+  assert.match(metricsBody, /this\.morphKey/);
+  assert.match(metricsBody, /resolveMorphVisualMetricsFromBand\(/);
+  assert.doesNotMatch(metricsBody, /this\.(foldPosture|isTriFold|windowWidthVp|fontScale|dark)\b/);
 
   const hudSrc = readRepoFile('entry/src/main/ets/components/ShortcutCheatSheetHud.ets');
   assert.match(hudSrc, /this\.env\.morphMetrics\.allowMultiColumnCards/);
