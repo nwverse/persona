@@ -208,7 +208,8 @@ func TestMainChatPickerUsesKnownProvidersDuringShellTimeout(t *testing.T) {
 }
 
 // Past the shell list's timeout the node still answers what it holds, its connected runtimes included: the main chat's
-// menu keeps a connected agy runtime, able to run the assistant, next to the hub's last-seen shell launchers.
+// menu keeps a connected agy runtime, able to run the assistant. The hub's last-seen list fills in shell launchers only
+// while the node holds no scan of its own, and never a runtime the node no longer has.
 func TestMainChatPickerKeepsConnectedRuntimeDuringShellTimeout(t *testing.T) {
 	s, f := mainChatFixture(t)
 	h := useHostM7(s, f)
@@ -216,32 +217,74 @@ func TestMainChatPickerKeepsConnectedRuntimeDuringShellTimeout(t *testing.T) {
 	LauncherSyncTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { LauncherSyncTimeout = old })
 	agy := proto.Launcher{Name: "agy", Source: "agy", Agent: "agy", Assistant: true}
+	gone := proto.Launcher{Name: "gone-runtime", Source: "agy", Agent: "agy", Assistant: true}
 	f.mu.Lock()
-	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cached-alias", Source: "zshrc"}, agy}}
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cached-alias", Source: "zshrc"}, agy, gone}}
 	f.mu.Unlock()
 	_ = s.ZshrcLaunchers(t.Context(), true) // the hub's last-seen list
 	s.InvalidateLauncherListCache("server")
+	picker := func(held ...proto.Launcher) []string {
+		t.Helper()
+		f.mu.Lock()
+		h.slowLaunchers = map[string]bool{"server": true}
+		h.heldLaunchers = map[string][]proto.Launcher{"server": held}
+		f.mu.Unlock()
+		var out struct {
+			Launchers []assistantwire.ConfiguredLauncher `json:"launchers"`
+		}
+		r := requestM7(s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "")
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+			t.Fatalf("picker: %d %s", r.Code, r.Body.String())
+		}
+		var names []string
+		for _, l := range out.Launchers {
+			names = append(names, l.Name)
+			if l.Name == "agy" && !l.Assistant {
+				t.Fatalf("connected agy lost its assistant capability: %+v", l)
+			}
+		}
+		return names
+	}
+
+	// The node holds no scan yet: its runtime and the last-seen alias, not the runtime it no longer has.
+	if names := picker(agy); !slices.Contains(names, "agy") || !slices.Contains(names, "cached-alias") || slices.Contains(names, "gone-runtime") {
+		t.Fatalf("picker during shell timeout = %v, want agy and cached-alias without gone-runtime", names)
+	}
+	// The node holds a scan in which the alias was removed: the last-seen list does not bring it back.
+	if names := picker(agy, proto.Launcher{Name: "live-alias", Source: "zshrc"}); !slices.Contains(names, "live-alias") ||
+		slices.Contains(names, "cached-alias") || slices.Contains(names, "gone-runtime") {
+		t.Fatalf("picker with the node's own scan = %v, want live-alias and agy only from the node", names)
+	}
+}
+
+// At production proportions, the node's held list taking most of its slack (a tenth of the sync timeout) leaves the
+// own-service probe after it its own slack: a provider that skips the agent's own service is still listed as unavailable.
+func TestMainChatPickerKeepsOwnServiceWindowAfterHeldList(t *testing.T) {
+	s, f := mainChatFixture(t)
+	h := useHostM7(s, f)
+	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Model: "m1", OwnService: proto.OwnServiceSkip}})
+	old := LauncherSyncTimeout
+	LauncherSyncTimeout = 2 * time.Second
+	t.Cleanup(func() { LauncherSyncTimeout = old })
 	f.mu.Lock()
 	h.slowLaunchers = map[string]bool{"server": true}
-	h.heldLaunchers = map[string][]proto.Launcher{"server": {agy}}
+	h.heldLaunchers = map[string][]proto.Launcher{"server": {{Name: "agy", Source: "agy", Agent: "agy", Assistant: true}}}
+	h.heldDelay = PickerSlack() * 9 / 10
+	h.ownServiceDelay = PickerSlack() / 2
+	f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true, Via: "login"}}
 	f.mu.Unlock()
-
 	var out struct {
-		Launchers []assistantwire.ConfiguredLauncher `json:"launchers"`
+		Launchers   []assistantwire.ConfiguredLauncher `json:"launchers"`
+		Unavailable []UnavailableLauncher              `json:"unavailable"`
 	}
-	r := requestM7(s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "")
-	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+	if r := requestM7(s, "GET", "/api/v1/machines/server/launchers?purpose=assistant", ""); r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
 		t.Fatalf("picker: %d %s", r.Code, r.Body.String())
 	}
-	var names []string
-	for _, l := range out.Launchers {
-		names = append(names, l.Name)
-		if l.Name == "agy" && !l.Assistant {
-			t.Fatalf("connected agy lost its assistant capability: %+v", l)
-		}
+	if !slices.ContainsFunc(out.Launchers, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == "agy" }) {
+		t.Fatalf("picker = %+v, want the node's held agy", out.Launchers)
 	}
-	if !slices.Contains(names, "agy") || !slices.Contains(names, "cached-alias") {
-		t.Fatalf("picker during shell timeout = %v, want the connected agy and the last-seen cached-alias", names)
+	if !slices.ContainsFunc(out.Unavailable, func(u UnavailableLauncher) bool { return u.Name == "gw" && u.Code == proto.CodeLauncherOwnService }) {
+		t.Fatalf("unavailable = %+v, want gw with %s: the own-service probe ran out of time", out.Unavailable, proto.CodeLauncherOwnService)
 	}
 }
 

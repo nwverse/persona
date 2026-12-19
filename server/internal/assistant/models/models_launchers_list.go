@@ -51,12 +51,10 @@ func (c *Component) ListLaunchersWith(ctx context.Context, d assistantwire.Devic
 		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-reserve)
 		err = c.CachedLauncherList(rctx, d.ID, launcherlist.ReadIn("").WithRefresh(true), &res)
 		stop()
-		if err != nil && cctx.Err() == nil {
-			var cached LauncherListing
-			cacheErr := c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &cached)
-			if cacheErr == nil && len(cached.Launchers) > 0 {
-				return cached, nil
-			}
+		var held LauncherListing
+		if err != nil && cctx.Err() == nil &&
+			c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &held) == nil && len(held.Launchers) > 0 {
+			return held, nil
 		}
 	} else {
 		err = c.CachedLauncherList(cctx, d.ID, opts, &res)
@@ -523,18 +521,18 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 				return nil, nil, nil, syncErr
 			}
 			// The node answers cache_only at once with its last scan and the runtimes connected now (a refresh asked it
-			// already). A saved runtime advertisement does not establish that the runtime is still connected.
-			listing = LauncherListing{}
-			if !refresh {
-				cctx, cancel := context.WithTimeout(ctx, min(time.Second, LauncherSyncTimeout/2))
+			// already). Last-seen shell launchers fill in only when the node holds no scan, which would have dropped a
+			// removed alias. A saved runtime advertisement does not establish that the runtime is still connected.
+			if !refresh { // listing is empty: the read failed
+				cctx, cancel := context.WithTimeout(ctx, PickerSlack())
 				_ = c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &listing)
 				cancel()
 			}
+			shell := func(l proto.Launcher) bool { return l.Source == "" || MachineSource(l.Source) }
 			lastSeen, _ := c.ZshrcLaunchersLastSeen(ctx)
-			if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == d.ID }); i >= 0 {
+			if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == d.ID }); i >= 0 && !slices.ContainsFunc(listing.Launchers, shell) {
 				for _, l := range lastSeen[i].Launchers {
-					held := slices.ContainsFunc(listing.Launchers, func(h proto.Launcher) bool { return h.Name == l.Name })
-					if !held && (l.Source == "" || MachineSource(l.Source)) {
+					if shell(l) && !slices.ContainsFunc(listing.Launchers, func(h proto.Launcher) bool { return h.Name == l.Name }) {
 						listing.Launchers = append(listing.Launchers, l)
 					}
 				}

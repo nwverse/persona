@@ -35,6 +35,9 @@ const (
 // it, so a slow rc file is there the next time); the page shows that machine as timed out with its last list.
 var LauncherSyncTimeout = 10 * time.Second
 
+// PickerSlack, a tenth of LauncherSyncTimeout, bounds a picker's cache_only read and own-service probes past the scan.
+func PickerSlack() time.Duration { return LauncherSyncTimeout / 10 }
+
 // launcherMeta is what is kept of a machine's last good launcher list besides the list.
 type launcherMeta struct {
 	Shell    string    `json:"shell,omitempty"`
