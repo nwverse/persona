@@ -1321,6 +1321,8 @@ permissions and questions go to its supervising conversation (the main conversat
   decision to the assistant. Sensitive delegation approvals are bound to the exact proposal, track and decision
   authority. Source membership is checked again after approval, and the target is looked up again before sending;
   a changed or unavailable boundary cannot reuse an internal approval. The interaction's expiry is never extended.
+  A routed question takes the same hold as a standalone permission, `min(askHoldFor, remaining/2)`: unanswered when it
+  ends, it becomes answerable in the owner's app without a push instead of staying `delegating` until it expires.
   Restart rebuilds its route and wake-up;
   stale relay generations cannot act on the rebuilt route. The card is shown on the apps
   marked `delegating` and rings nothing: no push, no bot card, no Persona Link notification. A card the supervisor
