@@ -29,7 +29,9 @@ func NewReworkReview(verdict, reworkKind string, qualityDefect bool, round int, 
 
 // ReworkEscalate runs the original supervisor rework path: the shadow quality
 // observation, then the opt-in escalation ladder, labeling the context for
-// the ordinary send when the ladder does not handle delivery. It is the
+// the ordinary send when the ladder does not handle delivery. It returns the
+// ladder action taken (for the receipt note), whether it handled delivery or an
+// owner handoff, and the context for a fallback ordinary send. It is the
 // component home of the root Service.reworkEscalate orchestration; the host
 // supplies the ladder dependencies and the root review projection.
 func ReworkEscalate(
@@ -43,7 +45,7 @@ func ReworkEscalate(
 	kind, text string,
 	publishSamples bool,
 	logf func(string, ...any),
-) (bool, context.Context) {
+) (action string, done bool, retryCtx context.Context) {
 	var samples any
 	if publishSamples {
 		samples = store
@@ -60,7 +62,7 @@ func ReworkEscalate(
 	}
 	cfg, err := r.Load(ctx, asSettingStore(store))
 	if err != nil || !cfg.Enabled() {
-		return false, ctx
+		return "", false, ctx
 	}
 	vs, ks := make([]string, n), make([]string, n)
 	for i := 0; i < n; i++ {
@@ -68,11 +70,11 @@ func ReworkEscalate(
 		vs[i] = rv.verdict
 		ks[i] = LadderKind(rv)
 	}
-	action, done, err := r.NewBridge(deps).Run(ctx, cfg, id, "", kind, text, vs, ks)
+	action, done, err = r.NewBridge(deps).Run(ctx, cfg, id, "", kind, text, vs, ks)
 	if err != nil {
 		logf("task %s: rework escalation fell back to ordinary send: %v", id, err)
 	}
-	return done, RetryContext(ctx, store, id, action, err)
+	return action, done, RetryContext(ctx, store, id, action, err)
 }
 
 // LadderKind maps a review's rework attribution to the ladder kind vocabulary.
