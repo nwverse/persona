@@ -231,11 +231,18 @@ func TestSetExtraPathInvalidationDuringInFlightScanForcesRescanForConcurrentRefr
 	}
 }
 
-// An ordinary launchers.list answers an expired list at once while one background scan reads it again: a slow login
-// shell must not hold it up to the hub's timeout. A refresh and an invalidated list still wait for the scan.
+// An ordinary launchers.list answers an expired list at once while one background scan reads it again, and tells the hub
+// when that read changed it: a slow login shell must not hold it up to the hub's timeout. A refresh, an invalidated list
+// and one an edited startup file made wrong still wait for the scan.
 func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	saveAndRestoreNodeLauncherState(t)
 	n, _ := testNode(t)
+	fh := withFakeHub(t, n)
+	changes := func() int {
+		fh.mu.Lock()
+		defer fh.mu.Unlock()
+		return strings.Count(strings.Join(fh.events, ","), "launchers.changed")
+	}
 	launcherCache.Lock()
 	launcherCache.at, launcherCache.failed = time.Now().Add(-launcherListTTL-time.Minute), false
 	launcherCache.list = []proto.Launcher{{Name: "old"}}
@@ -271,16 +278,17 @@ func TestLaunchersListAnswersAnExpiredListWhileItIsReadAgain(t *testing.T) {
 	list("old", nil)
 	waitFor(t, "the background scan", func() bool { return scans.Load() == 1 })
 	release()
-	waitFor(t, "the background scan to finish", func() bool {
-		launcherCache.Lock()
-		defer launcherCache.Unlock()
-		return !launcherCache.fetching
-	})
+	waitFor(t, "launchers.changed after the background scan", func() bool { return changes() == 1 })
 	list("read-1", nil)
 	list("read-2", map[string]any{"refresh": true})
 	invalidateLauncherCache()
 	list("read-3", nil)
-	if got := scans.Load(); got != 3 {
-		t.Fatalf("%d scans, want 3: one shared background read, one refresh, one after invalidation", got)
+	launcherCache.Lock()
+	launcherCache.rc, launcherCache.rcChecked = "an edited ~/.zshrc", time.Time{}
+	launcherCache.Unlock()
+	list("read-4", nil)
+	if got, changed := scans.Load(), changes(); got != 4 || changed != 1 {
+		t.Fatalf("%d scans and %d launchers.changed, want 4 and 1: one shared background read (the only change notified), "+
+			"one refresh, one after invalidation, one after an rc edit", got, changed)
 	}
 }

@@ -2276,7 +2276,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		var ls []proto.Launcher
 		var err error
 		launcherCache.Lock()
-		if !forced && (cacheOnly || !launcherCache.at.IsZero()) { // an invalidated list is wrong, not just old
+		// An edited startup file clears at like an invalidation: that list is wrong, not just old.
+		if !forced && (cacheOnly || launcherListFreshLocked(time.Now()) || !launcherCache.at.IsZero()) {
 			ls = launcherCache.list
 		}
 		launcherCache.Unlock()

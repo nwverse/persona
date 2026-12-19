@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -192,12 +193,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		// A scan may have completed between the initial cache read and entry into the group.
 		launcherCache.Lock()
 		inv := launcherCache.invalidated
-		current := discovery{
-			list:        launcherCache.list,
-			generation:  launcherCache.generation,
-			invalidated: inv,
-			published:   true,
-		}
+		current := discovery{list: launcherCache.list, generation: launcherCache.generation, invalidated: inv, published: true}
 		fresh := launcherListFreshLocked(time.Now())
 		launcherCache.Unlock()
 		if current.list != nil && fresh && (current.generation != observed || !forced) {
@@ -217,7 +213,8 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
 		aliases := codexAliasNames(string(out))
 		launcherCache.Lock()
-		if launcherCache.invalidated == inv {
+		published := launcherCache.invalidated == inv
+		if published {
 			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
 			launcherCache.failed, launcherCache.rc = false, rc
 			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
@@ -225,20 +222,8 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 			launcherCache.scripts = scripts
 			launcherCache.agyEnvs = agyEnvs
 			launcherCache.generation++
-			current = discovery{
-				list:        list,
-				generation:  launcherCache.generation,
-				invalidated: inv,
-				published:   true,
-			}
-		} else {
-			current = discovery{
-				list:        list,
-				generation:  launcherCache.generation,
-				invalidated: inv,
-				published:   false,
-			}
 		}
+		current = discovery{list: list, generation: launcherCache.generation, invalidated: inv, published: published}
 		launcherCache.Unlock()
 		return current, nil
 	}
@@ -538,8 +523,8 @@ func codexAliasNames(out string) map[string]bool {
 	return names
 }
 
-// cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first
-// one) and starts a refresh in the background when the list is missing or old.
+// cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first one)
+// and refreshes a missing or old one in the background, telling the hub (launchers.changed) when the list changed.
 func (n *Node) cachedLaunchers() []proto.Launcher {
 	list, _ := n.cachedLaunchersWithSettings()
 	return n.withAgyProfileLaunchers(list)
@@ -550,11 +535,15 @@ func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]strin
 	defer launcherCache.Unlock()
 	if (launcherCache.list == nil || !launcherListFreshLocked(time.Now())) && !launcherCache.fetching {
 		launcherCache.fetching = true
+		old := launcherCache.list
 		go func() {
-			_, _ = n.launchers(context.Background())
+			list, err := n.shellLaunchers(context.Background())
 			launcherCache.Lock()
 			launcherCache.fetching = false
 			launcherCache.Unlock()
+			if err == nil && n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
+				_ = n.peer.Notify("launchers.changed", map[string]any{})
+			}
 		}()
 	}
 	return launcherCache.list, maps.Clone(launcherCache.settings)
