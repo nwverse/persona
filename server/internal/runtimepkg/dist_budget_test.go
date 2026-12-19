@@ -736,8 +736,6 @@ func TestDistBudget(t *testing.T) {
 	// Paseo reads timelines in bounded pages (tail/before for a whole read, after until caught up), retrying a
 	// page Paseo cannot send with fewer entries (#35026). Main measured 527,783 B; this adds 859 B for an exact
 	// ceiling of 528,642 B.
-	// The cold-MCP bounded replacement/window change plus the shared-worker (ma-review P2) guard coexist with all
-	// of the above; the combined tree measures 529,064 B packed, the exact ceiling below (Go 1.27.1).
 	// Bounded cold MCP discovery replacement widens cold-start window (#34899). Main measured 528,642 B -> 529,064 B.
 	// Antigravity enforced read-only gates companion sessions via runtime-sdk caps, hello readonly_sandbox,
 	// isolated ACP pool scope, and local write/dispatch guards (#34995). Main measured 529,064 B; this adds
@@ -748,7 +746,29 @@ func TestDistBudget(t *testing.T) {
 	// toolchain packs the same tree at 532,504 B, which stays under the ceiling.
 	// Sanitizing pre-execution Antigravity sign-in refusals in integrations/antigravity/lib/runtime.js
 	// (#33481) adds 115 B packed (532,558 B -> 532,673 B, exact measured size with Go 1.27.1).
-	const budget = 532_673
+	// The Antigravity foreground timeout changes (#35207) bring main to 533,085 B packed (Go 1.27.1).
+	// Journaled supervision relays, rollback-compatible receipts and separate client and relay
+	// send keys (#33163) add 617 B packed (533,085 B -> 533,702 B, exact measured size).
+	// Preserving the `:s<scope>` suffix in `AgyAcpPool.rekeyAuth` (`integrations/antigravity/src/pool.js`, #35259)
+	// adds 14 B packed (533,702 B -> 533,716 B, exact measured size).
+	// Preserving truncated Antigravity `agy models` Google/refresh-token sign-in detection and rethrowing
+	// sign-out/timeout errors from `recycleForModel` (`integrations/antigravity/lib/{models,runtime}.js`, #34438)
+	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
+	// Preserving live-to-export step identities across whole-second CLI timestamp shifts and branched rewrites
+	// (`integrations/antigravity/lib/{map,runtime}.js`) adds 2,308 B packed (533,863 B -> 536,171 B, exact measured size).
+	// Keeping Antigravity workers alive on quota exhaustion (#19409) saves 104 B against
+	// main at bb8890cf02 (533,986 B -> 533,882 B packed with Go 1.27.1).
+	// The cap was subsequently overtaken by upstream Antigravity growth (#31478/#35333):
+	// pristine latest main packs 534,748 B with Go 1.27.1.
+	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) coexists
+	// with the #35225 receipt-inode/retry-on-replacement cold recovery in the same packed acp.js; the
+	// merged tree measures 535,634 B packed (Go 1.27.1).
+	// The #35225 ma-review follow-up keeps the warm-reconnect receipt inode on recovery retries and records
+	// the stale cause so the in-request retry stays cold-only; the packed tree measures 535,759 B.
+	// Resetting the Antigravity media-guard budget per USER_INPUT turn / CHECKPOINT compaction via a bounded
+	// transcript tail scan, adding remaining/file byte counts, and deduplicating same-batch denial boilerplate
+	// (`integrations/antigravity/{src,lib}/media-guard.js`, #35445) adds 884 B packed (535,759 B -> 536,643 B).
+	const budget = 536_643
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -14,7 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/extensions/recording/kbport"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
+	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
 	"github.com/nwverse/persona/server/extensions/recording/recapalgo"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -64,7 +67,11 @@ type engine struct {
 // store is the knowledge base's store as the writers see it: the port, the store's locks under their names, and the
 // audio writers' state, which is this module's and one per store.
 type store struct {
-	core     recordingwire.Core
+	core recordingwire.Core
+	// kb is the domain-neutral coarse document store (core.KBDoc()) the structured
+	// minutes, recap and book reads go through. It is the same six-method port the
+	// standalone recording extension uses.
+	kb       kbport.Store
 	readOnly bool
 	// recMu guards a recording's read-compare-write, meetMu meeting.json's read-modify-write, recFilesMu its files
 	// and the commit recovery, metaMu every entry's meta.json: the store's own locks (recordingwire.Writer.Locks),
@@ -105,7 +112,7 @@ type audioState struct {
 
 func newStore(core recordingwire.Core, state *storeState) *store {
 	l := core.Locks()
-	return &store{core: core, readOnly: core.ReadOnly(), recMu: l.Recordings, meetMu: l.Meeting, metaMu: l.Meta,
+	return &store{core: core, kb: core.KBDoc(), readOnly: core.ReadOnly(), recMu: l.Recordings, meetMu: l.Meeting, metaMu: l.Meta,
 		recFilesMu: filesLock{Locker: l.Files, read: l.FilesRead}, storeState: state}
 }
 
@@ -246,6 +253,12 @@ const (
 	speakerTurnsFile = string(recordingwire.FileSpeakerTurns)
 	meetingFile      = string(recordingwire.FileMeeting)
 	liveFile         = string(recordingwire.FileLive)
+	// The two books the Core's PutPhotoBook/PutArtifactBook write. A read that
+	// must sit inside the files write lock reads them directly (the port's
+	// ReadBook takes the same RWMutex's read side and cannot be nested), the
+	// same way readMeeting reads meeting.json under its lock.
+	photosBookName    = "photos.json"
+	artifactsBookName = "artifacts.json"
 
 	MaxPhotos             = recordingwire.MaxPhotos
 	MaxPhotoText          = recordingwire.MaxPhotoText
@@ -444,16 +457,185 @@ func (s *store) Items(kind string) []*Item {
 	return out
 }
 func (s *store) ReadMinutes(id string) (*Minutes, error) {
-	return s.core.ReadMinutes(recordingwire.ID(id))
+	return ReadMinutesDoc(s.kb, recordingwire.ID(id))
 }
 func (s *store) readRecap(id string) (*DayRecap, error) {
-	return s.core.ReadRecap(recordingwire.ID(id))
+	return ReadRecapDoc(s.kb, recordingwire.ID(id))
 }
 func (s *store) readPhotos(id string) (photoBook, error) {
-	return s.core.PhotoBook(recordingwire.ID(id))
+	return readPhotosDoc(s.kb, recordingwire.ID(id))
 }
 func (s *store) readArtifacts(id string) (artifactBook, error) {
-	return s.core.ArtifactBook(recordingwire.ID(id))
+	return readArtifactsDoc(s.kb, recordingwire.ID(id))
+}
+
+// ReadMinutesDoc reads one recording's minutes.json through the domain-neutral
+// KB document port's selective single-part read. It preserves the historical
+// Store.ReadMinutes contract: kbwire.ErrNotFound when the domain or the document
+// is absent or the id is not a usable segment, and the raw JSON decode error
+// for corrupt bytes. The recording package's request readers share this one
+// decoder.
+func ReadMinutesDoc(kb kbport.Store, id recordingwire.ID) (*Minutes, error) {
+	part, err := kb.ReadPart(context.Background(), kbdoc.DomainID(id), kbdoc.DocMinutes)
+	if err != nil {
+		if kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound || kbdoc.ErrorCodeOf(err) == kbdoc.CodeInvalidParams {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var m Minutes
+	if err := json.Unmarshal(part.Content, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// ReadRecapDoc reads one recording's recap.json through the domain-neutral KB
+// document port's selective single-part read. It preserves the historical
+// Store.ReadDayRecap contract: kbwire.ErrNotFound when the domain or the
+// document is absent or the id is not usable, and the raw JSON decode error for
+// corrupt bytes. The recording package's day-recap todos share this decoder.
+func ReadRecapDoc(kb kbport.Store, id recordingwire.ID) (*DayRecap, error) {
+	part, err := kb.ReadPart(context.Background(), kbdoc.DomainID(id), kbdoc.DocRecap)
+	if err != nil {
+		if kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound || kbdoc.ErrorCodeOf(err) == kbdoc.CodeInvalidParams {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var rc DayRecap
+	if err := json.Unmarshal(part.Content, &rc); err != nil {
+		return nil, err
+	}
+	return &rc, nil
+}
+
+// ReadAssetDoc reads one whole bounded asset through the domain-neutral
+// GetAsset port, appending its chunks until HasMore is false. The first chunk's
+// reference carries the MIME type. A chunk that reports HasMore without
+// advancing Next is a broken store/stub and fails instead of looping forever.
+// The Core's reserved legacy media ids preserve the historical not-found and
+// deleted sentinels through the returned error (multi-unwrap).
+func ReadAssetDoc(ctx context.Context, kb kbport.Store, id recordingwire.ID, asset kbdoc.AssetID) (string, []byte, error) {
+	var (
+		mime   string
+		data   []byte
+		offset int64
+	)
+	for {
+		chunk, err := kb.GetAsset(ctx, kbdoc.DomainID(id), asset, offset, kbdoc.MaxAssetBytes)
+		if err != nil {
+			return "", nil, err
+		}
+		mime = chunk.Ref.MIME
+		data = append(data, chunk.Data...)
+		if !chunk.HasMore {
+			return mime, data, nil
+		}
+		if chunk.Next <= offset {
+			return "", nil, fmt.Errorf("recording writers: asset %s chunk did not advance offset %d", asset, offset)
+		}
+		offset = chunk.Next
+	}
+}
+
+func readPhotosDoc(kb kbport.Store, id recordingwire.ID) (photoBook, error) {
+	patch, err := kb.ReadBook(context.Background(), kbdoc.DomainID(id), kbdoc.BookPhotos)
+	if err != nil {
+		// A missing domain or book is the historical absent-book case: an empty
+		// Next=1 book, never an error. Any real read failure (permission,
+		// sharing violation, EISDIR, transient I/O) is wrapped and returned so
+		// the read-modify-write callers abort instead of overwriting the stored
+		// book with a fresh low-numbered one (#34719 PR-B2-5a.5, P1).
+		if kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound {
+			return photoBook{Next: 1}, nil
+		}
+		return photoBook{}, fmt.Errorf("photos of %s: %w", id, err)
+	}
+	b := photoBook{Next: 1}
+	if err := json.Unmarshal(patch.Data, &b); err != nil {
+		return photoBook{}, fmt.Errorf("photos of %s: %w", id, err)
+	}
+	normalizeReadPhotoBook(&b)
+	return b, nil
+}
+
+func readArtifactsDoc(kb kbport.Store, id recordingwire.ID) (artifactBook, error) {
+	patch, err := kb.ReadBook(context.Background(), kbdoc.DomainID(id), kbdoc.BookArtifacts)
+	if err != nil {
+		if kbdoc.ErrorCodeOf(err) == kbdoc.CodeNotFound {
+			return artifactBook{Next: 1}, nil
+		}
+		return artifactBook{}, fmt.Errorf("artifacts of %s: %w", id, err)
+	}
+	b := artifactBook{Next: 1}
+	if err := json.Unmarshal(patch.Data, &b); err != nil {
+		return artifactBook{}, fmt.Errorf("artifacts of %s: %w", id, err)
+	}
+	b.Next = max(b.Next, 1)
+	for _, a := range b.Artifacts {
+		b.Next = max(b.Next, a.N+1)
+	}
+	return b, nil
+}
+
+// normalizeReadPhotoBook applies the read-side high-water mark the Core's
+// readPhotosLocked always did: a file written by hand or cut short must not
+// hand out a reused photo/deletion number.
+func normalizeReadPhotoBook(b *photoBook) {
+	b.Next = max(b.Next, 1)
+	for _, p := range b.Photos {
+		b.Next = max(b.Next, p.N+1)
+	}
+	for _, d := range b.Deleted {
+		b.Next = max(b.Next, d.N+1)
+	}
+}
+
+// readPhotosBookLocked reads photos.json without taking the files lock. The caller
+// holds recFilesMu (write), so this is the read half of an atomic
+// read-modify-write and shares the serialization boundary the Core's
+// KBDoc.UpdateBook CAS apply uses (it takes the same lock and reads under it):
+// a concurrent book commit can no longer land between the read and the write. It
+// mirrors the Core's readPhotosLocked: a missing book is an empty Next=1 book,
+// while a corrupt or unreadable book fails closed instead of being overwritten.
+// Callers that do not hold the files lock use readPhotos (the KBDoc port).
+func (s *store) readPhotosBookLocked(id string) (photoBook, error) {
+	raw, err := os.ReadFile(filepath.Join(s.path(KindRecording, id), photosBookName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return photoBook{Next: 1}, nil
+	}
+	if err != nil {
+		return photoBook{}, fmt.Errorf("photos of %s: %w", id, err)
+	}
+	b := photoBook{Next: 1}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return photoBook{}, fmt.Errorf("photos of %s: %w", id, err)
+	}
+	normalizeReadPhotoBook(&b)
+	return b, nil
+}
+
+// readArtifactsBookLocked is the artifacts-book counterpart of
+// readPhotosBookLocked: lock-held, missing is an empty Next=1 book, corrupt or
+// unreadable fails closed.
+func (s *store) readArtifactsBookLocked(id string) (artifactBook, error) {
+	raw, err := os.ReadFile(filepath.Join(s.path(KindRecording, id), artifactsBookName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return artifactBook{Next: 1}, nil
+	}
+	if err != nil {
+		return artifactBook{}, fmt.Errorf("artifacts of %s: %w", id, err)
+	}
+	b := artifactBook{Next: 1}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return artifactBook{}, fmt.Errorf("artifacts of %s: %w", id, err)
+	}
+	b.Next = max(b.Next, 1)
+	for _, a := range b.Artifacts {
+		b.Next = max(b.Next, a.N+1)
+	}
+	return b, nil
 }
 
 // citedPhotos are the photos recording id's current minutes cite; hasMinutes: it has minutes that can be read.
@@ -481,13 +663,31 @@ func (s *store) deleted() []string {
 	return out
 }
 
-// commitRecording is the knowledge base's commit of an upload under its undo journal; recordingRead one committed
-// file of a recording, read through a pending journal.
+// commitRecording is the knowledge base's commit of an upload under its undo journal.
 func (s *store) commitRecording(r *Recording, segs []RecordingSegment) error {
 	return s.core.CommitRecording(r, segs)
 }
-func (s *store) recordingRead(id, name string) ([]byte, error) {
-	return s.core.RecordingFile(recordingwire.ID(id), known(recordingwire.File(name)))
+
+// readSegments reads one recording's segments.json through the domain-neutral
+// selective part read (ReadPart(DocSegments)), which keeps the undo-journal
+// consistent read and acquires the store's files read lock inside the Core. A
+// missing domain/part or an invalid id is the historical absent-segments case:
+// nil bytes and no error, so daySegments' stored-count guard and
+// ActiveCaptures' empty-list semantics hold. Any other failure (an unreadable
+// existing file such as an EISDIR directory placeholder, permission or I/O
+// error) is fail-closed and propagated: callers must not treat a real read
+// failure as an empty segment list and overwrite the day recording.
+func (s *store) readSegments(id string) ([]byte, error) {
+	part, err := s.kb.ReadPart(context.Background(), kbdoc.DomainID(id), kbdoc.DocSegments)
+	if err != nil {
+		switch kbdoc.ErrorCodeOf(err) {
+		case kbdoc.CodeNotFound, kbdoc.CodeInvalidParams:
+			return nil, nil
+		default:
+			return nil, err
+		}
+	}
+	return part.Content, nil
 }
 
 // hubSegmentsOf is the hub's stored segments of recording id (none without them), as the knowledge base's reader of
@@ -523,9 +723,6 @@ func (s *store) Project(slug string) (EarlierProject, bool) {
 func (s *store) putPhotosLocked(id string, b *photoBook, start time.Time, zone *time.Location) error {
 	return s.core.PutPhotoBook(recordingwire.ID(id), b, start, zone)
 }
-func (s *store) putPhotosTextLocked(id string, b *photoBook, start time.Time, zone *time.Location) (bool, error) {
-	return s.core.PutPhotoText(recordingwire.ID(id), b, start, zone)
-}
 func (s *store) putArtifactsLocked(id string, b *artifactBook, start time.Time, zone *time.Location) error {
 	return s.core.PutArtifactBook(recordingwire.ID(id), b, start, zone)
 }
@@ -543,9 +740,6 @@ func (s *store) speakerTurns(id string) (*SpeakerTurnsFile, error) {
 	s.recFilesMu.RLock()
 	defer s.recFilesMu.RUnlock()
 	return s.readSpeakerTurnsLocked(id)
-}
-func (s *store) renderTranscript(r *Recording, segs []RecordingSegment) string {
-	return s.core.RenderTranscript(r, segs)
 }
 
 // recordLocked is the transcript of record of recording r (its Conv read) with device its upload's segments; the
@@ -571,25 +765,9 @@ func (s *store) recordingName(r *Recording) string { return s.core.RecordingName
 func (s *store) recoverRecordingLocked(id string) error {
 	return s.core.RecoverRecording(recordingwire.ID(id))
 }
-func (s *store) bumpPhotosRev(id string, start time.Time) error {
-	return s.core.BumpPhotosRev(recordingwire.ID(id), start)
-}
-func (s *store) bumpArtifactsRev(id string, start time.Time) error {
-	return s.core.BumpArtifactsRev(recordingwire.ID(id), start)
-}
 func (s *store) writeFile(p string, data []byte) error { return s.core.WriteFile(p, data) }
-func (s *store) photoWords(p recordingwire.PhotoText, clipped bool) string {
-	return s.core.PhotoWords(p, clipped)
-}
-func (s *store) artifactWords(a recordingwire.ArtifactText, clipped bool) string {
-	return s.core.ArtifactWords(a, clipped)
-}
 func (s *store) TranscriptOfRecord(hubMode bool, device, hub []RecordingSegment) []RecordingSegment {
 	return recordingwire.TranscriptOfRecord(hubMode, device, hub)
-}
-func (s *store) recordingSnapshot(id string) (map[string][]byte, error) {
-	files, err := s.core.RecordingSnapshot(recordingwire.ID(id))
-	return textFiles(files), err
 }
 func (s *store) recordSnapshot(id string) (map[string][]byte, *recordingwire.Meeting, recordingwire.HubTranscript, error) {
 	files, m, hub, err := s.core.RecordSnapshot(recordingwire.ID(id))
@@ -1068,6 +1246,18 @@ func fromAlgoPhotos(in []livealgo.Photo) []PhotoText {
 		out[i] = PhotoText{N: p.N, At: p.At, Caption: p.Caption, Text: p.Text, Note: p.Note}
 	}
 	return out
+}
+
+// toMaterialArtifactText maps the recordingwire artifact words shape to the
+// materialalgo contract (the Kind/Source closed vocabularies are distinct
+// named types on each side, so the bridge converts them explicitly). The
+// pure formatter and its clip boundaries stay in materialalgo.
+func toMaterialArtifactText(a ArtifactText) materialalgo.ArtifactText {
+	return materialalgo.ArtifactText{
+		N: a.N, Kind: materialalgo.ArtifactKind(a.Kind), Source: materialalgo.ArtifactSource(a.Source),
+		At: a.At, Sharer: a.Sharer, Title: a.Title, URL: a.URL, Content: a.Content, Caption: a.Caption,
+		Note: a.Note, UnreadableReason: a.UnreadableReason, HasImage: a.HasImage,
+	}
 }
 
 func toAlgoCalendar(c *RecordingCalendar) *livealgo.Calendar {

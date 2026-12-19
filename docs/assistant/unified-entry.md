@@ -1321,6 +1321,9 @@ permissions and questions go to its supervising conversation (the main conversat
   decision to the assistant. Sensitive delegation approvals are bound to the exact proposal, track and decision
   authority. Source membership is checked again after approval, and the target is looked up again before sending;
   a changed or unavailable boundary cannot reuse an internal approval. The interaction's expiry is never extended.
+  A routed question takes the same hold as a standalone permission, `min(askHoldFor, remaining/2)` from when it is
+  routed, and one with two routing ticks or less left is shown at once. When the hold ends unanswered, the question is
+  answerable in the owner's app without a push.
   Restart rebuilds its route and wake-up;
   stale relay generations cannot act on the rebuilt route. The card is shown on the apps
   marked `delegating` and rings nothing: no push, no bot card, no Persona Link notification. A card the supervisor
@@ -1390,7 +1393,9 @@ permissions and questions go to its supervising conversation (the main conversat
   (parked), the entry saying it came back; the supervisor is reminded each `askHoldFor`, at most `askRemindMax` (3)
   times, the card stays on the apps marked `delegating`, and only `ask_escalate` hands it to the user. A reminder
   records its work event and wakes the supervisor only. It constructs no owner notice, regardless of push grading
-  or attention settings.
+  or attention settings. The exception is a question routed outside the ladder through `handNonOwnerCard` (an
+  Agent-supervised task, or a task waiting for the user with no assigned supervisor): its hold ends as "What goes up"
+  describes, answerable in the owner's app without a push.
   With `assistant.question_timeout_minutes` set (off by default), a parked agent question that nobody answers in that
   time is answered instead: the agent is told to go on with its best judgment and state its assumption, as
   `answered_by: timeout` (`docs/assistant/agent-work.md` "Unanswered questions: go on with best judgment"). Permissions,
@@ -1587,7 +1592,7 @@ for a later small tool result or the end-of-turn delivery. Receipt events for on
 `resumed work` receipt. Several
 kept for one conversation come together as one block, and a wake that delivers one report to an idle conversation
 carries the report/card entries kept for it (conversation relays stay for the tool-result path)
-(`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`, `server/internal/assistant/convinturn`). A
+(`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`, `server/internal/assistant/relaypriority/conv_inturn.go`). A
 dispatched task's end notice names the conversation supervising it.
 
 #### Repeated card burst coalescing and fail-closed circuit breaker
