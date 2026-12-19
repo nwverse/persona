@@ -666,6 +666,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.IdleAutoCompactTokens != nil {
 			v.IdleAutoCompactTokens = in.IdleAutoCompactTokens
 		}
+		if in.IdleAutoCompactMainLeadsOnly != nil {
+			v.IdleAutoCompactMainLeadsOnly = in.IdleAutoCompactMainLeadsOnly
+		}
 		if in.MainAutoCompactTokens != nil {
 			if *in.MainAutoCompactTokens == 0 {
 				v.MainAutoCompactTokens = nil

@@ -30,6 +30,11 @@ const (
 
 func idleAutoCompactOf(v Settings) bool { return v.IdleAutoCompact == nil || *v.IdleAutoCompact }
 
+// idleAutoCompactMainLeadsOnlyOf is opt-in: nil or false keeps compacting every Assistant conversation when idle.
+func idleAutoCompactMainLeadsOnlyOf(v Settings) bool {
+	return v.IdleAutoCompactMainLeadsOnly != nil && *v.IdleAutoCompactMainLeadsOnly
+}
+
 func idleAutoCompactMinutesOf(v Settings) int {
 	if v.IdleAutoCompactMinutes == nil || *v.IdleAutoCompactMinutes < minIdleAutoCompactMinutes || *v.IdleAutoCompactMinutes > maxIdleAutoCompactMinutes {
 		return defaultIdleAutoCompactMinutes
@@ -125,6 +130,7 @@ func (s *Service) agyIdleCompactionPolicy(_ context.Context, cfg Settings) assis
 		AssistantIdleMinutes:   idleAutoCompactMinutesOf(cfg),
 		AssistantContextTokens: idleAutoCompactTokensOf(cfg),
 		MainCompactWindow:      mainCompactWindowOf(cfg),
+		AssistantMainLeadsOnly: idleAutoCompactMainLeadsOnlyOf(cfg),
 	}
 }
 
