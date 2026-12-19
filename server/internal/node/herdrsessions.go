@@ -120,9 +120,7 @@ func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 	}
 	n.mu.Unlock()
 	for _, item := range toEnd {
-		item.s.mu.Lock()
-		control := item.s.ctl != nil
-		item.s.mu.Unlock()
+		control := item.s.Driver() != nil
 		n.stopTermStream(item.s)
 		if n.peer != nil {
 			_ = n.peer.Notify("terminal.end", map[string]any{
