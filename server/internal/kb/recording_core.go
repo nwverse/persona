@@ -66,6 +66,18 @@ func (d recordingKBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, par
 	}
 	return d.docs.ReadSnapshot(ctx, id, parts...)
 }
+func (d recordingKBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocKind) (kbdoc.DocPart, error) {
+	if d.docs == nil {
+		return kbdoc.DocPart{}, kbdocUnavailable("knowledge base engine is not configured")
+	}
+	return d.docs.ReadPart(ctx, id, kind)
+}
+func (d recordingKBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.BookName) (kbdoc.BookPatch, error) {
+	if d.docs == nil {
+		return kbdoc.BookPatch{}, kbdocUnavailable("knowledge base engine is not configured")
+	}
+	return d.docs.ReadBook(ctx, id, book)
+}
 func (d recordingKBDoc) List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, error) {
 	if d.docs == nil {
 		return kbdoc.ListPage{}, kbdocUnavailable("knowledge base engine is not configured")
@@ -82,17 +94,9 @@ func (c recordingCore) Recording(id recordingwire.ID) (*Recording, bool) {
 }
 func (c recordingCore) Recordings() []*Recording          { return c.e.Store.Recordings() }
 func (c recordingCore) RecordingName(r *Recording) string { return c.e.recordingName(r) }
-func (c recordingCore) RecordingSnapshot(id recordingwire.ID) (recordingwire.Files, error) {
-	files, err := c.e.Store.recordingSnapshot(string(id))
-	return portFiles(files), err
-}
 func (c recordingCore) RecordSnapshot(id recordingwire.ID) (recordingwire.Files, *Meeting, HubTranscript, error) {
 	files, m, hub, err := c.e.Store.recordSnapshot(string(id))
 	return portFiles(files), m, hub, err
-}
-func (c recordingCore) PhotoWords(p PhotoText, clipped bool) string { return photoWords(p, clipped) }
-func (c recordingCore) ArtifactWords(a ArtifactText, clipped bool) string {
-	return artifactWords(a, clipped)
 }
 func (c recordingCore) Tombstoned(id recordingwire.ID) bool {
 	_, gone := c.e.Store.tombstones()[string(id)]
@@ -105,9 +109,6 @@ func (c recordingCore) Deleted() []recordingwire.ID {
 		out = append(out, recordingwire.ID(id))
 	}
 	return out
-}
-func (c recordingCore) RecordingFile(id recordingwire.ID, f recordingwire.File) ([]byte, error) {
-	return c.e.Store.recordingRead(string(id), string(f))
 }
 func (c recordingCore) RecordingDays() int { return c.e.RecordingDays() }
 func (c recordingCore) TranscriptionReady() bool {
@@ -144,9 +145,6 @@ func (c recordingCore) AttributeDebateSpeakers(in recordingwire.SpeakerDebatesAt
 }
 func (c recordingCore) ResolveDebateDisplays(in recordingwire.SpeakerDisplayInput) []recordingwire.SpeakerDisplayLabel {
 	return recordingspeakersadapt.ResolveDebateDisplays(in)
-}
-func (c recordingCore) RenderTranscript(r *Recording, segs []RecordingSegment) string {
-	return c.e.Store.renderTranscript(r, segs)
 }
 func (c recordingCore) CalendarItems(kind recordingwire.CalendarKind) []recordingwire.CalendarItem {
 	items := c.e.Store.Items(string(kind))
@@ -200,17 +198,8 @@ func (c recordingCore) PutMeta(r *Recording) error {
 func (c recordingCore) PutSummary(id recordingwire.ID, text string) error {
 	return c.e.Store.putSummary(KindRecording, string(id), text, false)
 }
-func (c recordingCore) BumpPhotosRev(id recordingwire.ID, start time.Time) error {
-	return c.e.Store.bumpPhotosRev(string(id), start)
-}
-func (c recordingCore) BumpArtifactsRev(id recordingwire.ID, start time.Time) error {
-	return c.e.Store.bumpArtifactsRev(string(id), start)
-}
 func (c recordingCore) PutPhotoBook(id recordingwire.ID, b *recordingwire.PhotoBook, start time.Time, zone *time.Location) error {
 	return c.e.Store.putPhotosLocked(string(id), b, start, zone)
-}
-func (c recordingCore) PutPhotoText(id recordingwire.ID, b *recordingwire.PhotoBook, start time.Time, zone *time.Location) (bool, error) {
-	return c.e.Store.putPhotosTextLocked(string(id), b, start, zone)
 }
 func (c recordingCore) PutArtifactBook(id recordingwire.ID, b *recordingwire.ArtifactBook, start time.Time, zone *time.Location) error {
 	return c.e.Store.putArtifactsLocked(string(id), b, start, zone)

@@ -901,9 +901,9 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if p == nil {
 		if m.expectedReload() {
-			return fmt.Errorf("%s: %w", m.name(), apierr.ErrReconnecting)
+			return rpc.NotSent(fmt.Errorf("%s: %w", m.name(), apierr.ErrReconnecting))
 		}
-		return fmt.Errorf("%s: %w", m.name(), errOffline)
+		return rpc.NotSent(fmt.Errorf("%s: %w", m.name(), errOffline))
 	}
 	if err := secretEnvRefusal(ctx, info, method, params); err != nil { // against the node it has, never one on its way
 		return err
@@ -919,7 +919,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
-		return fmt.Errorf("%s: %w", m.name(), errOffline)
+		return rpc.NotSent(fmt.Errorf("%s: %w", m.name(), errOffline))
 	default:
 	}
 	if method == devicewire.ProjectionMethod && !slices.Contains(info.Capabilities, devicewire.ProjectionCapability) {
@@ -1455,6 +1455,8 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return m.onNetList(ctx, params)
 	case nodeproto.MethodNetAudit:
 		return m.onNetAudit(ctx, params)
+	case devicewire.MethodSaveAgyIdleQuotas:
+		return m.saveAgyIdleQuotas(ctx, params)
 	case "state.load":
 		m.awaitQueuedEvents(ctx) // flush prior queued events (including state.put) before awaiting stateWriter (#18578)
 		m.awaitQueuedStates(ctx) // read what the node put before it (machine_state_writer.go, #17974)
@@ -1485,6 +1487,16 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 			}
 		}
 		answer := map[string]any{"sessions": out}
+		var request struct {
+			AgyIdleQuotas bool `json:"agy_idle_quotas"`
+		}
+		if store, ok := m.d.opts.Store.(agyIdleQuotaStore); ok && json.Unmarshal(params, &request) == nil && request.AgyIdleQuotas {
+			quotas, err := m.loadAgyIdleQuotas(ctx, store)
+			if err != nil {
+				return nil, err
+			}
+			answer["agy_idle_quotas"] = quotas
+		}
 		if m.personaSessionFilter(ctx) {
 			ids, err := m.olderPersonaStarts(ctx)
 			if err != nil {
