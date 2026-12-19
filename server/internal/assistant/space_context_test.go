@@ -14,7 +14,7 @@ import (
 )
 
 func TestAnchorTodoSpaceChecksConversationSources(t *testing.T) {
-	s, _ := newTestService(t, newFakeHub())
+	s := newTestService(t, newFakeHub())
 	s.convSpaces.learnLocked("a", "space-a")
 	s.convSpaces.learnLocked("b", "space-b")
 	check := func(id string, todo Todo, want string, wantOK bool) {
