@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 // assistantOnRuntime is assistantAgent's answer for a launcher a runtime offers as an assistant launcher.
@@ -439,9 +440,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		main = st.IsMain
 	}
 	main = main && !isGuest && origin != originInbox
-	if main && localAgy && supportsPolicy {
-		system = joinInstructionRemainderAndPolicy(nodekit.GuidedMainPolicy(cwd, n.preparedPrompt(cwd).guidedReference, role, policy), style)
-	}
+	system = joinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy), style)
 	writeProfile, boundaryErr := n.runtimeWriteBoundary(ctx, h, cwd, main)
 	if boundaryErr != nil {
 		return "", boundaryErr
@@ -468,7 +467,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		turn["restart_worker"] = true
 	}
 	if main && isAgy {
-		writeProfile.apply(turn, h)
+		writeboundary.ApplyRuntimeProfile(turn, writeProfile, h.supportsWriteProfiles())
 	}
 	if memDir != "" {
 		turn["memory_dir"] = memDir
@@ -509,7 +508,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		if main && isAgy {
-			writeProfile.apply(startParams, h)
+			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
 		}
 		if environment != nil {
 			startParams["env"] = environment
@@ -924,7 +923,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// The runtime still works although its row did not say so (it refuses a policy change until its turn ends, and
 		// nothing was typed): the message goes in on the policy and card it runs, as above.
 		policy, style, revisionDeferred = st.SupervisionInstructions, st.StyleInstructions, true
-		params["supervision_instructions"] = joinInstructionRemainderAndPolicy(policy, style)
+		params["supervision_instructions"] = joinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy, n.preparedPrompt(cwd).guidedReference, role, policy), style)
 		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 		err = h.peer.Call(rctx, "session.send", params, &said)
