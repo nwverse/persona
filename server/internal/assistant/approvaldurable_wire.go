@@ -65,16 +65,16 @@ func (s *Service) updatePreparedApprovalExpiry(ctx context.Context, p *pending, 
 	return nil
 }
 
-func (s *Service) ownsDurableWaiting(entry approvalJournalEntry) bool {
+func (s *Service) ownsDurableWaiting(entry approvaldurable.JournalEntry) bool {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[entry.ID]
-	return p != nil && p.prepared != nil && p.prepared.durable != nil && p.prepared.waiting && entry.matchesStored(p.ix)
+	return p != nil && p.prepared != nil && p.prepared.durable != nil && p.prepared.waiting && entry.MatchesStored(p.ix)
 }
 
 // retainDurableWaiting says whether the journal's waiting durable card entry is still to be kept after a restart
 // (the component's RetainWaiting).
-func (s *Service) retainDurableWaiting(ctx context.Context, entry approvalJournalEntry) (bool, error) {
+func (s *Service) retainDurableWaiting(ctx context.Context, entry approvaldurable.JournalEntry) (bool, error) {
 	return s.approvalDurable().RetainWaiting(ctx, entry.ID, entry.CreatedAt, func() bool { return s.ownsDurableWaiting(entry) })
 }
 
@@ -163,6 +163,7 @@ type messageSendInput struct {
 
 type messageSendDurableMeta struct {
 	SendID                string                              `json:"send_id"`
+	EventID               string                              `json:"outbound_event_id,omitempty"`
 	Identity              string                              `json:"identity"`
 	Scenario              string                              `json:"scenario"`
 	PlainBotGroupRequest  bool                                `json:"plain_bot_group_request,omitempty"`
@@ -326,6 +327,7 @@ func (s *Service) applyPreparedMessageSend(
 	}
 	a := outboundApproval{
 		ID:         cardID,
+		EventID:    meta.EventID,
 		Kind:       approvalKind,
 		Scenario:   meta.Scenario,
 		Identity:   meta.Identity,

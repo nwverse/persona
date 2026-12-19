@@ -22,7 +22,9 @@ var errQueuedModelGone = i18n.ErrEnglish("model-queue.offline")
 
 // errQueuedModelBusy is built where it is returned: the node package must not translate during package
 // initialization (launchagent_language_test.go).
-func errQueuedModelBusy() error { return refusal("agent_busy", i18n.T(i18n.En, "model-queue.busy"), nil) }
+func errQueuedModelBusy() error {
+	return refusal("agent_busy", i18n.T(i18n.En, "model-queue.busy"), nil)
+}
 
 // queuedModel belongs to the process that was running when the model was picked.
 // Only the embedded value leaves the node as part of a session row.
@@ -115,6 +117,10 @@ func (n *Node) queuedModelModes(ctx context.Context, id, model, effort string, c
 	pending := n.queuedModelOf(id)
 	if cancel {
 		return n.cancelQueuedModel(id, pending), nil
+	}
+	// The apply path refuses guests (model_switch.go): never queue a pick that can only be dropped.
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		return nil, errors.New("guest sessions cannot switch models")
 	}
 	model = strings.TrimSpace(model)
 	if _, err := modelCommand(model); err != nil {

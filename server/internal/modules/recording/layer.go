@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -57,11 +58,22 @@ func transcriptionOf(e recordingwire.UploadStore) transcriptionStore {
 }
 
 func followupOf(e recordingwire.MeetingStore) followupStore {
+	core := e.RecordingCore()
+	w := writersOf(e)
 	return followupStore{
-		writers:     writersOf(e),
-		readMinutes: e.RecordingCore().ReadMinutes,
-		photoTexts:  e.PhotoTexts,
-		segments:    e.RecordingSegments,
+		writers: w,
+		readMinutes: func(id recordingwire.ID) (*recordingwire.Minutes, error) {
+			return writers.ReadMinutesDoc(core.KBDoc(), id)
+		},
+		photoTexts: w.PhotoTexts,
+		segments: func(id recordingwire.ID) []kbwire.RecordingSegment {
+			// The transcript of record (RecordSnapshot + recordOf merges the
+			// hub and device segments via TranscriptOfRecord), exactly what the
+			// deleted MeetingStore.RecordingSegments returned. The follow-up
+			// seed never handled a read error: an error yields nil.
+			segs, _ := w.RecordOf(string(id))
+			return segs
+		},
 	}
 }
 

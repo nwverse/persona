@@ -124,7 +124,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 			row.PipelineVersion != "" || row.EditReason != "" || row.LintHits != nil || row.Authored != proto.SentAuthoredModelEdited || row.ToneCard != "" || row.ToneCardVersion != 0 {
 			t.Fatalf("bot audit row = %+v", row)
 		}
-		var through map[string]string
+		var through map[string]any
 		if err := json.Unmarshal(row.LetThrough, &through); err != nil || through["kind"] != "card" || through["interaction_id"] != card.ID ||
 			through["edited_from"] != "Original assistant draft." || through["outcome"] != "sent" {
 			t.Fatalf("let_through = %+v err=%v", through, err)
@@ -182,7 +182,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		case <-time.After(3 * time.Second):
 			t.Fatal("unchanged send did not settle")
 		}
-		var through map[string]string
+		var through map[string]any
 		if len(c.got) != 1 || c.got[0].Text != "Unchanged body." || json.Unmarshal(st.audit[0].LetThrough, &through) != nil {
 			t.Fatalf("transport=%+v let_through=%s", c.got, st.audit[0].LetThrough)
 		}
@@ -831,12 +831,10 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
-		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
-		}); err != nil {
-			t.Fatal(err)
+		if res, err := h.Service.Action(context.Background(), Action{
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes}),
+		}); res.OK || !errors.Is(err, errNotPending) {
+			t.Fatalf("stale clarified answer = (%+v, %v), want OK=false and errNotPending", res, err)
 		}
 		if len(c.got) != 0 || len(st.audit) != 0 {
 			t.Fatalf("stale clarified send escaped: %+v %+v", c.got, st.audit)

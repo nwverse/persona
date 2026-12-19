@@ -196,6 +196,7 @@ type fleetBook struct {
 type fleetReport struct {
 	mu           sync.RWMutex
 	got          bool
+	stalePartial bool
 	seedComplete bool
 	seq          uint64                 // highest sequenced Snapshot.Seq applied (0: none yet)
 	sessions     map[string]SessionView // by session id
@@ -423,6 +424,7 @@ func (s *Service) fleetStart(ctx context.Context) {
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
+	s.agentPrefs().LoadBackgroundUnread(once)
 }
 
 // ---- the states (docs/protocol/agent-states.md) ----

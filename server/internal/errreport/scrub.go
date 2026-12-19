@@ -21,6 +21,8 @@ const (
 	NameMost       = 256
 	ExceptionsMost = 5
 	FramesMost     = 64
+	ImagesMost     = 128
+	ArchMost       = 16
 	CrumbsMost     = 30
 	CrumbMost      = 200
 	TagsMost       = 16
@@ -68,6 +70,8 @@ var (
 		`private[_-]?key|access[_-]?key(?:[_-]?id)?|credentials?|dsn|session_?id)` +
 		`|authorization|proxy-authorization|cookie|set-cookie|sid|auth|key|signature|sig)` +
 		`(["']?\s*[:=]\s*["']?)([^\s"'&,;]+)`)
+	// a one-time code named before it: "setup code AB12-CD34", a pairing, join or invite code
+	codeSecret = lazyre.New(`(?i)\b((?:setup|pairing|join|one-time|invite|verification|recovery) code)(:?\s+)([A-Za-z0-9][A-Za-z0-9-]{3,})`)
 	// an auth scheme and its credential: Bearer x, Basic x
 	schemeSecret = lazyre.New(`(?i)\b(bearer|basic|token)(\s+)([A-Za-z0-9._~+/\-]{8,}=*)`)
 	// tokens by their look: well-known prefixes, JWTs, long hex
@@ -103,6 +107,7 @@ func (s *Scrubber) Text(v string) string {
 	})
 	v = schemeSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
 	v = namedSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
+	v = codeSecret.ReplaceAllString(v, "${1}${2}"+Redacted)
 	v = tokenLike.ReplaceAllString(v, Redacted)
 	v = blob.ReplaceAllStringFunc(v, func(m string) string {
 		if strings.ContainsAny(m, "0123456789") && strings.IndexFunc(m, unicode.IsLetter) >= 0 {
@@ -214,8 +219,10 @@ func (s *Scrubber) Report(r *wire.ErrorReport) {
 			f.Module = cut(s.Text(f.Module), NameMost)
 			f.File = cut(s.Text(f.File), NameMost)
 			f.Line, f.Column = max(f.Line, 0), max(f.Column, 0)
+			f.Address = hexAddress(f.Address)
 		}
 	}
+	r.Images = s.images(r.Images)
 	if len(r.Breadcrumbs) > CrumbsMost {
 		r.Breadcrumbs = r.Breadcrumbs[len(r.Breadcrumbs)-CrumbsMost:]
 	}
@@ -236,6 +243,55 @@ func (s *Scrubber) Report(r *wire.ErrorReport) {
 		}
 		r.Tags = tags
 	}
+}
+
+// Addresses and image UUIDs are kept only in their exact form: they are not text, and the text rules would take a UUID
+// for a token. Anything else in those fields is dropped.
+var (
+	addressForm = lazyre.New(`^0x[0-9a-f]{1,16}$`)
+	uuidForm    = lazyre.New(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	archForm    = lazyre.New(`^[a-z0-9_]{1,16}$`)
+)
+
+// hexAddress is v as a lowercase hexadecimal address with 0x, or "" when it is not one.
+func hexAddress(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if !addressForm.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+// images keeps the first ImagesMost images whose UUID and load address are well formed (lowercased); a name keeps its
+// file name only (a path's directories go) and is scrubbed as text, an architecture that is not a plain word goes.
+func (s *Scrubber) images(in []wire.ErrorImage) []wire.ErrorImage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]wire.ErrorImage, 0, min(len(in), ImagesMost))
+	for _, im := range in {
+		if len(out) == ImagesMost {
+			break
+		}
+		im.Uuid = strings.ToLower(strings.TrimSpace(im.Uuid))
+		im.Address = hexAddress(im.Address)
+		if !uuidForm.MatchString(im.Uuid) || im.Address == "" {
+			continue
+		}
+		if i := strings.LastIndexAny(im.Name, `/\`); i >= 0 {
+			im.Name = im.Name[i+1:]
+		}
+		im.Name = cut(s.Text(im.Name), NameMost)
+		im.Size = max(im.Size, 0)
+		if im.Arch = strings.ToLower(im.Arch); !archForm.MatchString(im.Arch) {
+			im.Arch = ""
+		}
+		out = append(out, im)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // crumbLevels are the levels a breadcrumb may have; any other value is dropped, so the field never carries free text.

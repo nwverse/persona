@@ -62,6 +62,21 @@ func listedSpan(name string) string {
 	return name
 }
 
+// A manager's extensions: each one's calls (by method, the HTTP it relays by its route), as the admin page counts
+// them (extmgr's extension_metrics.go).
+var (
+	keyExtension        = listed(key{name: "persona.extension.id", kind: kindToken})
+	keyExtensionMethod  = listed(key{name: "persona.extension.method", kind: kindRoute})
+	keyExtensionOutcome = listed(key{name: "persona.extension.outcome", kind: kindEnum, values: []string{"error", "ok"}})
+
+	extensionKeys = []key{keyExtension, keyExtensionMethod, keyExtensionOutcome}
+
+	metricExtensionCalls = listedMetric(metricDef{name: "persona.extension.calls", unit: "{call}", kind: "counter",
+		desc: "Calls to a manager's extensions", keys: extensionKeys})
+	metricExtensionTime = listedMetric(metricDef{name: "persona.extension.duration", unit: "ms", kind: "histogram",
+		desc: "How long those calls took (a WebSocket's are not timed)", keys: extensionKeys})
+)
+
 // The web app's own timings, which it sends to its manager while telemetry is on (WebMeasure): its page loads, its
 // largest paint, its slowest interaction, its long frames, and how much its layout shifted.
 var (
@@ -75,15 +90,19 @@ var (
 		desc: "The web app's cumulative layout shift per page, in thousandths"})
 )
 
-// A message the hub sends to an Agent (sends.go): the whole send, and its phases.
+// A message the hub sends to an Agent (sends.go): the whole send, its phases, and from dispatch to the Agent's first
+// token. persona.send.trace is the send's trace id as its send_timing lines on the hub and the node print it (a hash
+// of the client's message id, never the id), so a trace and those lines can be joined.
 var (
 	spanSend       = listedSpan("message.send")
 	spanProcessing = listedSpan("message.processing")
 	spanAdmission  = listedSpan("message.admission")
 	spanPrepare    = listedSpan("message.prepare")
 	spanDeliver    = listedSpan("message.deliver")
+	spanExecute    = listedSpan("message.execute")
 
 	keySendOutcome = listed(key{name: "persona.send.outcome", kind: kindEnum, values: []string{"failed", "ok", "unfinished"}})
+	keySendTrace   = listed(key{name: "persona.send.trace", kind: kindID})
 
 	metricFeedback = listedMetric(metricDef{name: "persona.message.feedback", unit: "ms", kind: "histogram",
 		desc: "Time from the hub receiving a message to telling the apps it is Processing (feedback latency)"})

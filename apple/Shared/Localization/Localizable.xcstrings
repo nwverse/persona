@@ -1,6 +1,94 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Redirect URI": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Redirect URI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回调地址（Redirect URI）"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リダイレクト URI"
+          }
+        }
+      }
+    },
+    "Copy Redirect URI": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Redirect URI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制回调地址"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リダイレクト URI をコピー"
+          }
+        }
+      }
+    },
+    "Open Authorization Page": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Authorization Page"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开授权页面"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認可ページを開く"
+          }
+        }
+      }
+    },
+    "Waiting for authorization…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for authorization…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待授权…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認可を待っています…"
+          }
+        }
+      }
+    },
     "": {
       "shouldTranslate": false,
       "localizations": {
@@ -45787,6 +45875,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话布局"
+          }
+        }
+      }
+    },
+    "Could not open the screen connection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not open the screen connection."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面への接続を開始できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法建立屏幕连接。"
           }
         }
       }
@@ -138974,6 +139085,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "页面没有加载出来。请重试，或在浏览器中打开。"
+          }
+        }
+      }
+    },
+    "The screen connection was refused (409). Check that Persona and the hub are up to date.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The screen connection was refused (409). Check that Persona and the hub are up to date."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面への接続が拒否されました（409）。Persona とサーバーが最新か確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "屏幕连接被拒绝（409）。请检查 Persona App 和服务器是否已更新。"
           }
         }
       }
@@ -314303,6 +314437,50 @@
         }
       }
     },
+    "Computer Use [Integrations Module]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer Use"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピューター操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操控电脑"
+          }
+        }
+      }
+    },
+    "Let your assistant operate the browser and computer apps on your computers to get tasks done. [Integrations Module]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Let your assistant operate the browser and computer apps on your computers to get tasks done."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントがコンピューター上のブラウザーやアプリを操作し、タスクを完了します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让助手在你的电脑上操作浏览器和应用，帮你完成任务。"
+          }
+        }
+      }
+    },
     "Cache Diagnostics [Integrations Module]": {
       "localizations": {
         "en": {
@@ -327928,6 +328106,229 @@
           "stringUnit": {
             "state": "translated",
             "value": "请先查看对话，避免重复发送。点按可编辑取回或删除。"
+          }
+        }
+      }
+    },
+    "Temporarily stages all-day audio on your own Persona hub for up to 36 hours (removed earlier once processed). Never sent to external services.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Temporarily stages all-day audio on your own Persona hub for up to 36 hours (removed earlier once processed). Never sent to external services."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終日録音の音声をご自身のPersonaハブに最大36時間一時保存します（処理完了後は早期に削除）。外部サービスには送信されません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将全天录音临时暂存至你的 Persona Hub，最长保留 36 小时（处理完成后提前删除），绝不发往外部服务。"
+          }
+        }
+      }
+    },
+    "Upload All-Day Audio on Wi-Fi Only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload All-Day Audio on Wi-Fi Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi接続時のみ終日録音の音声をアップロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在 Wi-Fi 下上传全天音频"
+          }
+        }
+      }
+    },
+    "Upload All-Day Audio to Hub": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload All-Day Audio to Hub"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終日録音の音声をハブにアップロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传全天录音至 Hub"
+          }
+        }
+      }
+    },
+    "This Device Will Disconnect": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Device Will Disconnect"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデバイスは切断されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前设备将断开连接"
+          }
+        }
+      }
+    },
+    "This device will disconnect after the upgrade and can't roll back. Update the Persona app on this device first.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device will disconnect after the upgrade and can't roll back. Update the Persona app on this device first."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在操作中のこのデバイスはアップデート後に切断され、ロールバックできません。先にこのデバイスのPersonaアプリを更新してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前正在操作的这台设备自身将在升级后断开连接且无法回滚，请优先先更新本机 App。"
+          }
+        }
+      }
+    },
+    "Update the Persona server in Settings › Server Update, in a browser at /settings, or on the server machine, then retry.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update the Persona server in Settings › Server Update, in a browser at /settings, or on the server machine, then retry."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「設定 › サーバーアップデート」、ブラウザでサーバーの/settingsページを開くか、サーバーのマシンで更新してから再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在「设置 › 服务器更新」、浏览器中打开服务器 /settings 页面，或在服务器所在电脑上升级，然后重试。"
+          }
+        }
+      }
+    },
+    "Open Server Update": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Server Update"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーアップデートを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开服务器更新"
+          }
+        }
+      }
+    },
+    "Open Server in Browser": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Server in Browser"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザでサーバーを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在浏览器中打开服务器"
+          }
+        }
+      }
+    },
+    "Install the latest Persona app from the App Store or TestFlight, then tap Retry Now. You can also switch servers in Connection Settings.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install the latest Persona app from the App Store or TestFlight, then tap Retry Now. You can also switch servers in Connection Settings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App StoreまたはTestFlightから最新のPersonaアプリをインストールして「今すぐ再試行」をタップしてください。接続設定から別のサーバーに切り替えることもできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请通过 App Store 或 TestFlight 更新到最新版 Persona，再点击「立即重试」；也可以前往连接设置切换其他中枢。"
+          }
+        }
+      }
+    },
+    "Manage or Switch Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage or Switch Server"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続設定・サーバー切替"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接设置 / 切换中枢"
           }
         }
       }

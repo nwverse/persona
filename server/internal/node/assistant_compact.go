@@ -39,7 +39,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (taken *assista
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	defer func() { n.retireAuthority(claimed, taken) }() // after p's unlock defer: n->k (#33387)
+	defer func() { n.retireAuthority(claimed, taken, false) }() // after p's unlock defer: n->k (#33387)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if n.processes.Session(id) != p || !p.alive() || p.workingLocked() {
@@ -53,7 +53,7 @@ func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (taken *assista
 // running is never started only to be compacted.
 func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool, origin ...string) (compactErr error) {
 	if n.runtimeAssistant(id) {
-		return n.assistantCompactRuntime(ctx, id, onlyRunning)
+		return n.assistantCompactRuntime(ctx, id, onlyRunning, origin...)
 	}
 	if !validID(id) {
 		return errors.New("invalid session id")

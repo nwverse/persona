@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -262,7 +263,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 		return
 	}
 	if taskapp.ProvenStoppedRow(sess) || sess.Status == proto.StatusUnknown {
-		s.noteProofRowAt(sess, conn, gen, false)
+		s.noteProofRowAt(sess, conn, gen, false, roundbind.RoundEnd(items))
 	}
 	if p, ok := s.fleetPrevious(machine)[sess.SessionID]; !ok || p.Status == proto.StatusWorking {
 		return // no longer listed, or working again: that is its turn now
@@ -454,7 +455,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		mark = fixed[0]
 	}
 	var list []proto.Session
-	var archived archivedPart
+	var archived archiveread.Part
 	var known bool
 	if apart {
 		list, archived, known = s.decoratedApart(machine, mark, markPublishedStates)
@@ -480,8 +481,8 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, list))
 	hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, list))
 	if apart {
-		hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, archived.rows))
-		hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, archived.rows))
+		hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(pubCtx, machine, archived.Rows))
+		hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(pubCfg, machine, archived.Rows))
 	}
 	reviewWorktrees := map[string]bool{}
 	for _, e := range mustSessionReviews(s) {
@@ -489,22 +490,12 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 			reviewWorktrees[e.Worktree] = true
 		}
 	}
-	if len(hide) > 0 || len(reviewWorktrees) > 0 {
-		kept := make([]proto.Session, 0, len(list))
-		for _, sess := range list {
-			if !hide[[2]string{machine, sess.SessionID}] && !reviewWorktrees[cmp.Or(sess.WorkspaceCwd, sess.Cwd)] {
-				kept = append(kept, sess)
-			}
-		}
-		list = kept
-	}
+	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
 	if apart {
-		// Before the list: a session just archived is never in neither of them on the hub.
 		s.tellArchived(machine, archived, hide)
 	}
-	// Whether told now or the same as told last: when its first Just finished row runs out (republishFinished), and the filtered awaiting-reply cache (shownList) in case hub deletion visibility changed while the wire payload did not.
-	s.noteFinishedDue(machine, fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))))
-	s.attachViews(machine, list) // Session.view (fleet_views.go)
+	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
+	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
 	f.shownMu.Lock()
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
@@ -538,21 +529,21 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 }
 
 // decoratedApart is decorated told apart at mark (archiveApplied.apart): the rows the apps see, folded as the whole list folds them, and the archived rows.
-func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryOption) ([]proto.Session, archivedPart, bool) {
+func (s *Service) decoratedApart(machine string, mark uint64, opts ...inventoryOption) ([]proto.Session, archiveread.Part, bool) {
 	list, known := s.decoratedUnarchived(machine, true, opts...)
 	if !known {
-		return nil, archivedPart{}, false
+		return nil, archiveread.Part{}, false
 	}
 	a, _, err := s.applyArchives(context.Background(), machine, list, mark, true)
 	if err != nil {
 		s.logf("load agent archives: %v", err)
 	}
-	shown, archived := a.apart()
+	shown, archived := a.Apart()
 	// The archived rows are not listed in a fold (foldSessions): the visible ones fold as in the whole list, while archived stays in the subagent negative-cache retention set.
 	s.foldInventoryWithRetained(machine, shown, archived)
-	s.foldSubset(machine, archived.rows)
+	s.foldSubset(machine, archived.Rows)
 	s.decorateConversationWork(machine, shown)
-	s.decorateConversationWork(machine, archived.rows)
+	s.decorateConversationWork(machine, archived.Rows)
 	return shown, archived, true
 }
 
@@ -566,7 +557,7 @@ type archivedSent struct {
 }
 
 // tellArchived tells the hub machine's archived rows (fleet.archived) when they are not what it was told last, the reviewers in hide left out as from the list. sentMu is held.
-func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]string]bool) {
+func (s *Service) tellArchived(machine string, part archiveread.Part, hide map[[2]string]bool) {
 	f := &s.fleet
 	var hidden []string
 	for k := range hide {
@@ -575,20 +566,20 @@ func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]st
 		}
 	}
 	sort.Strings(hidden)
-	rows := make([]proto.Session, 0, len(part.rows))
-	for _, r := range part.rows {
+	rows := make([]proto.Session, 0, len(part.Rows))
+	for _, r := range part.Rows {
 		if !hide[[2]string{machine, r.SessionID}] {
 			rows = append(rows, r)
 		}
 	}
 	b, _ := json.Marshal(rows)
-	sent := archivedSent{of: part.of, listed: part.listed, hidden: strings.Join(hidden, "\n"), n: len(b), sum: sha256.Sum256(b)}
+	sent := archivedSent{of: part.Of, listed: part.Listed, hidden: strings.Join(hidden, "\n"), n: len(b), sum: sha256.Sum256(b)}
 	if last, ok := f.archived[machine]; ok && last == sent {
 		return
 	}
-	rows = slices.Grow(rows, len(part.keys))
-	for _, key := range part.keys {
-		if r := archiveRow(part.records[key]); !hide[[2]string{machine, r.SessionID}] {
+	rows = slices.Grow(rows, len(part.Keys))
+	for _, key := range part.Keys {
+		if r := archiveread.Row(part.Records[key]); !hide[[2]string{machine, r.SessionID}] {
 			rows = append(rows, r)
 		}
 	}
@@ -878,7 +869,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.decorateSubagents(context.Background(), machine, list)
 	fleetinventory.BackfillSpawnParents(machine, list, s.sameMachine, s.canonical)
 	s.decorateTodos(machine, list)
-	s.applySupervisedQuietUnread(machine, list)
+	if len(list) > 0 && s.supervisedQuietUnreadEnabled() {
+		fleetinventory.ApplySupervisedQuietUnread(machine, list, s.supervisedSessionDigested)
+	}
 	s.schedule().ApplyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
 	for i := range list {
 		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
@@ -1056,35 +1049,4 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 
 func clearStoppedAgentFromAssistant(row *proto.Session) {
 	fleetstate.ClearStoppedAgentFromAssistant(row)
-}
-
-// applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving Needs you escalations, awaiting-reply questions, and sessions the owner personally replied to.
-func (s *Service) applySupervisedQuietUnread(mid string, list []proto.Session) {
-	if len(list) == 0 || !s.supervisedQuietUnreadEnabled() {
-		return
-	}
-	for i := range list {
-		row := &list[i]
-		if row.Assistant || row.SessionID == "" {
-			continue
-		}
-		if row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || row.Status == proto.StatusBlocked || row.AwaitsReply {
-			continue
-		}
-		if !s.supervisedSessionDigested(mid, row.SessionID) {
-			continue
-		}
-		if row.State == proto.StateUnread {
-			row.State = proto.StateIdle
-		}
-		if row.Todo != nil {
-			t := *row.Todo
-			t.Supervised = true
-			row.Todo = &t
-		} else if ct := row.CompletedTodo(); ct != nil {
-			t := *ct
-			t.Supervised = true
-			row.SetCompletedTodo(&t)
-		}
-	}
 }
