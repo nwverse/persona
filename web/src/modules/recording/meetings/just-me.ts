@@ -5,6 +5,7 @@
 // page keeps the questions; the main chat keeps the exchange. A web meeting has no attending Persona, so the room's
 // Ask (`…/ask`, `409 not_attending`) is not offered: the owner's decision.
 import { api } from "../../../lib/api";
+import { uuid } from "../../../lib/format";
 import type { Item } from "../../../lib/types";
 
 /** One question asked here, and where it went. */
@@ -25,7 +26,7 @@ export interface JustMeDeps {
 
 const browserDeps: JustMeDeps = {
   post: (recording, body) => api(`/recordings/${recording}/just-me`, { method: "POST", json: body }),
-  uuid: () => crypto.randomUUID(),
+  uuid,
 };
 
 let deps: JustMeDeps = browserDeps;

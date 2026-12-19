@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // Health's water and protein records belong to the health space, which stays the default manager's whichever assistant the
 // Persona page shows (docs/assistant/managers.md "Clients", docs/assistant/health.md): every intake request names
-// `space=health` and none carries the shown manager's header. The real client and the real manager choice, only fetch stubbed.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+// `space=health` and none carries the shown manager's header. The manager tests use the real client and manager choice, with fetch stubbed.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { deleteEntry, newDraft, postEntry, readToday } from "./intake";
 
@@ -19,8 +19,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   globalThis.fetch = real;
   resetManagerChoice();
+});
+
+it("creates a v4 intake draft when randomUUID is unavailable", () => {
+  const browserCrypto = globalThis.crypto;
+  vi.stubGlobal("crypto", { getRandomValues: browserCrypto.getRandomValues.bind(browserCrypto) });
+  const draft = newDraft("protein", 12.5);
+  expect(draft).toMatchObject({ id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/), kind: "protein", amount: 12.5 });
+  expect(new Date(draft.at).toISOString()).toBe(draft.at);
 });
 
 describe("intake requests and the shown manager", () => {
