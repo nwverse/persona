@@ -29,6 +29,7 @@ const (
 type Tracker struct {
 	mu               sync.Mutex
 	extDataTurns     map[externalDataKey]externalDataMark // the marks tools set in the running turn
+	extDataShares    map[externalDataKey]externalDataMark // the marks of id-less shared messages in the running turn
 	extDataTaken     map[externalDataKey]externalDataMark // the message mark the running turn's start took
 	extDataLines     map[string][]externalDataMark        // a conversation's messages' marks, oldest first
 	extDataRunning   map[string]time.Time                 // conversations with a turn seen running, since when
@@ -47,6 +48,9 @@ func New(now func() time.Time) *Tracker {
 
 // SetClock makes the tracker read the time from now (the wall clock when nil).
 func (e *Tracker) SetClock(now func() time.Time) {
+	if e == nil {
+		return
+	}
 	if now == nil {
 		e.now.Store(nil)
 		return
@@ -130,7 +134,8 @@ type handledHumanMsgEntry struct {
 //     quote with no id always gets a mark of its own. Sent while no turn is seen running and with no mark ahead of
 //     it, the mark waits out one turn start: a turn whose start was not seen yet may be running ahead of the message.
 //     A new conversation's first message (NoteFirstTurn) has no turn ahead of it and waits out none. A shared
-//     message with no id (nothing names it) taints the running turn instead, as tools do.
+//     message with no id (nothing names it) taints the running turn instead, as tools do, under a mark of its own: a
+//     share's mark never takes the place of a tool's, nor of another message's mark under the same id.
 //   - Answered (TrackSendAnswer): queued: true, the message waits behind a running turn; queued: false, no turn runs
 //     ahead of it, so a wait ends. An answer that does not say (an older node's, or a try the node could not tell)
 //     counts as in doubt, as a lost one or one that cannot be read does: the message may wait behind a turn. Queued
@@ -146,8 +151,8 @@ type handledHumanMsgEntry struct {
 //     head mark then waits out this start or becomes the turn's mark. A turn seen running that may have begun
 //     earlier (the session's first list, its node back from offline) takes no mark, and a start seen while a turn is
 //     already marked running (the same turn listed again, or one whose end was not seen) moves none.
-//   - Turn ended (ClearExternalDataTurnOnTurnEnded, an interrupted turn too): the turn's marks end, its tools' and the
-//     message mark it took, whose message is remembered as run for ExternalDataTurnTTL.
+//   - Turn ended (ClearExternalDataTurnOnTurnEnded, an interrupted turn too): the turn's marks end, its tools', its
+//     id-less shares' and the message mark it took, whose message is remembered as run for ExternalDataTurnTTL.
 //   - Owner spoke (ClearExternalDataTurnForHumanSend, ClearExternalDataTurnForUserSpoke): the marks of messages the
 //     owner's own devices shared (via: the share sheet, Siri) end, as before. The spoken message's own mark and every
 //     other message's stay, the line's and the running turn's alike, and so do the marks tools set, whether or not a
@@ -392,8 +397,8 @@ func (e *Tracker) at(now time.Time) time.Time {
 }
 
 // MarkExternalDataTurn taints session on machine: untrusted quoted content as a message's mark (see the state
-// machine above), any other reason as the running turn's, until that turn ends, the owner speaks, or
-// ExternalDataTurnTTL elapses.
+// machine above), any other reason as the running turn's, until the next turn end seen there or ExternalDataTurnTTL.
+// The owner's words end it only for a message the owner's devices shared (reasonShareVia).
 func (e *Tracker) MarkExternalDataTurn(machine, session, reason string, now time.Time) {
 	if strings.TrimSpace(reason) == reasonUntrustedQuote {
 		e.markMessage(machine, session, "", reason, false, now)
@@ -413,17 +418,33 @@ func (e *Tracker) MarkExternalDataTurnForMessage(machine, session, clientMsgID, 
 	e.markMessage(machine, session, clientMsgID, reason, false, now)
 }
 
-// markTurn taints the turn running on (machine, session) as reason, beside any message mark its start took.
+// markTurn taints the turn running on (machine, session) as reason, beside any message mark its start took. A shared
+// message's mark (reasonShareVia), which the owner's words end, is kept apart from the others, which they do not.
 func (e *Tracker) markTurn(machine, session, reason string, now time.Time) {
 	session = strings.TrimSpace(session)
 	if e == nil || session == "" {
 		return
 	}
 	now = e.at(now)
+	reason = strings.TrimSpace(reason)
 	key := externalDataKey{machine: strings.TrimSpace(machine), session: session}
+	m := externalDataMark{reason: reason, machine: key.machine, at: now}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.extDataTurns = putTurnMark(e.extDataTurns, key, externalDataMark{reason: strings.TrimSpace(reason), machine: key.machine, at: now}, now)
+	if reason == reasonShareVia {
+		e.extDataShares = putTurnMark(e.extDataShares, key, m, now)
+		return
+	}
+	e.extDataTurns = putTurnMark(e.extDataTurns, key, m, now)
+}
+
+// sentAgain is the reason of a mark whose message is sent again as reason: a share's never takes the place of
+// another's, which the owner's words do not end.
+func sentAgain(old, reason string) string {
+	if reason == reasonShareVia && old != "" {
+		return old
+	}
+	return reason
 }
 
 // putTurnMark stores m under key in marks (made when nil), making room first when key is new and marks is full.
@@ -453,11 +474,11 @@ func (e *Tracker) markMessage(machine, session, id, reason string, first bool, n
 	e.extDataSeq++
 	if id != "" {
 		if i := lineIndex(line, machine, id); i >= 0 {
-			line[i].reason, line[i].at, line[i].sent = reason, now, e.extDataSeq
+			line[i].reason, line[i].at, line[i].sent = sentAgain(line[i].reason, reason), now, e.extDataSeq
 			return
 		}
 		if k, m, ok := e.takenMarkLocked(machine, session, id); ok {
-			m.reason, m.at, m.sent = reason, now, e.extDataSeq
+			m.reason, m.at, m.sent = sentAgain(m.reason, reason), now, e.extDataSeq
 			e.extDataTaken[k] = m
 			return
 		}
@@ -541,8 +562,8 @@ func (e *Tracker) holdsLocked(key externalDataKey, now time.Time) bool {
 }
 
 // ClearExternalDataTurnOnTurnEnded records that the turn running on (machine, session) ended (or was interrupted):
-// its marks end, its tools' and the message mark it took, whose message it remembers as run for ExternalDataTurnTTL.
-// The line stays for the turns to come.
+// its marks end, its tools', its id-less shares' and the message mark it took, whose message it remembers as run for
+// ExternalDataTurnTTL. The line stays for the turns to come.
 func (e *Tracker) ClearExternalDataTurnOnTurnEnded(machine, session string) {
 	session = strings.TrimSpace(session)
 	if e == nil || session == "" {
@@ -558,7 +579,7 @@ func (e *Tracker) ClearExternalDataTurnOnTurnEnded(machine, session string) {
 			e.extDataRan = putTurnMark(e.extDataRan, ranKey{session: session, id: m.id}, m, now)
 		}
 	})
-	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataTaken} {
+	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataShares, e.extDataTaken} {
 		forTurnKeys(marks, machine, session, func(k externalDataKey, _ externalDataMark) { delete(marks, k) })
 	}
 }
@@ -585,7 +606,9 @@ func (e *Tracker) ClearExternalDataTurn(machine, session string) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	forTurnKeys(e.extDataTurns, machine, session, func(k externalDataKey, _ externalDataMark) { delete(e.extDataTurns, k) })
+	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataShares} {
+		forTurnKeys(marks, machine, session, func(k externalDataKey, _ externalDataMark) { delete(marks, k) })
+	}
 }
 
 func handledHumanToken(clientMsgID, text string) string {
@@ -602,11 +625,11 @@ func handledHumanToken(clientMsgID, text string) string {
 // ownerSpokeLocked ends, when the owner spoke in session, the marks of the messages the owner's devices shared
 // (reasonShareVia), but not the spoken message's own (keep, when non-empty). The other marks stay: the owner's words
 // do not run a message sent before them, nor take third-party text out of the turn running it, which ends with that
-// turn. A tool's mark stays too, whether or not a turn is seen running: a tool runs in a turn, one the session list
-// may not show yet, or a side chat's while its parent conversation is idle.
+// turn. The marks tools set (extDataTurns) stay too, whether or not a turn is seen running: a tool runs in a turn, one
+// the session list may not show yet, or a side chat's while its parent conversation is idle.
 func (e *Tracker) ownerSpokeLocked(machine, session, keep string) {
 	ends := func(m externalDataMark) bool { return m.reason == reasonShareVia && (keep == "" || m.id != keep) }
-	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataTaken} {
+	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataShares, e.extDataTaken} {
 		forTurnKeys(marks, machine, session, func(k externalDataKey, m externalDataMark) {
 			if ends(m) {
 				delete(marks, k)
@@ -766,9 +789,9 @@ func (e *Tracker) pruneHandledHumanMsgsLocked(now time.Time) {
 	}
 }
 
-// HasExternalDataTurn reports whether (machine, session) is tainted: a mark of the turn running there (its tools', or
-// the message mark it took), or a message's mark waiting in the conversation's line (sent on machine, or restored for
-// any).
+// HasExternalDataTurn reports whether (machine, session) is tainted: a mark of the turn running there (its tools', its
+// id-less shares', or the message mark it took), or a message's mark waiting in the conversation's line (sent on
+// machine, or restored for any).
 func (e *Tracker) HasExternalDataTurn(machine, session string, now time.Time) bool {
 	if e == nil {
 		return false
@@ -782,7 +805,7 @@ func (e *Tracker) HasExternalDataTurn(machine, session string, now time.Time) bo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	tainted := false
-	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataTaken} {
+	for _, marks := range []map[externalDataKey]externalDataMark{e.extDataTurns, e.extDataShares, e.extDataTaken} {
 		forTurnKeys(marks, machine, session, func(k externalDataKey, m externalDataMark) {
 			if m.expired(now) {
 				delete(marks, k)

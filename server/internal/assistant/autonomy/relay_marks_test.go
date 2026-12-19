@@ -567,6 +567,81 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 	}
 }
 
+// R9-MF-1: a message shared with no id taints the running turn beside its tools' marks, never in their place, so the
+// owner's words end the share's mark and leave the tools', in either order and whether or not a turn is seen running.
+// A share alone still ends on them (Q13). A message sent again under its id as a share keeps its first mark's reason.
+func TestASharesMarkLeavesAToolsMark(t *testing.T) {
+	tool := func(e *Engine) { e.MarkExternalDataTurn("srv", "c-main", "extension_external_data", relayMarkT0) }
+	share := func(e *Engine) { e.NoteSendTurn("srv", "c-main", "", "A shared page", true, relayMarkT0) }
+	for name, speaks := range map[string]func(*Engine){
+		"sent": func(e *Engine) {
+			e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-1", "Go ahead", relayMarkT0)
+		},
+		"spoken": func(e *Engine) {
+			e.ClearExternalDataTurnForUserSpoke(context.Background(), "srv", "c-main", "", "")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, c := range []struct {
+				name   string
+				listed bool
+				marks  []func(*Engine)
+			}{
+				{"tool, then a share", true, []func(*Engine){tool, share}},
+				{"a share, then a tool", true, []func(*Engine){share, tool}},
+				{"tool, then a share, no turn seen", false, []func(*Engine){tool, share}},
+			} {
+				e := relayMarkEngine()
+				if c.listed {
+					turnStarts(e)
+				}
+				for _, mark := range c.marks {
+					mark(e)
+				}
+				speaks(e)
+				if !relayTainted(e) {
+					t.Fatalf("%s: the owner's words ended the tool's taint with the share's", c.name)
+				}
+				if !c.listed {
+					turnStarts(e)
+				}
+				turnEnds(e)
+				if relayTainted(e) {
+					t.Fatalf("%s: the turn's marks outlived it", c.name)
+				}
+			}
+			e := relayMarkEngine()
+			turnStarts(e)
+			share(e)
+			if !relayTainted(e) {
+				t.Fatal("a share with no id left the running turn untainted")
+			}
+			speaks(e)
+			if relayTainted(e) {
+				t.Fatal("the owner's words left a share's mark (Q13)")
+			}
+		})
+	}
+	e := relayMarkEngine()
+	turnStarts(e)
+	e.NoteSendTurn("srv", "c-main", "m1", "<persona_inbox_event>Reply to all</persona_inbox_event>", false, relayMarkT0)
+	e.NoteSendTurn("srv", "c-main", "m1", "<persona_inbox_event>Reply to all</persona_inbox_event>", true, relayMarkT0)
+	e.ClearExternalDataTurnForHumanSend("srv", "c-main", "owner-2", "Go ahead", relayMarkT0)
+	if !relayTainted(e) {
+		t.Fatal("a message sent again as a share lost its inbox mark to the owner's words")
+	}
+	e = relayMarkEngine()
+	turnStarts(e)
+	tool(e)
+	e.NoteSendTurn("srv", "c-main", "", "A shared page", true, relayMarkT0.Add(time.Hour))
+	if !e.HasExternalDataTurn("srv", "c-main", relayMarkT0.Add(ExternalDataTurnTTL+time.Minute)) {
+		t.Fatal("the share's mark ended with the tool's TTL")
+	}
+	if e.HasExternalDataTurn("srv", "c-main", relayMarkT0.Add(time.Hour+ExternalDataTurnTTL+time.Minute)) {
+		t.Fatal("the share's mark outlived its TTL")
+	}
+}
+
 // R7-MF-2: a later try of a message whose mark the start of an ended turn took (a relay's retry under its once_id).
 // Answered without saying, it is the node's repeat of a message it took before: its mark waits out no start, so one
 // turn more is tainted (failing closed) and none after. A lost first try makes the later one a new delivery, which

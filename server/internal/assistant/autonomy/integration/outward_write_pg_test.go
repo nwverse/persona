@@ -301,6 +301,65 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 	}
 }
 
+// R9-MF-1: a message the owner's devices share with no client_msg_id taints the running turn beside what an
+// external_data tool brought into it, never in its place: the owner's next words end the share's mark and leave the
+// tool's, in either order, until the turn end seen next. A share alone still ends on them.
+func TestASharesMarkLeavesAToolsTaint(t *testing.T) {
+	share := func(t *testing.T, ctx context.Context, svc *assistant.Service) {
+		t.Helper()
+		if _, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "main-sess", Human: true,
+			Params: map[string]any{"via": "share", "text": "A page shared from the phone"}}); err != nil {
+			t.Fatalf("SendParams(share): %v", err)
+		}
+	}
+	read := func(t *testing.T, ctx context.Context, svc *assistant.Service) {
+		t.Helper()
+		params, _ := json.Marshal(map[string]any{"session_id": "main-sess", "name": "examplefeed_read", "args": json.RawMessage(`{}`), "assistant": true})
+		if raw, handled, err := svc.NodeRequest(ctx, "server", "mcp.call", params); err != nil || !handled {
+			t.Fatalf("examplefeed_read: handled:%v err:%v %+v", handled, err, raw)
+		}
+	}
+	sends := func(t *testing.T, ctx context.Context, svc *assistant.Service) {
+		t.Helper()
+		if _, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "main-sess", Human: true,
+			Params: map[string]any{"client_msg_id": "owner-1", "text": "Go ahead"}}); err != nil {
+			t.Fatalf("SendParams(owner): %v", err)
+		}
+	}
+	speaks := func(_ *testing.T, ctx context.Context, svc *assistant.Service) { svc.UserSpoke(ctx, mainRef) }
+	type step = func(*testing.T, context.Context, *assistant.Service)
+	for _, tc := range []struct {
+		name    string
+		steps   []step
+		tainted bool // after the owner's words
+	}{
+		{"tool, then a share, the owner sends", []step{read, share, sends}, true},
+		{"tool, then a share, the owner speaks", []step{read, share, speaks}, true},
+		{"a share, then a tool, the owner sends", []step{share, read, sends}, true},
+		{"a share alone, the owner sends", []step{share, sends}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc.SetExtensions(&outwardExt{})
+			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusIdle})
+			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusWorking})
+			for _, s := range tc.steps {
+				s(t, ctx, svc)
+			}
+			if got := askOutward(t, ctx, svc, hub, "main-sess", "ix_after_owner_words"); got != tc.tainted {
+				t.Fatalf("after the owner's words the outward write asks the owner: %v, want %v", got, tc.tainted)
+			}
+			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusDone})
+			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusWorking}) // the next turn
+			if askOutward(t, ctx, svc, hub, "main-sess", "ix_next_turn") {
+				t.Fatal("the turn's marks outlived its end")
+			}
+		})
+	}
+}
+
 // An embedder without the prepared-card bridge asks for an outward extension write's card through AskCard; under
 // autonomous policy the card still goes to the owner and leaves no autonomous audit entry, while an ordinary extension
 // write's card is still settled by the policy.
