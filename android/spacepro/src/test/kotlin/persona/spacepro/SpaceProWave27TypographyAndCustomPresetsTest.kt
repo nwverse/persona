@@ -391,6 +391,100 @@ class SpaceProWave27TypographyAndCustomPresetsTest {
     }
 
     @Test
+    fun manualFilterAndCompanionCloseDivergenceClearsActiveCustomPresetWhileUnrelatedClosePreservesIt() {
+        val prefsCtx = InMemoryPrefsContext()
+        val controller = SpatialAppController()
+        val machineA = Machine(id = "mac-a", name = "Mac A", online = true)
+        val machineB = Machine(id = "mac-b", name = "Mac B", online = true)
+        val agentA = Session(
+            machineId = machineA.id,
+            sessionId = "agent-a",
+            title = "Agent A",
+            assistant = false,
+            state = "working",
+        )
+        val agentB = Session(
+            machineId = machineB.id,
+            sessionId = "agent-b",
+            title = "Agent B",
+            assistant = false,
+            state = "idle",
+        )
+        controller.seedTestStateForTest(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live(
+                    hubAddress = "https://hub-a.example.test",
+                    hubId = "hub-a",
+                    connectionState = ConnectionState.Online,
+                ),
+                primaryDestination = PrimaryDestination.Assistant,
+                machines = listOf(machineA, machineB),
+                sessions = listOf(agentA, agentB),
+                selectedAgentSessionKey = agentA.key,
+            ),
+        )
+        val hubGen = controller.state.value.machineTelemetry.hubGeneration
+
+        // Attach Overview, Remote Screen (mac-a), and Detached Agent (agent-a), then save as a custom preset.
+        val overviewId = controller.attachOverviewWindow()
+        val screenAId = controller.attachRemoteScreenWindow(machineA.id, expectedHubGen = hubGen)
+        val agentAId = controller.attachDetachedAgentWindow(agentA.key, expectedHubGen = hubGen)
+        assertNotNull(overviewId)
+        assertNotNull(screenAId)
+        assertNotNull(agentAId)
+
+        val saved = controller.saveCustomDeskPreset(
+            context = prefsCtx,
+            name = "Full Companion Desk",
+            expectedHubGen = hubGen,
+        ) as SpatialCustomPresetUpsertResult.Saved
+        val presetId = saved.preset.id
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+
+        // Closing an UNRELATED companion window (agent-b / mac-b) must NOT clear the active custom preset marker.
+        val screenBId = controller.attachRemoteScreenWindow(machineB.id, expectedHubGen = hubGen)
+        val agentBId = controller.attachDetachedAgentWindow(agentB.key, expectedHubGen = hubGen)
+        controller.detachRemoteScreenWindow(machineB.id, expectedHubGen = hubGen, attachmentId = screenBId)
+        controller.detachAgentWindow(agentB.key, expectedHubGen = hubGen, attachmentId = agentBId)
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+
+        // Manual destination & filter mutations clear the active custom preset marker.
+        controller.openComputerSessions(machineA.id, expectedHubGen = hubGen)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.selectMachineFilter(machineB.id, expectedHubGen = hubGen)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.selectAgentFilter(AgentQuickFilter.NeedsYou)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.focusComputerAgents(machineB.id, expectedHubGen = hubGen)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        // Manually closing Overview, Remote Screen (mac-a), or Detached Agent (agent-a) owned by the preset clears marker.
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.detachOverviewWindow(overviewId)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.detachRemoteScreenWindow(machineA.id, expectedHubGen = hubGen, attachmentId = screenAId)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+
+        assertTrue(controller.applyCustomDeskPreset(null, presetId, expectedHubGen = hubGen))
+        assertEquals(presetId, controller.state.value.activeCustomDeskPresetId)
+        controller.detachAgentWindow(agentA.key, expectedHubGen = hubGen, attachmentId = agentAId)
+        assertNull(controller.state.value.activeCustomDeskPresetId)
+    }
+
+    @Test
     fun wave27StringsAndPluralsHaveExactThreeLocaleParityAndMatchingFormatSpecifiers() {
         val moduleRoot = resolveSpaceProModuleRoot()
         val enXml = File(moduleRoot, "src/main/res/values/strings.xml")

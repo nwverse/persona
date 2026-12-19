@@ -1338,9 +1338,12 @@ class SpatialAppController(
             hadSubwindow = _state.value.subwindowMode is SubwindowMode.AgentInspector ||
                 _state.value.subwindowMode is SubwindowMode.TerminalPane
             _state.update {
+                val layoutChanged = it.primaryDestination != PrimaryDestination.Agents ||
+                    it.selectedMachineFilterId != machineId
                 it.copy(
                     primaryDestination = PrimaryDestination.Agents,
                     selectedMachineFilterId = machineId,
+                    activeCustomDeskPresetId = if (layoutChanged) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
                     forceWebParity = false,
@@ -1365,7 +1368,12 @@ class SpatialAppController(
             sessionStreamCoordinator.advanceTerminalNavigationTokenLocked()
             hadSubwindow = _state.value.subwindowMode is SubwindowMode.AgentInspector ||
                 _state.value.subwindowMode is SubwindowMode.TerminalPane
-            _state.update { it.copy(selectedMachineFilterId = machineId) }
+            _state.update {
+                it.copy(
+                    selectedMachineFilterId = machineId,
+                    activeCustomDeskPresetId = if (it.selectedMachineFilterId != machineId) null else it.activeCustomDeskPresetId,
+                )
+            }
         }
         if (hadSubwindow && runtime.isCurrentHubGen(capturedHubGen)) {
             closeSubwindow(expectedHubGen = capturedHubGen, restoreReturnDestination = false)
@@ -1373,7 +1381,12 @@ class SpatialAppController(
     }
 
     fun selectAgentFilter(filter: AgentQuickFilter) {
-        _state.update { it.copy(agentFilter = filter) }
+        _state.update {
+            it.copy(
+                agentFilter = filter,
+                activeCustomDeskPresetId = if (it.agentFilter != filter) null else it.activeCustomDeskPresetId,
+            )
+        }
     }
 
     fun updateDraft(sessionKey: SessionKey, draft: String, expectedHubGen: Long? = null) {

@@ -112,7 +112,7 @@ object SpatialTokens {
     val MetaFontSize = 14.sp
     val Heading5FontSize = 15.sp
     val SubTitleFontSize = 18.sp
-    val Heading2FontSize = 19.sp
+    val Heading2FontSize = 20.sp
     val TitleFontSize = 22.sp
     val HeroTitleFontSize = 28.sp
     val NestedListIndent = 16.dp
@@ -650,7 +650,7 @@ internal object SpatialTypographyMetrics {
 
     fun headingFontSp(level: Int, scale: SpatialTypographyScale): Float = when (level) {
         1 -> titleFontSp(scale)
-        2 -> scale.scaleSp(20f, minSp = 18.2f)
+        2 -> scale.scaleSp(SpatialTokens.Heading2FontSize.value, minSp = 18.2f)
         3 -> subtitleFontSp(scale)
         4 -> bodyFontSp(scale)
         else -> scale.scaleSp(SpatialTokens.Heading5FontSize.value, minSp = 13.8f)

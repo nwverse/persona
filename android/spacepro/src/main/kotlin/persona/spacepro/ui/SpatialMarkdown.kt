@@ -2716,23 +2716,16 @@ private fun SpatialCodeCard(
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
+            val codeStyle = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace)
             if (styledDiff != null) {
                 Text(
                     text = styledDiff,
-                    style = spatialMetaStyle().copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                    ),
+                    style = codeStyle,
                 )
             } else {
                 Text(
                     text = code,
-                    style = spatialMetaStyle().copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                    ),
+                    style = codeStyle,
                     color = palette.codeInk,
                 )
             }
