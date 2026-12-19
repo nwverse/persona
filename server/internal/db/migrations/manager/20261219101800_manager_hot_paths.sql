@@ -1,4 +1,4 @@
--- Phase-2 manager hot paths. These indexes support predicates that previously could not use the existing
+-- Manager hot-path indexes. These support predicates that previously could not use the existing
 -- leading-key indexes; all are additive and safe to create on a live schema (each migration runs in its own
 -- transaction, so a failed build rolls the creation back).
 

@@ -125,7 +125,7 @@ func (ix *searchIndex) rememberContent(name string, digest [sha256.Size]byte, di
 		ix.content = map[string]indexedContent{}
 	}
 	if _, exists := ix.content[name]; !exists && len(ix.content) >= indexedContentMax {
-		for old := range ix.content { // approximate LRU: evict one arbitrary entry to make room for recent activity
+		for old := range ix.content { // random map-order eviction (this cache is not an LRU); keep entries recent enough
 			delete(ix.content, old)
 			break
 		}

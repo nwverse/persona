@@ -367,11 +367,18 @@ func readLogicalConversations(ctx context.Context, q conversationQuerier) ([]Log
 
 // readLogicalConversationsSession reads all live rows, or only session when it is non-empty.
 func readLogicalConversationsSession(ctx context.Context, q conversationQuerier, session string) ([]LogicalConversation, error) {
+	// Keep separate SQL texts for the fleet-wide and session-only reads. A shared "$1 = '' OR ..." predicate can
+	// defeat the session partial index once PostgreSQL switches to a generic plan.
+	scope := `c.deleted_at IS NULL`
+	var args []any
+	if session != "" {
+		scope += ` AND c.session_id = $1`
+		args = []any{session}
+	}
 	rows, err := q.Query(ctx, `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
 	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
 	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
-	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootActivityJoins+` WHERE c.deleted_at IS NULL
-	 AND ($1 = '' OR c.session_id = $1) ORDER BY c.machine_id,c.session_id`, session)
+	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootActivityJoins+` WHERE `+scope+` ORDER BY c.machine_id,c.session_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -408,7 +415,7 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 	rows, err = q.Query(ctx, `SELECT s.logical_machine,s.logical_session,s.id,s.ordinal,s.machine_id,s.session_id,s.engine,s.runtime,s.channel,s.launcher,s.model,s.effort,s.permission_mode,s.source_history,s.source_revision,s.seq_offset,s.frozen_end,s.state,s.close_pending,
 	 seg_item.ts,seg_hist.updated_at
 	 FROM conversation_segments s JOIN logical_conversations c ON c.machine_id=s.logical_machine AND c.session_id=s.logical_session`+logicalSegmentActivityJoins+`
-	 WHERE c.deleted_at IS NULL AND ($1 = '' OR c.session_id = $1) ORDER BY s.logical_machine,s.logical_session,s.ordinal`, session)
+	 WHERE `+scope+` ORDER BY s.logical_machine,s.logical_session,s.ordinal`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -448,8 +455,7 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 	}
 	rows, err = q.Query(ctx, `SELECT w.logical_machine,w.logical_session,w.operation_id,w.expected_epoch,w.source_segment,coalesce(w.target_segment,''),w.request,w.phase,w.error,w.created_at
 	 FROM conversation_switches w JOIN logical_conversations c ON c.machine_id=w.logical_machine AND c.session_id=w.logical_session
-	 WHERE c.deleted_at IS NULL AND w.phase IN ('preparing','prepared','active','in_doubt')
-	 AND ($1 = '' OR c.session_id = $1)`, session)
+	 WHERE `+scope+` AND w.phase IN ('preparing','prepared','active','in_doubt')`, args...)
 	if err != nil {
 		return nil, err
 	}

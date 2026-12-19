@@ -357,6 +357,12 @@ func (c *Component) SettleLedger(ctx context.Context, machine, physicalSession s
 			return
 		}
 		if conv != nil {
+			active, ok := conv.Active()
+			if !ok || !c.host.SameMachine(active.MachineID, machine) || active.SessionID != physicalSession {
+				conv = nil // stale/alias mapping: let the full index resolve the physical session below
+			}
+		}
+		if conv != nil {
 			roots = []db.LogicalConversation{*conv}
 		} else {
 			// The callback's physical machine may be an absorbed alias. The full index's SameMachine check below
