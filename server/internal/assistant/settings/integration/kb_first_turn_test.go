@@ -25,7 +25,8 @@ func TestFirstTurnCatalogKeepsKBSearch(t *testing.T) {
 	store := &platformtest.MemStore{}
 	hub := &kbVisitorHub{trustSettingsTestHub: newTrustSettingsTestHub(assistant.Device{ID: "server", Online: true, Reachable: true})}
 	s := assistant.New(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store },
-		KB: &knowledge.Options{Dir: t.TempDir()}, Modules: []modapi.Module{}, Logf: t.Logf})
+		KB: &knowledge.Options{Dir: t.TempDir()}, Modules: []modapi.Module{}})
+	t.Cleanup(s.Close) // drain background KB work before the temporary directories go
 	for _, bot := range []struct{ id, ref string }{{"feishu-topic", "feishu"}, {"larkx-topic", "larkx"}} {
 		if _, err := s.Start(ctx, assistant.StartParams{Text: "hello", MachineID: "server", NewSessionID: bot.id,
 			Origin: assistant.OriginChannel, OriginRef: bot.ref}); err != nil {
