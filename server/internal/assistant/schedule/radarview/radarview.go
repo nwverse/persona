@@ -15,46 +15,38 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// AckRequest is a validated explicit radar-acknowledgement tool call.
-type AckRequest struct {
-	TaskID     string
-	Note       string
-	Kind       assistantwire.RadarAlertKind
-	Occurrence time.Time
-}
-
 // ParseAckArgs rejects mixed routine edits and standalone notes before any scheduler state is read.
-func ParseAckArgs(raw json.RawMessage) (AckRequest, error) {
+func ParseAckArgs(raw json.RawMessage) (taskID, note string, kind assistantwire.RadarAlertKind, occurrence time.Time, err error) {
 	var in struct {
 		ID       string `json:"id"`
 		AckAlert string `json:"ack_alert"`
 		AckNote  string `json:"ack_note"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return AckRequest{}, err
+		return "", "", "", time.Time{}, err
 	}
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &keys); err != nil {
-		return AckRequest{}, err
+		return "", "", "", time.Time{}, err
 	}
 	for key := range keys {
 		switch key {
 		case "id", "ack_alert", "ack_note":
 		default:
-			return AckRequest{}, fmt.Errorf("ack_alert cannot be mixed with routine edits; send only id, ack_alert and optional ack_note")
+			return "", "", "", time.Time{}, fmt.Errorf("ack_alert cannot be mixed with routine edits; send only id, ack_alert and optional ack_note")
 		}
 	}
 	if strings.TrimSpace(in.AckAlert) == "" {
-		return AckRequest{}, fmt.Errorf("ack_note requires ack_alert")
+		return "", "", "", time.Time{}, fmt.Errorf("ack_note requires ack_alert")
 	}
 	if strings.TrimSpace(in.ID) == "" {
-		return AckRequest{}, fmt.Errorf("ack_alert requires the routine id")
+		return "", "", "", time.Time{}, fmt.Errorf("ack_alert requires the routine id")
 	}
 	kind, occurrence, ok := ParseAlertID(in.AckAlert)
 	if !ok {
-		return AckRequest{}, fmt.Errorf("ack_alert must be the alert_id shown in the radar row")
+		return "", "", "", time.Time{}, fmt.Errorf("ack_alert must be the alert_id shown in the radar row")
 	}
-	return AckRequest{TaskID: strings.TrimSpace(in.ID), Note: strings.TrimSpace(in.AckNote), Kind: kind, Occurrence: occurrence}, nil
+	return strings.TrimSpace(in.ID), strings.TrimSpace(in.AckNote), kind, occurrence, nil
 }
 
 // Observations renders unresolved schedule failures as failed job rows. AddRadar supplies the visibility filter.

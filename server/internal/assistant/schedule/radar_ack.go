@@ -13,12 +13,12 @@ import (
 // the actor, time and displayed occurrence stay on the task for audit. Later occurrences stay visible because
 // radarview compares against AlertAt, not the wall-clock acknowledgement time.
 func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	req, err := radarview.ParseAckArgs(args)
+	taskID, note, kind, occurrence, err := radarview.ParseAckArgs(args)
 	if err != nil {
 		return "", err
 	}
 	now := s.scheduleNow()
-	if req.Occurrence.After(now.Add(5 * time.Minute)) {
+	if occurrence.After(now.Add(5 * time.Minute)) {
 		return "", errors.New("ack_alert occurrence is in the future")
 	}
 	callerSpace, _ := s.host.SelfSpace(ctx, self)
@@ -26,7 +26,7 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	if err != nil {
 		return "", err
 	}
-	index := sc.IndexLocked(req.TaskID)
+	index := sc.IndexLocked(taskID)
 	if index < 0 {
 		sc.Mu.Unlock()
 		return "", errTaskNotFound
@@ -41,8 +41,8 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 		return "", errors.New("only the supervisor responsible for this routine may acknowledge its alert")
 	}
 	tasks := cloneTasks(sc.Tasks)
-	ack := radarview.NewAck(req.Occurrence, now, self, req.Note)
-	if req.Kind == RadarAlertMissed {
+	ack := radarview.NewAck(occurrence, now, self, note)
+	if kind == RadarAlertMissed {
 		tasks[index].RadarMissedAck = ack
 	} else {
 		tasks[index].RadarFailureAck = ack
