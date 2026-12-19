@@ -764,6 +764,7 @@ go server/internal/extmgr/mailhost core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
+go server/internal/extsignal core
 go server/internal/extwire core
 go server/internal/filemime core
 go server/internal/githubwire core
@@ -942,6 +943,7 @@ go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/workspace core
 go server/internal/node/workspace/deliveryrepo core
+go server/internal/node/workspace/gitops core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
 go server/internal/nodecmd/commandport core
@@ -997,6 +999,7 @@ go server/internal/rpc core
 go server/internal/runtimepkg core
 go server/internal/runtimepkg/gen core
 go server/internal/scriptcli core
+go server/internal/scriptnotify core
 go server/internal/secretkey core
 go server/internal/secretref core
 go server/internal/selfprofile core
@@ -1224,6 +1227,7 @@ web web/src/lib/visual-templates core
 web web/src/lib/testdata core
 web web/src/modules core
 web web/src/pages core
+web web/src/pages/background-ai core
 web web/src/sharing core
 web web/src/showcase core
 web web/src/showcase/images core
