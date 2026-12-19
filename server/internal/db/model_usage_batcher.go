@@ -14,7 +14,7 @@ const ModelUsageBatchWindow = time.Second
 const (
 	modelUsageWriteTimeout = BackgroundWriteTimeout
 	modelUsageCloseTimeout = 15 * time.Second
-	modelUsageMaxAttempts  = 3
+	modelUsageMaxRetries   = 3 // retries after the initial attempt
 	// A failed batch larger than this is dropped instead of being put back at the front of the queue. Ordinary
 	// usage batches are far smaller; this keeps a stalled database from retaining an unbounded retry backlog.
 	modelUsageRequeueMaxRows = 8192
@@ -72,11 +72,18 @@ func (d *DB) AddModelCallBatched(ctx context.Context, at time.Time, c ModelCall)
 	closeCh := d.modelUsageClose
 	d.modelUsageMu.Unlock()
 
-	finish := func() {
+	finish := func() bool {
 		d.modelUsageMu.Lock()
+		if len(d.modelUsagePending) > 0 && !d.modelUsageClosing {
+			// A producer enqueued after the last take; keep the same flusher alive instead of leaving it idle with
+			// no one to wake the next caller.
+			d.modelUsageMu.Unlock()
+			return false
+		}
 		d.modelUsageFlushing = false
 		close(done)
 		d.modelUsageMu.Unlock()
+		return true
 	}
 	var firstErr error
 	for {
@@ -86,42 +93,49 @@ func (d *DB) AddModelCallBatched(ctx context.Context, at time.Time, c ModelCall)
 		case <-ctx.Done():
 			timer.Stop()
 			d.flushModelUsageFinal(ctx)
-			finish()
-			return firstErr
+			if finish() {
+				return firstErr
+			}
+			continue
 		case <-closeCh:
 			timer.Stop()
 			d.flushModelUsageFinal(ctx)
-			finish()
-			return firstErr
+			if finish() {
+				return firstErr
+			}
+			continue
 		}
 
 		rows, tries := d.takeModelUsagePending()
 		if len(rows) > 0 {
 			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), modelUsageWriteTimeout)
-			err := d.AddModelUsage(writeCtx, rows)
+			err := d.writeModelUsage(writeCtx, rows)
 			cancel()
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
-			if err != nil && tries < modelUsageMaxAttempts && len(rows) <= modelUsageRequeueMaxRows && pgconn.SafeToRetry(err) {
+			if err != nil && tries < modelUsageMaxRetries && len(rows) <= modelUsageRequeueMaxRows && pgconn.SafeToRetry(err) {
 				d.requeueModelUsage(rows, tries+1)
 			}
 		}
 
 		d.modelUsageMu.Lock()
 		closing := d.modelUsageClosing
-		pending := len(d.modelUsagePending)
 		d.modelUsageMu.Unlock()
 		if closing || ctx.Err() != nil {
 			d.flushModelUsageFinal(ctx)
-			finish()
-			return firstErr
 		}
-		if pending == 0 {
-			finish()
+		if finish() {
 			return firstErr
 		}
 	}
+}
+
+func (d *DB) writeModelUsage(ctx context.Context, rows []ModelUsageDelta) error {
+	if fn := d.modelUsageWriteFn; fn != nil {
+		return fn(ctx, rows)
+	}
+	return d.AddModelUsage(ctx, rows)
 }
 
 func (d *DB) takeModelUsagePending() ([]ModelUsageDelta, int) {
@@ -151,7 +165,7 @@ func (d *DB) flushModelUsageFinal(parent context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), modelUsageCloseTimeout)
 	defer cancel()
-	_ = d.AddModelUsage(ctx, rows)
+	_ = d.writeModelUsage(ctx, rows)
 }
 
 // closeModelUsage asks an active flusher to drain and wait briefly for it before the pools close. A queue left by
@@ -175,6 +189,9 @@ func (d *DB) closeModelUsage(ctx context.Context) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		// Close the small window between the flusher's last queue check and done; closing rejects new producers,
+		// but a retry/final-write race can still leave a batch behind.
+		d.flushModelUsageFinal(context.Background())
 	case <-timer.C:
 	case <-ctx.Done():
 	}

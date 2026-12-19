@@ -440,16 +440,14 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			// not pay an extra digest pass; the second read warms the digest, and later metadata-only rewrites can
 			// reuse the n-gram keys. Hash the indexable text, not just physical bytes, because recording replay can
 			// transform the same file through its journal.
-			text := string(searchableReplayText(d.path, raw))
+			textBytes := searchableReplayText(d.path, raw)
 			previous, known := u.ix.cachedContent(d.rel)
 			var digest [sha256.Size]byte
 			digestSet := false
 			_, inSeg := u.snap.where[d.rel]
 			_, inLog := u.snap.log[d.rel]
 			if known && previous.keys != nil {
-				h := sha256.New()
-				_, _ = io.WriteString(h, text)
-				copy(digest[:], h.Sum(nil))
+				digest = sha256.Sum256(textBytes)
 				digestSet = true
 				if previous.digestSet && previous.digest == digest && (inSeg || inLog) && !u.purge {
 					docs[i] = &builtDoc{segDoc: segDoc{name: d.rel, mod: st.mod, size: st.size}, keys: previous.keys}
@@ -459,7 +457,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 				}
 			}
 			digests[i], digestSets[i] = digest, digestSet
-			docs[i] = &builtDoc{segDoc: segDoc{name: d.rel, mod: st.mod, size: st.size}, keys: fileGrams(fold(text))}
+			docs[i] = &builtDoc{segDoc: segDoc{name: d.rel, mod: st.mod, size: st.size}, keys: fileGrams(fold(string(textBytes)))}
 		})
 		for i, d := range docs[:len(part)] {
 			if d == nil {

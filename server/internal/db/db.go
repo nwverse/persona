@@ -72,6 +72,7 @@ type DB struct {
 	modelUsageClosing  bool
 	modelUsageClose    chan struct{}
 	modelUsageDone     chan struct{}
+	modelUsageWriteFn  func(context.Context, []ModelUsageDelta) error // tests: inject write failures without a pool
 	// reconcileDecisionDial is nil in production; db tests wrap a real session to prove close-without-unlock behavior.
 	reconcileDecisionDial reconcileDecisionDialFunc
 }
