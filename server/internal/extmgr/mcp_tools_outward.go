@@ -375,6 +375,7 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 // (release) and, when the row left pending, tells the send-fact subscribers (notifySendFact) with the row's settled
 // sequence. A store with SetSentAsUserSettlementSeq hands that sequence back; else the row's id stands for it.
 func (h *Manager) settleOutwardWrite(ctx context.Context, st mcpOutwardAuditStore, row connectorwire.SentAsUser, outcome connectorwire.SendFactOutcome, release func()) {
+	defer release() // a store that panics still takes the row out of flight; release runs once
 	settledSeq, transitioned := row.ID, true
 	var err error
 	if ss, ok := st.(sentSettlementSeqStore); ok {

@@ -380,3 +380,29 @@ func TestOutwardWriteEditLintAndAuditRow(t *testing.T) {
 		t.Fatalf("advisory mode refused the write: %v", err)
 	}
 }
+
+// panickingSettleStore is an outward write's audit store that panics while it settles a row.
+type panickingSettleStore struct{ mcpOutwardAuditStore }
+
+func (panickingSettleStore) SetSentAsUserSettlementSeq(context.Context, int64, string, string, string, map[string]string) (int64, bool, error) {
+	panic("settle store failed")
+}
+
+// A store that panics while it settles an outward write's row still takes the row out of flight, so a later
+// recovery pass does not leave it pending for good.
+func TestOutwardWriteSettleReleasesTheRowWhenTheStorePanics(t *testing.T) {
+	const id = 987654321
+	release := outboundvoice.TrackInFlightSend(id)
+	defer release()
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		(&Manager{}).settleOutwardWrite(t.Context(), panickingSettleStore{}, connectorwire.SentAsUser{ID: id, Action: "exampleim_send"}, connectorwire.SendFactOutcomeSent, release)
+	}()
+	if got != "settle store failed" {
+		t.Fatalf("settle recovered %v, want the store's panic", got)
+	}
+	if outboundvoice.IsSendInFlight(id) {
+		t.Fatal("the row stayed in flight after its store panicked")
+	}
+}
