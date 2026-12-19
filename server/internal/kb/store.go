@@ -265,13 +265,14 @@ type Item struct {
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
 type Store struct {
-	prompt   atomic.Pointer[promptSnapshot]
-	readOnly bool
-	Dir      string
-	meta     metaCache // decoded chats' and projects' meta.json (meta_cache.go)
-	mu       sync.Mutex
-	metaMu   sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
-	applyMu  sync.Mutex
+	prompt    atomic.Pointer[promptSnapshot]
+	itemReads atomic.Uint64 // observability for list/read amplification checks
+	readOnly  bool
+	Dir       string
+	meta      metaCache // decoded chats' and projects' meta.json (meta_cache.go)
+	mu        sync.Mutex
+	metaMu    sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
+	applyMu   sync.Mutex
 
 	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
 	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
@@ -619,6 +620,7 @@ func (s *Store) PutProject(p *Project) error {
 }
 
 func (s *Store) Item(kind, id string) (*Item, bool) {
+	s.itemReads.Add(1)
 	var it Item
 	ok, err := readJSON(filepath.Join(s.Dir, kind, SafeID(id)+".json"), &it)
 	if !ok || err != nil {
@@ -627,6 +629,11 @@ func (s *Store) Item(kind, id string) (*Item, bool) {
 	it.normalizeBody()
 	it.Persisted = true
 	return &it, true
+}
+
+// ItemReadCount returns the number of item-file reads through Item since this store opened.
+func (s *Store) ItemReadCount() uint64 {
+	return s.itemReads.Load()
 }
 
 // ItemStrict reads item kind/id distinguishing missing files (nil, false, nil) from invalid kind,
