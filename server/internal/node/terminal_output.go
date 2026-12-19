@@ -9,9 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
-// The output-watch registry, grant validation and socket serve loop moved to agentexec/termhost (output.go and
-// outputmgr.go). This file keeps the node RPC/socket entry points and the wire reply type the local socket test
-// decodes into.
+// Output-watch registry, grant validation and socket serve loop moved to
+// agentexec/termhost (output.go, outputmgr.go). This file keeps the node RPC/socket
+// entry points and the wire reply type the local socket test decodes into.
 
 // terminalOutputOpenReply is the socket handshake payload; its JSON shape is owned by termhost.outputOpenReply.
 type terminalOutputOpenReply struct {

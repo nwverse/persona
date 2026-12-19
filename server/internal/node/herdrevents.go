@@ -10,10 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 )
 
-// Watcher signals, pacing and the subscription/backoff loops moved to
+// Watcher signals, pacing and subscription/backoff loops moved to
 // agentexec/termhost/herdr (signals.go, events_run.go). This file keeps the
-// Node-bound snapshot/registry methods, the engine lock around the signal map
-// and the historical names as aliases so callers and white-box tests compile.
+// Node-bound snapshot/registry methods, the engine lock and historical aliases.
 
 const slowSnapshot = termherdr.SlowSnapshot
 
@@ -21,9 +20,16 @@ type watcherSignals = termherdr.WatcherSignals
 
 func newWatcherSignals() *watcherSignals { return termherdr.NewWatcherSignals() }
 
-type herdrEvents = termherdr.Events
+// herdrEvents is the Node-local view of the extracted event core. The embedded
+// pointer promotes the core methods; isLive keeps the historical unexported
+// predicate so the frozen Orca host test stays unchanged.
+type herdrEvents struct {
+	*termherdr.Events
+}
 
-func newHerdrEvents() *herdrEvents { return termherdr.NewEvents() }
+func newHerdrEvents() *herdrEvents { return &herdrEvents{Events: termherdr.NewEvents()} }
+
+func (e *herdrEvents) isLive() bool { return e.Events.IsLive() }
 
 // settle stays as a package name for white-box callers/tests; the pacing test
 // that shortens ListEvery lives in package herdr where the live core var is.
@@ -35,12 +41,10 @@ func nextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*wat
 
 func pace(sigs map[string]*watcherSignals, listed time.Time) { termherdr.Pace(sigs, listed) }
 
-func anyUrgent(sigs map[string]*watcherSignals) bool { return termherdr.AnyUrgent(sigs) }
-
 // watchHerdr keeps the Herdr event subscription open; the loop is the extracted
 // core, the Node supplies hosts/panes/logging.
 func (n *Node) watchHerdr(ctx context.Context) {
-	termherdr.RunHerdrWatch(ctx, n.events, herdrWatchDeps{n: n})
+	termherdr.RunHerdrWatch(ctx, n.events.Events, herdrWatchDeps{n: n})
 }
 
 // livePanes are the herdr panes of the last snapshot's agents, sorted.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
@@ -12,28 +13,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The classic-Herdr start/probe/environment mechanics live in
-// agentexec/termhost/herdr (launcher.go, launcher_unix.go). This file keeps the
-// Node-bound orchestration, the replaceable test seams and the package's
-// historical symbol names as aliases/thin delegates so callers and white-box
-// tests keep working. The Node owns the host registry, the start lock and the
-// self-started socket; the extracted core owns probing, waiting, env/argv and
-// the starter state machine.
+// Classic-Herdr start/probe/environment mechanics live in agentexec/termhost/herdr (launcher*.go, server_start.go); this file keeps Node orchestration, test seams and historical aliases/delegates.
+// Node owns the host registry, start lock and self-started socket; the core owns probing, waiting, env/argv and the starter FSM.
 
 type herdrRecycleFlight = herdr.RecycleFlight
 
 type herdrStarter = herdr.Starter
 
-// Timing vars stay package-level so tests can shorten them; the core reads the
-// same defaults through the wait helper below.
+// Timing vars stay package-level so tests can shorten them; the core reads the same defaults through the wait helper.
 var (
 	herdrReadyWait = herdr.ReadyWait
 	herdrDialWait  = herdr.DialWait
 	herdrStartWait = herdr.StartWait
 )
 
-// launchHerdr starts herdr's server detached (herdrstart_unix.go / the Windows
-// stub); tests replace it. findHerdr resolves the binary; dialHerdr connects.
+// launchHerdr starts herdr's server detached (herdrstart_unix.go / the Windows stub); tests replace it.
 var launchHerdr = launchHerdrServer
 var findHerdr = herdrBinary
 var dialHerdr = classicherdr.Dial
@@ -47,8 +41,7 @@ var (
 // setHerdrAutostart is the hub's word (node.configure herdr_autostart).
 func (n *Node) setHerdrAutostart(on bool) { n.hstart.SetAutostart(on) }
 
-// herdrProbe distinguishes a live server, a definitively absent listener and an
-// inconclusive probe under load; the dial seam is the node's replaceable var.
+// herdrProbe distinguishes a live server, an absent listener and an inconclusive probe under load.
 func herdrProbe(ctx context.Context, sock string) (running, known bool) {
 	return herdr.Probe(ctx, sock, dialHerdr)
 }
@@ -94,8 +87,7 @@ func herdrMissingDetail(err, startErr error) string {
 
 func sessionNote(session string) string { return herdr.SessionNote(session) }
 
-// ensureHerdr starts herdr's server when the engine is classic herdr, starting
-// it is on, and its socket does not answer.
+// ensureHerdr starts herdr when the engine is enabled, the default host has a client and autostart is on.
 func (n *Node) ensureHerdr(ctx context.Context, why string) error {
 	if !n.hostEnabled(proto.EngineHerdr) {
 		return nil
@@ -122,17 +114,13 @@ func (n *Node) startHerdrServer(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"running": herdrAlive(ctx, h.Client().Socket)}, nil
 }
 
-// startHerdr starts herdr's server unless it already answers or its probe timed
-// out (busy), serialized by the starter lock and the config-dir flock. The
-// ordered state machine lives in herdr.StartServer; this is the Node binding
-// that supplies the live replaceable seams.
+// startHerdr runs the probe-then-lock-then-launch state machine in herdr.StartServer.
 func (n *Node) startHerdr(ctx context.Context, h *herdrHost, why string) error {
 	c := h.Client()
 	return herdr.StartServer(resumeBuildDeps{n: n}, ctx, &n.hstart, c.Socket, c.Bin, c.Session, why)
 }
 
-// herdrAtStart starts herdr's server once the node serves, after a reboot where
-// nothing else did, waiting for the hub's autostart word.
+// herdrAtStart starts herdr once the node serves, after a reboot, waiting for the hub's autostart word.
 func (n *Node) herdrAtStart(ctx context.Context) {
 	select {
 	case <-n.hstart.SaidCh():
@@ -171,3 +159,62 @@ func (n *Node) StopUnusedHerdr(ctx context.Context) {
 	n.hstart.SetStartedSocketLocked("")
 	n.logf("herdr: stopped the server this node started (%s): nothing was open in it", sock)
 }
+
+// herdr host wiring for the extracted execution-domain cores in
+// agentexec/termhost/herdr. The Herdr package must not import internal/node, so
+// the node supplies its PATH/shell/quoting resolvers through package hooks and
+// the small launcher Deps port. This file is the single adapter seam.
+
+func init() {
+	// Extra PATH tool directories (hub extra_path + version-manager shims).
+	herdr.ToolDirsFn = herdrToolDirs
+	// Quote a program for the clean login shell (osproc.ShellQuote).
+	herdr.ShellQuoteFn = shellQuote
+	// Windows PowerShell 7 verification before writing a restore script. The
+	// indirection reads the node var at call time so tests that swap
+	// powerShellStartShell are seen by the core (a direct value copy would not).
+	herdr.PowerShellStartShell = func() (string, error) { return powerShellStartShell() }
+}
+
+// herdrBinaryDeps adapts the node's login-shell/path resolution to the binary
+// resolver port. It needs no Node state: the helpers are package functions.
+type herdrBinaryDeps struct{}
+
+func (herdrBinaryDeps) LoginShellCommand(ctx context.Context, script string) *exec.Cmd {
+	return loginShell(ctx, script)
+}
+
+func (herdrBinaryDeps) LocalCommandPath(command string) string {
+	return localCommandPath(command)
+}
+
+var _ herdr.BinaryDeps = herdrBinaryDeps{}
+
+// herdrLaunchDeps is the fuller launcher port bound to a Node for logging and
+// tool directories.
+type herdrLaunchDeps struct{ n *Node }
+
+func (d herdrLaunchDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
+func (d herdrLaunchDeps) ToolDirs(home string) []string   { return herdrToolDirs(home) }
+func (d herdrLaunchDeps) LoginShellCommand(ctx context.Context, script string) *exec.Cmd {
+	return loginShell(ctx, script)
+}
+func (d herdrLaunchDeps) LocalCommandPath(command string) string { return localCommandPath(command) }
+
+var _ herdr.LaunchDeps = herdrLaunchDeps{}
+
+// herdrWatchDeps adapts the Node registry/state to the Herdr subscription loop.
+type herdrWatchDeps struct{ n *Node }
+
+func (d herdrWatchDeps) Watcher() host.Watcher {
+	w, _ := d.n.hosts.Get(host.Herdr).(host.Watcher)
+	return w
+}
+
+func (d herdrWatchDeps) LivePanes() []string              { return d.n.livePanes() }
+func (d herdrWatchDeps) PaneRef(pane string) host.PaneRef { return d.n.hosts.Ref(pane) }
+func (d herdrWatchDeps) Logf(format string, args ...any) {
+	d.n.logger.Printf(format, args...)
+}
+
+var _ herdr.HerdrWatchDeps = herdrWatchDeps{}

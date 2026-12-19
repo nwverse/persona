@@ -16,16 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Blocked named herdr sessions (#14898, node.configure herdr_sessions_blocked, nodeproto.HerdrSessionsBlocked):
-// named herdr sessions (`herdr --session <name>`) kept out of Persona on this computer.
-//
-// When a named session is blocked:
-// - herdrHost skips it in session discovery, snapshots, workspaces, lookups, and event streams;
-// - hooks, standby replay, Claude Code plugin permissions, outside Claude process scans, Codex process/rollout scans,
-//   and runtime rows carrying that session are skipped, and their session IDs are mapped to the session name so their
-//   transcripts on disk do not fall through to the offline list either;
-// - unblocking a session name immediately restores both live driving and remembered session IDs;
-// - the assistant's own conversations and kept sessions remain exempt.
+// Blocked named herdr sessions (#14898, node.configure herdr_sessions_blocked) stay out of Persona; the disk
+// codec/trimming/filtering are in termhost/herdr/blocked_sessions.go. This file keeps Node state, stream teardown
+// and the herdr.sessions.list RPC; blocked panes are skipped and their IDs remembered so transcripts stay off the
+// offline list; assistant and kept sessions are exempt.
 
 const blockedHerdrSessionsFile = termherdr.BlockedSessionsFile
 
@@ -44,8 +38,7 @@ func (n *Node) setBlockedHerdrSessions(names []string) {
 			newlyBlocked[name] = true
 		}
 	}
-	// Remember live sessions currently bound to newly blocked named herdr sessions so their transcripts on disk do not
-	// immediately fall through to the offline list once herdrHost stops listing their panes.
+	// Remember live sessions bound to newly blocked named sessions so their on-disk transcripts do not fall through to the offline list once herdrHost stops listing their panes.
 	if len(newlyBlocked) > 0 {
 		if n.herdrBlockedIDs == nil {
 			n.herdrBlockedIDs = map[string]string{}
@@ -181,8 +174,7 @@ func (n *Node) noteHerdrSessionID(sid, sess string) {
 	forgetOfflineScan()
 }
 
-// herdrSessionIDBlocked reports whether session sid is known to belong to a currently blocked named herdr session,
-// preserving exemptions for assistant conversations and kept sessions.
+// herdrSessionIDBlocked reports whether sid belongs to a currently blocked named herdr session, preserving assistant/kept exemptions.
 func (n *Node) herdrSessionIDBlocked(sid string) bool {
 	if sid == "" {
 		return false
@@ -263,12 +255,10 @@ func (n *Node) saveBlockedHerdrSessions() {
 	}
 }
 
-// The herdr.sessions.list node RPC: configurable named herdr sessions on this computer (#14898). Not bound to a
-// session, so it is answered from the method table (node_methods.go), not a case in Node.handleMethod.
+// The herdr.sessions.list node RPC: configurable named sessions on this computer (#14898), answered from the method table (node_methods.go), not Node.handleMethod.
 func init() { nodeRPC("herdr.sessions.list", (*Node).listHerdrSessions) }
 
-// listHerdrSessions answers the herdr.sessions.list node RPC: every configurable named herdr session known to herdr on
-// this computer (excluding default and persona-* data-directory sessions), sorted by name. It takes no params.
+// listHerdrSessions answers herdr.sessions.list: every configurable named herdr session (excluding default and persona-* data-dir sessions), sorted by name; no params.
 func (n *Node) listHerdrSessions(ctx context.Context, _ json.RawMessage) (any, error) {
 	var c *herdr.Client
 	if n.hosts != nil {

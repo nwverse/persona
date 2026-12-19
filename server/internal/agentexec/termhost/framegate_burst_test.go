@@ -16,7 +16,17 @@ func TestFrameGateMergesBurstsOnly(t *testing.T) {
 	var mu sync.Mutex
 	var sent []host.Frame
 	var at []time.Time
-	g := &FrameGate{minGap: gap, send: func(f host.Frame) { mu.Lock(); sent = append(sent, f); at = append(at, time.Now()); mu.Unlock() }}
+	sentCh := make(chan struct{}, 16)
+	g := &FrameGate{minGap: gap, send: func(f host.Frame) {
+		mu.Lock()
+		sent = append(sent, f)
+		at = append(at, time.Now())
+		mu.Unlock()
+		select {
+		case sentCh <- struct{}{}:
+		default:
+		}
+	}}
 	b := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	start := time.Now()
 
@@ -24,25 +34,24 @@ func TestFrameGateMergesBurstsOnly(t *testing.T) {
 	g.Put(host.Frame{Full: true, Data: b("F")})
 	g.Put(host.Frame{Data: b("a")})
 	g.Put(host.Frame{Data: b("b")})
-	// Quiet is counted from the last frame sent: wait for the burst to go out (late, on a loaded machine), then
-	// three gaps past it — not a fixed time from the start, which a slow timer eats into.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		mu.Lock()
-		n := len(at)
-		var last time.Time
-		if n > 0 {
-			last = at[n-1]
+	// Wait for the first frame and the merged burst to go out (signalled by the
+	// send callback, not a fixed poll), then wait until three gaps past the burst
+	// so the next burst starts from a genuinely quiet spell.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-sentCh:
+		case <-time.After(5 * time.Second):
+			mu.Lock()
+			n := len(at)
+			mu.Unlock()
+			t.Fatalf("the burst never went out (sent %d)", n)
 		}
-		mu.Unlock()
-		if n >= 2 {
-			time.Sleep(time.Until(last.Add(3 * gap)))
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the burst never went out")
-		}
-		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	last := at[len(at)-1]
+	mu.Unlock()
+	if d := time.Until(last.Add(3 * gap)); d > 0 {
+		<-time.After(d)
 	}
 	// Quiet again: at once. Then held, and a whole frame replaces the diffs before it; the last size wins.
 	g.Put(host.Frame{Data: b("c")})
@@ -77,6 +86,7 @@ func TestFrameGateMergesBurstsOnly(t *testing.T) {
 func TestFrameGateWhileTheLinkIsBusy(t *testing.T) {
 	b := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	release := make(chan struct{})
+	refreshCh := make(chan struct{}, 1)
 	var mu sync.Mutex
 	var sent []string
 	refreshes := 0
@@ -89,7 +99,15 @@ func TestFrameGateWhileTheLinkIsBusy(t *testing.T) {
 		if first {
 			<-release // the link takes its time over the first one
 		}
-	}, refresh: func() { mu.Lock(); refreshes++; mu.Unlock() }}
+	}, refresh: func() {
+		mu.Lock()
+		refreshes++
+		mu.Unlock()
+		select {
+		case refreshCh <- struct{}{}:
+		default:
+		}
+	}}
 
 	g.Put(host.Frame{Full: true, Data: b("FIRST")})
 	done := make(chan struct{})
@@ -109,13 +127,10 @@ func TestFrameGateWhileTheLinkIsBusy(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("put waited for the link")
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) { // refresh runs on its own goroutine
-		mu.Lock()
-		r := refreshes
-		mu.Unlock()
-		if r >= 1 || time.Now().After(deadline) {
-			break
-		}
+	select {
+	case <-refreshCh: // refresh runs on its own goroutine
+	case <-time.After(5 * time.Second):
+		t.Fatal("the whole-frame refresh never ran")
 	}
 	close(release)
 	g.Flush()

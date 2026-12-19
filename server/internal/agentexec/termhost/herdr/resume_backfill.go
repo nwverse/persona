@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 // PersonaTabToken is the pane token marking a Persona-opened tab.
@@ -47,6 +46,10 @@ type BackfillState = backfillState
 type BackfillDeps interface {
 	ResumeDeps
 
+	// BackfillClaudeMode applies the node-owned read-only/explicit rule to a
+	// backfilled Claude mode (enforced read-only maps to default; a non-explicit
+	// legacy record stays empty). Injected so this core never imports node.
+	BackfillClaudeMode(appMode string, explicit, readonly, valid bool) string
 	// StateView reads one persisted session state.
 	StateView(id string) (BackfillState, bool)
 	// PaneSession is n.panes[pane] (the bound session id).
@@ -83,16 +86,26 @@ func AgyBackfillMode(kind, mode string) string {
 	return mode
 }
 
+// ClaudeBackfillModeRule is the node-owned Claude mode rule the backfill kind
+// dispatch delegates to (the read-only/explicit gate lives in node/secgate).
+type ClaudeBackfillModeRule func(appMode string, explicit, readonly, valid bool) string
+
 // BackfillMode is the permission mode a backfilled agent resumes in. modeValid
-// reports whether the persisted AppMode is a known mode.
-func BackfillMode(kind, appMode string, explicit, readonly, modeValid bool) string {
+// reports whether the persisted AppMode is a known mode; claudeMode applies the
+// node's Claude rule, injected so the core depends on no node package.
+func BackfillMode(kind, appMode string, explicit, readonly, modeValid bool, claudeMode ClaudeBackfillModeRule) string {
 	switch kind {
 	case "claude", "":
-		return secgate.BackfillClaudeMode(appMode, explicit, readonly, modeValid)
+		return claudeMode(appMode, explicit, readonly, modeValid)
 	case "cursor":
 		return appMode
 	}
 	return AgyBackfillMode(kind, appMode)
+}
+
+// backfillModeDeps resolves the Claude rule through BackfillDeps at in-core call sites.
+func backfillModeDeps(d BackfillDeps, kind, appMode string, explicit, readonly, modeValid bool) string {
+	return BackfillMode(kind, appMode, explicit, readonly, modeValid, d.BackfillClaudeMode)
 }
 
 // BackfillPlanThen is a Claude's PlanThen for its resume, "" otherwise.
@@ -206,7 +219,7 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 		d.EnsureLaunches()
 		d.Launches()[a.PaneID] = Launch{
 			Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort,
-			Mode:     BackfillMode(kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, d.ValidModes(st.AppMode, "") == nil),
+			Mode:     backfillModeDeps(d, kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, d.ValidModes(st.AppMode, "") == nil),
 			PlanThen: BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly), DispatchReadonly: st.DispatchReadonly,
 			ID: id, AgyConversation: agy, TaskInstructions: CodexKeptTaskInstructions(st.TaskInstructionChannel, st.TaskInstructions),
 			TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: CloneMCPPolicy(st.MCPPolicy),
@@ -286,7 +299,7 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 					Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks,
 					Display: d.LiveRepliesPlugin(hooks), TaskInstructionFile: w.st.TaskInstructionFile,
 					Model: d.ClaudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: d.ClaudeLoadsPlugins(ctx),
-					ID: w.id, Mode: BackfillMode(w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
+					ID: w.id, Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
 					PlanThen: BackfillPlanThen(w.kind, w.st.PlanThen, w.st.DispatchReadonly), DispatchReadonly: w.st.DispatchReadonly,
 					Cwd: w.st.Cwd, MCPPolicy: CloneMCPPolicy(w.st.MCPPolicy),
 				}
@@ -307,7 +320,7 @@ func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID 
 			} else {
 				spec = Launch{
 					Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort,
-					Mode: BackfillMode(w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
+					Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
 					ID:   w.id, AgyConversation: w.agy,
 					TaskInstructions: CodexKeptTaskInstructions(w.st.TaskInstructionChannel, w.st.TaskInstructions),
 				}

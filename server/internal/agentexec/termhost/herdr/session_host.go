@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sync"
 
 	herdrapi "github.com/nwverse/persona/server/internal/herdr"
@@ -303,3 +304,42 @@ func (s *paneStream) Close() error {
 	}
 	return nil
 }
+
+// HandoverHosts is the one registration point of the session hosts a handover
+// coordinator lists: the stdio host first, then the pty host when present (nil:
+// the node drives no herdr).
+func HandoverHosts(stdio sessionhost.Host, pty *SessionHost) []sessionhost.Host {
+	if pty == nil {
+		return []sessionhost.Host{stdio}
+	}
+	return []sessionhost.Host{stdio, pty}
+}
+
+// WriteHosts lists pty only when targetPTY: the image the snapshot is for takes
+// herdr panes over, so it never writes an entry that image has no host for.
+func WriteHosts(stdio sessionhost.Host, pty *SessionHost, targetPTY bool) []sessionhost.Host {
+	if !targetPTY {
+		pty = nil
+	}
+	return HandoverHosts(stdio, pty)
+}
+
+// ReadHosts lists pty only when snap lists a pty entry. A snapshot an image
+// without the pty host wrote lists none, and the panes herdr holds are then not
+// this handover's: verifying them would find them unexpected.
+func ReadHosts(stdio sessionhost.Host, pty *SessionHost, snap sessionhost.Snapshot) []sessionhost.Host {
+	if !SnapshotListsPTY(snap) {
+		pty = nil
+	}
+	return HandoverHosts(stdio, pty)
+}
+
+// SnapshotListsPTY reports whether snap has an entry the pty host holds.
+func SnapshotListsPTY(snap sessionhost.Snapshot) bool {
+	return slices.ContainsFunc(append(slices.Clone(snap.Entries), snap.Companions...), IsPTYEntry)
+}
+
+// IsPTYEntry reports whether e is held by the pty host (a herdr pane): taking
+// it over only checks the pane and closes the stream; it is never rebuilt as a
+// headless runtime nor released by the stdio host.
+func IsPTYEntry(e sessionhost.Hosted) bool { return e.HostImpl.Kind() == sessionhost.KindPTY }

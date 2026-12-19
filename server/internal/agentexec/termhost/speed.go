@@ -1,13 +1,16 @@
 // Pure decision/record helpers for the Claude terminal /fast speed toggle.
 // These are the execution-domain halves of the node's terminal_speed.go: the
-// model/version gate, the bounded transcript confirmation read and the screen
-// diff that recognises a refused /fast command. They take only primitives and
-// leaf packages so the node keeps the live state and IO.
+// model/version gate, the bounded transcript confirmation read, the screen
+// diff that recognises a refused /fast command and the typed-command
+// confirmation state machine. They take primitives and a narrow port so the
+// node keeps the live state and IO.
 
 package termhost
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"strconv"
@@ -17,6 +20,25 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// Speed errors the node maps onto its RPC/refusal vocabulary.
+var (
+	// ErrSpeedUnsupported is the generic "this session does not offer speed".
+	ErrSpeedUnsupported = errors.New("session speed unsupported")
+	// ErrSpeedUnconfirmed means the terminal never confirmed the change.
+	ErrSpeedUnconfirmed = errors.New("session speed unconfirmed")
+)
+
+// SpeedRefused is the terminal's own refusal line for the requested tier.
+type SpeedRefused struct{ reason string }
+
+// NewSpeedRefused builds a refusal carrying the terminal's reason line.
+func NewSpeedRefused(reason string) *SpeedRefused { return &SpeedRefused{reason: reason} }
+
+// Reason is the terminal's refusal line.
+func (e *SpeedRefused) Reason() string { return e.reason }
+
+func (e *SpeedRefused) Error() string { return e.reason }
 
 // SpeedRecordMost is the trailing transcript suffix scanned for a speed
 // confirmation (matches the node's modelRecordMost).
@@ -116,4 +138,91 @@ func TerminalSpeedRefusal(before, shown string) string {
 		}
 	}
 	return ""
+}
+
+// ClaudeSpeedDeps supplies the live node seams the /fast toggle confirmation
+// loop needs. The node owns transcript metadata, pane reading/typing, delivery
+// classification and the RPC error vocabulary; the core owns the ordered
+// stat→type→poll state machine and the pure record/screen decisions.
+type ClaudeSpeedDeps interface {
+	TranscriptPath(id string) string
+	// TierAllowed reports whether tier is an offered choice for the session's
+	// current model/version at the observed transcript state.
+	TierAllowed(id, path string, st os.FileInfo, tier string) bool
+	// CheckPaneReady runs the pre-type pane/box checks (checkPaneFor).
+	CheckPaneReady(ctx context.Context, pane string) error
+	// PlainDraftRefusal returns the input-draft refusal when a plain screen's
+	// box holds a draft, else nil.
+	PlainDraftRefusal(ctx context.Context, pane string) error
+	ReadPane(ctx context.Context, pane string) (string, error)
+	Prompt(ctx context.Context, pane, cmd string) error
+	DeliveryRefusal(err error) error
+	Uncertain(err error) error
+	Typed(pane, cmd string)
+	RefreshMeta(path string, st os.FileInfo)
+	NotifySessionsSoon()
+	WaitTimeout() time.Duration
+	PollInterval() time.Duration
+}
+
+// SetClaudeSpeed types /fast on|off into the Claude pane and confirms the
+// change from the transcript record or the terminal's own refusal. It returns
+// ErrSpeedUnsupported for a tier the model does not offer, ErrSpeedUnconfirmed
+// when the wait expires without confirmation, or *SpeedRefused for the
+// terminal's refusal line; other seam errors propagate unchanged.
+func SetClaudeSpeed(d ClaudeSpeedDeps, ctx context.Context, id, pane, tier string) error {
+	path := d.TranscriptPath(id)
+	st, err := os.Stat(path)
+	if err != nil {
+		return ErrSpeedUnsupported
+	}
+	if !d.TierAllowed(id, path, st, tier) {
+		return ErrSpeedUnsupported
+	}
+	if err := d.CheckPaneReady(ctx, pane); err != nil {
+		return err
+	}
+	if err := d.PlainDraftRefusal(ctx, pane); err != nil {
+		return err
+	}
+	before, err := d.ReadPane(ctx, pane)
+	if err != nil {
+		return err
+	}
+	cmd := "/fast off"
+	if tier == "priority" {
+		cmd = "/fast on"
+	}
+	started := time.Now()
+	if err := d.Prompt(ctx, pane, cmd); err != nil {
+		if r := d.DeliveryRefusal(err); r != nil {
+			return r
+		}
+		return d.Uncertain(err)
+	}
+	d.Typed(pane, cmd)
+	wait, cancel := context.WithTimeout(ctx, d.WaitTimeout())
+	defer cancel()
+	tick := time.NewTicker(d.PollInterval())
+	defer tick.Stop()
+	for {
+		if now, err := os.Stat(path); err == nil && (now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime())) {
+			st = now
+			if SpeedRecorded(path, st.Size(), tier, started) {
+				d.RefreshMeta(path, st)
+				d.NotifySessionsSoon()
+				return nil
+			}
+		}
+		if shown, err := d.ReadPane(wait, pane); err == nil {
+			if reason := TerminalSpeedRefusal(before, shown); reason != "" {
+				return NewSpeedRefused(reason)
+			}
+		}
+		select {
+		case <-wait.Done():
+			return ErrSpeedUnconfirmed
+		case <-tick.C:
+		}
+	}
 }

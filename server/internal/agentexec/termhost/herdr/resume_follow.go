@@ -9,8 +9,6 @@ package herdr
 
 import (
 	"context"
-
-	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 // FollowDeps extends ResumeDeps with the persisted-mode and state seams the
@@ -19,6 +17,12 @@ type FollowDeps interface {
 	ResumeDeps
 
 	IsDispatchReadonly(id string) bool
+	// ClaudeStartMode maps a mode to the CLI launch mode under enforced
+	// read-only dispatch (the node owns the read-only gate rule).
+	ClaudeStartMode(mode string, readonly bool) string
+	// StoredClaudeMode maps a mode to the persisted AppMode under enforced
+	// read-only dispatch (plan stays stored for rollback).
+	StoredClaudeMode(mode string, readonly bool) string
 	// UpdateClaudeStoredMode applies the conditional AppMode/AppModeExplicit
 	// write to the persisted session state. The node owns the full record, so
 	// the core never round-trips it through a DTO.
@@ -38,8 +42,8 @@ func FollowClaudeResumeMode(d FollowDeps, id, mode string, pick bool) {
 		return
 	}
 	readonly := d.IsDispatchReadonly(id)
-	mode = secgate.ClaudeStartMode(mode, readonly)
-	storedMode := secgate.StoredClaudeMode(mode, readonly)
+	mode = d.ClaudeStartMode(mode, readonly)
+	storedMode := d.StoredClaudeMode(mode, readonly)
 	d.LockNode()
 	pane := ""
 	var spec Launch
