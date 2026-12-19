@@ -87,8 +87,6 @@ nonisolated enum AssistantStarterChoice {
         var mainDefault: LauncherDefault? = nil
         /// Providers the hub lists as unable to run here, with its reasons (`UnavailableLauncher.shown`).
         var unavailable: [UnavailableLauncher] = []
-        /// When the hub gave `launchers`: an older answer is shown at once and read again (`AssistantStarterModels.load`).
-        var at: Date = .distantPast
     }
     private var entries: [String: Entry] = [:]
     /// Each launcher's model list by catalog (`AssistantStarterModels.catalog`: machine, manager, settings revision), for
@@ -126,7 +124,6 @@ nonisolated enum AssistantStarterChoice {
         var launchers: (MachineRef, String?, Bool) async throws -> APIClient.LaunchersResponse
         var api: (String) -> APIClient?
         var cache: AssistantStarterCache? = nil
-        var now: () -> Date = Date.init
         static var live: Deps {
             .init(launchers: { machine, manager, refresh in
                 guard let api = AppModel.shared.api(machine.group)?.manager(manager) else {
@@ -155,6 +152,8 @@ nonisolated enum AssistantStarterChoice {
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var requestID = 0
     @ObservationIgnored private var catalogKey = ""
+    /// The launcher list read again behind a shown cached entry (`reloadLaunchers`); the next load cancels it.
+    @ObservationIgnored private var reload: Task<Void, Never>?
     private var cache: AssistantStarterCache { deps.cache ?? AppModel.shared.assistantStarterCache }
 
     init(deps: Deps = .live) { self.deps = deps }
@@ -170,10 +169,6 @@ nonisolated enum AssistantStarterChoice {
         "\(machine.path)|\(manager ?? "")|\(revision)"
     }
 
-    /// How long a cached launcher list is shown without asking the hub again: the hub's own list cache lasts as long
-    /// (launcherlist.CacheTTL), and a list read while a computer was slow can leave out what it runs.
-    static let launchersFresh: TimeInterval = 60
-
     func options(for source: String) -> [SessionModes.Option] { source == key ? efforts : [] }
     func retained(_ effort: String, source: String) -> String { cache.retained(effort, source: source) }
 
@@ -183,6 +178,7 @@ nonisolated enum AssistantStarterChoice {
         let source = Self.source(machine, launcher: launcher, model: model, fallback: fallback, manager: manager, revision: revision)
         requestID += 1
         let request = requestID
+        reload?.cancel()
         key = source
         showCatalog(Self.catalog(machine, manager: manager, revision: revision))
         let previous = cache.entry(for: source)
@@ -191,8 +187,9 @@ nonisolated enum AssistantStarterChoice {
         mainDefault = previous?.mainDefault ?? mainDefault
         unavailable = previous?.unavailable ?? []
         if let previous, !refresh {
-            if deps.now().timeIntervalSince(previous.at) >= Self.launchersFresh {
-                await reloadLaunchers(machine, manager: manager, source: source, request: request, kept: previous)
+            // Shown at once; the list behind it is asked again after this returns (the app's cache answers while fresh).
+            reload = Task { [weak self] in
+                await self?.reloadLaunchers(machine, manager: manager, source: source, request: request, kept: previous)
             }
             return true
         }
@@ -215,7 +212,7 @@ nonisolated enum AssistantStarterChoice {
             efforts = known ?? previous?.efforts ?? []
             if known != nil || previous?.efforts != nil {
                 cache.keep(.init(launchers: listed, efforts: known ?? previous?.efforts, mainDefault: response.default,
-                                 unavailable: off, at: deps.now()), for: source)
+                                 unavailable: off), for: source)
             }
             return true
         } catch {
@@ -224,18 +221,19 @@ nonisolated enum AssistantStarterChoice {
         }
     }
 
-    /// Asks the hub again for the launchers behind a shown cached entry, keeping its verified efforts: the menu follows
-    /// what the computer runs now (a runtime that a slow list left out comes back). A failure keeps the cached entry.
+    /// Reads the launchers behind a shown cached entry again, keeping its verified efforts, so the menu follows what the
+    /// computer runs now (a runtime a slow list left out comes back). `AppModel.assistantLaunchers` answers from its
+    /// cache while that is fresh and asks the hub once it has aged. A failure, a newer load or a cancel keeps what is shown.
     private func reloadLaunchers(_ machine: MachineRef, manager: String?, source: String, request: Int, kept: AssistantStarterCache.Entry) async {
-        guard let response = try? await deps.launchers(machine, manager, true),
+        guard let response = try? await deps.launchers(machine, manager, false),
               requestID == request, !Task.isCancelled else { return }
         let listed = response.launchers.filter(\.runsAssistant)
         let off = UnavailableLauncher.shown(response.unavailable ?? [], after: listed, query: "")
+        guard listed != launchers || off != unavailable || response.default != mainDefault else { return }
         launchers = listed
         unavailable = off
         mainDefault = response.default
-        cache.keep(.init(launchers: listed, efforts: kept.efforts, mainDefault: response.default, unavailable: off, at: deps.now()),
-                   for: source)
+        cache.keep(.init(launchers: listed, efforts: kept.efforts, mainDefault: response.default, unavailable: off), for: source)
     }
 
     /// Reads the model list of every listed launcher not read yet for this catalog, one after another (the node answers a

@@ -7,7 +7,9 @@ import XCTest
 ///   TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:18932 TEST_RUNNER_PERSONA_SHOTS=<dir> xcodebuild test …
 ///     -only-testing:PersonaUITests/StarterModelMenuUITests
 /// The test sets Main chat to the mock's `claude` launcher with `sonnet` (the launcher's own model is `opus`), so the
-/// default and the launcher's own model differ. It runs in zh-Hans.
+/// default and the launcher's own model differ. It runs in zh-Hans. With MOCK_OWN_SERVICE_SKIP=1
+/// MOCK_OWN_SERVICE_SIGNED_IN=server the mock says DeepSeek cannot run on the assistant's computer, and the launchers'
+/// menu must list it under Unavailable here.
 final class StarterModelMenuUITests: XCTestCase {
     private var hub = ""
     private var app: XCUIApplication!
@@ -33,6 +35,9 @@ final class StarterModelMenuUITests: XCTestCase {
             let claude = row(beginningWith: "claude · Sonnet") // the launcher it starts on says its model
             XCTAssertTrue(claude.waitForExistence(timeout: 10), "\(scheme): no claude launcher row:\n\(app.debugDescription)")
             sleep(1) // the menu has finished opening
+            for name in try unavailableHere() {
+                XCTAssertTrue(row(beginningWith: name).exists, "\(scheme): \(name) is not listed as unavailable:\n\(app.debugDescription)")
+            }
             shot("\(scheme)-launchers")
 
             claude.tap()
@@ -75,6 +80,12 @@ final class StarterModelMenuUITests: XCTestCase {
         let saved = try call(patch)
         let effective = (saved["purpose"] as? [String: Any])?["effective"] as? [String: Any]
         XCTAssertEqual(effective?["model"] as? String, model, "the mock took Main chat's model: \(saved)")
+    }
+
+    /// The providers the mock says cannot run on the assistant's computer, by the name the menu shows.
+    private func unavailableHere() throws -> [String] {
+        let answer = try call(URLRequest(url: URL(string: hub + "/api/v1/machines/server/launchers?purpose=assistant")!))
+        return (answer["unavailable"] as? [[String: Any]] ?? []).compactMap { $0["display_name"] as? String ?? $0["name"] as? String }
     }
 
     private func call(_ request: URLRequest) throws -> [String: Any] {

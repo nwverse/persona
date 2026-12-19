@@ -17,10 +17,18 @@ struct AssistantStarterModelsTests {
         "{\"launchers\":[{\"name\":\"team\",\"model\":\"\(model)\"}],\"default\":{\"provider\":\"launcher.team\",\"model\":\"\(model)\"}}"
     }
 
-    private func starter(_ hub: FakeHub, cache: AssistantStarterCache, clock: StarterClock? = nil) -> AssistantStarterModels {
+    private func starter(_ hub: FakeHub, cache: AssistantStarterCache) -> AssistantStarterModels {
         AssistantStarterModels(deps: .init(launchers: { machine, manager, _ in
             try await hub.client.manager(manager).launcherList(machine: machine.id, purpose: "assistant")
-        }, api: { _ in hub.client.showing("unrelated") }, cache: cache, now: { clock?.now ?? Date() }))
+        }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
+    }
+
+    /// A starter whose launcher reads go through `app`'s cache, as the live one's do, noting each read's `refresh`.
+    private func starter(_ hub: FakeHub, cache: AssistantStarterCache, app: AppModel, refreshes: StarterReads) -> AssistantStarterModels {
+        AssistantStarterModels(deps: .init(launchers: { machine, manager, refresh in
+            refreshes.flags.append(refresh)
+            return try await app.assistantLaunchers(machine, refresh: refresh, using: hub.client.manager(manager))
+        }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
     }
 
     @Test func assistantCatalogRequestsNameTheShownManagerAndAgentRequestsDoNot() async throws {
@@ -75,34 +83,66 @@ struct AssistantStarterModelsTests {
         #expect(calls == 2)
     }
 
-    @Test func sendingAndReopeningUseKnownCapabilitiesWithoutARequest() async {
+    @Test func sendingAndReopeningUseKnownCapabilitiesWithoutARequest() async throws {
         let hub = FakeHub()
         hub.on("GET", launchersPath, json: launcherJSON())
         hub.on("GET", modelsPath, json: catalog())
         let cache = AssistantStarterCache()
+        let app = AppModel()
+        app.apiForTests = hub.client
+        let reads = StarterReads()
         let source = AssistantStarterModels.source(box, launcher: "team", fallback: nil, manager: "work", revision: 3)
-        let model = starter(hub, cache: cache)
+        let model = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await model.load(box, launcher: "team", fallback: nil, manager: "work", revision: 3))
         let count = hub.requests.count
         #expect(cache.retained("high", source: source) == "high")
         #expect(cache.retained("ultra", source: source) == "")
-        let reopened = starter(hub, cache: cache)
+        let reopened = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await reopened.load(box, launcher: "team", fallback: nil, manager: "work", revision: 3))
         #expect(reopened.options(for: source).map(\.id) == ["low", "high"])
+        try await waitForRefreshTest { reads.flags.count == 2 } // the read behind the cached entry, answered by the app's cache
         #expect(hub.requests.count == count)
     }
 
-    /// A list read while the computer was slow can leave out a runtime it runs (agy). Reopened within a minute the menu
-    /// shows the cached list without a request; past that it shows the cached list at once and reads it again, with the
-    /// providers the hub says cannot run here (less one the list has as a launcher) and the verified efforts kept.
-    @Test func aStaleCachedListIsReadAgainWithTheProvidersThatCannotRunHere() async {
+    /// The app's launcher cache answers while fresh and asks the hub once it has aged; a failed read then keeps the aged
+    /// answer, and an explicit refresh still asks at once.
+    @Test func theAssistantLauncherCacheIsReadAgainOnceItHasAged() async throws {
+        let hub = FakeHub()
+        hub.on("GET", launchersPath, json: launcherJSON("old"))
+        let app = AppModel()
+        app.apiForTests = hub.client
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        app.assistantLauncherClock = { now }
+        #expect(try await app.assistantLaunchers(box).default?.model == "old")
+        hub.on("GET", launchersPath, json: launcherJSON("new"))
+        now += AppModel.assistantLaunchersFresh / 2
+        #expect(try await app.assistantLaunchers(box).default?.model == "old")
+        #expect(hub.sent("GET", launchersPath).count == 1)
+        now += AppModel.assistantLaunchersFresh
+        #expect(try await app.assistantLaunchers(box).default?.model == "new")
+        #expect(hub.sent("GET", launchersPath).count == 2)
+        now += AppModel.assistantLaunchersFresh
+        hub.on("GET", launchersPath) { _ in throw APIError(status: 502, message: "Temporarily unavailable") }
+        #expect(try await app.assistantLaunchers(box).default?.model == "new")
+        await #expect(throws: APIError.self) { try await app.assistantLaunchers(box, refresh: true) }
+    }
+
+    /// A list read while the computer was slow can leave out a runtime it runs (agy). The menu shows its cached list at
+    /// once; behind it the list is read again through the app's cache without forcing a rescan (`refresh` false), which
+    /// asks the hub only once the cached answer has aged. The new list brings the runtime and the providers the hub says
+    /// cannot run here (less one the list has as a launcher), and the verified efforts stay.
+    @Test func aCachedListIsShownAtOnceAndReadAgainBehindIt() async throws {
         let hub = FakeHub()
         hub.on("GET", launchersPath, json: launcherJSON())
         hub.on("GET", modelsPath, json: catalog())
         let cache = AssistantStarterCache()
-        let clock = StarterClock()
+        let app = AppModel()
+        app.apiForTests = hub.client
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        app.assistantLauncherClock = { now }
+        let reads = StarterReads()
         let source = AssistantStarterModels.source(box, launcher: "team", fallback: nil)
-        #expect(await starter(hub, cache: cache, clock: clock).load(box, launcher: "team", fallback: nil))
+        #expect(await starter(hub, cache: cache, app: app, refreshes: reads).load(box, launcher: "team", fallback: nil))
         hub.on("GET", launchersPath, json: #"""
             {"launchers":[{"name":"team","model":"chosen"},{"name":"agy","agent":"agy","source":"agy","assistant":true}],
              "default":{"provider":"launcher.team","model":"chosen"},
@@ -110,27 +150,58 @@ struct AssistantStarterModelsTests {
                             {"name":"team","reason":"listed already"}]}
             """#)
 
-        clock.now += AssistantStarterModels.launchersFresh / 2
-        let fresh = starter(hub, cache: cache, clock: clock)
+        now += AppModel.assistantLaunchersFresh / 2
+        let fresh = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await fresh.load(box, launcher: "team", fallback: nil))
+        #expect(fresh.launchers.map(\.name) == ["team"])
+        try await waitForRefreshTest { reads.flags.count == 2 }
         #expect(fresh.launchers.map(\.name) == ["team"])
         #expect(hub.sent("GET", launchersPath).count == 1)
 
-        clock.now += AssistantStarterModels.launchersFresh
-        let stale = starter(hub, cache: cache, clock: clock)
+        now += AppModel.assistantLaunchersFresh
+        let stale = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await stale.load(box, launcher: "team", fallback: nil))
+        #expect(stale.launchers.map(\.name) == ["team"]) // the cached list first
+        try await waitForRefreshTest { stale.launchers.count == 2 }
         #expect(stale.launchers.map(\.name) == ["team", "agy"])
         #expect(stale.unavailable.map(\.name) == ["gw"])
         #expect(stale.unavailable.first?.reason == "Skips this computer's own service")
         #expect(stale.options(for: source).map(\.id) == ["low", "high"])
         #expect(hub.sent("GET", launchersPath).count == 2)
         #expect(hub.sent("GET", modelsPath).count == 1)
+        #expect(reads.flags == [false, false, false])
 
-        let reopened = starter(hub, cache: cache, clock: clock)
+        let reopened = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await reopened.load(box, launcher: "team", fallback: nil))
         #expect(reopened.launchers.map(\.name) == ["team", "agy"])
         #expect(reopened.unavailable.map(\.name) == ["gw"])
-        #expect(hub.sent("GET", launchersPath).count == 2)
+    }
+
+    /// A newer load supersedes the read behind a cached entry: its late answer changes nothing shown.
+    @Test func aSupersededReadBehindACachedEntryChangesNothing() async throws {
+        let hub = FakeHub()
+        hub.on("GET", launchersPath, json: launcherJSON())
+        hub.on("GET", modelsPath, json: catalog())
+        let cache = AssistantStarterCache()
+        let gate = StarterReadGate()
+        defer { gate.finish() }
+        var calls = 0
+        let model = AssistantStarterModels(deps: .init(launchers: { machine, manager, _ in
+            calls += 1
+            let call = calls
+            let answer = try await hub.client.manager(manager).launcherList(machine: machine.id, purpose: "assistant")
+            if call == 2 { await gate.wait() } // the read behind the cached entry answers late, with the old list
+            return answer
+        }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
+        #expect(await model.load(box, launcher: "team", fallback: nil))
+        #expect(await model.load(box, launcher: "team", fallback: nil))
+        try await waitForRefreshTest { gate.started }
+        hub.on("GET", launchersPath, json: #"{"launchers":[{"name":"other"}]}"#)
+        #expect(await model.load(box, launcher: "team", fallback: nil, revision: 1))
+        let shown = model.launchers.map(\.name)
+        gate.finish()
+        for _ in 0..<100 { await Task.yield() }
+        #expect(model.launchers.map(\.name) == shown)
     }
 
     @Test func aFailedRefreshKeepsTheVerifiedChoiceAndUnknownSourcesKeepTheSavedChoice() async {
@@ -226,8 +297,8 @@ struct AssistantStarterModelsTests {
     }
 }
 
-@MainActor private final class StarterClock {
-    var now = Date(timeIntervalSince1970: 1_000_000)
+@MainActor private final class StarterReads {
+    var flags: [Bool] = []
 }
 
 @MainActor private final class StarterReadGate {
