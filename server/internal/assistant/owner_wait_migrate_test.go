@@ -56,3 +56,30 @@ func TestMigrateOwnerWaitsMovesOnlyTheJudgesToTheSupervisor(t *testing.T) {
 		t.Fatalf("a second pass moved %v", again)
 	}
 }
+
+// A snapshot can be what first loads the to-dos; the move's write publishes again, which must not wait on that snapshot.
+func TestFirstTodoLoadInsideSnapshotPublishes(t *testing.T) {
+	ctx, database := context.Background(), managerDB(t)
+	s, _ := newQuietServiceOn(t, database)
+	task, err := s.createTodo(ctx, "judge", "", "conv1", "")
+	if err == nil {
+		err = s.superviseTodo(ctx, task.ID, "conv1", []string{"done"}, 0)
+	}
+	at := time.Now().Add(-time.Hour).UTC()
+	if _, _, werr := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+		v.State, v.Waits = reviewNeedsUser, &OwnerWait{Work: at, At: at, Reason: "pick one"}
+		return true
+	}); err != nil || werr != nil {
+		t.Fatal(err, werr)
+	}
+	published := make(chan *Service) // a fresh service's first publish (its settings) loads the to-dos in its snapshot
+	go func() { restarted, _ := newQuietServiceOn(t, database); restarted.publish(ctx); published <- restarted }()
+	select {
+	case restarted := <-published:
+		if v := todoNow(restarted, task.ID).Supervision; v.State != "" || v.Waits == nil {
+			t.Fatalf("owner wait after the first load: %+v", v)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the snapshot that loaded the to-dos never finished: its load's publish waited on it")
+	}
+}

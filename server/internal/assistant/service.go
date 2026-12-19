@@ -1501,6 +1501,7 @@ func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
 
 func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	s.seedFleetSessionViews(ctx)
+	_ = s.ensureTodosLoaded(ctx) // the first load's hooks write and so publish: never under pubMu.build (snapshot)
 	s.pubMu.build.Lock()
 	snap := s.snapshot(ctx)
 	s.pubMu.Lock()
@@ -1605,7 +1606,9 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
 	snap.Partial = snap.Partial || snap.Tasks == nil
-	snap.Todos = s.todoReport(ctx)
+	if s.todosLoaded() { // loading here would publish again from inside publishSnapshot's lock; unread is partial
+		snap.Todos = s.todoReport(ctx)
+	}
 	snap.Partial = snap.Partial || snap.Todos == nil
 	snap.Profile = s.profile(ctx, snap.Tasks, snap.Todos)
 	snap.Partial = snap.Partial || snap.Profile == nil
