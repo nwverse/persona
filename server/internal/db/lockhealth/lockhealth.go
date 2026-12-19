@@ -11,6 +11,9 @@ import (
 )
 
 const (
+	// MinWaitAge keeps sub-second hotspot contention out of the readiness signal; the circuit
+	// still requires the qualifying waits to persist across its unhealthy window.
+	MinWaitAge = time.Second
 	// HighWaterCount is a broad lock-wait queue even when the blocked statements do not name a
 	// critical table and the connection pool itself still has free connections.
 	HighWaterCount = 3
@@ -32,8 +35,16 @@ type Wait struct {
 
 // Reason returns the saturation reason for a lock-wait sample, or "" when the sample is ordinary.
 // waiting is the database's total count; waits may be empty when only the count is available.
-func Reason(waiting int, waits []Wait) string {
+func Reason(_ int, waits []Wait) string {
+	if len(waits) == 0 {
+		return "" // no age evidence: a count alone cannot prove sustained contention
+	}
+	agedCount := 0
 	for _, wait := range waits {
+		if wait.Age < MinWaitAge {
+			continue
+		}
+		agedCount++
 		if touchesCriticalTable(wait.Query) {
 			return ReasonCriticalTable
 		}
@@ -41,7 +52,7 @@ func Reason(waiting int, waits []Wait) string {
 			return ReasonAged
 		}
 	}
-	if waiting >= HighWaterCount {
+	if agedCount >= HighWaterCount {
 		return ReasonHighWater
 	}
 	return ""

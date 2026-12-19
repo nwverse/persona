@@ -35,6 +35,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/machineops"
+	filelocal "github.com/nwverse/persona/server/internal/machineops/local"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -160,8 +162,8 @@ type Node struct {
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps   *fileReadDependencies
 	workspaceState localws.State
-	// usageMap is the disk usage map's scans, cache and trash record (machine_storage_usage.go), made on first use.
-	usageMap usageMapState
+	// usageSvc is the disk usage map's scans, cache and trash ledger (machine_storage_usage.go), made on first use.
+	usageSvc *machineops.UsageService
 
 	home                string
 	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
@@ -404,10 +406,12 @@ type Node struct {
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
-	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
-	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
-	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
-	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
+	machineFileUploadMaxBytes    int64                 // test override (0 = proto.MachineFileUploadMaxBytes)
+	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
+	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
+	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made on first use
+	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made on first use
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -2279,14 +2283,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		cacheOnly := p.CacheOnly && !forced && p.Host == "" && p.Source == ""
 		var ls []proto.Launcher
 		var err error
-		if cacheOnly {
-			launcherCache.Lock()
+		launcherCache.Lock()
+		// An edited startup file clears at like an invalidation: that list is wrong, not just old.
+		if !forced && (cacheOnly || launcherListFreshLocked(time.Now()) || !launcherCache.at.IsZero()) {
 			ls = launcherCache.list
-			launcherCache.Unlock()
-			ls = n.withAgyProfileLaunchers(ls)
-		} else {
-			ls, err = n.launchers(ctx, forced)
 		}
+		launcherCache.Unlock()
+		if ls == nil && !cacheOnly { // only a refresh, or no usable list yet, waits for the login shell
+			ls, err = n.shellLaunchers(ctx, forced)
+		} else if !cacheOnly { // an expired list is answered at once and read again in the background
+			ls, _ = n.cachedLaunchersWithSettings()
+		}
+		ls = n.withAgyProfileLaunchers(ls)
 		if !forced && slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource }) {
 			err = nil
 		}

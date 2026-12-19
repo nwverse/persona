@@ -534,6 +534,7 @@ func (svc *Service) ensureIdleArchiveAuditRecovered(ctx context.Context) error {
 		if !ok {
 			raw, listed, err := svc.readNodeSession(mid, sid)
 			if err != nil {
+				b.mu.Unlock()
 				return err
 			}
 			if listed {

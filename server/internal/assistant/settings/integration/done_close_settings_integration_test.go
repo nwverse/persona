@@ -71,7 +71,13 @@ func TestDoneCloseMinutesHTTPDefaultValidationAndSparseWrite(t *testing.T) {
 	// separately covers listing and every catalog key's owner.
 	args, _ := json.Marshal(map[string]any{"action": "get", "key": "assistant.done_close_minutes"})
 	res := s.Tool(t.Context(), assistant.ToolCall{Name: "persona_settings", Arguments: args, MachineID: "server", SessionID: "settings-test"})
-	if text := toolText(res); strings.Contains(text, "no setting") || !strings.Contains(text, "0") {
-		t.Fatalf("persona_settings get done_close_minutes = %q, want the stored zero value", text)
+	if text := toolText(res); strings.TrimSpace(text) != "0" {
+		t.Fatalf("persona_settings get done_close_minutes = %q, want exactly 0", text)
+	}
+
+	badArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.done_close_minutes", "value": 525601})
+	badRes := s.Tool(t.Context(), assistant.ToolCall{Name: "persona_settings", Arguments: badArgs, MachineID: "server", SessionID: "settings-test"})
+	if text := toolText(badRes); !strings.Contains(text, "525600") {
+		t.Fatalf("persona_settings set 525601 = %q, want the documented upper bound rejection", text)
 	}
 }

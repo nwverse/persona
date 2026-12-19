@@ -13,7 +13,7 @@ func TestReasonCriticalTables(t *testing.T) {
 		`SELECT * FROM ONLY conversation_rows WHERE session_id = $1 FOR UPDATE`,
 		`WITH blocked AS (SELECT 1) UPDATE conversations SET updated_at = now()`,
 	} {
-		waits := []Wait{{Query: query}}
+		waits := []Wait{{Age: MinWaitAge, Query: query}}
 		if got := Reason(1, waits); got != ReasonCriticalTable {
 			t.Errorf("Reason(%q) = %q, want %q", query, got, ReasonCriticalTable)
 		}
@@ -28,8 +28,16 @@ func TestReasonDoesNotTreatConversationColumnAsTable(t *testing.T) {
 }
 
 func TestReasonCountAndAge(t *testing.T) {
-	if got := Reason(HighWaterCount, nil); got != ReasonHighWater {
-		t.Fatalf("Reason(high water, no rows) = %q, want %q", got, ReasonHighWater)
+	highWater := []Wait{{Age: MinWaitAge, Query: `UPDATE todos SET done = true`}, {Age: MinWaitAge, Query: `UPDATE todos SET done = true`}, {Age: MinWaitAge, Query: `UPDATE todos SET done = true`}}
+	if got := Reason(HighWaterCount, highWater); got != ReasonHighWater {
+		t.Fatalf("Reason(high water) = %q, want %q", got, ReasonHighWater)
+	}
+	if got := Reason(HighWaterCount, nil); got != "" {
+		t.Fatalf("Reason(count without ages) = %q, want no signal", got)
+	}
+	subsecond := []Wait{{Age: MinWaitAge / 2, Query: `UPDATE settings SET value = $1`}}
+	if got := Reason(1, subsecond); got != "" {
+		t.Fatalf("sub-second critical wait = %q, want no signal", got)
 	}
 	if got := Reason(1, []Wait{{Age: time.Second, Query: `UPDATE todos SET done = true`}}); got != "" {
 		t.Fatalf("short ordinary wait = %q, want no signal", got)
