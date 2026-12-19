@@ -187,58 +187,72 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
           ? t("dispatch.row.rework", { count: o.qualityReworks })
           : t("dispatch.row.delivered");
   const route = task.models.map((m) => m.requestedModel).filter((m): m is string => !!m);
+  const tokens = (task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0);
+  const body = phone ? (
+    <span className="flex flex-col gap-1">
+      <span className="flex items-center gap-1.5">
+        <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
+        <span className="min-w-0 flex-1 truncate text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
+        {projected.openDetailVisible && <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />}
+      </span>
+      <span className="flex items-center gap-1.5 text-submeta text-ink-3">
+        <Icon name="sparkles" size={12} className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate font-mono">{route[0] ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
+        <EvidencePill state={state} />
+      </span>
+      <span className="flex items-center justify-between gap-2 text-submeta text-ink-3">
+        <span className="truncate">{result}</span>
+        <span className="shrink-0 tabular-nums">{formatTokens(tokens)}</span>
+      </span>
+    </span>
+  ) : (
+    <>
+      <span className="min-w-0">
+        <span className="flex items-center gap-1.5">
+          <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
+          <span className="truncate text-meta text-ink" title={task.title ?? undefined}>{task.title || t("dispatch.tasks.untitled")}</span>
+        </span>
+        <span className="mt-0.5 block truncate text-submeta text-ink-3">{task.projectName ?? task.projectKey ?? t("dispatch.tasks.no_project")}</span>
+      </span>
+      <span className="min-w-0">
+        <span className="flex items-center gap-1 text-label text-ink-2">
+          <Icon name="sparkles" size={12} className="shrink-0 text-ink-3" />
+          <span className="truncate font-mono">{route.length ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
+        </span>
+        <span className="mt-1"><EvidencePill state={state} /></span>
+      </span>
+      <span className="truncate text-label text-ink-2">{result}</span>
+      <span className="text-right text-label text-ink-2 tabular-nums">{formatTokens(tokens)}</span>
+      <span className="text-right text-label text-ink-3 tabular-nums">{hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%`}</span>
+      <span className="text-right text-label text-ink-3 tabular-nums">{durationText(task.durationSeconds)}</span>
+      {projected.openDetailVisible
+        ? <Icon name="chevronRight" size={14} className="text-ink-3" />
+        : <span aria-hidden="true" />}
+    </>
+  );
+  const rowClass = cx(
+    "tu-row w-full text-left",
+    phone ? "py-2" : "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_64px_56px_14px] items-center gap-x-3 py-2",
+  );
+  // open-detail is a governance-hidden entry by factory default. Hiding the entry must
+  // only remove drill-down affordance, never the row's readable content (or it becomes an
+  // invisible aria-hidden shell after the owner enables the feature switch). Keep the
+  // ternary shape so the placement-conditioned control keeps its governed condition.
   return projected.openDetailVisible ? (
     <button
       type="button"
       data-ui-placement={TASK_OUTCOMES_OPEN_DETAIL}
-      className={cx("tu-row w-full text-left", phone ? "py-2" : "grid grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,1fr)_72px_64px_56px_14px] items-center gap-x-3 py-2")}
+      className={rowClass}
       onClick={() => onOpen(task)}
       aria-label={`${task.title} · ${taskTypeLabel(task.taskType)}`}
       data-task-row={task.todoId}
     >
-      {phone ? (
-        <span className="flex flex-col gap-1">
-          <span className="flex items-center gap-1.5">
-            <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
-            <span className="min-w-0 flex-1 truncate text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
-            <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />
-          </span>
-          <span className="flex items-center gap-1.5 text-submeta text-ink-3">
-            <Icon name="sparkles" size={12} className="shrink-0" />
-            <span className="min-w-0 flex-1 truncate font-mono">{route[0] ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
-            <EvidencePill state={state} />
-          </span>
-          <span className="flex items-center justify-between gap-2 text-submeta text-ink-3">
-            <span className="truncate">{result}</span>
-            <span className="shrink-0 tabular-nums">{formatTokens((task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0))}</span>
-          </span>
-        </span>
-      ) : (
-        <>
-          <span className="min-w-0">
-            <span className="flex items-center gap-1.5">
-              <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
-              <span className="truncate text-meta text-ink" title={task.title ?? undefined}>{task.title || t("dispatch.tasks.untitled")}</span>
-            </span>
-            <span className="mt-0.5 block truncate text-submeta text-ink-3">{task.projectName ?? task.projectKey ?? t("dispatch.tasks.no_project")}</span>
-          </span>
-          <span className="min-w-0">
-            <span className="flex items-center gap-1 text-label text-ink-2">
-              <Icon name="sparkles" size={12} className="shrink-0 text-ink-3" />
-              <span className="truncate font-mono">{route.length ? route.join(" → ") : t("dispatch.detail.unknown_model")}</span>
-            </span>
-            <span className="mt-1"><EvidencePill state={state} /></span>
-          </span>
-          <span className="truncate text-label text-ink-2">{result}</span>
-          <span className="text-right text-label text-ink-2 tabular-nums">{formatTokens((task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0))}</span>
-          <span className="text-right text-label text-ink-3 tabular-nums">{hit === undefined ? t("dispatch.tasks.unknown") : `${Math.round(hit * 100)}%`}</span>
-          <span className="text-right text-label text-ink-3 tabular-nums">{durationText(task.durationSeconds)}</span>
-          <Icon name="chevronRight" size={14} className="text-ink-3" />
-        </>
-      )}
+      {body}
     </button>
   ) : (
-    <div className="tu-row w-full" data-task-row={task.todoId} aria-hidden="true" />
+    <div className={rowClass} data-task-row={task.todoId}>
+      {body}
+    </div>
   );
 }
 
@@ -253,6 +267,42 @@ function QuietAttributionRow({ reason, tokens }: { reason: string; tokens: { in?
   );
 }
 
+/** Unattributed reasons are supporting detail: collapsed to one compact summary line by default. */
+function UnattributedBreakdown({ reconciliation }: { reconciliation: NonNullable<TaskOutcomesResponse["reconciliation"]> }) {
+  const [open, setOpen] = useState(false);
+  const toggleExpanded = () => setOpen((v) => !v);
+  const total = reconciliation.reasons.reduce(
+    (sum, r) => sum + (r.tokens.in ?? 0) + (r.tokens.out ?? 0) + (r.tokens.cache_read ?? 0) + (r.tokens.cache_write ?? 0),
+    0,
+  );
+  return (
+    <div className="border-t border-line pt-1" data-unattributed-breakdown>
+      <button
+        type="button"
+        className="flex w-full items-center gap-1.5 rounded-control py-1.5 text-left text-label text-ink-2 hover:bg-hover"
+        data-unattributed-toggle
+        aria-expanded={open}
+        onClick={toggleExpanded}
+      >
+        <Icon name="chevronRight" size={13} className={cx("shrink-0 text-ink-3 transition-transform", open && "rotate-90")} />
+        <span className="min-w-0 truncate">{t("dispatch.unattributed.toggle")}</span>
+        <span className="shrink-0 tabular-nums text-ink-3">{formatTokens(total)}</span>
+      </button>
+      {open && (
+        <div className="max-w-xl pb-1 pl-5" data-unattributed-detail>
+          {reconciliation.reasons.map((r) => (
+            <QuietAttributionRow key={r.reason} reason={r.reason} tokens={r.tokens} />
+          ))}
+          <div className="flex items-center justify-between gap-3 py-1.5 text-label text-ink-3" data-coverage-unknown-row>
+            <span>{t("dispatch.unattributed.coverage_gap")}</span>
+            <span className="shrink-0">{t("dispatch.tasks.unknown")}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TaskOutcomesSection({ range }: { range: number }) {
   const enabled = useStore((s) => s.assistant?.usage_task_outcomes === true);
   const phone = useMedia(SHEET_QUERY);
@@ -260,7 +310,9 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const projected = projectTaskOutcomes(publicPlacements, phone ? "compact" : "regular");
   const days = useMemo(() => ([1, 3, 7] as const)[range] ?? 7, [range]);
   const { data, gaps, failed, unavailable, retry } = useOutcomes(days, enabled);
-  const [nature, setNature] = useState<NatureFilter>("real");
+  // The hub currently labels every task "unknown" until the drill classifier ships
+  // (#33504 wire gap); default to all so the list is never empty on a real window.
+  const [nature, setNature] = useState<NatureFilter>("all");
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [openId, setOpenId] = useState<string | null>(null);
@@ -277,7 +329,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
 
   const tasks = useMemo(() => {
     return allTasks.filter((task) => {
-      if (nature !== "all" && task.nature !== nature) return false;
+      if (nature === "real") {
+        // Only an explicitly marked drill is excluded; the hub still emits
+        // nature="unknown" for ordinary tasks, which stay in the real list.
+        if (task.nature === "drill") return false;
+      } else if (nature === "drill" && task.nature !== "drill") {
+        return false;
+      }
       if (!matchesTaskFilter(task, filter)) return false;
       if (typeFilter !== "all" && task.taskType !== typeFilter) return false;
       return true;
@@ -353,12 +411,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
               <Metric
                 label={t("dispatch.metric.latency")}
                 value={`${durationText(latency.p50)} / ${durationText(latency.p95)}`}
-                sub={totalMissingRate === null
-                  ? t("dispatch.metric.p50_p95")
-                  : t("dispatch.metric.latency_sub_missing", {
-                    wait: t("dispatch.metric.p50_p95"),
-                    missing: pct(totalMissingRate),
-                  })}
+                sub={t("dispatch.metric.p50_p95")}
                 title={totalMissingRate === null ? undefined : t("dispatch.metric.latency_title", {
                   wait: t("dispatch.metric.p50_p95"),
                   missing: pct(totalMissingRate),
@@ -466,15 +519,7 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             )}
 
             {data.reconciliation && (
-              <div className="border-t border-line pt-1">
-                {data.reconciliation.reasons.map((r) => (
-                  <QuietAttributionRow key={r.reason} reason={r.reason} tokens={r.tokens} />
-                ))}
-                <div className="flex items-center justify-between gap-3 py-1.5 text-label text-ink-3" data-coverage-unknown-row>
-                  <span>{t("dispatch.unattributed.coverage_gap")}</span>
-                  <span className="shrink-0">{t("dispatch.tasks.unknown")}</span>
-                </div>
-              </div>
+              <UnattributedBreakdown reconciliation={data.reconciliation} />
             )}
           </div>
         )}

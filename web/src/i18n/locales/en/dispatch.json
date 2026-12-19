@@ -37,7 +37,7 @@
   "metric.route_fulfillment": "Route fulfillment",
   "metric.unknown_requests": "{count} unknown",
   "metric.latency": "Duration P50 / P95",
-  "metric.p50_p95": "minutes, waiting excluded",
+  "metric.p50_p95": "waiting excluded",
   "filter.all": "All",
   "filter.upgraded": "Upgraded",
   "filter.unknown": "Unknown or missing evidence",
@@ -55,6 +55,7 @@
   "unattributed.summary_only": "Unattributed · summary-only source",
   "unattributed.missing_evidence": "Unattributed · missing association evidence",
   "unattributed.coverage_gap": "Coverage gap · source not captured",
+  "unattributed.toggle": "Unattributed breakdown (click to expand)",
   "detail.title": "Task detail",
   "detail.task_type": "Task type",
   "detail.project": "Project",
@@ -87,7 +88,6 @@
   "metric.wait_reliability": "Wait reliability",
   "metric.wait_pending": "awaits wait evidence",
   "metric.served_model_field_full": "served model missing rate",
-  "metric.latency_sub_missing": "{wait} · missing {missing}",
   "metric.latency_title": "{wait}; missing-field rate {missing} ({field})",
   "list.open_section": "Open tasks ({count})"
 }

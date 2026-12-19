@@ -37,7 +37,7 @@
   "metric.route_fulfillment": "选路兑现率",
   "metric.unknown_requests": "未知 {count}",
   "metric.latency": "用时 P50 / P95",
-  "metric.p50_p95": "分钟，已扣等待",
+  "metric.p50_p95": "已扣等待",
   "filter.all": "全部",
   "filter.upgraded": "发生升级",
   "filter.unknown": "未知或缺证",
@@ -54,7 +54,8 @@
   "unattributed.multi_binding": "未归因 · 多归属待拆",
   "unattributed.summary_only": "未归因 · 仅汇总来源",
   "unattributed.missing_evidence": "未归因 · 缺关联证据",
-  "unattributed.coverage_gap": "覆盖缺口 · 原光源未采集",
+  "unattributed.coverage_gap": "覆盖缺口 · 原来源未采集",
+  "unattributed.toggle": "未归因明细（点击展开）",
   "detail.title": "任务详情",
   "detail.task_type": "任务类型",
   "detail.project": "归属项目",
@@ -87,7 +88,6 @@
   "metric.wait_reliability": "等待可靠性",
   "metric.wait_pending": "等待线证据接入前未知",
   "metric.served_model_field_full": "实际模型字段缺失率",
-  "metric.latency_sub_missing": "{wait} · 缺字段 {missing}",
   "metric.latency_title": "{wait}；字段缺失率 {missing}（{field}）",
   "list.open_section": "未决任务分区（{count}）"
 }

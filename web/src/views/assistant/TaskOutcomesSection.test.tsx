@@ -17,6 +17,8 @@ const hub = vi.hoisted(() => ({
   gaps: true,
   reconcile: true,
   forbidden: false,
+  // Optional replacement payload for the outcomes list (nature interop tests).
+  fixture: null as unknown,
   // When armed, the next outcomes list call returns a promise the test resolves/rejects by hand.
   armed: false,
   gates: [] as Gate[],
@@ -40,7 +42,7 @@ vi.mock("../../lib/api", async (orig) => {
         }
         if (hub.forbidden) return Promise.reject(new real.ApiError(403, "forbidden", {}));
         if (!hub.outcomes) return Promise.reject(new real.ApiError(404, "off", {}));
-        return Promise.resolve({ usage: OUTCOMES_FIXTURE });
+        return Promise.resolve({ usage: hub.fixture ?? OUTCOMES_FIXTURE });
       }
       if (path.startsWith("/usage/coverage-gaps")) {
         if (!hub.gaps) return Promise.reject(new real.ApiError(404, "off", {}));
@@ -195,6 +197,7 @@ beforeEach(() => {
   hub.forbidden = false;
   hub.armed = false;
   hub.gates = [];
+  hub.fixture = null;
   placement.snapshot = enabledSnapshot();
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -411,9 +414,65 @@ describe("TaskOutcomesSection placement layout states", () => {
     await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_1]")).not.toBeNull());
     expect(host.querySelector('[data-filter="open"]')).toBeNull();
     expect(host.querySelector('[data-filter="all"]')).not.toBeNull();
-    // The row renders its non-button placeholder when open-detail is explicitly hidden.
+    // Hiding open-detail removes the drill-down button but the row stays fully readable:
+    // never an aria-hidden empty shell (owner enabled the feature switch but left the
+    // factory-hidden detail entry at default).
     const row = host.querySelector("[data-task-row=t_1]")!;
     expect(row.tagName).toBe("DIV");
     expect(row.getAttribute("data-ui-placement")).toBeNull();
+    expect(row.getAttribute("aria-hidden")).toBeNull();
+    expect(row.textContent).toContain("Complex architecture task");
+    expect(row.textContent).toContain("gemini-4-neon-xhigh");
+    expect(row.querySelector("button")).toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection real-hub nature interop", () => {
+  const mixedFixture = {
+    ...OUTCOMES_FIXTURE,
+    tasks: [
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_unknown", nature: "unknown", title: "Unknown nature real task" },
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_real", nature: "real", title: "Real task" },
+      { ...OUTCOMES_FIXTURE.tasks[0], todo_id: "t_drill", nature: "drill", title: "Drill task" },
+    ],
+    open_tasks: [],
+  };
+
+  it("defaults to all nature so the hub's all-unknown wire never yields an empty list", async () => {
+    hub.fixture = mixedFixture;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull());
+    expect(host.querySelector("[data-task-row=t_real]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_drill]")).not.toBeNull();
+  });
+
+  it("treats unknown as real under the Real filter and excludes only explicit drills", async () => {
+    hub.fixture = mixedFixture;
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull());
+    const realRadio = [...host.querySelectorAll<HTMLButtonElement>("[role=radio]")]
+      .find((b) => b.textContent?.includes("自然任务"))!;
+    await act(async () => realRadio.click());
+    expect(host.querySelector("[data-task-row=t_unknown]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_real]")).not.toBeNull();
+    expect(host.querySelector("[data-task-row=t_drill]")).toBeNull();
+  });
+});
+
+describe("TaskOutcomesSection unattributed breakdown", () => {
+  it("collapses reasons into one compact summary and expands on click", async () => {
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-unattributed-breakdown]")).not.toBeNull());
+    const toggle = host.querySelector<HTMLButtonElement>("[data-unattributed-toggle]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-unattributed-detail]")).toBeNull();
+    // Summary carries the collapsed total (no_binding 10200 + missing_evidence 4600).
+    expect(toggle.textContent).toContain("未归因明细");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const detail = host.querySelector("[data-unattributed-detail]")!;
+    expect(detail.querySelector("[data-unattributed=no_binding]")).not.toBeNull();
+    expect(detail.querySelector("[data-unattributed=missing_evidence]")).not.toBeNull();
+    expect(detail.querySelector("[data-coverage-unknown-row]")).not.toBeNull();
   });
 });

@@ -37,7 +37,7 @@
   "metric.route_fulfillment": "ルート遵守率",
   "metric.unknown_requests": "不明 {count}",
   "metric.latency": "所要 P50 / P95",
-  "metric.p50_p95": "分、待機除外",
+  "metric.p50_p95": "待機時間を除外",
   "filter.all": "すべて",
   "filter.upgraded": "昇格あり",
   "filter.unknown": "不明・証拠不足",
@@ -55,6 +55,7 @@
   "unattributed.summary_only": "未帰属 · 集計のみのソース",
   "unattributed.missing_evidence": "未帰属 · 関連証拠不足",
   "unattributed.coverage_gap": "採取漏れ · ソース未採取",
+  "unattributed.toggle": "未帰属の内訳（クリックで展開）",
   "detail.title": "タスク詳細",
   "detail.task_type": "タスク種別",
   "detail.project": "プロジェクト",
@@ -87,7 +88,6 @@
   "metric.wait_reliability": "待機信頼性",
   "metric.wait_pending": "待機証拠は後続",
   "metric.served_model_field_full": "実際モデルの欠落率",
-  "metric.latency_sub_missing": "{wait} · 欠落 {missing}",
   "metric.latency_title": "{wait}; 項目欠落率 {missing}（{field}）",
   "list.open_section": "進行中タスク（{count}）"
 }
