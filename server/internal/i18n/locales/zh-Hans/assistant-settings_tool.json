@@ -415,8 +415,6 @@
   "title_idle_auto_compact": "空闲时压缩对话",
   "title_idle_auto_compact_main_leads_only": "只自动压缩主对话和方向对话",
   "change_idle_auto_compact_main_leads_only": "空闲压缩仅限主对话和方向对话：{before} → {after}",
-  "bad_idle_auto_compact_main_leads_only": "值必须为 true 或 false。",
-  "idle_auto_compact_main_leads_only_unchanged": "空闲压缩仅限主/方向对话的设置未变化。",
   "title_idle_auto_compact_minutes": "整理前的空闲时间",
   "title_idle_auto_compact_tokens": "整理前的上下文大小",
   "change_idle_auto_compact": "空闲时压缩对话：{before} → {after}",

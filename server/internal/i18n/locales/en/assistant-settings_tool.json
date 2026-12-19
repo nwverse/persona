@@ -415,8 +415,6 @@
   "title_idle_auto_compact": "Compact idle conversations",
   "title_idle_auto_compact_main_leads_only": "Compact idle only the main and direction conversations",
   "change_idle_auto_compact_main_leads_only": "Compact idle only main and direction conversations: {before} → {after}",
-  "bad_idle_auto_compact_main_leads_only": "Value must be true or false.",
-  "idle_auto_compact_main_leads_only_unchanged": "Idle compaction main/leads-only setting is unchanged.",
   "title_idle_auto_compact_minutes": "Idle time before compaction",
   "title_idle_auto_compact_tokens": "Context size before compaction",
   "change_idle_auto_compact": "Compact idle conversations: {before} → {after}",

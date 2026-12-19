@@ -363,19 +363,10 @@ func (p *assistantProc) idleCompactable() bool {
 	return p.agent == "claude" && !p.round && !p.compacting && !p.compacted && p.context >= threshold
 }
 
-// idleReleaseCompactionSuppressed reports whether the opt-in
-// assistant.idle_auto_compact_main_leads_only switch keeps this conversation's pre-release compaction off. When on,
-// only the manager-attested main conversation and direction leads keep compacting before release; one-off Assistant
-// side chats go straight to their idle release. Task Agents (a persisted task id) keep their existing behaviour. The
-// switch travels in the same node.configure agy_idle_compaction policy as the Antigravity thresholds.
 func (n *Node) idleReleaseCompactionSuppressed(id string) bool {
-	policy := n.agyIdleCompactionPolicy()
 	st, ok := n.state.get(id)
-	if !ok {
-		return false
-	}
-	return compactbeforeinput.ReleaseCompactionSuppressed(
-		policy.AssistantMainLeadsOnly, st.IsMain, st.IsLeader, st.TaskID != "")
+	return ok && compactbeforeinput.ReleaseCompactionSuppressed(
+		n.agyIdleCompactionPolicy().AssistantMainLeadsOnly, st.IsMain, st.IsLeader, st.TaskID != "")
 }
 
 // compactIdle sends /compact to an idle process before releasing it and reports it as session maintenance.

@@ -248,28 +248,20 @@ func (n *Node) agyIdleAssistant(id string) bool {
 
 type agyIdleThresholds struct {
 	assistantwire.AgyIdleThresholds
-	assistant bool
-	// mainLead is the manager-attested main conversation or direction lead (MainCompactSessions).
-	mainLead bool
-	// idleBackstopOff hides the long-idle token backstop for one-off Assistant conversations when the
-	// assistant.idle_auto_compact_main_leads_only switch is on. The window warm/pre-input trigger stays enabled.
-	idleBackstopOff bool
-	warmTokens      int
+	assistant        bool
+	skipIdleBackstop bool
+	warmTokens       int
 }
 
 func (n *Node) agyIdleLimits(p assistantwire.AgyIdleCompaction, id string, assistant bool) agyIdleThresholds {
 	mainOrLead := slices.Contains(p.MainCompactSessions, id)
 	assistant = assistant || mainOrLead || n.agyIdleAssistant(id)
-	limits := agyIdleThresholds{AgyIdleThresholds: p.For(assistant), assistant: assistant, mainLead: mainOrLead}
-	// Every Assistant conversation compacts between turns at the window, not only main and leads: one the owner keeps
-	// talking in otherwise never reaches the idle backstop and grows to the runtime's own mid-turn limit (#24940).
-	// Task Agents keep their idle thresholds.
+	limits := agyIdleThresholds{AgyIdleThresholds: p.For(assistant), assistant: assistant,
+		skipIdleBackstop: compactbeforeinput.MainLeadsOnlyIdleBackstop(p.AssistantMainLeadsOnly, assistant, mainOrLead)}
+	// Every Assistant conversation compacts between turns at the window (#24940); task Agents keep their thresholds.
 	if assistant && p.MainCompactWindow > 0 {
 		limits.warmTokens = p.MainCompactWindow
 	}
-	// Opt-in: one-off Assistant conversations skip the proactive idle backstop and are released by their own lifecycle
-	// without an idle compaction. Main/lead chats and task Agents are untouched; the warm/pre-input gate stays on.
-	limits.idleBackstopOff = compactbeforeinput.MainLeadsOnlyIdleBackstop(p.AssistantMainLeadsOnly, assistant, mainOrLead)
 	return limits
 }
 
@@ -621,10 +613,8 @@ func (n *Node) agyIdleReady(h *runtimeConn, row proto.Session, policy agyIdleThr
 	if !policy.Enabled || (!warm && tokens < policy.ContextTokens) {
 		return agyIdleMatch{}
 	}
-	// With main/leads-only on, a proactive sweep never runs the long-idle backstop on a one-off Assistant
-	// conversation. The warm trigger above (recently active, between turns) and every pre-input call
-	// (proactive == false) still compact as before. Return before the safe-idle disk checks.
-	if policy.idleBackstopOff && proactive && !warm {
+	// Main/leads-only: proactive long-idle backstop skips one-off Assistant chats; warm and pre-input stay.
+	if policy.skipIdleBackstop && proactive && !warm {
 		return agyIdleMatch{}
 	}
 	maxAge := compactbeforeinput.AgyMaxIdleAge(policy.IdleMinutes)
