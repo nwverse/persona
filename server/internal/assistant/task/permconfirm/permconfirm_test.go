@@ -183,3 +183,14 @@ func TestContinuationHelpersAndRetrySave(t *testing.T) {
 		t.Fatalf("RetrySavePlan = %v %v %d", saved, err, attempts)
 	}
 }
+
+func TestResumedUnchanged(t *testing.T) {
+	encode := func(tasks []string) json.RawMessage { raw, _ := json.Marshal(tasks); return raw }
+	reviewed, excluded := []string{"started", "deferred"}, map[int]bool{0: true}
+	if !permconfirm.ResumedUnchanged([]string{"started and running", "deferred"}, reviewed, excluded, encode) {
+		t.Fatal("progress of an already started task refused the resume")
+	}
+	if permconfirm.ResumedUnchanged([]string{"started", "resumed elsewhere"}, reviewed, excluded, encode) {
+		t.Fatal("a resumed task that changed since the review was claimed")
+	}
+}
