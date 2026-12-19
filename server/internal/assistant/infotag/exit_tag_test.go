@@ -31,9 +31,9 @@ func TestExitTagAndKBWriteTagCLISkipVsRealTimeout(t *testing.T) {
 	h.FakeBase.SetHello(hello1)
 	h.mc = models.New(&infoCoolModelsHost{base: h.FakeBase})
 
-	cats, known, outcome := c.ExitTag(ctx, "Regular deployment status note", "s-general", "", time.Second, true)
-	if outcome != ExitCLISkipped || !known || len(cats) != 0 {
-		t.Fatalf("main-space CLI ExitTag = (cats=%v, known=%v, outcome=%v), want ([], true, ExitCLISkipped)", cats, known, outcome)
+	cats, known, tagged, cliSkipped := c.ExitTag(ctx, "Regular deployment status note", "s-general", "", time.Second, true)
+	if tagged || !cliSkipped || !known || len(cats) != 0 {
+		t.Fatalf("main-space CLI ExitTag = (cats=%v, known=%v, tagged=%v, cliSkipped=%v), want ([], true, false, true)", cats, known, tagged, cliSkipped)
 	}
 	wbCats, wbKnown := c.KBWriteTag(ctx, "Regular deployment status note", "s-general", "", time.Second, true)
 	if !wbKnown || len(wbCats) != 0 {
@@ -65,9 +65,9 @@ func TestExitTagAndKBWriteTagCLISkipVsRealTimeout(t *testing.T) {
 	h2.FakeBase.SetHello(hello2)
 	h2.mc = models.New(&infoCoolModelsHost{base: h2.FakeBase})
 
-	_, known2, outcome2 := c2.ExitTag(ctx, "Direct API failing text", "s-general", "", time.Second, true)
-	if outcome2 != ExitTimedOut || !known2 || calls.Load() == 0 {
-		t.Fatalf("direct API failing ExitTag = (known=%v, outcome=%v, calls=%d), want (true, ExitTimedOut, >0)", known2, outcome2, calls.Load())
+	_, known2, tagged2, cliSkipped2 := c2.ExitTag(ctx, "Direct API failing text", "s-general", "", time.Second, true)
+	if tagged2 || cliSkipped2 || !known2 || calls.Load() == 0 {
+		t.Fatalf("direct API failing ExitTag = (known=%v, tagged=%v, cliSkipped=%v, calls=%d), want (true, false, false, >0)", known2, tagged2, cliSkipped2, calls.Load())
 	}
 	_, wbKnown2 := c2.KBWriteTag(ctx, "Direct API failing text", "s-general", "", time.Second, true)
 	if wbKnown2 {
