@@ -10611,12 +10611,12 @@ private struct ChatWorkflowBarSlot: View {
     let runs: [WorkflowRun]
     let room: FooterRoom
     let compact: Bool
-    let openAgent: (WorkflowAgent) -> Void
+    let onOpenAgent: (WorkflowAgent) -> Void
 
     var body: some View {
         WorkflowSection(runs: runs,
                         maxHeight: room.height > 0 ? room.height * Theme.Size.workflowShare : nil,
-                        compact: compact, open: openAgent)
+                        compact: compact, open: onOpenAgent)
     }
 }
 
