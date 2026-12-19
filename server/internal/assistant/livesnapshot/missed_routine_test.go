@@ -74,6 +74,7 @@ func TestMissedRoutineExplicitAckAndFutureOccurrence(t *testing.T) {
 	assertMissedCount(t, task, nil, now, nil, 0)
 
 	task.RadarMissedAck.At = time.Date(2030, 1, 9, 12, 0, 0, 0, time.UTC)
+	task.RadarMissedAck.AlertAt = time.Date(2030, 1, 9, 9, 0, 0, 0, time.UTC)
 	yesterdayOK := schedule.ScheduleRun{ID: "run_ok", RefID: task.ID,
 		At: time.Date(2030, 1, 9, 9, 5, 0, 0, time.UTC), Status: schedule.RunOK}
 	got := assertMissedCount(t, task, []schedule.ScheduleRun{yesterdayOK}, now, nil, 1)
