@@ -64,12 +64,10 @@ func enableWaitUntilForTest(t *testing.T, s *Service) {
 		t.Fatal(err)
 	}
 }
-
 func waitUntilTestArgs(until string) json.RawMessage {
 	b, _ := json.Marshal(until)
 	return json.RawMessage(`{"reason":"PR 12 merges","until":` + string(b) + `,"url":"` + externalPRSource + `","pr_event":"merged"}`)
 }
-
 func TestWaitUntilDisabledAndCallerBound(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	ctx := context.Background()

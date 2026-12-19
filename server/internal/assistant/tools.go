@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -315,6 +316,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
+		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
+			args = norm
+		}
 		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
 		if err == nil {
 			var a struct {
@@ -1047,7 +1051,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if effortMutated {
 				s.logf("agent_send %s on %s: effort %s (from %s)", short(c.SessionID), am.ID, a.Effort, short(self))
 				if effortQueued {
-					settled, werr := agentwait.WaitPendingEffort(ctx, pollEffortTarget, stoppedAgent, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
+					settled, werr := agentwait.WaitPendingEffort(ctx, pollEffortTarget, stoppedAgent, a.Effort, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
 					if werr == nil {
 						effortQueued = false
 						werr = agentwait.CheckSettledEffort(settled, a.Effort)
