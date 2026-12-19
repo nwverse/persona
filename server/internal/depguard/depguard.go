@@ -75,7 +75,7 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // sessionhandoff prepares non-task handoff context shared by internal/hub and internal/assistant/startops (importing only shared wire/prompt packages).
 // browsersite and secretref are stateless leaf libraries extracted from internal/extension (#35136) for HTTPS origin canonicalization and secret-provider URI scheme parsing; the hub links them via internal/extension.
 // captureswire is the quick captures' persistence contract (#35430, importing only assistantwire): internal/db, which persona-hub links, holds its Postgres adapter.
-var Shared = []string{"internal/acceptloop", "internal/agentviewwire", "internal/aiwire", "internal/apierr", "internal/approval", "internal/assistantwire",
+var Shared = []string{"internal/acceptloop", "internal/agentdesc", "internal/agentviewwire", "internal/aiwire", "internal/apierr", "internal/approval", "internal/assistantwire",
 	"internal/bgjobwire", "internal/browsersite", "internal/bus", "internal/buswire", "internal/captureswire", "internal/changelogwire", "internal/channel", "internal/clitext", "internal/compat", "internal/connectorwire", "internal/conversationlog",
 	"internal/conversationlog/logread", "internal/conversationlog/logwire", "internal/cronrule", "internal/db",
 	"internal/devicewire", "internal/dialogwire", "internal/errreport", "internal/extension/negotiation", "internal/extwire", "internal/hubclient", "internal/i18n",
@@ -122,6 +122,31 @@ func Under(pkg, p string) bool { return pkg == p || strings.HasPrefix(pkg, p+"/"
 func IsHubOwn(pkg string) bool {
 	return slices.ContainsFunc(HubOwn, func(root string) bool { return Under(pkg, root) })
 }
+
+// NodeAgentExecRoot is the Wave 10 (#33387) device-plane home of the agentexec
+// execution domain. W10-1 sinks the top-level internal/agentexec tree into
+// internal/node/<domain>; the descriptor table itself stays plane-neutral in
+// Shared internal/agentdesc. This constant is the forward boundary the manager
+// link guard pins before and during that move.
+const NodeAgentExecRoot = "internal/node/agentexec"
+
+// IsNodeAgentExec reports whether pkg is the re-homed device-execution root or a
+// package beneath it. The match is segment-aware, so the look-alike
+// "internal/node/agentexecutive" does not match.
+func IsNodeAgentExec(pkg string) bool { return Under(pkg, NodeAgentExecRoot) }
+
+// ManagerForbiddenDeviceDep reports whether a package the persona-manager binary
+// links is a device-execution dependency the control plane must not reach.
+//
+// Wave 10 keeps the manager's control/descriptor path on the Shared
+// internal/agentdesc leaf and forbids it from linking the re-homed device
+// execution root internal/node/agentexec directly or transitively. The legacy
+// top-level internal/agentexec contract and its thin builtin forwarding shell
+// remain reachable by the embedded local node (persona-manager node), so only
+// the new node-namespaced execution root is forbidden here. The check is a
+// forward tripwire: the root does not exist until the W10-1 sink, at which point
+// any manager dependency that pulls it is reported.
+func ManagerForbiddenDeviceDep(pkg string) bool { return IsNodeAgentExec(pkg) }
 
 // HubAllowed reports whether persona-hub may link pkg. HubOwn entries match by prefix; Shared and HubExceptions
 // stay exact entries, so a subpackage of a shared or exception root is allowed only when it is listed itself.

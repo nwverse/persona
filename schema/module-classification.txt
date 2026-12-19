@@ -107,6 +107,7 @@ go server/cmd/web-publishing web-publishing
 go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
 go server/internal/actionbatch core
+go server/internal/agentdesc core
 go server/internal/agentexec core
 go server/internal/agentexec/agentutil core
 go server/internal/agentexec/agy core
