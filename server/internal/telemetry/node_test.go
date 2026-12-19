@@ -28,11 +28,11 @@ func TestNodeSendContinuesTheHubsSend(t *testing.T) {
 	if got := SendTrace(key); got != "" {
 		t.Errorf("a send not followed has trace %q", got)
 	}
-	SendPhase(key, phaseReceived, 0, true)
+	SendPhase(key, SendOrigin{}, phaseReceived, 0, true)
 	if got := SendTrace(key); got != "" {
 		t.Errorf("a send that did not go ahead has trace %q", got)
 	}
-	SendPhase(key, phaseDispatched, 5*time.Millisecond, true)
+	SendPhase(key, SendOrigin{}, phaseDispatched, 5*time.Millisecond, true)
 	parent := SendTrace(key)
 	if !regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`).MatchString(parent) {
 		t.Fatalf("SendTrace = %q, want a sampled traceparent", parent)
@@ -59,7 +59,7 @@ func TestNodeSendContinuesTheHubsSend(t *testing.T) {
 	var none *nodeSend
 	none.phase(phaseInputWritten, ms, true)
 	none.end(t0, true)
-	SendPhase(key, phaseDelivered, 30*ms, true)
+	SendPhase(key, SendOrigin{}, phaseDelivered, 30*ms, true)
 	r.Stop()
 
 	rc.mu.Lock()
