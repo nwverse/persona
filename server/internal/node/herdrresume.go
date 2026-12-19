@@ -10,8 +10,6 @@ import (
 	herdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/launchhook"
-	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -207,313 +205,38 @@ func (n *Node) reportCursorResumeMove(pane, prevID, id string, spec agentLaunch)
 }
 
 // backfillResume gives herdr the resume command of Persona-started agents found running in herdr that have none from
-// this node yet: ones started by an older node, or before this node restarted (n.launches is memory only). Once
-// per pane and session, and once more each time the pane's herdr server is a new one (herdr.Client.ServerID): on a
-// user's machine herdr 0.9.0 ignored every resume_argv, an upgrade to 0.9.5 by live handoff carried nothing over,
-// and the node, sure it had reported, let the next restart resume the Agents bare. The work (settings paths, the reports)
-// runs in the background, off the refresh.
+// this node yet. The planning pass and background settings/report work live in herdr.Backfill; the Node only resolves
+// the live classic host and classifies Cursor ids.
 func (n *Node) backfillResume(agents []host.Agent) {
 	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
 	if !ok || h.Client() == nil {
 		return
 	}
-	type todo struct {
-		pane string
-		id   string
-		st   sessionState
-		kind string
-		agy  string
-	}
-	type held struct{ pane, server string }
-	type tabMark struct{ pane, id string }
-	var work []todo
-	var recheck []held
-	var reports []string
-	var tabMarks []tabMark
-	agyByPane := map[string]string{}
-	for _, a := range agents {
-		if a.Agent == agyAgent && a.PaneID != "" && host.ParsePane(a.PaneID).Kind == host.Herdr {
-			agyByPane[a.PaneID] = n.agyConversation(otherSession(a), a.PaneID)
-		}
-	}
-	n.mu.Lock()
-	paneTabToken := map[string]string{}
-	for _, p := range n.layouts[host.Herdr].panes {
-		if tok := p.Tokens[personaTabToken]; tok != "" {
-			paneTabToken[p.PaneID] = tok
-		}
-	}
-	wantTabMark := func(a host.Agent, id string, st sessionState) {
-		if !st.PersonaTab || st.Pane != a.PaneID {
-			return
-		}
-		tok := a.Tokens[personaTabToken]
-		if tok == "" {
-			tok = paneTabToken[a.PaneID]
-		}
-		if tok == id {
-			return
-		}
-		if m, pending := n.herdrTabMarks[a.PaneID]; pending && m.id == id {
-			return // already tracked for periodic reconciliation; avoid repeating every poll
-		}
-		tabMarks = append(tabMarks, tabMark{pane: a.PaneID, id: id})
-	}
-	for _, a := range agents {
-		if a.PaneID == "" || host.ParsePane(a.PaneID).Kind != host.Herdr {
-			continue
-		}
-		id := n.panes[a.PaneID]
-		if id == "" {
-			id = a.SessionID()
-		}
-		var agy string
-		if a.Agent == agyAgent {
-			id = otherSession(a)
-			agy = agyByPane[a.PaneID]
-		} else if a.Agent == cursorAgent {
-			if id == "" {
-				id = otherSession(a)
-			}
-			if !cursor.EIsCursorSessionID(id) && id != otherSession(a) {
-				continue
-			}
-		} else if !validID(id) {
-			continue
-		}
-		if spec, ok := n.launches[a.PaneID]; ok && spec.ID == id {
-			if st, has := n.state.get(id); has {
-				wantTabMark(a, id, st)
-			}
-			if spec.Agent == agyAgent && spec.AgyConversation != agy {
-				spec.AgyConversation, spec.Server = agy, ""
-				n.launches[a.PaneID] = spec
-				reports = append(reports, a.PaneID)
-				continue
-			}
-			if spec.Server != "" {
-				recheck = append(recheck, held{a.PaneID, spec.Server})
-			}
-			continue
-		}
-		st, ok := n.state.get(id)
-		if !ok || st.Launcher == "" {
-			continue // not started by Persona (the user's own agent: herdr resumes it as before)
-		}
-		wantTabMark(a, id, st)
-		kind := a.Agent
-		if kind == "" {
-			kind = launcherAgentType(st.Launcher)
-		}
-		if kind == "" {
-			kind = "claude"
-		}
-		if n.launches == nil {
-			n.launches = map[string]agentLaunch{}
-		}
-		n.launches[a.PaneID] = agentLaunch{Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort, Mode: backfillMode(kind, st), PlanThen: backfillPlanThen(kind, st), DispatchReadonly: st.DispatchReadonly, ID: id, AgyConversation: agy, TaskInstructions: codexKeptTaskInstructions(st), TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: cloneAgentMCPPolicy(st.MCPPolicy)} // claimed: once
-		work = append(work, todo{a.PaneID, id, st, kind, agy})
-	}
-	n.mu.Unlock()
-	var moved []string
-	if len(recheck) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		for _, r := range recheck {
-			if s := h.ServerID(ctx, host.ParsePane(r.pane)); s != "" && s != r.server {
-				moved = append(moved, r.pane)
-			}
-		}
-		cancel()
-		n.mu.Lock()
-		for _, pane := range moved { // claimed: a refresh while the report is out does not send another
-			if cur, ok := n.launches[pane]; ok {
-				cur.Server = ""
-				n.launches[pane] = cur
-			}
-		}
-		n.mu.Unlock()
-	}
-	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 && len(tabMarks) == 0 {
-		return
-	}
-	n.resumeWait.Add(1)
-	go func() {
-		defer n.resumeWait.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		marked := map[string]bool{}
-		for _, tm := range tabMarks {
-			marked[tm.pane] = true
-			n.restorePersonaTab(ctx, h, tm.pane, tm.id)
-		}
-		for i, pane := range append(moved, reports...) {
-			n.mu.Lock()
-			spec, ok := n.launches[pane]
-			n.mu.Unlock()
-			if ok {
-				if i < len(moved) {
-					n.logf("herdr resume: %s (%s) is on a new herdr server: its resume command again", pane, spec.ID)
-					if !marked[pane] {
-						if st, has := n.state.get(spec.ID); has && st.PersonaTab && st.Pane == pane {
-							n.restorePersonaTab(ctx, h, pane, spec.ID)
-						}
-					}
-				}
-				n.reportResume(ctx, h, pane, spec)
-			}
-		}
-		for _, w := range work {
-			var spec agentLaunch
-			if w.kind == "claude" || w.kind == "" {
-				var profile []string
-				if w.st.ConfigDir != "" {
-					profile = []string{w.st.ConfigDir}
-				}
-				_, managed := n.managedLauncher(w.st.Launcher)
-				refuse := func(what string, err error) {
-					n.logf("herdr resume: %s: %v", what, err)
-					if launchhook.Configured(nil) && managed {
-						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), resumeSource, "claude", w.id, launchhook.RefuseBareResumeArgv())
-					}
-				}
-				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
-				settings, policyErr := n.claudePowerShellStartSettings(ctx, w.st.Launcher, w.st.Cwd, settings)
-				if policyErr != nil {
-					refuse("Claude shell policy could not be prepared", policyErr)
-					continue
-				}
-				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
-					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id,
-					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st), DispatchReadonly: w.st.DispatchReadonly, Cwd: w.st.Cwd, MCPPolicy: cloneAgentMCPPolicy(w.st.MCPPolicy)}
-				var spaceErr error
-				spec.Settings, spec.AdditionalDirs, spaceErr = n.applySpaceClaudeLaunch(ctx, w.st.Launcher, w.st.Cwd, spec.Settings, spec.AdditionalDirs)
-				if spaceErr != nil {
-					refuse("Space isolation could not be restored for "+w.id, spaceErr)
-					continue
-				}
-				if spec.DispatchReadonly && spec.Hooks == "" {
-					if settings, roErr := n.claudeReadonlyStartSettings(spec.Settings); roErr != nil {
-						refuse("readonly hook settings could not be prepared for "+w.id, roErr)
-						continue
-					} else {
-						spec.Settings = settings
-					}
-				}
-			} else {
-				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort, Mode: backfillMode(w.kind, w.st), ID: w.id, AgyConversation: w.agy, TaskInstructions: codexKeptTaskInstructions(w.st)}
-			}
-			n.mu.Lock()
-			if cur, ok := n.launches[w.pane]; !ok || cur.ID != w.id || cur.AgyConversation != w.agy {
-				n.mu.Unlock()
-				continue // moved on meanwhile (a start, a SessionStart): that one reported
-			}
-			n.launches[w.pane] = spec
-			n.mu.Unlock()
-			n.reportResume(ctx, h, w.pane, spec)
-		}
-	}()
+	herdr.Backfill(resumeBuildDeps{n: n}, agents, h, cursor.EIsCursorSessionID)
 }
 
-// agyBackfillMode returns the persisted permission mode to restore into an agy pane's resume_argv across node
-// restarts; non-agy agents keep Mode empty and legacy agy records with empty AppMode stay empty (no escalation).
-func agyBackfillMode(kind, mode string) string {
-	if kind != agyAgent {
-		return ""
-	}
-	return mode
-}
+// agyBackfillMode is the historical node name for the pure mode decider; the body is herdr.AgyBackfillMode.
+func agyBackfillMode(kind, mode string) string { return herdr.AgyBackfillMode(kind, mode) }
 
-// backfillMode is the permission mode a Persona-started agent found in herdr resumes in, from its persisted state: an
-// agy's or Cursor's AppMode, a Claude's when it was recorded as an explicit choice (AppModeExplicit: a start in that
-// mode, a pick from Persona, or the mode such a start was seen in since, #18250) or when DispatchReadonly keeps Claude
-// out of plan mode. A non-readonly Claude record with no mode, or a legacy or default value, stays empty: it resumes
-// in its profile's default, never escalated.
+// backfillMode is the historical sessionState-shaped wrapper around herdr.BackfillMode.
 func backfillMode(kind string, st sessionState) string {
-	switch kind {
-	case "claude", "":
-		return secgate.BackfillClaudeMode(st.AppMode, st.AppModeExplicit, st.DispatchReadonly, validModes(st.AppMode, "") == nil)
-	case cursorAgent:
-		return st.AppMode
-	}
-	return agyBackfillMode(kind, st.AppMode)
+	return herdr.BackfillMode(kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, validModes(st.AppMode, "") == nil)
 }
 
-// backfillPlanThen is a Claude's PlanThen for its resume, "" for every other agent or readonly dispatch.
+// backfillPlanThen is the historical sessionState-shaped wrapper around herdr.BackfillPlanThen.
 func backfillPlanThen(kind string, st sessionState) string {
-	if kind != "claude" && kind != "" || st.DispatchReadonly {
-		return ""
-	}
-	return st.PlanThen
+	return herdr.BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly)
 }
 
-// followClaudeResumeMode keeps the resume command of a Claude Persona started in an explicit mode on the mode it runs in
-// now (#18250): the owner's pick from Persona (session.modes, pick true), or the mode a hook reports it in after
-// shift+tab or an approved plan (pick false), while keeping DispatchReadonly sessions out of plan mode. A hook never
-// gives a mode to a launch that had none: a Claude started in its default, or one Persona did not start, keeps resuming
-// as before. The record is kept (AppMode, explicit) for a node restart's backfill, and herdr is given the new command.
+// followClaudeResumeMode is the Node binding for herdr.FollowClaudeResumeMode; the launch-map arbitration and report
+// live in the core.
 func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
-	if mode == "" || !validID(id) || validModes(mode, "") != nil {
-		return
-	}
-	readonly := n.isDispatchReadonly(id)
-	mode = secgate.ClaudeStartMode(mode, readonly)
-	storedMode := secgate.StoredClaudeMode(mode, readonly)
-	n.mu.Lock()
-	pane := ""
-	var spec agentLaunch
-	for p, cur := range n.launches {
-		if cur.ID == id && (cur.Agent == "" || cur.Agent == "claude") {
-			pane, spec = p, cur
-			break
-		}
-	}
-	if pane == "" || spec.Mode == mode || (spec.Mode == "" && !pick) {
-		n.mu.Unlock()
-		return
-	}
-	spec.Mode = mode
-	n.launches[pane] = spec
-	n.mu.Unlock()
-	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.Launcher != "" && (st.AppMode != storedMode || !st.AppModeExplicit) {
-			st.AppMode, st.AppModeExplicit = storedMode, true
-			n.state.put(id, st)
-		}
-	}
-	h, isHerdr := n.hosts.Get(host.Herdr).(*herdrHost)
-	if !isHerdr || h.Client() == nil || host.ParsePane(pane).Kind != host.Herdr {
-		return
-	}
-	n.resumeWait.Add(1)
-	go func() {
-		defer n.resumeWait.Done()
-		n.reportResume(context.Background(), h, pane, spec)
-	}()
+	herdr.FollowClaudeResumeMode(resumeBuildDeps{n: n}, id, mode, pick)
 }
 
-// noteAgyConversationMode mirrors a Persona-started agy pane's permission mode to its verified companion row ID
-// (agy-<uuid>) so if the pane later stops or is not restored across a reboot, continuing the conversation through
-// the companion keeps the same permission mode instead of falling back to local settings.json.
+// noteAgyConversationMode is the Node binding for herdr.NoteAgyConversationMode; the companion-row build stays here.
 func (n *Node) noteAgyConversationMode(paneSessionID, conversation, mode string) {
-	if n.state == nil || conversation == "" || mode == "" {
-		return
-	}
-	st, ok := n.state.get(paneSessionID)
-	if !ok || st.Launcher == "" || st.AppMode == "" {
-		return
-	}
-	convID := agyAgent + "-" + conversation
-	if _, exists := n.state.get(convID); exists {
-		return
-	}
-	n.state.put(convID, sessionState{
-		Launcher:    st.Launcher,
-		Cwd:         st.Cwd,
-		Model:       st.Model,
-		ModelEffort: st.ModelEffort,
-		AppMode:     mode,
-		StartedAt:   st.StartedAt,
-	})
+	herdr.NoteAgyConversationMode(resumeBuildDeps{n: n}, paneSessionID, conversation, mode)
 }
 
 // resumeLocks is the per-pane report turn-taker; the body lives in the

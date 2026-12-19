@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
@@ -125,57 +123,12 @@ func (n *Node) startHerdrServer(ctx context.Context) (map[string]any, error) {
 }
 
 // startHerdr starts herdr's server unless it already answers or its probe timed
-// out (busy), serialized by the starter lock and the config-dir flock.
+// out (busy), serialized by the starter lock and the config-dir flock. The
+// ordered state machine lives in herdr.StartServer; this is the Node binding
+// that supplies the live replaceable seams.
 func (n *Node) startHerdr(ctx context.Context, h *herdrHost, why string) error {
-	sock := h.Client().Socket
-	if running, known := herdrProbe(ctx, sock); running {
-		return nil
-	} else if !known {
-		n.logf("herdr: probe timed out on %s (%s); leaving server alone", sock, why)
-		return errHerdrBusy
-	}
-	n.hstart.Lock()
-	defer n.hstart.Unlock()
-	if running, known := herdrProbe(ctx, sock); running {
-		return nil
-	} else if !known {
-		n.logf("herdr: probe timed out on %s (%s); leaving server alone", sock, why)
-		return errHerdrBusy
-	}
-	dir := filepath.Dir(sock)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("herdr: %w", err)
-	}
-	unlock, err := lockHerdrDir(dir)
-	if err != nil {
-		return fmt.Errorf("herdr: lock %s: %w", dir, err)
-	}
-	defer unlock()
-	if running, known := herdrProbe(ctx, sock); running {
-		return nil
-	} else if !known {
-		n.logf("herdr: probe timed out on %s (%s); leaving server alone", sock, why)
-		return errHerdrBusy
-	}
-	bin := findHerdr(ctx, h.Client().Bin)
-	if bin == "" {
-		n.logf("herdr: not running and not installed, not started (%s)", why)
-		return errHerdrNotInstalled
-	}
-	n.logf("herdr: not running, starting its server (%s): %s%s", why, bin, sessionNote(h.Client().Session))
-	start := time.Now()
-	exited, err := launchHerdr(ctx, bin, sock)
-	if err != nil {
-		n.logf("herdr: could not start: %v", err)
-		return err
-	}
-	if err := waitHerdr(ctx, sock, exited); err != nil {
-		n.logf("herdr: started but not ready: %v", err)
-		return err
-	}
-	n.logf("herdr: server running after %s", time.Since(start).Round(10*time.Millisecond))
-	n.hstart.SetStartedSocketLocked(sock)
-	return nil
+	c := h.Client()
+	return herdr.StartServer(resumeBuildDeps{n: n}, ctx, &n.hstart, c.Socket, c.Bin, c.Session, why)
 }
 
 // herdrAtStart starts herdr's server once the node serves, after a reboot where

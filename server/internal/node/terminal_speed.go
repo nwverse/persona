@@ -1,40 +1,21 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func claudeFastModel(model, version string, env procEnv) bool {
-	model, _, _ = strings.Cut(model, "[")
-	if i := strings.LastIndexAny(model, "-@"); i >= 0 && len(model[i+1:]) == 8 &&
-		strings.IndexFunc(model[i+1:], func(r rune) bool { return r < '0' || r > '9' }) == -1 {
-		model = model[:i]
-	}
-	if env.FastUnavailable {
-		return false
-	}
-	switch model {
-	case "claude-fable-5-2":
-		return versionAtLeast(version, [3]int{2, 1, 321})
-	case "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8":
-		// On Vertex, /fast can switch an Opus session to Fable.
-		return !env.Vertex && versionAtLeast(version, [3]int{2, 1, 205})
-	default:
-		return false
-	}
+	return termhost.FastModel(model, version, env.FastUnavailable, env.Vertex)
 }
 
 func (n *Node) terminalSpeedPane(id, pane string) bool {
@@ -167,53 +148,12 @@ func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string
 	}
 }
 
-// Only a native settings acknowledgment after typing counts. Read a bounded suffix because Claude may rewrite its
-// trailing metadata when it appends the command.
+// Only a native settings acknowledgment after typing counts. The bounded
+// transcript scan lives in termhost.SpeedRecorded.
 func terminalSpeedRecorded(path string, size int64, tier string, started time.Time) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	start := max(size-modelRecordMost, 0)
-	r := bufio.NewReader(io.NewSectionReader(f, start, size-start))
-	if start > 0 {
-		_, _ = r.ReadBytes('\n') // partial first record
-	}
-	for {
-		line, err := r.ReadBytes('\n')
-		if err != nil {
-			return false
-		}
-		s := transcript.SessionSpeed(line)
-		if s.Applied && s.Tier == tier && !s.At.Before(started.Truncate(time.Millisecond)) {
-			return true
-		}
-	}
+	return termhost.SpeedRecorded(path, size, tier, started)
 }
 
 func claudeTerminalSpeedRefusal(before, shown string) string {
-	lines := func(s string) []string {
-		return strings.Split(screen.Plain(s), "\n")
-	}
-	old := make(map[string]int)
-	clean := func(s string) string { return strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(s), "■•⎿")) }
-	for _, line := range lines(before) {
-		old[clean(line)]++
-	}
-	for _, line := range lines(shown) {
-		line = clean(line)
-		if old[line] > 0 {
-			old[line]--
-			continue
-		}
-		if strings.HasPrefix(line, "Fast mode ") {
-			if strings.HasPrefix(line, "Fast mode is not available") || strings.HasPrefix(line, "Fast mode has been disabled") ||
-				strings.HasPrefix(line, "Fast mode requires") || strings.HasPrefix(line, "Fast mode unavailable") ||
-				strings.HasPrefix(line, "Fast mode needs") {
-				return line
-			}
-		}
-	}
-	return ""
+	return termhost.TerminalSpeedRefusal(before, shown)
 }

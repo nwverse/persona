@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"os"
 
 	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -16,8 +17,12 @@ import (
 type resumeBuildDeps struct{ n *Node }
 
 var (
-	_ herdr.BuildDeps  = resumeBuildDeps{}
-	_ herdr.ResumeDeps = resumeBuildDeps{}
+	_ herdr.BuildDeps    = resumeBuildDeps{}
+	_ herdr.ResumeDeps   = resumeBuildDeps{}
+	_ herdr.BackfillDeps = resumeBuildDeps{}
+	_ herdr.FollowDeps   = resumeBuildDeps{}
+	_ herdr.RecoveryDeps = resumeBuildDeps{}
+	_ herdr.StartDeps    = resumeBuildDeps{}
 )
 
 func (d resumeBuildDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
@@ -162,3 +167,116 @@ func (d resumeBuildDeps) MarkDroppedResume(server string) {
 	}
 	d.n.droppedResume[server] = true
 }
+
+// --- BackfillDeps / FollowDeps: state, layout and settings seams ----------
+
+func (d resumeBuildDeps) StateView(id string) (herdr.BackfillState, bool) {
+	st, ok := d.n.state.get(id)
+	if !ok {
+		return herdr.BackfillState{}, false
+	}
+	return herdr.BackfillState{
+		PersonaTab: st.PersonaTab, Pane: st.Pane, Launcher: st.Launcher, Model: st.Model,
+		ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit,
+		DispatchReadonly: st.DispatchReadonly, PlanThen: st.PlanThen, ConfigDir: st.ConfigDir,
+		Cwd: st.Cwd, TaskInstructionFile: st.TaskInstructionFile, TaskInstructions: st.TaskInstructions,
+		TaskInstructionChannel: st.TaskInstructionChannel, MCPPolicy: st.MCPPolicy, StartedAt: st.StartedAt,
+	}, true
+}
+
+func (d resumeBuildDeps) PaneSession(pane string) string { return d.n.panes[pane] }
+
+func (d resumeBuildDeps) LayoutTabTokens() map[string]string {
+	out := map[string]string{}
+	for _, p := range d.n.layouts[host.Herdr].panes {
+		if tok := p.Tokens[personaTabToken]; tok != "" {
+			out[p.PaneID] = tok
+		}
+	}
+	return out
+}
+
+func (d resumeBuildDeps) TabMark(pane string) (string, bool) {
+	m, ok := d.n.herdrTabMarks[pane]
+	return m.id, ok
+}
+
+func (d resumeBuildDeps) OtherSession(a host.Agent) string { return otherSession(a) }
+func (d resumeBuildDeps) LauncherAgentType(name string) string {
+	return launcherAgentType(name)
+}
+
+func (d resumeBuildDeps) ClaudeStartSettings(ctx context.Context, launcher, kind, cwd string, profile ...string) (string, string) {
+	return d.n.claudeStartSettings(ctx, launcher, kind, cwd, profile...)
+}
+func (d resumeBuildDeps) ClaudePowerShellStartSettings(ctx context.Context, launcher, cwd, settings string) (string, error) {
+	return d.n.claudePowerShellStartSettings(ctx, launcher, cwd, settings)
+}
+func (d resumeBuildDeps) ClaudeModelArg(launcher, model string) string {
+	return d.n.claudeModelArg(launcher, model)
+}
+func (d resumeBuildDeps) ClaudeLoadsPlugins(ctx context.Context) bool {
+	return d.n.claudeLoadsPlugins(ctx)
+}
+func (d resumeBuildDeps) LiveRepliesPlugin(hooks string) string { return d.n.liveRepliesPlugin(hooks) }
+func (d resumeBuildDeps) ApplySpaceClaudeLaunch(ctx context.Context, launcher, cwd, settings string, dirs []string) (string, []string, error) {
+	return d.n.applySpaceClaudeLaunch(ctx, launcher, cwd, settings, dirs)
+}
+func (d resumeBuildDeps) ClaudeReadonlyStartSettings(settings string) (string, error) {
+	return d.n.claudeReadonlyStartSettings(settings)
+}
+func (d resumeBuildDeps) RestorePersonaTab(ctx context.Context, h herdr.ResumeReporter, pane, id string) {
+	d.n.restorePersonaTab(ctx, h.(*herdrHost), pane, id)
+}
+
+func (d resumeBuildDeps) IsDispatchReadonly(id string) bool { return d.n.isDispatchReadonly(id) }
+
+func (d resumeBuildDeps) UpdateClaudeStoredMode(id, storedMode string) {
+	if d.n.state == nil {
+		return
+	}
+	if st, ok := d.n.state.get(id); ok && st.Launcher != "" && (st.AppMode != storedMode || !st.AppModeExplicit) {
+		st.AppMode, st.AppModeExplicit = storedMode, true
+		d.n.state.put(id, st)
+	}
+}
+
+func (d resumeBuildDeps) PutAgyCompanion(convID string, st herdr.BackfillState, mode string) {
+	if d.n.state == nil {
+		return
+	}
+	d.n.state.put(convID, sessionState{
+		Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort,
+		AppMode: mode, StartedAt: st.StartedAt,
+	})
+}
+
+// --- RecoveryDeps: pane_not_found recycle seams ---------------------------
+
+func (d resumeBuildDeps) StrictRefresh(ctx context.Context, h herdr.RecoveryHost) error {
+	return d.n.refreshHostForPaneStrict(ctx, h.(*herdrHost), "")
+}
+
+func (d resumeBuildDeps) StartServer(ctx context.Context, h herdr.RecoveryHost, why string) error {
+	return d.n.startHerdr(ctx, h.(*herdrHost), why)
+}
+
+func (d resumeBuildDeps) Alive(ctx context.Context, sock string) bool { return herdrAlive(ctx, sock) }
+
+// --- StartDeps: classic server start seams -------------------------------
+
+func (d resumeBuildDeps) Probe(ctx context.Context, sock string) (bool, bool) {
+	return herdrProbe(ctx, sock)
+}
+func (d resumeBuildDeps) MkdirAll(dir string) error          { return os.MkdirAll(dir, 0o700) }
+func (d resumeBuildDeps) LockDir(dir string) (func(), error) { return lockHerdrDir(dir) }
+func (d resumeBuildDeps) FindBinary(ctx context.Context, bin string) string {
+	return findHerdr(ctx, bin)
+}
+func (d resumeBuildDeps) Launch(ctx context.Context, bin, sock string) (<-chan error, error) {
+	return launchHerdr(ctx, bin, sock)
+}
+func (d resumeBuildDeps) WaitReady(ctx context.Context, sock string, exited <-chan error) error {
+	return waitHerdr(ctx, sock, exited)
+}
+func (d resumeBuildDeps) SessionNote(session string) string { return sessionNote(session) }
