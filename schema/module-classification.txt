@@ -145,6 +145,7 @@ go server/internal/agentexec/codex/codexstart core
 go server/internal/agentexec/codex/codextakeover core
 go server/internal/agentexec/codex/traex core
 go server/internal/agentexec/light core
+go server/internal/agentexec/modelswitch core
 go server/internal/agentexec/remotedriver core
 go server/internal/agentexec/runtimereg core
 go server/internal/agentexec/termhost core
@@ -406,6 +407,7 @@ go server/internal/assistant/livesnapshot core
 go server/internal/assistant/localimage core
 go server/internal/assistant/localreport core
 go server/internal/assistant/logicalhistory core
+go server/internal/assistant/logicalhistory/logicalhistorytest core
 go server/internal/assistant/logicalrow core
 go server/internal/assistant/machinehandoff core
 go server/internal/assistant/machineresources core
@@ -678,6 +680,7 @@ go server/internal/botcard core
 go server/internal/botcard/diagramimage core
 go server/internal/botcard/overviewcard core
 go server/internal/botport core
+go server/internal/breakerreg core
 go server/internal/browsersite core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core
