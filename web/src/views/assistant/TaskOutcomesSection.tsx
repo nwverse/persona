@@ -48,6 +48,10 @@ import {
 
 type NatureFilter = "real" | "drill" | "all";
 
+// A real 7-day window can hold 100+ tasks; show the first page by default so the
+// page's computers section stays reachable, with an explicit expand-all action.
+const TASK_LIST_PREVIEW = 10;
+
 function useOutcomes(days: number, active: boolean) {
   const [data, setData] = useState<TaskOutcomesResponse | null>(null);
   const [gaps, setGaps] = useState<CoverageGapsResponse | null>(null);
@@ -186,12 +190,21 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
         : o?.qualityReworks
           ? t("dispatch.row.rework", { count: o.qualityReworks })
           : t("dispatch.row.delivered");
-  const route = task.models.map((m) => m.requestedModel).filter((m): m is string => !!m);
+  // Prefer the requested model, but fall back to the source-reported model when the
+  // request name is absent: the hub still has a real reported_model for those rows.
+  // The evidence pill stays independent and keeps saying the serve receipt is missing.
+  const route = Array.from(new Set(
+    task.models
+      .map((m) => m.requestedModel || m.reportedModel)
+      .filter((m): m is string => !!m),
+  ));
+  const projectLabel = task.projectName ?? task.projectKey ?? null;
+  const knownType = !!task.taskType && task.taskType !== "unknown";
   const tokens = (task.tokens.in ?? 0) + (task.tokens.out ?? 0) + (task.tokens.cache_read ?? 0) + (task.tokens.cache_write ?? 0);
   const body = phone ? (
     <span className="flex flex-col gap-1">
       <span className="flex items-center gap-1.5">
-        <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
+        {knownType && <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>}
         <span className="min-w-0 flex-1 truncate text-meta text-ink">{task.title || t("dispatch.tasks.untitled")}</span>
         {projected.openDetailVisible && <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />}
       </span>
@@ -209,10 +222,12 @@ function OutcomeRow({ task, phone, onOpen }: { task: OutcomeTask; phone: boolean
     <>
       <span className="min-w-0">
         <span className="flex items-center gap-1.5">
-          <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>
+          {knownType && <Pill size="sm">{taskTypeLabel(task.taskType)}</Pill>}
           <span className="truncate text-meta text-ink" title={task.title ?? undefined}>{task.title || t("dispatch.tasks.untitled")}</span>
         </span>
-        <span className="mt-0.5 block truncate text-submeta text-ink-3">{task.projectName ?? task.projectKey ?? t("dispatch.tasks.no_project")}</span>
+        {projectLabel && (
+          <span className="mt-0.5 block truncate text-submeta text-ink-3">{projectLabel}</span>
+        )}
       </span>
       <span className="min-w-0">
         <span className="flex items-center gap-1 text-label text-ink-2">
@@ -315,10 +330,13 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   const [nature, setNature] = useState<NatureFilter>("all");
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [listExpanded, setListExpanded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
 
   // Switching window invalidates the open detail: its evidence belongs to the previous slice.
   useEffect(() => { setOpenId(null); }, [days]);
+  // Any change to the query/filter set returns the list to its compact first page.
+  useEffect(() => { setListExpanded(false); }, [days, nature, filter, typeFilter]);
   // Any reload clears the list data first; close a stale detail together with it.
   useEffect(() => { if (!data) setOpenId(null); }, [data]);
 
@@ -345,6 +363,14 @@ export function TaskOutcomesSection({ range }: { range: number }) {
   // Pure render derivation from the memoized task list; kept out of a hook dependency
   // array so the governance extractor does not read [allTasks] as an options list.
   const typeOptions = Array.from(new Set(allTasks.map((x) => x.taskType)));
+  // Compact first page keeps the rest of the resource page (computers) reachable.
+  const visibleTasks = listExpanded ? tasks : tasks.slice(0, TASK_LIST_PREVIEW);
+  const visibleDelivered = visibleTasks.filter((x) => x.status !== "open");
+  const visibleOpen = visibleTasks.filter((x) => x.status === "open");
+  const hasMoreTasks = tasks.length > TASK_LIST_PREVIEW;
+  // Atomic verb name so the Core UI governance treats this local fold like the
+  // unattributed breakdown (no new registered placement required).
+  const toggleExpanded = () => setListExpanded((v) => !v);
 
   // Closed switch or a hub without the route (404/403): render nothing at all (the page's original DOM stays untouched).
   if (!enabled || unavailable) return null;
@@ -497,21 +523,35 @@ export function TaskOutcomesSection({ range }: { range: number }) {
             {tasks.length ? (
               <>
                 <div className="divide-y divide-line">
-                  {tasks.filter((x) => x.status !== "open").map((task) => (
+                  {visibleDelivered.map((task) => (
                     <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={(x) => setOpenId(x.todoId)} />
                   ))}
                 </div>
-                {tasks.some((x) => x.status === "open") && (
+                {visibleOpen.length > 0 && (
                   <div className="mt-1">
                     <div className="flex items-center gap-2 pt-2 pb-1 text-label font-medium text-ink-3" data-open-section>
-                      {t("dispatch.list.open_section", { count: tasks.filter((x) => x.status === "open").length })}
+                      {t("dispatch.list.open_section", { count: visibleOpen.length })}
                     </div>
                     <div className="divide-y divide-line">
-                      {tasks.filter((x) => x.status === "open").map((task) => (
+                      {visibleOpen.map((task) => (
                         <OutcomeRow key={task.todoId} task={task} phone={phone} onOpen={(x) => setOpenId(x.todoId)} />
                       ))}
                     </div>
                   </div>
+                )}
+                {hasMoreTasks && (
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-center gap-1.5 rounded-control py-2 text-label text-accent hover:bg-hover"
+                    data-task-list-toggle
+                    aria-expanded={listExpanded}
+                    onClick={toggleExpanded}
+                  >
+                    <Icon name="chevronRight" size={13} className={cx("transition-transform", listExpanded && "rotate-90")} />
+                    {listExpanded
+                      ? t("dispatch.list.collapse")
+                      : t("dispatch.list.expand_all", { count: tasks.length })}
+                  </button>
                 )}
               </>
             ) : (

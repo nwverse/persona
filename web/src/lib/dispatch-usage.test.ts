@@ -1,10 +1,17 @@
 // Contract v1 decoder and pure presentation rules (#33451, usage-contract.md). The hub owns attribution; the web must
 // fold `input` into `in`, keep null evidence null and never turn a zero denominator into 0%.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+// Intercept the HTTP boundary so the detail query-string contract is pinned exactly
+// (the real #33504 detail handler reads todo_id, not the list route's task_id).
+const apiMock = vi.hoisted(() => vi.fn());
+vi.mock("./api", () => ({ api: apiMock }));
+
 import {
   decodeCoverage,
   decodeDetail,
   decodeOutcomes,
+  fetchTaskOutcomeDetail,
 } from "./dispatch-usage";
 import {
   bareModel,
@@ -223,5 +230,17 @@ describe("presentation rules", () => {
 
   it("keeps cost unknown without a verifiable price", () => {
     expect(costText({ estimatedCost: null, costCurrency: null } as never)).toBe("费用不可核账");
+  });
+});
+
+describe("task outcome detail query contract", () => {
+  it("sends todo_id (not the list task_id) to the detail route", async () => {
+    apiMock.mockResolvedValueOnce({ usage: { todo_id: "todo_1", task: sample.tasks[0] } });
+    await fetchTaskOutcomeDetail("todo_1", { days: 7 });
+    const url = String(apiMock.mock.calls[0]?.[0] ?? "");
+    expect(url).toContain("/usage/task-outcomes/detail");
+    expect(url).toContain("todo_id=todo_1");
+    expect(url).not.toContain("task_id=");
+    expect(url).toContain("days=7");
   });
 });

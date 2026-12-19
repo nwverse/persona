@@ -367,6 +367,9 @@ export interface OutcomeQuery {
   agent?: string;
   projectKey?: string;
   taskId?: string;
+  // The detail route (#33504) identifies the task with todo_id, unlike the list
+  // filter which uses task_id. Kept separate so the two contracts never collide.
+  todoId?: string;
   includeOpen?: boolean;
   limit?: number;
   cursor?: string;
@@ -386,6 +389,7 @@ function queryString(q: OutcomeQuery): string {
   if (q.agent) p.set("agent", q.agent);
   if (q.projectKey) p.set("project_key", q.projectKey);
   if (q.taskId) p.set("task_id", q.taskId);
+  if (q.todoId) p.set("todo_id", q.todoId);
   if (q.includeOpen !== undefined) p.set("include_open", q.includeOpen ? "true" : "false");
   if (q.limit !== undefined) p.set("limit", String(q.limit));
   if (q.cursor) p.set("cursor", q.cursor);
@@ -559,7 +563,8 @@ export async function fetchTaskOutcomeDetail(
   todoId: string,
   q: Pick<OutcomeQuery, "days" | "from" | "to" | "zone" | "cutoffAt" | "signal"> = {},
 ): Promise<TaskDetailResponse | null> {
-  const params: OutcomeQuery = { ...q, taskId: todoId };
+  // The detail handler (#33504) reads todo_id; do not send the list route's task_id.
+  const params: OutcomeQuery = { ...q, todoId };
   try {
     const res = await api<{ usage?: unknown }>(`${TASK_OUTCOMES_DETAIL_PATH}${queryString(params)}`, { signal: q.signal });
     return decodeDetail(res.usage);

@@ -476,3 +476,100 @@ describe("TaskOutcomesSection unattributed breakdown", () => {
     expect(detail.querySelector("[data-coverage-unknown-row]")).not.toBeNull();
   });
 });
+
+describe("TaskOutcomesSection real-hub row fidelity", () => {
+  it("falls back to reported_model when requested_model is absent but keeps the missing-receipt pill", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: "t_reported", nature: "unknown", task_type: "unknown",
+        project_name: undefined, project_key: undefined,
+        models: [{
+          requested_model: null, requested_effort: null,
+          reported_model: "agy-neon-medium", served_model: null, served_effort: null,
+          evidence: "none", requests: 1,
+          tokens: { input: 1000, output: 200 },
+        }],
+      }],
+      open_tasks: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_reported]")).not.toBeNull());
+    const row = host.querySelector("[data-task-row=t_reported]")!;
+    expect(row.textContent).toContain("agy-neon-medium");
+    expect(row.textContent).not.toContain("未知模型");
+    // The source-reported name is not a verified serve receipt: the pill stays honest.
+    expect(row.textContent).toContain("缺回执");
+  });
+
+  it("omits the unknown-type pill and the empty project subline", async () => {
+    hub.fixture = {
+      ...OUTCOMES_FIXTURE,
+      tasks: [{
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: "t_unknown_ui", nature: "unknown", task_type: "unknown",
+        project_name: null, project_key: null,
+      }],
+      open_tasks: [],
+    };
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelector("[data-task-row=t_unknown_ui]")).not.toBeNull());
+    const row = host.querySelector("[data-task-row=t_unknown_ui]")!;
+    expect(row.textContent).not.toContain("未知分类");
+    expect(row.textContent).not.toContain("无项目");
+  });
+});
+
+describe("TaskOutcomesSection list preview", () => {
+  function manyTasks(n: number) {
+    return {
+      ...OUTCOMES_FIXTURE,
+      tasks: Array.from({ length: n }, (_, i) => ({
+        ...OUTCOMES_FIXTURE.tasks[0],
+        todo_id: `t_bulk_${i}`,
+        title: `Bulk task ${i}`,
+        nature: "unknown",
+      })),
+      open_tasks: [],
+    };
+  }
+
+  it("shows only the first 10 rows with an expand-all control, then expands and collapses", async () => {
+    hub.fixture = manyTasks(12);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    const toggle = host.querySelector<HTMLButtonElement>("[data-task-list-toggle]")!;
+    expect(toggle.textContent).toContain("展开全部 12 条任务");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-task-row=t_bulk_10]")).toBeNull();
+
+    await act(async () => toggle.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(12));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toContain("收起任务列表");
+
+    await act(async () => toggle.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-row=t_bulk_10]")).toBeNull();
+  });
+
+  it("does not add the toggle for ten or fewer tasks", async () => {
+    hub.fixture = manyTasks(10);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-list-toggle]")).toBeNull();
+  });
+
+  it("resets the preview to collapsed when the window changes", async () => {
+    hub.fixture = manyTasks(12);
+    await show(<TaskOutcomesSection range={2} />);
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-task-list-toggle]")!.click());
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(12));
+    // Switch window (7d -> today); the effect resets expansion and reloads.
+    await act(async () => root.render(<TaskOutcomesSection range={0} />));
+    await vi.waitFor(() => expect(host.querySelectorAll("[data-task-row]").length).toBe(10));
+    expect(host.querySelector("[data-task-list-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+  });
+});
