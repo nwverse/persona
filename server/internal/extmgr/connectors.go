@@ -102,7 +102,7 @@ const subscriptionKickWait = 10 * time.Second
 func (h *Manager) callConnector(ctx context.Context, by asker, name string, args json.RawMessage) proto.ToolResult {
 	h.requestLarkCLIRecovery(ctx)
 	// Same-source /agent duplicate guard: refuse before PrepareCall so no phone
-	// approval card is opened and nothing is sent twice (#34956).
+	// approval card is opened and nothing is sent twice (#35082).
 	if res, blocked := h.sourceChatSendRefusal(ctx, by, name, args); blocked {
 		return res
 	}
