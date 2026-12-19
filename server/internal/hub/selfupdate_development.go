@@ -409,7 +409,7 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 		manifest.Edition = m.Edition
 		copy.Manifest = &manifest
 		copy.Development = &candidate
-		r = &copy
+		r = update.RefreshDevelopmentResolveFloors(&copy, r)
 	}
 	for _, record := range u.settings.History {
 		if record.Source == "web-dev" && record.Commit == candidate.Commit && record.Result == "rolled_back" {
@@ -650,20 +650,6 @@ func (u *updater) developmentTopology() error {
 		return i18n.Err("hub-selfupdate.err_development_topology")
 	}
 	return nil
-}
-
-func pendingSource(p update.Pending) string {
-	if p.Development != nil {
-		return "web-dev"
-	}
-	return "release"
-}
-
-func pendingCommit(p update.Pending) string {
-	if p.Development != nil {
-		return p.Development.Commit
-	}
-	return ""
 }
 
 // detachDevelopmentWeb makes the newly embedded Web authoritative. Keep a local
