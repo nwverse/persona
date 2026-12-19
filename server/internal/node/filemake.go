@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -188,7 +189,13 @@ func (n *Node) writeText(p fileMakeParams) (*fileWritten, error) {
 	if err := n.writable(real); err != nil {
 		return nil, err
 	}
-	if !p.Force && fileRevision(st) != p.Revision {
+	if !machinefile.EditCASAllowed(machinefile.EditCASInput{
+		Force:           p.Force,
+		OpenedRevision:  p.Revision,
+		CurrentRevision: fileRevision(st),
+	}) {
+		// Revision drifted: accept only when the bytes still hash to what the
+		// editor opened (a touch changed the mtime but not the content).
 		if p.SHA256 == "" || !sameHash(real, p.SHA256) {
 			return nil, errChanged(st)
 		}
