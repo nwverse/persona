@@ -7,7 +7,7 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
-import { defaultManager, otherManager, stampedHeaders, useKnownDefault } from "../lib/manager-choice";
+import { defaultManager, otherManager, ownerHeaders, useKnownDefault } from "../lib/manager-choice";
 import { base64File, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
 import { MAX_PICTURE_SOURCE } from "../lib/image-limits";
 import { safeDraftRemove, safeDraftWrite, type DraftImage } from "../lib/drafts";
@@ -129,6 +129,9 @@ interface DriveRoot { path: string; label: string }
 
 type NewAgentProps = { open: boolean; onClose: () => void; preset?: NewAgentPreset | null };
 
+const AUTO_MACHINE_MODE_KEY = "new.machine.mode";
+const autoMachinePreference = () => localStorage.getItem(AUTO_MACHINE_MODE_KEY) !== "manual";
+
 /** Dispatch-consistent machine resource snapshot used only by the NewAgent computer picker. */
 interface DispatchMachineResources extends MachineResources {
   auto_machine_id: string;
@@ -140,8 +143,7 @@ function parseDispatchMachineResources(raw: unknown): DispatchMachineResources |
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   if (!Array.isArray(rec.machines)) return null;
-  const hasDispatchFields = typeof rec.auto_machine_id === "string" || Array.isArray(rec.recommendations);
-  if (!hasDispatchFields) return null;
+  if (typeof rec.auto_machine_id !== "string") return null;
   const parsed = parsePlacementRecommendResponse({
     recommendations: Array.isArray(rec.recommendations) ? rec.recommendations : [],
   });
@@ -242,7 +244,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const none = loaded && machines.length === 0;
   const adding = useAddComputer();
   const [mid, setRawMid] = useState(() => localStorage.getItem("new.machine") ?? "");
-  const [autoMachine, setAutoMachine] = useState(() => !preset?.machineId && !preset?.workspace);
+  const [autoMachine, setAutoMachine] = useState(() => !preset?.machineId && !preset?.workspace && autoMachinePreference());
   const autoMachineRef = useRef(autoMachine);
   autoMachineRef.current = autoMachine;
   const picked = online.find((m) => m.id === mid);
@@ -365,6 +367,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const typing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(typing.current), []);
   const typeCwd = (text: string) => {
+    // A folder entered while Auto is pending binds this opening to the current computer, without changing the saved mode.
+    if (autoMachineRef.current) {
+      autoMachineRef.current = false;
+      setAutoMachine(false);
+    }
     pickCwd(text);
     setFolderView("browse");
     clearTimeout(typing.current);
@@ -383,6 +390,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Single-state folder navigation (#14595): navigating in the picker always keeps cwd, breadcrumbs, and subfolders in lockstep.
   const navigateFolder = (dir: string) => {
     clearTimeout(typing.current);
+    if (autoMachineRef.current) {
+      autoMachineRef.current = false;
+      setAutoMachine(false);
+    }
     const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
     pickCwd(next);
     setBrowse(next);
@@ -430,22 +441,26 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const continuationTodo = preset?.continuation?.todo;
   const manager = pickedMachine?.manager || knownDefault || defaultManager();
   const purposeManager = otherManager(pickedMachine?.manager);
-  const dispatchHeaders = useMemo(() => stampedHeaders(purposeManager), [purposeManager]);
+  // A continuation can name another assistant's computer while this page shows a different assistant. With no picked
+  // computer, leave routing implicit so an ordinary new Agent still reads the current assistant's fleet.
+  const dispatchHeaders = useMemo(() => pickedMachine ? ownerHeaders(pickedMachine.manager) : undefined, [pickedMachine]);
   const dispatchState = useDispatchMachineResources({ enabled: open && !none, headers: dispatchHeaders });
   const dispatchData = dispatchState.data;
   const dispatchRecs = dispatchData?.recommendations;
   const autoTargetId = dispatchData?.auto_machine_id && online.some((m) => m.id === dispatchData.auto_machine_id)
     ? dispatchData.auto_machine_id
     : "";
-  const setMid = (next: string) => {
+  const setMid = (next: string, rememberMode = true) => {
     if (next === AUTO_MACHINE) {
       autoMachineRef.current = true;
       setAutoMachine(true);
+      if (rememberMode) localStorage.setItem(AUTO_MACHINE_MODE_KEY, "auto");
       if (autoTargetId) setRawMid(autoTargetId);
       return;
     }
     autoMachineRef.current = false;
     setAutoMachine(false);
+    if (rememberMode) localStorage.setItem(AUTO_MACHINE_MODE_KEY, "manual");
     localStorage.setItem("new.machine", next);
     setRawMid(next);
   };
@@ -608,14 +623,16 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     presetCwd.current = null;
     setWorkspacePicked(false);
     if (!preset) {
-      autoMachineRef.current = true;
-      setAutoMachine(true);
+      const automatic = autoMachinePreference();
+      autoMachineRef.current = automatic;
+      setAutoMachine(automatic);
       setWorkspace(null);
       return;
     }
     if (!preset.workspace && !preset.machineId) {
-      autoMachineRef.current = true;
-      setAutoMachine(true);
+      const automatic = autoMachinePreference();
+      autoMachineRef.current = automatic;
+      setAutoMachine(automatic);
     }
     if (preset.prompt) {
       promptRevision.current++;
@@ -635,13 +652,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       manager: target.manager ?? (getState().machines.find((m) => m.id === target.machineId)?.manager || defaultManager()) } : null);
     if (target) {
       presetCwd.current = { mid: target.machineId, cwd: target.cwd };
-      setMid(target.machineId);
+      setMid(target.machineId, false);
       pickCwd(target.cwd);
       setInWorktree(false);
       return;
     }
     if (preset.machineId) {
-      setMid(preset.machineId);
+      setMid(preset.machineId, false);
       if (preset.cwd !== undefined) {
         presetCwd.current = { mid: preset.machineId, cwd: preset.cwd };
         pickCwd(preset.cwd);
