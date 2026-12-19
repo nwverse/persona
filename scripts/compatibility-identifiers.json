@@ -1713,6 +1713,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "integrations/antigravity/test/queue-handoff.test.js": {
+      "reason": "Regression fixture verifies a mismatched legacy closing context tag is rejected from typed resources.",
+      "tokens": [
+        "jarvis-context"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "integrations/runtime-sdk/lib/items.js": {
       "reason": "Runtime SDK content parser recognizes the legacy context block marker.",
       "tokens": [
