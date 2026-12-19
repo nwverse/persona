@@ -158,6 +158,9 @@ func Handler(o Options) (http.Handler, error) {
 			answerManagerOffline(w)
 			return
 		}
+		// Go's HTTP/1 server would close the body as the answer starts, while the proxy may still read it once more
+		// to see it end, and the answer was then cut off (#28352).
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), connKey{}, connAt{conn})))
 	}), nil
 }

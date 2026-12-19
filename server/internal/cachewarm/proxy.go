@@ -108,6 +108,9 @@ func NewWithProxy(session, upstream string, proxy func(*http.Request) (*url.URL,
 			http.NotFound(w, r)
 			return
 		}
+		// Go's HTTP/1 server would close the body as an HTTP/1 upstream's answer starts, while the proxy may still
+		// read it once more to see it end, and the answer was then cut off (#28352).
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		rp.ServeHTTP(w, r)
 	})}
 	go func() { _ = p.server.Serve(ln) }()

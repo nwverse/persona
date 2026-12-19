@@ -1272,6 +1272,9 @@ func (h *Manager) serveNodeExtensionHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Del("Cache-Control")
 	h.setCallerHeaders(r) // who is calling, as for the extension on the hub's machine (extension_caller.go)
+	// relayServer would close the body as the answer starts, while the proxy may still read it once more to see it
+	// end, and the answer was then cut off (#28352).
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	proxy.ServeHTTP(w, r)
 }
 
