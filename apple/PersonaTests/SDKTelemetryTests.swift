@@ -32,14 +32,17 @@ struct SDKTelemetryTests {
     /// The envelope's header and its items as (type, payload object), reading each length as the server does.
     private func read(_ data: Data) throws -> (header: [String: Any], items: [(String, [String: Any])]) {
         var r = try #require(SDKEnvelope.Reader(data))
-        let header = try #require(try JSONSerialization.jsonObject(with: try #require(r.line())) as? [String: Any])
+        let first = r.line() ?? Data()
+        let header = try #require(try JSONSerialization.jsonObject(with: first) as? [String: Any])
         var items: [(String, [String: Any])] = []
         while let line = r.line(), !line.isEmpty {
             let h = try #require(try JSONSerialization.jsonObject(with: line) as? [String: Any])
             let length = try #require(h["length"] as? Int)
-            let payload = try #require(r.bytes(length))
+            let bytes = r.bytes(length)
+            let payload = try #require(bytes)
             r.skipNewline()
-            items.append((h["type"] as? String ?? "", try #require(try JSONSerialization.jsonObject(with: payload) as? [String: Any])))
+            let body = try #require(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            items.append((h["type"] as? String ?? "", body))
         }
         return (header, items)
     }
@@ -96,7 +99,8 @@ struct SDKTelemetryTests {
 
     @Test func breadcrumbsKeepScreensAndTheAppsOwnMarksOnly() throws {
         let data = envelope(["event_id": "e"], [(["type": "event"], json(event), true)])
-        let e = try #require(try read(try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))).items.first?.1)
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+        let e = try #require(try read(scrubbed).items.first?.1)
         let crumbs = try #require((e["breadcrumbs"] as? [String: Any])?["values"] as? [[String: Any]])
         #expect(crumbs.map { $0["category"] as? String } == ["navigation", "ui.lifecycle", "persona.check"])
         #expect(crumbs[0]["data"] as? [String: String] == ["screen": "agents"])

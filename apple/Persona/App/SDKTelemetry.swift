@@ -261,7 +261,7 @@ nonisolated final class EnvelopeProtocol: URLProtocol, @unchecked Sendable {
     /// An envelope larger than this is not read: the server takes at most 1 MiB.
     static let maxBody = 4 * 1024 * 1024
 
-    private let task = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let sending = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == SDKTelemetry.host }
 
@@ -271,24 +271,34 @@ nonisolated final class EnvelopeProtocol: URLProtocol, @unchecked Sendable {
         let request = request
         let body = Self.body(of: request)
         let encoding = request.value(forHTTPHeaderField: "Content-Encoding")
-        let sending = Task.detached(priority: .utility) { [self] in
+        let url = request.url
+        // The loading system keeps the protocol until it finishes or stops loading; its client takes calls from any thread.
+        nonisolated(unsafe) let owner = self
+        let task = Task.detached(priority: .utility) {
             let answer = await SDKTelemetry.send(body, encoding: encoding)
-            guard !Task.isCancelled, let url = request.url else { return }
-            switch answer {
-            case let .response(status, headers):
-                guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: Data())
-                client?.urlProtocolDidFinishLoading(self)
-            case .retry:
-                client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
-            }
+            guard !Task.isCancelled else { return }
+            owner.finish(answer, url: url)
         }
-        task.withLock { $0 = sending }
+        sending.withLock { $0 = task }
+    }
+
+    /// Tells the SDK the answer: an HTTP response with its headers, or a failure that keeps the envelope.
+    private func finish(_ answer: SDKTelemetry.Answer, url: URL?) {
+        switch answer {
+        case let .response(status, headers):
+            guard let url, let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else {
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+        case .retry:
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+        }
     }
 
     override func stopLoading() {
-        task.withLock { $0?.cancel() }
+        sending.withLock { $0?.cancel() }
     }
 
     /// The request's body: its data, or what its stream holds (a session hands a protocol the body as a stream).
