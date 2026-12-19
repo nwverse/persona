@@ -11,7 +11,7 @@ import (
 
 // The plugin goes into the user's ~/.claude and the directory the node's environment names, never a profile of
 // Persona's own under its data directory.
-func TestW10C1PluginDirs(t *testing.T) {
+func TestClaudePluginDirs(t *testing.T) {
 	home := filepath.Join(string(filepath.Separator), "home", "me")
 	data := filepath.Join(home, ".persona")
 	def := filepath.Join(home, ".claude")
@@ -33,7 +33,7 @@ func TestW10C1PluginDirs(t *testing.T) {
 }
 
 // The desktop app's own CLIs, newest version first, in both layouts.
-func TestW10C1DesktopCLIs(t *testing.T) {
+func TestClaudeDesktopCLIs(t *testing.T) {
 	home := t.TempDir()
 	dirs := desktop.DataDirs("windows", home)
 	for _, p := range []string{
@@ -64,7 +64,7 @@ func TestW10C1DesktopCLIs(t *testing.T) {
 
 // A config directory is in use when a Claude Code process runs with it: by CLAUDE_CONFIG_DIR, or ~/.claude for one
 // that sets none.
-func TestW10C1ConfigDirInUse(t *testing.T) {
+func TestClaudeConfigDirInUse(t *testing.T) {
 	home := t.TempDir()
 	def, profile, idle := filepath.Join(home, ".claude"), filepath.Join(home, "profiles", "work"), filepath.Join(home, "profiles", "idle")
 	for _, d := range []string{def, profile, idle} {
