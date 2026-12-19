@@ -379,14 +379,6 @@ func (e *memoryKB) HubTranscript(id string) (rw.HubTranscript, error) {
 	return e.HubTranscriptLocked(rw.ID(id))
 }
 
-func (e *memoryKB) RecordingSegments(id rw.ID) []kbwire.RecordingSegment {
-	segs, err := writersOf(e).RecordOf(string(id))
-	if err != nil {
-		e.s.t.Errorf("RecordOf: %v", err)
-	}
-	return segs
-}
-
 func (e *memoryKB) UpdateMeetingLocked(id rw.ID, fn func(*rw.Meeting, rw.Recording) error) (rw.Meeting, []rw.MeetingPart, error) {
 	if e.Tombstoned(id) {
 		return rw.Meeting{}, nil, rw.ErrRecordingDeleted
@@ -518,27 +510,6 @@ func (e *memoryKB) PutPhotoBook(id rw.ID, b *rw.PhotoBook, _ time.Time, _ *time.
 	return e.put(id, "photos.json", b)
 }
 
-func (e *memoryKB) PhotoTexts(raw string) []rw.PhotoText {
-	b, _ := e.memPhotoBook(rw.ID(raw))
-	var out []rw.PhotoText
-	for _, p := range b.Photos {
-		out = append(out, p.Words())
-	}
-	return out
-}
-
-func (e *memoryKB) PhotoImage(raw string, n int) (string, []byte, error) {
-	id := rw.ID(raw)
-	b, _ := e.memPhotoBook(id)
-	i := b.Index(n)
-	if i < 0 {
-		return "", nil, rw.ErrPhotoNotFound
-	}
-	p := b.Photos[i]
-	data, err := os.ReadFile(filepath.Join(e.Path(id, rw.DirAttachments), p.FileName()))
-	return p.Mime, data, err
-}
-
 func (e *memoryKB) memArtifactBook(id rw.ID) (rw.ArtifactBook, error) {
 	b := rw.ArtifactBook{Next: 1}
 	err := e.read(id, "artifacts.json", &b)
@@ -547,18 +518,6 @@ func (e *memoryKB) memArtifactBook(id rw.ID) (rw.ArtifactBook, error) {
 
 func (e *memoryKB) PutArtifactBook(id rw.ID, b *rw.ArtifactBook, _ time.Time, _ *time.Location) error {
 	return e.put(id, "artifacts.json", b)
-}
-
-func (e *memoryKB) ArtifactImage(raw string, n int) (string, []byte, error) {
-	id := rw.ID(raw)
-	b, _ := e.memArtifactBook(id)
-	i := b.Index(n)
-	if i < 0 {
-		return "", nil, kbwire.ErrNotFound
-	}
-	a := b.Artifacts[i]
-	data, err := os.ReadFile(filepath.Join(e.Path(id, rw.DirAttachments), a.FileName()))
-	return a.Mime, data, err
 }
 
 func (e *memoryKB) FilterMeetingDocument(content string, _ ...string) (string, bool) {
@@ -575,18 +534,17 @@ func (e *memoryKB) Model(rw.Purpose) rw.Model {
 	return e.s.meetingModel
 }
 
-func (e *memoryKB) TranscriptionReady() bool                  { return e.s.transcriptionReady() }
-func (e *memoryKB) RecordingName(r *rw.Recording) string      { return r.Title }
-func (e *memoryKB) ReadDayRecap(string) (*rw.DayRecap, error) { return nil, kbwire.ErrNotFound }
-func (e *memoryKB) HasModel() bool                            { return true }
-func (e *memoryKB) EarlierMeetings() bool                     { return false }
-func (e *memoryKB) AudioDays() int                            { return 14 }
-func (e *memoryKB) RecordingDays() int                        { return 14 }
-func (e *memoryKB) Zone() *time.Location                      { return time.Local }
-func (e *memoryKB) Now() time.Time                            { return time.Now() }
-func (e *memoryKB) DayRecapClock() (rw.Clock, bool)           { return rw.Clock{}, false }
-func (e *memoryKB) OutputLang(*rw.Recording) rw.Language      { return "en" }
-func (e *memoryKB) WritingOwner(rw.Language) rw.Owner         { return rw.Owner{} }
+func (e *memoryKB) TranscriptionReady() bool             { return e.s.transcriptionReady() }
+func (e *memoryKB) RecordingName(r *rw.Recording) string { return r.Title }
+func (e *memoryKB) HasModel() bool                       { return true }
+func (e *memoryKB) EarlierMeetings() bool                { return false }
+func (e *memoryKB) AudioDays() int                       { return 14 }
+func (e *memoryKB) RecordingDays() int                   { return 14 }
+func (e *memoryKB) Zone() *time.Location                 { return time.Local }
+func (e *memoryKB) Now() time.Time                       { return time.Now() }
+func (e *memoryKB) DayRecapClock() (rw.Clock, bool)      { return rw.Clock{}, false }
+func (e *memoryKB) OutputLang(*rw.Recording) rw.Language { return "en" }
+func (e *memoryKB) WritingOwner(rw.Language) rw.Owner    { return rw.Owner{} }
 func (e *memoryKB) DayAudioDeadlineLocked(id rw.ID) (time.Time, error) {
 	raw, err := os.ReadFile(filepath.Join(e.s.kbDir, rw.KindRecording, string(id),
 		string(rw.DirAttachments), rw.DirAudio, rw.DayAudioDeadlineFile))
