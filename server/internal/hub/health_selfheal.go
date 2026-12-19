@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/healthsignal"
+	"github.com/nwverse/persona/server/internal/db/lockhealth"
 )
 
 // EnvSelfHealAutoRestart controls whether threshold 4 of the four-threshold hysteresis circuit
@@ -457,7 +457,7 @@ func (h *Hub) probeHubDB(ctx context.Context) hubDeepSection {
 	}
 	if waits, err := hdb.LockWaits(pctx, 0); err == nil {
 		sec.DBLockWaiting = len(waits)
-		sec.DBLockWaitRows = healthsignal.LockWaitViews(waits)
+		sec.DBLockWaitRows = lockhealth.LockWaitViews(waits)
 	}
 	return sec
 }
@@ -479,7 +479,7 @@ func (h *Hub) probeManagerHealthDeep(ctx context.Context) (assistantwire.HealthD
 }
 
 func managerReportSaturated(rep assistantwire.HealthDeepReport) (bool, string) {
-	return healthsignal.Manager(rep)
+	return lockhealth.Manager(rep)
 }
 
 func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthDeepResponse, bool, error) {
@@ -503,7 +503,7 @@ func (h *Hub) probeDeepHealth(ctx context.Context, advanceCircuit bool) (healthD
 		}
 	}
 	if !mgrSaturated && hubSec.DBReachable {
-		if lockReason := healthsignal.LockReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows); lockReason != "" {
+		if lockReason := lockhealth.LockReason(hubSec.DBLockWaiting, hubSec.DBLockWaitRows); lockReason != "" {
 			mgrSaturated, reason = true, "hub_"+lockReason
 		}
 	}

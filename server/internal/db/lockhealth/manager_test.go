@@ -1,4 +1,4 @@
-package healthsignal
+package lockhealth_test
 
 import (
 	"testing"
@@ -18,7 +18,7 @@ func TestManagerLockWaitsSaturateWithoutPoolExhaustion(t *testing.T) {
 			{AgeSeconds: 1, Query: `UPDATE settings SET value = $1`},
 		},
 	}
-	saturated, reason := Manager(rep)
+	saturated, reason := lockhealth.Manager(rep)
 	if !saturated || reason != "manager_"+lockhealth.ReasonCriticalTable {
 		t.Fatalf("Manager(settings lock) = (%v, %q), want saturation", saturated, reason)
 	}
@@ -33,7 +33,7 @@ func TestManagerOrdinaryLockWaitDoesNotSaturate(t *testing.T) {
 			{AgeSeconds: 1, Query: `UPDATE todos SET done = true WHERE id = $1`},
 		},
 	}
-	if saturated, reason := Manager(rep); saturated || reason != "" {
+	if saturated, reason := lockhealth.Manager(rep); saturated || reason != "" {
 		t.Fatalf("Manager(short ordinary wait) = (%v, %q), want healthy", saturated, reason)
 	}
 }
