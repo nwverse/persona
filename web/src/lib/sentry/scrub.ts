@@ -142,14 +142,29 @@ export function scrubSpan(span: StreamedSpan, s: Scrubbers): StreamedSpan {
   for (const key of Object.keys(attrs)) {
     const v = attrs[key];
     if (DROPPED_ATTRIBUTE.test(key)) delete attrs[key];
-    else if (typeof v === "string") attrs[key] = URL_ATTRIBUTE.test(key) ? urlTemplate(v, s) : s.scrubText(v);
+    else if (typeof v === "string") attrs[key] = URL_ATTRIBUTE.test(key) ? urlTemplate(v, s) : hostless(s.scrubText(v), s);
   }
   if (op === "http.client") span.name = `${method} ${urlTemplate(url, s)}`;
   else if (op === "pageload" || op === "navigation") span.name = PAGE.test(span.name) ? span.name : s.page(span.name);
   else if (op.startsWith("ui.interaction") || op.startsWith("ui.action")) span.name = op;
-  else if (op.startsWith("resource.")) span.name = urlTemplate(span.name, s);
-  else span.name = s.scrubText(span.name);
+  else if (op.startsWith("resource.")) span.name = urlTemplate(url || span.name, s);
+  else span.name = hostless(s.scrubText(span.name), s);
+  // a segment is named as its root span now is (the SDK names a request's by its method and the server's host)
+  if (span.is_segment && "sentry.segment.name" in attrs) attrs["sentry.segment.name"] = span.name;
   return span;
+}
+
+/** text without the page's own host or any IPv4 address in it. */
+function hostless(text: string, s: Scrubbers): string {
+  let host = "";
+  let hostname = "";
+  try {
+    ({ host, hostname } = new URL(s.origin));
+  } catch {
+    // no origin: only addresses go
+  }
+  for (const h of [host, hostname]) if (h) text = text.split(h).join("<host>");
+  return text.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, "<host>");
 }
 
 /** A page's type as lib/rum/names.ts names it ("assistant", "session.chat", "settings/labs"). */

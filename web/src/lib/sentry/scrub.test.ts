@@ -115,6 +115,14 @@ describe("scrubSpan", () => {
     expect(scrubSpan(span("/sessions/m/s", { "sentry.op": "pageload" }), s).name).toBe("session.chat");
   });
 
+  it("names a resource by its file and a request's own segment by its scrubbed name, with no host or address left", () => {
+    expect(scrubSpan(span("main-P3jYeJwi.js", { "sentry.op": "resource.script", "url.full": "https://hub.example.com/assets/main-P3jYeJwi.js" }), s).name).toBe("/assets/main-P3jYeJwi.js");
+    const own = scrubSpan({ ...span("GET https://hub.example.com/api/v1/inbox", { "sentry.op": "http.client", "url.full": "https://hub.example.com/api/v1/inbox", "sentry.segment.name": "GET hub.example.com" }), is_segment: true }, s);
+    expect(own.attributes["sentry.segment.name"]).toBe("GET /api/v1/inbox");
+    const child = scrubSpan(span("Main UI thread blocked", { "sentry.op": "ui.long-animation-frame", "sentry.segment.name": "GET hub.example.com:8443 via 192.0.2.10:18660" }), s);
+    expect(child.attributes["sentry.segment.name"]).toBe("GET <host>:8443 via <host>");
+  });
+
   it("keeps a long frame's script by path and never its invoker", () => {
     const out = scrubSpan(span("Main UI thread blocked", {
       "sentry.op": "ui.long-animation-frame",
