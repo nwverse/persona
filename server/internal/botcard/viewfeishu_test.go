@@ -74,7 +74,7 @@ func TestViewFeishuCardPieAndAreaMapping(t *testing.T) {
 	// candlestick has no safe Feishu mapping: a valid candle still compiles to no element.
 	candle := parseTestView(t, `{"fallback":"f","sections":[{"items":[{"type":"chart","kind":"candlestick","series":[{"points":[
 		{"label":"a","value":2,"open":1,"high":3,"low":0.5,"close":2},{"label":"b","value":3,"open":2,"high":4,"low":1,"close":3}]}]}]}]}`)
-	if els := ViewFeishuElements(candle); len(els) != 0 {
+	if els := ViewFeishuElements(candle, nil); len(els) != 0 {
 		t.Fatalf("candlestick should be skipped, got %v", els)
 	}
 }
@@ -103,7 +103,7 @@ func TestViewFeishuCardStats(t *testing.T) {
 
 func TestViewFeishuCardMetricShorthand(t *testing.T) {
 	v := parseTestView(t, `{"fallback":"f","sections":[{"items":[{"type":"metric","label":"当前","value":"42%"}]}]}`)
-	els := ViewFeishuElements(v)
+	els := ViewFeishuElements(v, nil)
 	if len(els) != 1 {
 		t.Fatalf("got %d elements", len(els))
 	}
@@ -173,21 +173,39 @@ func TestViewFeishuCardBoundsAndEscaping(t *testing.T) {
 		t.Fatalf("columns = %d, want %d", cols, viewFeishuMaxStats)
 	}
 
-	// table rows capped with an omitted indicator (direct struct to stay within schema limits).
+	// wide table rows are capped by the cell-component budget with an omitted indicator.
+	tcols := make([]wire.TableColumn, 8)
+	for i := range tcols {
+		tcols[i] = wire.TableColumn{Title: "c"}
+	}
 	rows := make([][]string, 40)
 	for i := range rows {
-		rows[i] = []string{"v"}
+		rows[i] = []string{"v", "v", "v", "v", "v", "v", "v", "v"}
 	}
 	c = ViewFeishuCard(&wire.View{
 		Fallback: "f",
 		Sections: []wire.Section{{Items: []wire.Component{{
 			Type:    wire.ComponentTable,
-			Columns: []wire.TableColumn{{Title: "a"}},
+			Columns: tcols,
 			Rows:    rows,
 		}}}},
 	})
-	if c == nil || !strings.Contains(c.JSON(), "… +10") {
-		t.Fatalf("expected omitted-row marker, got %v", c)
+	if c == nil || !strings.Contains(c.JSON(), "… +27") {
+		t.Fatalf("expected cell-budget omitted-row marker, got %v", c)
+	}
+
+	// more than 8 columns has no faithful compact mapping: no card.
+	wideCols := make([]wire.TableColumn, 9)
+	for i := range wideCols {
+		wideCols[i] = wire.TableColumn{Title: "c"}
+	}
+	if c := ViewFeishuCard(&wire.View{
+		Fallback: "f",
+		Sections: []wire.Section{{Items: []wire.Component{{
+			Type: wire.ComponentTable, Columns: wideCols, Rows: [][]string{{"1", "2", "3", "4", "5", "6", "7", "8", "9"}},
+		}}}},
+	}); c != nil {
+		t.Fatalf("over-wide table should be skipped, got %s", c.JSON())
 	}
 
 	// injection payload is escaped, never emitted as a raw tag

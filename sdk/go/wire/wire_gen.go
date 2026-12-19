@@ -2113,8 +2113,8 @@ type AuthStatus struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// AuthPromptKind: what an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means
-// fields to fill.
+// AuthPromptKind: what an auth.step prompt shows: device_code, qr, loopback_oauth, or fixed-path oauth2. Absent (or
+// empty in Go) means fields to fill.
 // A value this side does not know keeps its raw string and is not Valid.
 type AuthPromptKind string
 
@@ -2122,31 +2122,32 @@ const (
 	AuthPromptKindDeviceCode    AuthPromptKind = "device_code"
 	AuthPromptKindQr            AuthPromptKind = "qr"
 	AuthPromptKindLoopbackOauth AuthPromptKind = "loopback_oauth"
+	AuthPromptKindOauth2        AuthPromptKind = "oauth2"
 )
 
 // AuthPromptKinds are the values of AuthPromptKind, in order.
-var AuthPromptKinds = []AuthPromptKind{AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth}
+var AuthPromptKinds = []AuthPromptKind{AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth, AuthPromptKindOauth2}
 
 // Valid reports whether v is one of AuthPromptKinds.
 func (v AuthPromptKind) Valid() bool {
 	switch v {
-	case AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth:
+	case AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth, AuthPromptKindOauth2:
 		return true
 	}
 	return false
 }
 
-// AuthPromptState: opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback.
+// AuthPromptState: opaque CSRF state returned on a browser OAuth prompt and echoed back on the callback.
 // It is free text, not a closed set of values.
 type AuthPromptState string
 
 // AuthStepParams: auth.step: step "" starts over; values are the fields of the step before; callback_url is an
-// optional loopback HTTP callback URL offered by a client that supports loopback_oauth.
+// optional host-provided fixed OAuth redirect URI or an explicit client loopback callback.
 type AuthStepParams struct {
 	Step   string            `json:"step"`
 	Values map[string]string `json:"values,omitempty"`
-	// Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
-	// http://[::1]:<port>/...) for loopback_oauth.
+	// Optional host-provided HTTPS or local loopback fixed OAuth redirect URI, or an explicit loopback HTTP callback for
+	// loopback_oauth.
 	CallbackURL string `json:"callback_url,omitempty"`
 }
 
@@ -2159,15 +2160,15 @@ type AuthField struct {
 
 // AuthPrompt: auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to
 // enter), a QR code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state
-// checked on callback), or done. For device_code and qr the app asks the same step again (no values) every interval
-// seconds.
+// checked on callback), or done. For device_code, qr and oauth2 the app asks the same step again (no values) every
+// interval seconds.
 type AuthPrompt struct {
 	Step   string      `json:"step,omitempty"`
 	Fields []AuthField `json:"fields,omitempty"`
-	// Absent or empty: fields to fill; device_code; qr; loopback_oauth.
+	// Absent or empty: fields to fill; device_code; qr; loopback_oauth; oauth2.
 	Kind AuthPromptKind `json:"kind,omitempty"`
 	URL  string         `json:"url,omitempty"`
-	// Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+	// Opaque state for loopback_oauth or oauth2, echoed on the callback and verified before submitting the authorization
 	// code.
 	State     AuthPromptState `json:"state,omitempty"`
 	UserCode  string          `json:"user_code,omitempty"`
@@ -2653,6 +2654,24 @@ type ErrorFrame struct {
 	Column   int    `json:"column,omitempty"`
 	// Persona's own code, not a library's or the system's.
 	InApp bool `json:"in_app,omitempty"`
+	// A native frame's instruction address, lowercase hexadecimal: with the report's images, a backend that has the
+	// debug symbols symbolicates it.
+	Address string `json:"address,omitempty"`
+}
+
+// ErrorImage: A binary image a native stack ran through: which build of it (its UUID, by which debug symbols such as
+// a dSYM are found) and where it was loaded.
+type ErrorImage struct {
+	// The image's file name, never a path.
+	Name string `json:"name,omitempty"`
+	// The image's build UUID (Mach-O LC_UUID), lowercase.
+	Uuid string `json:"uuid"`
+	// Where the image was loaded, lowercase hexadecimal.
+	Address string `json:"address"`
+	// The image's size in bytes, when known.
+	Size int `json:"size,omitempty"`
+	// The CPU architecture, such as arm64e.
+	Arch string `json:"arch,omitempty"`
 }
 
 // ErrorException: one exception of a report; frames innermost last (the order Sentry uses).
@@ -2695,6 +2714,8 @@ type ErrorReport struct {
 	Tags        map[string]string `json:"tags,omitempty"`
 	// It happened in an earlier run of the app and is sent now.
 	PreviousLaunch bool `json:"previous_launch,omitempty"`
+	// The binary images the frames' addresses fall in, for symbolication.
+	Images []ErrorImage `json:"images,omitempty"`
 	// Set by the manager: reports with the same one are the same problem.
 	Fingerprint string `json:"fingerprint,omitempty"`
 	// Set by the manager: how many of this fingerprint it folded into this one (1 or more).
@@ -6423,15 +6444,16 @@ const (
 // ConnectorTagKeys are the values of ConnectorTagKey, in order.
 var ConnectorTagKeys = []string{"repo", "chat", "sender", "branch"}
 
-// ConnectorPromptKind: connectorPrompt.kind besides fields to fill in (empty): a code to enter on a web page, or a
-// URL to scan as a QR code. For both the app asks the same step again, without values, every interval seconds.
+// ConnectorPromptKind: connectorPrompt.kind besides fields to fill in (empty): device_code, qr, or oauth2 browser
+// authorization. The app asks the same step again, without values, every interval seconds.
 const (
 	ConnectorPromptKindDeviceCode = "device_code"
 	ConnectorPromptKindQr         = "qr"
+	ConnectorPromptKindOauth2     = "oauth2"
 )
 
 // ConnectorPromptKinds are the values of ConnectorPromptKind, in order.
-var ConnectorPromptKinds = []string{"device_code", "qr"}
+var ConnectorPromptKinds = []string{"device_code", "qr", "oauth2"}
 
 // ConnectorPostStatus: what connector.posts.put says of each post: first time in the archive, its comment count
 // moved, or refused (no id, or another connector's). An empty string is a post seen unchanged.
@@ -7973,9 +7995,11 @@ type ConnectorSnapshotMeeting struct {
 
 // ConnectorLoginParams: login.step: step empty starts over; values are the fields of the step before.
 type ConnectorLoginParams struct {
-	Contribution string            `json:"contribution"`
-	Step         string            `json:"step,omitempty"`
-	Values       map[string]string `json:"values,omitempty"`
+	Contribution string `json:"contribution"`
+	// Host-provided fixed OAuth redirect URI; absent on older hosts.
+	CallbackURL string            `json:"callback_url,omitempty"`
+	Step        string            `json:"step,omitempty"`
+	Values      map[string]string `json:"values,omitempty"`
 }
 
 // ConnectorPrompt: where a sign-in stands: the next step to fill in, a code or QR code to wait on, or done. error is
@@ -7983,11 +8007,15 @@ type ConnectorLoginParams struct {
 type ConnectorPrompt struct {
 	Step   string           `json:"step,omitempty"`
 	Fields []ConnectorField `json:"fields,omitempty"`
-	// ConnectorPromptKind, or empty for fields.
-	Kind     string `json:"kind,omitempty"`
-	URL      string `json:"url,omitempty"`
-	UserCode string `json:"user_code,omitempty"`
-	// Seconds between asks of a device_code or qr step.
+	// ConnectorPromptKind, or empty for fields. oauth2 opens url in a browser and polls this step; link carries the
+	// fixed redirect URI.
+	Kind string `json:"kind,omitempty"`
+	// Opaque OAuth state generated by the connector.
+	State     string    `json:"state,omitempty"`
+	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	URL       string    `json:"url,omitempty"`
+	UserCode  string    `json:"user_code,omitempty"`
+	// Seconds between asks of a device_code, qr or oauth2 step.
 	Interval int              `json:"interval,omitempty"`
 	Qr       *ConnectorQRCode `json:"qr,omitempty"`
 	// An absolute URL where this step's action is completed; empty means no link.
@@ -9395,7 +9423,7 @@ func (v KBRecordingMeetingID) String() string { return string(v) }
 
 // KBRawSpeakerTurn: one engine-labelled speaking interval encoded as [start_seconds, end_seconds, cluster]. The hub
 // validates the finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or
-// voiceprints are accepted.
+// biometric profiles are accepted.
 // It stays opaque: Heterogeneous JSON tuple [start, end, cluster].
 type KBRawSpeakerTurn json.RawMessage
 
@@ -9407,11 +9435,40 @@ func (v *KBRawSpeakerTurn) UnmarshalJSON(data []byte) error {
 	return (*json.RawMessage)(v).UnmarshalJSON(data)
 }
 
+// KBSpeakerRole: A generic role hint for one raw speaker cluster. The hub uses owner only for its existing
+// owner-speaker mark and never stores a name, biometric profile or extension-specific profile.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBSpeakerRole string
+
+const (
+	KBSpeakerRoleOwner   KBSpeakerRole = "owner"
+	KBSpeakerRoleOther   KBSpeakerRole = "other"
+	KBSpeakerRoleUnknown KBSpeakerRole = "unknown"
+)
+
+// KBSpeakerRoles are the values of KBSpeakerRole, in order.
+var KBSpeakerRoles = []KBSpeakerRole{KBSpeakerRoleOwner, KBSpeakerRoleOther, KBSpeakerRoleUnknown}
+
+// Valid reports whether v is one of KBSpeakerRoles.
+func (v KBSpeakerRole) Valid() bool {
+	switch v {
+	case KBSpeakerRoleOwner, KBSpeakerRoleOther, KBSpeakerRoleUnknown:
+		return true
+	}
+	return false
+}
+
+type KBSpeakerRoleHint struct {
+	Role KBSpeakerRole `json:"role"`
+	// Optional finite confidence in the role, from 0 to 1.
+	Confidence *float64 `json:"confidence,omitempty"`
+}
+
 // KBPutSpeakerTurnsParams: kb.put_speaker_turns (permission kb.put_speaker_turns, granted by name only): import a
 // generic raw speaker timeline into a day recording or a meeting accepted by the existing speaker layer. run
 // identifies this attempt for idempotent retries: the same run and body change nothing, and the same run with another
 // body returns run_reused. engine names the producing tool. covered optionally lists the analyzed spans in recording
-// seconds. Only times and raw cluster labels are accepted; the hub never stores embeddings, voiceprint vectors,
+// seconds. Only times and raw cluster labels are accepted; the hub never stores embeddings, biometric profiles,
 // speaker names or extension-specific profile fields. A cleared roster, expired transcript, unsupported recording,
 // deleted recording or read-only knowledge base is refused with a structured code.
 type KBPutSpeakerTurnsParams struct {
@@ -9423,6 +9480,10 @@ type KBPutSpeakerTurnsParams struct {
 	// Analyzed [start, end] spans in recording seconds; omitted when unknown.
 	Covered [][]float64        `json:"covered,omitempty"`
 	Turns   []KBRawSpeakerTurn `json:"turns"`
+	// Optional role hints keyed by a cluster label appearing in turns. At most one cluster may be owner. The hints join
+	// the import idempotency digest. The hub applies owner to its existing owner-speaker mark only while the user has
+	// not manually edited speaker identity.
+	Speakers map[string]KBSpeakerRoleHint `json:"speakers,omitempty"`
 }
 
 type KBPutSpeakerTurnsResult struct {
@@ -9474,6 +9535,13 @@ type KBReadRecordingAudioResult struct {
 	// The next position to request: the current position while more contiguous audio may remain, or the next held span
 	// after a gap. Absent when no held audio remains at or after this read.
 	NextFromSeconds *float64 `json:"next_from_seconds,omitempty"`
+	// Present for an active day-audio staging window: whether the uploader marked the set complete. Absent for meetings
+	// and after the window closes or expires.
+	AudioUploadComplete *bool `json:"audio_upload_complete,omitempty"`
+	// RFC 3339 time of the first completion mark; present only when audio_upload_complete is true.
+	AudioSealedAt string `json:"audio_sealed_at,omitempty"`
+	// RFC 3339 deadline of the active day-audio staging window; absent for meetings and after closure or expiry.
+	AudioUntil string `json:"audio_until,omitempty"`
 }
 
 // KBRegenerateRecapParams: kb.regenerate_recap (permission kb.regenerate_recap, granted by name only): ask the
@@ -9482,6 +9550,9 @@ type KBReadRecordingAudioResult struct {
 // neither writes the recap directly nor waits for the model.
 type KBRegenerateRecapParams struct {
 	ID KBRecordingID `json:"id"`
+	// When true, refreshing a day recap does not arm a new historical or next-day push. An already waiting normal
+	// evening push remains armed. Ignored for meeting minutes.
+	Silent bool `json:"silent,omitempty"`
 }
 
 type KBRegenerateRecapResult struct {
@@ -15779,6 +15850,7 @@ var newDef = map[string]func() any{
 	"NotifyAction":                        func() any { return new(NotifyAction) },
 	"NotifyActionInput":                   func() any { return new(NotifyActionInput) },
 	"ErrorFrame":                          func() any { return new(ErrorFrame) },
+	"ErrorImage":                          func() any { return new(ErrorImage) },
 	"ErrorException":                      func() any { return new(ErrorException) },
 	"ErrorBreadcrumb":                     func() any { return new(ErrorBreadcrumb) },
 	"ErrorReport":                         func() any { return new(ErrorReport) },
@@ -16150,6 +16222,7 @@ var newDef = map[string]func() any{
 	"KBHit":                               func() any { return new(KBHit) },
 	"KBUpdateParams":                      func() any { return new(KBUpdateParams) },
 	"KBUpdateResult":                      func() any { return new(KBUpdateResult) },
+	"KBSpeakerRoleHint":                   func() any { return new(KBSpeakerRoleHint) },
 	"KBPutSpeakerTurnsParams":             func() any { return new(KBPutSpeakerTurnsParams) },
 	"KBPutSpeakerTurnsResult":             func() any { return new(KBPutSpeakerTurnsResult) },
 	"KBAckRecordingAudioParams":           func() any { return new(KBAckRecordingAudioParams) },

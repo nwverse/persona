@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/todoradar"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -312,7 +313,7 @@ type Settings struct {
 	attentionDigest *int
 	// IntegrationsV2 retains the saved Labs preference for a downgrade (#14802).
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
-	// Record holds the Labs trials whose choice is a manager setting outside UILabs (spec/features.yaml, #34178).
+	// Record holds the feature channel and the Labs trials whose choice is a manager setting outside UILabs (#34178).
 	featurechanneladapt.Record
 	// CollaborationRoleCatalog is the retired parallel role catalog (#32131). The live roles of /model-roles are
 	// the one source now (docs/assistant/collaboration-roles.md); this field stays only so an N-1 settings
@@ -539,6 +540,8 @@ type Settings struct {
 	StaleTodoEnabled *bool `json:"stale_todo_enabled,omitempty"`
 	// StaleTodoAfterMinutes is the first no-next-step supervisor threshold (#25853). Nil uses 1440 minutes.
 	StaleTodoAfterMinutes *int `json:"stale_todo_after_minutes,omitempty"`
+	// StaleTodoUnstartedAfterMinutes is the earlier no-due-date threshold; nil uses 360 minutes.
+	StaleTodoUnstartedAfterMinutes *int `json:"stale_todo_unstarted_after_minutes,omitempty"`
 	// StaleTodoBriefAfterMinutes and StaleTodoOwnerAfterMinutes are the briefing and owner-escalation levels.
 	// Defaults are 4320 (72h) and 10080 (7d); the complete ladder must be ordered and within 1–10080.
 	StaleTodoBriefAfterMinutes *int `json:"stale_todo_brief_after_minutes,omitempty"`
@@ -796,17 +799,13 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 }
 
 func (v Settings) restartAutoResumeOn() bool { return settings.BoolOn(v.RestartAutoResume) }
-func (v Settings) agentsHighlightsOn() bool  { return v.on(featurechannel.FeatureAgentsHighlights()) }
-func (v Settings) timelineHighlightsOn() bool {
-	return v.on(featurechannel.FeatureTimelineHighlights())
-}
 func (v Settings) collaborationRolesOn() bool {
 	return v.on(featurechannel.FeatureCollaborationRoles())
 }
 
-// on says whether feature f is on for this manager, on the stable channel (spec/features.yaml, #34178).
+// on says whether feature f is on for this manager on its channel, as if every module ran: a read needing one checks it.
 func (v Settings) on(f featurechannel.Feature) bool {
-	return featurechanneladapt.FromSettings(featurechannel.ChannelStable(), v.UILabs, v.Record).On(f)
+	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record, featurechannel.ModuleHealth()).On(f)
 }
 
 // promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
@@ -1215,7 +1214,7 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 	v := s.effective(ctx, saved)
 	p := &Profile{MachineID: v.MachineID, Main: v.Main, MainMachineID: v.MainMachineID, Launcher: v.Launcher, Timezone: v.Timezone,
 		ExtensionOwners: s.extensionOwners(ctx), Attention: s.attentionProfile(ctx),
-		SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn()}
+		SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), BackgroundSupervisor: &v.BackgroundSupervisor, PinnedConversations: assistantwire.ConversationPinIDs(v.PinnedConversations)}
 	if tasks != nil && todos != nil {
 		if placed, err := s.directionKeep(ctx, v); err != nil {
 			s.logf("assistant: keep: %v", err)
@@ -1323,6 +1322,7 @@ func stateDirOn(home, dataDir, name string) string {
 
 type assistantView struct {
 	assistantwire.UILabs
+	assistantwire.FeatureChannels
 	Sidebar *assistantwire.Sidebar `json:"sidebar,omitempty"`
 	assistantwire.TodoReadMetadata
 	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
@@ -1512,6 +1512,7 @@ type assistantView struct {
 	SupervisionDedupWindowMinutes  int  `json:"supervision_dedup_window_minutes"`
 	StaleTodoEnabled               bool `json:"stale_todo_enabled"`
 	StaleTodoAfterMinutes          int  `json:"stale_todo_after_minutes"`
+	StaleTodoUnstartedAfterMinutes int  `json:"stale_todo_unstarted_after_minutes"`
 	StaleTodoBriefAfterMinutes     int  `json:"stale_todo_brief_after_minutes"`
 	StaleTodoOwnerAfterMinutes     int  `json:"stale_todo_owner_after_minutes"`
 	// QuestionTimeoutMinutes is in effect: 0 when off.
@@ -1582,7 +1583,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1637,9 +1638,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TodosV2FoldChildren:             v.todosV2FoldChildrenOn(),
 		TodosV2QuietHours:               v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:      v.todosV2DigestWindowMinutes(),
-		AgentsHighlights:                v.agentsHighlightsOn(),
+		AgentsHighlights:                v.on(featurechannel.FeatureAgentsHighlights()),
 		UILabs:                          v.UILabs,
-		TimelineHighlights:              v.timelineHighlightsOn(),
+		TimelineHighlights:              v.on(featurechannel.FeatureTimelineHighlights()),
 		ReadableWorkRows:                v.on(featurechannel.FeatureReadableWorkRows()),
 		CollaborationRoles:              v.collaborationRolesOn(),
 		WorkspaceCheckpointRewind:       v.workspaceCheckpointRewindOn(),
@@ -1692,6 +1693,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionDedupWindowMinutes:  supervisionDedupWindowMinutesOf(v),
 		StaleTodoEnabled:               staleTodoEnabled(v),
 		StaleTodoAfterMinutes:          int(staleThresholds.Supervisor / time.Minute),
+		StaleTodoUnstartedAfterMinutes: int(todoradar.EarlyThreshold(v.StaleTodoUnstartedAfterMinutes) / time.Minute),
 		StaleTodoBriefAfterMinutes:     int(staleThresholds.Brief / time.Minute),
 		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
@@ -1859,7 +1861,7 @@ func (s *Service) profileRoutes() {
 		}
 		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
 		out.ConversationPinCapabilities = caps
-		if !isExt && fullRole(r) && space == SpaceHealth && out.HealthMainChat == assistantwire.LabOn {
+		if !isExt && fullRole(r) && space == SpaceHealth && featurechanneladapt.FromSettings(out.Channel(), out.Settings.UILabs, out.Record, featurechannel.ModuleHealth()).On(featurechannel.FeatureHealthMainChat()) {
 			out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
 		}
 		membership.Apply(out.Conversations, out.Manager, s.sameMachine)

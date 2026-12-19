@@ -1458,20 +1458,6 @@ func (b *runtimeRegistry) abortOriginStartIfUnattested(rec *pendingOriginStart) 
 	return "", false
 }
 
-// releaseOriginStartForCall either immediately removes token (when consumed, unbound, transitioning origin,
-// completed without queueing, or definitively rejected) or keeps an unconsumed session-bound token valid
-// through a bounded TTL when an already-inbox session.send is queued behind an active turn or its caller
-// timed out while a non-cancelled cold start is still finishing attestation.
-func (b *runtimeRegistry) releaseOriginStartForCall(token string, queued bool, err error) {
-	if b == nil || token == "" {
-		return
-	}
-	b.mu.Lock()
-	rec := b.originStarts[token]
-	b.mu.Unlock()
-	b.releaseOriginStartRecForCall(rec, queued, err)
-}
-
 func (b *runtimeRegistry) releaseOriginStartRecForCall(rec *pendingOriginStart, queued bool, err error) {
 	if b == nil || rec == nil {
 		return
@@ -1682,7 +1668,7 @@ func (b *runtimeRegistry) abortGuestStartIfUnattested(rec *pendingGuestStart) (s
 	return "", false
 }
 
-// releaseGuestStartForCall mirrors releaseOriginStartForCall: it deletes token immediately unless an unconsumed,
+// releaseGuestStartForCall releases a guest start for a session.send call: it deletes token immediately unless an unconsumed,
 // session-bound guest session.send was queued behind an active turn or its caller timed out while attestation is
 // still in flight, in which case it bounds the token with a finite TTL.
 func (b *runtimeRegistry) releaseGuestStartForCall(token string, queued bool, err error) {
@@ -2906,8 +2892,9 @@ func (h *runtimeConn) formLauncherLocked(l runtimeLauncher) proto.Launcher {
 	modelRun := builtinCompanion || h.localAgy && agent == agyAgent
 	inboxPolicy := builtinCompanion && assistant && h.inboxPolicyLocked()
 	guestIsolation := builtinCompanion && assistant && h.guestIsolationLocked()
+	enforceReadonly := h.supportsEnforcedReadonlyLocked()
 	return proto.Launcher{Name: l.Name, Model: l.Model, Source: h.hello.Runtime, Agent: agent, QuotaScope: runtimeQuotaScope(h.hello.Runtime, l.Name), PromptOptional: l.PromptOptional,
-		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
+		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, EnforceReadonly: enforceReadonly, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
 		BuiltinCompanion: builtinCompanion, ModelRun: modelRun}
 }
 

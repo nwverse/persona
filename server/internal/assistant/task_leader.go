@@ -66,7 +66,20 @@ func (t PlanTask) linkSource() (source, via string) {
 // linkPlanAgent links the agent just started for plan task t to its todo.
 func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string, allowDone bool) error {
 	source, via := t.linkSource()
-	err := s.linkTodoAgentWithSourceAllowingDone(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, t.run)
+	mode := todoAgentLinkMode{allowDone: allowDone, planID: t.planID}
+	if ls, ok := s.store().(planTaskSettlementStore); ok && t.planID != "" {
+		mode.storeLink = func(now time.Time) ([]string, error) {
+			return ls.LinkTodoAgentForPlanTask(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+		}
+	} else if t.planID != "" {
+		mode.beforeWrite = func() error {
+			if s.startAttemptSuperseded(ctx, t.planID, t.planIndex, t) {
+				return db.ErrStartAttemptSuperseded
+			}
+			return nil
+		}
+	}
+	err := s.linkTodoAgentMembership(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, mode, t.run)
 	if err == nil && !allowDone {
 		s.estimateAdmitted(ctx, t, mid, sid)
 	}
@@ -273,6 +286,8 @@ type leaderScope struct {
 // leaderTaskIn is a worker task as a task leader may plan it: nothing else (no todo_id, attachments, project,
 // user_requested…) is read, an unknown field is refused. Every new worker declares role "worker".
 type leaderTaskIn struct {
+	Runtime          string             `json:"runtime"`
+	Channel          string             `json:"channel"`
 	ReadScopes       json.RawMessage    `json:"read_scopes"`
 	Title            string             `json:"title"`
 	Prompt           string             `json:"prompt"`
@@ -311,7 +326,7 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	}
 	out := make([]PlanTask, 0, len(in.Tasks))
 	for _, t := range in.Tasks {
-		pt := PlanTask{Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
+		pt := PlanTask{Runtime: t.Runtime, Channel: t.Channel, Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
 			Launcher: t.Launcher, Host: strings.TrimSpace(t.Host), Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly, MultiIssueReport: t.MultiIssueReport,
 			DoneWhen: t.DoneWhen, Goal: t.Goal, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
 			DistinctFrom: t.DistinctFrom, AgentNotes: t.AgentNotes, readSelector: toolscope.Select(in.ReadScopes, t.ReadScopes)}
@@ -1029,6 +1044,8 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
 		if verdict == reviewCancelled {
+			s.revokeCompositeOneShotsForTodo(t.ID)
+			settleCancelledTask(ctx, s, t, lead.SessionID, note)
 			return fmt.Sprintf("Worker task %s is cancelled and closed; its conversation stays usable until its Agent is idle "+
 				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID), nil
 		}

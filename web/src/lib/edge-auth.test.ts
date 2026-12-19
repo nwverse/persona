@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { intercepted, probeEdge, reloadForSignIn, RELOAD_GUARD_MS } from "./edge-auth";
+import { hubRequestId, intercepted, probeEdge, reloadForSignIn, RELOAD_GUARD_MS } from "./edge-auth";
 import { dropImportLink, holdImportLink } from "./import-link";
 
 const res = (status: number, type = "basic", ct = "application/json", redirected = false, extra: Record<string, string> = {}) => ({ status, type, redirected, headers: new Headers({ "Content-Type": ct, ...extra }) }) as unknown as Response;
@@ -36,6 +36,14 @@ describe("what a layer in front of the hub answers with", () => {
   });
   it("does not let a request id mask an edge redirect", () => {
     expect(intercepted(res(302, "basic", "text/plain", false, { "X-Request-Id": "1234abcd" }))).toBe(true);
+  });
+  it("trims a blank request id and reads lower-case header names", () => {
+    const blank = res(401, "basic", "text/plain", false, { "X-Request-Id": "   " });
+    expect(hubRequestId(blank)).toBeUndefined();
+    expect(intercepted(blank)).toBe(true);
+    const lower = res(403, "basic", "text/plain", false, { "x-request-id": " 1234abcd " });
+    expect(hubRequestId(lower)).toBe("1234abcd");
+    expect(intercepted(lower)).toBe(false);
   });
 });
 
