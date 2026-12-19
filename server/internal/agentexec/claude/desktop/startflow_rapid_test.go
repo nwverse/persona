@@ -8,8 +8,8 @@ import (
 	"pgregory.net/rapid"
 )
 
-// scriptClock is a deterministic clock for the deadline loops. Sleep advances
-// the clock instantly; no wall time or time.Sleep is involved.
+// scriptClock is a deterministic clock for the deadline loops. Its Sleep
+// advances the clock instantly; the tests never block on wall time.
 type scriptClock struct{ now time.Time }
 
 func (c *scriptClock) Now() time.Time { return c.now }
