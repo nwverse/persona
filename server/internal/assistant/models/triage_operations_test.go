@@ -359,7 +359,7 @@ func TestInboxTriagePurposeGate(t *testing.T) {
 		assistantwire.PurposeInboxTriageRoute,
 		"inbox.triage.future-operation",
 	} {
-		if !InboxTriagePurpose(purpose) {
+		if !inboxTriagePurpose(purpose) {
 			t.Errorf("%s is not covered by the triage switch", purpose)
 		}
 	}
@@ -370,7 +370,7 @@ func TestInboxTriagePurposeGate(t *testing.T) {
 		assistantwire.PurposeOwnerWordsTriage,
 		"kb",
 	} {
-		if InboxTriagePurpose(purpose) {
+		if inboxTriagePurpose(purpose) {
 			t.Errorf("%s must not follow the inbox triage switch", purpose)
 		}
 	}

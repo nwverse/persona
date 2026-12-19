@@ -54,9 +54,9 @@ func triageOperation(id string) ModelPurpose {
 // TriageOperation says whether id is one of Sorting's operations.
 func TriageOperation(id string) bool { return slices.Contains(assistantwire.TriageOperations, id) }
 
-// InboxTriagePurpose covers Sorting's own legacy purpose and each of its Inbox operations. Drafts, translation and
+// inboxTriagePurpose covers Sorting's own legacy purpose and each of its Inbox operations. Drafts, translation and
 // Agent naming are separate actions and do not follow the inbox triage switch.
-func InboxTriagePurpose(purpose string) bool {
+func inboxTriagePurpose(purpose string) bool {
 	return purpose == "inbox.triage" || purpose == "inbox.judge" || strings.HasPrefix(purpose, "inbox.triage.")
 }
 
@@ -71,7 +71,7 @@ func WithInboxTriageCall(ctx context.Context) context.Context {
 // only the Inbox's own wrappers mark that use. The operation-specific purposes belong only to the Inbox. enabled is the
 // assistant profile's inbox triage switch (inbox_triage_enabled), which the root's ModelPurposeAllowed gate reads.
 func InboxTriageModelAllowed(ctx context.Context, enabled bool, purpose string) bool {
-	if !InboxTriagePurpose(purpose) {
+	if !inboxTriagePurpose(purpose) {
 		return true
 	}
 	if purpose == "inbox.triage" && ctx.Value(inboxTriageCallKey{}) == nil {
