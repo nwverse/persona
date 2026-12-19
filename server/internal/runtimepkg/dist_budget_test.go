@@ -762,8 +762,17 @@ func TestDistBudget(t *testing.T) {
 	// pristine latest main packs 534,748 B with Go 1.27.1.
 	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) coexists
 	// with the #35225 receipt-inode/retry-on-replacement cold recovery in the same packed acp.js; the
-	// merged tree measures 535,634 B packed, the exact ceiling below (Go 1.27.1).
-	const budget = 535_634
+	// merged tree measures 535,634 B packed (Go 1.27.1).
+	// The #35225 ma-review follow-up keeps the warm-reconnect receipt inode on recovery retries and records
+	// the stale cause so the in-request retry stays cold-only; the packed tree measures 535,759 B.
+	// Resetting the Antigravity media-guard budget per USER_INPUT turn / CHECKPOINT compaction via a bounded
+	// transcript tail scan, adding remaining/file byte counts, and deduplicating same-batch denial boilerplate
+	// (`integrations/antigravity/{src,lib}/media-guard.js`, #35445) adds 884 B packed (535,759 B -> 536,643 B).
+	// The #35467 fractional-timeout floor (`integrations/runtime-sdk/lib/wire.js`, merged 20d61bed54) landed
+	// after that accounting and its PR-time check ran on the older 535,759 ceiling merge ref, so the combined
+	// main tree is 536,647 B packed with Go 1.27.1 (measured at eebb87e55a + 20d61bed54 and at current main,
+	// repeated -count=1). Exact combined ceiling; no headroom added (#35520).
+	const budget = 536_647
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

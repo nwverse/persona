@@ -30,16 +30,20 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
@@ -244,10 +248,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		if space, _ := s.selfSpace(ctx, self); s.trackPolicy(ctx, space).NoKBWrite {
-			if space == SpaceHealth {
-				return "", errors.New("the health space doesn't write the knowledge base: health information stays in its conversations and memory")
-			}
-			return "", errors.New("this space doesn't write the knowledge base: what is said here stays in its conversations and memory")
+			return "", sceneuse.FormatKBWriteDeny(space, s.trackUse(ctx, space))
 		}
 	}
 	// The NoKBWrite guard above still refuses the three writes first.
@@ -315,6 +316,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
+		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
+			args = norm
+		}
 		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
 		if err == nil {
 			var a struct {
@@ -362,14 +366,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		policy := s.trackPolicy(ctx, space)
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.NoKBWrite,
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DenyMainRead }})
-		// What kb_update writes carries its own categories (info_use.go exitPolicy): a sensitive text is not written
-		// either, judged once the update is valid and about to be written.
-		ctx = knowledge.WithKBWriteCheck(ctx, func(text string) error {
-			if space, _ := s.selfSpace(ctx, self); s.exitPolicy(ctx, text, self, space).NoKBWrite {
-				return errors.New("this isn't written to the knowledge base: it carries sensitive information, which stays in " +
-					"its conversation and memory. Nothing was saved")
-			}
-			return nil
+		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
+		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
+		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
+		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
+			cats, known := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
+			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text))
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
@@ -997,18 +1000,42 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				Deliverables: handoff.Deliverables, OpenRisks: handoff.OpenRisks,
 			})
 		}
-		effortNote, effortMutated, effortQueued, priorEffort := "", false, false, strings.TrimSpace(c.Effort)
+		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
+		effortNote, effortMutated, effortQueued := "", false, false
+		pollEffortTarget := func(pctx context.Context) (proto.Session, error) {
+			_, cur, perr := s.findAgentFor(pctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
+			return cur, perr
+		}
+		revalidateEffortTarget := func(rctx context.Context) error {
+			am, c, err = s.findAgentFor(rctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
+			if err != nil {
+				return err
+			}
+			if c.Assistant || c.SourceKind != "" && (c.Capabilities == nil || !c.Capabilities.Send) || stoppedAgent(c) || c.Status == proto.StatusOffline {
+				return errors.New("the Agent changed while updating effort; nothing was sent")
+			}
+			if err = s.externalSessionRefusal(rctx, self, am, c); err != nil {
+				return err
+			}
+			if self != "" && !s.custodyAuthorize(rctx, machine, self, am.ID, c.SessionID, runSpace(c), custody.ActionModes()).Allows() {
+				return errors.New("the Agent's custody changed while updating effort; nothing was sent")
+			}
+			if (ownedFollowUp && !s.ownedAgentFollowUp(rctx, machine, self, am, c)) || (internalDelegation && !ownedFollowUp && !s.sameOwnerInternalAgentSend(rctx, machine, self, am, c)) {
+				return errors.New("the Agent's supervision, workspace, or privacy space changed while updating effort; nothing was sent")
+			}
+			return nil
+		}
 		compensateEffort := func(sendErr error, unknown bool) error {
 			if !effortMutated || sendErr == nil {
 				return sendErr
 			}
 			latest := c
-			if _, cur, curErr := s.findAgentFor(context.WithoutCancel(ctx), machine, self, am.ID, c.SessionID, custody.ActionSend()); curErr == nil {
+			if cur, curErr := pollEffortTarget(context.WithoutCancel(ctx)); curErr == nil {
 				latest = cur
 			}
 			return agentwait.CompensateSendEffort(ctx, func(callCtx context.Context, p map[string]any, out any) error {
 				return s.call(callCtx, am.ID, DeviceSessionModes, p, out)
-			}, latest, priorEffort, a.Effort, effortQueued, sendErr, unknown)
+			}, latest, priorEffort, priorPending, a.Effort, effortQueued, stoppedAgent(latest), sendErr, unknown)
 		}
 		if agentwait.NeedsEffortApply(c, a.Effort) {
 			mctx, mcancel := context.WithTimeout(ctx, agentModesWait)
@@ -1022,23 +1049,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if effortMutated {
 				s.logf("agent_send %s on %s: effort %s (from %s)", short(c.SessionID), am.ID, a.Effort, short(self))
-				am, c, err = s.findAgentFor(ctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
-				if err == nil && (c.Assistant || c.SourceKind != "" && (c.Capabilities == nil || !c.Capabilities.Send) || stoppedAgent(c) || c.Status == proto.StatusOffline) {
-					err = errors.New("the Agent changed while updating effort; nothing was sent")
+				if effortQueued {
+					settled, werr := agentwait.WaitPendingEffort(ctx, pollEffortTarget, stoppedAgent, a.Effort, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
+					if werr == nil {
+						effortQueued = false
+						werr = agentwait.CheckSettledEffort(settled, a.Effort)
+					}
+					if werr != nil {
+						rollbackResume()
+						return "", task.sendFailed(ctx, s, compensateEffort(werr, false))
+					}
+					effortNote = fmt.Sprintf(" Effort set to %s.", a.Effort)
 				}
-				if err == nil {
-					err = s.externalSessionRefusal(ctx, self, am, c)
-				}
-				if err == nil && self != "" && !s.custodyAuthorize(ctx, machine, self, am.ID, c.SessionID, runSpace(c), custody.ActionModes()).Allows() {
-					err = errors.New("the Agent's custody changed while updating effort; nothing was sent")
-				}
-				if err == nil && ownedFollowUp && !s.ownedAgentFollowUp(ctx, machine, self, am, c) {
-					err = errors.New("the Agent's supervision or privacy space changed while updating effort; nothing was sent")
-				}
-				if err == nil && internalDelegation && !ownedFollowUp && !s.sameOwnerInternalAgentSend(ctx, machine, self, am, c) {
-					err = errors.New("the Agent's workspace or privacy space changed while updating effort; nothing was sent")
-				}
-				if err != nil {
+				if err = revalidateEffortTarget(ctx); err != nil {
 					rollbackResume()
 					return "", task.sendFailed(ctx, s, compensateEffort(err, false))
 				}
@@ -1056,15 +1079,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// who wrote it: an outside Claude's inbox and the card of a message it holds name them (#25790, #25941, #16407)
 			params["relay_from"], params["relay_from_machine"], params["relay_from_session"], params["relay_from_runtime"] = agentLabel(me), cmp.Or(machine, me.MachineID), self, models.KindName(me.Agent)
 		}
+		// Every agent_send carries a route id: without one its transcript line looks like unmarked local typing.
 		inputID := ""
-		switch {
-		case handoff != nil:
+		nextSendID := func() string { inputID = agentwait.FormatSendMsgID(wait > 0, randomHex(16)); return inputID }
+		if handoff != nil {
 			inputID = handoff.ID
-		case wait > 0:
-			inputID = "wait_" + randomHex(16)
-		default:
-			// Every agent_send carries a route id: without one its transcript line looks like unmarked local typing.
-			inputID = "asend_" + randomHex(16)
+		} else {
+			nextSendID()
 		}
 		params["client_msg_id"] = inputID
 		var handed handedAttachments
@@ -1130,6 +1151,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			var sent agentSendReply
 			if handoff != nil {
 				err = s.sendTaskHandoff(lctx, handoff, params, &sent)
+			} else if a.Effort != "" {
+				err = agentwait.SendWithEffortWait(lctx, pollEffortTarget, revalidateEffortTarget, func(sctx context.Context, p map[string]any) error {
+					sent = agentSendReply{}
+					return s.call(sctx, am.ID, DeviceSessionSend, p, &sent)
+				}, nextSendID, func(e error) bool { return !sendUnknown(e) && northstar.ErrCode(e) == proto.CodeEffortChangePending }, stoppedAgent, a.Effort, params, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
 			} else {
 				err = s.call(lctx, am.ID, DeviceSessionSend, params, &sent)
 			}

@@ -33,7 +33,7 @@ import { sidebarLeaders } from "../../sidebar-persona-order";
 import { conversationDirectionCounts, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts } from "../../../lib/direction-names";
 import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
-import { DirectionDragGrip, resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
+import { resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
@@ -381,13 +381,14 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     undefined,
     displayedPinIds,
   );
+  const canArrangeRecent = !heldMainline.compare;
   const ownChats = recentConversations(
     heldMainline.conversations,
     assistant?.main,
     orthogonal ? [] : leaders,
     background,
     false,
-    assistant?.conversation_order,
+    canArrangeRecent ? assistant?.conversation_order : undefined,
     heldMainline.timeOf,
     displayedPinIds,
     heldMainline.compare,
@@ -577,7 +578,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     const title = opts?.label ?? conversationTitle(c);
     const hasDerivedPopover = !narrow;
     return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={chatRoute(c)} go={go}
-      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={isDir || isPin ? undefined : c.session_id} hint={hint} hintFull keepTrailing={isDir || Boolean(hint)}
+      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={!canArrangeRecent || isDir || isPin ? undefined : c.session_id} hint={hint} hintFull keepTrailing={isDir || Boolean(hint)}
       showState={showState} directionId={isDir || conversationTrees.has(c.session_id) ? c.session_id : undefined} workingMark={Boolean(count?.running || (derived && derived.working > 0))} leading={opts?.leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={opts?.noNativeDrag}
       background={background} taskChats={taskChats}
       onRowClick={hasDerivedPopover ? onChatRowClick : undefined} hasPopover={hasDerivedPopover} popoverOpen={derivedPopover?.target.kind === "conversation" && derivedPopover.target.conversation.session_id === c.session_id} />;
@@ -604,7 +605,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     }
     const draw = (leading?: React.ReactNode) => {
       const row = chatRow(c, false, { leading, pinned, noNativeDrag });
-      return dragHeaderProps ? <div data-direction-drag-handle={c.session_id} {...dragHeaderProps}><DirectionDragGrip />{row}</div> : row;
+      return dragHeaderProps ? <div data-direction-drag-handle={c.session_id} {...dragHeaderProps}>{row}</div> : row;
     };
     return conversationTreeEnabled || reserveSlot
       ? <SidebarConversationRow key={c.session_id} id={c.session_id} name={conversationTitle(c)} node={conversationTreeEnabled ? conversationTrees.get(c.session_id) : undefined} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={draw} />
@@ -827,7 +828,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   <>
                     {hasMineRows ? (
                       <InGroupFill.Provider value>
-                        <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
+                        <div className={GROUP_FILL} onPointerDown={canArrangeRecent ? arrangeDown : undefined} onPointerEnter={canArrangeRecent ? preloadHoldArrange : undefined}>
                           <div
                             className="flex flex-col gap-px"
                             data-conv-indent={useConvIndent ? convIndent.anchor : undefined}
@@ -1061,7 +1062,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
               at={convMenu.at}
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
-              order={ownChats.includes(activeSession) ? ownChats : undefined}
+              order={canArrangeRecent && ownChats.includes(activeSession) ? ownChats : undefined}
               groupSource={groups.groupSource}
             />
           </Suspense>
