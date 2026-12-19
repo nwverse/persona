@@ -468,7 +468,9 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"GET /api/v1/push/stats/daily":       "manager", // only its manager's counts (pushGradingRoutes, TestPushDailyStatsHeldToManager)
 		"GET /api/v1/agents/triage":          "manager", // the token's manager's switches (byRequest; TestVoiceProgramOnAnExtensionsToken)
 		"GET /api/v1/assistant":              "manager",
+		"GET /api/v1/assistant/followups":    "manager", // manager drops hidden spaces/to-dos and returns narrow view
 		"GET /api/v1/assistant/capabilities": "manager",
+		"GET /api/v1/assistant/calls/{id}":   "manager", // manager returns narrow call verification view, 404 on hidden space
 		"GET /api/v1/assistant/entries":      "manager", // TestAssistantEntriesStayOnTokenManager
 		"GET /api/v1/style/resolve":          "manager", // the token manager's tone cards, relayed like every assistant route
 		// The Health archive's reads (health.archive.read): the token manager's own archive, relayed like every assistant route; no selector reaches another manager's.
