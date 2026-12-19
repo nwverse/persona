@@ -760,10 +760,10 @@ func TestDistBudget(t *testing.T) {
 	// main at bb8890cf02 (533,986 B -> 533,882 B packed with Go 1.27.1).
 	// The cap was subsequently overtaken by upstream Antigravity growth (#31478/#35333):
 	// pristine latest main packs 534,748 B with Go 1.27.1.
-	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) adds the
-	// module-level budget store on top of the above; the merged tree measures 535,239 B packed, the
-	// exact ceiling below (Go 1.27.1).
-	const budget = 535_239
+	// The cross-client cold-replacement generation ledger (ma-review P2 follow-up to #34899) coexists
+	// with the #35225 receipt-inode/retry-on-replacement cold recovery in the same packed acp.js; the
+	// merged tree measures 535,634 B packed, the exact ceiling below (Go 1.27.1).
+	const budget = 535_634
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
