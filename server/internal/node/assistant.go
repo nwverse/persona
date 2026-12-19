@@ -28,13 +28,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
-	"github.com/nwverse/persona/server/internal/node/sendtiming"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -633,7 +634,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.inputCacheWarm(id)
 	}
 	clientID, _ := ctx.Value(sendTraceKey{}).(string)
-	timing := sendtiming.Begin(ctx, n.logf, proto.SendTraceID(clientID))
+	timing := telemetry.BeginNodeSend(n.logf, proto.SendTraceID(clientID), rpc.CallerTrace(ctx))
 	defer func() { timing.End(sendErr) }() // the node's span of the send, unless input_written ended it
 	timing.Mark("assistant_received", true)
 	if launcher != "" && !validNodeLauncherName(launcher) {

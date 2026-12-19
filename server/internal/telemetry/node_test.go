@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"testing"
@@ -14,8 +15,8 @@ import (
 
 // The hub's send gives its call to the node a traceparent (SendTrace) once it went ahead, and the node's span of the
 // send starts under it: one trace, message.node a child of message.send, with the node's phases on the way as integer
-// attributes, ended by input_written. One that ends before input_written (End) leaves failed. No parent, a malformed
-// one or an unsampled one starts nothing, and a nil NodeSend records nothing.
+// attributes, ended by input_written. One that ends before input_written leaves failed. No parent, a malformed one or
+// an unsampled one starts nothing, and a nil nodeSend records nothing.
 func TestNodeSendContinuesTheHubsSend(t *testing.T) {
 	quietEnv(t)
 	rc, url := newReceiver(t)
@@ -38,26 +39,26 @@ func TestNodeSendContinuesTheHubsSend(t *testing.T) {
 	}
 	ms := time.Millisecond
 	t0 := time.Now()
-	delivered := StartNodeSend(parent, t0)
-	delivered.Phase("assistant_received", 0, true) // the start, not an attribute
-	delivered.Phase("typing_locked", 3*ms, true)
-	delivered.Phase("start_attempt_failed", 4*ms, false)
-	delivered.Phase(phaseInputWritten, 6*ms, false) // a write that failed: the attempt goes on
-	delivered.Phase(phaseInputWritten, 9*ms, true)
-	delivered.Phase("process_ready", 12*ms, true) // after the end
-	delivered.End(t0.Add(20*ms), false)           // ended already
-	refused := StartNodeSend(parent, t0)
-	refused.Phase("typing_locked", ms, true)
-	refused.Phase("start_failed", 2*ms, false) // not one of the span's phases
-	refused.End(t0.Add(2*ms), false)
+	delivered := startNodeSend(parent, t0)
+	delivered.phase("assistant_received", 0, true) // the start, not an attribute
+	delivered.phase("typing_locked", 3*ms, true)
+	delivered.phase("start_attempt_failed", 4*ms, false)
+	delivered.phase(phaseInputWritten, 6*ms, false) // a write that failed: the attempt goes on
+	delivered.phase(phaseInputWritten, 9*ms, true)
+	delivered.phase("process_ready", 12*ms, true) // after the end
+	delivered.end(t0.Add(20*ms), false)           // ended already
+	refused := startNodeSend(parent, t0)
+	refused.phase("typing_locked", ms, true)
+	refused.phase("start_failed", 2*ms, false) // not one of the span's phases
+	refused.end(t0.Add(2*ms), false)
 	for _, p := range []string{"", "00-" + parent[3:52] + "-00", "garbage", "00-" + parent[3:35] + "-0000000000000000-01"} {
-		if s := StartNodeSend(p, t0); s != nil {
-			t.Errorf("StartNodeSend(%q) started a span", p)
+		if s := startNodeSend(p, t0); s != nil {
+			t.Errorf("startNodeSend(%q) started a span", p)
 		}
 	}
-	var none *NodeSend
-	none.Phase(phaseInputWritten, ms, true)
-	none.End(t0, true)
+	var none *nodeSend
+	none.phase(phaseInputWritten, ms, true)
+	none.end(t0, true)
 	SendPhase(key, phaseDelivered, 30*ms, true)
 	r.Stop()
 
@@ -108,5 +109,26 @@ func TestNodeSendContinuesTheHubsSend(t *testing.T) {
 		if got[k] != want[k] {
 			t.Errorf("%s: %s\nwant %s", k, got[k], want[k])
 		}
+	}
+}
+
+// A mark is the node's send_timing line as it was before the span: the send's trace id, the phase, the milliseconds
+// since the node received it and ok. Without telemetry there is no span, and ending it does nothing.
+func TestNodeSendTimingLogsTheSendTimingLine(t *testing.T) {
+	quietEnv(t)
+	var lines []string
+	logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	before := time.Now()
+	timing := BeginNodeSend(logf, "a1b2c3d4e5f60718", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	if timing.Start().Before(before) || timing.Start().After(time.Now()) || timing.span != nil {
+		t.Errorf("Start %v, span %v: want when Begin ran and no span with telemetry off", timing.Start(), timing.span)
+	}
+	timing.Mark("assistant_received", true)
+	timing.Mark(phaseInputWritten, false)
+	timing.End(errors.New("refused"))
+	if len(lines) != 2 ||
+		!regexp.MustCompile(`^send_timing trace=a1b2c3d4e5f60718 phase=assistant_received elapsed_ms=\d+ ok=true$`).MatchString(lines[0]) ||
+		!regexp.MustCompile(`^send_timing trace=a1b2c3d4e5f60718 phase=input_written elapsed_ms=\d+ ok=false$`).MatchString(lines[1]) {
+		t.Errorf("logged %q", lines)
 	}
 }

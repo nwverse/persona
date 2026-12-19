@@ -13,21 +13,53 @@ import (
 // phaseInputWritten is the node's phase that ends its span of a send: the Agent has the message.
 const phaseInputWritten = "input_written"
 
-// NodeSend is the node's span of one send the hub handed it, message.node: from the node receiving it
+// NodeSendTiming is a send's phase timings on the node (assistantSend in internal/node/assistant.go), as the hub has
+// its own in hub/hubttft: each phase is logged as a send_timing line, and while traces are sent and the hub's call
+// carried its trace, it is also a phase of the node's span of the send (nodeSend). The same marks feed both: there is
+// no second clock.
+type NodeSendTiming struct {
+	logf  func(string, ...any)
+	id    string
+	start time.Time
+	span  *nodeSend
+}
+
+// BeginNodeSend starts the timing of a send now: id is the trace its lines carry (proto.SendTraceID of the client's
+// message id), logf where they go, and parent the traceparent the hub's call carried (rpc.CallerTrace; "" for none).
+func BeginNodeSend(logf func(string, ...any), id, parent string) NodeSendTiming {
+	start := time.Now()
+	return NodeSendTiming{logf: logf, id: id, start: start, span: startNodeSend(parent, start)}
+}
+
+// Mark notes that the send reached phase, ok or not, with the time since the node received it: in the log, and on the
+// send's span.
+func (t NodeSendTiming) Mark(phase string, ok bool) {
+	elapsed := time.Since(t.start)
+	t.logf("send_timing trace=%s phase=%s elapsed_ms=%d ok=%t", t.id, phase, elapsed.Milliseconds(), ok)
+	t.span.phase(phase, elapsed, ok)
+}
+
+// Start is when the node received the send.
+func (t NodeSendTiming) Start() time.Time { return t.start }
+
+// End ends the send's span now if the Agent's input was never written: err is how the send ended, nil when it went
+// through all the same (nothing to write, or the Agent had it another way).
+func (t NodeSendTiming) End(err error) { t.span.end(time.Now(), err == nil) }
+
+// nodeSend is the node's span of one send the hub handed it, message.node: from the node receiving it
 // (assistant_received) to the Agent's input being written (input_written), under the hub's message.send, whose
 // traceparent the hub's call carried. Each phase on the way (nodePhaseKeys) is an integer attribute, its milliseconds
-// since the node received the send; a phase reached twice keeps the later. The node's send_timing lines tell the same
-// phases from the same marks (node/sendtiming). A nil *NodeSend records nothing.
-type NodeSend struct {
+// since the node received the send; a phase reached twice keeps the later. A nil *nodeSend records nothing.
+type nodeSend struct {
 	span  trace.Span
 	start time.Time
 	ended atomic.Bool
 }
 
-// StartNodeSend starts the node's span of a send at start, under parent: the traceparent the hub's call carried
-// (rpc.CallerTrace). It is nil while traces are off, when parent is "" or not a traceparent (the node starts no trace
-// of its own for a send), and when the sampler does not record it (the hub's span was not sampled).
-func StartNodeSend(parent string, start time.Time) *NodeSend {
+// startNodeSend starts the node's span of a send at start, under parent: the traceparent the hub's call carried. It is
+// nil while traces are off, when parent is "" or not a traceparent (the node starts no trace of its own for a send),
+// and when the sampler does not record it (the hub's span was not sampled).
+func startNodeSend(parent string, start time.Time) *nodeSend {
 	r := current.Load()
 	if r == nil || r.tracer == nil || parent == "" {
 		return nil
@@ -40,12 +72,12 @@ func StartNodeSend(parent string, start time.Time) *NodeSend {
 	if !span.IsRecording() {
 		return nil
 	}
-	return &NodeSend{span: span, start: start}
+	return &nodeSend{span: span, start: start}
 }
 
-// Phase notes that the send reached phase, ok or not, elapsed after the node received it. An input_written that went
+// phase notes that the send reached phase, ok or not, elapsed after the node received it. An input_written that went
 // through ends the span; a phase that is not one of the span's is left to the send_timing line.
-func (s *NodeSend) Phase(phase string, elapsed time.Duration, ok bool) {
+func (s *nodeSend) phase(phase string, elapsed time.Duration, ok bool) {
 	if s == nil || s.ended.Load() {
 		return
 	}
@@ -59,16 +91,9 @@ func (s *NodeSend) Phase(phase string, elapsed time.Duration, ok bool) {
 	}
 }
 
-// End ends the span at at unless input_written did: the send ended before the Agent's input was written, ok when it
-// went through all the same (nothing to write, or the Agent had it another way), failed otherwise.
-func (s *NodeSend) End(at time.Time, ok bool) {
-	if s != nil {
-		s.end(at, ok)
-	}
-}
-
-func (s *NodeSend) end(at time.Time, ok bool) {
-	if s.ended.Swap(true) {
+// end ends the span at at unless it ended already: ok when the send went through, failed otherwise.
+func (s *nodeSend) end(at time.Time, ok bool) {
+	if s == nil || s.ended.Swap(true) {
 		return
 	}
 	outcome(s.span, ok)

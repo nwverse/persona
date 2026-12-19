@@ -161,7 +161,7 @@ func outcome(span trace.Span, ok bool) {
 
 // SendTrace is the span of the hub's send key as a W3C traceparent once the send went ahead, while it is sampled; ""
 // otherwise. The hub's call handing the send to a node carries it (rpc.WithTrace), and the node's span of the send
-// starts under it (StartNodeSend). It is the hub's own span only, never a value from outside.
+// starts under it (NodeSendTiming). It is the hub's own span only, never a value from outside.
 func SendTrace(key any) string {
 	r := current.Load()
 	if r == nil || r.tracer == nil || key == nil {
