@@ -1328,7 +1328,7 @@ is what the node's drain counts above, found in every session an `agy acp` proce
 command matched to its call, a workflow, a subagent, never a `schedule`, and only tasks started after that process did
 (#17138), since stopping the process stops them all; an unreadable summary database counts as work, as in the
 stalled-prompt recovery. `updateDrainMaxMs` (10 minutes by default) still bounds that wait. The same work keeps the
-process when it would be replaced for being stale (such as after agy reported a quota or sign-in error; a new sign-in still
+process when it would be replaced for being stale (such as after agy reported a sign-in error; a new sign-in still
 replaces it once `signInGraceMs` ends — 10 minutes by default, configurable via `PERSONA_AGY_SIGNIN_GRACE_MS` — so healthy
 running turns finish cleanly while idle old-account workers recycle immediately) or when an Assistant switches
 channel, and the next turn runs on the old process until the work ends (#17200). The companion connects to the node's runtime
@@ -1355,6 +1355,10 @@ The companion always sends `companion_source`, `companion_hash` and `companion_v
 Models come from authenticated `agy models` discovery and ACP session metadata. The companion discovers the catalog once
 at startup. `models({launcher})` reuses the cache within its five-minute TTL. Discovery runs again on demand after the TTL
 expires or when the picker requests `models({launcher, refresh: true})` (`caps.models` and `launchers.models`, #15253).
+Once a catalog has been discovered, an unforced lookup after the TTL answers it at once and the discovery it starts
+refreshes it for the next lookup: a cold `agy models` takes seconds, longer than the manager's 3-second model checks
+allow (#35382). Until the first discovery succeeds, and after a sign-in change, lookups wait for discovery; a forced
+refresh always waits.
 The companion leaves periodic refresh disabled because each refresh cold-starts `agy` and signs in again (#18722).
 Discovery never sends a prompt. The native settings file determines the advertised
 default. New sessions and availability checks explicitly apply that model through ACP, since ACP may ignore the
@@ -1425,9 +1429,10 @@ only the hash. A secret that cannot be read falls back to `cdat` initially and r
 is unchanged, transient `-w` read failures preserve an already-resolved identity without advancing the cached dates and retry `-w` after a bounded cooldown (60 seconds). The warm model.run worker's key uses the same
 identity (`server/internal/agentexec/agy/account.go`; the node-only GOOS/keychain composition `agyEffectiveSignInStamp` lives in `server/internal/node/launchercheck.go`). The
 companion compares the stamp every 15 seconds while a process runs and before each call; a change makes the processes
-that started under the old stamp stale. A turn that fails with a quota or sign-in error (`RESOURCE_EXHAUSTED`,
-`usage_limit`, "please sign in") makes every running process stale too, at most once every five minutes, so a fresh
-process on an account that really is out of quota is not replaced again and again. A stale process is replaced by the
+that started under the old stamp stale. A sign-in error such as "please sign in" marks the affected channel's
+processes stale at most once every five minutes. "Verification Required" only marks the reporting process.
+Quota exhaustion (`RESOURCE_EXHAUSTED` or `usage_limit`) alone keeps the workers and their loaded sessions
+intact, even if the credential stamp is unavailable (#19409). A stale process is replaced by the
 reaper as soon as it is idle (no lease, request, permission card, running turn or background task), or before the
 next call that finds it idle; it is never replaced under a running turn. Interactive `agy` sessions in a terminal that
 are still on the old account keep writing it back; that is the CLI's behavior, and Persona follows whatever the CLI is
@@ -1516,8 +1521,10 @@ is also flagged once after its bounded recovery, so the same bad process cannot 
 marker is consumed by the existing idle/busy-guarded replacement path. If another session is already loaded on that
 worker, the cold marker is withheld to avoid dropping its live MCP connection. To avoid an unbounded replace loop
 when tools genuinely cannot start, at most two distinct cold generations are flagged, after which new generations
-wait ten minutes before another round; successful discovery resets the budget. The newest admin-control line still
-saying plugins are disabled always withholds the cold marker. The next
+wait ten minutes before another round; successful discovery resets the budget. The generation/cooldown ledger is
+keyed by the stable worker identity (assistant id or channel+cwd pool key) and held outside the client, so retiring
+and rebuilding an assistant-bound or non-default pool worker cannot reset the bound. The newest admin-control line
+still saying plugins are disabled always withholds the cold marker. The next
 independent turn after compaction checks a fresh list. Guest and Inbox workers complete attestation
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
