@@ -745,7 +745,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		telemetry.ItemsRead(r.Context(), "user_inputs", string(sessioncache.AnswerNotCacheable))
+		telemetry.ItemsRead(r.Context(), "user_inputs", sessioncache.AnswerNotCacheable.String())
 		writeJSON(w, index)
 		return
 	}
@@ -791,7 +791,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if q.Get("lazy_images") == "1" {
 		res.SetItems(proto.WithoutImageData(res.Items()))
 	}
-	telemetry.ItemsRead(r.Context(), cacheQuery.Kind(), string(cached))
+	telemetry.ItemsRead(r.Context(), cacheQuery.Kind(), cached.String())
 	writeItemsJSON(w, res)
 }
 

@@ -56,13 +56,13 @@ func TestAnswerSaysHowTheCacheAnswered(t *testing.T) {
 	} {
 		p, got := tc.cache.Answer(k, tc.session, tc.q, tc.offline)
 		if got != tc.want {
-			t.Errorf("%s: answer %q, want %q", tc.name, got, tc.want)
+			t.Errorf("%s: answer %v, want %v", tc.name, got, tc.want)
 		}
 		if !got.Served() && len(p.items) > 0 {
 			t.Errorf("%s: a miss came with %d items", tc.name, len(p.items))
 		}
 		if _, hit := tc.cache.Lookup(k, tc.session, tc.q); !tc.offline && hit != (got == AnswerHit) {
-			t.Errorf("%s: Lookup says %v, Answer %q", tc.name, hit, got)
+			t.Errorf("%s: Lookup says %v, Answer %v", tc.name, hit, got)
 		}
 	}
 }

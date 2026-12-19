@@ -252,19 +252,22 @@ func (q Query) Kind() string {
 }
 
 // Answer is how the cache answered a read (Cache.Answer): from the cache (AnswerHit, AnswerStale), or why not. Its
-// values are the ones telemetry sends as persona.items.cache.
-type Answer string
+// String is what telemetry sends as persona.items.cache. The zero Answer is none of these and never returned.
+type Answer struct{ name string }
 
-const (
-	AnswerHit          Answer = "hit"           // a fresh page from the cache
-	AnswerStale        Answer = "stale"         // the computer is offline: the cached tail, marked stale
-	AnswerAbsent       Answer = "absent"        // nothing cached for the conversation (or it was deleted)
-	AnswerRev          Answer = "rev"           // cached at another transcript size (rev) than the list's now
-	AnswerImages       Answer = "images"        // cached without its images, and this read wants them
-	AnswerRange        Answer = "range"         // the cached span does not cover what this read asks
-	AnswerAssistant    Answer = "assistant"     // an assistant conversation, which the cache never holds
-	AnswerNotCacheable Answer = "not_cacheable" // a strict, user-input, before-clear or fold-range read
+var (
+	AnswerHit          = Answer{"hit"}           // a fresh page from the cache
+	AnswerStale        = Answer{"stale"}         // the computer is offline: the cached tail, marked stale
+	AnswerAbsent       = Answer{"absent"}        // nothing cached for the conversation (or it was deleted)
+	AnswerRev          = Answer{"rev"}           // cached at another transcript size (rev) than the list's now
+	AnswerImages       = Answer{"images"}        // cached without its images, and this read wants them
+	AnswerRange        = Answer{"range"}         // the cached span does not cover what this read asks
+	AnswerAssistant    = Answer{"assistant"}     // an assistant conversation, which the cache never holds
+	AnswerNotCacheable = Answer{"not_cacheable"} // a strict, user-input, before-clear or fold-range read
 )
+
+// String is the answer's name.
+func (a Answer) String() string { return a.name }
 
 // Served says whether the cache answered the read.
 func (a Answer) Served() bool { return a == AnswerHit || a == AnswerStale }
