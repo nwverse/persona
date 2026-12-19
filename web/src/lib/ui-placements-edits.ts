@@ -3,7 +3,8 @@ import { effectiveUIPlacements } from "./ui-placements-effective";
 import type { PublicPlacements } from "./ui-placements-client";
 import type {
   UIPlacementAdoptRecommendation, UIPlacementBucket, UIPlacementConfirmation, UIPlacementID,
-  UIPlacementLeaf, UIPlacementOp, UIPlacementRegionID, UIPlacementScope, UIPlacementTarget, UIPlacementUndoGroupedAdoption,
+  UIPlacementLeaf, UIPlacementOp, UIPlacementRegionID, UIPlacementScope, UIPlacementTarget,
+  UIPlacementUndoGroupedAdoption,
 } from "./ui-placements-wire";
 
 type LocalTarget = Omit<UIPlacementTarget, "scope">;
@@ -101,7 +102,6 @@ export function placementOrderEdits(
   return operations;
 }
 
-// A grouped adoption and its protected undo (#35907) edit no single leaf: the undo carries only the adoption's revision.
 type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation | UIPlacementUndoGroupedAdoption>;
 const editedLeaf = {
   set_visibility: "visibility", move_before: "order", set_limit: "limit", set_variant: "variant",
@@ -147,8 +147,6 @@ function observedLeaf(state: PublicPlacements, edit: LeafEdit, leaf: UIPlacement
 
 export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly UIPlacementOp[]) {
   return operations.every((edit) => {
-    // Both are bound to the revision they were made against. The server takes the undo only while that revision is
-    // still the adoption's commit, so after a conflict it is never replayed onto a newer layout.
     if (edit.op === "adopt_recommendation" || edit.op === "undo_grouped_adoption") return false;
     const leaf = edit.op === "clear_override" ? edit.leaf : editedLeaf[edit.op];
     if (leaf === "slot" || leaf === "entry_variant") return false;

@@ -333,7 +333,6 @@ function assertValidWireOp(op: UIPlacementOp) {
     return;
   }
   if (op.op === "undo_grouped_adoption") {
-    // Only the revision of the adoption it restores; no target (#35907).
     expect(op.revision.length).toBeGreaterThan(0);
     return;
   }
