@@ -1,6 +1,8 @@
 package peer
 
 import (
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -61,4 +63,34 @@ func TestW10C1IsHTTPRequestLine(t *testing.T) {
 			t.Errorf("%q", line)
 		}
 	}
+}
+
+// TestW10C1CompactionRegistryRacesCleanly exercises the compaction ledger's
+// pid-scoped end semantics under concurrent begin/read/end across two sessions.
+func TestW10C1CompactionRegistryRacesCleanly(t *testing.T) {
+	var r PluginRegistry
+	now := time.Now()
+	const sidA = "0d000000-0000-4000-8000-00000000000a"
+	const sidB = "0d000000-0000-4000-8000-00000000000b"
+	r.BeginCompaction(sidA, PluginCompaction{Pid: 10, Started: now}, now)
+	r.EndCompaction(sidA, 11)
+	if _, ok := r.Compaction(sidA); !ok {
+		t.Fatal("a different process ended the report")
+	}
+	r.EndCompaction(sidA, 10)
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := sidA
+			if i%2 == 0 {
+				id = sidB
+			}
+			r.BeginCompaction(id, PluginCompaction{Pid: os.Getpid(), Started: time.Now()}, time.Now())
+			_, _ = r.Compaction(id)
+			r.EndCompaction(id, os.Getpid())
+		}(i)
+	}
+	wg.Wait()
 }
