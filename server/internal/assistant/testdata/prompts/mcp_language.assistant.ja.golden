@@ -390,15 +390,6 @@
           "type": "string",
           "description": "role; replaces launcher/model/effort"
         },
-        "ack_alert": {
-          "type": "string",
-          "description": "clear this current radar alert_id; requires id and no routine changes"
-        },
-        "ack_note": {
-          "type": "string",
-          "maxLength": 300,
-          "description": "optional audit note for ack_alert"
-        },
         "launcher": {
           "type": "string",
           "description": "own launcher; \"\"=Main, omit=keep"
