@@ -855,8 +855,8 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 // directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
 // the node's session for to (listed: it has one).
 func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
-	return !listed || c.Starting || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
-		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || s.directionClearInProgress(ctx, machine, to) ||
+	return !listed || c.Starting || s.conversationExecutionView(machine, to, c, false).SuppressDirectSend() || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
+		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || s.logicalHistory().DirectionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
 
@@ -1181,6 +1181,7 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 		Quiet:    t.Quiet,
 		Detail:   detail,
 		TodoReady: &prompts.SuperviseTodoReady{
+			ResumeAgent:    todoHasActiveAgent(t) && (t.waitingAfter() || t.parkedAfter()),
 			PartOf:         t.PartOf,
 			Notes:          clip(strings.TrimSpace(t.Notes), 2000),
 			Satisfied:      prereqs,
@@ -1248,8 +1249,13 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if g.Todo == "" {
 			name := cmp.Or(s.leaderNames(ctx, []string{g.RaisedBy})[g.RaisedBy], g.RaisedBy)
 			ev := leaderdown.NewEvent(g.Report, g.To, g.RaisedBy, g.SpaceSlug, g.Machine, g.Session, g.Launcher, g.Key, g.Detail, g.At)
-			return leaderdown.Entry(ev, leaderdown.NewInfo(false, "", "", name, g.SpaceSlug, s.privateSupervisor(ctx, g.SpaceSlug)), s.privateSpaceName(ctx)), true, false
+			return leaderdown.Entry(ev, leaderdown.NewInfo(false, "", "", name, g.SpaceSlug, s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy)), s.privateSpaceName(ctx)), true, false
 		}
+	case sigDirectionIdle: // direction-level, no to-do: one line in main that nothing will wake the direction (#33595)
+		if s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) { // a space it raised without could not be told: private
+			return prompts.SuperviseEntry{Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind}, g.To != "", false
+		}
+		return prompts.SuperviseEntry{Kind: g.Kind, Title: s.originDisplayName(ctx, s.settings(ctx), g.RaisedBy), Detail: g.Detail}, g.To != "", false
 	}
 	t, ok := s.todoNow(g.Todo)
 	acceptedFeedback := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.AfterAcceptance
@@ -1265,7 +1271,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		v = &Supervision{} // a failed start or reporting conversation has no ledger and grants no acceptance authority
 	}
-	if !triedQueued && routineSupervisionSuppressed(t, g, time.Now()) {
+	if !triedQueued && s.relays.timings().routineSupervisionSuppressed(t, g, time.Now()) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	if s.ownerCardSuppressesIdle(t, g) {
@@ -1627,7 +1633,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	if g.Kind == sigEscalated || g.Kind == sigLeaderStuck || g.Unreachable || g.Kind == sigStuckEscalated {
 		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
-		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) {
+		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) || g.Kind == sigLeaderStuck && s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) {
 			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false
 		}
 	}
@@ -1675,7 +1681,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return e, true, false // the reply's exact session is in AgentReply; no arbitrary last Agent is evidence
 	}
 	if a := v.AutoReview; g.Kind == sigReview && a != nil && a.Round == v.Round && (a.State == autoClean || a.State == autoBlocking || a.State == autoFailed) {
-		e.Review = &prompts.SuperviseReviewed{State: a.State, Count: a.Count, Blocking: a.Blocking, Findings: a.Findings, Error: a.Error}
+		e.Review = &prompts.SuperviseReviewed{State: a.State, Count: a.Count, Blocking: a.Blocking, Findings: a.Findings, Error: a.Error,
+			SameModelWarning: a.SameModelWarning, ReviewerModel: codereview.ReviewerDisplayLabel(a.Launcher, a.Model), WorkerModel: codereview.ReviewerDisplayLabel(a.WorkerLauncher, a.WorkerModel)}
 	}
 	s.briefEntry(ctx, t.ID, &e) // what was asked, in the owner's words (task_brief_digest.go)
 	if g.Kind == sigEscalated {

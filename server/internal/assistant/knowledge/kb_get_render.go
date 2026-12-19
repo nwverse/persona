@@ -104,7 +104,7 @@ func renderSection(
 	}
 	switch section {
 	case "meta":
-		return FitKBGet(prefix+renderKBGetMeta(e, kind, d, reviewText, priority...), d.Path)
+		return FitKBGet(prefix+renderKBGetMeta(e, kind, d, reviewText, restricted, priority...), d.Path)
 	case "summary":
 		return FitKBGet(prefix+renderKBGetSummary(e, kind, d, limit, offset, minutesActions, recapActions), d.Path)
 	case "log":
@@ -114,16 +114,70 @@ func renderSection(
 	case "messages":
 		return FitKBGet(prefix+renderKBGetMessages(kind, d, limit, offset, loc), d.Path)
 	case "compact":
-		return FitKBGet(prefix+renderKBGetCompact(e, kind, d, limit, reviewText, minutesActions, recapActions, priority...), d.Path)
+		return FitKBGet(prefix+renderKBGetCompact(e, kind, d, limit, loc, reviewText, minutesActions, recapActions, restricted, priority...), d.Path)
 	default:
 		return FitKBGet(renderKBGetFullRaw(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, restricted, priority...), d.Path)
 	}
 }
 
-func formatMetaJSON(kind string, d *kb.Detail, priority ...[]string) (meta []byte, folded string) {
+func projectTreeTextFor(e *kb.Engine, kind, id string, restricted bool) string {
+	if kind != kb.KindProject {
+		return ""
+	}
+	t, ok := e.ProjectTreeOf(id)
+	if !ok {
+		return ""
+	}
+	if restricted {
+		t = kb.FilterProjectTree(t, hideForGrant(e, nil))
+	}
+	return ProjectTreeText(t)
+}
+
+func stripOrFoldChatReactionRefs(raw []byte, kind string, restricted, fold bool) ([]byte, string) {
+	if kind != kb.KindChat || !json.Valid(raw) {
+		return raw, ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw, ""
+	}
+	rr, has := obj["reaction_refs"]
+	if !has {
+		return raw, ""
+	}
+	if restricted {
+		delete(obj, "reaction_refs")
+		out, err := json.Marshal(obj)
+		if err != nil {
+			return raw, ""
+		}
+		return out, ""
+	}
+	if !fold {
+		return raw, ""
+	}
+	var refs []kb.ReactionRef
+	if json.Unmarshal(rr, &refs) != nil || len(refs) == 0 {
+		return raw, ""
+	}
+	delete(obj, "reaction_refs")
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw, ""
+	}
+	return out, fmt.Sprintf("[reaction_refs: %d shown below in References; pass section=\"meta\" for full JSON]\n", len(refs))
+}
+
+func formatMetaJSON(kind string, d *kb.Detail, restricted, foldReactionRefs bool, priority ...[]string) (meta []byte, folded string) {
 	meta = []byte(d.Meta)
 	if kind == kb.KindProject {
 		meta, folded = FoldPeople(meta, d.Links, filepath.Join(d.Path, "meta.json"), priority...)
+	}
+	if kind == kb.KindChat {
+		var rrNote string
+		meta, rrNote = stripOrFoldChatReactionRefs(meta, kind, restricted, foldReactionRefs)
+		folded += rrNote
 	}
 	var indented bytes.Buffer
 	if json.Valid(meta) && json.Indent(&indented, bytes.TrimSpace(meta), "", "  ") == nil {
@@ -236,7 +290,7 @@ func renderKBGetFullRaw(
 	restricted bool,
 	priority ...[]string,
 ) string {
-	meta, folded := formatMetaJSON(kind, d, priority...)
+	meta, folded := formatMetaJSON(kind, d, restricted, true, priority...)
 	var b strings.Builder
 	if info := detailBody(e, kind, d, restricted); info != "" {
 		b.WriteString(info + "\n")
@@ -248,11 +302,7 @@ func renderKBGetFullRaw(
 		review = ""
 	}
 	fmt.Fprintf(&b, "Path: %s\n\nmeta.json:\n%s%s\n", d.Path, meta, folded)
-	if kind == kb.KindProject {
-		if t, ok := e.ProjectTreeOf(d.ID); ok {
-			b.WriteString(ProjectTreeText(t))
-		}
-	}
+	b.WriteString(projectTreeTextFor(e, kind, d.ID, restricted))
 	if d.Summary != "" {
 		fmt.Fprintf(&b, "\nsummary.md:\n%s\n", d.Summary)
 	}
@@ -300,6 +350,7 @@ func renderKBGetFullRaw(
 		b.WriteString(recordingsAt(kind, d.ID))
 	}
 	writeTrimmedRecordingNote(&b, kind, d, loc)
+	writeChatReactionRefs(&b, kind, d.Meta, restricted, loc, 0)
 	recent := d.Recent
 	if recent != "" && (limit > 0 || offset > 0) {
 		recent, _ = paginateTextLines(recent, limit, offset)
@@ -313,15 +364,11 @@ func renderKBGetFullRaw(
 	return b.String()
 }
 
-func renderKBGetMeta(e *kb.Engine, kind string, d *kb.Detail, reviewText string, priority ...[]string) string {
-	meta, folded := formatMetaJSON(kind, d, priority...)
+func renderKBGetMeta(e *kb.Engine, kind string, d *kb.Detail, reviewText string, restricted bool, priority ...[]string) string {
+	meta, folded := formatMetaJSON(kind, d, restricted, false, priority...)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Path: %s\n\nmeta.json:\n%s%s\n", d.Path, meta, folded)
-	if kind == kb.KindProject {
-		if t, ok := e.ProjectTreeOf(d.ID); ok {
-			b.WriteString(ProjectTreeText(t))
-		}
-	}
+	b.WriteString(projectTreeTextFor(e, kind, d.ID, restricted))
 	if reviewText != "" {
 		fmt.Fprintf(&b, "\n%s\n", reviewText)
 	}
@@ -533,28 +580,67 @@ func renderKBGetMessages(kind string, d *kb.Detail, limit, offset int, loc *time
 	return b.String()
 }
 
+func writeChatReactionRefs(b *strings.Builder, kind string, meta []byte, restricted bool, loc *time.Location, maxItems int) {
+	if restricted || kind != kb.KindChat || len(meta) == 0 {
+		return
+	}
+	var chatRefs struct {
+		ReactionRefs []kb.ReactionRef `json:"reaction_refs"`
+	}
+	if json.Unmarshal(meta, &chatRefs) != nil || len(chatRefs.ReactionRefs) == 0 {
+		return
+	}
+	refs := chatRefs.ReactionRefs
+	truncated := 0
+	if maxItems > 0 && len(refs) > maxItems {
+		truncated = len(refs) - maxItems
+		refs = refs[:maxItems]
+	}
+	b.WriteString("\nReferences (owner reactions):\n")
+	for _, ref := range refs {
+		stamp := ""
+		if !ref.At.IsZero() {
+			at := ref.At
+			if loc != nil {
+				at = at.In(loc)
+			}
+			stamp = at.Format("2006-01-02 15:04")
+		}
+		rx := strings.Join(ref.Reactions, ", ")
+		switch {
+		case ref.Sender != "" && ref.Snippet != "":
+			fmt.Fprintf(b, "- %s [%s] %s: %s\n", stamp, rx, ref.Sender, ref.Snippet)
+		case ref.Snippet != "":
+			fmt.Fprintf(b, "- %s [%s] %s\n", stamp, rx, ref.Snippet)
+		default:
+			fmt.Fprintf(b, "- %s [%s]\n", stamp, rx)
+		}
+	}
+	if truncated > 0 {
+		fmt.Fprintf(b, "[%d more owner-reaction references; pass section=\"all\" or section=\"meta\" for full list]\n", truncated)
+	}
+}
+
 func renderKBGetCompact(
 	e *kb.Engine,
 	kind string,
 	d *kb.Detail,
 	limit int,
+	loc *time.Location,
 	reviewText string,
 	minutesActions func(id string, m *kb.Minutes) string,
 	recapActions func(id string, rc *kb.DayRecap) string,
+	restricted bool,
 	priority ...[]string,
 ) string {
-	meta, foldNotes := compactMetaJSON(d.Meta, d.Links, priority...)
+	meta, foldNotes := compactMetaJSON(d.Meta, kind, restricted, d.Links, priority...)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Path: %s\n\nmeta.json (compact):\n%s", d.Path, meta)
 	if foldNotes != "" {
 		b.WriteString(foldNotes)
 	}
 	b.WriteByte('\n')
-	if kind == kb.KindProject {
-		if t, ok := e.ProjectTreeOf(d.ID); ok {
-			b.WriteString(ProjectTreeText(t))
-		}
-	}
+	b.WriteString(projectTreeTextFor(e, kind, d.ID, restricted))
 	if reviewText != "" {
 		fmt.Fprintf(&b, "\n%s\n", reviewText)
 	}
@@ -602,14 +688,16 @@ func renderKBGetCompact(
 		}
 		fmt.Fprintf(&b, "\nlog.md (latest %d):\n%s\n", len(tail), strings.Join(tail, "\n"))
 	}
+	writeChatReactionRefs(&b, kind, d.Meta, restricted, loc, kbGetCompactListCap)
 	b.WriteString("\n[compact view; pass section=meta|summary|log|messages|all for full sections]\n")
 	return b.String()
 }
 
-func compactMetaJSON(raw []byte, links []kb.Entry, priority ...[]string) ([]byte, string) {
+func compactMetaJSON(raw []byte, kind string, restricted bool, links []kb.Entry, priority ...[]string) ([]byte, string) {
 	if !json.Valid(raw) {
 		return raw, ""
 	}
+	out, rrNote := stripOrFoldChatReactionRefs(raw, kind, restricted, true)
 	keyIDs, selfIDs := peoplePriority(priority)
 	if len(keyIDs) == 0 {
 		selfIDs = nil
@@ -618,10 +706,12 @@ func compactMetaJSON(raw []byte, links []kb.Entry, priority ...[]string) ([]byte
 		Slug string `json:"slug"`
 		ID   string `json:"id"`
 	}
-	_ = json.Unmarshal(raw, &identity)
+	_ = json.Unmarshal(out, &identity)
 	relationKeyShown := 0
-	out := raw
 	var notes []string
+	if rrNote != "" {
+		notes = append(notes, strings.TrimSuffix(rrNote, "\n"))
+	}
 	// Fold bulky string-array fields (people, chats, items, projects, keywords) to keep compact view small.
 	foldList := func(key string, capN int, preferLinksKind string) {
 		var obj map[string]json.RawMessage

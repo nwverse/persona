@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -362,14 +363,14 @@ func (b *inboxBook) applyConnectorTerminalEntityLocked(rc entityReconCtx, id str
 		}
 	}
 	if src != nil {
-		if rc.itemExcludedLocked(b, src) || mutedBy(b.mutes, src) != nil {
+		if rc.itemExcludedLocked(b, src) || b.mutedBy(src) != nil {
 			return changed
 		}
 	} else {
 		if ti == nil {
 			ti = inboxVisibilityThingItem(id, t)
 		}
-		if rc.providerAllowed == nil || !rc.providerAllowed(id) || inboxVisibilityExcluded(ti, rc.visCfg) || mutedBy(b.mutes, ti) != nil {
+		if rc.providerAllowed == nil || !rc.providerAllowed(id) || inboxVisibilityExcluded(ti, rc.visCfg) || b.mutedBy(ti) != nil {
 			return changed
 		}
 	}
@@ -500,6 +501,10 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	}
 	if !c.Connector.CanReply {
 		return false, errCannotReply
+	}
+	if kind := strings.TrimSpace(c.Kind); kind != "" {
+		inThread := strings.Contains(c.Connector.Thread, ":thread:") || strings.Contains(c.Connector.Thread, ":handoff:")
+		ctx = approvaldurable.WithInboxReplyScope(ctx, 0, kind, c.Last, inThread)
 	}
 	// A transport duplicate may be this manager's first delivered receipt.
 	// Only the local repeat above can skip sent/waiting bookkeeping.

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -620,15 +619,8 @@ func (h webPublishHost) GuestOf(ctx context.Context, machine, session string) ([
 	if machine != "" || session == "" {
 		return h.viewsHost.GuestOf(ctx, machine, session)
 	}
-	h.s.guests.mu.Lock()
-	defer h.s.guests.mu.Unlock()
-	if err := h.s.guestsLocked(ctx); err != nil {
-		return nil, false, err
-	}
-	if g := h.s.guests.m[session]; g != nil {
-		return slices.Clone(g.Tools), true, nil
-	}
-	return nil, false, nil
+	// An empty machine names a session globally; the resident book keys guests by session id alone.
+	return h.s.meetingSession().GuestTools(ctx, session)
 }
 
 func (h webPublishHost) ConversationOrigin(ctx context.Context, machine, session string) (string, string, string, string, bool, error) {
@@ -759,7 +751,9 @@ func (h webPublishHost) RoutineConversation(ctx context.Context, machine, sessio
 func (h webPublishHost) ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error) {
 	return h.s.viewsComp().ReadViewHTML(ctx, machine, session, viewID, version)
 }
-func (h webPublishHost) PhysicalDevices() filetransfer.Physical { return h.s.physicalDevices() }
+func (h webPublishHost) PhysicalDevices() filetransfer.Physical {
+	return h.s.logicalHistory().PhysicalDevices()
+}
 func (h webPublishHost) MachineTrust(ctx context.Context, id string) error {
 	return h.s.machineTrust(ctx, id)
 }

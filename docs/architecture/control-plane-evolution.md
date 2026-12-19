@@ -146,6 +146,20 @@ Extraction is meant to reduce the root package's coupling, not to scatter it int
   pull request may modify the assistant root package at a time. The root `Service` is a large shared receiver with wide
   call edges, so two root-touching slices in the same domain merge into a compile-clean-but-wrong result more often than
   a textual conflict.
+- **Mechanical ceilings that only shrink.** The prose rules above are enforced by `server/internal/archguard`
+  (tracking #34788). Each long-growing root subtree has a static ceiling on its *admitted direct child production
+  packages* — a child counts only when it directly contains a non-test `.go` file, so grouping dirs and nested
+  `integration/` packages do not — plus a merge-base net-zero gate, so a PR cannot add a net new flat child even if
+  it also edits the ceiling. The ceilings are the measured counts on `main` when the guards landed:
+  `internal/assistant` 344 and `internal/hub` 31 (`internal/node` already has its own 50-child ceiling). A coarse
+  domain package is allowed only when it folds at least as many fragmented children; a convergence that lowers the
+  count is what lowers the ceiling.
+- **Boundaries follow cohesion and ownership, not a size cap.** Split a subpackage only when it forms a clear bounded
+  context with high internal cohesion, low coupling to the root and a single business owner; do not split merely to
+  bring a file or line count under a number. There is deliberately no mechanical per-package limit on files or lines
+  and no grandfather list: a large, coherent package may stay together, while the flat-child ceilings and the
+  one-helper micro-package rule still refuse fragmentation. Size is a signal to inspect coupling and ownership, not
+  a threshold that forces a move.
 - **Carry violation baselines with the move.** A move that changes a package's recorded rule counts must not leave the
   baselines stale. Run `python3 scripts/test/name_freezes.py moves` to rewrite the source and target package lists along
   the packages moved since the merge base, and add a row to

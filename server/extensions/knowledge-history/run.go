@@ -55,7 +55,10 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *hi
 	case d.info.HistoryAnchors:
 		searching := anchors != nil && !anchors.Done
 		if anchors != nil && (st.Positions != nil || st.Filter == nil) {
-			changed, nonNumeric := anchors.syncPositions(e, w, &st, d.droppedMentionsFor(w.chat.ID))
+			changed, nonNumeric, err := anchors.syncPositions(e, w, &st, d.droppedMentionsFor(w.chat.ID))
+			if err != nil {
+				return false, halt(true, "anchors_unreadable")
+			}
 			if nonNumeric && searching {
 				// Non-numeric positions fall back to backward AnchorFilter once anchor search completes.
 				return true, nil
@@ -219,6 +222,21 @@ func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, mentionPr
 		// Mention anchors with their own ±context window, as first-class window anchors.
 		f.MentionAnchor = mentionPred
 		f.MentionSpan = mentionSpan
+	}
+	if w.need.Mine && !whole {
+		ownerReacted := func(m history.SourceMessage) bool {
+			for _, r := range m.Reactions {
+				if r.Mine && strings.TrimSpace(r.Key) != "" {
+					return true
+				}
+			}
+			return false
+		}
+		if prevKeep := f.Keep; prevKeep != nil {
+			f.Keep = func(m history.SourceMessage) bool { return prevKeep(m) || ownerReacted(m) }
+		} else {
+			f.Keep = ownerReacted
+		}
 	}
 	f.NearMine = func(m history.SourceMessage) { nearMine[historyKey(m)] = true }
 	f.NearMention = func(m history.SourceMessage) { nearMention[historyKey(m)] = true }

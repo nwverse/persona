@@ -2094,10 +2094,11 @@ export interface AuthStatus {
 }
 
 /**
- * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill.
+ * What an auth.step prompt shows: device_code, qr, loopback_oauth, or fixed-path oauth2. Absent (or empty in Go)
+ * means fields to fill.
  */
-export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth";
-export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth"];
+export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth" | "oauth2";
+export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth", "oauth2"];
 
 /** A AuthPromptKind this app does not know, kept as it came. */
 export interface UnknownAuthPromptKind {
@@ -2115,21 +2116,20 @@ export function parseAuthPromptKind(raw: string): AuthPromptKind | UnknownAuthPr
 }
 
 /**
- * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. Free text, not a
- * closed set.
+ * Opaque CSRF state returned on a browser OAuth prompt and echoed back on the callback. Free text, not a closed set.
  */
 export type AuthPromptState = string;
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
- * callback URL offered by a client that supports loopback_oauth.
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional host-provided
+ * fixed OAuth redirect URI or an explicit client loopback callback.
  */
 export interface AuthStepParams {
   step: string;
   values?: Record<string, string>;
   /**
-   * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
-   * http://[::1]:<port>/...) for loopback_oauth.
+   * Optional host-provided HTTPS or local loopback fixed OAuth redirect URI, or an explicit loopback HTTP callback
+   * for loopback_oauth.
    */
   callback_url?: string;
 }
@@ -2144,17 +2144,18 @@ export interface AuthField {
 /**
  * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
  * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
- * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
+ * callback), or done. For device_code, qr and oauth2 the app asks the same step again (no values) every interval
+ * seconds.
  */
 export interface AuthPrompt {
   step?: string;
   fields?: AuthField[];
-  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth. */
+  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth; oauth2. */
   kind?: AuthPromptKind;
   url?: string;
   /**
-   * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
-   * code.
+   * Opaque state for loopback_oauth or oauth2, echoed on the callback and verified before submitting the
+   * authorization code.
    */
   state?: AuthPromptState;
   user_code?: string;
@@ -2645,8 +2646,8 @@ export interface NotifyActionInput {
 /**
  * Which part of Persona an error report comes from.
  */
-export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | (string & {});
-export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision"] as const;
+export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | "node" | (string & {});
+export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node"] as const;
 
 /**
  * What an error report is: a caught exception, a crash (the app died), an ANR (it hung), a Go panic, an error line of
@@ -2669,6 +2670,28 @@ export interface ErrorFrame {
   column?: number;
   /** Persona's own code, not a library's or the system's. */
   in_app?: boolean;
+  /**
+   * A native frame's instruction address, lowercase hexadecimal: with the report's images, a backend that has the
+   * debug symbols symbolicates it.
+   */
+  address?: string;
+}
+
+/**
+ * A binary image a native stack ran through: which build of it (its UUID, by which debug symbols such as a dSYM are
+ * found) and where it was loaded.
+ */
+export interface ErrorImage {
+  /** The image's file name, never a path. */
+  name?: string;
+  /** The image's build UUID (Mach-O LC_UUID), lowercase. */
+  uuid: string;
+  /** Where the image was loaded, lowercase hexadecimal. */
+  address: string;
+  /** The image's size in bytes, when known. */
+  size?: number;
+  /** The CPU architecture, such as arm64e. */
+  arch?: string;
 }
 
 /**
@@ -2717,6 +2740,8 @@ export interface ErrorReport {
   tags?: Record<string, string>;
   /** It happened in an earlier run of the app and is sent now. */
   previous_launch?: boolean;
+  /** The binary images the frames' addresses fall in, for symbolication. */
+  images?: ErrorImage[];
   /** Set by the manager: reports with the same one are the same problem. */
   fingerprint?: string;
   /** Set by the manager: how many of this fingerprint it folded into this one (1 or more). */
@@ -6430,11 +6455,11 @@ export type ConnectorTagKey = "repo" | "chat" | "sender" | "branch" | (string & 
 export const CONNECTOR_TAG_KEYS = ["repo", "chat", "sender", "branch"] as const;
 
 /**
- * ConnectorPrompt.kind besides fields to fill in (empty): a code to enter on a web page, or a URL to scan as a QR
- * code. For both the app asks the same step again, without values, every interval seconds.
+ * ConnectorPrompt.kind besides fields to fill in (empty): device_code, qr, or oauth2 browser authorization. The app
+ * asks the same step again, without values, every interval seconds.
  */
-export type ConnectorPromptKind = "device_code" | "qr" | (string & {});
-export const CONNECTOR_PROMPT_KINDS = ["device_code", "qr"] as const;
+export type ConnectorPromptKind = "device_code" | "qr" | "oauth2" | (string & {});
+export const CONNECTOR_PROMPT_KINDS = ["device_code", "qr", "oauth2"] as const;
 
 /**
  * What connector.posts.put says of each post: first time in the archive, its comment count moved, or refused (no id,
@@ -7300,6 +7325,9 @@ export interface ConnectorInboxThing {
   mentioned?: boolean;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
+  content_coverage?: ConnectorContentCoverage;
+  /** Short machine code explaining partial or opaque content extraction. */
+  content_coverage_reason?: string;
   at?: string;
   /** Marks the newest move: a different last adds to the open item. */
   last?: string;
@@ -7358,6 +7386,27 @@ export interface ConnectorInboxThing {
   owner_promise?: ConnectorOwnerPromise;
   owner_response?: ConnectorOwnerResponse;
   channel?: ConnectorThingChannel;
+}
+
+/**
+ * Worst extracted visibility across the item's new activity batch (opaque > partial > full).
+ */
+export type ConnectorContentCoverage = "full" | "partial" | "opaque";
+export const CONNECTOR_CONTENT_COVERAGES: readonly ConnectorContentCoverage[] = ["full", "partial", "opaque"];
+
+/** A ConnectorContentCoverage this app does not know, kept as it came. */
+export interface UnknownConnectorContentCoverage {
+  unknown: string;
+}
+
+/** A raw ConnectorContentCoverage: one this app knows, or UnknownConnectorContentCoverage with the raw value. */
+export function parseConnectorContentCoverage(raw: string): ConnectorContentCoverage | UnknownConnectorContentCoverage {
+  const known = CONNECTOR_CONTENT_COVERAGES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorContentCoverage = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -7898,6 +7947,8 @@ export interface ConnectorMessageReaction {
   key: string;
   label?: string;
   count?: number;
+  /** Whether the owner placed this reaction, even when operator details are omitted or truncated. */
+  mine?: boolean;
   operators?: ConnectorReactionOperator[];
 }
 
@@ -8124,6 +8175,8 @@ export interface ConnectorKBItem {
   importance?: string;
   relevance?: number;
   tags?: string[];
+  /** Add-only sensitive-information categories attached by policy inspection, kept apart from tags. */
+  sensitive_categories?: string[];
   locked?: boolean;
   tagged_at?: string;
   pinned?: string;
@@ -8225,6 +8278,8 @@ export interface ConnectorSnapshotMeeting {
  */
 export interface ConnectorLoginParams {
   contribution: string;
+  /** Host-provided fixed OAuth redirect URI; absent on older hosts. */
+  callback_url?: string;
   step?: string;
   values?: Record<string, string>;
 }
@@ -8236,11 +8291,17 @@ export interface ConnectorLoginParams {
 export interface ConnectorPrompt {
   step?: string;
   fields?: ConnectorField[];
-  /** ConnectorPromptKind, or empty for fields. */
+  /**
+   * ConnectorPromptKind, or empty for fields. oauth2 opens url in a browser and polls this step; link carries the
+   * fixed redirect URI.
+   */
   kind?: string;
+  /** Opaque OAuth state generated by the connector. */
+  state?: string;
+  expires_at?: string;
   url?: string;
   user_code?: string;
-  /** Seconds between asks of a device_code or qr step. */
+  /** Seconds between asks of a device_code, qr or oauth2 step. */
   interval?: number;
   qr?: ConnectorQRCode;
   /** An absolute URL where this step's action is completed; empty means no link. */
@@ -9800,17 +9861,45 @@ export function kBRecordingMeetingID(raw: string): KBRecordingMeetingID {
 
 /**
  * One engine-labelled speaking interval encoded as [start_seconds, end_seconds, cluster]. The hub validates the
- * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or voiceprints are
- * accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
+ * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or biometric profiles
+ * are accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
  */
 export type KBRawSpeakerTurn = unknown;
+
+/**
+ * A generic role hint for one raw speaker cluster. The hub uses owner only for its existing owner-speaker mark and
+ * never stores a name, biometric profile or extension-specific profile.
+ */
+export type KBSpeakerRole = "owner" | "other" | "unknown";
+export const KBSPEAKER_ROLES: readonly KBSpeakerRole[] = ["owner", "other", "unknown"];
+
+/** A KBSpeakerRole this app does not know, kept as it came. */
+export interface UnknownKBSpeakerRole {
+  unknown: string;
+}
+
+/** A raw KBSpeakerRole: one this app knows, or UnknownKBSpeakerRole with the raw value. */
+export function parseKBSpeakerRole(raw: string): KBSpeakerRole | UnknownKBSpeakerRole {
+  const known = KBSPEAKER_ROLES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBSpeakerRole = { unknown: raw };
+  return unknown;
+}
+
+export interface KBSpeakerRoleHint {
+  role: KBSpeakerRole;
+  /** Optional finite confidence in the role, from 0 to 1. */
+  confidence?: number;
+}
 
 /**
  * kb.put_speaker_turns (permission kb.put_speaker_turns, granted by name only): import a generic raw speaker timeline
  * into a day recording or a meeting accepted by the existing speaker layer. run identifies this attempt for
  * idempotent retries: the same run and body change nothing, and the same run with another body returns run_reused.
  * engine names the producing tool. covered optionally lists the analyzed spans in recording seconds. Only times and
- * raw cluster labels are accepted; the hub never stores embeddings, voiceprint vectors, speaker names or
+ * raw cluster labels are accepted; the hub never stores embeddings, biometric profiles, speaker names or
  * extension-specific profile fields. A cleared roster, expired transcript, unsupported recording, deleted recording
  * or read-only knowledge base is refused with a structured code.
  */
@@ -9823,6 +9912,12 @@ export interface KBPutSpeakerTurnsParams {
   /** Analyzed [start, end] spans in recording seconds; omitted when unknown. */
   covered?: (number[])[];
   turns: KBRawSpeakerTurn[];
+  /**
+   * Optional role hints keyed by a cluster label appearing in turns. At most one cluster may be owner. The hints join
+   * the import idempotency digest. The hub applies owner to its existing owner-speaker mark only while the user has
+   * not manually edited speaker identity.
+   */
+  speakers?: Record<string, KBSpeakerRoleHint>;
 }
 
 export interface KBPutSpeakerTurnsResult {
@@ -9880,6 +9975,15 @@ export interface KBReadRecordingAudioResult {
    * after a gap. Absent when no held audio remains at or after this read.
    */
   next_from_seconds?: number;
+  /**
+   * Present for an active day-audio staging window: whether the uploader marked the set complete. Absent for meetings
+   * and after the window closes or expires.
+   */
+  audio_upload_complete?: boolean;
+  /** RFC 3339 time of the first completion mark; present only when audio_upload_complete is true. */
+  audio_sealed_at?: string;
+  /** RFC 3339 deadline of the active day-audio staging window; absent for meetings and after closure or expiry. */
+  audio_until?: string;
 }
 
 /**
@@ -9890,6 +9994,11 @@ export interface KBReadRecordingAudioResult {
  */
 export interface KBRegenerateRecapParams {
   id: KBRecordingID;
+  /**
+   * When true, refreshing a day recap does not arm a new historical or next-day push. An already waiting normal
+   * evening push remains armed. Ignored for meeting minutes.
+   */
+  silent?: boolean;
 }
 
 export interface KBRegenerateRecapResult {

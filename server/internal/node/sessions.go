@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -10,15 +11,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -118,6 +120,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.mu.Unlock()
 	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
+	n.checkMissingQueuedModels(agents)
+
 	// Hand the row agents to the pass so per-row transcript lookup can skip the TRAE probe for non-TRAE rows.
 	if pass != nil {
 		if n.codices != nil {
@@ -209,9 +213,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		pane := host.ParsePane(a.PaneID)
 		viaBotmux := pane.Kind == host.Botmux
 		if viaBotmux {
-			if h, ok := n.hosts.Get(host.Botmux).(*botmuxHost); ok {
-				s.SetBotmuxExternalTrigger(h.externalTriggerNotice())
-				h.refreshCapsAsync(pane.ID)
+			if h := n.botmuxHost(); h != nil {
+				s.SetBotmuxExternalTrigger(h.ExternalTriggerNotice())
+				h.RefreshCapsAsync(pane.ID)
 			}
 		}
 		switch {
@@ -295,6 +299,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if !onList[id] { // the list's prompt is no suggestion of its
 			s.Suggestion = n.noteStatus(id, a.Agent, a.PaneID, s.Status) // suggestion.go
+			if a.Agent == "claude" {
+				n.atRest(id, s.Status)
+			}
 		}
 		// textAt: when the transcript last had the agent's words; rollout: a Codex pane's rollout meta, for its effort.
 		var textAt, promptAt time.Time
@@ -481,7 +488,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					}
 					s.Plan = agyplan.Fresher(s.Plan, runtimeRow.Plan)
 					// The companion has already applied the native rewind cut.
-					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
+					agy.NewBackgroundTasks(runtimeRow.Background, runtimeRow.BackgroundEnded()).Apply(&s)
 					n.agyRuntimeTaskLogs(&s, agyConversations[id], pass)
 					if bd := runtimeRow.ContextBreakdown(); bd != nil {
 						if existing := s.ContextBreakdown(); existing == nil || existing.Source != proto.ContextBreakdownExact {
@@ -492,6 +499,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			if a.Agent == agyAgent {
 				conversation := agyConversations[id]
+				if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot()) != nil {
+					s.Capabilities.Rename = proto.Bool(true)
+				}
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
 					// A turn that ended with nothing after its input: the error agy showed only on its screen
@@ -572,6 +582,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if a.Agent == "claude" {
 			n.adoptClaudeTerminalModel(&s, rollout, pass) // a /model confirmed in it (#34074)
+		}
+		if !onList[id] {
+			n.terminalModelQueueRow(&s)
 		}
 		if a.Agent == "codex" && !isCodexWaitID(id) && pass != nil && !pass.unavailable[id] {
 			if pass.liveRows == nil {
@@ -668,7 +681,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			n.resolveAgyContextWindowIn(s, pass)
 			if s.SourceInstanceID == agyRuntimeID {
-				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
+				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
@@ -802,12 +815,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
 				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
 				if a, live := agents[s.SessionID]; live {
-					fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+					gitops.FillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 				}
 			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
@@ -924,7 +937,6 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	st, hasState := n.decorateState(s, true)
 	if hasState {
 		s.Compaction = st.Compaction
-		s.PendingSwitch = st.PendingSwitch   // launcher_switch.go
 		s.SetEngineHistory(st.EngineHistory) // engine_switch.go
 	}
 	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
@@ -932,12 +944,21 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	if hasState && st.TaskExecution {
 		classifyTaskTurnFailure(s)
 	}
-	if s.PendingSwitch == nil {
-		s.PendingSwitch = n.unrecordedSwitch(s.SessionID)
+	ps := s.PendingSwitchValue()
+	if hasState {
+		ps = st.PendingSwitch
 	}
-	if ps := s.PendingSwitch; ps != nil && time.Since(ps.At) > switchMaxAge {
-		s.PendingSwitch = nil // dropped by the next message that would carry it out: not shown as waiting meanwhile
+	if ps == nil {
+		ps = n.unrecordedSwitch(s.SessionID)
 	}
+	if ps != nil && time.Since(ps.At) > switchMaxAge {
+		ps = nil // dropped by the next message that would carry it out: not shown as waiting meanwhile
+	}
+	var model *proto.QueuedModel
+	if ps == nil {
+		model = n.queuedModelRow(s.SessionID)
+	}
+	s.SetPendingChanges(ps, model)
 	if s.Launcher == "" {
 		s.Launcher = n.inferLauncher(s.SessionID)
 	}

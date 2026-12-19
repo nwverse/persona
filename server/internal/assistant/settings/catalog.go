@@ -14,19 +14,20 @@ import (
 )
 
 const (
-	UIPlacementsKey            = "appearance.ui_placements"
-	AutoFreshSegmentKey        = "assistant.auto_fresh_segment"
-	DiscoveredOptInKey         = "execution.discovered_opt_in"
-	PromptWorkerSlimKey        = "assistant.prompt_worker_slim"
-	PromptRuntimeSlimKey       = "assistant.prompt_runtime_slim"
-	PromptContextDedupKey      = "assistant.prompt_context_dedup"
-	ParkWatchAutoApproveKey    = "assistant.park_watch_auto_approve"
-	DeliveryGateKey            = "assistant.delivery_gate"
-	DoneNeedsDeliveryKey       = "assistant.done_needs_delivery"
-	CapabilityPinningKey       = "assistant.capability_pinning"
-	CapabilityUsageKey         = "assistant.capability_usage"
-	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
-	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	UIPlacementsKey              = "appearance.ui_placements"
+	AutoFreshSegmentKey          = "assistant.auto_fresh_segment"
+	ExtensionInstructionsModeKey = "assistant.extension_instructions_mode"
+	DiscoveredOptInKey           = "execution.discovered_opt_in"
+	PromptWorkerSlimKey          = "assistant.prompt_worker_slim"
+	PromptRuntimeSlimKey         = "assistant.prompt_runtime_slim"
+	PromptContextDedupKey        = "assistant.prompt_context_dedup"
+	ParkWatchAutoApproveKey      = "assistant.park_watch_auto_approve"
+	DeliveryGateKey              = "assistant.delivery_gate"
+	DoneNeedsDeliveryKey         = "assistant.done_needs_delivery"
+	CapabilityPinningKey         = "assistant.capability_pinning"
+	CapabilityUsageKey           = "assistant.capability_usage"
+	AgentNotesDispatchKey        = "assistant.agent_notes_dispatch"
+	AgentNotesDispatchBytesKey   = "assistant.agent_notes_dispatch_bytes"
 	// ToolStartupBudgetBytesKey, ToolDiscoveryBudgetBytesKey, PinnedSkillSummaryBytesKey and
 	// PinnedSkillSummaryItemBytesKey bound the compact Assistant tool surface and pinned skill summaries (budget.go).
 	ToolStartupBudgetBytesKey      = "assistant.tool_startup_budget_bytes"
@@ -101,7 +102,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		UIPlacementsKey: {
 			Title: "Interface Layout",
 			About: "Appearance and placement of controls by screen. Get entry IDs, recommendations and legal choices.",
-			Value: `set {"operations":[{"op":"set_visibility","target":{"scope":"…","region_id":"…","id":"…"},"visibility":"more"}]}. Reset with a target or {"all":true}.`,
+			Value: `set {"operations":[…]} with {"op":"set_visibility","target":{"scope":"…","region_id":"…","id":"…"},"visibility":"more"} or {"op":"set_indent","target":{"scope":"…","region_id":"…"},"indent":{"heading_units":0,"row_units":4,"anchor":"dot"}}. Reset with a target or {"all":true}.`,
 		},
 		"web.fonts.sans": {
 			Title: "Shared Web interface font",
@@ -471,6 +472,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: `{"chat_min_interval":"3h","chat_min_lines":50,"project_cooldown":"4h","distill_cooldown":"6h",` +
 				`"merge_batch":20,"merge_wait":"12h"}; omitted fields take their defaults`,
 		},
+		RecordingDayAudioUploadKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_recording_day_audio_upload"),
+			About: "Allow compatible phones to upload all-day recording audio to this hub's temporary staging area. " +
+				"false (the default) leaves audio on the phone; true enables upload only on hubs that also opt into " +
+				"day-audio staging. Staged audio keeps the existing retention and acknowledgement rules",
+			Value: "true or false",
+		},
 		QuotaRoutingKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_quota_routing"),
 			About: "How quota weighs on which candidate of a role a dispatch runs on. mode shadow (default) keeps the " +
@@ -808,6 +816,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"excluding Health, other chats, tool output, and automated messages. Turning off stops future passes while keeping existing notes. " +
 				"Applies from the next idle check",
 			Value: "true or false",
+		},
+		"assistant.done_close_minutes": {
+			Title: "Stop completed Agents after",
+			About: "How many quiet minutes a done or idle Agent with explicit completed work evidence may wait before " +
+				"Persona closes its terminal; the transcript and conversation stay available. Waiting on the owner, " +
+				"running work, unresolved cards and open responsible to-dos still protect it. 0 turns this completed-tier " +
+				"close off; the default is 30 minutes. Changes apply to the next idle-close evaluation",
+			Value: "a whole number of minutes from 0 to 525600 (default 30; 0 disables this tier)",
 		},
 		"assistant.close_ended_terminals": {
 			Title: "Close an Agent's terminal when it ends",
@@ -1301,6 +1317,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
+	"assistant.done_close_minutes":                  "title_done_close_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
@@ -1385,6 +1402,7 @@ var CardTitleKeys = map[string]string{
 	ReworkEscalationKey:                             "title_rework_escalation",
 	TerminalCooldownKey:                             "title_terminal_cooldown",
 	KBRewritePacingKey:                              "title_kb_rewrite_pacing",
+	RecordingDayAudioUploadKey:                      "title_recording_day_audio_upload",
 	ReportLinesKey:                                  "title_report_lines",
 	QuotaRoutingKey:                                 "title_quota_routing",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
@@ -1451,22 +1469,4 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 	}
 	entry.Value = i18n.T(lang, prefix+"agent_knowledge_boolean")
 	return entry
-}
-
-// ModelGroupCatalogProse is the catalog description of a model group setting named label: what get, set and test do
-// and the values set takes. larkStyle groups take an object and inherit the conversation defaults; canFollow groups
-// accept null to follow their default.
-func ModelGroupCatalogProse(label string, larkStyle, canFollow bool) (about, value string) {
-	value = "provider ID string from get's purpose.provider_ids (set and test)"
-	if larkStyle {
-		about = "model and thinking effort for " + label + " conversations; get returns the effective binding, override, revision and valid provider IDs; set waits for phone approval and writes the same record as Settings › Model configuration › " + label + "; empty provider/model/effort inherit the conversation defaults; test makes one bounded connection request and saves nothing"
-		value = `{"provider": provider ID from purpose.provider_ids, "model": model id or null, "effort": effort or null}; only fields to change, or null to clear the whole override and inherit; a provider ID string is also accepted and clears that provider's old model/effort/permission mode`
-		return about, value
-	}
-	about = "provider, model and thinking effort for this background model group; get returns the effective provider, model, effort and revision plus valid provider IDs and advertised models/efforts; set waits for phone approval, a provider change clears the old provider's model, effort and permission mode, and an object tunes model/effort on the current provider; test makes one bounded connection request and saves no model-group setting"
-	value += ", or " + `{"provider"?: provider ID from purpose.provider_ids, "model"?: model id from the provider's models list, "effort"?: effort supported by that model}` + "; only fields to change; a provider ID string clears that provider's old model/effort/permission mode"
-	if canFollow {
-		value += "; set also accepts null to clear this group's override and follow its default"
-	}
-	return about, value
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
@@ -488,6 +489,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			s.categoryAfterTodoWrite(ctx, id)
 		}
 		s.todoRowSet(ctx, doneKeys)
+		if reopening {
+			s.markRound(ctx, id, time.Time{}) // its new round starts where its links are now
+		}
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
@@ -507,7 +511,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			runningReviewID = cur.Supervision.AutoReview.ID
 		}
 		if runningReviewID != "" {
-			go s.endAutoReview(context.WithoutCancel(ctx), id, runningReviewID, reviewEnd{cancelled: whyTodoDone})
+			go s.endAutoReview(context.WithoutCancel(ctx), id, runningReviewID, reviewEnd{cancelled: codereview.WhyTodoDone})
 		}
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)

@@ -106,8 +106,8 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 			f.SupersededBy, f.SupersededByTitle = target[0], target[1]
 		}
 		row := &list[i]
-		p.tasks[i].listed = row.hasChildren || workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0) ||
-			!checklist && !row.isConcern() && !isAskTodo(row.ID)
+		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren,
+			workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0), checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		var mode assistantwire.CompletionMode
 		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
 			contract := brief.contract()
@@ -1000,7 +1000,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			f.Ask.Deadline = &d
 		}
 		for _, o := range a.Options {
-			f.Ask.Options = append(f.Ask.Options, assistantwire.OwnerAskOption{Label: o.Label, LeadsTo: o.LeadsTo})
+			f.Ask.Options = append(f.Ask.Options, assistantwire.OwnerAskOption{Label: o.Label, LeadsTo: o.LeadsTo, ExecutionPermission: o.ExecutionPermission})
 		}
 	}
 	if r := t.DecisionReview; r != nil {

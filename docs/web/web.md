@@ -818,8 +818,8 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
   Tool-backed plan, subagent and workflow cards are inspectable inside the summary, a running subagent's card too (super rule 2; cindy keeps a running subagent's card and a workflow card in the open, which waits on the rule's amendment, #5047). Question and approval panels remain directly actionable. Compaction dividers and unloaded history gaps retain their boundaries. Browser regression: `node web/e2e/compact-execution.mjs <loopback web URL> <screenshot directory>` checks main/ordinary/Agent conversations at desktop and phone widths, light and dark, including live replacement, completion, manual inspection and reload using synthetic HTTP/WebSocket data only.
   - **Tool rows** (`ActionRow`): `[status][verb][argument][+N -N][›]` (an ASCII minus, as cindy's, also in the diff overlay's header); verbs are Edit / Create / Run / Read / Search / Visit / Call. Persona's own MCP tools (`mcp__persona__*`, #2896, the same table as iOS `PersonaToolNames`, `personaToolVerb` in `lib/turns.ts`) use their own verbs (read Agent chat, search knowledge base, remind, control computer…; `phone_*` / `mail_*` are "iPhone" / "Mail" + what was done); unmapped ones still read "Call Persona · <tool name>". Another server's MCP tool reads "Called <Server> · <Tool>" in words ("GitHub · Create issue", `toolDisplayName`); Claude Code's newer tools (task list, `SendMessage`, `Monitor`, `LSP`, worktrees, `Cron*`…) have done-form verbs of their own (`DONE`, iOS `ToolPresentation.knownVerb`), and any other call opens to its arguments as `key: value` lines rather than JSON (#2986). Command rows lead with the command on one truncated line, with their description in the tooltip and expanded detail; search rows show the query and available path or glob; file arguments are small chips with just the file name. Command-type rows expand in place (input, a divider in the tool ink at 20 %, output, untruncated); Edit / Write / MultiEdit open a diff overlay. Only calls with reliable transcript spans of at least 30 seconds show a duration (on compact layouts, in the tooltip); the run bar and collapsed summary retain the total turn clock. A call that ran and failed keeps its red ✕ and red output (#4303), which cindy's rows do not have.
   - **Thoughts** (`ThinkingRow.tsx`, cindy's `ThinkingActivityRow`, #5155; loaded with an opened summary, off the first screen): a thought with words is one row in the tool rows' chrome (`ROW_CHROME`: the 16 px status slot with the sparkle at 13, the 18 px chevron slot), its words in italic in `--chat-secondary` and `text-thinking-ink`, on one line with the whole thought as the title; paired `**strong**` reads in medium weight and backtick code in monospace, as cindy's `ThinkingText` (`lib/thinking-text.ts`; nothing else is interpreted, and the title drops the markers). It opens in place to the whole text (`whitespace-pre-wrap`, top-aligned) only when it does not fit or has a line break (measured with a ResizeObserver), remembered per chat (`useExpanded`); a search hit opens it. The row is a `div` with the button role (Enter and Space toggle it), so opened words can be selected and copied, and a click that ends a selection does not fold it. A thought without words is no step at all (`work-groups.ts` leaves it out before grouping, as cindy draws none): Claude Code mostly writes thoughts without words, and "Thought for 1s" said nothing, so a turn of nothing else has no summary and such a thought never splits a run of rows. While the agent thinks, the last line of the innermost live summary shows **Thinking** + three dots + a clock (from live status), once.
-  - **Plan** (`PlanCard`, TodoWrite, #5156: the owner asked on 2026-11-12 that the plan follow cindy's `InlinePlanCard` and `TodoListCard` exactly): one card per exchange, where its latest list of two or more items was written (`planCardStep`, the same rule as the pill's `latestPlan`, `isPlanList` in `lib/work-groups.ts`; the earlier updates and lists of one item are ordinary rows, each inspectable: cindy drops them, super rule 2 keeps every tool call inspectable; a plan update, row or card, keeps a group from being titled "Read N files"). A 12 px rounded (`rounded-xl`), bordered card whose head reads `› ☰ 2/5 · <the step in progress, else the last>` (done / total in monospace; the chevron turns down while it is open). It starts open on the whole list (`Collapse`, as every fold in the chat), not remembered: done steps a check in a circle, dimmed; the one in progress an arc on the same circle, its text medium, turning only while the turn runs and never with reduced motion; pending ones an empty circle. Clicking the head closes it to the head and a 2 px bar of how many are done. There is no side panel for the plan. Like every tool call it stays inside the folded summary (super rule 2; cindy draws it in the open, the exception is asked in #5162).
-    While that card is out of view (scrolled away, or not drawn because its summary is folded), a pill above the input shows a still ring of how far along the current step is and "Step 3 of 5" (step / total, the same words in every language). Hovering it opens the whole list in a flyout above it, centered on the input's column (at least 220, at most 420 px wide, scrolling past 280 px; the step in progress semibold; drawn on the page's body so the box over the input does not clip it); leaving closes it. A click pins it open; a second click, a click outside or Esc closes it: pinned, it is a dialog on the overlay Escape stack (`useEscapeClose`), so Esc closes a menu or dialog opened over it first and never stops a running turn. Tab goes from the pill to the flyout's ✕. The pill keeps one place in the dock whether "Jump to bottom" sits beside it or the phone is on its side, so a pinned flyout stays. The ✕ (**Close Plan**) hides the pill for this plan until the plan changes (a step done, a new plan), kept per chat for the page's life, as cindy's. As in cindy, the pill is gone once every step is done, and once a later message of the user's started another turn (`latestPlan` `superseded`; what Persona typed in, another session's message, a supervision round or a queued message start none). The card and the pill load on demand, off the first screen (`views/chat/PlanCard.tsx`, taken lazily by `WorkGroup` and `ChatView`); what the chat reads on every render, the newest plan, whether its card is in view and Close Plan, is `views/chat/latest-plan.ts`. Screenshot fixture: `MOCK_PLAN_CARDS=1`.
+  - **Plan** (TodoWrite or Claude Code's task calls; `PlanChip` / `PlanHead` in `views/chat/PlanCard.tsx`, which replaced the card among the steps on 2026-12-18): the chat's newest list of two or more items, the pill's own (`latestPlan` / `withSessionPlan` in `views/chat/latest-plan.ts`, passed by ChatView to its last exchange only), is a chip after the chevron of that exchange's outermost work summary header (on the run that is going, the plan may be written in an earlier exchange of the turn): a progress ring, step / total (the step it is on, as the pill counts) and that step, one line; in a narrow chat only the ring and the count, and the running header's "N steps finished" gives way. It shows while the turn runs, and after it only when the turn was cut short with steps left (in secondary ink) and until the user writes again; a click opens the whole list in a flyout under it. Every plan update, the latest too, is an ordinary row among the steps, each inspectable (super rule 2); a plan update keeps a group from being titled "Read N files". With the chip, the header row holding both sticks while the summary is open (#32890), so the progress stays in view over the steps. The chip, its flyout and what watches whether it is in view load with the plan, off the first screen.
+    While that chip is out of view (scrolled away, or not drawn), a pill above the input shows a still ring of how far along the current step is and "Step 3 of 5" (step / total, the same words in every language). Hovering it opens the whole list in a flyout above it, centered on the input's column (at least 220, at most 420 px wide, scrolling past 280 px; the step in progress semibold; drawn on the page's body so the box over the input does not clip it); leaving closes it. A click pins it open; a second click, a click outside or Esc closes it: pinned, it is a dialog on the overlay Escape stack (`useEscapeClose`), so Esc closes a menu or dialog opened over it first and never stops a running turn. Tab goes from the pill to the flyout's ✕. The pill keeps one place in the dock whether "Jump to bottom" sits beside it or the phone is on its side, so a pinned flyout stays. The ✕ (**Close Plan**) hides the pill for this plan until the plan changes (a step done, a new plan), kept per chat for the page's life, as cindy's. As in cindy, the pill is gone once every step is done, and once a later message of the user's started another turn (`latestPlan` `superseded`; what Persona typed in, another session's message, a supervision round or a queued message start none). The card and the pill load on demand, off the first screen (`views/chat/PlanCard.tsx`, taken lazily by `WorkGroup` and `ChatView`); what the chat reads on every render, the newest plan, whether its card is in view and Close Plan, is `views/chat/latest-plan.ts`. Screenshot fixture: `MOCK_PLAN_CARDS=1`.
   - **Subagents** (`SubagentCard` on the shared `TaskCard`, #5030: the owner asked that this part of the chat follow cindy's `AgentTaskCard` exactly): each Task / Agent call is one full-width card where it was launched, stacked in launch order; no grid and no "Running N agents" wrapper. A subagent is never a conversation of its own: no side panel, no page, no sidebar row.
     The card has two lines. First: a 20 px round avatar, the small word **Subagent**, the title (the call's description, else the subagent's, else its prompt, one line of at most 96 characters; "Subagent task" without any), and the status word with its mark: **Running** (spinner) / **Completed** / **Failed** (the only red one) / **Stopped**, then the chevron. Second, in the tertiary color: **Claude Code** (left out in a Persona conversation, whose reader does not work with the tool), a chip with the model it ran on as a short name ("Haiku 4.5", `modelChipLabel`; the node reads it from the subagent's own transcript, `Subagent.model`, and the model its call asked for is never shown in its place, so an older node shows no chip), "23.4K tokens" (`Subagent.tokens`), "12 tool uses" (`steps`), and how long it took; while it runs, "Running for 1m 5s", counted each second in its own leaf.
     The head opens the card in place, remembered per card under its call (`subagentCardKey`): what it was asked (one line of at most 260 characters), its latest result as plain text (Claude Code's `agentId` line and hand-back frame dropped; past 320 characters or 4 lines it shows 4 lines until **Show full result** / **Collapse result**; a report the hub cut keeps **View full text**), **Last tool: <name>** and **Output: <file>** (a background one's notice names it). Only the latest result shows: a background subagent's interim report until its final one. No list of recent steps.
@@ -1055,7 +1055,7 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     Deviations from cindy: a click picks rather than a mousedown (a tap's click would land on whatever lay under the closed palette), rows grow to 44 px on touch screens, and the panel enters with Persona's `pop-in`;
     `/loop` (#1586, `lib/loop-command.ts`, not in the app yet): picking it fills in `/loop `; when the draft is `/loop …`, a line below the input says what it will do ("Repeat every 10 minutes: …", "Repeat at a pace Claude decides: …") or what is still missing,
     and it is sent to Claude Code as is; only Claude Agents have it, not Codex / compatible Codex forks sessions;
-    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
+    paste / drop / pick images as attachments, held to the hub's limits (#12973, `lib/image-limits.ts`; `docs/protocol/protocol.md` "Pictures in a message": 20 a message, the body's 32 MiB; ones still being read count too, so pasting twice in a row cannot exceed it). Each is scaled as on the iPhone (`lib/image-scale.ts`, a lazy chunk loaded with the first picture: long side 1600, JPEG 0.75, again at 0.6 and at 1280 px when still over the picture's bytes); one already within them goes as it is, so a PNG screenshot stays sharp and a GIF keeps moving. A long picture (its long side more than twice its short side, and still past 1600 once its short side is at most 1600: a scrolling screenshot) is cut instead of scaled whole (#35106, `lib/image-slices.ts`, the same numbers as Android): slices as wide as its short side (at most 1600) and 1600 long, overlapping by 48 px, top to bottom (left to right for a wide one), the last one against the far edge; to fit the message's room they drop to JPEG 0.6, then to a narrower short side (0.8 of it, then 720), and failing that only the first slices that fit go, with a toast saying so. The box shows it as one tile with **Split into 6**, which does not open the markup stage (#35218, `canMarkUp`; the stage moves among the pictures it shows, #35244 `stageAfterRemove`, `stageOnAdd`); removing the tile removes every slice, and a saved draft keeps them. A comment's pictures are numbered after every slice (`sentPictureCount`). The slices go as separate pictures in order, and the message gets a line after the words: **(Long image split into 6 parts, in order)**. Pictures past the count or the body go to the session's computer as file tiles with a word on which limit it was (**A message holds up to 20 pictures. The other 2 will go as files.**, **These pictures are too large together…**), as do ones the browser cannot read (a HEIC in most browsers); with no computer they are turned away (**Up to 20 images at a time**). New Agent's first message does the same at its start (`lib/new-agent.ts`); other files are uploaded to the session's computer as tiles above the input, never words in it (#8361, `lib/composer-files.ts`, `views/chat/FileTilesBody.tsx`, loaded off the first screen by its slot `views/chat/FileTiles.tsx` the first time a message has a file; `docs/protocol/protocol.md` "Sending files"): up to 10 a message, three uploading at once (`dest=attachment` where the hub has `upload_attachment`, kept on the computer), each tile with its name and how far it got or its size, a thin bar while it uploads, the tray's ✕, and a failed one red to click and try again; Send waits until they are there; the message carries the words as typed, then a `<persona-file kind="file">` tag per file. The tiles are kept per conversation, so an upload goes on when the box shows another one; a send that does not go, a queued message taken back and an edit of the last message put them back as tiles;
     Unsent images and their edit history stay with the conversation when the composer closes or switches chats (#17179).
     A send that returns them restores the pictures ahead of ones attached while it was in flight. The browser keeps the
     most recently changed image drafts in IndexedDB, up to 50 drafts and approximately 50 MiB per hub. It stores the
@@ -3286,6 +3286,166 @@ See [hub-update.md](../operations/hub-update.md) "Running since and errors" for 
 - **Gate**: sent only while the hub's hello `features` has `error_reports`. Before the first hello reports are kept; a hello without it (or a `{"enabled": false}` answer) drops what was kept, and nothing more is kept on that page.
 - **Console**: whatever the hub's features say, an error a boundary catches is logged with its component stack (`createRoot`'s `onCaughtError`, `lib/caught-error.ts`; React's own handler logs the error alone). Production names are minified; the frames map back with a source-mapped build of the same commit.
 - **Queue**: `localStorage` `persona.errorReports`, at most 50, none older than 7 days; what an earlier page load left is sent with `previous_launch`. Sent on the hello with the feature and 2 seconds after a new report, 20 a request; a 2xx removes them, a network failure, 5xx, 408 or 429 keeps them for the next try, any other 4xx drops them. The same message and top frame within 5 seconds is kept once. Reporting never throws, and an error while reporting is not reported.
+
+## Telemetry
+
+While the Persona server sends telemetry to an OTLP Collector (the operator's choice, off by default), the manager
+adds `telemetry` to the hello's `features`. Only then does `lib/error-reports-start.ts` load `lib/web-telemetry.ts`,
+its own lazy chunk, so the first screen carries none of it. The page measures itself and posts the numbers to
+`POST /api/v1/telemetry/web` (`extwire.WebTelemetry`); the manager records them through its telemetry
+(`server/internal/telemetry`, `persona.web.timing` and `persona.web.layout_shift`).
+
+- **Measured**: the page load once (`ttfb`, `dom_ready`, `load` from navigation timing); per page view, sent when the
+  page is hidden and then started again, the largest contentful paint (`lcp`), the slowest interaction (`inp`, event
+  timing with an interaction id) and the cumulative layout shift (`cls`, in thousandths, shifts after input left
+  out); each long frame of 50 ms or more (`long_frame`, `longtask` where the browser has no `long-animation-frame`).
+- **Numbers only**: a name and a value per measure. No URL, text, element or anything the user did.
+- **Sending**: every 60 seconds, at most 50 measures a request and 100 waiting (more are dropped). An answer
+  `{"enabled": false}` stops the measuring and the sending; the manager records only the listed names, each within
+  its range, and only from the user's own full devices.
+
+### Operations and traces
+
+While the hello's `features` also has `telemetry_rum`, `lib/error-reports-start.ts` loads `lib/rum/`, another lazy
+chunk, and stops it (taking its `fetch` wrapper off) when a hello no longer says it. It follows what the user does as
+spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at most 30 a request.
+
+- **Page views**: the page's type from its route (`lib/rum/names.ts` `pageType`): the route's name, a chat's view, a
+  settings category, a built-in module's id. Never an id; any extension's page is `extension`.
+- **Operations**: one starts at an input (a pointer, Enter, Space or Escape, a scroll) or at a route change with no
+  input. Its name, strongest first: the control's `data-testid` in `OP_BY_TESTID`, its first request in
+  `OP_BY_REQUEST`, the route change it caused (`chat.switch`, `nav`), the control's region and action from its role
+  and landmark (`sidebar.expand`, `main.toggle`), any other request (`ui.request`). An input none of these name is not
+  an operation. It ends once its requests are back, what it waits for has come (a send's receipt or echo, a switched
+  chat's items) and the page has painted after that. Its stages are millisecond offsets (`t.first_paint`,
+  `t.response`, `t.processing`, `t.echo`, `t.data`, `t.rendered`); a send's reply is its own operation, `chat.reply`,
+  from the hub's receipt to the first token painted, so feedback and execution stay apart.
+- **Frames**: the intervals between frames during an operation (an approximate frame rate and dropped frames), and
+  each long animation frame of 50 ms or more with its longest script's chunk, the chunk's file hash, its function
+  name and character position. Any script but the app's own chunks is `other`, with nothing more; a frame's
+  `invoker`, which names elements, never leaves.
+- **Typing**: keys in the composer (the element marked `data-composer-input`) are one operation a stretch,
+  `composer.input`, ending a second after the last key (or after 30 seconds or 500 keys, when the next key starts
+  another): `keys`, and `key_p50` and `key_max`, the median and longest time from a key to the next frame painted. No
+  key, key name or text is read into it. A Space typed in a text field is typing, not a press of a control.
+- **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
+  which changes with any of the app's code; a tab still on an older page says so. A development build has none.
+- **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
+  (W3C, version `00`) and `X-Client-Request-Id`, both naming the request's span; a header the caller set stays. The
+  page's own reports carry neither.
+- **Sampling**: the manager's reply says `trace_ratio`, the ratio of the Persona server's own trace sampler; each
+  operation and page view is sampled at it. The page asks with an empty `spans` as it starts, and samples nothing
+  before the answer.
+- **Error reports** get a `ui.op` breadcrumb per operation (`<name> <status>`) and, while one runs, the tags `op` and,
+  when sampled, `trace` (the trace id's first 16 characters).
+- **Never collected**: input or draft text, element text, labels, titles and class names, URL queries, fragments and
+  ids, names of conversations, Agents, machines and workspaces, extension ids, the variable part of a `data-testid`,
+  request and response bodies. No session replay or DOM capture.
+- **Sending**: every 10 seconds, at once when 30 are waiting, and with `keepalive` as the page is hidden; in memory
+  only, at most 300 waiting and 300 sent a minute, never retried.
+
+### Spans: what the manager takes and sends
+
+While the Persona server also sends traces and its sampler keeps any, the manager adds `telemetry_rum` to the hello's
+`features`, and the web app posts its own spans (page views, operations, requests, long frames) as `spans` in the same
+`POST /api/v1/telemetry/web` (`extwire.WebSpan`). The manager's side is `server/internal/telemetry/web.go`:
+
+- **Ratio**: every answer carries `trace_ratio`, the share of the traces it starts itself the server's sampler keeps
+  (`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`: 1 for `always_on`, 0 for `always_off`, otherwise the argument,
+  0.1 by default). The page samples its operations at it, so its traces are kept as the server's own are.
+  `{"spans": []}` only asks for it.
+- **Taken**: only from the user's own full devices, at most 30 spans a request within the same 16 KB, and at most 600
+  a minute per device (the rest are dropped and the answer says `throttled`). A span that breaks a rule is dropped:
+  ids in lowercase hex that are not all zeros, a parent for a request and a long frame, a kind (`page`, `op`, `http`,
+  `long_frame`) and a name of that kind's shape, a status from its set, a start from 10 minutes before to a minute
+  after, at most 10 minutes long. An attribute stays only on the kinds of span that carry it and only when its value
+  fits (`server/internal/telemetry/testdata/allowlist.txt` lists each with its kind of value).
+- **Sent**: with the page's own trace, span and parent ids and its times, under `service.name` `persona-web` and the
+  server's version, each attribute as `persona.web.<name>` beside `persona.web.kind` and `persona.web.status`. A
+  request is a client span, a `failed` one an error. `persona.web.build` is the page's own build (its entry script's
+  8-character hash, value kind `hash`), so tabs still on an older page after a deploy can be told from the server's
+  version; a stretch of typing (`composer.input`) carries `persona.web.keys` and its latencies `persona.web.key_p50`
+  and `persona.web.key_max`.
+- **Source files**: a long frame names its longest script by the app's chunk, the chunk's hash and a character
+  position. The manager looks them up in the index of the web build it was released with
+  (`server/internal/telemetry/webindex`, written by `web/source-offsets.ts` when `PERSONA_WEB_OFFSETS` is set, as
+  `scripts/release/publish.sh` does) and sends `persona.web.source`: a `web/src/…` file, `node_modules/<package>`, or
+  `unknown` when the page runs another build or the manager has no index. The hash itself is never sent. The index is
+  built into the manager only: no browser is sent it, and that build's hidden source maps are dropped before
+  `web/dist` is written. `scripts/deploy/deploy.sh` builds the web client and the programs side by side, so when one
+  deploy builds both for the hub, it links the hub platform's `personad` and `persona-manager` again once the web
+  build has written its index (`relink_manager`); a web-only deploy leaves the manager's index as it was.
+
+### Sentry SDK
+
+While the hello's `features` has `telemetry_sdk` (the manager adds it while the operator has configured a
+Sentry-compatible backend, [protocol.md](../protocol/protocol.md) "Sentry SDK envelopes"), `lib/error-reports-start.ts`
+loads `lib/sentry/sentry-start.ts`, its own lazy chunk with the stock `@sentry/react` (about 58 kB gzip), and stops it
+when a hello no longer says it. The first screen and the early catalogs carry none of it.
+
+- **Sending**: every envelope goes through `api()` to `POST /api/v1/telemetry/envelope`, with the device's own
+  credentials; the server forwards it. The page has a placeholder DSN only: the backend's address and key stay on the
+  server. The SDK's `tunnel` is that same URL, so it never traces or breadcrumbs its own posts. A `429` and its
+  `Retry-After` back it off; `{"enabled": false}` stops it.
+- **Profiling permission**: while the hub itself has `PERSONA_SENTRY_DSN` in its environment, it sends the app shell
+  with `Document-Policy: js-profiling` (`server/internal/hub/web.go`), without which a Chromium page cannot start the
+  JS Self-Profiling API the SDK's profiling uses. Measured in headless Chromium on the mock data: the first contentful
+  paint's median moved from 244 to 256 ms over six alternating loads each, within the runs' spread (236–296 ms
+  without, 244–268 ms with).
+- **Release**: `persona-web@<hash>`, the hash in the file name of the page's entry script (as `build` above), and the
+  environment `production`, so a deploy's uploaded source maps match its frames (`app:///assets/<file>`): the deploy
+  uploads them to the backend only ([release.md](../operations/release.md) "Debug symbols"); no browser is sent one.
+- **Tracing**, at the server's own `trace_ratio` (0: errors only): the page load and each navigation, named by the
+  page's type (`lib/rum/names.ts` `pageType`); each request to the app's own API (`http.client`, named
+  `<METHOD> /api/v1/<pattern>`) with `traceparent`, so the server continues the same trace
+  ([server.md](../server/server.md) "Operations"); Web Vitals; interactions (INP), named by their kind only; long tasks
+  and long animation frames, with the script's path and function name but never its `invoker`; script and style
+  resources. Release health sessions too.
+- **Errors**: the page's own listeners (`lib/error-hook.ts`) catch them as before, and `lib/error-reports.ts` hands
+  them, the boundaries' errors and the operations' breadcrumbs to the SDK while it runs, so each is reported once, in
+  the backend's project the DSN names, and none goes to `/api/v1/error-reports`. A frozen page (`anr`) is still an
+  error report: the SDK has none. An error before the SDK has loaded is an error report, as before.
+- **What leaves** (`lib/sentry/scrub.ts`, in `beforeSend`, `beforeSendSpan` and `beforeBreadcrumb`): no user, IP, user
+  agent, cookies, headers, bodies or queries (`dataCollection` all off); every URL as its route template (an API path as
+  its pattern, a page by its type, another origin `other`), never a host; a click or a key press only by its control's
+  listed `data-testid` operation or its region, never a selector, label or text; no console breadcrumbs; messages,
+  exception values and component stacks scrubbed like the error reports; stack frames only by the app's own file path.
+- **Profiling** (`browserProfilingIntegration`, `profileLifecycle: "manual"`): where the hub's `Document-Policy` allows
+  the JS Self-Profiling API (Chromium; elsewhere it stays off by itself), the SDK samples the page's JavaScript every
+  10 ms from the moment it starts until the page closes, inside a trace or not, slow or not, and sends a profile chunk
+  every 25 seconds (`PROFILE_CHUNK_MS`). The SDK gives each profiler room for 3,000 samples (30 s) but rotates them
+  only every 60 s, so on its own each chunk stopped sampling after about half a minute (measured: 32 to 40 s of every
+  60); stopping and starting the profiler every 25 s leaves about 20 ms between chunks. The part since the last chunk
+  is lost when the page closes. The transport rewrites each frame's file to the app's own script path
+  (`app:///assets/<file>`, resolved with the deploy's uploaded source maps) or `other`, and keeps the build's debug
+  images only for the app's own scripts (`scrub.ts` `scrubProfile`); the profiler records functions and positions,
+  never arguments or values.
+- **Session replay** (`lib/sentry/sentry-replay.ts`, its own lazy chunk of about 41 kB gzip, added once the SDK runs):
+  the recorder records the whole session and sends what changed about every 5 seconds. A replay ends after an hour
+  (the SDK's ceiling) or 15 minutes without activity, and the next activity starts another; after 5 idle minutes it
+  pauses until the next activity. Every text and input is masked, every image, video, audio and SVG blocked, and the
+  attributes that can carry a name, a label, a link or an id (`title`, `aria-label`, `alt`, `href`, `src`, `id`,
+  `data-testid`, …) are masked too; no request or response detail is kept. Only the app's own page is recorded. The recorder resolves links, sources and styles to absolute URLs before any mask
+  and hands its snapshots to the SDK without a hook, so it records uncompressed and the transport scrubs each recording
+  before it leaves (`scrub.ts` `scrubEnvelope`: every URL in an attribute, a style or a text as its template, no
+  host, the page's address as its type, no console breadcrumbs, no clicked element's text); a recording it cannot read
+  is not sent. The transport gzips any envelope over 16 KB (`Content-Encoding: gzip`).
+- **Cost** (measured on the mock data with the production build in headless Chromium, the CPU slowed 4×, four
+  alternating runs each of: 60 key presses in a long chat, 60 more while a reply streams, 20 chat switches, sidebar
+  scrolling, then idle to three minutes): a key press in a quiet chat took the same with the SDK off, with the SDK as
+  it was before (trace-bound profiling, replay on error), with whole-page profiling and with profiling plus session
+  replay (median 14–15 ms, 90th percentile 20–22 ms). While a reply streamed, the replay cost about 4.5 frames a
+  second (39.1 against 43.6 with the SDK off) and 5 ms on the median key press (32 against 27); profiling alone stayed
+  within the runs' spread. The heap after a collection was about 6 MB larger with the SDK, with or without either.
+  The page sent about 190 KB a minute (as sent, mostly gzipped) over the three minutes: about 500 KB a minute while
+  busy (profile chunks 100, the replay 360) and under 50 idle.
+- **Stopping**: when a hello no longer says `telemetry_sdk`, or the server answers `{"enabled": false}`, the profiler
+  and the recorder are stopped before the SDK closes, the recorder without sending its last segment: both outlive the
+  SDK's `close()`, and the recorder sends through the transport directly.
+- **Our own spans** (above) keep what the SDK has no word for: the named operations (`chat.send`, `composer.input`, …)
+  and long frames resolved to source files. While the SDK runs, `lib/rum/` sends no page views and no request spans and
+  adds no `traceparent`: the SDK does. `lib/web-telemetry.ts` still measures the page load, including the part before the
+  SDK starts.
 
 ## On computers
 
