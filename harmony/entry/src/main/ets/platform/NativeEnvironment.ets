@@ -4,6 +4,8 @@ import { display, window } from '@kit.ArkUI';
 import { accessibility } from '@kit.AccessibilityKit';
 import { classifyFoldPosture, selectHorizontalFoldCrease, widthClassFromBreakpoint } from '../core/FoldPosture';
 import type { FoldPostureKind } from '../core/FoldPosture';
+import { classifyVisualMorph, resolveMorphVisualMetrics } from '../core/VisualMorphMatrix';
+import type { MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
 
 class ViewerSystemBars {
   layoutFull: boolean;
@@ -120,6 +122,20 @@ export class NativeEnvironment {
 
   @Computed get isCoverPosture(): boolean {
     return this.foldPosture === 'cover';
+  }
+
+  @Computed get visualMorph(): VisualMorphKind {
+    return classifyVisualMorph(this.foldPosture, this.isTriFold, this.windowWidthVp);
+  }
+
+  @Computed get morphMetrics(): MorphVisualMetrics {
+    return resolveMorphVisualMetrics(
+      this.foldPosture,
+      this.isTriFold,
+      this.windowWidthVp,
+      this.fontScale,
+      this.dark
+    );
   }
 
   get reduceMotion(): boolean {
