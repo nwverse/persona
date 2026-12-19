@@ -32,10 +32,44 @@ func TestConversationProjectionReleasesBetweenBatches(t *testing.T) {
 		return reader.ConversationHighlights(ctx, p.MachineID, p.SessionID, p.History, p.ThroughSeq, nil, nil)
 	}
 	fg, bg := reader.pool.primary, reader.pool.pick(Background(ctx))
+	var checkpoint string
+	page := func() error {
+		_, err := reader.readConversationPage(ctx, "box", "history", "first", &checkpoint, conversationItemsQuery(false), "box", "history", "first", 0, 1, 1)
+		return err
+	}
+	if err := page(); err != nil {
+		t.Fatal(err)
+	}
+	correction := p
+	correction.ExpectedHistory = p.History
+	correction.ThroughSeq, correction.Tail = 1, false
+	correction.Items = []proto.Item{historyItem("1", 1, "Correction")}
+	if err := d.PutConversationPage(ctx, correction); err != nil {
+		t.Fatal(err)
+	}
+	if err := page(); !errors.Is(err, ErrConversationHistoryChanged) {
+		t.Fatalf("accepted mixed checkpoints: %v", err)
+	}
 	before := fg.p.Stat().AcquireCount()
 	projected, err := read(ctx)
 	if err != nil || projected.Total == 0 || fg.p.Stat().AcquireCount()-before < 2 {
 		t.Fatalf("projection did not page: %v", err)
+	}
+	for _, newest := range []bool{false, true} {
+		before = fg.p.Stat().AcquireCount()
+		rows, err := reader.ConversationItems(ctx, "box", "history", "first", 0, p.ThroughSeq, 520, newest)
+		if err != nil || len(rows) != 520 || fg.p.Stat().AcquireCount()-before < 3 {
+			t.Fatalf("paged items: %d %v", len(rows), err)
+		}
+		first := 1
+		if newest {
+			first = p.ThroughSeq - len(rows) + 1
+		}
+		for i, row := range rows {
+			if row.Item.Seq != first+i {
+				t.Fatalf("order at %d: %d", i, row.Item.Seq)
+			}
+		}
 	}
 	if _, err := d.pool.Exec(ctx, `UPDATE conversation_histories SET nav_history=''`); err != nil {
 		t.Fatal(err)

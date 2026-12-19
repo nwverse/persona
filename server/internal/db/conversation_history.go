@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -432,15 +433,62 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	if limit <= 0 || limit > 10000 {
 		return nil, errors.New("conversation item limit must be between 1 and 10000")
 	}
-	return d.readConversationPage(ctx, machine, session, history, conversationItemsQuery(newest), machine, session, history, after, through, limit)
+	// Large callers may request thousands of bodies. Bound the extra raw
+	// buffer per snapshot and advance only across whole source lines.
+	const batchLimit = 256
+	query := conversationItemsQuery(newest)
+	var checkpoint string
+	var out []logwire.Item
+	for len(out) < limit {
+		n := min(batchLimit, limit-len(out))
+		batch, err := d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) == 0 && (len(batch) < n || len(batch) >= limit) {
+			return batch, nil
+		}
+		if newest {
+			slices.Reverse(batch)
+		}
+		out = append(out, batch...)
+		if len(batch) < n {
+			break
+		}
+		last := batch[len(batch)-1].Item.Seq
+		if newest {
+			through = last - 1
+		} else {
+			after = last
+		}
+		if through <= after {
+			break
+		}
+	}
+	if newest {
+		slices.Reverse(out)
+	}
+	return out, ctx.Err()
 }
 
-func (d *DB) readConversationPage(ctx context.Context, machine, session, history, query string, args ...any) ([]logwire.Item, error) {
+// readConversationPage holds the snapshot just for the checkpoint and the
+// query. A correction between pages invalidates the result even when the
+// history identifier is unchanged.
+func (d *DB) readConversationPage(ctx context.Context, machine, session, history string, checkpoint *string, query string, args ...any) ([]logwire.Item, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var stored logread.StoredItems
-	err := d.readConversationHistory(ctx, machine, session, history, func(tx pgx.Tx) error {
+	err := ReadSnapshot(ctx, d, func(tx pgx.Tx) error {
+		var current, version string
+		if err := tx.QueryRow(ctx, `SELECT history,xmin::text || ctid::text FROM conversation_histories
+			WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current, &version); err != nil {
+			return err
+		}
+		if current != history || *checkpoint != "" && version != *checkpoint {
+			return ErrConversationHistoryChanged
+		}
+		*checkpoint = version
 		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
@@ -452,19 +500,6 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 		return nil, err
 	}
 	return stored.Decode(ctx)
-}
-
-func (d *DB) readConversationHistory(ctx context.Context, machine, session, history string, read func(pgx.Tx) error) error {
-	return pgx.BeginTxFunc(ctx, d.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		var current string
-		if err := tx.QueryRow(ctx, `SELECT history FROM conversation_histories WHERE machine_id=$1 AND session_id=$2`, machine, session).Scan(&current); err != nil {
-			return err
-		}
-		if current != history {
-			return ErrConversationHistoryChanged
-		}
-		return read(tx)
-	})
 }
 
 // conversationHighlightsQuery selects candidates for the compact timeline, in source order.
@@ -577,7 +612,8 @@ func (d *DB) ConversationItemsContaining(ctx context.Context, machine, session, 
 	if len(needle) == 0 || through <= after {
 		return nil, nil
 	}
-	return d.readConversationPage(Background(ctx), machine, session, history, `SELECT payload,complete,source_bytes FROM conversation_items
+	var checkpoint string
+	return d.readConversationPage(Background(ctx), machine, session, history, &checkpoint, `SELECT payload,complete,source_bytes FROM conversation_items
 			WHERE machine_id=$1 AND session_id=$2 AND seq>$3 AND seq<=$4 AND position($5::bytea in payload)>0
 			ORDER BY seq DESC,position DESC,item_id DESC LIMIT $6`,
 		machine, session, after, through, needle, limit)
