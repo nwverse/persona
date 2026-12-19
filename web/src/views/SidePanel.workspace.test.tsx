@@ -209,6 +209,14 @@ it("closes a New tab when the trial is switched off (#35847)", async () => {
   expect(getPanel()).toBeNull();
 });
 
+it("shows the + by default, where the layout does not name the New tab's placement (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  layout.newTab = undefined;
+  act(() => openPanel(files));
+  await render();
+  expect(addButton()).not.toBeNull();
+});
+
 it("has no +, no New tab and closes as before while the New tab's placement is hidden (#35847)", async () => {
   localStorage.setItem(WORKSPACE_LAB_KEY, "1");
   layout.newTab = "hidden";

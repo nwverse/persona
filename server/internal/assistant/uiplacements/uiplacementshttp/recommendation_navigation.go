@@ -116,10 +116,10 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 		},
 		{
 			// The Web right-hand workspace's New tab (#35847, Settings › Labs › Right-hand workspace): + after its tabs and
-			// the page of what the conversation can open there.
+			// the page of what the conversation can open there. Shown wherever the trial is on, which is off by default.
 			Scope: "global", RegionID: "core/shell.side-workspace",
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/shell.side-workspace-new-tab", hidden),
+				web("core/shell.side-workspace-new-tab", pinned),
 			},
 		},
 		{
