@@ -6,6 +6,7 @@
 import { containsRootEscalationText, containsSecretOrCredentialText } from './XiaoYiInteractiveCardState';
 
 export type LockScreenPhase = 'needsYou' | 'working' | 'done' | 'none';
+export type LockScreenMeetingPhase = 'upcoming' | 'live' | 'none';
 
 export interface LockScreenSummaryState {
   workingCount: number;
@@ -13,6 +14,10 @@ export interface LockScreenSummaryState {
   unreadCount: number;
   phase: LockScreenPhase;
   statusLabel: string;
+  meetingPhase: LockScreenMeetingPhase;
+  meetingLabel: string;
+  swarmWorkingCount: number;
+  swarmTotalCount: number;
   canApproveOnLockScreen: false;
   unlockRequiredForActions: true;
   redacted: boolean;
@@ -118,13 +123,30 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
 
   const candidateLabel = readStr(map, 'statusLabel') || readStr(map, 'subtitle') || readStr(map, 'status');
   const sanitized = sanitizeLockScreenText(candidateLabel);
+  const rawMeetingPhase = readStr(map, 'meetingPhase').trim();
+  const meetingPhase: LockScreenMeetingPhase =
+    rawMeetingPhase === 'upcoming' || rawMeetingPhase === 'live' ? rawMeetingPhase : 'none';
+  const rawMeetingLabel = readStr(map, 'meetingLabel') || readStr(map, 'meetingTitle');
+  const sanitizedMeeting = sanitizeLockScreenText(rawMeetingLabel);
+  const lockDetailsAllowed = !(
+    map['lockDetails'] === false ||
+    readStr(map, 'lockDetails') === '0' ||
+    readStr(map, 'lockDetails') === 'false'
+  );
+  const swarmWorkingCount = readNum(map, 'swarmWorkingCount') || readNum(map, 'swarmWorking');
+  const swarmTotalCount = Math.max(
+    readNum(map, 'swarmTotalCount') || readNum(map, 'swarmTotal'),
+    swarmWorkingCount
+  );
   const rawDetail = readStr(map, 'detail');
   const rawCommand = readStr(map, 'command');
   // Check raw detail/command/mode flags too so sensitive state always forces redaction even if statusLabel was blank.
   const hasSensitiveHint = sanitizeLockScreenText(rawDetail).redacted ||
     sanitizeLockScreenText(rawCommand).redacted ||
+    sanitizedMeeting.redacted ||
     readStr(map, 'mode') === 'bypassPermissions' ||
     readStr(map, 'planThen') === 'bypassPermissions';
+  const anyRedacted = sanitized.redacted || hasSensitiveHint;
 
   return {
     workingCount: workingCount,
@@ -132,9 +154,13 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
     unreadCount: unreadCount,
     phase: phase,
     statusLabel: hasSensitiveHint ? '' : sanitized.text,
+    meetingPhase: meetingPhase,
+    meetingLabel: anyRedacted || !lockDetailsAllowed ? '' : sanitizedMeeting.text,
+    swarmWorkingCount: swarmWorkingCount,
+    swarmTotalCount: swarmTotalCount,
     canApproveOnLockScreen: false,
     unlockRequiredForActions: true,
-    redacted: sanitized.redacted || hasSensitiveHint
+    redacted: anyRedacted
   };
 }
 

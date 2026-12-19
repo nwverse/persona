@@ -106,10 +106,69 @@ export interface FleetLiveViewSpec {
   pickupContent: string;
   targetMachine: string;
   targetSession: string;
+  targetDest?: string;
+  timerCountdown?: boolean;
   keepTimeSec: number;
   isMute: boolean;
   customAbilityName?: string;
   customAbilityParams?: Record<string, string>;
+}
+
+export type MeetingLivePhase = 'upcoming' | 'starting_soon' | 'live' | 'ended' | 'none';
+
+export interface MeetingLiveState {
+  phase: MeetingLivePhase;
+  meetingId: string;
+  title: string;
+  provider: string;
+  startsAtMs: number;
+  elapsedMs: number;
+  autoJoinEnabled: boolean;
+  participantCount: number;
+  lockDetails: boolean;
+}
+
+export interface MeetingLiveStrings {
+  upcomingTitle: string;
+  startingSoonTitle: string;
+  liveTitle: string;
+  defaultTitle: string;
+  capsuleUpcoming: string;
+  capsuleLive: string;
+  autoJoinBadge: string;
+  redactedTopic: string;
+}
+
+export type SwarmLivePhase = 'active' | 'waiting' | 'done' | 'none';
+
+export interface SwarmLiveState {
+  phase: SwarmLivePhase;
+  swarmId: string;
+  title: string;
+  machine: string;
+  session: string;
+  workingCount: number;
+  waitingCount: number;
+  totalCount: number;
+  doneThreads: number;
+  totalThreads: number;
+  lockDetails: boolean;
+}
+
+export interface SwarmLiveStrings {
+  activeTitle: string;
+  waitingTitle: string;
+  doneTitle: string;
+  defaultTitle: string;
+  capsuleSwarm: string;
+  workersSummary: string;
+  threadsSummary: string;
+  redactedTitle: string;
+}
+
+export interface LiveViewOpenRouteDecision {
+  readonly kind: 'route' | 'notification' | 'none';
+  readonly routeJson: string;
 }
 
 export type RecordingLivePhase = 'recording' | 'paused' | 'uploading' | 'none';
@@ -136,6 +195,8 @@ export interface RecordingLiveStrings {
 
 export const FLEET_LIVE_VIEW_ID: number = 7001;
 export const RECORDING_LIVE_VIEW_ID: number = 7002;
+export const MEETING_LIVE_VIEW_ID: number = 7003;
+export const SWARM_LIVE_VIEW_ID: number = 7004;
 export const FLEET_STALE_RENEW_MS: number = 10 * 60 * 1000;
 export const FLEET_END_DELAY_MS: number = 60 * 1000;
 export const LIVE_VIEW_BACKGROUND_GRACE_MS: number = 15 * 1000;
@@ -693,4 +754,278 @@ export function sampleFleetState(phase: string, lockDetails: boolean, nowMs: num
     return emptyFleetState(lockDetails);
   }
   return { phase: 'needsYou', needsYou: 1, working: 2, unread: 1, items: [ask, work, unreadItem], workingSince: nowSec - 420, assistant: false, details: lockDetails, stats: undefined };
+}
+
+const LIVE_VIEW_SENSITIVE_PATTERNS: readonly RegExp[] = [
+  /\b(?:sk|pk|ghp|gho|ghs|glpat|xoxb|xoxp|AKIA)[-_A-Za-z0-9]{8,}/,
+  /\bbearer\s+[A-Za-z0-9._\-]{8,}/i,
+  /\b(?:api[_-]?key|token|secret|password|passwd|cookie)\s*[:=]\s*\S+/i,
+  /\bbypasspermissions\b/i,
+  /\bssh(?::\/\/|\s+-[a-zA-Z]|\s+[^\s]+@)/i,
+  /\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i,
+  /\bkeychain\b/i,
+  /\bsecret_handoff\b|\bsecret_run\b/i,
+  /---\s*a\/|\+\+\+\s*b\//,
+  /\bsudo\s+|\brm\s+-rf\b/i,
+  /[?&](?:token|key|secret|sig|signature|auth)=[^&\s]+/i
+];
+
+interface LiveViewSanitizedLabel {
+  readonly text: string;
+  readonly redacted: boolean;
+}
+
+function sanitizeLiveViewLabel(raw: string, maxChars: number): LiveViewSanitizedLabel {
+  const clean = (raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return { text: '', redacted: false };
+  for (let i = 0; i < LIVE_VIEW_SENSITIVE_PATTERNS.length; i++) {
+    if (LIVE_VIEW_SENSITIVE_PATTERNS[i].test(clean)) {
+      return { text: '', redacted: true };
+    }
+  }
+  const chars = Array.from(clean);
+  const clipped = chars.length <= maxChars ? clean : chars.slice(0, Math.max(1, maxChars - 1)).join('') + '…';
+  return { text: clipped, redacted: false };
+}
+
+function clampLiveCount(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(999, Math.floor(value));
+}
+
+export function emptyMeetingLiveState(lockDetails: boolean = false): MeetingLiveState {
+  return {
+    phase: 'none',
+    meetingId: '',
+    title: '',
+    provider: '',
+    startsAtMs: 0,
+    elapsedMs: 0,
+    autoJoinEnabled: false,
+    participantCount: 0,
+    lockDetails: lockDetails
+  };
+}
+
+export function buildMeetingLiveViewSpec(
+  state: MeetingLiveState,
+  strings: MeetingLiveStrings,
+  nowMs: number = Date.now()
+): FleetLiveViewSpec {
+  const alive = state.phase === 'upcoming' || state.phase === 'starting_soon' || state.phase === 'live';
+  const safeTitle = state.lockDetails ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
+  const safeProvider = state.lockDetails ? sanitizeLiveViewLabel(state.provider, 32) : { text: '', redacted: false };
+  const topic = state.lockDetails && !safeTitle.redacted && !safeProvider.redacted && safeTitle.text
+    ? safeTitle.text
+    : strings.redactedTopic;
+  const provider = state.lockDetails && !safeTitle.redacted && !safeProvider.redacted
+    ? safeProvider.text
+    : '';
+
+  let title = strings.upcomingTitle;
+  let capsuleBg = '#FF4F46E5';
+  let capsuleTitle = strings.capsuleUpcoming;
+  let isCountdown = true;
+  let timerMs = state.startsAtMs > 0 ? Math.max(0, Math.floor(state.startsAtMs - nowMs)) : 0;
+
+  if (state.phase === 'starting_soon') {
+    title = strings.startingSoonTitle;
+    capsuleBg = '#FFB35400';
+    capsuleTitle = strings.capsuleUpcoming;
+    isCountdown = true;
+    timerMs = state.startsAtMs > 0 ? Math.max(0, Math.floor(state.startsAtMs - nowMs)) : 0;
+  } else if (state.phase === 'live') {
+    title = strings.liveTitle;
+    capsuleBg = '#FF1F8F54';
+    capsuleTitle = strings.capsuleLive;
+    isCountdown = false;
+    timerMs = state.elapsedMs > 0
+      ? Math.floor(state.elapsedMs)
+      : state.startsAtMs > 0
+        ? Math.max(0, Math.floor(nowMs - state.startsAtMs))
+        : 0;
+  }
+
+  const statusParts: string[] = [];
+  if (provider) statusParts.push(provider);
+  if (state.autoJoinEnabled) statusParts.push(strings.autoJoinBadge);
+  const statusLine = statusParts.join(' · ');
+  const body = statusLine ? (topic + ' · ' + statusLine).slice(0, 120) : topic.slice(0, 120);
+  const safeMeetingId = (state.meetingId || '').trim().slice(0, 128);
+  const customParams: Record<string, string> = {
+    mode: 'meeting',
+    phase: state.phase,
+    title: title.slice(0, 120),
+    topic: topic.slice(0, 120),
+    status: statusLine.slice(0, 120),
+    autoJoin: state.autoJoinEnabled ? '1' : '0',
+    meetingId: safeMeetingId
+  };
+
+  return {
+    id: MEETING_LIVE_VIEW_ID,
+    event: 'TIMER',
+    title: title.slice(0, 120),
+    content: [{ text: body }],
+    capsuleKind: 'timer',
+    capsuleTitle: capsuleTitle.slice(0, 32),
+    capsuleContent: topic.slice(0, 48),
+    capsuleBackgroundColor: capsuleBg,
+    timerElapsedMs: timerMs,
+    timerPaused: !alive,
+    timerCountdown: isCountdown,
+    extensionText: capsuleTitle.slice(0, 16),
+    layoutKind: 'pickup',
+    progressPercent: 0,
+    progressColor: capsuleBg,
+    pickupTitle: topic.slice(0, 64),
+    pickupContent: '${placeholder.timer}',
+    targetMachine: '',
+    targetSession: '',
+    targetDest: 'meetings',
+    keepTimeSec: alive ? 15 : 0,
+    isMute: true,
+    customAbilityName: alive ? LIVE_VIEW_CARD_ABILITY_NAME : undefined,
+    customAbilityParams: alive ? customParams : undefined
+  };
+}
+
+export function emptySwarmLiveState(lockDetails: boolean = false): SwarmLiveState {
+  return {
+    phase: 'none',
+    swarmId: '',
+    title: '',
+    machine: '',
+    session: '',
+    workingCount: 0,
+    waitingCount: 0,
+    totalCount: 0,
+    doneThreads: 0,
+    totalThreads: 0,
+    lockDetails: lockDetails
+  };
+}
+
+export function computeSwarmProgressPercent(state: SwarmLiveState): number {
+  if (state.phase === 'none') return 0;
+  if (state.phase === 'done') return 100;
+  const totalThreads = clampLiveCount(state.totalThreads);
+  const doneThreads = Math.min(clampLiveCount(state.doneThreads), totalThreads);
+  if (totalThreads > 0) {
+    return Math.max(1, Math.min(100, Math.round((doneThreads / totalThreads) * 100)));
+  }
+  return state.phase === 'waiting' ? 50 : 0;
+}
+
+export function buildSwarmLiveViewSpec(
+  state: SwarmLiveState,
+  strings: SwarmLiveStrings,
+  _nowMs: number = Date.now()
+): FleetLiveViewSpec {
+  const alive = state.phase !== 'none';
+  const working = clampLiveCount(state.workingCount);
+  const waiting = clampLiveCount(state.waitingCount);
+  const total = Math.max(clampLiveCount(state.totalCount), working + waiting);
+  const totalThreads = clampLiveCount(state.totalThreads);
+  const doneThreads = Math.min(clampLiveCount(state.doneThreads), totalThreads);
+  const progress = computeSwarmProgressPercent(state);
+
+  const safeTitle = state.lockDetails ? sanitizeLiveViewLabel(state.title, 64) : { text: '', redacted: false };
+  const displayName = state.lockDetails && !safeTitle.redacted && safeTitle.text
+    ? safeTitle.text
+    : strings.redactedTitle;
+
+  let headerTitle = strings.activeTitle;
+  let capsuleBg = '#FF0071E3';
+  if (state.phase === 'waiting') {
+    headerTitle = strings.waitingTitle;
+    capsuleBg = '#FFB35400';
+  } else if (state.phase === 'done') {
+    headerTitle = strings.doneTitle;
+    capsuleBg = '#FF1F8F54';
+  }
+
+  const workersLine = strings.workersSummary
+    .replace(/\{working\}/g, String(working))
+    .replace(/\{total\}/g, String(total));
+  const threadsLine = totalThreads > 0
+    ? strings.threadsSummary
+        .replace(/\{done\}/g, String(doneThreads))
+        .replace(/\{total\}/g, String(totalThreads))
+    : '';
+  const subtitle = threadsLine ? (workersLine + ' · ' + threadsLine) : workersLine;
+  const body = (displayName + ' · ' + subtitle).slice(0, 120);
+
+  const machine = (state.machine || '').trim().slice(0, 256);
+  const session = (state.session || '').trim().slice(0, 256);
+  const targetDest = machine && session ? 'session' : 'agents';
+  const customParams: Record<string, string> = {
+    mode: 'swarm',
+    phase: state.phase,
+    title: displayName.slice(0, 120),
+    subtitle: subtitle.slice(0, 120),
+    working: String(working),
+    total: String(total),
+    progress: String(progress),
+    swarmId: (state.swarmId || '').trim().slice(0, 128)
+  };
+
+  return {
+    id: SWARM_LIVE_VIEW_ID,
+    event: 'PROGRESS',
+    title: headerTitle.slice(0, 120),
+    content: [{ text: body }],
+    capsuleKind: 'progress',
+    capsuleTitle: strings.capsuleSwarm.slice(0, 32),
+    capsuleContent: (String(working) + '/' + String(total)).slice(0, 48),
+    capsuleBackgroundColor: capsuleBg,
+    timerElapsedMs: 0,
+    timerPaused: true,
+    extensionText: (String(working) + '/' + String(total)).slice(0, 16),
+    layoutKind: 'progress',
+    progressPercent: progress,
+    progressColor: capsuleBg,
+    pickupTitle: '',
+    pickupContent: '',
+    targetMachine: machine,
+    targetSession: session,
+    targetDest: targetDest,
+    keepTimeSec: alive ? 15 : 0,
+    isMute: true,
+    customAbilityName: alive ? LIVE_VIEW_CARD_ABILITY_NAME : undefined,
+    customAbilityParams: alive ? customParams : undefined
+  };
+}
+
+export function parseLiveViewOpenRoute(
+  params: Record<string, Object> | undefined | null
+): LiveViewOpenRouteDecision {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { kind: 'none', routeJson: '' };
+  }
+  const dest = readString(params, 'dest').trim();
+  const profile = readString(params, 'profile').trim();
+  const manager = readString(params, 'manager').trim();
+  const machine = readString(params, 'machine').trim();
+  const session = readString(params, 'session').trim();
+  const meetingId = readString(params, 'meetingId').trim();
+  if ([dest, profile, manager, machine, session, meetingId].some((v: string): boolean => v.length > 256)) {
+    return { kind: 'none', routeJson: '' };
+  }
+  if (dest === 'meetings') {
+    return {
+      kind: 'route',
+      routeJson: JSON.stringify({ dest: 'meetings', profile, manager, meetingId })
+    };
+  }
+  if (dest === 'agents') {
+    return {
+      kind: 'route',
+      routeJson: JSON.stringify({ dest: 'agents', profile, manager })
+    };
+  }
+  if (profile && machine && session) {
+    return { kind: 'notification', routeJson: '' };
+  }
+  return { kind: 'none', routeJson: '' };
 }

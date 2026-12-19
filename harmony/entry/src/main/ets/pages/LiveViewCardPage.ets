@@ -23,6 +23,9 @@ struct LiveViewCardPage {
   @Local item1: string = '';
   @Local topic: string = '';
   @Local status: string = '';
+  @Local total: string = '0';
+  @Local progress: string = '0';
+  @Local autoJoin: string = '0';
   @Local fontColor: string = '';
 
   aboutToAppear(): void {
@@ -45,6 +48,9 @@ struct LiveViewCardPage {
       this.item1 = readStorageString(storage, 'item1', '');
       this.topic = readStorageString(storage, 'topic', '');
       this.status = readStorageString(storage, 'status', '');
+      this.total = readStorageString(storage, 'total', '0');
+      this.progress = readStorageString(storage, 'progress', '0');
+      this.autoJoin = readStorageString(storage, 'autoJoin', '0');
       this.fontColor = readStorageString(storage, 'fontColor', '');
     } catch (_) {}
   }
@@ -70,6 +76,36 @@ struct LiveViewCardPage {
     if (this.phase === 'paused') return Colors.workingWash;
     if (this.phase === 'uploading') return Colors.accentWell;
     return Colors.dangerWash;
+  }
+
+  private meetingAccentColor(): ResourceColor {
+    if (this.phase === 'live') return Colors.positive;
+    if (this.phase === 'starting_soon') return Colors.working;
+    return Colors.action;
+  }
+
+  private meetingBadgeFill(): ResourceColor {
+    if (this.phase === 'live') return Colors.positiveWash;
+    if (this.phase === 'starting_soon') return Colors.workingWash;
+    return Colors.accentWell;
+  }
+
+  private meetingBadgeLabel(): string {
+    return this.phase === 'live'
+      ? tr('live_view_meeting_capsule_live')
+      : tr('live_view_meeting_capsule_upcoming');
+  }
+
+  private swarmAccentColor(): ResourceColor {
+    if (this.phase === 'done') return Colors.positive;
+    if (this.phase === 'waiting') return Colors.working;
+    return Colors.action;
+  }
+
+  private swarmProgressPercent(): number {
+    const parsed = Number(this.progress);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+    return Math.min(100, Math.round(parsed));
   }
 
   @Builder
@@ -133,6 +169,88 @@ struct LiveViewCardPage {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
         }
+      } else if (this.mode === 'meeting') {
+        Row({ space: Tokens.spaceXs }) {
+          Circle({ width: Tokens.gap, height: Tokens.gap })
+            .fill(this.meetingAccentColor())
+          Text(this.topic || this.title || tr('live_view_meeting_redacted'))
+            .fontSize(Tokens.typeSize('secondary'))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(this.meetingBadgeLabel())
+            .fontSize(Tokens.typeSize('badge'))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.meetingAccentColor())
+            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.hairline, bottom: Tokens.hairline })
+            .borderRadius(Tokens.radiusBadge)
+            .backgroundColor(this.meetingBadgeFill())
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.status || this.autoJoin === '1') {
+          Text(this.status || tr('live_view_meeting_auto_join'))
+            .fontSize(Tokens.typeSize('caption'))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+      } else if (this.mode === 'swarm') {
+        Row({ space: Tokens.spaceXs }) {
+          Text(this.title || tr('live_view_swarm_redacted'))
+            .fontSize(Tokens.typeSize('secondary'))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryTextColor())
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(this.working + '/' + this.total)
+            .fontSize(Tokens.typeSize('badge'))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.swarmAccentColor())
+            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, top: Tokens.hairline, bottom: Tokens.hairline })
+            .borderRadius(Tokens.radiusBadge)
+            .backgroundColor(Colors.accentWell)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.subtitle) {
+          Text(this.subtitle)
+            .fontSize(Tokens.typeSize('caption'))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+
+        Stack({ alignContent: Alignment.Start }) {
+          Row().width('100%').height(4).borderRadius(Tokens.radiusCapsule).backgroundColor(Colors.divider)
+          if (this.swarmProgressPercent() > 0) {
+            Row()
+              .width(String(this.swarmProgressPercent()) + '%')
+              .height(4)
+              .borderRadius(Tokens.radiusCapsule)
+              .backgroundColor(this.swarmAccentColor())
+          }
+        }.width('100%').height(4).clip(true)
       } else {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
           if (Number(this.needsYou) > 0) {
