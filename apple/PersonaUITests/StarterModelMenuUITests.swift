@@ -9,7 +9,8 @@ import XCTest
 /// The test sets Main chat to the mock's `claude` launcher with `sonnet` (the launcher's own model is `opus`), so the
 /// default and the launcher's own model differ. It runs in zh-Hans. With MOCK_OWN_SERVICE_SKIP=1
 /// MOCK_OWN_SERVICE_SIGNED_IN=server the mock says DeepSeek cannot run on the assistant's computer, and the launchers'
-/// menu must list it under Unavailable here as a row that cannot be picked.
+/// menu must list it under Unavailable here as a row that cannot be picked; TEST_RUNNER_PERSONA_EXPECT_UNAVAILABLE=1
+/// then requires the mock to report at least one such provider.
 final class StarterModelMenuUITests: XCTestCase {
     private var hub = ""
     private var app: XCUIApplication!
@@ -35,10 +36,14 @@ final class StarterModelMenuUITests: XCTestCase {
             let claude = row(beginningWith: "claude · Sonnet") // the launcher it starts on says its model
             XCTAssertTrue(claude.waitForExistence(timeout: 10), "\(scheme): no claude launcher row:\n\(app.debugDescription)")
             sleep(1) // the menu has finished opening
-            for name in try unavailableHere() {
-                let off = row(beginningWith: name)
-                XCTAssertTrue(off.exists, "\(scheme): \(name) is not listed as unavailable:\n\(app.debugDescription)")
-                XCTAssertFalse(off.elementType == .button && off.isEnabled,
+            let off = try unavailableHere()
+            if ProcessInfo.processInfo.environment["PERSONA_EXPECT_UNAVAILABLE"] == "1" {
+                XCTAssertFalse(off.isEmpty, "the mock reports nothing unavailable: run it with MOCK_OWN_SERVICE_SIGNED_IN=server")
+            }
+            for name in off {
+                XCTAssertTrue(row(beginningWith: name).exists, "\(scheme): \(name) is not listed as unavailable:\n\(app.debugDescription)")
+                let picks = app.collectionViews.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name))
+                XCTAssertFalse(picks.allElementsBoundByIndex.contains(where: \.isEnabled),
                                "\(scheme): unavailable \(name) can be picked:\n\(app.debugDescription)")
             }
             shot("\(scheme)-launchers")

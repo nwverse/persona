@@ -23,12 +23,16 @@ struct AssistantStarterModelsTests {
         }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
     }
 
-    /// A starter whose launcher reads go through `app`'s cache, as the live one's do, noting each read's `refresh`.
+    /// A starter whose launcher reads go through `app`'s cache as the live one's do (the read behind a cached entry with
+    /// the menu's `maxAge`), noting each read: `load`, `refresh` or `reread`.
     private func starter(_ hub: FakeHub, cache: AssistantStarterCache, app: AppModel, refreshes: StarterReads) -> AssistantStarterModels {
         AssistantStarterModels(deps: .init(launchers: { machine, manager, refresh in
-            refreshes.flags.append(refresh)
+            refreshes.flags.append(refresh ? "refresh" : "load")
             return try await app.assistantLaunchers(machine, refresh: refresh, using: hub.client.manager(manager))
-        }, api: { _ in hub.client.showing("unrelated") }, cache: cache))
+        }, api: { _ in hub.client.showing("unrelated") }, cache: cache, reread: { machine, manager in
+            refreshes.flags.append("reread")
+            return try await app.assistantLaunchers(machine, using: hub.client.manager(manager), maxAge: AppModel.assistantLaunchersFresh)
+        }))
     }
 
     @Test func assistantCatalogRequestsNameTheShownManagerAndAgentRequestsDoNot() async throws {
@@ -104,8 +108,9 @@ struct AssistantStarterModelsTests {
         #expect(hub.requests.count == count)
     }
 
-    /// The app's launcher cache answers while fresh and asks the hub once it has aged; a failed read then keeps the aged
-    /// answer, and an explicit refresh still asks at once.
+    /// With `maxAge` the app's launcher cache answers while fresh and asks the hub once it has aged; a failed read then
+    /// keeps the aged answer, and an explicit refresh still asks at once. Without it (every other reader) the cached
+    /// answer stays until settings change, however old.
     @Test func theAssistantLauncherCacheIsReadAgainOnceItHasAged() async throws {
         let hub = FakeHub()
         hub.on("GET", launchersPath, json: launcherJSON("old"))
@@ -113,18 +118,55 @@ struct AssistantStarterModelsTests {
         app.apiForTests = hub.client
         var now = Date(timeIntervalSince1970: 1_000_000)
         app.assistantLauncherClock = { now }
+        let age = AppModel.assistantLaunchersFresh
         #expect(try await app.assistantLaunchers(box).default?.model == "old")
         hub.on("GET", launchersPath, json: launcherJSON("new"))
-        now += AppModel.assistantLaunchersFresh / 2
+        now += age / 2
+        #expect(try await app.assistantLaunchers(box, maxAge: age).default?.model == "old")
+        #expect(hub.sent("GET", launchersPath).count == 1)
+        now += age
         #expect(try await app.assistantLaunchers(box).default?.model == "old")
         #expect(hub.sent("GET", launchersPath).count == 1)
-        now += AppModel.assistantLaunchersFresh
-        #expect(try await app.assistantLaunchers(box).default?.model == "new")
+        #expect(try await app.assistantLaunchers(box, maxAge: age).default?.model == "new")
         #expect(hub.sent("GET", launchersPath).count == 2)
-        now += AppModel.assistantLaunchersFresh
+        now += age
         hub.on("GET", launchersPath) { _ in throw APIError(status: 502, message: "Temporarily unavailable") }
-        #expect(try await app.assistantLaunchers(box).default?.model == "new")
+        #expect(try await app.assistantLaunchers(box, maxAge: age).default?.model == "new")
         await #expect(throws: APIError.self) { try await app.assistantLaunchers(box, refresh: true) }
+    }
+
+    /// Main chat's own catalog is a second read (`assistant.main`): when either read fails, the aged answer stays, and an
+    /// older hub without that catalog (404) still answers with the shared one.
+    @Test func anAgedMainCatalogStaysWhenEitherReadFails() async throws {
+        let hub = FakeHub()
+        var failing: String?
+        var mainModel = "own"
+        hub.on("GET", launchersPath) { req in
+            let purpose = req.query["purpose"] ?? ""
+            if purpose == failing { throw APIError(status: 502, message: "Temporarily unavailable") }
+            if purpose == "assistant.main" {
+                if mainModel.isEmpty { throw APIError(status: 404, message: "Not found") }
+                return Data(#"{"launchers":[],"default":{"provider":"launcher.team","model":"\#(mainModel)"}}"#.utf8)
+            }
+            return Data(launcherJSON("shared").utf8)
+        }
+        let app = AppModel()
+        app.apiForTests = hub.client
+        var now = Date(timeIntervalSince1970: 1_000_000)
+        app.assistantLauncherClock = { now }
+        let age = AppModel.assistantLaunchersFresh
+        #expect(try await app.assistantLaunchers(box, main: true, maxAge: age).default?.model == "own")
+        mainModel = "newer"
+        for purpose in ["assistant.main", "assistant"] {
+            failing = purpose
+            now += age * 2
+            #expect(try await app.assistantLaunchers(box, main: true, maxAge: age).default?.model == "own", "\(purpose) failed")
+        }
+        failing = nil
+        mainModel = ""
+        now += age * 2
+        #expect(try await app.assistantLaunchers(box, main: true, maxAge: age).default?.model == "shared")
+        await #expect(throws: Never.self) { try await app.assistantLaunchers(box, refresh: true, main: true) }
     }
 
     /// A list read while the computer was slow can leave out a runtime it runs (agy). The menu shows its cached list at
@@ -151,6 +193,7 @@ struct AssistantStarterModelsTests {
             """#)
 
         now += AppModel.assistantLaunchersFresh / 2
+        hub.on("GET", "/api/v1/machines/box/launchers/agy/models", json: catalog("agy-model"))
         let fresh = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await fresh.load(box, launcher: "team", fallback: nil))
         #expect(fresh.launchers.map(\.name) == ["team"])
@@ -169,7 +212,11 @@ struct AssistantStarterModelsTests {
         #expect(stale.options(for: source).map(\.id) == ["low", "high"])
         #expect(hub.sent("GET", launchersPath).count == 2)
         #expect(hub.sent("GET", modelsPath).count == 1)
-        #expect(reads.flags == [false, false, false])
+        // The runtime the new list brings has its models read once, for its row's menu.
+        try await waitForRefreshTest { stale.lists["agy"] != nil }
+        #expect(stale.lists["agy"]?.models.map(\.id) == ["agy-model"])
+        #expect(hub.sent("GET", "/api/v1/machines/box/launchers/agy/models").count == 1)
+        #expect(reads.flags == ["load", "reread", "reread"])
 
         let reopened = starter(hub, cache: cache, app: app, refreshes: reads)
         #expect(await reopened.load(box, launcher: "team", fallback: nil))
@@ -298,7 +345,7 @@ struct AssistantStarterModelsTests {
 }
 
 @MainActor private final class StarterReads {
-    var flags: [Bool] = []
+    var flags: [String] = []
 }
 
 @MainActor private final class StarterReadGate {
