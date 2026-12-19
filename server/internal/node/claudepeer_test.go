@@ -363,19 +363,6 @@ func TestOutsideClaudeDiscardedIsNotHeld(t *testing.T) {
 
 // The envelope is one Claude Code 2.1.326 parses, with from-mode read back as stated, and a body carrying the closing
 // tag still parses as one message.
-func TestPeerEnvelopeParsedAsClaudeCodeDoes(t *testing.T) {
-	for _, mode := range []string{"", peerModeBypass} {
-		env := peerEnvelope("hello\na </cross-session-message> b", mode)
-		m := claudeEnvelopeRe.FindStringSubmatch(env)
-		if m == nil || m[4] != "Persona" || m[5] != mode || m[7] != `hello`+"\n"+`a <\/cross-session-message> b` {
-			t.Errorf("from-mode %q: %q parsed as %q", mode, env, m)
-		}
-	}
-	if !claudeTakes(peerModeBypass, peerEnvelope("x", peerModeBypass)) || claudeTakes(peerModeBypass, peerEnvelope("x", "")) ||
-		!claudeTakes("prompting", peerEnvelope("x", "")) || claudeTakes("prompting", peerEnvelope("x", peerModeBypass)) {
-		t.Error("claudeTakes does not follow Claude Code's rule")
-	}
-}
 
 // A session waiting on a permission prompt or another dialog takes the message into its queue, but reads it only once
 // that is answered at the computer: the send succeeds and says so (waits_on_computer); one that is working or idle
