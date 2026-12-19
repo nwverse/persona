@@ -695,7 +695,11 @@ func (e *Engine) noteDoc(u string, chat *Chat, at time.Time) {
 	}
 	if canonical, ok := e.Store.canonicalItemByName(kind, id); ok {
 		// The canonical record already knows this alias. Merge the link sighting instead of recreating the
-		// hollow file that a previous reconciliation removed.
+		// hollow file that a previous reconciliation removed. A repeat with nothing new returns before any
+		// full-item read or metadata lock.
+		if !e.restrictedSightingChanges(canonical, it) {
+			return
+		}
 		_, _, _ = e.convergeHollowPair(kind, canonical.ID, "", it)
 		return
 	}

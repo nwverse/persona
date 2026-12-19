@@ -209,12 +209,18 @@ func TestCanonicalFirstThenHollowAliasDoesNotCreateStub(t *testing.T) {
 		)
 		canonical := aliasTestCanonical(canonicalID, "source_doc:canonical-reverse-a", 3, "canonical body")
 		canonical.Aliases = []string{stubID}
-		if err := e.Store.PutItem(aliasTestStoredItem(canonical)); err != nil {
+		storedCanonical := aliasTestStoredItem(canonical)
+		storedCanonical.Source = "source-b"
+		storedCanonical.Where = "owner-chat"
+		storedCanonical.Note = "owner-note"
+		storedCanonical.Importance = "P2"
+		if err := e.Store.PutItem(storedCanonical); err != nil {
 			t.Fatal(err)
 		}
 
 		incoming := kbwire.Item{
 			Kind: KindDoc, ID: stubID, Title: "Late alias sighting", URL: "https://example.feishu.cn/wiki/" + stubID,
+			Where: "other-chat", Note: "other-note", Summary: "other-summary", Importance: "P0",
 			Projects: []string{"project-late"}, Signals: []string{kbwire.SignalMentions},
 			Tagging: kbwire.Tagging{Tags: []string{"tag-late"}}, Sensitive: true, Category: "legal_id",
 			Sources: []kbwire.SourceRef{{Channel: "source-a", Entry: "entry-a"}},
@@ -229,9 +235,14 @@ func TestCanonicalFirstThenHollowAliasDoesNotCreateStub(t *testing.T) {
 		if !ok {
 			t.Fatal("canonical survivor missing")
 		}
-		if !slices.Contains(got.Tags, "tag-late") || !slices.Contains(got.SensitiveCategories, "legal_id") ||
-			!slices.Contains(got.Projects, "project-late") || !slices.Contains(got.Aliases, stubID) {
-			t.Fatalf("late sighting metadata was not unioned: %+v", got)
+		if slices.Contains(got.Tags, "tag-late") || slices.Contains(got.Projects, "project-late") ||
+			got.Where != "owner-chat" || got.Note != "owner-note" || got.Summary != "" || got.Importance != "P2" {
+			t.Fatalf("cross-source sighting changed owner annotations: %+v", got)
+		}
+		if !slices.Contains(got.SensitiveCategories, "legal_id") || !slices.Contains(got.Aliases, stubID) ||
+			!slices.Contains(got.Signals, kbwire.SignalMentions) ||
+			!slices.ContainsFunc(got.Sources, func(ref kbwire.SourceRef) bool { return ref.Channel == "source-a" }) {
+			t.Fatalf("allowed canonical fields were not unioned: %+v", got)
 		}
 	})
 
@@ -330,6 +341,24 @@ func TestLinkStubAfterCanonicalMergeDoesNotRecreateHollowAlias(t *testing.T) {
 	if !slices.ContainsFunc(got.Sources, func(ref kbwire.SourceRef) bool { return ref.Channel == "feed" }) {
 		t.Fatalf("link sighting source was not merged: %+v", got.Sources)
 	}
+	for _, id := range []string{"message-warm", "message-quiet"} {
+		if err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
+			{ID: id, SenderName: "Example Sender", Text: "notes https://example.feishu.cn/wiki/" + aliasID, At: time.Now().Add(-time.Hour)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if id == "message-warm" {
+			reads := e.Store.itemMeta.reads.Load()
+			if err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "chat-a", Name: "Example Chat"}, []SourceMessage{
+				{ID: "message-quiet-2", SenderName: "Example Sender", Text: "notes https://example.feishu.cn/wiki/" + aliasID, At: time.Now().Add(-time.Hour)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if after := e.Store.itemMeta.reads.Load(); after != reads {
+				t.Fatalf("unchanged repeat link performed %d metadata file open(s)", after-reads)
+			}
+		}
+	}
 }
 
 func TestAliasDedupHashOnlyEmptyContentIsStillHollow(t *testing.T) {
@@ -346,6 +375,7 @@ func TestAliasDedupHashOnlyEmptyContentIsStillHollow(t *testing.T) {
 	stub := aliasTestStub(stubID)
 	stub.BodyHash = "stale-fetch-hash"
 	stub.BodyState = kbwire.BodyPendingSync
+	stub.Note = "unreadable: permission denied"
 	if err := e.Store.PutItem(stub); err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +388,9 @@ func TestAliasDedupHashOnlyEmptyContentIsStillHollow(t *testing.T) {
 	}
 	if _, ok := e.Store.Item(KindDoc, stubID); ok {
 		t.Fatal("hash-only empty shell remained")
+	}
+	if got, ok := e.Store.Item(KindDoc, canonicalID); !ok || got.Note != "" {
+		t.Fatalf("unreadable stub note was copied over the canonical item: %+v", got)
 	}
 }
 
@@ -380,6 +413,176 @@ func TestPruneReconcilesStockHollowAliases(t *testing.T) {
 	}
 	if _, ok := e.Store.Item(KindDoc, stubID); ok {
 		t.Fatal("stock hollow alias remained after Prune")
+	}
+}
+
+func TestHollowAliasMergePreservesProtectedMetadata(t *testing.T) {
+	e := testEngine(t, nil)
+	const (
+		stubID      = "alias-protected-a"
+		canonicalID = "doc-canonical-protected-a"
+	)
+	canonical := aliasTestCanonical(canonicalID, "source_doc:canonical-protected-a", 2, "canonical body")
+	canonical.Aliases = []string{stubID}
+	survivor := aliasTestStoredItem(canonical)
+	survivor.Locked = true
+	survivor.Importance = "P2"
+	survivor.Relevance = 40
+	survivor.LockedFields = []string{"tags", "projects", "note"}
+	survivor.Provenance = map[string]Provenance{"note": {By: "ext-c"}}
+	survivor.Excluded = map[string][]string{"projects": {"project-excluded-c"}}
+	if err := e.Store.PutItem(survivor); err != nil {
+		t.Fatal(err)
+	}
+	stub := aliasTestStub(stubID)
+	stub.Pinned = "confirmed-fact-h"
+	stub.Locked = true
+	stub.Importance = "P0"
+	stub.Relevance = 95
+	stub.LockedFields = []string{"summary"}
+	stub.Provenance = map[string]Provenance{"summary": {By: "ext-h"}}
+	stub.Excluded = map[string][]string{"projects": {"project-excluded-h"}}
+	if err := e.Store.PutItem(stub); err != nil {
+		t.Fatal(err)
+	}
+	project := &Project{Slug: "project-a", Name: "Project A", Items: []string{KindDoc + "/" + stubID}}
+	if err := e.Store.PutProject(project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ReconcileItemAliases(); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := e.Store.Item(KindDoc, canonicalID)
+	if !ok {
+		t.Fatal("survivor missing")
+	}
+	if got.Pinned != "confirmed-fact-h" || !got.Locked || got.Importance != "P0" || got.Relevance != 95 {
+		t.Fatalf("protected scalar metadata was lost: %+v", got.Tagging)
+	}
+	for _, want := range []string{"tags", "projects", "note", "summary"} {
+		if !slices.Contains(got.LockedFields, want) {
+			t.Errorf("locked fields %v missing %q", got.LockedFields, want)
+		}
+	}
+	for _, field := range []string{"note", "summary"} {
+		if _, ok := got.Provenance[field]; !ok {
+			t.Errorf("provenance %v missing %q", got.Provenance, field)
+		}
+	}
+	for _, want := range []string{"project-excluded-c", "project-excluded-h"} {
+		if !slices.Contains(got.Excluded["projects"], want) {
+			t.Errorf("item exclusions %v missing %q", got.Excluded["projects"], want)
+		}
+	}
+	for _, want := range []string{"tag-canonical", "tag-alias", "project-a"} {
+		if want == "tag-canonical" && !slices.Contains(got.Tags, want) {
+			t.Errorf("tags %v missing %q", got.Tags, want)
+		}
+		if want == "tag-alias" && !slices.Contains(got.Tags, want) {
+			t.Errorf("tags %v missing %q", got.Tags, want)
+		}
+		if want == "project-a" && !slices.Contains(got.Projects, want) {
+			t.Errorf("projects %v missing %q", got.Projects, want)
+		}
+	}
+}
+
+func TestHollowAliasMergeMovesProjectExclusionBeforeRelink(t *testing.T) {
+	e := testEngine(t, nil)
+	const (
+		stubID      = "alias-excluded-a"
+		canonicalID = "doc-canonical-excluded-a"
+		projectSlug = "project-a"
+	)
+	canonical := aliasTestCanonical(canonicalID, "source_doc:canonical-excluded-a", 2, "canonical body")
+	canonical.Aliases = []string{stubID}
+	if err := e.Store.PutItem(aliasTestStoredItem(canonical)); err != nil {
+		t.Fatal(err)
+	}
+	stub := aliasTestStub(stubID)
+	if err := e.Store.PutItem(stub); err != nil {
+		t.Fatal(err)
+	}
+	fromKey := KindDoc + "/" + stubID
+	toKey := KindDoc + "/" + canonicalID
+	project := &Project{
+		Slug: projectSlug, Name: "Project A", Items: []string{fromKey},
+		Tagging: Tagging{Excluded: map[string][]string{"items": {fromKey}}},
+	}
+	if err := e.Store.PutProject(project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ReconcileItemAliases(); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := e.Store.Project(projectSlug)
+	if !ok {
+		t.Fatal("project missing")
+	}
+	if slices.Contains(got.Items, fromKey) || slices.Contains(got.Items, toKey) {
+		t.Fatalf("excluded document was re-added to project items: %v", got.Items)
+	}
+	if slices.Contains(got.Excluded["items"], fromKey) || !slices.Contains(got.Excluded["items"], toKey) {
+		t.Fatalf("project exclusion was not migrated: %v", got.Excluded["items"])
+	}
+}
+
+func TestCanonicalAliasInvalidationDoesNotWaitForRebuild(t *testing.T) {
+	e := testEngine(t, nil)
+	st := e.Store
+	const canonicalID = "doc-index-a"
+	canonical := aliasTestCanonical(canonicalID, "source_doc:canonical-index-a", 1, "body")
+	canonical.Aliases = []string{"aliasIndexA"}
+	if err := st.PutItem(aliasTestStoredItem(canonical)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := st.PutItem(&Item{Kind: KindDoc, ID: fmt.Sprintf("doc-index-%02d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	st.itemMetaReadDone = func() {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+	}
+	rebuilt := make(chan struct{})
+	go func() {
+		st.canonicalAliasTargets(KindDoc)
+		close(rebuilt)
+	}()
+	<-started
+	invalidated := make(chan struct{})
+	go func() {
+		st.invalidateItemAliases(KindDoc)
+		close(invalidated)
+	}()
+	select {
+	case <-invalidated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("alias invalidation blocked behind a full index rebuild")
+	}
+	unblock()
+	<-rebuilt
+	st.itemMetaReadDone = nil
+
+	if got, ok := st.canonicalItemByName(KindDoc, "aliasIndexA"); !ok || got.ID != canonicalID {
+		t.Fatalf("canonical alias lookup after rebuild = %+v, %v", got, ok)
+	}
+	reads := st.itemMeta.reads.Load()
+	if _, ok := st.canonicalItemByName(KindDoc, "aliasIndexA"); !ok {
+		t.Fatal("cached canonical alias lookup failed")
+	}
+	if after := st.itemMeta.reads.Load(); after != reads {
+		t.Fatalf("cached alias lookup opened %d more item file(s)", after-reads)
 	}
 }
 

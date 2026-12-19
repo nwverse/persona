@@ -32,6 +32,7 @@ const gatewaySource = "lark"
 // Built on the first lookup of a kind within one CollectItems call, then kept up to date by add.
 type itemTokens struct {
 	byKind map[string]map[string][]string // kind → alias or link token → stored item IDs, first stored first
+	byID   map[string]map[string]*Item    // kind → ID → metadata-only stored item
 }
 
 // find is the stored item of its kind that its ID, one of its aliases or the token in its link names, by the
@@ -64,6 +65,7 @@ func itemLookupNames(it *Item) []string {
 // candidates returns every stored item the names of it match, without stopping at the first.
 func (t *itemTokens) candidates(s *Store, it *Item) []*Item {
 	idx := t.kind(s, it.Kind)
+	byID := t.byID[it.Kind]
 	seen := map[string]bool{}
 	var out []*Item
 	for _, n := range itemLookupNames(it) {
@@ -72,7 +74,9 @@ func (t *itemTokens) candidates(s *Store, it *Item) []*Item {
 				continue
 			}
 			seen[id] = true
-			if old, ok := s.Item(it.Kind, id); ok {
+			// The index was built from the metadata cache; reuse that copy instead of reading every candidate's
+			// full body. convergeHollowPair rereads the chosen survivor and stub under the write lock.
+			if old := byID[id]; old != nil {
 				out = append(out, old)
 			}
 		}
@@ -83,6 +87,10 @@ func (t *itemTokens) candidates(s *Store, it *Item) []*Item {
 // findCanonical finds the one canonical record among the stored items named like it. Different canonical keys
 // make the match ambiguous; no caller may merge that.
 func (t *itemTokens) findCanonical(s *Store, it *Item) (*Item, bool) {
+	// The shared canonical-name snapshot answers the common ID case before a per-batch index is built.
+	if named, ok := s.canonicalItemByName(it.Kind, it.ID); ok && canonicalPairCompatible(named, it) {
+		return named, true
+	}
 	var match *Item
 	keys := map[string]bool{}
 	for _, old := range t.candidates(s, it) {
@@ -129,6 +137,9 @@ func (t *itemTokens) add(it *Item) {
 	if idx, ok := t.byKind[it.Kind]; ok {
 		indexItem(idx, it)
 	}
+	if byID, ok := t.byID[it.Kind]; ok {
+		byID[it.ID] = it
+	}
 }
 
 func (t *itemTokens) kind(s *Store, kind string) map[string][]string {
@@ -138,11 +149,17 @@ func (t *itemTokens) kind(s *Store, kind string) map[string][]string {
 	if t.byKind == nil {
 		t.byKind = map[string]map[string][]string{}
 	}
+	if t.byID == nil {
+		t.byID = map[string]map[string]*Item{}
+	}
 	idx := map[string][]string{}
+	byID := map[string]*Item{}
 	for _, it := range s.Items(kind) {
 		indexItem(idx, it)
+		byID[it.ID] = it
 	}
 	t.byKind[kind] = idx
+	t.byID[kind] = byID
 	return idx
 }
 

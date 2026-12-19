@@ -124,6 +124,7 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 					if merged != nil {
 						if removed {
 							aligned.repoint(it.Kind, old.ID, canonical.ID)
+							e.finishItemMerges([]itemRedirect{{kind: it.Kind, from: old.ID, to: canonical.ID, survivor: merged}})
 						}
 						aligned.add(merged)
 						res.Updated++
