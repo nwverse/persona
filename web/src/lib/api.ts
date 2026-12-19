@@ -3,7 +3,7 @@ import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCr
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
-import { edgeAuthStatus, hubAuthRejected, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
+import { edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
 import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
 import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network-failure";
@@ -256,7 +256,12 @@ function http401Diagnostics(path: string, res: Response, isJson: boolean): SignO
 }
 
 /** Only the Hub's own refusal may end the session. The header is authoritative; an older Hub is recognized by its
- *  JSON error body. A non-JSON proxy refusal was handled as edge sign-in interception before this point. */
+ *  JSON error body. A non-JSON proxy refusal was handled as edge sign-in interception before this point.
+ *
+ *  Keep the legacy JSON fallback for now: a cached web shell can still reach an older Hub, the transport has no
+ *  trustworthy Hub version to gate on (development builds are not semver-ordered), and not every Hub in a rolling
+ *  upgrade carries the marker yet. Remove the fallback only once the supported Hub floor emits the marker on all its
+ *  own auth refusals; until then a manager-relayed JSON 401 without the marker is a known false-positive risk. */
 function isHub401(res: Response, isJson: boolean, data: Record<string, unknown>): boolean {
   return res.status === 401 && (hubAuthRejected(res) || (isJson && typeof data.error === "string"));
 }
@@ -572,6 +577,50 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function authMatches(owner: string | undefined, token: string | undefined, allowUnowned: boolean, isAuthContextCurrent?: () => boolean): boolean {
+  if (!(isAuthContextCurrent?.() ?? true)) return false;
+  if (owner === undefined) return allowUnowned;
+  return owner === credentialOwner() && (token === undefined || token === getToken());
+}
+
+function throwIntercepted(method: string, path: string, res: Response, owner: string | undefined, token: string | undefined, isAuthContextCurrent?: () => boolean): never {
+  requestCrumb(method, path, res.status);
+  if (authMatches(owner, token, true, isAuthContextCurrent)) reloadForSignIn();
+  throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+}
+
+function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {
+  try {
+    const nonEmpty = text.trim() !== "";
+    const data = nonEmpty ? JSON.parse(text) : {};
+    return { data, isJson: nonEmpty && typeof data === "object" && data !== null && !Array.isArray(data) };
+  } catch {
+    // a proxy's HTML error page says nothing a person can use: the status stands in for it
+    return { data: { error: /^\s*</.test(text) ? "" : text }, isJson: false };
+  }
+}
+
+function throwHttpError(
+  method: string,
+  path: string,
+  res: Response,
+  data: Record<string, unknown>,
+  isJson: boolean,
+  readFailed: boolean,
+  owner: string | undefined,
+  token: string | undefined,
+  isAuthContextCurrent?: () => boolean,
+): never {
+  requestCrumb(method, path, res.status);
+  if (isHub401(res, isJson, data) && authMatches(owner, token, false, isAuthContextCurrent)) {
+    latestHTTP401 = http401Diagnostics(path, res, isJson);
+    onUnauthorized("http_401");
+  }
+  const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
+  noteCompat409(res.status, data);
+  throw new ApiError(res.status, msg, data, isJson, hubRequestId(res), path, retryAfterOf(res.headers), readFailed);
+}
+
 async function runSharedGet(key: string, entry: InFlightGet, path: string, init: ApiOptions, owner: string | undefined, headers: Headers, checkContext?: () => void): Promise<SharedGetResult> {
   const { onResponse: _onResponse, isAuthContextCurrent: _fence, readBlob: _readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const method = init.method ?? "GET";
@@ -591,39 +640,15 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         // Some test hubs (and a few proxies) omit Content-Type. Read that body once: a JSON Hub refusal still counts,
         // while an empty or plain body is an edge interception rather than a credential rejection.
         if (!notModified && !allowHtmlResponse && intercepted(res) && !edgeAuthStatus(res.status)) {
-          requestCrumb(method, path, res.status);
-          if (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken()))) {
-            reloadForSignIn();
-          }
-          throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+          throwIntercepted(method, path, res, owner, init.token);
         }
         const { text, readFailed } = await bodyText(res);
-        let data: Record<string, unknown> = {};
-        let isJson = false;
-        try {
-          const nonEmpty = text.trim() !== "";
-          data = nonEmpty ? JSON.parse(text) : {};
-          isJson = nonEmpty && typeof data === "object" && data !== null && !Array.isArray(data);
-        } catch {
-          data = { error: /^\s*</.test(text) ? "" : text };
-          isJson = false;
-        }
+        const { data, isJson } = parseResponseBody(text);
         if (!notModified && !allowHtmlResponse && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
-          requestCrumb(method, path, res.status);
-          if (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken()))) {
-            reloadForSignIn();
-          }
-          throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+          throwIntercepted(method, path, res, owner, init.token);
         }
         if (!res.ok && !notModified) {
-          requestCrumb(method, path, res.status);
-          if (isHub401(res, isJson, data) && owner !== undefined && owner === credentialOwner() && (init.token === undefined || init.token === getToken())) {
-            latestHTTP401 = http401Diagnostics(path, res, isJson);
-            onUnauthorized("http_401");
-          }
-          const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-          noteCompat409(res.status, data);
-          throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers), readFailed);
+          throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token);
         }
         return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
       } catch (e) {
@@ -661,48 +686,19 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   // The session visualization route is the one /api route whose own answer is a text/html fragment (#10321): its
   // callers opt out of the sign-in-page guard, which otherwise assumes the hub only ever answers /api with JSON.
   if (!notModified && !allowHtmlResponse && intercepted(res) && !edgeAuthStatus(res.status)) {
-    requestCrumb(method, path, res.status);
-    // Retired requests cannot reload a replacement view or credential; an unowned pairing probe can still sign in.
-    if ((isAuthContextCurrent?.() ?? true)
-      && (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken())))) {
-      reloadForSignIn(); // the layer in front takes over the page and sends it to its sign-in
-    }
-    throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+    throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (binary && res.ok) {
     onResponse?.(res.headers, res.status);
     return (await (readBlob ? readBlob(res, init.signal) : res.blob().catch((e: unknown) => { throw isAbort(e) ? e : unreachable(e); }))) as T;
   }
   const { text, readFailed } = await bodyText(res);
-  let data: Record<string, unknown> = {};
-  let isJson = false;
-  try {
-    const nonEmpty = text.trim() !== "";
-    data = nonEmpty ? JSON.parse(text) : {};
-    isJson = nonEmpty && typeof data === "object" && data !== null && !Array.isArray(data);
-  } catch {
-    // a proxy's HTML error page says nothing a person can use: the status stands in for it
-    data = { error: /^\s*</.test(text) ? "" : text };
-    isJson = false;
-  }
+  const { data, isJson } = parseResponseBody(text);
   if (!notModified && !allowHtmlResponse && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
-    requestCrumb(method, path, res.status);
-    if ((isAuthContextCurrent?.() ?? true)
-      && (owner === undefined || (owner === credentialOwner() && (init.token === undefined || init.token === getToken())))) {
-      reloadForSignIn();
-    }
-    throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+    throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (!res.ok && !notModified) {
-    requestCrumb(method, path, res.status);
-    if (isHub401(res, isJson, data) && owner !== undefined && owner === credentialOwner() && (init.token === undefined || init.token === getToken())
-      && (isAuthContextCurrent?.() ?? true)) {
-      latestHTTP401 = http401Diagnostics(path, res, isJson);
-      onUnauthorized("http_401");
-    }
-    const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
-    noteCompat409(res.status, data);
-    throw new ApiError(res.status, msg, data, isJson, res.headers?.get("X-Request-Id") ?? undefined, path, retryAfterOf(res.headers), readFailed);
+    throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token, isAuthContextCurrent);
   }
   onResponse?.(res.headers, res.status);
   return compatibleEnvelope(data) as T;

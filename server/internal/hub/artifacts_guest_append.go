@@ -64,7 +64,7 @@ func (h *Hub) serveArtifactStateAppend(ctx context.Context, w http.ResponseWrite
 	if caller.Mode() == artifactrules.ModePreview {
 		page = "preview:" + caller.PreviewHash()
 	}
-	if wait, ok := h.artifacts.state.take(now, artifactRateKey{key: "append:" + shareSourceKey(r.RemoteAddr) + ":" + page, rate: artifactRateGuestAppend}); !ok {
+	if wait, ok := h.artifacts.state.Take(now, artifactrules.NewRateKey("append:"+shareSourceKey(r.RemoteAddr)+":"+page, artifactrules.RateGuestAppend)); !ok {
 		h.artifactStateRateLimited(w, r, wait)
 		return
 	}
@@ -173,7 +173,7 @@ func (h *Hub) handleArtifactsGuestAppendSet(ctx context.Context, caller artifact
 		PendingID:     "st_" + randomHex(12),
 		Issuer:        issuer,
 		OwnerSubject:  ownerSubject,
-		SourceKind:    defaultArtifactSourceKind(p.SourceKind),
+		SourceKind:    artifactrules.DefaultSourceKind(p.SourceKind),
 		SourceManager: caller.storedManagerID(),
 		SourceMachine: strings.TrimSpace(string(p.MachineID)),
 		SourceSession: strings.TrimSpace(string(p.ConversationID)),

@@ -105,7 +105,7 @@ func (f *pageStateFixture) api(method, path string, body any) *httptest.Response
 	if body != nil {
 		raw, _ = json.Marshal(body)
 	}
-	return f.do(method, appOrigin+path, raw, map[string]string{"Authorization": "Bearer " + f.ownerTok, "Content-Type": "application/json", "Origin": appOrigin})
+	return f.do(method, appOrigin+path, raw, map[string]string{"Authorization": "Bearer " + f.ownerTok, "X-Persona-Client-Protocol": "2", "X-Persona-Min-Hub-Protocol": "1", "Content-Type": "application/json", "Origin": appOrigin})
 }
 
 // state is a page runtime request: the custom header, the publishing origin, and the owner cookie when given.
@@ -735,19 +735,6 @@ func TestArtifactStateRateLimits(t *testing.T) {
 	if !seen {
 		t.Fatal("sign-in was not limited")
 	}
-	// The limiter spends from all buckets or none.
-	var l artifactStateLimiter
-	now := time.Now()
-	small := artifactRate{perMin: 60, burst: 1}
-	if _, ok := l.take(now, artifactRateKey{"a", small}, artifactRateKey{"b", small}); !ok {
-		t.Fatal("first take")
-	}
-	if _, ok := l.take(now, artifactRateKey{"c", small}, artifactRateKey{"b", small}); ok {
-		t.Fatal("b should be empty")
-	}
-	if _, ok := l.take(now, artifactRateKey{"c", small}); !ok {
-		t.Fatal("c was spent by a refused take")
-	}
 }
 
 func TestArtifactRuntimeInjection(t *testing.T) {
@@ -798,7 +785,7 @@ func TestArtifactRuntimeInjection(t *testing.T) {
 			t.Fatalf("upload of %s = %d %s", path, res.Code, res.Body.String())
 		}
 	}
-	if _, err := cleanArtifactRelPath("docs/__state/x.html"); err != nil {
+	if _, err := artifactrules.CleanRelPath("docs/__state/x.html"); err != nil {
 		t.Fatalf("a nested __state folder is not reserved: %v", err)
 	}
 }

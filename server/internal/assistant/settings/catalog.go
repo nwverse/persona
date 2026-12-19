@@ -14,19 +14,20 @@ import (
 )
 
 const (
-	UIPlacementsKey            = "appearance.ui_placements"
-	AutoFreshSegmentKey        = "assistant.auto_fresh_segment"
-	DiscoveredOptInKey         = "execution.discovered_opt_in"
-	PromptWorkerSlimKey        = "assistant.prompt_worker_slim"
-	PromptRuntimeSlimKey       = "assistant.prompt_runtime_slim"
-	PromptContextDedupKey      = "assistant.prompt_context_dedup"
-	ParkWatchAutoApproveKey    = "assistant.park_watch_auto_approve"
-	DeliveryGateKey            = "assistant.delivery_gate"
-	DoneNeedsDeliveryKey       = "assistant.done_needs_delivery"
-	CapabilityPinningKey       = "assistant.capability_pinning"
-	CapabilityUsageKey         = "assistant.capability_usage"
-	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
-	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	UIPlacementsKey              = "appearance.ui_placements"
+	AutoFreshSegmentKey          = "assistant.auto_fresh_segment"
+	ExtensionInstructionsModeKey = "assistant.extension_instructions_mode"
+	DiscoveredOptInKey           = "execution.discovered_opt_in"
+	PromptWorkerSlimKey          = "assistant.prompt_worker_slim"
+	PromptRuntimeSlimKey         = "assistant.prompt_runtime_slim"
+	PromptContextDedupKey        = "assistant.prompt_context_dedup"
+	ParkWatchAutoApproveKey      = "assistant.park_watch_auto_approve"
+	DeliveryGateKey              = "assistant.delivery_gate"
+	DoneNeedsDeliveryKey         = "assistant.done_needs_delivery"
+	CapabilityPinningKey         = "assistant.capability_pinning"
+	CapabilityUsageKey           = "assistant.capability_usage"
+	AgentNotesDispatchKey        = "assistant.agent_notes_dispatch"
+	AgentNotesDispatchBytesKey   = "assistant.agent_notes_dispatch_bytes"
 	// ToolStartupBudgetBytesKey, ToolDiscoveryBudgetBytesKey, PinnedSkillSummaryBytesKey and
 	// PinnedSkillSummaryItemBytesKey bound the compact Assistant tool surface and pinned skill summaries (budget.go).
 	ToolStartupBudgetBytesKey      = "assistant.tool_startup_budget_bytes"
@@ -97,7 +98,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		UIPlacementsKey: {
 			Title: "Interface Layout",
 			About: "Appearance and placement of controls by screen. Get entry IDs, recommendations and legal choices.",
-			Value: `set {"operations":[{"op":"set_visibility","target":{"scope":"…","region_id":"…","id":"…"},"visibility":"more"}]}. Reset with a target or {"all":true}.`,
+			Value: `set {"operations":[…]} with {"op":"set_visibility","target":{"scope":"…","region_id":"…","id":"…"},"visibility":"more"} or {"op":"set_indent","target":{"scope":"…","region_id":"…"},"indent":{"heading_units":0,"row_units":4,"anchor":"dot"}}. Reset with a target or {"all":true}.`,
 		},
 		"web.fonts.sans": {
 			Title: "Shared Web interface font",
@@ -456,6 +457,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"from 0s (no wait, as before pacing) to 168h. Applies within five minutes",
 			Value: `{"chat_min_interval":"3h","chat_min_lines":50,"project_cooldown":"4h","distill_cooldown":"6h",` +
 				`"merge_batch":20,"merge_wait":"12h"}; omitted fields take their defaults`,
+		},
+		RecordingDayAudioUploadKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_recording_day_audio_upload"),
+			About: "Allow compatible phones to upload all-day recording audio to this hub's temporary staging area. " +
+				"false (the default) leaves audio on the phone; true enables upload only on hubs that also opt into " +
+				"day-audio staging. Staged audio keeps the existing retention and acknowledgement rules",
+			Value: "true or false",
 		},
 		QuotaRoutingKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_quota_routing"),
@@ -1369,6 +1377,7 @@ var CardTitleKeys = map[string]string{
 	ReworkEscalationKey:                             "title_rework_escalation",
 	TerminalCooldownKey:                             "title_terminal_cooldown",
 	KBRewritePacingKey:                              "title_kb_rewrite_pacing",
+	RecordingDayAudioUploadKey:                      "title_recording_day_audio_upload",
 	ReportLinesKey:                                  "title_report_lines",
 	QuotaRoutingKey:                                 "title_quota_routing",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",

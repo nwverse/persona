@@ -9,18 +9,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/accepttopic"
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
 )
 
-var passWords = accepttopic.PassPattern
+var passWords = acceptlanding.PassPattern
 
 func (s *Service) noteAlreadyHandled(c context.Context, m string, l i18n.Lang, id string, ids ...string) {
 	t := i18n.T(l, "assistant-feishu_cards.already_handled")
-	if accepttopic.HandledOnce(accepttopic.ReceiptKey(id, t, ids...)) {
+	if acceptlanding.HandledOnce(acceptlanding.ReceiptKey(id, t, ids...)) {
 		s.chat().Note(c, larkhost.Target{}, m, t)
 	}
 }
@@ -105,7 +105,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		return true
 	}
 	if earlier { // a card of a round before the one asking now: answered, it neither accepts nor changes this round
-		if accepttopic.IsNewQuestion(text) {
+		if acceptlanding.IsNewQuestion(text) {
 			return false // a new question in the old topic routes to the chat, not the dead card
 		}
 		s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
@@ -174,7 +174,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 				if option != ask.Recommend {
 					ask.Chosen, ask.OptionTaken = option, true
 				}
-				s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, acceptedNote(l, &ask), media))
+				s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, acceptedNote(l, &ask), media))
 			}
 			return true
 		}
@@ -193,7 +193,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.outside_answered"))
 		default:
 			note := i18n.T(l, "assistant-reports.decision_chosen_for_supervisor", i18n.Args{"option": decisionText(text)})
-			s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, note, media))
+			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, note, media))
 		}
 		return true
 	}
@@ -239,7 +239,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	}
 	if reopenErr != nil {
 		s.logf("task %s: acceptance reopen: %v", id, reopenErr)
-		s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent",
+		s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent",
 			i18n.Args{"error": clip(oneLine(reopenErr.Error()), 120)}), media))
 		return true
 	}
@@ -272,7 +272,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.logf("task %s: acceptance to agent: %v", id, err)
 		why := clip(oneLine(err.Error()), 120)
 		if !decideAsk(&ask) {
-			s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": why}), media))
+			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": why}), media))
 			return true
 		}
 		// A decision answered in words is made even when its agent cannot take it now: recorded above, its ask is answered,
@@ -282,7 +282,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			s.logf("task %s: finish decision: %v", id, endErr)
 			return true
 		}
-		s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why}), media))
+		s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why}), media))
 		return true
 	}
 	if decideAsk(&ask) {
@@ -292,7 +292,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 	}
 	s.answeredInWords(ctx, id, ask.AskedAt)
-	s.chat().Note(ctx, larkhost.Target{}, messageID, accepttopic.MediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
+	s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
 	return true
 }
 
