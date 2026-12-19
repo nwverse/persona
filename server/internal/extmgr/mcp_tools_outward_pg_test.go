@@ -13,6 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -297,4 +301,169 @@ func TestOutwardWriteSettlesItsSentRow(t *testing.T) {
 			t.Fatalf("do fails: %v: sent-as-user outcome %q (rows %d), want %q", c.fails, through.Outcome, len(rows), c.want)
 		}
 	}
+}
+
+// recoveryHost is just enough of an approval host for a recovery pass over the sent-as-user ledger
+// (approvaldurable.ReconcileInterruptedSends): the store, its timeouts and the log.
+type recoveryHost struct {
+	approvaldurable.Host
+	store *db.DB
+	t     *testing.T
+}
+
+func (r recoveryHost) Store() platform.Store           { return r.store }
+func (r recoveryHost) RunCtx() context.Context         { return r.t.Context() }
+func (r recoveryHost) HistoryTimeout() time.Duration   { return 10 * time.Second }
+func (r recoveryHost) Logf(format string, args ...any) { r.t.Logf("recovery: "+format, args...) }
+
+// recoveryBeforeSettle is the Postgres ledger with a recovery pass run as an outward write settles its row, before the
+// row's settle reaches the database: the do is over, the row still pending, as recovery in this process finds a write
+// whose do is running. settles counts the settles.
+type recoveryBeforeSettle struct {
+	*db.DB
+	recover func()
+	settles *int
+}
+
+func (s recoveryBeforeSettle) SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, ref, action string, merge map[string]string) (int64, bool, error) {
+	*s.settles++
+	s.recover()
+	return s.DB.SetSentAsUserSettlementSeq(ctx, id, outcome, ref, action, merge)
+}
+
+func (s recoveryBeforeSettle) SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error {
+	*s.settles++
+	s.recover()
+	return s.DB.SetSentAsUserOutcome(ctx, id, outcome)
+}
+
+// An approved outward write's sent-as-user row is a send in flight from its record to its settle: a recovery pass in
+// this process (approvaldurable.ReconcileInterruptedSends, which restoring stored cards runs) leaves it pending, both
+// when it takes the row for one of this boot's and when it takes it for an earlier boot's, so the do's outcome lands on
+// the row. A write whose do returned reads as sent where the owner looks (the delivered send facts, the card's receipt);
+// the send-fact subscribers hear of the write once, with its settled sequence; the row is stamped with the boot it
+// went out in and leaves flight once settled. A stray pending row of this boot that no send holds shows the recovery
+// pass ran: it stays pending while fresh for this boot and becomes outcome_unknown for an earlier boot's.
+func TestRecoveryLeavesAnOutwardWriteInFlight(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		recoveryBoot string // the boot recovery takes for its own; "" this process's
+		fails        bool
+		want         connectorwire.SendFactOutcome
+	}{
+		{"this boot, the do returns", "", false, connectorwire.SendFactOutcomeSent},
+		{"an earlier boot, the do returns", "boot_earlier", false, connectorwire.SendFactOutcomeSent},
+		{"this boot, the do fails", "", true, connectorwire.SendFactOutcomeOutcomeUnknown},
+		{"an earlier boot, the do fails", "boot_earlier", true, connectorwire.SendFactOutcomeOutcomeUnknown},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, database, _ := installOutwardPG(t)
+			stray, err := database.RecordSentAsUser(t.Context(), db.SentAsUser{
+				At: time.Now(), Connector: "mcptest", Action: "mcptest_mail", Text: "stray",
+				LetThrough: json.RawMessage(fmt.Sprintf(`{"kind":"card","outcome":"pending","boot_epoch":%q}`, outboundvoice.ProcessBootEpoch())),
+			})
+			if err != nil {
+				t.Fatalf("stray row: %v", err)
+			}
+			recovery := approvaldurable.New(recoveryHost{store: database, t: t})
+			if c.recoveryBoot != "" {
+				recovery.SetBootEpoch(c.recoveryBoot)
+			}
+			var ix proto.Interaction
+			var resolvedAt time.Time
+			var pendingAtRecovery []string
+			settles := 0
+			h.store = recoveryBeforeSettle{DB: database, settles: &settles, recover: func() {
+				rows, err := database.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
+				if err != nil || len(rows) != 1 {
+					t.Errorf("the write's row before recovery: %d rows, err %v", len(rows), err)
+					return
+				}
+				pendingAtRecovery = append(pendingAtRecovery, outwardPGOutcome(t, rows[0]))
+				recovery.ReconcileInterruptedSends(t.Context())
+			}}
+			type fact struct {
+				row connectorwire.SentAsUser
+				seq int64
+			}
+			var facts []fact
+			h.opts.OnSendFact = func(row connectorwire.SentAsUser, seq int64) { facts = append(facts, fact{row, seq}) }
+			h.opts.AskPrepared = func(ctx context.Context, asked proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+				ix, resolvedAt = asked, time.Now()
+				allow := true
+				text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+				return approval.Outcome{Text: text}, err
+			}
+
+			args := json.RawMessage(fmt.Sprintf(`{"to":"client@example.com","subject":"Signed contract","body":"Please see attached.","do_fail":%t}`, c.fails))
+			if res, handled := h.CallTool(t.Context(), "server", "sess-recovery", "mcptest_mail", args, true); !handled || res.IsError != c.fails {
+				t.Fatalf("mcptest_mail = handled:%v %+v, want a result that is an error only when the do fails", handled, res)
+			}
+			rows, err := database.SentAsUsersForInteractions(t.Context(), []string{ix.ID}, time.Now().Add(-time.Hour))
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("the write's rows: %d, err %v", len(rows), err)
+			}
+			row := rows[0]
+			if !slices.Equal(pendingAtRecovery, []string{"pending"}) || settles != 1 {
+				t.Fatalf("recovery saw the row as %q over %d settles, want it pending at the one settle", pendingAtRecovery, settles)
+			}
+			if got := outwardPGOutcome(t, row); got != string(c.want) {
+				t.Fatalf("the write's outcome after recovery ran during its do = %q, want %q (let_through %s)", got, c.want, row.LetThrough)
+			}
+			var through struct {
+				BootEpoch string `json:"boot_epoch"`
+			}
+			if json.Unmarshal(row.LetThrough, &through) != nil || through.BootEpoch != outboundvoice.ProcessBootEpoch() {
+				t.Fatalf("the row's boot_epoch = %q, want this process's %q", through.BootEpoch, outboundvoice.ProcessBootEpoch())
+			}
+			if outboundvoice.IsSendInFlight(row.ID) {
+				t.Fatalf("row %d is still in flight after its settle", row.ID)
+			}
+			if len(facts) != 1 || facts[0].row.ID != row.ID || facts[0].seq != row.SettledSeq || row.SettledSeq <= 0 ||
+				outwardPGOutcome(t, facts[0].row) != string(c.want) {
+				t.Fatalf("send facts told = %+v, want row %d once with settled seq %d and outcome %q", facts, row.ID, row.SettledSeq, c.want)
+			}
+			delivered, err := database.QuerySendFacts(t.Context(), db.SendFactQuery{DeliveredOnly: true, Limit: 10})
+			if err != nil {
+				t.Fatalf("QuerySendFacts: %v", err)
+			}
+			if gotDelivered := slices.ContainsFunc(delivered, func(r db.SentAsUser) bool { return r.ID == row.ID }); gotDelivered == c.fails {
+				t.Fatalf("delivered send facts hold the write: %v, want %v", gotDelivered, !c.fails)
+			}
+			allow := true
+			receipts := outboundreceipt.SelectAll([]db.InteractionRecord{{Interaction: ix, Status: "resolved", Resolution: &proto.Resolution{Allow: &allow}, ResolvedAt: &resolvedAt}},
+				rows, resolvedAt.Add(-time.Second), time.Time{}, nil, nil)
+			wantCode := outboundreceipt.CodeActionCompleted
+			if c.fails {
+				wantCode = outboundreceipt.CodeUnknown
+			}
+			if len(receipts) != 1 || receipts[0].Code != wantCode {
+				t.Fatalf("the card's receipt = %+v, want %q", receipts, wantCode)
+			}
+			strayRows, _, err := database.SentAsUsers(t.Context(), 0, 10, "")
+			if err != nil {
+				t.Fatalf("SentAsUsers: %v", err)
+			}
+			wantStray := "pending"
+			if c.recoveryBoot != "" {
+				wantStray = string(connectorwire.SendFactOutcomeOutcomeUnknown)
+			}
+			for _, r := range strayRows {
+				if r.ID == stray && outwardPGOutcome(t, r) != wantStray {
+					t.Fatalf("the stray row's outcome = %q, want %q: recovery did not run as this case says", outwardPGOutcome(t, r), wantStray)
+				}
+			}
+		})
+	}
+}
+
+func outwardPGOutcome(t *testing.T, row db.SentAsUser) string {
+	t.Helper()
+	var through struct {
+		Outcome string `json:"outcome"`
+	}
+	if err := json.Unmarshal(row.LetThrough, &through); err != nil {
+		t.Fatalf("let_through %s: %v", row.LetThrough, err)
+	}
+	return through.Outcome
 }

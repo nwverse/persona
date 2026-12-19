@@ -186,6 +186,9 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 					recordApply(func() { applyErr = wrapped })
 					return "", wrapped
 				}
+				// A do that never returns (a panic) still settles its row, as outcome_unknown, and takes it out of
+				// flight; after the do's own settle this does nothing.
+				defer settle(false)
 			}
 			doParams := wire.MCPToolDoParams{
 				Contribution: t.item.ID,

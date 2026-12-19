@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -311,8 +312,10 @@ type mcpOutwardAuditStore interface {
 // on the card as they saw it (outboundvoice.OutwardCardOf; their edit of field replaces it in args), checks the whole
 // text the write now sends against the card's lint (outwardSentLint), records the sent-as-user row with that text and
 // returns the arguments the do sends with settle, which records the do's outcome ("sent", or "outcome_unknown" when
-// the do did not return its text) on that row. An answer the voice gate refuses (an unacknowledged hard block, a bad
-// edit reason) runs nothing.
+// the do did not return its text) on that row; settle runs once, later calls do nothing. From the row's record to its
+// settle the row is a send in flight (outboundvoice.TrackInFlightSend), so recovery in this process
+// (approvaldurable.ReconcileInterruptedSends) leaves it pending for the do to settle. An answer the voice gate refuses
+// (an unacknowledged hard block, a bad edit reason) runs nothing.
 func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, ix proto.Interaction, res proto.Resolution, args json.RawMessage, field string) (json.RawMessage, func(bool), error) {
 	card, mode, linted := outboundvoice.OutwardCardOf(ctx, ix)
 	draft := mcpOutwardSentText(t.item, args)
@@ -351,17 +354,47 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 		h.logf("sent ledger: %s: %v", t.item.ID, err)
 		return args, func(bool) {}, nil
 	}
+	row.ID = id
+	release := outboundvoice.TrackInFlightSend(id)
+	var once sync.Once
 	return args, func(ok bool) {
-		outcome := connectorwire.SendFactOutcomeOutcomeUnknown
-		if ok {
-			outcome = connectorwire.SendFactOutcomeSent
-		}
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if err := st.SetSentAsUserOutcome(sctx, id, string(outcome)); err != nil && !errors.Is(err, context.Canceled) {
-			h.logf("sent ledger: %s outcome: %v", t.item.ID, err)
-		}
+		once.Do(func() {
+			outcome := connectorwire.SendFactOutcomeOutcomeUnknown
+			if ok {
+				outcome = connectorwire.SendFactOutcomeSent
+			}
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			h.settleOutwardWrite(sctx, st, row, outcome, release)
+		})
 	}, nil
+}
+
+// settleOutwardWrite records outcome on an outward write's pending sent-as-user row, takes the row out of flight
+// (release) and, when the row left pending, tells the send-fact subscribers (notifySendFact) with the row's settled
+// sequence. A store with SetSentAsUserSettlementSeq hands that sequence back; else the row's id stands for it.
+func (h *Manager) settleOutwardWrite(ctx context.Context, st mcpOutwardAuditStore, row connectorwire.SentAsUser, outcome connectorwire.SendFactOutcome, release func()) {
+	settledSeq, transitioned := row.ID, true
+	var err error
+	if ss, ok := st.(sentSettlementSeqStore); ok {
+		settledSeq, transitioned, err = ss.SetSentAsUserSettlementSeq(ctx, row.ID, string(outcome), "", "", nil)
+	} else {
+		err = st.SetSentAsUserOutcome(ctx, row.ID, string(outcome))
+	}
+	release()
+	switch {
+	case err != nil:
+		if !errors.Is(err, context.Canceled) {
+			h.logf("sent ledger: %s outcome: %v", row.Action, err)
+		}
+		return
+	case !transitioned:
+		h.logf("sent ledger: %s outcome %s: row %d had already left pending", row.Action, outcome, row.ID)
+		return
+	}
+	row.SettledSeq = settledSeq
+	row.LetThrough = updateLetThroughOutcome(row.LetThrough, string(outcome))
+	h.notifySendFact(row, settledSeq)
 }
 
 // outwardSentLint is the voice gate's last check on an approved outward write, on sent, the whole text it sends after
@@ -406,7 +439,11 @@ func buildOutwardWriteAuditRow(
 	now time.Time,
 ) connectorwire.SentAsUser {
 	identity := string(connectorwire.OutboundIdentityUser)
-	through, _ := json.Marshal(outboundvoice.AuditThrough("card", cardID, "app", action, "", editedFrom, "approved", ""))
+	through := outboundvoice.AuditThrough("card", cardID, "app", action, "", editedFrom, "approved", "")
+	// The boot the write went out in: recovery takes a pending row of this boot for a send still running, as it does
+	// every pre-send row (approvaldurable.ReconcileInterruptedSends).
+	through["boot_epoch"] = outboundvoice.ProcessBootEpoch()
+	letThrough, _ := json.Marshal(through)
 	target, _ := json.Marshal(outboundvoice.AuditTarget(extension, "", identity, "", "", "", "", false))
 	origin := map[string]string{}
 	if machine != "" {
@@ -423,7 +460,7 @@ func buildOutwardWriteAuditRow(
 		Target:     target,
 		Text:       sentText,
 		Origin:     originJSON,
-		LetThrough: through,
+		LetThrough: letThrough,
 	}
 	outboundvoice.StampSentVoiceMeta(&row, identity, originKind, machine, "", lintReport, editReason)
 	outboundvoice.StampSentAuthorship(&row, identity, "approval", "app", sentText, toneCard, rawDraft, editedFrom)
