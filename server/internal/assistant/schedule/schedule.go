@@ -235,6 +235,9 @@ type Task struct {
 	EmptyAnswerFails int       `json:"empty_answer_fails,omitempty"`
 	EmptyAnswerUntil time.Time `json:"empty_answer_until,omitzero"`
 	EmptyAnswerInput string    `json:"empty_answer_input,omitempty"`
+	// RadarFailureAck and RadarMissedAck are explicit supervisor confirmations; later occurrences still alert.
+	RadarFailureAck *RadarAck `json:"radar_failure_ack,omitempty"`
+	RadarMissedAck  *RadarAck `json:"radar_missed_ack,omitempty"`
 }
 
 // DisabledTransition keeps the actual off/on transition. A zero old ID is a newly created routine; the POST route's
@@ -440,7 +443,9 @@ type ScheduleRun struct {
 	RunIfError            string                         `json:"run_if_error,omitempty"`
 	ConditionSkipped      bool                           `json:"condition_skipped,omitempty"`
 	OwnerSkipped          bool                           `json:"owner_skipped,omitempty"`
-	Manual                bool                           `json:"manual,omitempty"` // "Run now"
+	BackoffSkipped        bool                           `json:"backoff_skipped,omitempty"` // due during a failure or empty-answer hold
+	BusySkipped           bool                           `json:"busy_skipped,omitempty"`    // previous turn still busy; not a missed occurrence
+	Manual                bool                           `json:"manual,omitempty"`          // "Run now"
 	MachineID             string                         `json:"machine_id,omitempty"`
 	SessionID             string                         `json:"session_id,omitempty"`
 	// Retried: this run is the automatic retry after a failure (so a retry that fails again does not retry forever).
@@ -646,7 +651,7 @@ func (sc *Schedule) MissedRuns(since time.Time) []ScheduleRun {
 func missedRuns(runs []ScheduleRun, since time.Time) []ScheduleRun {
 	var missed []ScheduleRun
 	for i, r := range runs {
-		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped {
+		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped || r.BackoffSkipped {
 			continue
 		}
 		recovered := false
@@ -1909,9 +1914,14 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		Tier          *string         `json:"tier"`
 		Delivery      json.RawMessage `json:"delivery"`
 		UserRequested bool            `json:"user_requested"`
+		AckAlert      string          `json:"ack_alert"`
+		AckNote       string          `json:"ack_note"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
+	}
+	if a.AckAlert != "" || a.AckNote != "" {
+		return s.ackRadarAlert(ctx, self, args)
 	}
 	if err := a.taskInboxDestination.validate(); err != nil {
 		return "", err
@@ -2642,7 +2652,9 @@ func (c *Component) ScheduleLoop(ctx context.Context) {
 				c.pages.CleanOrphans(cctx)
 				ccancel()
 			}
-			if !c.delayedRestoredDone.Load() && !c.RestoreDelayedWaits(ctx) {
+			if schedulesPaused(ctx, c.host) {
+				wait = scheduleIdle // do not restore or dispatch due work; WakeSchedule re-checks on resume
+			} else if !c.delayedRestoredDone.Load() && !c.RestoreDelayedWaits(ctx) {
 				wait = time.Second
 			} else {
 				c.RunDue(ctx, now)
@@ -2688,9 +2700,20 @@ func (c *Component) NextDue(ctx context.Context, now time.Time) time.Time {
 	return sc.nextDue(ctx, now, loc, c.nextAfterEmptyHoldOf)
 }
 
+// schedulesPauseHost is the root profile's global schedule switch. It is optional so the component's test hosts and
+// other embedders keep their existing scheduling behavior without implementing another Host method.
+type schedulesPauseHost interface {
+	SchedulesPaused(ctx context.Context) bool
+}
+
+func schedulesPaused(ctx context.Context, host any) bool {
+	gate, ok := host.(schedulesPauseHost)
+	return ok && gate.SchedulesPaused(ctx)
+}
+
 func (c *Component) RunDue(ctx context.Context, now time.Time) {
-	if ctx.Err() != nil || c.host.IsStopping() {
-		return
+	if ctx.Err() != nil || c.host.IsStopping() || schedulesPaused(ctx, c.host) {
+		return // before reading/planning due tasks: nothing is admitted, advanced, skipped or recorded
 	}
 	loc := c.host.Location(ctx)
 	ownerHold := c.host.OwnerHold(now) // read before schedule.mu
@@ -3223,6 +3246,7 @@ func (c *Component) SkipRun(run ScheduleRun, why error) error {
 func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
 	run.NotReady = errors.Is(why, c.host.ErrNotReady())
+	run.BusySkipped = errors.Is(why, ErrTaskBusy)
 	return c.RecordRun(run), why
 }
 
