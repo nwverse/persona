@@ -1,5 +1,5 @@
 import { isPersonaStateDir } from "./compatibility";
-import { normalizePath } from "./file-paths";
+import { normalizePath } from "./files";
 import type { Session } from "./types";
 
 export function isSidebarAgent(session: Session): boolean {

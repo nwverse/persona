@@ -34,7 +34,7 @@ import {
 import { refreshReviewsUnread, setReviewsUnreadCount, sumUnreadReviewComments } from "../sharing/review-unread";
 import { ReviewInvites, reviewTime, type NewReviewInvite } from "../sharing/ReviewInvites";
 import "../sharing/review-share.css";
-import { fileName } from "../lib/file-paths";
+import { fileName } from "../lib/files";
 import { Button, cx, EASE, IconButton, Menu, PageLoading, Pill, pillClass, toast, useMenu, type MenuItem, type PillTone } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
 import { Empty } from "../ui/Empty";

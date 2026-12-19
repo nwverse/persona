@@ -11,7 +11,7 @@ import { readDocumentZip, prepareWorkbookBytes } from "../../../lib/document-arc
 import { DOCUMENT_BYTES, DocumentPreviewLimit } from "../../../lib/document-preview-limits";
 import { workerSheets } from "../../../lib/sheet-worker";
 import { previewResponseBytes } from "./file-data";
-import { extOf } from "../../../lib/file-paths";
+import { extOf } from "../../../lib/files";
 import { openPanel } from "../../../lib/panel";
 import { Button, cx, Loading } from "../../../ui/atoms";
 import { Empty, Segmented } from "./parts";

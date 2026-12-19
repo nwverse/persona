@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { t } from "../i18n";
 import { api, enc, errorText, fileDownloadURL, isAbort } from "../lib/api";
-import { dirName, fileName } from "../lib/file-paths";
+import { dirName, fileName } from "../lib/files";
 import { navigate, type Route } from "../lib/router";
 import { safeApiPath } from "../lib/safe-media-url";
 import { downloadHubFile, signURL } from "../lib/url-sign";

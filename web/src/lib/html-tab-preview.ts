@@ -1,4 +1,4 @@
-import { dirName, resolveRef } from "./file-paths";
+import { dirName, resolveRef } from "./files";
 import { previewDocument, sandboxFor, type PreviewPolicy } from "./html-preview";
 import { htmlFileViewPath, isHtmlFilePath } from "./machine-route";
 

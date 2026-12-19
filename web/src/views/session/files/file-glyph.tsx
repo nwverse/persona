@@ -1,6 +1,5 @@
 // Chat links, the files panel and the palette share these glyphs. Keep them apart from parts.tsx (#17321).
-import { extOf } from "../../../lib/file-paths";
-import { glyphOf } from "../../../lib/file-kinds";
+import { extOf, glyphOf } from "../../../lib/files";
 import { Icon, type IconName } from "../../../ui/icons";
 
 // The file families' glyphs, each an icon of the library (ui/icon-library). A language is said by the file's name

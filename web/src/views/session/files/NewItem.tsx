@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { t } from "../../../i18n";
 import { makeFolder, nameProblem, opErrorText, writeTextFile } from "../../../lib/file-ops";
-import { joinPath } from "../../../lib/file-paths";
+import { joinPath } from "../../../lib/files";
 import { Button, Dialog } from "../../../ui/atoms";
 
 export type NewKind = "folder" | "text";

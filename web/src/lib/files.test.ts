@@ -3,36 +3,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  below,
-  columns,
-  diffTotals,
-  dirName,
-  fileName,
-  gitLetter,
-  gitMark,
-  gitTone,
-  glyphOf,
-  hasUnstaged,
-  inlineHTML,
-  isMachineRef,
-  isStaged,
-  joinPath,
-  linkLine,
-  markdownChunks,
-  parseDiff,
-  prettyJSON,
-  refNames,
-  resolveRef,
-  simplifyHTML,
-  splitDiff,
-  splitLines,
-  toolFile,
-  viewKind,
-  type FileContent,
-  type GitFile,
-  type GitStatus,
-} from "./files";
+import { below, dirName, fileName, glyphOf, isMachineRef, joinPath, linkLine, parseDiff, resolveRef, toolFile, type FileContent, type GitFile, type GitStatus } from "./files";
+import { columns, diffTotals, gitLetter, gitMark, gitTone, hasUnstaged, inlineHTML, isStaged, markdownChunks, prettyJSON, refNames, simplifyHTML, splitDiff, splitLines, viewKind } from "./file-panels";
 import { extendStates, languageOf, lexLine, type LexState, type Token } from "./files-syntax";
 
 const f = (path: string, index: string, worktree: string, added = 0, deleted = 0): GitFile => ({ path, index, worktree, added, deleted });

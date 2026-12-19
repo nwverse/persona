@@ -13,7 +13,7 @@ import { t } from "../i18n";
 import { fileDownloadURL } from "../lib/api";
 import { fetchWithAuth } from "../lib/url-sign";
 import { SignedImg } from "./SignedImg";
-import { fileName, isMachineRef, resolveRef } from "../lib/file-paths";
+import { fileName, isMachineRef, resolveRef } from "../lib/files";
 import {
   grid,
   hostOf,

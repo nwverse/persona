@@ -1,7 +1,7 @@
 // What ⌘K's files section draws and acts on without searching (views/palette/FilesSection.tsx): where to search, a hit's
 // path and its marked letters. The palette is in the idle tier, so it imports only this; the matcher and the loader
 // (lib/file-find.ts) load when the palette first opens somewhere it can search (#20587).
-import { joinPath } from "./file-paths";
+import { joinPath } from "./files";
 import type { Route } from "./router";
 import { paneCwd, type TermSpace } from "./terminals";
 

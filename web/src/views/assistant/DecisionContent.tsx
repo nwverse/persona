@@ -11,7 +11,7 @@ import { fileDownloadURL } from "../../lib/api";
 import { isCommentHead, parseCommentBlock } from "../../lib/comments";
 import { restoreDecisionNewlines } from "../../lib/decision-body";
 import { splitQuotes } from "../../lib/drafts";
-import { fileName, isMachineRef } from "../../lib/file-paths";
+import { fileName, isMachineRef } from "../../lib/files";
 import { safeWebURL } from "../../lib/format";
 import { findPathRefs } from "../../lib/path-refs";
 import { mediaKindOf, parseUserText } from "../../lib/turns";

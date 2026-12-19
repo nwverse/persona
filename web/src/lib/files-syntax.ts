@@ -1,7 +1,7 @@
 // The file viewer's small lexer, loaded with the viewer, notebook and editor rather than with the first screen's path,
 // Git and diff helpers in lib/files.ts. The code below is the same lexer those viewers already used.
 
-import { extOf, fileName } from "./file-paths";
+import { extOf, fileName } from "./files";
 
 // ── a small lexer: comments, strings, numbers (and JSON keys / constants, diff lines) ─────────
 

@@ -29,8 +29,7 @@ import {
   type FileCredential,
   type UploadCredential,
 } from "../../../lib/file-ops";
-import { joinPath } from "../../../lib/file-paths";
-import { type FsListing } from "../../../lib/files";
+import { joinPath, type FsListing } from "../../../lib/files";
 import { baseName, bytes, shortPath, uuid } from "../../../lib/format";
 import { hubHas, useStore } from "../../../lib/store";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";

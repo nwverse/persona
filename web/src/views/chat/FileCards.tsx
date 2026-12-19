@@ -6,7 +6,7 @@ import { fileThumbURL } from "../../lib/api";
 import { documentKind, isDarkPage, isDocument, MAX_DOCUMENT_CARDS } from "../../lib/documents";
 import { usePathLinks, type PathStat } from "../../lib/path-presence";
 import { bytes } from "../../lib/format";
-import { isImagePath } from "../../lib/file-paths";
+import { isImagePath } from "../../lib/files";
 import { openPanel, useReadOnlyFile } from "../../lib/panel";
 import { formatDuration, mediaKindOf, replyPaths, type AttachedFile } from "../../lib/turns";
 import { AttachmentTray } from "../../ui/AttachmentTray";

@@ -1,7 +1,7 @@
 // Formatting for the live capsule and its tool rows. Keep it behind the chat's lazy capsule.
 import { currentLanguage, t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
-import { fileName } from "./file-paths";
+import { fileName } from "./files";
 import { isNestedSubagentStep } from "./tasks";
 import { baseToolName } from "./tool-detail";
 import { readPersonaToolCall } from "./persona-tool-call";

@@ -5,23 +5,8 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
 import { downloadHubFile, isHubApiURL, signURL, useSignedURL } from "../../../lib/url-sign";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
-import {
-  base64Bytes,
-  columns,
-  dirName,
-  extOf,
-  fileName,
-  isMachineRef,
-  joinPath,
-  linkLine,
-  markdownChunks,
-  prettyJSON,
-  resolveRef,
-  simplifyHTML,
-  splitLines,
-  viewKind,
-  type FileContent,
-} from "../../../lib/files";
+import { dirName, extOf, fileName, isMachineRef, joinPath, linkLine, resolveRef, type FileContent } from "../../../lib/files";
+import { base64Bytes, columns, markdownChunks, prettyJSON, simplifyHTML, splitLines, viewKind } from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
 import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";

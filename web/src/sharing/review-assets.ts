@@ -1,5 +1,5 @@
 import { fileDownloadURL } from "../lib/api";
-import { isMachineRef, resolveRef } from "../lib/file-paths";
+import { isMachineRef, resolveRef } from "../lib/files";
 import { withToken } from "../lib/media-url";
 import { fetchWithAuth, fileOpenRoutePath } from "../lib/url-sign";
 

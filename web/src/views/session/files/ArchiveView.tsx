@@ -4,16 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, isAbort } from "../../../lib/api";
 import { downloadHubFile, fetchWithAuth, useSignedURL } from "../../../lib/url-sign";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
-import {
-  columns,
-  extOf,
-  markdownChunks,
-  prettyJSON,
-  simplifyHTML,
-  splitLines,
-  viewKind,
-  type FileContent,
-} from "../../../lib/files";
+import { extOf, type FileContent } from "../../../lib/files";
+import { columns, markdownChunks, prettyJSON, simplifyHTML, splitLines, viewKind } from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState } from "../../../lib/files-syntax";
 import { bytes } from "../../../lib/format";
 import { parseNotebook } from "../../../lib/notebook";

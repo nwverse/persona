@@ -3,8 +3,7 @@
 // details and links"). No permissions for a Windows computer, which has none of these bits.
 import { useEffect, useState } from "react";
 import { api, enc, errorText, isAbort } from "../../../lib/api";
-import { dirName, fileName } from "../../../lib/file-paths";
-import { type FileInfo, type FsEntry } from "../../../lib/files";
+import { dirName, fileName, type FileInfo, type FsEntry } from "../../../lib/files";
 import { modeOctal, modeSymbolic, tildePath } from "../../../lib/files-nav";
 import { bytes } from "../../../lib/format";
 import { hubHas, useStore } from "../../../lib/store";
