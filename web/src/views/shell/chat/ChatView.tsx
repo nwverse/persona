@@ -188,6 +188,7 @@ import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
 import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine } from "../../chat/Lines";
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
+import { machineUpdating, shownItemsErrorKind, useRetryWhenUpdated } from "../../chat/items-updating";
 import { useTranscript } from "../../chat/useTranscript";
 import { DIRECTION_CLEAR_FEATURE, useDirectionClear } from "../../chat/useDirectionClear";
 import { useTranscriptWindow } from "../../chat/useTranscriptWindow";
@@ -726,6 +727,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // An Agent's computer away, on a hub that holds what is sent meanwhile (#10661): the box stays open and says the
   // messages go once it is back, in words from the held bubbles' chunk, off the first screen (UndeliveredBubbles).
   const computerAway = useStore((s) => !assistant && hubHas(s.features, AGENT_MESSAGE_HOLD_FEATURE) && s.machines.find((m) => m.id === mid)?.online === false);
+  // The chat's computer is being updated (#35788): a first page that failed meanwhile says so, and reads again after.
+  const computerUpdating = useStore((s) => machineUpdating(s.machines.find((m) => m.id === mid)));
   const [awayLine, setAwayLine] = useState("");
   useEffect(() => {
     if (computerAway) void import("../../chat/UndeliveredBubbles").then((m) => setAwayLine(m.heldPlaceholder(machineName)), () => {});
@@ -3312,6 +3315,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const itemsLoadError = !tr.items.length ? (tr.pageError || tr.error) : tr.anchored === false ? (tr.pageError ?? "") : "";
   const showItemsLoadError = Boolean(itemsLoadError && !detached && !notFound);
+  const itemsErrorKind = shownItemsErrorKind(tr.pageErrorKind, computerUpdating);
   // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
   const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
   // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
@@ -4419,6 +4423,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     tr.reload();
     onRefresh?.();
   };
+  useRetryWhenUpdated(showItemsLoadError && itemsErrorKind === "updating", computerUpdating, retryItems);
   const processing = !hasFeedback && !loadingChat && isAssistantMode && state === "working" && !backgroundOnly && !compactingOnly &&
     !liveSeg && (tr.loading || (opening && !tr.streaming) || outgoing > 0);
   const feedbackProcessing = sendFeedbackShown === "processing" || processing || ((sendFeedback === undefined || prePromoteHandoff) && acceptedPending);
@@ -5177,7 +5182,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {showItemsLoadError && (
         <ItemsLoadErrorNotice
           error={itemsLoadError}
-          kind={tr.pageErrorKind}
+          kind={itemsErrorKind}
           retrying={itemsRetrying}
           autoRetryPending={Boolean(tr.autoRetryPending)}
           onRetry={retryItems}
@@ -5259,7 +5264,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <LatestMessageTime.Provider value={latestTime}>
             {/* a first page that failed leaves the page blank under the notice: say what still works, Retry in reach (#28383) */}
             {showItemsLoadError && !tr.items.length && !loadingChat && !embedded && !viewingHistory && !displayItems.some((it) => !it.withdrawn) && shownPending.length === 0 && outbox.length === 0 && (
-              <ItemsLoadErrorHint canCompose={canCompose} retrying={itemsRetrying} onRetry={retryItems} />
+              <ItemsLoadErrorHint canCompose={canCompose} updating={itemsErrorKind === "updating"} retrying={itemsRetrying} onRetry={retryItems} />
             )}
             {!tr.loading && !tr.error && !starting && !embedded && !viewingHistory && !reCtl?.tailRow && !displayItems.some((it) => !it.withdrawn) && !tr.streaming && shownPending.length === 0 && outbox.length === 0 && (!assistant || feed.length === 0) && (
               <LazyChatEmptyState

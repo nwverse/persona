@@ -450,6 +450,56 @@ describe("ChatView /items load error visibility and recovery", () => {
     expect(itemsCalls).toBe(2);
   });
 
+  // #35788: a read of a computer that is being updated answers 503 node_updating. The chat says the computer is
+  // updating, not that its history failed, and reads again once the machine list shows the update over.
+  it("says the computer is updating instead of an error, and reads again when the update ends", async () => {
+    hub = new FailingItemsHub(syncCase(), "web");
+    FakeSocket.hub = hub;
+    let updating = true;
+    let itemsCalls = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (isNewestPageRead(url)) {
+        itemsCalls++;
+        if (updating) {
+          return new Response(JSON.stringify({ error: "This computer is updating Persona. Try again in a moment.", code: "node_updating",
+            retryable: true, delivered: "none", user_message: "Hub machine is updating Persona. Try again in a moment." }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+      }
+      return hub.fetch(input, init);
+    });
+    const machines = (update: object) => act(async () => {
+      hub.push({ type: "machines", machines: [{ id: MID, name: "Hub machine", online: true, ...update }] });
+    });
+
+    feedState.set(SID, feedCards);
+    store.connect();
+    await settle();
+    await machines({ deploying: true, deploy_phase: "transferring" });
+    root = createRoot(host);
+    await act(async () => root.render(<ChatView mid={MID} sid={SID} assistant />));
+    await settle(100);
+
+    expect(banner()?.getAttribute("data-error-kind")).toBe("updating");
+    expect(banner()?.getAttribute("role")).toBe("status");
+    expect(banner()?.textContent).toContain(t("chat-chatview.items_updating"));
+    expect(banner()?.textContent).toContain(t("chat-chatview.items_updating_detail"));
+    expect(banner()?.textContent).not.toContain("HTTP 503");
+    expect(host.querySelector('[data-testid="chat-items-auto-retry"]')).toBeNull();
+    expect(host.querySelector('[data-testid="chat-items-load-hint"]')?.textContent).toContain(t("chat-chatview.items_updating_hint"));
+    const calls = itemsCalls;
+
+    updating = false;
+    await machines({});
+    await settle(100);
+    expect(itemsCalls).toBe(calls + 1);
+    expect(banner()).toBeNull();
+    expect(host.textContent).toContain("Here is your weekly summary.");
+  });
+
   it("stops bounded auto-retry after 3 attempts and keeps manual Retry available", async () => {
     hub = new FailingItemsHub(syncCase(), "web");
     FakeSocket.hub = hub;
