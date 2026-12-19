@@ -108,6 +108,10 @@ func TestSDKEnvelope(t *testing.T) {
 	if code, _ := call(t, mux, "POST", "/api/v1/telemetry/envelope", h.cfg.Token, envelope); code != http.StatusBadGateway {
 		t.Fatalf("the backend failing: %d", code)
 	}
+	status.Store(http.StatusForbidden) // a refusal for good, never passed on as the app's own 403
+	if code, _ := call(t, mux, "POST", "/api/v1/telemetry/envelope", h.cfg.Token, envelope); code != http.StatusUnprocessableEntity {
+		t.Fatalf("the backend refusing: %d", code)
+	}
 	status.Store(http.StatusTooManyRequests)
 	req := httptest.NewRequest("POST", "/api/v1/telemetry/envelope", strings.NewReader(envelope))
 	req.RemoteAddr = "127.0.0.1:12345"

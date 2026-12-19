@@ -32,9 +32,10 @@ var errEnvelopeTooBig = errors.New("body: one Sentry envelope, at most 1 MiB as 
 // postSDKEnvelope is POST /api/v1/telemetry/envelope: one Sentry envelope as its body, plain or with
 // Content-Encoding gzip, at most telemetry.EnvelopeMost bytes either way. 200 {"enabled": true} when it was
 // forwarded or had nothing to forward; 200 {"enabled": false} while no backend is configured; 400 for a body that is
-// not an envelope; 413 for one too big; 415 for another encoding; 429, with Retry-After and X-Sentry-Rate-Limits,
-// when the device sent too much this minute or the backend says so; 502 when the backend cannot be reached or refuses
-// it.
+// not an envelope; 413 for one too big; 415 for another encoding; 422 when the backend refused it for good (any 4xx
+// but 429: sending it again would not help); 429, with Retry-After and X-Sentry-Rate-Limits, when the device sent too
+// much this minute or the backend says so; 502 only when it was not forwarded because the backend could not be
+// reached or failed (5xx), so an SDK that keeps such an envelope to try again is right to.
 func (h *Manager) postSDKEnvelope(w http.ResponseWriter, r *http.Request) {
 	who := principalOf(r.Context())
 	if who.Role != roleFull || who.Extension != "" || who.Paired {
@@ -87,7 +88,8 @@ func (h *Manager) postSDKEnvelope(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusTooManyRequests:
 		backOff(w, back)
 	case status >= 300:
-		writeErr(w, http.StatusBadGateway, errors.New("the Sentry-compatible backend refused the envelope"))
+		// never the backend's own 401 or 403, which an app would take for its own credentials
+		writeErr(w, http.StatusUnprocessableEntity, errors.New("the Sentry-compatible backend refused the envelope"))
 	default:
 		writeJSON(w, map[string]bool{"enabled": true})
 	}

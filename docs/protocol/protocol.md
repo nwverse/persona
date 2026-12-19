@@ -2712,14 +2712,18 @@ request: the phone, the web; not the watch, pairing tokens or extension tokens; 
   envelope header's `dsn` is dropped: the DSN an SDK needs in order to start is a placeholder of the app's own.
 - **Limits**: each device at most 120 envelopes and 8 MiB a clock minute; beyond that `429` with `Retry-After` and
   `X-Sentry-Rate-Limits` (`<seconds>::organization`) until the minute is over, which the SDKs honour.
-- **Answers**: `200 {"enabled": true}` forwarded; `200 {"enabled": false}` no backend is configured (stop sending
-  until a hello has the feature again); `429` from the backend passes on with its `Retry-After` and
-  `X-Sentry-Rate-Limits`; `502` when the backend cannot be reached, fails or refuses it. Nothing is kept or retried
-  by the server.
+- **Answers**: `200 {"enabled": true}` forwarded (or nothing in it to forward); `200 {"enabled": false}` no backend
+  is configured (stop sending until a hello has the feature again); `422` the backend refused it for good (any 4xx
+  but 429; never passed on as a 401 or 403, which an app would take for its own credentials), so drop it; `429` from
+  the backend passes on with its `Retry-After` and `X-Sentry-Rate-Limits`; `502` only when it was not forwarded (the
+  backend could not be reached or answered 5xx), so an app may keep it and try again. A 2xx never means "not
+  forwarded" and a 5xx never means "forwarded". Nothing is kept or retried by the server.
 - **What apps put in**: the same rule as error reports: no user content, no device ids, account, hub address or
   machine names, URLs only as route templates, no console output; `sendDefaultPii` off. The forwarder does not
-  rewrite items, and the backend scrubs again. An app that sends its errors through its SDK stops sending the same
-  errors to `/api/v1/error-reports`, so they are not counted twice.
+  rewrite items (not `release`, `environment` or anything else), and the backend scrubs again.
+- **Errors**: while an app sends through its SDK, it must stop sending its errors to `/api/v1/error-reports`: they
+  would be counted twice. The app's errors are then in the backend project `PERSONA_SENTRY_DSN` names, next to its
+  traces; the error reports an extension takes keep the server's own errors and the apps that do not use the SDK.
 - **Configuration**: `PERSONA_SENTRY_DSN` (`https://<public key>@<host>[:port][/<path>]/<project id>`) in the
   manager's environment or the `telemetry` block of `hub.json`, next to the OTLP settings
   (`server/internal/telemetry/envelope.go`). The manager posts to `<host>[/<path>]/api/<project id>/envelope/` with
