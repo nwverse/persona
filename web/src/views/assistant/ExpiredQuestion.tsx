@@ -56,7 +56,7 @@ export function ExpiredQuestion({
       : <QuestionCard ix={ix} canApprove onAnswer={answer} />}
     <div className="flex items-center gap-2">
       {laterAction}
-      <Button disabled={busy} onClick={() => openTask(todo.id)}>{t("assistant-decisionrow.another")}</Button>
+      <Button className="min-h-11" disabled={busy} onClick={() => openTask(todo.id)}>{t("assistant-decisionrow.another")}</Button>
     </div>
   </div>;
 }

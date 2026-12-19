@@ -254,4 +254,24 @@ describe("persisted Later on expired questions (#27080 duplicate-button regressi
     release();
     await flush();
   });
+
+  it("gives Later and Other the same min-h-11 touch height in the shared row", () => {
+    Object.assign(getState(), { features: ["todo_decision_later"] });
+    act(() => root.render(<TaskDecision todo={todo} rowKey={`task:${todo.id}`} aside />));
+    const later = host.querySelector<HTMLButtonElement>('[data-testid="decision-later"]')!;
+    const other = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes(t("assistant-decisionrow.another")))!;
+    expect(later.className).toContain("min-h-11");
+    expect(other.className).toContain("min-h-11");
+    // Both controls live in one centered flex row so equal heights stay visually aligned.
+    expect(later.parentElement).toBe(other.parentElement);
+    expect(later.parentElement?.className).toContain("items-center");
+  });
+
+  it("keeps the Other button at min-h-11 even when Later is not offered", () => {
+    act(() => root.render(<TaskDecision todo={todo} rowKey={`task:${todo.id}`} />));
+    const other = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes(t("assistant-decisionrow.another")))!;
+    expect(other.className).toContain("min-h-11");
+  });
 });
