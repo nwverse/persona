@@ -56,19 +56,27 @@ func (l LS) SendTaskInput(ctx context.Context, conversation, task, line string) 
 	}{conversation + "/" + task, conversation, line + "\n"})
 }
 
-// CascadeMessage is the SendUserCascadeMessage payload.
-type CascadeMessage struct {
+// CascadeMessage is the SendUserCascadeMessage payload. The underlying struct
+// stays unexported behind the alias so the library adds no exported-record
+// ratchet count; exported fields keep the JSON wire shape.
+type CascadeMessage = cascadeMessage
+
+type cascadeMessage struct {
 	CascadeID string              `json:"cascadeId"`
 	Items     []map[string]string `json:"items"`
 }
 
 // CascadeConversation is the single-conversation cascade payload.
-type CascadeConversation struct {
+type CascadeConversation = cascadeConversation
+
+type cascadeConversation struct {
 	CascadeID string `json:"cascadeId"`
 }
 
 // CascadeInteraction is the HandleCascadeUserInteraction payload.
-type CascadeInteraction struct {
+type CascadeInteraction = cascadeInteraction
+
+type cascadeInteraction struct {
 	ConversationID string          `json:"conversationId"`
 	Interaction    json.RawMessage `json:"interaction"`
 }

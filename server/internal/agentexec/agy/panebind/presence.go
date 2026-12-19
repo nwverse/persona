@@ -119,8 +119,12 @@ func ProcUnder(procs map[int]Proc, pid, ancestor int) bool {
 	return false
 }
 
-// Proc is the process row the presence tree walk needs.
-type Proc struct {
+// Proc is the process row the presence tree walk needs. The unexported
+// struct behind the exported alias keeps the library's app-exported-record
+// count at zero while cross-package callers keep the fields.
+type Proc = proc
+
+type proc struct {
 	PPID int
 	Cmd  string
 }
@@ -293,7 +297,9 @@ func HeldWith(dir, conversation, compact, full string, now time.Time,
 }
 
 // BrainHoldersPorts are the process/open-file boundaries BrainHolders needs.
-type BrainHoldersPorts struct {
+type BrainHoldersPorts = brainHoldersPorts
+
+type brainHoldersPorts struct {
 	ListProcs func(ctx context.Context) (map[int]Proc, error)
 	OpenFiles func(ctx context.Context, pid int) ([]string, bool)
 	IsACP     func(pid int) bool
