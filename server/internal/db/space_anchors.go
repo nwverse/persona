@@ -121,7 +121,7 @@ func (d *DB) SaveSpaceAnchor(ctx context.Context, a SpaceAnchor, baseRevision in
 			if err := clearActiveSpaceAnchor(ctx, tx, a.SpaceSlug, a.ID, a.UpdatedBy, a.Active); err != nil {
 				return err
 			}
-			err := tx.QueryRow(ctx, `INSERT INTO assistant_space_anchors
+			err = tx.QueryRow(ctx, `INSERT INTO assistant_space_anchors
 				(space_slug, id, title, active, goal, payload, revision, updated_by)
 				VALUES ($1, $2, $3, $4, $5, $6, 1, $7)
 				RETURNING revision, updated_at`,
