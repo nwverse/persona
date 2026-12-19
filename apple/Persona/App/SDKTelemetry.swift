@@ -111,6 +111,10 @@ nonisolated enum SDKTelemetry {
 nonisolated extension SDKTelemetry {
     // MARK: Starting and stopping
 
+    /// The app hosts the unit tests: the SDK never runs there (the tests' queues would hand their reports to it), whatever
+    /// the simulator's saved answer says.
+    static let testHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
     /// The SDK is to run: the last hello offered it, or this one does.
     @MainActor private static var wanted = false
     /// The first frame is out.
@@ -123,7 +127,7 @@ nonisolated extension SDKTelemetry {
     /// then the app's own uncaught-exception handler and MetricKit cover a crash, and the SDK gets those reports when it
     /// starts (`forwardKept`, `MetricKitReporter.keep`).
     @MainActor static func launch() {
-        let on = UserDefaults.standard.bool(forKey: onKey)
+        let on = UserDefaults.standard.bool(forKey: onKey) && !testHost
         wanted = on
         ErrorReports.sdkExpected.withLock { $0 = on }
     }
@@ -145,6 +149,7 @@ nonisolated extension SDKTelemetry {
     /// first frame) or stopped as its `features` say.
     @MainActor static func hubSaid(features: Set<String>, api: APIClient) {
         setClient(api)
+        guard !testHost else { return }
         let on = features.contains(feature)
         if UserDefaults.standard.bool(forKey: onKey) != on { UserDefaults.standard.set(on, forKey: onKey) }
         wanted = on

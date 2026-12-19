@@ -293,9 +293,10 @@ nonisolated enum ErrorReports {
 
     // MARK: Hand-off to the Sentry SDK
 
-    /// While the Sentry SDK runs (`SDKTelemetry`, #35649) the app's reports are its: a `log` report goes to it as a
-    /// message through this, and a crash, a hang or a slow launch is not written at all (the SDK records its own), so
-    /// nothing goes twice. nil: the reports go to the queue, as before.
+    /// While the Sentry SDK runs (`SDKTelemetry`, #35649) the app's reports are its: what is still written goes to it
+    /// through this (a `log` line as a message, a crash it could not catch itself as an event), while the uncaught-exception
+    /// handler and MetricKit leave out what the SDK records itself, so nothing goes twice. nil: the reports go to the
+    /// queue, as before.
     static let handOff = HandOff(initialState: nil)
 
     typealias HandOff = OSAllocatedUnfairLock<(@Sendable (ExtensionErrorReport) -> Void)?>
@@ -398,13 +399,13 @@ nonisolated final class ErrorReportQueue: @unchecked Sendable {
     var sdkMayRun: Bool { sdkExpected.withLock { $0 } || handedOff }
 
     /// Writes `report` at once (the crash handler calls it right before the app dies); false when it could not.
-    /// While the Sentry SDK has the reports (`ErrorReports.handOff`) nothing is written: a `log` report goes to the SDK,
-    /// any other is the SDK's own to record; false.
+    /// While the Sentry SDK has the reports (`ErrorReports.handOff`) nothing is written: the report goes to the SDK (what
+    /// still reaches the queue then is a log line or a crash the SDK could not catch itself); false.
     @discardableResult
     func write(_ report: ExtensionErrorReport) -> Bool {
         DevProbe.error(report) // kept on the device too while Developing Persona is on (#9460)
         if let sdk = handOff.withLock({ $0 }) {
-            if report.kind == "log" { sdk(report) }
+            sdk(report)
             return false
         }
         return lock.withLock {

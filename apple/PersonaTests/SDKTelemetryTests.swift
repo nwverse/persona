@@ -214,14 +214,14 @@ struct SDKTelemetryTests {
         ErrorReportQueue(directory: URL.temporaryDirectory.appending(path: "sdk-reports-" + UUID().uuidString), handOff: handOff)
     }
 
-    @Test func whileTheSDKHasTheReportsALogGoesToItAndNothingIsWritten() {
+    @Test func whileTheSDKHasTheReportsWhatIsWrittenGoesToItAndNothingIsKept() {
         let taken = OSAllocatedUnfairLock<[String]>(initialState: [])
         let handOff = ErrorReports.HandOff(initialState: { report in taken.withLock { $0.append(report.kind) } })
         let q = queue(handOff: handOff)
         #expect(!q.write(ErrorReports.report(kind: "log", level: "warning", message: "new_chat_check from=main")))
         #expect(!q.write(ErrorReports.report(kind: "crash", level: "fatal", message: "EXC_CRASH")))
         #expect(q.pending().isEmpty && q.handedOff)
-        #expect(taken.withLock { $0 } == ["log"])
+        #expect(taken.withLock { $0 } == ["log", "crash"])
         handOff.withLock { $0 = nil }
         #expect(q.write(ErrorReports.report(kind: "log", level: "warning", message: "again")) && q.pending().count == 1)
     }
