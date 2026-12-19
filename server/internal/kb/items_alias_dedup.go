@@ -88,7 +88,10 @@ func (s *Store) canonicalAliasTargets(kind string) map[string]string {
 			}
 		}
 	}
-	s.itemAliases.snapshot[i].Store(&itemAliasSnapshot{at: time.Now(), generation: generation, names: idx})
+	if s.itemAliases.generation[i].Load() == generation {
+		// A canonical write invalidated this kind while the scan was running; do not publish its stale snapshot.
+		s.itemAliases.snapshot[i].Store(&itemAliasSnapshot{at: time.Now(), generation: generation, names: idx})
+	}
 	return idx
 }
 
@@ -347,6 +350,12 @@ func overlayMergedItemFields(incoming, current map[string]json.RawMessage, next 
 	}
 	// Fill only absent scalar annotations; existing values were either kept by protectedEntity or are identical
 	// because the safety gate refused conflicting non-empty values.
+	if len(next.Projects) == 0 {
+		delete(incoming, "projects")
+	}
+	if next.Category == "" {
+		delete(incoming, "category")
+	}
 	for _, key := range []string{"title", "url", "where", "source", "at", "seen", "modified_at", "note", "summary", "writer"} {
 		if !rawJSONEmpty(current[key]) || rawJSONEmpty(merged[key]) {
 			continue
@@ -441,7 +450,9 @@ func (e *Engine) convergeHollowPair(kind, canonicalID, hollowID string, extra ..
 				}
 			}
 			if !anyChange {
-				return nil, false, nil
+				// Non-nil metadata tells the caller that the canonical match was handled and it must not fall
+				// through to PutItem and recreate the absent stub.
+				return meta, false, nil
 			}
 		}
 	}

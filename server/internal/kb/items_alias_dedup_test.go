@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -244,6 +245,18 @@ func TestCanonicalFirstThenHollowAliasDoesNotCreateStub(t *testing.T) {
 			!slices.ContainsFunc(got.Sources, func(ref kbwire.SourceRef) bool { return ref.Channel == "source-a" }) {
 			t.Fatalf("allowed canonical fields were not unioned: %+v", got)
 		}
+
+		// The same sighting again has nothing to add: it must be skipped, not written as a new stub.
+		again, err := e.IngestItems(context.Background(), "source-a", []kbwire.Item{incoming})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again.Skipped != 1 || again.Written != 0 || again.Updated != 0 {
+			t.Fatalf("repeat sighting result = %+v, want one skipped item", again)
+		}
+		if _, ok := e.Store.Item(KindDoc, stubID); ok {
+			t.Fatal("repeat sighting rebuilt the hollow alias file")
+		}
 	})
 
 	t.Run("existing stub update", func(t *testing.T) {
@@ -484,6 +497,50 @@ func TestHollowAliasMergePreservesProtectedMetadata(t *testing.T) {
 		if want == "project-a" && !slices.Contains(got.Projects, want) {
 			t.Errorf("projects %v missing %q", got.Projects, want)
 		}
+	}
+}
+
+func TestHollowAliasMergeDeletesKeysEmptiedByExclusions(t *testing.T) {
+	e := testEngine(t, nil)
+	const (
+		stubID      = "alias-empty-links-a"
+		canonicalID = "doc-canonical-empty-links-a"
+	)
+	canonical := aliasTestCanonical(canonicalID, "source_doc:canonical-empty-links-a", 2, "canonical body")
+	canonical.Aliases = []string{stubID}
+	survivor := aliasTestStoredItem(canonical)
+	survivor.Projects = []string{"project-a"}
+	survivor.Sensitive = true
+	survivor.Category = "health"
+	survivor.SensitiveCategories = []string{"health"}
+	if err := e.Store.PutItem(survivor); err != nil {
+		t.Fatal(err)
+	}
+	stub := aliasTestStub(stubID)
+	stub.Projects = []string{"project-a"}
+	stub.Excluded = map[string][]string{"projects": {"project-a"}}
+	stub.SensitiveCategories = []string{"finance"}
+	if err := e.Store.PutItem(stub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ReconcileItemAliases(); err != nil {
+		t.Fatal(err)
+	}
+	path := e.Store.entityPath(KindDoc, canonicalID)
+	var raw map[string]json.RawMessage
+	if ok, err := readJSON(path, &raw); err != nil || !ok {
+		t.Fatalf("read survivor: ok=%v err=%v", ok, err)
+	}
+	if _, exists := raw["projects"]; exists {
+		t.Fatalf("projects key remained after the exclusion emptied the list: %s", raw["projects"])
+	}
+	if _, exists := raw["category"]; exists {
+		t.Fatalf("single category key remained after multiple sensitive categories: %s", raw["category"])
+	}
+	got, ok := e.Store.Item(KindDoc, canonicalID)
+	if !ok || len(got.Projects) != 0 || !slices.Contains(got.SensitiveCategories, "health") ||
+		!slices.Contains(got.SensitiveCategories, "finance") {
+		t.Fatalf("unexpected survivor after empty-list overlay: %+v", got)
 	}
 }
 

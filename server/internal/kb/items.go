@@ -165,8 +165,12 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 		}
 		if itemIsHollow(&it) && !ok {
 			// The canonical item was stored first and already knows this alias: never create the hollow file
-			// beside it. The incoming sighting still adds its source, tags and other metadata.
+			// beside it. An unsaved sighting may add only the canonical fields another source may contribute.
 			if canonical, found := aligned.findCanonical(e.Store, &it); found {
+				if !e.restrictedSightingChanges(canonical, &it) {
+					res.Skipped++
+					continue
+				}
 				merged, _, err := e.convergeHollowPair(it.Kind, canonical.ID, "", &it)
 				if err != nil {
 					return res, err
