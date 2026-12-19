@@ -52,8 +52,9 @@ func TestCommandStableAcrossDeploymentsAndHomeSpellings(t *testing.T) {
 	if commandA != commandB {
 		t.Fatalf("command changed with the deployment/home spelling:\nA: %s\nB: %s", commandA, commandB)
 	}
-	if strings.Contains(commandA, real) || !strings.Contains(commandA, launcher) || !strings.Contains(commandA, visibleDir) {
-		t.Fatalf("command does not use stable visible paths: %s (real %q)", commandA, real)
+	commandPath := filepath.Join(visibleDir, "bin", launcherDir, commandName())
+	if strings.Contains(commandA, real) || !strings.Contains(commandA, commandPath) || !strings.Contains(commandA, visibleDir) {
+		t.Fatalf("command does not use stable visible paths: %s (real %q, commandPath %q)", commandA, real, commandPath)
 	}
 	words := nodekit.ShellWords(commandA)
 	program := 0
