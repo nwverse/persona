@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { apiBlob, enc, errorText, fileDownloadURL, isAbort } from "../../lib/api";
 import { fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
-import { dirName, fileName } from "../../lib/files";
+import { dirName, fileName } from "../../lib/file-paths";
 import { machineFileViewPath } from "../../lib/machine-route";
 import { rewriteHtmlTabLinks, sandboxForTab } from "../../lib/html-tab-preview";
 import { href, onLinkClick, type Route } from "../../lib/router";

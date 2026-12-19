@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { api, enc, errorText, isAbort } from "../lib/api";
-import { dirName, fileName, type FileContent } from "../lib/files";
+import { dirName, fileName } from "../lib/file-paths";
+import { type FileContent } from "../lib/files";
 import type { ReviewDraftInput } from "../sharing/ReviewShareDialog";
 import { lazyOverlay } from "../views/LazyOverlay";
 import { Button, EASE, toast } from "./atoms";

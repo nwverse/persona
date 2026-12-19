@@ -1,5 +1,5 @@
 import { BASE } from "./base";
-import { dirName } from "./files";
+import { dirName } from "./file-paths";
 
 const views = ["work", "monitoring", "terminal", "files", "html", "storage", "diagnostics", "procs", "services", "toolchain", "network", "management", "config"] as const;
 export type MachineSubview = typeof views[number];

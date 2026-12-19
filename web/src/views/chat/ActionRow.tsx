@@ -4,7 +4,7 @@
 import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useExpanded } from "./expanded";
 import { diffLines, type Op } from "../../lib/diff-lines";
-import { fileName, toolFile } from "../../lib/files";
+import { fileName, toolFile } from "../../lib/file-paths";
 import { bytes } from "../../lib/format";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
 import { useReadableWorkRows } from "../../lib/readable-work-rows";

@@ -1,7 +1,8 @@
 // The Files panel's tree (#2439, Moshi's form): folders open in place under their parent, what was listed is kept in
 // a small cache so closing and reopening the panel (or a folder) shows it at once, and the open folders are kept per
 // session. No DOM here: tested in files-tree.test.ts.
-import { joinPath, type FsEntry, type FsListing } from "./files";
+import { joinPath } from "./file-paths";
+import { type FsEntry, type FsListing } from "./files";
 
 // ── cache ────────────────────────────────────────────────────────────────
 

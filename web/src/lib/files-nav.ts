@@ -1,7 +1,7 @@
 // The Files panel's navigation (#5827; iOS FilesNavigation): the path bar from the home or "/", Back / Forward / Up,
 // which folders take changes, permission bits as ls writes them. Only the lazy Files panel imports this: kept out of
 // lib/files.ts, which the first screen shares (src/startup-preload.ts FIRST_SCREEN_BUDGET).
-import { dirName } from "./files";
+import { dirName } from "./file-paths";
 
 /** One folder in the path bar: its name and the path it opens; `home` is drawn as a house. */
 export interface PathSegment {

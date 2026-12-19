@@ -9,7 +9,7 @@ import { currentLanguage, formatDate, t } from "../../i18n";
 import { api, ApiError, enc, errorText, getToken, isAbort } from "../../lib/api";
 import { downloadHubFile, fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
 import { BASE } from "../../lib/base";
-import { fileName } from "../../lib/files";
+import { fileName } from "../../lib/file-paths";
 import { writableHere } from "../../lib/files-nav";
 import { sameTreePath } from "../../lib/files-tree";
 import { isWindowsDriveRoot, normalizeWindowsFolder, pathBreadcrumbs } from "../../lib/folder-picker";

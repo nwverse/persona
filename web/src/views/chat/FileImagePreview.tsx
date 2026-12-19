@@ -1,5 +1,5 @@
 import { fileDownloadURL, fileThumbURL } from "../../lib/api";
-import { fileName } from "../../lib/files";
+import { fileName } from "../../lib/file-paths";
 import { ImageViewer } from "./LazyImageViewer";
 
 /** Machine images opened from a chat file card, a path link or a reply's thumbnails (#25541): the viewer pages through

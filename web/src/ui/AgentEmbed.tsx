@@ -15,7 +15,7 @@ import {
   mapPersonaToAntigravityThemeVars,
 } from "../lib/agent-embed-doc";
 import { boundedBlobReader } from "../lib/bounded-blob";
-import { fileName } from "../lib/files";
+import { fileName } from "../lib/file-paths";
 import { observePageThemeTokens, readPageThemeTokens, type ThemeSnapshot } from "../lib/html-runtime/theme-tokens";
 import { openPanel } from "../lib/panel";
 import { Icon } from "./icons";

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { fileDownloadURL } from "../../lib/api";
-import { fileName, isWindowsDrivePath } from "../../lib/files";
+import { fileName, isWindowsDrivePath } from "../../lib/file-paths";
 import { openPanel } from "../../lib/panel";
 import type { ChecklistEntry } from "../../lib/supervision";
 import { useTodoMinute } from "../../lib/todo-owner-needs";

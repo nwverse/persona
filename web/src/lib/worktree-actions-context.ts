@@ -4,7 +4,7 @@ import { currentHosts, ENGINE_HOSTS } from "./engines";
 import type { SpaceLike } from "./agent-filter";
 import { defaultManager, shownManager } from "./manager-choice";
 import { sessionWorkspace } from "./agent-repos";
-import { normalizePath } from "./files";
+import { normalizePath } from "./file-paths";
 import type { Machine, Session } from "./types";
 import { workspaceTarget, type HostWorkspace, type WorkspaceCatalogSnapshot } from "./workspace-catalog";
 import { directoryKey } from "./workspace-directory";

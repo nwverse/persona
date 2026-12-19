@@ -5,7 +5,8 @@
 // it draws and acts on without searching is in lib/file-hits.ts (#20587).
 import { api, ApiError, enc } from "./api";
 import type { FileContext, FileHit } from "./file-hits";
-import { joinPath, type FsListing } from "./files";
+import { joinPath } from "./file-paths";
+import { type FsListing } from "./files";
 
 export { fileContext, highlightRuns, hitPath, mentionOf, type FileContext, type FileHit, type Run } from "./file-hits";
 

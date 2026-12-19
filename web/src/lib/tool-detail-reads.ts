@@ -3,7 +3,7 @@
 // own file so that the rest of tool-detail.ts (the password cards, the answer parsing, the permission card's fields)
 // loads with the cards that draw it, not on the first screen.
 import type { Op } from "./diff-lines";
-import { parseDiff } from "./files";
+import { parseDiff } from "./unified-diff";
 
 const s = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 

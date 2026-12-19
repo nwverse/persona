@@ -3,7 +3,7 @@
 // same lines, so the same numbers). The node counts a folded run the same way (server/internal/transcript/
 // fold_changes.go), and both read spec/fixtures/fold-changes, so the card is the same before and after a reload.
 import { relativeTo } from "./comments";
-import { joinPath, normalizePath, toolFile } from "./files";
+import { joinPath, normalizePath, toolFile } from "./file-paths";
 import { patchDiffs } from "./tool-detail-reads";
 import type { Step } from "./turns";
 import type { Item } from "./types";
