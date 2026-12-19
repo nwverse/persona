@@ -758,13 +758,12 @@ func TestDistBudget(t *testing.T) {
 	// adds 147 B packed (533,716 B -> 533,863 B, exact measured size).
 	// Preserving live-to-export step identities across whole-second CLI timestamp shifts and branched rewrites
 	// (`integrations/antigravity/lib/{map,runtime}.js`) adds 2,308 B packed (533,863 B -> 536,171 B, exact measured size).
-	// P1 live-authority follow-up (#34785): Send Now carries the Node's current verified
-	// write-boundary profile (generation omitted for unverified seeds), so a cold-restart
-	// companion clears the stale-seed gate with fresh authority; off restores transparent
-	// bypass and enforce still gates. Measured on this merge with Go 1.27.1 the combined tree
-	// packs 533,924 B (pristine main 533,763 B + this change ~161 B), which is already below
-	// the inherited 536,171 B cap, so the ceiling is not raised here.
-	const budget = 536_171
+	// Keeping Antigravity workers alive on quota exhaustion (#19409) saves 104 B against
+	// main at bb8890cf02 (533,986 B -> 533,882 B packed with Go 1.27.1).
+	// The cap was subsequently overtaken by upstream Antigravity growth (#31478/#35333):
+	// pristine latest main packs 534,748 B with Go 1.27.1. This P1 merge tree packs
+	// 534,939 B, i.e. ~191 B from this change; pin the exact measured combined ceiling.
+	const budget = 534_939
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

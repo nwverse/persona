@@ -416,8 +416,21 @@ var movedClusters = []struct {
 	// The durable prepared approvals (#7891, #21461): a prepared card's durable descriptor, its executors by family, the
 	// claim, a card's end, the restart's read, rehydration and fail-closed reconcile. approvaldurable_wire.go (the Host,
 	// the fleet's side of a restored card and the root's own families' executors) is the root's side and matches no
-	// prefix; the root's restart tests keep their files' names.
-	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, nil},
+	// prefix; the root's restart tests keep their files' names. Lane A2 (#34788) additionally converged the detached
+	// continuation grant book (approval_detached.go's self-contained grant record, book, settings key/TTL/capacity and
+	// journal-match rule) into this package as DetachedGrantBook; the root keeps thin *Service adapters and the
+	// journal/replay orchestration. The row lists the old root top-level names that left.
+	// Lane A3 (#34788) additionally converged the approval clarification journal book, its
+	// persistence (same settings key), state transitions and pure projection/predicate rules
+	// into JournalBook/JournalEntry; the root keeps the *Service delivery, recovery and finish
+	// orchestration and the single approvalBook mutex. The moved top-level names follow.
+	{"assistant", "assistant/approvaldurable", []string{"approval_durable"}, []string{
+		"detachedGrantSetting", "detachedGrantTTL", "detachedGrantKeep",
+		"detachedGrant", "detachedGrantBook", "detachedGrantMatchesJournal",
+		"approvalJournalKey", "approvalJournalEntry", "approvalJournalOccurrence",
+		"sameApprovalJournalOccurrence", "approvalJournalMatches", "approvalJournalInteraction",
+		"recoveredApprovalOutcome", "consumedContinuationText",
+	}},
 	// The Inbox's chat visibility boundary on the model's tool calls (#7891): which source a chat tool reads, the veto
 	// before an Inbox conversation's call and the filter on a global search's or chat list's result. inbox_visibility.go
 	// (the Host, and the Inbox's side of the boundary, which reads and writes the Inbox's book under its lock) stays in
