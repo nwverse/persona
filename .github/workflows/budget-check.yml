@@ -6,12 +6,12 @@ name: Dist budget
 # accounting raise (issue -> PR, as in #26419/#26592) must fail at PR time,
 # not at the next release dispatch. See issue #26617.
 on:
+  # No paths filter on purpose (#26987): branch protection requires the stable check name
+  # "TestDistBudget measured ceiling" on every PR. A paths-filtered workflow simply does not create
+  # a check for out-of-path PRs, which makes the required-status rule unenforceable (or worse, a
+  # permanently pending required check). The gate itself is a ~1s exact-equality test and is cheap to
+  # run on every PR; the release orchestrator keeps the same gate as its preflight.
   pull_request:
-    paths:
-      - 'integrations/**'
-      - 'server/internal/runtimepkg/**'
-      - 'scripts/ci/dist_budget_check.sh'
-      - '.github/workflows/budget-check.yml'
   workflow_dispatch:
 
 permissions:
