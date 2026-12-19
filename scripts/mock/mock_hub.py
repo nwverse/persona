@@ -27475,8 +27475,9 @@ def model_defaults_launchers(h, p, q):
         if purpose.get("runtimes"):
             default["runtime"] = b.get("runtime") or "cli"
     out = {"launchers": machine_launchers(p.split("/")[4]), "default": default}
-    if pid == "agent.new":
+    if pid in ("agent.new", "assistant"):  # the main chat's menu says why too (hub mainChatUnavailable)
         out = with_own_service_unavailable(out, p.split("/")[4], h.headers.get("Accept-Language"))
+    if pid == "agent.new":
         # "New agent"'s presets (#2225): the tiers of the profile in use whose launcher this machine starts
         out["tiers"] = [{"name": name, **tier} for name, tier in sorted(MOCK_PRESETS.items())]
         out["tiers_profile"] = {"id": "performance", "name": "Performance"}
@@ -27544,12 +27545,14 @@ if LAUNCHER_HEALTH:
 # the MacBook's Claude Code signed in on its own. New Agent's list (GET /api/v1/machines/{mid}/launchers, agent.new or no
 # purpose) leaves it out on the MacBook and says why in `unavailable` (code launcher_own_service, the hub's sentence in
 # the request's language); the server and the Mac Studio, without a sign-in of their own, list it. Settings › Model
-# providers has it, so How to fix opens its page.
+# providers has it, so How to fix opens its page. MOCK_OWN_SERVICE_SIGNED_IN=<id>[,<id>…] names the signed-in computers
+# instead (server: the main chat's starter menu lists DeepSeek under Unavailable here, #35317).
 OWN_SERVICE_SKIP = os.environ.get("MOCK_OWN_SERVICE_SKIP") == "1"
 OWN_SERVICE_PROVIDER = {"name": "deepseek", "display_name": "DeepSeek", "source": "persona",
                         "base_url": "https://api.deepseek.example.com/anthropic", "model": "deepseek-v4", "has_key": True,
                         "auth": "bearer", "share": "all", "delivery": "on_demand", "own_service": "skip"}
-OWN_SERVICE_SIGNED_IN = ("macbook",)  # computers whose Claude Code has a sign-in of its own
+# computers whose Claude Code has a sign-in of its own
+OWN_SERVICE_SIGNED_IN = tuple(filter(None, os.environ.get("MOCK_OWN_SERVICE_SIGNED_IN", "macbook").split(",")))
 
 
 def own_service_skips(launcher, mid):
