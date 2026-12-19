@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Hook matrix for folded calls (#23568): a PermissionRequest for a folded meta-call is
@@ -25,7 +26,7 @@ const foldHookAssistantSession = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
 func foldHookInput(t *testing.T, session, toolName string, toolInput json.RawMessage, attempt string) sockRequest {
 	t.Helper()
 	raw, err := json.Marshal(hookInput{
-		HookEventName: "PermissionRequest", SessionID: hookwire.SessionID(session), ToolName: toolName,
+		HookEventName: "PermissionRequest", SessionID: wireids.SessionID(session), ToolName: toolName,
 		ToolUseID: hookwire.ToolUseID("toolu_" + session[:4] + attempt), ToolInput: hookwire.Payload(toolInput),
 	})
 	if err != nil {
@@ -264,7 +265,7 @@ func TestFoldHookAssistantSessionUnchanged(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.procs[foldHookAssistantSession] = &assistantProc{id: foldHookAssistantSession, agent: "claude", exited: make(chan struct{})}
+	n.processes.Register(foldHookAssistantSession, "", &assistantProc{id: foldHookAssistantSession, agent: "claude", exited: make(chan struct{})})
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution {

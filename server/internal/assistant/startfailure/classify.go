@@ -8,16 +8,32 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
+
+// workspaceProblem reads a task-workspace diagnostic's code through its structural ProblemCode method, so this leaf
+// classifies it without importing the taskworkspace package.
+func workspaceProblem(err error) (string, bool) {
+	var p interface{ ProblemCode() string }
+	if errors.As(err, &p) {
+		return p.ProblemCode(), true
+	}
+	return "", false
+}
 
 // Classify takes the strongest evidence for one start. A code from a newer
 // peer is authoritative even when this version cannot interpret it. Prefer
 // the direct RPC response to the session report, then transport errors,
 // then exact legacy messages from any source, then weaker text hints.
 func Classify(o Observation) Fact {
+	if o.launcherOnly {
+		if f := cliFact(o.text); f.kind != KindUnknown() {
+			return f
+		}
+		return launcherHint(o.text, false)
+	}
 	re, _ := errors.AsType[*rpc.Error](o.err)
 	if re != nil && re.Code != "" {
 		var detail struct{ Where, Kind string }
@@ -44,9 +60,9 @@ func Classify(o Observation) Fact {
 			sessionText = s.TurnError
 		}
 	}
-	if p, ok := errors.AsType[*taskworkspace.Problem](o.err); ok && p.Code != "" {
+	if p, ok := workspaceProblem(o.err); ok && p != "" {
 		// A workspace diagnostic can quote any underlying launcher error.
-		if p.Code == "operation_unknown" {
+		if p == "operation_unknown" {
 			return Fact{kind: KindWorkspaceUnknown(), evidence: EvidenceStructured()}
 		}
 		return Fact{evidence: EvidenceStructured()}
@@ -69,6 +85,9 @@ func Classify(o Observation) Fact {
 		message = re.Message
 	} else if o.err != nil {
 		message = o.err.Error()
+	}
+	if o.resume && resumeFailed(message) {
+		return Fact{kind: KindRequestRejected(), evidence: EvidenceLegacy()}
 	}
 	texts := [...]string{message, sessionText, o.text}
 	for _, text := range texts {
@@ -104,11 +123,11 @@ func transportKind(err error) Kind {
 func codedFact(code, where, problem string) Fact {
 	f := Fact{evidence: EvidenceStructured()}
 	switch code {
-	case "machine_offline", "no_device", "node_unreachable", "node_reconnecting":
+	case devicewire.CodeNodeClosed, "machine_offline", "no_device", "node_unreachable", "node_reconnecting":
 		f.kind = KindDisconnected()
 	case "cancelled":
 		f.kind = KindWaitCanceled()
-	case "timeout":
+	case devicewire.CodeDeadline, "timeout":
 		f.kind = KindWaitTimeout()
 	case DirectoryMissing:
 		f.kind = KindDirectoryMissing()
@@ -151,12 +170,15 @@ func codedFact(code, where, problem string) Fact {
 				f.problem = ProblemPermissionDenied()
 			}
 		}
-	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.TurnErrorNotLoggedIn:
+	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn, proto.TurnErrorNotLoggedIn:
 		f.kind = KindSignedOut()
-		if code == proto.CodeClaudeNotLoggedIn {
+		switch code {
+		case proto.CodeClaudeNotLoggedIn:
 			f.command = CommandClaude()
-		} else if code == proto.CodeCodexNotLoggedIn {
+		case proto.CodeCodexNotLoggedIn:
 			f.command = CommandCodex()
+		case proto.CodeAgyNotLoggedIn:
+			f.command = CommandAgy()
 		}
 	case proto.TurnErrorAuthFailed:
 		f.kind = KindAuth()
@@ -171,7 +193,7 @@ func codedFact(code, where, problem string) Fact {
 	case "bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere",
 		"runtime_session", "native_archive_failed", "native_archive_busy", "native_archive_live", proto.CodeResumeUnknown,
 		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable,
-		proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
+		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
 		f.kind = KindRequestRejected()
 	default:

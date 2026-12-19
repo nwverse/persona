@@ -265,7 +265,7 @@ func TestConversationHighlightsFilterAndFence(t *testing.T) {
 	if err := d.PutConversationPage(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := d.pool.Query(ctx, conversationHighlightsQuery, "box", "chat", 9, []string{"%ask_user"}, []string{"write"}, []string{"star"})
+	rows, err := d.pool.Query(ctx, conversationHighlightsQuery, "box", "chat", 9, []string{"%ask_user"}, []string{"write"}, []string{"star"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,5 +698,44 @@ func TestConversationHistoryTailFenceAtomicCAS(t *testing.T) {
 		if err != nil || h == nil || h.TailSeq == nil || *h.TailSeq != winner {
 			t.Fatalf("concurrent CAS tail = %+v %v, want %d", h, err, winner)
 		}
+	}
+}
+
+// A summary checkpoint is fenced to the exact tail it was read at, so a stale handoff summary cannot verify for a
+// newer same-generation compaction boundary.
+func TestConversationSummaryTailFence(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	p := ConversationPage{
+		MachineID: "box", SessionID: "chat", History: "h1", Revision: 10,
+		FromSeq: 0, ThroughSeq: 5, Tail: true,
+	}
+	if err := d.PutConversationPage(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutConversationSummaryAtTail(ctx, "box", "chat", "h1", 10, 5, "tail five"); err != nil {
+		t.Fatalf("tail-matched summary rejected: %v", err)
+	}
+	compact := ConversationPage{
+		MachineID: "box", SessionID: "chat", History: "h1", ExpectedHistory: "h1", Revision: 10,
+		FromSeq: 5, ThroughSeq: 7, Tail: true,
+		Items: []proto.Item{{ID: "c", Seq: 7, Role: "system", Kind: "compact_boundary", Compact: &proto.Compact{Trigger: "auto"}}},
+	}
+	if err := d.PutConversationPage(ctx, compact); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutConversationSummaryAtTail(ctx, "box", "chat", "h1", 10, 5, "stale"); !errors.Is(err, ErrConversationHistoryChanged) {
+		t.Fatalf("stale tail summary accepted: %v", err)
+	}
+	h, err := d.ConversationHistory(ctx, "box", "chat")
+	if err != nil || h == nil || h.SummaryKnown || h.TailSeq == nil || *h.TailSeq != 7 {
+		t.Fatalf("stale summary changed history: %+v %v", h, err)
+	}
+	if err := d.PutConversationSummaryAtTail(ctx, "box", "chat", "h1", 10, 7, "fresh"); err != nil {
+		t.Fatal(err)
+	}
+	h, err = d.ConversationHistory(ctx, "box", "chat")
+	if err != nil || h == nil || !h.SummaryKnown || h.Summary != "fresh" {
+		t.Fatalf("tail-matched summary not stored: %+v %v", h, err)
 	}
 }

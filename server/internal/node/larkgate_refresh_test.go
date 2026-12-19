@@ -257,7 +257,7 @@ func TestAssistantLarkReconnectFailsClosedUntilRefresh(t *testing.T) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
 	keeper := newAssistantKeeper()
-	first.n.keeper = keeper
+	first.n.keeperState = keeper
 	setScriptLark(first, gateRefreshConfig("/old", "allow"), nil)
 	_ = first.n.assistantLark(context.Background())
 	first.n.handOverAssistants()
@@ -265,7 +265,7 @@ func TestAssistantLarkReconnectFailsClosedUntilRefresh(t *testing.T) {
 	next := newScriptHub(t, func(context.Context, proto.Interaction) (any, error) {
 		return proto.Resolution{Allow: boolp(true)}, nil
 	}, notifyOK)
-	next.n.keeper = keeper
+	next.n.keeperState = keeper
 	keeper.adopt(next.n)
 	setScriptLark(next, gateRefreshConfig("/new", "allow"), func(context.Context, proto.AssistantLark) (proto.AssistantLark, error) {
 		return proto.AssistantLark{}, errors.New("reconnect refresh unavailable")
@@ -370,7 +370,7 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 				fh := withFakeHub(t, n)
 				const sid = "22222222-2222-4222-8222-222222222222"
 				n.setPolicy(olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/allowed/messages", Action: action}), time.Now().Add(time.Hour))
-				n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
+				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
 				n.persistModes(sid, mode, "")
 				fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 				decision, _, err := n.larkCheck(context.Background(), sid, t.TempDir(), `ex POST /conversations/allowed/messages '{"text":"hi"}'`,
@@ -396,7 +396,7 @@ func TestAssistantRulesKeepPermissionAndMixedCommandBoundaries(t *testing.T) {
 			fh := withFakeHub(t, n)
 			const sid = "33333333-3333-4333-8333-333333333333"
 			n.setPolicy(olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/allowed/messages", Action: "allow"}), time.Now().Add(time.Hour))
-			n.procs[sid] = &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})}
+			n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
 			n.persistModes(sid, proto.ModeBypass, "")
 			if boundary == "space" {
 				n.gates().markSpace(sid)

@@ -151,9 +151,8 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 	next.Sources = larksyncwire.MergeSources(have, it.Sources)
 	changed := len(next.Sources) != len(old.Sources)
 	decision := larksyncwire.Decide(larksyncwire.IndexRecord{Revision: old.Revision, BodyHash: old.BodyHash}, true, it.Revision, it.BodyHash)
-	if decision == larksyncwire.DecideSame && old.Content == "" && old.BodyHash == "" && it.Content != "" {
-		// A stored item that never had a body (a link's stub, the gateway's metadata) takes the first one handed
-		// over, whatever revision it comes with.
+	if decision == larksyncwire.DecideSame && (old.Content == "" && old.BodyHash == "" || old.MetadataOnly() && !it.MetadataOnly()) && it.Content != "" {
+		// A first body or a source completing a partial body can arrive at the same revision.
 		decision = larksyncwire.DecideNewer
 	}
 	if decision != larksyncwire.DecideStale {
@@ -164,8 +163,20 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 			next.Signals, changed = signals, true
 		}
 	}
+	statusOnly := old.Content == "" && it.Content == "" && it.BodyState != ""
+	if decision == larksyncwire.DecideSame && (owner == source || statusOnly) && it.bodyChanged(old) && (it.Content == "" || old.Content == it.Content) {
+		it.inheritBody(old)
+		next.copyBody(it)
+		next.Content, next.BodyHash = it.Content, it.BodyHash
+		if next.taggingChanged(old) {
+			next.TaggedAt = time.Time{}
+		}
+		changed = true
+	}
 	if decision == larksyncwire.DecideNewer {
-		retag := it.Title != "" && it.Title != old.Title || it.Content != old.Content
+		it.inheritBody(old)
+		next.copyBody(it)
+
 		if it.Title != "" {
 			next.Title = it.Title
 		}
@@ -187,13 +198,16 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		}
 		next.Content, next.Revision, next.BodyHash, next.CanonicalKey = it.Content, it.Revision, it.BodyHash, it.CanonicalKey
 		next.Aliases = mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...))
-		if retag {
+		if next.taggingChanged(old) {
 			next.TaggedAt = time.Time{}
 		}
 		changed = true
 	} else if aliases := mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...)); len(aliases) != len(old.Aliases) {
 		// The other names it is known by are kept whatever the revision: a later item must find it by them.
 		next.Aliases, changed = aliases, true
+	}
+	if mergeItemSensitivity(&next, it) {
+		changed = true
 	}
 	if !changed {
 		return old, nil
@@ -208,12 +222,13 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 // its owner updates it without them (a source that sends no canonical key, such as the Lark gateway, after the sync
 // merged into its item). An item that never had them is unchanged, so such a source is collected as before.
 func keepCanonical(it, old *Item) {
+	mergeItemSensitivity(it, old)
 	if it.CanonicalKey != "" || old.CanonicalKey == "" && len(old.Sources) == 0 && len(old.Aliases) == 0 {
 		return
 	}
 	it.CanonicalKey, it.Aliases, it.Sources = old.CanonicalKey, mergeAliases(it.ID, old.Aliases, it.Aliases), old.Sources
 	it.Revision = max(it.Revision, old.Revision)
-	if it.Content == "" && it.BodyHash == "" {
+	if it.Content == "" && it.BodyHash == "" && it.BodyState == "" {
 		it.Content, it.BodyHash = old.Content, old.BodyHash
 	}
 }

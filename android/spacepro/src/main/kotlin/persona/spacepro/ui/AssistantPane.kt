@@ -10,14 +10,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
@@ -37,13 +37,14 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -51,7 +52,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalView
@@ -74,6 +78,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -87,6 +92,9 @@ import persona.spacepro.photo.PhotoState
 import persona.spacepro.photo.SendGate
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.PairingStatus
+import persona.spacepro.state.ScrollTailFingerprint
+import persona.spacepro.state.SpatialFollowBottomPolicy
+import persona.spacepro.state.SpatialLightboxPan
 import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.VoiceMeterFrame
 import persona.spacepro.state.WorkspaceMode
@@ -106,16 +114,20 @@ private val SilentMeterFlow: StateFlow<VoiceMeterFrame> = MutableStateFlow(Voice
 fun AssistantPane(
     state: SpatialUiState,
     voiceMeterFlow: StateFlow<VoiceMeterFrame> = SilentMeterFlow,
-    onStartDictation: (SessionKey, View?) -> Unit = { _, _ -> },
-    onStopDictation: (sendNow: Boolean) -> Unit = {},
-    onCancelDictation: () -> Unit = {},
+    onStartDictation: (SessionKey, View?) -> Long = { _, _ -> 0L },
+    onStopDictation: (sendNow: Boolean, captureToken: Long?) -> Unit = { _, _ -> },
+    onCancelDictation: (captureToken: Long?) -> Unit = {},
     onUpdateDraft: (SessionKey, String) -> Unit,
-    onSendMessage: (SessionKey, String) -> Unit,
-    onSendQuickPrompt: (SessionKey, String) -> Unit = onSendMessage,
+    onSendMessage: (SessionKey, String, Set<String>?, Long?) -> Unit,
+    onSendQuickPrompt: (SessionKey, String) -> Unit = { key, prompt -> onSendMessage(key, prompt, null, null) },
     onToggleToolGroup: (String) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
     onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     photoActions: PhotoComposerActions? = null,
+    savedPromptActions: SavedPromptActions? = null,
+    starredActions: StarredMessageActions? = null,
+    swarmBoardActions: SwarmBoardActions? = null,
+    onClearHighlightedMessage: (() -> Unit)? = null,
 ) {
     val activeSession = state.activeAssistantSession
     if (activeSession == null) {
@@ -144,6 +156,10 @@ fun AssistantPane(
         onRetryItems = onRetryItems,
         onLoadChatImage = onLoadChatImage,
         photoActions = photoActions,
+        savedPromptActions = savedPromptActions,
+        starredActions = starredActions,
+        swarmBoardActions = swarmBoardActions,
+        onClearHighlightedMessage = onClearHighlightedMessage,
     )
 }
 
@@ -220,27 +236,37 @@ fun ConversationPane(
     session: Session,
     state: SpatialUiState,
     composerPlaceholder: String,
+    dictationOwner: persona.spacepro.state.SpatialDictationOwner = persona.spacepro.state.SpatialDictationOwner.Cockpit,
     voiceMeterFlow: StateFlow<VoiceMeterFrame> = SilentMeterFlow,
-    onStartDictation: ((View?) -> Unit)? = null,
-    onStopDictation: ((sendNow: Boolean) -> Unit)? = null,
-    onCancelDictation: (() -> Unit)? = null,
+    onStartDictation: ((View?) -> Long)? = null,
+    onStopDictation: ((sendNow: Boolean, captureToken: Long?) -> Unit)? = null,
+    onCancelDictation: ((captureToken: Long?) -> Unit)? = null,
     onUpdateDraft: (SessionKey, String) -> Unit,
-    onSendMessage: (SessionKey, String) -> Unit,
-    onSendQuickPrompt: (SessionKey, String) -> Unit = onSendMessage,
+    onSendMessage: (SessionKey, String, Set<String>?, Long?) -> Unit,
+    onSendQuickPrompt: (SessionKey, String) -> Unit = { key, prompt -> onSendMessage(key, prompt, null, null) },
     onToggleToolGroup: (String) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
     onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     photoActions: PhotoComposerActions? = null,
+    savedPromptActions: SavedPromptActions? = null,
+    starredActions: StarredMessageActions? = null,
+    swarmBoardActions: SwarmBoardActions? = null,
+    onClearHighlightedMessage: (() -> Unit)? = null,
 ) {
     val palette = LocalSpatialPalette.current
     val rawItems = state.itemsBySession[session.key].orEmpty()
     val itemsLoad = state.itemsLoadBySession[session.key]
     val optimistic = state.optimisticMessages[session.key].orEmpty()
     val rows = remember(rawItems, optimistic) { projectTranscriptRows(rawItems, optimistic) }
-    val timelineItems = remember(rows) { flattenTimelineItems(rows) }
+    val isStreamingSession = session.agentState == AgentState.Working
+    val timelineItems = remember(rows, isStreamingSession) {
+        flattenTimelineItems(rows, isStreamingTail = isStreamingSession)
+    }
     var lightboxBitmap by remember(session.key) { mutableStateOf<ImageBitmap?>(null) }
     val draft = state.drafts[session.key].orEmpty()
+    val composerGen = state.composerGenerations[session.key] ?: 0L
     val photos = state.pendingPhotos[session.key].orEmpty()
+    val stagedPhotoIds = remember(photos) { photos.mapTo(HashSet()) { it.id } }
     val photosSending = state.sendingPhotos[session.key].orEmpty().size
     val sendGate = PhotoMessage.canSend(draft, photos)
     // Demo mode has no computer to send a photo to: no camera button there. One photo per message (#21529).
@@ -251,22 +277,96 @@ fun ConversationPane(
     val speaker = if (session.assistant) stringResource(R.string.spacepro_app_name)
         else session.agentLabel.takeIf(String::isNotBlank) ?: session.displayTitle
     val computerName = state.machines.firstOrNull { it.id == session.machineId }?.displayName
-    val dictatingHere = state.activeDictationSessionKey == session.key
+    val dictatingHere = state.activeDictationSessionKey == session.key &&
+        state.activeDictationOwner == dictationOwner
+    val dictationLockedElsewhere = state.activeDictationSessionKey == session.key && !dictatingHere
     val listState = rememberLazyListState()
+    val pinnedToBottom by remember(listState, timelineItems.size) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            SpatialFollowBottomPolicy.isNearBottom(
+                totalCount = timelineItems.size,
+                lastVisibleIndex = lastVisible?.index,
+                lastVisibleBottomPx = lastVisible?.let { it.offset + it.size },
+                viewportEndPx = layout.viewportEndOffset,
+            )
+        }
+    }
+    var previousTail by remember { mutableStateOf<ScrollTailFingerprint?>(null) }
+    val currentTail = remember(session.key, timelineItems, rows) {
+        val lastRow = rows.lastOrNull()
+        val tailLength = when (lastRow) {
+            is TranscriptRow.MessageRow -> lastRow.text.length
+            is TranscriptRow.ToolGroupRow -> lastRow.steps.size
+            null -> 0
+        }
+        ScrollTailFingerprint(
+            sessionKey = session.key,
+            itemCount = timelineItems.size,
+            tailLength = tailLength,
+            tailId = timelineItems.lastOrNull()?.key.orEmpty(),
+        )
+    }
 
-    LaunchedEffect(session.key, timelineItems.size) {
-        if (timelineItems.isNotEmpty()) {
-            listState.animateScrollToItem(timelineItems.lastIndex)
+    val highlightedTarget = state.highlightedMessageTarget?.takeIf { it.sessionKey == session.key }
+    LaunchedEffect(highlightedTarget, timelineItems.size) {
+        if (highlightedTarget != null) {
+            val idx = timelineItems.indexOfFirst {
+                it is TimelineListItem.MessageSlice && highlightedTarget.matches(it.row)
+            }
+            if (idx >= 0) {
+                listState.animateScrollToItem(idx)
+            }
+            kotlinx.coroutines.delay(3_500L)
+            onClearHighlightedMessage?.invoke()
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    LaunchedEffect(currentTail) {
+        if (highlightedTarget == null && SpatialFollowBottomPolicy.shouldAutoScroll(pinnedToBottom, previousTail, currentTail)) {
+            val lastIdx = (timelineItems.size - 1).coerceAtLeast(0)
+            listState.scrollToItem(lastIdx)
+            withFrameNanos {}
+            val layout = listState.layoutInfo
+            val lastInfo = layout.visibleItemsInfo.lastOrNull { it.index == lastIdx }
+            if (lastInfo != null) {
+                val overflow = SpatialFollowBottomPolicy.bottomOverflowPx(
+                    lastItemBottomPx = lastInfo.offset + lastInfo.size,
+                    viewportEndPx = layout.viewportEndOffset,
+                )
+                if (overflow > 0) {
+                    listState.scrollBy(overflow.toFloat())
+                }
+            }
+        }
+        previousTail = currentTail
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val starredDrawerMaxHeight = (maxHeight * 0.42f).coerceIn(180.dp, 260.dp)
+        val swarmPanelMaxHeight = (maxHeight * 0.60f).coerceIn(260.dp, 460.dp)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
+            if (starredActions != null) {
+                SpatialStarredRecallStrip(
+                    starredState = state.starredMessages,
+                    actions = starredActions,
+                    maxDrawerHeight = starredDrawerMaxHeight,
+                )
+            }
+            if (swarmBoardActions != null) {
+                SpatialSwarmBoardStripAndPanel(
+                    session = session,
+                    swarmState = state.swarmBoard,
+                    actions = swarmBoardActions,
+                    maxPanelHeight = swarmPanelMaxHeight,
+                )
+            }
             val showsItemsError = itemsLoad != null && itemsLoad.errorKind != null && (rawItems.isEmpty() || !itemsLoad.anchored)
             if (showsItemsError) {
                 SpatialItemsLoadErrorBanner(
@@ -328,15 +428,26 @@ fun ConversationPane(
                         val topGap = if (item.continuesPrevious) 0.dp else SpatialTokens.GapMin
                         Box(modifier = Modifier.fillMaxWidth().padding(top = topGap)) {
                             when (item) {
-                                is TimelineListItem.MessageSlice -> ChatBubbleRow(
-                                    sessionKey = session.key,
-                                    row = item.row,
-                                    blocks = item.blocks,
-                                    isFirstChunk = item.chunkIndex == 0,
-                                    isLastChunk = item.chunkIndex == item.totalChunks - 1,
-                                    onLoadChatImage = onLoadChatImage,
-                                    onOpenLightbox = { bitmap -> lightboxBitmap = bitmap },
-                                )
+                                is TimelineListItem.MessageSlice -> {
+                                    val starSource = if (starredActions != null && state.starredMessages.supported) {
+                                        persona.spacepro.state.SpatialStarredMessagesModel.sourceForRow(session, item.row)
+                                    } else null
+                                    ChatBubbleRow(
+                                        sessionKey = session.key,
+                                        row = item.row,
+                                        blocks = item.blocks,
+                                        isFirstChunk = item.chunkIndex == 0,
+                                        isLastChunk = item.chunkIndex == item.totalChunks - 1,
+                                        highlighted = highlightedTarget != null && highlightedTarget.matches(item.row),
+                                        starSource = starSource,
+                                        starredState = state.starredMessages,
+                                        onToggleStar = starredActions?.let { actions ->
+                                            { actions.onToggleStar(session, item.row, speaker) }
+                                        },
+                                        onLoadChatImage = onLoadChatImage,
+                                        onOpenLightbox = { bitmap -> lightboxBitmap = bitmap },
+                                    )
+                                }
                                 is TimelineListItem.ToolGroup -> CollapsedToolsRow(
                                     row = item.row,
                                     expanded = item.row.stableId in state.expandedToolGroups,
@@ -357,6 +468,8 @@ fun ConversationPane(
                     isAssistant = session.assistant,
                     computerName = computerName?.takeUnless { session.assistant },
                     dictating = dictatingHere,
+                    dictationLockedElsewhere = dictationLockedElsewhere,
+                    voiceCaptureToken = if (dictatingHere) state.voiceState.captureToken.takeIf { it > 0L } else null,
                     voiceStatus = state.voiceState.status,
                     voiceMeterFlow = voiceMeterFlow,
                     onStartDictation = onStartDictation,
@@ -364,11 +477,13 @@ fun ConversationPane(
                     onCancelDictation = onCancelDictation,
                     sendGate = sendGate,
                     photos = photos.takeIf { photoActions != null }.orEmpty(),
-                    onAttachPhoto = camera?.let { actions -> { actions.onAttach(session.key) } },
-                    onRemovePhoto = { id -> if (photoActions != null) photoActions.onRemove(session.key, id) },
-                    onRetryPhoto = { id -> if (photoActions != null) photoActions.onRetry(session.key, id) },
+                    onAttachPhoto = camera?.let { actions -> { if (!dictationLockedElsewhere) actions.onAttach(session.key) } },
+                    onRemovePhoto = { id -> if (!dictationLockedElsewhere && photoActions != null) photoActions.onRemove(session.key, id) },
+                    onRetryPhoto = { id -> if (!dictationLockedElsewhere && photoActions != null) photoActions.onRetry(session.key, id) },
+                    savedPrompts = state.savedPrompts,
+                    savedPromptActions = savedPromptActions.takeIf { session.assistant },
                     onChange = { onUpdateDraft(session.key, it) },
-                    onSend = { onSendMessage(session.key, draft) },
+                    onSend = { onSendMessage(session.key, draft, stagedPhotoIds, composerGen) },
                 )
             } else {
                 Text(stringResource(R.string.spacepro_read_only_session), style = spatialMetaStyle(),
@@ -394,16 +509,20 @@ private fun SessionComposer(
     isAssistant: Boolean,
     computerName: String?,
     dictating: Boolean,
+    dictationLockedElsewhere: Boolean = false,
+    voiceCaptureToken: Long?,
     voiceStatus: persona.spacepro.state.VoiceCaptureStatus,
     voiceMeterFlow: StateFlow<VoiceMeterFrame>,
-    onStartDictation: ((View?) -> Unit)?,
-    onStopDictation: ((sendNow: Boolean) -> Unit)?,
-    onCancelDictation: (() -> Unit)?,
+    onStartDictation: ((View?) -> Long)?,
+    onStopDictation: ((sendNow: Boolean, captureToken: Long?) -> Unit)?,
+    onCancelDictation: ((captureToken: Long?) -> Unit)?,
     sendGate: SendGate,
     photos: List<PendingPhoto>,
     onAttachPhoto: (() -> Unit)?,
     onRemovePhoto: (String) -> Unit,
     onRetryPhoto: (String) -> Unit,
+    savedPrompts: persona.spacepro.state.SpatialSavedPromptsState = persona.spacepro.state.SpatialSavedPromptsState(),
+    savedPromptActions: SavedPromptActions? = null,
     onChange: (String) -> Unit,
     onSend: () -> Unit,
 ) {
@@ -418,18 +537,51 @@ private fun SessionComposer(
     val sendDesc = stringResource(R.string.spacepro_send)
     // Keep the hold-tracking mic mounted during hold-to-talk so releasing or dragging left works reliably.
     var holdDictating by remember(sessionKey) { mutableStateOf(false) }
-    val currentDictating by rememberUpdatedState(dictating)
-    val currentStopDictation by rememberUpdatedState(onStopDictation)
+    var promptsPaletteOpen by remember(sessionKey) { mutableStateOf(false) }
+    // Bind disposal to the originating session's stop callback so switching Agent chats directly (A -> B)
+    // never invokes B's session-guarded callback with A's capture token during A's DisposableEffect.onDispose.
+    val composerStopRef = remember(sessionKey) { arrayOf(onStopDictation) }
+    composerStopRef[0] = onStopDictation
+    val ownedCaptureToken = remember(sessionKey) { mutableStateOf<Long?>(null) }
+    val seenDictatingForOwned = remember(sessionKey) { mutableStateOf(false) }
+    val tokenSnapshot = remember(sessionKey) { mutableStateOf<Long?>(null) }
+    androidx.compose.runtime.SideEffect {
+        if (dictating) {
+            tokenSnapshot.value = voiceCaptureToken
+            val owned = ownedCaptureToken.value
+            if (owned != null) {
+                if (voiceCaptureToken == null || voiceCaptureToken == owned) {
+                    seenDictatingForOwned.value = true
+                } else {
+                    ownedCaptureToken.value = null
+                    seenDictatingForOwned.value = false
+                }
+            }
+        } else {
+            tokenSnapshot.value = null
+            if (seenDictatingForOwned.value) {
+                ownedCaptureToken.value = null
+                seenDictatingForOwned.value = false
+            }
+        }
+    }
+    val showSavedPrompts = isAssistant && savedPrompts.supported && savedPromptActions != null
 
-    // Never leave the microphone hot when navigating away, switching tabs, or closing a detached window.
+    // Never leave the microphone hot when navigating away, switching tabs, or closing a detached window
+    // (even on rapid disposal before a recomposition SideEffect), while ensuring disposing a mirrored Chat
+    // composer never stops dictation owned by another window.
     DisposableEffect(sessionKey) {
         onDispose {
-            if (currentDictating) {
-                currentStopDictation?.invoke(false)
+            val owned = ownedCaptureToken.value
+            if (owned != null && (tokenSnapshot.value == null || tokenSnapshot.value == owned)) {
+                ownedCaptureToken.value = null
+                seenDictatingForOwned.value = false
+                composerStopRef[0]?.invoke(false, owned)
             }
         }
     }
     LaunchedEffect(dictating) {
+        if (dictating) promptsPaletteOpen = false
         if (!dictating) holdDictating = false
     }
 
@@ -446,6 +598,20 @@ private fun SessionComposer(
                 )
                 .padding(horizontal = SpatialTokens.GapMin, vertical = SpatialTokens.ComposerInset),
         ) {
+            if (isAssistant && savedPrompts.supported && savedPromptActions != null) {
+                SpatialSavedPromptsPalette(
+                    visible = promptsPaletteOpen && !dictating,
+                    sessionKey = sessionKey,
+                    promptsState = savedPrompts,
+                    currentDraft = value,
+                    actions = savedPromptActions,
+                    onInsertPrompt = { promptText ->
+                        val nextDraft = persona.spacepro.state.SpatialSavedPromptsModel.insertPromptIntoDraft(value, promptText)
+                        onChange(nextDraft)
+                        promptsPaletteOpen = false
+                    },
+                )
+            }
             if (photos.isNotEmpty()) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().padding(top = SpatialTokens.ComposerInset),
@@ -462,7 +628,11 @@ private fun SessionComposer(
             }
             BasicTextField(
                 value = value,
-                onValueChange = onChange,
+                onValueChange = { nextValue ->
+                    // Keep the field's InputConnection live for PICO IME voice handoff while locking out
+                    // manual text edits during active inline dictation so visible & finalized text never diverge.
+                    if (!dictating && !dictationLockedElsewhere) onChange(nextValue)
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = SpatialTokens.CompactHitMin)
@@ -473,7 +643,18 @@ private fun SessionComposer(
                 cursorBrush = SolidColor(palette.accent),
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (canSend && !dictationLockedElsewhere) {
+                            if (dictating) {
+                                holdDictating = false
+                                onStopDictation?.invoke(true, voiceCaptureToken)
+                            } else {
+                                onSend()
+                            }
+                        }
+                    },
+                ),
                 decorationBox = { field ->
                     Box(
                         modifier = Modifier.padding(horizontal = SpatialTokens.ComposerInset, vertical = SpatialTokens.GapCozy),
@@ -490,9 +671,9 @@ private fun SessionComposer(
                     status = voiceStatus,
                     meterFlow = voiceMeterFlow,
                     canSend = canSend,
-                    onCancel = onCancelDictation,
-                    onStopKeep = { onStopDictation(false) },
-                    onSend = { onStopDictation(true) },
+                    onCancel = { onCancelDictation(voiceCaptureToken) },
+                    onStopKeep = { onStopDictation(false, voiceCaptureToken) },
+                    onSend = { onStopDictation(true, voiceCaptureToken) },
                 )
             } else {
                 Row(
@@ -521,6 +702,13 @@ private fun SessionComposer(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (showSavedPrompts && !dictating) {
+                            SpatialSavedPromptsTogglePill(
+                                expanded = promptsPaletteOpen,
+                                count = savedPrompts.prompts.size,
+                                onToggle = { promptsPaletteOpen = !promptsPaletteOpen },
+                            )
+                        }
                         if (onAttachPhoto != null) {
                             SpatialSecondaryIconButton(onClick = onAttachPhoto, modifier = Modifier.spatialIconTarget()) {
                                 SpatialLeadingIcon(
@@ -534,29 +722,47 @@ private fun SessionComposer(
                     if (onStartDictation != null && onStopDictation != null && onCancelDictation != null) {
                         SpatialDictationMicButton(
                             onTap = {
+                                if (dictationLockedElsewhere) return@SpatialDictationMicButton
                                 holdDictating = false
                                 val _ = runCatching { fieldFocusRequester.requestFocus() }
-                                onStartDictation(hostView)
+                                val started = onStartDictation(hostView)
+                                if (started > 0L) {
+                                    ownedCaptureToken.value = started
+                                    seenDictatingForOwned.value = false
+                                }
                             },
                             onHoldStart = {
+                                if (dictationLockedElsewhere) return@SpatialDictationMicButton 0L
                                 holdDictating = true
                                 val _ = runCatching { fieldFocusRequester.requestFocus() }
-                                onStartDictation(hostView)
+                                val started = onStartDictation(hostView)
+                                if (started > 0L) {
+                                    ownedCaptureToken.value = started
+                                    seenDictatingForOwned.value = false
+                                }
+                                started
                             },
-                            onHoldEnd = { cancelled ->
+                            onHoldEnd = { cancelled, gestureToken ->
                                 holdDictating = false
-                                if (cancelled) onCancelDictation() else onStopDictation(false)
+                                // Never fall back to a newer active capture token when the hold gesture failed to start.
+                                val targetToken = gestureToken ?: return@SpatialDictationMicButton
+                                if (ownedCaptureToken.value == targetToken) {
+                                    ownedCaptureToken.value = null
+                                    seenDictatingForOwned.value = false
+                                }
+                                if (cancelled) onCancelDictation(targetToken) else onStopDictation(false, targetToken)
                             },
                         )
                     }
+                    val regularSendEnabled = canSend && !dictating && !dictationLockedElsewhere
                     Box(
                         modifier = Modifier
                             .spatialIconTarget()
                             .clip(CircleShape)
-                            .background(if (canSend) palette.accent else palette.controlFill)
+                            .background(if (regularSendEnabled) palette.accent else palette.controlFill)
                             .spatialControlFocus(SpatialTokens.PillRadius)
                             .spatialHoverEffect()
-                            .clickable(enabled = canSend, role = Role.Button) {
+                            .clickable(enabled = regularSendEnabled, role = Role.Button) {
                                 confirmHaptic()
                                 playSound(SpatialSoundCue.Success)
                                 onSend()
@@ -566,7 +772,7 @@ private fun SessionComposer(
                     ) {
                         SpatialLeadingIcon(
                             R.drawable.ic_lucide_arrow_up,
-                            tint = if (canSend) Color.White else secondary,
+                            tint = if (regularSendEnabled) Color.White else secondary,
                         )
                     }
                 }
@@ -595,17 +801,22 @@ private sealed interface TimelineListItem {
     }
 }
 
-private fun flattenTimelineItems(rows: List<TranscriptRow>): List<TimelineListItem> {
+private fun flattenTimelineItems(
+    rows: List<TranscriptRow>,
+    isStreamingTail: Boolean = false,
+): List<TimelineListItem> {
     if (rows.isEmpty()) return emptyList()
+    val lastIdx = rows.lastIndex
     val out = ArrayList<TimelineListItem>(rows.size)
-    for (row in rows) {
+    rows.forEachIndexed { rowIdx, row ->
         when (row) {
             is TranscriptRow.ToolGroupRow -> out += TimelineListItem.ToolGroup(row)
             is TranscriptRow.MessageRow -> {
                 if (row.isUser || row.text.isBlank()) {
                     out += TimelineListItem.MessageSlice(row, blocks = null, chunkIndex = 0, totalChunks = 1)
                 } else {
-                    val parsed = SpatialMarkdownParser.parseCached(row.text)
+                    val streaming = isStreamingTail && rowIdx == lastIdx
+                    val parsed = SpatialMarkdownParser.parseForDisplay(row.text, streaming = streaming)
                     val chunks = SpatialMarkdownChunker.chunk(parsed)
                     if (chunks.size <= 1) {
                         out += TimelineListItem.MessageSlice(row, blocks = chunks.firstOrNull(), chunkIndex = 0, totalChunks = 1)
@@ -628,6 +839,10 @@ private fun ChatBubbleRow(
     blocks: List<SpatialMarkdownBlock>?,
     isFirstChunk: Boolean,
     isLastChunk: Boolean,
+    highlighted: Boolean = false,
+    starSource: persona.core.contracts.api.StarredSource? = null,
+    starredState: persona.spacepro.state.SpatialStarredMessagesState = persona.spacepro.state.SpatialStarredMessagesState(),
+    onToggleStar: (() -> Unit)? = null,
     onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)?,
     onOpenLightbox: (ImageBitmap) -> Unit,
 ) {
@@ -651,6 +866,9 @@ private fun ChatBubbleRow(
                 .widthIn(max = if (row.isUser) 660.dp else 760.dp)
                 .clip(bubbleShape)
                 .background(surfaceColor)
+                .then(
+                    if (highlighted) Modifier.border(2.dp, palette.accent, bubbleShape) else Modifier,
+                )
                 .padding(
                     start = 20.dp,
                     end = 20.dp,
@@ -694,24 +912,42 @@ private fun ChatBubbleRow(
                 )
             }
             if (isLastChunk) {
-                row.optimisticStatus?.let { status ->
-                    val statusRes = when (status) {
-                        OptimisticStatus.Processing -> R.string.spacepro_processing
-                        OptimisticStatus.Held -> R.string.spacepro_held
-                        OptimisticStatus.Delivered -> R.string.spacepro_delivered
-                        OptimisticStatus.Failed -> R.string.spacepro_failed_to_send
+                val isStarred = starSource != null && starredState.isStarred(starSource)
+                val showStarChip = starSource != null && onToggleStar != null &&
+                    starredState.supported && (isStarred || starredState.canWrite)
+                if (row.optimisticStatus != null || showStarChip) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        row.optimisticStatus?.let { status ->
+                            val statusRes = when (status) {
+                                OptimisticStatus.Processing -> R.string.spacepro_processing
+                                OptimisticStatus.Held -> R.string.spacepro_held
+                                OptimisticStatus.Delivered -> R.string.spacepro_delivered
+                                OptimisticStatus.Failed -> R.string.spacepro_failed_to_send
+                            }
+                            val statusColor = when (status) {
+                                OptimisticStatus.Processing -> palette.workingText
+                                OptimisticStatus.Held -> palette.needsYouText
+                                OptimisticStatus.Delivered -> PicoTheme.colorScheme.labelTertiary
+                                OptimisticStatus.Failed -> palette.dangerAccent
+                            }
+                            Text(
+                                text = stringResource(statusRes),
+                                style = spatialMetaStyle(),
+                                color = statusColor,
+                            )
+                        }
+                        if (starSource != null && onToggleStar != null && starredState.supported && (isStarred || starredState.canWrite)) {
+                            SpatialMessageStarChip(
+                                starred = isStarred,
+                                pending = starredState.isPending(starSource),
+                                canWrite = starredState.canWrite,
+                                onToggle = onToggleStar,
+                            )
+                        }
                     }
-                    val statusColor = when (status) {
-                        OptimisticStatus.Processing -> palette.workingText
-                        OptimisticStatus.Held -> palette.needsYouText
-                        OptimisticStatus.Delivered -> PicoTheme.colorScheme.labelTertiary
-                        OptimisticStatus.Failed -> palette.dangerAccent
-                    }
-                    Text(
-                        text = stringResource(statusRes),
-                        style = spatialMetaStyle(),
-                        color = statusColor,
-                    )
                 }
             }
         }
@@ -758,11 +994,22 @@ private fun SpatialChatImageThumbnail(
     LaunchedEffect(sessionKey, itemId, inlinePayload, retryNonce) {
         if (bitmap != null) return@LaunchedEffect
         failed = false
+        val cacheGeneration = SpatialImageCache.currentGeneration()
         val decoded = withContext(Dispatchers.IO) {
             SpatialImageCache.peek(sessionKey, itemId)
-                ?: SpatialImageCache.decodeInlinePayload(sessionKey, itemId, inlinePayload)
+                ?: SpatialImageCache.decodeInlinePayload(
+                    sessionKey = sessionKey,
+                    itemId = itemId,
+                    payload = inlinePayload,
+                    expectedGeneration = cacheGeneration,
+                )
                 ?: onLoadChatImage?.invoke(sessionKey, itemId)?.let { bytes ->
-                    SpatialImageCache.decodeAndCache(sessionKey, itemId, bytes)
+                    SpatialImageCache.decodeAndCache(
+                        sessionKey = sessionKey,
+                        itemId = itemId,
+                        bytes = bytes,
+                        expectedGeneration = cacheGeneration,
+                    )
                 }
         }
         if (decoded != null) {
@@ -808,9 +1055,11 @@ private fun SpatialChatImageThumbnail(
                 color = PicoTheme.colorScheme.labelSecondary,
             )
             if (onLoadChatImage != null) {
+                val retry: () -> Unit = { retryNonce++ }
                 Button(
-                    onClick = { retryNonce++ },
-                    size = ButtonDefaults.Small,
+                    onClick = retry,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialCompactHitTarget(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = palette.controlFill,
                         contentColor = palette.primaryInk,
@@ -845,7 +1094,23 @@ private fun SpatialImageLightbox(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
-    var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
+    var zoom by remember(bitmap) { mutableFloatStateOf(SpatialLightboxPan.MIN_ZOOM) }
+    var panX by remember(bitmap) { mutableFloatStateOf(0f) }
+    var panY by remember(bitmap) { mutableFloatStateOf(0f) }
+    var viewportSize by remember(bitmap) { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(zoom, viewportSize) {
+        val (nx, ny) = SpatialLightboxPan.clampOffset(
+            offsetX = panX,
+            offsetY = panY,
+            zoom = zoom,
+            viewportWidthPx = viewportSize.width.toFloat(),
+            viewportHeightPx = viewportSize.height.toFloat(),
+            imageWidthPx = bitmap.width.toFloat(),
+            imageHeightPx = bitmap.height.toFloat(),
+        )
+        panX = nx
+        panY = ny
+    }
     val secondaryColors = ButtonDefaults.buttonColors(
         containerColor = palette.controlFill,
         contentColor = palette.primaryInk,
@@ -874,22 +1139,22 @@ private fun SpatialImageLightbox(
                 modifier = Modifier.weight(1f),
             )
             Button(
-                onClick = { zoom = (zoom - 0.5f).coerceAtLeast(1f) },
-                enabled = zoom > 1f,
+                onClick = { zoom = (zoom - SpatialLightboxPan.ZOOM_STEP).coerceAtLeast(SpatialLightboxPan.MIN_ZOOM) },
+                enabled = zoom > SpatialLightboxPan.MIN_ZOOM,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
                 colors = secondaryColors,
             ) { Text(stringResource(R.string.spacepro_image_zoom_out), style = spatialMetaStyle(), maxLines = 1) }
             Button(
-                onClick = { zoom = 1f },
-                enabled = zoom != 1f,
+                onClick = { zoom = SpatialLightboxPan.MIN_ZOOM },
+                enabled = zoom != SpatialLightboxPan.MIN_ZOOM,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
                 colors = secondaryColors,
             ) { Text(stringResource(R.string.spacepro_image_zoom_reset), style = spatialMetaStyle(), maxLines = 1) }
             Button(
-                onClick = { zoom = (zoom + 0.5f).coerceAtMost(2.5f) },
-                enabled = zoom < 2.5f,
+                onClick = { zoom = (zoom + SpatialLightboxPan.ZOOM_STEP).coerceAtMost(SpatialLightboxPan.MAX_ZOOM) },
+                enabled = zoom < SpatialLightboxPan.MAX_ZOOM,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
                 colors = secondaryColors,
@@ -907,8 +1172,37 @@ private fun SpatialImageLightbox(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
                 .background(palette.canvasSurface)
-                .horizontalScroll(rememberScrollState())
-                .verticalScroll(rememberScrollState())
+                .onSizeChanged { measured ->
+                    viewportSize = measured
+                    val (nx, ny) = SpatialLightboxPan.clampOffset(
+                        offsetX = panX,
+                        offsetY = panY,
+                        zoom = zoom,
+                        viewportWidthPx = measured.width.toFloat(),
+                        viewportHeightPx = measured.height.toFloat(),
+                        imageWidthPx = bitmap.width.toFloat(),
+                        imageHeightPx = bitmap.height.toFloat(),
+                    )
+                    panX = nx
+                    panY = ny
+                }
+                .pointerInput(zoom, viewportSize) {
+                    if (zoom <= SpatialLightboxPan.MIN_ZOOM) return@pointerInput
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        val (nx, ny) = SpatialLightboxPan.clampOffset(
+                            offsetX = panX + dragAmount.x,
+                            offsetY = panY + dragAmount.y,
+                            zoom = zoom,
+                            viewportWidthPx = viewportSize.width.toFloat(),
+                            viewportHeightPx = viewportSize.height.toFloat(),
+                            imageWidthPx = bitmap.width.toFloat(),
+                            imageHeightPx = bitmap.height.toFloat(),
+                        )
+                        panX = nx
+                        panY = ny
+                    }
+                }
                 .padding(12.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -918,7 +1212,12 @@ private fun SpatialImageLightbox(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer(scaleX = zoom, scaleY = zoom),
+                    .graphicsLayer(
+                        scaleX = zoom,
+                        scaleY = zoom,
+                        translationX = panX,
+                        translationY = panY,
+                    ),
             )
         }
     }
@@ -997,7 +1296,7 @@ private fun CollapsedToolsRow(
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
             .background(palette.readingInset)
             .spatialControlFocus()
-            .spatialHoverEffect()
+            .then(if (palette.isDark) Modifier else Modifier.spatialHoverEffect())
             .clickable(onClick = onToggle)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1012,10 +1311,11 @@ private fun CollapsedToolsRow(
             style = spatialBodyStyle(),
             color = PicoTheme.colorScheme.labelSecondary,
         )
+        val reduceMotion = LocalSpatialReduceMotion.current
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = SpatialMotion.revealEnter(reduceMotion),
+            exit = SpatialMotion.revealExit(reduceMotion),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.steps.forEach { step ->

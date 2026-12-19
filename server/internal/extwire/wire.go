@@ -49,6 +49,18 @@ var Routes = []string{
 	"GET /api/v1/meetings/lark/join/{id}",
 	"GET /api/v1/meetings/lark/upcoming",
 	"POST /api/v1/meetings/lark/calendar-grant",
+	// The meetings the assistant joins and books, at any provider (feature meetings_join).
+	"GET /api/v1/meetings/upcoming",
+	"POST /api/v1/meetings/calendar-grant",
+	"POST /api/v1/meetings/join",
+	"GET /api/v1/meetings/joins/{id}",
+	"DELETE /api/v1/meetings/joins/{id}",
+	"GET /api/v1/meetings/bookings",
+	"POST /api/v1/meetings/bookings",
+	"DELETE /api/v1/meetings/bookings/{id}",
+	"POST /api/v1/meetings/bookings/{id}/skip",
+	"GET /api/v1/meetings/rules",
+	"PUT /api/v1/meetings/rules",
 	"/api/v1/channels/{id}/bind",
 	"/api/v1/mail/",
 	"GET /api/v1/settings/inbox-twin",
@@ -88,6 +100,9 @@ var Routes = []string{
 	"/api/v1/iphone",
 	"/api/v1/iphone/",
 	"/api/v1/error-reports",
+	"/api/v1/telemetry/web", // the web app's own timings, while the manager sends telemetry (feature telemetry)
+	// the apps' Sentry SDK envelopes, while a backend for them is configured (feature telemetry_sdk)
+	"/api/v1/telemetry/envelope",
 	"/api/v1/subscriptions",
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
@@ -250,6 +265,96 @@ func (v *OwnerVerdict) UnmarshalJSON(data []byte) error {
 type Emit struct {
 	Event  string          `json:"event"`
 	Params json.RawMessage `json:"params"`
+}
+
+// WebTelemetry is POST /api/v1/telemetry/web's body: the web app's own timings, numbers only (internal/telemetry's
+// WebMeasure says which names and ranges it records), or its own spans (internal/telemetry's WebSpans says which it
+// sends). {"spans": []} only asks for the trace ratio.
+type WebTelemetry struct {
+	Measures []WebMeasure `json:"measures"`
+	Spans    []WebSpan    `json:"spans,omitempty"`
+}
+
+// WebSpan is one of the web app's spans (docs/web/web.md "Telemetry"): its W3C trace id (32 lowercase hex), span id and
+// parent's span id (16), its kind ("page", "op", "http" or "long_frame") and name, its start in Unix milliseconds and
+// its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and its attributes,
+// each a string or a number.
+type WebSpan struct {
+	TraceID  WebTraceID    `json:"trace_id"`
+	SpanID   WebSpanID     `json:"span_id"`
+	ParentID WebSpanID     `json:"parent_id,omitempty"`
+	Kind     WebSpanKind   `json:"kind"`
+	Name     string        `json:"name"`
+	Start    float64       `json:"start"`
+	Duration float64       `json:"duration"`
+	Status   WebSpanStatus `json:"status,omitempty"`
+	Attrs    WebSpanAttrs  `json:"attrs,omitempty"`
+}
+
+// WebMeasure is one of them: "ttfb", "dom_ready", "load", "lcp", "inp" or "long_frame" in milliseconds, or "cls",
+// the cumulative layout shift in thousandths.
+type WebMeasure struct {
+	Name  string `json:"name"`
+	Value int64  `json:"value"`
+}
+
+// WebSpanKind is what a web span measured: a page view, an operation, a request or a long animation frame.
+type WebSpanKind string
+
+const (
+	WebSpanPage      WebSpanKind = "page"
+	WebSpanOp        WebSpanKind = "op"
+	WebSpanHTTP      WebSpanKind = "http"
+	WebSpanLongFrame WebSpanKind = "long_frame"
+)
+
+// Valid says whether k is one of the four.
+func (k WebSpanKind) Valid() bool {
+	switch k {
+	case WebSpanPage, WebSpanOp, WebSpanHTTP, WebSpanLongFrame:
+		return true
+	}
+	return false
+}
+
+// WebSpanStatus is how a web span ended; "" when the page did not say.
+type WebSpanStatus string
+
+const (
+	WebSpanOK        WebSpanStatus = "ok"
+	WebSpanFailed    WebSpanStatus = "failed"
+	WebSpanTimeout   WebSpanStatus = "timeout"
+	WebSpanHidden    WebSpanStatus = "hidden"
+	WebSpanCancelled WebSpanStatus = "cancelled"
+)
+
+// Valid says whether s is one of the five.
+func (s WebSpanStatus) Valid() bool {
+	switch s {
+	case WebSpanOK, WebSpanFailed, WebSpanTimeout, WebSpanHidden, WebSpanCancelled:
+		return true
+	}
+	return false
+}
+
+// WebSpanAttrs are a web span's attributes by name, each a JSON string or number: which of them leave, and with what
+// values, is internal/telemetry's allowlist (testdata/allowlist.txt).
+type WebSpanAttrs map[string]json.RawMessage
+
+// WebTraceID is a W3C trace id as the web app writes one: 32 lowercase hex characters, not all zeros.
+type WebTraceID string
+
+// WebSpanID is a W3C span id as the web app writes one: 16 lowercase hex characters, not all zeros.
+type WebSpanID string
+
+// WebTelemetryReply is its answer: whether the manager sends telemetry, how many of the measures or spans it recorded,
+// the share of its operations the page traces (the ratio the server's own sampler keeps a trace it starts at), and
+// whether this device sent more spans this minute than the manager takes.
+type WebTelemetryReply struct {
+	Enabled    bool    `json:"enabled"`
+	Recorded   int     `json:"recorded"`
+	TraceRatio float64 `json:"trace_ratio"`
+	Throttled  bool    `json:"throttled,omitempty"`
 }
 
 // ErrorReports is EventErrorReports' params.
@@ -495,6 +600,9 @@ const (
 	// HubViewLinkMint: {ttl_seconds?} → {token, expires_at}: mints a short-lived read-only view link token
 	// (jv_...) for owner-only private channel links; cannot be exchanged for a permanent credential.
 	HubViewLinkMint = "auth.view_link"
+	// HubMachinesExec: {extension, request} → wire.MachinesExecResult: executes a confirmed command on an online,
+	// confirmed computer owned by the calling manager (#16741).
+	HubMachinesExec = "machines.exec"
 )
 
 // MethodAccept: {id} → {}: the hub holds a request for the manager (a relayed route): it dials the relay with the id.

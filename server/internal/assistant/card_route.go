@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -39,9 +40,7 @@ import (
 //
 // "Agents' cards to me" sends step 3 to the owner. Supervised to-dos try their own ladder first (routeAsk).
 
-// capabilityDecide is step 1 for a permission or plan card ix: the level of the session that raised it settles it when
-// the hub resolved one (sessionLevel). It returns the answer and true when the level settled the card, so no card is
-// made; false leaves the card to its route.
+// capabilityDecide settles permission and plan requests before routing any unresolved cards.
 func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	if ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan {
 		return proto.Resolution{}, false, nil
@@ -58,16 +57,24 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	if persona && tool == "report_to_supervisor" && !s.reportHasSupervisor(ctx, ix) {
 		return proto.Resolution{}, false, nil
 	}
+	sess, ok := s.nodeSession(s.canonical(ix.MachineID), ix.SessionID)
+	loop, write := dispatchcap.NativeClaims(ix)
+	bound := ok && !persona && sess.Cwd != "" && sess.Cwd == ix.Cwd
 	safe := false
 	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
-		// A command from the inbox, or one with no text, is not the level's to settle: whoever answers the card
-		// sees where it came from and what it is.
 		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
 			return proto.Resolution{}, false, nil
 		}
-		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
+		safe = !ix.OutwardWrite && ix.GatedCommand == nil && readonlycmd.SafeCard(ix.ToolInput, ix.Cwd, bound && loop)
 	}
-	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
+	verified := bound && write && sess.PermissionMode != proto.ModePlan && !s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) && readonlycmd.WorkspaceShape(tool, ix.ToolInput, ix.Cwd)
+	delegated := false
+	if persona && ix.Kind == proto.IxPermission && !ix.OutwardWrite && ix.GatedCommand == nil && (ix.MCPServerName == "" || compat.IsMCPServer(ix.MCPServerName)) {
+		if _, err := s.toolVisibilityRefusal(ctx, ix.MachineID, ix.SessionID, tool, false); err == nil {
+			_, delegated = readAccess(s).ForCall(ctx, s.canonical(ix.MachineID), ix.SessionID, tool, false)
+		}
+	}
+	rule := capabilityadapt.ScopedRule(level, ix.Kind, tool, persona, safe, verified, delegated)
 	var r proto.Resolution
 	switch {
 	case rule.Verdict == "allow":
@@ -312,7 +319,7 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 		return true
 	}
 	if dispatch == "" {
-		return false
+		return !s.agentCardsToOwner(ctx) && !s.ownersOwnCard(ctx, ix) && suppressCancelledTaskCard(ctx, s, ix, ix.SessionID)
 	}
 	if dispatch != ix.SessionID && s.ownersOwnCard(ctx, ix) {
 		s.tell(ix)
@@ -332,7 +339,54 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 		s.tell(ix) // step 2: only the owner answers it, and no level of the chain may answer it for them
 		return true
 	}
+	if suppressCancelledTaskCard(ctx, s, ix, dispatch) {
+		return true
+	}
 	return s.routeOnChain(ix)
+}
+
+func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interaction, dispatch string) bool {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return false
+	}
+	machine := s.canonical(ix.MachineID)
+	hasOpen, cancelledID, cancelledAt, latestClosed := false, "", time.Time{}, time.Time{}
+	s.todos.mu.RLock()
+	for _, td := range s.todos.todos {
+		if td == nil || !slices.ContainsFunc(td.Agents, func(a TodoAgent) bool {
+			return a.ReleasedAt == nil && a.DismissedAt == nil && s.canonical(a.MachineID) == machine && (a.SessionID == dispatch || a.SessionID == ix.SessionID)
+		}) {
+			continue
+		}
+		if td.DoneAt == nil && !td.Cancelled() {
+			hasOpen = true
+			break
+		}
+		if td.DoneAt != nil && td.DoneAt.After(latestClosed) {
+			latestClosed, cancelledID, cancelledAt = *td.DoneAt, "", time.Time{}
+			if td.Cancelled() {
+				cancelledID, cancelledAt = td.ID, *td.DoneAt
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	var lastMsg time.Time
+	s.fleet.mu.Lock()
+	for _, k := range [][2]string{{machine, ix.SessionID}, {ix.MachineID, ix.SessionID}, {machine, dispatch}, {ix.MachineID, dispatch}} {
+		if t := s.fleet.engagement[k].LastUserMsgAt; t.After(lastMsg) {
+			lastMsg = t
+		}
+	}
+	s.fleet.mu.Unlock()
+	protected := s.isMain(ctx, ix.SessionID) || s.supervisorConversation(ctx, ix.SessionID) || s.supervisorConversation(ctx, dispatch)
+	if !supervisepure.RecentCancelledTaskCardEligible(cancelledID, cancelledAt, lastMsg, time.Now().UTC(), hasOpen, protected, ix.Kind, ix.Private) {
+		return false
+	}
+	if res, ok := supervisepure.CancelledTaskCardResolution(ix.Kind, supervisepure.CancelledTaskReason(cancelledID, "")); ok {
+		_ = s.resolveRemembered(ix.ID, res, false)
+		return true
+	}
+	return false
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
@@ -583,6 +637,7 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 	}
 	// A rung on a turn sees it in its next tool call (a2aAttachInTurn), rather than once the turn ends.
 	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: msg.At, text: msg.Text, relayed: true})
+	s.signalInTurn(ctx, machine, to)
 	s.drainAfter(machine, to, 0)
 	s.publish(ctx)
 }
@@ -688,13 +743,6 @@ func (s *Service) chainCardDelivered(to, id string, at time.Time) {
 	if p := s.fleet.interactions[id]; (relayMsg{Card: id, At: at, CardRouted: true}).pendingCardWakeAt(p, to, now) {
 		p.route.delivered, p.route.since = true, now
 	}
-}
-
-// cardShownInTurn marks card id, held at rung to since at, as shown there in its turn (a2aAttachInTurn): its hold
-// starts now. False when it was shown there already, was answered or moved on.
-func (s *Service) cardShownInTurn(to, id string, at time.Time) bool {
-	_, _, ok := s.cardShownInTurnWithPrev(to, id, at, false)
-	return ok
 }
 
 func (s *Service) cardShownInTurnWithPrev(to, id string, at time.Time, forWake bool) (prevSince, prevInTurn time.Time, ok bool) {

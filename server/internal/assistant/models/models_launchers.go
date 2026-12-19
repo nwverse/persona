@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,6 +34,7 @@ const (
 // LauncherSyncTimeout is how long the list waits for one machine (its node caches a minute and keeps listing past
 // it, so a slow rc file is there the next time); the page shows that machine as timed out with its last list.
 var LauncherSyncTimeout = 10 * time.Second
+var pickerSlackFloor time.Duration // PickerSlack's least, zero in production; short-timeout tests raise it
 
 // launcherMeta is what is kept of a machine's last good launcher list besides the list.
 type launcherMeta struct {
@@ -89,6 +89,7 @@ type LauncherView struct {
 	Agent                  string                  `json:"agent,omitempty"`
 	API                    string                  `json:"api,omitempty"`
 	Name                   string                  `json:"name"`
+	Fallbacks              []proto.FallbackTarget  `json:"fallbacks,omitempty"`
 	DisplayName            string                  `json:"display_name,omitempty"` // managed: the name shown, "" shows Name
 	Source                 string                  `json:"source"`                 // zshrc (an rc file's) | persona | agy | builtin (plain claude)
 	BaseURL                string                  `json:"base_url,omitempty"`
@@ -159,9 +160,9 @@ type LauncherView struct {
 	ViaMachine string `json:"via_machine,omitempty"`
 	// KeyReference (managed): the key is a reference to a provider extension's secret: the reference and what it
 	// names, never the value (launcher_secrets.go). MachineKeyReferences: the same for the computers' own keys.
-	KeyReference         *extmgr.SecretReferenceView            `json:"key_reference,omitempty"`
-	MachineKeyReferences map[string]*extmgr.SecretReferenceView `json:"machine_key_references,omitempty"`
-	keySealed            string                                 // the stored key, for withKeyReferences
+	KeyReference         *SecretReferenceView            `json:"key_reference,omitempty"`
+	MachineKeyReferences map[string]*SecretReferenceView `json:"machine_key_references,omitempty"`
+	keySealed            string                          // the stored key, for withKeyReferences
 	// Definition per machine (zshrc launchers, detail only): the function body, secrets masked.
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Details per machine (zshrc launchers, detail only): what the launcher really sets when run (node/launcherprobe.go).
@@ -178,9 +179,12 @@ type LauncherView struct {
 	guestMachines            []string
 }
 
+// PickerSlack bounds what a picker waits past the scan: the node's held list, a refresh's reserve for it, own-service probes.
+func PickerSlack() time.Duration { return max(LauncherSyncTimeout/10, pickerSlackFloor) }
+
 // launcherView is a managed launcher for the app: never the key or the headers.
 func launcherView(l StoredLauncher) LauncherView {
-	return LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
+	v := LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, Fallbacks: l.Fallbacks, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
 		SubagentModel: l.SubagentModel, CustomModel: l.CustomModel, CustomModelName: l.CustomModelName,
 		CustomModelDescription: l.CustomModelDescription, Args: l.Args, HasKey: l.KeySealed != "", Auth: l.Auth,
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
@@ -189,6 +193,18 @@ func launcherView(l StoredLauncher) LauncherView {
 		Channel: l.ChannelAlias,
 		Share:   l.share(), ScopeMachines: l.ScopeMachines, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
+	if l.Kind == proto.KindFallback {
+		v.Share, v.Delivery, v.OwnService, v.LegacyScope, v.Pi = "", "", "", false, false
+	}
+	return v
+}
+
+func managedLaunchersOf(list []StoredLauncher) []proto.ManagedLauncher {
+	out := make([]proto.ManagedLauncher, len(list))
+	for i, l := range list {
+		out[i] = l.ManagedLauncher
+	}
+	return out
 }
 
 // launcherView adds the only header metadata safe to reopen in an editor: field names, never their values. An

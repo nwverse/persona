@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -34,6 +35,9 @@ type ModelPatch struct {
 	Candidates json.RawMessage `json:"candidates"`
 	// Pool: optional node execution pool reference for core purposes (purpose_pools.go); null or "" clears it.
 	Pool json.RawMessage `json:"pool"`
+	// Disabled switches a purpose off (true) or back on (false or null): only one ModelPurpose.CanDisable marks
+	// (triage_operations.go).
+	Disabled json.RawMessage `json:"disabled"`
 }
 
 func PatchModel(b assistantwire.ModelBinding, in ModelPatch) (assistantwire.ModelBinding, error) {
@@ -215,6 +219,9 @@ func reviewPlanProviderCompatible(v ModelProvider, stored []StoredLauncher) bool
 func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, stored []StoredLauncher) bool {
 	if ExternalProvider(v.ID) {
 		return false // a persisted main-chat pick is not a purpose configuration
+	}
+	if v.Kind == proto.KindFallback {
+		return c.fallbackProviderCompatibleWith(p, v, nil, stored, nil, false)
 	}
 	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 		return p.ID == "agent.new" // desktop apps only open interactive new sessions, never headless or model.run
@@ -517,6 +524,9 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 	if ExternalProvider(v.ID) {
 		return false
 	}
+	if v.Kind == proto.KindFallback {
+		return c.fallbackProviderCompatibleWith(p, v, nil, stored, nil, true)
+	}
 	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 		return p.ID == "agent.new"
 	}
@@ -811,7 +821,7 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		}
 		// Claude's desktop app has no command to probe: its node checks the model id at the start, and the app takes
 		// the model through its session's settings (models_desktop.go).
-		if b.Model != "" && !s.desktopAppProvider(ctx, b.Provider) {
+		if b.Model != "" && !s.desktopAppProvider(ctx, b.Provider) && (provider == nil || provider.Kind != proto.KindFallback) {
 			machine := ""
 			if p.MachineID == "" {
 				// Like the model picker, unbound purposes use an online candidate;
@@ -875,6 +885,8 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 // The background supervisor's use is one of them (modelConfigIDs, #5806): its own provider, or the main chat's while it follows it;
 // so are the In-meeting conversation's, the same way, and Meeting minutes' (#7980): its own provider, or Information
 // processing's explicit one while it follows it, an automatic selection there being no use as for the category.
+// Built-in own-record purposes outside legacy ModelConfigIDs (such as outbound.compose) block deletion only when their
+// own saved record explicitly overrides provider, preserving inherited and automatic fallback behavior.
 func (c *Component) ProviderModelUses(ctx context.Context, provider string) ([]string, error) {
 	uses := []string{}
 	ids := slices.Clone(ModelConfigIDs)
@@ -913,5 +925,130 @@ func (c *Component) ProviderModelUses(ctx context.Context, provider string) ([]s
 		}
 		uses = append(uses, p.Name)
 	}
+	for _, mp := range ModelPurposes {
+		if !OwnModelRecord(mp.ID) || slices.Contains(ModelConfigIDs, mp.ID) {
+			continue
+		}
+		rec, err := c.ModelRecord(ctx, mp.ID)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Binding.Provider == "" || rec.Binding.Provider != provider {
+			continue
+		}
+		p, err := c.ModelPurposeDef(ctx, mp.ID)
+		if err != nil {
+			return nil, err
+		}
+		b, err := c.ResolveModelRecord(ctx, mp.ID, &rec)
+		if err != nil {
+			return nil, err
+		}
+		if b.Provider != provider {
+			continue
+		}
+		uses = append(uses, p.Name)
+	}
+	for _, ref := range fallback.DirectReferences(managedLaunchersOf(c.StoredLaunchers(ctx)), provider) {
+		if !slices.Contains(uses, ref) {
+			uses = append(uses, ref)
+		}
+	}
 	return uses, nil
+}
+
+func (c *Component) fallbackProviderCompatibleWith(p ModelPurpose, v ModelProvider, providers []ModelProvider, stored []StoredLauncher, roomHere []assistantwire.ConfiguredLauncher, typeOnly bool) bool {
+	if p.Kind == "plugin" || p.ID == PurposeReviewPlan {
+		return false
+	}
+	name, ok := strings.CutPrefix(v.ID, "launcher.")
+	if !ok || name == "" {
+		return false
+	}
+	targets := fallback.Expand(managedLaunchersOf(stored), name, "", "")
+	if len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sub, found := lookupFallbackSubProvider(t.Provider, providers, stored)
+		if !found {
+			continue
+		}
+		if p.Kind == "api" && !fallbackDirectAPITarget(sub, stored) {
+			continue // direct-API fallback chains never silently degrade into CLI model.run
+		}
+		if p.ID == kb.PurposeMeetingRoom {
+			here, ok, isolatedRuntime := onRoomMachine(sub, stored, roomHere)
+			if !ok {
+				continue
+			}
+			if isolatedRuntime {
+				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+				here.Agent = ""
+			}
+			sub = here
+		}
+		if typeOnly {
+			if c.purposeProviderTypeCompatible(p, sub, stored) {
+				return true
+			}
+		} else if c.ModelProviderCompatible(p, sub, stored) {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackDirectAPITarget(sub ModelProvider, stored []StoredLauncher) bool {
+	if sub.Kind == "api" {
+		if strings.HasPrefix(sub.ID, "legacy.") {
+			return fallback.IsKnownLegacyProvider(sub.ID) && sub.HasKey
+		}
+		return true
+	}
+	if sub.Kind == "launcher" {
+		if name, ok := strings.CutPrefix(sub.ID, "launcher."); ok {
+			for _, l := range stored {
+				if l.Name == name {
+					return MessagesAPI(l.API) && l.LaunchBaseURL() != "" && (sub.HasKey || l.KeySealed != "")
+				}
+			}
+		}
+	}
+	return false
+}
+
+func lookupFallbackSubProvider(id string, providers []ModelProvider, stored []StoredLauncher) (ModelProvider, bool) {
+	for _, p := range providers {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	if strings.HasPrefix(id, "legacy.") {
+		if len(providers) > 0 || !fallback.IsKnownLegacyProvider(id) {
+			return ModelProvider{}, false
+		}
+		return ModelProvider{ID: id, Kind: "api", API: "messages", HasKey: true}, true
+	}
+	name, ok := strings.CutPrefix(id, "launcher.")
+	if !ok || name == "" || proto.IsExternalLauncher(name) {
+		return ModelProvider{}, false
+	}
+	for _, l := range stored {
+		if l.Name == name {
+			if l.Kind == proto.KindFallback {
+				return ModelProvider{}, false
+			}
+			kind := cmp.Or(l.Kind, "launcher")
+			apiName := l.API
+			if kind == "api" && apiName == "" {
+				apiName = "messages"
+			}
+			return ModelProvider{ID: id, Name: cmp.Or(l.DisplayName, l.Name), Kind: kind, Source: "persona", Agent: l.AgentType(), API: apiName, Model: l.Model, HasKey: l.KeySealed != ""}, true
+		}
+	}
+	if len(providers) == 0 && name == "claude" {
+		return ModelProvider{ID: id, Name: name, Kind: "launcher", Source: "builtin", Agent: "claude"}, true
+	}
+	return ModelProvider{}, false
 }

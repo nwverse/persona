@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -151,9 +152,13 @@ func (h viewsHost) PageRoutineDeleted(ctx context.Context, id string, routineID 
 	h.s.pageRoutine().Deleted(ctx, id, routineID)
 }
 
-func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, error) {
-	return h.s.pageRoutine().Grant(ctx, machine, session, id, routinePage, action, pageID, listing)
+func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
+	return h.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
 }
+
+// PageRoutineAccessChanged is an optional views-host port used by owner pause/resume actions. Keeping it optional
+// leaves lightweight views test hosts and other compositions unchanged.
+func (h viewsHost) PageRoutineAccessChanged(ctx context.Context) { h.s.pageRoutineAccessChanged(ctx) }
 
 func (h viewsHost) PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error) {
 	return h.s.pageRoutine().Of(ctx, machine, session)
@@ -342,7 +347,7 @@ const (
 
 func (s *Service) timelineHighlightsEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
-	return v.timelineHighlightsOn()
+	return v.on(featurechannel.FeatureTimelineHighlights())
 }
 
 func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid string) bool {

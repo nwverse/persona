@@ -1,6 +1,11 @@
 package hubttft
 
 import (
+	"bytes"
+	"context"
+	"log"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,5 +87,104 @@ func TestHubTTFTItemBeforeDeltaAndLatestPageBind(t *testing.T) {
 	tr.Annotate("m1", "s-native", nativeItems, true)
 	if _, late := tr.FirstToken("m1", "s-native", t0.Add(400*time.Millisecond)); late {
 		t.Fatal("late delta should be ignored after native ttft_ms consumed armed turn")
+	}
+}
+
+func TestHubTTFTDisarmClearsBoundFallbackAndNativeOverwritesFallback(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("disarm clears fallback bound via delta-then-item", func(t *testing.T) {
+		var tr Tracker
+		tr.Arm("m1", "s-q1", t0)
+		if _, ok := tr.FirstToken("m1", "s-q1", t0.Add(80*time.Millisecond)); !ok {
+			t.Fatal("expected FirstToken to record pending fallback")
+		}
+		live := []proto.Item{{ID: "prev#0", Seq: 1, TS: t0.Add(90 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "prior turn"}}
+		if !tr.Annotate("m1", "s-q1", live, true) || live[0].TTFTMS == nil || *live[0].TTFTMS != 80 {
+			t.Fatalf("expected temporary fallback bind before disarm, got %+v", live[0].TTFTMS)
+		}
+		// Queued/refused send disarms t0: the bogus fallback binding must be rolled back.
+		tr.Disarm("m1", "s-q1", t0)
+		reread := []proto.Item{{ID: "prev#0", Seq: 1, TS: t0.Add(90 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "prior turn"}}
+		if tr.Annotate("m1", "s-q1", reread, false) || reread[0].TTFTMS != nil {
+			t.Fatalf("Disarm leaked bound fallback ttft_ms after delta-then-item: %v", reread[0].TTFTMS)
+		}
+	})
+
+	t.Run("disarm clears fallback bound via item-then-delta", func(t *testing.T) {
+		var tr Tracker
+		tr.Arm("m1", "s-q2", t0)
+		pushed := []proto.Item{{ID: "prev#1", Seq: 1, TS: t0.Add(50 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "prior turn"}}
+		tr.Annotate("m1", "s-q2", pushed, true)
+		if _, ok := tr.FirstToken("m1", "s-q2", t0.Add(75*time.Millisecond)); !ok {
+			t.Fatal("expected FirstToken to bind awaiting item")
+		}
+		tr.Disarm("m1", "s-q2", t0)
+		reread := []proto.Item{{ID: "prev#1", Seq: 1, TS: t0.Add(50 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "prior turn"}}
+		if tr.Annotate("m1", "s-q2", reread, false) || reread[0].TTFTMS != nil {
+			t.Fatalf("Disarm leaked bound fallback ttft_ms after item-then-delta: %v", reread[0].TTFTMS)
+		}
+	})
+
+	t.Run("disarm with different timestamp preserves prior turn binding", func(t *testing.T) {
+		var tr Tracker
+		tr.Arm("m1", "s-keep", t0)
+		tr.FirstToken("m1", "s-keep", t0.Add(300*time.Millisecond))
+		turn1 := []proto.Item{{ID: "t1#0", Seq: 1, TS: t0.Add(310 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "turn 1"}}
+		tr.Annotate("m1", "s-keep", turn1, true)
+		t1 := t0.Add(2 * time.Second)
+		tr.Arm("m1", "s-keep", t1)
+		tr.Disarm("m1", "s-keep", t1)
+		reread := []proto.Item{{ID: "t1#0", Seq: 1, TS: t0.Add(310 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "turn 1"}}
+		if !tr.Annotate("m1", "s-keep", reread, false) || reread[0].TTFTMS == nil || *reread[0].TTFTMS != 300 {
+			t.Fatalf("Disarm of newer send erased prior turn binding: %+v", reread[0].TTFTMS)
+		}
+	})
+
+	t.Run("native ttft_ms overwrites cached fallback and survives disarm", func(t *testing.T) {
+		var tr Tracker
+		tr.Arm("m1", "s-nat", t0)
+		tr.FirstToken("m1", "s-nat", t0.Add(260*time.Millisecond))
+		first := []proto.Item{{ID: "m1#0", Seq: 1, TS: t0.Add(270 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "reply"}}
+		tr.Annotate("m1", "s-nat", first, true)
+		if first[0].TTFTMS == nil || *first[0].TTFTMS != 260 {
+			t.Fatalf("expected initial fallback 260, got %+v", first[0].TTFTMS)
+		}
+		native := []proto.Item{{ID: "m1#0", Seq: 1, TS: t0.Add(270 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "reply", TTFTMS: proto.Int64(185)}}
+		tr.Annotate("m1", "s-nat", native, true)
+		tr.Disarm("m1", "s-nat", t0)
+		reread := []proto.Item{{ID: "m1#0", Seq: 1, TS: t0.Add(270 * time.Millisecond), Role: "assistant", Kind: proto.KindText, Text: "reply"}}
+		if !tr.Annotate("m1", "s-nat", reread, false) || reread[0].TTFTMS == nil || *reread[0].TTFTMS != 185 {
+			t.Fatalf("expected native ttft_ms 185 to overwrite fallback and survive disarm, got %+v", reread[0].TTFTMS)
+		}
+	})
+}
+
+// Dispatch marks the send's dispatch and arms the session; Returned marks the node's return; a delta with text is the
+// first token, marked on the send (first_token) and measured once; a disarmed turn, one with no session and an empty
+// delta mark and measure nothing.
+func TestDispatchFollowsTheTurnToItsFirstToken(t *testing.T) {
+	var out bytes.Buffer
+	send := NewTiming(log.New(&out, "", 0), "a1b2", time.Now())
+	ctx := WithTiming(context.Background(), send)
+	var tr Tracker
+	turn := tr.Dispatch(ctx, "m1", "s1")
+	turn.Returned(true)
+	tr.Delta("m1", "s1", "", time.Now())
+	tr.Delta("m1", "s1", "Hello", time.Now())
+	tr.Delta("m1", "s1", " world", time.Now())
+	tr.Dispatch(ctx, "m1", "s2").Disarm()
+	tr.Delta("m1", "s2", "Hello", time.Now())
+	tr.Dispatch(ctx, "m1", "").Disarm()
+	var phases []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		phases = append(phases, strings.TrimPrefix(strings.Fields(line)[2], "phase="))
+	}
+	want := []string{"dispatch_started", "node_returned", "first_token", "dispatch_started", "dispatch_started"}
+	if !slices.Equal(phases, want) {
+		t.Errorf("marked %v, want %v", phases, want)
+	}
+	if _, ok := tr.FirstToken("m1", "s2", time.Now()); ok {
+		t.Error("a disarmed turn measured its first token")
 	}
 }

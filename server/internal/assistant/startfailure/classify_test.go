@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -31,12 +32,16 @@ func TestClassifyCodedStarts(t *testing.T) {
 		{proto.CodeLauncherMissing, KindLauncherMissing(), ScopeLauncher(), Persistent(), CommandLauncher(), false},
 		{proto.CodeClaudeNotLoggedIn, KindSignedOut(), ScopeLauncher(), Persistent(), CommandClaude(), false},
 		{proto.CodeCodexNotLoggedIn, KindSignedOut(), ScopeLauncher(), Persistent(), CommandCodex(), false},
+		{proto.CodeAgyNotLoggedIn, KindSignedOut(), ScopeLauncher(), Persistent(), CommandAgy(), false},
 		{DirectoryMissing, KindDirectoryMissing(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeDirectoryUntypable, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeLauncherKindMissing, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeLauncherIncompatible, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_takeover_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"bad_request", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{proto.CodeCodexInvalidConfigModel, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{devicewire.CodeDeadline, KindWaitTimeout(), ScopeTransport(), Transient(), CommandUnknown(), false},
+		{devicewire.CodeNodeClosed, KindDisconnected(), ScopeTransport(), Transient(), CommandUnknown(), false},
 		{"cancelled", KindWaitCanceled(), ScopeTransport(), Transient(), CommandUnknown(), false},
 		{"timeout", KindWaitTimeout(), ScopeTransport(), Transient(), CommandUnknown(), false},
 		{"engine_missing", KindEngineUnavailable(), ScopeMachine(), Persistent(), CommandUnknown(), false},
@@ -143,6 +148,7 @@ func TestClassifyWords(t *testing.T) {
 		{"directory /example/401 does not exist: an absolute path is required", KindDirectoryMissing(), EvidenceLegacy()},
 		{signInScreenFailure + " HTTP 429", KindSignedOut(), EvidenceLegacy()},
 		{"invalid model", KindRequestRejected(), EvidenceLegacy()},
+		{assistantwire.ConfigDirClaudeOnly, KindRequestRejected(), EvidenceLegacy()},
 		{"Agents can only start with a Claude Code or Codex launcher", KindRequestRejected(), EvidenceLegacy()},
 		{"invalid launcher work", KindRequestRejected(), EvidenceLegacy()},
 		{"invalid session id 401", KindRequestRejected(), EvidenceLegacy()},
@@ -253,5 +259,42 @@ func TestClassifyEvidenceOrder(t *testing.T) {
 		if got := Classify(tc.o); got.kind != tc.kind || got.evidence != tc.evidence {
 			t.Errorf("%+v: got %+v, want kind %v, evidence %v", tc.o, got, tc.kind, tc.evidence)
 		}
+	}
+}
+
+func TestClassifyAppResume(t *testing.T) {
+	r := assistantwire.StartEnded{SessionID: "s", Error: "Failed to resume session: invalid API key"}
+	if got := Classify(ObserveAppStart(r)); !got.Is(KindRequestRejected()) || got.evidence != EvidenceLegacy() {
+		t.Fatalf("resume: %+v", got)
+	}
+	r.Code = proto.CodeAgyStartTimeout
+	if got := Classify(ObserveAppStart(r)); !got.Is(KindAgyStartTimeout()) {
+		t.Fatalf("coded failure: %+v", got)
+	}
+	r.Code, r.SessionID = "", ""
+	if got := Classify(ObserveAppStart(r)); !got.Is(KindAuth()) {
+		t.Fatalf("new start: %+v", got)
+	}
+}
+
+func TestClassifySignInEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		o    Observation
+		want bool
+	}{
+		{ObserveLauncher("⚠ Verification Required"), true},
+		{ObserveLauncher("401 unauthorized"), true},
+		{ObserveLauncher("403 forbidden"), false},
+		{Observe(nil, &proto.Session{StartErrorCode: proto.CodeClaudeNotLoggedIn}, ""), true},
+		{Observe(nil, &proto.Session{StartErrorCode: "future_code", StartError: "Authentication required"}, ""), false},
+		{ObserveLauncher("agy 1.6.0 is not compatible with this Persona Antigravity runtime: native: GetCascadeTrajectory: unauthenticated: missing CSRF token."), false},
+	} {
+		if got := Classify(tc.o); got.SuggestsSignIn() != tc.want {
+			t.Errorf("%+v: got %+v, want sign-in hint %v", tc.o, got, tc.want)
+		}
+	}
+	compat := Classify(ObserveLauncher("agy 1.6.0 is not compatible with this Persona Antigravity runtime: native: GetCascadeTrajectory: unauthenticated: missing CSRF token."))
+	if compat.Is(KindAuth()) || compat.Is(KindSignedOut()) {
+		t.Fatalf("runtime compatibility failure misclassified as auth/sign-out: %+v", compat)
 	}
 }

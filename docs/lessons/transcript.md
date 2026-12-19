@@ -317,6 +317,10 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- Open UTF-8 exports with `utf-8-sig` so the decoder consumes an optional byte order mark at the start of each file.
+  Otherwise the JSON parser rejects the first record, losing version metadata or leaving a line-one fixture empty (#35034).
+- A transcript directory named `[a]` selected its sibling `a` in both diagnostics. Escape each literal root before
+  appending a glob pattern, including directories returned by a previous glob. Keep the filename patterns intact (#34439).
 - The Assistant token report lost a whole rollout when an empty or damaged line preceded its session metadata.
   Use the same first typed record for discovery and accounting. Stop there even if the directory does not match,
   so later metadata cannot pull an unrelated session into the report (#31656).
@@ -471,6 +475,18 @@ A view that fetches once per id cannot recover when the store puts the same id b
   instructions in a constrained preview. The quiet decision is an answer with no updates, not protocol text or a signal
   to close a turn early; `task_complete` still determines completion and recorded duration.
 
+## Progress while an Assistant process is busy (#34274)
+
+A process can receive a child event or a tool-use stop reason while the parent is still waiting for a tool. Those
+events advance liveness but cannot hide that tool (#34339). Record parent text as it arrives, including deltas still
+waiting to be forwarded. Use the latest live or transcript exchange for the row and keep the original start of the
+tool for its activity. A file timestamp alone does not show progress. Check an open turn, the gap before the next
+prompt reaches disk, a recovery handoff and a late command after completion.
+
+Carry the parent text timestamp with the partial answer through runner handover (#34359). A child event can move
+the process clock again before the snapshot. Test adoption with a pending tool approval and rollback from a
+periodic record, both before any new text can repair a missing timestamp.
+
 ## Late Codex completions are not new turns
 
 Codex can append a command completion after `task_complete`. It remains visible in the transcript but must not
@@ -491,6 +507,10 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
 - Terminal Codex paginated history needs the database originator and CLI source to include its running turn. Keep the
   old-schema sidebar fallback, decode compressed rollout metadata as a stream, and bump the projection cache version
   when adding item types so existing history rebuilds instead of retaining dropped items (#17768).
+- A Codex desktop chat without a live subscription can report Working while its history projection still ends at the
+  previous turn. Verify the active continuation, desktop process, and recent activity in that turn before sending
+  stored assistant text. Stopped turns can remain indexed as running. At the live preview limit, keep the newest
+  text. The completed transcript uses the ordinary append path (#33662).
 
 ## Antigravity can defer task completions until the next turn (#25468)
 
@@ -506,6 +526,17 @@ after the input. The CLI shows `⚠ <message>` and `Error ID: <conversation>-<st
 503 capacity retries are exported as `API error (attempt N)` steps. A turn with nothing after its input is therefore not
 proof that the model returned nothing: read the screen's `Error ID` block before calling it empty, and accept it only for
 the pane's own conversation and an index after the input.
+
+## Antigravity's live steps and its export do not line up step for step (#35542)
+
+While a turn runs, the companion builds its steps from ACP updates: each thought run, text run and tool call becomes a
+`PLANNER_RESPONSE` of its own, and a tool call gets a synthetic `live_call_<turn>_<n>` id. The export can keep a whole
+model response in one step (`thinking`, `content` and `tool_calls` together) and names the call `call_<line>_<n>`.
+When the export replaces the live steps, match tool calls by pairing each live id with exactly one exported id, never
+by the literal id. A step the export merged, or one only it has, moves every later item to another slot: that is a
+real divergence, and the history token has to rotate. The rotation log names both kinds
+(`field=kind kinds=<shown>/<exported>`): `tool_use/tool_result` points at a merged step, `…/thinking` at thinking only
+the export has, `…/notice` at a system message the live turn did not show.
 
 ## Fold range reads carry the source history generation (#22899)
 

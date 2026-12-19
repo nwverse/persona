@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/procinfo"
@@ -56,8 +57,6 @@ const (
 	agyInputTail = 8 << 10
 	// agyInputOutputLines: at most this many lines before the prompt go on the card (blank lines not counted: dropped).
 	agyInputOutputLines = 20
-	// agyInputMessageRead: a message file is read up to this many bytes (its sender and first words are at the start).
-	agyInputMessageRead = 4 << 10
 	// agyInputTranscriptTail: the transcript's end searched for a task's description.
 	agyInputTranscriptTail = 2 << 20
 	// agyInputStartKeep: how long a pane's agy start time is kept before it is read again.
@@ -285,7 +284,7 @@ func (w *agyTaskWords) over(ctx context.Context, p agyInputPane, task string, in
 			w.tasks = &meta.background
 		}
 	}
-	if w.tasks.taskOver(w.conversation+"/"+task, info.ModTime()) {
+	if w.tasks.TaskOver(w.conversation+"/"+task, info.ModTime()) {
 		return true
 	}
 	if w.started == nil {
@@ -361,68 +360,13 @@ func (n *Node) agyPaneStart(ctx context.Context, pane string, now time.Time) tim
 	var start time.Time
 	if pids, err := n.paneProcesses(ctx, pane); err == nil {
 		for _, pid := range pids {
-			if t, ok := agyProcessStart(pid); ok && (start.IsZero() || t.Before(start)) {
+			if t, ok := procinfo.StartTime(pid); ok && (start.IsZero() || t.Before(start)) {
 				start = t
 			}
 		}
 	}
 	n.cx.input.setStarted(pane, start, now)
 	return start
-}
-
-// agyProcessStart is when pid started, from the system's own record of it (procinfo.StartMark): seconds on macOS,
-// clock ticks since boot on Linux.
-func agyProcessStart(pid int) (time.Time, bool) {
-	mark := procinfo.StartMark(pid)
-	switch {
-	case strings.HasPrefix(mark, "darwin:"):
-		sec, usec, _ := strings.Cut(strings.TrimPrefix(mark, "darwin:"), ".")
-		s, err1 := strconv.ParseInt(sec, 10, 64)
-		u, err2 := strconv.ParseInt(usec, 10, 64)
-		if err1 != nil || err2 != nil {
-			return time.Time{}, false
-		}
-		return time.Unix(s, u*1000), true
-	case strings.HasPrefix(mark, "linux:"):
-		ticks, err := strconv.ParseInt(strings.TrimPrefix(mark, "linux:"), 10, 64)
-		boot, ok := agyBootTime()
-		if err != nil || !ok {
-			return time.Time{}, false
-		}
-		return agyLinuxProcessStart(boot, ticks)
-	}
-	return time.Time{}, false
-}
-
-// agyLinuxProcessStart computes a Linux process start time from system boot time and
-// /proc/<pid>/stat starttime clock ticks without overflowing time.Duration on hosts
-// with uptime above ~1,067.5 days.
-func agyLinuxProcessStart(boot time.Time, ticks int64) (time.Time, bool) {
-	if ticks < 0 {
-		return time.Time{}, false
-	}
-	sec := ticks / agyUserHZ
-	rem := ticks % agyUserHZ
-	return time.Unix(boot.Unix()+sec, int64(boot.Nanosecond())+rem*(int64(time.Second)/agyUserHZ)).In(boot.Location()), true
-}
-
-// agyUserHZ is USER_HZ, the unit of /proc/<pid>/stat's start time: 100 on every Linux Persona runs on.
-const agyUserHZ = 100
-
-// agyBootTime is when the system booted (/proc/stat's btime).
-func agyBootTime() (time.Time, bool) {
-	data, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return time.Time{}, false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(line, "btime "); ok {
-			if s, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64); err == nil {
-				return time.Unix(s, 0), true
-			}
-		}
-	}
-	return time.Time{}, false
 }
 
 // agyInputCard is w's card, made once per id: the same CreatedAt and title on every list.
@@ -911,8 +855,8 @@ func (s *agyInputs) messages(conversation, dir string, now time.Time) agyConvSee
 	s.mu.Unlock()
 	notes := map[string]agyMessageNote{}
 	for _, name := range unread {
-		if m, ok := readAgyMessage(filepath.Join(dir, name), conversation); ok {
-			notes[name] = m
+		if task, restart, ok := agy.ReadTaskMessage(filepath.Join(dir, name), conversation); ok {
+			notes[name] = agyMessageNote{task: task, restart: restart}
 		}
 	}
 	s.mu.Lock()
@@ -934,90 +878,6 @@ func (s *agyInputs) messages(conversation, dir string, now time.Time) agyConvSee
 type agyMessageNote struct {
 	task    string
 	restart time.Time
-}
-
-// readAgyMessage reads one message file of conversation: the task whose end it reports (from <conversation>/task-N,
-// "Task id … finished" or "Task id … was canceled"), or the time of a restart notice (from system,
-// "… stopped due to server restart").
-func readAgyMessage(path, conversation string) (m agyMessageNote, ok bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return m, false
-	}
-	defer f.Close()
-	head := make([]byte, agyInputMessageRead)
-	k, err := io.ReadFull(f, head)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return m, false
-	}
-	head = head[:k]
-	if k == 0 {
-		return m, false
-	}
-	if k < agyInputMessageRead && !bytes.HasSuffix(bytes.TrimSpace(head), []byte{'}'}) {
-		return m, false
-	}
-	sender := agyMsgField(head, "sender")
-	content := agyMsgField(head, "content")
-	switch {
-	case strings.HasPrefix(sender, conversation+"/") && agyTaskEndedContent(content):
-		if task := strings.TrimPrefix(sender, conversation+"/"); agyTaskRe.MatchString(task) {
-			m.task = task
-		}
-	case sender == "system" && strings.Contains(content, "stopped due to server restart"):
-		if t, err := time.Parse(time.RFC3339Nano, agyMsgField(head, "timestamp")); err == nil {
-			m.restart = t
-		}
-	}
-	return m, true
-}
-
-// agyTaskEndedContent reports whether a task message's content announces that the task has ended: finished, failed,
-// canceled, killed or stopped, the ends the transcript's task list knows too (agyTaskEnd). Only the first line is
-// checked so command output after a newline cannot match.
-func agyTaskEndedContent(content string) bool {
-	if !strings.HasPrefix(content, "Task id ") {
-		return false
-	}
-	line, _, _ := strings.Cut(content, "\n")
-	return agyTaskEndIn(line) != nil
-}
-
-// agyMsgField is a string field of a message file's first bytes, read up to the cut when the file is longer: its
-// sender, timestamp and the start of its content come before the rest of a long output.
-func agyMsgField(head []byte, name string) string {
-	key := []byte(`"` + name + `":`)
-	i := bytes.Index(head, key)
-	if i < 0 {
-		return ""
-	}
-	rest := bytes.TrimLeft(head[i+len(key):], " ")
-	if len(rest) == 0 || rest[0] != '"' {
-		return ""
-	}
-	var b strings.Builder
-	for j := 1; j < len(rest); j++ {
-		c := rest[j]
-		switch {
-		case c == '"':
-			return b.String()
-		case c == '\\' && j+1 < len(rest):
-			j++
-			switch rest[j] {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			case 'r':
-				b.WriteByte('\r')
-			default:
-				b.WriteByte(rest[j]) // \" \\ \/ as themselves; \u escapes are kept as written, never needed here
-			}
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String() // cut at the read's end: what came is enough
 }
 
 // quietFor says whether the log at path has looked as it does (size, modification time) for agyInputQuiet.

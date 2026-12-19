@@ -8,9 +8,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // stateFile remembers which sessions Persona started and with which launcher. It lives in the hub's Postgres:
@@ -150,6 +154,8 @@ type sessionState struct {
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
 	DesktopPendingEffort string `json:"desktop_pending_effort,omitempty"`
+	// Queue-only seeds may retry a failed write (true) or only verify it (false). Other starts omit the flag.
+	DesktopSeedRetry *bool `json:"desktop_seed_retry,omitempty"`
 	// Tasks: the assistant conversation's background tasks and monitors running right now (node/assistant.go).
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
@@ -158,9 +164,11 @@ type sessionState struct {
 	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
 	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
-	RecoveryPending     string `json:"recovery_pending,omitempty"`
-	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
-	CompactInstructions string `json:"compact_instructions,omitempty"`
+	RecoveryPending     string                       `json:"recovery_pending,omitempty"`
+	RecoveryHookPending bool                         `json:"recovery_hook_pending,omitempty"`
+	DiscussionLedger    string                       `json:"discussion_ledger,omitempty"`
+	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
+	CompactInstructions string                       `json:"compact_instructions,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock and unattended compaction latch.
 	IdleCompaction *idleCompactionState `json:"idle_compaction,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
@@ -192,6 +200,7 @@ type sessionState struct {
 	// record so a node restart neither loses it nor carries it out without the message. Written by setPendingSwitch,
 	// which never makes a record; cleared by the start that carries it out (which writes a new record).
 	PendingSwitch *proto.PendingSwitch `json:"pending_switch,omitempty"`
+	PendingModel  *queuedModel         `json:"pending_model,omitempty"`
 	// ModelRecovery: the node's own bounded recovery has this protected conversation answering on another model, or
 	// its chain was exhausted (#7824). Node-owned state, not a user preference: it never changes the configured model
 	// and is cleared once the configured model runs again. Persisted so a node restart keeps the marker.
@@ -272,7 +281,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 		}
 		if cur, ok := s.Sessions[id]; !ok {
 			if len(v.SegmentInputs) > 0 {
-				v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
+				v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
 			}
 			if v.Guest != nil && len(v.Guest) == 0 {
 				revRoomID := cmp.Or(strings.TrimSpace(v.RevokedGuestRoomID), strings.TrimSpace(v.GuestRoomID))
@@ -296,6 +305,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.storeLocked(id, v)
 		} else {
 			cur.keepLaunchMetadata(v)
+			cur.DiscussionLedger = discussion.Reconcile(id, v.DiscussionLedger, cur.DiscussionLedger)
 			cur.SidePromoted = cur.SidePromoted || v.SidePromoted
 			if cur.SidePromoted {
 				cur.SideOf = ""
@@ -307,7 +317,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			}
 			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
-				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
+				cur.SegmentInputs = assistant.Merge(v.SegmentInputs, cur.SegmentInputs)
 			}
 			if cur.LaunchTranscript == "" {
 				cur.LaunchTranscript = v.LaunchTranscript
@@ -354,6 +364,9 @@ func (s *stateFile) merge(m map[string]sessionState) {
 }
 
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
+	if !v.CompactProfile.Known() {
+		v.CompactProfile, v.CompactInstructions = previous.CompactProfile, previous.CompactInstructions
+	}
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
 	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
@@ -466,8 +479,23 @@ func (s *stateFile) setPendingSwitch(id string, ps *proto.PendingSwitch) bool {
 		if ps != nil {
 			c := *ps
 			ps = &c
+			v.PendingModel = nil
 		}
 		v.PendingSwitch = ps
+		return true
+	})
+}
+
+// setQueuedModel writes the queue and clears a launcher pick in the same record update.
+func (s *stateFile) setQueuedModel(id string, model *queuedModel) bool {
+	return s.update(id, func(v *sessionState) bool {
+		if v.PendingModel == model {
+			return false
+		}
+		v.PendingModel = model
+		if model != nil && model.Error == "" {
+			v.PendingSwitch = nil
+		}
 		return true
 	})
 }
@@ -523,12 +551,13 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
 		cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
+		cur.PendingModel = v.PendingModel
 		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
 		cur.MCPPolicy = cloneAgentMCPPolicy(v.MCPPolicy)
 		cur.EngineRuntime = v.EngineRuntime
 		cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
 		if len(v.SegmentInputs) > 0 {
-			cur.SegmentInputs = mergeSegmentInputs(cur.SegmentInputs, v.SegmentInputs)
+			cur.SegmentInputs = assistant.Merge(cur.SegmentInputs, v.SegmentInputs)
 		}
 		v = cur
 	}
@@ -644,7 +673,7 @@ func (s *stateFile) get(id string) (sessionState, bool) {
 
 func (s *stateFile) personaStart(id string) (sessionState, bool) {
 	row, ok := s.get(id)
-	if ok && row.Launcher == "" && (isCodexWaitID(id) || isCursorSessionID(id) || row.ExternalResume) {
+	if ok && row.Launcher == "" && (isCodexWaitID(id) || cursor.EIsCursorSessionID(id) || row.ExternalResume) {
 		return sessionState{}, false // a manually discovered waiting/Cursor pane row or external stopped mode pick
 	}
 	return row, ok
@@ -659,7 +688,7 @@ func (s *stateFile) launchOrigin(id string) (owned, known bool) {
 	if s.olderStarts[id] {
 		return true, true
 	}
-	if row, ok := s.Sessions[id]; ok && (!(isCodexWaitID(id) || isCursorSessionID(id)) || row.Launcher != "") {
+	if row, ok := s.Sessions[id]; ok && (!(isCodexWaitID(id) || cursor.EIsCursorSessionID(id)) || row.Launcher != "") {
 		return !row.ExternalResume, true
 	}
 	if alias := s.startAliases[id]; alias != "" {
@@ -879,12 +908,13 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		if len(old.SegmentInputs) > 0 {
 			v.SegmentInputs = old.SegmentInputs
 		} else if len(v.SegmentInputs) > 0 {
-			v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
+			v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
 		}
 		// Owned by state.update: older process snapshots cannot replace the
 		// idle clock, the latest compaction result, or the compaction latches.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
 		v.AutomaticCompacts = old.AutomaticCompacts
+		v.DiscussionLedger = old.DiscussionLedger
 		v.CodexGoalPause = old.CodexGoalPause
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
 		v.AgyIdleCompacted = old.AgyIdleCompacted
@@ -941,7 +971,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 			v.RevokedGuestRoomID = old.RevokedGuestRoomID
 		}
 	} else if len(v.SegmentInputs) > 0 {
-		v.SegmentInputs = mergeSegmentInputs(nil, v.SegmentInputs)
+		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
 	}
 	s.indexStartAlias(id, v.LaunchTranscript)
 	s.storeLocked(id, v)

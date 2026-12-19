@@ -162,7 +162,7 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 		params["manager_id"] = m.d.opts.ManagerID
 	}
 	if m.d.config().PrivateNetwork {
-		params["private_network"] = true // office network mode: the node stops its tailcat endpoint (node/tailcatnode/tailcat.go)
+		params["private_network"] = true // office network mode: the node stops its tailcat endpoint (node/netdiag/tailcat.go)
 	}
 	// The sessions it lists however quiet are the assistant's to say (its profile); before it said, the node keeps
 	// what it has.
@@ -338,7 +338,7 @@ func (m *Machine) reconfigureClaudeDirs(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	// botmux too: this can come between the connection and its own node.configure, and the session list that follows
-	// must not be the node's first word on it (an older hub's, node/hostbotmux.go useBotmux).
+	// must not be the node's first word on it (an older hub's, node/hostbotmux_bridge.go useBotmux).
 	dirs, configured := m.claudeDirsParams(ctx)
 	if err := m.call(ctx, "node.configure", map[string]any{"claude_dirs": dirs, "claude_config_dirs": configured,
 		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": m.blockedAgentDirsParam(ctx),
@@ -348,11 +348,12 @@ func (m *Machine) reconfigureClaudeDirs(ctx context.Context) {
 		return
 	}
 	var list struct {
-		Sessions []proto.Session `json:"sessions"`
+		Sessions   []proto.Session `json:"sessions"`
+		Incomplete bool            `json:"incomplete"`
 	}
 	snapshot := new(sessionSnapshot)
 	if err := m.callWithSnapshot(ctx, "sessions.list", map[string]any{}, &list, snapshot); err == nil {
-		m.acceptSessionsList(snapshot, list.Sessions, true)
+		m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, !list.Incomplete, true)
 	}
 }
 

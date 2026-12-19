@@ -153,7 +153,7 @@ func TestCCPluginServesSessionGuards(t *testing.T) {
 			t.Fatalf("eligible kind %q was refused", kind)
 		}
 	}
-	n.procs[sidA] = &assistantProc{id: sidA}
+	n.processes.Register(sidA, "", &assistantProc{id: sidA})
 	if c := (claudeProc{SessionID: sidA, Kind: "interactive"}); ccPluginServes(n, c) || n.ccPluginServesPermissions(c) {
 		t.Fatal("Assistant admitted by the manual-session fallback")
 	}
@@ -429,10 +429,6 @@ func TestCCPluginClassicPassedOverDisablesPermissionBridge(t *testing.T) {
 	if n.ccPluginPermissionsCapable(sidA, os.Getpid()) {
 		t.Fatal("passed-over plugin still permissionsCapable")
 	}
-	s := byID(listSessions(t, n))[sidA]
-	if s.Capabilities == nil || s.Capabilities.Approve || s.AttentionReason != proto.AttentionClaudePluginPassedOver {
-		t.Fatalf("passed-over desktop row: %+v caps=%+v", s, s.Capabilities)
-	}
 	select {
 	case got := <-permDone:
 		if got.status != http.StatusOK || got.out["action"] != "passthrough" {
@@ -442,6 +438,10 @@ func TestCCPluginClassicPassedOverDisablesPermissionBridge(t *testing.T) {
 		t.Fatal("active plugin permission card did not end on pass-over")
 	}
 	waitFor(t, "active card cancelled on pass-over", func() bool { _, cancelled, _ := h.counts(); return cancelled == 1 })
+	s := byID(listSessions(t, n))[sidA]
+	if s.Capabilities == nil || s.Capabilities.Approve || s.AttentionReason != proto.AttentionClaudePluginPassedOver {
+		t.Fatalf("passed-over desktop row: %+v caps=%+v", s, s.Capabilities)
+	}
 
 	// Even a direct permission call cannot create a card after the plugin reported the pass-over.
 	status, out = pluginPost(t, c, "permission", map[string]any{
@@ -523,15 +523,12 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 	}
 	// Resolve in the gap between renewal polls; the next poll must immediately return the cached decision.
 	close(release)
-	key := ccPluginPermID{sessionID: sidA, pid: os.Getpid(), reqID: "req-bash-renew"}
 	waitFor(t, "perm entry settled", func() bool {
-		n.ccPlugins.mu.Lock()
-		e := n.ccPlugins.perms[key]
-		n.ccPlugins.mu.Unlock()
+		e := n.ccPlugins.permEntryForTest(sidA, os.Getpid(), "req-bash-renew")
 		if e == nil {
 			return false
 		}
-		_, _, done := e.outcome()
+		_, _, done := e.Outcome()
 		return done
 	})
 	status, out := pluginPost(t, c, "permission", permReq)
@@ -1025,9 +1022,7 @@ func TestCCPluginPermissionDedupWithHookDecidedAndOutsideAskAndDesktopPersonOnly
 }
 
 func TestCCPluginPermissionIdleAbandonmentCancelsCard(t *testing.T) {
-	oldIdle := ccPluginPermIdleTTL
-	ccPluginPermIdleTTL = 120 * time.Millisecond
-	t.Cleanup(func() { ccPluginPermIdleTTL = oldIdle })
+	t.Cleanup(setPermIdleTTLForTest(120 * time.Millisecond))
 
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
