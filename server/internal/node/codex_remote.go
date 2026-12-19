@@ -878,8 +878,10 @@ func (n *Node) codexSourceOwner(src codexSource) (*codexRemote, remoteThread, er
 		t, ok := c.threads[src.thread]
 		ready := c.ready
 		provisional := t.provisional
+		// c.wire is published under c.mu in run(); snapshot it under the same lock so the fact cannot race startup.
+		hasWire := c.wire != nil
 		c.mu.Unlock()
-		facts = append(facts, codexdaemon.NewRemoteOwnerFact(c.spec.ID, src.home, ok, ready, ready && c.wire != nil, provisional, false))
+		facts = append(facts, codexdaemon.NewRemoteOwnerFact(c.spec.ID, src.home, ok, ready, ready && hasWire, provisional, false))
 		if ready && ok && !provisional {
 			qualifying = append(qualifying, c)
 			if owner == nil {
