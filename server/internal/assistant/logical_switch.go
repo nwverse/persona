@@ -356,13 +356,9 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if !known && !p.AllowOfflineSource || known && (!row.Assistant || row.PaneID != "") {
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
-	if p.Carry.Valid() {
+	if p.Carry.Valid() { // settled offline/placeholder sources may rotate (#35614); unknown stays fail-closed
 		cfg := s.settings(ctx)
 		_, guest, guestErr := s.guestOf(ctx, machine, id)
-		// A settled offline source (including the logical placeholder projected when its active physical segment is
-		// not listed) is still a valid rotation source: the new segment does not resume the old process, and the
-		// handoff degrades to persisted history when the source is unreachable. Only an unknown state stays
-		// fail-closed, because it may hold an unconfirmed turn or decision.
 		if guestErr != nil || guest || id == cfg.Main || id == cfg.BackgroundSupervisor || row.Archived || row.IsDeleted() ||
 			row.Status == proto.StatusUnknown {
 			return nil, logicalRefusal(ctx, "unavailable")
