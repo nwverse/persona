@@ -325,6 +325,7 @@ type Cache struct {
 	generation uint64
 	total      int
 	clock      int64
+	reads      readFlights
 }
 
 // BeginRead mints the ticket a remote read must carry back to StoreRead / StaleRead.
