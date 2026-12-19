@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -114,9 +115,11 @@ func TestRuntimeRefusingToLoadASessionStillOwnsIt(t *testing.T) {
 	}
 }
 
-// A session of a runtime that has gone (DSH closed) is refused with a reason, not resumed in herdr.
+// A session of a runtime that has gone (DSH closed) is refused with a reason, not resumed in herdr: right after it left
+// it is said to be restarting, to be tried again in a few seconds; once it is away for longer, not to run (#35543).
 func TestRuntimeAwaySessionIsRefusedNotResumed(t *testing.T) {
 	n, _ := runtimeNode(t)
+	n.runtimes.rejoins = runtimeextras.NewRejoins(time.Now().Add(-time.Hour)) // the runtime socket opened long ago
 	host := dialRuntime(t, n, dshHello())
 	const id = "0a000000-0000-4000-8000-0000000000a1"
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "done"}}})
@@ -125,11 +128,16 @@ func TestRuntimeAwaySessionIsRefusedNotResumed(t *testing.T) {
 	waitFor(t, "gone", func() bool { _, ok := listed(t, n)[id]; return !ok })
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "hi", "client_msg_id": "m-6"})
 	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != "runtime_away" || !strings.Contains(re.Message, "DSH 没有连上") || strings.Contains(re.Message, "herdr") {
+	if !errors.As(err, &re) || re.Code != "runtime_away" || !strings.Contains(re.Message, "DSH 正在重启") || strings.Contains(re.Message, "herdr") {
 		t.Fatalf("got %v", err)
 	}
 	if !strings.Contains(string(re.Data), `"none"`) {
 		t.Fatalf("data %s", re.Data)
+	}
+	n.runtimes.rejoins = runtimeextras.NewRejoins(time.Now().Add(-time.Hour)) // as if it left long ago
+	_, err = nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "hi", "client_msg_id": "m-7"})
+	if !errors.As(err, &re) || re.Code != "runtime_away" || !strings.Contains(re.Message, "DSH 没有连上这台电脑上的 Persona") {
+		t.Fatalf("away for longer: %v", err)
 	}
 	// Unwatching stays quiet.
 	if _, err := nodeCall(t, n, "session.unwatch", map[string]any{"session_id": id}); err != nil {
