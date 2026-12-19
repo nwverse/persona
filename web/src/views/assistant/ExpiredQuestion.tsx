@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { decisionLaterKey } from "../../lib/assistant-entries";
-import { acceptBrief, later } from "../../lib/feed";
+import { acceptBrief } from "../../lib/feed";
 import { recordedRefusal } from "../../lib/answer-taken";
 import { openTask } from "../../lib/handoff";
 import { refreshTodos } from "../../lib/store";
@@ -12,7 +11,15 @@ import { Button, toast } from "../../ui/atoms";
 import { QuestionCard } from "../chat/Interactions";
 
 /** Reuse the original question form, but return answers through the to-do's late-decision path. */
-export function ExpiredQuestion({ todo, ask, rowKey }: { todo: Todo; ask: TodoAsk; rowKey?: string }) {
+export function ExpiredQuestion({
+  todo, ask, rowKey, onLater, laterBusy = false, laterDisabled = false,
+}: {
+  todo: Todo; ask: TodoAsk; rowKey?: string;
+  /** Persisted deferral supplied by the caller (the manager-backed decision-later flow). Omitted where Later is not offered, leaving only Other. */
+  onLater?: () => void;
+  laterBusy?: boolean;
+  laterDisabled?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [recorded, setRecorded] = useState(false);
   const ix: Interaction = {
@@ -44,7 +51,7 @@ export function ExpiredQuestion({ todo, ask, rowKey }: { todo: Todo; ask: TodoAs
       ? <p className="text-sm text-ink-2">{t("assistant-decisionrow.answer_recorded")}</p>
       : <QuestionCard ix={ix} canApprove onAnswer={answer} />}
     <div className="flex items-center gap-2">
-      <Button disabled={busy} onClick={() => later(decisionLaterKey(todo))}>{t("assistant-task-actions.later")}</Button>
+      {onLater && <Button className="min-h-11" busy={laterBusy} disabled={busy || laterDisabled} onClick={onLater} testId="decision-later">{t("assistant-task-actions.later")}</Button>}
       <Button disabled={busy} onClick={() => openTask(todo.id)}>{t("assistant-decisionrow.another")}</Button>
     </div>
   </div>;
