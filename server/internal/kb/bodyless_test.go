@@ -1,6 +1,9 @@
 package kb
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestBodylessItemsFilterUsesMetadataAndMemo(t *testing.T) {
 	st := metaCacheTestStore(t)
@@ -18,11 +21,11 @@ func TestBodylessItemsFilterUsesMetadataAndMemo(t *testing.T) {
 	st.itemFullReads.Store(0)
 	e := &Engine{Store: st}
 	hideCalls := 0
-	filter := BodylessFilter{Hide: func(sensitive bool, category string) bool {
+	hide := func(sensitive bool, category string) bool {
 		hideCalls++
 		return sensitive && category == "health"
-	}}
-	got := e.BodylessItemsFiltered([]string{KindDoc}, "", 10, filter)
+	}
+	got := e.BodylessItemsFiltered([]string{KindDoc}, "", 10, time.Time{}, hide)
 	if len(got) != 2 {
 		t.Fatalf("visible bodyless items = %d, want 2", len(got))
 	}
@@ -36,12 +39,12 @@ func TestBodylessItemsFilterUsesMetadataAndMemo(t *testing.T) {
 	// Repeated evaluation of one request's kind/id reuses its memoized visibility decision.
 	var memo VisibilityMemo
 	calls := 0
-	memoFilter := BodylessFilter{Hide: func(bool, string) bool {
+	filter := bodylessFilter{hide: func(bool, string) bool {
 		calls++
 		return false
 	}}
 	it := &Item{Kind: KindDoc, ID: "one"}
-	if !memoFilter.allows(KindDoc, it, &memo) || !memoFilter.allows(KindDoc, it, &memo) {
+	if !filter.allows(KindDoc, it, &memo) || !filter.allows(KindDoc, it, &memo) {
 		t.Fatal("item unexpectedly hidden")
 	}
 	if calls != 1 || memo.Len() != 1 {

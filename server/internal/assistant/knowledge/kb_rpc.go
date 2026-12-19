@@ -268,8 +268,7 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 		return nil, kbRPCError(err)
 	}
 	hider := &grantHider{grant: c.kbRPCReaderGrant(ctx)}
-	found := e.BodylessItemsFiltered(kinds, strings.TrimSpace(p.ExcludeSource), p.Limit,
-		kb.BodylessFilter{ObservedSince: observedSince, Hide: hider.entryHidden})
+	found := e.BodylessItemsFiltered(kinds, strings.TrimSpace(p.ExcludeSource), p.Limit, observedSince, hider.entryHidden)
 	out := make([]assistantwire.KBBodylessItem, 0, len(found))
 	for _, it := range found {
 		row := assistantwire.KBBodylessItem{

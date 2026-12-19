@@ -259,14 +259,16 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 // Unlike List, untitled stubs (such as link stubs written by noteDoc) are included. Results are ordered newest first
 // (At, falling back to Seen) and capped at limit.
 func (e *Engine) BodylessItems(kinds []string, excludeSource string, limit int) []*Item {
-	return e.BodylessItemsFiltered(kinds, excludeSource, limit, BodylessFilter{})
+	return e.BodylessItemsFiltered(kinds, excludeSource, limit, time.Time{}, nil)
 }
 
 // BodylessItemsFiltered is BodylessItems with visibility and observation-time filtering applied before the cap.
-func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, limit int, filter BodylessFilter) []*Item {
+func (e *Engine) BodylessItemsFiltered(kinds []string, excludeSource string, limit int, observedSince time.Time,
+	hide func(sensitive bool, category string) bool) []*Item {
 	if limit <= 0 {
 		return nil
 	}
+	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
 	var memo VisibilityMemo
 	var out []*Item
