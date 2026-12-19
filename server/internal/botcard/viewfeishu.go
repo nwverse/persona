@@ -2,6 +2,7 @@ package botcard
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -51,11 +52,22 @@ const (
 // Feishu elements. The parts slot straight into RenderAnswer's part stream: the Lark sender builds
 // them with the same card/fallback path as prose parts, and the last part carries the answer foot.
 // Fences that are incomplete, beyond the shared three-block cap, invalid, or have no faithfully
-// native component are skipped (PersonaCards already wrote their fallback into the prose).
-func PersonaViewParts(md string, lang i18n.Lang) []AnswerPart {
+// native component are skipped (PersonaCards already wrote their fallback into the prose). scope
+// signs the reply buttons for one exact owner-DM conversation; nil emits no pvact buttons. A non-nil
+// uploader renders diagrams as PNG images through this request's ctx; render/upload errors fail open.
+func PersonaViewParts(ctx context.Context, md string, lang i18n.Lang, scope *PVactScope, up DiagramImageUploader) []AnswerPart {
+	return personaViewParts(ctx, md, lang, scope, up, PersonaViewPartsMax)
+}
+
+// personaViewParts stops at max parts so a caller with fewer free card slots never
+// rasterizes and uploads a diagram it is about to discard.
+func personaViewParts(ctx context.Context, md string, lang i18n.Lang, scope *PVactScope, up DiagramImageUploader, max int) []AnswerPart {
 	blocks := wire.AssistantViewBlocks(md)
-	parts := make([]AnswerPart, 0, min(PersonaViewPartsMax, len(blocks)))
+	parts := make([]AnswerPart, 0, min(max, len(blocks)))
 	for _, blk := range blocks {
+		if len(parts) >= max {
+			break
+		}
 		if blk.Language != "persona-view" {
 			continue // legacy persona-card keeps its sparkline/table text rendering
 		}
@@ -63,7 +75,7 @@ func PersonaViewParts(md string, lang i18n.Lang) []AnswerPart {
 		if err != nil {
 			continue
 		}
-		els := ViewFeishuElementsLang(v, lang)
+		els := viewFeishuElementsLangWithDiagramUploader(ctx, v, lang, up, scope)
 		if len(els) == 0 {
 			continue
 		}
@@ -85,19 +97,15 @@ func PersonaViewParts(md string, lang i18n.Lang) []AnswerPart {
 // AppendCompanionParts appends native persona-view parts to a rendered answer while keeping the
 // total number of parts within maxTotal: the prose keeps its full budget and companions fill only
 // the slots the prose did not use, so a long prose answer is never clipped to make room.
-func AppendCompanionParts(a Answer, md string, maxTotal int, lang i18n.Lang) Answer {
+func AppendCompanionParts(ctx context.Context, a Answer, md string, maxTotal int, lang i18n.Lang, scope *PVactScope, up DiagramImageUploader) Answer {
 	if maxTotal <= 0 {
 		return a
 	}
-	visuals := PersonaViewParts(md, lang)
 	room := maxTotal - len(a.Parts)
 	if room <= 0 {
-		return a
+		return a // prose already filled every slot: no render, no upload
 	}
-	if len(visuals) > room {
-		visuals = visuals[:room]
-	}
-	a.Parts = append(a.Parts, visuals...)
+	a.Parts = append(a.Parts, personaViewParts(ctx, md, lang, scope, up, min(room, PersonaViewPartsMax))...)
 	return a
 }
 
@@ -127,7 +135,7 @@ func ViewFeishuCard(v *wire.View) *Card {
 	if v == nil {
 		return nil
 	}
-	els := ViewFeishuElements(v)
+	els := ViewFeishuElements(v, nil)
 	if len(els) == 0 {
 		return nil
 	}
@@ -139,48 +147,88 @@ func ViewFeishuCard(v *wire.View) *Card {
 
 // ViewFeishuElements returns the native Feishu elements for v's sections in document order,
 // bounded by component, table-count and byte budgets (Chinese-default for direct callers/tests).
-func ViewFeishuElements(v *wire.View) []any {
-	return ViewFeishuElementsLang(v, i18n.ZhHans)
+func ViewFeishuElements(v *wire.View, scope *PVactScope) []any {
+	return ViewFeishuElementsLang(v, i18n.ZhHans, scope)
 }
 
 // ViewFeishuElementsLang is ViewFeishuElements with the chat language used for synthesized labels.
-func ViewFeishuElementsLang(v *wire.View, lang i18n.Lang) []any {
+func ViewFeishuElementsLang(v *wire.View, lang i18n.Lang, scope *PVactScope) []any {
+	return viewFeishuElementsLang(v, lang, nil, scope)
+}
+
+// ViewFeishuElementsLangWithDiagramUploader compiles like ViewFeishuElementsLang
+// but rasterizes each static diagram and uploads the PNG through up, emitting a
+// Feishu img element. botport.Bot (and feishubot.Client) satisfy
+// DiagramImageUploader. A render/upload failure omits just that diagram
+// fail-open. A nil uploader falls back to the hook/default behavior; the answer
+// path uses the scoped variant below, which never consults the global hook.
+func ViewFeishuElementsLangWithDiagramUploader(ctx context.Context, v *wire.View, lang i18n.Lang, up DiagramImageUploader) []any {
+	if up == nil {
+		return ViewFeishuElementsLang(v, lang, nil)
+	}
+	return viewFeishuElementsLangWithDiagramUploader(ctx, v, lang, up, nil)
+}
+
+// viewFeishuElementsLangWithDiagramUploader keeps the owner-DM action scope while
+// adding the request-scoped diagram resolver to the shared compiler loop. A nil
+// uploader (/read, group, topic, push, digest) resolves every diagram to nothing
+// rather than to the package-global hook, so those answers cannot touch global
+// state even if another caller registers one.
+func viewFeishuElementsLangWithDiagramUploader(ctx context.Context, v *wire.View, lang i18n.Lang, up DiagramImageUploader, scope *PVactScope) []any {
+	return viewFeishuElementsLang(v, lang, func(e *wire.Component) []any {
+		if up == nil {
+			return nil
+		}
+		el, err := DiagramImageElement(ctx, e, up)
+		if err != nil || el == nil {
+			return nil
+		}
+		return []any{el}
+	}, scope)
+}
+
+// viewFeishuElementsLang is the shared compiler loop. resolveDiagram, when
+// non-nil, handles diagram components (render+upload); otherwise the package-level
+// DiagramImageHook is consulted. scope controls owner-DM pvact action buttons.
+func viewFeishuElementsLang(v *wire.View, lang i18n.Lang, resolveDiagram func(*wire.Component) []any, scope *PVactScope) []any {
 	if v == nil {
 		return nil
 	}
 	b := &feishuBudget{}
 	var out []any
 	for _, sec := range v.Sections {
+		if b.full() {
+			break // nothing more can be accepted: do not render/upload the rest
+		}
 		if !staticVisible(sec.Visible) {
 			continue // hidden or expression-bound: not statically renderable
-		}
-		// Compile children first so a section whose items are all unsupported gets no title.
-		var secEls []any
-		for i := range sec.Items {
-			if !componentStatic(&sec.Items[i]) {
-				continue
-			}
-			secEls = append(secEls, viewItemElementsLang(&sec.Items[i], lang)...)
-		}
-		if len(secEls) == 0 {
-			continue
 		}
 		var titleEl any
 		if title := strings.TrimSpace(sec.Title); title != "" {
 			titleEl = map[string]any{"tag": "markdown", "content": "**" + CardMarkdown(clipRunes(title, answerMaxTitle)) + "**"}
 		}
-		// Fit title + children against a probe copy so a title is never left orphaned when the
-		// budget rejects every child.
+		// Fit the title first against a probe copy so a title is never left orphaned when
+		// the budget rejects every child. Children are then compiled and fitted in one
+		// pass: a full probe stops the loop, so items that could never be accepted are
+		// not rendered or uploaded either.
 		probe := *b
 		titleOK := titleEl != nil && probe.fit(titleEl)
 		if titleOK {
 			probe.add(titleEl)
 		}
 		var accepted []any
-		for _, el := range secEls {
-			if probe.fit(el) {
-				probe.add(el)
-				accepted = append(accepted, el)
+		for i := range sec.Items {
+			if probe.full() {
+				break
+			}
+			if !componentStatic(&sec.Items[i]) {
+				continue
+			}
+			for _, el := range viewItemElementsLangWith(&sec.Items[i], lang, resolveDiagram) {
+				if probe.fit(el) {
+					probe.add(el)
+					accepted = append(accepted, el)
+				}
 			}
 		}
 		if len(accepted) == 0 {
@@ -193,6 +241,18 @@ func ViewFeishuElementsLang(v *wire.View, lang i18n.Lang) []any {
 		for _, el := range accepted {
 			b.add(el)
 			out = append(out, el)
+		}
+	}
+	// Reply actions become native Card 2.0 callback buttons (viewactions.go). They are added last and only when the
+	// remaining component/byte budget fits; a view with no reply actions or no signing scope adds nothing. The row is
+	// trimmed to the bytes still available so it is not dropped whole after a large chart/table.
+	if scope != nil {
+		if room := viewFeishuMaxBytes - b.bytes; room > 0 {
+			rowMax := min(viewFeishuMaxElementBytes, room)
+			if row := ViewActionButtonRow(v, scope, rowMax); row != nil && b.fit(row) {
+				b.add(row)
+				out = append(out, row)
+			}
 		}
 	}
 	return out
@@ -218,6 +278,15 @@ func (b *feishuBudget) fit(el any) bool {
 	c := CountComponents([]any{el})
 	n := elementBytes(el)
 	return b.comps+c <= viewFeishuMaxComponents && b.bytes+n <= viewFeishuMaxBytes
+}
+
+// full reports that the committed budget leaves no room for another element, so
+// the compiler can stop instead of rendering and uploading diagrams it would drop.
+// The table cap is deliberately not part of this: non-table elements still fit
+// when every table slot is used, so counting tables here would drop valid prose,
+// KPI, chart and image sections.
+func (b *feishuBudget) full() bool {
+	return b.comps >= viewFeishuMaxComponents || b.bytes >= viewFeishuMaxBytes
 }
 
 func (b *feishuBudget) add(el any) {
@@ -263,7 +332,10 @@ func staticVisible(raw *json.RawMessage) bool {
 }
 
 // componentStatic reports whether a component carries no expression binding that Feishu cannot
-// evaluate. Literal components pass; bound fields/actions do not.
+// evaluate. Literal components pass; bound fields/actions do not. Diagram nodes carry their own
+// Bindable* fields (coordinates, colors, text, ...) that are not covered by the component-level
+// Bind/Bindings maps, so they are walked recursively: an $expr inside a diagram would otherwise
+// rasterize to zero coordinates or empty text instead of being skipped faithfully.
 func componentStatic(e *wire.Component) bool {
 	if e == nil {
 		return false
@@ -274,7 +346,41 @@ func componentStatic(e *wire.Component) bool {
 	if strings.TrimSpace(e.Bind) != "" || len(e.Bindings) > 0 {
 		return false
 	}
+	if e.Type == wire.ComponentDiagram && !diagramNodesStatic(e.DiagramNodes) {
+		return false
+	}
 	return true
+}
+
+// diagramNodesStatic reports whether every bindable field in the diagram tree
+// is a static literal. An object in a Bindable* slot is an {"$expr": ...}
+// binding (the wire schema allows only a scalar literal or that object).
+func diagramNodesStatic(nodes []wire.DiagramNode) bool {
+	for i := range nodes {
+		n := &nodes[i]
+		if bindableExpr(n.X) || bindableExpr(n.Y) || bindableExpr(n.X2) || bindableExpr(n.Y2) ||
+			bindableExpr(n.W) || bindableExpr(n.H) || bindableExpr(n.R) || bindableExpr(n.Rx) ||
+			bindableExpr(n.StrokeWidth) || bindableExpr(n.Opacity) ||
+			bindableExpr(n.Text) || bindableExpr(n.FillColor) || bindableExpr(n.StrokeColor) ||
+			bindableExpr(n.FillTone) || bindableExpr(n.StrokeTone) {
+			return false
+		}
+		if !diagramNodesStatic(n.Children) {
+			return false
+		}
+	}
+	return true
+}
+
+// bindableExpr reports whether a Bindable* raw value is an expression object.
+// The wire Bindable* types are aliases of json.RawMessage, so one pointer
+// signature covers number/string/color/tone slots.
+func bindableExpr(raw *json.RawMessage) bool {
+	if raw == nil {
+		return false
+	}
+	t := bytes.TrimSpace(*raw)
+	return len(t) > 0 && t[0] == '{'
 }
 
 func viewItemElements(e *wire.Component) []any {
@@ -282,6 +388,10 @@ func viewItemElements(e *wire.Component) []any {
 }
 
 func viewItemElementsLang(e *wire.Component, lang i18n.Lang) []any {
+	return viewItemElementsLangWith(e, lang, nil)
+}
+
+func viewItemElementsLangWith(e *wire.Component, lang i18n.Lang, resolveDiagram func(*wire.Component) []any) []any {
 	if e == nil {
 		return nil
 	}
@@ -315,6 +425,15 @@ func viewItemElementsLang(e *wire.Component, lang i18n.Lang) []any {
 		return viewChartElements(e, lang)
 	case wire.ComponentTable:
 		return viewTableElements(e)
+	case wire.ComponentDiagram:
+		// Feishu cards cannot draw SVG primitives. A per-call upload resolver
+		// (ViewFeishuElementsLangWithDiagramUploader) wins; otherwise the
+		// optional DiagramImageHook seam is consulted. With neither, the
+		// diagram is omitted, preserving prior output.
+		if resolveDiagram != nil {
+			return resolveDiagram(e)
+		}
+		return viewDiagramImageElements(e)
 	default:
 		return nil
 	}

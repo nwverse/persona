@@ -21,12 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
-	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/captures"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
@@ -564,7 +564,7 @@ type Service struct {
 	convAttention convAttentionComponentRef // the main conversation's silent-round unread cache (convattention_wire.go)
 	nextSug       suggestNextRef            // the hub-made next-message suggestions (suggestnext_wire.go)
 	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
-	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
+	qTimeout      cardpolicy.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches
 	// (convswitch_wire.go: convswitch() reads it, and makes it for a Service a test builds as a literal).
 	convswitchComponent atomic.Pointer[convswitch.Component]
@@ -1228,6 +1228,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if channelStart && method == DeviceAssistantSend {
 		a.issued = true
 	}
+	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
+		attempted.Store(true)
+	}
 	res, err := s.callDevice(cctx, p)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
@@ -1553,12 +1556,15 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	origins, ok := s.conversationOrigins()
 	partial = partial || !ok
 	for id, o := range origins {
+		if cur := views[id]; cur != nil && cur.MachineID != "" && o.machine != "" && !s.sameMachine(cur.MachineID, o.machine) {
+			continue
+		}
 		v := view(id, o.machine)
 		v.Origin, v.OriginRef, v.OpenedBy = o.origin, o.ref, o.ext
-		// Inbox processing belongs to its item, not Recent. Keep the transcript reachable through the item and
-		// archived history, including after an instruction or a restart, without changing its saved origin.
+		// Inbox processing belongs to its item, not Recent; keep it archived without changing saved origin.
 		v.Archived = o.origin == OriginInbox && id != cfg.Main
 	}
+	partial = !s.origins.extAgents.OverlaySessionViews(ctx, s.store(), s.logf, views, s.sameMachine) || partial
 	for id, machine := range archived {
 		view(id, machine).Archived = true
 	}
@@ -1666,6 +1672,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
+	wasFolded := countEngagement && s.agentPrefs().IsFolded(r.MachineID, r.SessionID)
 	if countEngagement {
 		s.recordSessionUserMessage(ctx, r.MachineID, r.SessionID)
 	}
@@ -1695,7 +1702,8 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.withdrawWaitingCards(r.SessionID)
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
-	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() || s.agentPrefs().HideBackgroundUnread() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
+	dropped, promoted := s.suggestDrop(r.MachineID, r.SessionID), s.agentPrefs().PromoteCaptured(ctx, r.MachineID, r.SessionID, wasFolded)
+	if dropped || promoted || s.supervisedQuietUnreadEnabled() || s.agentPrefs().UnreadQuietPolicy().Any() { // a message went in: its suggestion is spent (suggest_next.go) and quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
 	s.userSpoke(r.SessionID, clientMsgID)

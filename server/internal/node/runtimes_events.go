@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -42,6 +43,10 @@ func (n *Node) modelQueuePane(id, pane, agent string) bool {
 func (n *Node) terminalModelQueueRow(s *proto.Session) {
 	if s.SourceKind != "" || s.Assistant || s.Archived || s.IsSubagent || s.Starting ||
 		s.Status == proto.StatusOffline || !n.modelQueuePane(s.SessionID, s.PaneID, s.Agent) {
+		return
+	}
+	// The apply path refuses guests (model_switch.go): a guest row never advertises a queue that cannot be applied.
+	if isGuest, _, _, _, _ := n.guestSessionInfoFast(s.SessionID, s.Cwd); isGuest {
 		return
 	}
 	caps := proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true, Terminal: true}
@@ -1017,8 +1022,8 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 	if strings.TrimSpace(ix.AlwaysLabel) == "" || toolName == "" || len(ix.Fields) > 0 || inSpace {
 		return nil
 	}
-	if rt == cursorACPRuntimeID {
-		return cursorACPAlwaysKeys(toolName, ix.ToolInput, ix.Cwd, n.home, n.assistantOrigin(assistantSid))
+	if rt == cursor.ECursorACPRuntimeID {
+		return cursor.ECursorACPAlwaysKeys(toolName, ix.ToolInput, ix.Cwd, n.home, n.assistantOrigin(assistantSid))
 	}
 	if strings.EqualFold(toolName, "Bash") && n.assistantOrigin(assistantSid) == originInbox {
 		return nil
