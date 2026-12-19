@@ -5,6 +5,7 @@
 package radarview
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,6 +14,48 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
+
+// AckRequest is a validated explicit radar-acknowledgement tool call.
+type AckRequest struct {
+	TaskID     string
+	Note       string
+	Kind       assistantwire.RadarAlertKind
+	Occurrence time.Time
+}
+
+// ParseAckArgs rejects mixed routine edits and standalone notes before any scheduler state is read.
+func ParseAckArgs(raw json.RawMessage) (AckRequest, error) {
+	var in struct {
+		ID       string `json:"id"`
+		AckAlert string `json:"ack_alert"`
+		AckNote  string `json:"ack_note"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return AckRequest{}, err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return AckRequest{}, err
+	}
+	for key := range keys {
+		switch key {
+		case "id", "ack_alert", "ack_note":
+		default:
+			return AckRequest{}, fmt.Errorf("ack_alert cannot be mixed with routine edits; send only id, ack_alert and optional ack_note")
+		}
+	}
+	if strings.TrimSpace(in.AckAlert) == "" {
+		return AckRequest{}, fmt.Errorf("ack_note requires ack_alert")
+	}
+	if strings.TrimSpace(in.ID) == "" {
+		return AckRequest{}, fmt.Errorf("ack_alert requires the routine id")
+	}
+	kind, occurrence, ok := ParseAlertID(in.AckAlert)
+	if !ok {
+		return AckRequest{}, fmt.Errorf("ack_alert must be the alert_id shown in the radar row")
+	}
+	return AckRequest{TaskID: strings.TrimSpace(in.ID), Note: strings.TrimSpace(in.AckNote), Kind: kind, Occurrence: occurrence}, nil
+}
 
 // Observations renders unresolved schedule failures as failed job rows. AddRadar supplies the visibility filter.
 func Observations(failures []assistantwire.ScheduleRadarFailure, todo func(string) (assistantwire.ScheduleRadarTodo, bool),
@@ -96,9 +139,11 @@ func NewAck(occurrence, now time.Time, by, note string) *assistantwire.ScheduleR
 	return ack
 }
 
-// Acknowledged reports whether an occurrence at or before the explicit clear is suppressed.
+// Acknowledged reports whether the occurrence is at or before the specific alert the supervisor confirmed. The
+// acknowledgement's wall-clock time is deliberately not the high-water mark: a stale alert id must not hide a
+// different failure that appeared after that alert but before the supervisor acted.
 func Acknowledged(ack *assistantwire.ScheduleRadarAck, at time.Time) bool {
-	return ack != nil && !ack.At.IsZero() && at.Unix() <= ack.At.Unix()
+	return ack != nil && !ack.AlertAt.IsZero() && at.Unix() <= ack.AlertAt.Unix()
 }
 
 // FailureReason maps raw provider and launcher errors to a stable, safe class.

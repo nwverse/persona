@@ -38,7 +38,14 @@ func scheduleRunAt(run schedule.ScheduleRun) time.Time {
 
 func genericMissedSkip(run schedule.ScheduleRun) bool {
 	return run.Status == schedule.RunSkipped && !run.Manual && !run.ConditionSkipped && !run.OwnerSkipped &&
-		!run.NotReady && !run.Ended && !run.Quiet
+		!run.NotReady && !run.Ended && !run.Quiet && !run.BusySkipped
+}
+
+func missedOccurrenceAt(run schedule.ScheduleRun) time.Time {
+	if !run.Due.IsZero() {
+		return run.Due
+	}
+	return scheduleRunAt(run)
 }
 
 func missedRoutineGrace(task schedule.Task) time.Duration {
@@ -122,20 +129,19 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 		if cursor.IsZero() {
 			continue
 		}
+		cursor = maxTime(cursor, task.FailureBackoffUntil)
+		cursor = maxTime(cursor, task.EmptyAnswerUntil)
 		due := task.Next(cursor, now.Location())
 		if due.IsZero() || due.After(now.Add(-missedRoutineGrace(task))) || !task.Until.IsZero() && !due.Before(task.Until) {
 			// No overdue expected occurrence. A scheduler-recorded miss is still current until a later run starts.
-			if e == nil || !genericMissedSkip(e.latest) || radarview.Acknowledged(task.RadarMissedAck, e.latestAt) {
+			if e == nil || !genericMissedSkip(e.latest) {
 				continue
 			}
-			if e.latestAt.Before(now.Add(-missedRoutineHistory)) {
+			latestAt := missedOccurrenceAt(e.latest)
+			if radarview.Acknowledged(task.RadarMissedAck, latestAt) || e.latestAt.Before(now.Add(-missedRoutineHistory)) {
 				continue
 			}
-			at := e.latest.Due
-			if at.IsZero() {
-				at = e.latestAt
-			}
-			out = append(out, missedFailure(task, e.latest, at, max(1, e.missedCount)))
+			out = append(out, missedFailure(task, e.latest, latestAt, max(1, e.missedCount)))
 			continue
 		}
 		if !task.SkipNextAt.IsZero() && task.SkipNextAt.Unix() == due.Unix() {
@@ -145,16 +151,12 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 			continue
 		}
 		if e != nil && !e.lastMissed.IsZero() && now.Sub(e.lastMissed) < missedRoutineCooldown && due.After(e.lastMissed) {
-			// Keep the already-recorded outage as one stable row instead of replacing it with every newer occurrence.
-			if !genericMissedSkip(e.latest) || radarview.Acknowledged(task.RadarMissedAck, e.latestAt) {
+			latestAt := missedOccurrenceAt(e.latest)
+			if genericMissedSkip(e.latest) && !radarview.Acknowledged(task.RadarMissedAck, latestAt) {
+				// Keep the unacknowledged recorded outage as one stable row instead of replacing it with every newer occurrence.
+				out = append(out, missedFailure(task, e.latest, latestAt, max(1, e.missedCount)))
 				continue
 			}
-			at := e.latest.Due
-			if at.IsZero() {
-				at = e.latestAt
-			}
-			out = append(out, missedFailure(task, e.latest, at, max(1, e.missedCount)))
-			continue
 		}
 		out = append(out, missedFailure(task, schedule.ScheduleRun{}, due, 1))
 	}
@@ -171,10 +173,13 @@ func missedRoutineFailures(tasks []schedule.Task, runs []schedule.ScheduleRun, s
 // StatusRun still names the previous outcome and no run history starts at LastRun. Active attempts are filtered by
 // sending/unresolved evidence before this helper. The previous outcome's start locates the owed calendar occurrence.
 func unrecordedStartDue(task schedule.Task, e *routineRunEvidence, now time.Time) (time.Time, bool) {
-	if task.StatusRun.IsZero() || !task.LastRun.After(task.StatusRun) || e != nil && !e.latestAt.Before(task.LastRun) {
+	baseline := maxTime(task.StatusRun, maxTime(task.ArmedAt, task.CreatedAt))
+	if baseline.IsZero() || !task.LastRun.After(baseline) || e != nil && !e.latestAt.Before(task.LastRun) {
 		return time.Time{}, false
 	}
-	due := task.Next(task.StatusRun, now.Location())
+	baseline = maxTime(baseline, task.FailureBackoffUntil)
+	baseline = maxTime(baseline, task.EmptyAnswerUntil)
+	due := task.Next(baseline, now.Location())
 	if due.IsZero() || due.After(task.LastRun) || due.After(now.Add(-missedRoutineGrace(task))) ||
 		!task.Until.IsZero() && !due.Before(task.Until) || radarview.Acknowledged(task.RadarMissedAck, due) {
 		return time.Time{}, false

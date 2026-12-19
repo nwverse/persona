@@ -443,7 +443,8 @@ type ScheduleRun struct {
 	RunIfError            string                         `json:"run_if_error,omitempty"`
 	ConditionSkipped      bool                           `json:"condition_skipped,omitempty"`
 	OwnerSkipped          bool                           `json:"owner_skipped,omitempty"`
-	Manual                bool                           `json:"manual,omitempty"` // "Run now"
+	BusySkipped           bool                           `json:"busy_skipped,omitempty"` // previous turn still busy; not a missed occurrence
+	Manual                bool                           `json:"manual,omitempty"`       // "Run now"
 	MachineID             string                         `json:"machine_id,omitempty"`
 	SessionID             string                         `json:"session_id,omitempty"`
 	// Retried: this run is the automatic retry after a failure (so a retry that fails again does not retry forever).
@@ -1918,8 +1919,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
-	if a.AckAlert != "" {
-		return s.ackRadarAlert(ctx, self, a.ID, a.AckAlert, a.AckNote)
+	if a.AckAlert != "" || a.AckNote != "" {
+		return s.ackRadarAlert(ctx, self, args)
 	}
 	if err := a.taskInboxDestination.validate(); err != nil {
 		return "", err
@@ -3231,6 +3232,7 @@ func (c *Component) SkipRun(run ScheduleRun, why error) error {
 func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
 	run.NotReady = errors.Is(why, c.host.ErrNotReady())
+	run.BusySkipped = errors.Is(why, ErrTaskBusy)
 	return c.RecordRun(run), why
 }
 

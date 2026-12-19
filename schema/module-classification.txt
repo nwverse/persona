@@ -524,6 +524,7 @@ go server/internal/assistant/saved core
 go server/internal/assistant/savedplaces core
 go server/internal/assistant/sceneuse core
 go server/internal/assistant/schedule core
+go server/internal/assistant/schedule/radarview core
 go server/internal/assistant/schedule/scheduletest core
 go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/scheduledrun core
@@ -763,6 +764,7 @@ go server/internal/extmgr/mailhost core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
+go server/internal/extsignal core
 go server/internal/extwire core
 go server/internal/filemime core
 go server/internal/githubwire core
@@ -995,6 +997,7 @@ go server/internal/rpc core
 go server/internal/runtimepkg core
 go server/internal/runtimepkg/gen core
 go server/internal/scriptcli core
+go server/internal/scriptnotify core
 go server/internal/secretkey core
 go server/internal/secretref core
 go server/internal/selfprofile core

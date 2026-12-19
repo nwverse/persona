@@ -106,9 +106,7 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 			g.index = i
 			g.failure.At = at
 			g.failure.Reason = FailureReason(run.Error)
-			if g.failure.TodoID == "" {
-				g.failure.TodoID = assistantwire.RadarTodoID(todoID)
-			}
+			g.failure.TodoID = assistantwire.RadarTodoID(todoID)
 		}
 	}
 	out := make([]RadarFailure, 0, len(groups))
@@ -127,32 +125,28 @@ func UnresolvedFailures(tasks []Task, runs []ScheduleRun, since time.Time) []Rad
 // NextRunOwned reports whether the scheduler still owns a deferred run for
 // this task and no unresolved failed occurrence contradicts that next step.
 func NextRunOwned(t Task, runs []ScheduleRun, now time.Time, loc *time.Location) bool {
-	if !t.NextRunActive(now, loc, true) {
-		return false
-	}
-	return !slices.ContainsFunc(UnresolvedFailures([]Task{t}, runs, time.Time{}),
+	return t.NextRunActive(now, loc, true) && !slices.ContainsFunc(UnresolvedFailures([]Task{t}, runs, time.Time{}),
 		func(failure RadarFailure) bool { return string(failure.TaskID) == t.ID })
 }
 
 func runTodoID(run ScheduleRun) string {
-	if id := strings.TrimSpace(run.TodoID); id != "" {
-		return id
-	}
+	progress := ""
 	if run.TodoProgress != nil {
-		return strings.TrimSpace(run.TodoProgress.TodoID)
+		progress = run.TodoProgress.TodoID
 	}
-	return ""
+	return strings.TrimSpace(cmp.Or(run.TodoID, progress))
 }
 
 func laterTodoSuccess(runs []ScheduleRun, todoID string, failed ScheduleRun) bool {
-	for _, run := range runs {
+	failedIndex := slices.IndexFunc(runs, func(run ScheduleRun) bool { return run.ID == failed.ID && run.RefID == failed.RefID })
+	for j, run := range runs {
 		if run.Status != RunOK || run.Phase.Unresolved() {
 			continue
 		}
 		if run.RefID != failed.RefID && (todoID == "" || runTodoID(run) != todoID) {
 			continue
 		}
-		if run.At.After(failed.At) || run.At.Equal(failed.At) && run.ID != failed.ID {
+		if run.At.After(failed.At) || run.At.Equal(failed.At) && j > failedIndex {
 			return true
 		}
 	}

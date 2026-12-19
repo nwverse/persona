@@ -140,6 +140,61 @@ func TestMissedRoutineUnrecordedRestartStart(t *testing.T) {
 
 	recorded := schedule.ScheduleRun{ID: "run_recorded", RefID: task.ID, At: task.LastRun, Status: schedule.RunFailed}
 	assertMissedCount(t, task, []schedule.ScheduleRun{recorded}, now, nil, 0)
+
+	task.StatusRun = time.Time{}
+	got = assertMissedCount(t, task, nil, now, nil, 1)
+	if got[0].Reason != "unrecorded_start" {
+		t.Fatalf("zero StatusRun first-start loss was not detected: %+v", got[0])
+	}
+}
+
+func TestMissedRoutineAcknowledgedRecordedSkipDoesNotResurrect(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	task := missedTestTask()
+	run := schedule.ScheduleRun{ID: "run_late_skip", RefID: task.ID, Status: schedule.RunSkipped,
+		Due: time.Date(2030, 1, 10, 9, 0, 0, 0, time.UTC), At: time.Date(2030, 1, 10, 10, 0, 0, 0, time.UTC)}
+	task.RadarMissedAck = &schedule.RadarAck{At: time.Date(2030, 1, 10, 9, 30, 0, 0, time.UTC), AlertAt: run.Due}
+	assertMissedCount(t, task, []schedule.ScheduleRun{run}, now, nil, 0)
+}
+
+func TestMissedRoutineRecoveryEndsCooldownForNewMiss(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	task := missedTestTask()
+	task.Repeat = schedule.RepeatCron
+	task.Cron = "0 * * * *"
+	missed := schedule.ScheduleRun{ID: "run_missed", RefID: task.ID, Status: schedule.RunSkipped,
+		Due: time.Date(2030, 1, 10, 10, 0, 0, 0, time.UTC), At: time.Date(2030, 1, 10, 10, 0, 0, 0, time.UTC)}
+	recovered := schedule.ScheduleRun{ID: "run_ok", RefID: task.ID, Status: schedule.RunOK,
+		At: time.Date(2030, 1, 10, 10, 45, 0, 0, time.UTC), Phase: "succeeded"}
+	got := assertMissedCount(t, task, []schedule.ScheduleRun{missed, recovered}, now, nil, 1)
+	if !got[0].At.Equal(time.Date(2030, 1, 10, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("new miss after recovery alert at %s", got[0].At)
+	}
+}
+
+func TestMissedRoutineBackoffExpiryDoesNotReplayOldOccurrence(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	for _, field := range []string{"failure", "empty"} {
+		t.Run(field, func(t *testing.T) {
+			task := missedTestTask()
+			task.LastRun = time.Date(2030, 1, 9, 9, 5, 0, 0, time.UTC)
+			until := time.Date(2030, 1, 10, 11, 30, 0, 0, time.UTC)
+			if field == "failure" {
+				task.FailureBackoffUntil = until
+			} else {
+				task.EmptyAnswerUntil = until
+			}
+			assertMissedCount(t, task, nil, now, nil, 0)
+		})
+	}
+}
+
+func TestMissedRoutineBusySkipIsNotMissed(t *testing.T) {
+	now := time.Date(2030, 1, 10, 12, 0, 0, 0, time.UTC)
+	task := missedTestTask()
+	run := schedule.ScheduleRun{ID: "run_busy", RefID: task.ID, Status: schedule.RunSkipped, BusySkipped: true,
+		Due: time.Date(2030, 1, 10, 9, 0, 0, 0, time.UTC), At: time.Date(2030, 1, 10, 9, 0, 0, 0, time.UTC)}
+	assertMissedCount(t, task, []schedule.ScheduleRun{run}, now, nil, 0)
 }
 
 type staticScheduleReader struct {

@@ -100,6 +100,35 @@ func TestLaterSuccessWithoutTodoClearsFailureForSameRoutine(t *testing.T) {
 	}
 }
 
+func TestFailureAggregationTracksLatestTodoBinding(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_rebound", Enabled: true}
+	first := ScheduleRun{ID: "run_failed_a", RefID: task.ID, TodoID: "todo_a", At: base, Status: RunFailed}
+	second := ScheduleRun{ID: "run_failed_b", RefID: task.ID, TodoID: "todo_b", At: base.Add(time.Hour), Status: RunFailed}
+	got := UnresolvedFailures([]Task{task}, []ScheduleRun{first, second}, base.Add(-time.Hour))
+	if len(got) != 1 || string(got[0].TodoID) != "todo_b" {
+		t.Fatalf("latest binding was not retained: %+v", got)
+	}
+	second.TodoID = ""
+	got = UnresolvedFailures([]Task{task}, []ScheduleRun{first, second}, base.Add(-time.Hour))
+	if len(got) != 1 || got[0].TodoID != "" {
+		t.Fatalf("unbound latest failure retained stale todo: %+v", got)
+	}
+}
+
+func TestLaterSuccessSameTimestampUsesHistoryOrder(t *testing.T) {
+	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	task := Task{ID: "routine_order", Enabled: true}
+	failed := ScheduleRun{ID: "run_failed", RefID: task.ID, At: base, Status: RunFailed}
+	ok := ScheduleRun{ID: "run_ok", RefID: task.ID, At: base, Status: RunOK, Phase: assistantwire.ScheduleSucceeded}
+	if got := UnresolvedFailures([]Task{task}, []ScheduleRun{ok, failed}, base.Add(-time.Hour)); len(got) != 1 {
+		t.Fatalf("earlier success cleared a later equal-time failure: %+v", got)
+	}
+	if got := UnresolvedFailures([]Task{task}, []ScheduleRun{failed, ok}, base.Add(-time.Hour)); len(got) != 0 {
+		t.Fatalf("later equal-time success did not clear failure: %+v", got)
+	}
+}
+
 func TestExplicitFailureAckIsAuditableAndOnlyClearsEarlierRuns(t *testing.T) {
 	base := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
 	task := Task{ID: "routine_ack", Title: "Acked routine", Enabled: true,

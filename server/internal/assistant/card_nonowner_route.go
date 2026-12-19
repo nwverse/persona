@@ -774,6 +774,11 @@ func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except ...goneCar
 // scheduleFailureTarget resolves who handles a failed scheduled run instead of pushing it to the
 func (s *Service) scheduleFailureTarget(ctx context.Context, t schedule.Task) (string, bool) {
 	cfg := s.settings(ctx)
+	if t.TodoID != "" {
+		if td, ok := s.todoNow(t.TodoID); ok && supervisorOf(td) != "" {
+			return supervisorOf(td), true // match the radar row's linked-to-do owner exactly
+		}
+	}
 	if t.SessionID != "" {
 		machine := cmp.Or(t.MachineID, cfg.MachineID)
 		if machine != "" {
@@ -781,13 +786,10 @@ func (s *Service) scheduleFailureTarget(ctx context.Context, t schedule.Task) (s
 			if s.devs != nil {
 				canon = s.devs.Canonical(machine)
 			}
-			if td, ok := s.todoOfSession(ctx, canon, t.SessionID); ok && td.Supervision != nil {
-				switch td.Supervision.state(td) {
-				case reviewAccepted, reviewCancelled:
-				default:
-					if sup := s.effectiveSupervisor(ctx, cfg, td); sup != "" {
-						return sup, true
-					}
+			if td, ok := s.todoOfSession(ctx, canon, t.SessionID); ok && td.Supervision != nil &&
+				td.Supervision.state(td) != reviewAccepted && td.Supervision.state(td) != reviewCancelled {
+				if sup := s.effectiveSupervisor(ctx, cfg, td); sup != "" {
+					return sup, true
 				}
 			}
 		}
@@ -795,10 +797,7 @@ func (s *Service) scheduleFailureTarget(ctx context.Context, t schedule.Task) (s
 			return t.SessionID, true
 		}
 	}
-	if cfg.Main != "" {
-		return cfg.Main, true
-	}
-	return "", false
+	return cfg.Main, cfg.Main != ""
 }
 
 // handNonOwnerCard gives an internal decision an accountable reviewer and durable delivery; the pending interaction

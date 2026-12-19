@@ -235,12 +235,12 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			}
 			last := t.LastRun
 			switch {
-			case last.IsZero() && (t.ArmedAt.IsZero() || now.Sub(t.ArmedAt) > 36*time.Hour):
-				last = now.Add(-2 * time.Minute) // legacy or ancient arming: do not replay years of occurrences
+			case !last.IsZero() && now.Sub(last) > 36*time.Hour || last.IsZero() && !t.ArmedAt.IsZero() && now.Sub(t.ArmedAt) > 36*time.Hour:
+				last = now.Add(-lookback) // long outage or ancient arming: do not replay years (#3397)
+			case last.IsZero() && t.ArmedAt.IsZero():
+				last = now.Add(-2 * time.Minute) // legacy task without an arming stamp (#664)
 			case last.IsZero():
 				last = t.ArmedAt // evaluate the first occurrence after creation, even when discovered late
-			case now.Sub(last) > 36*time.Hour:
-				last = now.Add(-lookback) // hub was down or skips days (#3397)
 			}
 			window := t.catchUpWindow()
 			if t.ArmedAt.After(last) {
