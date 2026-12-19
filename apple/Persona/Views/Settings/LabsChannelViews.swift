@@ -181,6 +181,8 @@ struct FeatureChannelConfirmPage: View {
                     .foregroundStyle(Theme.cautionText)
             }
         }
+        // The row's line starts under its name, not under the model-quota mark.
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("settings.labs.channelChange." + feature.id)
     }
