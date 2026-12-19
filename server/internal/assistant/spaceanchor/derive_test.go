@@ -2,6 +2,7 @@ package spaceanchor
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/kb"
@@ -128,10 +129,10 @@ func TestDeriveDecisionsOwnerAcceptedAndTodoSpaceFilter(t *testing.T) {
 
 func TestDeriveClipsAndBudgetsLongBoundaries(t *testing.T) {
 	knowledge, opt := deriveFixture()
-	projects := knowledge.Projects.(*fakeProjects)
+	projects := knowledge.projects.(*fakeProjects)
 	projects.projects["p1"].Pinned = strings.Repeat("p", 1000)
 	projects.projects["p1"].Goal = strings.Repeat("g", 1000)
-	mem := knowledge.Memory.(*fakeMemory)
+	mem := knowledge.memory.(*fakeMemory)
 	for i := 0; i < MaxBoundaries; i++ {
 		id := "todo-long-" + string(rune('a'+i))
 		mem.decisions["p1"] = append(mem.decisions["p1"], kb.ProjectMemoryRecord{

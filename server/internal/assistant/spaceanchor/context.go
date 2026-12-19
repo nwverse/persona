@@ -127,15 +127,15 @@ func ResolveTodoSpace(rows []ConversationSpace) (string, bool) {
 		return "", true
 	}
 	first := rows[0]
-	if !first.Known {
+	if !first.known {
 		return "", false
 	}
 	for _, row := range rows[1:] {
-		if !row.Known || row.Space != first.Space {
+		if !row.known || row.space != first.space {
 			return "", false
 		}
 	}
-	return first.Space, true
+	return first.space, true
 }
 
 func findSpace(spaces []Space, slug string) (Space, bool) {
