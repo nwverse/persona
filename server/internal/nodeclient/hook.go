@@ -188,7 +188,7 @@ func mentionsWord(s, word string) bool {
 	}
 	for _, seg := range segs {
 		for _, w := range seg.Words {
-			if w == word || filepath.Base(w) == word {
+			if w == word || filepath.Base(w) == word || strings.EqualFold(strings.Trim(w, "${}"), word) {
 				return true
 			}
 		}

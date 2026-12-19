@@ -53,6 +53,9 @@ func (policy scope) evaluatePaths(raw json.RawMessage, cwd string, external Exte
 	if shellread.PersonadJSONRPCBypass(line) {
 		return Verdict{Code: "deny_command_unproven", Subject: "personad"}
 	}
+	if shellread.ScriptedReadOnlyQuery(line, "ol") {
+		return Verdict{Code: "deny_shell_syntax", Subject: "ol"}
+	}
 	segments, ok := shellread.CheckedPipeline(line, stdinStage, check)
 	if !ok {
 		return syntax

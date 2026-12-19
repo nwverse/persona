@@ -6,6 +6,13 @@ import "runtime"
 // <sub> <ours>`: the launcher's function sets what it sets (env, -c
 // model_provider, -m ...) exactly as when it starts the TUI. Use alias-safe
 // definitions and calls: zsh expands aliases while parsing the script.
+// AssistantPathPrelude restores the managed command bin after shell startup
+// files, which may replace PATH. It is a no-op for ordinary Agent sessions.
+const AssistantPathPrelude = `if [[ -n "${PERSONA_ASSISTANT_BIN:-}" ]]; then
+  export PATH="$PERSONA_ASSISTANT_BIN${PATH:+:$PATH}"
+fi
+`
+
 func CodexShell(launcher, sub string) string {
 	if runtime.GOOS == "windows" {
 		if sub != "" {
@@ -13,7 +20,7 @@ func CodexShell(launcher, sub string) string {
 		}
 		return PowerShellCodexPrelude + launcher
 	}
-	return `__persona_args=("$@")
+	return AssistantPathPrelude + `__persona_args=("$@")
 function __persona_codex {
   if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
     "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@" ` + sub + ` "${__persona_args[@]}"
@@ -36,6 +43,9 @@ function command { if [[ "$1" == codex ]]; then shift; __persona_codex "$@"; els
 // PowerShellCodexPrelude routes a Codex launcher through the model-source
 // binary on Windows, matching the POSIX wrapper above.
 const PowerShellCodexPrelude = `
+if ($env:PERSONA_ASSISTANT_BIN) {
+  $env:PATH = "$env:PERSONA_ASSISTANT_BIN;$env:PATH"
+}
 if ($env:PERSONA_MODEL_SOURCE_BIN -and $env:PERSONA_MODEL_SOURCE_HOSTS) {
   $personaCodexCommand = Get-Command codex -ErrorAction SilentlyContinue
   if ($personaCodexCommand -and $personaCodexCommand.CommandType -eq 'Application') {

@@ -195,3 +195,32 @@ func TestReadOnlyGateCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestScriptedOLReadGetsSpecificShellVerdict(t *testing.T) {
+	gate := func(cmd string, args []string, _ string) (bool, bool) {
+		return cmd == "ol", slices.Equal(args, []string{"GET", "/me"})
+	}
+	for _, command := range []string{
+		`ol GET "/messages/$id"`,
+		`$OL GET /me`,
+		`OL=$(which ol); $OL GET /me`,
+		`for id in 1 2; do ol GET "/messages/$id"; done`,
+		`ol GET /me | $FMT`,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		v := EvaluateForDispatch(raw, t.TempDir(), gate)
+		if v.Allowed || v.Code != "deny_shell_syntax" || v.Subject != "ol" {
+			t.Errorf("%q: verdict = %+v, want the specific scripted-query denial", command, v)
+		}
+	}
+	for _, command := range []string{`ol GET /me`, `ol POST "/messages/$id"`, `git commit -m "ol GET /me"`} {
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		v := EvaluateForDispatch(raw, t.TempDir(), gate)
+		if command == `ol GET /me` && !v.Allowed {
+			t.Errorf("literal read denied: %+v", v)
+		}
+		if command != `ol GET /me` && v.Subject == "ol" {
+			t.Errorf("%q: changed the write/text denial path: %+v", command, v)
+		}
+	}
+}
