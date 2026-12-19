@@ -7,13 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
@@ -499,40 +497,11 @@ func (n *Node) agyRecordWatchBaseline(id, history string, hashes map[int][32]byt
 	})
 }
 
-type agyPaneFiles struct {
-	source                                             string
-	primary, full, receipts, notices, steered, retries os.FileInfo
-	unverifiedAppend                                   bool
-	screen                                             int // the version of the screen errors read in (agyScreenErrors)
-}
-
 func sameAgyFile(a, b os.FileInfo) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime() == b.ModTime()
-}
-
-func agyStepsHistory(conversation string) agyHistory {
-	return *newAgyHistory().SetToken("agy-pane:" + conversation + ":steps:context-resources-v3:lazy-media:checkpoints:wakes:file-links:full-text:tool-headers:projection-v2")
-}
-
-func (n *Node) agyReadLock(conversation string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(conversation))
-	return &n.agyReadLocks[h.Sum32()%uint32(len(n.agyReadLocks))]
-}
-
-// agyOwnSteps copies a fold's steps for the caller to keep and change: the fold stays the transcript's parse, for the
-// next read to go on from, which can replace steps in place (a late arrival, a rewind, a running step that finished).
-// agyRead restores a truncated reply's full text into its copy (restoreAgyFullText), dropping restored fields from
-// TruncatedFields in place, so each step's list is copied too.
-func agyOwnSteps(steps []agyStep) []agyStep {
-	own := slices.Clone(steps)
-	for i := range own {
-		own[i].SetTruncatedFields(slices.Clone(own[i].TruncatedFields()))
-	}
-	return own
 }
 
 type agyPageParams struct {
