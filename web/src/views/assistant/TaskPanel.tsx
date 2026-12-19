@@ -216,7 +216,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
       st.supervisorLabel ?? (st.wait ? statusWord(effectiveStatus, st.wait) : todoStatusLabel(todo, effectiveStatus));
   const subtitle = [head, chosen ? place({ ...todo, agents: [chosen] }, shown ?? lead) : place(todo, shown ?? lead)].filter(Boolean).join(" · ");
   const page: Route | undefined = target && { name: "session", mid: target.mid, sid: target.sid };
-  const hasSubtasks = derivedNav && (subtasks.length > 0 || (todo.child_summary?.total ?? 0) > 0);
+  const hasSubtasks = derivedNav && (subtasks.length > 0 || (todo.view?.steps?.total ?? 0) > 0 || (todo.child_summary?.total ?? 0) > 0);
   const taskItems: MenuItem[] = [
     ...(derivedNav && !chosen && boardPlacement.showOpenDetail ? [
       // projected core/tasks.open-detail action in task panel overflow

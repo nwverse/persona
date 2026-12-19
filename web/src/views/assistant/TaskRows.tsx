@@ -186,9 +186,27 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   // a report says the step its Agent is on; without one, the count is its Agent's checklist, which counts the items done
   // (docs/integrations/agent-goal.md "Plan"): each is worded for what it counts
   const checklistMeter = !!ownMeter && !taskMeter(todo);
-  const meter: TaskMeter | undefined = childSteps?.length
+  const serverDirectMeter = todo && steps ? taskSubtaskMeter(todo, []) : undefined;
+  const deeperSteps = childSteps?.filter((step) => step.direct === false) ?? [];
+  // Hub view.steps / child_summary count direct part_of children across the full list (beyond TODO_LIST_CLOSED_LIMIT),
+  // whereas childSteps lists the entire loaded descendant subtree. Add locally loaded deeper descendants so the meter
+  // stays aligned with the expanded list; deeper levels remain windowed by TODO_LIST_CLOSED_LIMIT.
+  const serverSubtaskMeter: TaskMeter | undefined = serverDirectMeter
+    ? deeperSteps.length
+      ? {
+          source: "children",
+          value: serverDirectMeter.value + deeperSteps.filter((step) => step.state === "done").length,
+          total: serverDirectMeter.total + deeperSteps.length,
+        }
+      : serverDirectMeter
+    : undefined;
+  const localSubtaskMeter: TaskMeter | undefined = childSteps?.length
     ? { source: "children", value: childSteps.filter((step) => step.state === "done").length, total: childSteps.length }
-    : ownMeter ?? (todo && steps ? taskSubtaskMeter(todo, []) : undefined);
+    : undefined;
+  // Prefer hub-backed totals over locally loaded childSteps; fall back to local counts on older hubs that omit them.
+  const meter: TaskMeter | undefined = childSteps?.length
+    ? serverSubtaskMeter ?? localSubtaskMeter
+    : ownMeter ?? serverDirectMeter;
   const activeSubtask = sanitizeOneLine(childSteps?.find((step) => step.state === "working")?.title ??
     (meter?.source === "children" && todo?.view?.phase === "working" ? todo.view.line?.args?.step : undefined));
   const subtaskLine = activeSubtask && !ownMeter ? t("assistant-tasks.overview_active_step", { title: activeSubtask }) : undefined;

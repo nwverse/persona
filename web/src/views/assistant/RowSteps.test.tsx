@@ -642,4 +642,137 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(host.querySelector("[data-overview-step=unstarted-child]")?.textContent).toContain(t("lib-state-labels.not_started"));
     expect(host.querySelector("[data-overview-step=inactive-child]")?.textContent).toContain(t("todos.section_shelved"));
   });
+
+  it("prefers hub view.steps and child_summary over closed_limit-truncated local childSteps", async () => {
+    const at = new Date().toISOString();
+    const parent = makeTodo({
+      id: "parent-big",
+      title: "Migrate large workspace",
+      created_at: at,
+      updated_at: at,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 67, total: 69 } },
+    });
+    // Simulate TODO_LIST_CLOSED_LIMIT=20 truncation: 19 done + 1 cancelled + 2 open loaded locally (21 non-cancelled steps).
+    const doneChildren = Array.from({ length: 19 }, (_, i) =>
+      makeTodo({ id: `done-${i}`, title: `Completed step ${i}`, part_of: parent.id, done_at: at, created_at: at, updated_at: at }),
+    );
+    const cancelledChild = makeTodo({
+      id: "cancelled-1",
+      title: "Dropped step",
+      part_of: parent.id,
+      done_at: at,
+      cancelled_at: at,
+      created_at: at,
+      updated_at: at,
+    });
+    const activeChild = makeTodo({
+      id: "open-1",
+      title: "Verify remaining batch",
+      part_of: parent.id,
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "s-big", linked_at: at }],
+    });
+    const openChild = makeTodo({
+      id: "open-2",
+      title: "Finalize rollout",
+      part_of: parent.id,
+      created_at: at,
+      updated_at: at,
+    });
+    const worker = makeSession({ machine_id: "m1", session_id: "s-big", state: "working", updated_at: at });
+    const todos = [parent, ...doneChildren, cancelledChild, activeChild, openChild];
+    await serveTodos(todos);
+    upsertSession(worker);
+    await renderRunningTray(assistantEntries({ conversation: "main", main: "main", todos, sessions: [worker], interactions: [], plans: {}, feed: [] }));
+
+    const meter = () => row("parent-big")?.querySelector("[role=progressbar]");
+    const expectedFull = t("assistant-tasks.progress_subtasks", { value: 67, total: 69 });
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("67");
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("69");
+    expect(meter()?.getAttribute("aria-valuetext")).toBe(expectedFull);
+    expect(row("parent-big")?.textContent).not.toContain(t("assistant-tasks.progress_subtasks", { value: 19, total: 21 }));
+
+    // Falls back to child_summary when view.steps is omitted.
+    await act(async () => putTodo({
+      ...parent,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0 },
+      child_summary: { done: 67, total: 69, open: 2, working: 1, needs_you: 0 },
+    }));
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("67");
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("69");
+    expect(meter()?.getAttribute("aria-valuetext")).toBe(expectedFull);
+
+    // Falls back to local non-cancelled childSteps on legacy hubs without view.steps or child_summary.
+    await act(async () => putTodo({
+      ...parent,
+      view: undefined,
+      child_summary: undefined,
+    }));
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("19");
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("21");
+  });
+
+  it("adds loaded deeper descendants to hub direct subtask totals so nested trees match their expanded list", async () => {
+    const at = new Date().toISOString();
+    const parent = makeTodo({
+      id: "nested-root",
+      title: "Roll out nested workflow",
+      created_at: at,
+      updated_at: at,
+      // Hub view.steps counts only direct children (child-a, child-b).
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 0, total: 2 } },
+    });
+    const childA = makeTodo({
+      id: "child-a",
+      title: "Prepare cluster",
+      part_of: parent.id,
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "s-nested", linked_at: at }],
+    });
+    const childB = makeTodo({
+      id: "child-b",
+      title: "Switch traffic",
+      part_of: parent.id,
+      created_at: at,
+      updated_at: at,
+    });
+    const grands = [1, 2, 3].map((idx) =>
+      makeTodo({
+        id: `grand-${idx}`,
+        title: `Completed check ${idx}`,
+        part_of: childA.id,
+        done_at: at,
+        created_at: at,
+        updated_at: at,
+      }),
+    );
+    const worker = makeSession({ machine_id: "m1", session_id: "s-nested", state: "working", updated_at: at });
+    const todos = [parent, childA, childB, ...grands];
+    await serveTodos(todos);
+    upsertSession(worker);
+    await renderRunningTray(assistantEntries({ conversation: "main", main: "main", todos, sessions: [worker], interactions: [], plans: {}, feed: [] }));
+
+    const rootRow = row(parent.id)!;
+    const meter = () => rootRow.querySelector("[role=progressbar]");
+    // 0/2 hub direct + 3/3 loaded grandchildren = 3/5, matching the 5 expanded rows (3 done).
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("3");
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("5");
+    expect(meter()?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 3, total: 5 }));
+
+    act(() => rootRow.click());
+    const expanded = [...host.querySelectorAll("[data-row-steps=nested-root] [data-overview-step]")];
+    expect(expanded).toHaveLength(5);
+    expect(expanded.filter((el) => el.getAttribute("data-overview-step-state") === "done")).toHaveLength(3);
+
+    // Truncated direct children (67/69 from hub) plus 3 finished grandchildren stays 70/72 instead of dropping back to local direct counts.
+    await act(async () => putTodo({
+      ...parent,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 67, total: 69 } },
+    }));
+    expect(meter()?.getAttribute("aria-valuenow")).toBe("70");
+    expect(meter()?.getAttribute("aria-valuemax")).toBe("72");
+    expect(meter()?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 70, total: 72 }));
+  });
 });

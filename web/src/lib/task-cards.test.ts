@@ -81,10 +81,28 @@ describe("task count meters", () => {
 
   it("uses the hub's subtask count even when some closed children are outside the list window", () => {
     const parent: Todo = {
-      ...todo, view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 6, total: 8 } },
+      ...todo, view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 67, total: 69 } },
     };
-    expect(taskSubtaskMeter(parent, [])).toEqual({ value: 6, total: 8, source: "children" });
-    expect(taskSubtaskMeter({ ...parent, view: undefined, child_summary: { done: 6, total: 8, open: 2, working: 1, needs_you: 0 } }, [])).toEqual({ value: 6, total: 8, source: "children" });
+    const truncatedSubtasks: Todo[] = [
+      ...Array.from({ length: 19 }, (_, i) => ({
+        id: `done-${i}`, title: `Done ${i}`, part_of: parent.id, done_at: later, created_at: at, updated_at: later,
+      })),
+      { id: "open-1", title: "Open 1", part_of: parent.id, created_at: at, updated_at: later },
+      { id: "open-2", title: "Open 2", part_of: parent.id, created_at: at, updated_at: later },
+    ];
+    expect(taskSubtaskMeter(parent, [])).toEqual({ value: 67, total: 69, source: "children" });
+    expect(taskSubtaskMeter(parent, truncatedSubtasks)).toEqual({ value: 67, total: 69, source: "children" });
+    expect(taskSubtaskMeter({
+      ...parent,
+      view: undefined,
+      child_summary: { done: 67, total: 69, open: 2, working: 1, needs_you: 0 },
+    }, truncatedSubtasks)).toEqual({ value: 67, total: 69, source: "children" });
+    // Out-of-range view.steps falls back to child_summary, then to local direct subtasks.
+    expect(taskSubtaskMeter({
+      ...parent,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 70, total: 69 } },
+      child_summary: { done: 67, total: 69, open: 2, working: 1, needs_you: 0 },
+    }, truncatedSubtasks)).toEqual({ value: 67, total: 69, source: "children" });
   });
 
   it("counts direct completed children from a legacy list without counting cancelled or failed starts as completed", () => {

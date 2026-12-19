@@ -52,6 +52,8 @@ export interface OverviewStep {
   state: "done" | "working" | "queued" | "waiting" | "needs_you" | "not_started" | "shelved" | "open";
   statusText?: string;
   waitingOnTitles: string[];
+  /** True when the step's `part_of` directly names the tray root; false for deeper descendants. */
+  direct?: boolean;
 }
 
 /** What the In progress tray hands the helpers below: its rows (running and shelved) and the store's lists. */
@@ -438,7 +440,7 @@ interface StepContext {
 }
 
 /** A subtask's current state and what it is doing or waiting for. */
-function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelvedIds, now }: StepContext): OverviewStep {
+function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelvedIds, now }: StepContext, direct: boolean): OverviewStep {
   const childRunning = runningByTodoId.get(child.id);
   const done = isTodoDone(child);
   const working = !done && todoHasActiveAgent(child, childRunning, lookup);
@@ -461,6 +463,7 @@ function subtaskStep(child: Todo, { byId, runningByTodoId, lookup, plans, shelve
     state,
     statusText: deriveStepStatusText(child, state, waitingOnTitles, childRunning, lookup),
     waitingOnTitles,
+    direct,
   };
 }
 
@@ -511,7 +514,7 @@ export function buildRowSteps({ running, shelved = [], todos, sessions, plans, n
       visited.add(child.id);
       for (const descendant of childrenOf.get(child.id) ?? []) pending.push(descendant);
       if (childRoot === id || (!isCancelled(child) && (isTodoDone(child) || !isShelvedTodo(child, undefined, lookup, shelvedIds, now)))) {
-        steps.push(subtaskStep(child, context));
+        steps.push(subtaskStep(child, context, child.part_of?.trim() === id));
       }
     }
     steps.sort((a, b) => {

@@ -12,6 +12,7 @@ import persona.core.contracts.Todo
 import persona.core.contracts.TodoAgent
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.generated.OwnerAsk
+import persona.core.contracts.generated.TodoChildSummary
 import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoListSection
 import persona.core.contracts.generated.TodoReason
@@ -172,5 +173,33 @@ class OverviewModelTest {
         assertEquals(2, todoRow.stepsDone)
         assertEquals(5, todoRow.stepsTotal)
         assertEquals("s-working", todoRow.agentKey?.sessionId)
+    }
+
+    @Test fun fallsBackToChildSummaryAndRejectsOutOfBoundsServerSteps() {
+        val now = Instant.parse("2026-12-03T10:00:00Z").toEpochMilli()
+        val workingAgent = Session(
+            machineId = "m1",
+            sessionId = "s-working",
+            title = "Worker",
+            state = "working",
+            updatedAt = "2026-12-03T09:58:00Z",
+        )
+        val withSummaryFallback = Todo(
+            id = "t-summary",
+            title = "Large parent task",
+            updatedAt = "2026-12-03T09:59:00Z",
+            agents = listOf(TodoAgent(machineId = "m1", sessionId = "s-working")),
+            view = TodoSummary(section = TodoListSection.Working, steps = TodoStepCount(done = 70, total = 69)),
+            childSummary = TodoChildSummary(total = 69, open = 2, needsYou = 0, working = 1, done = 67),
+        )
+        val snapshot = buildOverviewSnapshot(
+            todos = listOf(withSummaryFallback),
+            sessions = listOf(workingAgent),
+            inboxItems = emptyList(),
+            nowMs = now,
+        )
+        val row = snapshot.active.filterIsInstance<OverviewActiveItem.TodoActive>().single()
+        assertEquals(67, row.stepsDone)
+        assertEquals(69, row.stepsTotal)
     }
 }

@@ -608,11 +608,38 @@ private fun stepSortRank(step: OverviewStep): Int = when {
     else -> 4
 }
 
+/**
+ * Returns the hub's authoritative subtask completion count (`view.steps`, falling back to `child_summary`)
+ * when present and within valid bounds (`total > 0 && done in 0..total`), or null on older hubs.
+ * These totals are computed on the hub before `closed_limit` truncates the returned closed rows.
+ */
+internal fun serverSubtaskProgress(todo: Todo): Pair<Int, Int>? {
+    val steps = todo.view?.steps
+    if (steps != null && steps.total > 0 && steps.done in 0..steps.total) {
+        return steps.done to steps.total
+    }
+    val summary = todo.childSummary
+    if (summary != null && summary.total > 0 && summary.done in 0..summary.total) {
+        return summary.done to summary.total
+    }
+    return null
+}
+
 private fun computeProgress(
     root: Todo,
     nonCancelledChildren: List<Todo>,
     lookup: (SessionKey) -> Session?,
 ): Pair<Int, Int> {
+    // Hub view.steps / child_summary count direct part_of children across the full list (beyond
+    // TODO_CLOSED_LIMIT), while OverviewItem.steps lists the entire loaded descendant subtree.
+    // Add locally loaded deeper descendants so the progress meter matches the expanded subtree;
+    // deeper levels remain bounded by the client's TODO_CLOSED_LIMIT window.
+    serverSubtaskProgress(root)?.let { (serverDone, serverTotal) ->
+        val deeper = nonCancelledChildren.filter { it.partOf?.trim() != root.id }
+        if (deeper.isEmpty()) return serverDone to serverTotal
+        val deeperDone = deeper.count { it.isDone }
+        return (serverDone + deeperDone) to (serverTotal + deeper.size)
+    }
     if (nonCancelledChildren.isNotEmpty()) {
         val done = nonCancelledChildren.count { it.isDone }
         return done to nonCancelledChildren.size
