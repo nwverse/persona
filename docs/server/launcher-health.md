@@ -426,10 +426,12 @@ collected, so path changes do not require a node restart:
  "host_memory_path": "/run/persona/host-memory.json"}
 ```
 
-The Hub-side `external_signals` map is keyed by computer id and carries only freshness and the host freeze threshold:
+The Hub-side `external_signals` map is keyed by computer id and carries the enable switch, freshness limits and the
+host freeze threshold:
 
 ```json
 {"external_signals": {"machine-id": {
+  "enabled": true,
   "heavy_jobs_max_age_seconds": 180,
   "host_memory_min_available_bytes": 3221225472,
   "host_memory_max_age_seconds": 30
@@ -447,9 +449,10 @@ A heavy-jobs document has a sample timestamp and a `jobs` array:
 
 `peak_bytes` (or `peak_memory_bytes` / `expected_peak_bytes`) is the expected peak. When a current/realized value is
 present (`realized_bytes`, `realized_memory_bytes`, `current_memory_bytes` or `used_memory_bytes`), the un-realized
-remainder `peak - realized` is reserved. Without one, the reservation starts at the full peak at `started_unix` (or
-`started_at`, RFC3339) and decays linearly to zero over `ramp_seconds`; the job is ignored after that window because
-the ordinary resource sample should already include it. A per-job `ramp_seconds` overrides the node default. Repeated
+remainder `peak - realized` is reserved, capped by the same time-based ramp remainder so a static `realized_bytes: 0`
+cannot double-count memory already visible to the OS for the whole freshness window. Without a realized value, the
+reservation starts at the full peak at `started_unix` (or `started_at`, RFC3339) and decays linearly to zero over
+`ramp_seconds`; the job is ignored after that window because the ordinary resource sample should already include it. A per-job `ramp_seconds` overrides the node default. Repeated
 job ids are counted once. Only empty, `starting`, `admitted`, `active` and `running` states count; `done: true` and
 every unknown/terminal state are ignored. A start more than 60 seconds in the future (for example a millisecond
 timestamp in a seconds field) invalidates that job's reservation rather than pinning the full peak; smaller clock

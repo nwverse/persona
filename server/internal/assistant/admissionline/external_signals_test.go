@@ -9,7 +9,7 @@ import (
 
 func TestExternalSignalsResolveOnlyForTheirMachine(t *testing.T) {
 	cfg := assistantwire.AdmissionSettings{ExternalSignals: map[string]assistantwire.ExternalSignalConfig{
-		"machine-a": {HeavyJobsMaxAgeSeconds: 60, HostMemoryMaxAgeSeconds: 15,
+		"machine-a": {Enabled: true, HeavyJobsMaxAgeSeconds: 60, HostMemoryMaxAgeSeconds: 15,
 			HostMemoryMinAvailableBytes: 3 << 30},
 	}}
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -25,8 +25,20 @@ func TestExternalSignalsResolveOnlyForTheirMachine(t *testing.T) {
 	}
 }
 
+func TestResolveExternalSignalsCanonicalAlias(t *testing.T) {
+	canonical := assistantwire.ExternalSignalConfig{Enabled: true, HostMemoryMinAvailableBytes: 4 << 30}
+	got := ResolveExternalSignals(map[string]assistantwire.ExternalSignalConfig{
+		"machine-id": canonical}, "machine-name", "machine-id")
+	if !got.Enabled || got.HostMemoryMinAvailableBytes != 4<<30 {
+		t.Fatalf("canonical alias resolution = %+v", got)
+	}
+	if absent := ResolveExternalSignals(nil, "name", "id"); absent.Enabled {
+		t.Fatal("nil map returned enabled config")
+	}
+}
+
 func TestValidateExternalSignals(t *testing.T) {
-	valid := assistantwire.ExternalSignalConfig{
+	valid := assistantwire.ExternalSignalConfig{Enabled: true,
 		HeavyJobsMaxAgeSeconds: 60, HostMemoryMaxAgeSeconds: 15, HostMemoryMinAvailableBytes: 3 << 30}
 	if err := ValidateSettings(assistantwire.AdmissionSettings{
 		ExternalSignals: map[string]assistantwire.ExternalSignalConfig{"machine-a": valid},

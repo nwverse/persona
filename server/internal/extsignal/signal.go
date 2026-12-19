@@ -5,6 +5,8 @@
 //
 //	{"version":1,"heavy_jobs_path":"/run/persona/heavy-jobs.json",
 //	 "heavy_jobs_ramp_seconds":90,"host_memory_path":"/run/persona/host-memory.json"}
+//
+//persona:layer library
 package extsignal
 
 import (
@@ -52,8 +54,8 @@ func SampleFromEnvironment(now time.Time) *proto.ExternalSignalSample {
 
 func loadConfig(path string) (fileConfig, error) {
 	var cfg fileConfig
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 || len(data) > maxDocument || json.Unmarshal(data, &cfg) != nil {
+	data, _, ok := readDocument(path)
+	if !ok || json.Unmarshal(data, &cfg) != nil {
 		return cfg, os.ErrInvalid
 	}
 	if cfg.Version != 1 || !optionalAbsolutePath(cfg.HeavyJobsPath) || !optionalAbsolutePath(cfg.HostMemoryPath) {
@@ -113,21 +115,23 @@ func sample(cfg fileConfig, now time.Time) *proto.ExternalSignalSample {
 }
 
 type sampleTime struct {
-	SampleUnix    int64  `json:"sample_unix"`
-	TimestampUnix int64  `json:"timestamp_unix"`
-	UpdatedUnix   int64  `json:"updated_unix"`
+	SampleUnix    *int64 `json:"sample_unix"`
+	TimestampUnix *int64 `json:"timestamp_unix"`
+	UpdatedUnix   *int64 `json:"updated_unix"`
 	SampleAt      string `json:"sample_at"`
 	UpdatedAt     string `json:"updated_at"`
 	Timestamp     string `json:"timestamp"`
 }
 
 func (s sampleTime) resolve(fallback time.Time) (time.Time, bool) {
-	for _, unix := range []int64{s.SampleUnix, s.TimestampUnix, s.UpdatedUnix} {
-		if unix != 0 {
-			if unix < 0 {
+	// The first explicitly present Unix field wins: zero or negative is invalid, not "absent" and never falls back
+	// to a fresh file mtime. Only a field omitted from the JSON lets the next one (or mtime) supply the time.
+	for _, unix := range []*int64{s.SampleUnix, s.TimestampUnix, s.UpdatedUnix} {
+		if unix != nil {
+			if *unix <= 0 {
 				return time.Time{}, false
 			}
-			return time.Unix(unix, 0), true
+			return time.Unix(*unix, 0), true
 		}
 	}
 	for _, value := range []string{s.SampleAt, s.UpdatedAt, s.Timestamp} {
@@ -140,20 +144,28 @@ func (s sampleTime) resolve(fallback time.Time) (time.Time, bool) {
 }
 
 func readJSON(path string, dst any) (time.Time, bool) {
+	data, modTime, ok := readDocument(path)
+	if !ok || json.Unmarshal(data, dst) != nil {
+		return time.Time{}, false
+	}
+	return modTime, true
+}
+
+func readDocument(path string) ([]byte, time.Time, bool) {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxDocument+1))
-	if err != nil || len(data) == 0 || len(data) > maxDocument || json.Unmarshal(data, dst) != nil {
-		return time.Time{}, false
+	if err != nil || len(data) == 0 || len(data) > maxDocument {
+		return nil, time.Time{}, false
 	}
-	return info.ModTime(), true
+	return data, info.ModTime(), true
 }
 
 func usableSampleTime(sampled, now time.Time) bool {
@@ -217,12 +229,6 @@ func (j heavyJob) remaining(now time.Time, defaultRamp time.Duration) int64 {
 	if !ok || peak <= 0 {
 		return 0
 	}
-	if realized, has := firstInt64(j.RealizedBytes, j.RealizedMemoryBytes, j.CurrentMemoryBytes, j.UsedMemoryBytes); has {
-		if realized < 0 || realized >= peak {
-			return 0
-		}
-		return peak - realized
-	}
 	started, ok := j.startedAt()
 	if !ok {
 		return 0
@@ -241,14 +247,19 @@ func (j heavyJob) remaining(now time.Time, defaultRamp time.Duration) int64 {
 	if age >= ramp {
 		return 0
 	}
-	left := math.Ceil(float64(peak) * (1 - age.Seconds()/ramp.Seconds()))
+	left := int64(math.Ceil(float64(peak) * (1 - age.Seconds()/ramp.Seconds())))
 	if left <= 0 {
 		return 0
 	}
-	if left >= float64(peak) {
-		return peak
+	if realized, has := firstInt64(j.RealizedBytes, j.RealizedMemoryBytes, j.CurrentMemoryBytes, j.UsedMemoryBytes); has {
+		if realized < 0 || realized >= peak {
+			return 0
+		}
+		// A static realized=0 must not subtract the full peak for the whole freshness window. The time-based ramp
+		// remainder bounds every realized value, while a fresh larger realized reading can only reduce it.
+		return min(peak-realized, left)
 	}
-	return int64(left)
+	return min(left, peak)
 }
 
 func activeState(state string) bool {

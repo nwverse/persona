@@ -203,7 +203,7 @@ func NewCollector(ctx context.Context) Collector {
 		c.vm = nil
 		c.mu.Unlock()
 	}, "vm_stat", every)
-	return withExternalSignals(c)
+	return c
 }
 
 func (c *darwinCollector) Close() { c.cancel() }
@@ -257,6 +257,7 @@ func (c *darwinCollector) Sample(now time.Time) proto.MetricSample {
 		s.DiskUsed, s.DiskTotal = v[0].Used, v[0].Total
 	}
 	s.BatteryPercent, s.BatteryCharging = c.readBattery(now)
+	attachExternal(&s, now)
 	return s
 }
 

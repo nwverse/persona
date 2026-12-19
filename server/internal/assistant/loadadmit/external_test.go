@@ -2,6 +2,7 @@ package loadadmit
 
 import (
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,9 +13,12 @@ import (
 var snapshotNow = time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 
 func TestExternalFromSampleHeavyFreshness(t *testing.T) {
-	cfg := assistantwire.ExternalSignalConfig{}
+	cfg := assistantwire.ExternalSignalConfig{Enabled: true}
 	sample := &proto.ExternalSignalSample{HeavyPresent: true, HeavyReservedBytes: 6 * GiB,
 		HeavySampleUnix: snapshotNow.Unix()}
+	if got := ExternalFromSample(sample, assistantwire.ExternalSignalConfig{}, snapshotNow); got.HeavyReservedBytes() != 0 {
+		t.Fatalf("disabled config consumed node summary: %d", got.HeavyReservedBytes())
+	}
 	if got := ExternalFromSample(sample, cfg, snapshotNow); got.HeavyReservedBytes() != 6*GiB {
 		t.Fatalf("fresh heavy reserve = %d, want 6GiB", got.HeavyReservedBytes())
 	}
@@ -37,7 +41,7 @@ func TestExternalFromSampleHeavyFreshness(t *testing.T) {
 }
 
 func TestExternalFromSampleHostFreezeRecoveryAndStale(t *testing.T) {
-	cfg := assistantwire.ExternalSignalConfig{HostMemoryMinAvailableBytes: 3 * GiB}
+	cfg := assistantwire.ExternalSignalConfig{Enabled: true, HostMemoryMinAvailableBytes: 3 * GiB}
 	sample := func(available int64, at time.Time) *proto.ExternalSignalSample {
 		return &proto.ExternalSignalSample{HostPresent: true, HostAvailableBytes: available,
 			HostSampleUnix: at.Unix()}
@@ -117,4 +121,37 @@ func TestEvaluateAndPolicyUseExternalReading(t *testing.T) {
 	if !reused.HostBlocked() {
 		t.Fatal("resolved reading override was not reused")
 	}
+}
+
+func TestNodeSnapshotToAdmissionConcurrent(t *testing.T) {
+	sample := &proto.MetricSample{T: snapshotNow.Unix(), MemTotal: 20 * GiB, MemUsed: 18 * GiB,
+		External: &proto.ExternalSignalSample{HeavyPresent: true, HeavyReservedBytes: 4 * GiB,
+			HeavySampleUnix: snapshotNow.Unix(), HostPresent: true, HostAvailableBytes: 2 * GiB,
+			HostSampleUnix: snapshotNow.Unix()}}
+	facts, reason := AssembleResourceFacts("linux", 8, sample, nil, nil, "")
+	if reason != "" {
+		t.Fatalf("assemble facts: %s", reason)
+	}
+	cfg := assistantwire.ExternalSignalConfig{Enabled: true, HostMemoryMinAvailableBytes: 3 * GiB}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				reading := ExternalFromSample(facts.External(), cfg, snapshotNow)
+				policy := NewMemoryPolicy(2*GiB, WorkloadStandard, nil, 0, 0, reading)
+				if v := policy.reserveViolation(facts.Available()); v == nil || v.Key() != HostMemoryKey {
+					t.Errorf("concurrent host admission = %v", v)
+					return
+				}
+				in := SlotInput(facts, WorkloadStandard, 2*GiB, 0, 80, nil).WithExternalReading(reading)
+				if got := Evaluate(in); got.Total() != 0 || !got.HostBlocked() {
+					t.Errorf("concurrent dynamic admission = %+v", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

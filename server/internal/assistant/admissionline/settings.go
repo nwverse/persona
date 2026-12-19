@@ -90,6 +90,20 @@ func (l Limits) MinFreeDisk() int64 { return l.minFreeDisk }
 // ExternalSignals is this computer's optional heavy-job and host-memory file configuration.
 func (l Limits) ExternalSignals() assistantwire.ExternalSignalConfig { return l.external }
 
+// UseExternalSignals replaces the resolved signal policy after canonical machine-id lookup.
+func (l *Limits) UseExternalSignals(cfg assistantwire.ExternalSignalConfig) { l.external = cfg }
+
+// ResolveExternalSignals returns the first configured id, allowing a caller to try the supplied machine name and the
+// canonical device id. Exact entries win; an absent first id continues to its aliases.
+func ResolveExternalSignals(signals map[string]assistantwire.ExternalSignalConfig, ids ...string) assistantwire.ExternalSignalConfig {
+	for _, id := range ids {
+		if cfg, ok := signals[id]; ok {
+			return cfg
+		}
+	}
+	return assistantwire.ExternalSignalConfig{}
+}
+
 // WithWindow applies the lines w names over l; a line w leaves nil keeps the value it had.
 func (l Limits) WithWindow(w *assistantwire.AdmissionWindow) Limits {
 	if w == nil {
@@ -363,8 +377,18 @@ func validRepoCheckoutPath(path string) bool {
 	return true
 }
 
-// validateExternalSignals rejects unusable file paths and durations before they are stored. Zero durations select
-// the reader's defaults; the host threshold is meaningful only together with its file.
+const (
+	defaultExternalHeavyAgeSeconds = 180
+	defaultExternalHostAgeSeconds  = 30
+)
+
+// validateExternalSignals rejects unusable durations and thresholds before they are stored. Zero durations select
+// the reader's defaults and a zero host threshold disables the freeze.
+// AdmissionEnabled reports whether the whole gate is on; an omitted switch defaults to enabled.
+func AdmissionEnabled(cfg assistantwire.AdmissionSettings) bool {
+	return cfg.Enabled == nil || *cfg.Enabled
+}
+
 func validateExternalSignals(signals map[string]assistantwire.ExternalSignalConfig) error {
 	for machine, sig := range signals {
 		if strings.TrimSpace(machine) == "" {

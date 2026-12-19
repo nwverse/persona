@@ -38,7 +38,8 @@ func TestHeavyRampAndRealizedReserve(t *testing.T) {
 		{"start reserves full peak", map[string]any{"state": "running", "started_unix": started(0), "peak_bytes": 8 << 30}, 8 << 30},
 		{"half ramp", map[string]any{"started_unix": started(45 * time.Second), "peak_bytes": 8 << 30}, 4 << 30},
 		{"fully ramped", map[string]any{"started_unix": started(91 * time.Second), "peak_bytes": 8 << 30}, 0},
-		{"realized subtracts directly", map[string]any{"started_unix": started(time.Hour), "peak_bytes": 8 << 30, "current_memory_bytes": 2 << 30}, 6 << 30},
+		{"realized subtracts directly", map[string]any{"started_unix": started(0), "peak_bytes": 8 << 30, "current_memory_bytes": 2 << 30}, 6 << 30},
+		{"static zero realized decays with ramp", map[string]any{"started_unix": started(45 * time.Second), "peak_bytes": 8 << 30, "realized_bytes": 0}, 4 << 30},
 		{"realized at peak", map[string]any{"started_unix": started(0), "peak_bytes": 8 << 30, "realized_memory_bytes": 8 << 30}, 0},
 		{"completed ignored", map[string]any{"state": "completed", "started_unix": started(0), "peak_bytes": 8 << 30}, 0},
 		{"unknown state ignored", map[string]any{"state": "queued", "started_unix": started(0), "peak_bytes": 8 << 30}, 0},
@@ -47,7 +48,7 @@ func TestHeavyRampAndRealizedReserve(t *testing.T) {
 		{"millisecond timestamp fails open", map[string]any{"started_unix": signalNow.UnixMilli(), "peak_bytes": 8 << 30}, 0},
 		{"small clock skew still reserves", map[string]any{"started_unix": signalNow.Add(30 * time.Second).Unix(), "peak_bytes": 8 << 30}, 8 << 30},
 	}
-	for i, tc := range cases {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := writeSignalJSON(t, dir, "heavy.json", heavyDoc(signalNow.Unix(), tc.job))
@@ -98,6 +99,17 @@ func TestMissingInvalidAndFutureDocumentsAreAbsent(t *testing.T) {
 	if got := sample(fileConfig{HostMemoryPath: future}, signalNow); got != nil {
 		t.Fatalf("future host sample produced %+v", got)
 	}
+
+	for _, value := range []int64{0, -1} {
+		explicit := writeSignalJSON(t, dir, "explicit-zero.json", map[string]any{
+			"sample_unix": value, "available_bytes": 1})
+		if err := os.Chtimes(explicit, signalNow, signalNow); err != nil {
+			t.Fatal(err)
+		}
+		if got := sample(fileConfig{HostMemoryPath: explicit}, signalNow); got != nil {
+			t.Fatalf("explicit sample_unix=%d fell back to mtime: %+v", value, got)
+		}
+	}
 }
 
 func TestEnvironmentConfigOptInAndValidation(t *testing.T) {
@@ -113,6 +125,13 @@ func TestEnvironmentConfigOptInAndValidation(t *testing.T) {
 	if got := SampleFromEnvironment(signalNow); got == nil || !got.HeavyPresent {
 		t.Fatalf("valid environment config produced %+v", got)
 	}
+	relative := writeSignalJSON(t, dir, "relative-path.json", map[string]any{
+		"version": 1, "heavy_jobs_path": "relative.json"})
+	t.Setenv(ConfigEnv, relative)
+	if got := SampleFromEnvironment(signalNow); got != nil {
+		t.Fatalf("relative signal path accepted: %+v", got)
+	}
+	t.Setenv(ConfigEnv, config)
 	if err := os.WriteFile(config, []byte(`{"version":2}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

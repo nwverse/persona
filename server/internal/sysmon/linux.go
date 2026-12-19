@@ -77,7 +77,7 @@ func NewCollector(ctx context.Context) Collector {
 	if smi, err := exec.LookPath("nvidia-smi"); err == nil {
 		collector.gpus = newNvidiaCollector(ctx, smi)
 	}
-	return withExternalSignals(collector)
+	return collector
 }
 
 func (c *linuxCollector) Close() {
@@ -125,6 +125,7 @@ func (c *linuxCollector) Sample(now time.Time) proto.MetricSample {
 	if c.gpus != nil {
 		s.GPUs = c.gpus.latest(now)
 	}
+	attachExternal(&s, now)
 	return s
 }
 

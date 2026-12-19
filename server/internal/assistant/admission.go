@@ -183,8 +183,7 @@ func (s *Service) admissionSettings(ctx context.Context) AdmissionSettings {
 }
 
 func (s *Service) admissionEnabled(ctx context.Context) bool {
-	v := s.admissionSettings(ctx)
-	return v.Enabled == nil || *v.Enabled
+	return admissionline.AdmissionEnabled(s.admissionSettings(ctx))
 }
 
 // limitsForAt resolves the lines for machineID and the starting task's direction and project at one instant: the
@@ -195,6 +194,9 @@ func (s *Service) limitsForAt(ctx context.Context, now time.Time, machineID, dir
 	osName, nodeTimezone, isHub := s.admissionMachineFacts(ctx, machineID)
 	eff := admissionline.EffectiveLimits(cfg, machineID, osName, isHub, nodeTimezone, now, s.location(ctx))
 	lim := eff.Limits()
+	if s.devs != nil {
+		lim.UseExternalSignals(admissionline.ResolveExternalSignals(cfg.ExternalSignals, machineID, s.devs.Canonical(machineID)))
+	}
 	return admissionLimits{Limits: lim, DirectionCap: s.directionCap(ctx, direction, project, cfg),
 		MinMemoryExplicit: eff.MinMemoryExplicit(), Dynamic: admissionline.DynamicSlotsMode(cfg)}
 }
@@ -206,9 +208,7 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 	if s.devs != nil {
 		if m, _, _ := s.devs.MachineResources(machineID); m != nil {
 			osName = machinePlatformOS(m)
-			if m.System != nil {
-				nodeTimezone = m.System.Timezone
-			}
+			nodeTimezone = loadadmit.MachineTimezone(m)
 		}
 	}
 	return osName, nodeTimezone, isHub
@@ -848,7 +848,7 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		return &ownChange{summary: "assistant.admission did not change"}, nil
 	}
 	cfg := s.settings(ctx)
-	machines := s.machineApprovalNames(ctx, append(slices.Collect(maps.Keys(was.Machines)), slices.Collect(maps.Keys(in.Machines))...))
+	machines := s.machineApprovalNames(ctx, slices.Concat(slices.Collect(maps.Keys(was.Machines)), slices.Collect(maps.Keys(in.Machines)), slices.Collect(maps.Keys(was.ExternalSignals)), slices.Collect(maps.Keys(in.ExternalSignals))))
 	directions := s.directionApprovalNames(ctx, cfg, slices.Collect(maps.Keys(was.DirectionCapByDirection)), slices.Collect(maps.Keys(in.DirectionCapByDirection)))
 	projects, _ := s.projectNames(ctx, append(slices.Collect(maps.Keys(was.DirectionCapByProject)), slices.Collect(maps.Keys(in.DirectionCapByProject))...)...)
 	cardText := func(l i18n.Lang) string {

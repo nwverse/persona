@@ -77,6 +77,14 @@ func (f ResourceFacts) DiskMount() string { return f.diskMount }
 // External is the optional node-reported heavy-task/host-memory summary; nil from older nodes.
 func (f ResourceFacts) External() *proto.ExternalSignalSample { return f.external }
 
+// MachineTimezone returns the node-reported IANA zone, or "" when the system block is absent.
+func MachineTimezone(m *proto.Machine) string {
+	if m.System != nil {
+		return m.System.Timezone
+	}
+	return ""
+}
+
 // AssembleResourceFacts validates the scalar memory reading and copies one metric sample into the
 // gate's fact shape. reason is "" for a usable sample, "no_cores" or "memory_ambiguous"; freshness
 // and missing-sample handling stay with the caller's device source.

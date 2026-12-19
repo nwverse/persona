@@ -79,7 +79,7 @@ type windowsCollector struct {
 }
 
 // NewCollector starts sampling (nothing runs between samples on Windows).
-func NewCollector(ctx context.Context) Collector { return withExternalSignals(&windowsCollector{}) }
+func NewCollector(ctx context.Context) Collector { return &windowsCollector{} }
 
 func (c *windowsCollector) Close() {}
 
@@ -144,6 +144,7 @@ func (c *windowsCollector) Sample(now time.Time) proto.MetricSample {
 		}
 	}
 	s.BatteryPercent, s.BatteryCharging = readWindowsBattery()
+	attachExternal(&s, now)
 	return s
 }
 

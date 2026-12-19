@@ -127,6 +127,8 @@ type AdmissionSettings struct {
 // ExternalSignalConfig is the Hub-side policy for the node-reported external signals. Zero durations select the
 // documented defaults. Missing, stale, invalid and older-node samples fail open.
 type ExternalSignalConfig struct {
+	// Enabled turns on consumption of this machine's node-reported summaries. False (the default) ignores them.
+	Enabled bool `json:"enabled,omitempty"`
 	// HeavyJobsMaxAgeSeconds ignores a heavy-task summary whose declaration is older than this; zero defaults to 180.
 	HeavyJobsMaxAgeSeconds int `json:"heavy_jobs_max_age_seconds,omitempty"`
 	// HostMemoryMinAvailableBytes freezes new starts while a fresh host sample is strictly below this value.

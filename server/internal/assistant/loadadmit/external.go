@@ -46,7 +46,7 @@ func ExternalFromSample(sample *proto.ExternalSignalSample, cfg assistantwire.Ex
 		now = time.Now()
 	}
 	r := ExternalReading{hostThreshold: max(cfg.HostMemoryMinAvailableBytes, 0)}
-	if sample == nil {
+	if !cfg.Enabled || sample == nil {
 		return r
 	}
 	if sample.HeavyPresent && externalSampleFresh(sample.HeavySampleUnix, now,
