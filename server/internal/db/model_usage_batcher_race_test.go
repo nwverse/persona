@@ -111,7 +111,7 @@ func TestModelUsageBatcherCloseDrainsAndDoubleCloseIsSafe(t *testing.T) {
 }
 
 func TestModelUsageDBCloseTwice(t *testing.T) {
-	d, _ := open(t)
+	d := open(t)
 	d.Close()
 	d.Close()
 }
