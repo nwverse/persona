@@ -363,6 +363,7 @@ export class AssistantModelSwitchController {
 
   private settleNewSegmentSuccess(nextEpoch: number): void {
     if (nextEpoch >= 1) this.segmentEpoch = Math.floor(nextEpoch);
+    else if (this.segmentEpoch >= 1) this.segmentEpoch = this.segmentEpoch + 1;
     this.switchPending = false;
     this.switchUncertain = false;
     this.uncertainOperationId = '';
@@ -397,7 +398,7 @@ export class AssistantModelSwitchController {
     blocked: boolean = false
   ): Promise<boolean> {
     if (!isValidSegmentCarry(carry)) {
-      this.newSegmentError = 'assistant_new_segment_unavailable';
+      if (!this.newSegmentBusy) this.newSegmentError = 'assistant_new_segment_unavailable';
       return false;
     }
     if ((this.switchUncertain || !!this.uncertainOperationId) &&
@@ -457,9 +458,10 @@ export class AssistantModelSwitchController {
         return false;
       }
       const phase = Wire.text(resp, 'phase', 'preparing');
-      const nextEpoch = Wire.number(resp, 'epoch', epoch);
+      const rawEpoch = resp['epoch'];
+      const nextEpoch = typeof rawEpoch === 'number' && Number.isSafeInteger(rawEpoch) && rawEpoch >= 1 ? rawEpoch : 0;
       if (nextEpoch >= 1) this.segmentEpoch = Math.floor(nextEpoch);
-      const returnedOpId = Wire.text(resp, 'operation_id', opId);
+      const returnedOpId = Wire.text(resp, 'operation_id', opId) || opId;
       this.activeSwitchOp = returnedOpId;
       this.activeSwitchPhase = phase;
       this.switchUncertain = isUncertainSwitchPhase(phase);
@@ -467,6 +469,7 @@ export class AssistantModelSwitchController {
         committedSuccess = true;
         this.settleNewSegmentSuccess(nextEpoch);
       } else if (this.switchUncertain) {
+        this.newSegmentOpId = returnedOpId;
         this.uncertainOperationId = returnedOpId;
         this.switchPending = false;
         this.pendingNewSegmentOpId = '';
@@ -476,7 +479,9 @@ export class AssistantModelSwitchController {
       } else if (isTerminalSwitchPhase(phase)) {
         this.switchPending = false;
         this.switchUncertain = false;
-        if (this.uncertainOperationId === returnedOpId) this.uncertainOperationId = '';
+        if (this.uncertainOperationId === opId || this.uncertainOperationId === returnedOpId) {
+          this.uncertainOperationId = '';
+        }
         const msg = Wire.text(resp, 'error') || 'failed';
         this.clearNewSegmentRetryAttempt();
         this.newSegmentError = msg;
@@ -527,7 +532,7 @@ export class AssistantModelSwitchController {
     }
     if (committedSuccess) {
       await this.syncAfterNewSegmentSuccess(client, row, seq, gen, scope);
-      return this.current(seq) && client.owns(gen, scope);
+      return true;
     }
     return false;
   }
@@ -1329,7 +1334,8 @@ export class AssistantModelSwitchController {
     pollOpSeq: number = 0,
     pollGen: number = 0,
     pollScope: string = '',
-    pollRow?: ResourceRow
+    pollRow?: ResourceRow,
+    mismatchCount: number = 0
   ): void {
     this.clearPoll();
     this.pollTimer = setTimeout(async () => {
@@ -1345,14 +1351,42 @@ export class AssistantModelSwitchController {
           this.owner.owns(pollGen, pollScope) &&
           this.sameConversation(this.owner, pollRow);
       };
-      if (!ownsPoll()) return;
+      const clearPendingSegPoll = (): void => {
+        if (isSegPoll && this.current(seq) && this.pendingNewSegmentOpId === opId && this.newSegmentOpSeq === pollOpSeq) {
+          this.switchPending = false;
+          this.pendingNewSegmentOpId = '';
+          this.pendingNewSegmentRow = undefined;
+          this.pendingNewSegmentGen = 0;
+          this.pendingNewSegmentScope = '';
+          this.pendingNewSegmentOpSeq = 0;
+          this.newSegmentBusy = false;
+        }
+      };
+      if (!ownsPoll()) { clearPendingSegPoll(); return; }
       try {
         const res = await repo.call(
           '/api/v1/assistant/conversations/' + segment(cid) + '/switch/' + segment(opId) + '?machine_id=' + segment(machineId)
         );
-        if (!ownsPoll()) return;
+        if (!ownsPoll()) { clearPendingSegPoll(); return; }
         const respOpId = Wire.text(res, 'operation_id').trim();
-        if (isSegPoll && respOpId && respOpId !== opId) return;
+        if (isSegPoll && (!respOpId || respOpId !== opId)) {
+          if (mismatchCount < 3) {
+            this.schedulePoll(repo, cid, machineId, opId, seq, pollOpSeq, pollGen, pollScope, pollRow, mismatchCount + 1);
+            return;
+          }
+          this.switchUncertain = true;
+          this.switchPending = false;
+          this.uncertainOperationId = opId;
+          this.error = 'assistant_model_switch_uncertain';
+          this.pendingNewSegmentOpId = '';
+          this.pendingNewSegmentRow = undefined;
+          this.pendingNewSegmentGen = 0;
+          this.pendingNewSegmentScope = '';
+          this.pendingNewSegmentOpSeq = 0;
+          this.newSegmentBusy = false;
+          this.newSegmentError = 'assistant_model_switch_uncertain';
+          return;
+        }
         const phase = Wire.text(res, 'phase');
         this.activeSwitchPhase = phase;
         this.activeSwitchError = Wire.text(res, 'error');
@@ -1407,16 +1441,20 @@ export class AssistantModelSwitchController {
         }
         this.schedulePoll(repo, cid, machineId, opId, seq, pollOpSeq, pollGen, pollScope, pollRow);
       } catch (err) {
-        if (!ownsPoll()) return;
+        if (!ownsPoll()) { clearPendingSegPoll(); return; }
         this.switchPending = false;
         if (isSegPoll) {
+          this.switchUncertain = true;
+          this.uncertainOperationId = opId;
+          this.newSegmentOpId = opId;
           this.pendingNewSegmentOpId = '';
           this.pendingNewSegmentRow = undefined;
           this.pendingNewSegmentGen = 0;
           this.pendingNewSegmentScope = '';
           this.pendingNewSegmentOpSeq = 0;
           this.newSegmentBusy = false;
-          this.newSegmentError = mapAssistantSwitchError(err as Object as Record<string, Object>) || 'assistant_model_switch_uncertain';
+          const mapped = err && typeof err === 'object' ? mapAssistantSwitchError(err as Object as Record<string, Object>) : '';
+          this.newSegmentError = mapped || 'assistant_model_switch_uncertain';
         }
       }
     }, 1000);

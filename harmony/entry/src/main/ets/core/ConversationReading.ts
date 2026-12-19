@@ -84,6 +84,7 @@ export class DirectionReadingMemory {
   private readonly entries: Map<string, ReadingAnchor> = new Map<string, ReadingAnchor>();
   private readonly revisions: Map<string, number> = new Map<string, number>();
   private rev: number = 0;
+  private clearRev: number = 0;
   private readonly maxEntries: number;
 
   constructor(maxEntries: number = MAX_DIRECTION_READING_MEMORY) {
@@ -95,7 +96,8 @@ export class DirectionReadingMemory {
   }
 
   revision(k: string): number {
-    return this.revisions.get(k) || 0;
+    const found = this.revisions.get(k);
+    return found !== undefined ? found : this.clearRev;
   }
 
   get(k: string): ReadingAnchor | undefined {
@@ -134,17 +136,28 @@ export class DirectionReadingMemory {
       this.entries.delete(oldest);
       this.revisions.delete(oldest);
     }
+    while (this.revisions.size > this.maxEntries) {
+      const oldestRev = this.revisions.keys().next().value;
+      if (oldestRev === undefined) break;
+      this.revisions.delete(oldestRev);
+    }
   }
 
   delete(k: string): void {
-    this.entries.delete(k);
+    if (!this.entries.delete(k)) return;
+    this.revisions.delete(k);
     this.revisions.set(k, ++this.rev);
+    while (this.revisions.size > this.maxEntries) {
+      const oldest = this.revisions.keys().next().value;
+      if (oldest === undefined) break;
+      this.revisions.delete(oldest);
+    }
   }
 
   clear(): void {
     this.entries.clear();
     this.revisions.clear();
-    this.rev++;
+    this.clearRev = ++this.rev;
   }
 
   size(): number {
@@ -242,10 +255,21 @@ export class DirectionReadingCoordinator {
     this.beginHistory = liveHistory;
     this.beginFloor = liveFloor;
     if (transitionCancelled) {
-      if (this.memoryKey) this.memory.delete(this.memoryKey);
+      if (this.memoryKey) {
+        if (this.memory.revision(this.memoryKey) === this.beginMemRev) {
+          this.memory.delete(this.memoryKey);
+        } else {
+          const existing = this.memory.get(this.memoryKey);
+          if (existing && isReadingAnchorStaleForClearFloor(existing, liveFloor)) {
+            this.memory.delete(this.memoryKey);
+          }
+        }
+      }
       return { anchor: { id: '', offset: 0, atEnd: true }, cancelled: true };
     }
-    // Check if another instance saved a newer in-session position while lease.read() was pending (R2-05).
+    // Check if another instance saved or removed an in-session position while lease.read() was pending (R2-05).
+    let effectiveHasMemory = hasMemory;
+    let effectiveRemembered = remembered;
     if (!this.beginSkipMemory && this.memoryKey && this.memory.revision(this.memoryKey) !== this.beginMemRev) {
       const fresh = this.memory.get(this.memoryKey);
       if (fresh) {
@@ -255,14 +279,17 @@ export class DirectionReadingCoordinator {
         }
         return { anchor: fresh, cancelled: false };
       }
+      // Entry was explicitly deleted or cleared mid-read; never resurrect the stale snapshot from begin().
+      effectiveHasMemory = false;
+      effectiveRemembered = undefined;
     }
-    if (hasMemory && remembered) {
-      if (isReadingAnchorStaleForClearFloor(remembered, liveFloor)) {
+    if (effectiveHasMemory && effectiveRemembered) {
+      if (isReadingAnchorStaleForClearFloor(effectiveRemembered, liveFloor)) {
         if (this.memoryKey) this.memory.delete(this.memoryKey);
         return { anchor: { id: '', offset: 0, atEnd: true }, cancelled: true };
       }
-      const memOut: ReadingAnchor = { id: remembered.id, offset: remembered.offset, atEnd: remembered.atEnd };
-      if (remembered.clearFloorSeq !== undefined) memOut.clearFloorSeq = remembered.clearFloorSeq;
+      const memOut: ReadingAnchor = { id: effectiveRemembered.id, offset: effectiveRemembered.offset, atEnd: effectiveRemembered.atEnd };
+      if (effectiveRemembered.clearFloorSeq !== undefined) memOut.clearFloorSeq = effectiveRemembered.clearFloorSeq;
       return { anchor: memOut, cancelled: false };
     }
     const parsed = parseReadingAnchor(value);

@@ -117,6 +117,7 @@ export struct FoldInspectorPanel {
   private dragStartWidth: number = 288;
   private lastDragWidth: number = 288;
   private followedWorkerKey: string = '';
+  private lastNonEmptyWorkerKey: string = '';
   private pendingWorkerReconcile: boolean = false;
   private pendingWorkerReset: boolean = false;
   private explicitToolsTabChosen: boolean = false;
@@ -132,6 +133,7 @@ export struct FoldInspectorPanel {
   aboutToAppear(): void {
     this.workbenchTab = Math.max(0, Math.min(2, this.initialTab));
     this.followedWorkerKey = this.followedSelectionKey;
+    if (this.followedWorkerKey) this.lastNonEmptyWorkerKey = this.followedWorkerKey;
     if (this.workbenchTab === 2) {
       this.refreshMachinesTelemetry();
     }
@@ -173,13 +175,13 @@ export struct FoldInspectorPanel {
   followedSelectionChanged(): void {
     const nextKey = this.followedSelectionKey;
     if (nextKey === this.followedWorkerKey) return;
-    const switchedWorker = !!this.followedWorkerKey && !!nextKey;
+    const switchedWorker = !!this.lastNonEmptyWorkerKey && !!nextKey && this.lastNonEmptyWorkerKey !== nextKey;
     this.followedWorkerKey = nextKey;
+    if (nextKey) this.lastNonEmptyWorkerKey = nextKey;
     this.explicitToolsTabChosen = false;
     this.boundWorkspaceKey = '';
     if (!nextKey) {
       this.pendingWorkerReconcile = false;
-      this.pendingWorkerReset = false;
       return;
     }
     if (this.workbenchTab === 1 && this.embeddedWorkspace) {
@@ -208,15 +210,24 @@ export struct FoldInspectorPanel {
       sidebarShowsTasks: this.isTriFold,
       hasActiveWorker,
       explicitTab: this.explicitToolsTabChosen ? currentTab : undefined,
-      rememberedTab: shouldReset ? undefined : (row.kind === 'conversation' ? currentTab : currentTab)
+      rememberedTab: shouldReset ? undefined : currentTab
     });
     this.pendingWorkerReconcile = false;
     this.pendingWorkerReset = false;
-    if (resolved.workbenchTab === 0 && !this.explicitToolsTabChosen && row.kind === 'conversation') {
+    if (this.explicitToolsTabChosen) {
+      ws.selectTab(this.embeddedToolsTab);
+    } else if (resolved.workbenchTab === 0 && row.kind === 'conversation') {
       this.workbenchTab = 0;
+      if (shouldReset) {
+        this.embeddedToolsTab = 0;
+        ws.selectTab(0);
+      }
     } else if (resolved.toolsTab !== undefined) {
       this.embeddedToolsTab = resolved.toolsTab;
       ws.selectTab(resolved.toolsTab);
+    } else if (shouldReset) {
+      this.embeddedToolsTab = 0;
+      ws.selectTab(0);
     }
   }
 
@@ -1355,7 +1366,10 @@ export struct FoldInspectorPanel {
                 this.embeddedWorkspace = ws;
                 if (ws) {
                   this.boundWorkspaceKey = this.followedSelectionKey;
-                  if (!this.followedWorkerKey) this.followedWorkerKey = this.followedSelectionKey;
+                  if (!this.followedWorkerKey) {
+                    this.followedWorkerKey = this.followedSelectionKey;
+                    if (this.followedWorkerKey) this.lastNonEmptyWorkerKey = this.followedWorkerKey;
+                  }
                   if (this.pendingWorkerReconcile && this.workbenchTab === 1) {
                     this.applyWorkerWorkspaceSync();
                   } else {

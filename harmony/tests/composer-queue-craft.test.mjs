@@ -573,12 +573,12 @@ test('DemoRepository new-segment replay preserves nextEpoch, validates machine_i
   assert.equal(replay.phase, 'active');
   assert.equal(replay.epoch, 2);
 
-  // Mismatched carry on same opId rejected with 409
+  // Mismatched carry on same opId rejected with 409 operation_conflict
   await assert.rejects(
     () => repo.call(`/api/v1/assistant/conversations/${encodeURIComponent(cid)}/new-segment`, 'POST', {
       machine_id: machine, operation_id: 'seg-op-1', expected_epoch: 1, carry: 'none'
     }),
-    (err) => err.status === 409
+    (err) => err.status === 409 && err.code === 'operation_conflict'
   );
 
   // Next independent segment succeeds using recovered epoch 2
@@ -604,6 +604,6 @@ test('DemoRepository new-segment replay preserves nextEpoch, validates machine_i
     () => repo.call(`/api/v1/assistant/conversations/${encodeURIComponent(cid)}/new-segment`, 'POST', {
       machine_id: machine, operation_id: 'switch-op-iso', expected_epoch: 3, carry: 'summary'
     }),
-    (err) => err.status === 409
+    (err) => err.status === 409 && err.code === 'operation_conflict'
   );
 });

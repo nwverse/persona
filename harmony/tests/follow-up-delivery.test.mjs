@@ -413,17 +413,26 @@ test('ClientModel preserves omitted withdrawn_queued_ids, clears explicit [], an
     assert.deepEqual(removedPairs, [[t1, 'retry-1']]);
     assert.equal(model.localMessages.length, 0);
 
-    // R2-08: pre-echo live stream adopts first echo (seq 7) immediately without waiting for live chunk
+    // R2-08: real publishTranscript adopts single pre-echo turn (seq 7) immediately,
+    // and on batched echoes [7, 9] binds to earliest new turn (7) so stale preview never jumps to 9
     model.liveStreamOwnerSeq = -2; // STREAM_OWNER_PRE_ECHO
+    model.lastObservedEchoedUserSeq = -1;
     model.liveTranscriptText = 'Hel';
-    model.revisionItems = [{ id: 'u1', seq: 7, role: 'user', kind: 'text', text: 'first' }];
-    const adopted = model.latestEchoedUserSeq();
-    assert.equal(adopted, 7);
-    model.liveStreamOwnerSeq = adopted;
-    // Now a newer echo seq 9 arrives -> older stream seq 7 is correctly treated as stale
-    model.revisionItems.push({ id: 'u2', seq: 9, role: 'user', kind: 'text', text: 'second' });
-    assert.equal(model.latestEchoedUserSeq(), 9);
-    assert.ok(model.latestEchoedUserSeq() > model.liveStreamOwnerSeq);
+    model.publishTranscript([{ id: 'u1', seq: 7, role: 'user', kind: 'text', text: 'first' }], true, true, true);
+    assert.equal(model.liveStreamOwnerSeq, 7, 'single echo adopts seq 7 via publishTranscript');
+    assert.equal(model.lastObservedEchoedUserSeq, 7);
+
+    // Batched echoes [11, 13] arriving while pre-echo binds to earliest new turn (11), not newest (13)
+    model.liveStreamOwnerSeq = -2; // STREAM_OWNER_PRE_ECHO
+    model.liveTranscriptText = 'Earlier preview';
+    model.publishTranscript([
+      { id: 'u1', seq: 7, role: 'user', kind: 'text', text: 'first' },
+      { id: 'u2', seq: 11, role: 'user', kind: 'text', text: 'owner' },
+      { id: 'u3', seq: 13, role: 'user', kind: 'text', text: 'interjection' }
+    ], true, true, true);
+    assert.equal(model.liveStreamOwnerSeq, 11, 'batched echo must bind to earliest new turn 11, not 13');
+    assert.equal(model.lastObservedEchoedUserSeq, 13);
+    assert.ok(model.latestEchoedUserSeq() > model.liveStreamOwnerSeq, 'placement helper sees newer echo 13 > owner 11');
   } finally {
     stopClientTimers(model);
   }

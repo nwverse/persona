@@ -5726,7 +5726,14 @@ export class ClientModel {
     this.syncOutboxState(); this.reconcileMessageCopies();
   }
   private syncOutboxState(): void {
-    const entries = this.localMessages.filter((entry: ChatOutboxEntry) => entry.target === this.target() && !this.echoedMessages.has(entry.id));
+    const target = this.target();
+    const echoedLower = this.echoedMessageIdsLower();
+    const withdrawn = this.activeWithdrawnQueuedIds();
+    const entries = this.localMessages.filter((entry: ChatOutboxEntry) => {
+      if (entry.target !== target) return false;
+      const lower = entry.id.trim().toLowerCase();
+      return !echoedLower.has(lower) && !withdrawn.has(lower);
+    });
     const blocking = entries.find((entry: ChatOutboxEntry) => ['pending', 'unknown'].includes(entry.state));
     this.operationState = blocking?.state || (entries.length ? entries[entries.length - 1].state : '');
     this.localOutboxRevision++;
@@ -5820,6 +5827,17 @@ export class ClientModel {
       }
     }
     return latest;
+  }
+
+  private firstNewEchoedUserSeq(afterSeq: number): number {
+    let earliest = -1;
+    for (let i = 0; i < this.revisionItems.length; i++) {
+      const item = this.revisionItems[i];
+      if (item.role === 'user' && item.seq > afterSeq && (earliest < 0 || item.seq < earliest)) {
+        earliest = item.seq;
+      }
+    }
+    return earliest;
   }
 
   private activeWithdrawnQueuedIds(): Set<string> {
@@ -5925,7 +5943,7 @@ export class ClientModel {
     if (!toDrop.length) return;
     // Settle optimistic local bubbles & outbox rows silently: NEVER restore draft and NEVER hide transcript items (#32591).
     this.localMessages = this.localMessages.filter((entry: ChatOutboxEntry) => !dropKeys.has(JSON.stringify([entry.target, entry.id.trim().toLowerCase()])));
-    this.localOutboxRevision++;
+    this.syncOutboxState();
     this.publishMessages();
     Promise.allSettled(toDrop.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope)))
       .then(async (results: PromiseSettledResult<void>[]): Promise<void> => {
@@ -6200,13 +6218,16 @@ export class ClientModel {
     if (changed) {
       this.publishedSource = stableItems ? items : undefined; this.revisionItems = rawVisible.slice();
       const nextEchoedSeq = this.latestEchoedUserSeq();
-      if (this.liveStreamOwnerSeq === STREAM_OWNER_PRE_ECHO && nextEchoedSeq >= 0) {
-        this.liveStreamOwnerSeq = nextEchoedSeq;
+      if (this.liveStreamOwnerSeq === STREAM_OWNER_PRE_ECHO && nextEchoedSeq > this.lastObservedEchoedUserSeq) {
+        const earliestNew = this.firstNewEchoedUserSeq(this.lastObservedEchoedUserSeq);
+        if (earliestNew >= 0) this.liveStreamOwnerSeq = earliestNew;
       }
       if (nextEchoedSeq > this.lastObservedEchoedUserSeq && this.lastObservedEchoedUserSeq >= 0 && !this.liveTranscriptText) {
         this.pendingStreamTurnReset = true;
       }
-      this.lastObservedEchoedUserSeq = nextEchoedSeq;
+      if (nextEchoedSeq > this.lastObservedEchoedUserSeq) {
+        this.lastObservedEchoedUserSeq = nextEchoedSeq;
+      }
       this.echoedMessages = new Set(items.filter((item: TranscriptItem) => item.role === 'user').map((item: TranscriptItem) => Wire.text(Wire.record(item as Object), 'client_msg_id')).filter((id: string) => !!id));
       if (items.length > 0 && this.selected.id && this.profile.id) {
         this.indexTranscriptArchive(this.selected, rawVisible);

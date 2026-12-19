@@ -65,7 +65,7 @@ export function resolveStreamOwnerSeq(
 
 export function placeLivePreviewAndOutbox(input: InterjectionPlacementInput): InterjectionPlacementResult {
   const liveText = input.liveText || '';
-  if (!liveText) {
+  if (!liveText.trim()) {
     return { placement: 'none', text: '', narration: false, staleForNewTurn: false };
   }
   const hasKnownOwner = input.streamOwnerSeq >= 0;

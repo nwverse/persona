@@ -3080,7 +3080,7 @@ export class DemoRepository extends HubRepository {
           Wire.text(prior, 'machine_id') !== machineId ||
           Wire.number(prior, 'expected_epoch', 0) !== expectedEpoch ||
           Wire.text(prior, 'carry') !== carry) {
-          throw new HttpFailure(409, 'epoch_mismatch');
+          throw new HttpFailure(409, 'operation_conflict');
         }
         return demoRecord(
           ['operation_id', 'phase', 'epoch'],
