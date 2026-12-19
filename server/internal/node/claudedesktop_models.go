@@ -137,11 +137,7 @@ func (n *Node) queryDesktopGatewayModels(ctx context.Context, cfg desktopAppConf
 		n.logf("launcher %s: desktop gateway model list answered %d", claudeDesktopLauncher, resp.StatusCode)
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return nil
-	}
-	return desktop.MapGatewayModels(body, cfg)
+	return desktop.MapGatewayModels(io.LimitReader(resp.Body, 16<<20), cfg)
 }
 
 func (n *Node) listDesktopCLIModels(ctx context.Context) ([]proto.AgentModel, error) {
