@@ -58,12 +58,7 @@ func (h *Manager) postWebTelemetry(w http.ResponseWriter, r *http.Request) {
 	if len(body.Spans) > 0 && ratio > 0 {
 		taken := h.webSpans.take(who.Hub+"/"+who.ID, len(body.Spans), time.Now())
 		reply.Throttled = taken < len(body.Spans)
-		spans := make([]telemetry.WebSpan, 0, taken)
-		for _, s := range body.Spans[:taken] {
-			spans = append(spans, telemetry.WebSpan{TraceID: s.TraceID, SpanID: s.SpanID, ParentID: s.ParentID,
-				Kind: s.Kind, Name: s.Name, Status: s.Status, Start: s.Start, Duration: s.Duration, Attrs: s.Attrs})
-		}
-		reply.Recorded += telemetry.WebSpans(spans, webSources)
+		reply.Recorded += telemetry.WebSpans(body.Spans[:taken], webSources)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)

@@ -278,9 +278,9 @@ type WebTelemetry struct {
 // its length in milliseconds, how it ended ("ok", "failed", "timeout", "hidden" or "cancelled"), and its attributes,
 // each a string or a number.
 type WebSpan struct {
-	TraceID  string                     `json:"trace_id"`
-	SpanID   string                     `json:"span_id"`
-	ParentID string                     `json:"parent_id,omitempty"`
+	TraceID  WebTraceID                 `json:"trace_id"`
+	SpanID   WebSpanID                  `json:"span_id"`
+	ParentID WebSpanID                  `json:"parent_id,omitempty"`
 	Kind     string                     `json:"kind"`
 	Name     string                     `json:"name"`
 	Start    float64                    `json:"start"`
@@ -295,6 +295,12 @@ type WebMeasure struct {
 	Name  string `json:"name"`
 	Value int64  `json:"value"`
 }
+
+// WebTraceID is a W3C trace id as the web app writes one: 32 lowercase hex characters, not all zeros.
+type WebTraceID string
+
+// WebSpanID is a W3C span id as the web app writes one: 16 lowercase hex characters, not all zeros.
+type WebSpanID string
 
 // WebTelemetryReply is its answer: whether the manager sends telemetry, how many of the measures or spans it recorded,
 // the share of its operations the page traces (the ratio the server's own sampler keeps a trace it starts at), and

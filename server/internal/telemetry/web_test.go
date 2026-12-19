@@ -17,6 +17,8 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 const (
@@ -57,46 +59,46 @@ func fakeSource(file string, pos int64) string {
 func TestWebSpanRules(t *testing.T) {
 	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
 	ms := float64(now.UnixMilli())
-	good := WebSpan{TraceID: webTrace, SpanID: webOpID, Kind: "op", Name: "chat.send", Start: ms - 900.5, Duration: 812,
+	good := webSpan{TraceID: webTrace, SpanID: webOpID, Kind: "op", Name: "chat.send", Start: ms - 900.5, Duration: 812,
 		Status: "ok"}
 	for name, c := range map[string]struct {
-		edit func(*WebSpan)
+		edit func(*webSpan)
 		ok   bool
 	}{
-		"an operation":             {func(*WebSpan) {}, true},
-		"a navigation":             {func(w *WebSpan) { w.Name = "nav" }, true},
-		"a region's action":        {func(w *WebSpan) { w.Name = "sidebar.expand" }, true},
-		"a page":                   {func(w *WebSpan) { w.Kind, w.Name = "page", "settings/labs" }, true},
-		"a module's page":          {func(w *WebSpan) { w.Kind, w.Name = "page", "module/health" }, true},
-		"a board page":             {func(w *WebSpan) { w.Kind, w.Name = "page", "workspace-board" }, true},
-		"a request":                {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "http", "POST /sessions/:id/:id/messages", webOpID }, true},
-		"a long frame":             {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "long_frame", "long_frame", webOpID }, true},
-		"a reply under its send":   {func(w *WebSpan) { w.Name, w.ParentID = "chat.reply", webOpID }, true},
-		"no status":                {func(w *WebSpan) { w.Status = "" }, true},
-		"an hour long":             {func(w *WebSpan) { w.Duration = 3_600_000 }, false},
-		"negative length":          {func(w *WebSpan) { w.Duration = -1 }, false},
-		"eleven minutes ago":       {func(w *WebSpan) { w.Start = ms - 11*60_000 }, false},
-		"two minutes ahead":        {func(w *WebSpan) { w.Start = ms + 2*60_000 }, false},
-		"seconds ahead":            {func(w *WebSpan) { w.Start = ms + 5_000 }, true},
-		"uppercase trace":          {func(w *WebSpan) { w.TraceID = strings.ToUpper(webTrace) }, false},
-		"zero trace":               {func(w *WebSpan) { w.TraceID = strings.Repeat("0", 32) }, false},
-		"short span id":            {func(w *WebSpan) { w.SpanID = "00f067aa" }, false},
-		"zero span id":             {func(w *WebSpan) { w.SpanID = strings.Repeat("0", 16) }, false},
-		"a bad parent":             {func(w *WebSpan) { w.ParentID = "parent" }, false},
-		"a request without parent": {func(w *WebSpan) { w.Kind, w.Name = "http", "GET /agents" }, false},
-		"a frame without parent":   {func(w *WebSpan) { w.Kind, w.Name = "long_frame", "long_frame" }, false},
-		"another kind":             {func(w *WebSpan) { w.Kind = "event" }, false},
-		"another status":           {func(w *WebSpan) { w.Status = "crashed" }, false},
-		"an op with text":          {func(w *WebSpan) { w.Name = "Send to Grace" }, false},
-		"an op with an id":         {func(w *WebSpan) { w.Name = "title-4f3a9c" }, false},
-		"a testid":                 {func(w *WebSpan) { w.Name = "composer-send" }, false},
-		"a page with an id":        {func(w *WebSpan) { w.Kind, w.Name = "page", "session/4f3a9c21" }, false},
-		"a page with a path":       {func(w *WebSpan) { w.Kind, w.Name = "page", "settings/labs/x" }, false},
-		"a page in capitals":       {func(w *WebSpan) { w.Kind, w.Name = "page", "Inbox" }, false},
-		"a request to an id":       {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "http", "GET /machines/mac-42/sessions", webOpID }, false},
-		"a request with a query":   {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "http", "GET /search?q=trip", webOpID }, false},
-		"a request with no method": {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "http", "/agents", webOpID }, false},
-		"a frame named otherwise":  {func(w *WebSpan) { w.Kind, w.Name, w.ParentID = "long_frame", "chat.send", webOpID }, false},
+		"an operation":             {func(*webSpan) {}, true},
+		"a navigation":             {func(w *webSpan) { w.Name = "nav" }, true},
+		"a region's action":        {func(w *webSpan) { w.Name = "sidebar.expand" }, true},
+		"a page":                   {func(w *webSpan) { w.Kind, w.Name = "page", "settings/labs" }, true},
+		"a module's page":          {func(w *webSpan) { w.Kind, w.Name = "page", "module/health" }, true},
+		"a board page":             {func(w *webSpan) { w.Kind, w.Name = "page", "workspace-board" }, true},
+		"a request":                {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "POST /sessions/:id/:id/messages", webOpID }, true},
+		"a long frame":             {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "long_frame", "long_frame", webOpID }, true},
+		"a reply under its send":   {func(w *webSpan) { w.Name, w.ParentID = "chat.reply", webOpID }, true},
+		"no status":                {func(w *webSpan) { w.Status = "" }, true},
+		"an hour long":             {func(w *webSpan) { w.Duration = 3_600_000 }, false},
+		"negative length":          {func(w *webSpan) { w.Duration = -1 }, false},
+		"eleven minutes ago":       {func(w *webSpan) { w.Start = ms - 11*60_000 }, false},
+		"two minutes ahead":        {func(w *webSpan) { w.Start = ms + 2*60_000 }, false},
+		"seconds ahead":            {func(w *webSpan) { w.Start = ms + 5_000 }, true},
+		"uppercase trace":          {func(w *webSpan) { w.TraceID = extwire.WebTraceID(strings.ToUpper(webTrace)) }, false},
+		"zero trace":               {func(w *webSpan) { w.TraceID = extwire.WebTraceID(strings.Repeat("0", 32)) }, false},
+		"short span id":            {func(w *webSpan) { w.SpanID = "00f067aa" }, false},
+		"zero span id":             {func(w *webSpan) { w.SpanID = extwire.WebSpanID(strings.Repeat("0", 16)) }, false},
+		"a bad parent":             {func(w *webSpan) { w.ParentID = "parent" }, false},
+		"a request without parent": {func(w *webSpan) { w.Kind, w.Name = "http", "GET /agents" }, false},
+		"a frame without parent":   {func(w *webSpan) { w.Kind, w.Name = "long_frame", "long_frame" }, false},
+		"another kind":             {func(w *webSpan) { w.Kind = "event" }, false},
+		"another status":           {func(w *webSpan) { w.Status = "crashed" }, false},
+		"an op with text":          {func(w *webSpan) { w.Name = "Send to Grace" }, false},
+		"an op with an id":         {func(w *webSpan) { w.Name = "title-4f3a9c" }, false},
+		"a testid":                 {func(w *webSpan) { w.Name = "composer-send" }, false},
+		"a page with an id":        {func(w *webSpan) { w.Kind, w.Name = "page", "session/4f3a9c21" }, false},
+		"a page with a path":       {func(w *webSpan) { w.Kind, w.Name = "page", "settings/labs/x" }, false},
+		"a page in capitals":       {func(w *webSpan) { w.Kind, w.Name = "page", "Inbox" }, false},
+		"a request to an id":       {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "GET /machines/mac-42/sessions", webOpID }, false},
+		"a request with a query":   {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "GET /search?q=trip", webOpID }, false},
+		"a request with no method": {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "http", "/agents", webOpID }, false},
+		"a frame named otherwise":  {func(w *webSpan) { w.Kind, w.Name, w.ParentID = "long_frame", "chat.send", webOpID }, false},
 	} {
 		w := good
 		c.edit(&w)
@@ -111,7 +113,7 @@ func TestWebSpanRules(t *testing.T) {
 // fraction, null or an unlisted key leaves nothing. A long frame's script names its source file, and the script file's
 // hash never leaves.
 func TestWebAttributes(t *testing.T) {
-	op := WebSpan{Kind: "op", Status: "failed", Attrs: webAttrsOf(t, map[string]any{
+	op := webSpan{Kind: "op", Status: "failed", Attrs: webAttrsOf(t, map[string]any{
 		"page": "session.chat", "input": "pointer", "requests": 1, "t.first_paint": 38, "t.rendered": 790,
 		"frames": 61, "frame_p95": 17, "dropped": 2, "from": "inbox",
 		"t.response": "210", "t.echo": 12.5, "t.data": -3, "t.processing": 700_000, "input2": "key", "route": "/agents",
@@ -142,7 +144,7 @@ func TestWebAttributes(t *testing.T) {
 		"another script": {map[string]any{"chunk": "other"}, ""},
 		"no script":      {map[string]any{"blocking": 80}, ""},
 	} {
-		w := WebSpan{Kind: "long_frame", Attrs: webAttrsOf(t, c.attrs)}
+		w := webSpan{Kind: "long_frame", Attrs: webAttrsOf(t, c.attrs)}
 		var src string
 		for _, kv := range w.attributes(fakeSource) {
 			if kv.Key == "persona.web.chunk_hash" {
@@ -157,7 +159,7 @@ func TestWebAttributes(t *testing.T) {
 		}
 	}
 	// a source that is not a file of the app's own source is unknown, never passed on
-	w := WebSpan{Kind: "long_frame", Attrs: webAttrsOf(t, map[string]any{"chunk": "App", "chunk_hash": "P3jYeJwi", "char_pos": 1})}
+	w := webSpan{Kind: "long_frame", Attrs: webAttrsOf(t, map[string]any{"chunk": "App", "chunk_hash": "P3jYeJwi", "char_pos": 1})}
 	for _, bad := range []string{"assets/App-P3jYeJwi.js", "App", "/Users/x/web/src/App.tsx", "web/src/../../etc/passwd",
 		"node_modules/react-dom/cjs/react-dom.js"} {
 		for _, kv := range w.attributes(func(string, int64) string { return bad }) {
@@ -191,7 +193,7 @@ func TestRootRatio(t *testing.T) {
 func TestWebSpansLeaveAsSent(t *testing.T) {
 	quietEnv(t)
 	start := float64(time.Now().Add(-2*time.Second).UnixMilli()) + 0.5
-	spans := []WebSpan{
+	spans := []extwire.WebSpan{
 		{TraceID: webTrace, SpanID: webOpID, Kind: "op", Name: "chat.send", Start: start, Duration: 812, Status: "failed",
 			Attrs: webAttrsOf(t, map[string]any{"page": "session.chat", "t.rendered": 790})},
 		{TraceID: webTrace, SpanID: webReqID, ParentID: webOpID, Kind: "http", Name: "POST /sessions/:id/:id/messages",

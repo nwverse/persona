@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -79,15 +80,10 @@ func digitOnly(r rune) rune {
 	return -1
 }
 
-// WebSpan is one of the web app's spans as it posted it (extwire.WebSpan): ids in lowercase hex, its kind (page, op,
+// webSpan is one of the web app's spans as it posted it (extwire.WebSpan): ids in lowercase hex, its kind (page, op,
 // http, long_frame) and name, its start in Unix milliseconds and its length in milliseconds, how it ended, and its
 // attributes, each a JSON string or number.
-type WebSpan struct {
-	TraceID, SpanID, ParentID string
-	Kind, Name, Status        string
-	Start, Duration           float64
-	Attrs                     map[string]json.RawMessage
-}
+type webSpan extwire.WebSpan
 
 // WebSource names the file of the app's source the character pos of the script file (assets/<name>-<hash>.js) falls
 // in, as the build that made the file indexed it: "web/src/…" or "node_modules/<package>"; "" when it does not know.
@@ -105,14 +101,14 @@ func TraceRatio() float64 {
 
 // WebSpans sends those of spans that keep the rules, while traces are sent and the sampler keeps any, and says how
 // many. source names the file a long frame's script position falls in (nil: none is known).
-func WebSpans(spans []WebSpan, source WebSource) int {
+func WebSpans(spans []extwire.WebSpan, source WebSource) int {
 	r := current.Load()
 	if r == nil || r.webRes == nil || r.ratio <= 0 {
 		return 0
 	}
 	now, sent := time.Now(), 0
 	for _, w := range spans {
-		if s, ok := w.span(r.webRes, source, now); ok {
+		if s, ok := webSpan(w).span(r.webRes, source, now); ok {
 			r.spans.OnEnd(s)
 			sent++
 		}
@@ -123,15 +119,15 @@ func WebSpans(spans []WebSpan, source WebSource) int {
 // span is w as it is sent, taken at now; false when it breaks a rule: an id that is not lowercase hex or is all zeros,
 // a request or a long frame without a parent, a kind, name or status outside their sets, a start out of the window,
 // a length out of range.
-func (w WebSpan) span(res *resource.Resource, source WebSource, now time.Time) (sdktrace.ReadOnlySpan, bool) {
-	tid, terr := trace.TraceIDFromHex(w.TraceID)
-	sid, serr := trace.SpanIDFromHex(w.SpanID)
+func (w webSpan) span(res *resource.Resource, source WebSource, now time.Time) (sdktrace.ReadOnlySpan, bool) {
+	tid, terr := trace.TraceIDFromHex(string(w.TraceID))
+	sid, serr := trace.SpanIDFromHex(string(w.SpanID))
 	if terr != nil || serr != nil || !w.named() || w.Status != "" && !slices.Contains(keyWebStatus.values, w.Status) {
 		return nil, false
 	}
 	var parent trace.SpanContext
 	if w.ParentID != "" {
-		pid, err := trace.SpanIDFromHex(w.ParentID)
+		pid, err := trace.SpanIDFromHex(string(w.ParentID))
 		if err != nil {
 			return nil, false
 		}
@@ -172,7 +168,7 @@ func (w WebSpan) span(res *resource.Resource, source WebSource, now time.Time) (
 
 // named says whether w's kind is one of the four and its name is one of that kind's: a page type, an operation's name,
 // a request's method and route template ("POST /sessions/:id/:id/messages"), long_frame.
-func (w WebSpan) named() bool {
+func (w webSpan) named() bool {
 	switch w.Kind {
 	case "page":
 		return webFits(kindPage, w.Name)
@@ -188,7 +184,7 @@ func (w WebSpan) named() bool {
 }
 
 // attributes are w's kind and status, the attributes its kind carries whose values fit, and a long frame's source.
-func (w WebSpan) attributes(source WebSource) []attribute.KeyValue {
+func (w webSpan) attributes(source WebSource) []attribute.KeyValue {
 	out := []attribute.KeyValue{attribute.String(keyWebKind.name, w.Kind)}
 	if w.Status != "" {
 		out = append(out, attribute.String(keyWebStatus.name, w.Status))
@@ -217,7 +213,7 @@ func (w WebSpan) attributes(source WebSource) []attribute.KeyValue {
 }
 
 // values are w's attributes decoded: a string or a float64 each, left out when neither.
-func (w WebSpan) values() map[string]any {
+func (w webSpan) values() map[string]any {
 	out := map[string]any{}
 	for name, raw := range w.Attrs {
 		var v any
@@ -234,7 +230,7 @@ func (w WebSpan) values() map[string]any {
 // source is the file of the app's source a long frame's longest script ran in: what source says of the app's own
 // script file (assets/<chunk>-<chunk_hash>.js) at char_pos, "unknown" when it cannot say, "" for another kind of span
 // or a script that is not the app's own. The file's name never leaves (chunk_hash is not listed).
-func (w WebSpan) source(vals map[string]any, source WebSource) string {
+func (w webSpan) source(vals map[string]any, source WebSource) string {
 	chunk, _ := vals["chunk"].(string)
 	if w.Kind != webLongFrame || chunk == "" || chunk == "other" {
 		return ""
